@@ -961,6 +961,8 @@ const en = {
   "usage.session": "This session's model usage",
   "usage.refresh": "Refresh",
   "usage.recorded": "{calls} model calls recorded",
+  "usage.recordedWithMembers": "{calls} model calls recorded, {count} member included | {calls} model calls recorded, {count} members included",
+  "usage.memberUnread": "This member's usage could not be read",
   "usage.prompt": "Input",
   "usage.completion": "Output",
   "usage.cacheWrite": "Cache write",

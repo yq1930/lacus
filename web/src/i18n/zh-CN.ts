@@ -963,6 +963,8 @@ const zhCN: Messages = {
   "usage.session": "本会话模型用量",
   "usage.refresh": "刷新",
   "usage.recorded": "已记录 {calls} 次模型调用",
+  "usage.recordedWithMembers": "已记录 {calls} 次模型调用（含 {count} 个成员）",
+  "usage.memberUnread": "读不到这个成员的用量",
   "usage.prompt": "输入",
   "usage.completion": "输出",
   "usage.cacheWrite": "缓存写入",

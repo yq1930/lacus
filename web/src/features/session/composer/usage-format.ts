@@ -14,6 +14,26 @@ export function cacheHitRatio(totals: UsageTotals): number | undefined {
   return read === undefined || base <= 0 || read > base ? undefined : read / base
 }
 
+/** Two sets of model calls summed, as the server merges a Session's lines: a count only one reported stays known, and the hit rate's base adds the prompts of the calls that reported cache reads. */
+export function addUsage(a: UsageTotals, b: UsageTotals): UsageTotals {
+  const either = (x: number | undefined, y: number | undefined) => x === undefined && y === undefined ? undefined : (x ?? 0) + (y ?? 0)
+  const cacheBase = (totals: UsageTotals) => totals.cacheReadTokens === undefined ? undefined : totals.cachePromptTokens ?? totals.promptTokens
+  const cacheReadTokens = either(a.cacheReadTokens, b.cacheReadTokens)
+  const cacheWriteTokens = either(a.cacheWriteTokens, b.cacheWriteTokens)
+  const cachePromptTokens = either(cacheBase(a), cacheBase(b))
+  const reasoningTokens = either(a.reasoningTokens, b.reasoningTokens)
+  return {
+    calls: a.calls + b.calls,
+    promptTokens: a.promptTokens + b.promptTokens,
+    completionTokens: a.completionTokens + b.completionTokens,
+    totalTokens: a.totalTokens + b.totalTokens,
+    ...(cacheReadTokens === undefined ? {} : { cacheReadTokens }),
+    ...(cacheWriteTokens === undefined ? {} : { cacheWriteTokens }),
+    ...(cachePromptTokens === undefined ? {} : { cachePromptTokens }),
+    ...(reasoningTokens === undefined ? {} : { reasoningTokens }),
+  }
+}
+
 /** A share as the TUI words a cache hit rate, rounded down so it never flatters: `100%` only when whole, one decimal between 99% and 100%, `<1%` below 1%. */
 export function formatShare(ratio: number): string {
   if (ratio >= 1) return "100%"

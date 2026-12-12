@@ -3,16 +3,18 @@ import { computed, ref, watch } from "vue"
 import { useI18n } from "vue-i18n"
 import { RefreshCw } from "lucide-vue-next"
 import { MAIN_BRANCH, type UsageReport, type UsageTotals } from "../../rpc/protocol"
-import { useChatStore } from "../../stores/chat"
-import { cacheHitRatio, formatShare, formatTokens, usageSummary } from "../session/composer/usage-format"
+import { useChatStore, type SessionMember } from "../../stores/chat"
+import { addUsage, cacheHitRatio, formatShare, formatTokens, usageSummary } from "../session/composer/usage-format"
 import { formatTimelineTimestamp } from "../session/transcript/timeline-time"
 import { purposeText } from "../panes/lines/line-state"
+import { memberTask } from "../panes/members/member-state"
 
 /**
- * The model calls a Session recorded (`session.usage.report`): calls and tokens, the input with
- * what it read from cache, its hit rate over the calls that reported cache reads and what missed,
- * the output with its thinking tokens, a strip of main's latest turns each drawn as the input that
- * missed the cache, and each line's tokens.
+ * The model calls a Session recorded (`session.usage.report`), with those of the team members it
+ * handed work to, as Claude Code counts its subagents: calls and tokens, the input with what it read
+ * from cache, its hit rate over the calls that reported cache reads and what missed, the output with
+ * its thinking tokens, a strip of main's latest turns each drawn as the input that missed the cache,
+ * each line's tokens and each member's.
  */
 const props = defineProps<{ sessionId: string }>()
 const { t, locale } = useI18n()
@@ -51,6 +53,38 @@ watch(() => props.sessionId, () => {
 // A run adds model calls; read the totals again once it ends.
 watch(() => view.value?.running, (running, before) => { if (before === true && running === false) void load() })
 
+/** The members' own Sessions, once delivery names them; a Session that took several tasks counts once, under its first. */
+const memberSessions = computed(() => {
+  const first = new Map<string, SessionMember>()
+  for (const member of view.value?.members ?? []) if (member.sessionId !== undefined && !first.has(member.sessionId)) first.set(member.sessionId, member)
+  return [...first].map(([sessionId, member]) => ({ sessionId, label: memberTask(member) || t("members.member") }))
+})
+type MemberUsage = { sessionId: string; label: string; report?: UsageReport }
+const members = ref<MemberUsage[]>([])
+let memberReading = 0
+
+/** Reads each member Session's report; one that cannot be read keeps its row without figures. */
+async function loadMembers(): Promise<void> {
+  const reading = ++memberReading
+  const targets = memberSessions.value
+  const settled = await Promise.allSettled(targets.map((target) => chat.usageReport(target.sessionId)))
+  if (reading !== memberReading) return
+  members.value = targets.map((target, index) => {
+    const result = settled[index]
+    return result?.status === "fulfilled" ? { ...target, report: result.value } : target
+  })
+}
+watch(() => props.sessionId, () => {
+  members.value = []
+  void loadMembers()
+}, { immediate: true })
+// A member that joins or finishes has calls to add.
+watch(() => (view.value?.members ?? []).map((member) => `${member.sessionId ?? ""}:${member.finish?.at ?? ""}`).join(), (now, before) => { if (now !== before) void loadMembers() })
+
+/** The Session's figures with its members' added. */
+const totals = computed<UsageTotals | undefined>(() => report.value === undefined ? undefined : members.value.reduce<UsageTotals>((sum, member) => member.report === undefined ? sum : addUsage(sum, member.report), report.value))
+const counted = computed(() => members.value.filter((member) => member.report !== undefined).length)
+
 const lines = computed(() => (report.value?.branches ?? []).map((branch) => {
   const line = view.value?.lines.find((item) => item.id === branch.branchId)
   const purpose = purposeText(t, line?.purpose ?? "")
@@ -58,7 +92,7 @@ const lines = computed(() => (report.value?.branches ?? []).map((branch) => {
   return { branchId: branch.branchId, label, totalTokens: branch.totalTokens }
 }))
 
-const hit = computed(() => report.value === undefined ? undefined : cacheHitRatio(report.value))
+const hit = computed(() => totals.value === undefined ? undefined : cacheHitRatio(totals.value))
 
 /** The prompt tokens of the calls that reported cache reads, less what they read from cache. */
 function missed(totals: UsageTotals): number {
@@ -102,11 +136,11 @@ function moveTurn(event: KeyboardEvent, index: number): void {
   <section class="session-usage" :aria-labelledby="`${sessionId}-usage`">
     <header class="usage-heading">
       <h3 :id="`${sessionId}-usage`">{{ t("usage.session") }}</h3>
-      <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-busy="loading" :aria-label="t('usage.refresh')" v-tooltip="t('usage.refresh')" @click="load"><RefreshCw :class="{ 'is-spinning': loading }" aria-hidden="true" /></button>
+      <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-busy="loading" :aria-label="t('usage.refresh')" v-tooltip="t('usage.refresh')" @click="load(); loadMembers()"><RefreshCw :class="{ 'is-spinning': loading }" aria-hidden="true" /></button>
     </header>
     <p v-if="error" class="usage-note" role="alert">{{ error }}</p>
-    <template v-else-if="report">
-      <p class="usage-total"><strong>{{ t("usage.recorded", { calls: report.calls.toLocaleString() }) }}</strong><span>{{ formatTokens(report.totalTokens) }}</span></p>
+    <template v-else-if="report && totals">
+      <p class="usage-total"><strong>{{ counted > 0 ? t("usage.recordedWithMembers", { calls: totals.calls.toLocaleString(), count: counted }, counted) : t("usage.recorded", { calls: totals.calls.toLocaleString() }) }}</strong><span>{{ formatTokens(totals.totalTokens) }}</span></p>
       <figure v-if="turnBars.bars.length > 1" class="usage-turns">
         <figcaption><span>{{ t("usage.turns", { count: turnBars.bars.length }) }}</span><small v-if="turnBars.top > 0">{{ t("usage.turnsTop", { tokens: formatTokens(turnBars.top) }) }}</small></figcaption>
         <div class="usage-turn-strip" role="list" :aria-label="t('usage.turns', { count: turnBars.bars.length })">
@@ -125,15 +159,21 @@ function moveTurn(event: KeyboardEvent, index: number): void {
         </div>
       </figure>
       <ul class="usage-rows">
-        <li><span>{{ t("usage.prompt") }}</span><small>{{ formatTokens(report.promptTokens) }}</small></li>
-        <li v-if="hit !== undefined" class="is-part"><span>{{ t("usage.cacheHit") }}</span><small>{{ formatTokens(report.cacheReadTokens ?? 0) }}</small><small>{{ formatShare(hit) }}</small></li>
-        <li v-if="hit !== undefined" class="is-part"><span>{{ t("usage.cacheMiss") }}</span><small>{{ formatTokens(missed(report)) }}</small></li>
-        <li v-if="report.cacheWriteTokens !== undefined"><span>{{ t("usage.cacheWrite") }}</span><small>{{ formatTokens(report.cacheWriteTokens) }}</small></li>
-        <li><span>{{ t("usage.completion") }}</span><small>{{ formatTokens(report.completionTokens) }}</small></li>
-        <li v-if="report.reasoningTokens !== undefined" class="is-part"><span>{{ t("usage.thinking") }}</span><small>{{ formatTokens(report.reasoningTokens) }}</small></li>
+        <li><span>{{ t("usage.prompt") }}</span><small>{{ formatTokens(totals.promptTokens) }}</small></li>
+        <li v-if="hit !== undefined" class="is-part"><span>{{ t("usage.cacheHit") }}</span><small>{{ formatTokens(totals.cacheReadTokens ?? 0) }}</small><small>{{ formatShare(hit) }}</small></li>
+        <li v-if="hit !== undefined" class="is-part"><span>{{ t("usage.cacheMiss") }}</span><small>{{ formatTokens(missed(totals)) }}</small></li>
+        <li v-if="totals.cacheWriteTokens !== undefined"><span>{{ t("usage.cacheWrite") }}</span><small>{{ formatTokens(totals.cacheWriteTokens) }}</small></li>
+        <li><span>{{ t("usage.completion") }}</span><small>{{ formatTokens(totals.completionTokens) }}</small></li>
+        <li v-if="totals.reasoningTokens !== undefined" class="is-part"><span>{{ t("usage.thinking") }}</span><small>{{ formatTokens(totals.reasoningTokens) }}</small></li>
       </ul>
-      <ul v-if="lines.length > 1" class="usage-rows usage-lines">
+      <ul v-if="lines.length > 1 || members.length > 0" class="usage-rows usage-lines">
         <li v-for="line in lines" :key="line.branchId" :title="line.branchId"><span>{{ line.label }}</span><small>{{ formatTokens(line.totalTokens) }}</small></li>
+        <li v-if="members.length > 0" class="usage-group"><span>{{ t("members.title") }}</span></li>
+        <li v-for="member in members" :key="member.sessionId" class="is-part" :title="member.label">
+          <span>{{ member.label }}</span>
+          <small v-if="member.report">{{ formatTokens(member.report.totalTokens) }}</small>
+          <small v-else v-tooltip="t('usage.memberUnread')">—</small>
+        </li>
       </ul>
     </template>
     <p v-else-if="!loading" class="usage-note">{{ t("usage.empty") }}</p>
@@ -163,4 +203,5 @@ function moveTurn(event: KeyboardEvent, index: number): void {
 .usage-turn:focus-visible { box-shadow: var(--focus-ring); }
 .usage-lines { margin-top: var(--space-2); padding-top: 6px; border-top: 1px solid var(--border); }
 .usage-lines li > span { color: var(--muted-foreground); }
+.usage-lines .usage-group > span { color: var(--fg-2); }
 </style>
