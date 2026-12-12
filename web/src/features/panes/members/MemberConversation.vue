@@ -6,6 +6,7 @@ import { MAIN_BRANCH } from "../../../rpc/protocol"
 import { useChatStore, type SessionMember } from "../../../stores/chat"
 import TimelineView from "../../session/transcript/TimelineView.vue"
 import { memberStatus, memberTask } from "./member-state"
+import { MEMBER_STOP_REASON } from "./stop-members"
 
 /** One member's own Session, read-only: its transcript as it works, and a stop while it runs. */
 const props = defineProps<{ member: SessionMember }>()
@@ -18,7 +19,7 @@ const view = computed(() => props.member.sessionId === undefined ? undefined : c
 const status = computed(() => memberStatus(props.member))
 
 function stop(): void {
-  if (props.member.sessionId !== undefined) void chat.stop(props.member.sessionId, MAIN_BRANCH)
+  if (props.member.sessionId !== undefined) void chat.stop(props.member.sessionId, MAIN_BRANCH, MEMBER_STOP_REASON)
 }
 function loadOlder(): Promise<boolean> {
   return props.member.sessionId === undefined ? Promise.resolve(false) : chat.loadOlder(props.member.sessionId)

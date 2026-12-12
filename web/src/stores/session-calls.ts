@@ -60,8 +60,9 @@ export function sessionCalls(deps: {
     await client().call("session.submit", { sessionId, branchId, submissionId: crypto.randomUUID(), retry: true }, readAck)
   }
 
-  async function stop(sessionId: string, branchId: string): Promise<void> {
-    await client().call("session.stop", { sessionId, branchId, reason: "Stopped from the web workspace" }, readAck)
+  /** Stops the line's turn; `reason` reaches the turn's outcome, and a member's report carries it to its leader. */
+  async function stop(sessionId: string, branchId: string, reason = "Stopped from the web workspace"): Promise<void> {
+    await client().call("session.stop", { sessionId, branchId, reason }, readAck)
   }
 
   function taskOutput(sessionId: string, branchId: string, taskId: string): Promise<string> {

@@ -20,6 +20,7 @@ import TimelineView from "./transcript/TimelineView.vue"
 import TranscriptViewMenu from "./header/TranscriptViewMenu.vue"
 import TodoPanel from "../panes/plan/TodoPanel.vue"
 import GoalBar from "./GoalBar.vue"
+import MembersBar from "./MembersBar.vue"
 import SideQuestionCard from "./SideQuestionCard.vue"
 import TurnChangesDialog from "./transcript/TurnChangesDialog.vue"
 import { useComposerDrafts } from "./composer/composer-drafts"
@@ -63,6 +64,8 @@ const shellRuns = useShellRuns()
 watch(() => props.sessionId, (id) => chat.open(id), { immediate: true })
 
 const view = computed(() => chat.views[props.sessionId])
+/** Members still at work while main is idle, as after main was stopped: they keep working until stopped themselves. */
+const membersWorking = computed(() => view.value?.running === false && (view.value.members ?? []).some((member) => member.finish === undefined))
 const transcript = ref<InstanceType<typeof TimelineView>>()
 const messageTarget = computed(() => {
   const value = props.message
@@ -479,6 +482,9 @@ async function setPermission(preset: PermissionPreset): Promise<void> {
     </div>
     <div v-if="aside" class="composer-panel">
       <SideQuestionCard v-bind="aside" @close="aside = undefined" />
+    </div>
+    <div v-if="membersWorking" class="composer-panel">
+      <MembersBar :session-id="sessionId" @open="panes.openMember(sessionId, undefined)" />
     </div>
     <div v-if="approval" class="composer-panel">
       <ApprovalPrompt :key="JSON.stringify([approval.branchId, approval.requestId])" :session-id="sessionId" :request="approval" :keyboard="approvalKeyboard" :rules-available="rulesAvailable" :waiting="approvals.length" @open-member="(requestId) => panes.openMember(sessionId, requestId)" />
