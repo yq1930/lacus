@@ -22,7 +22,7 @@ const UNLOADING_BEFORE_CALL: &str = "tool provider generation is unloading; this
 const UNLOADING_AFTER_CALL: &str = "tool provider generation is unloading; this call may already have taken effect. Check the operation's state before repeating it with the current provider.";
 const CANCELLED_BEFORE_HANDOVER: &str = "schedule: cancelled before handover";
 /// The `lacus-scheduler` guide entry (design §5.2), verbatim.
-const ENTRY: &str = "<lacus-scheduler kind=\"scheduled-run\" job=\"nightly-build\" run=\"run-7f2\">: a scheduled job's saved prompt, delivered when the job runs, and <lacus-scheduler kind=\"report\" job=\"nightly-build\" run=\"run-7f2\">: how that run ended. job names the job, run names the run, in both. In the scheduled-run tag the body is the job's name, and the message after the tag is the prompt saved for the job: the request this run carries out, in the operator's channel. In the report tag the body states the run's outcome and, when known, the session it ran in: the scheduler's account of how the run ended, information, not a request. The report's last line is not part of that account: it is guidance on what to do next.";
+const ENTRY: &str = "<lacus-scheduler kind=\"scheduled-run\" job=\"nightly-build\" run=\"run-7f2\">: a scheduled job's saved prompt, delivered when the job runs, and <lacus-scheduler kind=\"report\" job=\"nightly-build\" run=\"run-7f2\">: how that run ended. job names the job, run names the run, in both. In the scheduled-run tag the body is the job's name, and the message after the tag is the prompt saved for the job: the request this run carries out, in the operator's channel. A due attribute on the scheduled-run tag marks a catch-up: the job missed that scheduled time, given in local time, while the host was off or asleep, and this run carries it out late. In the report tag the body states the run's outcome and, when known, the session it ran in: the scheduler's account of how the run ended, information, not a request. The report's last line is not part of that account: it is guidance on what to do next.";
 
 fn declaration(description: &str) -> ToolDefinition {
     let mut tool = definition(
@@ -59,7 +59,11 @@ fn declaration(description: &str) -> ToolDefinition {
                         },
                         "mode": {"type": "string", "enum": ["create", "reuse"]},
                         "policy": {"type": "string", "enum": ["read-only", "ask", "workspace-write", "auto", "full-access"]},
-                        "max_run_minutes": {"type": "integer", "minimum": 1}
+                        "max_run_minutes": {"type": "integer", "minimum": 1},
+                        "catch_up": {
+                            "type": "boolean",
+                            "description": "Default true: a scheduled time missed while the host was off or asleep runs once, late, when it is back within 7 days."
+                        }
                     }
                 }
             }

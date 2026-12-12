@@ -7,7 +7,7 @@ import { readScheduleRuns, type ScheduleJob, type ScheduleRun } from "../../rpc/
 import { useConnectionStore } from "../../stores/connection"
 import { formatElapsedSeconds } from "../session/transcript/timeline-time"
 import { formatWhen } from "./schedule-form"
-import { RUN_TONE, runDetail } from "./run-state"
+import { RUN_TONE, catchUpStart, runDetail } from "./run-state"
 
 /** A scheduled task's runs, newest first, each with the Session it ran in. */
 const { t, locale } = useI18n()
@@ -49,6 +49,12 @@ function close(): void {
   dialog.value?.close()
 }
 
+/** A catch-up's note: it made up for the window shown, starting when it says. */
+function caughtUp(run: ScheduleRun): string | undefined {
+  const start = catchUpStart(run)
+  return start === undefined ? undefined : t("schedules.caughtUp", { time: formatWhen(start, locale.value) })
+}
+
 function duration(run: ScheduleRun): string | undefined {
   return run.endedAt === undefined ? undefined : formatElapsedSeconds(new Date(run.endedAt).getTime() - new Date(run.createdAt).getTime())
 }
@@ -70,6 +76,7 @@ defineExpose({ open })
       <li v-for="run in runs" :key="run.runId" class="history-run">
         <span class="ui-badge" :data-tone="RUN_TONE[run.state]">{{ t(`schedules.states.${run.state}`) }}</span>
         <span class="history-when">{{ run.window === "manual" ? t("schedules.manual") : formatWhen(new Date(run.window), locale) }}</span>
+        <span v-if="caughtUp(run)" class="history-meta">{{ caughtUp(run) }}</span>
         <span v-if="duration(run)" class="history-meta">{{ duration(run) }}</span>
         <RouterLink v-if="run.sessionId" class="history-session" :to="{ name: 'chat-session', params: { sessionId: run.sessionId } }" @click="close">{{ t("schedules.openSession") }}</RouterLink>
         <p v-if="runDetail(run, t)" class="history-detail">{{ runDetail(run, t) }}</p>

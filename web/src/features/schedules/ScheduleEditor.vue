@@ -28,6 +28,7 @@ const policy = ref<PermissionPreset>("read-only")
 const model = ref("")
 const mode = ref<ScheduleMode>("create")
 const maxRunMinutes = ref(60)
+const catchUp = ref(true)
 const enabled = ref(true)
 const saving = ref(false)
 const error = ref("")
@@ -64,6 +65,7 @@ async function open(job?: ScheduleJob, folder = ""): Promise<void> {
   model.value = job?.model === undefined ? "" : `${job.model.providerId}\n${job.model.modelId}`
   mode.value = job?.mode ?? "create"
   maxRunMinutes.value = job?.maxRunMinutes ?? 60
+  catchUp.value = job?.catchUp ?? true
   enabled.value = job?.enabled ?? true
   saving.value = false
   error.value = ""
@@ -102,6 +104,7 @@ async function save(): Promise<void> {
         policy: policy.value,
         ...(providerId && modelId ? { model: { providerId, modelId } } : {}),
         max_run_minutes: Math.round(maxRunMinutes.value),
+        catch_up: catchUp.value,
         enabled: enabled.value,
       },
       ...(editing.value === undefined ? {} : { revision: editing.value.revision }),
@@ -186,7 +189,11 @@ defineExpose({ open })
           </label>
         </div>
         <p :id="`${id}-policy`" class="ui-field-hint">{{ t("schedules.approvalHint") }}</p>
-        <label class="schedule-enabled"><input v-model="enabled" class="ui-check" type="checkbox" />{{ t("schedules.enabled") }}</label>
+        <div>
+          <label class="schedule-check"><input v-model="catchUp" class="ui-check" type="checkbox" :aria-describedby="`${id}-catch-up`" />{{ t("schedules.catchUp") }}</label>
+          <p :id="`${id}-catch-up`" class="ui-field-hint schedule-check-hint">{{ t("schedules.catchUpHint") }}</p>
+        </div>
+        <label class="schedule-check"><input v-model="enabled" class="ui-check" type="checkbox" />{{ t("schedules.enabled") }}</label>
         <p v-if="error" class="ui-banner" data-tone="danger" role="alert">{{ error }}</p>
       </div>
       <footer class="ui-dialog-footer">
@@ -203,6 +210,7 @@ defineExpose({ open })
 .schedule-row { display: flex; gap: var(--space-2); }
 .schedule-row > .ui-field { min-width: 0; flex: 1; }
 .schedule-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-3); }
-.schedule-enabled { display: flex !important; align-items: center; gap: var(--space-2); font-size: var(--text-sm); }
+.schedule-check { display: flex !important; align-items: center; gap: var(--space-2); font-size: var(--text-sm); }
+.schedule-check-hint { margin: var(--space-1) 0 0 calc(16px + var(--space-2)); }
 @media (max-width: 560px) { .schedule-grid { grid-template-columns: minmax(0, 1fr); } }
 </style>

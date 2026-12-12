@@ -35,6 +35,8 @@ export type ScheduleJob = {
   policy?: PermissionPreset
   enabled: boolean
   maxRunMinutes: number
+  /** Whether a time missed while the app was closed or the computer asleep runs once, late, within 7 days (Scheduler A.4). */
+  catchUp: boolean
   revision: number
   /** Listed jobs only: the next window, or why the schedule has none. */
   nextWindow?: string
@@ -86,6 +88,7 @@ function readJob(value: unknown, at: string): ScheduleJob {
     ...(policy === undefined ? {} : { policy }),
     enabled: bool(source, "enabled", at),
     maxRunMinutes: num(source, "max_run_minutes", at),
+    catchUp: source.catch_up === undefined ? true : bool(source, "catch_up", at),
     revision: num(source, "revision", at),
     ...(nextWindow === undefined ? {} : { nextWindow }),
     ...(scheduleError === undefined ? {} : { scheduleError }),

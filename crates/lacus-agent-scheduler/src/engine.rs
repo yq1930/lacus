@@ -7,7 +7,7 @@ use crate::{
     methods::{Binding, Shared, bind_job, host_bound, read_document, session_policy, window_after},
     runs::{self, ReportTo, Run, RunEnded, RunState, SchedulerError, SessionOrigin, stamp},
 };
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Duration, Local, SecondsFormat, Utc};
 use lacus_agent_capabilities::settings::SettingsScope;
 use lacus_agent_types::{AgentEvent, EventKind, PermissionPolicy, PermissionPreset, TurnOutcome};
 use lacus_app_server::settings::SettingsError;
@@ -42,6 +42,9 @@ fn is_launched(run: &Run) -> bool {
 }
 /// A window this far behind the clock is missed, not run (A.4).
 const GRACE_SECONDS: i64 = 60;
+/// How far back a job that catches up still runs a window the timer did not
+/// observe (A.4); an older one is `missed`.
+const CATCH_UP_DAYS: i64 = 7;
 pub(crate) const REPORT_GUIDANCE: &str = "Inspect schedule.history for this job.";
 /// A run detail set when a first-reuse binding conflicts twice (A.5.1).
 const BINDING_CONFLICT: &str = "binding_conflict";
@@ -146,10 +149,15 @@ pub async fn accept(shared: Arc<Shared>, job_id: &str) -> Result<Run, SchedulerE
 }
 
 /// One pass of the timer (A.4). When a job's next window is due, only its
-/// latest due window is considered: it starts within 60 s of its instant,
-/// and otherwise one `missed` record covers the gap. An `at` job is disabled
-/// once its instant has passed.
-pub async fn tick(shared: &Arc<Shared>) -> Result<(), SchedulerError> {
+/// latest due window is considered: it starts within 60 s of its instant, or
+/// later when the job catches up ([`catches_up`]), and otherwise one `missed`
+/// record covers the gap. An `at` job is disabled once its instant has passed.
+/// `previous` is the clock of this timer's last completed pass; the pass
+/// returns its own.
+pub async fn tick(
+    shared: &Arc<Shared>,
+    previous: Option<DateTime<Utc>>,
+) -> Result<DateTime<Utc>, SchedulerError> {
     let cancel = CancellationToken::new();
     let document = read_document(shared, &cancel).await?.document;
     let history = runs::read(&shared.files).await?;
@@ -167,7 +175,8 @@ pub async fn tick(shared: &Arc<Shared>) -> Result<(), SchedulerError> {
                 .flatten()
                 .unwrap_or(due)
                 .max(due);
-            let missed = now - latest >= Duration::seconds(GRACE_SECONDS);
+            let missed = now - latest >= Duration::seconds(GRACE_SECONDS)
+                && !catches_up(job, latest, now, previous);
             record(shared, job, stamp(latest), missed).await?;
             continue;
         }
@@ -180,7 +189,36 @@ pub async fn tick(shared: &Arc<Shared>) -> Result<(), SchedulerError> {
             disable(shared, &job.id).await?;
         }
     }
-    Ok(())
+    Ok(now)
+}
+
+/// Whether a window past its grace still runs (A.4): the job catches up, and
+/// the window came due while this timer was not passing (before its first
+/// pass, or across a suspension between two), after the job was enabled and
+/// within [`CATCH_UP_DAYS`] of now. A window a live timer passed without a run,
+/// such as one a schedule edit moved behind the clock, stays `missed`.
+fn catches_up(
+    job: &Job,
+    window: DateTime<Utc>,
+    now: DateTime<Utc>,
+    previous: Option<DateTime<Utc>>,
+) -> bool {
+    job.catch_up
+        && previous.is_none_or(|pass| window > pass)
+        && job
+            .enabled_at
+            .as_deref()
+            .and_then(canonical_instant)
+            .is_some_and(|enabled| window >= enabled)
+        && now - window <= Duration::days(CATCH_UP_DAYS)
+}
+
+/// The window a scheduled run makes up for: one it started past the grace of,
+/// which only a catch-up does.
+fn caught_up(run: &Run) -> Option<DateTime<Utc>> {
+    let window = canonical_instant(&run.window)?;
+    let created = canonical_instant(&run.created_at)?;
+    (created - window >= Duration::seconds(GRACE_SECONDS)).then_some(window)
 }
 
 /// Disables a job whose `at` instant has passed. A conflicting write is left
@@ -912,8 +950,17 @@ async fn drive(shared: &Arc<Shared>, job: &Job, run: &Run) -> Result<(), Schedul
         return Ok(());
     }
 
+    // A catch-up names the time it makes up for, in the host's local time.
+    let due = caught_up(run).map_or_else(String::new, |window| {
+        format!(
+            " due=\"{}\"",
+            window
+                .with_timezone(&Local)
+                .to_rfc3339_opts(SecondsFormat::Secs, false)
+        )
+    });
     let marker = format!(
-        "<lacus-scheduler kind=\"scheduled-run\" job=\"{}\" run=\"{}\">{}</lacus-scheduler>",
+        "<lacus-scheduler kind=\"scheduled-run\" job=\"{}\" run=\"{}\"{due}>{}</lacus-scheduler>",
         escaped(&job.id),
         escaped(&run.run_id),
         escaped(&job.name)

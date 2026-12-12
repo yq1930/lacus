@@ -143,9 +143,13 @@ impl DynPlugin for SchedulerPlugin {
             let timer = shared.clone();
             shared.spawn(async move {
                 let mut ticks = 0u32;
+                // The clock of the last completed pass: a window after it came
+                // due while this timer was not passing, which a job may catch up.
+                let mut passed = None;
                 while timer.pause(std::time::Duration::from_secs(1)).await {
-                    if let Err(error) = crate::engine::tick(&timer).await {
-                        tracing::warn!(%error, "scheduler tick failed");
+                    match crate::engine::tick(&timer, passed).await {
+                        Ok(now) => passed = Some(now),
+                        Err(error) => tracing::warn!(%error, "scheduler tick failed"),
                     }
                     ticks += 1;
                     if ticks.is_multiple_of(60) && timer.retention_pending() {
@@ -334,6 +338,8 @@ struct ManagementPatch {
     #[serde(default)]
     max_run_minutes: Option<u32>,
     #[serde(default)]
+    catch_up: Option<bool>,
+    #[serde(default)]
     agent_id: Option<String>,
     /// Binds or rebinds a `reuse` job to an existing Session.
     #[serde(default)]
@@ -355,6 +361,7 @@ struct JobInput {
     session_id: Option<String>,
     policy: Option<PermissionPreset>,
     max_run_minutes: Option<u32>,
+    catch_up: Option<bool>,
     enabled: Option<bool>,
 }
 
@@ -490,6 +497,7 @@ fn build_job(
         enabled,
         enabled_at,
         max_run_minutes: input.max_run_minutes.unwrap_or(DEFAULT_MAX_RUN_MINUTES),
+        catch_up: input.catch_up.unwrap_or(true),
         revision: previous.map_or(1, |before| before.revision + 1),
         created_by: origin,
     };
@@ -563,6 +571,7 @@ async fn save(
         mode: input.job.mode,
         policy: input.job.policy,
         max_run_minutes: input.job.max_run_minutes,
+        catch_up: input.job.catch_up,
     };
     let (job, previous) = save_job(
         shared,
@@ -720,6 +729,8 @@ pub struct JobPatch {
     policy: Option<PermissionPreset>,
     #[serde(default)]
     max_run_minutes: Option<u32>,
+    #[serde(default)]
+    catch_up: Option<bool>,
 }
 
 /// The saving branch: the origin and authority of a tool save (§3.3).
@@ -850,6 +861,7 @@ fn merge(
                 session_id: None,
                 policy: patch.policy,
                 max_run_minutes: patch.max_run_minutes,
+                catch_up: patch.catch_up,
                 enabled: Some(true),
             })
         }
@@ -864,6 +876,7 @@ fn merge(
             session_id: None,
             policy: patch.policy.or(before.policy),
             max_run_minutes: Some(patch.max_run_minutes.unwrap_or(before.max_run_minutes)),
+            catch_up: Some(patch.catch_up.unwrap_or(before.catch_up)),
             enabled: Some(before.enabled),
         }),
     }

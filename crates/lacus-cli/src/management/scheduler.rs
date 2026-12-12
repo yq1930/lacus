@@ -31,6 +31,7 @@ const EDITABLE: &[&str] = &[
     "mode",
     "policy",
     "max_run_minutes",
+    "catch_up",
     "enabled",
     "session_id",
     "agent_id",

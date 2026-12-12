@@ -94,6 +94,14 @@ pub struct Job {
     pub enabled_at: Option<String>,
     #[serde(default = "default_max_run_minutes")]
     pub max_run_minutes: u32,
+    /// Whether a window that came due while the host was down or asleep runs
+    /// once, late, when the timer is back within a week of it (A.4). Absent
+    /// means `true`, so only an opt-out is written.
+    #[serde(
+        default = "default_catch_up",
+        skip_serializing_if = "is_default_catch_up"
+    )]
+    pub catch_up: bool,
     pub revision: u64,
     pub created_by: Origin,
 }
@@ -141,6 +149,14 @@ pub fn canonical_instant(text: &str) -> Option<DateTime<Utc>> {
 
 fn default_max_run_minutes() -> u32 {
     DEFAULT_MAX_RUN_MINUTES
+}
+
+fn default_catch_up() -> bool {
+    true
+}
+
+fn is_default_catch_up(catch_up: &bool) -> bool {
+    *catch_up
 }
 
 pub fn format_instant(instant: DateTime<Utc>) -> String {

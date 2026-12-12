@@ -920,7 +920,7 @@ owner reports no grouping, so the jobs share one heading, `jobs`.
 
 A job's document is the record the owner wrote; the client changes only the fields `schedule.save`
 takes — `name`, `schedule`, `prompt`, `cwd`, `model`, `mode`, `policy`, `max_run_minutes`,
-`enabled`, `session_id` and `agent_id` — and carries the id on the Save action and the job's
+`catch_up` (reported only when `false`), `enabled`, `session_id` and `agent_id` — and carries the id on the Save action and the job's
 revision as the revision the draft was read at. `schedule.save` is a patch merged over the stored
 job, so an edit writes only the members the draft changed: the adapter reads the job again,
 refuses a draft whose revision is no longer the job's, and sends the changed members with the id
