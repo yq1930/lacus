@@ -63,7 +63,7 @@ Issue：#556，要求有界的 `/resume` 首页，以及不重复解码完整有
 
 ### 3.4 无租约
 
-目录读取从不装载、恢复或启动 Session：存储的字段由投影回答，因此列目录不花任何模型、工具或 MCP 启动。`running` 与 `attachedClients` 取自进程的内存状态，与 `session.summaries` 相同：已卸载的 Session 读作未运行，两个字段都不落盘，因此读取它们不取租约、也不装载任何东西。
+目录读取从不装载、恢复或启动 Session：存储的字段由投影回答，因此列目录不花任何模型、工具或 MCP 启动。`running`、`attachedClients` 与 `pendingApprovals`（Session 各条线上等待操作者处理的审批数，没有时不出现）取自进程的内存状态，与 `session.summaries` 相同：已卸载的 Session 读作未运行、没有待处理审批，这几个字段都不落盘，因此读取它们不取租约、也不装载任何东西。
 
 ### 3.5 目录过滤（#557）
 
@@ -87,7 +87,7 @@ Issue：#556，要求有界的 `/resume` 首页，以及不重复解码完整有
 | [标题元数据](session-title-metadata.md) | 存储的标题，用于显示与 `query`，从不从 Session 读取 |
 | `hello.features`（App Server） | 客户端发现目录所用的方法清单：目录在列出 `session.summaries` 的条件下列出，再加上 `session.fork` 同样要求的原生存储条件 |
 | Agents 的目录 | 目录应用的协议版本与 Agent 过滤，与 `session.summaries` 相同 |
-| Agents 的索引与连接 hub | 列出 Session 的实时 `running` 与 `attachedClients`，从进程状态读取、不取租约，与 `session.summaries` 相同 |
+| Agents 的索引与连接 hub | 列出 Session 的实时 `running`、`pendingApprovals` 与 `attachedClients`，从进程状态读取、不取租约，与 `session.summaries` 相同 |
 
 不调用 Session 门面、不取租约、不使用其他插件服务。
 

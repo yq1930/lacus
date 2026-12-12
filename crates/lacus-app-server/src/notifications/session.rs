@@ -1,7 +1,9 @@
-//! The Session part: in an interactive leader Session, turns its broadcast
-//! into notices and hands each to the [`Notifier`] once a short delay shows
-//! it still holds: the agent stayed idle after a turn, or the approval or
-//! question is still unanswered.
+//! The Session part: in a leader Session, turns its broadcast into notices
+//! and hands each to the [`Notifier`] once a short delay shows it still
+//! holds: the agent stayed idle after a turn, or the approval or question is
+//! still unanswered. A Session no one attends (a scheduled run, a workflow
+//! step) only says that an approval waits: its end is the run's own notice,
+//! and it asks no questions.
 use super::{
     Notifier, Reply,
     text::{Notice, NoticeKind},
@@ -65,10 +67,11 @@ impl DynPlugin for NotificationsSession {
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let config = ctx.require_at(&self.config)?;
-            if !config.interactive || config.collaboration_role != CollaborationRole::Leader {
+            if config.collaboration_role != CollaborationRole::Leader {
                 return Ok(Effect::Done);
             }
             let watcher = Arc::new(Watcher {
+                unattended: !config.interactive,
                 id: ctx.require_at(&self.identity)?.session_id.clone(),
                 store: ctx.require_at(&self.store)?,
                 lifecycle: ctx.require_at(&self.lifecycle)?,
@@ -115,9 +118,14 @@ struct Watch {
     latest_start: u64,
     /// Approvals and `ask_user` or `exit_plan_mode` calls not yet answered.
     pending: HashSet<String>,
+    /// A scheduled run's job name, from its input, for a Session that has
+    /// no title.
+    job: Option<String>,
 }
 
 struct Watcher {
+    /// Whether no one attends the Session (not interactive).
+    unattended: bool,
     id: String,
     store: Arc<SessionStore>,
     lifecycle: Arc<SessionLifecycle>,
@@ -130,8 +138,22 @@ struct Watcher {
 impl Watcher {
     fn observe(self: &Arc<Self>, branch: &str, event: &AgentEvent) {
         let main = branch == MAIN;
+        if self.unattended
+            && !matches!(
+                event.kind,
+                EventKind::InputMessage(_)
+                    | EventKind::ApprovalRequest(_)
+                    | EventKind::ApprovalRespond(_)
+                    | EventKind::ApprovalCancelled(_)
+            )
+        {
+            return;
+        }
         let mut watch = self.watch.lock().unwrap();
         match &event.kind {
+            EventKind::InputMessage(input) if main && watch.job.is_none() => {
+                watch.job = crate::storage::scheduled_run_name(&input.blocks);
+            }
             EventKind::TurnStart(start) if main => {
                 watch.started.insert(start.turn_id.clone(), event.create_at);
                 watch.latest_start = event.sequence;
@@ -281,16 +303,21 @@ impl Watcher {
                 waited = waited => waited,
                 _ = watcher.stop.cancelled() => false,
             };
-            if !waited || !holds(&mut watcher.watch.lock().unwrap()) {
-                return;
-            }
+            let job = {
+                let mut watch = watcher.watch.lock().unwrap();
+                if !waited || !holds(&mut watch) {
+                    return;
+                }
+                watch.job.clone()
+            };
             notice.title = watcher
                 .store
                 .metadata(&watcher.id)
                 .await
                 .ok()
                 .and_then(|metadata| metadata.title)
-                .map(|title| title.text);
+                .map(|title| title.text)
+                .or(job);
             watcher
                 .notifier
                 .submit(format!("{}:{key}", watcher.id), notice);

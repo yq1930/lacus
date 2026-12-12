@@ -23,11 +23,15 @@ export type Goal = { objective: string; status: GoalStatus; evaluator: boolean }
 /** The method a writing request calls: `session.goal.<call>`. */
 export type GoalCall = "set" | "edit" | "pause" | "resume" | "clear"
 
+/** Who decides that a goal is done (Pursuit §3): the working model, or an evaluator line. */
+export type GoalJudge = "model" | "evaluator"
+
 /** What `/goal` does with the words after it. */
 export type GoalRequest =
   | { form: "show" }
   | { form: "objective"; objective: string }
   | { form: "set" | "edit"; objective: string }
+  | { form: "verify"; objective: string }
   | { form: "pause" | "resume" | "clear" }
 
 type Block =
@@ -170,7 +174,12 @@ function attribute(text: string, name: string): string | undefined {
   }
 }
 
-/** Reads `/goal`'s words the way the TUI does; `undefined` is a usage error. */
+/**
+ * Reads `/goal`'s words the way the TUI does; `undefined` is a usage error.
+ * `verify OBJECTIVE` is the web's own form: it sets a goal an evaluator line
+ * judges (Pursuit), so an objective that starts with "verify" is written
+ * `/goal set verify ...`, as with the other words.
+ */
 export function parseGoalRequest(words: string): GoalRequest | undefined {
   const trimmed = words.trim()
   if (trimmed === "") return { form: "show" }
@@ -185,6 +194,7 @@ export function parseGoalRequest(words: string): GoalRequest | undefined {
       break
     case "set":
     case "edit":
+    case "verify":
       return rest === "" ? undefined : { form: word, objective: rest }
   }
   return { form: "objective", objective: trimmed }
@@ -212,6 +222,12 @@ export function goalCall(request: GoalRequest, goal: Goal | undefined): GoalCall
   switch (request.form) {
     case "show": return undefined
     case "objective": return goal !== undefined && (goal.status.kind === "active" || goal.status.kind === "paused") ? "edit" : "set"
+    case "verify": return "set"
     default: return request.form
   }
+}
+
+/** The judge a `set` names; only `verify` asks for the evaluator, and every other `set` leaves the default. */
+export function goalJudge(request: GoalRequest): GoalJudge | undefined {
+  return request.form === "verify" ? "evaluator" : undefined
 }

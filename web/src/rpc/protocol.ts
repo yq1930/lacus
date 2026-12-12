@@ -30,6 +30,8 @@ export type SessionSummary = {
   createdAt: number
   running: boolean
   sequence: number
+  /** Approvals waiting on the operator across the Session's lines; absent when none. */
+  pendingApprovals?: number
   preview?: string
   title?: string
   titleRevision?: number

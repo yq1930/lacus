@@ -6,6 +6,7 @@ import { MAIN_BRANCH, type UsageReport, type UsageTotals } from "../../rpc/proto
 import { useChatStore } from "../../stores/chat"
 import { cacheHitRatio, formatShare, formatTokens, usageSummary } from "../session/composer/usage-format"
 import { formatTimelineTimestamp } from "../session/transcript/timeline-time"
+import { purposeText } from "../panes/lines/line-state"
 
 /**
  * The model calls a Session recorded (`session.usage.report`): calls and tokens, the input with
@@ -52,7 +53,7 @@ watch(() => view.value?.running, (running, before) => { if (before === true && r
 
 const lines = computed(() => (report.value?.branches ?? []).map((branch) => {
   const line = view.value?.lines.find((item) => item.id === branch.branchId)
-  const purpose = line?.purpose.trim() ?? ""
+  const purpose = purposeText(t, line?.purpose ?? "")
   const label = branch.branchId === MAIN_BRANCH ? t("usage.main") : purpose === "" ? branch.branchId : purpose
   return { branchId: branch.branchId, label, totalTokens: branch.totalTokens }
 }))

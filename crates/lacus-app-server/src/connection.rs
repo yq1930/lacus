@@ -942,6 +942,7 @@ impl Connection {
                             running: status.running,
                             sequence: s.sequence("main").map_err(RpcError::from)?,
                             attached_clients: 0,
+                            pending_approvals: crate::approval::pending(&s),
                             agent_id: Some(host.agent_id.clone()),
                             origin: None,
                             parent_session_id: None,

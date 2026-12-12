@@ -2,7 +2,7 @@
 
 状态：已作为 `lacus-app-server` 的内置 Rust 插件实现。语言：Rust。作用域：[ADR 002](../../adr/002-plugin-scope.md)（进程与 Session）。
 
-Notifications 把简短的文本消息推送到用户在设置里配好的群机器人：企业微信群机器人、飞书自定义机器人和钉钉自定义机器人。交互式 leader Session 的任务完成或失败、该 Session 等待审批、回答或计划确认，以及定时任务运行结束时推送。发送在 App Server 进程里进行，不需要开着窗口。Notifications 不写任何 Timeline 事件，也不给模型提供工具。
+Notifications 把简短的文本消息推送到用户在设置里配好的群机器人：企业微信群机器人、飞书自定义机器人和钉钉自定义机器人。交互式 leader Session 的任务完成或失败、该 Session 等待审批、回答或计划确认，无人值守的 leader Session（定时运行、工作流步骤）等待审批，以及定时任务运行结束时推送。发送在 App Server 进程里进行，不需要开着窗口。Notifications 不写任何 Timeline 事件，也不给模型提供工具。
 
 本设计取代早先的通用渠道设计：没有 `notify` 工具，没有渠道插件接口，也没有 Session 级方法。机器人是用户配置，平台就是上面三个。
 
@@ -13,7 +13,7 @@ Notifications 把简短的文本消息推送到用户在设置里配好的群机
 | `notifications` | 进程 | `settings`、`managementMethods`、`partRegistry`、`sessions` 宿主分发 | `notifications` Settings 来源；方法 `notifications.test`；整个进程的投递；监听 Scheduler 的 `schedule/run-ended`；注册 Session 部件 `Notifications` |
 | `Notifications` | Session | `sessionIdentity`、`sessionConfig`、`sessionLifecycle`、`sessionStore` | 观察所在 Session 的广播，把通知交给进程投递 |
 
-App Server 在有存储（`database_path`）时加入这一行。Session 部件在每个 Session 都挂载，但只观察协作角色为 leader 的交互式 Session；Collaboration 成员、定时运行的 Session 和辅助请求自己不会触发通知。运行结束事件按名字监听，不是依赖（[ADR 002 D2](../../adr/002-plugin-scope.md#d2-no-wiring-modules)）：没有 Scheduler 时，定时结果只是不会到来。
+App Server 在有存储（`database_path`）时加入这一行。Session 部件在每个 Session 都挂载，但只观察协作角色为 leader 的 Session。非交互的 Session（定时运行、工作流步骤）只报告一直没人处理的审批；Session 没有标题时用运行的任务名作标题：这类运行的结束由 Scheduler 自己通知，它也不会提问。Collaboration 成员和辅助请求自己不会触发通知。运行结束事件按名字监听，不是依赖（[ADR 002 D2](../../adr/002-plugin-scope.md#d2-no-wiring-modules)）：没有 Scheduler 时，定时结果只是不会到来。
 
 ## 2. 数据与状态
 

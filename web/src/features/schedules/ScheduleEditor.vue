@@ -33,8 +33,20 @@ const saving = ref(false)
 const error = ref("")
 let generation = 0
 
-/** Runs answer no approvals, so `ask` is not offered; a job without a policy runs read-only (Scheduler §3.3). */
-const POLICIES = { "read-only": "schedules.policies.readOnly", "workspace-write": "schedules.policies.workspaceWrite", "full-access": "schedules.policies.fullAccess" } as const
+/**
+ * A run's approval waits for the operator until the run's time limit, and a job without a policy runs read-only
+ * (Scheduler §3.3). A save from here is capped at the host's default policy, workspace-write in Lacus, so the form
+ * offers the two presets at or below it and keeps a job's higher one, which the `schedule` tool may have saved, on show.
+ */
+const OFFERED: readonly PermissionPreset[] = ["read-only", "workspace-write"]
+const POLICY_LABELS: Record<PermissionPreset, string> = {
+  "read-only": "schedules.policies.readOnly",
+  ask: "composer.mode.ask",
+  "workspace-write": "schedules.policies.workspaceWrite",
+  auto: "composer.mode.auto",
+  "full-access": "schedules.policies.fullAccess",
+}
+const policies = computed(() => OFFERED.includes(policy.value) ? OFFERED : [...OFFERED, policy.value])
 const spec = computed(() => specFrom(form.value))
 const workspaces = computed(() => sessions.workspaces.flatMap((workspace) => workspace.cwd || []))
 const weekdays = computed(() => [1, 2, 3, 4, 5, 6, 0].map((day) => ({ day, label: weekdayName(day, locale.value) })))
@@ -147,8 +159,8 @@ defineExpose({ open })
         <div class="schedule-grid">
           <label>
             <span class="ui-label">{{ t("schedules.permission") }}</span>
-            <select v-model="policy" class="ui-field">
-              <option v-for="(label, preset) in POLICIES" :key="preset" :value="preset">{{ t(label) }}</option>
+            <select v-model="policy" class="ui-field" :aria-describedby="`${id}-policy`">
+              <option v-for="preset in policies" :key="preset" :value="preset">{{ t(POLICY_LABELS[preset]) }}</option>
             </select>
           </label>
           <label>
@@ -173,6 +185,7 @@ defineExpose({ open })
             <input v-model.number="maxRunMinutes" class="ui-field" type="number" min="1" required />
           </label>
         </div>
+        <p :id="`${id}-policy`" class="ui-field-hint">{{ t("schedules.approvalHint") }}</p>
         <label class="schedule-enabled"><input v-model="enabled" class="ui-check" type="checkbox" />{{ t("schedules.enabled") }}</label>
         <p v-if="error" class="ui-banner" data-tone="danger" role="alert">{{ error }}</p>
       </div>

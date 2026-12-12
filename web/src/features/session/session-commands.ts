@@ -2,7 +2,7 @@ import { computed, type ComputedRef, type Ref } from "vue"
 import { useRouter } from "vue-router"
 import { useI18n } from "vue-i18n"
 import { copyText } from "../../clipboard"
-import { goalCall, goalObjective, parseGoalRequest, type Goal, type GoalStatus } from "../../goal"
+import { goalCall, goalJudge, goalObjective, parseGoalRequest, type Goal } from "../../goal"
 import { MAIN_BRANCH, type ContextUsage, type SessionSummary } from "../../rpc/protocol"
 import { useChatStore, type SessionView } from "../../stores/chat"
 import { useConnectionStore } from "../../stores/connection"
@@ -12,6 +12,7 @@ import { useToastStore } from "../../stores/toast"
 import { usePanesStore } from "../../stores/panes"
 import { useComposerDrafts } from "./composer/composer-drafts"
 import { formatTokens } from "./composer/usage-format"
+import { goalStatusWords } from "./goal-words"
 
 type Aside = { id: number; question: string; answer?: string; error?: string }
 /** Side questions asked on this page, counted across its Session pages so an answer finds its own. */
@@ -115,16 +116,6 @@ export function useSessionCommands(options: {
     }
   }
 
-  function statusWords(status: GoalStatus): string {
-    switch (status.kind) {
-      case "active": return t("goal.status.active")
-      case "paused": return t("goal.status.paused", { reason: status.reason.replaceAll("_", " ") })
-      case "completed": return t("goal.status.completed")
-      case "blocked": return t("goal.status.blocked")
-      case "none": return t("goal.status.none")
-    }
-  }
-
   /** `/goal` with no words: the goal in force on main. */
   function showGoal(current: Goal | undefined): void {
     if (current === undefined) {
@@ -133,7 +124,7 @@ export function useSessionCommands(options: {
     }
     toast.push({
       tone: "info",
-      title: `${t("goal.line", { status: statusWords(current.status) })}${current.evaluator ? ` · ${t("goal.evaluator")}` : ""}`,
+      title: `${t("goal.line", { status: goalStatusWords(current.status, t) })}${current.evaluator ? ` · ${t("goal.evaluator")}` : ""}`,
       description: current.objective,
     })
   }
@@ -151,8 +142,9 @@ export function useSessionCommands(options: {
       return true
     }
     try {
-      await chat.writeGoal(sessionId(), call, goalObjective(request))
-      toast.push({ tone: "success", title: t("goal.sent", { action: t(`goal.action.${call}`) }) })
+      const judge = goalJudge(request)
+      await chat.writeGoal(sessionId(), call, goalObjective(request), judge)
+      toast.push({ tone: "success", title: `${t("goal.sent", { action: t(`goal.action.${call}`) })}${judge === "evaluator" ? ` · ${t("goal.evaluator")}` : ""}` })
       return true
     } catch (cause) {
       failure(cause)

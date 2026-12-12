@@ -31,6 +31,14 @@ pub(crate) async fn respond(
         })
 }
 
+/// How many approvals wait on the operator across `session`'s branches;
+/// none when nothing waits.
+pub(crate) fn pending(session: &Session) -> Option<usize> {
+    let mut count = 0;
+    replay(session, |_, _| count += 1);
+    (count > 0).then_some(count)
+}
+
 /// Replays the pending requests of every branch under each branch's
 /// Approval lock; see `Approval::replay` for the ordering it guarantees.
 pub(crate) fn replay(session: &Session, mut notify: impl FnMut(&str, &ApprovalRequestData)) {

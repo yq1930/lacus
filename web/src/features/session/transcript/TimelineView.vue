@@ -24,6 +24,7 @@ import { useComposerDrafts } from "../composer/composer-drafts"
 import { readAloudSupported, speak, speakableText, stopSpeaking } from "./read-aloud"
 import { formatElapsedSeconds, formatTimelineTimestamp, formatTurnTime, TIMELINE_NOW } from "./timeline-time"
 import { usageSummary } from "../composer/usage-format"
+import { purposeText } from "../../panes/lines/line-state"
 
 /**
  * `quotable`: the composer is shown, so a message can be quoted into it.
@@ -550,11 +551,11 @@ onBeforeUnmount(() => {
               type="button"
               class="timeline-line-marker"
               :disabled="entry.row.failed === true"
-              :aria-label="t('lines.openLine', { name: entry.row.purpose || shortId(entry.row.branchId) })"
+              :aria-label="t('lines.openLine', { name: purposeText(t, entry.row.purpose) || shortId(entry.row.branchId) })"
               @click="entry.row.failed !== true && emit('openLine', entry.row.branchId)"
             >
               <GitBranch :size="14" aria-hidden="true" />
-              <span class="timeline-line-name">{{ entry.row.purpose || shortId(entry.row.branchId) }}</span>
+              <span class="timeline-line-name">{{ purposeText(t, entry.row.purpose) || shortId(entry.row.branchId) }}</span>
               <code>{{ shortId(entry.row.branchId) }}</code>
               <span v-if="entry.row.failed" class="timeline-line-failed">{{ t("lines.state.creationFailed") }}</span>
               <span v-else-if="entry.row.before" class="timeline-line-cut">{{ t("timeline.beforeMessage", { message: entry.row.before }) }}</span>

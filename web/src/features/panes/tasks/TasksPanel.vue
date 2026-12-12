@@ -7,6 +7,7 @@ import { RpcError } from "../../../rpc/client"
 import { MAIN_BRANCH } from "../../../rpc/protocol"
 import { useChatStore, type SessionTask } from "../../../stores/chat"
 import { useConnectionStore } from "../../../stores/connection"
+import { purposeText } from "../lines/line-state"
 
 /** The detail panel's background commands of a Session across its lines; a running one shows its live output. */
 const props = defineProps<{ sessionId: string }>()
@@ -38,7 +39,7 @@ let timer: ReturnType<typeof setTimeout> | undefined
 
 function key(task: SessionTask): string { return JSON.stringify([task.branchId, task.taskId]) }
 function branchName(branchId: string): string {
-  return branchId === MAIN_BRANCH ? t("tasks.main") : view.value?.lines.find((line) => line.id === branchId)?.purpose || branchId
+  return branchId === MAIN_BRANCH ? t("tasks.main") : purposeText(t, view.value?.lines.find((line) => line.id === branchId)?.purpose ?? "") || branchId
 }
 function invalidate(): void { ++generation; clearTimeout(timer) }
 function active(): boolean {

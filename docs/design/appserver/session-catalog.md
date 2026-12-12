@@ -141,8 +141,9 @@ separate, visible change to what `session.summaries` lists.
 ### 3.4 Lease-free
 
 A catalog read never loads, restores or starts a Session: the projection answers the stored fields, so a listing costs
-no model, tool or MCP startup. `running` and `attachedClients` come from the process's in-memory state, as
-`session.summaries` reads them: an unloaded Session reads as not running, and neither field is stored, so reading them
+no model, tool or MCP startup. `running`, `attachedClients` and `pendingApprovals` (the approvals waiting on the
+operator across the Session's lines, absent when none) come from the process's in-memory state, as `session.summaries`
+reads them: an unloaded Session reads as not running with nothing pending, and none of them is stored, so reading them
 takes no lease and loads nothing.
 
 ### 3.5 Catalog filters (#557)
@@ -203,7 +204,7 @@ Timeline: the catalog is display data for a picker, which
 | [Title metadata](session-title-metadata.md) | The stored title of a Session, joined for display and for `query`, never read from a Session |
 | `hello.features` (App Server) | The method list a client discovers the catalog through: the catalog is listed under the conditions that list `session.summaries`, plus the native-store condition `session.fork` also requires |
 | Agents' catalog read | The protocol-version and agent filtering the catalog applies, as `session.summaries` applies it |
-| Agents' index and the connection hub | The live `running` and `attachedClients` of the listed Sessions, read from the process's state without a lease, as `session.summaries` reads them |
+| Agents' index and the connection hub | The live `running`, `pendingApprovals` and `attachedClients` of the listed Sessions, read from the process's state without a lease, as `session.summaries` reads them |
 
 No Session facade call, no lease and no other plugin service is used.
 

@@ -1339,6 +1339,11 @@ pub struct SessionInfo {
     pub running: bool,
     pub sequence: u64,
     pub attached_clients: usize,
+    /// Approvals waiting on the operator across the Session's lines, read
+    /// from the process's state as `running` is; absent when none waits, as
+    /// for every Session that is not loaded.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pending_approvals: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub agent_id: Option<String>,
     /// The Session's creation origin; protocol v3 with a native store (#557).

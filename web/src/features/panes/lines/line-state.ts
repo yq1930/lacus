@@ -48,8 +48,18 @@ export function lineStateTone(state: LineState): "primary" | "warning" | "danger
   return undefined
 }
 
+/**
+ * A line's purpose as the operator reads it. Goal opens an evaluator line with
+ * a marker meant for the model (Pursuit §4.2), so that line is named for what
+ * it does instead.
+ */
+export function purposeText(t: Translate, purpose: string): string {
+  const trimmed = purpose.trim()
+  return trimmed.startsWith('<lacus-goal kind="evaluate"') ? t("goal.evaluationLine") : trimmed
+}
+
 export function lineName(t: Translate, line: LineView | undefined, branchId: string): string {
-  const purpose = line?.purpose.trim() ?? ""
+  const purpose = purposeText(t, line?.purpose ?? "")
   return purpose === "" ? shortId(branchId) : purpose
 }
 

@@ -1,6 +1,6 @@
 import { alwaysCommand, alwaysRule, fileGrant, sameRule } from "../approvals"
 import { RpcError } from "../rpc/client"
-import type { GoalCall } from "../goal"
+import type { GoalCall, GoalJudge } from "../goal"
 import { MAIN_BRANCH, type ApprovalDecision, type ApprovalRequest, type AutoReview, type DraftAttachments, type FileCandidate, type FileView, type ModelId, type PendingPlan, type PendingQuestion, type PermissionPolicy, type PermissionPreset, type QuestionAnswer, type QueueEditResult, type RewindResult, type SuggestionReply, type TurnChanges, type UserInput, type WithdrawResult } from "../rpc/protocol"
 import { readRevision, readRules } from "../rpc/general-settings"
 import { readAck, readAttachmentPath, readAutoReviews, readBranchCreate, readCompactResult, readConfigurationOutcome, readContextUsage, readExecOutput, readFileCandidates, readFileView, readForkedSessionId, readMemberApproval, readModelUpdate, readPermissionState, readPermissionVersion, readPrompts, readQueueEditResult, readRewindResult, readSessionMethods, readSideAnswer, readSuggestionReply, readTurnChanges, readUsageReport, readWithdrawResult } from "../rpc/read"
@@ -175,9 +175,17 @@ export function sessionCalls(deps: {
     return client().call("session.btw.ask", { sessionId, text }, readSideAnswer)
   }
 
-  /** Writes the main line's goal through `session.goal.<call>`; the goal changes when its events arrive. */
-  async function writeGoal(sessionId: string, call: GoalCall, objective: string | undefined): Promise<void> {
-    await client().call(`session.goal.${call}`, { sessionId, branchId: MAIN_BRANCH, ...(objective === undefined ? {} : { objective }) }, readAck)
+  /**
+   * Writes the main line's goal through `session.goal.<call>`; the goal changes when its events arrive.
+   * `judge` goes only with `set` (Pursuit §3).
+   */
+  async function writeGoal(sessionId: string, call: GoalCall, objective: string | undefined, judge?: GoalJudge): Promise<void> {
+    await client().call(`session.goal.${call}`, {
+      sessionId,
+      branchId: MAIN_BRANCH,
+      ...(objective === undefined ? {} : { objective }),
+      ...(call === "set" && judge !== undefined ? { judge } : {}),
+    }, readAck)
   }
 
   /** Reads the main line's context window usage. */

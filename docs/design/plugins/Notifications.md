@@ -2,7 +2,7 @@
 
 Status: Implemented as a built-in Rust plugin in `lacus-app-server`. Language: Rust. Scope: [ADR 002](../../adr/002-plugin-scope.md) (process and Session).
 
-Notifications pushes short text messages to group bots the user set up in Settings: a WeCom (企业微信) group bot, a Feishu (Lark) custom bot and a DingTalk custom bot. It sends when a task of an interactive leader Session completes or fails, when that Session waits for an approval, an answer or a plan review, and when a scheduled run ends. Sending runs in the App Server process, so it does not need an open window. Notifications writes no Timeline event and offers the model no tool.
+Notifications pushes short text messages to group bots the user set up in Settings: a WeCom (企业微信) group bot, a Feishu (Lark) custom bot and a DingTalk custom bot. It sends when a task of an interactive leader Session completes or fails, when that Session waits for an approval, an answer or a plan review, when a leader Session no one attends (a scheduled run or a workflow step) waits for an approval, and when a scheduled run ends. Sending runs in the App Server process, so it does not need an open window. Notifications writes no Timeline event and offers the model no tool.
 
 This replaces the earlier generic-channel design: there is no `notify` tool, no channel plugin interface and no per-Session method. The bots are user configuration, and the platforms are the three above.
 
@@ -13,7 +13,7 @@ This replaces the earlier generic-channel design: there is no `notify` tool, no 
 | `notifications` | Process | `settings`, `managementMethods`, `partRegistry`, the `sessions` host dispatch | The `notifications` Settings source; the method `notifications.test`; delivery for the whole process; listens to Scheduler's `schedule/run-ended`; registers the Session part `Notifications` |
 | `Notifications` | Session | `sessionIdentity`, `sessionConfig`, `sessionLifecycle`, `sessionStore` | Watches its Session's broadcast and hands notices to the process delivery |
 
-The App Server adds the row where it has a store (`database_path`). The Session part mounts in every Session and watches only an interactive Session whose collaboration role is leader; Collaboration members, scheduled run Sessions and auxiliary requests never notify on their own. The run-ended event is heard by name, not depended on ([ADR 002 D2](../../adr/002-plugin-scope.md#d2-no-wiring-modules)): without Scheduler, scheduled results simply never arrive.
+The App Server adds the row where it has a store (`database_path`). The Session part mounts in every Session and watches only a Session whose collaboration role is leader. In a Session that is not interactive (a scheduled run, a workflow step) it reports only an approval that stays unanswered, titled with the run's job name when the Session has no title: such a run's end is Scheduler's own notice, and it asks no questions. Collaboration members and auxiliary requests never notify on their own. The run-ended event is heard by name, not depended on ([ADR 002 D2](../../adr/002-plugin-scope.md#d2-no-wiring-modules)): without Scheduler, scheduled results simply never arrive.
 
 ## 2. Data and state
 

@@ -1015,6 +1015,7 @@ impl AgentIndex {
                     Ok((running, sequence)) => {
                         summary.session.running = running;
                         summary.session.sequence = sequence;
+                        summary.session.pending_approvals = crate::approval::pending(&session);
                     }
                     Err(_) if session.is_unloading() => {}
                     Err(error) => {
@@ -1067,6 +1068,7 @@ impl AgentIndex {
             running: session.state("main").is_ok_and(|state| state.running),
             sequence: session.sequence("main")?,
             attached_clients: 0,
+            pending_approvals: crate::approval::pending(session),
             agent_id: (version >= 3).then(|| host.agent_id.clone()),
             origin,
             parent_session_id,

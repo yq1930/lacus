@@ -354,7 +354,7 @@ impl SessionStore {
                             agent_id: Some(row.get(4).map_err(error)?), title: Some(metadata::decode(row, 5).map_err(error)?.into()),
                             model: ModelId { provider_id: row.get(10).map_err(error)?, model_id: row.get(11).map_err(error)? },
                             origin: Some(stored_origin(row, 12)?), parent_session_id: row.get(13).map_err(error)?,
-                            running: false, attached_clients: 0,
+                            running: false, attached_clients: 0, pending_approvals: None,
                         }, preview: row.get(8).map_err(error)?, updated_at: read_sequence(row, 9).map_err(error)?,
                         // Agents marks the rows this daemon closed; the query
                         // already leaves them out unless it asked for them.

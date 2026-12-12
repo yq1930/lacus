@@ -19,6 +19,7 @@ import SessionTitleMenu from "./header/SessionTitleMenu.vue"
 import TimelineView from "./transcript/TimelineView.vue"
 import TranscriptViewMenu from "./header/TranscriptViewMenu.vue"
 import TodoPanel from "../panes/plan/TodoPanel.vue"
+import GoalBar from "./GoalBar.vue"
 import SideQuestionCard from "./SideQuestionCard.vue"
 import TurnChangesDialog from "./transcript/TurnChangesDialog.vue"
 import { useComposerDrafts } from "./composer/composer-drafts"
@@ -274,6 +275,12 @@ watch(() => [props.sessionId, view.value?.completedTurn] as const, ([sessionId, 
   if (draft.text !== "" || draft.images.length > 0 || draft.pastes.length > 0 || draft.files.length > 0) return
   void chat.suggestAfter(sessionId, turnId).catch(() => {})
 })
+/** The main line's goal while it is still being worked toward; a finished one leaves the bar. */
+const shownGoal = computed(() => {
+  const goal = view.value?.goal
+  const kind = goal?.status.kind
+  return kind === "active" || kind === "paused" || kind === "blocked" ? goal : undefined
+})
 const suggestion = computed(() => {
   const offer = view.value?.suggestion
   if (offer === undefined) return undefined
@@ -463,6 +470,9 @@ async function setPermission(preset: PermissionPreset): Promise<void> {
       @dismiss-shell="(runId) => shellRuns.dismiss(sessionId, runId)"
     />
     <QueuedInputs :session-id="sessionId" :items="view.queued" :running="view.running" :editable="view.methods.includes('session.input.edit')" />
+    <div v-if="shownGoal" class="composer-panel">
+      <GoalBar :session-id="sessionId" :goal="shownGoal" :writable="view.methods.includes('session.goal.set') && connection.phase === 'connected'" />
+    </div>
     <div v-if="view.todos.length" class="composer-panel">
       <TodoPanel :todos="view.todos" />
     </div>

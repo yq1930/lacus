@@ -121,6 +121,7 @@ export function readSummaries(value: unknown): SessionSummary[] {
       createdAt: num(source, "createdAt", at),
       running: bool(source, "running", at),
       sequence: num(source, "sequence", at),
+      ...(source.pendingApprovals === undefined ? {} : { pendingApprovals: num(source, "pendingApprovals", at) }),
       ...(preview === undefined ? {} : { preview }),
       ...(title === undefined ? {} : { title }),
       ...(source.titleRevision === undefined ? {} : { titleRevision: num(source, "titleRevision", at) }),
