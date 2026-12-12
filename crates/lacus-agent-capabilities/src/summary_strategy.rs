@@ -455,6 +455,7 @@ impl SummaryStrategy {
             cancel,
             stats,
             |stream, stats, _, _| Box::pin(collect(stream, stats)),
+            crate::model_provider::RetryScope::Side,
         )
         .await?;
         if !complete {

@@ -163,6 +163,7 @@ function noModel(): void {
         :rows="rows"
         :running="running"
         :run-started-at="branch?.turnStartedAt"
+        :retry="branch?.retry"
         :quotable="open && !approval && questions.length === 0"
         :continuable-turn="connection.phase === 'connected' ? branch.lastTurnEnd : undefined"
         :branchable="open && !approval && questions.length === 0"

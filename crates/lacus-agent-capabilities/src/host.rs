@@ -549,6 +549,45 @@ pub trait ModelFailurePolicy: Send + Sync + 'static {
     fn presentation(&self, _error: &HostError) -> Option<ProviderPresentation> {
         None
     }
+    /// What a turn's own request may spend on transient failures; `None`
+    /// keeps [`RetryBudget::SHORT`]. Side requests and compaction always
+    /// keep the short budget (compaction also counts its own calls).
+    fn conversation_budget(&self) -> Option<RetryBudget> {
+        None
+    }
+}
+/// How far one request retries transient failures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RetryBudget {
+    /// Attempts in all, the first included.
+    pub attempts: u8,
+    /// Pauses between attempts, in all; a `Retry-After` that does not fit
+    /// in what is left ends the request.
+    pub waiting: std::time::Duration,
+    /// The pause doubles after each failure from one second up to thirty;
+    /// otherwise it grows by half a second.
+    pub doubling: bool,
+    /// No attempt starts once this long has passed since the first one
+    /// started, so a provider that stalls every reply until its timeout does
+    /// not hold the turn for every attempt.
+    pub span: Option<std::time::Duration>,
+}
+impl RetryBudget {
+    /// Three attempts within a minute of pauses.
+    pub const SHORT: Self = Self {
+        attempts: 3,
+        waiting: std::time::Duration::from_secs(60),
+        doubling: false,
+        span: None,
+    };
+    /// Ten attempts within five minutes of pauses and fifteen minutes in all:
+    /// long enough to ride out a provider's overload or a rate limit window.
+    pub const LONG: Self = Self {
+        attempts: 10,
+        waiting: std::time::Duration::from_secs(300),
+        doubling: true,
+        span: Some(std::time::Duration::from_secs(15 * 60)),
+    };
 }
 pub trait ResolveModelConnection: Send + Sync + 'static {
     fn resolve(

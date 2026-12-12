@@ -34,6 +34,39 @@ pub struct ModelProgress {
     pub thinking_offset: u64,
     /// Started calls whose arguments are not complete, in start order.
     pub tools: Vec<ToolProgress>,
+    /// The pause after a failed attempt, while the request waits to try again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry: Option<ModelRetry>,
+}
+/// A failed attempt of the running request and the pause before the next one.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ModelRetry {
+    /// The attempt that starts after the pause: 2 for the first retry.
+    pub attempt: u8,
+    /// Attempts the request may make in all.
+    pub attempts: u8,
+    /// When the pause ends, in Unix milliseconds of this process's clock.
+    pub until_ms: u64,
+    pub cause: RetryCause,
+    /// The HTTP status of the failed attempt, when it had one.
+    pub status: Option<u16>,
+    /// The failure's message: its first line, at most 200 characters.
+    pub message: String,
+}
+/// What made the attempt fail, for the status line.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum RetryCause {
+    /// The provider answered with an error status.
+    Http,
+    /// The connection failed or timed out.
+    Network,
+    /// The reply finished with neither text nor a tool call.
+    EmptyReply,
+    /// The reply stopped before its end, with nothing shown yet.
+    CutOff,
+    #[default]
+    Other,
 }
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ToolProgress {

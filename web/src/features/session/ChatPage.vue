@@ -447,6 +447,7 @@ async function setPermission(preset: PermissionPreset): Promise<void> {
       :running="view.running"
       :run-started-at="view.turnStartedAt"
       :interruptible="approval === undefined"
+      :retry="view.retry"
       :session-id="sessionId"
       :quotable="!approval && questions.length === 0 && reviews.length === 0"
       :continuable-turn="connection.phase === 'connected' ? view.lastTurnEnd : undefined"

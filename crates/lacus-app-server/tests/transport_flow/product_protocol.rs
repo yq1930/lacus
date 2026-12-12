@@ -2582,6 +2582,7 @@ async fn model_progress_reaches_v3_subscribers_without_persisting() {
             name: "echo".into(),
             arguments: "{\"text\":\"he".into(),
         }],
+        retry: None,
     };
     let updates = 200;
     for count in 1..=updates {

@@ -192,6 +192,8 @@ button.compaction-divider-label:hover { color: var(--foreground); }
 .processing-row { display: flex; align-items: center; gap: var(--space-2); color: var(--muted-foreground); font-size: var(--text-md); }
 .processing-row > svg { flex: none; color: var(--primary); }
 .processing-meta { color: color-mix(in oklab, var(--muted-foreground) 75%, transparent); font-size: var(--text-sm); font-variant-numeric: tabular-nums; }
+.processing-retry { color: var(--warning); }
+.processing-row:has(.processing-retry) > svg { color: var(--warning); }
 .processing-elapsed { font-family: var(--font-mono); font-size: var(--text-xs); font-variant-numeric: tabular-nums; }
 /* Details indent to the row's text edge (chevron 14 + gap 8). */
 .timeline-work-item-details { padding: 0 0 var(--space-1) 22px; }

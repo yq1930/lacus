@@ -179,6 +179,9 @@ ModelProvider), so the policy has one implementation:
   settles it before the call fails; for example, a managed account is signed out.
 - **Transient failures:** these back off within the shared budget (at most three attempts,
   60 s of waiting), unless the provider's `ModelFailurePolicy::forbids_retry` forbids it.
+  Auxiliary calls and compaction always keep this budget; only a turn's own request
+  (ModelProvider) takes the longer one a provider's `ModelFailurePolicy::conversation_budget`
+  sets.
 - **Cut-off replies:** a strict stream that closed without its terminal event (for example
   no `finish_reason`) carries `ModelFailureFacts::TRUNCATED` and is not transient, so
   auxiliary calls and compaction do not retry it. ModelProvider's consume marks it transient

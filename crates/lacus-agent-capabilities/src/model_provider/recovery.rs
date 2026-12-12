@@ -1,6 +1,10 @@
 use crate::{context_policy::check_cancel, host::*};
+use lacus_agent_runtime::{ModelRetry, RetryCause};
 use lacus_agent_types::ModelRequest;
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 use tokio_util::sync::CancellationToken;
 
 /// Reads one attempt's stream; see [`invoke`].
@@ -10,6 +14,16 @@ pub type Consume<S, T> = for<'a> fn(
     CancellationToken,
     &'a mut bool,
 ) -> futures_util::future::BoxFuture<'a, Result<T, HostError>>;
+
+/// Whose request it is, which decides how far it retries.
+pub enum RetryScope<S> {
+    /// A side request or a compaction: [`RetryBudget::SHORT`].
+    Side,
+    /// A turn's own request: its provider's conversation budget. Each pause
+    /// is shown through the function before it starts and cleared with
+    /// `None` when it ends.
+    Turn(fn(&mut S, Option<ModelRetry>)),
+}
 
 /// Runs one request over its resolved connection under the product's failure
 /// policy: transient failures back off, a rejected credential is recovered
@@ -23,13 +37,24 @@ pub async fn invoke<S: Send, T>(
     cancel: &CancellationToken,
     state: &mut S,
     consume: Consume<S, T>,
+    scope: RetryScope<S>,
 ) -> Result<T, HostError> {
     let ResolvedModelConnection {
         mut connection,
         failure_policy: policy,
         mut recovery,
     } = resolved;
-    let mut recovery_state = RecoveryState::default();
+    let (budget, show) = match scope {
+        RetryScope::Turn(show) => (
+            policy
+                .as_ref()
+                .and_then(|policy| policy.conversation_budget())
+                .unwrap_or(RetryBudget::SHORT),
+            Some(show),
+        ),
+        RetryScope::Side => (RetryBudget::SHORT, None),
+    };
+    let mut recovery_state = RecoveryState::new(budget);
     let result = loop {
         check_cancel(cancel)?;
         recovery_state.attempts += 1;
@@ -76,11 +101,31 @@ pub async fn invoke<S: Send, T>(
             FailureAction::Retry(delay) | FailureAction::RecoverCredentials(delay) => delay,
         };
         if !delay.is_zero() {
+            // Only a plain retry is the provider's trouble worth a status
+            // line; a credential recovery is over before anyone could read it.
+            let show = show.filter(|_| matches!(action, FailureAction::Retry(_)));
+            if let Some(show) = show {
+                show(
+                    state,
+                    Some(retry_notice(
+                        error,
+                        recovery_state.attempts + 1,
+                        budget.attempts,
+                        delay,
+                    )),
+                );
+            }
             let waiting = tokio::time::Instant::now();
-            tokio::select! {
+            let cancelled = tokio::select! {
                 biased;
-                _ = cancel.cancelled() => return Err(HostError::Cancelled("Model request cancelled".into())),
-                _ = tokio::time::sleep(delay) => {}
+                _ = cancel.cancelled() => true,
+                _ = tokio::time::sleep(delay) => false,
+            };
+            if let Some(show) = show {
+                show(state, None);
+            }
+            if cancelled {
+                return Err(HostError::Cancelled("Model request cancelled".into()));
             }
             recovery_state.waited += waiting.elapsed();
         }
@@ -115,12 +160,61 @@ pub async fn invoke<S: Send, T>(
     })
 }
 
+/// What the status line shows for the pause after `error`.
+fn retry_notice(error: &HostError, attempt: u8, attempts: u8, delay: Duration) -> ModelRetry {
+    let (cause, status) = match error {
+        HostError::Failed {
+            model: Some(facts), ..
+        } if facts.empty_reply() => (RetryCause::EmptyReply, None),
+        HostError::Failed {
+            model: Some(facts), ..
+        } if facts.truncated() => (RetryCause::CutOff, None),
+        HostError::Failed {
+            kind:
+                HostErrorKind::Http {
+                    status: Some(status),
+                    ..
+                },
+            ..
+        } => (RetryCause::Http, Some(*status)),
+        HostError::Failed {
+            kind: HostErrorKind::Transport,
+            ..
+        } => (RetryCause::Network, None),
+        HostError::Failed {
+            model: Some(facts), ..
+        } if facts.origin == ModelFailureOrigin::Transport => (RetryCause::Network, None),
+        _ => (RetryCause::Other, None),
+    };
+    let until = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .saturating_add(delay);
+    ModelRetry {
+        attempt,
+        attempts,
+        until_ms: u64::try_from(until.as_millis()).unwrap_or(u64::MAX),
+        cause,
+        status,
+        message: error
+            .to_string()
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .chars()
+            .take(200)
+            .collect(),
+    }
+}
+
 /// Invocation-local I/O control, not replayable business state or a service.
-#[derive(Default)]
 struct RecoveryState {
     pub attempts: u8,
     pub waited: Duration,
     pub phase: CredentialRecoveryPhase,
+    pub budget: RetryBudget,
+    /// When the first attempt started, for the budget's span.
+    pub began: tokio::time::Instant,
 }
 
 enum FailureAction {
@@ -131,6 +225,16 @@ enum FailureAction {
 }
 
 impl RecoveryState {
+    fn new(budget: RetryBudget) -> Self {
+        Self {
+            attempts: 0,
+            waited: Duration::ZERO,
+            phase: CredentialRecoveryPhase::default(),
+            budget,
+            began: tokio::time::Instant::now(),
+        }
+    }
+
     pub fn decide(
         &self,
         facts: Option<&ModelFailureFacts>,
@@ -142,7 +246,7 @@ impl RecoveryState {
         if rejection == CredentialRejection::Terminal {
             return FailureAction::SettleCredentials;
         }
-        if forbidden || !replay_safe || self.attempts >= 3 {
+        if forbidden || !replay_safe || self.attempts >= self.budget.attempts {
             return FailureAction::Stop;
         }
         let recovering = rejection == CredentialRejection::Recoverable;
@@ -159,12 +263,17 @@ impl RecoveryState {
                 if recovering {
                     Duration::ZERO
                 } else {
-                    Duration::from_secs_f64(
-                        0.5 * f64::from(self.attempts) * (0.75 + 0.25 * f64::from(jitter) / 255.0),
-                    )
+                    self.pause(jitter)
                 }
             });
-        if delay > Duration::from_secs(60).saturating_sub(self.waited) {
+        if delay > self.budget.waiting.saturating_sub(self.waited) {
+            return FailureAction::Stop;
+        }
+        if self
+            .budget
+            .span
+            .is_some_and(|span| self.began.elapsed().saturating_add(delay) >= span)
+        {
             return FailureAction::Stop;
         }
         if recovering {
@@ -172,5 +281,16 @@ impl RecoveryState {
         } else {
             FailureAction::Retry(delay)
         }
+    }
+
+    /// The pause after the latest failure, of which jitter takes up to a
+    /// quarter.
+    fn pause(&self, jitter: u8) -> Duration {
+        let seconds = if self.budget.doubling {
+            f64::from(1u32 << self.attempts.saturating_sub(1).min(5)).min(30.0)
+        } else {
+            0.5 * f64::from(self.attempts)
+        };
+        Duration::from_secs_f64(seconds * (0.75 + 0.25 * f64::from(jitter) / 255.0))
     }
 }

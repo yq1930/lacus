@@ -1,6 +1,6 @@
 mod images;
 mod recovery;
-pub use recovery::{Consume, invoke as invoke_with_recovery};
+pub use recovery::{Consume, RetryScope, invoke as invoke_with_recovery};
 
 use crate::{
     context_preparation::ContextPreparation,
@@ -208,6 +208,7 @@ impl ModelProvider {
                     |stream, output, attempt, replay_safe| {
                         Box::pin(consume_output(stream, output, attempt, replay_safe))
                     },
+                    RetryScope::Turn(Output::show_retry),
                 )
                 .await
             })

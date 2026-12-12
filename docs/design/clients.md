@@ -89,6 +89,7 @@ corresponding client support. No frozen v1/v2 notification set or Approval envel
 - A text/thinking block is identified by the `id` of its **first raw event**. Following same-kind events belong to that block until a durable event of the other kind (thinking for text, text for thinking) or a tool event starts the next block. Provider `TextEnd`/`ThinkingEnd` are not durable and do not split a block. Replay, history and storage preserve the event ids.
 - Tools use `call_id`; user inputs use the `input/message` event id.
 - `session.model.progress` carries `textPartId` / `thinkingPartId` for the open blocks. They equal the first-event id that will publish that block.
+- While the request pauses before another attempt, `session.model.progress` also carries `retry`: `attempt` (the one after the pause, 2 for the first retry), `attempts` in all, `delayMs` left when the notice was built, `cause` (`http`, `network`, `empty-reply`, `cut-off` or `other`), `status` for an HTTP failure and the failure's first-line `message`. A notice without it ends the pause.
 - Clients must key timeline blocks/groups by that first-event id (or `call_id` for tools), not by local ordinals, request ids or synthetic `:progress` ids. UI-only group/expansion keys may derive from those stable ids.
 
 ## 3. Capability coverage

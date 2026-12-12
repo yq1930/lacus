@@ -1,6 +1,6 @@
 use crate::{host::*, steer::REPLACED_BY_STEER};
 use futures_util::StreamExt;
-use lacus_agent_runtime::{ModelProgress, StateCell, Timeline, ToolProgress};
+use lacus_agent_runtime::{ModelProgress, ModelRetry, StateCell, Timeline, ToolProgress};
 use lacus_agent_types::*;
 use std::{
     collections::{HashMap, VecDeque},
@@ -209,6 +209,10 @@ impl Output {
                 change(progress);
             }
         });
+    }
+    /// Shows the pause before this request's next attempt, or clears it.
+    pub(crate) fn show_retry(&mut self, retry: Option<ModelRetry>) {
+        self.show(|progress| progress.retry = retry);
     }
     /// Bytes at the start of the progress text (or thinking) that committed
     /// events still hold.

@@ -1,6 +1,6 @@
 //! Version 2 product views of the Session broadcast; positions are branch sequences.
 use lacus_agent_capabilities::session_broadcast::SessionNotice;
-use lacus_agent_runtime::{BranchStatus, ModelProgress, TimelineInfo};
+use lacus_agent_runtime::{BranchStatus, ModelProgress, RetryCause, TimelineInfo};
 use lacus_agent_types::{AgentEvent, ApprovalCallData, ApprovalDecision, BranchSource, EventKind};
 use serde::Serialize;
 use std::sync::Arc;
@@ -216,6 +216,23 @@ pub struct ModelProgressNotice {
     /// Unicode scalar values of this request's `step/thinking` deltas before `thinking`.
     pub thinking_offset: u64,
     pub tools: Vec<ToolProgress>,
+    /// The pause before the request's next attempt, while it waits.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry: Option<RetryNotice>,
+}
+/// A failed attempt and the pause before the next one.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RetryNotice {
+    /// The attempt that starts after the pause: 2 for the first retry.
+    pub attempt: u8,
+    pub attempts: u8,
+    /// Milliseconds of the pause left when this notice was built.
+    pub delay_ms: u64,
+    pub cause: RetryCause,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<u16>,
+    pub message: String,
 }
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -246,6 +263,21 @@ impl ModelProgressNotice {
                     arguments: tool.arguments,
                 })
                 .collect(),
+            retry: progress.retry.map(|retry| {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |elapsed| {
+                        u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+                    });
+                RetryNotice {
+                    attempt: retry.attempt,
+                    attempts: retry.attempts,
+                    delay_ms: retry.until_ms.saturating_sub(now),
+                    cause: retry.cause,
+                    status: retry.status,
+                    message: retry.message,
+                }
+            }),
         }
     }
 }

@@ -1,5 +1,5 @@
 /** Readers for Session events and notifications, the facts the timeline folds. */
-import type { ApprovalRequest, AskCall, AutoReview, AskQuestion, PlanCall, MemberApprovalDetail, BranchSource, EventContent, ImageBlock, Notification, QueueEditResult, RawBlock, SessionEvent, ToolResult, UserInput, WithdrawResult } from "./protocol"
+import type { ApprovalRequest, AskCall, AutoReview, AskQuestion, PlanCall, MemberApprovalDetail, BranchSource, EventContent, ImageBlock, ModelRetry, Notification, QueueEditResult, RawBlock, RetryCause, SessionEvent, ToolResult, UserInput, WithdrawResult } from "./protocol"
 import { fail, obj, arr, str, optStr, num, bool, modelId, readPermissionPolicy, tokenCounts, type Json } from "./read-core"
 
 /** A user message's content blocks, kept as the server wrote them so a steer can resend them unchanged. */
@@ -417,6 +417,23 @@ export function readMemberApproval(value: unknown): MemberApprovalDetail {
   } }
 }
 
+const RETRY_CAUSES: readonly RetryCause[] = ["http", "network", "empty-reply", "cut-off", "other"]
+
+/** A pause before the next attempt; its end is set on this page's clock from the time left when it was sent. */
+function readRetry(retry: Json, at: string): ModelRetry {
+  const delay = num(retry, "delayMs", at)
+  const cause = str(retry, "cause", at)
+  const status = retry.status === undefined || retry.status === null ? undefined : num(retry, "status", at)
+  return {
+    attempt: num(retry, "attempt", at),
+    attempts: num(retry, "attempts", at),
+    until: Date.now() + delay,
+    cause: RETRY_CAUSES.find((known) => known === cause) ?? "other",
+    ...(status === undefined ? {} : { status }),
+    message: str(retry, "message", at),
+  }
+}
+
 /** Decodes a server notification; methods the web workspace does not use read as undefined. */
 export function readNotification(method: string, value: unknown): Notification | undefined {
   const params = obj(value ?? {}, method)
@@ -438,6 +455,7 @@ export function readNotification(method: string, value: unknown): Notification |
       }
     case "session.model.progress": {
       const requestId = optStr(params, "requestId", method)
+      const retry = params.retry === undefined || params.retry === null ? undefined : readRetry(obj(params.retry, `${method}.retry`), `${method}.retry`)
       return {
         method,
         progress: {
@@ -448,6 +466,7 @@ export function readNotification(method: string, value: unknown): Notification |
           textOffset: num(params, "textOffset", method),
           thinking: str(params, "thinking", method),
           thinkingOffset: num(params, "thinkingOffset", method),
+          ...(retry === undefined ? {} : { retry }),
         },
       }
     }

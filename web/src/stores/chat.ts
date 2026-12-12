@@ -6,7 +6,7 @@ import { ConnectionLost, RequestTimeout, RpcError } from "../rpc/client"
 import type { Goal } from "../goal"
 import { canChooseWorkspace as inDesktopShell, notifyDesktop, soloWindow } from "../desktop"
 import { translate, type TranslationKey } from "../i18n"
-import { MAIN_BRANCH, type ApprovalRequest, type AutoReview, type ModelId, type ModelProgress, type Notification, type PendingPlan, type PendingQuestion, type PermissionPolicy, type QueuedInput, type SessionEvent, type SuggestionOffer, type TodoItem } from "../rpc/protocol"
+import { MAIN_BRANCH, type ApprovalRequest, type AutoReview, type ModelId, type ModelProgress, type ModelRetry, type Notification, type PendingPlan, type PendingQuestion, type PermissionPolicy, type QueuedInput, type SessionEvent, type SuggestionOffer, type TodoItem } from "../rpc/protocol"
 import { ProtocolError, readAck, readHistory } from "../rpc/read"
 import { removeApproval, sessionCalls } from "./session-calls"
 import { useConnectionStore } from "./connection"
@@ -30,6 +30,8 @@ export type BranchView = {
   lastTurnEnd: number | undefined
   /** When the line's turn under way started. */
   turnStartedAt: number | undefined
+  /** The pause before the line's model request tries again. */
+  retry: ModelRetry | undefined
 }
 
 /** A turn that failed live: its error and the model main was on. */
@@ -83,6 +85,8 @@ export type SessionView = {
   lastTurnEnd: number | undefined
   /** When the main line's turn under way started. */
   turnStartedAt: number | undefined
+  /** The pause before the main line's model request tries again. */
+  retry: ModelRetry | undefined
   /** The main line's latest turn that completed while this tab was attached; set with the questions and approvals it ended with. */
   completedTurn: string | undefined
   /** The main line's latest turn that failed while this tab was attached. */
@@ -216,6 +220,7 @@ export const useChatStore = defineStore("chat", () => {
       branches: {},
       lastTurnEnd: undefined,
       turnStartedAt: undefined,
+      retry: undefined,
       completedTurn: undefined,
       failedTurn: undefined,
       suggestion: undefined,
@@ -726,6 +731,7 @@ export const useChatStore = defineStore("chat", () => {
     if (view.messageHistory.length !== messages.length) view.messageHistory = messages.slice()
     view.lastTurnEnd = channel.main.projection.lastTurnEnd
     view.turnStartedAt = channel.main.projection.turnStartedAt
+    view.retry = channel.main.progress?.retry
     view.completedTurn = channel.completedTurn
     view.failedTurn = channel.failedTurn
     view.running = main.running
@@ -771,6 +777,7 @@ export const useChatStore = defineStore("chat", () => {
         error: branch.error,
         lastTurnEnd: branch.projection.lastTurnEnd,
         turnStartedAt: branch.projection.turnStartedAt,
+        retry: branch.progress?.retry,
       }
     }
     view.branches = branches

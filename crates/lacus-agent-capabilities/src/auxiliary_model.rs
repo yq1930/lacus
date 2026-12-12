@@ -112,6 +112,7 @@ pub async fn complete(
         cancel,
         &mut (),
         |stream, _, _, _| Box::pin(collect(stream)),
+        crate::model_provider::RetryScope::Side,
     )
     .await
     .map_err(AuxiliaryError::from)

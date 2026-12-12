@@ -4,7 +4,7 @@ import { useI18n } from "vue-i18n"
 import { useVirtualizer } from "@tanstack/vue-virtual"
 import { Check, ChevronDown, ChevronUp, Copy, FileDiff, GitBranch, GitFork, LoaderCircle, Pin, RotateCcw, Square, Users, Volume2 } from "lucide-vue-next"
 import type { TimelineRow, TranscriptRows } from "../../../projection"
-import type { SessionPrompt } from "../../../rpc/protocol"
+import type { ModelRetry, RetryCause, SessionPrompt } from "../../../rpc/protocol"
 import { copyText } from "../../../clipboard"
 import ImagePreviewDialog from "../../../components/ImagePreviewDialog.vue"
 import MessageContextMenu from "./MessageContextMenu.vue"
@@ -51,6 +51,8 @@ const props = defineProps<{
   runStartedAt?: number
   /** Escape stops the run under way here, which its processing row says. */
   interruptible?: boolean
+  /** The pause before the model request under way tries again, which the processing row shows instead. */
+  retry?: ModelRetry
   quotable: boolean
   branchable?: boolean
   fileChanges?: boolean
@@ -151,6 +153,19 @@ onBeforeUnmount(() => clearInterval(ticker))
 const elapsed = computed(() => {
   const start = runStart.value === undefined ? undefined : props.runStartedAt ?? runStart.value
   return start === undefined ? "" : formatElapsedSeconds(now.value - start)
+})
+/** The status line's reason for each cause; a failure with an HTTP status names the status instead. */
+const RETRY_REASONS: Record<RetryCause, "network" | "emptyReply" | "cutOff" | "other"> = { http: "other", network: "network", "empty-reply": "emptyReply", "cut-off": "cutOff", other: "other" }
+/** Why the model request failed and when it tries again: the reason is read out once, the countdown is not. */
+const retryNote = computed(() => {
+  const retry = props.retry
+  if (retry === undefined) return undefined
+  const reason = retry.cause === "http" && retry.status !== undefined
+    ? (retry.status === 429 ? t("work.retry.rateLimited") : t("work.retry.http", { status: retry.status }))
+    : t(`work.retry.${RETRY_REASONS[retry.cause]}`)
+  const seconds = Math.max(0, Math.ceil((retry.until - now.value) / 1000))
+  const counts = { attempt: retry.attempt, attempts: retry.attempts }
+  return { reason, wait: seconds > 0 ? t("work.retry.wait", { seconds, ...counts }) : t("work.retry.now", counts), message: retry.message }
 })
 
 function shortId(id: string): string {
@@ -634,7 +649,7 @@ onBeforeUnmount(() => {
           @dismiss="emit('dismissShell', run.runId)"
         />
       </div>
-      <div v-if="running" class="processing-row" role="status"><LoaderCircle :size="14" class="is-spinning" aria-hidden="true" /><span>{{ t("work.processing") }}</span><span class="processing-meta" aria-hidden="true">{{ elapsed }}<template v-if="interruptible"> · {{ t("work.interruptHint") }}</template></span></div>
+      <div v-if="running" class="processing-row" role="status"><LoaderCircle :size="14" class="is-spinning" aria-hidden="true" /><span v-if="retryNote" class="processing-retry" v-tooltip="retryNote.message || undefined">{{ retryNote.reason }}</span><span v-else>{{ t("work.processing") }}</span><span class="processing-meta" aria-hidden="true"><template v-if="retryNote">{{ retryNote.wait }} · </template>{{ elapsed }}<template v-if="interruptible"> · {{ t("work.interruptHint") }}</template></span></div>
     </div>
     <nav v-if="showRail" class="timeline-rail" :style="{ height: `${railHeight}px` }" :aria-label="t('timeline.rail')">
       <button

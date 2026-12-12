@@ -52,7 +52,13 @@ Progress state is transient. Only one call runs at a time. Steer may replace a
 request before irreversible output; stop cancels and drains native work.
 Cleanup cancels, joins tasks and aggregates failures. Replay fails unended
 historical calls without invoking the model again. Retry is bounded and cannot
-repeat irreversible output. The aimux bridge bounds each wait for the reply to
+repeat irreversible output. The bound is the provider's conversation budget
+when its failure policy sets one (product connections: ten attempts, five
+minutes of pauses that double from one second up to thirty, and no new attempt
+fifteen minutes after the first began), otherwise three attempts within sixty
+seconds of pauses. While a request pauses before another attempt,
+`ModelProgress.retry` holds the next attempt, the end of the pause and the
+failure's cause, HTTP status and message; it is cleared when the pause ends. The aimux bridge bounds each wait for the reply to
 start or continue at five minutes; an expired wait fails as a transient
 transport failure, so a silent connection is retried in place while nothing was
 committed instead of holding the turn. A reply that finishes its turn with

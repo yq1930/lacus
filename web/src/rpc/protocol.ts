@@ -238,7 +238,18 @@ export type ModelProgress = {
   thinking: string
   /** Unicode scalar values of the request's `step/thinking` deltas before `thinking`. */
   thinkingOffset: number
+  /** The pause after a failed attempt, while the request waits to try again. */
+  retry?: ModelRetry
 }
+
+/** What made an attempt of the running request fail. */
+export type RetryCause = "http" | "network" | "empty-reply" | "cut-off" | "other"
+
+/**
+ * A failed attempt and the pause before the next one. `attempt`: the one after the pause (2 for the
+ * first retry) of `attempts` in all; `until`: when the pause ends, on this page's clock.
+ */
+export type ModelRetry = { attempt: number; attempts: number; until: number; cause: RetryCause; status?: number; message: string }
 
 export type ApprovalRequest = {
   sessionId: string

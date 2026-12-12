@@ -2083,6 +2083,17 @@ impl ProviderService {
         })
     }
 }
+/// Product connections let a turn's own request ride out a provider's
+/// overload or rate limit window ([`RetryBudget::LONG`]).
+struct ProductFailurePolicy;
+impl ModelFailurePolicy for ProductFailurePolicy {
+    fn conversation_budget(&self) -> Option<RetryBudget> {
+        Some(RetryBudget::LONG)
+    }
+}
+fn product_policy() -> Option<Arc<dyn ModelFailurePolicy>> {
+    Some(Arc::new(ProductFailurePolicy))
+}
 struct ProductResolver(Arc<ProviderService>);
 impl ResolveModelConnection for ProductResolver {
     fn resolve(
@@ -2115,7 +2126,7 @@ impl ResolveModelConnection for ProductResolver {
                 return Ok(ResolvedModelConnection {
                     connection: ModelConnection::Http(self.0.startup_connection(source)?),
                     recovery: None,
-                    failure_policy: None,
+                    failure_policy: product_policy(),
                 });
             }
             if !self
@@ -2189,7 +2200,7 @@ impl ResolveModelConnection for ProductResolver {
                     return Ok(ResolvedModelConnection {
                         connection: recovered.connection,
                         recovery: Some(recovered.recovery),
-                        failure_policy: None,
+                        failure_policy: product_policy(),
                     });
                 }
                 let credential = self
@@ -2256,7 +2267,7 @@ impl ResolveModelConnection for ProductResolver {
                                 headers,
                                 auth,
                             }),
-                            failure_policy: None,
+                            failure_policy: product_policy(),
                             recovery: None,
                         });
                     }
@@ -2292,7 +2303,7 @@ impl ResolveModelConnection for ProductResolver {
                 connection.network = record.network;
                 return Ok(ResolvedModelConnection {
                     connection: ModelConnection::Http(connection),
-                    failure_policy: None,
+                    failure_policy: product_policy(),
                     recovery: None,
                 });
             }
@@ -2336,7 +2347,7 @@ impl ResolveModelConnection for ProductResolver {
             Ok(ResolvedModelConnection {
                 connection: recovered.connection,
                 recovery: Some(recovered.recovery),
-                failure_policy: None,
+                failure_policy: product_policy(),
             })
         })
     }
