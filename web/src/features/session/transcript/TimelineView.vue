@@ -611,7 +611,7 @@ onBeforeUnmount(() => {
                 <button type="button" class="ui-button" data-variant="secondary" data-size="sm" @click="emit('review')">{{ t("timeline.reviewChanges") }}</button>
                 <button type="button" class="ui-button" data-variant="secondary" data-size="sm" @click="emit('commit')">{{ t("timeline.commitChanges") }}</button>
               </span>
-              <TurnDeliverables v-if="entry.row.deliveries" :files="entry.row.deliveries" />
+              <TurnDeliverables :files="entry.row.deliveries ?? []" :reply="footerOf(entry.row.key).reply" />
             </div>
             <p v-else-if="entry.row.kind === 'files-rewound'" class="timeline-notice">{{ t("timeline.filesRewound", { count: entry.row.count }, entry.row.count) }}</p>
             <p v-else class="timeline-notice">{{ t("timeline.noticeStopped") }}</p>

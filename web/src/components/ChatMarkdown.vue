@@ -93,6 +93,17 @@ onMounted(async () => {
 
 onBeforeUnmount(() => observer?.disconnect())
 
+/** An HTML or SVG code block previews in the detail panel, where the Session has one. */
+const codeBlockProps = computed(() => link?.value?.filePane === true ? { isShowPreview: true, onPreviewCode: previewCode } : { isShowPreview: false })
+
+/** markstream's preview button: the block's code runs in the Session's preview pane. */
+function previewCode(payload: { node?: { code?: unknown }; artifactType?: unknown }): void {
+  const context = link?.value
+  const code = payload.node?.code
+  if (context === undefined || typeof code !== "string" || code.trim() === "") return
+  previews.showArtifact(context.sessionId, { kind: payload.artifactType === "image/svg+xml" ? "svg" : "html", code })
+}
+
 /**
  * A workspace path is not a page. A file of the Session's workspace opens in the
  * detail panel's file view, at the line the link names; the desktop app opens
@@ -152,6 +163,7 @@ async function onLinkClick(event: MouseEvent): Promise<void> {
     :index-key="messageId"
     :is-dark="isDark"
     :code-block-options="codeBlockOptions"
+    :code-block-props="codeBlockProps"
     html-policy="escape"
     mode="chat"
     :node-virtual="false"

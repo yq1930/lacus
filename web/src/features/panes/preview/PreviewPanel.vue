@@ -1,11 +1,12 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, watch } from "vue"
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue"
 import { useI18n } from "vue-i18n"
-import { ExternalLink, LayoutList, LoaderCircle, Play, RefreshCw, ScrollText, Sparkles, Square } from "lucide-vue-next"
+import { Copy, ExternalLink, LayoutList, LoaderCircle, Play, RefreshCw, ScrollText, ShieldCheck, Sparkles, Square } from "lucide-vue-next"
+import { copyText } from "../../../clipboard"
 import { MAIN_BRANCH } from "../../../rpc/protocol"
 import { useChatStore } from "../../../stores/chat"
 import { useConnectionStore } from "../../../stores/connection"
-import { localUrl, usePreviewsStore, type LaunchConfig } from "../../../stores/previews"
+import { ARTIFACT_PAGE, artifactDocument, localUrl, usePreviewsStore, type LaunchConfig } from "../../../stores/previews"
 import { useSessionsStore } from "../../../stores/sessions"
 import { useToastStore } from "../../../stores/toast"
 
@@ -13,7 +14,8 @@ import { useToastStore } from "../../../stores/toast"
  * The detail panel's preview of a Session: a dev server on this computer in a
  * frame, as Claude Code's Preview pane shows one. The servers come from the
  * project's `.claude/launch.json` and run in terminals of the Session; their
- * output shows below the page. Any address on this computer can be opened too.
+ * output shows below the page. Any address on this computer can be opened too,
+ * and HTML or SVG from a reply runs here in a sandboxed frame of its own.
  */
 const props = defineProps<{ sessionId: string }>()
 const { t } = useI18n()
@@ -100,6 +102,34 @@ function openExternal(): void {
   if (preview.value.url !== undefined) window.open(preview.value.url, "_blank", "noopener")
 }
 
+const artifactFrame = ref<HTMLIFrameElement>()
+/** The run whose frame has its document. */
+let delivered: number | undefined
+
+/** The artifact page says it is ready: it gets the artifact's document, once each run. */
+function onFrameMessage(event: MessageEvent): void {
+  const frame = artifactFrame.value?.contentWindow
+  const { artifact, reload } = preview.value
+  if (frame == null || event.source !== frame || artifact === undefined || delivered === reload) return
+  if ((event.data as { lacusArtifact?: unknown } | null)?.lacusArtifact !== "ready") return
+  delivered = reload
+  frame.postMessage({ html: artifactDocument(artifact) }, "*")
+}
+
+async function copyCode(): Promise<void> {
+  const artifact = preview.value.artifact
+  if (artifact === undefined) return
+  try {
+    await copyText(artifact.code)
+    toast.push({ tone: "success", title: t("preview.codeCopied") })
+  } catch {
+    toast.push({ tone: "danger", title: t("chat.copyFailed") })
+  }
+}
+
+onMounted(() => window.addEventListener("message", onFrameMessage))
+onBeforeUnmount(() => window.removeEventListener("message", onFrameMessage))
+
 watch(() => props.sessionId, (sessionId) => {
   if (previews.configs[sessionId] === undefined) void previews.loadConfigs(sessionId)
   void previews.discover(sessionId).then(() => previews.restore(sessionId)).catch(() => undefined)
@@ -118,8 +148,13 @@ watch(() => shown.value?.logs, async () => {
 <template>
   <div class="preview-panel">
     <form class="preview-bar" @submit.prevent="go">
-      <button v-if="preview.url || preview.serverId" type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :aria-label="t('preview.servers')" v-tooltip="t('preview.servers')" @click="previews.leave(sessionId)"><LayoutList aria-hidden="true" /></button>
-      <input v-model="address" class="ui-field preview-address" data-size="sm" spellcheck="false" autocomplete="off" :placeholder="t('preview.addressPlaceholder')" :aria-label="t('preview.address')" />
+      <button v-if="preview.url || preview.serverId || preview.artifact" type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :aria-label="t('preview.servers')" v-tooltip="t('preview.servers')" @click="previews.leave(sessionId)"><LayoutList aria-hidden="true" /></button>
+      <template v-if="preview.artifact">
+        <span class="preview-artifact" v-tooltip="t('preview.isolated')"><ShieldCheck aria-hidden="true" />{{ preview.artifact.kind === "svg" ? t("preview.svg") : t("preview.html") }}</span>
+        <button type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :aria-label="t('preview.rerun')" v-tooltip="t('preview.rerun')" @click="previews.reload(sessionId)"><RefreshCw aria-hidden="true" /></button>
+        <button type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :aria-label="t('preview.copyCode')" v-tooltip="t('preview.copyCode')" @click="copyCode"><Copy aria-hidden="true" /></button>
+      </template>
+      <input v-else v-model="address" class="ui-field preview-address" data-size="sm" spellcheck="false" autocomplete="off" :placeholder="t('preview.addressPlaceholder')" :aria-label="t('preview.address')" />
       <template v-if="preview.url">
         <button type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :aria-label="t('preview.reload')" v-tooltip="t('preview.reload')" @click="previews.reload(sessionId)"><RefreshCw aria-hidden="true" /></button>
         <button type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :aria-label="t('preview.openExternal')" v-tooltip="t('preview.openExternal')" @click="openExternal"><ExternalLink aria-hidden="true" /></button>
@@ -130,7 +165,8 @@ watch(() => shown.value?.logs, async () => {
       </template>
     </form>
     <div class="preview-body">
-      <iframe v-if="preview.url" :key="`${preview.url}#${preview.reload}`" class="preview-frame" :src="preview.url" :title="t('preview.title')" sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-modals allow-downloads" />
+      <iframe v-if="preview.artifact" ref="artifactFrame" :key="`artifact#${preview.reload}`" class="preview-frame" :src="ARTIFACT_PAGE" :title="preview.artifact.kind === 'svg' ? t('preview.svg') : t('preview.html')" sandbox="allow-scripts" />
+      <iframe v-else-if="preview.url" :key="`${preview.url}#${preview.reload}`" class="preview-frame" :src="preview.url" :title="t('preview.title')" sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-modals allow-downloads" />
       <div v-if="shown && shown.exited" class="preview-cover">
         <p>{{ t("preview.stopped") }}<template v-if="shown.exitCode !== undefined"> {{ t("preview.exitCode", { code: shown.exitCode }) }}</template></p>
         <span class="preview-cover-actions">
@@ -139,7 +175,7 @@ watch(() => shown.value?.logs, async () => {
         </span>
       </div>
       <div v-else-if="shown && !shown.ready" class="preview-cover" role="status"><LoaderCircle class="is-spinning" aria-hidden="true" />{{ t("preview.starting", { name: shown.name }) }}</div>
-      <section v-if="!preview.url && !shown" class="preview-home">
+      <section v-if="!preview.url && !preview.artifact && !shown" class="preview-home">
         <h3 class="preview-heading">{{ t("preview.servers") }}</h3>
         <p v-if="configs?.error" class="ui-banner" data-tone="danger" role="alert">{{ t("preview.launchError", { error: configs.error }) }}</p>
         <ul v-else-if="configs?.list?.length" class="preview-servers">
@@ -169,6 +205,8 @@ watch(() => shown.value?.logs, async () => {
 .preview-panel { display: flex; min-width: 0; min-height: 0; flex-direction: column; background: var(--background); }
 .preview-bar { display: flex; min-width: 0; height: 40px; flex: none; align-items: center; gap: var(--space-1); padding: 0 var(--space-2); border-bottom: 1px solid var(--border); }
 .preview-address { min-width: 0; flex: 1; font-family: var(--font-mono); font-size: var(--text-xs); }
+.preview-artifact { display: inline-flex; min-width: 0; flex: 1; align-items: center; gap: 6px; padding: 0 var(--space-1); color: var(--muted-foreground); font-size: var(--text-xs); white-space: nowrap; }
+.preview-artifact > svg { width: 14px; height: 14px; flex: none; }
 .preview-body { position: relative; display: flex; min-height: 0; flex: 1; flex-direction: column; }
 .preview-frame { width: 100%; min-height: 0; flex: 1; border: 0; background: #fff; }
 .preview-cover { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: var(--space-3); padding: var(--space-4); background: var(--background); color: var(--muted-foreground); font-size: var(--text-sm); text-align: center; }

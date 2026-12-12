@@ -1,0 +1,23 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Preview</title>
+</head>
+<body>
+<script>
+// The preview pane shows HTML and SVG from a reply in this page. The pane sends
+// the document once the page says it is ready, and the page becomes it. The
+// server serves the page under its own policy: a sandbox of its own origin that
+// runs scripts and loads web resources but makes no requests and reaches nothing
+// of the workspace.
+addEventListener("message", function (event) {
+  if (event.source !== parent || !event.data || typeof event.data.html !== "string") return
+  document.open()
+  document.write(event.data.html)
+  document.close()
+})
+parent.postMessage({ lacusArtifact: "ready" }, "*")
+</script>
+</body>
+</html>

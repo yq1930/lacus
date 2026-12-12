@@ -14,8 +14,51 @@ export type LaunchConfig = { name: string; command: string[]; port?: number; url
 /** A dev server running in a terminal of the Session, with its output as plain text. */
 export type PreviewServer = { terminalId: string; name: string; url?: string; ready: boolean; exited: boolean; exitCode?: number; logs: string }
 
-/** What the preview shows: an address, and the server it belongs to. `reload` is new on every reload. */
-export type Preview = { url?: string; serverId?: string; reload: number }
+/** HTML or SVG code from a reply, which the preview runs in a frame of its own. */
+export type Artifact = { kind: "html" | "svg"; code: string }
+
+/** What the preview shows: an address and the server it belongs to, or an artifact. `reload` is new on every reload. */
+export type Preview = { url?: string; serverId?: string; artifact?: Artifact; reload: number }
+
+/** The page the artifact frame loads; the server serves it sandboxed, under its own policy. */
+export const ARTIFACT_PAGE = "/artifact.html"
+
+/**
+ * The artifacts a reply's fenced code blocks hold: whole HTML pages, and SVG
+ * images (an `svg` block, or an `xml` one that is an SVG). An HTML fragment is
+ * left to its code block's own preview.
+ */
+export function fencedArtifacts(markdown: string): Artifact[] {
+  const found: Artifact[] = []
+  const lines = markdown.split("\n")
+  for (let index = 0; index < lines.length; index++) {
+    const open = /^ {0,3}(`{3,}|~{3,})\s*([\w+-]*)/.exec(lines[index] ?? "")
+    if (open === null) continue
+    const fence = open[1] ?? "```"
+    const close = new RegExp(`^ {0,3}${fence.startsWith("`") ? "`" : "~"}{${fence.length},}\\s*$`)
+    const body: string[] = []
+    while (++index < lines.length && !close.test(lines[index] ?? "")) body.push(lines[index] ?? "")
+    const code = body.join("\n").trim()
+    const kind = (open[2] ?? "").toLowerCase()
+    if ((kind === "html" || kind === "htm") && /^(?:<!--[\s\S]*?-->\s*)*<(?:!doctype\s+html|html)[\s>]/i.test(code)) found.push({ kind: "html", code })
+    else if ((kind === "svg" || kind === "xml") && /^(?:<\?xml[^>]*>\s*)?(?:<!--[\s\S]*?-->\s*)*<svg[\s>]/i.test(code)) found.push({ kind: "svg", code })
+  }
+  return found
+}
+
+/** What an artifact calls itself: its `<title>`, else its first heading. */
+export function artifactTitle(artifact: Artifact): string | undefined {
+  const named = /<title[^>]*>([^<]*)<\/title>/i.exec(artifact.code)?.[1] ?? /<h1[^>]*>([^<]*)<\/h1>/i.exec(artifact.code)?.[1]
+  const title = named?.replace(/\s+/g, " ").trim()
+  return title === undefined || title === "" ? undefined : title.slice(0, 80)
+}
+
+/** The document an artifact becomes: HTML as written, an SVG drawn on a page of its own. */
+export function artifactDocument(artifact: Artifact): string {
+  const code = artifact.code.trim()
+  if (artifact.kind === "svg") return `<!doctype html><style>html,body{height:100%;margin:0}body{display:grid;place-items:center;background:#fff}body>svg{max-width:100%}</style>${code}`
+  return /^<!doctype/i.test(code) ? code : `<!doctype html>${code}`
+}
 
 const LAUNCH_FILE = ".claude/launch.json"
 /** Logs past this many characters drop their beginning. */
@@ -146,6 +189,13 @@ export const usePreviewsStore = defineStore("previews", () => {
     panes.show(sessionId, "preview")
   }
 
+  /** Runs HTML or SVG from a reply in the Session's preview. */
+  function showArtifact(sessionId: string, artifact: Artifact): void {
+    previews.value = { ...previews.value, [sessionId]: { artifact, reload: (previews.value[sessionId]?.reload ?? 0) + 1 } }
+    panes.setPreview(sessionId, undefined)
+    panes.show(sessionId, "preview")
+  }
+
   /** Shows the server the Session's panes remember, once its servers are found, where it still runs and nothing else was shown. */
   async function restore(sessionId: string): Promise<void> {
     const saved = panes.of(sessionId).preview
@@ -226,5 +276,5 @@ export const usePreviewsStore = defineStore("previews", () => {
     }
   }
 
-  return { configs, servers, previews, logsOpen, loadConfigs, discover, show, restore, reload, leave, start, stop, dismiss }
+  return { configs, servers, previews, logsOpen, loadConfigs, discover, show, showArtifact, restore, reload, leave, start, stop, dismiss }
 })

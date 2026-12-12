@@ -36,6 +36,12 @@ const FREE_FAILURES: u32 = 5;
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
 /// `frame-src` admits dev servers on this computer, which the preview pane shows.
 const CSP: &str = "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; frame-src 'self' http://localhost:* http://127.0.0.1:* https://localhost:* https://127.0.0.1:*; frame-ancestors 'none'";
+/// The page the preview pane shows a reply's HTML or SVG in.
+const ARTIFACT_PAGE: &str = "/artifact.html";
+/// The artifact page's own policy: a sandbox with an origin of its own, so the
+/// document it becomes reaches nothing of the workspace; its scripts run and it
+/// loads web resources as pages do, but it makes no requests of its own.
+const ARTIFACT_CSP: &str = "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' https: blob:; style-src 'unsafe-inline' https: data:; img-src data: blob: https:; font-src data: https:; media-src data: blob: https:; connect-src 'none'; form-action 'none'";
 
 /// Process-wide owner of the entry; at most one is open. The daemon-owned
 /// `enabled` switch and the local connections that called `web.open` (the
@@ -463,10 +469,13 @@ async fn guard_host(
 
 async fn secure_headers(mut response: Response) -> Response {
     let headers = response.headers_mut();
-    headers.insert(
-        header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static(CSP),
-    );
+    // The artifact page brings its own.
+    if !headers.contains_key(header::CONTENT_SECURITY_POLICY) {
+        headers.insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static(CSP),
+        );
+    }
     headers.insert(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
@@ -620,6 +629,14 @@ async fn asset(
     let (path, cache) = match site.assets.get(path).await {
         Some(asset) if immutable => {
             return send(path, asset, "public, max-age=31536000, immutable", &headers);
+        }
+        Some(asset) if path == ARTIFACT_PAGE => {
+            let mut response = send(path, asset, "no-cache", &headers);
+            response.headers_mut().insert(
+                header::CONTENT_SECURITY_POLICY,
+                HeaderValue::from_static(ARTIFACT_CSP),
+            );
+            return response;
         }
         Some(asset) => return send(path, asset, "no-cache", &headers),
         None if immutable => return StatusCode::NOT_FOUND.into_response(),

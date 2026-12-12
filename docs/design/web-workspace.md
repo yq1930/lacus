@@ -75,7 +75,7 @@ Tokens never appear in logs, diagnostics, the Timeline or protocol replies other
 | `GET /assets/*` | None | The frontend directory's files (confined to it; or, with `embedded-web`, the embedded build, gzip when the browser accepts it); `Cache-Control: max-age=31536000, immutable` |
 | other `GET` | None | `index.html` (SPA fallback), `Cache-Control: no-store` |
 
-Every response carries `Content-Security-Policy: default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; frame-src 'self' http://localhost:* http://127.0.0.1:* https://localhost:* https://127.0.0.1:*; frame-ancestors 'none'` (`frame-src` admits the dev servers on this computer that the preview pane shows, §4.9), plus `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer`.
+Every response carries `Content-Security-Policy: default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; frame-src 'self' http://localhost:* http://127.0.0.1:* https://localhost:* https://127.0.0.1:*; frame-ancestors 'none'` (`frame-src` admits the dev servers on this computer that the preview pane shows, §4.9), except `/artifact.html`, whose own sandboxed policy §4.9 gives, plus `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer`.
 
 ### 2.4 Assets
 
@@ -851,6 +851,7 @@ The Files tab shows the Session's workspace and its files beside the conversatio
 | Add to message | Lines selected in the file, read or being edited, are added to the Session's composer as a link to them and their text in a fence |
 | Text | Numbered lines highlighted by the bundled Shiki grammars (a file over 256 KiB, or in another language, is plain), with the lines a link named marked and scrolled to the middle. Word wrap is on by default and remembered in this browser. A file over 2 MiB shows its beginning and says so; one that is not UTF-8 says some characters may be wrong |
 | Preview | Markdown renders like a reply, its relative links resolving against its folder; SVG renders as an image. A preview is the default unless a link named lines; the toolbar switches to the source |
+| Office files | A Word, Excel or PowerPoint file (`.docx`, `.xlsx`, `.pptx` and their macro and template kinds) shows the text `read` gives the model (`converted` names the kind), read-only under a note that says so; a Word document or a presentation previews as Markdown |
 | Other files | An image shows, and a right click on it copies or saves it as a reply's picture does; another binary file says it cannot be shown here |
 | Freshness | The shown file is read again when its tab is shown and after each run; the view changes only when its content does (its revision, else its size or modification time) |
 | Toolbar | The path under the workspace, Reload, Copy path, and in the macOS desktop app "Open with default app" and "Show in Finder" through `open_workspace_path` |
@@ -914,6 +915,7 @@ The Preview tab shows a dev server on this computer in a frame, as Claude Code's
 | Page | A frame (`sandbox`: scripts, same origin, forms, popups, modals and downloads, no top navigation) that the address bar points at an address on this computer; any other address is refused. Reload loads it again and "Open in default browser" opens it outside. Navigation inside the frame does not change the address bar |
 | Logs | The shown server's output as plain text, colours and redrawn lines removed, below the page; the last 200,000 characters are kept |
 | Reloads | A page load finds the Session's servers among its terminals (`terminal.list`, those with a `command`) and reads their output again. The Session's panes remember the server its preview showed and the address; the preview shows it again while that server runs and forgets it otherwise. A page opened from a link without its server is not kept |
+| Artifacts | HTML and SVG from a reply run here too: a code block's Preview (its `⋮` menu), or the card a finished turn's footer shows for each whole HTML page (`<!doctype html>` or `<html>`) and SVG image of its last reply, named by its `<title>` or first `<h1>`. The frame (`sandbox`: scripts only) loads `/artifact.html`, which the entry serves under a policy of its own (`sandbox allow-scripts; default-src 'none'`, scripts, styles, images, fonts and media inline or over HTTPS, `connect-src 'none'`, `form-action 'none'`); the page says it is ready and the pane posts it the document, which it writes over itself. So the artifact runs in an origin of its own, reaching nothing of the workspace (no storage, cookies or parent page) and making no requests, while its scripts and handlers work. Run again loads it afresh; Copy code copies its source. Artifacts are not remembered |
 
 The macOS desktop window lets a frame show an origin only after the page announced it (the `show_preview` command), since WebKit hands the window's navigation rule the frame's navigations too; other addresses still open in the default browser.
 

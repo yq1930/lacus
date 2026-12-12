@@ -1,20 +1,31 @@
 <script setup lang="ts">
-import { inject, ref } from "vue"
+import { computed, inject, ref } from "vue"
 import { useI18n } from "vue-i18n"
-import { File, FolderOpen } from "lucide-vue-next"
+import { AppWindow, File, FolderOpen, Shapes } from "lucide-vue-next"
 import { copyText } from "../../../clipboard"
 import { LINK_CONTEXT } from "../../../components/link-context"
 import { canChooseWorkspace, openWorkspacePath } from "../../../desktop"
 import type { DeliveredFile } from "../../../rpc/protocol"
+import { useSecretMask } from "../../../secret-mask"
 import { useFilesStore } from "../../../stores/files"
+import { artifactTitle, fencedArtifacts, usePreviewsStore, type Artifact } from "../../../stores/previews"
 import { useToastStore } from "../../../stores/toast"
 
-defineProps<{ files: readonly DeliveredFile[] }>()
+/**
+ * What a turn delivered: the files the agent handed over, and the HTML pages and
+ * SVG images its last reply wrote out, which run in the preview pane.
+ */
+const props = defineProps<{ files: readonly DeliveredFile[]; reply?: string }>()
 const { t } = useI18n()
 const link = inject(LINK_CONTEXT)
 const viewer = useFilesStore()
+const previews = usePreviewsStore()
 const toast = useToastStore()
+const mask = useSecretMask()
 const pending = ref<string>()
+
+/** Where the Session has a detail panel to run them in; with secrets masked, as the reply shows them. */
+const artifacts = computed(() => link?.value?.filePane === true && props.reply !== undefined ? fencedArtifacts(mask.value(props.reply)) : [])
 
 function name(path: string): string {
   return path.split(/[/\\]/).at(-1) ?? path
@@ -40,10 +51,15 @@ async function open(path: string, reveal = false): Promise<void> {
     pending.value = undefined
   }
 }
+
+function preview(artifact: Artifact): void {
+  const context = link?.value
+  if (context !== undefined) previews.showArtifact(context.sessionId, artifact)
+}
 </script>
 
 <template>
-  <ul class="turn-deliverables" :aria-label="t('timeline.deliveredFiles')">
+  <ul v-if="files.length > 0 || artifacts.length > 0" class="turn-deliverables" :aria-label="t('timeline.deliveredFiles')">
     <li v-for="file in files" :key="file.path" class="delivery">
       <button type="button" class="ui-menu-item delivery-file" :title="file.path" :disabled="pending !== undefined" :aria-busy="pending === file.path" @click="open(file.path, $event.metaKey)">
         <File :size="17" aria-hidden="true" />
@@ -54,6 +70,16 @@ async function open(path: string, reveal = false): Promise<void> {
       </button>
       <button v-if="canChooseWorkspace" type="button" class="ui-icon-button delivery-reveal" data-size="sm" data-variant="ghost" :aria-label="t('files.reveal')" v-tooltip="t('files.reveal')" :disabled="pending !== undefined" @click="open(file.path, true)">
         <FolderOpen aria-hidden="true" />
+      </button>
+    </li>
+    <li v-for="(artifact, index) in artifacts" :key="`artifact-${index}`" class="delivery">
+      <button type="button" class="ui-menu-item delivery-file" @click="preview(artifact)">
+        <Shapes v-if="artifact.kind === 'svg'" :size="17" aria-hidden="true" />
+        <AppWindow v-else :size="17" aria-hidden="true" />
+        <span class="delivery-text">
+          <strong>{{ artifactTitle(artifact) ?? t(artifact.kind === "svg" ? "preview.svg" : "preview.html") }}</strong>
+          <small>{{ t(artifact.kind === "svg" ? "timeline.artifactSvg" : "timeline.artifactHtml") }}</small>
+        </span>
       </button>
     </li>
   </ul>
