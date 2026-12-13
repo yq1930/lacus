@@ -23,6 +23,7 @@ export const router = createRouter({
         { path: "general", name: "settings-general", component: () => import("./features/settings/PreferencesPage.vue"), props: { page: "general" } },
         { path: "notifications", name: "settings-notifications", component: () => import("./features/settings/NotificationSettings.vue") },
         { path: "agent", name: "settings-agent", component: () => import("./features/settings/AgentSettings.vue") },
+        { path: "agents", name: "settings-agents", component: () => import("./features/settings/SubagentSettings.vue") },
         { path: "providers", name: "settings-providers", component: () => import("./features/settings/ProviderSettings.vue") },
         { path: "providers/new", name: "settings-provider-new", component: () => import("./features/settings/ProviderAddPage.vue") },
         { path: "providers/new/custom", name: "settings-provider-custom", component: () => import("./features/settings/ProviderAddPage.vue") },

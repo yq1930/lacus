@@ -9,6 +9,7 @@
 //! An open request holds its leader (`SessionLifecycle::take_hold`) until its
 //! `result` is written, so an idle unload never ends it.
 mod approvals;
+mod defined;
 mod worktree;
 
 use crate::agents::{AgentIndex, AgentProfile, SessionRestored, UnloadedSessionDeleted};
@@ -23,6 +24,7 @@ use lacus_agent_capabilities::{
     context_block,
     host::{HostError, HostFuture, SelectableModelsHost, ToolExecutionContext},
     prompt_guide::{GuideEntries, GuideEntry, GuideScope},
+    prompt_registry::PromptRegistry,
     prompt_state::PromptSnapshot,
     timeline_tree::TreeCommands,
     tool_registry::{ToolContribution, ToolHandler, ToolRegistry, definition},
@@ -711,6 +713,9 @@ impl DynPlugin for CollaborationPlugin {
                 Some(settings) => Some(ctx.require_at(settings)?),
                 None => None,
             };
+            if let Some(settings) = &settings {
+                settings.register_declared(ctx, defined::declaration())?;
+            }
             let service = Arc::new(Collaboration {
                 index,
                 directory,
@@ -971,9 +976,9 @@ impl CollaborationSession {
             session_id,
         };
         let (kind, action) = match input {
-            Input::List {} => return Ok(self.list().await),
+            Input::List {} => return Ok(self.list(&cancel).await),
             Input::Models {} => return self.models(&cancel).await,
-            Input::Inspect { agent_id } => return Ok(self.inspect(&agent_id).await),
+            Input::Inspect { agent_id } => return Ok(self.inspect(&agent_id, &cancel).await),
             Input::Result { result_id } => {
                 return Ok(self.result(&context.branch_id, &result_id).await);
             }
@@ -1008,7 +1013,13 @@ impl CollaborationSession {
                     ));
                 }
                 let target = match (agent_id, session_id, profile) {
-                    (Some(agent_id), None, None) => CollaborationTarget::Agent { agent_id },
+                    (Some(agent_id), None, None) => match defined::name(&agent_id) {
+                        Some(name) => match self.defined(name, &cancel).await {
+                            Ok(profile) => CollaborationTarget::Temporary { profile },
+                            Err(refused) => return Ok(*refused),
+                        },
+                        None => CollaborationTarget::Agent { agent_id },
+                    },
                     (Some(agent_id), Some(session_id), None) => CollaborationTarget::Member {
                         agent_id,
                         session_id,
@@ -1147,10 +1158,43 @@ impl CollaborationSession {
         }
     }
 
+    /// The profile of the agent the operator defined under `name` (§9), or
+    /// what a `request` or `inspect` for it answers instead.
+    async fn defined(
+        &self,
+        name: &str,
+        cancel: &CancellationToken,
+    ) -> Result<AgentProfile, Box<ToolResult>> {
+        let absent = || {
+            Box::new(refusal(
+                Refusal::AgentNotFound,
+                explain(Refusal::AgentNotFound),
+            ))
+        };
+        let Some(settings) = &self.collaboration.settings else {
+            return Err(absent());
+        };
+        let profiles = defined::profiles(settings, cancel).await.map_err(|error| {
+            Box::new(ToolResult::error(format!(
+                "The agents the operator defined are unavailable: {error}"
+            )))
+        })?;
+        profiles
+            .into_iter()
+            .find(|profile| profile.name == name)
+            .ok_or_else(absent)
+    }
+
     /// The full profile of one Agent this leader may address. An owned Agent
     /// with no member Session is an incomplete delegation, so it answers as
     /// absent, as a `request` for it does.
-    async fn inspect(&self, agent_id: &str) -> ToolResult {
+    async fn inspect(&self, agent_id: &str, cancel: &CancellationToken) -> ToolResult {
+        if let Some(name) = defined::name(agent_id) {
+            return match self.defined(name, cancel).await {
+                Ok(profile) => success(json!({"agentId": agent_id, "profile": profile})),
+                Err(refused) => *refused,
+            };
+        }
         let host = self
             .collaboration
             .visible(agent_id, &self.session_id)
@@ -1196,7 +1240,7 @@ impl CollaborationSession {
             "reasoning": model.capabilities.reasoning,
         })).collect::<Vec<_>>()})))
     }
-    async fn list(&self) -> ToolResult {
+    async fn list(&self, cancel: &CancellationToken) -> ToolResult {
         let participants: Vec<Value> = self
             .collaboration
             .team(&self.session_id)
@@ -1225,6 +1269,17 @@ impl CollaborationSession {
                 }
                 agents.push(json!({"agentId": host.agent_id, "name": host.profile.name,
                     "description": host.profile.description}));
+            }
+            if let Some(settings) = &self.collaboration.settings {
+                match defined::profiles(settings, cancel).await {
+                    Ok(profiles) => agents.extend(profiles.into_iter().map(|profile| {
+                        json!({"agentId": defined::id(&profile.name), "name": profile.name,
+                            "description": profile.description})
+                    })),
+                    Err(error) => {
+                        tracing::warn!(%error, "the agents the operator defined are unreadable");
+                    }
+                }
             }
             result["agents"] = agents.into();
         }
@@ -2930,6 +2985,9 @@ struct CollaborationSessionPlugin {
     guide: Key<GuideEntries>,
     methods: Key<lacus_agent_capabilities::methods::SessionMethods>,
     service: Key<CollaborationSession>,
+    /// Where a leader's `lacus/agents` state source registers (§9), in an
+    /// assembly that has prompt sources.
+    prompts: Option<Key<PromptRegistry>>,
     /// The assembly's [`CollaborationConfig`], when the assembly installed
     /// the capability: [`install_with_config`] registers the name and
     /// provides the value. `serve` registers the parts for every assembly,
@@ -2949,6 +3007,10 @@ impl CollaborationSessionPlugin {
             guide: names.key()?,
             methods: names.key()?,
             service: names.key()?,
+            prompts: names
+                .registered::<PromptRegistry>()
+                .then(|| names.key::<PromptRegistry>())
+                .transpose()?,
             factory: names
                 .registered::<CollaborationConfig>()
                 .then(|| names.key::<CollaborationConfig>())
@@ -2971,6 +3033,7 @@ impl DynPlugin for CollaborationSessionPlugin {
             self.guide.erase(),
             self.methods.erase(),
         ];
+        keys.extend(self.prompts.iter().map(Key::erase));
         keys.extend(self.factory.iter().map(Key::erase));
         keys
     }
@@ -3000,6 +3063,20 @@ impl DynPlugin for CollaborationSessionPlugin {
                         order,
                         text: text.into(),
                     },
+                )?;
+            }
+            let delegates = config.collaboration_role == CollaborationRole::Leader
+                && config
+                    .tools
+                    .as_ref()
+                    .is_none_or(|tools| tools.iter().any(|tool| tool == AGENT_TOOL));
+            if delegates
+                && let (Some(prompts), Some(settings)) = (&self.prompts, &collaboration.settings)
+            {
+                ctx.require_at(prompts)?.register(
+                    ctx,
+                    defined::PROMPT_SOURCE,
+                    Arc::new(defined::Listing(settings.clone())),
                 )?;
             }
             let service = Arc::new(CollaborationSession {

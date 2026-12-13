@@ -12,7 +12,8 @@
 | --- | --- |
 | `agent` 声明的 inputSchema | Protocol：各角色可调用的动作，`agentId`、`sessionId`、`content`、`mode`、`after`、`limit`、`resultId`、`prompt`、`profile` 对象与 leader 的 `isolation`（§8）。只有部署提供 Provider 的可选模型读取时，leader 才获得 `models`（§7） |
 | `agent` 声明的 description | Protocol：所有说明动作做什么或运行时保证什么的句子——request/cancel/close/message/read/list/inspect/models/result 各条、「Returns immediately; the member's final result arrives later as an input.」「One task per member at a time.」「The user's subagent model policy may override the model a new member's profile requests.」、`isolation` 那句（§8），以及 `append` 模式的「adds context the receiver sees in its next step without interrupting it」。Policy：「Use mode \"steer\" only when the receiver must change course now.」「Address members with agentId + sessionId from earlier results.」，leader 文本的末段（何时为每个独立部分各请求一名新成员、何时自己做，何时给成员各自的工作树以及事后合并并关闭它们，成员的 prompt 要写什么、用哪个 agentId，以及等齐所有报告后合成一个答复），以及成员文本中的「do not send it as a message」 |
-| `agent` 结果 | Protocol：首行 `<code>: <消息>`、代码 `invalid_input`、`agent_not_found`、`member_create_failed`、`team_member_not_found`、`busy`、`member_closed`、`interrupted` 与 `closed`、句柄 `resultId` 与 `nextCursor`，模型要回传的 `read`/`list`/`inspect`/`models` 载荷字段，以及 `request` 与 `close` 的 `worktree` 字段（§8）。模型读不出的拒绝，它就无从应对 |
+| `agent` 结果 | Protocol：首行 `<code>: <消息>`、代码 `invalid_input`、`agent_not_found`、`member_create_failed`、`team_member_not_found`、`busy`、`member_closed`、`interrupted` 与 `closed`、句柄 `resultId` 与 `nextCursor`，模型要回传的 `read`/`list`/`inspect`/`models` 载荷字段，用户定义的代理的 agentId `custom:<名称>`（§9），以及 `request` 与 `close` 的 `worktree` 字段（§8）。模型读不出的拒绝，它就无从应对 |
+| `lacus/agents` 状态块 | Protocol：agentId。Content：每个已定义代理的名称和描述，是用户自己的话，经过转义。Policy：开头一句——什么时候请求已定义的代理而不是默认 Agent，以及 prompt 仍要交代任务（§9） |
 | `lacus-agent-report` 标记 | Protocol：元素 `lacus-agent-report`、属性 `agent` 与 `session`、`Status: completed\|failed\|cancelled.` 一行、有独立工作树的成员的 `Worktree:` 一行（§8）、预览，以及句柄句「Full result: agent tool, action \"result\", resultId \"…\".」 |
 | `lacus-agent-message` 标记 | Protocol：元素 `lacus-agent-message`、属性 `agent`，以及关系句「Agent …, your team leader, assigned you this work:」或「…, your teammate, sent you this message:」。其后的内容是另一方的原话，转义后放入 |
 | `lacus-worktree` 标记 | Protocol：元素 `lacus-worktree`、属性 `path`、`branch` 与 `base`，以及句子「Work and commit in this worktree; your team leader merges its branch.」（§8） |
@@ -51,7 +52,7 @@ Session 部件在自己的 `apply` 中为每个标记各注册一个条目，按
 | §4 规则 4 核心不带业务含义 | 文本属于 Collaboration，沿声明、工具结果与标记传递；Timeline、Dispatcher 与 Loop 不增加任何 Collaboration 分支 |
 | §4 规则 5 决定前读完整批次 | 本页不适用：文本由 Session 部件的工具处理与分支部件按派发序的决定写出；本页不增加读取，也不改变决定 |
 | §4 规则 6 上下文只来自交接后的事件 | 标记只作为被消费的输入到达模型，工具结果只作为 `step/tool-result`；本页不增加上下文路径 |
-| §4 规则 7 只用公开事件与服务 | Session 部件使用 Session 的 `collaboration`、`sessionIdentity`、`sessionConfig`、`treeCommands`、`sessionLifecycle`、`toolRegistry` 与 `guideEntries`，并在部署提供时读取它的公开 `selectableModels` 端口（§7）；分支部件注入 Session 的 `CollaborationSession`、`timeline`、`dispatcher`、`timelineIdentity` 与 `branchLifecycle`。不读其他插件的内部状态 |
+| §4 规则 7 只用公开事件与服务 | Session 部件使用 Session 的 `collaboration`、`sessionIdentity`、`sessionConfig`、`treeCommands`、`sessionLifecycle`、`toolRegistry` 与 `guideEntries`，在装配有 `promptRegistry` 时为 leader 注册状态来源（§9），并在部署提供时读取它的公开 `selectableModels` 端口（§7）；分支部件注入 Session 的 `CollaborationSession`、`timeline`、`dispatcher`、`timelineIdentity` 与 `branchLifecycle`。不读其他插件的内部状态 |
 | §4 规则 8 向机制所有者提需求 | 对运行时、rutis、loader、生命周期与工具契约无：条目走 Prompt 既有契约，声明走 ToolRegistry，输入走分支既有操作。委派的需求提给 Agents、SessionStore 与删除设计（§6.5） |
 | §4 规则 9 只有后续决定要用的事实进 Timeline | 不增加 Timeline 事实。两个标记是委派本就需要的模型可见结果，guide 条目是 Prompt 作用域内的注册。委派的所有权与 leader 是不进 Timeline 的业务记录，经 Agents 与 SessionStore 的具名写操作写入（§6），不是事件 |
 | §1 插件、部件与 Capability 有界 | Collaboration 仍是它现有的 App Server 能力。Session 部件注册声明、工具与条目；分支部件消费委派的事实。不新增 Capability，核心模块不增加业务代码 |
@@ -60,7 +61,7 @@ Session 部件在自己的 `apply` 中为每个标记各注册一个条目，按
 | ADR 002 D1 作用域 | 标记写入分支，因此条目注册在 Session，即各写入者最近的共同所有者。委派的所有权由每条记录的属主存储——Agent 属 Agents，Session 属 SessionStore——Collaboration 只读取它（§6.1） |
 | D2 不设接线模块 | 不增加 |
 | D3 作用域依赖 | Session 部件依赖 Session 的 `guideEntries`，属外层作用域；没有更窄的作用域依赖它 |
-| D4 配置 | 两个 description 成员是插件的出厂配置；不增加文件、来源或设置 |
+| D4 配置 | 两个 description 成员是插件的出厂配置。`agents` Settings 来源（§9）是用户的设置，与 App Server 的其他来源一样经 Settings 声明，不含出厂配置 |
 | D5 语言中立契约 | 文本在 Rust 侧，注册走 Prompt 的语言中立契约；本页不定义新契约 |
 | ADR 008 D2 不写交付状态 | 本页只陈述设计 |
 | ADR 008 D3 只写自有范围 | 机制留在总体设计与 ExternalAgent；本页拥有文本、条目，以及委派的所有权与寿命 |
@@ -183,3 +184,17 @@ leader 同时派出的成员默认都在它的目录里干活，两个成员同�
 **不做什么。** 它是工作目录，不是边界：成员的 Permission 与任何成员一样取请求分支的策略，同一仓库的工作树按[工作树访问](../../../design/worktree-access.md)可达。删除 leader Session 时，仍有工作的成员工作树保留下来（与 Git 对待任何工作树一样），在 Web 工作区的 Git 视图或用 `git worktree remove` 删除。
 
 **兼容。** `collaboration/request` 增加可选字段 `isolation`，只在设置时写入，没有它的历史照常读取；在这个字段之前的版本读不了带它的请求，与此后新增的任何事件字段一样（[存储格式](../../../design/appserver/native-storage-format.md#成员工作树格式决定)）。
+
+## 9. 用户定义的代理
+
+用户为常交出去的工作定义代理，相当于 Claude Code 的自定义子代理：每个代理有名称、什么时候用它的描述、说明，以及（用户愿意时）限定的工具和模型。Web 工作区的“子代理”设置页负责写入。
+
+**载体。** App Server 的 `agents` Settings 来源（`agents.json`，用户范围），在部署有本地执行的 Settings 时由 Collaboration 进程服务声明（[defined.rs](../../../../crates/lacus-app-server/src/collaboration/defined.rs)）：`{"agents": {<名称>: {"description", "instructions", "tools"?, "model"?: {"providerId", "modelId"}}}}`。schema 规定名称由小写字母和数字组成、用连字符连接、最长 64 个字符，最多 32 个代理；描述（最长 600 个字符）和说明（最长 32,000 个字符）不能为空白；`tools` 是不重复的工具名组成的非空列表；模型是提供商 id 加模型 id。没有项目范围：仓库不能添加代理。
+
+**怎么指定。** 已定义代理的 agentId 是 `custom:<名称>`。leader 的 `list` 在已加载的代理之后按名称顺序列出已定义的代理，各带这个 agentId、名称和完整描述；`inspect` 给出它的 profile，`systemPrompt` 就是说明。带这个 agentId、不带 `sessionId` 的 `request` 按来源当时的内容，用这个 profile 启动临时 Agent，与带 `profile` 的 `request` 一样：profile 记录在请求里，用户之后怎么改，成员都保留自己的说明；`isolation` 和子代理模型策略（§7）与任何新成员一样适用——定义里的模型就是 profile 的模型，策略为 `agent` 时才用它。没有这个名称的代理时为 `agent_not_found`；来源读不出时，调用失败并写明 “The agents the operator defined are unavailable: …”。
+
+**工具。** 定义里的 `tools` 就是成员的挂载列表：以这些名称注册的工具，加上每个成员为团队保留的 `agent`。工具来源提供的工具（例如记忆和 MCP 服务器的工具）不在挂载列表里，照常提供（[ToolRegistry](../../../../crates/lacus-agent-capabilities/src/tool_registry.rs)）。
+
+**leader 读到什么。** 工具含 `agent` 的 leader Session 有 `lacus/agents` 状态来源（顺序 310，在技能列表之后）：先是一句 policy——一项工作符合某个已定义代理的描述时，用它的 agentId 请求它，而不是默认 Agent；它的说明、工具和模型来自定义，所以 prompt 仍要交代任务——然后每个代理一行：名称、agentId 和压成一行的描述，超过 300 个字符截断。名称和描述是用户的内容，经过转义。没有定义代理或来源读不出时，没有这个条目。Prompt 在分支打开时采用它，所以之后定义的代理在之后新开的 Session 里生效，进行中的 Session 用 `list` 也能找到。
+
+**兼容。** 事件不变：请求已定义的代理就是带临时 profile 的 `collaboration/request`，所有版本都能读。`custom:` agentId 是新增的 protocol，含有它的历史和其他 agentId 一样读取。

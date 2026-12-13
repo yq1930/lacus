@@ -1,5 +1,5 @@
 import type { Component } from "vue"
-import { Activity, Archive, Bell, BookMarked, Box, Brain, Cog, Gitlab, Globe, Monitor, Moon, MousePointerClick, Palette, Plug, Settings2, ShieldCheck, SlidersHorizontal, Sun, UserCircle, Wrench } from "lucide-vue-next"
+import { Activity, Archive, Bell, BookMarked, Bot, Box, Brain, Cog, Gitlab, Globe, Monitor, Moon, MousePointerClick, Palette, Plug, Settings2, ShieldCheck, SlidersHorizontal, Sun, UserCircle, Wrench } from "lucide-vue-next"
 import { quickEntryFailed } from "../../app/quick-entry"
 import { canChooseWorkspace as inDesktop } from "../../desktop"
 import type { TranslationKey } from "../../i18n"
@@ -17,7 +17,7 @@ import { usePromptSuggestionStore } from "../../stores/prompt-suggestion"
 /** Text in English and Chinese, as the settings pages write it. */
 export type Bilingual = readonly [english: string, chinese: string]
 
-export type SettingsPageId = "account" | "appearance" | "general" | "notifications" | "agent" | "providers" | "modality" | "memory" | "mcp" | "plugins" | "skills" | "web" | "computer" | "gitlab" | "permissions" | "archived" | "diagnostics"
+export type SettingsPageId = "account" | "appearance" | "general" | "notifications" | "agent" | "agents" | "providers" | "modality" | "memory" | "mcp" | "plugins" | "skills" | "web" | "computer" | "gitlab" | "permissions" | "archived" | "diagnostics"
 
 export const SETTINGS_GROUPS = ["groupApp", "groupAgent", "groupExtensions", "groupHistory"] as const
 
@@ -30,6 +30,7 @@ export const SETTINGS_PAGES: readonly SettingsPage[] = [
   { id: "general", group: "groupApp", icon: Cog, offline: true, keywords: ["keep awake sleep archive pull request suggestion shortcut", "休眠 归档 PR 建议 快捷键"] },
   { id: "notifications", group: "groupApp", icon: Bell, keywords: ["notifications push WeCom Feishu Lark DingTalk webhook bot", "通知 推送 企业微信 飞书 钉钉 群机器人 Webhook"] },
   { id: "agent", group: "groupAgent", icon: Settings2, keywords: ["default model reply language output style explanatory learning subagent member auxiliary title", "默认模型 回复语言 中文 英文 回复风格 讲解 学习 子代理 成员 辅助模型 标题"] },
+  { id: "agents", group: "groupAgent", icon: Bot, keywords: ["subagents custom agents members delegate reviewer instructions tools model", "子代理 自定义 智能体 成员 派活 审查 说明 工具 模型"] },
   { id: "providers", group: "groupAgent", icon: Brain, offline: true, keywords: ["model API key endpoint OpenAI Anthropic", "模型 密钥 接口"] },
   { id: "modality", group: "groupAgent", icon: SlidersHorizontal, keywords: ["image audio vision speech", "图片 语音 视觉"] },
   { id: "memory", group: "groupAgent", icon: BookMarked, keywords: ["memory remember sessions preferences", "记忆 记住 跨会话 偏好"] },

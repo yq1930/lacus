@@ -338,6 +338,7 @@ pub const WEB_PROJECTED_SETTINGS_SOURCES: &[&str] = &[
     "auxiliary-model",
     "reply-language",
     "output-style",
+    "agents",
 ];
 
 pub const LOCAL_EXECUTION_METHODS: [&str; 10] = [

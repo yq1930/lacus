@@ -2114,6 +2114,16 @@
       ]
     },
     {
+      "id": "lacus_app_server::collaboration::defined",
+      "crate": "lacus_app_server",
+      "parent": "lacus_app_server::collaboration",
+      "file": "crates/lacus-app-server/src/collaboration/defined.rs",
+      "unexpandedMacros": [
+        "format",
+        "json"
+      ]
+    },
+    {
       "id": "lacus_app_server::collaboration::worktree",
       "crate": "lacus_app_server",
       "parent": "lacus_app_server::collaboration",
@@ -20726,6 +20736,14 @@
     },
     {
       "from": "lacus_app_server::collaboration",
+      "to": "lacus_agent_capabilities::prompt_registry",
+      "references": [
+        "path PromptRegistry",
+        "use lacus_agent_capabilities::prompt_registry::PromptRegistry"
+      ]
+    },
+    {
+      "from": "lacus_app_server::collaboration",
       "to": "lacus_agent_capabilities::prompt_state",
       "references": [
         "path PromptSnapshot",
@@ -21030,6 +21048,18 @@
     },
     {
       "from": "lacus_app_server::collaboration",
+      "to": "lacus_app_server::collaboration::defined",
+      "references": [
+        "mod defined",
+        "path defined::Listing",
+        "path defined::PROMPT_SOURCE",
+        "path defined::declaration",
+        "path defined::name",
+        "path defined::profiles"
+      ]
+    },
+    {
+      "from": "lacus_app_server::collaboration",
       "to": "lacus_app_server::collaboration::worktree",
       "references": [
         "mod worktree",
@@ -21237,6 +21267,77 @@
       "references": [
         "path CollaborationSession",
         "path success"
+      ]
+    },
+    {
+      "from": "lacus_app_server::collaboration::defined",
+      "to": "lacus_agent_capabilities::context_block",
+      "references": [
+        "use lacus_agent_capabilities::context_block"
+      ]
+    },
+    {
+      "from": "lacus_app_server::collaboration::defined",
+      "to": "lacus_agent_capabilities::host",
+      "references": [
+        "path HostError::Cancelled",
+        "path HostFuture",
+        "path LoadPrompt",
+        "use lacus_agent_capabilities::host::HostError",
+        "use lacus_agent_capabilities::host::HostFuture",
+        "use lacus_agent_capabilities::host::LoadPrompt"
+      ]
+    },
+    {
+      "from": "lacus_app_server::collaboration::defined",
+      "to": "lacus_agent_capabilities::settings",
+      "references": [
+        "path SettingsScope::User",
+        "use crate::settings::SettingsScope"
+      ]
+    },
+    {
+      "from": "lacus_app_server::collaboration::defined",
+      "to": "lacus_agent_runtime::contracts",
+      "references": [
+        "path PromptSourceTarget",
+        "use lacus_agent_runtime::PromptSourceTarget"
+      ]
+    },
+    {
+      "from": "lacus_app_server::collaboration::defined",
+      "to": "lacus_agent_types::profile",
+      "references": [
+        "path AgentProfile",
+        "path ModelId",
+        "use lacus_agent_types::AgentProfile",
+        "use lacus_agent_types::ModelId"
+      ]
+    },
+    {
+      "from": "lacus_app_server::collaboration::defined",
+      "to": "lacus_agent_types::prompt",
+      "references": [
+        "path PromptDelivery::State",
+        "path PromptEntry",
+        "use lacus_agent_types::PromptDelivery",
+        "use lacus_agent_types::PromptEntry"
+      ]
+    },
+    {
+      "from": "lacus_app_server::collaboration::defined",
+      "to": "lacus_app_server::settings",
+      "references": [
+        "path SettingsService",
+        "use crate::settings::SettingsService"
+      ]
+    },
+    {
+      "from": "lacus_app_server::collaboration::defined",
+      "to": "lacus_app_server::settings::declared",
+      "references": [
+        "path SourceDeclaration",
+        "use crate::settings::SourceDeclaration"
       ]
     },
     {

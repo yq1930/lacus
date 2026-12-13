@@ -346,6 +346,32 @@ export function readOutputStyleSettings(value: unknown): OutputStyleSettings {
   return { revision: string(source.revision), style: style === undefined || style === null ? "" : string(style) }
 }
 
+/** An agent the user defined for one kind of work: what it is for, its instructions, and the tools and model it is limited to, when it is. */
+export type DefinedAgent = { name: string; description: string; instructions: string; tools: string[] | undefined; model: ModelId | undefined }
+export type DefinedAgentsSettings = { revision: string; agents: DefinedAgent[] }
+export function readDefinedAgentsSettings(value: unknown): DefinedAgentsSettings {
+  const source = object(value)
+  const agents = object(object(source.document).agents ?? {})
+  return {
+    revision: string(source.revision),
+    agents: Object.entries(agents).map(([name, item]) => {
+      const agent = object(item)
+      const model = agent.model === undefined || agent.model === null ? undefined : object(agent.model)
+      return {
+        name,
+        description: string(agent.description),
+        instructions: string(agent.instructions),
+        tools: agent.tools === undefined || agent.tools === null ? undefined : array(agent.tools, string),
+        model: model ? { providerId: string(model.providerId), modelId: string(model.modelId) } : undefined,
+      }
+    }).sort((left, right) => left.name.localeCompare(right.name)),
+  }
+}
+/** The stored document of the agents: each by name, with the fields the user set. */
+export function definedAgentsDocument(agents: readonly DefinedAgent[]): Record<string, unknown> {
+  return { agents: Object.fromEntries(agents.map(({ name, description, instructions, tools, model }) => [name, { description, instructions, ...(tools ? { tools } : {}), ...(model ? { model } : {}) }])) }
+}
+
 export type ComputerApp = { bundleId: string; name: string }
 export type ComputerSettings = { revision: string; document: Record<string, unknown>; enabled: boolean; apps: ComputerApp[] }
 export function readComputerSettings(value: unknown): ComputerSettings {
