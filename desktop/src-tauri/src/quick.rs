@@ -123,6 +123,9 @@ pub fn toggle(app: &AppHandle) {
         .data_store_identifier(desktop.store)
         .disable_drag_drop_handler()
         .visible(false)
+        // wry activates the app when it builds a focused webview, which would
+        // bring Lacus and its windows over the app in use; `show` focuses it.
+        .focused(false)
         .on_navigation(move |url| navigation.state::<Arc<Desktop>>().service.in_workspace(url))
         .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)
         .build();
@@ -183,6 +186,9 @@ fn show(app: &AppHandle, quick: &WebviewWindow) {
         let _ = quick.show();
         let _ = quick.set_focus();
     }
+    // The page takes the keys; the webview was built unfocused.
+    let webview: &tauri::Webview = quick.as_ref();
+    let _ = webview.set_focus();
     let _ = quick.eval("window.dispatchEvent(new CustomEvent(\"lacus:quick-entry\"))");
 }
 
