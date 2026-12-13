@@ -272,6 +272,8 @@ pub const WEB_MANAGEMENT_METHODS: &[&str] = &[
     "terminal.write",
     "terminal.resize",
     "terminal.close",
+    "browser.view",
+    "browser.input",
     "git.inspect",
     "git.status",
     "git.pr",

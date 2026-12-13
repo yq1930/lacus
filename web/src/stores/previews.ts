@@ -18,8 +18,8 @@ export type PreviewServer = { terminalId: string; name: string; url?: string; re
 /** HTML or SVG code from a reply, or a reply's ```widget block, which the preview runs in a frame of its own. */
 export type Artifact = { kind: "html" | "svg" | "widget"; code: string }
 
-/** What the preview shows: an address and the server it belongs to, or an artifact. `reload` is new on every reload. */
-export type Preview = { url?: string; serverId?: string; artifact?: Artifact; reload: number }
+/** What the preview shows: an address and the server it belongs to, an artifact, or the model's browser. `reload` is new on every reload. */
+export type Preview = { url?: string; serverId?: string; artifact?: Artifact; browser?: boolean; reload: number }
 
 /** The page the artifact frame loads; the server serves it sandboxed, under its own policy. */
 export const ARTIFACT_PAGE = "/artifact.html"
@@ -142,6 +142,8 @@ export const usePreviewsStore = defineStore("previews", () => {
   /** Whether the logs of the shown server are open below it. */
   const logsOpen = ref(false)
   const following = new Set<string>()
+  /** The Sessions whose preview showed the model's browser in this window. */
+  const browserShown = new Set<string>()
 
   // A restarted service has none of the terminals.
   watch(() => connection.hello?.instanceId, (next, previous) => {
@@ -196,6 +198,23 @@ export const usePreviewsStore = defineStore("previews", () => {
     previews.value = { ...previews.value, [sessionId]: { artifact, reload: (previews.value[sessionId]?.reload ?? 0) + 1 } }
     panes.setPreview(sessionId, undefined)
     panes.show(sessionId, "preview")
+  }
+
+  /**
+   * Shows the model's browser live in the Session's preview. `byModel` is the
+   * model opening a page: that shows it once a Session in this window, while
+   * the preview shows nothing the user opened, and leaves the keyboard where
+   * the user has it.
+   */
+  function showBrowser(sessionId: string, byModel = false): void {
+    if (!connection.supports("browser.view")) return
+    const preview = previews.value[sessionId]
+    if (byModel && (browserShown.has(sessionId) || preview?.url !== undefined || preview?.serverId !== undefined || preview?.artifact !== undefined)) return
+    browserShown.add(sessionId)
+    if (!preview?.browser) previews.value = { ...previews.value, [sessionId]: { browser: true, reload: (preview?.reload ?? 0) + 1 } }
+    panes.setPreview(sessionId, undefined)
+    if (byModel) panes.reveal(sessionId, "preview")
+    else panes.show(sessionId, "preview")
   }
 
   /** Shows the server the Session's panes remember, once its servers are found, where it still runs and nothing else was shown. */
@@ -278,5 +297,5 @@ export const usePreviewsStore = defineStore("previews", () => {
     }
   }
 
-  return { configs, servers, previews, logsOpen, loadConfigs, discover, show, showArtifact, restore, reload, leave, start, stop, dismiss }
+  return { configs, servers, previews, logsOpen, loadConfigs, discover, show, showArtifact, showBrowser, restore, reload, leave, start, stop, dismiss }
 })

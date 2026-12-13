@@ -765,7 +765,8 @@ Only `modality.capabilities` and `modality.configure` are admitted from the
 `modality` namespace; task and realtime methods remain unavailable. `computer.status`
 and `computer.request` are the `computer` namespace's only methods, and `notifications.test`
 is the `notifications` namespace's only one. All five
-`memory.*` methods are admitted: they reach only the memory store.
+`memory.*` methods are admitted: they reach only the memory store. Both `browser.*`
+methods are admitted: they reach only the Sessions' own headless browsers (§4.23).
 
 Audit every added read for secret-bearing fields before enabling it. Return only
 owner-provided safe projections; any missing safe projection is a requirement for
@@ -946,6 +947,7 @@ The Preview tab shows a dev server on this computer in a frame, as Claude Code's
 | Logs | The shown server's output as plain text, colours and redrawn lines removed, below the page; the last 200,000 characters are kept |
 | Reloads | A page load finds the Session's servers among its terminals (`terminal.list`, those with a `command`) and reads their output again. The Session's panes remember the server its preview showed and the address; the preview shows it again while that server runs and forgets it otherwise. A page opened from a link without its server is not kept |
 | Artifacts | HTML and SVG from a reply run here too: a code block's Preview (its `⋮` menu), or the card a finished turn's footer shows for each whole HTML page (`<!doctype html>` or `<html>`) and SVG image of its last reply, named by its `<title>` or first `<h1>`. The frame (`sandbox`: scripts only) loads `/artifact.html`, which the entry serves under a policy of its own (`sandbox allow-scripts; default-src 'none'`, scripts, styles, images, fonts and media inline or over HTTPS, `connect-src 'none'`, `form-action 'none'`); the page says it is ready and the pane posts it the document, which it writes over itself. So the artifact runs in an origin of its own, reaching nothing of the workspace (no storage, cookies or parent page) and making no requests, while its scripts and handlers work. Run again loads it afresh; Copy code copies its source. A widget (§4.13) opens here from its own toolbar, drawn as the transcript draws it but under this page's policy. Artifacts are not remembered |
+| Model's browser | The page the model's `browser` tool drives, live, for the user to watch and take over (§4.23) |
 
 The macOS desktop window lets a frame show an origin only after the page announced it (the `show_preview` command), since WebKit hands the window's navigation rule the frame's navigations too; other addresses still open in the default browser.
 
@@ -1187,6 +1189,12 @@ The daemon checks the input, including that a field belongs to the pane named, a
 As Claude Code's desktop shows what a screenshot tool saw, the transcript shows the pictures a tool result carries: a `browser` or `computer` screenshot, or an image file the model `read`. They show as thumbnails 72 px high under the call's row, in a folded group once the group is opened; a click opens the picture in the image viewer the user's own pictures open in. A call shown as the step under way in a folded group shows none. Only the Web workspace draws them; the CLI shows the text.
 
 The client reads a result's base64 image blocks where it reads events (§4) and keeps the pictures apart from the events, which it holds for as long as the window lives: the newest up to 24 MiB of data-URL text, one copy of a picture that arrives in both the step's completion and its result. A row whose picture newer ones took the place of says the earlier image is not kept; reading the history again brings it back. A picture given by URL rather than inline data does not show.
+
+### 4.23 The model's browser
+
+As Claude Code's browser pane lets the user watch Claude browse and take over, the Preview tab shows the model's browser live: the page the Session's `browser` tool drives ([Browser](plugins/Browser.md)), drawn from its newest frame, which `browser.view` long-polls. The first time a `browser` call opens a page in a Session this window has open, the preview shows the browser, unless it shows a page, an artifact or a server the user opened; the keyboard stays where the user left it, and later calls do not show it again. The server list has the model's browser as well, which opens it at any time; without a page it says the browser is not open, and shows the page once the model opens one. The bar names it and gives the page's address.
+
+Clicking the frame passes the click to the page (a double click as one) and sends the keyboard there, which an outline around the frame marks: typed, pasted and composed text goes in as it is committed, and Enter, Backspace, Escape, Delete, the arrows, Home, End, Page Up and Page Down are pressed in the page; Tab and the shortcuts with ⌘, Ctrl or ⌥ stay with the window. The wheel scrolls the page. Input reaches the page in order through `browser.input`, and a run of failures says once that it did not. Where the service has no `browser.view`, the preview offers no model browser.
 
 ## 5. Build and release
 

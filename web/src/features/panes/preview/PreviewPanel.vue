@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue"
 import { useI18n } from "vue-i18n"
-import { Copy, ExternalLink, LayoutList, LoaderCircle, Play, RefreshCw, ScrollText, ShieldCheck, Sparkles, Square } from "lucide-vue-next"
+import { Copy, ExternalLink, Globe, LayoutList, LoaderCircle, Play, RefreshCw, ScrollText, ShieldCheck, Sparkles, Square } from "lucide-vue-next"
 import { copyText } from "../../../clipboard"
 import { MAIN_BRANCH } from "../../../rpc/protocol"
 import { useChatStore } from "../../../stores/chat"
@@ -11,13 +11,15 @@ import { useSessionsStore } from "../../../stores/sessions"
 import { useToastStore } from "../../../stores/toast"
 import { useUiStore } from "../../../stores/ui"
 import { promptGate } from "../../../widgets"
+import BrowserView from "./BrowserView.vue"
 
 /**
  * The detail panel's preview of a Session: a dev server on this computer in a
  * frame, as Claude Code's Preview pane shows one. The servers come from the
  * project's `.claude/launch.json` and run in terminals of the Session; their
  * output shows below the page. Any address on this computer can be opened too,
- * and HTML or SVG from a reply runs here in a sandboxed frame of its own.
+ * and HTML or SVG from a reply runs here in a sandboxed frame of its own. The
+ * model's browser shows here live too, for the user to watch and take over.
  */
 const props = defineProps<{ sessionId: string }>()
 const { t } = useI18n()
@@ -39,6 +41,9 @@ const shown = computed(() => servers.value.find((server) => server.terminalId ==
 const configs = computed(() => previews.configs[props.sessionId])
 const cwd = computed(() => sessions.byId.get(props.sessionId)?.cwd)
 const startable = computed(() => connection.supports("terminal.open") && cwd.value !== undefined)
+const browserAvailable = computed(() => connection.supports("browser.view"))
+/** The address of the page the model's browser shows, while it shows one. */
+const browserUrl = ref<string>()
 
 function failure(cause: unknown): string {
   return cause instanceof Error && cause.message ? cause.message : String(cause)
@@ -163,11 +168,15 @@ watch(() => shown.value?.logs, async () => {
 <template>
   <div class="preview-panel">
     <form class="preview-bar" @submit.prevent="go">
-      <button v-if="preview.url || preview.serverId || preview.artifact" type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :aria-label="t('preview.servers')" v-tooltip="t('preview.servers')" @click="previews.leave(sessionId)"><LayoutList aria-hidden="true" /></button>
+      <button v-if="preview.url || preview.serverId || preview.artifact || preview.browser" type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :aria-label="t('preview.servers')" v-tooltip="t('preview.servers')" @click="previews.leave(sessionId)"><LayoutList aria-hidden="true" /></button>
       <template v-if="preview.artifact">
         <span class="preview-artifact" v-tooltip="t('preview.isolated')"><ShieldCheck aria-hidden="true" />{{ t(`preview.${preview.artifact.kind}`) }}</span>
         <button type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :aria-label="t('preview.rerun')" v-tooltip="t('preview.rerun')" @click="previews.reload(sessionId)"><RefreshCw aria-hidden="true" /></button>
         <button type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :aria-label="t('preview.copyCode')" v-tooltip="t('preview.copyCode')" @click="copyCode"><Copy aria-hidden="true" /></button>
+      </template>
+      <template v-else-if="preview.browser">
+        <span class="preview-artifact preview-browser"><Globe aria-hidden="true" />{{ t("preview.browser") }}</span>
+        <span v-if="browserUrl" class="preview-browser-url" :title="browserUrl">{{ browserUrl }}</span>
       </template>
       <input v-else v-model="address" class="ui-field preview-address" data-size="sm" spellcheck="false" autocomplete="off" :placeholder="t('preview.addressPlaceholder')" :aria-label="t('preview.address')" />
       <template v-if="preview.url">
@@ -180,7 +189,8 @@ watch(() => shown.value?.logs, async () => {
       </template>
     </form>
     <div class="preview-body">
-      <iframe v-if="preview.artifact" ref="artifactFrame" :key="`artifact#${preview.reload}`" class="preview-frame" :src="ARTIFACT_PAGE" :title="t(`preview.${preview.artifact.kind}`)" sandbox="allow-scripts" />
+      <BrowserView v-if="preview.browser" :key="sessionId" :session-id="sessionId" @page="browserUrl = $event" />
+      <iframe v-else-if="preview.artifact" ref="artifactFrame" :key="`artifact#${preview.reload}`" class="preview-frame" :src="ARTIFACT_PAGE" :title="t(`preview.${preview.artifact.kind}`)" sandbox="allow-scripts" />
       <iframe v-else-if="preview.url" :key="`${preview.url}#${preview.reload}`" class="preview-frame" :src="preview.url" :title="t('preview.title')" sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-modals allow-downloads" />
       <div v-if="shown && shown.exited" class="preview-cover">
         <p>{{ t("preview.stopped") }}<template v-if="shown.exitCode !== undefined"> {{ t("preview.exitCode", { code: shown.exitCode }) }}</template></p>
@@ -190,7 +200,7 @@ watch(() => shown.value?.logs, async () => {
         </span>
       </div>
       <div v-else-if="shown && !shown.ready" class="preview-cover" role="status"><LoaderCircle class="is-spinning" aria-hidden="true" />{{ t("preview.starting", { name: shown.name }) }}</div>
-      <section v-if="!preview.url && !preview.artifact && !shown" class="preview-home">
+      <section v-if="!preview.url && !preview.artifact && !preview.browser && !shown" class="preview-home">
         <h3 class="preview-heading">{{ t("preview.servers") }}</h3>
         <p v-if="configs?.error" class="ui-banner" data-tone="danger" role="alert">{{ t("preview.launchError", { error: configs.error }) }}</p>
         <ul v-else-if="configs?.list?.length" class="preview-servers">
@@ -210,6 +220,16 @@ watch(() => shown.value?.logs, async () => {
           <p>{{ t("preview.noServers") }}</p>
           <button v-if="chat.views[sessionId]?.status === 'ready'" type="button" class="ui-button" data-variant="secondary" data-size="sm" @click="detect"><Sparkles aria-hidden="true" />{{ t("preview.detect") }}</button>
         </div>
+        <template v-if="browserAvailable">
+          <h3 class="preview-heading preview-heading-next">{{ t("preview.browser") }}</h3>
+          <div class="preview-server">
+            <span class="preview-server-main">
+              <strong><Globe aria-hidden="true" />{{ t("preview.browser") }}</strong>
+              <small class="is-prose">{{ t("preview.browserHint") }}</small>
+            </span>
+            <button type="button" class="ui-button" data-variant="secondary" data-size="sm" @click="previews.showBrowser(sessionId)">{{ t("preview.open") }}</button>
+          </div>
+        </template>
       </section>
     </div>
     <pre v-if="shown && previews.logsOpen" ref="logView" class="preview-logs">{{ shown.logs || t("preview.noLogs") }}</pre>
@@ -222,6 +242,8 @@ watch(() => shown.value?.logs, async () => {
 .preview-address { min-width: 0; flex: 1; font-family: var(--font-mono); font-size: var(--text-xs); }
 .preview-artifact { display: inline-flex; min-width: 0; flex: 1; align-items: center; gap: 6px; padding: 0 var(--space-1); color: var(--muted-foreground); font-size: var(--text-xs); white-space: nowrap; }
 .preview-artifact > svg { width: 14px; height: 14px; flex: none; }
+.preview-browser { flex: none; }
+.preview-browser-url { min-width: 0; flex: 1; overflow: hidden; color: var(--muted-foreground); font-family: var(--font-mono); font-size: var(--text-xs); text-overflow: ellipsis; white-space: nowrap; }
 .preview-body { position: relative; display: flex; min-height: 0; flex: 1; flex-direction: column; }
 .preview-frame { width: 100%; min-height: 0; flex: 1; border: 0; background: #fff; }
 .preview-cover { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: var(--space-3); padding: var(--space-4); background: var(--background); color: var(--muted-foreground); font-size: var(--text-sm); text-align: center; }
@@ -235,6 +257,9 @@ watch(() => shown.value?.logs, async () => {
 .preview-server-main { display: grid; min-width: 0; flex: 1; gap: 2px; }
 .preview-server-main strong { display: inline-flex; align-items: center; gap: 6px; font-size: var(--text-sm); font-weight: var(--weight-medium); }
 .preview-server-main small { overflow: hidden; color: var(--muted-foreground); font-family: var(--font-mono); font-size: var(--text-xs); text-overflow: ellipsis; white-space: nowrap; }
+.preview-server-main strong > svg { width: 14px; height: 14px; color: var(--muted-foreground); }
+.preview-server-main small.is-prose { font-family: inherit; white-space: normal; }
+.preview-heading-next { margin-top: var(--space-5); }
 .preview-empty { display: grid; justify-items: start; gap: var(--space-3); color: var(--muted-foreground); font-size: var(--text-sm); }
 .preview-empty > p { margin: 0; }
 .preview-logs { height: 38%; min-height: 96px; flex: none; margin: 0; overflow: auto; padding: var(--space-2) var(--space-3); border-top: 1px solid var(--border); background: var(--muted); color: color-mix(in oklab, var(--foreground) 85%, transparent); font: var(--text-xs)/1.5 var(--font-mono); white-space: pre-wrap; overflow-wrap: anywhere; }

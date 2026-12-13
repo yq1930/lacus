@@ -24,9 +24,10 @@ function lineNumber(input: Record<string, unknown>, key: string): number | undef
  * Opens the panes the model asks for with `show_pane` (web workspace §4.21) as
  * its calls complete in a Session this window has open, the way the user's own
  * links open them: a file in the file view at its lines, a terminal in the
- * Terminal tab, a page in the preview. The keyboard stays where the user left
- * it: the model opening a pane is not the user moving to it, so a terminal it
- * shows never takes the keys the user is typing.
+ * Terminal tab, a page in the preview. A `browser` call that opens a page shows
+ * the model's browser in the preview (§4.23). The keyboard stays where the user
+ * left it: the model opening a pane is not the user moving to it, so a terminal
+ * it shows never takes the keys the user is typing.
  */
 export function useToolPanes(): void {
   const { t } = useI18n()
@@ -68,6 +69,9 @@ export function useToolPanes(): void {
       }
       case "terminal":
         await showTerminal(sessionId, text(input, "terminal"))
+        return
+      case "browser":
+        previews.showBrowser(sessionId, true)
         return
       case "preview": {
         const url = text(input, "url")

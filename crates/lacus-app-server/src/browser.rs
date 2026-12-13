@@ -1,36 +1,40 @@
 //! The `browser` tool: a headless Chromium-family browser the agent drives over
 //! the DevTools protocol, so it can open a page such as a local dev server, read
-//! it, act on it, see its console and take a screenshot. Design:
-//! `docs/design/plugins/Browser.md`.
+//! it, act on it, see its console and take a screenshot. The `browser.*` methods
+//! show the browser live in the web workspace and pass the user's input to it.
+//! Design: `docs/design/plugins/Browser.md`.
 
+use crate::methods::ManagementMethods;
 use futures_util::{SinkExt, StreamExt};
 use lacus_agent_capabilities::{
     host::{HostFuture, ToolExecutionContext},
     images::TOOL_IMAGE_BASE64_BYTES,
+    methods::{Interruption, MethodDecl, RpcError, params, reply},
     tool_registry::{ToolContribution, ToolHandler, ToolRegistry},
 };
-use lacus_agent_runtime::{Names, PartRegistry, PartScope};
+use lacus_agent_runtime::{Names, PartRegistry, PartScope, SessionIdentity};
 use lacus_agent_types::{
     ContentBlock, ImageSource, ImageSourceType, JsonObject, ToolCall, ToolContent, ToolDefinition,
     ToolResult, ToolSource,
 };
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, VecDeque},
     path::PathBuf,
     process::Stdio,
     sync::{
-        Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        Arc, Mutex, Weak,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
     process::{Child, Command},
-    sync::{Mutex as AsyncMutex, mpsc, oneshot},
+    sync::{Mutex as AsyncMutex, mpsc, oneshot, watch},
 };
 use tokio_tungstenite::tungstenite::Message;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
@@ -44,8 +48,34 @@ const TEXT_LIMIT: usize = 20_000;
 const CONSOLE_LIMIT: usize = 200;
 const REPORTED_ERRORS: usize = 10;
 const VIEWPORT: (u32, u32) = (1280, 800);
+const NAMESPACE: &str = "browser";
+const VIEW: &str = "browser.view";
+const INPUT: &str = "browser.input";
+const VIEW_MAX_WAIT: Duration = Duration::from_secs(25);
+/// The screencast stops once no viewer has asked for frames this long.
+const VIEW_IDLE: Duration = Duration::from_secs(5);
+/// The user's input keeps the browser open as a call does, noted at most this often.
+const INPUT_KEEPALIVE: Duration = Duration::from_secs(30);
+const INPUT_TEXT_LIMIT: usize = 10_000;
+/// The keys besides text that the user can press in the page, with their
+/// Windows virtual key codes. Tab stays with the window, so the keyboard can
+/// leave the live view.
+const KEYS: [(&str, u32); 12] = [
+    ("Enter", 13),
+    ("Backspace", 8),
+    ("Escape", 27),
+    ("Delete", 46),
+    ("ArrowLeft", 37),
+    ("ArrowUp", 38),
+    ("ArrowRight", 39),
+    ("ArrowDown", 40),
+    ("Home", 36),
+    ("End", 35),
+    ("PageUp", 33),
+    ("PageDown", 34),
+];
 
-const DESCRIPTION: &str = "Drive a headless browser to check a web page, such as the app the user is building on a local dev server. open loads a URL and returns the page's text, its controls and new console errors; read returns the current page again; click and type act on an element named by its visible text or a CSS selector; screenshot returns an image of the visible page; console returns the console messages and page errors so far. The browser has no cookies or sign-ins and keeps its page between calls.";
+const DESCRIPTION: &str = "Drive a headless browser to check a web page, such as the app the user is building on a local dev server. open loads a URL and returns the page's text, its controls and new console errors; read returns the current page again; click and type act on an element named by its visible text or a CSS selector; screenshot returns an image of the visible page; console returns the console messages and page errors so far. The browser starts with no cookies or sign-ins and keeps its page between calls. In the Lacus window the user watches it live in the preview pane and can act in it: when a page needs their own sign-in, ask them to sign in there, then read the page again.";
 
 fn schema() -> Value {
     json!({
@@ -78,12 +108,14 @@ fn schema() -> Value {
 
 pub struct BrowserPlugin {
     parts: Key<PartRegistry>,
+    methods: Key<ManagementMethods>,
 }
 
 impl BrowserPlugin {
     pub fn new(names: &Names<'_>) -> rutis::Result<Self> {
         Ok(Self {
             parts: names.key()?,
+            methods: names.key()?,
         })
     }
 }
@@ -94,28 +126,56 @@ impl DynPlugin for BrowserPlugin {
     }
 
     fn injects(&self) -> Vec<TypeKey> {
-        vec![self.parts.erase()]
+        vec![self.parts.erase(), self.methods.erase()]
     }
 
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let parts = ctx.require_at(&self.parts)?;
-            PartRegistry::register(&parts, ctx, PartScope::Session, "Browser", |mount| {
-                Ok(Some(Box::new(BrowserSessionPlugin::new(mount.names)?)))
+            let methods = ctx.require_at(&self.methods)?;
+            let browsers = Arc::new(Browsers::default());
+            let mounted = browsers.clone();
+            PartRegistry::register(&parts, ctx, PartScope::Session, "Browser", move |mount| {
+                Ok(Some(Box::new(BrowserSessionPlugin::new(
+                    mount.names,
+                    mounted.clone(),
+                )?)))
             })?;
+            methods.register(
+                ctx,
+                NAMESPACE,
+                vec![
+                    MethodDecl::new(VIEW, false, Interruption::Report),
+                    MethodDecl::new(INPUT, true, Interruption::Report),
+                ],
+                Arc::new(move |method, value, stopping, _| {
+                    let browsers = browsers.clone();
+                    Box::pin(async move {
+                        match method.as_str() {
+                            VIEW => browsers.view(params(value)?, stopping).await,
+                            INPUT => browsers.input(params(value)?).await,
+                            _ => unreachable!("registered browser method"),
+                        }
+                    })
+                }),
+            )?;
             Ok(Effect::Done)
         })
     }
 }
 
 pub struct BrowserSessionPlugin {
+    identity: Key<SessionIdentity>,
     tools: Key<ToolRegistry>,
+    browsers: Arc<Browsers>,
 }
 
 impl BrowserSessionPlugin {
-    pub fn new(names: &Names<'_>) -> rutis::Result<Self> {
+    fn new(names: &Names<'_>, browsers: Arc<Browsers>) -> rutis::Result<Self> {
         Ok(Self {
+            identity: names.key()?,
             tools: names.key()?,
+            browsers,
         })
     }
 }
@@ -126,20 +186,26 @@ impl DynPlugin for BrowserSessionPlugin {
     }
 
     fn injects(&self) -> Vec<TypeKey> {
-        vec![self.tools.erase()]
+        vec![self.identity.erase(), self.tools.erase()]
     }
 
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
+            let identity = ctx.require_at(&self.identity)?;
             let tools = ctx.require_at(&self.tools)?;
             let browser = Arc::new(Browser {
                 page: AsyncMutex::new(None),
                 calls: AtomicU64::new(0),
                 closing: CancellationToken::new(),
                 idle: TaskTracker::new(),
+                screen: Arc::new(Screen::new()),
+                kept: AtomicU64::new(0),
             });
-            let cleanup = browser.clone();
+            let session = identity.session_id.clone();
+            self.browsers.enter(&session, &browser);
+            let (cleanup, browsers) = (browser.clone(), self.browsers.clone());
             ctx.effect(move || async move {
+                browsers.forget(&session, &cleanup);
                 cleanup.closing.cancel();
                 cleanup.idle.close();
                 cleanup.idle.wait().await;
@@ -185,12 +251,15 @@ impl ToolHandler for BrowserTool {
 }
 
 /// The Session's browser: started by the first `open`, closed with the Session
-/// or after [`IDLE_CLOSE`] without a call.
+/// or after [`IDLE_CLOSE`] without a call or the user's input.
 struct Browser {
     page: AsyncMutex<Option<Page>>,
     calls: AtomicU64,
     closing: CancellationToken,
     idle: TaskTracker,
+    screen: Arc<Screen>,
+    /// When the user's input last kept the browser open, by [`Screen::now`].
+    kept: AtomicU64,
 }
 
 enum Request {
@@ -270,7 +339,7 @@ impl Browser {
         let outcome = tokio::select! {
             _ = cancel.cancelled() => Err("Call cancelled.".to_owned()),
             _ = self.closing.cancelled() => Err("Call cancelled.".to_owned()),
-            outcome = act(&mut page, request) => outcome,
+            outcome = act(&mut page, request, &self.screen) => outcome,
         };
         drop(page);
         let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
@@ -293,9 +362,80 @@ impl Browser {
             }
         });
     }
+
+    /// The user acted in the page: it stays open as after a call.
+    fn used_by_user(self: &Arc<Self>) {
+        let now = self.screen.now().max(1);
+        let kept = self.kept.load(Ordering::Relaxed);
+        if kept != 0 && now.saturating_sub(kept) < INPUT_KEEPALIVE.as_millis() as u64 {
+            return;
+        }
+        self.kept.store(now, Ordering::Relaxed);
+        let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+        self.close_when_idle(call);
+    }
+
+    /// A viewer asks for frames: starts the page's screencast if it has none,
+    /// and stops it once no viewer has asked for [`VIEW_IDLE`].
+    async fn watch(self: &Arc<Self>) {
+        let Some(link) = self.screen.link() else {
+            return;
+        };
+        let mut casting = self.screen.casting.lock().await;
+        if casting
+            .as_ref()
+            .is_some_and(|cdp| Arc::ptr_eq(cdp, &link.cdp))
+        {
+            return;
+        }
+        let started = link
+            .call(
+                "Page.startScreencast",
+                json!({ "format": "jpeg", "quality": 60, "maxWidth": VIEWPORT.0, "maxHeight": VIEWPORT.1 }),
+            )
+            .await;
+        if started.is_err() {
+            return;
+        }
+        *casting = Some(link.cdp.clone());
+        drop(casting);
+        let browser = self.clone();
+        self.idle.spawn(async move {
+            loop {
+                tokio::select! {
+                    () = tokio::time::sleep(Duration::from_secs(1)) => {}
+                    () = browser.closing.cancelled() => return,
+                    () = link.cdp.closed.cancelled() => {}
+                }
+                let open = !link.cdp.closed.is_cancelled();
+                if open && browser.screen.viewed_within(VIEW_IDLE) {
+                    continue;
+                }
+                let mut casting = browser.screen.casting.lock().await;
+                if !casting
+                    .as_ref()
+                    .is_some_and(|cdp| Arc::ptr_eq(cdp, &link.cdp))
+                {
+                    return;
+                }
+                if open && browser.screen.viewed_within(VIEW_IDLE) {
+                    continue;
+                }
+                if open {
+                    let _ = link.call("Page.stopScreencast", json!({})).await;
+                }
+                *casting = None;
+                return;
+            }
+        });
+    }
 }
 
-async fn act(slot: &mut Option<Page>, request: Request) -> Result<ToolResult, String> {
+async fn act(
+    slot: &mut Option<Page>,
+    request: Request,
+    screen: &Arc<Screen>,
+) -> Result<ToolResult, String> {
     if slot
         .as_ref()
         .is_some_and(|page| page.cdp.closed.is_cancelled())
@@ -307,7 +447,7 @@ async fn act(slot: &mut Option<Page>, request: Request) -> Result<ToolResult, St
         if !matches!(request, Request::Open(_)) {
             return Err("No page is open. Use action open with a URL first.".into());
         }
-        *slot = Some(Page::launch().await?);
+        *slot = Some(Page::launch(screen.clone()).await?);
     }
     let page = slot.as_mut().expect("a page was opened above");
     match request {
@@ -346,13 +486,14 @@ async fn act(slot: &mut Option<Page>, request: Request) -> Result<ToolResult, St
 struct Page {
     child: Child,
     profile: PathBuf,
-    cdp: Cdp,
+    cdp: Arc<Cdp>,
     session: String,
     console: Arc<Mutex<Console>>,
+    screen: Arc<Screen>,
 }
 
 impl Page {
-    async fn launch() -> Result<Self, String> {
+    async fn launch(screen: Arc<Screen>) -> Result<Self, String> {
         let binary = browser_binary().ok_or(
             "No Chrome, Chromium, Edge or Brave was found. Install one, or set LACUS_BROWSER to its executable.",
         )?;
@@ -401,18 +542,19 @@ impl Page {
                 .await
                 .map_err(|error| format!("The browser's DevTools endpoint refused: {error}"))?;
             let console = Arc::new(Mutex::new(Console::default()));
-            let cdp = Cdp::start(socket, console.clone());
+            let cdp = Arc::new(Cdp::start(socket, console.clone(), screen.clone()));
             let target = cdp
                 .call(None, "Target.createTarget", json!({ "url": "about:blank" }))
                 .await?;
             let target = target["targetId"]
                 .as_str()
-                .ok_or("The browser opened no page.")?;
+                .ok_or("The browser opened no page.")?
+                .to_owned();
             let attached = cdp
                 .call(
                     None,
                     "Target.attachToTarget",
-                    json!({ "targetId": target, "flatten": true }),
+                    json!({ "targetId": &target, "flatten": true }),
                 )
                 .await?;
             let session = attached["sessionId"]
@@ -422,16 +564,30 @@ impl Page {
             for method in ["Page.enable", "Runtime.enable", "Log.enable"] {
                 cdp.call(Some(&session), method, json!({})).await?;
             }
-            Ok::<_, String>((cdp, session, console))
+            cdp.call(
+                None,
+                "Target.setDiscoverTargets",
+                json!({ "discover": true }),
+            )
+            .await?;
+            Ok::<_, String>((cdp, session, console, target))
         };
         match launched.await {
-            Ok((cdp, session, console)) => Ok(Self {
-                child,
-                profile,
-                cdp,
-                session,
-                console,
-            }),
+            Ok((cdp, session, console, target)) => {
+                screen.opened(Link {
+                    cdp: cdp.clone(),
+                    session: session.clone(),
+                    target,
+                });
+                Ok(Self {
+                    child,
+                    profile,
+                    cdp,
+                    session,
+                    console,
+                    screen,
+                })
+            }
             Err(error) => {
                 let _ = child.kill().await;
                 remove_profile(profile).await;
@@ -441,6 +597,7 @@ impl Page {
     }
 
     async fn close(mut self) {
+        self.screen.closed();
         self.cdp.closed.cancel();
         let _ = self.child.kill().await;
         remove_profile(self.profile).await;
@@ -527,21 +684,7 @@ impl Page {
     }
 
     async fn press_enter(&self) -> Result<(), String> {
-        for kind in ["keyDown", "keyUp"] {
-            self.call(
-                "Input.dispatchKeyEvent",
-                json!({
-                    "type": kind,
-                    "key": "Enter",
-                    "code": "Enter",
-                    "windowsVirtualKeyCode": 13,
-                    "nativeVirtualKeyCode": 13,
-                    "text": if kind == "keyDown" { "\r" } else { "" },
-                }),
-            )
-            .await?;
-        }
-        Ok(())
+        press(&self.cdp, &self.session, "Enter").await
     }
 
     async fn snapshot(&self, heading: &str) -> Result<ToolResult, String> {
@@ -678,16 +821,17 @@ fn browser_binary() -> Option<PathBuf> {
 
 type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>;
 
-/// One DevTools connection: requests by id, events into the console.
+/// One DevTools connection: requests by id, events into the console and the
+/// screen.
 struct Cdp {
     outgoing: mpsc::UnboundedSender<Message>,
     pending: Pending,
-    next: AtomicU64,
+    next: Arc<AtomicU64>,
     closed: CancellationToken,
 }
 
 impl Cdp {
-    fn start<S>(socket: S, console: Arc<Mutex<Console>>) -> Self
+    fn start<S>(socket: S, console: Arc<Mutex<Console>>, screen: Arc<Screen>) -> Self
     where
         S: futures_util::Sink<Message>
             + futures_util::Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>>
@@ -713,6 +857,8 @@ impl Cdp {
             writer_closed.cancel();
         });
         let (reader_pending, reader_closed) = (pending.clone(), closed.clone());
+        let next = Arc::new(AtomicU64::new(1));
+        let (acks, ack_ids) = (outgoing.clone(), next.clone());
         tokio::spawn(async move {
             loop {
                 let message = tokio::select! {
@@ -737,16 +883,33 @@ impl Cdp {
                         });
                     }
                 } else if let Some(method) = value["method"].as_str() {
-                    console.lock().unwrap().observe(method, &value["params"]);
+                    match method {
+                        "Page.screencastFrame" => {
+                            // The browser sends the next frame once this one is acknowledged.
+                            let ack = json!({
+                                "id": ack_ids.fetch_add(1, Ordering::Relaxed),
+                                "method": "Page.screencastFrameAck",
+                                "params": { "sessionId": value["params"]["sessionId"] },
+                                "sessionId": value["sessionId"],
+                            });
+                            let _ = acks.send(Message::Text(ack.to_string().into()));
+                            screen.frame(&value["params"]);
+                        }
+                        "Target.targetInfoChanged" => {
+                            screen.target_changed(&value["params"]["targetInfo"]);
+                        }
+                        _ => console.lock().unwrap().observe(method, &value["params"]),
+                    }
                 }
             }
             reader_closed.cancel();
             reader_pending.lock().unwrap().clear();
+            screen.update(|_, _| {});
         });
         Self {
             outgoing,
             pending,
-            next: AtomicU64::new(1),
+            next,
             closed,
         }
     }
@@ -780,6 +943,473 @@ impl Cdp {
                 Err(format!("The browser did not answer {method} in time."))
             }
         }
+    }
+}
+
+/// Counts the screens' changes across the process, so a viewer's `after` stays
+/// below every change of a browser that starts later.
+static CHANGES: AtomicU64 = AtomicU64::new(0);
+
+fn next_change() -> u64 {
+    CHANGES.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+/// The loaded Sessions' browsers, by Session id.
+#[derive(Default)]
+struct Browsers {
+    loaded: Mutex<HashMap<String, Weak<Browser>>>,
+    /// Sent as a Session's browser is entered, for the views waiting on it.
+    entered: watch::Sender<()>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ViewRequest {
+    session_id: String,
+    /// The `seq` of the last answer; 0 at first.
+    #[serde(default)]
+    after: u64,
+    #[serde(default)]
+    wait_ms: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct InputRequest {
+    session_id: String,
+    event: UserEvent,
+}
+
+/// The user's input to the page. A point is a fraction of the frame's width
+/// and height, from its top left corner.
+#[derive(Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+enum UserEvent {
+    Click {
+        x: f64,
+        y: f64,
+        #[serde(default = "one_click")]
+        count: u32,
+    },
+    Wheel {
+        x: f64,
+        y: f64,
+        delta_x: f64,
+        delta_y: f64,
+    },
+    Key {
+        key: String,
+    },
+    Text {
+        text: String,
+    },
+}
+
+fn one_click() -> u32 {
+    1
+}
+
+fn not_open() -> RpcError {
+    RpcError::app(
+        -32000,
+        "browser_closed",
+        "The Session's browser is not open",
+    )
+}
+
+impl Browsers {
+    fn enter(&self, session: &str, browser: &Arc<Browser>) {
+        self.loaded
+            .lock()
+            .unwrap()
+            .insert(session.to_owned(), Arc::downgrade(browser));
+        self.entered.send_replace(());
+    }
+
+    fn get(&self, session: &str) -> Option<Arc<Browser>> {
+        self.loaded
+            .lock()
+            .unwrap()
+            .get(session)
+            .and_then(Weak::upgrade)
+    }
+
+    fn forget(&self, session: &str, browser: &Arc<Browser>) {
+        let mut loaded = self.loaded.lock().unwrap();
+        if loaded
+            .get(session)
+            .is_some_and(|known| std::ptr::eq(known.as_ptr(), Arc::as_ptr(browser)))
+        {
+            loaded.remove(session);
+        }
+    }
+
+    /// The Session's browser once it changed after `after`, or as it is when
+    /// the wait ends: `{seq, open, url?, frame?: {data, width, height}}`.
+    /// The frame is the newest JPEG, sent only when it is newer than `after`.
+    async fn view(
+        &self,
+        request: ViewRequest,
+        stopping: CancellationToken,
+    ) -> Result<Value, RpcError> {
+        let deadline =
+            tokio::time::Instant::now() + Duration::from_millis(request.wait_ms).min(VIEW_MAX_WAIT);
+        let mut entered = self.entered.subscribe();
+        let browser = loop {
+            if let Some(browser) = self.get(&request.session_id) {
+                break browser;
+            }
+            // The Session isn't loaded: a first view hears so at once, a later
+            // one once the Session loads or the wait ends.
+            if request.after == 0 {
+                return reply(json!({ "seq": next_change(), "open": false }));
+            }
+            tokio::select! {
+                _ = entered.changed() => {}
+                () = tokio::time::sleep_until(deadline) => {
+                    return reply(json!({ "seq": request.after, "open": false }));
+                }
+                () = stopping.cancelled() => return Err(RpcError::interrupted()),
+            }
+        };
+        let _viewing = Viewing::start(&browser.screen);
+        let mut changes = browser.screen.changed.subscribe();
+        loop {
+            browser.watch().await;
+            let ended = tokio::time::Instant::now() >= deadline;
+            if let Some(answer) = browser.screen.answer(request.after, ended) {
+                return reply(answer);
+            }
+            tokio::select! {
+                _ = changes.changed() => {}
+                () = tokio::time::sleep_until(deadline) => {}
+                () = stopping.cancelled() => return Err(RpcError::interrupted()),
+            }
+        }
+    }
+
+    async fn input(&self, request: InputRequest) -> Result<Value, RpcError> {
+        request.event.check()?;
+        let browser = self.get(&request.session_id).ok_or_else(not_open)?;
+        let link = browser.screen.link().ok_or_else(not_open)?;
+        let size = browser.screen.size();
+        browser.used_by_user();
+        dispatch(&link, size, request.event)
+            .await
+            .map_err(|error| RpcError::app(-32000, "browser_failed", error))?;
+        reply(json!({}))
+    }
+}
+
+impl UserEvent {
+    fn check(&self) -> Result<(), RpcError> {
+        let point = |x: f64, y: f64| {
+            if (0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y) {
+                Ok(())
+            } else {
+                Err(RpcError::invalid("x and y must be 0 to 1"))
+            }
+        };
+        match self {
+            Self::Click { x, y, count } => {
+                point(*x, *y)?;
+                if !(1..=3).contains(count) {
+                    return Err(RpcError::invalid("count must be 1 to 3"));
+                }
+                Ok(())
+            }
+            Self::Wheel {
+                x,
+                y,
+                delta_x,
+                delta_y,
+            } => {
+                point(*x, *y)?;
+                if !delta_x.is_finite() || !delta_y.is_finite() {
+                    return Err(RpcError::invalid("deltaX and deltaY must be numbers"));
+                }
+                Ok(())
+            }
+            Self::Key { key } if KEYS.iter().any(|(name, _)| name == key) => Ok(()),
+            Self::Key { .. } => Err(RpcError::invalid("key is not one the page takes")),
+            Self::Text { text } if !text.is_empty() && text.chars().count() <= INPUT_TEXT_LIMIT => {
+                Ok(())
+            }
+            Self::Text { .. } => Err(RpcError::invalid("text must be 1 to 10000 characters")),
+        }
+    }
+}
+
+async fn dispatch(
+    link: &Link,
+    (width, height): (f64, f64),
+    event: UserEvent,
+) -> Result<(), String> {
+    match event {
+        UserEvent::Click { x, y, count } => {
+            let (x, y) = (x * width, y * height);
+            link.call(
+                "Input.dispatchMouseEvent",
+                json!({ "type": "mouseMoved", "x": x, "y": y }),
+            )
+            .await?;
+            for (kind, buttons) in [("mousePressed", 1), ("mouseReleased", 0)] {
+                link.call(
+                    "Input.dispatchMouseEvent",
+                    json!({ "type": kind, "x": x, "y": y, "button": "left", "buttons": buttons, "clickCount": count }),
+                )
+                .await?;
+            }
+        }
+        UserEvent::Wheel {
+            x,
+            y,
+            delta_x,
+            delta_y,
+        } => {
+            link.call(
+                "Input.dispatchMouseEvent",
+                json!({ "type": "mouseWheel", "x": x * width, "y": y * height, "deltaX": delta_x, "deltaY": delta_y }),
+            )
+            .await?;
+        }
+        UserEvent::Key { key } => press(&link.cdp, &link.session, &key).await?,
+        UserEvent::Text { text } => {
+            link.call("Input.insertText", json!({ "text": text }))
+                .await?;
+        }
+    }
+    Ok(())
+}
+
+/// Presses one of [`KEYS`] in the page.
+async fn press(cdp: &Cdp, session: &str, key: &str) -> Result<(), String> {
+    let code = KEYS
+        .iter()
+        .find(|(name, _)| *name == key)
+        .map(|(_, code)| *code)
+        .ok_or_else(|| format!("{key} is not a key the page takes."))?;
+    let text = if key == "Enter" { "\r" } else { "" };
+    let down = if text.is_empty() {
+        "rawKeyDown"
+    } else {
+        "keyDown"
+    };
+    for (kind, text) in [(down, text), ("keyUp", "")] {
+        cdp.call(
+            Some(session),
+            "Input.dispatchKeyEvent",
+            json!({
+                "type": kind,
+                "key": key,
+                "code": key,
+                "windowsVirtualKeyCode": code,
+                "nativeVirtualKeyCode": code,
+                "text": text,
+            }),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// The open page's connection, for the screencast and the user's input.
+#[derive(Clone)]
+struct Link {
+    cdp: Arc<Cdp>,
+    session: String,
+    target: String,
+}
+
+impl Link {
+    async fn call(&self, method: &str, params: Value) -> Result<Value, String> {
+        self.cdp.call(Some(&self.session), method, params).await
+    }
+}
+
+struct Frame {
+    data: String,
+    /// The page's viewport in CSS pixels, which a point of the frame scales to.
+    width: f64,
+    height: f64,
+}
+
+/// What the Session's browser shows, for `browser.view`.
+struct Screen {
+    state: Mutex<ScreenState>,
+    changed: watch::Sender<()>,
+    /// The page whose screencast runs.
+    casting: AsyncMutex<Option<Arc<Cdp>>>,
+    /// When a view last ended, by [`Screen::now`].
+    viewed: AtomicU64,
+    /// The views in progress.
+    viewers: AtomicUsize,
+    epoch: Instant,
+}
+
+struct ScreenState {
+    /// The last change: a frame, the page opening or closing, or its address.
+    seq: u64,
+    link: Option<Link>,
+    frame: Option<Frame>,
+    frame_seq: u64,
+    url: String,
+}
+
+/// A `browser.view` in progress, which keeps the screencast running.
+struct Viewing<'a>(&'a Screen);
+
+impl<'a> Viewing<'a> {
+    fn start(screen: &'a Screen) -> Self {
+        screen.viewers.fetch_add(1, Ordering::SeqCst);
+        Self(screen)
+    }
+}
+
+impl Drop for Viewing<'_> {
+    fn drop(&mut self) {
+        self.0.viewed.store(self.0.now(), Ordering::SeqCst);
+        self.0.viewers.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl Screen {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(ScreenState {
+                seq: next_change(),
+                link: None,
+                frame: None,
+                frame_seq: 0,
+                url: String::new(),
+            }),
+            changed: watch::channel(()).0,
+            casting: AsyncMutex::new(None),
+            viewed: AtomicU64::new(0),
+            viewers: AtomicUsize::new(0),
+            epoch: Instant::now(),
+        }
+    }
+
+    fn now(&self) -> u64 {
+        self.epoch.elapsed().as_millis() as u64
+    }
+
+    fn viewed_within(&self, idle: Duration) -> bool {
+        self.viewers.load(Ordering::SeqCst) > 0
+            || self
+                .now()
+                .saturating_sub(self.viewed.load(Ordering::SeqCst))
+                < idle.as_millis() as u64
+    }
+
+    fn update(&self, change: impl FnOnce(&mut ScreenState, u64)) {
+        let mut state = self.state.lock().unwrap();
+        let seq = next_change();
+        change(&mut state, seq);
+        state.seq = seq;
+        drop(state);
+        self.changed.send_replace(());
+    }
+
+    fn opened(&self, link: Link) {
+        self.update(|state, _| {
+            state.link = Some(link);
+            state.frame = None;
+            state.url.clear();
+        });
+    }
+
+    fn closed(&self) {
+        self.update(|state, _| {
+            state.link = None;
+            state.frame = None;
+            state.url.clear();
+        });
+    }
+
+    /// The open page's connection; none once the browser closed or exited.
+    fn link(&self) -> Option<Link> {
+        let state = self.state.lock().unwrap();
+        state
+            .link
+            .clone()
+            .filter(|link| !link.cdp.closed.is_cancelled())
+    }
+
+    /// The viewport the last frame showed.
+    fn size(&self) -> (f64, f64) {
+        let state = self.state.lock().unwrap();
+        state
+            .frame
+            .as_ref()
+            .map_or((f64::from(VIEWPORT.0), f64::from(VIEWPORT.1)), |frame| {
+                (frame.width, frame.height)
+            })
+    }
+
+    fn frame(&self, params: &Value) {
+        let Some(data) = params["data"].as_str() else {
+            return;
+        };
+        let metadata = &params["metadata"];
+        let frame = Frame {
+            data: data.to_owned(),
+            width: metadata["deviceWidth"]
+                .as_f64()
+                .unwrap_or(f64::from(VIEWPORT.0)),
+            height: metadata["deviceHeight"]
+                .as_f64()
+                .unwrap_or(f64::from(VIEWPORT.1)),
+        };
+        self.update(|state, seq| {
+            state.frame = Some(frame);
+            state.frame_seq = seq;
+        });
+    }
+
+    fn target_changed(&self, info: &Value) {
+        let url = info["url"].as_str().unwrap_or("");
+        let ours = {
+            let state = self.state.lock().unwrap();
+            state
+                .link
+                .as_ref()
+                .is_some_and(|link| info["targetId"].as_str() == Some(link.target.as_str()))
+                && state.url != url
+        };
+        if ours {
+            self.update(|state, _| state.url = url.to_owned());
+        }
+    }
+
+    /// The answer to a view that saw change `after`: none while nothing
+    /// changed and the wait goes on.
+    fn answer(&self, after: u64, ended: bool) -> Option<Value> {
+        let state = self.state.lock().unwrap();
+        if state.seq <= after && !ended {
+            return None;
+        }
+        let open = state
+            .link
+            .as_ref()
+            .is_some_and(|link| !link.cdp.closed.is_cancelled());
+        let mut answer = json!({ "seq": state.seq.max(after), "open": open });
+        if open {
+            answer["url"] = json!(state.url);
+            if state.frame_seq > after
+                && let Some(frame) = &state.frame
+            {
+                answer["frame"] =
+                    json!({ "data": frame.data, "width": frame.width, "height": frame.height });
+            }
+        }
+        Some(answer)
     }
 }
 

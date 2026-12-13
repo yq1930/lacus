@@ -2047,6 +2047,7 @@
         "json",
         "matches",
         "tokio::select",
+        "unreachable",
         "vec"
       ]
     },
@@ -20159,6 +20160,22 @@
     },
     {
       "from": "lacus_app_server::browser",
+      "to": "lacus_agent_capabilities::methods",
+      "references": [
+        "path RpcError",
+        "path RpcError::app",
+        "path RpcError::invalid",
+        "path params",
+        "path reply",
+        "use lacus_agent_capabilities::methods::Interruption",
+        "use lacus_agent_capabilities::methods::MethodDecl",
+        "use lacus_agent_capabilities::methods::RpcError",
+        "use lacus_agent_capabilities::methods::params",
+        "use lacus_agent_capabilities::methods::reply"
+      ]
+    },
+    {
+      "from": "lacus_app_server::browser",
       "to": "lacus_agent_capabilities::tool_registry",
       "references": [
         "path ToolContribution",
@@ -20167,6 +20184,14 @@
         "use lacus_agent_capabilities::tool_registry::ToolContribution",
         "use lacus_agent_capabilities::tool_registry::ToolHandler",
         "use lacus_agent_capabilities::tool_registry::ToolRegistry"
+      ]
+    },
+    {
+      "from": "lacus_app_server::browser",
+      "to": "lacus_agent_runtime::config",
+      "references": [
+        "path SessionIdentity",
+        "use lacus_agent_runtime::SessionIdentity"
       ]
     },
     {
@@ -20221,6 +20246,14 @@
         "use lacus_agent_types::ToolDefinition",
         "use lacus_agent_types::ToolResult",
         "use lacus_agent_types::ToolSource"
+      ]
+    },
+    {
+      "from": "lacus_app_server::browser",
+      "to": "lacus_app_server::methods",
+      "references": [
+        "path ManagementMethods",
+        "use crate::methods::ManagementMethods"
       ]
     },
     {

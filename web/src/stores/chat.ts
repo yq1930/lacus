@@ -152,8 +152,10 @@ const ATTACH_TIMEOUT_MS = 120_000
 const PUBLISH_INTERVAL_MS = 16
 /** The tool whose calls open a pane of the workspace beside the conversation (web workspace §4.21). */
 const SHOW_PANE_TOOL = "show_pane"
+/** The tool whose `open` calls show the model's browser in the preview (web workspace §4.23). */
+const BROWSER_TOOL = "browser"
 
-/** Opens the pane a `show_pane` call asked for, given the call's input. */
+/** Opens the pane a `show_pane` call asked for, given the call's input, or the model's browser for `{ pane: "browser" }`. */
 export type PaneOpener = (sessionId: string, input: Record<string, unknown>) => void
 
 function stream(): BranchStream {
@@ -447,8 +449,9 @@ export const useChatStore = defineStore("chat", () => {
   }
 
   /**
-   * The inputs of the `show_pane` calls an event completes without an error, read
-   * before it applies, while the calls still wait for their results.
+   * The inputs of the `show_pane` calls an event completes without an error, and
+   * `{ pane: "browser" }` for a `browser` call that opened a page, read before
+   * it applies, while the calls still wait for their results.
    */
   function shownPanes(stream: BranchStream, event: SessionEvent): Record<string, unknown>[] {
     const content = event.content
@@ -456,7 +459,8 @@ export const useChatStore = defineStore("chat", () => {
       : content.kind === "tool-result" ? content.results : []
     return results.flatMap(({ callId, result }) => {
       const call = result.isError ? undefined : stream.projection.pendingTool(callId)
-      return call?.name === SHOW_PANE_TOOL ? [call.input] : []
+      if (call?.name === SHOW_PANE_TOOL) return [call.input]
+      return call?.name === BROWSER_TOOL && call.input.action === "open" ? [{ pane: "browser" }] : []
     })
   }
 

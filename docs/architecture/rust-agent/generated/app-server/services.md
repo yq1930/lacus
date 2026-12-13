@@ -202,6 +202,7 @@ flowchart LR
   p8 -->|"lacus_app_server::methods::ManagementMethods"| p20
   p16 -->|"lacus_app_server::settings::SettingsService"| p20
   p55 -->|"lacus_agent_runtime::parts::PartRegistry"| p19
+  p8 -->|"lacus_app_server::methods::ManagementMethods"| p19
   p55 -->|"lacus_agent_runtime::parts::PartRegistry"| p18
   p16 -->|"lacus_app_server::settings::SettingsService"| p18
   p8 -->|"lacus_app_server::methods::ManagementMethods"| p17
