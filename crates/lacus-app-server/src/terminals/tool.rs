@@ -1,0 +1,441 @@
+//! The `terminal` tool: the model reads the terminals beside its Session, the
+//! operator's shells and the dev servers its preview started
+//! ([web workspace §4.4](../../../../docs/design/web-workspace.md#44-terminals)).
+//! It only reads; typing into a terminal stays with the operator.
+
+use super::{Terminal, Terminals, complete, text};
+use crate::secret_mask::hide_secrets;
+use lacus_agent_capabilities::{
+    host::{HostFuture, ToolExecutionContext},
+    tool_registry::{ToolContribution, ToolHandler, ToolRegistry},
+};
+use lacus_agent_runtime::{Names, SessionIdentity};
+use lacus_agent_types::{JsonObject, ToolCall, ToolDefinition, ToolResult, ToolSource};
+use rutis::Ctx;
+use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
+use serde_json::{Value, json};
+use std::{
+    borrow::Cow,
+    fmt::Write as _,
+    sync::{Arc, atomic::Ordering},
+    time::Duration,
+};
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
+
+/// The Session part's name.
+pub(super) const PART: &str = "Terminal";
+const NAME: &str = "terminal";
+const DEFAULT_LINES: usize = 200;
+const MAX_LINES: usize = 1000;
+/// How long a read waits for new output at most.
+const MAX_WAIT_MS: u64 = 25_000;
+/// New output is complete once the terminal has printed nothing for this long.
+const QUIET: Duration = Duration::from_millis(500);
+/// The bytes of output a read returns at most; the last ones are kept.
+const TEXT_LIMIT: usize = 40_000;
+
+const DESCRIPTION: &str = "Read the terminals the user has open beside this Session in the Lacus workspace (its Terminal tab), including dev servers the preview started. list names them; read returns one's recent output as plain text, as the terminal shows it. Use it when the user refers to something in a terminal, such as an error they just saw or whether a command they ran passed, or to see what a dev server printed. waitMs first waits for new output, such as a test run or a dev server reacting to an edit. It cannot type into a terminal; run commands with exec. To point the user at a terminal, link it as [its title](#terminal/ID).";
+
+fn schema() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["action"],
+        "properties": {
+            "action": {
+                "type": "string",
+                "enum": ["list", "read"],
+                "description": "list names the terminals; read returns one's recent output."
+            },
+            "terminal": {
+                "type": "string",
+                "description": "For read: the terminal's id or title, as list gives them. By default, the one the user typed in last, else the newest."
+            },
+            "lines": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": MAX_LINES,
+                "description": "For read: how many of the last lines to return; 200 by default."
+            },
+            "waitMs": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": MAX_WAIT_MS,
+                "description": "For read: wait up to this long for new output first; the read returns once the terminal pauses."
+            }
+        }
+    })
+}
+
+/// The Session's `terminal` tool over the process's terminals.
+pub(super) struct TerminalSessionPlugin {
+    identity: Key<SessionIdentity>,
+    tools: Key<ToolRegistry>,
+    terminals: Arc<Terminals>,
+}
+
+impl TerminalSessionPlugin {
+    pub(super) fn new(names: &Names<'_>, terminals: Arc<Terminals>) -> rutis::Result<Self> {
+        Ok(Self {
+            identity: names.key()?,
+            tools: names.key()?,
+            terminals,
+        })
+    }
+}
+
+impl DynPlugin for TerminalSessionPlugin {
+    fn name(&self) -> &str {
+        PART
+    }
+
+    fn injects(&self) -> Vec<TypeKey> {
+        vec![self.identity.erase(), self.tools.erase()]
+    }
+
+    fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
+        Box::pin(async move {
+            let identity = ctx.require_at(&self.identity)?;
+            let tools = ctx.require_at(&self.tools)?;
+            tools.register(
+                ctx,
+                ToolContribution {
+                    definition: ToolDefinition {
+                        name: NAME.into(),
+                        description: DESCRIPTION.into(),
+                        input_schema: serde_json::from_value(schema()).expect("valid tool schema"),
+                        source: ToolSource::Extension,
+                        risk: Some("read_filesystem".into()),
+                        file_changes: None,
+                        metadata: None,
+                    },
+                    handler: Arc::new(TerminalTool {
+                        owner: identity.session_id.clone(),
+                        terminals: self.terminals.clone(),
+                    }),
+                },
+            )?;
+            Ok(Effect::Done)
+        })
+    }
+}
+
+struct TerminalTool {
+    /// The Session id, which owns the Session's terminals.
+    owner: String,
+    terminals: Arc<Terminals>,
+}
+
+impl ToolHandler for TerminalTool {
+    fn execute(
+        &self,
+        call: ToolCall,
+        _context: ToolExecutionContext,
+        cancel: CancellationToken,
+    ) -> HostFuture<'_, ToolResult> {
+        Box::pin(async move {
+            Ok(self
+                .run(&call.input, &cancel)
+                .await
+                .unwrap_or_else(ToolResult::error))
+        })
+    }
+}
+
+enum Request {
+    List,
+    Read {
+        terminal: Option<String>,
+        lines: usize,
+        wait: Duration,
+    },
+}
+
+impl Request {
+    fn parse(input: &JsonObject) -> Result<Self, String> {
+        let number = |key: &str, max: u64| -> Result<Option<u64>, String> {
+            match input.get(key) {
+                None | Some(Value::Null) => Ok(None),
+                Some(value) => value
+                    .as_u64()
+                    .filter(|number| *number <= max)
+                    .map(Some)
+                    .ok_or_else(|| format!("{key} must be a whole number from 0 to {max}.")),
+            }
+        };
+        match input.get("action").and_then(Value::as_str) {
+            Some("list") => Ok(Self::List),
+            Some("read") => Ok(Self::Read {
+                terminal: match input.get("terminal") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(name)) if !name.trim().is_empty() => {
+                        Some(name.trim().to_owned())
+                    }
+                    Some(_) => return Err("terminal must be a terminal's id or title.".into()),
+                },
+                lines: match number("lines", MAX_LINES as u64)? {
+                    None => DEFAULT_LINES,
+                    Some(0) => return Err(format!("lines must be 1 to {MAX_LINES}.")),
+                    Some(lines) => lines as usize,
+                },
+                wait: Duration::from_millis(number("waitMs", MAX_WAIT_MS)?.unwrap_or(0)),
+            }),
+            _ => Err("action must be list or read.".into()),
+        }
+    }
+}
+
+const NONE_OPEN: &str = "No terminal is open beside this Session. The user opens one in the workspace's Terminal tab (Ctrl+`).";
+
+impl TerminalTool {
+    async fn run(
+        &self,
+        input: &JsonObject,
+        cancel: &CancellationToken,
+    ) -> Result<ToolResult, String> {
+        let request = Request::parse(input)?;
+        let owned = self.terminals.owned(&self.owner);
+        if owned.is_empty() {
+            return Ok(ToolResult::text(NONE_OPEN));
+        }
+        let (terminal, lines, wait) = match request {
+            Request::List => return Ok(ToolResult::text(list(&owned))),
+            Request::Read {
+                terminal,
+                lines,
+                wait,
+            } => (terminal, lines, wait),
+        };
+        let chosen = pick(&owned, terminal.as_deref())?;
+        let waited = if wait.is_zero() {
+            None
+        } else {
+            Some(wait_for_output(&chosen.1, wait, cancel).await?)
+        };
+        Ok(ToolResult::text(read(&owned, chosen, lines, waited)))
+    }
+}
+
+type Owned = (String, Arc<Terminal>);
+
+/// The terminal `name` names by id or title, else the one typed in last,
+/// else the newest.
+fn pick<'a>(owned: &'a [Owned], name: Option<&str>) -> Result<&'a Owned, String> {
+    let Some(name) = name else {
+        return Ok(typed_last(owned).unwrap_or_else(|| owned.last().expect("a terminal is open")));
+    };
+    if let Some(found) = owned.iter().find(|(id, _)| id == name) {
+        return Ok(found);
+    }
+    let titled: Vec<_> = owned
+        .iter()
+        .filter(|(_, terminal)| terminal.title == name)
+        .collect();
+    let titled = if titled.is_empty() {
+        owned
+            .iter()
+            .filter(|(_, terminal)| terminal.title.eq_ignore_ascii_case(name))
+            .collect()
+    } else {
+        titled
+    };
+    match titled.as_slice() {
+        [found] => Ok(found),
+        [] => Err(format!(
+            "No terminal of this Session has the id or title {name}.\n\n{}",
+            list(owned)
+        )),
+        _ => Err(format!(
+            "Several terminals are titled {name}; name one by its id.\n\n{}",
+            list(owned)
+        )),
+    }
+}
+
+/// Whether a terminal still runs, as a read and a list say it.
+fn status(terminal: &Terminal) -> String {
+    match terminal.output.lock().unwrap().exit {
+        None => "running".into(),
+        Some(Some(code)) => format!("exited with code {code}"),
+        Some(None) => "exited".into(),
+    }
+}
+
+/// `title (id …), command `…`, in cwd`, with secrets hidden as in the output:
+/// a command line can hold a token.
+fn describe(id: &str, terminal: &Terminal) -> String {
+    let mut described = format!("{} (id {id})", hide_secrets(&terminal.title));
+    if let Some(command) = &terminal.command {
+        let words: Vec<_> = command.iter().map(|word| shell_word(word)).collect();
+        let _ = write!(described, ", command `{}`,", hide_secrets(&words.join(" ")));
+    }
+    let _ = write!(described, " in {}", hide_secrets(&terminal.cwd));
+    described
+}
+
+/// `word` as a POSIX shell reads it back: bare when nothing in it needs quoting.
+fn shell_word(word: &str) -> Cow<'_, str> {
+    if !word.is_empty()
+        && word
+            .chars()
+            .all(|c| c.is_alphanumeric() || "-_./:=,+@%^".contains(c))
+    {
+        Cow::Borrowed(word)
+    } else {
+        Cow::Owned(format!("'{}'", word.replace('\'', r"'\''")))
+    }
+}
+
+/// The terminal the operator typed in last, if any.
+fn typed_last(owned: &[Owned]) -> Option<&Owned> {
+    owned
+        .iter()
+        .filter(|(_, terminal)| terminal.typed.load(Ordering::Relaxed) > 0)
+        .max_by_key(|(_, terminal)| terminal.typed.load(Ordering::Relaxed))
+}
+
+fn list(owned: &[Owned]) -> String {
+    let last = typed_last(owned).map(|(id, _)| id.as_str());
+    let mut listed = format!(
+        "{} beside this Session, oldest first:",
+        if owned.len() == 1 {
+            "1 terminal is open".to_owned()
+        } else {
+            format!("{} terminals are open", owned.len())
+        }
+    );
+    for (id, terminal) in owned {
+        let _ = write!(
+            listed,
+            "\n- {}: {}",
+            describe(id, terminal),
+            status(terminal)
+        );
+        if last == Some(id.as_str()) {
+            listed.push_str("; the user typed in it last");
+        }
+    }
+    listed
+}
+
+/// Waits up to `wait` for output after now, then until the terminal pauses;
+/// whether new output came.
+async fn wait_for_output(
+    terminal: &Terminal,
+    wait: Duration,
+    cancel: &CancellationToken,
+) -> Result<bool, String> {
+    let deadline = Instant::now() + wait.min(Duration::from_millis(MAX_WAIT_MS));
+    let mut changes = terminal.changed.subscribe();
+    let from = terminal.output.lock().unwrap().end();
+    let mut seen = from;
+    let mut last_output: Option<Instant> = None;
+    loop {
+        let (end, exited) = {
+            let output = terminal.output.lock().unwrap();
+            (output.end(), output.exit.is_some())
+        };
+        if end != seen {
+            seen = end;
+            last_output = Some(Instant::now());
+        }
+        let now = Instant::now();
+        let wake = match last_output {
+            Some(at) => (at + QUIET).min(deadline),
+            None => deadline,
+        };
+        if exited || now >= wake {
+            return Ok(seen != from);
+        }
+        tokio::select! {
+            changed = changes.changed() => {
+                if changed.is_err() {
+                    return Ok(seen != from);
+                }
+            }
+            () = tokio::time::sleep_until(wake) => {}
+            () = cancel.cancelled() => return Err("Call cancelled.".into()),
+        }
+    }
+}
+
+fn read(owned: &[Owned], (id, terminal): &Owned, lines: usize, waited: Option<bool>) -> String {
+    let (bytes, sizes, dropped) = {
+        let output = terminal.output.lock().unwrap();
+        let end = if output.ended {
+            output.data.len()
+        } else {
+            complete(&output.data)
+        };
+        let sizes: Vec<_> = output
+            .sizes
+            .iter()
+            .map(|(offset, size)| ((offset.saturating_sub(output.start)) as usize, *size))
+            .collect();
+        (output.data[..end].to_vec(), sizes, output.start > 0)
+    };
+    let rendered = text::render(&bytes, &sizes);
+    let total = rendered.lines.len();
+    let shown = &rendered.lines[total.saturating_sub(lines)..];
+    let mut body = hide_secrets(&shown.join("\n"));
+    let mut cut = false;
+    if body.len() > TEXT_LIMIT {
+        let mut start = body.len() - TEXT_LIMIT;
+        while !body.is_char_boundary(start) {
+            start += 1;
+        }
+        let tail = &body[start..];
+        let tail = tail.find('\n').map_or(tail, |line| &tail[line + 1..]);
+        body = tail.to_owned();
+        cut = true;
+    }
+    let mut report = format!("Terminal {}, {}", describe(id, terminal), status(terminal));
+    if body.is_empty() {
+        report.push_str(", has printed nothing yet.");
+    } else {
+        let count = body.lines().count();
+        let _ = write!(
+            report,
+            ". {}:\n\n{body}",
+            if count == 1 {
+                "Its last line".to_owned()
+            } else {
+                format!("Its last {count} lines")
+            }
+        );
+    }
+    let mut notes = Vec::new();
+    if waited == Some(false) {
+        notes.push("It printed nothing new while the read waited.".to_owned());
+    }
+    if rendered.full_screen {
+        notes.push(
+            "A full-screen program, such as an editor or a pager, is open in it; what it shows is left out."
+                .to_owned(),
+        );
+    }
+    if cut {
+        notes.push(format!(
+            "Only its last {TEXT_LIMIT} bytes are shown; ask for fewer lines to see whole ones."
+        ));
+    } else if dropped && shown.len() == total {
+        notes.push("Its earlier output is no longer kept.".to_owned());
+    }
+    let others: Vec<_> = owned
+        .iter()
+        .filter(|(other, _)| other != id)
+        .map(|(_, other)| format!("{} ({})", hide_secrets(&other.title), status(other)))
+        .collect();
+    if !others.is_empty() {
+        notes.push(format!(
+            "Other terminals: {}; list gives their ids.",
+            others.join(", ")
+        ));
+    }
+    if !notes.is_empty() {
+        report.push_str("\n\n");
+        report.push_str(&notes.join("\n"));
+    }
+    report
+}

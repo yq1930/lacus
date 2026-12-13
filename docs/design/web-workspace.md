@@ -782,7 +782,7 @@ must justify a responsibility beyond translating an already typed owner reply.
 
 ### 4.4 Terminals
 
-The detail panel's Terminal tab runs the operator's interactive shells in the Session's workspace, one tab each, as an editor's integrated terminal does; a dev server the preview pane starts (§4.9) runs in a terminal too. The App Server process owns them (the `Terminals` process row), so a terminal outlives page reloads, a closed panel and the Session's idle unload; unloading the plugin ends every one. They belong to the operator: no approval, Permission preset or sandbox applies, and the model never reads them.
+The detail panel's Terminal tab runs the operator's interactive shells in the Session's workspace, one tab each, as an editor's integrated terminal does; a dev server the preview pane starts (§4.9) runs in a terminal too. The App Server process owns them (the `Terminals` process row), so a terminal outlives page reloads, a closed panel and the Session's idle unload; unloading the plugin ends every one. They belong to the operator: no approval, Permission preset or sandbox applies to what runs in them, and the model never types into them; it reads them through its Session's `terminal` tool (below).
 
 | Method | Params → reply |
 | --- | --- |
@@ -794,6 +794,17 @@ The detail panel's Terminal tab runs the operator's interactive shells in the Se
 | `terminal.close` | `{terminalId}` → `{}`: ends the shell's process group |
 
 Errors: `terminal_unknown` for an id that is not open, `terminal_limit` beyond 32 open terminals, `terminal_failed` when the PTY cannot start or take input, `invalid_params` for a bad `cwd`, size, `command` or `title`.
+
+#### The `terminal` tool
+
+The `Terminals` process row registers a Session part, `Terminal`, that gives the model a read-only `terminal` tool over the terminals its Session owns (`owner` is the Session id): the model looks at an error the operator just saw, at whether a command they ran passed, or at what a dev server the preview started printed. Its risk is `read_filesystem`, so every preset admits it.
+
+| Action | Input → result |
+| --- | --- |
+| `list` | → each terminal's title, id, command, folder and whether it still runs, oldest first, and which one the operator typed in last |
+| `read` | `{terminal?, lines?, waitMs?}` → a terminal's last `lines` lines (200 by default, at most 1,000) as plain text. `terminal` is an id or a title; without it, the terminal the operator typed in last (each `terminal.write` counts), else the newest. `waitMs` (at most 25 s) first waits for output after the call, then until the terminal has printed nothing for 0.5 s |
+
+The text replays the output the terminal keeps the way the terminal draws it: each part at the size the terminal had when it was printed (the terminal keeps each `terminal.resize` with its output), a line the terminal wrapped at its right margin comes back as one line, carriage returns, backspaces, cursor moves, erasures and inserted or deleted rows act on the rows printed so far, absolute rows count from the last rows that fill the terminal's height, a full clear (`ESC [2J`, `ESC [3J`, `ESC c`) starts the text over, and what a full-screen program draws on the alternate screen is left out, with a note while one is open. Colors, titles, hyperlinks and other sequences are dropped. Secrets in the output and in a terminal's title, command line and folder are hidden as in text sent off this computer (`secret_mask::hide_secrets`), and a read returns its last 40,000 bytes at most. A read also notes when it waited without new output, when output before its lines is no longer kept (a terminal keeps 256 KiB), and the Session's other terminals. The model runs commands with `exec`, never in a terminal. A reply links a terminal as `[title](#terminal/ID)`; clicking the link shows that terminal in the Terminal tab, or the tab as it was with a note when the terminal is closed.
 
 The frontend draws each terminal with xterm.js, loaded only once the tab is shown. A tab replays from cursor 0, then long-polls `terminal.read` and sends `terminal.write` in order; it refits to its size and follows the light and dark theme. Showing the tab for a Session without terminals opens one; closing the last tab leaves it empty. Ctrl+` (also ⌘J in the macOS desktop app) shows or hides the tab (§4.10).
 

@@ -40,11 +40,13 @@ import { loadMarkdownRenderer } from "./markdown-renderer"
 import { computed, inject, onBeforeUnmount, onMounted, ref, shallowRef } from "vue"
 import { useI18n } from "vue-i18n"
 import { useFilesStore } from "../stores/files"
+import { usePanesStore } from "../stores/panes"
 import { localUrl, usePreviewsStore } from "../stores/previews"
+import { useTerminalsStore } from "../stores/terminals"
 import { useToastStore } from "../stores/toast"
 import { useSecretMask } from "../secret-mask"
 import { LINK_CONTEXT } from "./link-context"
-import { markdownLinkLines, markdownLinkPath } from "./markdown-links"
+import { markdownLinkLines, markdownLinkPath, markdownLinkTerminal } from "./markdown-links"
 
 const props = defineProps<{
   content: string
@@ -56,6 +58,8 @@ const { t, locale } = useI18n()
 const toast = useToastStore()
 const files = useFilesStore()
 const previews = usePreviewsStore()
+const panes = usePanesStore()
+const terminals = useTerminalsStore()
 const link = inject(LINK_CONTEXT, undefined)
 /** markstream sizes code from a number, not CSS: 13px on 20px lines, the 14px type scale's code size. */
 const codeBlockOptions = { fontSize: 13, lineHeight: 20 }
@@ -104,15 +108,35 @@ function previewCode(payload: { node?: { code?: unknown }; artifactType?: unknow
   previews.showArtifact(context.sessionId, { kind: payload.artifactType === "image/svg+xml" ? "svg" : "html", code })
 }
 
+/** Shows a `#terminal/ID` link's terminal in the Terminal tab; a closed one leaves the tab as it was, with a note. */
+async function showTerminal(sessionId: string, terminalId: string): Promise<void> {
+  panes.show(sessionId, "terminal")
+  try {
+    await terminals.load(sessionId)
+  } catch {
+    return
+  }
+  if ((terminals.bySession[sessionId] ?? []).some((terminal) => terminal.terminalId === terminalId)) terminals.activate(sessionId, terminalId)
+  else toast.push({ tone: "info", title: t("terminal.linkClosed") })
+}
+
 /**
  * A workspace path is not a page. A file of the Session's workspace opens in the
  * detail panel's file view, at the line the link names; the desktop app opens
  * any other path, and ⌘-click shows it in Finder; a browser copies it instead of
- * letting the click leave the session.
+ * letting the click leave the session. A `#terminal/ID` link shows that terminal
+ * in the detail panel's Terminal tab.
  */
 async function onLinkClick(event: MouseEvent): Promise<void> {
   const anchor = event.target instanceof Element ? event.target.closest("a[href]") : null
   const href = anchor?.getAttribute("href") ?? ""
+  const terminal = anchor === null ? undefined : markdownLinkTerminal(href)
+  if (terminal !== undefined) {
+    event.preventDefault()
+    const context = link?.value
+    if (context?.filePane === true && terminals.available) await showTerminal(context.sessionId, terminal)
+    return
+  }
   // A page on this computer, such as a dev server's, opens in the preview pane.
   const local = /^https?:\/\//i.test(href) ? localUrl(href) : undefined
   if (local !== undefined && link?.value?.filePane === true && !event.metaKey) {

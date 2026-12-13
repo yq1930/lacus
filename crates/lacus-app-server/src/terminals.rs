@@ -2,13 +2,17 @@
 //! opens beside a Session, or a program such as a dev server that a login
 //! shell starts ([web workspace §4.4](../../../docs/design/web-workspace.md#44-terminals)).
 //! The process owns them, so they outlive page reloads and a Session's idle
-//! unload; unloading the plugin ends every one.
+//! unload; unloading the plugin ends every one. Each Session's `terminal`
+//! tool reads the Session's own ([`tool`]).
+mod text;
+mod tool;
+
 use crate::methods::ManagementMethods;
 use lacus_agent_capabilities::{
     host_platform::{HostPlatform, ProcessSpec, PtyProcessTree, PtySize},
     methods::{Interruption, MethodDecl, RpcError, params, reply},
 };
-use lacus_agent_runtime::Names;
+use lacus_agent_runtime::{Names, PartRegistry, PartScope};
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use serde::{Deserialize, Serialize};
@@ -123,24 +127,48 @@ struct Output {
     data: Vec<u8>,
     /// Offset of `data[0]` in everything the shell wrote.
     start: u64,
+    /// The terminal's size from each offset on, oldest first; the first also
+    /// holds before its offset. The `terminal` tool lays the output out by it.
+    sizes: Vec<(u64, PtySize)>,
     ended: bool,
     exit: Option<Option<u32>>,
 }
 
 impl Output {
+    /// The offset after everything the shell wrote so far.
+    fn end(&self) -> u64 {
+        self.start + self.data.len() as u64
+    }
+
     fn push(&mut self, bytes: &[u8]) {
         self.data.extend_from_slice(bytes);
         if self.data.len() > 2 * RETAINED {
             let dropped = self.data.len() - RETAINED;
             self.data.drain(..dropped);
             self.start += dropped as u64;
+            let from = self
+                .sizes
+                .iter()
+                .rposition(|(offset, _)| *offset <= self.start)
+                .unwrap_or(0);
+            self.sizes.drain(..from);
+        }
+    }
+
+    /// The terminal is `size` from now on.
+    fn resize(&mut self, size: PtySize) {
+        let at = self.end();
+        match self.sizes.last_mut() {
+            Some((_, last)) if (last.cols, last.rows) == (size.cols, size.rows) => {}
+            Some((offset, last)) if *offset == at => *last = size,
+            _ => self.sizes.push((at, size)),
         }
     }
 
     /// The text after `cursor`, the cursor after it, and whether output
     /// before it is no longer kept.
     fn after(&self, cursor: u64) -> (String, u64, bool) {
-        let end = self.start + self.data.len() as u64;
+        let end = self.end();
         let reset = cursor < self.start || cursor > end;
         let mut from = if reset { self.start } else { cursor };
         let mut bytes = &self.data[(from - self.start) as usize..];
@@ -192,6 +220,8 @@ struct Terminal {
     title: String,
     command: Option<Vec<String>>,
     order: u64,
+    /// When the operator last typed in it, by [`Terminals::typed`]; 0 before.
+    typed: AtomicU64,
     pty: tokio::sync::Mutex<PtyProcessTree>,
     input: mpsc::Sender<Vec<u8>>,
     output: Arc<Mutex<Output>>,
@@ -216,6 +246,8 @@ impl Terminal {
 struct Terminals {
     open: Mutex<HashMap<String, Arc<Terminal>>>,
     opened: AtomicU64,
+    /// Counts input, so the terminal typed in last can be told.
+    typed: AtomicU64,
     tasks: TaskTracker,
 }
 
@@ -317,9 +349,13 @@ impl Terminals {
             title,
             command: request.command,
             order: self.opened.fetch_add(1, Ordering::Relaxed),
+            typed: AtomicU64::new(0),
             pty: tokio::sync::Mutex::new(pty),
             input,
-            output: Arc::default(),
+            output: Arc::new(Mutex::new(Output {
+                sizes: vec![(0, size)],
+                ..Output::default()
+            })),
             changed: Arc::new(watch::Sender::new(())),
             closed: CancellationToken::new(),
         });
@@ -333,14 +369,23 @@ impl Terminals {
         reply(json!({"terminalId": id, "cwd": terminal.cwd, "title": terminal.title}))
     }
 
-    fn list(&self, owner: &str) -> Result<Value, RpcError> {
-        let open = self.open.lock().unwrap();
-        let mut owned: Vec<_> = open
+    /// The terminals `owner` opened, with their ids, in opening order.
+    fn owned(&self, owner: &str) -> Vec<(String, Arc<Terminal>)> {
+        let mut owned: Vec<_> = self
+            .open
+            .lock()
+            .unwrap()
             .iter()
             .filter(|(_, terminal)| terminal.owner == owner)
+            .map(|(id, terminal)| (id.clone(), terminal.clone()))
             .collect();
         owned.sort_by_key(|(_, terminal)| terminal.order);
-        let terminals: Vec<_> = owned
+        owned
+    }
+
+    fn list(&self, owner: &str) -> Result<Value, RpcError> {
+        let terminals: Vec<_> = self
+            .owned(owner)
             .into_iter()
             .map(|(id, terminal)| {
                 let mut listed = json!({
@@ -393,10 +438,15 @@ impl Terminals {
     }
 
     fn write(&self, request: WriteRequest) -> Result<Value, RpcError> {
-        self.get(&request.terminal_id)?
+        let terminal = self.get(&request.terminal_id)?;
+        terminal
             .input
             .send(request.data.into_bytes())
             .map_err(|_| failed("The terminal no longer takes input"))?;
+        terminal.typed.store(
+            self.typed.fetch_add(1, Ordering::Relaxed) + 1,
+            Ordering::Relaxed,
+        );
         reply(json!({}))
     }
 
@@ -404,6 +454,7 @@ impl Terminals {
         let size = size(request.cols, request.rows)?;
         let terminal = self.get(&request.terminal_id)?;
         terminal.pty.lock().await.resize(size).map_err(failed)?;
+        terminal.output.lock().unwrap().resize(size);
         reply(json!({}))
     }
 
@@ -549,6 +600,7 @@ fn terminal_env(env: &[(OsString, OsString)]) -> Vec<(OsString, OsString)> {
 pub(crate) struct TerminalsPlugin {
     platform: Key<HostPlatform>,
     methods: Key<ManagementMethods>,
+    parts: Key<PartRegistry>,
 }
 
 impl TerminalsPlugin {
@@ -556,6 +608,7 @@ impl TerminalsPlugin {
         Ok(Self {
             platform: names.key()?,
             methods: names.key()?,
+            parts: names.key()?,
         })
     }
 }
@@ -566,18 +619,30 @@ impl DynPlugin for TerminalsPlugin {
     }
 
     fn injects(&self) -> Vec<TypeKey> {
-        vec![self.platform.erase(), self.methods.erase()]
+        vec![
+            self.platform.erase(),
+            self.methods.erase(),
+            self.parts.erase(),
+        ]
     }
 
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let platform = ctx.require_at(&self.platform)?;
             let methods = ctx.require_at(&self.methods)?;
+            let parts = ctx.require_at(&self.parts)?;
             let terminals = Arc::new(Terminals::default());
             let owner = terminals.clone();
             ctx.effect(move || async move {
                 owner.close_all().await;
                 Ok(())
+            })?;
+            let read = terminals.clone();
+            PartRegistry::register(&parts, ctx, PartScope::Session, tool::PART, move |mount| {
+                Ok(Some(Box::new(tool::TerminalSessionPlugin::new(
+                    mount.names,
+                    read.clone(),
+                )?)))
             })?;
             methods.register(
                 ctx,

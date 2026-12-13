@@ -22,6 +22,11 @@ export function markdownLinkPath(href: string): string | undefined {
   return decodePath(href.split(/[?#]/)[0] ?? href)
 }
 
+/** The terminal a `#terminal/ID` link names: the model points the user at one of the Session's terminals. */
+export function markdownLinkTerminal(href: string): string | undefined {
+  return /^#terminal\/([A-Za-z0-9-]+)$/.exec(href)?.[1]
+}
+
 /** The lines a link's `#L12` or `#L12-L20` fragment names. */
 export function markdownLinkLines(href: string): { line: number; endLine?: number } | undefined {
   const match = /#L(\d+)(?:-L?(\d+))?$/.exec(href)

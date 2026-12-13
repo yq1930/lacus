@@ -11,7 +11,7 @@ import type { TranscriptView } from "../../../stores/preferences"
 import { resolveToolDisplay } from "./tool-display"
 
 /** What a work group's summary counts a tool call as. */
-export type ToolCategory = "read" | "edit" | "command" | "search" | "web_search" | "web_fetch" | "delegate" | "question" | "unknown"
+export type ToolCategory = "read" | "edit" | "command" | "search" | "web_search" | "web_fetch" | "terminal" | "delegate" | "question" | "unknown"
 
 export type WorkItem =
   /** `startedAt` is when the request began; `durationMs` is how long the written thought took from it. */
@@ -78,6 +78,7 @@ export function groupRows(rows: readonly TimelineRow[], view: TranscriptView = "
 }
 
 const PREVIEW_CHARS = 160
+const TERMINAL_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
 /** The end of a thought under way, as one line: what a folded row shows of it. */
 export function thinkingPreview(content: string): string {
@@ -116,7 +117,7 @@ function toolCategory(name: string, input: Record<string, unknown>): ToolCategor
     case "file": return labelKey === "tool.read" ? "read" : "edit"
     case "web": return labelKey === "tool.webSearch" ? "web_search" : "web_fetch"
     case "question": return "question"
-    case "generic": return "unknown"
+    case "generic": return labelKey === "tool.terminalRead" || labelKey === "tool.terminalList" ? "terminal" : "unknown"
   }
 }
 
@@ -126,6 +127,11 @@ function toolPrimary(category: ToolCategory, input: Record<string, unknown>): st
   if (category === "question") {
     const first = Array.isArray(input.questions) ? input.questions[0] as Record<string, unknown> | undefined : undefined
     return typeof first?.question === "string" && first.question.trim() !== "" ? clip(first.question.trim()) : undefined
+  }
+  // A terminal named by its title reads as that title; an id says nothing to the reader.
+  if (category === "terminal") {
+    const named = typeof input.terminal === "string" ? input.terminal.trim() : ""
+    return named === "" || TERMINAL_ID.test(named) ? undefined : clip(named)
   }
   const keys = category === "command" ? ["command"]
     : category === "web_search" ? ["query"]

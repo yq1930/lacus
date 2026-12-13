@@ -1824,6 +1824,11 @@
             "status": "Ready"
           },
           {
+            "service": "lacus_agent_runtime::parts::PartRegistry",
+            "scope": null,
+            "status": "Ready"
+          },
+          {
             "service": "lacus_app_server::methods::ManagementMethods",
             "scope": null,
             "status": "Ready"
@@ -1837,6 +1842,12 @@
             "generation": 1
           },
           {
+            "service": "lacus_agent_runtime::parts::PartRegistry",
+            "scope": null,
+            "provider": 50,
+            "generation": 1
+          },
+          {
             "service": "lacus_app_server::methods::ManagementMethods",
             "scope": null,
             "provider": 8,
@@ -1847,6 +1858,12 @@
           {
             "service": "lacus_agent_capabilities::host_platform::HostPlatform",
             "provider": 29,
+            "declared": true,
+            "external": true
+          },
+          {
+            "service": "lacus_agent_runtime::parts::PartRegistry",
+            "provider": 50,
             "declared": true,
             "external": true
           },
