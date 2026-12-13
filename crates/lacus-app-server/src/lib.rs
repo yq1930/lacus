@@ -44,6 +44,7 @@ pub mod plugin_manager;
 pub mod prompt_suggestion_settings;
 pub mod protocol;
 pub mod provider;
+mod reply_language;
 pub mod runtime_manager;
 mod scratch;
 pub mod secret_mask;
@@ -849,6 +850,9 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
         })?);
         rows.push(register_part(&mut builtins, builder.catalog(), |names| {
             Ok(Box::new(widgets::WidgetsPlugin::new(names)?))
+        })?);
+        rows.push(register_part(&mut builtins, builder.catalog(), |names| {
+            Ok(Box::new(reply_language::ReplyLanguagePlugin::new(names)?))
         })?);
         let git_home = config.product_home.clone();
         rows.push(register_part(

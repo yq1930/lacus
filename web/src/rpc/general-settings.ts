@@ -330,6 +330,14 @@ export function readAuxiliaryModelSettings(value: unknown): AuxiliaryModelSettin
   return { revision: string(source.revision), model: { providerId: string(id.providerId), modelId: string(id.modelId) } }
 }
 
+/** The `reply-language` source: the interface locale code replies are written in; empty leaves it to the user's messages. */
+export type ReplyLanguageSettings = { revision: string; language: string }
+export function readReplyLanguageSettings(value: unknown): ReplyLanguageSettings {
+  const source = object(value)
+  const language = object(source.document).language
+  return { revision: string(source.revision), language: language === undefined || language === null ? "" : string(language) }
+}
+
 export type ComputerApp = { bundleId: string; name: string }
 export type ComputerSettings = { revision: string; document: Record<string, unknown>; enabled: boolean; apps: ComputerApp[] }
 export function readComputerSettings(value: unknown): ComputerSettings {

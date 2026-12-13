@@ -539,7 +539,7 @@ optional account feature must not prevent identity or usage from loading.
 | Other settings category | Required legacy functionality |
 | --- | --- |
 | Appearance | Language, system/light/dark theme and text size, applied immediately |
-| Agent defaults | Persisted model and supported execution defaults; no accidental mutation of an active Session |
+| Agent defaults | Persisted model and supported execution defaults; no accidental mutation of an active Session. The reply language, the `reply-language` source through `settings.view` and `settings.edit`: "Same as my messages" or one of the interface locales, named in itself, for the Sessions started afterwards ([PromptSources §3](plugins/PromptSources.md#3-the-agent-prompt-language-state-source)) |
 | Modality | Operation defaults for image generation, editing, enhancement and understanding from `modality.capabilities`, written with `modality.configure` and its snapshot revision; understanding's Session consumer is a requirement on Agent/Prompt |
 | MCP | List, add/edit transports, enable/disable, test, authentication/sign-out, confirmed removal and user↔project scope migration; secret fields stay omitted from edits and a move never writes them into `.mcp.json` |
 | Plugins | List, enable/disable, installation/update/removal and the owner's typed settings surfaces |

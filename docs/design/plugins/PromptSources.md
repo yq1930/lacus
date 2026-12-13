@@ -16,7 +16,7 @@ Each source is one name with an owner, a delivery and a class ([model-facing pro
 | `lacus/instructions/user` | Context (`<lacus-rule>`) | 110 | The user | Content |
 | `lacus/environment/context` | State (`<lacus-state>`) | 200 | PromptSources | Facts, plus two guidance texts (§1.2) |
 | `lacus/environment/date` | State (`<lacus-state>`) | 210 | PromptSources | Fact |
-| `lacus/language` | State (`<lacus-state>`) | 220 | PromptSources | Fact (designed, §3) |
+| `lacus/language` | State (`<lacus-state>`) | 220 | The App Server's ReplyLanguage part (§3) | Fact |
 
 ### 1.1 Policy
 
@@ -55,14 +55,14 @@ The source names the language the model writes to the operator in ([model-facing
 **The block.** Source `lacus/language`, delivery State, order 220, so it follows the environment and the date. Its body is one sentence, the language named in English:
 
 ```text
-<lacus-state source="lacus/language">The operator set this session's reply language to Simplified Chinese.</lacus-state>
+<lacus-state source="lacus/language">The operator set this session's reply language to Simplified Chinese, whatever language their messages, the files or the tool results are in.</lacus-state>
 ```
 
 The body states the setting itself, and asks for nothing: a state block is read as the situation, never as an instruction, and it names the language the model writes to the operator in ([model-facing prompts §7](../model-prompts.md#7-language)). The language names are the ones the operator selects — English, Simplified Chinese, Traditional Chinese, Japanese, Korean, Bahasa Indonesia, German, French, Spanish, Portuguese (Brazil), Portuguese (Portugal). The sentence's wording is policy: it is judged against the current text when the source is built ([model-facing prompts §8](../model-prompts.md#8-judging-a-change)), and this design does not build it.
 
 **No selection, no block.** When the operator has chosen no language — the system default — the source produces no entry and the base sentence's rule stands.
 
-**The value's carrier is missing.** The operator selects the language with `/language`, which saves the interface locale in the product's settings file; that file is the client's, the daemon and its capabilities do not read it, and `SessionConfig` has no language field. Nothing therefore tells a Session which language its operator selected, and this issue adds no configuration (#548's "Not changed"). What is missing is one host fact: the operator's language for the Session, from the client that owns the setting. Until it exists, the source is designed and produces no entry; a run of `/language` keeps the base rule standing as it does today.
+**The carrier.** The App Server carries the choice in its `reply-language` Settings source (`reply-language.json`, user scope): `{"language": code}`, the code one of the interface locales' (`en`, `zh-CN`, `ja`, `ko`, `zh-Hant`, `id`, `de`, `fr`, `es`, `pt-BR`, `pt-PT`), absent or `null` for no choice. The Web workspace's Agent defaults set it; the CLI's `/language` still saves only the interface locale, in the client's own file. The App Server's `ReplyLanguage` Session part ([reply_language.rs](../../../crates/lacus-app-server/src/reply_language.rs)) registers `lacus/language` with PromptRegistry and reads the source on each load. A member's Session has no such source: a member writes to the agent that assigned it, not to the operator. The source is not one PromptSourcesBranch checks, so Prompt adopts the entry when a branch opens and a change reaches the Sessions started after it.
 
 ## 4. Dependencies
 
@@ -74,7 +74,7 @@ The body states the setting itself, and asks for nothing: a state block is read 
 
 ## 5. Cross-module requirements
 
-1. **The operator's language for the Session** (§3): one host fact, from the client that owns the `/language` setting, carried without a new configuration file. The owner decides its form; this design states the need and the block it fills.
+1. **The operator's language for the Session** (§3): met by the App Server's `reply-language` Settings source and its `ReplyLanguage` part, which fills the block.
 2. **The plugin bridge** ([Prompt §6.1](Prompt.md#61-the-plugin-bridge)): no further requirement reaches PromptSources; the markers its sources feed are Prompt's, and Prompt's page raises what they need.
 
 ## 6. Rule check
@@ -86,9 +86,9 @@ The body states the setting itself, and asks for nothing: a state block is read 
 | §4 rule 1 Apply registers, cleanup releases | The sources register from `apply` and end with the part's generation |
 | §4 rule 6 Context from consumed events | Sources keep reaching the model through adoption and Append inputs; this design adds no path |
 | §4 rule 7 Public events and services | No new service: the language source is one more name in an existing set |
-| §4 rule 8 Infrastructure unchanged | None is changed. The language fact is raised, not built |
+| §4 rule 8 Infrastructure unchanged | None is changed. The language fact is a Settings source of the App Server's, read through the existing Settings and prompt-source mechanisms |
 | ADR 002 D1 Scope | The sources live in the Session, where their state lives |
-| D4 Configuration | No configuration file is added; the policy members are the plugin's factory configuration, as the summary strategy's system prompt is |
+| D4 Configuration | PromptSources adds no configuration file; the policy members are the plugin's factory configuration, as the summary strategy's system prompt is. The reply language is the App Server's `reply-language` Settings source |
 | D5 Language-neutral contracts | The language source is a state block, data on an existing channel |
 | ADR 008 D2 No delivery status | The document states the design only |
 | ADR 008 D3 Own scope only | The guide's route and the frame stay on [Prompt](Prompt.md)'s page |
@@ -120,4 +120,4 @@ impl PromptSourcesPlugin {
 }
 ```
 
-The language source's binding is one more arm of the source loader: name `lacus/language`, delivery `State`, order 220, body from the operator's setting when one is carried and no entry when none is.
+The language source is bound outside this plugin, by the App Server's `ReplyLanguage` part: name `lacus/language`, delivery `State`, order 220, the body from the `reply-language` setting when one is chosen and no entry when none is.

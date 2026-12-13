@@ -16,7 +16,7 @@ PromptSources 提供 Session 的具名提示词来源和 Session 的提示词注
 | `lacus/instructions/user` | Context（`<lacus-rule>`） | 110 | 用户 | 内容 |
 | `lacus/environment/context` | State（`<lacus-state>`） | 200 | PromptSources | 事实，另有两段指引（§1.2） |
 | `lacus/environment/date` | State（`<lacus-state>`） | 210 | PromptSources | 事实 |
-| `lacus/language` | State（`<lacus-state>`） | 220 | PromptSources | 事实（已设计，§3） |
+| `lacus/language` | State（`<lacus-state>`） | 220 | App Server 的 ReplyLanguage 部分（§3） | 事实 |
 
 ### 1.1 策略
 
@@ -55,14 +55,14 @@ shell 指引也是策略。它是环境来源为操作者的 shell 携带的那�
 **块。** 来源 `lacus/language`，投递 State，顺序 220，排在环境与日期之后。正文是一句话，语言用英文名：
 
 ```text
-<lacus-state source="lacus/language">The operator set this session's reply language to Simplified Chinese.</lacus-state>
+<lacus-state source="lacus/language">The operator set this session's reply language to Simplified Chinese, whatever language their messages, the files or the tool results are in.</lacus-state>
 ```
 
 正文陈述这项设置本身，不要求任何事：状态块总是被读成情况而不是指令，它指明的是模型对操作者书写所用的语言（[面向模型的提示词 §7](../model-prompts.md#7-语言)）。语言名就是操作者所选的那些——English、简体中文、繁體中文、日本語、한국어、Bahasa Indonesia、Deutsch、Français、Español、Português (Brasil)、Português (Portugal)。这句话的措辞是策略：在来源被构建时按当前文字判定（[面向模型的提示词 §8](../model-prompts.md#8-一次改动怎样判定)），本文不构建它。
 
 **没有选择就没有块。** 操作者没有选过语言时——跟随系统默认——来源不产生条目，base 那句话的规则成立。
 
-**值的载体缺失。** 操作者用 `/language` 选择语言，它把界面语言保存在产品的设置文件里；那份文件属于客户端，daemon 和它的能力都不读它，`SessionConfig` 也没有语言字段。因此没有任何东西告诉一个 Session，它的操作者选了哪种语言，而本 issue 不增加配置（#548 的"不改变"）。缺的是一个宿主事实：这个 Session 的操作者语言，来自拥有该设置的客户端。在它出现之前，来源已完成设计但不产生条目；`/language` 的选择沿用 base 规则，和今天一样。
+**载体。** App Server 用自己的 `reply-language` 设置来源（`reply-language.json`，用户作用域）保存这项选择：`{"language": 代码}`，代码取界面语言之一（`en`、`zh-CN`、`ja`、`ko`、`zh-Hant`、`id`、`de`、`fr`、`es`、`pt-BR`、`pt-PT`），没有或为 `null` 表示没选。网页工作区的 Agent 默认设置写它；CLI 的 `/language` 仍只把界面语言存进客户端自己的文件。App Server 的 `ReplyLanguage` Session 部分（[reply_language.rs](../../../../crates/lacus-app-server/src/reply_language.rs)）向 PromptRegistry 注册 `lacus/language`，每次加载时读这个来源。成员的 Session 没有这个来源：成员写给派它的 agent，而不是操作者。它不在 PromptSourcesBranch 核对的来源里，所以 Prompt 在分支打开时采纳这个条目，改动作用于之后开始的 Session。
 
 ## 4. 依赖
 
@@ -74,7 +74,7 @@ shell 指引也是策略。它是环境来源为操作者的 shell 携带的那�
 
 ## 5. 跨模块需求
 
-1. **这个 Session 的操作者语言**（§3）：一个宿主事实，来自拥有 `/language` 设置的客户端，不经新的配置文件传递。形式由它的所有者决定；本文陈述需求，以及它填充的那个块。
+1. **这个 Session 的操作者语言**（§3）：由 App Server 的 `reply-language` 设置来源和它的 `ReplyLanguage` 部分满足，由后者填充这个块。
 2. **插件桥接**（[Prompt §6.1](Prompt.md#61-插件桥接)）：没有再向 PromptSources 提出的需求；它的来源投递的标记是 Prompt 的，由 Prompt 的页面提出它们所需的东西。
 
 ## 6. 规则检查
@@ -86,9 +86,9 @@ shell 指引也是策略。它是环境来源为操作者的 shell 携带的那�
 | §4 规则 1 `apply` 取得资源、清理释放 | 来源在 `apply` 里登记，随该部件的那一代结束 |
 | §4 规则 6 上下文来自被消费的事件 | 来源仍经采用与 Append 输入到达模型；本文不增加路径 |
 | §4 规则 7 公开事件与服务 | 没有新服务：语言来源是既有集合里多加一个名字 |
-| §4 规则 8 基础设施不变 | 没有改变。语言这个事实是提出的，不是在这里实现的 |
+| §4 规则 8 基础设施不变 | 没有改变。语言这个事实是 App Server 的一个设置来源，经现有的设置与提示词来源机制读取 |
 | ADR 002 D1 作用域 | 来源活在 Session，也就是它们状态所在之处 |
-| D4 配置 | 不加配置文件；策略成员是插件的出厂配置，正如摘要策略的 system prompt 那样 |
+| D4 配置 | PromptSources 不加配置文件；策略成员是插件的出厂配置，正如摘要策略的 system prompt 那样。回复语言是 App Server 的 `reply-language` 设置来源 |
 | D5 语言中立的契约 | 语言来源是既有通道上的数据块 |
 | ADR 008 D2 不写交付状态 | 本文只陈述设计 |
 | ADR 008 D3 只管自己的范围 | 指南的路由与框架留在 [Prompt](Prompt.md) 的页面上 |
@@ -119,4 +119,4 @@ impl PromptSourcesPlugin {
 }
 ```
 
-语言来源的绑定是来源加载器里多出来的一个分支：名字 `lacus/language`、投递 `State`、顺序 220，有操作者设置时给出正文，没有时不产生条目。
+语言来源在本插件之外绑定，由 App Server 的 `ReplyLanguage` 部分完成：名字 `lacus/language`、投递 `State`、顺序 220，选了语言时正文来自 `reply-language` 设置，没选时不产生条目。

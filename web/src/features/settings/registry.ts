@@ -29,7 +29,7 @@ export const SETTINGS_PAGES: readonly SettingsPage[] = [
   { id: "appearance", group: "groupApp", icon: Palette, offline: true, keywords: ["theme dark light font size language transcript", "主题 深色 浅色 字号 语言 对话视图"] },
   { id: "general", group: "groupApp", icon: Cog, offline: true, keywords: ["keep awake sleep archive pull request suggestion shortcut", "休眠 归档 PR 建议 快捷键"] },
   { id: "notifications", group: "groupApp", icon: Bell, keywords: ["notifications push WeCom Feishu Lark DingTalk webhook bot", "通知 推送 企业微信 飞书 钉钉 群机器人 Webhook"] },
-  { id: "agent", group: "groupAgent", icon: Settings2, keywords: ["default model subagent member auxiliary title", "默认模型 子代理 成员 辅助模型 标题"] },
+  { id: "agent", group: "groupAgent", icon: Settings2, keywords: ["default model reply language subagent member auxiliary title", "默认模型 回复语言 中文 英文 子代理 成员 辅助模型 标题"] },
   { id: "providers", group: "groupAgent", icon: Brain, offline: true, keywords: ["model API key endpoint OpenAI Anthropic", "模型 密钥 接口"] },
   { id: "modality", group: "groupAgent", icon: SlidersHorizontal, keywords: ["image audio vision speech", "图片 语音 视觉"] },
   { id: "memory", group: "groupAgent", icon: BookMarked, keywords: ["memory remember sessions preferences", "记忆 记住 跨会话 偏好"] },

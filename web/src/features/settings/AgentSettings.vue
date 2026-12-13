@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from "vue"
 import { useSettingsText } from "../../i18n/settings-general"
-import { readAuxiliaryModelSettings, readDefaultSelection, readExecShell, readModelPolicy, readRevision, readSelectedModel, type AuxiliaryModelSettings, type DefaultSelection, type ExecShellView, type ModelPolicyView } from "../../rpc/general-settings"
+import { readAuxiliaryModelSettings, readDefaultSelection, readExecShell, readModelPolicy, readReplyLanguageSettings, readRevision, readSelectedModel, type AuxiliaryModelSettings, type DefaultSelection, type ExecShellView, type ModelPolicyView, type ReplyLanguageSettings } from "../../rpc/general-settings"
 import { useConnectionStore } from "../../stores/connection"
 import { useModelsStore } from "../../stores/models"
 import GeneralSettingsStatus from "./GeneralSettingsStatus.vue"
@@ -17,6 +17,10 @@ const shell = ref<ExecShellView>()
 const shellPath = ref("")
 const auxiliary = ref<AuxiliaryModelSettings>()
 const auxiliaryModel = ref("")
+const reply = ref<ReplyLanguageSettings>()
+const replyLanguage = ref("")
+/** The languages replies can be set to, by interface locale code and in the interface's picker order, each named in itself. */
+const REPLY_LANGUAGES = [["en", "English"], ["zh-CN", "简体中文"], ["ja", "日本語"], ["ko", "한국어"], ["zh-Hant", "繁體中文"], ["id", "Bahasa Indonesia"], ["de", "Deutsch"], ["fr", "Français"], ["es", "Español"], ["pt-BR", "Português (Brasil)"], ["pt-PT", "Português (Portugal)"]] as const
 const loaded = ref(false)
 const cwd = ref("")
 const loadedCwd = ref("")
@@ -34,6 +38,7 @@ function reset(): void {
   selected.value = current.value
   memberModel.value = currentPolicy.value
   auxiliaryModel.value = currentAuxiliary.value
+  replyLanguage.value = reply.value?.language ?? ""
   shellPath.value = shell.value?.executablePath ?? ""
 }
 async function load(): Promise<void> {
@@ -43,11 +48,12 @@ async function load(): Promise<void> {
   try {
     if (!connection.supports("provider.selection")) throw new Error(s('Default model selection is not available on this server.', '此服务器不支持默认模型选择。'))
     const path = cwd.value.trim()
-    const [next, nextPolicy, nextShell, nextAuxiliary] = await Promise.all([connection.client.call("provider.selection", path ? { cwd: path } : {}, readDefaultSelection), connection.supports("collaboration.model_policy") ? connection.client.call("collaboration.model_policy", {}, readModelPolicy) : undefined, connection.supports("host.exec_shell.get") ? connection.client.call("host.exec_shell.get", {}, readExecShell) : undefined, connection.supports("settings.view") ? connection.client.call("settings.view", { source: "auxiliary-model", scope: "user" }, readAuxiliaryModelSettings).catch(() => undefined) : undefined, models.load()])
+    const [next, nextPolicy, nextShell, nextAuxiliary, nextReply] = await Promise.all([connection.client.call("provider.selection", path ? { cwd: path } : {}, readDefaultSelection), connection.supports("collaboration.model_policy") ? connection.client.call("collaboration.model_policy", {}, readModelPolicy) : undefined, connection.supports("host.exec_shell.get") ? connection.client.call("host.exec_shell.get", {}, readExecShell) : undefined, connection.supports("settings.view") ? connection.client.call("settings.view", { source: "auxiliary-model", scope: "user" }, readAuxiliaryModelSettings).catch(() => undefined) : undefined, connection.supports("settings.view") ? connection.client.call("settings.view", { source: "reply-language", scope: "user" }, readReplyLanguageSettings).catch(() => undefined) : undefined, models.load()])
     snapshot.value = next
     policy.value = nextPolicy
     shell.value = nextShell
     auxiliary.value = nextAuxiliary
+    reply.value = nextReply
     loadedCwd.value = path
     reset()
     loaded.value = true
@@ -78,6 +84,9 @@ async function apply(): Promise<void> {
       const document = fixed ? { model: { providerId: fixed.providerId, modelId: fixed.modelId } } : {}
       auxiliary.value = await connection.client.call("settings.edit", { source: "auxiliary-model", scope: "user", expectedRevision: auxiliary.value.revision, document, clear: [] }, readAuxiliaryModelSettings)
     }
+    if (reply.value && replyLanguage.value !== reply.value.language) {
+      reply.value = await connection.client.call("settings.edit", { source: "reply-language", scope: "user", expectedRevision: reply.value.revision, document: replyLanguage.value ? { language: replyLanguage.value } : {}, clear: [] }, readReplyLanguageSettings)
+    }
     if (shell.value && shellPath.value !== (shell.value.executablePath ?? "")) {
       shell.value = await connection.client.call("host.exec_shell.update", { expectedRevision: shell.value.revision, ...(shellPath.value ? { executablePath: shellPath.value } : {}) }, readExecShell)
     }
@@ -100,7 +109,7 @@ onMounted(load)
   <article class="settings-page">
     <header>
       <h2 data-route-heading tabindex="-1">{{ s('Agent defaults', 'Agent 默认设置') }}</h2>
-      <p>{{ s('Choose the default model for new sessions. Changes apply immediately.', '为新会话选择默认模型。更改立即生效。') }}</p>
+      <p>{{ s('Choose the default model and reply language for new sessions. Changes apply immediately.', '为新会话选择默认模型和回复语言。更改立即生效。') }}</p>
     </header>
     <form class="settings-panel settings-scope" @submit.prevent="load">
       <label>
@@ -122,6 +131,16 @@ onMounted(load)
           <option value="" disabled>{{ s('Automatic fallback', '自动回退') }}</option>
           <option v-if="current && !options.some((option) => option.key === current)" :value="current" disabled>{{ snapshot?.providerId }} / {{ snapshot?.modelId }} ({{ s('unavailable', '不可用') }})</option>
           <option v-for="option in options" :key="option.key" :value="option.key">{{ option.label }}</option>
+        </select>
+      </section>
+      <section v-if="reply" class="settings-control-line" aria-labelledby="agent-reply-language">
+        <div class="settings-control-label">
+          <h3 id="agent-reply-language">{{ s('Reply language', '回复语言') }}</h3>
+          <p id="agent-reply-note">{{ s('Applies globally to sessions started afterwards, whatever language your messages, files or command output are in.', '全局应用于之后新开的会话，不管消息、文件或命令输出是什么语言。') }}</p>
+        </div>
+        <select v-model="replyLanguage" class="ui-field" data-size="md" aria-labelledby="agent-reply-language" aria-describedby="agent-reply-note" :disabled="busy || !connection.supports('settings.edit')" @change="apply">
+          <option value="">{{ s('Same as my messages', '跟随我的消息') }}</option>
+          <option v-for="[code, name] in REPLY_LANGUAGES" :key="code" :value="code">{{ name }}</option>
         </select>
       </section>
       <section v-if="policy" class="settings-control-line" aria-labelledby="agent-subagent-policy">

@@ -2956,6 +2956,17 @@
       ]
     },
     {
+      "id": "lacus_app_server::reply_language",
+      "crate": "lacus_app_server",
+      "parent": "lacus_app_server",
+      "file": "crates/lacus-app-server/src/reply_language.rs",
+      "unexpandedMacros": [
+        "format",
+        "json",
+        "vec"
+      ]
+    },
+    {
       "id": "lacus_app_server::runtime_manager",
       "crate": "lacus_app_server",
       "parent": "lacus_app_server",
@@ -3432,6 +3443,8 @@
       "file": "crates/lacus-app-server/src/widgets.rs",
       "unexpandedMacros": [
         "format",
+        "json",
+        "matches",
         "vec"
       ]
     },
@@ -13078,7 +13091,8 @@
         "use session::SessionSkills",
         "use session::SkillsBranch",
         "use session::SkillsBranchPlugin",
-        "use session::SkillsPlugin"
+        "use session::SkillsPlugin",
+        "use session::operator_words"
       ]
     },
     {
@@ -18948,6 +18962,14 @@
     },
     {
       "from": "lacus_app_server",
+      "to": "lacus_app_server::reply_language",
+      "references": [
+        "mod reply_language",
+        "path reply_language::ReplyLanguagePlugin::new"
+      ]
+    },
+    {
+      "from": "lacus_app_server",
       "to": "lacus_app_server::runtime_manager",
       "references": [
         "mod runtime_manager",
@@ -22243,6 +22265,13 @@
     },
     {
       "from": "lacus_app_server::connection::tree",
+      "to": "lacus_agent_capabilities::skills::session",
+      "references": [
+        "path lacus_agent_capabilities::skills::operator_words"
+      ]
+    },
+    {
+      "from": "lacus_app_server::connection::tree",
       "to": "lacus_agent_capabilities::timeline_tree",
       "references": [
         "path TreeCommands",
@@ -22291,8 +22320,7 @@
       "from": "lacus_app_server::connection::tree",
       "to": "lacus_agent_types::content",
       "references": [
-        "path lacus_agent_types::ContentBlock",
-        "path lacus_agent_types::ContentBlock::Text"
+        "path lacus_agent_types::ContentBlock"
       ]
     },
     {
@@ -22304,6 +22332,7 @@
         "path EventKind::InputConsumed",
         "path EventKind::InputDeleted",
         "path EventKind::InputMessage",
+        "path EventKind::ToolUse",
         "path InputMessageData",
         "path InputMessageData::default",
         "path InputMode::Queue",
@@ -22363,6 +22392,7 @@
       "from": "lacus_app_server::connection::tree",
       "to": "lacus_app_server::tree_protocol",
       "references": [
+        "path wire::ChapterMark",
         "path wire::CreateResult",
         "path wire::HistoryResult",
         "path wire::ProductEvent",
@@ -22370,6 +22400,14 @@
         "path wire::Prompt",
         "path wire::PromptsResult",
         "use crate::tree_protocol"
+      ]
+    },
+    {
+      "from": "lacus_app_server::connection::tree",
+      "to": "lacus_app_server::widgets",
+      "references": [
+        "path crate::widgets::CHAPTER_TOOL",
+        "path crate::widgets::chapter"
       ]
     },
     {
@@ -27351,6 +27389,105 @@
       ]
     },
     {
+      "from": "lacus_app_server::reply_language",
+      "to": "lacus_agent_capabilities::context_block",
+      "references": [
+        "path context_block::text",
+        "use lacus_agent_capabilities::context_block"
+      ]
+    },
+    {
+      "from": "lacus_app_server::reply_language",
+      "to": "lacus_agent_capabilities::host",
+      "references": [
+        "path HostError::Cancelled",
+        "path HostFuture",
+        "path LoadPrompt",
+        "use lacus_agent_capabilities::host::HostError",
+        "use lacus_agent_capabilities::host::HostFuture",
+        "use lacus_agent_capabilities::host::LoadPrompt"
+      ]
+    },
+    {
+      "from": "lacus_app_server::reply_language",
+      "to": "lacus_agent_capabilities::prompt_registry",
+      "references": [
+        "path PromptRegistry",
+        "use lacus_agent_capabilities::prompt_registry::PromptRegistry"
+      ]
+    },
+    {
+      "from": "lacus_app_server::reply_language",
+      "to": "lacus_agent_capabilities::settings",
+      "references": [
+        "path SettingsScope::User",
+        "use crate::settings::SettingsScope"
+      ]
+    },
+    {
+      "from": "lacus_app_server::reply_language",
+      "to": "lacus_agent_runtime::config",
+      "references": [
+        "path CollaborationRole::Member",
+        "path SessionConfig",
+        "use lacus_agent_runtime::CollaborationRole",
+        "use lacus_agent_runtime::SessionConfig"
+      ]
+    },
+    {
+      "from": "lacus_app_server::reply_language",
+      "to": "lacus_agent_runtime::contracts",
+      "references": [
+        "path PromptSourceTarget",
+        "use lacus_agent_runtime::PromptSourceTarget"
+      ]
+    },
+    {
+      "from": "lacus_app_server::reply_language",
+      "to": "lacus_agent_runtime::names",
+      "references": [
+        "path Names",
+        "use lacus_agent_runtime::Names"
+      ]
+    },
+    {
+      "from": "lacus_app_server::reply_language",
+      "to": "lacus_agent_runtime::parts",
+      "references": [
+        "path PartRegistry",
+        "path PartRegistry::register",
+        "path PartScope::Session",
+        "use lacus_agent_runtime::PartRegistry",
+        "use lacus_agent_runtime::PartScope"
+      ]
+    },
+    {
+      "from": "lacus_app_server::reply_language",
+      "to": "lacus_agent_types::prompt",
+      "references": [
+        "path PromptDelivery::State",
+        "path PromptEntry",
+        "use lacus_agent_types::PromptDelivery",
+        "use lacus_agent_types::PromptEntry"
+      ]
+    },
+    {
+      "from": "lacus_app_server::reply_language",
+      "to": "lacus_app_server::settings",
+      "references": [
+        "path SettingsService",
+        "use crate::settings::SettingsService"
+      ]
+    },
+    {
+      "from": "lacus_app_server::reply_language",
+      "to": "lacus_app_server::settings::declared",
+      "references": [
+        "path SourceDeclaration",
+        "use crate::settings::SourceDeclaration"
+      ]
+    },
+    {
       "from": "lacus_app_server::runtime_manager",
       "to": "lacus_agent_capabilities::methods",
       "references": [
@@ -28324,6 +28461,13 @@
     },
     {
       "from": "lacus_app_server::storage::catalog",
+      "to": "lacus_agent_capabilities::skills::session",
+      "references": [
+        "path lacus_agent_capabilities::skills::operator_words"
+      ]
+    },
+    {
+      "from": "lacus_app_server::storage::catalog",
       "to": "lacus_agent_runtime::error",
       "references": [
         "path AgentError::Closed",
@@ -28331,14 +28475,6 @@
         "path Result",
         "use lacus_agent_runtime::AgentError",
         "use lacus_agent_runtime::Result"
-      ]
-    },
-    {
-      "from": "lacus_app_server::storage::catalog",
-      "to": "lacus_agent_types::content",
-      "references": [
-        "path ContentBlock::Text",
-        "use lacus_agent_types::ContentBlock"
       ]
     },
     {
@@ -29980,9 +30116,11 @@
         "path HostError::Cancelled",
         "path HostFuture",
         "path LoadPrompt",
+        "path ToolExecutionContext",
         "use lacus_agent_capabilities::host::HostError",
         "use lacus_agent_capabilities::host::HostFuture",
-        "use lacus_agent_capabilities::host::LoadPrompt"
+        "use lacus_agent_capabilities::host::LoadPrompt",
+        "use lacus_agent_capabilities::host::ToolExecutionContext"
       ]
     },
     {
@@ -29991,6 +30129,20 @@
       "references": [
         "path PromptRegistry",
         "use lacus_agent_capabilities::prompt_registry::PromptRegistry"
+      ]
+    },
+    {
+      "from": "lacus_app_server::widgets",
+      "to": "lacus_agent_capabilities::tool_registry",
+      "references": [
+        "path ToolContribution",
+        "path ToolHandler",
+        "path ToolRegistry",
+        "path definition",
+        "use lacus_agent_capabilities::tool_registry::ToolContribution",
+        "use lacus_agent_capabilities::tool_registry::ToolHandler",
+        "use lacus_agent_capabilities::tool_registry::ToolRegistry",
+        "use lacus_agent_capabilities::tool_registry::definition"
       ]
     },
     {
@@ -30038,6 +30190,22 @@
         "path PromptEntry",
         "use lacus_agent_types::PromptDelivery",
         "use lacus_agent_types::PromptEntry"
+      ]
+    },
+    {
+      "from": "lacus_app_server::widgets",
+      "to": "lacus_agent_types::tool",
+      "references": [
+        "path ToolCall",
+        "path ToolDefinition",
+        "path ToolResult",
+        "path ToolResult::error",
+        "path ToolResult::text",
+        "path ToolSource::Extension",
+        "use lacus_agent_types::ToolCall",
+        "use lacus_agent_types::ToolDefinition",
+        "use lacus_agent_types::ToolResult",
+        "use lacus_agent_types::ToolSource"
       ]
     },
     {
@@ -42521,6 +42689,14 @@
     },
     {
       "from": "lacus_session_title",
+      "to": "lacus_agent_capabilities::skills::session",
+      "references": [
+        "path operator_words",
+        "use lacus_agent_capabilities::skills::operator_words"
+      ]
+    },
+    {
+      "from": "lacus_session_title",
       "to": "lacus_agent_runtime::assembly",
       "references": [
         "path AgentBuilder",
@@ -42563,8 +42739,6 @@
       "from": "lacus_session_title",
       "to": "lacus_agent_types::content",
       "references": [
-        "path ContentBlock::Text",
-        "use lacus_agent_types::ContentBlock",
         "use lacus_agent_types::Message",
         "use lacus_agent_types::Role"
       ]

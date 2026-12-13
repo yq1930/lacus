@@ -334,6 +334,7 @@ pub const WEB_PROJECTED_SETTINGS_SOURCES: &[&str] = &[
     "memory",
     "notifications",
     "auxiliary-model",
+    "reply-language",
 ];
 
 pub const LOCAL_EXECUTION_METHODS: [&str; 10] = [
