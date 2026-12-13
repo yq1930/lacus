@@ -341,6 +341,7 @@ pub const WEB_PROJECTED_SETTINGS_SOURCES: &[&str] = &[
     "auxiliary-model",
     "reply-language",
     "output-style",
+    "output-styles",
     "agents",
 ];
 

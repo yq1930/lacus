@@ -119,13 +119,16 @@ async function save(): Promise<void> {
   const agent: DefinedAgent = { name, description: current.description.trim(), instructions: current.instructions.trim(), tools, model: fixed ? { providerId: fixed[0], modelId: fixed[1] } : undefined }
   const others = snapshot.value.agents.filter((existing) => existing.name !== editing.value)
   busy.value = true
+  let failed = false
   try {
     await write([...others, agent])
     finishEditing()
   } catch (cause) {
     dialogError.value = messageFrom(cause)
-    await load()
+    failed = true
   } finally { busy.value = false }
+  // Reads the agents again once the page is free, so a later save starts from what is stored.
+  if (failed) await load()
 }
 
 async function remove(name: string): Promise<void> {
@@ -134,13 +137,16 @@ async function remove(name: string): Promise<void> {
   const rest = snapshot.value.agents.filter((agent) => agent.name !== name)
   busy.value = true
   error.value = ""
+  let message = ""
   try {
     await write(rest)
     if (editing.value === name) finishEditing()
-  } catch (cause) {
-    error.value = messageFrom(cause)
-    await load()
-  } finally { busy.value = false }
+  } catch (cause) { message = messageFrom(cause) }
+  finally { busy.value = false }
+  if (!message) return
+  // The read clears the page's error, so the failure is said after it unless the read failed too.
+  await load()
+  if (!error.value) error.value = message
 }
 
 reloadSettingsOnReconnect(connection, load, dirty)

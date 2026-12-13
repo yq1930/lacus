@@ -338,12 +338,33 @@ export function readReplyLanguageSettings(value: unknown): ReplyLanguageSettings
   return { revision: string(source.revision), language: language === undefined || language === null ? "" : string(language) }
 }
 
-/** The output style new Sessions write in: "" for the default, else `explanatory` or `learning`. */
+/** The output style new Sessions write in: "" for the default, `explanatory` or `learning`, or one of the user's own as `custom:` and its name. */
 export type OutputStyleSettings = { revision: string; style: string }
 export function readOutputStyleSettings(value: unknown): OutputStyleSettings {
   const source = object(value)
   const style = object(source.document).style
   return { revision: string(source.revision), style: style === undefined || style === null ? "" : string(style) }
+}
+
+/** How the output style names one of the user's own: this, then its name. */
+export const OWN_STYLE_PREFIX = "custom:"
+/** An output style the user wrote: a line on what it does, shown when choosing, and the instructions the agent follows. */
+export type OwnOutputStyle = { name: string; description: string; instructions: string }
+export type OwnOutputStylesSettings = { revision: string; styles: OwnOutputStyle[] }
+export function readOwnOutputStylesSettings(value: unknown): OwnOutputStylesSettings {
+  const source = object(value)
+  const styles = object(object(source.document).styles ?? {})
+  return {
+    revision: string(source.revision),
+    styles: Object.entries(styles).map(([name, item]) => {
+      const style = object(item)
+      return { name, description: style.description === undefined || style.description === null ? "" : string(style.description), instructions: string(style.instructions) }
+    }).sort((left, right) => left.name.localeCompare(right.name)),
+  }
+}
+/** The stored document of the user's own styles: each by name, its description only when it has one. */
+export function ownOutputStylesDocument(styles: readonly OwnOutputStyle[]): Record<string, unknown> {
+  return { styles: Object.fromEntries(styles.map(({ name, description, instructions }) => [name, { ...(description ? { description } : {}), instructions }])) }
 }
 
 /** An agent the user defined for one kind of work: what it is for, its instructions, and the tools and model it is limited to, when it is. */

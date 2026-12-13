@@ -1,11 +1,13 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from "vue"
+import { RouterLink } from "vue-router"
 import { useSettingsText } from "../../i18n/settings-general"
-import { readAuxiliaryModelSettings, readDefaultSelection, readExecShell, readModelPolicy, readOutputStyleSettings, readReplyLanguageSettings, readRevision, readSelectedModel, type AuxiliaryModelSettings, type DefaultSelection, type ExecShellView, type ModelPolicyView, type OutputStyleSettings, type ReplyLanguageSettings } from "../../rpc/general-settings"
+import { OWN_STYLE_PREFIX, readAuxiliaryModelSettings, readDefaultSelection, readExecShell, readModelPolicy, readOutputStyleSettings, readOwnOutputStylesSettings, readReplyLanguageSettings, readRevision, readSelectedModel, type AuxiliaryModelSettings, type DefaultSelection, type ExecShellView, type ModelPolicyView, type OutputStyleSettings, type OwnOutputStyle, type ReplyLanguageSettings } from "../../rpc/general-settings"
 import { useConnectionStore } from "../../stores/connection"
 import { useModelsStore } from "../../stores/models"
 import GeneralSettingsStatus from "./GeneralSettingsStatus.vue"
 import { messageFrom, reloadSettingsOnReconnect } from "./context"
+import { builtInStyles } from "./output-styles"
 
 const s = useSettingsText()
 const connection = useConnectionStore()
@@ -23,14 +25,23 @@ const replyLanguage = ref("")
 const REPLY_LANGUAGES = [["en", "English"], ["zh-CN", "简体中文"], ["ja", "日本語"], ["ko", "한국어"], ["zh-Hant", "繁體中文"], ["id", "Bahasa Indonesia"], ["de", "Deutsch"], ["fr", "Français"], ["es", "Español"], ["pt-BR", "Português (Brasil)"], ["pt-PT", "Português (Portugal)"]] as const
 const style = ref<OutputStyleSettings>()
 const outputStyle = ref("")
-/** The output styles, as Claude Code's: what each one changes in how the agent writes to you. */
-const OUTPUT_STYLES = computed(() => [
-  { value: "", name: s('Default', '默认'), note: s('Gets the task done with short, direct replies.', '专注完成任务，回复简短直接。') },
-  { value: "explanatory", name: s('Explanatory', '讲解'), note: s('Also explains the patterns and trade-offs in your code, in tip callouts.', '边做边讲解代码里的模式和取舍，写在“提示”框里。') },
-  { value: "learning", name: s('Learning', '学习'), note: s('Explains as it goes and leaves small, instructive pieces of code for you to write, marked TODO(human).', '边做边讲解，并把值得动手的小段代码留给你写，标成 TODO(human)。') },
-])
+/** The built-in output styles, then the user's own from the Output styles page. */
+const ownStyles = ref<OwnOutputStyle[]>()
+const OUTPUT_STYLES = computed(() => builtInStyles(s))
+const ownStyleOptions = computed(() => (ownStyles.value ?? []).map((style) => ({ value: `${OWN_STYLE_PREFIX}${style.name}`, name: style.name, note: style.description })))
+/** The name of the user's own style the choice names but the list lacks, because it is gone or the list could not be read. */
+const unlistedStyle = computed(() => outputStyle.value.startsWith(OWN_STYLE_PREFIX) && !ownStyleOptions.value.some((option) => option.value === outputStyle.value) ? outputStyle.value.slice(OWN_STYLE_PREFIX.length) : undefined)
+/** The style the choice names when it is gone: replies then follow the default. */
+const missingStyle = computed(() => ownStyles.value === undefined ? undefined : unlistedStyle.value)
 /** What the chosen style changes, then when it applies; the space between the two sentences is the English text's own. */
-const styleNote = computed(() => `${OUTPUT_STYLES.value.find((option) => option.value === outputStyle.value)?.note ?? ""}${s(' Applies to sessions started afterwards.', '对之后新开的会话生效。')}`)
+const styleNote = computed(() => {
+  const note = missingStyle.value !== undefined
+    ? s(`The style “${missingStyle.value}” is gone, so replies follow the default style.`, `风格“${missingStyle.value}”已经不在了，回复按默认风格写。`)
+    : [...OUTPUT_STYLES.value, ...ownStyleOptions.value].find((option) => option.value === outputStyle.value)?.note ?? ""
+  // A description the user wrote may end without a full stop.
+  const ended = note === "" || /[.!?。！？…]$/.test(note) ? note : `${note}${s('.', '。')}`
+  return `${ended}${ended ? s(' ', '') : ''}${s('Applies to sessions started afterwards.', '对之后新开的会话生效。')}`
+})
 const loaded = ref(false)
 const cwd = ref("")
 const loadedCwd = ref("")
@@ -59,13 +70,14 @@ async function load(): Promise<void> {
   try {
     if (!connection.supports("provider.selection")) throw new Error(s('Default model selection is not available on this server.', '此服务器不支持默认模型选择。'))
     const path = cwd.value.trim()
-    const [next, nextPolicy, nextShell, nextAuxiliary, nextReply, nextStyle] = await Promise.all([connection.client.call("provider.selection", path ? { cwd: path } : {}, readDefaultSelection), connection.supports("collaboration.model_policy") ? connection.client.call("collaboration.model_policy", {}, readModelPolicy) : undefined, connection.supports("host.exec_shell.get") ? connection.client.call("host.exec_shell.get", {}, readExecShell) : undefined, connection.supports("settings.view") ? connection.client.call("settings.view", { source: "auxiliary-model", scope: "user" }, readAuxiliaryModelSettings).catch(() => undefined) : undefined, connection.supports("settings.view") ? connection.client.call("settings.view", { source: "reply-language", scope: "user" }, readReplyLanguageSettings).catch(() => undefined) : undefined, connection.supports("settings.view") ? connection.client.call("settings.view", { source: "output-style", scope: "user" }, readOutputStyleSettings).catch(() => undefined) : undefined, models.load()])
+    const [next, nextPolicy, nextShell, nextAuxiliary, nextReply, nextStyle, nextOwnStyles] = await Promise.all([connection.client.call("provider.selection", path ? { cwd: path } : {}, readDefaultSelection), connection.supports("collaboration.model_policy") ? connection.client.call("collaboration.model_policy", {}, readModelPolicy) : undefined, connection.supports("host.exec_shell.get") ? connection.client.call("host.exec_shell.get", {}, readExecShell) : undefined, connection.supports("settings.view") ? connection.client.call("settings.view", { source: "auxiliary-model", scope: "user" }, readAuxiliaryModelSettings).catch(() => undefined) : undefined, connection.supports("settings.view") ? connection.client.call("settings.view", { source: "reply-language", scope: "user" }, readReplyLanguageSettings).catch(() => undefined) : undefined, connection.supports("settings.view") ? connection.client.call("settings.view", { source: "output-style", scope: "user" }, readOutputStyleSettings).catch(() => undefined) : undefined, connection.supports("settings.view") ? connection.client.call("settings.view", { source: "output-styles", scope: "user" }, readOwnOutputStylesSettings).catch(() => undefined) : undefined, models.load()])
     snapshot.value = next
     policy.value = nextPolicy
     shell.value = nextShell
     auxiliary.value = nextAuxiliary
     reply.value = nextReply
     style.value = nextStyle
+    ownStyles.value = nextOwnStyles?.styles
     loadedCwd.value = path
     reset()
     loaded.value = true
@@ -161,10 +173,14 @@ onMounted(load)
       <section v-if="style" class="settings-control-line" aria-labelledby="agent-output-style">
         <div class="settings-control-label">
           <h3 id="agent-output-style">{{ s('Output style', '回复风格') }}</h3>
-          <p id="agent-output-style-note">{{ styleNote }}</p>
+          <p id="agent-output-style-note">{{ styleNote }}{{ s(' ', '') }}<RouterLink class="ui-button" data-variant="link" to="/settings/styles">{{ s('Write your own', '自己写一种') }}</RouterLink></p>
         </div>
         <select v-model="outputStyle" class="ui-field" data-size="md" aria-labelledby="agent-output-style" aria-describedby="agent-output-style-note" :disabled="busy || !connection.supports('settings.edit')" @change="apply">
           <option v-for="option in OUTPUT_STYLES" :key="option.value" :value="option.value">{{ option.name }}</option>
+          <optgroup v-if="ownStyleOptions.length" :label="s('Your styles', '你的风格')">
+            <option v-for="option in ownStyleOptions" :key="option.value" :value="option.value">{{ option.name }}</option>
+          </optgroup>
+          <option v-if="unlistedStyle !== undefined" :value="outputStyle" disabled>{{ missingStyle === undefined ? unlistedStyle : s('Style no longer there', '风格已不在') }}</option>
         </select>
       </section>
       <section v-if="policy" class="settings-control-line" aria-labelledby="agent-subagent-policy">

@@ -15,6 +15,7 @@ Each source is one name with an owner, a delivery and a class ([model-facing pro
 | `lacus/session` | System | 50 | The host or the profile | Content |
 | `lacus/instructions/project` | Context (`<lacus-rule>`) | 100 | The project | Content |
 | `lacus/instructions/user` | Context (`<lacus-rule>`) | 110 | The user | Content |
+| `lacus/output-style/custom` | Context (`<lacus-rule>`) | 120 | The user, carried by the App Server's OutputStyle part (§3.1) | Content |
 | `lacus/environment/context` | State (`<lacus-state>`) | 200 | PromptSources | Facts, plus two guidance texts (§1.2) |
 | `lacus/environment/date` | State (`<lacus-state>`) | 210 | PromptSources | Fact |
 | `lacus/language` | State (`<lacus-state>`) | 220 | The App Server's ReplyLanguage part (§3) | Fact |
@@ -35,7 +36,7 @@ The environment source states facts: the working directory, each of the Session'
 
 ### 1.3 Content
 
-`lacus/session` is the host's or the profile's system prompt: carried, never edited. The user's and the project's `AGENTS.md` are the instruction bodies: read as files, escaped with the context-block escape rule so their text cannot forge a marker, and carried verbatim — the project's with a one-line header naming its path and that it applies to that directory and below, the user's with a header naming it as `~/AGENTS.md`. The project body is the nearest `AGENTS.md` of the working directory followed by the nearest one of each additional directory, each with its own header; a file already carried and the user's own `AGENTS.md` are not carried again. Neither is summarized, rewritten or trimmed beyond the surrounding whitespace. A missing or unreadable file produces no entry rather than an empty one.
+`lacus/session` is the host's or the profile's system prompt: carried, never edited. The user's and the project's `AGENTS.md` are the instruction bodies: read as files, escaped with the context-block escape rule so their text cannot forge a marker, and carried verbatim — the project's with a one-line header naming its path and that it applies to that directory and below, the user's with a header naming it as `~/AGENTS.md`. The project body is the nearest `AGENTS.md` of the working directory followed by the nearest one of each additional directory, each with its own header; a file already carried and the user's own `AGENTS.md` are not carried again. Neither is summarized, rewritten or trimmed beyond the surrounding whitespace. A missing or unreadable file produces no entry rather than an empty one. The operator's own output style (§3.1) is content the same way: their words, escaped and carried verbatim.
 
 ## 2. Policy at the factory configuration
 
@@ -67,11 +68,13 @@ The body states the setting itself, and asks for nothing: a state block is read 
 
 ### 3.1 The output style source
 
-The operator chooses how the model writes to them while it works, as Claude Code's output styles do: **Default**, the base prompt's tone; **Explanatory**, which adds short insights about the patterns and trade-offs of the code at hand, as `> [!TIP]` callouts; **Learning**, which adds the same insights and hands the operator small, instructive pieces of code to write, marked `TODO(human)`, waiting for them before going on.
+The operator chooses how the model writes to them while it works, as Claude Code's output styles do: **Default**, the base prompt's tone; **Explanatory**, which adds short insights about the patterns and trade-offs of the code at hand, as `> [!TIP]` callouts; **Learning**, which adds the same insights and hands the operator small, instructive pieces of code to write, marked `TODO(human)`, waiting for them before going on; or **one of their own**, as Claude Code's custom output styles: a name, a line on what it does, and instructions in the operator's words.
 
 **The block.** Source `lacus/output-style`, delivery System, order 20, so it follows the base prompt whose tone it adjusts. Its body is the chosen style's guidance, headed `# Output style: …`; the default style produces no entry. The guidance is policy, like the base prompt's tone ([model-facing prompts §8](../model-prompts.md#8-judging-a-change)).
 
-**The carrier.** The App Server's `output-style` Settings source (`output-style.json`, user scope): `{"style": "explanatory" | "learning"}`, absent or `null` for the default. The Web workspace's Agent defaults set it. The App Server's `OutputStyle` Session part ([output_style.rs](../../../crates/lacus-app-server/src/output_style.rs)) registers the source with PromptRegistry and reads the setting on each load; a member's Session has none, as for the reply language. Being a system entry, it is adopted when a branch opens: a change reaches the Sessions started after it and never forks a running Session's cached prefix.
+**The operator's own style.** Source `lacus/output-style/custom`, delivery Context, order 120, after the user's `~/AGENTS.md`. Its words are the operator's, so it is a user-scope rule, never System text ([model-facing prompts §5](../model-prompts.md#5-scopes), rule 3): its body is a heading naming the style, one sentence that the operator wrote and chose it for how the model writes to them and that it takes the place of any other output style in the instructions, then the instructions, the name and the instructions escaped with the context-block escape rule. A Session that adopted a built-in style's system entry and later loads the operator's own reads that sentence, so the newer choice wins. It produces no entry unless the choice names one of the operator's styles that exists. Being a rule, a change reaches a running Session when its branch opens or resumes, as an `AGENTS.md` change does, without forking the cached prefix.
+
+**The carrier.** The App Server's `output-style` Settings source (`output-style.json`, user scope): `{"style": "explanatory" | "learning" | "custom:<name>"}`, absent or `null` for the default. The operator's own styles are a second source, `output-styles` (`output-styles.json`, user scope): `{"styles": {"<name>": {"description"?, "instructions"}}}`, at most 32, each name at most 40 characters with no white space at either end, the description at most 300 characters and only for choosing, the instructions at most 32,000. The Web workspace's Agent defaults set the choice; its Output styles page sets both. The App Server's `OutputStyle` Session part ([output_style.rs](../../../crates/lacus-app-server/src/output_style.rs)) registers the source with PromptRegistry and reads the setting on each load, with the operator's own style's source beside it; a member's Session has neither, as for the reply language. Being a system entry, it is adopted when a branch opens: a change reaches the Sessions started after it and never forks a running Session's cached prefix.
 
 ## 4. Dependencies
 
@@ -94,10 +97,11 @@ The operator chooses how the model writes to them while it works, as Claude Code
 | §3 Orthogonality | The sources travel on the existing prompt-source contract; this design adds no route of its own |
 | §4 rule 1 Apply registers, cleanup releases | The sources register from `apply` and end with the part's generation |
 | §4 rule 6 Context from consumed events | Sources keep reaching the model through adoption and Append inputs; this design adds no path |
-| §4 rule 7 Public events and services | No new service: the language source is one more name in an existing set |
+| §4 rule 7 Public events and services | No new service: the language source is one more name in an existing set, and so is the operator's own style |
 | §4 rule 8 Infrastructure unchanged | None is changed. The language fact is a Settings source of the App Server's, read through the existing Settings and prompt-source mechanisms |
 | ADR 002 D1 Scope | The sources live in the Session, where their state lives |
-| D4 Configuration | PromptSources adds no configuration file; the policy members are the plugin's factory configuration, as the summary strategy's system prompt is. The reply language is the App Server's `reply-language` Settings source |
+| D4 Configuration | PromptSources adds no configuration file; the policy members are the plugin's factory configuration, as the summary strategy's system prompt is. The reply language is the App Server's `reply-language` Settings source, and the output style its `output-style` and `output-styles` sources |
+| Model-facing prompts §5 rule 3 System holds only static text | The built-in styles' guidance is the product's fixed text, selected by a setting. The operator's own style is their words, so it arrives as a user-scope rule, as `~/AGENTS.md` does |
 | D5 Language-neutral contracts | The language source is a state block, data on an existing channel |
 | ADR 008 D2 No delivery status | The document states the design only |
 | ADR 008 D3 Own scope only | The guide's route and the frame stay on [Prompt](Prompt.md)'s page |
@@ -131,4 +135,4 @@ impl PromptSourcesPlugin {
 
 The language source is bound outside this plugin, by the App Server's `ReplyLanguage` part: name `lacus/language`, delivery `State`, order 220, the body from the `reply-language` setting when one is chosen and no entry when none is.
 
-The output style source is bound the same way, by the App Server's `OutputStyle` part: name `lacus/output-style`, delivery `System`, order 20, the body the guidance of the style the `output-style` setting names and no entry for the default.
+The output style source is bound the same way, by the App Server's `OutputStyle` part: name `lacus/output-style`, delivery `System`, order 20, the body the guidance of the built-in style the `output-style` setting names and no entry for the default or one of the operator's own. The same part binds the operator's own style: name `lacus/output-style/custom`, delivery `Context`, order 120, the body the style the setting names as `custom:<name>` from the `output-styles` setting, and no entry otherwise.

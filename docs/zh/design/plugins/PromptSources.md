@@ -15,6 +15,7 @@ PromptSources 提供 Session 的具名提示词来源和 Session 的提示词注
 | `lacus/session` | System | 50 | 宿主或 profile | 内容 |
 | `lacus/instructions/project` | Context（`<lacus-rule>`） | 100 | 项目 | 内容 |
 | `lacus/instructions/user` | Context（`<lacus-rule>`） | 110 | 用户 | 内容 |
+| `lacus/output-style/custom` | Context（`<lacus-rule>`） | 120 | 用户，由 App Server 的 OutputStyle 部分承载（§3.1） | 内容 |
 | `lacus/environment/context` | State（`<lacus-state>`） | 200 | PromptSources | 事实，另有两段指引（§1.2） |
 | `lacus/environment/date` | State（`<lacus-state>`） | 210 | PromptSources | 事实 |
 | `lacus/language` | State（`<lacus-state>`） | 220 | App Server 的 ReplyLanguage 部分（§3） | 事实 |
@@ -35,7 +36,7 @@ shell 指引也是策略。它是环境来源为操作者的 shell 携带的那�
 
 ### 1.3 内容
 
-`lacus/session` 是宿主或 profile 的 system prompt：承载，从不编辑。用户和项目的 `AGENTS.md` 是指令正文：按文件读取，用上下文块的转义规则转义，使它的文字无法伪造标记，然后原样承载——项目的那份加一行标明路径以及它适用于该目录及其子目录的抬头，用户的那份加一行标明它是 `~/AGENTS.md` 的抬头。项目正文依次是工作目录最近的 `AGENTS.md`，以及每个附加目录最近的 `AGENTS.md`，各带自己的抬头；已经承载过的文件和用户自己的 `AGENTS.md` 不再重复承载。两者都不被概括、改写或裁剪，只去掉首尾空白。文件缺失或不可读时不产生条目，而不是产生一个空条目。
+`lacus/session` 是宿主或 profile 的 system prompt：承载，从不编辑。用户和项目的 `AGENTS.md` 是指令正文：按文件读取，用上下文块的转义规则转义，使它的文字无法伪造标记，然后原样承载——项目的那份加一行标明路径以及它适用于该目录及其子目录的抬头，用户的那份加一行标明它是 `~/AGENTS.md` 的抬头。项目正文依次是工作目录最近的 `AGENTS.md`，以及每个附加目录最近的 `AGENTS.md`，各带自己的抬头；已经承载过的文件和用户自己的 `AGENTS.md` 不再重复承载。两者都不被概括、改写或裁剪，只去掉首尾空白。文件缺失或不可读时不产生条目，而不是产生一个空条目。操作者自己的回复风格（§3.1）同样是内容：是操作者的话，转义后原样承载。
 
 ## 2. 策略在出厂配置
 
@@ -67,11 +68,13 @@ shell 指引也是策略。它是环境来源为操作者的 shell 携带的那�
 
 ### 3.1 回复风格来源
 
-操作者可以选模型在工作时怎样对自己书写，和 Claude Code 的 output styles 一样：**默认**，即 base 提示词的语气；**讲解**，额外写出关于当前代码的模式与取舍的简短讲解，放在 `> [!TIP]` 提示框里；**学习**，同样写讲解，并把值得动手的小段代码留给操作者写、标成 `TODO(human)`，等操作者写完再继续。
+操作者可以选模型在工作时怎样对自己书写，和 Claude Code 的 output styles 一样：**默认**，即 base 提示词的语气；**讲解**，额外写出关于当前代码的模式与取舍的简短讲解，放在 `> [!TIP]` 提示框里；**学习**，同样写讲解，并把值得动手的小段代码留给操作者写、标成 `TODO(human)`，等操作者写完再继续；或者**操作者自己的风格**，和 Claude Code 的自定义 output styles 一样：一个名称、一句说明，以及用操作者自己的话写的指令。
 
 **块。** 来源 `lacus/output-style`，投递 System，顺序 20，排在它所调整语气的 base 提示词之后。正文是所选风格的指引，以 `# Output style: …` 开头；默认风格不产生条目。这段指引和 base 提示词的语气一样是策略（[面向模型的提示词 §8](../model-prompts.md#8-一次改动怎样判定)）。
 
-**载体。** App Server 的 `output-style` 设置来源（`output-style.json`，用户作用域）：`{"style": "explanatory" | "learning"}`，没有或为 `null` 表示默认。网页工作区的 Agent 默认设置写它。App Server 的 `OutputStyle` Session 部分（[output_style.rs](../../../../crates/lacus-app-server/src/output_style.rs)）向 PromptRegistry 注册这个来源，每次加载时读设置；成员的 Session 和回复语言一样没有它。它是系统条目，在分支打开时被采纳：改动作用于之后开始的 Session，不会让进行中 Session 的缓存前缀分叉。
+**操作者自己的风格。** 来源 `lacus/output-style/custom`，投递 Context，顺序 120，排在用户的 `~/AGENTS.md` 之后。它的文字是操作者的，所以是用户作用域的规则，不进 System（[面向模型的提示词 §5](../model-prompts.md#5-作用域)，第 3 条）：正文先是标明风格名称的标题，再是一句话说明这是操作者自己写并选中的、用于模型怎样对他书写的风格，并且取代指令里其他任何回复风格，然后是指令本身；名称和指令都按上下文块的转义规则转义。一个已经采纳了内置风格系统条目的 Session 之后加载到操作者自己的风格时，会读到这句话，于是较新的选择生效。只有选择指向一个存在的操作者风格时才产生条目。它是规则，所以改动会在进行中 Session 的分支打开或恢复时到达，和 `AGENTS.md` 的改动一样，不会让缓存前缀分叉。
+
+**载体。** App Server 的 `output-style` 设置来源（`output-style.json`，用户作用域）：`{"style": "explanatory" | "learning" | "custom:<名称>"}`，没有或为 `null` 表示默认。操作者自己的风格是第二个来源 `output-styles`（`output-styles.json`，用户作用域）：`{"styles": {"<名称>": {"description"?, "instructions"}}}`，最多 32 个，名称最多 40 个字符且首尾不能是空白，说明最多 300 个字符、只在选风格时显示，指令最多 32,000 个字符。网页工作区的 Agent 默认设置写选择；它的“回复风格”页两个都写。App Server 的 `OutputStyle` Session 部分（[output_style.rs](../../../../crates/lacus-app-server/src/output_style.rs)）向 PromptRegistry 注册这个来源，每次加载时读设置，旁边再注册操作者自己风格的来源；成员的 Session 和回复语言一样两个都没有。它是系统条目，在分支打开时被采纳：改动作用于之后开始的 Session，不会让进行中 Session 的缓存前缀分叉。
 
 ## 4. 依赖
 
@@ -94,10 +97,11 @@ shell 指引也是策略。它是环境来源为操作者的 shell 携带的那�
 | §3 正交 | 来源走既有的提示词来源契约；本文不新增自己的路由 |
 | §4 规则 1 `apply` 取得资源、清理释放 | 来源在 `apply` 里登记，随该部件的那一代结束 |
 | §4 规则 6 上下文来自被消费的事件 | 来源仍经采用与 Append 输入到达模型；本文不增加路径 |
-| §4 规则 7 公开事件与服务 | 没有新服务：语言来源是既有集合里多加一个名字 |
+| §4 规则 7 公开事件与服务 | 没有新服务：语言来源是既有集合里多加一个名字，操作者自己的风格也是 |
 | §4 规则 8 基础设施不变 | 没有改变。语言这个事实是 App Server 的一个设置来源，经现有的设置与提示词来源机制读取 |
 | ADR 002 D1 作用域 | 来源活在 Session，也就是它们状态所在之处 |
-| D4 配置 | PromptSources 不加配置文件；策略成员是插件的出厂配置，正如摘要策略的 system prompt 那样。回复语言是 App Server 的 `reply-language` 设置来源 |
+| D4 配置 | PromptSources 不加配置文件；策略成员是插件的出厂配置，正如摘要策略的 system prompt 那样。回复语言是 App Server 的 `reply-language` 设置来源，回复风格是它的 `output-style` 与 `output-styles` 设置来源 |
+| 面向模型的提示词 §5 第 3 条 System 只放静态文字 | 内置风格的指引是产品的固定文字，由设置选取。操作者自己的风格是他的话，所以作为用户作用域的规则到达，和 `~/AGENTS.md` 一样 |
 | D5 语言中立的契约 | 语言来源是既有通道上的数据块 |
 | ADR 008 D2 不写交付状态 | 本文只陈述设计 |
 | ADR 008 D3 只管自己的范围 | 指南的路由与框架留在 [Prompt](Prompt.md) 的页面上 |
@@ -130,4 +134,4 @@ impl PromptSourcesPlugin {
 
 语言来源在本插件之外绑定，由 App Server 的 `ReplyLanguage` 部分完成：名字 `lacus/language`、投递 `State`、顺序 220，选了语言时正文来自 `reply-language` 设置，没选时不产生条目。
 
-回复风格来源以同样方式绑定，由 App Server 的 `OutputStyle` 部分完成：名字 `lacus/output-style`、投递 `System`、顺序 20，正文是 `output-style` 设置所指风格的指引，默认风格不产生条目。
+回复风格来源以同样方式绑定，由 App Server 的 `OutputStyle` 部分完成：名字 `lacus/output-style`、投递 `System`、顺序 20，正文是 `output-style` 设置所指内置风格的指引，默认风格或操作者自己的风格不产生条目。同一部分绑定操作者自己的风格：名字 `lacus/output-style/custom`、投递 `Context`、顺序 120，正文是设置以 `custom:<名称>` 指向、取自 `output-styles` 设置的那个风格，其他情况不产生条目。

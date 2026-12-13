@@ -25581,6 +25581,13 @@
     },
     {
       "from": "lacus_app_server::output_style",
+      "to": "lacus_agent_capabilities::context_block",
+      "references": [
+        "use lacus_agent_capabilities::context_block"
+      ]
+    },
+    {
+      "from": "lacus_app_server::output_style",
       "to": "lacus_agent_capabilities::host",
       "references": [
         "path HostError::Cancelled",
@@ -25648,6 +25655,8 @@
       "from": "lacus_app_server::output_style",
       "to": "lacus_agent_types::prompt",
       "references": [
+        "path PromptDelivery",
+        "path PromptDelivery::Context",
         "path PromptDelivery::System",
         "path PromptEntry",
         "use lacus_agent_types::PromptDelivery",

@@ -74,7 +74,7 @@
 | 产品 | 它内建能力的文字 | 不随行为不改协议，不改别人的文字 |
 | 宿主或 profile | Session 的 system prompt，以及经由宿主的提示词加载装入的可信来源 | base 与 skills 指令不是它能删的；指南追加在它之后 |
 | 项目 | 项目的 `AGENTS.md`，按 project scope 规则承载，以及项目的 skills | 不改协议，项目规则不授予权限 |
-| 用户 | 自己的消息；`~/AGENTS.md` 按 user scope 规则承载；选择取值的设置——模型、执行 shell、回答语言、摘要的推理设置（[ContextCompaction §13.2](plugins/ContextCompaction.md#132-summaryreasoning)） | 不改协议，用户规则不授予权限 |
+| 用户 | 自己的消息；`~/AGENTS.md` 和自己的回复风格（[PromptSources §3.1](plugins/PromptSources.md#31-回复风格来源)）按 user scope 规则承载；选择取值的设置——模型、执行 shell、回答语言、摘要的推理设置（[ContextCompaction §13.2](plugins/ContextCompaction.md#132-summaryreasoning)） | 不改协议，用户规则不授予权限 |
 | 插件，内建或贡献 | 它注册或写入的文字：来源、工具声明、标记，以及它们的指南条目 | 同样的限制，并且不能贡献不属于自己标记的条目 |
 
 对每个作用域都成立的三条限制：
