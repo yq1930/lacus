@@ -849,9 +849,10 @@ pub struct Submit {
     pub user: Option<UserInput>,
     #[serde(default, deserialize_with = "optional_non_null")]
     pub mode: Option<InputMode>,
-    /// Runs the line again on what it holds, as after a failed turn. It
-    /// carries no text or user content: the input is a note the model reads
-    /// and clients do not show, so the operator's message is not repeated.
+    /// Runs the line again on what it holds, as after a failed turn or one
+    /// cut off when Lacus quit or restarted. It carries no text or user
+    /// content: the input is a note the model reads and clients do not show,
+    /// so the operator's message is not repeated.
     #[serde(default)]
     pub retry: bool,
 }

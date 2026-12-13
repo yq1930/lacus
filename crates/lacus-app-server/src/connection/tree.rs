@@ -10,7 +10,7 @@ use lacus_agent_types::{BranchSource, EventKind, InputBlock, InputMode};
 
 /// What a retry puts before the model: it asks again from where the line
 /// stopped, without the operator repeating their message.
-const RETRY_NOTE: &str = "<lacus-retry>\nThe previous model request failed before it finished. Continue from where the conversation stopped: carry on with the request before this note, and do not redo work whose results are already above.\n</lacus-retry>";
+const RETRY_NOTE: &str = "<lacus-retry>\nThe previous turn stopped before it finished: a model request failed, or Lacus quit or restarted while it ran. Continue from where the conversation stopped: carry on with the request before this note, check whether the last action finished, and do not redo work whose results are already above.\n</lacus-retry>";
 
 impl Connection {
     /// Runs the Session's submit checks before writing operator input (Hooks

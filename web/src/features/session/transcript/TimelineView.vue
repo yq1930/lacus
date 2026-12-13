@@ -2,7 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, provide, ref, watch, type ComponentPublicInstance } from "vue"
 import { useI18n } from "vue-i18n"
 import { useVirtualizer } from "@tanstack/vue-virtual"
-import { Check, ChevronDown, Copy, FileDiff, GitBranch, GitFork, LoaderCircle, Pin, RotateCcw, Square, Users, Volume2 } from "lucide-vue-next"
+import { Check, ChevronDown, Copy, FileDiff, GitBranch, GitFork, LoaderCircle, Pin, Play, RotateCcw, Square, Users, Volume2 } from "lucide-vue-next"
 import type { TimelineRow, TranscriptRows } from "../../../projection"
 import type { ModelRetry, RetryCause, SessionPrompt } from "../../../rpc/protocol"
 import { copyText } from "../../../clipboard"
@@ -760,6 +760,10 @@ onBeforeUnmount(() => {
                 <p>{{ shown(entry.row.text) }}</p>
               </details>
             </div>
+            <div v-else-if="entry.row.kind === 'interrupted'" class="notice-row interrupted-row">
+              <span data-find>{{ t(entry.row.cause === "quit" ? "timeline.interruptedQuit" : "timeline.interruptedRestart") }}</span>
+              <button v-if="!running && quotable && entry.row.turnEnd === continuableTurn" type="button" class="ui-button" data-variant="secondary" data-size="sm" @click="emit('retry')"><Play aria-hidden="true" />{{ t("timeline.continue") }}</button>
+            </div>
             <TimelineShellRun v-else-if="entry.row.kind === 'shell'" :command="shown(entry.row.command)" :output="shown(entry.row.output)" :outcome="entry.row" />
             <div v-else-if="entry.row.kind === 'turn-summary'" class="turn-summary">
               <span v-for="footer in [footerOf(entry.row.key)]" :key="entry.row.key" class="turn-footer">
@@ -880,6 +884,10 @@ onBeforeUnmount(() => {
 .error-heading { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
 .error-heading > span { flex: 1 1 16rem; min-width: 0; }
 .error-heading > .ui-button { margin-inline-start: auto; }
+/* A turn Lacus cut off: the dashed notice, its words leading and "Continue" at the end. */
+.interrupted-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); text-align: start; }
+.interrupted-row > span { flex: 1 1 16rem; min-width: 0; }
+.interrupted-row > .ui-button { margin-inline-start: auto; }
 .stream-failure-detail { margin-top: var(--space-2); color: var(--muted-foreground); }
 .stream-failure-detail summary { width: fit-content; cursor: pointer; }
 .stream-failure-detail p { margin: var(--space-1) 0 0; overflow-wrap: anywhere; }

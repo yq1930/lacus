@@ -9,6 +9,7 @@ fn main() {
             "open_session_window",
             "open_ssh_host",
             "open_workspace_path",
+            "quit_guard",
             "remove_ssh_host",
             "save_file",
             "save_ssh_host",

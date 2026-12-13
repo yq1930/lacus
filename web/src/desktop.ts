@@ -112,6 +112,11 @@ export function keepAwake(active: boolean): void {
   void shell?.core.invoke("keep_awake", { active }).catch(() => undefined)
 }
 
+/** How many Sessions run: quitting the desktop app, which stops their turns, asks first while any does. */
+export function quitGuard(running: number): void {
+  void shell?.core.invoke("quit_guard", { running }).catch(() => undefined)
+}
+
 /** Lets the desktop window's preview frame show a dev server on this computer; a browser needs nothing. */
 export async function showPreview(url: string): Promise<void> {
   await shell?.core.invoke("show_preview", { url })

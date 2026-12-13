@@ -241,7 +241,8 @@ function content(type: string, name: string, data: Json, at: string): EventConte
       const status = str(data, "status", at)
       if (status !== "completed" && status !== "failed" && status !== "cancelled") fail(`${at}.status`, "a turn outcome")
       const error = status === "failed" ? str(data, "error", at) : undefined
-      return { kind: "turn-end", turnId: str(data, "turn_id", at), outcome: status, ...(error === undefined ? {} : { error }) }
+      const reason = status === "cancelled" && typeof data.reason === "string" ? data.reason : undefined
+      return { kind: "turn-end", turnId: str(data, "turn_id", at), outcome: status, ...(error === undefined ? {} : { error }), ...(reason === undefined ? {} : { reason }) }
     }
     case "step/model-start":
       return { kind: "model-start", requestId: str(data, "request_id", at) }

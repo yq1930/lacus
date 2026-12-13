@@ -2,7 +2,7 @@
 //! the commands Desktop adds for the page and the local service.
 
 use crate::{
-    Desktop,
+    Desktop, quit,
     update::{self, BuildInfo, Trigger},
     window::{self, Zoom},
 };
@@ -24,6 +24,7 @@ const RESTART_SERVICE: &str = "restart-service";
 const CHECK_UPDATES: &str = "check-updates";
 const NEW_SESSION: &str = "new-session";
 const SETTINGS: &str = "settings";
+const QUIT: &str = "quit";
 
 pub fn build(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
     let separator = || PredefinedMenuItem::separator(app);
@@ -46,7 +47,8 @@ pub fn build(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
             &PredefinedMenuItem::hide_others(app, Some("隐藏其他"))?,
             &PredefinedMenuItem::show_all(app, Some("全部显示"))?,
             &separator()?,
-            &PredefinedMenuItem::quit(app, Some("退出 Lacus"))?,
+            // Not the standard item: macOS would end the app before it could ask.
+            &item(QUIT, "退出 Lacus", Some("CmdOrCtrl+Q"))?,
         ],
     )?;
     let file = Submenu::with_items(
@@ -175,7 +177,8 @@ pub fn handle(app: &AppHandle, event: MenuEvent) {
                     .open_path(service.home().to_string_lossy(), None::<&str>)
             };
         }
-        RESTART_SERVICE => app.state::<Arc<Desktop>>().service.clone().restart(app),
+        RESTART_SERVICE => quit::request(app, quit::Stop::Restart),
+        QUIT => quit::request(app, quit::Stop::Quit),
         CHECK_UPDATES => {
             let app = app.clone();
             tauri::async_runtime::spawn(async move { update::check(&app, Trigger::Menu).await });

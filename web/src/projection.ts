@@ -13,8 +13,22 @@
  */
 import { GoalFold, type Goal } from "./goal"
 import { PlanningFold } from "./planning"
-import type { AskQuestion, DeliveredFile, ExecStatus, ImageBlock, MemberOutcome, ModelId, ModelProgress, QueuedInput, SessionEvent, TokenCounts, ToolResult, UsageTotals } from "./rpc/protocol"
+import type { AskQuestion, DeliveredFile, EventContent, ExecStatus, ImageBlock, MemberOutcome, ModelId, ModelProgress, QueuedInput, SessionEvent, TokenCounts, ToolResult, UsageTotals } from "./rpc/protocol"
 import { parseShellRecord, type ShellRecord } from "./rpc/shell"
+
+/** Why Lacus, not the operator, cut a turn off: its service stopped when Lacus quit, or found the turn unfinished when it started again. */
+export type InterruptCause = "quit" | "restart"
+
+/** What the service writes for those: closing a line stops its turn, and a turn found unfinished on loading fails as a plugin reload does. */
+const CLOSED = "timeline closed"
+const RELOADING = "capability reloading"
+
+/** A turn Lacus cut off, which carrying on can finish; `undefined` for one that completed, failed on its own or that the operator stopped. */
+export function interruptCause(content: Extract<EventContent, { kind: "turn-end" }>): InterruptCause | undefined {
+  if (content.outcome === "cancelled" && content.reason === CLOSED) return "quit"
+  if (content.outcome === "failed" ? content.error === RELOADING : content.outcome === "cancelled" && content.reason === RELOADING) return "restart"
+  return undefined
+}
 
 export type BackgroundTask = {
   taskId: string
@@ -55,6 +69,8 @@ export type TimelineRow =
   /** A `!` command the user ran, as its recorded input holds it. */
   | ({ kind: "shell"; key: string } & ShellRecord)
   | { kind: "stopped"; key: string }
+  /** A turn Lacus cut off (see `interruptCause`): `turnEnd` is its `turn/end`, which carrying on answers. */
+  | { kind: "interrupted"; key: string; cause: InterruptCause; turnId: string; turnEnd: number }
   /** A turn that completed, or that wrote files: its `turn/end` and when it came, how long it took, how many files it wrote and the tokens its model calls reported. */
   | { kind: "turn-summary"; key: string; turnId: string; sequence: number; at: number; outcome: "completed" | "failed" | "cancelled"; files: number; durationMs?: number; deliveries?: readonly DeliveredFile[]; usage?: UsageTotals }
   | { kind: "files-rewound"; key: string; count: number }
@@ -329,7 +345,8 @@ export class Projection {
         this.closeThinking(content.requestId)
         this.closeAnswer(content.requestId)
         this.requestStarts.delete(content.requestId)
-        if (content.error !== undefined) {
+        // A request the service found unfinished on loading ends its turn the same way, which says so.
+        if (content.error !== undefined && content.error !== RELOADING) {
           this.push({ kind: "error", key: `error-${event.sequence}`, text: content.error, turnId: content.turnId })
         }
         break
@@ -348,7 +365,9 @@ export class Projection {
         this.requestStarts.clear()
         this.answerParts.clear()
         this.thoughtParts.clear()
-        if (visible && content.outcome === "failed") {
+        const cause = interruptCause(content)
+        if (visible && cause !== undefined) this.push({ kind: "interrupted", key: `interrupted-${event.sequence}`, cause, turnId: content.turnId, turnEnd: event.sequence })
+        else if (visible && content.outcome === "failed") {
           const text = content.error ?? ""
           let duplicate = this.rows.length - 1
           for (; duplicate >= this.settledLength; duplicate--) {
@@ -357,8 +376,7 @@ export class Projection {
           }
           if (duplicate >= this.settledLength) this.update(duplicate, { turnEnd: event.sequence })
           else this.push({ kind: "error", key: `error-${event.sequence}`, text, turnId: content.turnId, turnEnd: event.sequence })
-        }
-        if (visible && content.outcome === "cancelled") this.push({ kind: "stopped", key: `stopped-${event.sequence}` })
+        } else if (visible && content.outcome === "cancelled") this.push({ kind: "stopped", key: `stopped-${event.sequence}` })
         const usage = this.turnUsage.get(content.turnId)
         this.turnUsage.delete(content.turnId)
         if (visible && (content.outcome === "completed" || this.turnWrites.size > 0 || this.turnDeliveries.size > 0)) {

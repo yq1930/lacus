@@ -7,6 +7,7 @@ mod commands;
 mod environment;
 mod menu;
 mod preview;
+mod quit;
 mod service;
 mod ssh;
 mod update;
@@ -36,6 +37,8 @@ pub struct Desktop {
     /// Application icons as data URLs, by bundle path; `None` when one has none.
     icons: Mutex<HashMap<PathBuf, Option<String>>>,
     awake: awake::KeepAwake,
+    /// How many Sessions run, so quitting asks first.
+    quit: quit::QuitGuard,
     previews: preview::Previews,
     ssh: Arc<ssh::Ssh>,
     /// The WebKit store every workspace window shares (see `window::webview_store_id`).
@@ -62,6 +65,7 @@ fn main() {
             commands::open_workspace_path,
             commands::save_file,
             preview::show_preview,
+            quit::quit_guard,
             ssh::open_ssh_host,
             ssh::remove_ssh_host,
             ssh::save_ssh_host,
@@ -90,6 +94,7 @@ fn main() {
                 updating: AtomicBool::new(false),
                 icons: Mutex::default(),
                 awake: awake::KeepAwake::default(),
+                quit: quit::QuitGuard::default(),
                 previews: preview::Previews::default(),
                 ssh: Arc::default(),
                 store,

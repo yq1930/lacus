@@ -30,7 +30,7 @@ function runAction(item: Toast): void {
         <p v-if="item.description" class="ui-toast-description">{{ item.description }}</p>
       </div>
       <button v-if="item.action" type="button" class="ui-button" data-variant="ghost" data-size="xs" @click="runAction(item)">{{ item.action.label }}</button>
-      <button v-else type="button" class="ui-icon-button" data-variant="close" data-size="xs" :aria-label="t('common.close')" @click="toast.dismiss(item.id)"><X aria-hidden="true" /></button>
+      <button v-if="!item.action || item.sticky" type="button" class="ui-icon-button" data-variant="close" data-size="xs" :aria-label="t('common.close')" @click="toast.dismiss(item.id)"><X aria-hidden="true" /></button>
     </div>
   </TransitionGroup>
 </template>

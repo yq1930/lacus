@@ -312,6 +312,7 @@ impl Service {
                 .permission("allow-open-session-window")
                 .permission("allow-open-ssh-host")
                 .permission("allow-open-workspace-path")
+                .permission("allow-quit-guard")
                 .permission("allow-remove-ssh-host")
                 .permission("allow-save-file")
                 .permission("allow-save-ssh-host")

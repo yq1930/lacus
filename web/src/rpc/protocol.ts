@@ -189,7 +189,8 @@ export type EventContent =
   | { kind: "branch-end"; source: BranchSource; ancestor?: string }
   | { kind: "branch-ended"; branchId: string; source: BranchSource; ancestor?: string }
   | { kind: "turn-start"; turnId: string }
-  | { kind: "turn-end"; turnId: string; outcome: "completed" | "failed" | "cancelled"; error?: string }
+  /** `reason`: why a cancelled turn stopped, as `session.stop` or the service wrote it. */
+  | { kind: "turn-end"; turnId: string; outcome: "completed" | "failed" | "cancelled"; error?: string; reason?: string }
   | { kind: "model-start"; requestId: string }
   | { kind: "thinking"; requestId: string; delta: string }
   | { kind: "text"; requestId: string; delta: string }

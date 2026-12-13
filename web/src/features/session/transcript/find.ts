@@ -95,6 +95,7 @@ export function rowParts(entry: DisplayRow, context: FindContext): FindPart[] {
     case "user": return part(shown(row.text))
     case "assistant": return part(markdownPlain(shown(row.text)))
     case "error": return part(context.failureHeading(row.text) ?? shown(row.text))
+    case "interrupted": return part(context.t(row.cause === "quit" ? "timeline.interruptedQuit" : "timeline.interruptedRestart"))
     case "shell": return [...part(shown(row.command)), ...part(shown(row.output))]
     case "member-result": return part(row.task)
     case "source-message": return part(shown(row.body))
