@@ -1,14 +1,16 @@
 import { h, type Component, type FunctionalComponent } from "vue"
 import type { Mermaid } from "mermaid"
 import { CHOICES_LANGUAGE } from "../quick-replies"
+import { FINDINGS_LANGUAGE } from "../review-findings"
 import { TASK_LANGUAGE } from "../task-cards"
 import { WIDGET_LANGUAGE } from "../widgets"
 import ChoicesBlock from "./ChoicesBlock.vue"
+import FindingsBlock from "./FindingsBlock.vue"
 import MarkdownImage from "./MarkdownImage.vue"
 import TaskBlock from "./TaskBlock.vue"
 import WidgetBlock from "./WidgetBlock.vue"
 
-/** The renderer's `custom-id`: a ```widget block draws as the picture it holds (WidgetBlock), a ```task block as a card (TaskBlock), a ```choices block as quick replies (ChoicesBlock), and a Markdown image as MarkdownImage. */
+/** The renderer's `custom-id`: a ```widget block draws as the picture it holds (WidgetBlock), a ```task block as a card (TaskBlock), a ```choices block as quick replies (ChoicesBlock), a ```findings block as review findings (FindingsBlock), and a Markdown image as MarkdownImage. */
 export const MARKDOWN_COMPONENTS = "lacus"
 
 let loading: Promise<Component> | undefined
@@ -22,7 +24,7 @@ export function loadMarkdownRenderer(): Promise<Component> {
   return loading ??= import("markstream-vue").then(({ default: renderer, setCustomComponents, setMermaidLoader, setMermaidWorker, CodeBlockNode }) => {
     setMermaidLoader(loadMermaid)
     setMermaidWorker(inlineMermaidParser())
-    setCustomComponents(MARKDOWN_COMPONENTS, { [WIDGET_LANGUAGE]: WidgetBlock, [TASK_LANGUAGE]: TaskBlock, [CHOICES_LANGUAGE]: ChoicesBlock, image: imageNode(CodeBlockNode) })
+    setCustomComponents(MARKDOWN_COMPONENTS, { [WIDGET_LANGUAGE]: WidgetBlock, [TASK_LANGUAGE]: TaskBlock, [CHOICES_LANGUAGE]: ChoicesBlock, [FINDINGS_LANGUAGE]: FindingsBlock, image: imageNode(CodeBlockNode) })
     return renderer
   })
 }

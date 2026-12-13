@@ -6,7 +6,7 @@ import { Check, ChevronDown, Copy, FileDiff, GitBranch, GitFork, LoaderCircle, P
 import type { TimelineRow, TranscriptRows } from "../../../projection"
 import type { ModelRetry, RetryCause, SessionChapter, SessionPrompt } from "../../../rpc/protocol"
 import { copyText } from "../../../clipboard"
-import { withoutChoices } from "../../../quick-replies"
+import { replyWords } from "../../../reply-words"
 import ImagePreviewDialog from "../../../components/ImagePreviewDialog.vue"
 import MessageContextMenu from "./MessageContextMenu.vue"
 import TimelineAssistantMessage from "./TimelineAssistantMessage.vue"
@@ -316,8 +316,8 @@ function loadAllOlder(): void {
 }
 
 /** The rail's markers, one per message the main line took and per chapter marked on it; the rail lists them top to bottom. */
-const settledMarkers = computed(() => timelineMarkers(settled.value))
-const markers = computed(() => railMarkers(settledMarkers.value.concat(timelineMarkers(active.value).map((marker) => ({
+const settledMarkers = computed(() => timelineMarkers(settled.value, t))
+const markers = computed(() => railMarkers(settledMarkers.value.concat(timelineMarkers(active.value, t).map((marker) => ({
   ...marker, index: marker.index + settled.value.length,
 }))), props.prompts ?? [], props.chapterMarks ?? []))
 const showRail = computed(() => props.variant !== "panel" && markers.value.length >= RAIL_MIN_MARKERS)
@@ -436,7 +436,7 @@ const copiedTurn = ref<string>()
 let copiedTimer: ReturnType<typeof setTimeout> | undefined
 async function copyReply(key: string, text: string): Promise<void> {
   try {
-    await copyText(withoutChoices(text))
+    await copyText(replyWords(text, t))
     copiedTurn.value = key
     clearTimeout(copiedTimer)
     copiedTimer = setTimeout(() => { copiedTurn.value = undefined }, 1500)

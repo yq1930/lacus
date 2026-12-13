@@ -57,18 +57,20 @@ no answer counts as unsure.
 
 ## Report
 
-Write the report in the language the user writes in. Open with a one-line verdict. Then the
-confirmed findings, most severe first, each as:
+Write the report in the language the user writes in. Open with a one-line verdict. Then give the
+findings as one `findings` block (see Review findings in your instructions), the confirmed ones most
+severe first and the unsure ones after them, each with:
 
-- **Severity**: critical, high, medium or low, with the reason in a line.
-- **Where**: `file:line`.
-- **What**: the defect, in one sentence.
-- **Failure**: the concrete scenario.
-- **Fix**: the change that closes it, in the project's own idiom.
+- `severity`: critical, high, medium or low.
+- `file` and `line`: where the defect is.
+- `title`: the defect, in one sentence.
+- `failure`: the concrete scenario, and why the severity fits it.
+- `fix`: the change that closes it, in the project's own idiom.
+- `unsure`: true for a finding the verifiers could not settle, its `failure` saying what would
+  settle it.
 
-List the unsure findings separately, under a heading saying they need a human check, each with what
-would settle it. Close with one line on coverage: the dimensions reviewed, how many findings were
-raised and how many the verifiers refuted. Fix nothing unless the user asks, and `close` the
+Close with one line on coverage: the dimensions reviewed, how many findings were raised and how many
+the verifiers refuted. Fix nothing unless the user asks, and `close` the
 members once the report is written.
 
 When the `agent` tool is not available, do the same passes yourself, one dimension at a time, then

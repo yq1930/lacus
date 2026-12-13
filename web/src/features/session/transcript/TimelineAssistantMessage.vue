@@ -4,7 +4,8 @@ import { useI18n } from "vue-i18n"
 import { Check, Copy } from "lucide-vue-next"
 import ChatMarkdown from "../../../components/ChatMarkdown.vue"
 import { copyText } from "../../../clipboard"
-import { QUICK_REPLY, withoutChoices } from "../../../quick-replies"
+import { QUICK_REPLY } from "../../../quick-replies"
+import { replyWords } from "../../../reply-words"
 import { useToastStore } from "../../../stores/toast"
 
 /**
@@ -22,7 +23,7 @@ onBeforeUnmount(() => clearTimeout(copiedTimer))
 
 async function copy(): Promise<void> {
   try {
-    await copyText(withoutChoices(props.text))
+    await copyText(replyWords(props.text, t))
     copied.value = true
     clearTimeout(copiedTimer)
     copiedTimer = setTimeout(() => { copied.value = false }, 1500)

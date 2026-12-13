@@ -4,6 +4,7 @@ import { useI18n } from "vue-i18n"
 import { LoaderCircle } from "lucide-vue-next"
 import { copyText } from "../../clipboard"
 import { saveFile } from "../../desktop"
+import { findingLabels } from "../../reply-words"
 import { useChatStore } from "../../stores/chat"
 import { useToastStore } from "../../stores/toast"
 import { exportFileName, transcriptMarkdown } from "./transcript-markdown"
@@ -44,7 +45,7 @@ async function open(sessionId: string, title: string, name = ""): Promise<void> 
     error.value = view?.olderError || t("export.failed")
     return
   }
-  markdown.value = transcriptMarkdown(title, view.rows, { user: t("export.user"), assistant: t("export.assistant"), tool: t("export.tool"), error: t("export.error") })
+  markdown.value = transcriptMarkdown(title, view.rows, { user: t("export.user"), assistant: t("export.assistant"), tool: t("export.tool"), error: t("export.error"), findings: findingLabels(t) })
 }
 
 async function copy(): Promise<void> {

@@ -1098,7 +1098,7 @@ As Claude Code's desktop draws buttons under an answer that ends with a decision
 | --- | --- |
 | Model | The `lacus/choices` prompt source, registered by the `Widget` Session part beside `lacus/widget` and `lacus/tasks` (§4.13, §4.14), adds a system entry at order 47 to every Session but a member's: when to write the block (a decision that is the user's to make, never a rhetorical question, one answered with free text, or a report to another agent), 2 to 4 replies under 40 characters in the user's language with the recommended one first, the question alone on the line before, the block last and at most one. A question that has to be answered before the task can go on belongs to `ask_user`, and the model is told not to end with a question just to offer buttons |
 | Buttons | markstream hands each ```choices block to `ChoicesBlock`. A block holding a JSON array of 1 to 6 non-empty strings (repeats dropped) shows its replies as buttons, which wrap a long one inside the button; any other block shows as code. The buttons show only under the Session's latest message when it is a finished reply, while no turn runs and no approval, question or plan review waits: the transcript gives that reply the send function (`QUICK_REPLY`), and every other reply draws nothing for its block. A click sends the text as the composer sends a message, leaving the draft as it is; the buttons wait for the send, and a failure says why and leaves them to try again |
-| Text | The reply's words are kept without the block where they leave the transcript: Copy, the message menu's copy, `/copy`, `/export` and the rail's preview (`withoutChoices`); a block shown as code stays. Read aloud skips code blocks already. With the block drawing nothing on an earlier reply, the paragraph before it ends the reply and keeps no bottom margin |
+| Text | The reply's words are kept without the block where they leave the transcript: Copy, the message menu's copy, `/copy`, `/export` and the rail's preview (`replyWords`, which also writes review findings out, §4.19); a block shown as code stays. Read aloud skips code blocks already. With the block drawing nothing on an earlier reply, the paragraph before it ends the reply and keeps no bottom margin |
 
 ### 4.17 Chapters
 
@@ -1129,6 +1129,29 @@ As Claude Code's desktop shows the pictures a reply embeds, a Markdown image in 
 | File | A path (relative to the Markdown's folder: the working directory for a reply, the file's folder in the file view; absolute, `~/…` or `file:`) is read with `session.files.read`, the file view's read, and shown from the bytes it returns; an SVG file shows from its text. Reads are shared and kept for 30 seconds, so a timeline that remounts rows does not read again. A click opens the file in the file view, ⌘-click shows it in Finder. A file that does not show says why in a chip with the alt text: not found, outside the workspace (on the desktop the chip opens it with the computer's app), not an image, too large, or a failed read. An image inside a link leaves the click to the link |
 | Web | A reply's `http(s)` picture shows as a chip with its alt text and host and loads only on its "Load" button, without a referrer: an address the model writes can carry what a prompt injection wants sent away. A Markdown file's own pictures, in the file view, load as in any Markdown viewer. `data:image/…` addresses show as they are |
 | Streaming | An address still being written shows as a pending chip; the read starts once it is complete |
+
+### 4.19 Review findings
+
+As Claude Code's desktop lists what a review found and fixes the findings on request, a reply that reports a code review writes its findings as a fenced code block whose info string is `findings`, in place of a list: a JSON array of findings, most severe first. The workspace draws them as cards; on the Session's latest reply the user ticks the findings to fix and one button asks the model to fix them. Only the Web workspace draws them; the CLI shows the code.
+
+```text
+  Two problems, one of them blocking.
+  ┌ Review findings · 2 findings ─────────────────────────────┐
+  │ ☑ [High] The retry loop never ends when the stream closes │
+  │          src/session.ts:42                                 │
+  │          Failure  A closed stream reads 0 bytes forever    │
+  │          Fix      Stop on a 0-byte read                    │
+  │ ☐ [Low] [Needs a check] …                                  │
+  │ [Fix 1 chosen]                                             │
+  └────────────────────────────────────────────────────────────┘
+```
+
+| Surface | Behavior |
+| --- | --- |
+| Model | The `lacus/findings` prompt source, registered by the `Widget` Session part beside the guides of §4.13 to §4.18, adds a system entry at order 49 to every Session but a member's: when the model reports what a code review found (`/review`, a review skill, a user asking for a review), it writes one block instead of a list, each finding `{severity, file, line?, title, failure, fix, unsure?}`: severity `critical`, `high`, `medium` or `low`, the path relative to the working directory, the defect in one sentence, the concrete failure, the fix, the words in the user's language, `unsure` for a finding that needs a human check. The verdict goes before the block and the coverage after it; there is no block when nothing was found and none in a report to another agent. `/review` and the `deep-review` and `security-review` skills ask for their findings this way |
+| Cards | markstream hands each ```findings block to `FindingsBlock`. A block holding a JSON array of 1 to 60 objects with a title (or `{"findings": [...]}`) shows as one card listing them; a field a finding cannot use is left out, the severity's common synonyms are read as one of the four, and a location written in the file field (`src/a.ts:42`, `src/a.ts#L42`) is split into file and line. Each finding shows its severity badge (critical filled, high in the danger colour, medium in the warning colour), "Needs a check" when unsure, its title, its location as a link to the line (the reply's link handling opens it in the file view, §4.6), and its failure and fix. Any other block shows as code; while the block streams, a line says the findings are being written |
+| Fixing | On the Session's latest reply, when the transcript gives it the send function of quick replies (§4.16), each finding has a box, ticked at first unless it is unsure, and the header a box for all of them; the button sends one message asking to fix the ticked findings, each on its line with its severity and location, saying the rest are to be left when not all are ticked. On every other reply the cards show without boxes or button |
+| Text | Copy, the message menu's copy, `/copy`, `/export` and the rail's preview write the block out as a numbered list in the interface's language: severity, title and location on the first line, the failure and the fix under it (`replyWords`); a block shown as code stays |
 
 ## 5. Build and release
 

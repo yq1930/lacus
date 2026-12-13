@@ -57,14 +57,16 @@ list of real findings is worth more than a long list of possibilities.
 
 ## Report
 
-Write the report in the language the user writes in. Open with a one-line verdict. Then, most
-severe first, give each finding as:
+Write the report in the language the user writes in. Open with a one-line verdict. Then give the
+findings as one `findings` block (see Review findings in your instructions), most severe first and
+the candidates you could not settle after them, each with:
 
-- **Severity**: critical, high, medium or low, with the reason in a line.
-- **Where**: `file:line`.
-- **What**: the vulnerability, in one sentence.
-- **Exploit**: the concrete path: what an attacker sends, where it flows, what happens.
-- **Fix**: the change that closes it, in the project's own idiom.
+- `severity`: critical, high, medium or low.
+- `file` and `line`: where the vulnerability is.
+- `title`: the vulnerability, in one sentence.
+- `failure`: the concrete exploit: what an attacker sends, where it flows, what happens, and why the
+  severity fits it.
+- `fix`: the change that closes it, in the project's own idiom.
+- `unsure`: true for a candidate you could not settle, its `failure` saying what would settle it.
 
-List the candidates you could not settle separately, under a heading saying they need a human
-check, each with what would settle it. If you find nothing, say so and name what you checked.
+If you find nothing, say so and name what you checked.

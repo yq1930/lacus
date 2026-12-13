@@ -8,7 +8,7 @@
  */
 import type { SessionChapter, SessionPrompt } from "./rpc/protocol"
 import type { DisplayRow } from "./features/session/transcript/work"
-import { withoutChoices } from "./quick-replies"
+import { replyWords, type FindingsTranslate } from "./reply-words"
 import { messageWords } from "./skill-references"
 
 export const RAIL_MIN_MARKERS = 2
@@ -33,7 +33,7 @@ export function previewText(text: string): string {
   return text.replace(/\s+/g, " ").trim().slice(0, PREVIEW_CHARS)
 }
 
-export function timelineMarkers(display: readonly DisplayRow[]): TimelineMarker[] {
+export function timelineMarkers(display: readonly DisplayRow[], t: FindingsTranslate): TimelineMarker[] {
   const markers: TimelineMarker[] = []
   /** The latest message's marker: the first reply after it previews with it, a chapter between them or not. */
   let message: TimelineMarker | undefined
@@ -49,7 +49,7 @@ export function timelineMarkers(display: readonly DisplayRow[]): TimelineMarker[
       markers.push(message)
       return
     }
-    if (row.kind === "assistant" && message !== undefined && message.reply === undefined && row.text.trim() !== "") message.reply = previewText(withoutChoices(row.text))
+    if (row.kind === "assistant" && message !== undefined && message.reply === undefined && row.text.trim() !== "") message.reply = previewText(replyWords(row.text, t))
   })
   return markers
 }

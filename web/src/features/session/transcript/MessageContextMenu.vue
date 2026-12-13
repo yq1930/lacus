@@ -4,7 +4,7 @@ import { useI18n } from "vue-i18n"
 import { Copy, Download, GitBranch, Image as ImageIcon, Link, Quote, TextCursorInput, TextQuote } from "lucide-vue-next"
 import RowActionMenu from "../../../components/RowActionMenu.vue"
 import { copyText } from "../../../clipboard"
-import { withoutChoices } from "../../../quick-replies"
+import { replyWords } from "../../../reply-words"
 import { useImageActions } from "../../../image-actions"
 import type { TimelineRow } from "../../../projection"
 import { useToastStore } from "../../../stores/toast"
@@ -23,7 +23,7 @@ const menu = ref<InstanceType<typeof RowActionMenu>>()
 const images = useImageActions()
 const target = ref<{ row: MessageRow; selection: string; link?: string; image?: string }>()
 /** The whole message as it is copied or quoted: a reply without its quick replies (§4.16). */
-const written = computed(() => target.value === undefined ? "" : target.value.row.kind === "user" ? target.value.row.text : withoutChoices(target.value.row.text))
+const written = computed(() => target.value === undefined ? "" : target.value.row.kind === "user" ? target.value.row.text : replyWords(target.value.row.text, t))
 
 function open(event: MouseEvent, row: MessageRow): void {
   const message = event.currentTarget as Element

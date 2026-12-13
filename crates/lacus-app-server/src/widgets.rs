@@ -1,16 +1,17 @@
 //! Reply blocks the Web workspace draws in place of their code: a fenced code
 //! block whose info string is `widget` as a live picture
 //! (`docs/design/web-workspace.md` §4.13), one whose info string is `task` as
-//! a card that starts the suggested task in a new Session (§4.14), and one
-//! whose info string is `choices` as buttons that send a reply to the question
-//! the reply ends with (§4.16); and a Markdown image of a workspace file as
-//! the picture itself (§4.18). The daemon's part is telling the model about
-//! them: the `lacus/widget`, `lacus/tasks`, `lacus/choices` and
-//! `lacus/images` system prompt sources of every Session but a member's,
-//! whose replies go to another agent rather than to the user. The same
-//! Sessions get `mark_chapter`, whose calls the workspace draws as chapter
-//! dividers and lists in its table of contents (§4.17); the tool only checks
-//! its input, the call itself is the record.
+//! a card that starts the suggested task in a new Session (§4.14), one whose
+//! info string is `choices` as buttons that send a reply to the question the
+//! reply ends with (§4.16), and one whose info string is `findings` as review
+//! findings the user ticks to have fixed (§4.19); and a Markdown image of a
+//! workspace file as the picture itself (§4.18). The daemon's part is telling
+//! the model about them: the `lacus/widget`, `lacus/tasks`, `lacus/choices`,
+//! `lacus/images` and `lacus/findings` system prompt sources of every Session
+//! but a member's, whose replies go to another agent rather than to the user.
+//! The same Sessions get `mark_chapter`, whose calls the workspace draws as
+//! chapter dividers and lists in its table of contents (§4.17); the tool only
+//! checks its input, the call itself is the record.
 
 use lacus_agent_capabilities::{
     host::{HostError, HostFuture, LoadPrompt, ToolExecutionContext},
@@ -43,6 +44,9 @@ const CHOICES_ORDER: i32 = 47;
 const IMAGES_SOURCE: &str = "lacus/images";
 /// Right after the quick replies guide.
 const IMAGES_ORDER: i32 = 48;
+const FINDINGS_SOURCE: &str = "lacus/findings";
+/// Right after the images guide, before the Session's own prompt (50).
+const FINDINGS_ORDER: i32 = 49;
 /// The tool whose calls mark chapters; `session.prompts` lists them by it.
 pub(crate) const CHAPTER_TOOL: &str = "mark_chapter";
 /// Characters a chapter's title keeps; the description asks for under 40.
@@ -83,6 +87,15 @@ To show the user an image file, such as a chart you rendered, a screenshot you t
 
 - PNG, JPEG, GIF, WebP and SVG files of the workspace or of the session's output folder show, up to 10 MB; give any other file's path as a link.
 - A picture on the web loads only when the user asks for it: do not rely on one, and never put data in an image's address.";
+
+const FINDINGS_GUIDE: &str = "# Review findings
+
+When you report what a code review found, such as for /review, a review skill or a user asking you to review changes, give the findings as one fenced code block whose info string is `findings`, in place of a list of them: a JSON array of objects, most severe first, such as {\"severity\": \"high\", \"file\": \"src/session.ts\", \"line\": 42, \"title\": \"...\", \"failure\": \"...\", \"fix\": \"...\"}. The Lacus workspace draws each finding as a card with its location as a link to the line, and the user ticks the ones they want you to fix.
+
+- severity: `critical`, `high`, `medium` or `low`. file: the path relative to the working directory; line: the line the finding is about, left out when there is none.
+- title: the defect in one sentence. failure: the concrete input or state and the wrong result it leads to. fix: the change that closes it. All three in the user's language.
+- Add \"unsure\": true to a finding that needs a human check, and say in failure what would settle it.
+- Put the verdict before the block and anything else, such as what you covered, after it. No block when there are no findings, and never one in a report to another agent.";
 
 const CHAPTER_DESCRIPTION: &str = "Mark the start of a new chapter in this session. The Lacus workspace draws a divider with the title in the transcript and lists the chapters in a table of contents, so the user can see the shape of the work and jump between its parts.
 
@@ -169,6 +182,11 @@ impl DynPlugin for WidgetSessionPlugin {
                     ctx,
                     IMAGES_SOURCE,
                     Arc::new(Guide(IMAGES_GUIDE, IMAGES_ORDER)),
+                )?;
+                prompts.register(
+                    ctx,
+                    FINDINGS_SOURCE,
+                    Arc::new(Guide(FINDINGS_GUIDE, FINDINGS_ORDER)),
                 )?;
                 tools.register(
                     ctx,
