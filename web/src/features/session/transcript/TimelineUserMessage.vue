@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref } from "vue"
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue"
 import { useI18n } from "vue-i18n"
 import { Check, ChevronDown, Copy, GitBranch, Quote } from "lucide-vue-next"
 import { copyText } from "../../../clipboard"
@@ -7,13 +7,15 @@ import type { ImageBlock } from "../../../rpc/protocol"
 import { useSecretMask } from "../../../secret-mask"
 import { formatTimelineTimestamp } from "./timeline-time"
 
-const props = defineProps<{ text: string; skills?: string[]; images?: readonly ImageBlock[]; at: number; quotable: boolean; branchable: boolean }>()
+/** `reveal`: the find bar's current match falls in the message, which opens past its clipped height. */
+const props = defineProps<{ text: string; skills?: string[]; images?: readonly ImageBlock[]; at: number; quotable: boolean; branchable: boolean; reveal?: boolean }>()
 const emit = defineEmits<{ quote: [text: string]; branch: [text: string]; openImage: [src: string] }>()
 const { t, locale } = useI18n()
 const shown = useSecretMask()
 const content = ref<HTMLElement>()
 const overflows = ref(false)
 const expanded = ref(false)
+watch(() => props.reveal, (reveal) => { if (reveal) expanded.value = true }, { immediate: true })
 const copied = ref(false)
 let copiedTimer: ReturnType<typeof setTimeout> | undefined
 
@@ -45,7 +47,7 @@ async function copy(): Promise<void> {
       </button>
     </div>
     <div v-if="hasText" class="user-bubble">
-      <div ref="content" class="user-bubble-content" :class="{ 'is-clipped': overflows && !expanded }">{{ shown(text) }}</div>
+      <div ref="content" class="user-bubble-content" :class="{ 'is-clipped': overflows && !expanded }" data-find>{{ shown(text) }}</div>
       <button v-if="overflows" type="button" class="ui-button user-bubble-expand" data-variant="ghost" data-size="xs" :aria-expanded="expanded" @click="expanded = !expanded">
         <ChevronDown aria-hidden="true" :class="{ 'is-expanded': expanded }" />
         <span>{{ expanded ? t("message.collapse") : t("message.expand") }}</span>

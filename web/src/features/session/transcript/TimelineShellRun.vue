@@ -39,14 +39,14 @@ watch(() => props.output, async () => {
   <div class="shell-run" :data-running="running || undefined">
     <div class="shell-run-head">
       <SquareTerminal :size="14" class="shell-run-icon" aria-hidden="true" />
-      <code class="shell-run-command">{{ command }}</code>
+      <code class="shell-run-command" data-find>{{ command }}</code>
       <span v-if="private" class="shell-run-private" :aria-label="t('shell.private')" v-tooltip="t('shell.private')"><EyeOff :size="13" aria-hidden="true" /></span>
       <span v-if="running" class="shell-run-status" role="status"><LoaderCircle :size="13" class="is-spinning" aria-hidden="true" /><span class="sr-only">{{ t("shell.running") }}</span></span>
       <span v-else-if="status" class="shell-run-status" :data-tone="status.tone">{{ status.text }}</span>
       <button v-if="running" type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :disabled="stopping" :aria-label="t('shell.stop')" v-tooltip="t('shell.stop')" @click="emit('stop')"><Square fill="currentColor" aria-hidden="true" /></button>
       <button v-else-if="dismissible" type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-label="t('common.close')" @click="emit('dismiss')"><X aria-hidden="true" /></button>
     </div>
-    <pre v-if="output !== ''" ref="pre" class="shell-run-output">{{ output }}</pre>
+    <pre v-if="output !== ''" ref="pre" class="shell-run-output" data-find>{{ output }}</pre>
     <p v-if="outcome?.truncated" class="shell-run-note">{{ t("shell.truncated") }}</p>
     <p v-if="error" class="shell-run-note" data-tone="danger" role="alert">{{ error }}</p>
   </div>

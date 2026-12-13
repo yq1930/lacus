@@ -185,6 +185,9 @@
    the box three lines tall, its top fading once earlier lines are cut off. */
 .timeline-thought-tail { display: flex; max-height: calc(3 * 1.6em); flex-direction: column; justify-content: flex-end; overflow: hidden; margin: 0; padding: 0 0 var(--space-1) 22px; color: color-mix(in oklab, var(--muted-foreground) 85%, transparent); font-size: var(--text-sm); line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; box-sizing: content-box; }
 .timeline-thought-tail.is-clipped { mask-image: linear-gradient(transparent, #000 1.6em); }
+/* Find in the transcript (⌘F): the hits on screen, and the current one apart. */
+::highlight(lacus-find) { background-color: var(--highlight); }
+::highlight(lacus-find-current) { background-color: var(--highlight-current); color: var(--highlight-current-foreground); }
 /* A folded group at work shows the step under way beneath its line. */
 .timeline-work-live { padding-top: 2px; }
 /* The thinking and verbose views read thinking in full, as part of the transcript. */

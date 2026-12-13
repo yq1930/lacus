@@ -6,13 +6,12 @@ import { copyText } from "../../../clipboard"
 import ChatMarkdown from "../../../components/ChatMarkdown.vue"
 import DiffLines from "../../../components/DiffLines.vue"
 import { useSecretMask } from "../../../secret-mask"
-import { diffLines, resolveToolDisplay, type DiffLine } from "./tool-display"
+import { resolveToolDisplay, type DiffLine } from "./tool-display"
+import { inputString as toolInput, toolPanel, type PanelSection } from "./tool-panel"
 import { formatElapsedSeconds, TIMELINE_NOW } from "./timeline-time"
 import { editStats, thoughtLine, thoughtTail, type ToolCategory, type WorkItem } from "./work"
 import { localizeBackendText } from "../backend-text"
 
-// Panels scroll at 240px; the cap only keeps a huge result from flooding the DOM.
-const MAX_PANEL_CHARS = 20_000
 /**
  * One step of a turn's work: an icon for its kind, then what it did. A tool call names
  * its action and target and opens on its input and output; a finished thought shows the
@@ -70,83 +69,26 @@ watch(tail, async () => {
   tailClipped.value = box !== null && text !== null && text.offsetHeight > box.clientHeight + 1
 }, { immediate: true })
 
-function clip(text: string): string {
-  return text.length <= MAX_PANEL_CHARS ? text : `${text.slice(0, MAX_PANEL_CHARS)}…`
-}
-
 function inputString(key: string): string | undefined {
-  const value = tool.value?.input[key]
-  return typeof value === "string" && value !== "" ? value : undefined
+  return tool.value === undefined ? undefined : toolInput(tool.value, key)
 }
 
 const isError = computed(() => tool.value?.status === "error")
-/** A denial or a blocked call reads in the interface's language; other output stays as the tool wrote it. */
-const output = computed(() => {
-  const text = (tool.value?.result?.text ?? "").replace(/\s+$/u, "")
-  return clip(isError.value ? localizeBackendText(t, text) : text)
-})
 const reviewReason = computed(() => tool.value?.review === undefined ? "" : localizeBackendText(t, tool.value.review.reason))
-const name = computed(() => tool.value?.name.trim().toLowerCase() ?? "")
-/** An edit's diff, or a write's when it replaced a file and reported one. */
-const diff = computed(() => name.value === "edit" || (name.value === "write" && tool.value?.result?.diff !== undefined) ? diffLines(tool.value?.input ?? {}, tool.value?.result?.diff) : [])
-const written = computed(() => name.value === "write" && diff.value.length === 0 ? clip(inputString("content") ?? "") : "")
+/** The opened call's code panel: its sections and the diff, written file and answers they draw. */
+const panel = computed(() => tool.value === undefined ? undefined : toolPanel(tool.value, t))
+const sections = computed<PanelSection[]>(() => panel.value?.sections ?? [])
+const qa = computed(() => panel.value?.qa ?? [])
+const written = computed(() => panel.value?.written ?? "")
 /** The diff as shown: masking keeps the line breaks, so each line keeps its sign and number. */
 const shownDiff = computed<DiffLine[]>(() => {
-  const texts = shown.value(diff.value.map((line) => line.text).join("\n")).split("\n")
-  return diff.value.map((line, index) => ({ ...line, text: texts[index] ?? line.text }))
+  const diff = panel.value?.diff ?? []
+  const texts = shown.value(diff.map((line) => line.text).join("\n")).split("\n")
+  return diff.map((line, index) => ({ ...line, text: texts[index] ?? line.text }))
 })
 
 /** An edit's `+N −N` line counts; an edit that failed changed nothing. */
 const stats = computed(() => isError.value ? undefined : editStats(props.item))
-
-type PanelSection = { id: string; label: string; copy: string; body: "command" | "search" | "diff" | "lines" | "qa" | "pre" }
-
-/** An `ask_user` call's questions beside what the user chose. */
-const qa = computed(() => {
-  const current = tool.value
-  if (current === undefined || display.value?.renderer !== "question" || !Array.isArray(current.input.questions)) return []
-  const result = current.result
-  return current.input.questions.flatMap((item, index) => {
-    const question = typeof item === "object" && item !== null ? (item as Record<string, unknown>).question : undefined
-    if (typeof question !== "string") return []
-    const answer = result?.answers?.[index]
-    const chosen = answer === undefined ? [] : [...answer.selected, ...(answer.custom === undefined ? [] : [answer.custom])]
-    return [{ question, answer: result?.declined === true ? t("work.declined") : chosen.join(t("work.answerSeparator")) }]
-  })
-})
-
-/** The code panel's sections, each under a label bar with its own copy action. */
-const sections = computed<PanelSection[]>(() => {
-  const current = tool.value
-  if (current === undefined || display.value === undefined) return []
-  const outputSection: PanelSection[] = output.value ? [{ id: "output", label: t("detail.output"), copy: output.value, body: "pre" }] : []
-  switch (display.value.renderer) {
-    case "command": {
-      const command = inputString("command")
-      return [...(command === undefined ? [] : [{ id: "input", label: t("prompt.input"), copy: command, body: "command" as const }]), ...outputSection]
-    }
-    case "search": {
-      const pattern = inputString("pattern") ?? inputString("path")
-      return [...(pattern === undefined ? [] : [{ id: "input", label: t("prompt.input"), copy: pattern, body: "search" as const }]), ...outputSection]
-    }
-    case "question": {
-      const pairs = qa.value
-      const copy = pairs.map((pair) => pair.answer === "" ? pair.question : `${pair.question}\n→ ${pair.answer}`).join("\n\n")
-      return [...(pairs.length === 0 ? [] : [{ id: "answers", label: t("work.answers"), copy, body: "qa" as const }]), ...(isError.value ? outputSection : [])]
-    }
-    case "file": {
-      // A read opens nothing inline but its error.
-      const path = inputString("path") ?? current.name
-      if (diff.value.length > 0) return [{ id: "file", label: path, copy: diff.value.map((line) => `${line.sign}${line.text}`).join("\n"), body: "diff" }, ...(isError.value ? outputSection : [])]
-      if (written.value !== "") return [{ id: "file", label: path, copy: written.value, body: "lines" }, ...(isError.value ? outputSection : [])]
-      return isError.value ? outputSection : []
-    }
-    default: {
-      const input = Object.keys(current.input).length === 0 ? "" : clip(JSON.stringify(current.input, null, 2))
-      return [...(input ? [{ id: "input", label: t("prompt.input"), copy: input, body: "pre" as const }] : []), ...outputSection]
-    }
-  }
-})
 
 const hasDetails = computed(() => props.item.kind === "thinking" ? thinkingText.value !== "" : sections.value.length > 0)
 
@@ -163,7 +105,7 @@ async function copy(section: PanelSection): Promise<void> {
 </script>
 
 <template>
-  <div class="timeline-work-item" :data-kind="item.kind === 'thinking' ? 'thinking' : item.category">
+  <div class="timeline-work-item" :data-kind="item.kind === 'thinking' ? 'thinking' : item.category" :data-find-item="live ? undefined : item.id">
     <button
       v-if="!(live && item.kind === 'thinking')"
       type="button"
@@ -176,9 +118,9 @@ async function copy(section: PanelSection): Promise<void> {
       <LoaderCircle v-if="running" :size="14" class="timeline-work-icon is-spinning" aria-hidden="true" />
       <component :is="icon" v-else :size="14" class="timeline-work-icon" aria-hidden="true" />
       <span v-if="tool" class="timeline-work-item-summary" :title="[label, tool.primary && shown(tool.primary)].filter(Boolean).join(' ')">
-        <span>{{ label }}</span><small v-if="tool.primary">{{ shown(tool.primary) }}</small>
+        <span>{{ label }}</span><small v-if="tool.primary" data-find>{{ shown(tool.primary) }}</small>
       </span>
-      <span v-else-if="thoughtPreview" class="timeline-work-item-summary is-thought" :title="thinkingTitle"><span>{{ thoughtPreview }}</span></span>
+      <span v-else-if="thoughtPreview" class="timeline-work-item-summary is-thought" :title="thinkingTitle"><span data-find>{{ thoughtPreview }}</span></span>
       <span v-else class="timeline-work-item-summary"><span>{{ thinkingTitle }}</span></span>
       <template v-if="stats">
         <span class="timeline-work-stat" data-tone="success">+{{ stats.added }}</span>
@@ -191,7 +133,7 @@ async function copy(section: PanelSection): Promise<void> {
     <p v-if="tool?.review && !live" class="timeline-work-review" :title="reviewReason">{{ t(tool.review.blocked ? "work.autoBlocked" : "work.autoApproved", { reason: reviewReason }) }}</p>
 
     <div v-if="!live && expanded && hasDetails" class="timeline-work-item-details">
-      <div v-if="item.kind === 'thinking'" class="timeline-thinking-quote"><ChatMarkdown :content="thinkingText" :final="!item.running" :message-id="item.id" /></div>
+      <div v-if="item.kind === 'thinking'" class="timeline-thinking-quote" data-find><ChatMarkdown :content="thinkingText" :final="!item.running" :message-id="item.id" /></div>
       <div v-else class="tool-panel">
         <template v-for="section in sections" :key="section.id">
           <div class="tool-panel-label">
@@ -201,23 +143,23 @@ async function copy(section: PanelSection): Promise<void> {
             </button>
           </div>
           <div v-if="section.body === 'command'" class="tool-panel-code">
-            <div class="is-strong"><span class="is-muted">$</span> {{ shown(section.copy) }}</div>
+            <div class="is-strong" data-find><span class="is-muted" aria-hidden="true">$</span> {{ shown(section.copy) }}</div>
             <div v-if="inputString('cwd')" class="is-faint">  cwd: {{ inputString("cwd") }}</div>
           </div>
           <div v-else-if="section.body === 'search'" class="tool-panel-code">
-            <div class="is-strong">{{ shown(section.copy) }}</div>
+            <div class="is-strong" data-find>{{ shown(section.copy) }}</div>
             <div v-if="inputString('pattern') && inputString('path')" class="is-faint">  path: {{ inputString("path") }}</div>
           </div>
-          <DiffLines v-else-if="section.body === 'diff'" :lines="shownDiff" />
-          <div v-else-if="section.body === 'lines'" class="tool-panel-lines">
+          <DiffLines v-else-if="section.body === 'diff'" :lines="shownDiff" data-find />
+          <div v-else-if="section.body === 'lines'" class="tool-panel-lines" data-find>
             <template v-for="(line, index) in shown(written).split('\n')" :key="index">
               <span class="tool-panel-line-number" aria-hidden="true">{{ index + 1 }}</span><span class="tool-panel-line">{{ line }}</span>
             </template>
           </div>
-          <dl v-else-if="section.body === 'qa'" class="tool-panel-qa">
+          <dl v-else-if="section.body === 'qa'" class="tool-panel-qa" data-find>
             <template v-for="(pair, index) in qa" :key="index"><dt>{{ shown(pair.question) }}</dt><dd v-if="pair.answer">{{ shown(pair.answer) }}</dd></template>
           </dl>
-          <pre v-else class="tool-panel-pre" :class="{ 'is-error': isError && section.id === 'output' }">{{ shown(section.copy) }}</pre>
+          <pre v-else class="tool-panel-pre" :class="{ 'is-error': isError && section.id === 'output' }" data-find>{{ shown(section.copy) }}</pre>
         </template>
       </div>
     </div>

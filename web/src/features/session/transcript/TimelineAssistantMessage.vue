@@ -30,7 +30,7 @@ async function copy(): Promise<void> {
 <template>
   <article class="timeline-row" data-role="assistant">
     <strong class="sr-only">{{ t("chat.assistant") }}</strong>
-    <ChatMarkdown :content="text" :final="final" :message-id="messageId" />
+    <ChatMarkdown :content="text" :final="final" :message-id="messageId" data-find />
     <div v-if="actions" class="turn-actions">
       <button class="ui-icon-button" data-variant="ghost" data-size="sm" type="button" v-tooltip="t('message.copyMarkdown')" :aria-label="t('message.copyMarkdown')" @click="copy">
         <Check v-if="copied" class="is-copied" aria-hidden="true" />

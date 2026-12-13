@@ -203,6 +203,11 @@ const commands: Record<ShortcutCommand, () => boolean> = {
   openModelMenu: () => openComposerMenu("model"),
   attachFiles: () => openComposerMenu("attach"),
   switchPane,
+  findInSession: () => {
+    if (route.name !== "chat-session") return false
+    ui.requestFind(activePane.value)
+    return true
+  },
 }
 
 /** Moves the keyboard to the other Session of a split view: its composer takes the focus. */

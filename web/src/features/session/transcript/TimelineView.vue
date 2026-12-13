@@ -13,6 +13,8 @@ import TimelineUserMessage from "./TimelineUserMessage.vue"
 import TimelineShellRun from "./TimelineShellRun.vue"
 import type { ShellRun } from "../shell-runs"
 import TimelineWorkRow from "./TimelineWorkRow.vue"
+import TimelineFindBar from "./TimelineFindBar.vue"
+import { useTimelineFind } from "./timeline-find"
 import TurnDeliverables from "./TurnDeliverables.vue"
 import { groupRows, type WorkItem } from "./work"
 import { SECRET_MASK, maskSecrets } from "../../../secret-mask"
@@ -70,8 +72,10 @@ const props = defineProps<{
 const emit = defineEmits<{ quote: [text: string]; branch: [text: string, cut: number]; openLine: [branchId: string]; openMember: [requestId: string]; changes: [turnId: string]; review: []; commit: []; fork: [at: number]; stopShell: [runId: string]; dismissShell: [runId: string]; retry: [] }>()
 const { t, locale } = useI18n()
 const toast = useToastStore()
+const shell = ref<HTMLElement>()
 const viewport = ref<HTMLElement>()
 const list = ref<HTMLElement>()
+const findBar = ref<InstanceType<typeof TimelineFindBar>>()
 const messageMenu = ref<InstanceType<typeof MessageContextMenu>>()
 /** One viewer for the whole timeline: a row unmounts as the view follows new output, which would take an open dialog with it. */
 const imagePreview = ref<InstanceType<typeof ImagePreviewDialog>>()
@@ -136,6 +140,7 @@ function itemExpanded(item: WorkItem): boolean {
 
 function toggleItem(item: WorkItem): void {
   expandedItems.value[item.id] = !itemExpanded(item)
+  find.release(item.id)
 }
 
 /** When the run under way began, as this view saw it, and a clock for its elapsed time. */
@@ -216,6 +221,7 @@ async function toggleGroup(key: string, index: number): Promise<void> {
   const start = virtualizer.value.measurementsCache[index]?.start
   const scrolledPast = expandedGroups.value[key] === true && start !== undefined && startsAbove(start)
   expandedGroups.value[key] = !expandedGroups.value[key]
+  find.release(key)
   if (!scrolledPast) return
   following.value = false
   await nextTick()
@@ -223,6 +229,61 @@ async function toggleGroup(key: string, index: number): Promise<void> {
 }
 const virtualRows = computed(() => virtualizer.value.getVirtualItems())
 const totalSize = computed(() => virtualizer.value.getTotalSize())
+
+/** The first row the view shows. */
+function firstShown(): number {
+  const offset = (viewport.value?.scrollTop ?? 0) - (list.value?.offsetTop ?? 0)
+  return virtualizer.value.getVirtualItems().find((item) => item.end > offset)?.index ?? 0
+}
+
+const find = useTimelineFind({
+  settled,
+  active,
+  context: () => ({ shown, t, failureHeading }),
+  viewport,
+  list,
+  scrollToRow: (index) => virtualizer.value.scrollToIndex(index, { align: "center" }),
+  firstShown,
+  expandedGroups,
+  expandedItems,
+  itemExpanded,
+  stopFollowing: () => {
+    following.value = false
+    settle()
+  },
+  topInset: () => {
+    const bar = shell.value?.querySelector(".timeline-find")?.getBoundingClientRect()
+    const top = viewport.value?.getBoundingClientRect().top
+    return bar === undefined || top === undefined ? 0 : Math.max(0, bar.bottom - top)
+  },
+})
+
+/** Opens the find bar on its query, or on the words selected in the transcript. */
+async function openFind(): Promise<void> {
+  find.show()
+  await nextTick()
+  findBar.value?.focus()
+}
+
+function closeFind(): void {
+  const inside = shell.value?.querySelector(".timeline-find")?.contains(document.activeElement) === true
+  find.close()
+  // The keyboard goes back to the composer, as it came from there in the first place.
+  if (inside) shell.value?.closest(".chat-page")?.querySelector<HTMLTextAreaElement>("textarea.composer-input")?.focus()
+}
+
+/** Escape pressed elsewhere in the pane: an open find bar closes before anything else. Whether there was one. */
+function dismissFind(): boolean {
+  if (!find.open.value) return false
+  closeFind()
+  return true
+}
+
+/** Loads all of the earlier history, for the find bar to search it, keeping the reader's place. */
+function loadAllOlder(): void {
+  const load = props.loadThrough
+  if (load !== undefined) void showOlder(() => load(1))
+}
 
 /** The rail's markers, one per message the main line took; the rail lists them top to bottom. */
 const settledMarkers = computed(() => timelineMarkers(settled.value))
@@ -267,7 +328,7 @@ function jumpToMessage(sequence: number): boolean {
   }
   return false
 }
-defineExpose({ jumpToMessage, jumpToLatest })
+defineExpose({ jumpToMessage, jumpToLatest, openFind, dismissFind })
 
 /** Jumps to a rail marker's message, loading the history back to it first when it is not loaded. */
 async function jumpToMarker(marker: RailMarker): Promise<void> {
@@ -369,12 +430,12 @@ onBeforeUnmount(() => {
   if (reading.value !== undefined) stopSpeaking()
 })
 
-async function showOlder(): Promise<void> {
+async function showOlder(load = props.loadOlder): Promise<void> {
   const element = viewport.value
   const offset = (element?.scrollTop ?? 0) - (list.value?.offsetTop ?? 0)
   const anchor = virtualizer.value.getVirtualItems().find((item) => item.end > offset)
   following.value = false
-  if (!await props.loadOlder?.() || anchor === undefined) return
+  if (!await load?.() || anchor === undefined) return
   await nextTick()
   const index = settled.value.findIndex((row) => row.key === anchor.key)
   const activeIndex = index === -1 ? active.value.findIndex((row) => row.key === anchor.key) : -1
@@ -534,14 +595,32 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="timeline-shell" :data-variant="variant ?? 'main'" :data-view="view" :data-rail="showRail || undefined">
+  <div ref="shell" class="timeline-shell" :data-variant="variant ?? 'main'" :data-view="view" :data-rail="showRail || undefined">
     <div v-if="loadOlder" class="timeline-history">
-      <button type="button" class="ui-button" data-variant="ghost" data-size="sm" :disabled="loadingOlder" @click="showOlder">
+      <button type="button" class="ui-button" data-variant="ghost" data-size="sm" :disabled="loadingOlder" @click="showOlder()">
         <LoaderCircle v-if="loadingOlder" class="is-spinning" aria-hidden="true" />
         <ChevronUp v-else aria-hidden="true" />
         {{ t(loadingOlder ? "timeline.loadingOlder" : "timeline.loadOlder") }}
       </button>
       <span v-if="olderError" role="alert">{{ t("timeline.olderFailed") }}</span>
+    </div>
+    <!-- Under the history row, over the top of the view: the find bar never hides the button that loads earlier messages. -->
+    <div v-if="find.open.value" class="timeline-find-anchor">
+      <TimelineFindBar
+        ref="findBar"
+        v-model:query="find.query.value"
+        v-model:match-case="find.matchCase.value"
+        :total="find.total.value"
+        :current="find.index.value"
+        :capped="find.capped.value"
+        :settled="find.settledQuery.value"
+        :older="loadOlder !== undefined && loadThrough !== undefined"
+        :loading-older="loadingOlder === true"
+        @next="find.next"
+        @previous="find.previous"
+        @close="closeFind"
+        @load-older="loadAllOlder"
+      />
     </div>
     <div ref="viewport" class="timeline app-scroll-viewport" @scroll.passive="onScroll" @wheel.passive="onWheel" @touchstart.passive="onTouchStart" @touchmove.passive="onTouchMove" @pointerdown="pressed" @keydown="onKey">
       <p v-if="count === 0 && !running" class="timeline-empty">{{ empty ?? t("chat.emptyTimeline") }}</p>
@@ -564,7 +643,7 @@ onBeforeUnmount(() => {
               @toggle="toggleGroup(entry.key, item.index)"
               @toggle-item="toggleItem"
             />
-            <TimelineUserMessage v-else-if="entry.row.kind === 'user'" :text="entry.row.text" :skills="entry.row.skills" :images="entry.row.images" :at="entry.row.at" :quotable="quotable" :branchable="branchable === true" @branch="onBranch(entry.row, $event)" @quote="emit('quote', $event)" @open-image="imagePreview?.open($event)" @contextmenu.prevent="messageMenu?.open($event, entry.row)" />
+            <TimelineUserMessage v-else-if="entry.row.kind === 'user'" :reveal="find.revealedUser.value === entry.row.key" :text="entry.row.text" :skills="entry.row.skills" :images="entry.row.images" :at="entry.row.at" :quotable="quotable" :branchable="branchable === true" @branch="onBranch(entry.row, $event)" @quote="emit('quote', $event)" @open-image="imagePreview?.open($event)" @contextmenu.prevent="messageMenu?.open($event, entry.row)" />
             <TimelineAssistantMessage v-else-if="entry.row.kind === 'assistant'" :text="entry.row.text" :final="!entry.row.streaming" :message-id="entry.row.key" :actions="!turns.replies.has(entry.row.key)" @contextmenu.prevent="messageMenu?.open($event, entry.row)" />
             <button
               v-else-if="entry.row.kind === 'line'"
@@ -583,21 +662,21 @@ onBeforeUnmount(() => {
             <button v-else-if="entry.row.kind === 'member-result'" type="button" class="timeline-member-result" :data-status="entry.row.status" @click="emit('openMember', entry.row.requestId)">
               <Users :size="14" aria-hidden="true" />
               <span class="timeline-member-status">{{ t(`members.status.${entry.row.status}`) }}</span>
-              <span class="timeline-member-task">{{ entry.row.task || t("members.member") }}</span>
+              <span class="timeline-member-task" data-find>{{ entry.row.task || t("members.member") }}</span>
             </button>
             <p v-else-if="entry.row.kind === 'line-ended'" class="timeline-notice">
               {{ entry.row.issuer === "itself" ? t("timeline.lineEndedItself") : entry.row.issuer === "operation" ? t("timeline.lineEndedByOperation") : t("timeline.lineEndedWith", { id: entry.row.ancestor ?? "" }) }}
             </p>
             <p v-else-if="entry.row.kind === 'source-message'" class="timeline-line-notice">
               <span class="timeline-line-from">{{ t("timeline.fromLine", { id: entry.row.from }) }}<template v-if="entry.row.steer"> {{ t("timeline.steer") }}</template><template v-if="entry.row.final">, {{ t("timeline.final") }}</template></span>
-              <span>{{ shown(entry.row.body) }}</span>
+              <span data-find>{{ shown(entry.row.body) }}</span>
             </p>
             <p v-else-if="entry.row.kind === 'source-idle'" class="timeline-line-notice">{{ t("timeline.lineWaiting", { id: entry.row.branch, status: entry.row.status }) }}</p>
             <p v-else-if="entry.row.kind === 'source-ended'" class="timeline-line-notice">{{ t("timeline.lineEnded", { id: entry.row.branch }) }}</p>
             <div v-else-if="entry.row.kind === 'error'" class="notice-row error-row">
               <div class="error-heading">
-                <strong v-if="failureHeading(entry.row.text) !== undefined" role="alert">{{ failureHeading(entry.row.text) }}</strong>
-                <span v-else role="alert">{{ shown(entry.row.text) }}</span>
+                <strong v-if="failureHeading(entry.row.text) !== undefined" role="alert" data-find>{{ failureHeading(entry.row.text) }}</strong>
+                <span v-else role="alert" data-find>{{ shown(entry.row.text) }}</span>
                 <button v-if="!running && quotable && entry.row.turnEnd !== undefined && entry.row.turnEnd === continuableTurn" type="button" class="ui-button" data-variant="secondary" data-size="sm" @click="emit('retry')"><RotateCcw aria-hidden="true" />{{ t("timeline.retry") }}</button>
               </div>
               <details v-if="failureHeading(entry.row.text) !== undefined" class="stream-failure-detail">
@@ -701,6 +780,7 @@ onBeforeUnmount(() => {
 .timeline-marker-prompt { display: -webkit-box; overflow: hidden; -webkit-line-clamp: 3; -webkit-box-orient: vertical; color: var(--foreground); }
 .timeline-marker-reply { display: -webkit-box; overflow: hidden; -webkit-line-clamp: 2; -webkit-box-orient: vertical; color: var(--muted-foreground); }
 .timeline-turn-files { width: auto; }
+.timeline-find-anchor { position: relative; z-index: 3; height: 0; }
 .turn-summary { display: flex; min-width: 0; flex-wrap: wrap; align-items: center; gap: var(--space-1) var(--space-3); color: var(--muted-foreground); font-size: var(--text-sm); }
 .turn-footer { display: inline-flex; align-items: center; gap: var(--space-1); }
 .turn-footer-time { margin-left: var(--space-1); font-size: var(--text-xs); white-space: nowrap; }

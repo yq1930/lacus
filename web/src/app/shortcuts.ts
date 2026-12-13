@@ -11,7 +11,7 @@ export type ShortcutCommand =
   | "showShortcuts" | "toggleSidebar" | "newSession" | "searchSessions" | "openSettings" | "cycleTranscriptMode"
   | "toggleDiff" | "toggleFiles" | "togglePreview" | "toggleTerminal" | "closePane" | "toggleExpandPane"
   | "newTerminal" | "nextTerminal" | "prevTerminal" | "toggleFileList" | "goToFile"
-  | "openModeMenu" | "openModelMenu" | "attachFiles" | "switchPane"
+  | "openModeMenu" | "openModelMenu" | "attachFiles" | "switchPane" | "findInSession"
 
 type Binding = {
   command: ShortcutCommand
@@ -33,6 +33,7 @@ export const SHORTCUTS: readonly Binding[] = [
   { command: "newSession", key: "cmd+n", code: "KeyN", matchBy: "char", when: "desktop" },
   { command: "newSession", key: "cmd+shift+o", code: "KeyO", matchBy: "char", when: "browser" },
   { command: "searchSessions", key: "cmd+k", code: "KeyK", matchBy: "char" },
+  { command: "findInSession", key: "cmd+f", code: "KeyF", matchBy: "char" },
   { command: "openSettings", key: "cmd+,", code: "Comma", matchBy: "char", when: "desktop" },
   { command: "cycleTranscriptMode", key: "ctrl+o", code: "KeyO", matchBy: "char" },
   { command: "toggleDiff", key: "cmd+shift+d", code: "KeyD", matchBy: "char", when: "desktop" },
@@ -140,6 +141,8 @@ export const SHORTCUT_HELP: readonly ShortcutHelp[] = [
   { group: "general", label: "shortcuts.searchSessions", command: "searchSessions" },
   { group: "general", label: "shortcuts.toggleSidebar", command: "toggleSidebar" },
   { group: "general", label: "shortcuts.openSettings", command: "openSettings" },
+  { group: "general", label: "shortcuts.findInSession", command: "findInSession" },
+  { group: "general", label: "shortcuts.findNext", keys: ["cmd+g", "cmd+shift+g"] },
   { group: "general", label: "shortcuts.searchSettings", keys: ["cmd+f"] },
   { group: "general", label: "shortcuts.title", command: "showShortcuts" },
   { group: "general", label: "shortcuts.transcriptView", command: "cycleTranscriptMode" },

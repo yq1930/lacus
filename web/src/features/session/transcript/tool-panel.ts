@@ -1,0 +1,84 @@
+import type { Translate } from "../composer/usage-format"
+import { localizeBackendText } from "../backend-text"
+import { diffLines, resolveToolDisplay, type DiffLine } from "./tool-display"
+import type { WorkItem } from "./work"
+
+export type ToolItem = Extract<WorkItem, { kind: "tool" }>
+
+/** A section of an opened tool call's code panel, under a label bar with its own copy action. */
+export type PanelSection = { id: string; label: string; copy: string; body: "command" | "search" | "diff" | "lines" | "qa" | "pre" }
+/** An `ask_user` question beside what the user chose. */
+export type QaPair = { question: string; answer: string }
+/** What an opened tool call shows: its sections, and the diff, written file and answers they draw. */
+export type ToolPanel = { sections: PanelSection[]; diff: DiffLine[]; written: string; qa: QaPair[] }
+
+// Panels scroll at 240px; the cap only keeps a huge result from flooding the DOM.
+const MAX_PANEL_CHARS = 20_000
+
+function clip(text: string): string {
+  return text.length <= MAX_PANEL_CHARS ? text : `${text.slice(0, MAX_PANEL_CHARS)}…`
+}
+
+/** A string input of the call, when it is set. */
+export function inputString(item: ToolItem, key: string): string | undefined {
+  const value = item.input[key]
+  return typeof value === "string" && value !== "" ? value : undefined
+}
+
+/**
+ * The panel an opened tool call shows, as the step's details and the transcript's find both read it.
+ * A denial or a blocked call reads in the interface's language; other output stays as the tool wrote it.
+ */
+export function toolPanel(item: ToolItem, t: Translate): ToolPanel {
+  const display = resolveToolDisplay(item.name, item.input)
+  const isError = item.status === "error"
+  const raw = (item.result?.text ?? "").replace(/\s+$/u, "")
+  const output = clip(isError ? localizeBackendText(t, raw) : raw)
+  const name = item.name.trim().toLowerCase()
+  // An edit's diff, or a write's when it replaced a file and reported one.
+  const diff = name === "edit" || (name === "write" && item.result?.diff !== undefined) ? diffLines(item.input, item.result?.diff) : []
+  const written = name === "write" && diff.length === 0 ? clip(inputString(item, "content") ?? "") : ""
+  const qa = display.renderer !== "question" || !Array.isArray(item.input.questions) ? [] : item.input.questions.flatMap((entry, index) => {
+    const question = typeof entry === "object" && entry !== null ? (entry as Record<string, unknown>).question : undefined
+    if (typeof question !== "string") return []
+    const answer = item.result?.answers?.[index]
+    const chosen = answer === undefined ? [] : [...answer.selected, ...(answer.custom === undefined ? [] : [answer.custom])]
+    return [{ question, answer: item.result?.declined === true ? t("work.declined") : chosen.join(t("work.answerSeparator")) }]
+  })
+  const outputSection: PanelSection[] = output ? [{ id: "output", label: t("detail.output"), copy: output, body: "pre" }] : []
+  const sections = ((): PanelSection[] => {
+    switch (display.renderer) {
+      case "command": {
+        const command = inputString(item, "command")
+        return [...(command === undefined ? [] : [{ id: "input", label: t("prompt.input"), copy: command, body: "command" as const }]), ...outputSection]
+      }
+      case "search": {
+        const pattern = inputString(item, "pattern") ?? inputString(item, "path")
+        return [...(pattern === undefined ? [] : [{ id: "input", label: t("prompt.input"), copy: pattern, body: "search" as const }]), ...outputSection]
+      }
+      case "question": {
+        const copy = qa.map((pair) => pair.answer === "" ? pair.question : `${pair.question}\n→ ${pair.answer}`).join("\n\n")
+        return [...(qa.length === 0 ? [] : [{ id: "answers", label: t("work.answers"), copy, body: "qa" as const }]), ...(isError ? outputSection : [])]
+      }
+      case "file": {
+        // A read opens nothing inline but its error.
+        const path = inputString(item, "path") ?? item.name
+        if (diff.length > 0) return [{ id: "file", label: path, copy: diff.map((line) => `${line.sign}${line.text}`).join("\n"), body: "diff" }, ...(isError ? outputSection : [])]
+        if (written !== "") return [{ id: "file", label: path, copy: written, body: "lines" }, ...(isError ? outputSection : [])]
+        return isError ? outputSection : []
+      }
+      default: {
+        const input = Object.keys(item.input).length === 0 ? "" : clip(JSON.stringify(item.input, null, 2))
+        return [...(input ? [{ id: "input", label: t("prompt.input"), copy: input, body: "pre" as const }] : []), ...outputSection]
+      }
+    }
+  })()
+  return { sections, diff, written, qa }
+}
+
+/** The words a panel section shows, as the transcript's find reads them: a diff's lines without their signs. */
+export function sectionText(section: PanelSection, panel: ToolPanel): string {
+  if (section.body === "diff") return panel.diff.map((line) => line.text).join("\n")
+  if (section.body === "qa") return panel.qa.map((pair) => pair.answer === "" ? pair.question : `${pair.question}\n${pair.answer}`).join("\n")
+  return section.copy
+}

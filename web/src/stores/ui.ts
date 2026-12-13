@@ -147,6 +147,8 @@ export const useUiStore = defineStore("ui", () => {
   let insertSeq = 0
   const composerMenu = ref<ComposerMenuRequest>()
   const interruptRequest = ref<InterruptRequest>()
+  /** ⌘F: the pane whose transcript opens its find bar. */
+  const findRequest = ref<InterruptRequest>()
   /** Whether the keyboard shortcuts dialog is open. */
   const shortcutsOpen = ref(false)
   /** Whether the Session switcher is open. */
@@ -290,6 +292,10 @@ export const useUiStore = defineStore("ui", () => {
     interruptRequest.value = { pane, id: ++insertSeq }
   }
 
+  function requestFind(pane: Pane): void {
+    findRequest.value = { pane, id: ++insertSeq }
+  }
+
   /**
    * Whether the keyboard answers `branchId`'s approval: the right panel counts
    * only for the routed Session, whose panes it shows.
@@ -336,7 +342,7 @@ export const useUiStore = defineStore("ui", () => {
     sidebarGroupBy, sidebarSortBy, workspaceOrder,
     sessionGroups, sessionGroupOf, moveToSessionGroup, createSessionGroup, renameSessionGroup, deleteSessionGroup,
     viewingSessionId, unread, viewSession, markUnread, setUnread, splitSessionId, splitAvailable, activePane, openSplit, closeSplit,
-    reviewNotes, addReviewNote, removeReviewNote, clearReviewNotes, composerInsert, requestComposerInsert, composerMenu, requestComposerMenu, interruptRequest, requestInterrupt, shortcutsOpen, switcherOpen, statsTab,
+    reviewNotes, addReviewNote, removeReviewNote, clearReviewNotes, composerInsert, requestComposerInsert, composerMenu, requestComposerMenu, interruptRequest, requestInterrupt, findRequest, requestFind, shortcutsOpen, switcherOpen, statsTab,
     approvalKeyboard,
     requestNewLine, closeNewLine, requestEndLine, closeEndLine, resetSessionTabs,
   }

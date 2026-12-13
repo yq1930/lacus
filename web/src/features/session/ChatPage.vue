@@ -2,7 +2,8 @@
 import { computed, nextTick, provide, ref, watch } from "vue"
 import { RouterLink, useRoute, useRouter } from "vue-router"
 import { useI18n } from "vue-i18n"
-import { ArrowLeftRight, Menu, PanelRight, Paperclip, RotateCcw, Square, X } from "lucide-vue-next"
+import { ArrowLeftRight, Menu, PanelRight, Paperclip, RotateCcw, Square, TextSearch, X } from "lucide-vue-next"
+import { shortcutText } from "../../app/shortcuts"
 import BrandMark from "../../components/BrandMark.vue"
 import ConfirmDialog from "../../components/ConfirmDialog.vue"
 import RowActionMenu from "../../components/RowActionMenu.vue"
@@ -343,11 +344,26 @@ function stopRun(): void {
   if (view.value?.running === true && !view.value.stopping) stop().catch(failure)
 }
 
-// Escape outside the composer's field, which AppShell hands to the pane it was pressed in; an
-// approval prompt keeps Escape for its rejection.
+// ⌘F, which AppShell hands to the pane the operator is in: the transcript's find bar.
+watch(() => ui.findRequest, (request) => {
+  if (request === undefined || request.pane !== (props.pane ?? "main")) return
+  ui.findRequest = undefined
+  void transcript.value?.openFind()
+}, { flush: "sync" })
+
+const findKeys = shortcutText("findInSession")
+/** The header menu's find: after the menu has closed and handed the focus back to its trigger. */
+function findFromMenu(): void {
+  setTimeout(() => { void transcript.value?.openFind() })
+}
+
+// Escape outside the composer's field, which AppShell hands to the pane it was pressed in: an open
+// find bar closes first, so the key does not also stop the run; an approval prompt keeps Escape for
+// its rejection.
 watch(() => ui.interruptRequest, (request) => {
   if (request === undefined || request.pane !== (props.pane ?? "main")) return
   ui.interruptRequest = undefined
+  if (transcript.value?.dismissFind() === true) return
   if (approval.value === undefined) stopRun()
 }, { flush: "sync" })
 
@@ -431,6 +447,8 @@ async function setPermission(preset: PermissionPreset): Promise<void> {
         </div>
         <div class="session-tools">
           <RowActionMenu v-if="!split && summary" :label="t('session.menu')">
+            <button type="button" class="ui-menu-item" @click="findFromMenu"><TextSearch aria-hidden="true" /><span>{{ t("find.inSession") }}</span><kbd v-if="findKeys" class="ui-menu-meta">{{ findKeys }}</kbd></button>
+            <hr class="ui-menu-separator">
             <TranscriptViewMenu :session-id="sessionId" />
             <hr class="ui-menu-separator">
             <SessionPaneMenu :session-id="sessionId" />
