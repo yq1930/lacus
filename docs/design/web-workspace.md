@@ -323,10 +323,12 @@ presented as a successful empty list.
 Each editable composer opens a command menu for a leading `/` followed by an optional
 command-name prefix, not for a slash inside ordinary prose. Search filters the
 available commands; categories and canonical English command names follow the
-repository menu ordering convention. Arrow keys move selection, Enter executes,
+repository menu ordering convention, and a category's commands are listed together
+under one heading. Arrow keys move selection, Enter executes,
 and Escape dismisses without sending or deleting the draft. Mouse selection has
 the same behavior. Command handling does not run during IME composition. Known
-commands are handled locally rather than submitted as model input.
+commands are handled locally rather than submitted as model input, except the
+prompt commands below, which submit a prompt of their own.
 
 | Category | Command | Action and availability |
 | --- | --- | --- |
@@ -337,7 +339,9 @@ commands are handled locally rather than submitted as model input.
 | `session` | `/fork` | Fork the Session at its last finished turn (`session.fork {at}`) after a confirmation, then open the new Session; listed when the connection serves `session.fork` and main has a finished turn |
 | `session` | `/rename [name]` | Set the Session's title to the words after it (`session.rename`), or open the sidebar's rename dialog when there are none; listed when the Session's method table lists `session.rename` |
 | `session` | `/goal [words]` | Show the main line's goal, folded from its own events (as the TUI folds it), or write it: `/goal OBJECTIVE`, `set`, `edit`, `pause`, `resume` and `clear` call `session.goal.<call>` with `branchId: main`; `verify OBJECTIVE`, the web's own form, is `set` with `judge: "evaluator"` ([Pursuit](plugins/Pursuit.md)), so an objective that starts with that word is written `/goal set verify …`. While the goal is active, paused or blocked, a goal bar above the composer shows it with its status (pause reasons in words) and judge, with pause or resume and clear; a finished or cleared goal leaves the bar. An evaluator line is named for what it does rather than by the marker its prompt opens with. Listed when the Session's method table lists `session.goal.set`. The menu fills `/goal ` for its words |
-| `session` | `/review [focus]` | Ask the main line to review the workspace's uncommitted changes, untracked files included, and report problems by severity with file and line before changing anything, as Codex's `/review` does; the words after it name a focus. Sent as an ordinary message (`session.submit`) in the composer's language; listed when the Session is ready |
+| `session` | `/init [focus]` | Load the `init` Skill of the default plugin project-init, which writes or refreshes the `AGENTS.md` at the workspace root that Lacus reads at the start of every Session, with a request in the composer's language, as Claude Code's `/init` asks for its `CLAUDE.md`; the words after it say what to pay attention to |
+| `session` | `/review [focus]` | Ask for a review of the workspace's uncommitted changes, untracked files included, or, with nothing uncommitted, of the branch's commits that are not on `main` or `master`, reporting problems by severity with file and line before changing anything, as Codex's `/review` does; the words after it name a focus. The next steps under a finished turn ask for the same review |
+| `session` | `/security-review [focus]` | Load the `security-review` Skill of the default plugin of that name with a request in the composer's language to review the same changes as `/review` for vulnerabilities an attacker could use (injection, authentication and authorization bypasses, cross-site scripting and request forgery, server-side request forgery, unsafe deserialization, leaked secrets or personal data, misused cryptography, unsafe defaults and vulnerable dependencies), each reported with its severity, file and line, exploit path and fix and the unsettled ones listed apart, as Claude Code's `/security-review` does |
 | `session` | `/diff` | Open the Changes view of the detail panel (below) |
 | `session` | `/status` | Show the main line's model and reasoning effort, mode, context usage (the composer's last `session.context.usage` reading) and where automatic compaction starts, working directory, Session ID and server version in one notice |
 | `session` | `/copy` | Copy the main line's last reply as Markdown; the clipboard write happens within the key press or click that runs it, as WebKit requires |
@@ -348,7 +352,9 @@ commands are handled locally rather than submitted as model input.
 | `session` | `/new` | Navigate to the existing new-Session page, seeded with the current Session's working directory |
 | `session` | `/workflow` | Open the Workflows page (§4.12) on the Session's workspace, offering the Session as the one a run reports to; listed where the connection serves `runtime.list` or `workflow.list` |
 
-`/compact`, `/usage`, `/fork`, `/rename`, `/goal`, `/effort`, `/review`, `/diff`, `/status`, `/copy`, `/export` and `/workflow` belong to the main Session composer; a line composer does not list them, because the Session-wide cut and compaction are decided on main. Rename is also offered through the sidebar's Session action menu.
+`/compact`, `/usage`, `/fork`, `/rename`, `/goal`, `/effort`, `/diff`, `/status`, `/copy`, `/export` and `/workflow` belong to the main Session composer; a line composer does not list them, because the Session-wide cut and compaction are decided on main. Rename is also offered through the sidebar's Session action menu.
+
+`/init`, `/review` and `/security-review` are prompt commands: each sends its prompt in the composer's language, followed by a line naming the focus when words follow it, as an ordinary message through the composer's own send (`session.submit`; on the new-Session page it is the new Session's first message). They are therefore listed in every composer. `/init` and `/security-review` put the `$skill:` reference of their Skill ahead of a one-line request, so the Skill loads with the message ([Skills](plugins/Skills.md) §9) and the transcript shows the request and the loaded Skill's line; the menu lists these commands in place of the two Skills' own rows. `/review` sends its whole prompt, which the transcript shows. A built-in command's row shows the words it takes after its name; a Skill's row never does.
 
 The model menu lists the current provider's first nine models, numbered for the keyboard, then two submenus: the
 reasoning effort, when the catalog declares choices for the current model, and the other providers' models with a

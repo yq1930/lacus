@@ -20,9 +20,10 @@ let asked = 0
 
 /**
  * The Session page's own composer commands — /compact, /usage, /fork, /goal,
- * /effort, /review, /rename, /btw, /status, /copy, /diff, /export and /workflow — each offered only where
+ * /effort, /rename, /btw, /status, /copy, /diff, /export and /workflow — each offered only where
  * the Session serves what it needs, with results and failures reported as
- * notices. `confirm` asks before a fork; `askTitle` opens the rename dialog;
+ * notices; `review` is the next steps' Review, which sends what a typed /review
+ * does. `confirm` asks before a fork; `askTitle` opens the rename dialog;
  * `askExport` the export dialog, with the file name typed after /export;
  * `contextUsage` is the composer's meter, which /compact refreshes.
  */
@@ -182,7 +183,7 @@ export function useSessionCommands(options: {
     }
   }
 
-  /** `/review [focus]`: asks the main line to review the workspace's uncommitted changes, as Codex's /review does. */
+  /** The next steps' Review: asks the main line for the review a typed `/review [focus]` asks for, as Codex's /review does. */
   async function review(focus: string): Promise<boolean> {
     const prompt = focus === "" ? t("review.prompt") : `${t("review.prompt")}\n\n${t("review.focus", { focus })}`
     try {

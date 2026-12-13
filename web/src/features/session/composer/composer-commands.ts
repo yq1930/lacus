@@ -7,7 +7,39 @@ export type MenuEntry = { category: string; name: string; description?: string }
 export type CommandEntry = { category: string; name: string; available: boolean }
 
 /** The commands whose words follow them; choosing one in the menu fills `/name ` for them. */
-export const ARGUMENT_COMMANDS: readonly string[] = ["branch", "goal", "effort", "review", "rename", "btw"]
+export const ARGUMENT_COMMANDS: readonly string[] = ["branch", "goal", "effort", "init", "review", "security-review", "rename", "btw"]
+
+/** The words a built-in command takes, shown after its name in the menu. */
+export const COMMAND_ARGUMENTS: Readonly<Record<string, string>> = {
+  branch: "<prompt>", goal: "[args]", effort: "[args]", init: "[focus]", review: "[focus]",
+  "security-review": "[focus]", rename: "[name]", btw: "<question>", export: "[file]",
+}
+
+type PromptCommand = { prompt: string; focus: string; skill?: string }
+
+/**
+ * The commands that send a prompt of their own as an ordinary message, with the words typed after them
+ * as its focus: they work wherever the composer sends, a new Session's included. Each names the
+ * message keys of its prompt and of the line that adds the focus, and the Skill its message loads
+ * with a `$skill:` reference ahead of the prompt (Skills §9), if any.
+ */
+const PROMPT_COMMANDS: Readonly<Record<string, PromptCommand>> = {
+  init: { prompt: "init.request", focus: "init.focus", skill: "init" },
+  review: { prompt: "review.prompt", focus: "review.focus" },
+  "security-review": { prompt: "securityReview.request", focus: "review.focus", skill: "security-review" },
+}
+
+/** The Skills a prompt command loads: the menu lists the command in place of the Skill's own row. */
+export const COMMAND_SKILLS: ReadonlySet<string> = new Set(Object.values(PROMPT_COMMANDS).flatMap((command) => command.skill === undefined ? [] : [command.skill]))
+
+/** The prompt command `message` runs, with its message keys, its Skill and the words after it, else undefined. */
+export function promptCommand(message: string): PromptCommand & { words: string } | undefined {
+  for (const [name, command] of Object.entries(PROMPT_COMMANDS)) {
+    const words = commandWords(message, name)
+    if (words !== undefined) return { ...command, words }
+  }
+  return undefined
+}
 
 /** `/name words` when `message` is that command, else undefined. */
 export function commandWords(message: string, name: string): string | undefined {
@@ -42,7 +74,10 @@ export function useCommandMenu(options: {
     const typed = prefix.value
     if (typed === undefined) return []
     const commands = options.commands().filter((command) => command.available)
-    const skillEntries = skills.value.map((skill) => ({ category: "skill", name: skill.name, description: skill.description }))
+    // Each category's commands together, in the order the categories first appear, so a heading shows once.
+    const categories = [...new Set(commands.map((command) => command.category))]
+    commands.sort((left, right) => categories.indexOf(left.category) - categories.indexOf(right.category))
+    const skillEntries = skills.value.filter((skill) => !COMMAND_SKILLS.has(skill.name)).map((skill) => ({ category: "skill", name: skill.name, description: skill.description }))
     return [...commands, ...skillEntries].filter((entry) => entry.name.toLowerCase().startsWith(typed))
   })
   const commandMode = computed(() => !composing.value && !dismissed.value && matches.value.length > 0)

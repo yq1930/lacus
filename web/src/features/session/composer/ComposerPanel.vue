@@ -15,7 +15,7 @@ import WorkspaceFileDialog from "../../../components/WorkspaceFileDialog.vue"
 import ImagePreviewDialog from "../../../components/ImagePreviewDialog.vue"
 import RowActionMenu from "../../../components/RowActionMenu.vue"
 import { FILE_ACCEPT, useComposerAttachments } from "./composer-attachments"
-import { ARGUMENT_COMMANDS, commandWords, useCommandMenu, type MenuEntry } from "./composer-commands"
+import { ARGUMENT_COMMANDS, COMMAND_ARGUMENTS, commandWords, promptCommand, useCommandMenu, type MenuEntry } from "./composer-commands"
 import { createComposerDraft, useComposerDrafts, type ComposerDraft } from "./composer-drafts"
 import { useHistoryRecall } from "./composer-history"
 import { useMentionPicker } from "./composer-mentions"
@@ -34,8 +34,6 @@ type SessionCommands = {
   goal?: (words: string) => CommandRun
   /** Receives the words after `/effort`; empty lists the choices. */
   effort?: (words: string) => CommandRun
-  /** Receives the words after `/review`, the focus of the review; empty reviews everything. */
-  review?: (words: string) => CommandRun
   /** Receives the words after `/rename`, the new title; empty asks for one. */
   rename?: (words: string) => CommandRun
   /** Receives the words after `/btw`, a question asked beside the work. */
@@ -185,7 +183,9 @@ const { matches, commandMode, open: menuOpen, active: activeIndex, move: moveCom
     { category: "session", name: "rename", available: props.sessionCommands?.rename !== undefined },
     { category: "session", name: "btw", available: props.sessionCommands?.btw !== undefined },
     { category: "session", name: "goal", available: props.sessionCommands?.goal !== undefined },
-    { category: "session", name: "review", available: props.sessionCommands?.review !== undefined },
+    { category: "session", name: "init", available: true },
+    { category: "session", name: "review", available: true },
+    { category: "session", name: "security-review", available: true },
     { category: "session", name: "diff", available: props.sessionCommands?.diff !== undefined },
     { category: "session", name: "tasks", available: props.sessionCommands?.tasks !== undefined },
     { category: "session", name: "workflow", available: props.sessionCommands?.workflow !== undefined },
@@ -258,7 +258,7 @@ async function submit(): Promise<void> {
     await runCommand("branch")
     return
   }
-  for (const name of ["goal", "review", "effort", "rename", "btw", "export"] as const) {
+  for (const name of ["goal", "effort", "rename", "btw", "export"] as const) {
     const handler = props.sessionCommands?.[name]
     const words = dismissed.value || handler === undefined ? undefined : commandWords(message, name)
     if (handler === undefined || words === undefined) continue
@@ -268,6 +268,11 @@ async function submit(): Promise<void> {
     if (await handler(words) === false) restoreCommand(target, message)
     return
   }
+  // A prompt command sends its prompt, the words after it as the focus, behind the reference that loads its
+  // Skill; a failed send gives back what was typed.
+  const asked = dismissed.value || branchWords !== undefined ? undefined : promptCommand(message)
+  const request = asked === undefined ? message : asked.words === "" ? t(asked.prompt) : `${t(asked.prompt)}\n\n${t(asked.focus, { focus: asked.words })}`
+  const outgoing = asked?.skill === undefined ? request : `$skill: ${asked.skill}\n${request}`
   sending.value = true
   error.value = ""
   // The words leave the field as the send starts, so what is typed meanwhile is a new message; a
@@ -282,8 +287,8 @@ async function submit(): Promise<void> {
       const sentImages = target.images
       const sentPastes = target.pastes
       const sentFiles = target.files
-      if (new TextEncoder().encode(JSON.stringify({ text: linkMentions(message, sentMentions), images: sentImages.map((image) => image.block) })).length > 14 * 1024 * 1024) throw new Error(t("composer.messageTooLarge"))
-      await props.send(linkMentions(message, sentMentions), { images: sentImages.map((image) => image.block), pastes: sentPastes.map((paste) => paste.text), ...(sentFiles.length ? { files: sentFiles.map(({ id: _id, ...file }) => file) } : {}) })
+      if (new TextEncoder().encode(JSON.stringify({ text: linkMentions(outgoing, sentMentions), images: sentImages.map((image) => image.block) })).length > 14 * 1024 * 1024) throw new Error(t("composer.messageTooLarge"))
+      await props.send(linkMentions(outgoing, sentMentions), { images: sentImages.map((image) => image.block), pastes: sentPastes.map((paste) => paste.text), ...(sentFiles.length ? { files: sentFiles.map(({ id: _id, ...file }) => file) } : {}) })
       target.mentions = target.mentions.filter((mention) => !sentMentions.includes(mention))
       target.images = target.images.filter((image) => !sentImages.includes(image))
       target.pastes = target.pastes.filter((paste) => !sentPastes.includes(paste))
@@ -548,7 +553,7 @@ defineExpose({
         <button
           v-for="(command, index) in matches"
           :id="`${menuId}-${index}`"
-          :key="command.name"
+          :key="`${command.category}:${command.name}`"
           type="button"
           role="option"
           class="ui-menu-item command-item"
@@ -559,7 +564,7 @@ defineExpose({
           @click.stop="runMenuEntry(command)"
         >
           <span class="command-category">{{ index === 0 || matches[index - 1]?.category !== command.category ? t(`composer.category.${command.category}`) : '' }}</span>
-          <span class="command-name">/{{ command.name }}<span v-if="command.name === 'branch'" class="command-argument"> &lt;prompt&gt;</span><span v-else-if="command.name === 'goal' || command.name === 'effort' || command.name === 'review'" class="command-argument"> [args]</span><span v-else-if="command.name === 'rename'" class="command-argument"> [name]</span><span v-else-if="command.name === 'btw'" class="command-argument"> &lt;question&gt;</span><span v-else-if="command.name === 'export'" class="command-argument"> [file]</span></span>
+          <span class="command-name">/{{ command.name }}<span v-if="command.category !== 'skill' && COMMAND_ARGUMENTS[command.name] !== undefined" class="command-argument">{{ ` ${COMMAND_ARGUMENTS[command.name]}` }}</span></span>
           <span class="command-description">{{ command.category === 'skill' ? command.description : t(`composer.command.${command.name}`) }}</span>
         </button>
         <p class="command-keys">{{ t("composer.commandKeys") }}</p>
@@ -653,7 +658,7 @@ defineExpose({
 .composer-panel[data-variant="panel"] { padding: var(--space-2) var(--space-3) var(--space-3); }
 .composer-panel[data-variant="panel"] .composer-input { min-height: 48px; }
 .command-menu { position: absolute; bottom: calc(100% + var(--space-2)); left: 0; width: 100%; max-width: none; max-height: min(320px, 50dvh); overflow-y: auto; transform-origin: bottom left; --popover-enter-y: 4px; }
-.command-item { display: grid; grid-template-columns: 48px 128px minmax(0, 1fr); }
+.command-item { display: grid; grid-template-columns: 48px clamp(128px, 28%, 192px) minmax(0, 1fr); }
 .command-category, .command-description { color: var(--muted-foreground); }
 .command-category { font-size: var(--text-xs); }
 .command-name { font-family: var(--font-mono); }

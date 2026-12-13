@@ -1,0 +1,5 @@
+{
+  "name": "security-review",
+  "description": "A Skill that reviews code changes for security vulnerabilities",
+  "skills": "skills"
+}

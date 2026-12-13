@@ -79,13 +79,13 @@ test('the default list stages only its content plugin and runs no npm ci', {skip
   assert.equal(existsSync(log),false,'no default plugin needs npm ci');
   const record=JSON.parse(readFileSync(path.join(output,'.stage-plugins.json'),'utf8'));
   assert.equal(record.schemaVersion,1);
-  assert.deepEqual(Object.keys(record.plugins),['plugin-authoring','project-init']);
+  assert.deepEqual(Object.keys(record.plugins),['plugin-authoring','project-init','security-review']);
   for (const name of ['goal','workflow']) {
     assert.equal(existsSync(path.join(output,'plugins',name)),false,name);
   }
   assert(existsSync(path.join(output,'plugins/plugin-authoring/lacus-plugin.json')));
   const defaults=JSON.parse(readFileSync(path.join(output,'default-plugins.json')));
-  assert.deepEqual(Object.keys(defaults.plugins),['plugin-authoring','project-init']);
+  assert.deepEqual(Object.keys(defaults.plugins),['plugin-authoring','project-init','security-review']);
 });
 
 test('staging a package plugin update is incremental and never leaves a half stage', {skip:process.platform==='win32'}, (t)=>{
@@ -505,6 +505,6 @@ test('the current default plugins pass the portable check', {skip:process.platfo
   const staged=run('stage-plugins.mjs',[output,'--portable'],{PATH:`${bin}:${process.env.PATH}`});
   assert.equal(staged.status,0,staged.stderr);
   const defaults=JSON.parse(readFileSync(path.join(output,'default-plugins.json')));
-  assert.deepEqual(Object.keys(defaults.plugins),['plugin-authoring','project-init']);
-  assert.deepEqual(readdirSync(path.join(output,'plugins')),['plugin-authoring','project-init']);
+  assert.deepEqual(Object.keys(defaults.plugins),['plugin-authoring','project-init','security-review']);
+  assert.deepEqual(readdirSync(path.join(output,'plugins')),['plugin-authoring','project-init','security-review']);
 });
