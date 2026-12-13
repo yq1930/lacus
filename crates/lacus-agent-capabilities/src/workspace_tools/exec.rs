@@ -2455,20 +2455,42 @@ async fn run_process(
         return Ok((cancelled_result(), None));
     }
     if background {
-        return hand_off(branch, call, context, request, process, true, &cancel).await;
+        return hand_off(
+            branch,
+            call,
+            context,
+            request,
+            process,
+            HandOff::Requested,
+            &cancel,
+        )
+        .await;
     }
-    let _live = branch
+    let live = branch
         .service::<BackgroundExec>()
         .ok()
-        .map(|background| background.foreground(&call.id, process.output.clone()));
+        .map(|background| background.foreground(&call.id, process.output.clone(), !tools.member));
 
     let handoff = async {
-        if tools.member {
-            std::future::pending::<()>().await
-        } else {
-            tokio::time::sleep(DEFAULT_WAIT_TIME).await
+        let waited = async {
+            if tools.member {
+                std::future::pending::<()>().await
+            } else {
+                tokio::time::sleep(DEFAULT_WAIT_TIME).await
+            }
+        };
+        let moved = async {
+            match &live {
+                Some(live) => live.moved.cancelled().await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            () = waited => HandOff::Waited,
+            () = moved => HandOff::Moved,
         }
     };
+    let mut why = HandOff::Waited;
     let observed = tokio::select! {
         biased;
         observed = process.next() => Some(observed),
@@ -2486,7 +2508,10 @@ async fn run_process(
                 None,
             ));
         }
-        _ = handoff => None,
+        handed = handoff => {
+            why = handed;
+            None
+        }
     };
     let wall = process.wall_time_ms();
     let observed = match observed {
@@ -2494,7 +2519,7 @@ async fn run_process(
         None => futures_util::FutureExt::now_or_never(process.next()),
     };
     let Some(observed) = observed else {
-        return hand_off(branch, call, context, request, process, false, &cancel).await;
+        return hand_off(branch, call, context, request, process, why, &cancel).await;
     };
     let exit = match observed {
         Ok(Observed::Exited(status)) => status,
@@ -2601,8 +2626,18 @@ fn settled_content(settled: &Settled, note: Option<&str>) -> String {
     }
 }
 
-/// Moves a running command to this branch's BackgroundExec; `immediate`
-/// for `runInBackground`, otherwise after the foreground wait. Its answer
+/// Why a running command leaves its call for the background.
+#[derive(Clone, Copy)]
+enum HandOff {
+    /// The call asked for it with `runInBackground`.
+    Requested,
+    /// It outran the foreground wait.
+    Waited,
+    /// The operator moved it.
+    Moved,
+}
+
+/// Moves a running command to this branch's BackgroundExec. Its answer
 /// observed no exit: the call saw that the command started and nothing more.
 async fn hand_off(
     branch: &Branch,
@@ -2610,7 +2645,7 @@ async fn hand_off(
     context: &ToolExecutionContext,
     request: &Call<'_>,
     process: ExecProcess,
-    immediate: bool,
+    why: HandOff,
     cancel: &CancellationToken,
 ) -> Result<(ToolResult, Option<ExitStatus>), HostError> {
     let output_path = match process.ensure_file().await {
@@ -2638,7 +2673,10 @@ async fn hand_off(
         }
     };
     let preview = process.output.preview().await;
-    let wall = if immediate { 0 } else { process.wall_time_ms() };
+    let wall = match why {
+        HandOff::Requested => 0,
+        HandOff::Waited | HandOff::Moved => process.wall_time_ms(),
+    };
     let started = background
         .start(
             StartRequest {
@@ -2681,14 +2719,18 @@ async fn hand_off(
     }));
     structured.insert("taskId".into(), task_id.clone().into());
     structured.insert("chunkId".into(), task_id.clone().into());
-    let reason = if immediate {
-        structured.insert("runInBackground".into(), true.into());
-        "Command started in background.".to_owned()
-    } else {
-        format!(
+    let reason = match why {
+        HandOff::Requested => {
+            structured.insert("runInBackground".into(), true.into());
+            "Command started in background.".to_owned()
+        }
+        HandOff::Waited => format!(
             "Command still running after {}ms.",
             DEFAULT_WAIT_TIME.as_millis()
-        )
+        ),
+        HandOff::Moved => {
+            format!("The operator moved the command to the background after {wall}ms.")
+        }
     };
     Ok((
         ToolResult {

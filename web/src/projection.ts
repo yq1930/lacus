@@ -33,6 +33,8 @@ export function interruptCause(content: Extract<EventContent, { kind: "turn-end"
 
 export type BackgroundTask = {
   taskId: string
+  /** The `exec` call that started the command. */
+  callId: string
   label: string
   startedAt: number
   finish?: { at: number; status: ExecStatus; result: ToolResult }
@@ -197,6 +199,7 @@ export class Projection {
         const command = row?.kind === "tool" ? row.input.command : undefined
         this.backgroundTasks.set(content.taskId, {
           taskId: content.taskId,
+          callId: content.callId,
           label: typeof command === "string" && command !== "" ? command : content.description,
           startedAt: event.createAt,
         })

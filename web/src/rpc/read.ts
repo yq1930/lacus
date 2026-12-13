@@ -31,6 +31,15 @@ export function readExecOutput(value: unknown): string {
   return str(obj(value, "session.exec.output"), "text", "session.exec.output")
 }
 
+/** The output so far of a command its call waits on, and whether the operator may move it to the background. */
+export type CallOutput = { text: string; movable: boolean }
+
+export function readCallOutput(value: unknown): CallOutput {
+  const at = "session.exec.output"
+  const reply = obj(value, at)
+  return { text: str(reply, "text", at), movable: bool(reply, "movable", at) }
+}
+
 /** `session.methods` of one Session: the method names it serves. */
 export function readSessionMethods(value: unknown): string[] {
   const at = "session.methods"

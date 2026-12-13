@@ -56,8 +56,11 @@ Exactly one of `taskId` and `callId` is given, and every field given is
 non-empty; unknown fields are rejected at the method boundary. The native params
 DTO declares all four fields, including `sessionId` used by Rpc routing, with
 `rename_all = "camelCase"` and `deny_unknown_fields`.
-Reply: `{text: string}`. An empty string means the active command has emitted
-no preview text. It is not a substitute for an unknown task or failed read.
+Reply: `{text: string}`, and for a call `{text: string, movable: boolean}`:
+`movable` says whether `session.exec.background` (§2.1) may move the command,
+false for a collaboration member's call, whose commands stay in the foreground.
+An empty string means the active command has emitted no preview text. It is not
+a substitute for an unknown task or failed read.
 
 The response uses exec's existing sanitized tail-preview rule: the last 2,000
 lines within its 50 KiB budget, including its existing terminal-newline behavior.
@@ -93,6 +96,24 @@ the UI keeps its last preview, shows `Live output unavailable`, and stops
 refreshing without marking the task failed or ended. After receiving the real
 terminal event, it displays the existing final result. A read failure does not
 stop the command or change its task status.
+
+### 2.1 Moving a waiting command to the background
+
+WorkspaceTools also registers the leaf namespace **`session.exec.background`**,
+one method of the same name, `mutating: true`, `interruption: report`, without
+progress. Request: `{sessionId: string, branchId: string, callId: string}`, all
+non-empty; unknown fields are rejected at the method boundary. It signals the
+`exec` call waiting on that command, which hands the command to BackgroundExec
+through the same handover its foreground wait takes when it runs out: the call
+returns the running result with the task id, saying the operator moved the
+command, and `exec/started` records the task. Reply: `{}` once the call is
+signalled.
+
+| Condition | Result |
+| --- | --- |
+| A command its call waits on, not a member's | `{}`; the call returns with the task |
+| Call unknown, still awaiting approval, ended, moved, or a member's | `exec_call_unknown` application error, with message `No command of this call can move to the background` |
+| BackgroundExec closing or closed | Existing reloading error |
 
 ## 3. Ownership and lifecycle
 
@@ -188,8 +209,8 @@ native method does not complete the CLI interaction or all of #264.
 | Rule | Application |
 | --- | --- |
 | §1 / ADR 002 D1 | The existing Session entry routes each call to the branch that owns the command; no process-level state |
-| §4.1 commands/results | Read-only; stop continues through the existing owner method |
-| §4.2 handover | Foreground/background transfer and terminal settlement remain unchanged |
+| §4.1 commands/results | Reads are read-only; stop continues through the existing owner method, and a move only signals the call that owns the command |
+| §4.2 handover | An operator's move takes the existing foreground-to-background transfer; terminal settlement remains unchanged |
 | §4.3 before | No before handler |
 | §4.4 core neutrality | Rpc uses C1; core has no command-output special case |
 | §4.5 batches | No Timeline writes or batch change |
@@ -209,4 +230,6 @@ the one method above; native capabilities and CLI own its implementation.
 
 Ablation: keep one bounded snapshot instead of output events, a stream, offsets,
 an arbitrary file API, another capture or persistent task state. Each is
-unnecessary for displaying live output in the selected command detail.
+unnecessary for displaying live output in the selected command detail. A move
+is a signal to the waiting call, not a second handover: the call hands the
+command over through the code its wait already uses.

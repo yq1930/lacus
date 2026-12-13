@@ -75,8 +75,15 @@ struct State {
     closing: bool,
     closed: bool,
     tasks: HashMap<String, Task>,
-    /// The captures of the commands calls still wait on, by call id.
-    calls: HashMap<String, Arc<Output>>,
+    /// The commands calls still wait on, by call id.
+    calls: HashMap<String, Waiting>,
+}
+
+/// A command a call still waits on: its capture, and the signal that moves it
+/// to the background when the call may hand it over.
+struct Waiting {
+    output: Arc<Output>,
+    moved: Option<CancellationToken>,
 }
 
 /// A command's call waits on it: its capture stays readable by call id.
@@ -84,6 +91,8 @@ pub(super) struct Foreground {
     exec: Arc<BackgroundExec>,
     call_id: String,
     output: Arc<Output>,
+    /// Cancelled when the operator moves the command to the background.
+    pub(super) moved: CancellationToken,
 }
 
 impl Drop for Foreground {
@@ -92,7 +101,7 @@ impl Drop for Foreground {
         if state
             .calls
             .get(&self.call_id)
-            .is_some_and(|output| Arc::ptr_eq(output, &self.output))
+            .is_some_and(|waiting| Arc::ptr_eq(&waiting.output, &self.output))
         {
             state.calls.remove(&self.call_id);
         }
@@ -233,35 +242,58 @@ impl BackgroundExec {
         Ok(output.preview().await)
     }
 
-    /// Lists the capture of a command its call waits on, for [`Self::call_output`],
-    /// until the returned guard drops.
-    pub(super) fn foreground(self: &Arc<Self>, call_id: &str, output: Arc<Output>) -> Foreground {
-        self.state
-            .lock()
-            .unwrap()
-            .calls
-            .insert(call_id.to_owned(), output.clone());
+    /// Lists the capture of a command its call waits on, for [`Self::call_output`]
+    /// and, when `movable`, [`Self::move_call`], until the returned guard drops.
+    pub(super) fn foreground(
+        self: &Arc<Self>,
+        call_id: &str,
+        output: Arc<Output>,
+        movable: bool,
+    ) -> Foreground {
+        let moved = CancellationToken::new();
+        self.state.lock().unwrap().calls.insert(
+            call_id.to_owned(),
+            Waiting {
+                output: output.clone(),
+                moved: movable.then(|| moved.clone()),
+            },
+        );
         Foreground {
             exec: self.clone(),
             call_id: call_id.to_owned(),
             output,
+            moved,
         }
     }
 
-    /// Reads the live capture of a command its call still waits on.
-    pub async fn call_output(&self, call_id: &str) -> Result<String, TaskError> {
-        let output = {
+    /// Reads the live capture of a command its call still waits on, and
+    /// whether the operator may move it to the background.
+    pub async fn call_output(&self, call_id: &str) -> Result<(String, bool), TaskError> {
+        let (output, movable) = {
             let state = self.state.lock().unwrap();
             if state.closed {
                 return Err(TaskError::Closed);
             }
-            state
-                .calls
-                .get(call_id)
-                .cloned()
-                .ok_or(TaskError::Unknown)?
+            let waiting = state.calls.get(call_id).ok_or(TaskError::Unknown)?;
+            (waiting.output.clone(), waiting.moved.is_some())
         };
-        Ok(output.preview().await)
+        Ok((output.preview().await, movable))
+    }
+
+    /// Moves a command its call still waits on to the background, as one that
+    /// outran the wait moves: the call returns with the task it became.
+    pub fn move_call(&self, call_id: &str) -> Result<(), TaskError> {
+        let state = self.state.lock().unwrap();
+        if state.closing || state.closed {
+            return Err(TaskError::Closed);
+        }
+        state
+            .calls
+            .get(call_id)
+            .and_then(|waiting| waiting.moved.as_ref())
+            .ok_or(TaskError::Unknown)?
+            .cancel();
+        Ok(())
     }
 
     /// Stops a task: cancels it while running, so it ends `cancelled` and

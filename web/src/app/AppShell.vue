@@ -31,6 +31,7 @@ import SessionSwitcher from "./SessionSwitcher.vue"
 import ShortcutsDialog from "./ShortcutsDialog.vue"
 import { matchShortcut, shortcutContext, withKeys, type ShortcutCommand } from "./shortcuts"
 import { useToolPanes } from "./tool-panes"
+import { moveRunningCommands } from "../features/session/transcript/live-output"
 
 const route = useRoute()
 const router = useRouter()
@@ -218,6 +219,10 @@ const commands: Record<ShortcutCommand, () => boolean> = {
     if (route.name !== "chat-session") return false
     ui.requestFind(activePane.value)
     return true
+  },
+  moveToBackground: () => {
+    const target = route.name !== "chat-session" ? undefined : activePane.value === "split" ? splitId.value : sessionId.value
+    return target !== undefined && moveRunningCommands(target)
   },
 }
 

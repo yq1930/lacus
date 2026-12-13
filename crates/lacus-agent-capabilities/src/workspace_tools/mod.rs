@@ -44,6 +44,7 @@ pub const TOOL_NAMES: [&str; 8] = [
     "exec_stop",
 ];
 const OUTPUT_METHOD: &str = "session.exec.output";
+const MOVE_METHOD: &str = "session.exec.background";
 /// The `session.files` namespace: the files an `@` mention offers, a file
 /// shown to the operator, the folders and lines its file tree and search
 /// find, its edit of a file, and a turn's `write` and `edit` changes and
@@ -594,11 +595,16 @@ impl DynPlugin for WorkspaceToolsPlugin {
                             .get(&branch_id)?
                             .service::<background::BackgroundExec>()?;
                         let read = if by_call {
-                            commands.call_output(&id).await
+                            commands.call_output(&id).await.map(|(text, movable)| {
+                                serde_json::json!({"text":text,"movable":movable})
+                            })
                         } else {
-                            commands.output(&id).await
+                            commands
+                                .output(&id)
+                                .await
+                                .map(|text| serde_json::json!({"text":text}))
                         };
-                        let text = read.map_err(|error| match error {
+                        read.map_err(|error| match error {
                             background::TaskError::Unknown if by_call => RpcError::app(
                                 -32000,
                                 "exec_call_unknown",
@@ -610,8 +616,47 @@ impl DynPlugin for WorkspaceToolsPlugin {
                                 "No live output is available for this task",
                             ),
                             background::TaskError::Closed => RpcError::reloading(),
-                        })?;
-                        Ok(serde_json::json!({"text":text}))
+                        })
+                    })
+                }),
+            )?;
+            let tree = tools.tree.clone();
+            methods.register(
+                ctx,
+                MOVE_METHOD,
+                vec![MethodDecl::new(MOVE_METHOD, true, Interruption::Report)],
+                Arc::new(move |_, value, _, _| {
+                    let tree = tree.clone();
+                    Box::pin(async move {
+                        #[derive(serde::Deserialize)]
+                        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+                        struct Params {
+                            session_id: String,
+                            branch_id: String,
+                            call_id: String,
+                        }
+                        let Params {
+                            session_id,
+                            branch_id,
+                            call_id,
+                        } = params(value)?;
+                        if session_id.is_empty() || branch_id.is_empty() || call_id.is_empty() {
+                            return Err(RpcError::invalid(
+                                "sessionId, branchId and callId must not be empty",
+                            ));
+                        }
+                        tree.get(&branch_id)?
+                            .service::<background::BackgroundExec>()?
+                            .move_call(&call_id)
+                            .map_err(|error| match error {
+                                background::TaskError::Unknown => RpcError::app(
+                                    -32000,
+                                    "exec_call_unknown",
+                                    "No command of this call can move to the background",
+                                ),
+                                background::TaskError::Closed => RpcError::reloading(),
+                            })?;
+                        Ok(serde_json::json!({}))
                     })
                 }),
             )?;

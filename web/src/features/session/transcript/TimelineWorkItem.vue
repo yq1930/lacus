@@ -11,7 +11,9 @@ import { resolveToolDisplay, type DiffLine } from "./tool-display"
 import { inputString as toolInput, MAX_PANEL_CHARS, toolPanel, type PanelSection } from "./tool-panel"
 import { formatElapsedSeconds, TIMELINE_NOW } from "./timeline-time"
 import { editStats, thoughtLine, thoughtTail, type ToolCategory, type WorkItem } from "./work"
-import { COMMAND_PLACE, outputTail, useLiveOutput } from "./live-output"
+import { COMMAND_PLACE, moveCommand, outputTail, useLiveOutput, type CommandSource } from "./live-output"
+import { shortcutText } from "../../../app/shortcuts"
+import { useChatStore } from "../../../stores/chat"
 import { localizeBackendText } from "../backend-text"
 
 /**
@@ -78,11 +80,38 @@ function inputString(key: string): string | undefined {
   return tool.value === undefined ? undefined : toolInput(tool.value, key)
 }
 
-/** A command its call waits on: its output so far, the last lines folded and all of it open. */
-const liveCall = computed(() => tool.value?.name === "exec" && tool.value.status === "running" ? tool.value.callId : undefined)
-const liveOutput = useLiveOutput(inject(COMMAND_PLACE, undefined), liveCall)
-const liveText = computed(() => liveCall.value === undefined ? "" : liveOutput.value.replace(/\s+$/, "").slice(-MAX_PANEL_CHARS))
+/**
+ * A command under way, by its call while the call waits on it, then by the background task it
+ * became until that ends: its output so far, the last lines folded and all of it open.
+ */
+const place = inject(COMMAND_PLACE, undefined)
+const chat = useChatStore()
+const commandSource = computed<CommandSource | undefined>(() => {
+  const call = tool.value
+  if (call?.name !== "exec") return undefined
+  if (call.status === "running") return { callId: call.callId }
+  const where = place?.value
+  const task = where === undefined ? undefined : chat.views[where.sessionId]?.backgroundTasks.find((entry) => entry.callId === call.callId && entry.branchId === where.branchId && entry.finish === undefined)
+  return task === undefined ? undefined : { taskId: task.taskId }
+})
+const liveOutput = useLiveOutput(place, commandSource)
+const liveText = computed(() => commandSource.value === undefined ? "" : liveOutput.text.value.replace(/\s+$/, "").slice(-MAX_PANEL_CHARS))
 const commandTail = computed(() => liveText.value !== "" && (props.live || !props.expanded) ? outputTail(shown.value(liveText.value), COMMAND_TAIL_LINES) : [])
+/** A command its call waits on can move to the background, where it runs on as the call returns. */
+const movable = computed(() => commandSource.value !== undefined && "callId" in commandSource.value && liveOutput.movable.value)
+const moveKeys = shortcutText("moveToBackground")
+const moving = ref(false)
+async function moveToBackground(): Promise<void> {
+  const where = place?.value
+  const call = tool.value
+  if (where === undefined || call === undefined || moving.value) return
+  moving.value = true
+  try {
+    await moveCommand(where.sessionId, where.branchId, call.callId)
+  } finally {
+    moving.value = false
+  }
+}
 
 const isError = computed(() => tool.value?.status === "error")
 const images = computed(() => props.live ? [] : (tool.value?.result?.images ?? []).map((key) => ({ key, url: toolImage(key) })))
@@ -163,6 +192,7 @@ async function copy(section: PanelSection): Promise<void> {
     </button>
     <p v-if="tail" ref="tailBox" class="timeline-thought-tail" :class="{ 'is-clipped': tailClipped, 'is-live': live }" aria-hidden="true"><span ref="tailText">{{ tail }}</span></p>
     <div v-if="commandTail.length" class="timeline-command-tail" aria-hidden="true"><span v-for="(line, index) in commandTail" :key="index">{{ line || " " }}</span></div>
+    <button v-if="movable" type="button" class="timeline-command-move" :disabled="moving" v-tooltip="t('work.moveToBackgroundHint')" @click="moveToBackground">{{ t("work.moveToBackground") }}<kbd v-if="moveKeys" class="ui-kbd">{{ moveKeys }}</kbd></button>
     <p v-if="tool?.review && !live" class="timeline-work-review" :title="reviewReason">{{ t(tool.review.blocked ? "work.autoBlocked" : "work.autoApproved", { reason: reviewReason }) }}</p>
     <div v-if="images.length" class="timeline-work-images">
       <template v-for="image in images" :key="image.key">

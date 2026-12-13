@@ -11,7 +11,7 @@ export type ShortcutCommand =
   | "showShortcuts" | "toggleSidebar" | "newSession" | "searchSessions" | "openSettings" | "cycleTranscriptMode"
   | "toggleDiff" | "toggleFiles" | "togglePreview" | "toggleTerminal" | "closePane" | "toggleExpandPane"
   | "newTerminal" | "nextTerminal" | "prevTerminal" | "toggleFileList" | "goToFile"
-  | "openModeMenu" | "openModelMenu" | "attachFiles" | "switchPane" | "findInSession"
+  | "openModeMenu" | "openModelMenu" | "attachFiles" | "switchPane" | "findInSession" | "moveToBackground"
 
 type Binding = {
   command: ShortcutCommand
@@ -36,6 +36,8 @@ export const SHORTCUTS: readonly Binding[] = [
   { command: "findInSession", key: "cmd+f", code: "KeyF", matchBy: "char" },
   { command: "openSettings", key: "cmd+,", code: "Comma", matchBy: "char", when: "desktop" },
   { command: "cycleTranscriptMode", key: "ctrl+o", code: "KeyO", matchBy: "char" },
+  // Off the Mac, Ctrl+B is the sidebar's.
+  { command: "moveToBackground", key: "ctrl+b", code: "KeyB", matchBy: "char", mac: true },
   { command: "toggleDiff", key: "cmd+shift+d", code: "KeyD", matchBy: "char", when: "desktop" },
   { command: "toggleDiff", key: "ctrl+shift+d", code: "KeyD", matchBy: "char", when: "browser" },
   { command: "toggleFiles", key: "cmd+shift+f", code: "KeyF", matchBy: "char" },
@@ -147,6 +149,7 @@ export const SHORTCUT_HELP: readonly ShortcutHelp[] = [
   { group: "general", label: "shortcuts.title", command: "showShortcuts" },
   { group: "general", label: "shortcuts.transcriptView", command: "cycleTranscriptMode" },
   { group: "general", label: "shortcuts.interrupt", keys: ["esc"] },
+  { group: "general", label: "shortcuts.moveToBackground", command: "moveToBackground" },
   { group: "general", label: "shortcuts.allow", keys: ["enter", "y"] },
   { group: "general", label: "shortcuts.deny", keys: ["esc", "n"] },
   { group: "panes", label: "shortcuts.toggleChanges", command: "toggleDiff" },

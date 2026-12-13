@@ -3,7 +3,7 @@ import { RpcError } from "../rpc/client"
 import type { GoalCall, GoalJudge } from "../goal"
 import { MAIN_BRANCH, type ApprovalDecision, type ApprovalRequest, type AutoReview, type DraftAttachments, type FileCandidate, type FileView, type ModelId, type PendingPlan, type PendingQuestion, type PermissionPolicy, type PermissionPreset, type QuestionAnswer, type QueueEditResult, type RewindResult, type SuggestionReply, type TurnChanges, type UserInput, type WithdrawResult } from "../rpc/protocol"
 import { readRevision, readRules } from "../rpc/general-settings"
-import { readAck, readAttachmentPath, readAutoReviews, readBranchCreate, readCompactResult, readConfigurationOutcome, readContextUsage, readExecOutput, readFileCandidates, readFileView, readForkedSessionId, readMemberApproval, readModelUpdate, readPermissionState, readPermissionVersion, readPrompts, readQueueEditResult, readRewindResult, readSessionMethods, readSideAnswer, readSuggestionReply, readTurnChanges, readUsageReport, readWithdrawResult } from "../rpc/read"
+import { readAck, readAttachmentPath, readAutoReviews, readBranchCreate, readCompactResult, readConfigurationOutcome, readCallOutput, readContextUsage, readExecOutput, readFileCandidates, readFileView, readForkedSessionId, readMemberApproval, readModelUpdate, readPermissionState, readPermissionVersion, readPrompts, readQueueEditResult, readRewindResult, readSessionMethods, readSideAnswer, readSuggestionReply, readTurnChanges, readUsageReport, readWithdrawResult, type CallOutput } from "../rpc/read"
 import type { PermissionOutcome, SessionView } from "./chat"
 
 /** The part of the connection's client the calls use. */
@@ -70,8 +70,13 @@ export function sessionCalls(deps: {
   }
 
   /** The output so far of a command its call still waits on. */
-  function callOutput(sessionId: string, branchId: string, callId: string): Promise<string> {
-    return client().call("session.exec.output", { sessionId, branchId, callId }, readExecOutput)
+  function callOutput(sessionId: string, branchId: string, callId: string): Promise<CallOutput> {
+    return client().call("session.exec.output", { sessionId, branchId, callId }, readCallOutput)
+  }
+
+  /** Moves the command its call still waits on to the background, where it runs on as a task. */
+  async function moveCall(sessionId: string, branchId: string, callId: string): Promise<void> {
+    await client().call("session.exec.background", { sessionId, branchId, callId }, readAck)
   }
 
   async function stopTask(sessionId: string, branchId: string, taskId: string): Promise<void> {
@@ -312,5 +317,5 @@ export function sessionCalls(deps: {
     adoptModel(sessionId, result.model)
   }
 
-  return { submit, retry, stop, createLine, endLine, memberApproval, respond, allowAlways, allowForSession, answerQuestion, setPlanning, reviewPlan, sessionMethods, requestSuggestion, respondSuggestion, compact, askAside, writeGoal, writeLoop, usage, usageReport, fork, prompts, searchFiles, readFile, turnChanges, rewindTurn, withdrawInput, editQueuedInput, autoReviews, sessionPermission, setPermission, setEffort, setAutoCompact, setModel, taskOutput, callOutput, stopTask }
+  return { submit, retry, stop, createLine, endLine, memberApproval, respond, allowAlways, allowForSession, answerQuestion, setPlanning, reviewPlan, sessionMethods, requestSuggestion, respondSuggestion, compact, askAside, writeGoal, writeLoop, usage, usageReport, fork, prompts, searchFiles, readFile, turnChanges, rewindTurn, withdrawInput, editQueuedInput, autoReviews, sessionPermission, setPermission, setEffort, setAutoCompact, setModel, taskOutput, callOutput, moveCall, stopTask }
 }
