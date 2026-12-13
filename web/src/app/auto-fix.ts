@@ -5,7 +5,7 @@ import { MAIN_BRANCH } from "../rpc/protocol"
 import { useChatStore } from "../stores/chat"
 import { useConnectionStore } from "../stores/connection"
 import { useGitStore } from "../stores/git"
-import { useSessionsStore } from "../stores/sessions"
+import { sessionName, useSessionsStore } from "../stores/sessions"
 import { useToastStore } from "../stores/toast"
 
 /**
@@ -149,7 +149,7 @@ export function useAutoFix(): void {
         if (sessions.byId.get(sessionId)?.running) continue
         try {
           await requestFix(sessionId, pullRequest, failed)
-          toast.push({ tone: "info", title: t(pullRequest.provider === "gitlab" ? "autoFix.sentMr" : "autoFix.sent", { number: pullRequest.number, name: session.title ?? session.preview ?? t("sidebar.untitled") }) })
+          toast.push({ tone: "info", title: t(pullRequest.provider === "gitlab" ? "autoFix.sentMr" : "autoFix.sent", { number: pullRequest.number, name: sessionName(session) }) })
         } catch { /* asked again next round */ }
       }
     } finally {

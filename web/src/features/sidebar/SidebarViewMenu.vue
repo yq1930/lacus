@@ -5,7 +5,7 @@ import { Check, ChevronRight, ListFilter } from "lucide-vue-next"
 import { useSubmenus } from "../../components/menu-submenus"
 import { useUiStore, type SidebarGroupBy, type SidebarSortBy } from "../../stores/ui"
 
-type Submenu = "group" | "sort"
+type Submenu = "group" | "sort" | "show"
 
 const MENU_WIDTH = 220
 const SUBMENU_WIDTH = 168
@@ -16,12 +16,13 @@ const SORTS: readonly SidebarSortBy[] = ["recency", "alpha", "created"]
 
 /**
  * The button beside the sidebar's Sessions heading and its menu, as Claude Code's filter there: how
- * Sessions are grouped and sorted, each a submenu that shows its current choice, then the filter
- * field, a new group, and the way back to the view the sidebar starts with. The menu opens beside
- * the button, or under it when the window has no room beside.
+ * Sessions are grouped and sorted, each a submenu that shows its current choice, and what else the
+ * list shows; then the filter field, a new group, the way back to the view the sidebar starts with,
+ * and the page of every Session. The menu opens beside the button, or under it when the window has
+ * no room beside.
  */
 const props = defineProps<{ filtering: boolean }>()
-const emit = defineEmits<{ filter: []; newGroup: [] }>()
+const emit = defineEmits<{ filter: []; newGroup: []; viewAll: [] }>()
 const { t } = useI18n()
 const ui = useUiStore()
 const id = useId()
@@ -31,8 +32,8 @@ const expanded = ref(false)
 const beside = ref(true)
 const frame = ref({ left: 0, top: 0 })
 const { submenu, submenuTop, inline, openSubmenu, hover, keepSubmenu, items, onKey, onCancel, reset } = useSubmenus<Submenu>({ menu, left: () => frame.value.left, top: () => frame.value.top, id, width: SUBMENU_WIDTH })
-/** The view the sidebar starts with: by folder, latest activity first, folders in their own order. */
-const isDefault = computed(() => ui.sidebarGroupBy === "project" && ui.sidebarSortBy === "recency" && ui.workspaceOrder.length === 0)
+/** The view the sidebar starts with: by folder, latest activity first, folders in their own order, empty ones shown, members not. */
+const isDefault = computed(() => ui.sidebarGroupBy === "project" && ui.sidebarSortBy === "recency" && ui.workspaceOrder.length === 0 && ui.sidebarShowEmpty && !ui.sidebarShowMembers)
 
 async function open(): Promise<void> {
   const element = menu.value
@@ -83,6 +84,8 @@ function restore(): void {
   ui.sidebarGroupBy = "project"
   ui.sidebarSortBy = "recency"
   ui.workspaceOrder = []
+  ui.sidebarShowEmpty = true
+  ui.sidebarShowMembers = false
 }
 
 onBeforeUnmount(close)
@@ -171,6 +174,37 @@ onBeforeUnmount(close)
         <span>{{ t(`sidebar.sort.${sort}`) }}</span><Check v-if="ui.sidebarSortBy === sort" class="ui-menu-check" aria-hidden="true" />
       </button>
     </div>
+    <button
+      type="button"
+      class="ui-menu-item"
+      aria-haspopup="menu"
+      :aria-expanded="submenu === 'show'"
+      :aria-controls="submenu === 'show' ? `${id}-show` : undefined"
+      :data-highlighted="submenu === 'show' ? '' : undefined"
+      data-submenu="show"
+      @mouseenter="hover('show', $event.currentTarget as HTMLElement)"
+      @click="openSubmenu('show', $event.currentTarget as HTMLElement, true)"
+    >
+      <span>{{ t("sidebar.show") }}</span><ChevronRight aria-hidden="true" />
+    </button>
+    <div
+      v-if="submenu === 'show'"
+      :id="`${id}-show`"
+      data-panel
+      class="view-submenu ui-popover"
+      :data-inline="inline || undefined"
+      role="menu"
+      :aria-label="t('sidebar.show')"
+      :style="inline ? undefined : { top: `${submenuTop}px` }"
+      @mouseenter="keepSubmenu"
+    >
+      <button type="button" role="menuitemcheckbox" class="ui-menu-item" :aria-checked="ui.sidebarShowEmpty" @click="act(() => ui.sidebarShowEmpty = !ui.sidebarShowEmpty)">
+        <span>{{ t("sidebar.showEmpty") }}</span><Check v-if="ui.sidebarShowEmpty" class="ui-menu-check" aria-hidden="true" />
+      </button>
+      <button type="button" role="menuitemcheckbox" class="ui-menu-item" :aria-checked="ui.sidebarShowMembers" @click="act(() => ui.sidebarShowMembers = !ui.sidebarShowMembers)">
+        <span>{{ t("sidebar.showMembers") }}</span><Check v-if="ui.sidebarShowMembers" class="ui-menu-check" aria-hidden="true" />
+      </button>
+    </div>
     <hr class="ui-menu-separator">
     <button type="button" class="ui-menu-item" role="menuitemcheckbox" :aria-checked="props.filtering" @mouseenter="hover()" @click="act(() => emit('filter'))">
       <span>{{ t("sidebar.filter") }}</span><Check v-if="props.filtering" class="ui-menu-check" aria-hidden="true" />
@@ -181,6 +215,10 @@ onBeforeUnmount(close)
     <hr class="ui-menu-separator">
     <button type="button" class="ui-menu-item" :disabled="isDefault" @mouseenter="hover()" @click="act(restore)">
       <span>{{ t("sidebar.restoreView") }}</span>
+    </button>
+    <hr class="ui-menu-separator">
+    <button type="button" class="ui-menu-item" @mouseenter="hover()" @click="act(() => emit('viewAll'))">
+      <span>{{ t("sidebar.viewAll") }}</span>
     </button>
   </dialog>
 </template>

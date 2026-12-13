@@ -54,6 +54,33 @@ export function useSessionActions() {
     }
   }
 
+  /**
+   * Archives, restores or deletes several Sessions at once (a deletion is confirmed by the caller), as
+   * the All sessions page's selection does, and says how it went; the ids it changed.
+   */
+  async function disposeEach(kind: "archive" | "unarchive" | "delete", chosen: readonly SessionSummary[]): Promise<string[]> {
+    if (busy.value || chosen.length === 0) return []
+    busy.value = true
+    try {
+      const ids = chosen.map((session) => session.sessionId)
+      const result = kind === "delete" ? await sessions.removeEach(ids) : await sessions.setArchivedEach(ids, kind === "archive")
+      for (const sessionId of result.done) {
+        if (kind === "delete") {
+          drafts.discardSession(sessionId)
+          ui.unpin(sessionId)
+          ui.moveToSessionGroup(sessionId, undefined)
+        }
+        if (kind !== "unarchive" && ui.lastSessionId === sessionId) ui.lastSessionId = undefined
+      }
+      const count = result.done.length
+      if (result.error === undefined) toast.push({ tone: "success", title: t(`sessions.done.${kind}`, { count }, count) })
+      else toast.push({ tone: "danger", title: t("sessions.partial", { done: count, failed: ids.length - count }), description: result.error })
+      return result.done
+    } finally {
+      busy.value = false
+    }
+  }
+
   /** Opens `sessionId` in a desktop window of its own. */
   async function openWindow(sessionId: string): Promise<void> {
     try {
@@ -63,5 +90,5 @@ export function useSessionActions() {
     }
   }
 
-  return { busy, copy, dispose, openWindow }
+  return { busy, copy, dispose, disposeEach, openWindow }
 }

@@ -18,7 +18,7 @@ import { useConnectionStore } from "../stores/connection"
 import { useEnvironmentsStore } from "../stores/environments"
 import { useFilesStore } from "../stores/files"
 import { usePanesStore, type DetailView, type PaneCommand } from "../stores/panes"
-import { useSessionsStore, workspaceName } from "../stores/sessions"
+import { sessionName, useSessionsStore, workspaceName } from "../stores/sessions"
 import { useTerminalsStore } from "../stores/terminals"
 import { useToastStore } from "../stores/toast"
 import { useUiStore, type Pane } from "../stores/ui"
@@ -44,7 +44,7 @@ let observer: ResizeObserver | undefined
 
 const settingsRoute = computed(() => route.path === "/settings" || route.path.startsWith("/settings/"))
 /** Pages that draw their own header in place of the generic one. */
-const chatRoute = computed(() => route.name === "chat-new" || route.name === "chat-session" || route.name === "schedules" || route.name === "stats" || route.name === "workflows")
+const chatRoute = computed(() => route.name === "chat-new" || route.name === "chat-session" || route.name === "schedules" || route.name === "stats" || route.name === "workflows" || route.name === "sessions")
 /** Pages without a top bar of their own get an empty one to drag the window by. */
 const titleBarStrip = computed(() => overlayTitleBar && settingsRoute.value)
 const sessionId = computed(() => typeof route.params.sessionId === "string" ? route.params.sessionId : undefined)
@@ -71,11 +71,13 @@ const pageTitle = computed(() => {
   if (settingsRoute.value) return settingsText("settings")
   if (route.name === "chat-session" && typeof route.params.sessionId === "string") {
     const session = sessions.byId.get(route.params.sessionId)
-    return session?.title ?? session?.preview ?? (session === undefined ? t("route.session") : workspaceName(session.cwd))
+    if (session === undefined) return t("route.session")
+    return session.title ?? session.preview ?? (session.parentSessionId === undefined ? workspaceName(session.cwd) : sessionName(session))
   }
   if (route.name === "schedules") return t("schedules.title")
   if (route.name === "stats") return t("stats.title")
   if (route.name === "workflows") return t("workflows.title")
+  if (route.name === "sessions") return t("sessions.title")
   if (route.name === "not-found") return t("route.notFound")
   return t("route.newSession")
 })

@@ -4,7 +4,7 @@ import { useRoute, useRouter, type RouteLocationRaw } from "vue-router"
 import { useI18n } from "vue-i18n"
 import { CalendarClock, CodeXml, CornerDownLeft, Folder, LoaderCircle, MessageSquare, MessageSquarePlus, X } from "lucide-vue-next"
 import { useSessionState, type SessionState } from "../features/sidebar/session-state"
-import { useSessionsStore } from "../stores/sessions"
+import { sessionName, useSessionsStore } from "../stores/sessions"
 import { useConnectionStore } from "../stores/connection"
 import { useUiStore } from "../stores/ui"
 import type { SessionSearchHit, SessionSummary } from "../rpc/protocol"
@@ -73,7 +73,7 @@ function sessionRow({ session, workspace }: { session: SessionSummary; workspace
   return {
     key: hit === undefined ? session.sessionId : `message:${session.sessionId}:${hit.sequence}`,
     icon: hit === undefined ? CodeXml : MessageSquare,
-    label: session.title ?? session.preview ?? t("sidebar.untitled"),
+    label: sessionName(session),
     secondary: workspace,
     snippet: hit?.snippet,
     state: stateOf(session),

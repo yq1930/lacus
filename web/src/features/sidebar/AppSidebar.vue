@@ -11,7 +11,7 @@ import UsageMenu from "./UsageMenu.vue"
 import OpenInMenu from "../session/header/OpenInMenu.vue"
 import SidebarWorkspaceGroup from "./SidebarWorkspaceGroup.vue"
 import SidebarSessionRow from "./SidebarSessionRow.vue"
-import { useSessionsStore } from "../../stores/sessions"
+import { sessionName, useSessionsStore } from "../../stores/sessions"
 import { groupKey, useUiStore, type SessionGroupEntry, type SidebarItem } from "../../stores/ui"
 import type { SessionSummary } from "../../rpc/protocol"
 import WorkspaceOpenDialog from "./WorkspaceOpenDialog.vue"
@@ -85,7 +85,7 @@ async function action(kind: SessionAction, session: SessionSummary): Promise<voi
   if (kind === "window") { await actions.openWindow(session.sessionId); return }
   if (busy.value) return
   if (kind === "rename") { await renameDialog.value?.open(session); return }
-  if (kind === "delete" && !await confirm.value?.open(t("sidebar.deleteConfirm", { name: session.title ?? session.preview ?? t("sidebar.untitled") }), { confirmLabel: t("sidebar.delete") })) return
+  if (kind === "delete" && !await confirm.value?.open(t("sidebar.deleteConfirm", { name: sessionName(session) }), { confirmLabel: t("sidebar.delete") })) return
   await actions.dispose(kind, session)
 }
 // Day groups re-render each minute without a reload.
@@ -116,6 +116,7 @@ const custom = computed(() => ui.sessionGroups.flatMap((group) => {
     .map((sessionId) => sessions.byId.get(sessionId))
     .filter((session): session is SessionSummary => session !== undefined)
   const sorted = sortSessions(members, ui.sidebarSortBy)
+  if (sorted.length === 0 && !ui.sidebarShowEmpty) return []
   if (query.value === "" || group.name.toLocaleLowerCase().includes(query.value)) return [{ ...group, sessions: sorted }]
   const matching = sorted.filter((session) => titled(session) || session.cwd.toLocaleLowerCase().includes(query.value))
   return matching.length === 0 ? [] : [{ ...group, sessions: matching }]
@@ -124,10 +125,11 @@ const custom = computed(() => ui.sessionGroups.flatMap((group) => {
 const liftedCwds = computed(() => new Set(sessions.workspaces
   .filter((workspace) => workspace.sessions.some((session) => ui.pinnedSessions.includes(session.sessionId) || groupedIds.value.has(session.sessionId)))
   .map((workspace) => workspace.cwd)))
-/** The filter matches the workspace name or path, or the session preview. */
+/** The filter matches the workspace name or path, or the session preview. A folder left with no Session to list shows where the view keeps empty groups. */
 const visible = computed(() => {
   const groups = sessions.workspaces.flatMap((workspace) => {
     const unpinned = sortSessions(workspace.sessions.filter((session) => !ui.pinnedSessions.includes(session.sessionId) && !groupedIds.value.has(session.sessionId)), ui.sidebarSortBy)
+    if (unpinned.length === 0 && !ui.sidebarShowEmpty) return []
     if (query.value === "") return [{ ...workspace, sessions: unpinned }]
     const matched = workspace.name.toLocaleLowerCase().includes(query.value) || workspace.cwd.toLocaleLowerCase().includes(query.value)
     const matching = matched ? unpinned : unpinned.filter(titled)
@@ -318,7 +320,7 @@ onBeforeUnmount(clearDrag)
     <div class="sidebar-list-head">
       <p class="section-label">{{ t("sidebar.sessions") }}</p>
       <div class="sidebar-list-actions">
-        <SidebarViewMenu :filtering="filterOpen" @filter="toggleSidebarFilter" @new-group="groupDialog?.openCreate()" />
+        <SidebarViewMenu :filtering="filterOpen" @filter="toggleSidebarFilter" @new-group="groupDialog?.openCreate()" @view-all="go({ name: 'sessions' })" />
         <button type="button" class="ui-icon-button sidebar-list-add" data-variant="ghost" data-size="xs" :aria-label="t('workspace.open')" v-tooltip="t('workspace.open')" @click="workspaceDialog?.open(activeCwd ?? '')">
           <Plus aria-hidden="true" />
         </button>

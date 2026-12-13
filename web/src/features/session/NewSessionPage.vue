@@ -18,7 +18,7 @@ import { useConnectionStore } from "../../stores/connection"
 import { useGitStore } from "../../stores/git"
 import { useModelsStore } from "../../stores/models"
 import { usePreferencesStore } from "../../stores/preferences"
-import { datedName, useSessionsStore } from "../../stores/sessions"
+import { datedName, sessionName, useSessionsStore } from "../../stores/sessions"
 import { useUiStore } from "../../stores/ui"
 
 /**
@@ -183,7 +183,7 @@ function modelFailure(cause: unknown): unknown {
         <div v-if="recentSessions.length" class="new-session-card new-session-list" role="group" :aria-label="t('newThread.recentSessions')">
           <RouterLink v-for="session in recentSessions" :key="session.sessionId" class="ui-menu-item" :to="{ name: 'chat-session', params: { sessionId: session.sessionId } }">
             <i v-if="stateOf(session) !== 'idle'" class="status-dot" :data-state="stateOf(session)" aria-hidden="true" />
-            <span>{{ session.title ?? session.preview ?? t("sidebar.untitled") }}</span>
+            <span>{{ sessionName(session) }}</span>
           </RouterLink>
         </div>
       </div>

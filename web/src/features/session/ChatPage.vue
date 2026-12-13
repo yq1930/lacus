@@ -102,7 +102,13 @@ watch([() => props.sessionId, () => view.value?.status], async ([sessionId, stat
 }, { immediate: true })
 const summary = computed(() => sessions.byId.get(props.sessionId))
 provide(LINK_CONTEXT, computed(() => summary.value === undefined ? undefined : { sessionId: props.sessionId, base: summary.value.cwd, filePane: props.pane !== "split" }))
-const title = computed(() => summary.value?.title ?? summary.value?.preview ?? t("sidebar.untitled"))
+/** The Session's name as `sessionName` gives it: a member without one of its own is named after its leader. */
+const title = computed(() => {
+  const session = summary.value
+  const leader = session?.parentSessionId === undefined ? undefined : sessions.byId.get(session.parentSessionId)
+  const leaderName = leader?.title ?? leader?.preview
+  return session?.title ?? session?.preview ?? (leaderName === undefined ? t("sidebar.untitled") : t("sidebar.memberOf", { name: leaderName }))
+})
 watch(() => summary.value?.cwd, (cwd) => { if (cwd) sessions.rememberWorkspace(cwd) }, { immediate: true })
 const approvals = computed(() => view.value?.approvals.filter((request) => request.branchId === MAIN_BRANCH) ?? [])
 const approval = computed(() => approvals.value[0])
@@ -183,7 +189,7 @@ const { commands, failure, forkAt, aside } = useSessionCommands({
   contextUsage,
   confirm: (message, options) => forkConfirm.value?.open(message, options) ?? Promise.resolve(false),
   askTitle: () => { if (summary.value !== undefined) void renameDialog.value?.open(summary.value) },
-  askExport: (fileName) => { void exportDialog.value?.open(props.sessionId, summary.value?.title ?? summary.value?.preview ?? t("sidebar.untitled"), fileName) },
+  askExport: (fileName) => { void exportDialog.value?.open(props.sessionId, title.value, fileName) },
 })
 /** Asks the main line to commit the changes of the turn that just ended. */
 async function commit(): Promise<void> {

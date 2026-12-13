@@ -7,6 +7,7 @@ import type { ModelId, SessionSummary } from "../rpc/protocol"
 import { useConnectionStore } from "./connection"
 import { useEnvironmentsStore } from "./environments"
 import { useGitStore } from "./git"
+import { useUiStore } from "./ui"
 
 /**
  * Sessions that share a working directory, with those in its linked worktrees: the sidebar's workspace groups.
@@ -25,6 +26,8 @@ function readRecentWorkspaces(): string[] {
 /** The session directory (`session.summaries`) and session creation. */
 export const useSessionsStore = defineStore("sessions", () => {
   const summaries = ref<SessionSummary[]>([])
+  /** Collaboration members: the Sessions Lacus started for its own work, each under a leader. */
+  const members = ref<SessionSummary[]>([])
   const recentWorkspaces = ref(readRecentWorkspaces())
   watch(recentWorkspaces, (value) => { try { localStorage.setItem(RECENT_KEY, JSON.stringify(value)) } catch {} })
   /** False until the first directory reply. */
@@ -40,14 +43,16 @@ export const useSessionsStore = defineStore("sessions", () => {
     return root !== undefined && cwd.length > root.length + 1 && cwd.startsWith(root) && /[\\/]/.test(cwd[root.length]!)
   }
 
-  const byId = computed(() => new Map(summaries.value.map((session) => [session.sessionId, session])))
+  const byId = computed(() => new Map([...summaries.value, ...members.value].map((session) => [session.sessionId, session])))
+  /** The Sessions the sidebar and the switcher list: the operator's own, and the members where the sidebar shows them. */
+  const listed = computed(() => useUiStore().sidebarShowMembers ? [...summaries.value, ...members.value] : summaries.value)
 
   /** Workspaces by latest activity, then the environments kept without one; sessions in each by latest activity. */
   const workspaces = computed<Workspace[]>(() => {
     const git = useGitStore()
     const workspaceOf = (cwd: string) => isScratch(cwd) ? "" : git.linkedMain(cwd) ?? cwd
     const groups = new Map<string, SessionSummary[]>()
-    for (const session of summaries.value) {
+    for (const session of listed.value) {
       const cwd = workspaceOf(session.cwd)
       const group = groups.get(cwd)
       if (group === undefined) groups.set(cwd, [session])
@@ -59,8 +64,8 @@ export const useSessionsStore = defineStore("sessions", () => {
     }).sort((left, right) => right.updatedAt - left.updatedAt)
     const recentPaths = [...new Set(recentWorkspaces.value.map(workspaceOf))]
     const recent = recentPaths.map((cwd) => saved.find((workspace) => workspace.cwd === cwd) ?? { cwd, name: workspaceName(cwd), sessions: [], updatedAt: 0 })
-    const listed = new Set([...recentPaths, ...groups.keys()])
-    const kept = useEnvironmentsStore().list.filter((environment) => !listed.has(environment.folder))
+    const known = new Set([...recentPaths, ...groups.keys()])
+    const kept = useEnvironmentsStore().list.filter((environment) => !known.has(environment.folder))
       .map((environment) => ({ cwd: environment.folder, name: environment.name, sessions: [], updatedAt: 0 }))
       .sort((left, right) => left.name.localeCompare(right.name))
     return [...recent, ...saved.filter((workspace) => !recentPaths.includes(workspace.cwd)), ...kept]
@@ -83,12 +88,14 @@ export const useSessionsStore = defineStore("sessions", () => {
     // The scratch root comes with the first directory, so no scratch Session is listed as a workspace.
     refreshing ??= Promise.all([connection.client.call("session.summaries", connection.supports("session.archive") ? { archived: false } : {}, readSummaries), findScratchRoot()])
       .then(([list]) => {
-        // A team member is listed under its leader's Members view, not among the user's Sessions.
-        summaries.value = list.filter((session) => session.parentSessionId === undefined).map((session) => {
+        const kept = list.map((session) => {
           const current = byId.value.get(session.sessionId)
           return current && (current.titleRevision ?? -1) > (session.titleRevision ?? -1)
             ? { ...session, title: current.title, titleRevision: current.titleRevision } : session
         })
+        // A team member is listed under its leader's Members view, and among the Sessions only where the operator asks.
+        summaries.value = kept.filter((session) => session.parentSessionId === undefined)
+        members.value = kept.filter((session) => session.parentSessionId !== undefined)
         loaded.value = true
         error.value = ""
         void useGitStore().inspect([...list.map((session) => session.cwd), ...recentWorkspaces.value.filter((cwd) => cwd !== "")])
@@ -126,6 +133,7 @@ export const useSessionsStore = defineStore("sessions", () => {
 
   function forget(sessionId: string): void {
     summaries.value = summaries.value.filter((session) => session.sessionId !== sessionId)
+    members.value = members.value.filter((session) => session.sessionId !== sessionId)
   }
 
   /** Puts the workspace first among the recent ones; an empty `cwd` or a scratch directory stands for no folder. */
@@ -165,7 +173,40 @@ export const useSessionsStore = defineStore("sessions", () => {
     await refresh()
   }
 
-  return { summaries, loaded, error, byId, workspaces, scratchRoot, isScratch, refresh, create, setRunning, forget, setArchived, rememberWorkspace, forgetWorkspace, applyTitle, rename, remove }
+  /** What a change to several Sessions came to: the ids it changed, and the first failure. */
+  type EachResult = { done: string[]; error?: string }
+
+  /** Archives or restores Sessions one after another, then reloads the directory once. */
+  async function setArchivedEach(sessionIds: readonly string[], archived: boolean): Promise<EachResult> {
+    await refreshing
+    const result: EachResult = { done: [] }
+    for (const sessionId of sessionIds) {
+      try {
+        await useConnectionStore().client.call("session.archive", { sessionId, archived }, readAck)
+        if (archived) forget(sessionId)
+        result.done.push(sessionId)
+      } catch (cause) { result.error ??= cause instanceof Error ? cause.message : String(cause) }
+    }
+    await refresh()
+    return result
+  }
+
+  /** Deletes Sessions one after another; a directory reload under way when they go does not bring them back. */
+  async function removeEach(sessionIds: readonly string[]): Promise<EachResult> {
+    await refreshing
+    const result: EachResult = { done: [] }
+    for (const sessionId of sessionIds) {
+      try {
+        await useConnectionStore().client.call("session.delete", { sessionId }, readAck)
+        result.done.push(sessionId)
+      } catch (cause) { result.error ??= cause instanceof Error ? cause.message : String(cause) }
+    }
+    await refreshing
+    result.done.forEach(forget)
+    return result
+  }
+
+  return { summaries, members, listed, loaded, error, byId, workspaces, scratchRoot, isScratch, refresh, create, setRunning, forget, setArchived, setArchivedEach, removeEach, rememberWorkspace, forgetWorkspace, applyTitle, rename, remove }
 })
 
 /**
@@ -176,6 +217,18 @@ export function workspaceName(cwd: string): string {
   const sessions = useSessionsStore()
   if (cwd === "" || sessions.isScratch(cwd)) return translate("workspace.none")
   return useEnvironmentsStore().byFolder.get(cwd)?.name ?? folderName(cwd)
+}
+
+/**
+ * What a Session is called: its title, else its first message. A Collaboration member has neither
+ * at first, so it is named after its leader; anything else is "New session".
+ */
+export function sessionName(session: SessionSummary): string {
+  const named = session.title ?? session.preview
+  if (named !== undefined) return named
+  const leader = session.parentSessionId === undefined ? undefined : useSessionsStore().byId.get(session.parentSessionId)
+  const leaderName = leader?.title ?? leader?.preview
+  return translate(leaderName === undefined ? "sidebar.untitled" : "sidebar.memberOf", leaderName === undefined ? undefined : { name: leaderName })
 }
 
 /** A folder's last segment, the name its environment has until it is given another. */

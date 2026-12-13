@@ -84,11 +84,15 @@ type Persisted = {
   sessionGroups: SessionGroupEntry[]
   /** The shortcuts at the top of the sidebar; the others are under its More menu. */
   sidebarItems: SidebarItem[]
+  /** Folders and the operator's own groups that hold no Session to list, shown all the same. */
+  sidebarShowEmpty: boolean
+  /** Collaboration members listed among the Sessions, beside their leader's. */
+  sidebarShowMembers: boolean
 }
 
 /** localStorage is outside the app: read it once, keeping only well-formed fields. */
 function readPersisted(): Persisted {
-  const fallback: Persisted = { sidebarCollapsed: false, collapsedWorkspaces: [], lastSessionId: undefined, detailWidth: DETAIL_MIN, pinnedSessions: [], splitSessionId: undefined, sidebarGroupBy: "project", sidebarSortBy: "recency", workspaceOrder: [], sessionGroups: [], sidebarItems: [...DEFAULT_SIDEBAR_ITEMS] }
+  const fallback: Persisted = { sidebarCollapsed: false, collapsedWorkspaces: [], lastSessionId: undefined, detailWidth: DETAIL_MIN, pinnedSessions: [], splitSessionId: undefined, sidebarGroupBy: "project", sidebarSortBy: "recency", workspaceOrder: [], sessionGroups: [], sidebarItems: [...DEFAULT_SIDEBAR_ITEMS], sidebarShowEmpty: true, sidebarShowMembers: false }
   try {
     const value: unknown = JSON.parse(localStorage.getItem(STORAGE_KEY) ?? "null")
     if (value === null || typeof value !== "object") return fallback
@@ -110,6 +114,8 @@ function readPersisted(): Persisted {
       sidebarItems: Array.isArray(stored.sidebarItems)
         ? SIDEBAR_ITEMS.filter((item) => (stored.sidebarItems as unknown[]).includes(item))
         : fallback.sidebarItems,
+      sidebarShowEmpty: stored.sidebarShowEmpty !== false,
+      sidebarShowMembers: stored.sidebarShowMembers === true,
     }
   } catch {
     return fallback
@@ -146,6 +152,8 @@ export const useUiStore = defineStore("ui", () => {
   const workspaceOrder = ref(persisted.workspaceOrder)
   const sessionGroups = ref(persisted.sessionGroups)
   const sidebarItems = ref(persisted.sidebarItems)
+  const sidebarShowEmpty = ref(persisted.sidebarShowEmpty)
+  const sidebarShowMembers = ref(persisted.sidebarShowMembers)
   const newLine = ref<NewLineRequest | undefined>()
   const endingLine = ref<EndLineRequest | undefined>()
   /** The Session on screen, if any; a run that ends elsewhere leaves its Session unread. */
@@ -172,7 +180,7 @@ export const useUiStore = defineStore("ui", () => {
   /** The pane the operator last pressed or focused; it takes the keyboard's approvals. */
   const activePane = ref<Pane>("main")
 
-  watch([sidebarCollapsed, collapsedWorkspaces, lastSessionId, detailWidth, pinnedSessions, splitSessionId, sidebarGroupBy, sidebarSortBy, workspaceOrder, sessionGroups, sidebarItems], () => {
+  watch([sidebarCollapsed, collapsedWorkspaces, lastSessionId, detailWidth, pinnedSessions, splitSessionId, sidebarGroupBy, sidebarSortBy, workspaceOrder, sessionGroups, sidebarItems, sidebarShowEmpty, sidebarShowMembers], () => {
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify({
         sidebarCollapsed: sidebarCollapsed.value,
@@ -186,6 +194,8 @@ export const useUiStore = defineStore("ui", () => {
         workspaceOrder: workspaceOrder.value,
         sessionGroups: sessionGroups.value,
         sidebarItems: sidebarItems.value,
+        sidebarShowEmpty: sidebarShowEmpty.value,
+        sidebarShowMembers: sidebarShowMembers.value,
       }))
     } catch {
     }
@@ -356,7 +366,7 @@ export const useUiStore = defineStore("ui", () => {
     sidebarCollapsed, lastSessionId, drawerOpen, shellWidth, shellMode, setShellWidth,
     isWorkspaceExpanded, toggleWorkspace, pinnedSessions, togglePinned, unpin,
     detailWidth, newLine, endingLine, setDetailWidth,
-    sidebarGroupBy, sidebarSortBy, workspaceOrder, sidebarItems, setSidebarItem,
+    sidebarGroupBy, sidebarSortBy, workspaceOrder, sidebarItems, setSidebarItem, sidebarShowEmpty, sidebarShowMembers,
     sessionGroups, sessionGroupOf, moveToSessionGroup, createSessionGroup, renameSessionGroup, deleteSessionGroup,
     viewingSessionId, unread, viewSession, markUnread, setUnread, splitSessionId, splitAvailable, activePane, openSplit, closeSplit,
     reviewNotes, addReviewNote, removeReviewNote, clearReviewNotes, composerInsert, requestComposerInsert, composerMenu, requestComposerMenu, interruptRequest, requestInterrupt, findRequest, requestFind, shortcutsOpen, switcherOpen, statsTab,

@@ -1,5 +1,6 @@
 import type { TranslationKey } from "../../i18n"
 import type { SessionSummary } from "../../rpc/protocol"
+import { sessionName } from "../../stores/sessions"
 import type { SidebarSortBy } from "../../stores/ui"
 import type { SessionState } from "./session-state"
 
@@ -9,14 +10,10 @@ export type SessionGroup = { key: string; label: TranslationKey; sessions: Sessi
 const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" })
 const DAY_MS = 86_400_000
 
-function name(session: SessionSummary): string {
-  return session.title ?? session.preview ?? ""
-}
-
-/** By last activity, by name, or newest created first. */
+/** By last activity, by the name the row shows, or newest created first. */
 export function sortSessions(sessions: readonly SessionSummary[], sortBy: SidebarSortBy): SessionSummary[] {
   return [...sessions].sort((left, right) => sortBy === "alpha"
-    ? collator.compare(name(left), name(right))
+    ? collator.compare(sessionName(left), sessionName(right))
     : sortBy === "created" ? right.createdAt - left.createdAt : right.updatedAt - left.updatedAt)
 }
 
