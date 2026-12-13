@@ -137,6 +137,14 @@ function onToggle(): void {
   if (!props.running) void refresh()
 }
 
+/** Opens the popover from `/context`, as the dial does, with focus on the dial so Escape closes it. */
+function open(): void {
+  if (!details.value) return
+  details.value.open = true
+  details.value.querySelector("summary")?.focus()
+}
+defineExpose({ open })
+
 /** Escape closes the popover and leaves focus on the dial, so a second Escape is the pane's. */
 function dismiss(event: KeyboardEvent): void {
   if (details.value?.open !== true) return

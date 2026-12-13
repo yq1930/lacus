@@ -7,7 +7,9 @@ import type { ContextUsage, DraftAttachments, FileCandidate, ModelId, Permission
 import type { ShellMode } from "../../../rpc/shell"
 import { linkMentions } from "../../../mentions"
 import { useModelsStore } from "../../../stores/models"
+import { useConnectionStore } from "../../../stores/connection"
 import { useSessionsStore } from "../../../stores/sessions"
+import { useUiStore } from "../../../stores/ui"
 import ComposerContextMenu, { type ContextActions } from "./ComposerContextMenu.vue"
 import ComposerModeMenu, { CYCLE_MODES, type WorkMode } from "./ComposerModeMenu.vue"
 import ComposerModelMenu from "./ComposerModelMenu.vue"
@@ -15,11 +17,12 @@ import WorkspaceFileDialog from "../../../components/WorkspaceFileDialog.vue"
 import ImagePreviewDialog from "../../../components/ImagePreviewDialog.vue"
 import RowActionMenu from "../../../components/RowActionMenu.vue"
 import { FILE_ACCEPT, useComposerAttachments } from "./composer-attachments"
-import { ARGUMENT_COMMANDS, COMMAND_ARGUMENTS, commandWords, promptCommand, useCommandMenu, type MenuEntry } from "./composer-commands"
+import { ARGUMENT_COMMANDS, COMMAND_ARGUMENTS, SETTINGS_COMMANDS, commandWords, promptCommand, useCommandMenu, type MenuEntry } from "./composer-commands"
 import { createComposerDraft, useComposerDrafts, type ComposerDraft } from "./composer-drafts"
 import { useHistoryRecall } from "./composer-history"
 import { useMentionPicker } from "./composer-mentions"
 import { quoteInto } from "./quote"
+import { useOutputStyleCommand } from "./output-style-command"
 
 /**
  * The Session commands the menu lists, each only when given. Errors are reported by the callee; one
@@ -104,6 +107,11 @@ const props = withDefaults(defineProps<{
 const { t } = useI18n()
 const route = useRoute()
 const router = useRouter()
+const ui = useUiStore()
+const connection = useConnectionStore()
+const outputStyle = useOutputStyleCommand()
+/** The context dial's popover, which `/context` opens. */
+const contextMenu = ref<InstanceType<typeof ComposerContextMenu>>()
 
 const models = useModelsStore()
 const sessions = useSessionsStore()
@@ -201,6 +209,11 @@ const { matches, commandMode, open: menuOpen, active: activeIndex, move: moveCom
     { category: "session", name: "lines", available: props.openLines !== undefined },
     { category: "session", name: "plan", available: props.planMode !== undefined },
     { category: "session", name: "new", available: true },
+    { category: "session", name: "clear", available: true },
+    { category: "session", name: "resume", available: true },
+    { category: "session", name: "context", available: contextShown.value || props.sessionCommands?.usage !== undefined },
+    { category: "session", name: "help", available: true },
+    ...Object.keys(SETTINGS_COMMANDS).map((name) => ({ category: "settings", name, available: name !== "output-style" || connection.supports("settings.view") })),
   ],
   listSkills: () => props.listSkills,
 })
@@ -270,6 +283,16 @@ async function submit(): Promise<void> {
     await nextTick()
     resize()
     if (await handler(words) === false) restoreCommand(target, message)
+    return
+  }
+  // `/output-style` with a style's name chooses it, as Claude Code's does; on its own it opens the page.
+  const styleWords = dismissed.value || !connection.supports("settings.view") ? undefined : commandWords(message, "output-style")
+  if (styleWords !== undefined) {
+    text.value = ""
+    await nextTick()
+    resize()
+    if (styleWords === "") await openSettings("output-style", target)
+    else if (!await outputStyle.choose(styleWords)) restoreCommand(target, message)
     return
   }
   // A prompt command sends its prompt, the words after it as the focus, behind the reference that loads its
@@ -415,7 +438,7 @@ async function runCommand(name: string): Promise<void> {
   else if (name === "models") modelMenu.value?.open()
   else if (name === "plan") await togglePlan()
   else if (name === "lines") props.openLines?.()
-  else if (name === "new") {
+  else if (name === "new" || name === "clear") {
     try {
       const cwd = typeof route.params.sessionId === "string" ? sessions.byId.get(route.params.sessionId)?.cwd : undefined
       await router.push({ name: "chat-new", ...(cwd === undefined ? {} : { query: { cwd } }) })
@@ -428,6 +451,23 @@ async function runCommand(name: string): Promise<void> {
   else if (name === "export") props.sessionCommands?.export?.("")
   else if (name === "compact" || name === "usage" || name === "fork") { if (await props.sessionCommands?.[name]?.() === false) restoreCommand(target, `/${name}`) }
   else if (name === "status" || name === "diff" || name === "tasks" || name === "workflow") props.sessionCommands?.[name]?.()
+  else if (name === "resume") ui.switcherOpen = true
+  else if (name === "help") ui.shortcutsOpen = true
+  else if (name === "context") {
+    if (contextMenu.value) contextMenu.value.open()
+    else if (await props.sessionCommands?.usage?.() === false) restoreCommand(target, `/${name}`)
+  } else if (Object.hasOwn(SETTINGS_COMMANDS, name)) await openSettings(name, target)
+}
+
+/** Opens the Settings page a command names, as Claude Code's `/config`, `/mcp` and the like open theirs; a failed navigation gives the command back. */
+async function openSettings(name: string, target: ComposerDraft): Promise<void> {
+  const page = SETTINGS_COMMANDS[name]
+  try {
+    await router.push(page ? `/settings/${page}` : "/settings")
+  } catch (cause) {
+    error.value = cause instanceof Error ? cause.message : String(cause)
+    restoreCommand(target, `/${name}`)
+  }
 }
 
 function onKeydown(event: KeyboardEvent): void {
@@ -639,7 +679,7 @@ defineExpose({
       <div v-if="variant !== 'panel' || contextShown" class="composer-status-end">
         <ComposerModelMenu v-if="variant !== 'panel'" ref="modelMenu" :model="model" :selectable="modelSelectable" :disabled="changingModel || changingEffort" :effort="reasoningEffort" :effort-selectable="selectEffort !== undefined" @select="onModel" @effort="onEffort" />
         <ComposerModeMenu v-if="workModes.length && variant !== 'panel'" ref="modeMenu" :modes="workModes" :current="workMode" :policy="permission?.policy" :disabled="changingMode" @select="onMode" />
-        <ComposerContextMenu v-if="contextShown && contextUsage" :usage="contextUsage" :running="running" :actions="contextActions" />
+        <ComposerContextMenu v-if="contextShown && contextUsage" ref="contextMenu" :usage="contextUsage" :running="running" :actions="contextActions" />
       </div>
     </div>
   </section>

@@ -13,6 +13,16 @@ export const ARGUMENT_COMMANDS: readonly string[] = ["branch", "goal", "loop", "
 export const COMMAND_ARGUMENTS: Readonly<Record<string, string>> = {
   branch: "<prompt>", goal: "[args]", loop: "[interval] <prompt>", effort: "[args]", init: "[focus]", review: "[focus]",
   "security-review": "[focus]", "deep-review": "[focus]", rename: "[name]", btw: "<question>", export: "[file]",
+  "output-style": "[style]",
+}
+
+/**
+ * The commands that open a Settings page, as Claude Code's of the same names open their panels: each
+ * by the page it opens, `config` the Settings index. `/output-style` with words chooses a style instead.
+ */
+export const SETTINGS_COMMANDS: Readonly<Record<string, string>> = {
+  config: "", agents: "agents", "output-style": "styles", memory: "memory", mcp: "mcp", hooks: "hooks",
+  skills: "skills", plugins: "plugins", doctor: "diagnostics", theme: "appearance",
 }
 
 type PromptCommand = { prompt: string; focus: string; skill?: string }

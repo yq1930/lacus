@@ -358,6 +358,13 @@ prompt commands below, which submit a prompt of their own.
 | `session` | `/lines` | Open the existing Session lines panel |
 | `session` | `/new` | Navigate to the existing new-Session page, seeded with the current Session's working directory |
 | `session` | `/workflow` | Open the Workflows page (§4.12) on the Session's workspace, offering the Session as the one a run reports to; listed where the connection serves `runtime.list` or `workflow.list` |
+| `session` | `/clear` | The same as `/new`, as Claude Code's `/clear` starts over with an empty context |
+| `session` | `/resume` | Open the Session switcher (⌘K, below) to find and open an earlier Session, as Claude Code's `/resume` lists earlier conversations |
+| `session` | `/context` | Open the context dial's popover (above), as Claude Code's `/context` shows what fills the window; before the composer has a reading, the same as `/usage`. Listed when either is offered |
+| `session` | `/help` | Open the keyboard shortcuts dialog |
+| `settings` | `/config` | Open Settings, as Claude Code's `/config` opens its settings |
+| `settings` | `/agents`, `/memory`, `/mcp`, `/hooks`, `/skills`, `/plugins`, `/doctor`, `/theme` | Open the Settings page of that name, as Claude Code's commands of these names open their panels: Subagents, Memory, MCP, Hooks, Skills, Plugins, Diagnostics and Appearance |
+| `settings` | `/output-style [style]` | Without words, open Output styles; with a style's name — a built-in style's code (`default`, `explanatory`, `learning`) or its name in either language, or one of the user's own by its name, letter case aside — choose it with `settings.edit` of `output-style` for the Sessions started afterwards and say so in a notice, or, when no style is called that, name the styles there are and give the words back. Listed where the connection serves `settings.view` |
 
 `/compact`, `/usage`, `/fork`, `/rename`, `/goal`, `/effort`, `/diff`, `/status`, `/copy`, `/export` and `/workflow` belong to the main Session composer; a line composer does not list them, because the Session-wide cut and compaction are decided on main. Rename is also offered through the sidebar's Session action menu.
 
