@@ -32,6 +32,7 @@ const CATEGORY_KEYS = {
   terminal: "work.terminal",
   history: "work.history",
   pane: "work.pane",
+  loop: "work.loop",
   delegate: "work.delegate",
   question: "work.question",
   unknown: "work.unknown",

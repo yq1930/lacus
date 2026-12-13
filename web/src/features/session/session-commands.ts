@@ -4,6 +4,7 @@ import { useI18n } from "vue-i18n"
 import { copyText } from "../../clipboard"
 import { replyWords } from "../../reply-words"
 import { goalCall, goalJudge, goalObjective, parseGoalRequest, type Goal } from "../../goal"
+import { parseLoopRequest } from "../../repeat"
 import { MAIN_BRANCH, type ContextUsage, type SessionSummary } from "../../rpc/protocol"
 import { useChatStore, type SessionView } from "../../stores/chat"
 import { useConnectionStore } from "../../stores/connection"
@@ -14,6 +15,7 @@ import { usePanesStore } from "../../stores/panes"
 import { useComposerDrafts } from "./composer/composer-drafts"
 import { formatTokens } from "./composer/usage-format"
 import { goalStatusWords } from "./goal-words"
+import { loopInterval, loopNext, loopPace } from "./loop-words"
 
 type Aside = { id: number; question: string; answer?: string; error?: string }
 /** Side questions asked on this page, counted across its Session pages so an answer finds its own. */
@@ -38,7 +40,7 @@ export function useSessionCommands(options: {
   askExport: (fileName: string) => void
 }) {
   const { sessionId, view, summary, contextUsage, confirm, askTitle, askExport } = options
-  const { t } = useI18n()
+  const { t, locale } = useI18n()
   const chat = useChatStore()
   const connection = useConnectionStore()
   const models = useModelsStore()
@@ -63,6 +65,7 @@ export function useSessionCommands(options: {
       usage: session.methods.includes("session.context.usage") ? usage : undefined,
       fork: connection.supports("session.fork") && session.lastTurnEnd !== undefined ? fork : undefined,
       goal: session.methods.includes("session.goal.set") ? goal : undefined,
+      loop: session.methods.includes("session.repeat.set") ? loop : undefined,
       effort: effortChoices.value !== undefined && effortChoices.value.length > 0 ? effort : undefined,
       review,
       rename: session.methods.includes("session.rename") ? rename : undefined,
@@ -147,6 +150,45 @@ export function useSessionCommands(options: {
       const judge = goalJudge(request)
       await chat.writeGoal(sessionId(), call, goalObjective(request), judge)
       toast.push({ tone: "success", title: `${t("goal.sent", { action: t(`goal.action.${call}`) })}${judge === "evaluator" ? ` · ${t("goal.evaluator")}` : ""}` })
+      return true
+    } catch (cause) {
+      failure(cause)
+      return false
+    }
+  }
+
+  /**
+   * `/loop` with no words shows the main line's loop; `/loop stop` ends it; `/loop 5m PROMPT` runs the
+   * prompt now and every five minutes, and `/loop PROMPT` lets the model pick when it runs again.
+   */
+  async function loop(words: string): Promise<boolean> {
+    const request = parseLoopRequest(words)
+    if (request === undefined) {
+      toast.push({ tone: "info", title: t("loop.usage") })
+      return false
+    }
+    const current = view.value?.loop
+    if (request.form === "show") {
+      if (current === undefined) toast.push({ tone: "info", title: t("loop.none"), description: t("loop.usage") })
+      else {
+        const runs = t("loop.runs", { count: current.runs })
+        const next = loopNext(current, view.value?.running === true, Date.now(), locale.value, t)
+        toast.push({ tone: "info", title: t("loop.line", { pace: loopPace(current, t), runs, next }), description: current.prompt })
+      }
+      return true
+    }
+    try {
+      if (request.form === "stop") {
+        if (current === undefined) {
+          toast.push({ tone: "info", title: t("loop.none") })
+          return true
+        }
+        await chat.writeLoop(sessionId(), { call: "clear" })
+        toast.push({ tone: "success", title: t("loop.stopped") })
+        return true
+      }
+      await chat.writeLoop(sessionId(), { call: "set", prompt: request.prompt, ...(request.every === undefined ? {} : { everySeconds: request.every }) })
+      toast.push({ tone: "success", title: request.every === undefined ? t("loop.startedPaced") : t("loop.started", { interval: loopInterval(request.every, t) }) })
       return true
     } catch (cause) {
       failure(cause)

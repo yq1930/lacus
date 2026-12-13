@@ -2256,6 +2256,7 @@ dependencies = [
  "lacus-auto-review",
  "lacus-cli",
  "lacus-goal",
+ "lacus-repeat",
  "lacus-session-title",
  "libc",
  "rusqlite",
@@ -2619,6 +2620,21 @@ dependencies = [
  "tokio-util",
  "tracing",
  "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
+name = "lacus-repeat"
+version = "0.1.0-alpha.18"
+dependencies = [
+ "lacus-agent-capabilities",
+ "lacus-agent-runtime",
+ "lacus-agent-types",
+ "rutis",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+ "tracing",
  "uuid",
 ]
 

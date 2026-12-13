@@ -12,7 +12,7 @@ import type { TranscriptView } from "../../../stores/preferences"
 import { diffLines, isPaneLabel, isSessionsLabel, resolveToolDisplay } from "./tool-display"
 
 /** What a work group's summary counts a tool call as. */
-export type ToolCategory = "read" | "edit" | "command" | "search" | "web_search" | "web_fetch" | "terminal" | "history" | "pane" | "delegate" | "question" | "unknown"
+export type ToolCategory = "read" | "edit" | "command" | "search" | "web_search" | "web_fetch" | "terminal" | "history" | "pane" | "loop" | "delegate" | "question" | "unknown"
 
 export type WorkItem =
   /** `startedAt` is when the request began; `durationMs` is how long the written thought took from it. */
@@ -196,7 +196,8 @@ function toolCategory(name: string, input: Record<string, unknown>): ToolCategor
     case "question": return "question"
     case "generic": return labelKey === "tool.terminalRead" || labelKey === "tool.terminalList" ? "terminal"
       : isSessionsLabel(labelKey) ? "history"
-        : isPaneLabel(labelKey) ? "pane" : "unknown"
+        : isPaneLabel(labelKey) ? "pane"
+          : labelKey === "tool.loopWake" || labelKey === "tool.loopStop" ? "loop" : "unknown"
   }
 }
 
@@ -211,6 +212,12 @@ function toolPrimary(category: ToolCategory, input: Record<string, unknown>): st
   if (category === "terminal" || (category === "pane" && input.pane === "terminal")) {
     const named = typeof input.terminal === "string" ? input.terminal.trim() : ""
     return named === "" || TERMINAL_ID.test(named) ? undefined : clip(named)
+  }
+  // A loop's pacing reads as the reason the model gave, else the wait it chose.
+  if (category === "loop") {
+    const reason = typeof input.reason === "string" ? input.reason.trim() : ""
+    if (reason !== "") return clip(reason)
+    return typeof input.delaySeconds === "number" && input.stop !== true ? `${Math.round(input.delaySeconds)}s` : undefined
   }
   // A pane reads as what it opens at: a file and its line, or a page.
   if (category === "pane") {

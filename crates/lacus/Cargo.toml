@@ -19,6 +19,7 @@ lacus-cli = { path = "../lacus-cli" }
 lacus-app-server.workspace = true
 lacus-session-title.workspace = true
 lacus-goal.workspace = true
+lacus-repeat.workspace = true
 lacus-auto-review.workspace = true
 lacus-account = { path = "../lacus-account" }
 lacus-agent-scheduler = { path = "../lacus-agent-scheduler" }

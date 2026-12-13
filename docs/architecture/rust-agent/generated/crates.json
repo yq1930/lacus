@@ -280,6 +280,22 @@
     "to": "lacus-client"
   },
   {
+    "from": "lacus-repeat",
+    "to": "lacus-agent-capabilities"
+  },
+  {
+    "from": "lacus-repeat",
+    "to": "lacus-agent-runtime"
+  },
+  {
+    "from": "lacus-repeat",
+    "to": "lacus-agent-types"
+  },
+  {
+    "from": "lacus-repeat",
+    "to": "rutis"
+  },
+  {
     "from": "lacus-auto-review",
     "to": "lacus-agent-capabilities"
   },
@@ -326,6 +342,10 @@
   {
     "from": "lacus",
     "to": "lacus-goal"
+  },
+  {
+    "from": "lacus",
+    "to": "lacus-repeat"
   },
   {
     "from": "lacus",

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/lacus-agent-types", "crates/lacus-agent-runtime", "crates/lacus-agent-capabilities", "crates/lacus-agent-aimux", "crates/lacus-agent-attachments", "crates/lacus-agent-questions", "crates/lacus-agent-scheduler", "crates/lacus-app-server", "crates/lacus-client", "crates/lacus-acp", "crates/lacus-cli", "crates/lacus-account", "crates/lacus-session-title", "crates/lacus-goal", "crates/lacus-auto-review", "crates/lacus", "xtask", "tests/extension-a", "tests/extension-b", "tests/integration"]
+members = ["crates/lacus-agent-types", "crates/lacus-agent-runtime", "crates/lacus-agent-capabilities", "crates/lacus-agent-aimux", "crates/lacus-agent-attachments", "crates/lacus-agent-questions", "crates/lacus-agent-scheduler", "crates/lacus-app-server", "crates/lacus-client", "crates/lacus-acp", "crates/lacus-cli", "crates/lacus-account", "crates/lacus-session-title", "crates/lacus-goal", "crates/lacus-repeat", "crates/lacus-auto-review", "crates/lacus", "xtask", "tests/extension-a", "tests/extension-b", "tests/integration"]
 exclude = ["vendor/aimux", "vendor/grok-build"]
 
 [workspace.package]
@@ -27,6 +27,7 @@ aimux-providers = { path = "vendor/aimux/aimux-providers", default-features = fa
 lacus-app-server = { path = "crates/lacus-app-server" }
 lacus-session-title = { path = "crates/lacus-session-title" }
 lacus-goal = { path = "crates/lacus-goal" }
+lacus-repeat = { path = "crates/lacus-repeat" }
 lacus-auto-review = { path = "crates/lacus-auto-review" }
 lacus-client = { path = "crates/lacus-client" }
 lacus-acp = { path = "crates/lacus-acp" }

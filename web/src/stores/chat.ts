@@ -4,6 +4,7 @@ import { Projection, type BackgroundTask, type MemberTask, type TimelineRow, typ
 import { Lines, type LineView } from "../lines"
 import { ConnectionLost, RequestTimeout, RpcError } from "../rpc/client"
 import type { Goal } from "../goal"
+import type { Loop } from "../repeat"
 import { canChooseWorkspace as inDesktopShell, notifyDesktop, soloWindow } from "../desktop"
 import { translate, type TranslationKey } from "../i18n"
 import { MAIN_BRANCH, type ApprovalRequest, type AutoReview, type ModelId, type ModelProgress, type ModelRetry, type Notification, type PendingPlan, type PendingQuestion, type PermissionPolicy, type QueuedInput, type SessionEvent, type SuggestionOffer, type TodoItem } from "../rpc/protocol"
@@ -74,6 +75,8 @@ export type SessionView = {
   permission: PermissionPolicy | undefined
   /** The main line's goal, folded from its events. */
   goal: Goal | undefined
+  /** The main line's `/loop`, folded from its events. */
+  loop: Loop | undefined
   /** Messages queued on the main line while it runs, oldest first. */
   queued: readonly QueuedInput[]
   model: ModelId | undefined
@@ -220,6 +223,7 @@ export const useChatStore = defineStore("chat", () => {
       methods: [],
       permission: undefined,
       goal: undefined,
+      loop: undefined,
       queued: [],
       model: stored?.model,
       reasoningEffort: undefined,
@@ -769,6 +773,7 @@ export const useChatStore = defineStore("chat", () => {
     view.reasoningEffort = channel.main.projection.reasoningEffort
     view.lines = channel.lines.views()
     view.goal = channel.main.projection.goal
+    view.loop = channel.main.projection.loop
     view.queued = channel.main.projection.queued()
     view.questions = [
       ...channel.main.projection.waiting().map((ask) => ({ branchId: MAIN_BRANCH, ...ask })),
@@ -864,6 +869,6 @@ export const useChatStore = defineStore("chat", () => {
     if (view !== undefined && branchId === MAIN_BRANCH) view.suggestion = undefined
     return calls.submit(...args)
   }
-  const { retry, stop, createLine, endLine, respond, allowAlways, allowForSession, answerQuestion, setPlanning, reviewPlan, compact, askAside, usage, usageReport, fork, prompts, writeGoal, setEffort, setAutoCompact, setPermission, withdrawInput, searchFiles, readFile, turnChanges, rewindTurn, memberApproval, setModel } = calls
-  return { views, open, reload, resync, receive, setPaneOpener, suggestAfter, takeSuggestion, ensureLine, retryLine, loadOlder, submit, retry, stop, createLine, endLine, respond, allowAlways, allowForSession, answerQuestion, setPlanning, reviewPlan, compact, askAside, usage, usageReport, fork, prompts, writeGoal, setEffort, setAutoCompact, setPermission, withdrawInput, searchFiles, readFile, turnChanges, rewindTurn, memberApproval, setModel, editQueuedInput: calls.editQueuedInput, taskOutput: calls.taskOutput, stopTask: calls.stopTask }
+  const { retry, stop, createLine, endLine, respond, allowAlways, allowForSession, answerQuestion, setPlanning, reviewPlan, compact, askAside, usage, usageReport, fork, prompts, writeGoal, writeLoop, setEffort, setAutoCompact, setPermission, withdrawInput, searchFiles, readFile, turnChanges, rewindTurn, memberApproval, setModel } = calls
+  return { views, open, reload, resync, receive, setPaneOpener, suggestAfter, takeSuggestion, ensureLine, retryLine, loadOlder, submit, retry, stop, createLine, endLine, respond, allowAlways, allowForSession, answerQuestion, setPlanning, reviewPlan, compact, askAside, usage, usageReport, fork, prompts, writeGoal, writeLoop, setEffort, setAutoCompact, setPermission, withdrawInput, searchFiles, readFile, turnChanges, rewindTurn, memberApproval, setModel, editQueuedInput: calls.editQueuedInput, taskOutput: calls.taskOutput, stopTask: calls.stopTask }
 })

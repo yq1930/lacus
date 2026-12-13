@@ -1,15 +1,18 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue"
 import { useI18n } from "vue-i18n"
-import { Check, ChevronDown, Copy, GitBranch, Quote } from "lucide-vue-next"
+import { Check, ChevronDown, Copy, GitBranch, Quote, Repeat } from "lucide-vue-next"
 import { copyText } from "../../../clipboard"
 import type { ImageBlock } from "../../../rpc/protocol"
 import { useSecretMask } from "../../../secret-mask"
 import { withoutLoadedReferences } from "../../../skill-references"
 import { formatTimelineTimestamp } from "./timeline-time"
 
-/** `reveal`: the find bar's current match falls in the message, which opens past its clipped height. */
-const props = defineProps<{ text: string; skills?: string[]; images?: readonly ImageBlock[]; at: number; quotable: boolean; branchable: boolean; reveal?: boolean }>()
+/**
+ * `reveal`: the find bar's current match falls in the message, which opens past its clipped height.
+ * `loopRun`: the message is that run of the line's `/loop`, which a label above it says.
+ */
+const props = defineProps<{ text: string; skills?: string[]; images?: readonly ImageBlock[]; at: number; quotable: boolean; branchable: boolean; reveal?: boolean; loopRun?: number }>()
 const emit = defineEmits<{ quote: [text: string]; branch: [text: string]; openImage: [src: string] }>()
 const { t, locale } = useI18n()
 const shown = useSecretMask()
@@ -44,6 +47,7 @@ async function copy(): Promise<void> {
 <template>
   <article class="user-message" data-role="user">
     <strong class="sr-only">{{ t("chat.you") }}</strong>
+    <span v-if="loopRun !== undefined" class="user-loop"><Repeat :size="12" aria-hidden="true" />{{ t("loop.runLabel", { count: loopRun }) }}</span>
     <div v-if="sources.length" class="user-images">
       <button v-for="(src, index) in sources" :key="index" type="button" class="user-image" :aria-label="t('message.viewImage')" aria-haspopup="dialog" @click="emit('openImage', src)">
         <img :src="src" :alt="t('message.image')" width="96" height="96" decoding="async" draggable="false">
@@ -78,6 +82,7 @@ async function copy(): Promise<void> {
 <style scoped>
 /* The bubble column is capped at 85%; the shared bubble spec lives in styles/timeline.css (.user-bubble). */
 .user-message { display: flex; min-width: 0; flex-direction: column; align-items: flex-end; gap: var(--space-1); margin: 0; }
+.user-loop { display: inline-flex; align-items: center; gap: var(--space-1); color: var(--muted-foreground); font-size: var(--text-xs); }
 .user-bubble { min-width: 0; }
 /* Fixed boxes: a row keeps its height while the pictures decode, so the scroll position holds. */
 .user-images { display: flex; max-width: 85%; flex-wrap: wrap; justify-content: flex-end; gap: var(--space-1); }

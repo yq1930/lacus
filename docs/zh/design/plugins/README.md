@@ -17,6 +17,7 @@
 | [PromptSuggestion](PromptSuggestion.md) | App Server 中的 `PromptSuggestionSettings`：`prompt-suggestion` Settings 来源 | 观察完成轮次的事件、`session.suggestion.request` 与 `session.suggestion.respond`、在途请求与正在显示的提示；没有事件 | — | P1；#943 |
 | [Goal](Goal.md) | — | `goal_update` 工具、`session.goal.*` | 由 `goal:objective` 与 `goal:status` 块折叠出的目标状态、续跑 | P2 |
 | [Pursuit](Pursuit.md)（Goal 的评审裁判模式） | — | `session.goal.set` 的 `judge` | 由评审分支决定的完成请求；结论输入与 Goal 的结局 | M2；#422 |
+| [Repeat](../../../design/plugins/Repeat.md)（`/loop`） | 注册它的部件 | `schedule_wakeup` 工具、`session.repeat.set` 与 `session.repeat.clear`；成员没有 | 由 `<lacus-repeat>` 块（键 `repeat:loop`）折叠出的循环、到点且空闲时写入运行、循环的结束、循环期间保持 Session；`RepeatLoop` | — |
 | [Web](Web.md) | — | `web_search`、`web_fetch` 工具 | — | P2；可选包 |
 | [Memory](../../../design/plugins/Memory.md) | Settings 来源 `memory`、`memory.*` 方法、用户与项目记忆的存储；密钥打码规则 | `memory` 工具来源：开关打开时提供该工具；`lacus/memory/*` 提示词来源 | — | — |
 | [Lsp](Lsp.md) | Settings 来源 `lsp`（App Server row） | `lsp` 工具、本 Session 的语言服务器进程 | — | — |
@@ -46,6 +47,6 @@
 
 | 作用域 | 部分 |
 | --- | --- |
-| 进程部件 | daemon 内的 Provider（管理补充提案）、Scheduler、Workflow、ExternalAgent、Modality、PluginManager、RuntimeManager、RemoteGateway、Skills（安装）、PromptSuggestion（Settings 来源）、Lsp（Settings 来源）、Terminals（终端及其方法）、SessionHistory（注册它的部件）、ShowPane（注册它的部件）、Widgets（注册它的部件）、Memory（Settings 来源与存储）、Notifications（Settings 来源与投递）；接入方宿主进程内的 AcpGateway |
-| Session 部件 | Questions、Planning、ShellInput、Attachments、SessionTitle、PromptSuggestion、Goal、Web、Memory、Notifications、Lsp、Terminal、SessionHistoryTool、ShowPaneTool、Widget、Recall、Hooks、Scheduler、Workflow、PromptSources、Prompt（条目表） |
-| 分支部件 | Goal（含 Pursuit）、Hooks、Prompt |
+| 进程部件 | daemon 内的 Provider（管理补充提案）、Scheduler、Workflow、ExternalAgent、Modality、PluginManager、RuntimeManager、RemoteGateway、Skills（安装）、PromptSuggestion（Settings 来源）、Lsp（Settings 来源）、Terminals（终端及其方法）、SessionHistory（注册它的部件）、ShowPane（注册它的部件）、Repeat（注册它的部件）、Widgets（注册它的部件）、Memory（Settings 来源与存储）、Notifications（Settings 来源与投递）；接入方宿主进程内的 AcpGateway |
+| Session 部件 | Questions、Planning、ShellInput、Attachments、SessionTitle、PromptSuggestion、Goal、Repeat、Web、Memory、Notifications、Lsp、Terminal、SessionHistoryTool、ShowPaneTool、Widget、Recall、Hooks、Scheduler、Workflow、PromptSources、Prompt（条目表） |
+| 分支部件 | Goal（含 Pursuit）、Repeat、Hooks、Prompt |

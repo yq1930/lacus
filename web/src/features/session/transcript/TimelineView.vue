@@ -29,6 +29,7 @@ import { readAloudSupported, speak, speakableText, stopSpeaking } from "./read-a
 import { formatElapsedSeconds, formatTimelineTimestamp, formatTurnTime, TIMELINE_NOW } from "./timeline-time"
 import { usageSummary } from "../composer/usage-format"
 import { purposeText } from "../../panes/lines/line-state"
+import { loopEndedWords } from "../loop-words"
 
 /**
  * `quotable`: the composer is shown, so a message can be quoted into it.
@@ -753,7 +754,7 @@ onBeforeUnmount(() => {
               <h2 class="timeline-chapter-title"><span data-find>{{ shown(entry.title) }}</span></h2>
               <p v-if="entry.summary" class="timeline-chapter-summary" data-find>{{ shown(entry.summary) }}</p>
             </div>
-            <TimelineUserMessage v-else-if="entry.row.kind === 'user'" :reveal="find.revealedUser.value === entry.row.key" :text="entry.row.text" :skills="entry.row.skills" :images="entry.row.images" :at="entry.row.at" :quotable="quotable" :branchable="branchable === true" @branch="onBranch(entry.row, $event)" @quote="emit('quote', $event)" @open-image="imagePreview?.open($event)" @contextmenu.prevent="messageMenu?.open($event, entry.row)" />
+            <TimelineUserMessage v-else-if="entry.row.kind === 'user'" :reveal="find.revealedUser.value === entry.row.key" :loop-run="entry.row.loopRun" :text="entry.row.text" :skills="entry.row.skills" :images="entry.row.images" :at="entry.row.at" :quotable="quotable" :branchable="branchable === true" @branch="onBranch(entry.row, $event)" @quote="emit('quote', $event)" @open-image="imagePreview?.open($event)" @contextmenu.prevent="messageMenu?.open($event, entry.row)" />
             <TimelineAssistantMessage v-else-if="entry.row.kind === 'assistant'" :text="entry.row.text" :final="!entry.row.streaming" :message-id="entry.row.key" :actions="!turns.replies.has(entry.row.key)" :reply="entry.row.key === replyKey ? reply : undefined" @contextmenu.prevent="messageMenu?.open($event, entry.row)" />
             <button
               v-else-if="entry.row.kind === 'line'"
@@ -828,6 +829,7 @@ onBeforeUnmount(() => {
               </span>
               <TurnDeliverables :files="entry.row.deliveries ?? []" :reply="footerOf(entry.row.key).reply" />
             </div>
+            <p v-else-if="entry.row.kind === 'loop-ended'" class="timeline-notice">{{ loopEndedWords(entry.row.reason, entry.row.note, t) }}</p>
             <p v-else-if="entry.row.kind === 'files-rewound'" class="timeline-notice">{{ t("timeline.filesRewound", { count: entry.row.count }, entry.row.count) }}</p>
             <p v-else class="timeline-notice">{{ t("timeline.noticeStopped") }}</p>
           </template>

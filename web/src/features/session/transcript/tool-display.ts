@@ -79,6 +79,7 @@ export function resolveToolDisplay(toolName: string, input: Record<string, unkno
   if (name === "terminal") return { renderer: "generic", labelKey: input.action === "list" ? "tool.terminalList" : "tool.terminalRead" }
   if (name === "sessions") return { renderer: "generic", labelKey: SESSIONS_LABELS[String(input.action)] ?? "tool.sessionsList" }
   if (name === "show_pane") return { renderer: "generic", labelKey: PANE_LABELS[String(input.pane)] ?? "tool.showPane" }
+  if (name === "schedule_wakeup") return { renderer: "generic", labelKey: input.stop === true ? "tool.loopStop" : "tool.loopWake" }
   return { renderer: "generic", labelKey: "prompt.useTool" }
 }
 

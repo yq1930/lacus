@@ -32,6 +32,8 @@ type SessionCommands = {
   fork?: () => CommandRun
   /** Receives the words after `/goal`; empty shows the goal. */
   goal?: (words: string) => CommandRun
+  /** Receives the words after `/loop`; empty shows the loop, `stop` ends it. */
+  loop?: (words: string) => CommandRun
   /** Receives the words after `/effort`; empty lists the choices. */
   effort?: (words: string) => CommandRun
   /** Receives the words after `/rename`, the new title; empty asks for one. */
@@ -183,6 +185,7 @@ const { matches, commandMode, open: menuOpen, active: activeIndex, move: moveCom
     { category: "session", name: "rename", available: props.sessionCommands?.rename !== undefined },
     { category: "session", name: "btw", available: props.sessionCommands?.btw !== undefined },
     { category: "session", name: "goal", available: props.sessionCommands?.goal !== undefined },
+    { category: "session", name: "loop", available: props.sessionCommands?.loop !== undefined },
     { category: "session", name: "init", available: true },
     { category: "session", name: "review", available: true },
     { category: "session", name: "security-review", available: true },
@@ -259,7 +262,7 @@ async function submit(): Promise<void> {
     await runCommand("branch")
     return
   }
-  for (const name of ["goal", "effort", "rename", "btw", "export"] as const) {
+  for (const name of ["goal", "loop", "effort", "rename", "btw", "export"] as const) {
     const handler = props.sessionCommands?.[name]
     const words = dismissed.value || handler === undefined ? undefined : commandWords(message, name)
     if (handler === undefined || words === undefined) continue

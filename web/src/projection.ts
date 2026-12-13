@@ -13,6 +13,7 @@
  */
 import { GoalFold, type Goal } from "./goal"
 import { PlanningFold } from "./planning"
+import { loopEnded, loopRun, RepeatFold, type Loop, type LoopEnd } from "./repeat"
 import type { AskQuestion, DeliveredFile, EventContent, ExecStatus, ImageBlock, MemberOutcome, ModelId, ModelProgress, QueuedInput, SessionEvent, TokenCounts, ToolResult, UsageTotals } from "./rpc/protocol"
 import { parseShellRecord, type ShellRecord } from "./rpc/shell"
 
@@ -54,7 +55,8 @@ export type MemberTask = {
 export type ReviewMark = { reason: string; blocked: boolean }
 
 export type TimelineRow =
-  | { kind: "user"; key: string; text: string; skills?: string[]; images?: readonly ImageBlock[]; at: number; sequence: number; cut: number }
+  /** `loopRun`: the message is that run of the branch's `/loop` (repeat.ts). */
+  | { kind: "user"; key: string; text: string; skills?: string[]; images?: readonly ImageBlock[]; at: number; sequence: number; cut: number; loopRun?: number }
   | { kind: "assistant"; key: string; text: string; streaming: boolean; sequence?: number }
   /** `startedAt` is when the request began, which a thought under way counts from; `elapsedMs` is the time from it to the written thought. */
   | { kind: "thinking"; key: string; text: string; streaming: boolean; startedAt?: number; elapsedMs?: number }
@@ -74,6 +76,8 @@ export type TimelineRow =
   /** A turn that completed, or that wrote files: its `turn/end` and when it came, how long it took, how many files it wrote and the tokens its model calls reported. */
   | { kind: "turn-summary"; key: string; turnId: string; sequence: number; at: number; outcome: "completed" | "failed" | "cancelled"; files: number; durationMs?: number; deliveries?: readonly DeliveredFile[]; usage?: UsageTotals }
   | { kind: "files-rewound"; key: string; count: number }
+  /** The branch's `/loop` ended: why, and the reason the model gave when it ended it. */
+  | { kind: "loop-ended"; key: string; reason: LoopEnd; note?: string }
   /** A member's result came back: the request it answers, by the task's first line. */
   | { kind: "member-result"; key: string; requestId: string; task: string; status: MemberOutcome }
 
@@ -144,12 +148,19 @@ export class Projection {
   readonly goalFold = new GoalFold()
   /** The branch's task list and plan mode, folded from its events (planning.ts). */
   readonly planningFold = new PlanningFold()
+  /** The branch's `/loop`, folded from its events (repeat.ts). */
+  readonly repeatFold = new RepeatFold()
   /** `exit_plan_mode` calls whose batch has no `step/tool-result` yet, oldest first. */
   private plans: Array<{ requestId: string; callId: string; plan: string }> = []
 
   /** The goal in force on this branch. */
   get goal(): Goal | undefined {
     return this.goalFold.goal()
+  }
+
+  /** The `/loop` in force on this branch. */
+  get loop(): Loop | undefined {
+    return this.repeatFold.loop()
   }
 
   /** When the turn under way started, by its `turn/start`. */
@@ -178,6 +189,7 @@ export class Projection {
     this.cursor = event.sequence
     this.goalFold.apply(event)
     this.planningFold.apply(event)
+    this.repeatFold.apply(event)
     const content = event.content
     switch (content.kind) {
       case "exec-started": {
@@ -228,6 +240,7 @@ export class Projection {
       case "input":
         if (content.user !== undefined) {
           const text = content.text ?? ""
+          const run = loopRun(content.blocks)
           this.held.set(event.id, {
             input: { id: event.id, text, skills: content.skills, user: content.user },
             position: event.queuePosition ?? event.sequence,
@@ -240,6 +253,7 @@ export class Projection {
               at: event.createAt,
               sequence: event.sequence,
               cut: Math.max(0, event.sequence - 1),
+              ...(run === undefined ? {} : { loopRun: run }),
             },
           })
         }
@@ -260,6 +274,11 @@ export class Projection {
         const shell = parseShellRecord(content.text)
         if (shell !== undefined) {
           if (visible) this.push({ kind: "shell", key: `shell-${event.sequence}`, ...shell })
+          break
+        }
+        const ended = loopEnded(content.blocks)
+        if (ended !== undefined) {
+          if (visible) this.push({ kind: "loop-ended", key: `loop-ended-${event.sequence}`, ...ended })
           break
         }
         const notice = branchNotice(content.text, content.mode) ?? rewindNotice(content.text)

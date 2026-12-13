@@ -20,6 +20,7 @@ fn install(builder: &mut lacus_agent_runtime::AgentBuilder) {
     lacus_session_title::install(builder);
     lacus_agent_scheduler::install(builder);
     lacus_goal::install(builder);
+    lacus_repeat::install(builder);
     lacus_auto_review::install(builder);
 }
 

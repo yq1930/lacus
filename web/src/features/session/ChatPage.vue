@@ -21,6 +21,7 @@ import TimelineView from "./transcript/TimelineView.vue"
 import TranscriptViewMenu from "./header/TranscriptViewMenu.vue"
 import TodoPanel from "../panes/plan/TodoPanel.vue"
 import GoalBar from "./GoalBar.vue"
+import LoopBar from "./LoopBar.vue"
 import MembersBar from "./MembersBar.vue"
 import SideQuestionCard from "./SideQuestionCard.vue"
 import TurnChangesDialog from "./transcript/TurnChangesDialog.vue"
@@ -284,7 +285,7 @@ const contextActions = computed<ContextActions | undefined>(() => {
 watch(() => [props.sessionId, view.value?.completedTurn] as const, ([sessionId, turnId], [shownBefore]) => {
   const session = view.value
   if (turnId === undefined || sessionId !== shownBefore || session === undefined || !session.methods.includes("session.suggestion.request")) return
-  if (session.approvals.length > 0 || session.questions.length > 0 || session.reviews.length > 0 || session.goal?.status.kind === "active") return
+  if (session.approvals.length > 0 || session.questions.length > 0 || session.reviews.length > 0 || session.goal?.status.kind === "active" || session.loop !== undefined) return
   const draft = drafts.get(`session:${sessionId}:main`)
   if (draft.text !== "" || draft.images.length > 0 || draft.pastes.length > 0 || draft.files.length > 0) return
   void chat.suggestAfter(sessionId, turnId).catch(() => {})
@@ -508,6 +509,9 @@ async function setPermission(preset: PermissionPreset): Promise<void> {
     <QueuedInputs :session-id="sessionId" :items="view.queued" :running="view.running" :editable="view.methods.includes('session.input.edit')" />
     <div v-if="shownGoal" class="composer-panel">
       <GoalBar :session-id="sessionId" :goal="shownGoal" :writable="view.methods.includes('session.goal.set') && connection.phase === 'connected'" />
+    </div>
+    <div v-if="view.loop" class="composer-panel">
+      <LoopBar :session-id="sessionId" :loop="view.loop" :running="view.running" :writable="view.methods.includes('session.repeat.set') && connection.phase === 'connected'" />
     </div>
     <div v-if="view.todos.length" class="composer-panel">
       <TodoPanel :todos="view.todos" />

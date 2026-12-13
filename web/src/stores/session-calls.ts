@@ -189,6 +189,18 @@ export function sessionCalls(deps: {
     }, readAck)
   }
 
+  /**
+   * Starts the main line's `/loop` through `session.repeat.set`, or ends it through `clear`; the
+   * loop changes when its events arrive. A loop without `everySeconds` is paced by the model.
+   */
+  async function writeLoop(sessionId: string, change: { call: "set"; prompt: string; everySeconds?: number } | { call: "clear" }): Promise<void> {
+    await client().call(`session.repeat.${change.call}`, {
+      sessionId,
+      branchId: MAIN_BRANCH,
+      ...(change.call === "set" ? { prompt: change.prompt, ...(change.everySeconds === undefined ? {} : { everySeconds: change.everySeconds }) } : {}),
+    }, readAck)
+  }
+
   /** Reads the main line's context window usage. */
   async function usage(sessionId: string) {
     return client().call("session.context.usage", { sessionId, branchId: MAIN_BRANCH }, readContextUsage)
@@ -295,5 +307,5 @@ export function sessionCalls(deps: {
     adoptModel(sessionId, result.model)
   }
 
-  return { submit, retry, stop, createLine, endLine, memberApproval, respond, allowAlways, allowForSession, answerQuestion, setPlanning, reviewPlan, sessionMethods, requestSuggestion, respondSuggestion, compact, askAside, writeGoal, usage, usageReport, fork, prompts, searchFiles, readFile, turnChanges, rewindTurn, withdrawInput, editQueuedInput, autoReviews, sessionPermission, setPermission, setEffort, setAutoCompact, setModel, taskOutput, stopTask }
+  return { submit, retry, stop, createLine, endLine, memberApproval, respond, allowAlways, allowForSession, answerQuestion, setPlanning, reviewPlan, sessionMethods, requestSuggestion, respondSuggestion, compact, askAside, writeGoal, writeLoop, usage, usageReport, fork, prompts, searchFiles, readFile, turnChanges, rewindTurn, withdrawInput, editQueuedInput, autoReviews, sessionPermission, setPermission, setEffort, setAutoCompact, setModel, taskOutput, stopTask }
 }
