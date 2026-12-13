@@ -25,6 +25,7 @@ import { useUiStore, type Pane } from "../stores/ui"
 import { useKeepAwake } from "./keep-awake"
 import { useBackgroundRuns } from "./background-runs"
 import { useInterruptedRuns } from "./interrupted-runs"
+import { useMenuBar } from "./menu-bar"
 import SessionSwitcher from "./SessionSwitcher.vue"
 import ShortcutsDialog from "./ShortcutsDialog.vue"
 import { matchShortcut, shortcutContext, withKeys, type ShortcutCommand } from "./shortcuts"
@@ -64,6 +65,7 @@ if (!soloWindow) {
   useKeepAwake()
   useBackgroundRuns()
   useInterruptedRuns()
+  useMenuBar()
   useAutoArchive(() => [sessionId.value, splitId.value])
   useAutoFix()
 }
@@ -230,6 +232,12 @@ function onMenuCommand(event: Event): void {
   const command = (event as CustomEvent<unknown>).detail
   if (typeof command === "string" && (MENU_COMMANDS as readonly string[]).includes(command)) commands[command as ShortcutCommand]()
 }
+/** The pages the desktop app's menu bar item opens: a Session, or every Session. */
+const NAVIGABLE = /^\/(?:chat\/[A-Za-z0-9-]{1,64}|sessions)$/
+function onNavigate(event: Event): void {
+  const path = (event as CustomEvent<unknown>).detail
+  if (typeof path === "string" && NAVIGABLE.test(path) && route.fullPath !== path) void router.push(path)
+}
 /** The dialogs a shortcut opens, which the same keys close again. */
 const TOGGLED_DIALOGS: Partial<Record<ShortcutCommand, string>> = { showShortcuts: "shortcuts-dialog", searchSessions: "session-switcher" }
 const keys = shortcutContext()
@@ -292,6 +300,7 @@ onMounted(() => {
   }
   window.addEventListener("keydown", onKey)
   window.addEventListener("lacus:command", onMenuCommand)
+  window.addEventListener("lacus:navigate", onNavigate)
   window.addEventListener("focus", onFocus)
   window.addEventListener("dragover", refuseStrayDrop)
   window.addEventListener("drop", refuseStrayDrop)
@@ -302,6 +311,7 @@ onBeforeUnmount(() => {
   observer?.disconnect()
   window.removeEventListener("keydown", onKey)
   window.removeEventListener("lacus:command", onMenuCommand)
+  window.removeEventListener("lacus:navigate", onNavigate)
   window.removeEventListener("focus", onFocus)
   window.removeEventListener("dragover", refuseStrayDrop)
   window.removeEventListener("drop", refuseStrayDrop)

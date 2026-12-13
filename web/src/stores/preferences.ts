@@ -18,6 +18,8 @@ type Persisted = {
   autoCompactWindow: number
   /** The transcript shows keys, tokens and passwords masked. */
   maskSecrets: boolean
+  /** The desktop app shows its menu bar item. */
+  menuBar: boolean
   openWith?: string
 }
 
@@ -27,7 +29,7 @@ function isView(value: unknown): value is TranscriptView {
 
 /** localStorage is outside the app: read it once, keeping only well-formed fields. */
 function readPersisted(): Persisted {
-  const fallback: Persisted = { transcriptView: "normal", keepAwake: true, autoArchive: false, autoCompactWindow: 0, maskSecrets: true }
+  const fallback: Persisted = { transcriptView: "normal", keepAwake: true, autoArchive: false, autoCompactWindow: 0, maskSecrets: true, menuBar: true }
   try {
     const value: unknown = JSON.parse(localStorage.getItem(STORAGE_KEY) ?? "null")
     if (value === null || typeof value !== "object" || Array.isArray(value)) return fallback
@@ -38,6 +40,7 @@ function readPersisted(): Persisted {
       autoArchive: typeof stored.autoArchive === "boolean" ? stored.autoArchive : fallback.autoArchive,
       autoCompactWindow: AUTO_COMPACT_WINDOWS.includes(stored.autoCompactWindow as number) ? stored.autoCompactWindow as number : fallback.autoCompactWindow,
       maskSecrets: typeof stored.maskSecrets === "boolean" ? stored.maskSecrets : fallback.maskSecrets,
+      menuBar: typeof stored.menuBar === "boolean" ? stored.menuBar : fallback.menuBar,
       ...(typeof stored.openWith === "string" ? { openWith: stored.openWith } : {}),
     }
   } catch { return fallback }
@@ -46,8 +49,8 @@ function readPersisted(): Persisted {
 /**
  * Preferences of this browser: the default transcript view (each Session's own
  * is in the panes store), keeping the computer awake, auto-archive, the
- * auto-compaction window of new Sessions, masking secrets in transcripts and
- * the app folders open in.
+ * auto-compaction window of new Sessions, masking secrets in transcripts, the
+ * desktop app's menu bar item and the app folders open in.
  */
 export const usePreferencesStore = defineStore("preferences", () => {
   const persisted = readPersisted()
@@ -56,8 +59,9 @@ export const usePreferencesStore = defineStore("preferences", () => {
   const autoArchive = ref(persisted.autoArchive)
   const autoCompactWindow = ref(persisted.autoCompactWindow)
   const maskSecrets = ref(persisted.maskSecrets)
+  const menuBar = ref(persisted.menuBar)
   const openWith = ref(persisted.openWith)
-  watch([transcriptView, keepAwake, autoArchive, autoCompactWindow, maskSecrets, openWith], () => {
+  watch([transcriptView, keepAwake, autoArchive, autoCompactWindow, maskSecrets, menuBar, openWith], () => {
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify({
         transcriptView: transcriptView.value,
@@ -65,10 +69,11 @@ export const usePreferencesStore = defineStore("preferences", () => {
         autoArchive: autoArchive.value,
         autoCompactWindow: autoCompactWindow.value,
         maskSecrets: maskSecrets.value,
+        menuBar: menuBar.value,
         openWith: openWith.value,
       }))
     } catch { /* best effort: full or disabled storage keeps the choice for this page load */ }
   })
 
-  return { transcriptView, keepAwake, autoArchive, autoCompactWindow, maskSecrets, openWith }
+  return { transcriptView, keepAwake, autoArchive, autoCompactWindow, maskSecrets, menuBar, openWith }
 })

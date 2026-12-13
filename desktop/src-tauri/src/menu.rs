@@ -2,7 +2,7 @@
 //! the commands Desktop adds for the page and the local service.
 
 use crate::{
-    Desktop, quit,
+    Desktop, menu_bar, quit,
     update::{self, BuildInfo, Trigger},
     window::{self, Zoom},
 };
@@ -183,6 +183,6 @@ pub fn handle(app: &AppHandle, event: MenuEvent) {
             let app = app.clone();
             tauri::async_runtime::spawn(async move { update::check(&app, Trigger::Menu).await });
         }
-        _ => {}
+        other => menu_bar::handle(app, other),
     }
 }

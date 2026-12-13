@@ -4,6 +4,7 @@ fn main() {
             "choose_workspace",
             "installed_apps",
             "keep_awake",
+            "menu_bar_status",
             "notify_attention",
             "open_in_app",
             "open_session_window",

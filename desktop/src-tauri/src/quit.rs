@@ -4,7 +4,7 @@
 //! The Dock's Quit and logging out end Lacus without asking: macOS
 //! terminates the app directly.
 
-use crate::{Desktop, commands::in_local_workspace};
+use crate::{Desktop, commands::in_local_workspace, window};
 use std::{
     collections::HashMap,
     sync::{
@@ -86,12 +86,17 @@ pub fn request(app: &AppHandle, stop: Stop) {
             confirm.into(),
             "取消".into(),
         ));
-    // A sheet on the window in front; with every window hidden, an alert of its own.
-    if let Some(window) = app
+    // A sheet on the window in front, else on the main window brought forward:
+    // from the menu bar item, Lacus need not be the active app.
+    let parent = app
         .webview_windows()
         .into_values()
         .find(|window| window.is_focused().unwrap_or(false))
-    {
+        .or_else(|| {
+            window::show(app);
+            app.get_webview_window(window::MAIN)
+        });
+    if let Some(window) = parent {
         dialog = dialog.parent(&window);
     }
     let app = app.clone();

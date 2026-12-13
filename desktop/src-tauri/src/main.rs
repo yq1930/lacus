@@ -6,6 +6,7 @@ mod awake;
 mod commands;
 mod environment;
 mod menu;
+mod menu_bar;
 mod preview;
 mod quit;
 mod service;
@@ -39,6 +40,7 @@ pub struct Desktop {
     awake: awake::KeepAwake,
     /// How many Sessions run, so quitting asks first.
     quit: quit::QuitGuard,
+    menu_bar: menu_bar::MenuBar,
     previews: preview::Previews,
     ssh: Arc<ssh::Ssh>,
     /// The WebKit store every workspace window shares (see `window::webview_store_id`).
@@ -70,7 +72,8 @@ fn main() {
             ssh::remove_ssh_host,
             ssh::save_ssh_host,
             ssh::ssh_hosts,
-            commands::workspace_boot_failed
+            commands::workspace_boot_failed,
+            menu_bar::menu_bar_status
         ])
         .on_menu_event(menu::handle)
         .setup(|app| {
@@ -95,6 +98,7 @@ fn main() {
                 icons: Mutex::default(),
                 awake: awake::KeepAwake::default(),
                 quit: quit::QuitGuard::default(),
+                menu_bar: menu_bar::MenuBar::default(),
                 previews: preview::Previews::default(),
                 ssh: Arc::default(),
                 store,

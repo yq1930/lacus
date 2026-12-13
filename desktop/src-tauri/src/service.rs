@@ -307,6 +307,7 @@ impl Service {
                 .permission("allow-choose-workspace")
                 .permission("allow-installed-apps")
                 .permission("allow-keep-awake")
+                .permission("allow-menu-bar-status")
                 .permission("allow-notify-attention")
                 .permission("allow-open-in-app")
                 .permission("allow-open-session-window")

@@ -6,7 +6,7 @@ import { usePreferencesStore } from "../stores/preferences"
 import { useSessionsStore } from "../stores/sessions"
 import { useUiStore } from "../stores/ui"
 
-/** The directory has no change notification: it is read this often while the page is in view, or the computer is kept awake. */
+/** The directory has no change notification: it is read this often while the page is in view, the computer is kept awake or the menu bar item lists the Sessions. */
 const DIRECTORY_MS = 60_000
 
 /**
@@ -37,7 +37,7 @@ export function useBackgroundRuns(): void {
     }
   })
   const timer = setInterval(() => {
-    const watched = document.visibilityState === "visible" || (canChooseWorkspace && preferences.keepAwake)
+    const watched = document.visibilityState === "visible" || (canChooseWorkspace && (preferences.keepAwake || preferences.menuBar))
     if (watched && connection.phase === "connected") void sessions.refresh()
   }, DIRECTORY_MS)
   onBeforeUnmount(() => clearInterval(timer))

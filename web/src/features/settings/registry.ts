@@ -108,6 +108,14 @@ export const SETTINGS: readonly Setting[] = [
     set: (value) => { usePreferencesStore().keepAwake = value },
   },
   {
+    id: "menu-bar", page: "general", control: "switch", label: ["Show Lacus in the menu bar", "在菜单栏显示 Lacus"],
+    description: ["The menu bar shows how many sessions are in progress and marks the ones waiting on you; its menu opens any of them, even with the window closed.", "菜单栏显示进行中的会话数，有会话等你处理时会标出来；点开菜单可以直接打开会话，窗口关了也行。"],
+    keywords: ["menu bar status tray icon", "菜单栏 状态栏 托盘 图标"],
+    available: () => inDesktop,
+    get: () => usePreferencesStore().menuBar,
+    set: (value) => { usePreferencesStore().menuBar = value },
+  },
+  {
     id: "auto-archive", page: "general", control: "switch", label: ["Archive sessions when their pull request or merge request merges or closes", "PR 或合并请求合并、关闭后自动归档"],
     description: ["Archives the sessions on a branch once its open pull request (or GitLab merge request) merges or closes; after a merge, a worktree Lacus created is removed and its branch kept. Sessions with uncommitted changes stay.", "分支上打开的 PR（或 GitLab 合并请求）合并或关闭后，归档在该分支上工作的会话；合并后还会移除 Lacus 创建的工作树，分支保留。有未提交改动的会话不会归档。"],
     keywords: ["pull request merge request worktree", "拉取请求 合并请求 合并 工作树"],

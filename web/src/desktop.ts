@@ -117,6 +117,14 @@ export function quitGuard(running: number): void {
   void shell?.core.invoke("quit_guard", { running }).catch(() => undefined)
 }
 
+/** A Session the desktop app's menu bar item lists, and what one waiting on the operator waits for. */
+export type MenuBarEntry = { id: string; title: string; waitsFor?: "approval" | "question" | "plan" }
+
+/** What the desktop app's menu bar item shows: whether it shows at all, and the Sessions waiting on the operator and running. */
+export function menuBarStatus(shown: boolean, waiting: readonly MenuBarEntry[], running: readonly MenuBarEntry[]): void {
+  void shell?.core.invoke("menu_bar_status", { shown, waiting, running }).catch(() => undefined)
+}
+
 /** Lets the desktop window's preview frame show a dev server on this computer; a browser needs nothing. */
 export async function showPreview(url: string): Promise<void> {
   await shell?.core.invoke("show_preview", { url })
