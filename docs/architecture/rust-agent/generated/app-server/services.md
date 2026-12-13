@@ -8,34 +8,35 @@ flowchart LR
   subgraph process["process"]
     p1["root"]
     p2["rutis-loader"]
-    p79["Attachments"]
-    p78["goal"]
-    p77["Questions"]
-    p76["PromptSuggestion"]
-    p75["PrepareModelHost"]
-    p74["ContextCompaction"]
-    p73["CommandRules"]
-    p72["PromptSources"]
-    p71["ShellInput"]
-    p70["Recall"]
-    p69["Wait"]
-    p68["WorkspaceTools"]
-    p67["BranchTool"]
-    p66["ToolExecution"]
-    p65["Permission"]
-    p64["ModelProvider"]
-    p63["Loop"]
-    p62["Prompt"]
-    p61["ContextPreparation"]
-    p60["ToolRegistry"]
-    p59["InputQueue"]
-    p58["SessionMethods"]
-    p57["TimelineTree"]
-    p56["SessionBroadcast"]
-    p55["session-title"]
-    p54["PartRegistry"]
-    p53["Transport"]
-    p52["Rpc"]
+    p80["Attachments"]
+    p79["goal"]
+    p78["Questions"]
+    p77["PromptSuggestion"]
+    p76["PrepareModelHost"]
+    p75["ContextCompaction"]
+    p74["CommandRules"]
+    p73["PromptSources"]
+    p72["ShellInput"]
+    p71["Recall"]
+    p70["Wait"]
+    p69["WorkspaceTools"]
+    p68["BranchTool"]
+    p67["ToolExecution"]
+    p66["Permission"]
+    p65["ModelProvider"]
+    p64["Loop"]
+    p63["Prompt"]
+    p62["ContextPreparation"]
+    p61["ToolRegistry"]
+    p60["InputQueue"]
+    p59["SessionMethods"]
+    p58["TimelineTree"]
+    p57["SessionBroadcast"]
+    p56["session-title"]
+    p55["PartRegistry"]
+    p54["Transport"]
+    p53["Rpc"]
+    p52["ShowPane"]
     p51["Connection"]
     p50["UiHost"]
     p49["SessionHistory"]
@@ -86,61 +87,65 @@ flowchart LR
     p4["FileStorage"]
     p3["ServerControl"]
   end
-  p54 -->|"lacus_agent_runtime::parts::PartRegistry"| p79
-  p54 -->|"lacus_agent_runtime::parts::PartRegistry"| p78
-  p16 -->|"lacus_app_server::settings::SettingsService"| p78
-  p54 -->|"lacus_agent_runtime::parts::PartRegistry"| p77
-  p54 -->|"lacus_agent_runtime::parts::PartRegistry"| p76
-  p54 -->|"lacus_agent_runtime::parts::PartRegistry"| p75
-  p54 -->|"lacus_agent_runtime::parts::PartRegistry"| p74
-  p54 -->|"lacus_agent_runtime::parts::PartRegistry"| p73
-  p54 -->|"lacus_agent_runtime::parts::PartRegistry"| p72
-  p54 -->|"lacus_agent_runtime::parts::PartRegistry"| p71
-  p54 -->|"lacus_agent_runtime::parts::PartRegistry"| p70
-  p54 -->|"lacus_agent_runtime::parts::PartRegistry"| p69
-  p54 -->|"lacus_agent_runtime::parts::PartRegistry"| p68
-  p54 -->|"lacus_agent_runtime::parts::PartRegistry"| p67
-  p54 -->|"lacus_agent_runtime::parts::PartRegistry"| p66
-  p54 -->|"lacus_agent_runtime::parts::PartRegistry"| p65
-  p54 -->|"lacus_agent_runtime::parts::PartRegistry"| p64
-  p54 -->|"lacus_agent_runtime::parts::PartRegistry"| p63
-  p54 -->|"lacus_agent_runtime::parts::PartRegistry"| p62
-  p54 -->|"lacus_agent_runtime::parts::PartRegistry"| p61
-  p54 -->|"lacus_agent_runtime::parts::PartRegistry"| p60
-  p54 -->|"lacus_agent_runtime::parts::PartRegistry"| p59
-  p54 -->|"lacus_agent_runtime::parts::PartRegistry"| p58
-  p54 -->|"lacus_agent_runtime::parts::PartRegistry"| p57
-  p54 -->|"lacus_agent_runtime::parts::PartRegistry"| p56
-  p54 -->|"lacus_agent_runtime::parts::PartRegistry"| p55
-  p16 -->|"lacus_app_server::settings::SettingsService"| p55
+  p55 -->|"lacus_agent_runtime::parts::PartRegistry"| p80
+  p55 -->|"lacus_agent_runtime::parts::PartRegistry"| p79
+  p16 -->|"lacus_app_server::settings::SettingsService"| p79
+  p55 -->|"lacus_agent_runtime::parts::PartRegistry"| p78
+  p55 -->|"lacus_agent_runtime::parts::PartRegistry"| p77
+  p55 -->|"lacus_agent_runtime::parts::PartRegistry"| p76
+  p55 -->|"lacus_agent_runtime::parts::PartRegistry"| p75
+  p55 -->|"lacus_agent_runtime::parts::PartRegistry"| p74
+  p55 -->|"lacus_agent_runtime::parts::PartRegistry"| p73
+  p55 -->|"lacus_agent_runtime::parts::PartRegistry"| p72
+  p55 -->|"lacus_agent_runtime::parts::PartRegistry"| p71
+  p55 -->|"lacus_agent_runtime::parts::PartRegistry"| p70
+  p55 -->|"lacus_agent_runtime::parts::PartRegistry"| p69
+  p55 -->|"lacus_agent_runtime::parts::PartRegistry"| p68
+  p55 -->|"lacus_agent_runtime::parts::PartRegistry"| p67
+  p55 -->|"lacus_agent_runtime::parts::PartRegistry"| p66
+  p55 -->|"lacus_agent_runtime::parts::PartRegistry"| p65
+  p55 -->|"lacus_agent_runtime::parts::PartRegistry"| p64
+  p55 -->|"lacus_agent_runtime::parts::PartRegistry"| p63
+  p55 -->|"lacus_agent_runtime::parts::PartRegistry"| p62
+  p55 -->|"lacus_agent_runtime::parts::PartRegistry"| p61
+  p55 -->|"lacus_agent_runtime::parts::PartRegistry"| p60
+  p55 -->|"lacus_agent_runtime::parts::PartRegistry"| p59
+  p55 -->|"lacus_agent_runtime::parts::PartRegistry"| p58
+  p55 -->|"lacus_agent_runtime::parts::PartRegistry"| p57
+  p55 -->|"lacus_agent_runtime::parts::PartRegistry"| p56
+  p16 -->|"lacus_app_server::settings::SettingsService"| p56
+  p51 -->|"lacus_app_server::connection::ConnectionHub"| p54
+  p3 -->|"lacus_app_server::control::ServerControl"| p54
+  p6 -->|"lacus_app_server::storage::sqlite::SqliteStorage"| p54
+  p47 -->|"lacus_app_server::agents::AgentIndex"| p53
+  p48 -->|"lacus_app_server::collaboration::Collaboration"| p53
   p51 -->|"lacus_app_server::connection::ConnectionHub"| p53
   p3 -->|"lacus_app_server::control::ServerControl"| p53
-  p6 -->|"lacus_app_server::storage::sqlite::SqliteStorage"| p53
-  p47 -->|"lacus_app_server::agents::AgentIndex"| p52
-  p48 -->|"lacus_app_server::collaboration::Collaboration"| p52
-  p51 -->|"lacus_app_server::connection::ConnectionHub"| p52
-  p3 -->|"lacus_app_server::control::ServerControl"| p52
-  p8 -->|"lacus_app_server::methods::ManagementMethods"| p52
-  p2 -->|"rutis_loader::loader::Loader"| p52
-  p54 -->|"lacus_agent_runtime::parts::PartRegistry"| p51
+  p8 -->|"lacus_app_server::methods::ManagementMethods"| p53
+  p2 -->|"rutis_loader::loader::Loader"| p53
+  p51 -->|"lacus_agent_capabilities::environment_clients::SessionClientsHost"| p52
+  p29 -->|"lacus_agent_capabilities::host_platform::HostPlatform"| p52
+  p55 -->|"lacus_agent_runtime::parts::PartRegistry"| p52
+  p31 -->|"lacus_app_server::terminals::TerminalNames"| p52
+  p55 -->|"lacus_agent_runtime::parts::PartRegistry"| p51
   p3 -->|"lacus_app_server::control::ServerControl"| p51
   p50 -->|"lacus_app_server::ui_host::UiHost"| p51
-  p54 -->|"lacus_agent_runtime::parts::PartRegistry"| p49
+  p55 -->|"lacus_agent_runtime::parts::PartRegistry"| p49
   p47 -->|"lacus_app_server::agents::AgentIndex"| p49
-  p54 -->|"lacus_agent_runtime::parts::PartRegistry"| p48
+  p55 -->|"lacus_agent_runtime::parts::PartRegistry"| p48
   p47 -->|"lacus_app_server::agents::AgentIndex"| p48
   p46 -->|"lacus_app_server::collaboration::CollaborationDirectory"| p48
   p16 -->|"lacus_app_server::settings::SettingsService"| p48
-  p54 -->|"lacus_agent_runtime::parts::PartRegistry"| p47
+  p55 -->|"lacus_agent_runtime::parts::PartRegistry"| p47
   p45 -->|"lacus_app_server::agents::AgentDirectory"| p47
   p16 -->|"lacus_app_server::settings::SettingsService"| p47
   p6 -->|"lacus_app_server::storage::sqlite::SqliteStorage"| p47
   p7 -->|"lacus_app_server::storage::timeline::SessionStore"| p47
   p2 -->|"rutis_loader::loader::Loader"| p47
-  p54 -->|"lacus_agent_runtime::parts::PartRegistry"| p44
+  p55 -->|"lacus_agent_runtime::parts::PartRegistry"| p44
   p8 -->|"lacus_app_server::methods::ManagementMethods"| p44
   p2 -->|"rutis_loader::loader::Loader"| p44
-  p54 -->|"lacus_agent_runtime::parts::PartRegistry"| p43
+  p55 -->|"lacus_agent_runtime::parts::PartRegistry"| p43
   p8 -->|"lacus_app_server::methods::ManagementMethods"| p43
   p16 -->|"lacus_app_server::settings::SettingsService"| p43
   p8 -->|"lacus_app_server::methods::ManagementMethods"| p42
@@ -153,7 +158,7 @@ flowchart LR
   p8 -->|"lacus_app_server::methods::ManagementMethods"| p39
   p16 -->|"lacus_app_server::settings::SettingsService"| p39
   p29 -->|"lacus_agent_capabilities::host_platform::HostPlatform"| p38
-  p54 -->|"lacus_agent_runtime::parts::PartRegistry"| p38
+  p55 -->|"lacus_agent_runtime::parts::PartRegistry"| p38
   p8 -->|"lacus_app_server::methods::ManagementMethods"| p38
   p16 -->|"lacus_app_server::settings::SettingsService"| p38
   p29 -->|"lacus_agent_capabilities::host_platform::HostPlatform"| p37
@@ -161,26 +166,26 @@ flowchart LR
   p8 -->|"lacus_app_server::methods::ManagementMethods"| p36
   p8 -->|"lacus_app_server::methods::ManagementMethods"| p35
   p16 -->|"lacus_app_server::settings::SettingsService"| p35
-  p54 -->|"lacus_agent_runtime::parts::PartRegistry"| p34
+  p55 -->|"lacus_agent_runtime::parts::PartRegistry"| p34
   p16 -->|"lacus_app_server::settings::SettingsService"| p34
-  p54 -->|"lacus_agent_runtime::parts::PartRegistry"| p33
+  p55 -->|"lacus_agent_runtime::parts::PartRegistry"| p33
   p16 -->|"lacus_app_server::settings::SettingsService"| p33
-  p54 -->|"lacus_agent_runtime::parts::PartRegistry"| p32
+  p55 -->|"lacus_agent_runtime::parts::PartRegistry"| p32
   p29 -->|"lacus_agent_capabilities::host_platform::HostPlatform"| p31
-  p54 -->|"lacus_agent_runtime::parts::PartRegistry"| p31
+  p55 -->|"lacus_agent_runtime::parts::PartRegistry"| p31
   p8 -->|"lacus_app_server::methods::ManagementMethods"| p31
   p29 -->|"lacus_agent_capabilities::host_platform::HostPlatform"| p30
   p8 -->|"lacus_app_server::methods::ManagementMethods"| p30
   p27 -->|"lacus_agent_capabilities::execution_settings::ExecutionSettingsHost"| p29
   p4 -->|"lacus_agent_capabilities::file_storage::FileStorage"| p29
   p16 -->|"lacus_app_server::settings::SettingsService"| p28
-  p54 -->|"lacus_agent_runtime::parts::PartRegistry"| p27
+  p55 -->|"lacus_agent_runtime::parts::PartRegistry"| p27
   p16 -->|"lacus_app_server::settings::SettingsService"| p27
-  p54 -->|"lacus_agent_runtime::parts::PartRegistry"| p26
+  p55 -->|"lacus_agent_runtime::parts::PartRegistry"| p26
   p16 -->|"lacus_app_server::settings::SettingsService"| p26
   p4 -->|"lacus_agent_capabilities::file_storage::FileStorage"| p25
   p1 -->|"lacus_agent_capabilities::host::CredentialVariablesHost"| p25
-  p54 -->|"lacus_agent_runtime::parts::PartRegistry"| p25
+  p55 -->|"lacus_agent_runtime::parts::PartRegistry"| p25
   p24 -->|"lacus_app_server::mcp::publication::Publication"| p25
   p8 -->|"lacus_app_server::methods::ManagementMethods"| p25
   p16 -->|"lacus_app_server::settings::SettingsService"| p25
@@ -190,14 +195,14 @@ flowchart LR
   p4 -->|"lacus_agent_capabilities::file_storage::FileStorage"| p22
   p16 -->|"lacus_app_server::settings::SettingsService"| p22
   p45 -->|"dyn rutis_bridge::session::services::HostDispatch#sessions"| p21
-  p54 -->|"lacus_agent_runtime::parts::PartRegistry"| p21
+  p55 -->|"lacus_agent_runtime::parts::PartRegistry"| p21
   p8 -->|"lacus_app_server::methods::ManagementMethods"| p21
   p16 -->|"lacus_app_server::settings::SettingsService"| p21
-  p54 -->|"lacus_agent_runtime::parts::PartRegistry"| p20
+  p55 -->|"lacus_agent_runtime::parts::PartRegistry"| p20
   p8 -->|"lacus_app_server::methods::ManagementMethods"| p20
   p16 -->|"lacus_app_server::settings::SettingsService"| p20
-  p54 -->|"lacus_agent_runtime::parts::PartRegistry"| p19
-  p54 -->|"lacus_agent_runtime::parts::PartRegistry"| p18
+  p55 -->|"lacus_agent_runtime::parts::PartRegistry"| p19
+  p55 -->|"lacus_agent_runtime::parts::PartRegistry"| p18
   p16 -->|"lacus_app_server::settings::SettingsService"| p18
   p8 -->|"lacus_app_server::methods::ManagementMethods"| p17
   p16 -->|"lacus_app_server::settings::SettingsService"| p17

@@ -3,6 +3,7 @@ import { computed, nextTick, ref, watch } from "vue"
 import { useI18n } from "vue-i18n"
 import { ChevronRight, MessageSquare, Trash2 } from "lucide-vue-next"
 import { useChatStore } from "../../../stores/chat"
+import { usePanesStore } from "../../../stores/panes"
 import { useSessionsStore } from "../../../stores/sessions"
 import { useUiStore, type ReviewNote } from "../../../stores/ui"
 import DiffLines from "../../../components/DiffLines.vue"
@@ -14,11 +15,13 @@ import { sessionChanges, workspacePath, type FileEdit } from "./session-changes"
  * file its `write` and `edit` calls touched, with each call's diff in order.
  * Picking a line opens a comment on it; the comments go into the main
  * composer together, as one message for the operator to send. A right click
- * on a file opens what else can be done with it.
+ * on a file opens what else can be done with it. A file the model points at
+ * (`show_pane`) opens, and the view scrolls to it.
  */
 const props = defineProps<{ sessionId: string }>()
 const { t } = useI18n()
 const chat = useChatStore()
+const panes = usePanesStore()
 const sessions = useSessionsStore()
 const ui = useUiStore()
 
@@ -34,9 +37,23 @@ const drafting = ref<{ key: string; file: string; edit: FileEdit; index: number 
 const draftText = ref("")
 const draftField = ref<HTMLTextAreaElement[]>()
 const fileMenu = ref<InstanceType<typeof FileContextMenu>>()
+const body = ref<HTMLElement>()
 watch(() => props.sessionId, () => { folded.value = {}; drafting.value = undefined })
 watch(() => [props.sessionId, view.value?.status] as const, ([sessionId, status]) => {
   if (status === "ready" && view.value?.hasOlder) void chat.loadOlder(sessionId, 1)
+}, { immediate: true })
+// The file asked for is taken once its changes have loaded: unfolded and scrolled to.
+watch(() => [panes.changesTarget, files.value, view.value?.status, view.value?.loadingOlder] as const, ([target]) => {
+  if (target?.sessionId !== props.sessionId || view.value?.status === "loading" || view.value?.loadingOlder) return
+  panes.changesTarget = undefined
+  const wanted = workspacePath(target.path, cwd.value).replace(/^(\.\/)+/, "")
+  // A path written another way, such as through a linked folder, still finds the one changed file of its name.
+  const name = wanted.split("/").at(-1)
+  const named = files.value.filter((candidate) => candidate.path.split("/").at(-1) === name)
+  const file = files.value.find((candidate) => workspacePath(candidate.path, cwd.value) === wanted) ?? (named.length === 1 ? named[0] : undefined)
+  if (file === undefined) return
+  folded.value = { ...folded.value, [file.path]: false }
+  void nextTick(() => body.value?.querySelector(`[data-path="${CSS.escape(file.path)}"]`)?.scrollIntoView({ block: "start" }))
 }, { immediate: true })
 
 function noteKey(edit: FileEdit, index: number): string {
@@ -97,13 +114,13 @@ function putIntoComposer(): void {
       </span>
     </header>
 
-    <div class="changes-body app-scroll-viewport">
+    <div ref="body" class="changes-body app-scroll-viewport">
       <div v-if="!view || view.status === 'loading' || view.loadingOlder" class="changes-empty" role="status">{{ t("common.loading") }}</div>
       <div v-else-if="view.hasOlder && view.olderError" class="changes-empty" role="alert">
         <button type="button" class="ui-button" data-variant="secondary" data-size="sm" @click="chat.loadOlder(sessionId, 1)">{{ t("timeline.olderFailed") }}</button>
       </div>
       <p v-else-if="files.length === 0" class="changes-empty">{{ t("sessionChanges.empty") }}</p>
-      <section v-for="file in files" :key="file.path" class="changes-file">
+      <section v-for="file in files" :key="file.path" class="changes-file" :data-path="file.path">
         <button type="button" class="changes-file-toggle" :aria-expanded="!folded[file.path]" :title="file.path" @click="folded[file.path] = !folded[file.path]" @contextmenu.prevent="fileMenu?.open($event, { path: file.path, label: workspacePath(file.path, cwd), dir: false })">
           <ChevronRight :size="14" :class="{ 'is-expanded': !folded[file.path] }" aria-hidden="true" />
           <span class="changes-file-path">{{ workspacePath(file.path, cwd) }}</span>

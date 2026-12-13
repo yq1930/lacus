@@ -147,6 +147,11 @@ const HISTORY_TIMEOUT_MS = 60_000
 const ATTACH_TIMEOUT_MS = 120_000
 /** Snapshots go out one frame after the first change, however fast events arrive. */
 const PUBLISH_INTERVAL_MS = 16
+/** The tool whose calls open a pane of the workspace beside the conversation (web workspace §4.21). */
+const SHOW_PANE_TOOL = "show_pane"
+
+/** Opens the pane a `show_pane` call asked for, given the call's input. */
+export type PaneOpener = (sessionId: string, input: Record<string, unknown>) => void
 
 function stream(): BranchStream {
   return { projection: new Projection(), syncing: false, done: false, error: "", queued: [] }
@@ -165,6 +170,8 @@ export const useChatStore = defineStore("chat", () => {
   const views = shallowReactive<Record<string, SessionView>>({})
   const channels = new Map<string, Channel>()
   let refreshTimer: ReturnType<typeof setTimeout> | undefined
+  /** Who opens the panes `show_pane` calls ask for: the window's shell, once it is up. */
+  let paneOpener: PaneOpener | undefined
 
   function client() {
     return useConnectionStore().client
@@ -354,7 +361,9 @@ export const useChatStore = defineStore("chat", () => {
           channel.lines.apply(branchId, notification.event)
           stream.queued.push(notification.event)
         } else {
+          const panes = channel.live ? shownPanes(stream, notification.event) : []
           applyEvent(channel, branchId, notification.event)
+          for (const input of panes) paneOpener?.(view.sessionId, input)
           const content = notification.event.content
           if (branchId === MAIN_BRANCH && channel.live && content.kind === "turn-end" && content.outcome === "completed") channel.completedTurn = content.turnId
           if (branchId === MAIN_BRANCH && channel.live && content.kind === "turn-end" && content.outcome === "failed") {
@@ -431,6 +440,25 @@ export const useChatStore = defineStore("chat", () => {
         useUiStore().resetSessionTabs(view.sessionId)
         break
     }
+  }
+
+  /**
+   * The inputs of the `show_pane` calls an event completes without an error, read
+   * before it applies, while the calls still wait for their results.
+   */
+  function shownPanes(stream: BranchStream, event: SessionEvent): Record<string, unknown>[] {
+    const content = event.content
+    const results = content.kind === "tool-completed" ? [{ callId: content.callId, result: content.result }]
+      : content.kind === "tool-result" ? content.results : []
+    return results.flatMap(({ callId, result }) => {
+      const call = result.isError ? undefined : stream.projection.pendingTool(callId)
+      return call?.name === SHOW_PANE_TOOL ? [call.input] : []
+    })
+  }
+
+  /** Sets who opens the panes `show_pane` calls ask for; none leaves them unopened. */
+  function setPaneOpener(opener: PaneOpener | undefined): void {
+    paneOpener = opener
   }
 
   function applyEvent(channel: Channel, branchId: string, event: SessionEvent): void {
@@ -837,5 +865,5 @@ export const useChatStore = defineStore("chat", () => {
     return calls.submit(...args)
   }
   const { retry, stop, createLine, endLine, respond, allowAlways, allowForSession, answerQuestion, setPlanning, reviewPlan, compact, askAside, usage, usageReport, fork, prompts, writeGoal, setEffort, setAutoCompact, setPermission, withdrawInput, searchFiles, readFile, turnChanges, rewindTurn, memberApproval, setModel } = calls
-  return { views, open, reload, resync, receive, suggestAfter, takeSuggestion, ensureLine, retryLine, loadOlder, submit, retry, stop, createLine, endLine, respond, allowAlways, allowForSession, answerQuestion, setPlanning, reviewPlan, compact, askAside, usage, usageReport, fork, prompts, writeGoal, setEffort, setAutoCompact, setPermission, withdrawInput, searchFiles, readFile, turnChanges, rewindTurn, memberApproval, setModel, editQueuedInput: calls.editQueuedInput, taskOutput: calls.taskOutput, stopTask: calls.stopTask }
+  return { views, open, reload, resync, receive, setPaneOpener, suggestAfter, takeSuggestion, ensureLine, retryLine, loadOlder, submit, retry, stop, createLine, endLine, respond, allowAlways, allowForSession, answerQuestion, setPlanning, reviewPlan, compact, askAside, usage, usageReport, fork, prompts, writeGoal, setEffort, setAutoCompact, setPermission, withdrawInput, searchFiles, readFile, turnChanges, rewindTurn, memberApproval, setModel, editQueuedInput: calls.editQueuedInput, taskOutput: calls.taskOutput, stopTask: calls.stopTask }
 })

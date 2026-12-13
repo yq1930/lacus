@@ -31,6 +31,7 @@ const CATEGORY_KEYS = {
   web_fetch: "work.webFetch",
   terminal: "work.terminal",
   history: "work.history",
+  pane: "work.pane",
   delegate: "work.delegate",
   question: "work.question",
   unknown: "work.unknown",

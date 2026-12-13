@@ -54,6 +54,7 @@ mod session_history;
 pub mod session_typescript;
 pub mod settings;
 pub mod settings_methods;
+mod show_pane;
 mod skills_management;
 pub mod storage;
 mod terminals;
@@ -1080,6 +1081,9 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
             move |names| Ok(Box::new(ConnectionPlugin::new(names, config.clone())?)),
         )?);
     }
+    rows.push(register_part(&mut builtins, builder.catalog(), |names| {
+        Ok(Box::new(show_pane::ShowPanePlugin::new(names)?))
+    })?);
     {
         let config = config.clone();
         let root = root.clone();
@@ -1318,6 +1322,7 @@ pub(crate) fn register_names(catalog: &mut lacus_agent_runtime::names::ServiceCa
     register::<ConnectionHub>(catalog, None);
     register::<ListenAddresses>(catalog, None);
     register::<ui_host::UiHost>(catalog, None);
+    register::<terminals::TerminalNames>(catalog, None);
     register::<settings::SettingsService>(catalog, None);
     register::<managed_provider::ManagedProviders>(catalog, None);
     register::<dyn managed_provider::ManagedProvider>(catalog, None);

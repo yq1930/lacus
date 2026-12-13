@@ -9,10 +9,10 @@
 import type { ReviewMark, TimelineRow } from "../../../projection"
 import type { ToolResult } from "../../../rpc/protocol"
 import type { TranscriptView } from "../../../stores/preferences"
-import { diffLines, isSessionsLabel, resolveToolDisplay } from "./tool-display"
+import { diffLines, isPaneLabel, isSessionsLabel, resolveToolDisplay } from "./tool-display"
 
 /** What a work group's summary counts a tool call as. */
-export type ToolCategory = "read" | "edit" | "command" | "search" | "web_search" | "web_fetch" | "terminal" | "history" | "delegate" | "question" | "unknown"
+export type ToolCategory = "read" | "edit" | "command" | "search" | "web_search" | "web_fetch" | "terminal" | "history" | "pane" | "delegate" | "question" | "unknown"
 
 export type WorkItem =
   /** `startedAt` is when the request began; `durationMs` is how long the written thought took from it. */
@@ -195,7 +195,8 @@ function toolCategory(name: string, input: Record<string, unknown>): ToolCategor
     case "web": return labelKey === "tool.webSearch" ? "web_search" : "web_fetch"
     case "question": return "question"
     case "generic": return labelKey === "tool.terminalRead" || labelKey === "tool.terminalList" ? "terminal"
-      : isSessionsLabel(labelKey) ? "history" : "unknown"
+      : isSessionsLabel(labelKey) ? "history"
+        : isPaneLabel(labelKey) ? "pane" : "unknown"
   }
 }
 
@@ -207,9 +208,16 @@ function toolPrimary(category: ToolCategory, input: Record<string, unknown>): st
     return typeof first?.question === "string" && first.question.trim() !== "" ? clip(first.question.trim()) : undefined
   }
   // A terminal named by its title reads as that title; an id says nothing to the reader.
-  if (category === "terminal") {
+  if (category === "terminal" || (category === "pane" && input.pane === "terminal")) {
     const named = typeof input.terminal === "string" ? input.terminal.trim() : ""
     return named === "" || TERMINAL_ID.test(named) ? undefined : clip(named)
+  }
+  // A pane reads as what it opens at: a file and its line, or a page.
+  if (category === "pane") {
+    const path = typeof input.path === "string" ? input.path.trim() : ""
+    const url = typeof input.url === "string" ? input.url.trim() : ""
+    const line = typeof input.line === "number" ? `:${input.line}` : ""
+    return path !== "" ? clip(`${fileName(path)}${line}`) : url !== "" ? clip(url) : undefined
   }
   const keys = category === "command" ? ["command"]
     : category === "web_search" || category === "history" ? ["query"]

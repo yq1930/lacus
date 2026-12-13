@@ -3,7 +3,8 @@
 //! shell starts ([web workspace §4.4](../../../docs/design/web-workspace.md#44-terminals)).
 //! The process owns them, so they outlive page reloads and a Session's idle
 //! unload; unloading the plugin ends every one. Each Session's `terminal`
-//! tool reads the Session's own ([`tool`]).
+//! tool reads the Session's own ([`tool`]), and its `show_pane` tool names
+//! one to show by [`TerminalNames`].
 mod text;
 mod tool;
 
@@ -266,6 +267,22 @@ fn size(cols: u16, rows: u16) -> Result<PtySize, RpcError> {
         ));
     }
     Ok(PtySize { cols, rows })
+}
+
+/// The Session terminals' ids and titles, for a tool that names one the way
+/// the `terminal` tool reads one.
+pub(crate) struct TerminalNames(Arc<Terminals>);
+
+impl TerminalNames {
+    /// The id and title of `owner`'s terminal that `name` names by its id or
+    /// title, or why none does, with the ones open.
+    pub(crate) fn find(&self, owner: &str, name: &str) -> Result<(String, String), String> {
+        let owned = self.0.owned(owner);
+        if owned.is_empty() {
+            return Err(tool::NONE_OPEN.into());
+        }
+        tool::pick(&owned, Some(name)).map(|(id, terminal)| (id.clone(), terminal.title.clone()))
+    }
 }
 
 impl Terminals {
@@ -601,6 +618,7 @@ pub(crate) struct TerminalsPlugin {
     platform: Key<HostPlatform>,
     methods: Key<ManagementMethods>,
     parts: Key<PartRegistry>,
+    names: Key<TerminalNames>,
 }
 
 impl TerminalsPlugin {
@@ -609,6 +627,7 @@ impl TerminalsPlugin {
             platform: names.key()?,
             methods: names.key()?,
             parts: names.key()?,
+            names: names.key()?,
         })
     }
 }
@@ -637,6 +656,10 @@ impl DynPlugin for TerminalsPlugin {
                 owner.close_all().await;
                 Ok(())
             })?;
+            ctx.provide_at(
+                self.names.clone(),
+                Arc::new(TerminalNames(terminals.clone())),
+            )?;
             let read = terminals.clone();
             PartRegistry::register(&parts, ctx, PartScope::Session, tool::PART, move |mount| {
                 Ok(Some(Box::new(tool::TerminalSessionPlugin::new(

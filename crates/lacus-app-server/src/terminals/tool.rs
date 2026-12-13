@@ -186,7 +186,7 @@ impl Request {
     }
 }
 
-const NONE_OPEN: &str = "No terminal is open beside this Session. The user opens one in the workspace's Terminal tab (Ctrl+`).";
+pub(super) const NONE_OPEN: &str = "No terminal is open beside this Session. The user opens one in the workspace's Terminal tab (Ctrl+`).";
 
 impl TerminalTool {
     async fn run(
@@ -217,11 +217,11 @@ impl TerminalTool {
     }
 }
 
-type Owned = (String, Arc<Terminal>);
+pub(super) type Owned = (String, Arc<Terminal>);
 
 /// The terminal `name` names by id or title, else the one typed in last,
 /// else the newest.
-fn pick<'a>(owned: &'a [Owned], name: Option<&str>) -> Result<&'a Owned, String> {
+pub(super) fn pick<'a>(owned: &'a [Owned], name: Option<&str>) -> Result<&'a Owned, String> {
     let Some(name) = name else {
         return Ok(typed_last(owned).unwrap_or_else(|| owned.last().expect("a terminal is open")));
     };

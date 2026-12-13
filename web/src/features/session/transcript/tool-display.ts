@@ -31,6 +31,24 @@ export function isSessionsLabel(labelKey: TranslationKey): boolean {
   return Object.values(SESSIONS_LABELS).includes(labelKey)
 }
 
+/** The `show_pane` tool's panes, which it opens beside the conversation. */
+const PANE_LABELS: Record<string, TranslationKey> = {
+  changes: "tool.paneChanges",
+  file: "tool.paneFile",
+  terminal: "tool.paneTerminal",
+  preview: "tool.panePreview",
+  plan: "tool.panePlan",
+  tasks: "tool.paneTasks",
+  members: "tool.paneMembers",
+  git: "tool.paneGit",
+  details: "tool.paneDetails",
+}
+
+/** Whether a label is one of the `show_pane` tool's. */
+export function isPaneLabel(labelKey: TranslationKey): boolean {
+  return labelKey === "tool.showPane" || Object.values(PANE_LABELS).includes(labelKey)
+}
+
 function normalize(toolName: string): string {
   const raw = toolName.trim().toLowerCase()
   return raw.split(/(?:__|[./\s:-])+/).filter(Boolean).at(-1) ?? raw
@@ -60,6 +78,7 @@ export function resolveToolDisplay(toolName: string, input: Record<string, unkno
   if (name === "computer") return { renderer: "generic", labelKey: "tool.computer" }
   if (name === "terminal") return { renderer: "generic", labelKey: input.action === "list" ? "tool.terminalList" : "tool.terminalRead" }
   if (name === "sessions") return { renderer: "generic", labelKey: SESSIONS_LABELS[String(input.action)] ?? "tool.sessionsList" }
+  if (name === "show_pane") return { renderer: "generic", labelKey: PANE_LABELS[String(input.pane)] ?? "tool.showPane" }
   return { renderer: "generic", labelKey: "prompt.useTool" }
 }
 

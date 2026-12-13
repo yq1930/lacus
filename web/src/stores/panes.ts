@@ -100,6 +100,9 @@ export const usePanesStore = defineStore("panes", () => {
   const focused = ref(false)
   /** A command for a view, waiting until the view shows to take it. */
   const request = ref<PaneRequest>()
+  /** The changed file the Changes view shows next, until the view takes it; `seq` is new on every ask. */
+  const changesTarget = ref<{ sessionId: string; path: string; seq: number }>()
+  let changesSeq = 0
 
   watch([layouts, transcripts, chapters], () => {
     try {
@@ -116,8 +119,13 @@ export const usePanesStore = defineStore("panes", () => {
   }
 
   function show(sessionId: string, view: DetailView): void {
-    update(sessionId, (panes) => ({ ...panes, open: true, view }))
+    reveal(sessionId, view)
     focused.value = true
+  }
+
+  /** Shows `view` without moving the keyboard there, as a pane the model opens: a view takes the focus only where the operator moved to the panel. */
+  function reveal(sessionId: string, view: DetailView): void {
+    update(sessionId, (panes) => ({ ...panes, open: true, view }))
   }
 
   /** Shows `view`, or closes the panel where it already shows it. */
@@ -144,6 +152,12 @@ export const usePanesStore = defineStore("panes", () => {
     if (pending?.sessionId !== sessionId || pending.view !== view) return undefined
     request.value = undefined
     return pending.command
+  }
+
+  /** Shows the Changes view at one file's changes, without moving the keyboard there. */
+  function revealChange(sessionId: string, path: string): void {
+    changesTarget.value = { sessionId, path, seq: ++changesSeq }
+    reveal(sessionId, "changes")
   }
 
   function toggleExpanded(sessionId: string): void {
@@ -237,8 +251,8 @@ export const usePanesStore = defineStore("panes", () => {
   }
 
   return {
-    layouts, transcripts, chapters, lineTabs, activeLine, activeMember, focused, request,
-    of, show, send, take, toggle, close, toggleExpanded, openLines, toggleLines, openLine, openMember, closeLineTab, reset, setFiles, setPreview,
+    layouts, transcripts, chapters, lineTabs, activeLine, activeMember, focused, request, changesTarget,
+    of, show, reveal, revealChange, send, take, toggle, close, toggleExpanded, openLines, toggleLines, openLine, openMember, closeLineTab, reset, setFiles, setPreview,
     transcriptOf, setTranscript, cycleTranscript, makeTranscriptDefault, chaptersOf, toggleChapter,
   }
 })

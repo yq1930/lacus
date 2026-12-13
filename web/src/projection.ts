@@ -430,6 +430,13 @@ export class Projection {
     if (progress.requestId !== undefined && this.requestStarts.has(progress.requestId)) this.progress(progress)
   }
 
+  /** A call still waiting for its result: its tool's name and input. */
+  pendingTool(callId: string): { name: string; input: Record<string, unknown> } | undefined {
+    const index = this.tools.get(callId)
+    const row = index === undefined ? undefined : this.rows[index]
+    return row?.kind === "tool" ? { name: row.name, input: row.input } : undefined
+  }
+
   /** Records why the auto preset's review admitted or blocked `callId`; true when a shown row changed. */
   applyReview(callId: string, reason: string, blocked: boolean): boolean {
     const known = this.autoReviews.get(callId)

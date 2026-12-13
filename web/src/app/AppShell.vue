@@ -30,6 +30,7 @@ import { useQuickEntryShortcut } from "./quick-entry"
 import SessionSwitcher from "./SessionSwitcher.vue"
 import ShortcutsDialog from "./ShortcutsDialog.vue"
 import { matchShortcut, shortcutContext, withKeys, type ShortcutCommand } from "./shortcuts"
+import { useToolPanes } from "./tool-panes"
 
 const route = useRoute()
 const router = useRouter()
@@ -61,6 +62,8 @@ const splitId = computed(() => {
   return route.name === "chat-session" && id !== undefined && id !== sessionId.value && ui.splitAvailable && sessions.byId.has(id) ? id : undefined
 })
 watch(splitId, (id) => { if (id === undefined) ui.activePane = "main" })
+// Every window opens the panes the model shows in the Sessions it has open.
+useToolPanes()
 // Background work runs once, in the main window.
 if (!soloWindow) {
   useKeepAwake()

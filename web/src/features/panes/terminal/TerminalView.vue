@@ -8,6 +8,7 @@ import { ConnectionLost, RpcError } from "../../../rpc/client"
 import { readAck } from "../../../rpc/read"
 import { readTerminalChunk } from "../../../rpc/terminal"
 import { useConnectionStore } from "../../../stores/connection"
+import { usePanesStore } from "../../../stores/panes"
 
 /**
  * One server terminal drawn by xterm.js: it replays the output the server
@@ -17,6 +18,7 @@ const props = defineProps<{ terminalId: string }>()
 const emit = defineEmits<{ exited: [terminalId: string]; gone: [terminalId: string] }>()
 const { t } = useI18n()
 const connection = useConnectionStore()
+const panes = usePanesStore()
 const host = ref<HTMLDivElement>()
 let terminal: Terminal | undefined
 let fit: FitAddon | undefined
@@ -138,7 +140,8 @@ onMounted(async () => {
   resizeObserver.observe(element)
   themeObserver = new MutationObserver(() => { if (terminal !== undefined) terminal.options.theme = theme(element) })
   themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ["class"] })
-  terminal.focus()
+  // The keys go to the terminal only where the operator moved to the panel, never to one the model showed.
+  if (panes.focused) terminal.focus()
   void pump()
 })
 
