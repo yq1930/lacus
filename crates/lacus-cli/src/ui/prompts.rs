@@ -1235,11 +1235,15 @@ impl AskUserPrompt {
         let limit = max_rows
             .saturating_sub(CHROME + usize::from(self.error.is_some()))
             .max(1);
-        let roomy = self.body(inner, true);
+        let roomy = self.body(inner, true, 0);
         let body = if body_rows(&roomy) <= limit {
-            roomy
+            // The focused option's preview gets the rows the roomy body leaves.
+            match limit - body_rows(&roomy) {
+                spare if spare >= MIN_PREVIEW_ROWS => self.body(inner, true, spare),
+                _ => roomy,
+            }
         } else {
-            self.body(inner, false)
+            self.body(inner, false, 0)
         };
         (inner, fit_body(&body, limit))
     }
@@ -1277,7 +1281,9 @@ impl AskUserPrompt {
         }
     }
 
-    fn body(&self, width: usize, roomy: bool) -> Body {
+    /// `preview_rows`: the most rows the focused option's preview may take;
+    /// none leaves it out.
+    fn body(&self, width: usize, roomy: bool, preview_rows: usize) -> Body {
         if self.on_confirm_tab() {
             return self.review(roomy);
         }
@@ -1324,7 +1330,7 @@ impl AskUserPrompt {
             } else {
                 option.label.clone()
             };
-            let rendered = match &option.description {
+            let mut rendered = match &option.description {
                 None => vec![Line::choice(format!("{prefix}{label}"), selected)],
                 Some(description) if !roomy => vec![Line::choice(
                     format!("{prefix}{label} · {description}"),
@@ -1335,6 +1341,9 @@ impl AskUserPrompt {
                     Line::detail(format!("{detail_indent}{description}"), selected),
                 ],
             };
+            if selected && let Some(preview) = &option.preview {
+                rendered.extend(preview_lines(preview, &detail_indent, width, preview_rows));
+            }
             rows.push(Row {
                 lines: rendered,
                 selected,
@@ -1505,6 +1514,37 @@ struct Row {
     selected: bool,
 }
 
+/// The fewest spare rows worth showing a preview in: a line of it and the
+/// cut mark under it.
+const MIN_PREVIEW_ROWS: usize = 2;
+
+/// The focused option's preview as at most `rows` detail lines behind a bar,
+/// without its code fences, cut with `…` when it runs longer.
+fn preview_lines(preview: &str, indent: &str, width: usize, rows: usize) -> Vec<Line> {
+    if rows == 0 {
+        return Vec::new();
+    }
+    let lead = format!("{indent}│ ");
+    let room = width.saturating_sub(display_width(&lead)).max(1);
+    let mut lines: Vec<Line> = preview
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("```"))
+        .flat_map(|line| wrap_cells(line, room))
+        .map(|text| Line::detail(format!("{lead}{text}"), true))
+        .collect();
+    while lines
+        .last()
+        .is_some_and(|line| line.text.trim_end() == lead.trim_end())
+    {
+        lines.pop();
+    }
+    if lines.len() > rows {
+        lines.truncate(rows - 1);
+        lines.push(Line::detail(format!("{lead}…"), true));
+    }
+    lines
+}
+
 struct Body {
     head: Vec<Line>,
     rows: Vec<Row>,
@@ -1644,16 +1684,19 @@ mod tests {
                         label: "Hotpot".into(),
                         description: Some("Takes longer".into()),
                         recommended: false,
+                        preview: None,
                     },
                     Choice {
                         label: "Ramen".into(),
                         description: None,
                         recommended: false,
+                        preview: None,
                     },
                     Choice {
                         label: "Fried rice".into(),
                         description: None,
                         recommended: false,
+                        preview: None,
                     },
                 ],
             }],

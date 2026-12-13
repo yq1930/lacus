@@ -39,6 +39,9 @@ const RESPOND: &str = "session.question.respond";
 const MAX_QUESTIONS: usize = 4;
 const OPTIONS: std::ops::RangeInclusive<usize> = 2..=6;
 const MAX_HEADER_CHARS: usize = 40;
+/// The most characters an option's preview may hold: about a screen of
+/// mockup or code.
+const MAX_PREVIEW_CHARS: usize = 4000;
 
 const DECLINED: &str = "User declined to answer. Proceed without these answers.";
 const NON_INTERACTIVE: &str =
@@ -94,6 +97,7 @@ struct OptionInput {
     _description: Option<String>,
     #[serde(rename = "recommended", default)]
     _recommended: bool,
+    preview: Option<String>,
 }
 
 /// Checks the tool input; the error is the reason the model reads.
@@ -138,6 +142,15 @@ fn parse(input: serde_json::Map<String, Value>) -> Result<Vec<Question>, String>
                 if option.label.trim().is_empty() || labels.contains(&option.label) {
                     return Err(format!(
                         "option labels of question {id} must be non-empty and unique"
+                    ));
+                }
+                if option
+                    .preview
+                    .is_some_and(|preview| preview.chars().count() > MAX_PREVIEW_CHARS)
+                {
+                    return Err(format!(
+                        "preview of option {:?} in question {id} exceeds {MAX_PREVIEW_CHARS} characters",
+                        option.label
                     ));
                 }
                 labels.push(option.label);
@@ -401,7 +414,8 @@ fn ask_user_definition() -> ToolDefinition {
         "properties": {
             "label": {"type": "string", "description": "The answer as the user sees and picks it; unique in the question."},
             "description": {"type": "string", "description": "Optional short explanation of the option."},
-            "recommended": {"type": "boolean", "description": "Whether you recommend this option. Default: false."}
+            "recommended": {"type": "boolean", "description": "Whether you recommend this option. Default: false."},
+            "preview": {"type": "string", "maxLength": MAX_PREVIEW_CHARS, "description": "Optional Markdown shown beside the options while this option is focused: a mockup, a code snippet or a comparison the user has to see to choose. Put code and ASCII layouts in fenced code blocks."}
         }
     });
     let question = json!({
@@ -419,7 +433,7 @@ fn ask_user_definition() -> ToolDefinition {
     });
     let mut definition = definition(
         TOOL,
-        "Ask the user one or more multiple-choice questions and wait for the answers. Use it when a decision or a fact only the user can provide blocks the work. If you recommend an option, list it first and set its recommended to true instead of writing the recommendation into the label. The user may pick options, type their own answer where allowed, or decline; the result says which.",
+        "Ask the user one or more multiple-choice questions and wait for the answers. Use it when a decision or a fact only the user can provide blocks the work. If you recommend an option, list it first and set its recommended to true instead of writing the recommendation into the label. When the choice is about something the user has to see, such as a layout or an API shape, give each option a preview. The user may pick options, type their own answer where allowed, or decline; the result says which.",
         json!({
             "type": "object",
             "additionalProperties": false,

@@ -32,6 +32,7 @@ pub const RESPOND: &str = "session.question.respond";
 const MAX_QUESTIONS: usize = 4;
 const OPTIONS: std::ops::RangeInclusive<usize> = 2..=6;
 const MAX_HEADER_CHARS: usize = 40;
+const MAX_PREVIEW_CHARS: usize = 4000;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Question {
@@ -50,6 +51,9 @@ pub struct Choice {
     pub description: Option<String>,
     #[serde(default)]
     pub recommended: bool,
+    /// Markdown to show while the option is focused: a mockup, code or a
+    /// comparison.
+    pub preview: Option<String>,
 }
 
 /// A waiting `ask_user` call: answered with its branch, request and call id.
@@ -114,7 +118,12 @@ pub fn parse(input: &Map<String, Value>) -> Option<Vec<Question>> {
                 && !raw.question.trim().is_empty()
                 && OPTIONS.contains(&raw.options.len())
                 && raw.options.iter().all(|option| {
-                    !option.label.trim().is_empty() && labels.insert(option.label.as_str())
+                    !option.label.trim().is_empty()
+                        && labels.insert(option.label.as_str())
+                        && option
+                            .preview
+                            .as_ref()
+                            .is_none_or(|preview| preview.chars().count() <= MAX_PREVIEW_CHARS)
                 });
             valid.then_some(Question {
                 id,

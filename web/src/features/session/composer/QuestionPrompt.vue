@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, useId, watch } from "vue"
 import { useI18n } from "vue-i18n"
+import ChatMarkdown from "../../../components/ChatMarkdown.vue"
 import type { AskQuestion, PendingQuestion, QuestionAnswer } from "../../../rpc/protocol"
 import { RpcError } from "../../../rpc/client"
 import { useChatStore } from "../../../stores/chat"
@@ -16,7 +17,9 @@ import { takeFocus } from "./prompt-focus"
  * when the batch's result reaches the timeline, so a rejected or late answer
  * keeps the form for another try. The choices and words, the question on
  * show, and whether the answers went stay with the call while another page
- * shows.
+ * shows. When a question's options bring previews, the option pointed at,
+ * else the focused one, else the chosen one shows its preview beside the
+ * options, or under them in a narrow card.
  */
 /** `keyboard`: this pane owns the keyboard, so the card takes focus as it replaces the composer. */
 const props = defineProps<{ sessionId: string; question: PendingQuestion; keyboard?: boolean }>()
@@ -38,19 +41,42 @@ const current = computed(() => props.question.questions[step.value]!)
 const last = computed(() => step.value === total.value - 1)
 const badge = computed(() => sent.value ? t("question.sent") : total.value > 1 ? `${t("question.awaitingAnswer")} ${step.value + 1}/${total.value}` : t("question.awaitingAnswer"))
 const radioGroup = (question: AskQuestion) => `question-${props.question.callId}-${question.id}`
+const previewId = useId()
+/** The option the pointer is over and the option keyboard focus is on, by label. */
+const hovered = ref<string>()
+const focused = ref<string>()
+/** `null` once a question without previews unmounts it. */
+const previewPane = ref<HTMLElement | null>()
+const previewed = computed(() => current.value.options.some((option) => option.preview !== undefined))
+/** The option whose preview shows: pointed at, focused, chosen, recommended, or the first with one. */
+const shown = computed(() => {
+  const options = current.value.options
+  const named = (label: string | undefined) => label === undefined ? undefined : options.find((option) => option.label === label)
+  return named(hovered.value) ?? named(focused.value) ?? named(selected.value[current.value.id]?.[0])
+    ?? options.find((option) => option.recommended) ?? options.find((option) => option.preview !== undefined) ?? options[0]!
+})
+// Another preview starts at its top.
+watch(() => shown.value.label, () => {
+  const pane = previewPane.value
+  if (pane) pane.scrollTop = 0
+})
 /** When the pointer last went down on an option; keys that move through the options choose without moving on. */
 let pointedAt = Number.NEGATIVE_INFINITY
 onMounted(() => { if (props.keyboard === true) takeFocus(card.value) })
 // The next question replaces the controls focus was on; it moves to that question's choice, or its first option.
-watch(step, () => void nextTick(() => {
-  const element = card.value
-  const doc = element?.ownerDocument
-  if (element === undefined || doc == null) return
-  const active = doc.activeElement
-  if (active !== null && active !== doc.body && !element.contains(active)) return
-  const inputs = [...element.querySelectorAll<HTMLInputElement>(".question-item input")]
-  ;(inputs.find((input) => input.checked) ?? inputs[0])?.focus()
-}))
+watch(step, () => {
+  hovered.value = undefined
+  focused.value = undefined
+  void nextTick(() => {
+    const element = card.value
+    const doc = element?.ownerDocument
+    if (element === undefined || doc == null) return
+    const active = doc.activeElement
+    if (active !== null && active !== doc.body && !element.contains(active)) return
+    const inputs = [...element.querySelectorAll<HTMLInputElement>(".question-item input")]
+    ;(inputs.find((input) => input.checked) ?? inputs[0])?.focus()
+  })
+})
 onBeforeUnmount(() => {
   const { branchId, requestId, callId } = props.question
   if (chat.views[props.sessionId]?.questions.some((ask) => ask.branchId === branchId && ask.requestId === requestId && ask.callId === callId) !== true) drafts.forget(draftKey.value)
@@ -132,34 +158,62 @@ async function send(decline: boolean): Promise<void> {
     </header>
 
     <form class="question-list" @submit.prevent="submit">
-      <fieldset :key="current.id" class="question-item" :disabled="busy || sent">
+      <fieldset :key="current.id" class="question-item" :class="{ 'has-preview': previewed }" :disabled="busy || sent">
         <legend>
           <span v-if="current.header" class="question-header">{{ current.header }}</span>
           {{ current.question }}
           <small v-if="current.multiSelect" class="question-hint">{{ t("question.selectMany") }}</small>
         </legend>
-        <label v-for="option in current.options" :key="option.label" class="question-option" @pointerdown="point">
-          <input
-            :type="current.multiSelect ? 'checkbox' : 'radio'"
-            :name="radioGroup(current)"
-            :checked="(selected[current.id] ?? []).includes(option.label)"
-            @change="choose(current, option.label)"
-          >
-          <span class="question-option-text">
-            <span class="question-option-label">{{ option.label }}<span v-if="option.recommended" class="ui-badge" data-tone="primary" data-size="sm">{{ t("question.recommended") }}</span></span>
-            <small v-if="option.description" class="question-option-description">{{ option.description }}</small>
-          </span>
-        </label>
-        <input
-          v-if="current.allowCustom"
-          class="ui-field question-other"
-          data-size="md"
-          type="text"
-          :value="typed[current.id] ?? ''"
-          :placeholder="t('question.otherPlaceholder')"
-          :aria-label="t('question.other')"
-          @input="typeAnswer(current, ($event.target as HTMLInputElement).value)"
-        >
+        <div class="question-body">
+          <div class="question-choices" @pointerleave="hovered = undefined">
+            <label
+              v-for="option in current.options"
+              :key="option.label"
+              class="question-option"
+              :data-shown="previewed && shown.label === option.label ? '' : undefined"
+              @pointerdown="point"
+              @pointerenter="hovered = option.label"
+            >
+              <input
+                :type="current.multiSelect ? 'checkbox' : 'radio'"
+                :name="radioGroup(current)"
+                :checked="(selected[current.id] ?? []).includes(option.label)"
+                :aria-describedby="previewed && shown.label === option.label ? previewId : undefined"
+                @focus="focused = option.label"
+                @change="choose(current, option.label)"
+              >
+              <span class="question-option-text">
+                <span class="question-option-label">{{ option.label }}<span v-if="option.recommended" class="ui-badge" data-tone="primary" data-size="sm">{{ t("question.recommended") }}</span></span>
+                <small v-if="option.description" class="question-option-description">{{ option.description }}</small>
+              </span>
+            </label>
+            <input
+              v-if="current.allowCustom"
+              class="ui-field question-other"
+              data-size="md"
+              type="text"
+              :value="typed[current.id] ?? ''"
+              :placeholder="t('question.otherPlaceholder')"
+              :aria-label="t('question.other')"
+              @input="typeAnswer(current, ($event.target as HTMLInputElement).value)"
+            >
+          </div>
+          <section v-if="previewed" :id="previewId" ref="previewPane" class="question-preview" :aria-label="t('question.preview', { label: shown.label })">
+            <p class="question-preview-caption" aria-hidden="true">{{ t("question.preview", { label: shown.label }) }}</p>
+            <!-- Every preview takes the same cell, so the card keeps the tallest one's height and nothing moves under the pointer. -->
+            <div class="question-preview-stack">
+              <div v-for="option in current.options" :key="option.label" class="question-preview-page" :data-hidden="option.label === shown.label ? undefined : ''">
+                <ChatMarkdown
+                  v-if="option.preview !== undefined"
+                  :content="option.preview"
+                  :final="true"
+                  :message-id="`question-preview-${question.callId}-${current.id}-${option.label}`"
+                />
+                <p v-else class="question-preview-empty">{{ t("question.noPreview") }}</p>
+              </div>
+            </div>
+          </section>
+        </div>
       </fieldset>
     </form>
 
@@ -174,7 +228,7 @@ async function send(decline: boolean): Promise<void> {
 </template>
 
 <style scoped>
-.question-list { display: grid; gap: var(--space-3); margin-top: var(--space-3); }
+.question-list { display: grid; gap: var(--space-3); margin-top: var(--space-3); container: question / inline-size; }
 .question-item { min-width: 0; margin: 0; padding: 0; border: 0; }
 .question-item legend { margin-bottom: var(--space-2); font-size: var(--text-sm); font-weight: var(--weight-medium); }
 .question-header { margin-right: var(--space-2); color: var(--muted-foreground); }
@@ -184,4 +238,19 @@ async function send(decline: boolean): Promise<void> {
 .question-option-label { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
 .question-option-description { color: var(--muted-foreground); }
 .question-other { margin-top: var(--space-2); width: 100%; }
+.question-body { display: grid; gap: var(--space-3); }
+.question-choices { display: grid; min-width: 0; align-content: start; }
+.has-preview .question-body { grid-template-columns: minmax(0, 2fr) minmax(0, 3fr); align-items: start; }
+.has-preview .question-option { margin-inline: calc(-1 * var(--space-2)); padding-inline: var(--space-2); border-radius: var(--control-md-radius); }
+.has-preview .question-option[data-shown] { background: var(--muted); }
+.question-preview { display: grid; min-width: 0; max-height: min(42vh, 360px); gap: var(--space-2); overflow: auto; overscroll-behavior: contain; padding: var(--space-3); border-radius: var(--radius-lg); background: var(--muted); }
+.question-preview-caption { margin: 0; overflow: hidden; color: var(--muted-foreground); font-size: var(--text-xs); text-overflow: ellipsis; white-space: nowrap; }
+.question-preview-stack { display: grid; min-width: 0; }
+.question-preview-page { grid-area: 1 / 1; min-width: 0; }
+.question-preview-page[data-hidden] { visibility: hidden; }
+.question-preview-empty { margin: 0; color: var(--muted-foreground); font-size: var(--text-sm); }
+@container question (max-width: 540px) {
+  .has-preview .question-body { grid-template-columns: minmax(0, 1fr); }
+  .question-preview { max-height: min(28vh, 220px); }
+}
 </style>

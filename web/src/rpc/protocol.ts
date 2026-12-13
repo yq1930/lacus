@@ -271,7 +271,8 @@ export type AskQuestion = {
   id: string
   header?: string
   question: string
-  options: Array<{ label: string; description?: string; recommended: boolean }>
+  /** `preview`: Markdown to show while the option is focused (a mockup, code, a comparison). */
+  options: Array<{ label: string; description?: string; recommended: boolean; preview?: string }>
   multiSelect: boolean
   allowCustom: boolean
 }

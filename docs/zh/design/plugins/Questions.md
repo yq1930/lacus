@@ -231,7 +231,7 @@ Session fork 只在没有缺少结果的工具提议的静止点切 `main`（[se
 
 永不可见：等待者表、`structuredContent`、客户端渲染。压缩保留声明，回答只通过摘要保留。
 
-除本段标注的 policy 句子以外，表中的文本都是 protocol（[面向模型的提示词 §4](../model-prompts.md#4-协议与策略)），其中两段是混合的，按句标注：`User declined to answer. Proceed without these answers.` 与 `No one is available to answer questions in this session. Proceed without asking.` 的第一句是 protocol——它陈述发生了什么——而 `Proceed without …` 这句是 policy：它是建议，没有任何东西解析它。其余都是 protocol：回答本身、`The question was cancelled before the user answered.`，以及非法输入拒绝 `Invalid ask_user input: <reason>`。已回答的形式是一种句柄：`User answered:`，随后每个问题一行编号加一行 `-> <label>`，模型据此对上它提的问题（A.1）。`ask_user` 的声明也是混合的：schema 是 protocol；描述的第一句 “Ask the user one or more multiple-choice questions and wait for the answers.” 陈述调用保证，最后一句 “The user may pick options, type their own answer where allowed, or decline; the result says which.” 陈述结果携带什么，两者都是 protocol；“Use it when a decision or a fact only the user can provide blocks the work.” 是 policy——它是何时提问的指引；它还没有工厂配置成员，在第一次为它评估候选的改动里获得成员。policy 的改动按 [§8](../model-prompts.md#8-一次改动怎样判定) 评判；protocol 的改动与其行为和断言它的流程测试一同落地。
+除本段标注的 policy 句子以外，表中的文本都是 protocol（[面向模型的提示词 §4](../model-prompts.md#4-协议与策略)），其中两段是混合的，按句标注：`User declined to answer. Proceed without these answers.` 与 `No one is available to answer questions in this session. Proceed without asking.` 的第一句是 protocol——它陈述发生了什么——而 `Proceed without …` 这句是 policy：它是建议，没有任何东西解析它。其余都是 protocol：回答本身、`The question was cancelled before the user answered.`，以及非法输入拒绝 `Invalid ask_user input: <reason>`。已回答的形式是一种句柄：`User answered:`，随后每个问题一行编号加一行 `-> <label>`，模型据此对上它提的问题（A.1）。`ask_user` 的声明也是混合的：schema 是 protocol；描述的第一句 “Ask the user one or more multiple-choice questions and wait for the answers.” 陈述调用保证，最后一句 “The user may pick options, type their own answer where allowed, or decline; the result says which.” 陈述结果携带什么，两者都是 protocol；“Use it when a decision or a fact only the user can provide blocks the work.” 是 policy——它是何时提问的指引；它还没有工厂配置成员，在第一次为它评估候选的改动里获得成员。讲 `recommended` 和预览的句子也是 policy：它们说的是怎样填 schema 已定义的字段。policy 的改动按 [§8](../model-prompts.md#8-一次改动怎样判定) 评判；protocol 的改动与其行为和断言它的流程测试一同落地。
 
 ## 6. 接口（摘要）
 
@@ -329,8 +329,9 @@ Session fork 只在没有缺少结果的工具提议的静止点切 `main`（[se
 | `questions[].id` | 字符串 | 可选；按位置默认 `"1"`、`"2"`……；调用内唯一 |
 | `questions[].header` | 字符串，最多 40 字符 | 可选的短标签 |
 | `questions[].question` | 非空字符串 | 必填 |
-| `questions[].options` | `{label, description?, recommended?}` 数组，2..=6，标签唯一 | 必填（A4） |
+| `questions[].options` | `{label, description?, recommended?, preview?}` 数组，2..=6，标签唯一 | 必填（A4） |
 | `questions[].options[].recommended` | boolean，默认 false | 模型推荐的选项，工具说明要求把它放在第一个。客户端给它加标记，标签仍是答案本身 |
+| `questions[].options[].preview` | string，至多 4000 字符 | 可选的 Markdown，是用户要看到才能选的内容：界面草图、代码片段或对比。客户端在选项旁边或下方显示当前选项的预览（TUI 显示在当前选项下面，只用问题剩下的行；行模式提示在每个选项下面打印，去掉代码围栏）；它不属于答案 |
 | `questions[].multiSelect` | 布尔，默认 false | 多选 |
 | `questions[].allowCustom` | 布尔，默认 true | “其他”自由文本（A5） |
 
@@ -365,7 +366,7 @@ User answered:
 | 形状 | 字段 |
 | --- | --- |
 | `Question` | `{id: string, header?: string, question: string, options: QuestionOption[], multiSelect: boolean, allowCustom: boolean}` |
-| `QuestionOption` | `{label: string, description?: string, recommended: boolean}` |
+| `QuestionOption` | `{label: string, description?: string, recommended: boolean, preview?: string}` |
 | `Answer` | `{questionId: string, selected: string[], custom?: string}` |
 
 ### A.2 等待者表
@@ -524,7 +525,8 @@ CLI 处理所挂接 Session 所有分支的问题（A9）。它从所有分支�
 ```rust
 pub struct Question { pub id: String, pub header: Option<String>, pub question: String,
     pub options: Vec<QuestionOption>, pub multi_select: bool, pub allow_custom: bool }
-pub struct QuestionOption { pub label: String, pub description: Option<String>, pub recommended: bool }
+pub struct QuestionOption { pub label: String, pub description: Option<String>, pub recommended: bool,
+    pub preview: Option<String> }
 pub struct Answer { pub question_id: String, pub selected: Vec<String>, pub custom: Option<String> }
 pub struct Answered { pub answers: Vec<Answer>, pub declined: bool }
 

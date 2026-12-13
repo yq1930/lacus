@@ -9474,6 +9474,7 @@ mod tests {
                     label: format!("option {i}"),
                     description: (i % 2 == 0).then(|| format!("about option {i}")),
                     recommended: false,
+                    preview: None,
                 })
                 .collect()
         };

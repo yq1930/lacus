@@ -328,8 +328,14 @@ function askQuestion(value: unknown, defaultId: string): AskQuestion | undefined
     if (typeof option.label !== "string" || option.label.trim() === "" || labels.has(option.label)) return undefined
     if (option.description !== undefined && typeof option.description !== "string") return undefined
     if (option.recommended !== undefined && typeof option.recommended !== "boolean") return undefined
+    if (option.preview !== undefined && (typeof option.preview !== "string" || [...option.preview].length > 4000)) return undefined
     labels.add(option.label)
-    options.push({ label: option.label, ...(typeof option.description === "string" ? { description: option.description } : {}), recommended: option.recommended === true })
+    options.push({
+      label: option.label,
+      ...(typeof option.description === "string" ? { description: option.description } : {}),
+      recommended: option.recommended === true,
+      ...(typeof option.preview === "string" ? { preview: option.preview } : {}),
+    })
   }
   if ((source.multiSelect !== undefined && typeof source.multiSelect !== "boolean") || (source.allowCustom !== undefined && typeof source.allowCustom !== "boolean")) return undefined
   return {

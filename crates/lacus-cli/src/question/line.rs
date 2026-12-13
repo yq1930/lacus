@@ -490,6 +490,15 @@ impl Asking {
                 line.push_str(&format!("{}  {description}", " ".repeat(pad)));
             }
             display.record(&line)?;
+            // A preview prints under its option, without its code fences.
+            for preview in option
+                .preview
+                .iter()
+                .flat_map(|preview| preview.lines())
+                .filter(|line| !line.trim_start().starts_with("```"))
+            {
+                display.record(&format!("      │ {preview}"))?;
+            }
         }
         if question.allow_custom {
             display.record("   0. Other (type your answer)")?;

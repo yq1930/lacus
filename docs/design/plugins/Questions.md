@@ -231,7 +231,7 @@ Other key rows (full table: Appendix B):
 
 Never visible: the waiter table, `structuredContent`, client rendering. Compaction keeps the declaration and keeps answers only through the summary.
 
-Every text in the table is protocol except the policy sentences this paragraph marks ([model-facing prompts §4](../model-prompts.md#4-protocol-and-policy)), and two of them are mixed, marked sentence by sentence: in `User declined to answer. Proceed without these answers.` and `No one is available to answer questions in this session. Proceed without asking.`, the first sentence is protocol — it states what happened — and the `Proceed without …` sentence is policy: it is advice, and nothing parses it. The rest are protocol: the answers, `The question was cancelled before the user answered.`, and the invalid-input refusals `Invalid ask_user input: <reason>`. The answered form is a handle: `User answered:`, then one numbered line per question and its `-> <label>` line, which the model matches to the questions it asked (A.1). The `ask_user` declaration is mixed as well: its schema is protocol; so are the description's first sentence, "Ask the user one or more multiple-choice questions and wait for the answers.", which states the call's guarantee, and its last, "The user may pick options, type their own answer where allowed, or decline; the result says which.", which states what the result carries; "Use it when a decision or a fact only the user can provide blocks the work." is policy — it is guidance about when to ask; it has no factory member yet, and gets one in the change that first evaluates a candidate for it. A policy change is judged against the current text by [§8](../model-prompts.md#8-judging-a-change); a protocol change lands with the behaviour and the flow test that assert it.
+Every text in the table is protocol except the policy sentences this paragraph marks ([model-facing prompts §4](../model-prompts.md#4-protocol-and-policy)), and two of them are mixed, marked sentence by sentence: in `User declined to answer. Proceed without these answers.` and `No one is available to answer questions in this session. Proceed without asking.`, the first sentence is protocol — it states what happened — and the `Proceed without …` sentence is policy: it is advice, and nothing parses it. The rest are protocol: the answers, `The question was cancelled before the user answered.`, and the invalid-input refusals `Invalid ask_user input: <reason>`. The answered form is a handle: `User answered:`, then one numbered line per question and its `-> <label>` line, which the model matches to the questions it asked (A.1). The `ask_user` declaration is mixed as well: its schema is protocol; so are the description's first sentence, "Ask the user one or more multiple-choice questions and wait for the answers.", which states the call's guarantee, and its last, "The user may pick options, type their own answer where allowed, or decline; the result says which.", which states what the result carries; "Use it when a decision or a fact only the user can provide blocks the work." is policy — it is guidance about when to ask; it has no factory member yet, and gets one in the change that first evaluates a candidate for it. The sentences on `recommended` and on previews are policy too: they guide how to fill fields the schema defines. A policy change is judged against the current text by [§8](../model-prompts.md#8-judging-a-change); a protocol change lands with the behaviour and the flow test that assert it.
 
 ## 6. Interfaces (summary)
 
@@ -329,8 +329,9 @@ Registered with the Session's `toolRegistry` under the name `ask_user` ([session
 | `questions[].id` | string | Optional; defaults to `"1"`, `"2"`, ... by position; unique in the call |
 | `questions[].header` | string, at most 40 chars | Optional short label |
 | `questions[].question` | non-empty string | Required |
-| `questions[].options` | array of `{label, description?, recommended?}`, 2..=6, unique labels | Required (A4) |
+| `questions[].options` | array of `{label, description?, recommended?, preview?}`, 2..=6, unique labels | Required (A4) |
 | `questions[].options[].recommended` | boolean, default false | The option the model recommends; the tool description asks for it first. Clients mark it, and the label stays the answer |
+| `questions[].options[].preview` | string, at most 4000 chars | Optional Markdown the user has to see to choose: a mockup, a code snippet or a comparison. Clients show the focused option's preview beside or under the options (the TUI under the focused option, in the rows the question leaves; the line prompt under each option, without code fences); it is never part of the answer |
 | `questions[].multiSelect` | boolean, default false | Multiple choice |
 | `questions[].allowCustom` | boolean, default true | "Other" free text (A5) |
 
@@ -365,7 +366,7 @@ User answered:
 | Shape | Fields |
 | --- | --- |
 | `Question` | `{id: string, header?: string, question: string, options: QuestionOption[], multiSelect: boolean, allowCustom: boolean}` |
-| `QuestionOption` | `{label: string, description?: string, recommended: boolean}` |
+| `QuestionOption` | `{label: string, description?: string, recommended: boolean, preview?: string}` |
 | `Answer` | `{questionId: string, selected: string[], custom?: string}` |
 
 ### A.2 Waiter table
@@ -524,7 +525,8 @@ Flow tests through RPC, tool calls and events:
 ```rust
 pub struct Question { pub id: String, pub header: Option<String>, pub question: String,
     pub options: Vec<QuestionOption>, pub multi_select: bool, pub allow_custom: bool }
-pub struct QuestionOption { pub label: String, pub description: Option<String>, pub recommended: bool }
+pub struct QuestionOption { pub label: String, pub description: Option<String>, pub recommended: bool,
+    pub preview: Option<String> }
 pub struct Answer { pub question_id: String, pub selected: Vec<String>, pub custom: Option<String> }
 pub struct Answered { pub answers: Vec<Answer>, pub declined: bool }
 
