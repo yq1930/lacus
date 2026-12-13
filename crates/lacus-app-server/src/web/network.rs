@@ -837,6 +837,13 @@ async fn send(
             Some(p) => format!("{}:{p}", url.host_str().unwrap_or_default()),
             None => url.host_str().unwrap_or_default().to_owned(),
         };
+        let accept = headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("accept"))
+            .map_or(
+                "text/html, text/plain, application/json, application/xml;q=0.9, */*;q=0.1",
+                |(_, value)| value.as_str(),
+            );
         let mut builder = http::Request::builder()
             .method(method)
             .uri(path_and_query)
@@ -845,13 +852,13 @@ async fn send(
                 "User-Agent",
                 format!("lacus-web/{}", env!("CARGO_PKG_VERSION")),
             )
-            .header(
-                "Accept",
-                "text/html, text/plain, application/json, application/xml;q=0.9, */*;q=0.1",
-            )
+            .header("Accept", accept)
             .header("Accept-Encoding", "gzip, deflate, identity")
             .header("Connection", "close");
         for (k, v) in headers {
+            if k.eq_ignore_ascii_case("accept") {
+                continue;
+            }
             builder = builder.header(k.as_str(), v.as_str());
         }
         let req = builder
@@ -1197,6 +1204,48 @@ mod tests {
         proxy_stop.cancel();
         origin_task.await.unwrap();
         proxy_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_custom_accept_header_replaces_the_default() {
+        let (origin_listener, origin_addr, seen) = origin().await;
+        let origin_stop = CancellationToken::new();
+        let origin_task = serve_origin(origin_listener, seen.clone(), origin_stop.clone());
+        let _name = dns("accept.test", &["127.0.0.1"]);
+        let url = Url::parse(&format!("http://accept.test:{}/", origin_addr.port())).unwrap();
+        let cancel = CancellationToken::new();
+
+        let default = get(
+            &url,
+            &config("accept.test", None),
+            &cancel,
+            &mut Vec::new(),
+            &HashMap::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(default.status, 200);
+        let head = seen.lock().unwrap().to_ascii_lowercase();
+        assert_eq!(head.matches("accept:").count(), 1, "{head}");
+        assert!(head.contains("text/html, text/plain"), "{head}");
+
+        let custom = get(
+            &url,
+            &config("accept.test", None),
+            &cancel,
+            &mut Vec::new(),
+            &HashMap::from([("Accept".to_owned(), "application/json".to_owned())]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(custom.status, 200);
+        let head = seen.lock().unwrap().to_ascii_lowercase();
+        assert_eq!(head.matches("accept:").count(), 1, "{head}");
+        assert!(head.contains("accept: application/json"), "{head}");
+        assert!(!head.contains("text/plain"), "{head}");
+
+        origin_stop.cancel();
+        origin_task.await.unwrap();
     }
 
     #[tokio::test]

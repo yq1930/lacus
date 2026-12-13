@@ -781,8 +781,10 @@ impl SessionState {
                     url.query_pairs_mut()
                         .append_pair("q", &effective_query)
                         .append_pair("count", &count.to_string());
-                    let headers =
-                        HashMap::from([("X-Subscription-Token".to_owned(), api_key.to_owned())]);
+                    let headers = HashMap::from([
+                        ("Accept".to_owned(), "application/json".to_owned()),
+                        ("X-Subscription-Token".to_owned(), api_key.to_owned()),
+                    ]);
                     get(&url, &config, cancel, diagnostics, &headers).await?
                 }
                 SearchAdapter::DeepSeek => {
