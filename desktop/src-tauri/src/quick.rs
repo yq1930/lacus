@@ -9,7 +9,11 @@
 //! the box goes.
 
 use crate::{Desktop, window};
-use objc2::{MainThreadOnly, define_class, ffi, runtime::AnyObject};
+use objc2::{
+    MainThreadOnly, define_class, ffi, msg_send,
+    runtime::{AnyObject, NSObjectProtocol},
+    sel,
+};
 use objc2_app_kit::{
     NSPanel, NSResponder, NSWindow, NSWindowButton, NSWindowCollectionBehavior, NSWindowStyleMask,
 };
@@ -245,6 +249,14 @@ fn make_panel(app: &AppHandle, quick: &WebviewWindow) {
         // SAFETY: as above; the window is a QuickPanel, so an NSPanel, now.
         let panel = unsafe { &*pointer.cast::<NSPanel>() };
         panel.setStyleMask(panel.styleMask() | NSWindowStyleMask::NonactivatingPanel);
+        // AppKit keeps a panel from activating its app only when the panel is
+        // created with that style; given the style later, a click on it still
+        // activates Lacus. The setter AppKit itself uses marks it now.
+        if panel.respondsToSelector(sel!(_setPreventsActivation:)) {
+            // SAFETY: AppKit's own setter for this state, taking a BOOL; it is
+            // there, and this runs on the main thread.
+            let () = unsafe { msg_send![panel, _setPreventsActivation: true] };
+        }
         panel.setFloatingPanel(true);
         panel.setHidesOnDeactivate(false);
         panel.setCollectionBehavior(
