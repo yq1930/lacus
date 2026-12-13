@@ -1,0 +1,5 @@
+{
+  "name": "deep-review",
+  "description": "A Skill that reviews code changes in depth with a team of members and reports only verified findings",
+  "skills": "skills"
+}

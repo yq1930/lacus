@@ -7,12 +7,12 @@ export type MenuEntry = { category: string; name: string; description?: string }
 export type CommandEntry = { category: string; name: string; available: boolean }
 
 /** The commands whose words follow them; choosing one in the menu fills `/name ` for them. */
-export const ARGUMENT_COMMANDS: readonly string[] = ["branch", "goal", "effort", "init", "review", "security-review", "rename", "btw"]
+export const ARGUMENT_COMMANDS: readonly string[] = ["branch", "goal", "effort", "init", "review", "security-review", "deep-review", "rename", "btw"]
 
 /** The words a built-in command takes, shown after its name in the menu. */
 export const COMMAND_ARGUMENTS: Readonly<Record<string, string>> = {
   branch: "<prompt>", goal: "[args]", effort: "[args]", init: "[focus]", review: "[focus]",
-  "security-review": "[focus]", rename: "[name]", btw: "<question>", export: "[file]",
+  "security-review": "[focus]", "deep-review": "[focus]", rename: "[name]", btw: "<question>", export: "[file]",
 }
 
 type PromptCommand = { prompt: string; focus: string; skill?: string }
@@ -27,6 +27,7 @@ const PROMPT_COMMANDS: Readonly<Record<string, PromptCommand>> = {
   init: { prompt: "init.request", focus: "init.focus", skill: "init" },
   review: { prompt: "review.prompt", focus: "review.focus" },
   "security-review": { prompt: "securityReview.request", focus: "review.focus", skill: "security-review" },
+  "deep-review": { prompt: "deepReview.request", focus: "review.focus", skill: "deep-review" },
 }
 
 /** The Skills a prompt command loads: the menu lists the command in place of the Skill's own row. */

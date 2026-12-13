@@ -186,6 +186,7 @@ const { matches, commandMode, open: menuOpen, active: activeIndex, move: moveCom
     { category: "session", name: "init", available: true },
     { category: "session", name: "review", available: true },
     { category: "session", name: "security-review", available: true },
+    { category: "session", name: "deep-review", available: true },
     { category: "session", name: "diff", available: props.sessionCommands?.diff !== undefined },
     { category: "session", name: "tasks", available: props.sessionCommands?.tasks !== undefined },
     { category: "session", name: "workflow", available: props.sessionCommands?.workflow !== undefined },

@@ -15,7 +15,7 @@ A plugin is a directory with a manifest. It may carry code (a rutis plugin in Ty
 | Plugin code: create, turn on/off, replace, reload loader rows (§3) | yes, TypeScript and Python, once their runtimes are supplied (§2.5) | |
 | `plugin.*` management methods and `lacus plugin` commands (§6, A.1) | yes | client notifications of changes |
 | Agent tools through a Session part (§6) | yes | |
-| The default CLI loads the built-in SessionTitle, Scheduler, Goal and Web and the configured default plugins (plugin-authoring, project-init, security-review) | yes | |
+| The default CLI loads the built-in SessionTitle, Scheduler, Goal and Web and the configured default plugins (deep-review, plugin-authoring, project-init, security-review) | yes | |
 | Settings sources registered at run time by every plugin itself (§9 R1) | yes, built-in and TypeScript plugins together | |
 | Content kinds: skills, MCP configuration, hooks (§3, §9 R2) | skills and MCP if their owners land in time; hooks (Hooks is M1) | |
 
@@ -145,6 +145,7 @@ Shipped with Lacus, read-only, given to the App Server with `--defaults PATH` (t
 ```json
 {
   "plugins": {
+    "deep-review": "plugins/deep-review",
     "plugin-authoring": "plugins/plugin-authoring",
     "project-init": "plugins/project-init",
     "security-review": "plugins/security-review"
@@ -268,7 +269,8 @@ PluginManager adds no text of its own to model context beyond the `plugin` tool.
   The tool's description carries only the one-line command list; `help` gives the details, and a malformed command's error result carries that command's usage. The tool is a tool call: Permission decides each one ([requirement 5](../plugin-management.md), [ADR 003](../../adr/003-approval-scope.md)). Its declared risk is `persistent_configuration`; `list` and `help` are admitted as `read_filesystem` (R3); `config`, whose documents may hold secrets and user content, is admitted at the declared risk, as the sources' own tools are.
 - Plugin authoring: the default plugin `plugin-authoring` carries one Skill, `plugin-authoring`, which teaches the agent to write a TypeScript plugin and install it with this tool. It is content only (§2.1) and can be turned off like any default plugin.
 - Project initialization: the default plugin `project-init` carries one Skill, `init`, which writes or refreshes the workspace's `AGENTS.md` from what the repository contains. It is content only, as plugin-authoring is.
-- Security review: the default plugin `security-review` carries one Skill, `security-review`, which reviews the uncommitted changes, or the branch's commits that are not on the main line, for vulnerabilities an attacker could use and reports each with its severity, location, exploit path and fix. It is content only as well. The composer's `/init` and `/security-review` load these two Skills ([Web workspace](../web-workspace.md)).
+- Security review: the default plugin `security-review` carries one Skill, `security-review`, which reviews the uncommitted changes, or the branch's commits that are not on the main line, for vulnerabilities an attacker could use and reports each with its severity, location, exploit path and fix. It is content only as well.
+- Deep review: the default plugin `deep-review` carries one Skill, `deep-review`, which reviews the same changes with a team: it requests members that review correctness, security, regressions and performance, and tests and contracts at the same time, then members that try to refute each finding, and reports only the confirmed findings, with the unsettled ones apart. It is content only too, and works through the collaboration `agent` tool; where that tool is missing, the agent makes the same passes itself and says so. The composer's `/init`, `/security-review` and `/deep-review` load these three Skills ([Web workspace](../web-workspace.md)).
 - Owner operations PluginManager calls: `register` / `withdraw` on SkillsCatalog, Mcp and Hooks (§9 R2).
 
 ## 7. Security

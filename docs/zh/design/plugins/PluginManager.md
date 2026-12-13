@@ -15,7 +15,7 @@ PluginManager 保存一个宿主的插件配置：装了哪些插件，它们从
 | 插件代码：创建、打开/关闭、替换、重新加载 loader 行（§3） | 是，TypeScript 和 Python，前提是运行时已经提供（§2.5） | |
 | `plugin.*` 管理方法和 `lacus plugin` 命令（§6、A.1） | 是 | 变更的客户端通知 |
 | 通过 Session 部件提供的 agent 工具（§6） | 是 | |
-| 默认 CLI 加载内置 SessionTitle、Scheduler、Goal 和 Web 以及配置的默认插件（plugin-authoring、project-init、security-review） | 是 | |
+| 默认 CLI 加载内置 SessionTitle、Scheduler、Goal 和 Web 以及配置的默认插件（deep-review、plugin-authoring、project-init、security-review） | 是 | |
 | 每个插件在运行时自己登记 Settings 来源（§9 R1） | 是，内置插件和 TypeScript 插件一起 | |
 | 内容种类：skill、MCP 配置、hook（§3、§9 R2） | skill 和 MCP，前提是它们的所有者按时落地；hook（Hooks 属于 M1） | |
 
@@ -143,6 +143,7 @@ flowchart LR
 ```json
 {
   "plugins": {
+    "deep-review": "plugins/deep-review",
     "plugin-authoring": "plugins/plugin-authoring",
     "project-init": "plugins/project-init",
     "security-review": "plugins/security-review"
@@ -265,6 +266,9 @@ PluginManager 除 `plugin` 工具外不向模型上下文加入任何自己的�
 
   工具描述只带一行命令列表；细节由 `help` 给出，格式错误的命令在错误结果里带上该命令的用法。它是工具调用：Permission 对每一次调用做决定（[需求 5](../../../design/plugin-management.md)、[ADR 003](../../adr/003-approval-scope.md)）。它声明的 risk 是 `persistent_configuration`；`list` 和 `help` 按 `read_filesystem` 准入（R3）；`config` 的文档可能含有密钥和用户内容，所以按声明的 risk 准入，和这些来源自己的工具一样。
 - 插件编写：默认插件 `plugin-authoring` 带一个 Skill `plugin-authoring`，教 agent 编写 TypeScript 插件并用这个工具安装。它只有内容（§2.1），和其他默认插件一样可以关闭。
+- 项目初始化：默认插件 `project-init` 带一个 Skill `init`，按仓库里实际有的内容写好或更新工作区的 `AGENTS.md`。它也只有内容。
+- 安全审查：默认插件 `security-review` 带一个 Skill `security-review`，审查未提交的改动（或分支上不在主线里的提交）中攻击者能利用的漏洞，逐条给出严重程度、位置、利用路径和修法。它也只有内容。
+- 深度审查：默认插件 `deep-review` 带一个 Skill `deep-review`，组队审查同样的改动：派成员同时从正确性、安全、回归与性能、测试与契约几个方面审查，再派成员逐条反驳核实，只报告核实过的问题，没定论的单列。它也只有内容，靠协作的 `agent` 工具工作；没有这个工具时 agent 自己逐项审查，并说明这一点。输入框的 `/init`、`/security-review` 和 `/deep-review` 加载这三个 Skill（[Web workspace](../../../design/web-workspace.md)）。
 - PluginManager 调用的所有者操作：SkillsCatalog、Mcp 和 Hooks 上的 `register` / `withdraw`（§9 R2）。
 
 ## 7. 安全

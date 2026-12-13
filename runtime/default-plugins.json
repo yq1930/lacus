@@ -1,5 +1,6 @@
 {
   "plugins": {
+    "deep-review": "plugins/deep-review",
     "plugin-authoring": "plugins/plugin-authoring",
     "project-init": "plugins/project-init",
     "security-review": "plugins/security-review"
