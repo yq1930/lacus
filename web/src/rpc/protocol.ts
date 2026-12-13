@@ -111,8 +111,10 @@ export type BranchSource =
 export type DeliveredFile = { path: string; description?: string }
 
 export type ToolResult = {
-  /** Text the model read; image blocks are dropped at the boundary. */
+  /** Text the model read. */
   text: string
+  /** The result's pictures, as keys of `toolImage` (`tool-images.ts`). */
+  images?: string[]
   isError: boolean
   /** The edit tool's display diff (`structuredContent.diff`). */
   diff?: string

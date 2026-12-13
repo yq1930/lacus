@@ -749,6 +749,7 @@ onBeforeUnmount(() => {
               :item-expanded="itemExpanded"
               @toggle="toggleGroup(entry.key, item.index)"
               @toggle-item="toggleItem"
+              @open-image="imagePreview?.open($event)"
             />
             <div v-else-if="entry.kind === 'chapter'" class="timeline-chapter">
               <h2 class="timeline-chapter-title"><span data-find>{{ shown(entry.title) }}</span></h2>

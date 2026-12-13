@@ -18,7 +18,7 @@ const props = defineProps<{
   expanded: boolean
   itemExpanded: (item: WorkItem) => boolean
 }>()
-const emit = defineEmits<{ toggle: []; toggleItem: [item: WorkItem] }>()
+const emit = defineEmits<{ toggle: []; toggleItem: [item: WorkItem]; openImage: [src: string] }>()
 const { t, locale } = useI18n()
 const now = inject(TIMELINE_NOW, undefined)
 
@@ -105,6 +105,7 @@ const live = computed(() => {
           :item="item"
           :expanded="itemExpanded(item)"
           @toggle="emit('toggleItem', item)"
+          @open-image="emit('openImage', $event)"
         />
       </div>
     </template>
@@ -113,6 +114,7 @@ const live = computed(() => {
       :item="items[0]"
       :expanded="itemExpanded(items[0])"
       @toggle="emit('toggleItem', items[0])"
+      @open-image="emit('openImage', $event)"
     />
   </div>
 </template>

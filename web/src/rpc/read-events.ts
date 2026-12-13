@@ -1,6 +1,7 @@
 /** Readers for Session events and notifications, the facts the timeline folds. */
 import type { ApprovalRequest, AskCall, AutoReview, AskQuestion, PlanCall, MemberApprovalDetail, BranchSource, EventContent, ImageBlock, ModelRetry, Notification, QueueEditResult, RawBlock, RetryCause, SessionEvent, ToolResult, UserInput, WithdrawResult } from "./protocol"
 import { fail, obj, arr, str, optStr, num, bool, modelId, readPermissionPolicy, tokenCounts, type Json } from "./read-core"
+import { keepToolImage } from "../tool-images"
 
 /** A user message's content blocks, kept as the server wrote them so a steer can resend them unchanged. */
 function readUserInput(user: Json, at: string): UserInput {
@@ -73,6 +74,10 @@ function textOf(blocks: unknown, at: string): string {
 function toolResult(value: unknown, at: string): ToolResult {
   const source = obj(value, at)
   const text = typeof source.content === "string" ? source.content : textOf(source.content, `${at}.content`)
+  const images = typeof source.content === "string" ? [] : arr(source.content, `${at}.content`).flatMap((item, index) => {
+    const image = imageBlock(obj(item, `${at}.content[${index}]`))
+    return image === undefined ? [] : [keepToolImage(image)]
+  })
   const structured = source.structuredContent === undefined || source.structuredContent === null ? undefined : obj(source.structuredContent, `${at}.structuredContent`)
   const diff = typeof structured?.diff === "string" ? structured.diff : undefined
   const approved = typeof structured?.approved === "boolean" ? structured.approved : undefined
@@ -95,7 +100,7 @@ function toolResult(value: unknown, at: string): ToolResult {
     const effect = obj(item, `${at}.effects[${index}]`)
     return effect.kind === "fileWritten" ? [str(effect, "path", `${at}.effects[${index}]`)] : []
   })
-  return { text, isError: source.isError === true, ...(diff === undefined ? {} : { diff }), ...(approved === undefined ? {} : { approved }), ...(filesWritten.length === 0 ? {} : { filesWritten }), ...(deliveredFiles === undefined ? {} : { deliveredFiles }), ...(answers === undefined ? {} : { answers, declined }) }
+  return { text, ...(images.length === 0 ? {} : { images }), isError: source.isError === true, ...(diff === undefined ? {} : { diff }), ...(approved === undefined ? {} : { approved }), ...(filesWritten.length === 0 ? {} : { filesWritten }), ...(deliveredFiles === undefined ? {} : { deliveredFiles }), ...(answers === undefined ? {} : { answers, declined }) }
 }
 
 function rawBlocks(blocks: unknown, at: string): RawBlock[] {

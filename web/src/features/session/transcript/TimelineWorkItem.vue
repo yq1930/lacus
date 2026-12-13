@@ -6,6 +6,7 @@ import { copyText } from "../../../clipboard"
 import ChatMarkdown from "../../../components/ChatMarkdown.vue"
 import DiffLines from "../../../components/DiffLines.vue"
 import { useSecretMask } from "../../../secret-mask"
+import { toolImage } from "../../../tool-images"
 import { resolveToolDisplay, type DiffLine } from "./tool-display"
 import { inputString as toolInput, toolPanel, type PanelSection } from "./tool-panel"
 import { formatElapsedSeconds, TIMELINE_NOW } from "./timeline-time"
@@ -20,7 +21,7 @@ import { localizeBackendText } from "../backend-text"
  * as those lines alone, a tool call as a row that does not open.
  */
 const props = withDefaults(defineProps<{ item: WorkItem; expanded: boolean; live?: boolean }>(), { live: false })
-const emit = defineEmits<{ toggle: [] }>()
+const emit = defineEmits<{ toggle: []; openImage: [src: string] }>()
 const { t, locale } = useI18n()
 const now = inject(TIMELINE_NOW, undefined)
 const shown = useSecretMask()
@@ -74,6 +75,7 @@ function inputString(key: string): string | undefined {
 }
 
 const isError = computed(() => tool.value?.status === "error")
+const images = computed(() => props.live ? [] : (tool.value?.result?.images ?? []).map((key) => ({ key, url: toolImage(key) })))
 const reviewReason = computed(() => tool.value?.review === undefined ? "" : localizeBackendText(t, tool.value.review.reason))
 /** The opened call's code panel: its sections and the diff, written file and answers they draw. */
 const panel = computed(() => tool.value === undefined ? undefined : toolPanel(tool.value, t))
@@ -131,6 +133,14 @@ async function copy(section: PanelSection): Promise<void> {
     </button>
     <p v-if="tail" ref="tailBox" class="timeline-thought-tail" :class="{ 'is-clipped': tailClipped, 'is-live': live }" aria-hidden="true"><span ref="tailText">{{ tail }}</span></p>
     <p v-if="tool?.review && !live" class="timeline-work-review" :title="reviewReason">{{ t(tool.review.blocked ? "work.autoBlocked" : "work.autoApproved", { reason: reviewReason }) }}</p>
+    <div v-if="images.length" class="timeline-work-images">
+      <template v-for="image in images" :key="image.key">
+        <button v-if="image.url" type="button" class="timeline-work-image" :aria-label="t('message.viewImage')" aria-haspopup="dialog" @click="emit('openImage', image.url)">
+          <img :src="image.url" :alt="t('message.image')" decoding="async" draggable="false">
+        </button>
+        <span v-else class="timeline-work-image is-gone">{{ t("work.imageGone") }}</span>
+      </template>
+    </div>
 
     <div v-if="!live && expanded && hasDetails" class="timeline-work-item-details">
       <div v-if="item.kind === 'thinking'" class="timeline-thinking-quote" data-find><ChatMarkdown :content="thinkingText" :final="!item.running" :message-id="item.id" /></div>
@@ -167,6 +177,11 @@ async function copy(section: PanelSection): Promise<void> {
 </template>
 
 <style scoped>
+.timeline-work-images { display: flex; flex-wrap: wrap; gap: var(--space-1); margin: var(--space-1) 0; padding-left: calc(14px + var(--space-2)); }
+.timeline-work-image { display: block; height: 72px; padding: 0; overflow: hidden; border: 1px solid var(--border); border-radius: var(--control-sm-radius); background: var(--muted); cursor: zoom-in; }
+.timeline-work-image:focus-visible { box-shadow: var(--focus-ring); }
+.timeline-work-image img { display: block; width: auto; max-width: 160px; height: 100%; object-fit: cover; }
+.timeline-work-image.is-gone { display: inline-flex; align-items: center; padding: 0 var(--space-2); color: var(--muted-foreground); font-size: var(--text-xs); cursor: default; }
 .timeline-work-review { margin: 0; padding-left: calc(14px + var(--space-2)); overflow: hidden; color: var(--muted-foreground); font-size: var(--text-xs); text-overflow: ellipsis; white-space: nowrap; }
 /* Code panel: a bordered card that scrolls at 240px; each section opens with a
    sticky muted label bar (mono label, ghost Copy). */

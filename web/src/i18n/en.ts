@@ -1300,6 +1300,7 @@ const en = {
   "work.history": "looked through past sessions once | looked through past sessions {count} times",
   "work.pane": "opened a pane once | opened panes {count} times",
   "work.loop": "paced the loop once | paced the loop {count} times",
+  "work.imageGone": "Earlier image not kept",
   "work.webSearch": "searched the web once | searched the web {count} times",
   "backend.deniedByUser": "You denied this call",
   "backend.leaderRejected": "The main session rejected this call",
