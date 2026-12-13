@@ -9,7 +9,7 @@ import { linkMentions } from "../../../mentions"
 import { useModelsStore } from "../../../stores/models"
 import { useSessionsStore } from "../../../stores/sessions"
 import ComposerContextMenu, { type ContextActions } from "./ComposerContextMenu.vue"
-import ComposerModeMenu, { type WorkMode } from "./ComposerModeMenu.vue"
+import ComposerModeMenu, { CYCLE_MODES, type WorkMode } from "./ComposerModeMenu.vue"
 import ComposerModelMenu from "./ComposerModelMenu.vue"
 import WorkspaceFileDialog from "../../../components/WorkspaceFileDialog.vue"
 import ImagePreviewDialog from "../../../components/ImagePreviewDialog.vue"
@@ -127,15 +127,19 @@ const sending = computed({ get: () => draft.value.sending, set: (value) => { dra
 const changingModel = ref(false)
 const changingEffort = ref(false)
 const changingMode = ref(false)
-/** Claude Code's order: Auto, Ask, Accept edits and Plan, then Read only; Full access last, as its bypass mode. */
+/**
+ * Auto, Accept edits and Plan, then Full access last, as Claude Code's bypass
+ * mode. Ask and Read only stay presets (schedules and the CLI use them) but are
+ * not offered here; a line already in one keeps showing it until another is chosen.
+ */
 const workModes = computed<WorkMode[]>(() => [
-  ...(props.permission === undefined ? [] : ["auto", "ask", "workspace-write"] as const),
+  ...(props.permission === undefined ? [] : ["auto", "workspace-write"] as const),
   ...(props.planMode === undefined ? [] : ["plan"] as const),
-  ...(props.permission === undefined ? [] : ["read-only", "full-access"] as const),
+  ...(props.permission === undefined ? [] : ["full-access"] as const),
 ])
 const workMode = computed<WorkMode | undefined>(() => props.planMode?.active ? "plan" : props.permission?.policy?.preset)
-/** Shift+Tab steps through these, as the CLI cycles its permission modes; Auto, Read only and Full access are chosen in the menu. */
-const cycleModes = computed<WorkMode[]>(() => workModes.value.filter((mode) => mode === "ask" || mode === "workspace-write" || mode === "plan"))
+/** Shift+Tab steps through these, as the CLI cycles its permission modes; Full access is chosen in the menu, behind its confirmation. */
+const cycleModes = computed<WorkMode[]>(() => workModes.value.filter((mode) => CYCLE_MODES.includes(mode)))
 /** Read out once a mode changes by keyboard. */
 const announcement = ref("")
 const error = computed({ get: () => draft.value.error, set: (value) => { draft.value.error = value } })

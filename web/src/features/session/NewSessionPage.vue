@@ -116,7 +116,8 @@ function choose(dir: string): void {
 function storedPreset(): PermissionPreset | undefined {
   try {
     const value = localStorage.getItem(PRESET_KEY)
-    return value === "read-only" || value === "ask" || value === "workspace-write" || value === "auto" || value === "full-access" ? value : undefined
+    // Ask and Read only, which the mode menu no longer offers, fall back to the default.
+    return value === "workspace-write" || value === "auto" || value === "full-access" ? value : undefined
   } catch { return undefined }
 }
 

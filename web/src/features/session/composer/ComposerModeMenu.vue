@@ -3,6 +3,9 @@ import type { PermissionPreset } from "../../../rpc/protocol"
 
 /** How the line works: a permission preset, or plan mode over one. */
 export type WorkMode = PermissionPreset | "plan"
+
+/** The modes the composer's Shift+Tab steps through, in menu order; Full access is chosen in the menu only. */
+export const CYCLE_MODES: readonly WorkMode[] = ["auto", "workspace-write", "plan"]
 </script>
 
 <script setup lang="ts">
@@ -38,8 +41,8 @@ const ICONS: Record<WorkMode, Component> = {
   "read-only": Eye,
 }
 const icon = computed(() => props.current === undefined ? Hand : ICONS[props.current])
-/** The composer's Shift+Tab cycles Ask, Accept edits and Plan where two of them are offered. */
-const cycles = computed(() => props.modes.filter((mode) => mode === "ask" || mode === "workspace-write" || mode === "plan").length > 1)
+/** The composer's Shift+Tab cycles Auto, Accept edits and Plan where two of them are offered. */
+const cycles = computed(() => props.modes.filter((mode) => CYCLE_MODES.includes(mode)).length > 1)
 
 /** The confirmation lives inside the menu, so the menu closes only once it is answered. */
 async function choose(mode: WorkMode): Promise<void> {
