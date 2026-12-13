@@ -56,7 +56,7 @@ function caughtUp(run: ScheduleRun): string | undefined {
 }
 
 function duration(run: ScheduleRun): string | undefined {
-  return run.endedAt === undefined ? undefined : formatElapsedSeconds(new Date(run.endedAt).getTime() - new Date(run.createdAt).getTime())
+  return run.endedAt === undefined ? undefined : formatElapsedSeconds(new Date(run.endedAt).getTime() - new Date(run.createdAt).getTime(), locale.value)
 }
 
 onBeforeUnmount(close)

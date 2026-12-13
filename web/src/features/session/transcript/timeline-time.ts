@@ -53,14 +53,23 @@ export function formatTurnTime(at: Date, locale: string, nowMs: number = Date.no
   return formatTimelineTimestamp(at, locale, new Date(nowMs))
 }
 
-/** Desktop `formatElapsedSeconds`: `0.4s`, `12s`, `3m`, `3m 5s`. */
-export function formatElapsedSeconds(durationMs: number): string {
+/**
+ * Desktop `formatElapsedSeconds`: `0.4s`, `12s`, `3m`, `3m 5s`, `1h 2m`. In Chinese the units are words
+ * (`0.4 秒`, `3 分 5 秒`, `1 小时 2 分`), as the interface's other durations read.
+ */
+export function formatElapsedSeconds(durationMs: number, locale = "en"): string {
+  const unit = locale.toLowerCase().startsWith("zh") ? { s: " 秒", m: " 分", h: " 小时" } : { s: "s", m: "m", h: "h" }
   const safeDurationMs = Math.max(durationMs, 0)
   const totalSeconds = Math.floor(safeDurationMs / 1000)
   if (totalSeconds < 60) {
-    return totalSeconds === 0 && safeDurationMs > 0 ? `${Math.round(safeDurationMs / 100) / 10}s` : `${totalSeconds}s`
+    return `${totalSeconds === 0 && safeDurationMs > 0 ? Math.round(safeDurationMs / 100) / 10 : totalSeconds}${unit.s}`
   }
-  const minutes = Math.floor(totalSeconds / 60)
-  const seconds = totalSeconds % 60
-  return seconds > 0 ? `${minutes}m ${seconds}s` : `${minutes}m`
+  if (totalSeconds < 3600) {
+    const minutes = Math.floor(totalSeconds / 60)
+    const seconds = totalSeconds % 60
+    return seconds > 0 ? `${minutes}${unit.m} ${seconds}${unit.s}` : `${minutes}${unit.m}`
+  }
+  const hours = Math.floor(totalSeconds / 3600)
+  const minutes = Math.floor(totalSeconds % 3600 / 60)
+  return minutes > 0 ? `${hours}${unit.h} ${minutes}${unit.m}` : `${hours}${unit.h}`
 }

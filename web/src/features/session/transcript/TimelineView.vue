@@ -152,7 +152,7 @@ watch(() => props.running, (running) => {
 onBeforeUnmount(() => clearInterval(ticker))
 const elapsed = computed(() => {
   const start = runStart.value === undefined ? undefined : props.runStartedAt ?? runStart.value
-  return start === undefined ? "" : formatElapsedSeconds(now.value - start)
+  return start === undefined ? "" : formatElapsedSeconds(now.value - start, locale.value)
 })
 /** The status line's reason for each cause; a failure with an HTTP status names the status instead. */
 const RETRY_REASONS: Record<RetryCause, "network" | "emptyReply" | "cutOff" | "other"> = { http: "other", network: "network", "empty-reply": "emptyReply", "cut-off": "cutOff", other: "other" }
@@ -181,7 +181,8 @@ const virtualizer = useVirtualizer(computed(() => ({
   getScrollElement: () => viewport.value ?? null,
   estimateSize: () => 72,
   overscan: 6,
-  getItemKey: (index: number) => rowAt(index).key,
+  // A view switch regroups the rows; for a moment the virtualizer still asks for keys up to the old count.
+  getItemKey: (index: number) => index < count.value ? rowAt(index).key : index,
 })))
 // TanStack decides whether a resized row sits above the reader from
 // measurementsCache, which it rebuilds only on the next getMeasurements, against
@@ -318,10 +319,14 @@ onBeforeUnmount(() => clearInterval(clockTimer))
 function turnTime(at: number): string {
   return formatTurnTime(new Date(at), locale.value, clock.value)
 }
+/** How long a turn took, read beside the time it ended. */
+function workedFor(durationMs: number): string {
+  return t("timeline.workedFor", { duration: formatElapsedSeconds(durationMs, locale.value) })
+}
 /** When the turn ended and how long it took; below, what its model calls reported. */
 function turnTimeDetail(row: Extract<TimelineRow, { kind: "turn-summary" }>): string {
   const time = formatTimelineTimestamp(new Date(row.at), locale.value)
-  const when = row.durationMs === undefined ? time : `${time} · ${t("timeline.workedFor", { duration: formatElapsedSeconds(row.durationMs) })}`
+  const when = row.durationMs === undefined ? time : `${time} · ${t("timeline.workedFor", { duration: formatElapsedSeconds(row.durationMs, locale.value) })}`
   return row.usage === undefined ? when : `${when}\n${usageSummary(t, row.usage)}`
 }
 
@@ -618,6 +623,7 @@ onBeforeUnmount(() => {
                   <Volume2 v-else aria-hidden="true" />
                 </button>
                 <time class="turn-footer-time" :datetime="new Date(entry.row.at).toISOString()" v-tooltip="turnTimeDetail(entry.row)">{{ turnTime(entry.row.at) }}</time>
+                <span v-if="entry.row.durationMs !== undefined" class="turn-footer-duration">{{ workedFor(entry.row.durationMs) }}</span>
               </span>
               <button v-if="fileChanges && entry.row.files > 0" type="button" class="timeline-work-group-toggle timeline-turn-files" @click="emit('changes', entry.row.turnId)">
                 <FileDiff :size="14" aria-hidden="true" />
@@ -698,6 +704,8 @@ onBeforeUnmount(() => {
 .turn-summary { display: flex; min-width: 0; flex-wrap: wrap; align-items: center; gap: var(--space-1) var(--space-3); color: var(--muted-foreground); font-size: var(--text-sm); }
 .turn-footer { display: inline-flex; align-items: center; gap: var(--space-1); }
 .turn-footer-time { margin-left: var(--space-1); font-size: var(--text-xs); white-space: nowrap; }
+.turn-footer-duration { font-size: var(--text-xs); white-space: nowrap; }
+.turn-footer-duration::before { margin-right: var(--space-1); content: "·"; }
 .is-copied { color: var(--success); }
 .is-pinned { color: var(--primary); fill: currentColor; }
 .turn-next-steps { display: inline-flex; flex-wrap: wrap; gap: var(--space-2); }

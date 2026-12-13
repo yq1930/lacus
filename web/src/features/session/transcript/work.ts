@@ -8,7 +8,7 @@
 import type { ReviewMark, TimelineRow } from "../../../projection"
 import type { ToolResult } from "../../../rpc/protocol"
 import type { TranscriptView } from "../../../stores/preferences"
-import { resolveToolDisplay } from "./tool-display"
+import { diffLines, resolveToolDisplay } from "./tool-display"
 
 /** What a work group's summary counts a tool call as. */
 export type ToolCategory = "read" | "edit" | "command" | "search" | "web_search" | "web_fetch" | "terminal" | "delegate" | "question" | "unknown"
@@ -78,13 +78,63 @@ export function groupRows(rows: readonly TimelineRow[], view: TranscriptView = "
 }
 
 const PREVIEW_CHARS = 160
+/** What a thought under way keeps of its end on screen: a few lines' worth. */
+const TAIL_CHARS = 600
 const TERMINAL_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
-/** The end of a thought under way, as one line: what a folded row shows of it. */
-export function thinkingPreview(content: string): string {
-  const text = content.trimEnd()
-  const line = text.slice(text.lastIndexOf("\n") + 1).replace(/^[\s#>-]+/, "").replace(/[*`]+/g, "")
-  return line.length <= PREVIEW_CHARS ? line : line.slice(-PREVIEW_CHARS)
+/** A thought's Markdown as plain words, for the folded views of it; opened, it renders as Markdown. */
+export function thoughtPlain(content: string): string {
+  return content
+    .replace(/^\s*(```|~~~)[^\n]*$/gm, "")
+    .replace(/^\s{0,3}#{1,6}\s+/gm, "")
+    .replace(/^\s{0,3}>\s?/gm, "")
+    .replace(/^(\s*)[-*+]\s+/gm, "$1· ")
+    .replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1")
+    .replace(/\*\*|`/g, "")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim()
+}
+
+/** The first thing a thought says, as one line: its folded row's preview. */
+export function thoughtLine(content: string): string {
+  const line = thoughtPlain(content).split("\n").map((part) => part.trim()).find((part) => part !== "") ?? ""
+  return line.length <= PREVIEW_CHARS ? line : `${line.slice(0, PREVIEW_CHARS - 1)}…`
+}
+
+/** The end of a thought under way, as plain words: the lines it has just written, blank lines dropped. */
+export function thoughtTail(content: string): string {
+  const plain = thoughtPlain(content).replace(/\n\s*\n/g, "\n")
+  if (plain.length <= TAIL_CHARS) return plain
+  const tail = plain.slice(-TAIL_CHARS)
+  const start = tail.search(/\s/)
+  return start < 0 ? tail : tail.slice(start + 1)
+}
+
+/** An edit's or a write's `+N −N` line counts, from its diff or, for a new file, its lines. */
+export function editStats(item: WorkItem): { added: number; removed: number } | undefined {
+  if (item.kind !== "tool") return undefined
+  const name = item.name.trim().toLowerCase()
+  if (name !== "edit" && name !== "write") return undefined
+  const lines = name === "edit" || item.result?.diff !== undefined ? diffLines(item.input, item.result?.diff) : []
+  if (lines.length > 0) return { added: lines.filter((line) => line.sign === "+").length, removed: lines.filter((line) => line.sign === "-").length }
+  const content = name === "write" && typeof item.input.content === "string" ? item.input.content : ""
+  return content === "" ? undefined : { added: content.replace(/\n$/, "").split("\n").length, removed: 0 }
+}
+
+/** A group's line counts over its edits and writes that went through. */
+export function editTotals(items: readonly WorkItem[]): { added: number; removed: number } | undefined {
+  let found = false
+  let added = 0
+  let removed = 0
+  for (const item of items) {
+    if (item.kind !== "tool" || item.status === "error") continue
+    const stats = editStats(item)
+    if (stats === undefined) continue
+    found = true
+    added += stats.added
+    removed += stats.removed
+  }
+  return found ? { added, removed } : undefined
 }
 
 /**

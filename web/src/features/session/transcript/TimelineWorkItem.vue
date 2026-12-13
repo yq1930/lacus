@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { computed, inject, onBeforeUnmount, ref } from "vue"
-import { Check, ChevronRight, Copy } from "lucide-vue-next"
+import { computed, inject, nextTick, onBeforeUnmount, ref, watch, type Component } from "vue"
+import { Brain, Check, ChevronRight, Copy, FilePen, FileText, Globe, Link2, LoaderCircle, MessageCircleQuestion, Search, SquareTerminal, Terminal, Users, Wrench } from "lucide-vue-next"
 import { useI18n } from "vue-i18n"
 import { copyText } from "../../../clipboard"
 import ChatMarkdown from "../../../components/ChatMarkdown.vue"
@@ -8,14 +8,21 @@ import DiffLines from "../../../components/DiffLines.vue"
 import { useSecretMask } from "../../../secret-mask"
 import { diffLines, resolveToolDisplay, type DiffLine } from "./tool-display"
 import { formatElapsedSeconds, TIMELINE_NOW } from "./timeline-time"
-import { thinkingPreview, type WorkItem } from "./work"
+import { editStats, thoughtLine, thoughtTail, type ToolCategory, type WorkItem } from "./work"
 import { localizeBackendText } from "../backend-text"
 
 // Panels scroll at 240px; the cap only keeps a huge result from flooding the DOM.
 const MAX_PANEL_CHARS = 20_000
-const props = defineProps<{ item: WorkItem; expanded: boolean }>()
+/**
+ * One step of a turn's work: an icon for its kind, then what it did. A tool call names
+ * its action and target and opens on its input and output; a finished thought shows the
+ * first thing it says and opens in full; a thought under way shows the lines it has just
+ * written under its row. `live` is the step a folded group shows while it runs: a thought
+ * as those lines alone, a tool call as a row that does not open.
+ */
+const props = withDefaults(defineProps<{ item: WorkItem; expanded: boolean; live?: boolean }>(), { live: false })
 const emit = defineEmits<{ toggle: [] }>()
-const { t } = useI18n()
+const { t, locale } = useI18n()
 const now = inject(TIMELINE_NOW, undefined)
 const shown = useSecretMask()
 
@@ -27,16 +34,41 @@ const label = computed(() => {
   return current.labelKey === "prompt.useTool" ? tool.value.name : t(current.labelKey)
 })
 
-/** A thought under way counts its seconds; a written one reads how long it took. */
+const ICONS: Record<ToolCategory, Component> = {
+  read: FileText, edit: FilePen, command: SquareTerminal, search: Search, web_search: Globe, web_fetch: Link2,
+  terminal: Terminal, delegate: Users, question: MessageCircleQuestion, unknown: Wrench,
+}
+const icon = computed(() => props.item.kind === "thinking" ? Brain : ICONS[props.item.category])
+const running = computed(() => props.item.kind === "thinking" ? props.item.running : props.item.status === "running")
+
+/** How long a thought took, or has taken so far in whole seconds. */
+const thinkingDuration = computed(() => {
+  if (props.item.kind !== "thinking") return ""
+  if (!props.item.running) return props.item.durationMs === undefined ? "" : formatElapsedSeconds(props.item.durationMs, locale.value)
+  if (props.item.startedAt === undefined || now === undefined) return ""
+  return formatElapsedSeconds(Math.floor(Math.max(0, now.value - props.item.startedAt) / 1000) * 1000, locale.value)
+})
+/** A thought under way says so and counts; a written one reads how long it took. */
 const thinkingTitle = computed(() => {
   if (props.item.kind !== "thinking") return ""
-  if (!props.item.running) return t("work.thoughtFor", { duration: props.item.durationMs === undefined ? "…" : formatElapsedSeconds(props.item.durationMs) })
-  if (props.item.startedAt === undefined || now === undefined) return t("work.thinking")
-  return t("work.thinkingFor", { duration: formatElapsedSeconds(Math.floor(Math.max(0, now.value - props.item.startedAt) / 1000) * 1000) })
+  if (props.item.running) return thinkingDuration.value === "" ? t("work.thinking") : t("work.thinkingFor", { duration: thinkingDuration.value })
+  return t("work.thoughtFor", { duration: thinkingDuration.value || "…" })
 })
 const thinkingText = computed(() => props.item.kind === "thinking" ? props.item.content.trim() : "")
-/** Folded, a thought under way shows the end of what it has so far. */
-const preview = computed(() => props.item.kind === "thinking" && props.item.running && !props.expanded ? thinkingPreview(shown.value(props.item.content)) : "")
+/** Folded, a written thought's row shows the first thing it says. */
+const thoughtPreview = computed(() => props.item.kind === "thinking" && !props.item.running && !props.expanded ? thoughtLine(shown.value(props.item.content)) : "")
+/** Folded, a thought under way shows the lines it has just written. */
+const tail = computed(() => props.item.kind === "thinking" && props.item.running && !props.expanded ? thoughtTail(shown.value(props.item.content)) : "")
+const tailBox = ref<HTMLElement | null>(null)
+const tailText = ref<HTMLElement | null>(null)
+/** The newest lines sit at the bottom; once earlier ones are cut off at the top, the top fades. */
+const tailClipped = ref(false)
+watch(tail, async () => {
+  await nextTick()
+  const box = tailBox.value
+  const text = tailText.value
+  tailClipped.value = box !== null && text !== null && text.offsetHeight > box.clientHeight + 1
+}, { immediate: true })
 
 function clip(text: string): string {
   return text.length <= MAX_PANEL_CHARS ? text : `${text.slice(0, MAX_PANEL_CHARS)}…`
@@ -64,12 +96,8 @@ const shownDiff = computed<DiffLine[]>(() => {
   return diff.value.map((line, index) => ({ ...line, text: texts[index] ?? line.text }))
 })
 
-/** An edit's `+N −N` line counts. */
-const stats = computed(() => {
-  if (diff.value.length > 0) return { added: diff.value.filter((line) => line.sign === "+").length, removed: diff.value.filter((line) => line.sign === "-").length }
-  if (written.value !== "") return { added: written.value.replace(/\n$/, "").split("\n").length, removed: 0 }
-  return undefined
-})
+/** An edit's `+N −N` line counts; an edit that failed changed nothing. */
+const stats = computed(() => isError.value ? undefined : editStats(props.item))
 
 type PanelSection = { id: string; label: string; copy: string; body: "command" | "search" | "diff" | "lines" | "qa" | "pre" }
 
@@ -135,28 +163,34 @@ async function copy(section: PanelSection): Promise<void> {
 </script>
 
 <template>
-  <div class="timeline-work-item">
+  <div class="timeline-work-item" :data-kind="item.kind === 'thinking' ? 'thinking' : item.category">
     <button
+      v-if="!(live && item.kind === 'thinking')"
       type="button"
       class="timeline-work-item-toggle"
-      :class="{ 'is-running': item.kind === 'thinking' ? item.running : item.status === 'running', 'is-error': isError, 'is-static': !hasDetails }"
-      :aria-expanded="hasDetails ? expanded : undefined"
-      @click="hasDetails && emit('toggle')"
+      :class="{ 'is-running': running, 'is-error': isError, 'is-static': live || !hasDetails }"
+      :aria-expanded="!live && hasDetails ? expanded : undefined"
+      :tabindex="live ? -1 : undefined"
+      @click="!live && hasDetails && emit('toggle')"
     >
-      <ChevronRight :size="14" aria-hidden="true" :class="{ 'is-expanded': expanded && hasDetails }" />
+      <LoaderCircle v-if="running" :size="14" class="timeline-work-icon is-spinning" aria-hidden="true" />
+      <component :is="icon" v-else :size="14" class="timeline-work-icon" aria-hidden="true" />
       <span v-if="tool" class="timeline-work-item-summary" :title="[label, tool.primary && shown(tool.primary)].filter(Boolean).join(' ')">
         <span>{{ label }}</span><small v-if="tool.primary">{{ shown(tool.primary) }}</small>
       </span>
+      <span v-else-if="thoughtPreview" class="timeline-work-item-summary is-thought" :title="thinkingTitle"><span>{{ thoughtPreview }}</span></span>
       <span v-else class="timeline-work-item-summary"><span>{{ thinkingTitle }}</span></span>
-      <small v-if="preview" class="timeline-thinking-preview" aria-hidden="true"><span>{{ preview }}</span></small>
       <template v-if="stats">
         <span class="timeline-work-stat" data-tone="success">+{{ stats.added }}</span>
         <span v-if="stats.removed" class="timeline-work-stat" data-tone="danger">−{{ stats.removed }}</span>
       </template>
+      <span v-if="thoughtPreview && thinkingDuration" class="timeline-work-meta">{{ thinkingDuration }}</span>
+      <ChevronRight v-if="!live && hasDetails" :size="14" class="timeline-work-chevron" :class="{ 'is-expanded': expanded }" aria-hidden="true" />
     </button>
-    <p v-if="tool?.review" class="timeline-work-review" :title="reviewReason">{{ t(tool.review.blocked ? "work.autoBlocked" : "work.autoApproved", { reason: reviewReason }) }}</p>
+    <p v-if="tail" ref="tailBox" class="timeline-thought-tail" :class="{ 'is-clipped': tailClipped, 'is-live': live }" aria-hidden="true"><span ref="tailText">{{ tail }}</span></p>
+    <p v-if="tool?.review && !live" class="timeline-work-review" :title="reviewReason">{{ t(tool.review.blocked ? "work.autoBlocked" : "work.autoApproved", { reason: reviewReason }) }}</p>
 
-    <div v-if="expanded && hasDetails" class="timeline-work-item-details">
+    <div v-if="!live && expanded && hasDetails" class="timeline-work-item-details">
       <div v-if="item.kind === 'thinking'" class="timeline-thinking-quote"><ChatMarkdown :content="thinkingText" :final="!item.running" :message-id="item.id" /></div>
       <div v-else class="tool-panel">
         <template v-for="section in sections" :key="section.id">
@@ -192,9 +226,6 @@ async function copy(section: PanelSection): Promise<void> {
 
 <style scoped>
 .timeline-work-review { margin: 0; padding-left: calc(14px + var(--space-2)); overflow: hidden; color: var(--muted-foreground); font-size: var(--text-xs); text-overflow: ellipsis; white-space: nowrap; }
-.timeline-work-stat { flex: none; font-family: var(--font-mono); font-size: var(--text-xs); font-variant-numeric: tabular-nums; }
-.timeline-work-stat[data-tone="success"] { color: var(--success); }
-.timeline-work-stat[data-tone="danger"] { color: var(--danger); }
 /* Code panel: a bordered card that scrolls at 240px; each section opens with a
    sticky muted label bar (mono label, ghost Copy). */
 .tool-panel { max-height: 240px; margin-top: var(--space-1); overflow: auto; isolation: isolate; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--card); }

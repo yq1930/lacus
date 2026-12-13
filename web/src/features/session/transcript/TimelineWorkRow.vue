@@ -3,16 +3,15 @@ import { computed, inject } from "vue"
 import { ChevronRight } from "lucide-vue-next"
 import { useI18n } from "vue-i18n"
 import type { TranslationKey } from "../../../i18n"
-import { useSecretMask } from "../../../secret-mask"
 import { formatElapsedSeconds, TIMELINE_NOW } from "./timeline-time"
-import { readPaths, thinkingPreview, thinkingTime, type ToolCategory, type WorkItem } from "./work"
+import { editTotals, readPaths, thinkingTime, type ToolCategory, type WorkItem } from "./work"
 import TimelineWorkItemView from "./TimelineWorkItem.vue"
 
 /**
- * A work group reads as one summary line ("Thought for 12s · 3 reads, 1 command")
- * that expands into a left-railed list; a single item shows on its own. While one of
- * its thoughts is under way the line counts the group's thinking time and, folded,
- * shows the end of that thought.
+ * A work group reads as one summary line ("Thought for 12s · Read 3 files, ran 1 command +12 −3")
+ * that opens into its steps, one per row on a line that joins their icons; a single step shows
+ * on its own. While the group works, the folded line counts its thinking time and the step
+ * under way shows beneath it: a thought as the lines it is writing, a tool call as its row.
  */
 const props = defineProps<{
   items: WorkItem[]
@@ -20,9 +19,8 @@ const props = defineProps<{
   itemExpanded: (item: WorkItem) => boolean
 }>()
 const emit = defineEmits<{ toggle: []; toggleItem: [item: WorkItem] }>()
-const { t } = useI18n()
+const { t, locale } = useI18n()
 const now = inject(TIMELINE_NOW, undefined)
-const shown = useSecretMask()
 
 const CATEGORY_KEYS = {
   read: "work.read",
@@ -38,12 +36,17 @@ const CATEGORY_KEYS = {
 } as const satisfies Record<ToolCategory, TranslationKey>
 const CATEGORY_ORDER = Object.keys(CATEGORY_KEYS) as ToolCategory[]
 
+/** English opens each clause with a capital ("Read 3 files"); Chinese has none to raise. */
+function opening(text: string): string {
+  return text.charAt(0).toLocaleUpperCase(locale.value) + text.slice(1)
+}
+
 const summary = computed(() => {
   let text = ""
   let previous: "thinking" | ToolCategory | undefined
   const thinking = thinkingTime(props.items, now?.value ?? 0)
   if (thinking.count > 0) {
-    const duration = formatElapsedSeconds(thinking.running ? Math.floor(thinking.ms / 1000) * 1000 : thinking.ms)
+    const duration = formatElapsedSeconds(thinking.running ? Math.floor(thinking.ms / 1000) * 1000 : thinking.ms, locale.value)
     text = !thinking.timed ? (thinking.running ? t("work.thinking") : t("work.thinkingSteps", { count: thinking.count }, thinking.count))
       : t(thinking.running ? "work.thinkingFor" : "work.thoughtFor", { duration })
     previous = "thinking"
@@ -55,20 +58,25 @@ const summary = computed(() => {
   for (const category of CATEGORY_ORDER) {
     const count = counts.get(category)
     if (count === undefined) continue
-    if (previous !== undefined) text += t(previous === "thinking" ? "work.separator" : "work.actionSeparator")
-    text += t(CATEGORY_KEYS[category], { count }, count)
+    const phrase = t(CATEGORY_KEYS[category], { count }, count)
+    if (previous === undefined || previous === "thinking") text += (previous === undefined ? "" : t("work.separator")) + opening(phrase)
+    else text += t("work.actionSeparator") + phrase
     previous = category
   }
   return text
 })
-const running = computed(() => props.items.some((item) => item.kind === "thinking" ? item.running : item.status === "running"))
-const preview = computed(() => {
-  if (props.expanded) return ""
+/** The lines the group's edits and writes added and removed. */
+const totals = computed(() => editTotals(props.items))
+const failed = computed(() => props.items.filter((item) => item.kind === "tool" && item.status === "error").length)
+const isRunning = (item: WorkItem): boolean => item.kind === "thinking" ? item.running : item.status === "running"
+const running = computed(() => props.items.some(isRunning))
+/** Folded, a working group shows the step under way. */
+const live = computed(() => {
+  if (props.expanded) return undefined
   for (let index = props.items.length - 1; index >= 0; index--) {
-    const item = props.items[index]!
-    if (item.kind === "thinking" && item.running) return thinkingPreview(shown.value(item.content))
+    if (isRunning(props.items[index]!)) return props.items[index]
   }
-  return ""
+  return undefined
 })
 </script>
 
@@ -76,10 +84,17 @@ const preview = computed(() => {
   <div class="timeline-work-row">
     <template v-if="items.length > 1">
       <button type="button" class="timeline-work-group-toggle" :class="{ 'is-running': running }" :aria-expanded="expanded" @click="emit('toggle')">
-        <ChevronRight :size="14" aria-hidden="true" :class="{ 'is-expanded': expanded }" />
-        <span>{{ summary }}</span>
-        <small v-if="preview" class="timeline-thinking-preview" aria-hidden="true"><span>{{ preview }}</span></small>
+        <span class="timeline-work-group-summary">{{ summary }}</span>
+        <template v-if="totals">
+          <span class="timeline-work-stat" data-tone="success">+{{ totals.added }}</span>
+          <span v-if="totals.removed" class="timeline-work-stat" data-tone="danger">−{{ totals.removed }}</span>
+        </template>
+        <span v-if="failed" class="timeline-work-failed">{{ t("work.failed", { count: failed }, failed) }}</span>
+        <ChevronRight :size="14" class="timeline-work-chevron" :class="{ 'is-expanded': expanded }" aria-hidden="true" />
       </button>
+      <div v-if="live" class="timeline-work-live">
+        <TimelineWorkItemView :item="live" :expanded="false" live />
+      </div>
       <div v-if="expanded" class="timeline-work-group-content">
         <TimelineWorkItemView
           v-for="item in items"

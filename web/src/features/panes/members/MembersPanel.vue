@@ -11,7 +11,7 @@ import { useMemberStop } from "./stop-members"
 
 /** The work a Session handed to team members: unfinished first, each opening the member's own transcript; while some work, a stop for them all. */
 const props = defineProps<{ sessionId: string }>()
-const { t } = useI18n()
+const { t, locale } = useI18n()
 const chat = useChatStore()
 const panes = usePanesStore()
 
@@ -28,7 +28,7 @@ watch(() => members.value.some((member) => member.finish === undefined), (runnin
 onBeforeUnmount(() => clearInterval(ticker))
 
 function elapsed(member: SessionMember): string {
-  return formatElapsedSeconds((member.finish?.at ?? now.value) - member.startedAt)
+  return formatElapsedSeconds((member.finish?.at ?? now.value) - member.startedAt, locale.value)
 }
 </script>
 

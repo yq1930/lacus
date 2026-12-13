@@ -113,7 +113,7 @@
 .chat-markdown { min-width: 0; color: var(--foreground); font-size: var(--text-base); line-height: var(--leading-relaxed); --markstream-code-font-family: var(--font-mono); }
 /* markstream spaces its blocks by these, at a document's widths; a chat answer sets them closer.
    Below 1024px it gives a bullet list a margin of its own, so the list's is restated. */
-.chat-markdown { --ms-flow-paragraph-y: .7em; --ms-flow-list-y: .7em; --ms-flow-blockquote-y: .7em; --ms-flow-codeblock-y: 1em; --ms-flow-table-y: 1em; --ms-flow-hr-y: 1.4em; }
+.chat-markdown { --ms-flow-paragraph-y: .85em; --ms-flow-list-y: .85em; --ms-flow-blockquote-y: .85em; --ms-flow-codeblock-y: 1em; --ms-flow-table-y: 1em; --ms-flow-hr-y: 1.4em; }
 .chat-markdown .list-node { margin-block: var(--ms-flow-list-y); }
 /* GitHub's IMPORTANT alert (markdown-alerts.ts) has no markstream rule. The palette keeps no violet, so it takes the
    bright lake blue a step stronger than a note's deep blue; markstream's legend sits on the page colour. */
@@ -134,14 +134,16 @@
 .chat-markdown :where(pre, table) { max-width: 100%; overflow: auto; }
 /* markstream's own rules: bold at 700 (a true bold on the variable face) and inline code at .8125em of the parent. */
 .chat-markdown .strong-node { font-weight: var(--weight-semibold); }
-.chat-markdown .inline-code { font-size: calc(13em / 14); }
+/* Inline code in the words' own ink on a faint wash of it, so a line dense with code still reads as
+   one line (and quiet inside a muted thought); markstream's chip is the accent fill with 75% ink. */
+.chat-markdown .inline-code { padding: .12em .36em; border-radius: 4px; background-color: color-mix(in oklab, currentcolor 7%, transparent); color: color-mix(in oklab, currentcolor 92%, transparent); font-size: calc(13em / 14); }
 .chat-markdown a { color: var(--primary-ink); text-decoration: underline; text-underline-offset: 3px; }
 /* ==marked== text is a <mark>, which the browser inks black; the words keep the prose colour on the splash. */
 .chat-markdown .highlight-node { color: inherit; }
 .chat-markdown--pending { overflow-wrap: anywhere; white-space: pre-wrap; }
-.timeline-work-row { min-width: 0; color: var(--muted-foreground); }
-/* Tool rows (spec v1): sm 28 rows pulled 8px left so the 14px chevron sits on the
-   text edge; hover and the expanded row take the --hover fill. */
+.timeline-work-row { --work-row: var(--control-sm); min-width: 0; color: var(--muted-foreground); }
+/* Work rows: sm 28 rows pulled 8px left so a step's 14px icon sits on the text edge;
+   hover and the expanded row take the --hover fill. */
 .timeline-work-group-toggle, .timeline-work-item-toggle { display: flex; width: calc(100% + var(--space-2)); min-width: 0; height: var(--control-sm); align-items: center; justify-content: flex-start; gap: var(--space-2); margin-left: calc(-1 * var(--space-2)); padding: 0 var(--space-2); border: 0; border-radius: var(--control-sm-radius); background: transparent; color: var(--muted-foreground); font-size: var(--text-md); font-weight: var(--weight-regular); text-align: left; cursor: pointer; transition: background-color var(--duration-hover) ease, color var(--duration-hover) ease; }
 .timeline-work-group-toggle:is(:hover, [aria-expanded="true"]), .timeline-work-item-toggle:is(:hover, [aria-expanded="true"]):not(.is-static) { background: var(--hover); color: var(--foreground); }
 /* An open group's label stays at the top while its rows scroll past, so it can be
@@ -151,24 +153,40 @@
 .timeline-work-group-toggle > span, .timeline-work-item-summary { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .timeline-work-item-summary { display: inline-flex; max-width: 100%; align-items: center; gap: var(--space-1); }
 .timeline-work-item-summary > span { flex: 0 0 auto; }
+/* A thought's first line is the row's text; it gives way first, so the time after it stays. */
+.timeline-work-item-summary.is-thought > span { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .timeline-work-item-summary small { min-width: 0; overflow: hidden; font-family: var(--font-mono); font-size: var(--text-sm); text-overflow: ellipsis; white-space: nowrap; }
 .timeline-work-group-toggle svg, .timeline-work-item-toggle svg { flex: 0 0 auto; transition: transform var(--duration-press) var(--ease-out), color var(--duration-press) ease; }
 .timeline-work-group-toggle svg.is-expanded, .timeline-work-item-toggle svg.is-expanded { transform: rotate(90deg); }
+/* Each step leads with what it is: a thought, a read, an edit, a command…; a step under way spins instead. */
+.timeline-work-icon { color: color-mix(in oklab, var(--muted-foreground) 80%, transparent); }
+.timeline-work-item-toggle:is(:hover, [aria-expanded="true"]):not(.is-static) .timeline-work-icon { color: currentcolor; }
+.timeline-work-item-toggle.is-error :is(.timeline-work-icon, .timeline-work-item-summary) { color: var(--danger); }
+/* The chevron follows the words, faint until the row is pointed at or open; a step with nothing to open has none. */
+.timeline-work-chevron { color: color-mix(in oklab, var(--muted-foreground) 50%, transparent); }
+:is(.timeline-work-group-toggle, .timeline-work-item-toggle):is(:hover, [aria-expanded="true"]) .timeline-work-chevron { color: currentcolor; }
 .timeline-work-item-toggle.is-static { cursor: default; }
-/* A row with nothing to open keeps the chevron's slot so labels stay aligned. */
-.timeline-work-item-toggle.is-static > svg { visibility: hidden; }
-.timeline-work-item-toggle.is-error .timeline-work-item-summary { color: var(--danger); }
-/* 6px + 1px rail puts the rail under the chevron's centre; 15px padding plus the
-   rows' -8px pull lands their chevrons under the group label (22px). */
-.timeline-work-group-content { display: flex; flex-direction: column; gap: 2px; margin-left: 6px; padding: 2px 0 0 15px; border-left: 1px solid color-mix(in oklab, var(--border) 60%, transparent); }
-.timeline-thinking-quote { max-height: 240px; overflow: auto; padding-left: var(--space-3); border-left: 2px solid color-mix(in oklab, var(--border) 70%, transparent); color: var(--muted-foreground); font-size: var(--text-base); line-height: var(--leading-relaxed); overflow-wrap: anywhere; }
-/* Thinking is Markdown as the answer is, but stays in the row's muted tone, its headings at body size and set close. */
-.timeline-thinking-quote .chat-markdown { color: inherit; --ms-text-h1: var(--text-base); --ms-text-h2: var(--text-base); --ms-text-h3: var(--text-base); }
+.timeline-work-stat { flex: none; font-family: var(--font-mono); font-size: var(--text-xs); font-variant-numeric: tabular-nums; }
+.timeline-work-stat[data-tone="success"] { color: var(--success); }
+.timeline-work-stat[data-tone="danger"] { color: var(--danger); }
+.timeline-work-failed { flex: none; color: var(--danger); font-size: var(--text-sm); }
+.timeline-work-meta { flex: none; color: color-mix(in oklab, var(--muted-foreground) 70%, transparent); font-size: var(--text-sm); font-variant-numeric: tabular-nums; }
+/* An open group's steps hang on one line that joins their icons: it leaves each icon 3px
+   clear and runs past an open step's details to the next one. */
+.timeline-work-group-content { display: flex; flex-direction: column; gap: 2px; padding-top: 2px; }
+.timeline-work-group-content > .timeline-work-item { position: relative; }
+.timeline-work-group-content > .timeline-work-item:not(:last-child)::before { position: absolute; top: calc(var(--work-row) / 2 + 10px); bottom: calc(10px - var(--work-row) / 2 - 2px); left: 6.5px; width: 1px; background: color-mix(in oklab, var(--muted-foreground) 30%, transparent); content: ""; }
+/* An open thought reads in full under its row, in the row's muted tone and a step smaller than the answer. */
+.timeline-thinking-quote { max-height: 240px; overflow: auto; color: var(--muted-foreground); font-size: var(--text-md); line-height: var(--leading-relaxed); overflow-wrap: anywhere; }
+/* Thinking is Markdown as the answer is, its headings at body size and set close. */
+.timeline-thinking-quote .chat-markdown { color: inherit; font-size: inherit; --ms-text-body: var(--text-md); --ms-text-h1: var(--text-md); --ms-text-h2: var(--text-md); --ms-text-h3: var(--text-md); }
 .timeline-thinking-quote .chat-markdown .heading-node { margin-block: .9em .2em; }
-/* The end of a thought under way takes the rest of a folded row. It clips at the left so the newest
-   words stay in view; the fade sits over the padding, which only clipped text reaches. */
-.timeline-thinking-preview { display: flex; min-width: 0; flex: 0 9999 auto; justify-content: flex-end; overflow: hidden; padding-left: var(--space-3); color: color-mix(in oklab, var(--muted-foreground) 75%, transparent); font-size: var(--text-sm); white-space: nowrap; mask-image: linear-gradient(90deg, transparent, #000 var(--space-3)); }
-.timeline-thinking-preview > span { flex: none; }
+/* A thought under way shows the lines it has just written under its row: newest at the bottom,
+   the box three lines tall, its top fading once earlier lines are cut off. */
+.timeline-thought-tail { display: flex; max-height: calc(3 * 1.6em); flex-direction: column; justify-content: flex-end; overflow: hidden; margin: 0; padding: 0 0 var(--space-1) 22px; color: color-mix(in oklab, var(--muted-foreground) 85%, transparent); font-size: var(--text-sm); line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; box-sizing: content-box; }
+.timeline-thought-tail.is-clipped { mask-image: linear-gradient(transparent, #000 1.6em); }
+/* A folded group at work shows the step under way beneath its line. */
+.timeline-work-live { padding-top: 2px; }
 /* The thinking and verbose views read thinking in full, as part of the transcript. */
 .timeline-shell:not([data-view="normal"]) .timeline-thinking-quote { max-height: none; overflow: visible; }
 /* Steps open by default there, so an open step's row is not marked unless pointed at. */
@@ -195,12 +213,12 @@ button.compaction-divider-label:hover { color: var(--foreground); }
 .processing-retry { color: var(--warning); }
 .processing-row:has(.processing-retry) > svg { color: var(--warning); }
 .processing-elapsed { font-family: var(--font-mono); font-size: var(--text-xs); font-variant-numeric: tabular-nums; }
-/* Details indent to the row's text edge (chevron 14 + gap 8). */
+/* Details indent to the row's text edge (icon 14 + gap 8). */
 .timeline-work-item-details { padding: 0 0 var(--space-1) 22px; }
 .timeline-work-row.is-turn-summary { display: grid; grid-template-columns: minmax(24px, 1fr) auto minmax(24px, 1fr); align-items: center; gap: var(--space-2); }
 .timeline-work-row.is-turn-summary .timeline-work-group-toggle { width: auto; max-width: min(70vw, 620px); margin-left: 0; }
 .timeline-work-divider { height: 1px; background: var(--border); }
-.timeline-work-group-toggle.is-running > span, .timeline-work-item-toggle.is-running .timeline-work-item-summary { background: linear-gradient(90deg, currentcolor 0%, currentcolor 40%, var(--foreground) 50%, currentcolor 60%, currentcolor 100%); background-size: 200% 100%; background-clip: text; color: var(--muted-foreground); -webkit-background-clip: text; -webkit-text-fill-color: transparent; animation: timeline-work-shimmer 2s linear infinite; }
+.timeline-work-group-toggle.is-running > .timeline-work-group-summary, .timeline-work-item-toggle.is-running .timeline-work-item-summary { background: linear-gradient(90deg, currentcolor 0%, currentcolor 40%, var(--foreground) 50%, currentcolor 60%, currentcolor 100%); background-size: 200% 100%; background-clip: text; color: var(--muted-foreground); -webkit-background-clip: text; -webkit-text-fill-color: transparent; animation: timeline-work-shimmer 2s linear infinite; }
 .event-row { display: grid; min-height: var(--control-lg); grid-template-columns: minmax(0, 1fr) auto auto; align-items: center; gap: var(--space-3); padding: var(--space-1) var(--space-2); border-radius: var(--control-lg-radius); color: var(--muted-foreground); }
 .event-row:hover { background: var(--hover); }
 button.event-row { width: 100%; border: 0; background: transparent; font: inherit; text-align: left; cursor: pointer; }
@@ -231,9 +249,10 @@ button.event-row { width: 100%; border: 0; background: transparent; font: inheri
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .timeline-work-group-toggle.is-running > span, .timeline-work-item-toggle.is-running .timeline-work-item-summary, .compaction-divider-label > span.is-running { animation: none; }
+  .timeline-work-group-toggle.is-running > .timeline-work-group-summary, .timeline-work-item-toggle.is-running .timeline-work-item-summary, .compaction-divider-label > span.is-running { animation: none; }
 }
 
 @media (pointer: coarse) {
+  .timeline-work-row { --work-row: max(var(--control-sm), var(--hit-target)); }
   .timeline-work-group-toggle, .timeline-work-item-toggle { min-height: var(--hit-target); }
 }

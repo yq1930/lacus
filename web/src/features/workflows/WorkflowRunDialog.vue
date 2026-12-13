@@ -26,7 +26,7 @@ const run = computed(() => props.runs.find((entry) => entry.runId === runId.valu
 const params = computed(() => Object.entries(run.value?.params ?? {}))
 const duration = computed(() => {
   const current = run.value
-  return current?.endedAt === undefined ? undefined : formatElapsedSeconds(new Date(current.endedAt).getTime() - new Date(current.createdAt).getTime())
+  return current?.endedAt === undefined ? undefined : formatElapsedSeconds(new Date(current.endedAt).getTime() - new Date(current.createdAt).getTime(), locale.value)
 })
 
 function open(target: string): void {
