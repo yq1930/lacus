@@ -45,6 +45,8 @@ export function useStartSession(): (start: SessionStart) => Promise<string> {
     if (connection.supports("session.permission.get") && connection.supports("session.permission.update")) await chat.setPermission(sessionId, start.preset).catch(() => undefined)
     if (start.planning === true) await chat.setPlanning(sessionId, true).catch(() => undefined)
     await chat.submit(sessionId, MAIN_BRANCH, start.text, { images: [], pastes: [], files: [] })
+    // The main window lists it running at once, and so does the menu bar's menu it reports to.
+    sessions.announce()
     void sessions.refresh()
     return sessionId
   }

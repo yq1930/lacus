@@ -786,7 +786,11 @@ export const useChatStore = defineStore("chat", () => {
   /** A finished turn changes the directory's preview and activity time. */
   function refreshDirectorySoon(): void {
     clearTimeout(refreshTimer)
-    refreshTimer = setTimeout(() => void useSessionsStore().refresh(), 500)
+    refreshTimer = setTimeout(() => {
+      const sessions = useSessionsStore()
+      sessions.announce()
+      void sessions.refresh()
+    }, 500)
   }
 
   /**

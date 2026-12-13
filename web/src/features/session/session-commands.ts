@@ -289,6 +289,7 @@ export function useSessionCommands(options: {
   async function forkAt(at: number): Promise<boolean> {
     try {
       const forked = await chat.fork(sessionId(), at)
+      sessions.announce()
       void sessions.refresh()
       await router.push({ name: "chat-session", params: { sessionId: forked } })
       return true

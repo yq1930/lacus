@@ -16,6 +16,8 @@ import { useUiStore } from "./ui"
 export type Workspace = { cwd: string; name: string; sessions: SessionSummary[]; updatedAt: number }
 
 const RECENT_KEY = "lacus-web.workspaces.v1"
+/** The channel the pages of one workspace (windows, the quick entry box, browser tabs) tell each other the directory changed on. */
+const PEERS_CHANNEL = "lacus-web.directory"
 function readRecentWorkspaces(): string[] {
   try {
     const value: unknown = JSON.parse(localStorage.getItem(RECENT_KEY) ?? "[]")
@@ -36,6 +38,21 @@ export const useSessionsStore = defineStore("sessions", () => {
   let refreshing: Promise<void> | undefined
   /** `<product home>/scratch` (web-workspace.md §4.11); undefined until known, and where the service has none. */
   const scratchRoot = ref<string>()
+  /**
+   * The directory sends no change notification: a page that changes it tells the other pages, which read
+   * it again at once instead of at their next minute's read. A read tells no one, so pages never set each
+   * other off.
+   */
+  const peers = typeof BroadcastChannel === "function" ? new BroadcastChannel(PEERS_CHANNEL) : undefined
+  let peerRead: ReturnType<typeof setTimeout> | undefined
+  peers?.addEventListener("message", () => {
+    clearTimeout(peerRead)
+    peerRead = setTimeout(() => { if (useConnectionStore().phase === "connected") void refresh() }, 150)
+  })
+  /** Tells the other pages that the directory changed here. */
+  function announce(): void {
+    peers?.postMessage("changed")
+  }
 
   /** Whether `cwd` is the scratch directory of a Session started without a folder. */
   function isScratch(cwd: string): boolean {
@@ -121,6 +138,7 @@ export const useSessionsStore = defineStore("sessions", () => {
     if (chosen !== undefined && Object.keys(chosen.env).length > 0 && connection.supports("session.create.env")) params.env = chosen.env
     if (chosen !== undefined && chosen.additionalDirectories.length > 0 && connection.supports("session.create.additionalDirectories")) params.additionalDirectories = chosen.additionalDirectories
     const created = await connection.client.call("session.create", params, readCreate)
+    announce()
     void refresh().then(() => rememberWorkspace(byId.value.get(created.sessionId)?.cwd ?? cwd, cwd))
     return created.sessionId
   }
@@ -157,11 +175,13 @@ export const useSessionsStore = defineStore("sessions", () => {
   async function rename(sessionId: string, title: string): Promise<void> {
     const changed = await useConnectionStore().client.call("session.rename", { sessionId, title }, readRenamedTitle)
     applyTitle(sessionId, changed)
+    announce()
   }
 
   async function remove(sessionId: string): Promise<void> {
     await refreshing
     await useConnectionStore().client.call("session.delete", { sessionId }, readAck)
+    announce()
     await refreshing
     forget(sessionId)
   }
@@ -169,6 +189,7 @@ export const useSessionsStore = defineStore("sessions", () => {
   async function setArchived(sessionId: string, archived: boolean): Promise<void> {
     await refreshing
     await useConnectionStore().client.call("session.archive", { sessionId, archived }, readAck)
+    announce()
     if (archived) forget(sessionId)
     await refresh()
   }
@@ -187,6 +208,7 @@ export const useSessionsStore = defineStore("sessions", () => {
         result.done.push(sessionId)
       } catch (cause) { result.error ??= cause instanceof Error ? cause.message : String(cause) }
     }
+    if (result.done.length > 0) announce()
     await refresh()
     return result
   }
@@ -201,12 +223,13 @@ export const useSessionsStore = defineStore("sessions", () => {
         result.done.push(sessionId)
       } catch (cause) { result.error ??= cause instanceof Error ? cause.message : String(cause) }
     }
+    if (result.done.length > 0) announce()
     await refreshing
     result.done.forEach(forget)
     return result
   }
 
-  return { summaries, members, listed, loaded, error, byId, workspaces, scratchRoot, isScratch, refresh, create, setRunning, forget, setArchived, setArchivedEach, removeEach, rememberWorkspace, forgetWorkspace, applyTitle, rename, remove }
+  return { summaries, members, listed, loaded, error, byId, workspaces, scratchRoot, isScratch, refresh, announce, create, setRunning, forget, setArchived, setArchivedEach, removeEach, rememberWorkspace, forgetWorkspace, applyTitle, rename, remove }
 })
 
 /**
