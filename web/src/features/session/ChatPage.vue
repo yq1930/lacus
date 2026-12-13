@@ -33,7 +33,7 @@ import { unlinkMentions } from "../../mentions"
 import { useSessionCommands } from "./session-commands"
 import { useModelFallback } from "./model-fallback"
 import { useShellRuns } from "./shell-runs"
-import { MAIN_BRANCH, type ContextUsage, type DraftAttachments, type ModelId, type PermissionPreset, type SessionPrompt } from "../../rpc/protocol"
+import { MAIN_BRANCH, type ContextUsage, type DraftAttachments, type ModelId, type PermissionPreset, type SessionChapter, type SessionPrompt } from "../../rpc/protocol"
 import { readSkills } from "../../rpc/general-settings"
 import type { ShellMode } from "../../rpc/shell"
 import { useChatStore } from "../../stores/chat"
@@ -86,16 +86,17 @@ watch([messageTarget, () => view.value?.status, transcript], async ([sequence, s
     toast.push({ tone: "danger", title: t("timeline.messageUnavailable") })
   }
 }, { flush: "post" })
-/** Every message main took, for the transcript rail; none where the daemon does not list them. */
-const listed = ref<{ sessionId: string; prompts: readonly SessionPrompt[] }>()
+/** Every message main took and every chapter marked on it, for the transcript rail and its contents; none where the daemon does not list them. */
+const listed = ref<{ sessionId: string; prompts: readonly SessionPrompt[]; chapters: readonly SessionChapter[] }>()
 const prompts = computed(() => listed.value?.sessionId === props.sessionId ? listed.value.prompts : [])
+const chapterMarks = computed(() => listed.value?.sessionId === props.sessionId ? listed.value.chapters : [])
 watch([() => props.sessionId, () => view.value?.status], async ([sessionId, status], _, onCleanup) => {
   let stale = false
   onCleanup(() => { stale = true })
   if (status !== "ready" || !connection.supports("session.prompts")) return
   try {
     const read = await chat.prompts(sessionId)
-    if (!stale) listed.value = { sessionId, prompts: read }
+    if (!stale) listed.value = { sessionId, prompts: read.prompts, chapters: read.chapters }
   } catch {
     // The rail keeps the loaded messages.
   }
@@ -487,6 +488,7 @@ async function setPermission(preset: PermissionPreset): Promise<void> {
       :file-changes="fileChanges"
       :next-steps="commands?.review !== undefined"
       :prompts="prompts"
+      :chapter-marks="chapterMarks"
       :load-through="(sequence) => chat.loadOlder(sessionId, sequence)"
       :forkable="connection.supports('session.fork')"
       :shell-runs="shellRuns.of(sessionId)"

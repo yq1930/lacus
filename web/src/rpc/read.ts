@@ -7,7 +7,7 @@
 import { CONTEXT_PART_KINDS, type CompactResult, type ContextPartKind, type ContextUsage, type FileCandidate, type FileView, type PermissionState, type BranchCreateResult, type CreateResult, type HelloResult, type HistoryPage, type ModelUpdateResult, type SessionSummary, type TurnChanges, type RewindResult, type UsageReport, type UsageTotals } from "./protocol"
 import { fail, obj, arr, str, optStr, num, finite, bool, modelId, readPermissionPolicy, tokenCounts } from "./read-core"
 import { readEvent } from "./read-events"
-import type { RequestUsage, SessionPrompt, SessionSearchHit, SessionStats, SuggestionReply, UsageModel } from "./protocol"
+import type { RequestUsage, SessionPromptList, SessionSearchHit, SessionStats, SuggestionReply, UsageModel } from "./protocol"
 
 export function readHello(value: unknown): HelloResult {
   const source = obj(value, "hello")
@@ -234,13 +234,22 @@ export function readSessionStats(value: unknown): SessionStats {
   }
 }
 
-/** `session.prompts`: the main line's operator messages, oldest first. */
-export function readPrompts(value: unknown): SessionPrompt[] {
-  return arr(obj(value, "session.prompts").prompts, "session.prompts.prompts").map((item, index) => {
+/** `session.prompts`: the main line's operator messages and chapters, oldest first. */
+export function readPrompts(value: unknown): SessionPromptList {
+  const source = obj(value, "session.prompts")
+  const prompts = arr(source.prompts, "session.prompts.prompts").map((item, index) => {
     const at = `session.prompts.prompts[${index}]`
-    const source = obj(item, at)
-    return { sequence: num(source, "sequence", at), createAt: num(source, "createAt", at), preview: str(source, "preview", at) }
+    const prompt = obj(item, at)
+    return { sequence: num(prompt, "sequence", at), createAt: num(prompt, "createAt", at), preview: str(prompt, "preview", at) }
   })
+  // A daemon from before chapters, or a line with none, leaves them out.
+  const chapters = source.chapters === undefined ? [] : arr(source.chapters, "session.prompts.chapters").map((item, index) => {
+    const at = `session.prompts.chapters[${index}]`
+    const chapter = obj(item, at)
+    const summary = optStr(chapter, "summary", at)
+    return { sequence: num(chapter, "sequence", at), createAt: num(chapter, "createAt", at), title: str(chapter, "title", at), ...(summary === undefined ? {} : { summary }) }
+  })
+  return { prompts, chapters }
 }
 
 export function readModelUpdate(value: unknown): ModelUpdateResult {

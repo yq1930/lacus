@@ -1,13 +1,16 @@
 import type { TimelineRow } from "../../projection"
 import { withoutChoices } from "../../quick-replies"
+import { chapterOf } from "./transcript/work"
 
 /** The words the export writes around the transcript, in the reader's language. */
 export type ExportLabels = { user: string; assistant: string; tool: string; error: string }
 
 /**
  * A Session's main line as Markdown, for `/export`: the user's messages and
- * the replies under headings, each tool call on one quoted line. Thinking,
- * the bookkeeping rows (lines, turn summaries) and quick replies are left out.
+ * the replies under headings, each tool call on one quoted line, and each
+ * chapter the model marked as a rule and a heading of its own, its summary
+ * under it. Thinking, the bookkeeping rows (lines, turn summaries) and quick
+ * replies are left out.
  */
 export function transcriptMarkdown(title: string, rows: readonly TimelineRow[], labels: ExportLabels): string {
   const parts = [`# ${title}`]
@@ -24,6 +27,10 @@ export function transcriptMarkdown(title: string, rows: readonly TimelineRow[], 
     } else if (row.kind === "assistant" && withoutChoices(row.text).trim() !== "") {
       say("assistant")
       parts.push(withoutChoices(row.text).trim())
+    } else if (row.kind === "tool" && chapterOf(row) !== undefined) {
+      const chapter = chapterOf(row)!
+      speaker = undefined
+      parts.push("---", `## ${chapter.title}`, ...(chapter.summary === undefined ? [] : [`*${chapter.summary}*`]))
     } else if (row.kind === "tool") {
       say("assistant")
       parts.push(`> ${labels.tool} \`${row.name}\`${brief(row.input)}`)

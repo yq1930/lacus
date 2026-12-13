@@ -1,11 +1,12 @@
 /**
  * The markers of the timeline rail: one per user message, with the first reply
- * after it, so the rail can jump to a message and preview it. The rail lists
- * every message the main line took: the loaded ones from the transcript, the
+ * after it, so the rail can jump to a message and preview it, and one per
+ * chapter the model marked, with its summary. The rail lists every message
+ * and chapter of the main line: the loaded ones from the transcript, the
  * others from `session.prompts`, which load when the rail jumps to them. It
- * appears from two messages on.
+ * appears from two markers on.
  */
-import type { SessionPrompt } from "./rpc/protocol"
+import type { SessionChapter, SessionPrompt } from "./rpc/protocol"
 import type { DisplayRow } from "./features/session/transcript/work"
 import { withoutChoices } from "./quick-replies"
 import { messageWords } from "./skill-references"
@@ -15,12 +16,14 @@ const PREVIEW_CHARS = 180
 
 export type TimelineMarker = {
   key: string
-  /** The message's `input/message` sequence. */
+  /** The message's `input/message` sequence, or the chapter's `step/tool-use`. */
   sequence: number
   /** The message's index in the display list the virtualizer scrolls. */
   index: number
   prompt: string
   reply?: string
+  /** A chapter the model marked: `prompt` is its title and `reply` its summary. */
+  chapter?: true
 }
 
 /** A rail marker; one without an index is a message not loaded yet. */
@@ -32,23 +35,35 @@ export function previewText(text: string): string {
 
 export function timelineMarkers(display: readonly DisplayRow[]): TimelineMarker[] {
   const markers: TimelineMarker[] = []
+  /** The latest message's marker: the first reply after it previews with it, a chapter between them or not. */
+  let message: TimelineMarker | undefined
   display.forEach((entry, index) => {
+    if (entry.kind === "chapter") {
+      if (entry.sequence !== undefined) markers.push({ key: entry.key, sequence: entry.sequence, index, ...chapterText(entry.title, entry.summary) })
+      return
+    }
     if (entry.kind !== "row") return
     const row = entry.row
     if (row.kind === "user") {
-      markers.push({ key: entry.key, sequence: row.sequence, index, prompt: previewText(messageWords(row.text, row.skills)) })
+      message = { key: entry.key, sequence: row.sequence, index, prompt: previewText(messageWords(row.text, row.skills)) }
+      markers.push(message)
       return
     }
-    const last = markers.at(-1)
-    if (row.kind === "assistant" && last !== undefined && last.reply === undefined && row.text.trim() !== "") last.reply = previewText(withoutChoices(row.text))
+    if (row.kind === "assistant" && message !== undefined && message.reply === undefined && row.text.trim() !== "") message.reply = previewText(withoutChoices(row.text))
   })
   return markers
 }
 
-/** The listed messages and the loaded markers joined by sequence, oldest first; a loaded marker wins. */
-export function railMarkers(loaded: readonly TimelineMarker[], listed: readonly SessionPrompt[]): RailMarker[] {
+/** What a chapter's marker shows: its title and its summary. */
+function chapterText(title: string, summary: string | undefined): Pick<TimelineMarker, "prompt" | "reply" | "chapter"> {
+  return { prompt: previewText(title), ...(summary === undefined ? {} : { reply: previewText(summary) }), chapter: true }
+}
+
+/** The listed messages and chapters and the loaded markers joined by sequence, oldest first; a loaded marker wins. */
+export function railMarkers(loaded: readonly TimelineMarker[], listed: readonly SessionPrompt[], chapters: readonly SessionChapter[] = []): RailMarker[] {
   const markers = new Map<number, RailMarker>()
   for (const prompt of listed) markers.set(prompt.sequence, { key: `user-${prompt.sequence}`, sequence: prompt.sequence, prompt: previewText(prompt.preview) })
+  for (const chapter of chapters) markers.set(chapter.sequence, { key: `chapter-${chapter.sequence}`, sequence: chapter.sequence, ...chapterText(chapter.title, chapter.summary) })
   for (const marker of loaded) markers.set(marker.sequence, marker)
   return [...markers.values()].sort((left, right) => left.sequence - right.sequence)
 }

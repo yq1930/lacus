@@ -40,6 +40,7 @@ export function resolveToolDisplay(toolName: string, input: Record<string, unkno
   }
   if (name === "todo_write") return { renderer: "generic", labelKey: "tool.todo" }
   if (name === "exit_plan_mode") return { renderer: "generic", labelKey: "tool.plan" }
+  if (name === "mark_chapter") return { renderer: "generic", labelKey: "tool.chapter" }
   if (name === "ask_user") return { renderer: "question", labelKey: "tool.askUser" }
   if (raw.includes("web_search") || name === "websearch") return { renderer: "web", labelKey: "tool.webSearch" }
   if (raw.includes("web_fetch") || name === "webfetch") return { renderer: "web", labelKey: "tool.webFetch" }

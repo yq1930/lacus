@@ -231,6 +231,12 @@ button.event-row { width: 100%; border: 0; background: transparent; font: inheri
 .event-row strong, .event-row small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .event-row strong { color: var(--foreground); font-size: var(--text-sm); font-weight: var(--weight-medium); }.event-row small, .event-row > span:not(:first-child) { color: var(--muted-foreground); font-size: var(--text-xs); }
 .optimistic-state { display: block; margin-bottom: var(--space-1); color: var(--muted-foreground); font-size: var(--text-xs); }
+/* A chapter the model marked (§4.17): its title on a rule across the transcript, its summary under it. */
+.timeline-chapter { display: grid; gap: 2px; padding-top: var(--space-4); padding-bottom: var(--space-1); }
+.timeline-chapter-title { display: flex; align-items: center; gap: var(--space-3); margin: 0; color: var(--foreground); font-size: var(--text-sm); font-weight: var(--weight-semibold); line-height: var(--leading-snug); }
+.timeline-chapter-title::after { height: 1px; flex: 1; background: var(--border); content: ""; }
+.timeline-chapter-title > span { min-width: 0; overflow-wrap: anywhere; }
+.timeline-chapter-summary { margin: 0; color: var(--muted-foreground); font-size: var(--text-xs); line-height: var(--leading-snug); }
 /* Desktop's interleaved system notice: one muted line in the turn flow. */
 .timeline-notice { margin: 0; color: var(--muted-foreground); font-size: var(--text-base); white-space: pre-wrap; }
 .notice-row { padding: var(--space-2) 0; border-block: 1px dashed var(--border); color: var(--muted-foreground); font-size: var(--text-sm); text-align: center; }

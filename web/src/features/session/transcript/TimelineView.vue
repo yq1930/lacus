@@ -4,12 +4,13 @@ import { useI18n } from "vue-i18n"
 import { useVirtualizer } from "@tanstack/vue-virtual"
 import { Check, ChevronDown, Copy, FileDiff, GitBranch, GitFork, LoaderCircle, Pin, Play, RotateCcw, Square, Users, Volume2 } from "lucide-vue-next"
 import type { TimelineRow, TranscriptRows } from "../../../projection"
-import type { ModelRetry, RetryCause, SessionPrompt } from "../../../rpc/protocol"
+import type { ModelRetry, RetryCause, SessionChapter, SessionPrompt } from "../../../rpc/protocol"
 import { copyText } from "../../../clipboard"
 import { withoutChoices } from "../../../quick-replies"
 import ImagePreviewDialog from "../../../components/ImagePreviewDialog.vue"
 import MessageContextMenu from "./MessageContextMenu.vue"
 import TimelineAssistantMessage from "./TimelineAssistantMessage.vue"
+import TimelineContents from "./TimelineContents.vue"
 import TimelineUserMessage from "./TimelineUserMessage.vue"
 import TimelineShellRun from "./TimelineShellRun.vue"
 import type { ShellRun } from "../shell-runs"
@@ -40,6 +41,8 @@ import { purposeText } from "../../panes/lines/line-state"
  * thought; verbose gives each step a row and opens it.
  * `prompts`: every message the main line took (`session.prompts`). The rail lists them
  * beside the loaded ones, and `loadThrough` loads the history back to one the rail jumps to.
+ * `chapterMarks`: every chapter marked on the main line (`session.prompts`), which the rail
+ * and the contents list as they do the messages.
  * `forkable`: a turn's footer offers to fork the Session at the turn's end.
  * `continuableTurn`: the end of the line's latest turn; when that turn failed, its notice offers to retry.
  * `reply`: sends a quick reply (§4.16), while the user may answer; the latest reply's ```choices block gets it.
@@ -65,6 +68,7 @@ const props = defineProps<{
   variant?: "main" | "panel"
   sessionId?: string
   prompts?: readonly SessionPrompt[]
+  chapterMarks?: readonly SessionChapter[]
   loadThrough?: (sequence: number) => Promise<boolean>
   forkable?: boolean
   continuableTurn?: number
@@ -311,11 +315,11 @@ function loadAllOlder(): void {
   if (load !== undefined) void showOlder(() => load(1))
 }
 
-/** The rail's markers, one per message the main line took; the rail lists them top to bottom. */
+/** The rail's markers, one per message the main line took and per chapter marked on it; the rail lists them top to bottom. */
 const settledMarkers = computed(() => timelineMarkers(settled.value))
 const markers = computed(() => railMarkers(settledMarkers.value.concat(timelineMarkers(active.value).map((marker) => ({
   ...marker, index: marker.index + settled.value.length,
-}))), props.prompts ?? []))
+}))), props.prompts ?? [], props.chapterMarks ?? []))
 const showRail = computed(() => props.variant !== "panel" && markers.value.length >= RAIL_MIN_MARKERS)
 /** Markers sit this far apart until the rail reaches its height; a long history packs them closer. */
 const RAIL_PITCH_PX = 12
@@ -332,6 +336,16 @@ const currentMarker = computed(() => {
 /** The messages whose turns are pinned as chapters; the rail marks them. */
 const pinnable = computed(() => props.sessionId !== undefined && props.variant !== "panel")
 const chapters = computed(() => new Set(props.sessionId === undefined ? [] : panes.chaptersOf(props.sessionId)))
+/** The contents (§4.17): the chapters the model marked and the pinned messages, oldest first, and the one being read. */
+const contents = computed(() => markers.value.filter((marker) => marker.chapter === true || chapters.value.has(marker.sequence)))
+const currentContent = computed(() => {
+  let current: string | undefined
+  for (const marker of markers.value) {
+    if (marker.chapter === true || chapters.value.has(marker.sequence)) current = marker.key
+    if (marker.key === currentMarker.value) break
+  }
+  return currentMarker.value === undefined ? undefined : current
+})
 const jumpTarget = ref<number>()
 let jumpTimer: ReturnType<typeof setTimeout> | undefined
 
@@ -344,10 +358,11 @@ function jumpTo(index: number, behavior: "smooth" | "auto" = "smooth"): void {
   jumpTimer = setTimeout(() => { jumpTarget.value = undefined }, 1600)
 }
 
+/** Scrolls to the message, or the chapter, whose event is at `sequence`; false when it is not loaded. */
 function jumpToMessage(sequence: number): boolean {
   for (let index = 0; index < count.value; index++) {
     const entry = rowAt(index)
-    if (entry.kind === "row" && (entry.row.kind === "user" || entry.row.kind === "assistant") && entry.row.sequence === sequence) {
+    if ((entry.kind === "chapter" && entry.sequence === sequence) || (entry.kind === "row" && (entry.row.kind === "user" || entry.row.kind === "assistant") && entry.row.sequence === sequence)) {
       jumpTo(index, "auto")
       return true
     }
@@ -734,6 +749,10 @@ onBeforeUnmount(() => {
               @toggle="toggleGroup(entry.key, item.index)"
               @toggle-item="toggleItem"
             />
+            <div v-else-if="entry.kind === 'chapter'" class="timeline-chapter">
+              <h2 class="timeline-chapter-title"><span data-find>{{ shown(entry.title) }}</span></h2>
+              <p v-if="entry.summary" class="timeline-chapter-summary" data-find>{{ shown(entry.summary) }}</p>
+            </div>
             <TimelineUserMessage v-else-if="entry.row.kind === 'user'" :reveal="find.revealedUser.value === entry.row.key" :text="entry.row.text" :skills="entry.row.skills" :images="entry.row.images" :at="entry.row.at" :quotable="quotable" :branchable="branchable === true" @branch="onBranch(entry.row, $event)" @quote="emit('quote', $event)" @open-image="imagePreview?.open($event)" @contextmenu.prevent="messageMenu?.open($event, entry.row)" />
             <TimelineAssistantMessage v-else-if="entry.row.kind === 'assistant'" :text="entry.row.text" :final="!entry.row.streaming" :message-id="entry.row.key" :actions="!turns.replies.has(entry.row.key)" :reply="entry.row.key === replyKey ? reply : undefined" @contextmenu.prevent="messageMenu?.open($event, entry.row)" />
             <button
@@ -832,6 +851,7 @@ onBeforeUnmount(() => {
       <div v-if="running" class="processing-row" role="status"><LoaderCircle :size="14" class="is-spinning" aria-hidden="true" /><span v-if="retryNote" class="processing-retry" v-tooltip="retryNote.message || undefined">{{ retryNote.reason }}</span><span v-else>{{ t("work.processing") }}</span><span class="processing-meta" aria-hidden="true"><template v-if="retryNote">{{ retryNote.wait }} · </template>{{ elapsed }}<template v-if="interruptible"> · {{ t("work.interruptHint") }}</template></span></div>
     </div>
     <nav v-if="showRail" class="timeline-rail" :style="{ height: `${railHeight}px` }" :aria-label="t('timeline.rail')">
+      <TimelineContents v-if="contents.length > 0" :entries="contents" :current="currentContent" @jump="jumpToMarker" />
       <button
         v-for="(marker, position) in markers"
         :key="marker.key"
@@ -839,11 +859,13 @@ onBeforeUnmount(() => {
         class="timeline-marker"
         :data-current="marker.key === currentMarker || undefined"
         :data-chapter="chapters.has(marker.sequence) || undefined"
+        :data-kind="marker.chapter ? 'chapter' : undefined"
         :style="{ top: `${position / (markers.length - 1) * 100}%` }"
-        :aria-label="shown(marker.prompt)"
+        :aria-label="marker.chapter ? t('timeline.chapterMarker', { title: shown(marker.prompt) }) : shown(marker.prompt)"
         @click="jumpToMarker(marker)"
       >
         <span class="timeline-marker-card">
+          <span v-if="marker.chapter" class="timeline-marker-eyebrow">{{ t("timeline.chapter") }}</span>
           <span class="timeline-marker-prompt">{{ shown(marker.prompt) }}</span>
           <span v-if="marker.reply" class="timeline-marker-reply">{{ shown(marker.reply) }}</span>
         </span>
@@ -874,11 +896,17 @@ onBeforeUnmount(() => {
 .timeline-marker::before { position: absolute; inset: -5px -4px; content: ""; }
 .timeline-marker[data-current] { width: 16px; opacity: 0.9; }
 .timeline-marker[data-chapter] { background: var(--primary); opacity: 0.9; }
+/* A chapter the model marked is the rail's major tick: longer and darker than a message's. */
+.timeline-marker[data-kind="chapter"] { width: 18px; background: var(--foreground); opacity: 0.55; }
+.timeline-marker[data-kind="chapter"][data-current] { width: 20px; opacity: 0.9; }
 .timeline-marker:hover, .timeline-marker:focus-visible { width: 20px; background: var(--foreground); opacity: 1; }
+.timeline-marker[data-kind="chapter"]:is(:hover, :focus-visible) { width: 24px; }
 .timeline-marker-card { position: absolute; top: -10px; left: 28px; display: none; width: 280px; max-height: 160px; overflow: hidden; padding: var(--space-2) var(--space-3); border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--card); box-shadow: var(--shadow-sm); font-size: var(--text-xs); text-align: left; }
 .timeline-marker:hover .timeline-marker-card, .timeline-marker:focus-visible .timeline-marker-card { display: grid; gap: var(--space-1); }
 .timeline-marker-prompt { display: -webkit-box; overflow: hidden; -webkit-line-clamp: 3; -webkit-box-orient: vertical; color: var(--foreground); }
 .timeline-marker-reply { display: -webkit-box; overflow: hidden; -webkit-line-clamp: 2; -webkit-box-orient: vertical; color: var(--muted-foreground); }
+.timeline-marker-eyebrow { color: var(--muted-foreground); font-size: var(--text-2xs); font-weight: var(--weight-medium); letter-spacing: 0.04em; text-transform: uppercase; }
+.timeline-marker[data-kind="chapter"] .timeline-marker-prompt { font-weight: var(--weight-medium); }
 .timeline-turn-files { width: auto; }
 .timeline-find-anchor { position: relative; z-index: 3; height: 0; }
 .turn-summary { display: flex; min-width: 0; flex-wrap: wrap; align-items: center; gap: var(--space-1) var(--space-3); color: var(--muted-foreground); font-size: var(--text-sm); }

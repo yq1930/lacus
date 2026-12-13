@@ -3,7 +3,8 @@
  * rows read as one work group ("Thought for 12s · 3 reads, 1 command") that
  * expands into its items; messages stand on their own. The thinking view
  * takes each thought out of its group, so only tool calls fold; the verbose
- * view gives every item a row of its own.
+ * view gives every item a row of its own. A `mark_chapter` call is no work
+ * item: it ends the group and stands as the chapter it marks.
  */
 import type { ReviewMark, TimelineRow } from "../../../projection"
 import type { ToolResult } from "../../../rpc/protocol"
@@ -29,9 +30,29 @@ export type WorkItem =
     review?: ReviewMark
   }
 
+/** A chapter a `mark_chapter` call marked, drawn as a divider; `sequence` is the call's `step/tool-use`. */
+export type ChapterRow = { key: string; kind: "chapter"; title: string; summary?: string; sequence?: number }
+
 export type DisplayRow =
   | { key: string; kind: "work"; items: WorkItem[] }
+  | ChapterRow
   | { key: string; kind: "row"; row: Exclude<TimelineRow, { kind: "thinking" | "tool" }> }
+
+/** The tool whose calls mark chapters. */
+export const CHAPTER_TOOL = "mark_chapter"
+
+/** The chapter a tool call marks: none for another tool, for a call the tool refused, or for one without a title. */
+export function chapterOf(row: Extract<TimelineRow, { kind: "tool" }>): ChapterRow | undefined {
+  if (row.name !== CHAPTER_TOOL || row.result?.isError === true) return undefined
+  const title = oneLine(row.input.title)
+  if (title === "") return undefined
+  const summary = oneLine(row.input.summary)
+  return { key: row.key, kind: "chapter", title, ...(summary === "" ? {} : { summary }), ...(row.sequence === undefined ? {} : { sequence: row.sequence }) }
+}
+
+function oneLine(value: unknown): string {
+  return typeof value === "string" ? value.replace(/\s+/g, " ").trim() : ""
+}
 
 export function groupRows(rows: readonly TimelineRow[], view: TranscriptView = "normal"): DisplayRow[] {
   const display: DisplayRow[] = []
@@ -55,6 +76,12 @@ export function groupRows(rows: readonly TimelineRow[], view: TranscriptView = "
       })
       if (view === "thinking") flush()
     } else if (row.kind === "tool") {
+      const chapter = chapterOf(row)
+      if (chapter !== undefined) {
+        flush()
+        display.push(chapter)
+        continue
+      }
       const category = toolCategory(row.name, row.input)
       const primary = toolPrimary(category, row.input)
       work.push({

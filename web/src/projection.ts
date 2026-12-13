@@ -58,8 +58,8 @@ export type TimelineRow =
   | { kind: "assistant"; key: string; text: string; streaming: boolean; sequence?: number }
   /** `startedAt` is when the request began, which a thought under way counts from; `elapsedMs` is the time from it to the written thought. */
   | { kind: "thinking"; key: string; text: string; streaming: boolean; startedAt?: number; elapsedMs?: number }
-  /** `review`: why the auto preset's review admitted or blocked the call. */
-  | { kind: "tool"; key: string; callId: string; name: string; input: Record<string, unknown>; pending: boolean; result?: ToolResult; review?: ReviewMark }
+  /** `review`: why the auto preset's review admitted or blocked the call; `sequence`: the call's `step/tool-use`. */
+  | { kind: "tool"; key: string; callId: string; name: string; input: Record<string, unknown>; pending: boolean; result?: ToolResult; review?: ReviewMark; sequence?: number }
   | { kind: "line"; key: string; branchId: string; purpose: string; before?: string; failed?: boolean }
   | { kind: "line-ended"; key: string; issuer: "itself" | "operation" | "ancestor"; ancestor?: string }
   | { kind: "source-message"; key: string; from: string; steer: boolean; final: boolean; body: string }
@@ -320,7 +320,7 @@ export class Projection {
         this.requestStarts.delete(content.requestId)
         {
           const review = this.autoReviews.get(content.callId)
-          this.tools.set(content.callId, this.push({ kind: "tool", key: `tool-${content.callId}`, callId: content.callId, name: content.name, input: content.input, pending: true, ...(review === undefined ? {} : { review }) }))
+          this.tools.set(content.callId, this.push({ kind: "tool", key: `tool-${content.callId}`, callId: content.callId, name: content.name, input: content.input, pending: true, sequence: event.sequence, ...(review === undefined ? {} : { review }) }))
         }
         if (content.name === "present") this.presentCalls.add(content.callId)
         break

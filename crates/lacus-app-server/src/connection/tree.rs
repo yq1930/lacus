@@ -315,7 +315,8 @@ impl Connection {
 
     /// `session.prompts`: the operator messages the branch adopted at or below
     /// its head when the call began, oldest first, each with the start of its
-    /// text. A message still queued or withdrawn is not one.
+    /// text. A message still queued or withdrawn is not one. With them come
+    /// the chapters the branch's `mark_chapter` calls marked, oldest first.
     pub(super) async fn prompts(
         &self,
         rpc: &RpcService,
@@ -394,7 +395,12 @@ impl Connection {
                 _ => break,
             }
         }
-        Ok(Reply::Prompts(wire::PromptsResult { through, prompts }))
+        let chapters = chapters(&tree, branch, through).await?;
+        Ok(Reply::Prompts(wire::PromptsResult {
+            through,
+            prompts,
+            chapters,
+        }))
     }
 
     pub(super) async fn end_branch(
@@ -612,6 +618,70 @@ const TURN_WINDOW_PAGE: u64 = 256;
 const PROMPTS_PAGE: u64 = 256;
 /// Characters of a message's text a `session.prompts` item keeps.
 const PROMPT_PREVIEW_CHARS: usize = 200;
+
+/// The chapters the `mark_chapter` calls of `branch` at or below `through`
+/// marked, oldest first; a call whose input marks none is left out, as the
+/// tool refused it.
+async fn chapters(
+    tree: &TreeCommands,
+    branch: &str,
+    through: u64,
+) -> Result<Vec<wire::ChapterMark>, RpcError> {
+    use lacus_agent_runtime::{
+        TimelineQueryDirection, TimelineQueryOrderBy, TimelineQueryPredicate, TimelineQueryScope,
+    };
+
+    let mut chapters = Vec::new();
+    let mut from = 1;
+    while from <= through {
+        let reply = tree
+            .query(
+                branch.to_owned(),
+                TimelineQuery {
+                    scope: TimelineQueryScope::Branch,
+                    include_publishing: false,
+                    from_event: None,
+                    from_sequence: Some(from),
+                    order_by: TimelineQueryOrderBy::Sequence,
+                    direction: TimelineQueryDirection::Ascending,
+                    kinds: vec!["step/tool-use".to_owned()],
+                    flags: Vec::new(),
+                    event_id: None,
+                    predicate: Some(TimelineQueryPredicate {
+                        path: "call.name".to_owned(),
+                        value: crate::widgets::CHAPTER_TOOL.into(),
+                    }),
+                    limit: std::num::NonZeroU64::new(PROMPTS_PAGE).expect("a page keeps one event"),
+                    offset: 0,
+                },
+            )
+            .await
+            .map_err(history_error)?;
+        for event in reply
+            .events
+            .iter()
+            .filter(|event| event.sequence <= through)
+        {
+            if let EventKind::ToolUse(data) = &event.kind
+                && let Ok(chapter) = crate::widgets::chapter(&data.call.input)
+            {
+                chapters.push(wire::ChapterMark {
+                    sequence: event.sequence,
+                    create_at: event.create_at,
+                    title: chapter.title,
+                    summary: chapter.summary,
+                });
+            }
+        }
+        match reply.events.last() {
+            Some(last) if reply.events.len() as u64 == PROMPTS_PAGE => {
+                from = last.sequence + 1;
+            }
+            _ => break,
+        }
+    }
+    Ok(chapters)
+}
 
 fn history_error(error: AgentError) -> RpcError {
     match error {

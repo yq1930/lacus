@@ -79,6 +79,10 @@ export function markdownPlain(text: string): string {
 /** The text of a display row the find bar searches, part by part. */
 export function rowParts(entry: DisplayRow, context: FindContext): FindPart[] {
   const { shown } = context
+  if (entry.kind === "chapter") {
+    const text = shown([entry.title, entry.summary ?? ""].join("\n").trim())
+    return [{ scope: ROW_SCOPE, opens: false, text }]
+  }
   if (entry.kind === "work") {
     return entry.items.flatMap((item): FindPart[] => {
       if (item.kind === "thinking") return item.content.trim() === "" ? [] : [{ scope: item.id, opens: true, text: markdownPlain(shown(item.content.trim())) }]

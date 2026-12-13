@@ -156,11 +156,25 @@ pub struct HistoryResult {
     pub turn_start: Option<u64>,
 }
 /// `session.prompts`: the operator messages the branch adopted at or below
-/// `through`, oldest first.
+/// `through`, oldest first, and the chapters its `mark_chapter` calls marked
+/// there, oldest first; a reply with no chapters leaves the field out.
 #[derive(Debug, Serialize)]
 pub struct PromptsResult {
     pub through: u64,
     pub prompts: Vec<Prompt>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub chapters: Vec<ChapterMark>,
+}
+/// A chapter a `mark_chapter` call marked: the call's `step/tool-use`
+/// sequence and creation time, its title and its summary, if any.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChapterMark {
+    pub sequence: u64,
+    pub create_at: u64,
+    pub title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
 }
 /// An adopted operator message: its `input/message` sequence and creation
 /// time, and the start of its text.

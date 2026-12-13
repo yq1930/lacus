@@ -73,6 +73,10 @@ export type UsageModel = { providerId: string; modelId: string; providerName?: s
 
 /** `session.prompts`: an operator message the main line took, by its `input/message` sequence, with the start of its text. */
 export type SessionPrompt = { sequence: number; createAt: number; preview: string }
+/** `session.prompts`: a chapter a `mark_chapter` call marked on the main line, by the call's `step/tool-use` sequence. */
+export type SessionChapter = { sequence: number; createAt: number; title: string; summary?: string }
+/** `session.prompts`: the main line's messages and chapters, each oldest first; a daemon from before chapters lists none. */
+export type SessionPromptList = { prompts: SessionPrompt[]; chapters: SessionChapter[] }
 
 export type ModelUpdateResult = { model: ModelId; outcome: string }
 
