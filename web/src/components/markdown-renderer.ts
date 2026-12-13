@@ -1,13 +1,14 @@
-import type { Component } from "vue"
+import { h, type Component, type FunctionalComponent } from "vue"
 import type { Mermaid } from "mermaid"
 import { CHOICES_LANGUAGE } from "../quick-replies"
 import { TASK_LANGUAGE } from "../task-cards"
 import { WIDGET_LANGUAGE } from "../widgets"
 import ChoicesBlock from "./ChoicesBlock.vue"
+import MarkdownImage from "./MarkdownImage.vue"
 import TaskBlock from "./TaskBlock.vue"
 import WidgetBlock from "./WidgetBlock.vue"
 
-/** The renderer's `custom-id`: a ```widget block draws as the picture it holds (WidgetBlock), a ```task block as a card (TaskBlock), a ```choices block as quick replies (ChoicesBlock). */
+/** The renderer's `custom-id`: a ```widget block draws as the picture it holds (WidgetBlock), a ```task block as a card (TaskBlock), a ```choices block as quick replies (ChoicesBlock), and a Markdown image as MarkdownImage. */
 export const MARKDOWN_COMPONENTS = "lacus"
 
 let loading: Promise<Component> | undefined
@@ -18,12 +19,25 @@ let loading: Promise<Component> | undefined
  * `module => module.default` kept all of it).
  */
 export function loadMarkdownRenderer(): Promise<Component> {
-  return loading ??= import("markstream-vue").then(({ default: renderer, setCustomComponents, setMermaidLoader, setMermaidWorker }) => {
+  return loading ??= import("markstream-vue").then(({ default: renderer, setCustomComponents, setMermaidLoader, setMermaidWorker, CodeBlockNode }) => {
     setMermaidLoader(loadMermaid)
     setMermaidWorker(inlineMermaidParser())
-    setCustomComponents(MARKDOWN_COMPONENTS, { [WIDGET_LANGUAGE]: WidgetBlock, [TASK_LANGUAGE]: TaskBlock, [CHOICES_LANGUAGE]: ChoicesBlock })
+    setCustomComponents(MARKDOWN_COMPONENTS, { [WIDGET_LANGUAGE]: WidgetBlock, [TASK_LANGUAGE]: TaskBlock, [CHOICES_LANGUAGE]: ChoicesBlock, image: imageNode(CodeBlockNode) })
     return renderer
   })
+}
+
+type ImageNodeProps = { node: { type: string } }
+
+/**
+ * A Markdown image draws as MarkdownImage. markstream also looks a code block's
+ * language up among these components, so a ```image block reaches this entry
+ * too: that one stays a code block.
+ */
+function imageNode(codeBlock: Component): FunctionalComponent<ImageNodeProps> {
+  const draw: FunctionalComponent<ImageNodeProps> = (props, { attrs }) => h(props.node.type === "image" ? MarkdownImage as Component : codeBlock, { ...attrs, node: props.node })
+  draw.props = ["node"]
+  return draw
 }
 
 type ParserCall = { id: string, action: string, payload: { code: string, theme: "light" | "dark" } }

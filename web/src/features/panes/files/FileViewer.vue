@@ -53,7 +53,7 @@ const HIGHLIGHT_MAX_CHARS = 256 * 1024
 let job = 0
 let scrolled: number | undefined
 
-provide(LINK_CONTEXT, computed(() => ({ sessionId: props.sessionId, base: props.file.path.slice(0, props.file.path.lastIndexOf("/")) || "/", filePane: true })))
+provide(LINK_CONTEXT, computed(() => ({ sessionId: props.sessionId, base: props.file.path.slice(0, props.file.path.lastIndexOf("/")) || "/", filePane: true, fromFile: true })))
 
 const lines = computed(() => {
   const value = text.value

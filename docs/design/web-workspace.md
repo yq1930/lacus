@@ -1119,6 +1119,17 @@ As Claude Code's desktop marks chapters in a long session, the model marks where
 | Transcript | A `mark_chapter` call is no work item: it ends the work group before it and shows as its chapter, the title on a rule across the transcript (a level 2 heading) and the summary under it; a call the tool refused stays a tool row. The find bar searches titles and summaries, and `/export` writes a rule, the title as a heading and the summary in italics |
 | Rail and contents | The rail joins the listed chapters and the loaded ones with the messages by sequence; a chapter's marker is the rail's major tick, longer and darker than a message's, and its card shows "Chapter", the title and the summary. A click jumps to the chapter, loading the history back to it first. When there are chapters, or messages pinned as chapters, a contents button over the rail lists them oldest first, the one being read marked, and jumps to the one chosen |
 
+### 4.18 Images
+
+As Claude Code's desktop shows the pictures a reply embeds, a Markdown image in a reply draws as the picture: `![Login page at 360 px wide](screenshots/login-360.png)` shows the screenshot the agent took, not its address. Only the Web workspace draws them; the CLI shows the Markdown.
+
+| Surface | Behavior |
+| --- | --- |
+| Model | The `lacus/images` prompt source, registered by the `Widget` Session part beside the guides of §4.13 to §4.16, adds a system entry at order 48 to every Session but a member's: embed an image file with Markdown image syntax and its path, relative to the working directory or absolute, alt text saying what it shows; PNG, JPEG, GIF, WebP and SVG files of the workspace or the output folder up to 10 MB show, any other file goes as a link; a web picture loads only when the user asks, so the model does not rely on one and never puts data in an image's address |
+| File | A path (relative to the Markdown's folder: the working directory for a reply, the file's folder in the file view; absolute, `~/…` or `file:`) is read with `session.files.read`, the file view's read, and shown from the bytes it returns; an SVG file shows from its text. Reads are shared and kept for 30 seconds, so a timeline that remounts rows does not read again. A click opens the file in the file view, ⌘-click shows it in Finder. A file that does not show says why in a chip with the alt text: not found, outside the workspace (on the desktop the chip opens it with the computer's app), not an image, too large, or a failed read. An image inside a link leaves the click to the link |
+| Web | A reply's `http(s)` picture shows as a chip with its alt text and host and loads only on its "Load" button, without a referrer: an address the model writes can carry what a prompt injection wants sent away. A Markdown file's own pictures, in the file view, load as in any Markdown viewer. `data:image/…` addresses show as they are |
+| Streaming | An address still being written shows as a pending chip; the read starts once it is complete |
+
 ## 5. Build and release
 
 A normal Rust build skips the frontend. `npm run build --prefix web` runs `vue-tsc` and builds the web assets for a local checkout. For desktop packaging, [the macOS build script](../../scripts/build-macos-app.mjs) creates one frontend for the app and its Linux backends, including the protocol record described in §2.4.

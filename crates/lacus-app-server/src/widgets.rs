@@ -3,12 +3,14 @@
 //! (`docs/design/web-workspace.md` §4.13), one whose info string is `task` as
 //! a card that starts the suggested task in a new Session (§4.14), and one
 //! whose info string is `choices` as buttons that send a reply to the question
-//! the reply ends with (§4.16). The daemon's part is telling the model about
-//! them: the `lacus/widget`, `lacus/tasks` and `lacus/choices` system prompt
-//! sources of every Session but a member's, whose replies go to another agent
-//! rather than to the user. The same Sessions get `mark_chapter`, whose calls
-//! the workspace draws as chapter dividers and lists in its table of contents
-//! (§4.17); the tool only checks its input, the call itself is the record.
+//! the reply ends with (§4.16); and a Markdown image of a workspace file as
+//! the picture itself (§4.18). The daemon's part is telling the model about
+//! them: the `lacus/widget`, `lacus/tasks`, `lacus/choices` and
+//! `lacus/images` system prompt sources of every Session but a member's,
+//! whose replies go to another agent rather than to the user. The same
+//! Sessions get `mark_chapter`, whose calls the workspace draws as chapter
+//! dividers and lists in its table of contents (§4.17); the tool only checks
+//! its input, the call itself is the record.
 
 use lacus_agent_capabilities::{
     host::{HostError, HostFuture, LoadPrompt, ToolExecutionContext},
@@ -38,6 +40,9 @@ const TASKS_ORDER: i32 = 46;
 const CHOICES_SOURCE: &str = "lacus/choices";
 /// Right after the tasks guide.
 const CHOICES_ORDER: i32 = 47;
+const IMAGES_SOURCE: &str = "lacus/images";
+/// Right after the quick replies guide.
+const IMAGES_ORDER: i32 = 48;
 /// The tool whose calls mark chapters; `session.prompts` lists them by it.
 pub(crate) const CHAPTER_TOOL: &str = "mark_chapter";
 /// Characters a chapter's title keeps; the description asks for under 40.
@@ -71,6 +76,13 @@ When your reply ends with a question that leaves the next step to the user, such
 - Put the question alone on the line before the block, and the block last in the reply. At most one block in a reply.
 - Only for a decision that is the user's to make. Never for a rhetorical question, for one the user answers with free text such as a name or a description, or in a report to another agent.
 - Do not end with a question just to offer buttons: when the next step is clear and yours to take, take it. A question that has to be answered before you can go on with the task belongs to the ask_user tool.";
+
+const IMAGES_GUIDE: &str = "# Images
+
+To show the user an image file, such as a chart you rendered, a screenshot you took or a diagram you saved, embed it in your reply with Markdown image syntax and its path, relative to the working directory or absolute: `![Login page at 360 px wide](screenshots/login-360.png)`. The Lacus workspace draws the picture inside your reply, and a click opens it in the file view. Say in the alt text what the picture shows.
+
+- PNG, JPEG, GIF, WebP and SVG files of the workspace or of the session's output folder show, up to 10 MB; give any other file's path as a link.
+- A picture on the web loads only when the user asks for it: do not rely on one, and never put data in an image's address.";
 
 const CHAPTER_DESCRIPTION: &str = "Mark the start of a new chapter in this session. The Lacus workspace draws a divider with the title in the transcript and lists the chapters in a table of contents, so the user can see the shape of the work and jump between its parts.
 
@@ -152,6 +164,11 @@ impl DynPlugin for WidgetSessionPlugin {
                     ctx,
                     CHOICES_SOURCE,
                     Arc::new(Guide(CHOICES_GUIDE, CHOICES_ORDER)),
+                )?;
+                prompts.register(
+                    ctx,
+                    IMAGES_SOURCE,
+                    Arc::new(Guide(IMAGES_GUIDE, IMAGES_ORDER)),
                 )?;
                 tools.register(
                     ctx,
