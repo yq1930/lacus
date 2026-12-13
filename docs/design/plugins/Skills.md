@@ -465,12 +465,17 @@ trip, and no AgentLoop change. The design is:
   `$skill: name` marker followed in the same message by a `<lacus-skill name="name">` block means
   the Skill is already loaded: follow it, and do not call `skill` for it. A marker without such
   a block is loaded with the tool, as today. Every other rule stays.
-- **Consumers see the block where hook contexts appear.** SessionTitle's title text and Recall
-  read the input's `user` content, so they see the added block after the operator's text,
-  exactly as they see a `UserPromptSubmit` context (Hooks A.6.2). That is accepted.
+- **Consumers see the block where hook contexts appear.** Recall reads the input's `user`
+  content, so it sees the added block after the operator's text, exactly as it sees a
+  `UserPromptSubmit` context (Hooks A.6.2). That is accepted. What names the Session takes the
+  operator's own words instead (`skills::operator_words`): SessionTitle's title text, the
+  catalog's preview and the previews of `session.prompts` leave out the runtime blocks and the
+  `$skill:` references, and an input of nothing but references reads as the Skills' names.
 - **Clients show one line.** A text block of an operator input's `user` content that is not the
   first block and starts with `<lacus-skill name="` is shown as one line naming the loaded Skill,
   never as its text ([clients](../clients.md)). The ACP gateway applies the same rule when it
   replays an input to the editor on `session/load` and on a history read. A prefill for edit or
   fork takes the operator's text only, so resending does not load the Skill twice. Export keeps
-  the raw record.
+  the raw record. The Web workspace shows the message, and the rail's preview of it, without the
+  references to the Skills it loaded, which the lines name; the text a copy or a resend takes
+  keeps them.

@@ -8,6 +8,7 @@
 import type { SessionPrompt } from "./rpc/protocol"
 import type { DisplayRow } from "./features/session/transcript/work"
 import { withoutChoices } from "./quick-replies"
+import { messageWords } from "./skill-references"
 
 export const RAIL_MIN_MARKERS = 2
 const PREVIEW_CHARS = 180
@@ -35,7 +36,7 @@ export function timelineMarkers(display: readonly DisplayRow[]): TimelineMarker[
     if (entry.kind !== "row") return
     const row = entry.row
     if (row.kind === "user") {
-      markers.push({ key: entry.key, sequence: row.sequence, index, prompt: previewText(row.text) })
+      markers.push({ key: entry.key, sequence: row.sequence, index, prompt: previewText(messageWords(row.text, row.skills)) })
       return
     }
     const last = markers.at(-1)

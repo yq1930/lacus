@@ -446,6 +446,51 @@ fn referenced(content: &[ContentBlock]) -> Vec<String> {
     names
 }
 
+/// What an operator message says in the operator's own words, as a Session's
+/// title and previews read it: its text blocks but the runtime ones (a loaded
+/// Skill's), each without its `$skill:` references, trimmed. A message that
+/// says nothing but references reads as the names it references.
+pub fn operator_words(content: &[ContentBlock]) -> String {
+    let mut words = Vec::new();
+    for (index, block) in content.iter().enumerate() {
+        if runtime_block(index, block) {
+            continue;
+        }
+        if let ContentBlock::Text { text } = block {
+            words.push(unreferenced(text));
+        }
+    }
+    let words = words.join("\n");
+    match words.trim() {
+        "" => referenced(content).join(" "),
+        words => words.to_owned(),
+    }
+}
+
+/// `text` without the Skill references `references` reads in it: each
+/// `$skill:`, the spaces after it, the name and the spaces on its line after
+/// that. A `$skill:` with no name after it is no reference and stays.
+fn unreferenced(text: &str) -> String {
+    let mut words = String::with_capacity(text.len());
+    let mut from = 0;
+    while let Some(at) = text[from..].find("$skill:") {
+        let start = from + at;
+        let after = start + "$skill:".len();
+        let rest = text[after..].trim_start();
+        let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        let next = after + (text[after..].len() - rest.len()) + end;
+        if end == 0 {
+            words.push_str(&text[from..next]);
+            from = next;
+            continue;
+        }
+        words.push_str(&text[from..start]);
+        from = next + (text[next..].len() - text[next..].trim_start_matches([' ', '\t']).len());
+    }
+    words.push_str(&text[from..]);
+    words
+}
+
 /// Pushes the Skill names `text` references: `$skill:`, optional spaces, then
 /// the run of non-whitespace characters that follows, matched exactly.
 fn references(text: &str, names: &mut Vec<String>) {

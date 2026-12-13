@@ -6,7 +6,7 @@ use super::{
 use crate::protocol::{Catalog, CatalogResult, SessionInfo, SessionSummary};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use lacus_agent_runtime::{AgentError, Result};
-use lacus_agent_types::{ContentBlock, EventKind, InputBlock, InputMessageData, ModelId};
+use lacus_agent_types::{EventKind, InputBlock, InputMessageData, ModelId};
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 
@@ -150,16 +150,8 @@ pub(super) fn refresh(connection: &Connection, session: &str) -> Result<()> {
         let input: InputMessageData =
             serde_json::from_value(record.event["data"].clone()).map_err(error)?;
         if let Some(user) = input.user {
-            let text = scheduled_run_name(&input.blocks).unwrap_or_else(|| {
-                user.content
-                    .iter()
-                    .filter_map(|block| match block {
-                        ContentBlock::Text { text } => Some(text.as_str()),
-                        _ => None,
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            });
+            let text = scheduled_run_name(&input.blocks)
+                .unwrap_or_else(|| lacus_agent_capabilities::skills::operator_words(&user.content));
             let preview = (!text.is_empty()).then(|| truncate_preview(&text, 120));
             connection
                 .execute(

@@ -5,6 +5,7 @@ import { Check, ChevronDown, Copy, GitBranch, Quote } from "lucide-vue-next"
 import { copyText } from "../../../clipboard"
 import type { ImageBlock } from "../../../rpc/protocol"
 import { useSecretMask } from "../../../secret-mask"
+import { withoutLoadedReferences } from "../../../skill-references"
 import { formatTimelineTimestamp } from "./timeline-time"
 
 /** `reveal`: the find bar's current match falls in the message, which opens past its clipped height. */
@@ -21,6 +22,8 @@ let copiedTimer: ReturnType<typeof setTimeout> | undefined
 
 const sentTime = computed(() => formatTimelineTimestamp(new Date(props.at), locale.value))
 const hasText = computed(() => props.text.trim() !== "")
+/** What the bubble shows: the text without the references of the Skills the message loaded, which the lines under it name. */
+const words = computed(() => withoutLoadedReferences(props.text, props.skills ?? []))
 const sources = computed(() => (props.images ?? []).map((image) => `data:${image.source.mediaType};base64,${image.source.data}`))
 
 onMounted(async () => {
@@ -46,8 +49,8 @@ async function copy(): Promise<void> {
         <img :src="src" :alt="t('message.image')" width="96" height="96" decoding="async" draggable="false">
       </button>
     </div>
-    <div v-if="hasText" class="user-bubble">
-      <div ref="content" class="user-bubble-content" :class="{ 'is-clipped': overflows && !expanded }" data-find>{{ shown(text) }}</div>
+    <div v-if="words.trim() !== ''" class="user-bubble">
+      <div ref="content" class="user-bubble-content" :class="{ 'is-clipped': overflows && !expanded }" data-find>{{ shown(words) }}</div>
       <button v-if="overflows" type="button" class="ui-button user-bubble-expand" data-variant="ghost" data-size="xs" :aria-expanded="expanded" @click="expanded = !expanded">
         <ChevronDown aria-hidden="true" :class="{ 'is-expanded': expanded }" />
         <span>{{ expanded ? t("message.collapse") : t("message.expand") }}</span>

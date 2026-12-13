@@ -123,8 +123,10 @@ message sequence and a short matching excerpt.
 
 `session.prompts {sessionId, branchId}` lists the operator messages a line
 took at or below its head when the call began, oldest first: each one's
-`input/message` sequence, creation time and the start of its text (its first
-text block, whitespace runs joined, at most 200 characters). A message still
+`input/message` sequence, creation time and the start of its text (the
+operator's own words, without a loaded Skill's block and the `$skill:`
+references, as Skills §9 reads them; whitespace runs joined, at most 200
+characters). A message still
 queued or withdrawn is not one. The daemon offers it with a store, as the
 `session.prompts` feature of `hello`. The message rail reads it once a
 Session's history loads, so it lists the messages the history window has not
@@ -354,7 +356,7 @@ prompt commands below, which submit a prompt of their own.
 
 `/compact`, `/usage`, `/fork`, `/rename`, `/goal`, `/effort`, `/diff`, `/status`, `/copy`, `/export` and `/workflow` belong to the main Session composer; a line composer does not list them, because the Session-wide cut and compaction are decided on main. Rename is also offered through the sidebar's Session action menu.
 
-`/init`, `/review` and `/security-review` are prompt commands: each sends its prompt in the composer's language, followed by a line naming the focus when words follow it, as an ordinary message through the composer's own send (`session.submit`; on the new-Session page it is the new Session's first message). They are therefore listed in every composer. `/init` and `/security-review` put the `$skill:` reference of their Skill ahead of a one-line request, so the Skill loads with the message ([Skills](plugins/Skills.md) §9) and the transcript shows the request and the loaded Skill's line; the menu lists these commands in place of the two Skills' own rows. `/review` sends its whole prompt, which the transcript shows. A built-in command's row shows the words it takes after its name; a Skill's row never does.
+`/init`, `/review` and `/security-review` are prompt commands: each sends its prompt in the composer's language, followed by a line naming the focus when words follow it, as an ordinary message through the composer's own send (`session.submit`; on the new-Session page it is the new Session's first message). They are therefore listed in every composer. `/init` and `/security-review` put the `$skill:` reference of their Skill ahead of a one-line request, so the Skill loads with the message ([Skills](plugins/Skills.md) §9) and the transcript shows the request, without the reference, and the loaded Skill's line; the menu lists these commands in place of the two Skills' own rows. `/review` sends its whole prompt, which the transcript shows. A built-in command's row shows the words it takes after its name; a Skill's row never does.
 
 The model menu lists the current provider's first nine models, numbered for the keyboard, then two submenus: the
 reasoning effort, when the catalog declares choices for the current model, and the other providers' models with a

@@ -620,17 +620,12 @@ fn history_error(error: AgentError) -> RpcError {
     }
 }
 
-/// The first text block of an operator message, its whitespace runs joined
-/// into single spaces, cut to `PROMPT_PREVIEW_CHARS`.
+/// An operator message in the operator's own words (without a loaded Skill's
+/// block and the `$skill:` references), its whitespace runs joined into
+/// single spaces, cut to `PROMPT_PREVIEW_CHARS`.
 fn prompt_preview(content: &[lacus_agent_types::ContentBlock]) -> String {
-    let text = content
-        .iter()
-        .find_map(|block| match block {
-            lacus_agent_types::ContentBlock::Text { text } => Some(text.as_str()),
-            _ => None,
-        })
-        .unwrap_or_default();
-    text.split_whitespace()
+    lacus_agent_capabilities::skills::operator_words(content)
+        .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
         .chars()

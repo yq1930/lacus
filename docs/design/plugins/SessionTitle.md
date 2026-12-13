@@ -163,7 +163,7 @@ sequenceDiagram
   Meta-->>SB: title notice
 ```
 
-Generation starts when the input is adopted, not after the turn. Only the text of the first adopted operator input on `main` is sent; a deleted input is never adopted, so it never titles the Session and its text never reaches the auxiliary model.
+Generation starts when the input is adopted, not after the turn. Only the text of the first adopted operator input on `main` is sent, in the operator's own words (`skills::operator_words`): the runtime blocks a turn added, such as a loaded Skill's `<lacus-skill>` block, stay out, and so do the `$skill:` references ([Skills §9](Skills.md)); an input of nothing but references reads as the Skills' names. A deleted input is never adopted, so it never titles the Session and its text never reaches the auxiliary model.
 The main turn never waits for title completion; the title task follows its own budget.
 
 ### 3.2 Manual rename

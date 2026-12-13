@@ -2,12 +2,13 @@ use lacus_agent_capabilities::{
     host::{AuxiliaryModelHost, AuxiliaryRequest},
     methods::{Interruption, MethodDecl, RpcError, SessionMethods, reply},
     session_broadcast::{SessionBroadcast, SessionBroadcastEvent, session_channel},
+    skills::operator_words,
 };
 use lacus_agent_runtime::{
     AgentBuilder, CollaborationRole, Names, PartRegistry, PartScope, SessionConfig,
     SessionIdentity, SessionLifecycle,
 };
-use lacus_agent_types::{AgentEvent, ContentBlock, EventKind, Message, ModelId, Role, UserInput};
+use lacus_agent_types::{AgentEvent, EventKind, Message, ModelId, Role, UserInput};
 use lacus_app_server::{
     auxiliary_model_settings,
     settings::{SettingsScope, SettingsService, SourceDeclaration},
@@ -344,9 +345,8 @@ impl Owner {
             entered = true;
             let document = document?;
             let stored = stored.map_err(|_| ())?;
-            let text = first.content.iter().filter_map(|block| match block {
-                ContentBlock::Text { text, .. } => Some(text.as_str()), _ => None,
-            }).collect::<Vec<_>>().join("\n").chars().take(2000).collect::<String>();
+            // The operator's own words: a loaded Skill's block and the `$skill:` references stay out of the title.
+            let text = operator_words(&first.content).chars().take(2000).collect::<String>();
             if text.trim_matches(space).is_empty() {
                 self.state.lock().unwrap().no_text = true;
                 return Ok("skipped");

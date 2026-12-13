@@ -11,7 +11,7 @@ pub use catalog::{
     CatalogChanged, MemorySkillSettings, SkillsCatalog, SkillsCatalogPlugin, catalog_changes,
 };
 pub use install::selection_path;
-pub use session::{SessionSkills, SkillsBranch, SkillsBranchPlugin, SkillsPlugin};
+pub use session::{SessionSkills, SkillsBranch, SkillsBranchPlugin, SkillsPlugin, operator_words};
 
 use crate::skill_settings::SkillInstallation;
 use lacus_agent_runtime::{AgentBuilder, PartRegistry, PartScope};
