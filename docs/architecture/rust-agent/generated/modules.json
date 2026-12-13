@@ -3040,6 +3040,19 @@
       ]
     },
     {
+      "id": "lacus_app_server::session_history",
+      "crate": "lacus_app_server",
+      "parent": "lacus_app_server",
+      "file": "crates/lacus-app-server/src/session_history.rs",
+      "unexpandedMacros": [
+        "format",
+        "json",
+        "matches",
+        "vec",
+        "write"
+      ]
+    },
+    {
       "id": "lacus_app_server::session_typescript",
       "crate": "lacus_app_server",
       "parent": "lacus_app_server",
@@ -19020,6 +19033,14 @@
     },
     {
       "from": "lacus_app_server",
+      "to": "lacus_app_server::session_history",
+      "references": [
+        "mod session_history",
+        "path session_history::SessionHistoryPlugin::new"
+      ]
+    },
+    {
+      "from": "lacus_app_server",
       "to": "lacus_app_server::session_typescript",
       "references": [
         "mod session_typescript",
@@ -19406,9 +19427,11 @@
         "path SessionOrigin",
         "path crate::protocol::Catalog",
         "path crate::protocol::CatalogResult",
+        "path crate::protocol::PROTOCOL_VERSION",
         "path crate::protocol::SessionInfo",
         "path crate::protocol::SessionSearchHit",
         "path crate::protocol::SessionStats",
+        "path crate::protocol::SessionSummary",
         "use crate::protocol::AgentInfo",
         "use crate::protocol::SessionOrigin"
       ]
@@ -19436,6 +19459,14 @@
       "to": "lacus_app_server::storage::metadata",
       "references": [
         "path crate::storage::TitleFields::default"
+      ]
+    },
+    {
+      "from": "lacus_app_server::agents",
+      "to": "lacus_app_server::storage::search",
+      "references": [
+        "path crate::storage::TranscriptHit",
+        "path crate::storage::TranscriptMessage"
       ]
     },
     {
@@ -27805,6 +27836,121 @@
       ]
     },
     {
+      "from": "lacus_app_server::session_history",
+      "to": "lacus_agent_capabilities::host",
+      "references": [
+        "path HostFuture",
+        "path ToolExecutionContext",
+        "use lacus_agent_capabilities::host::HostFuture",
+        "use lacus_agent_capabilities::host::ToolExecutionContext"
+      ]
+    },
+    {
+      "from": "lacus_app_server::session_history",
+      "to": "lacus_agent_capabilities::tool_registry",
+      "references": [
+        "path ToolContribution",
+        "path ToolHandler",
+        "path ToolRegistry",
+        "use lacus_agent_capabilities::tool_registry::ToolContribution",
+        "use lacus_agent_capabilities::tool_registry::ToolHandler",
+        "use lacus_agent_capabilities::tool_registry::ToolRegistry"
+      ]
+    },
+    {
+      "from": "lacus_app_server::session_history",
+      "to": "lacus_agent_runtime::config",
+      "references": [
+        "path CollaborationRole::Member",
+        "path SessionConfig",
+        "path SessionIdentity",
+        "use lacus_agent_runtime::CollaborationRole",
+        "use lacus_agent_runtime::SessionConfig",
+        "use lacus_agent_runtime::SessionIdentity"
+      ]
+    },
+    {
+      "from": "lacus_app_server::session_history",
+      "to": "lacus_agent_runtime::names",
+      "references": [
+        "path Names",
+        "use lacus_agent_runtime::Names"
+      ]
+    },
+    {
+      "from": "lacus_app_server::session_history",
+      "to": "lacus_agent_runtime::parts",
+      "references": [
+        "path PartRegistry",
+        "path PartRegistry::register",
+        "path PartScope::Session",
+        "use lacus_agent_runtime::PartRegistry",
+        "use lacus_agent_runtime::PartScope"
+      ]
+    },
+    {
+      "from": "lacus_app_server::session_history",
+      "to": "lacus_agent_types",
+      "references": [
+        "path JsonObject",
+        "use lacus_agent_types::JsonObject"
+      ]
+    },
+    {
+      "from": "lacus_app_server::session_history",
+      "to": "lacus_agent_types::tool",
+      "references": [
+        "path ToolCall",
+        "path ToolDefinition",
+        "path ToolResult",
+        "path ToolResult::error",
+        "path ToolResult::text",
+        "path ToolSource::Extension",
+        "use lacus_agent_types::ToolCall",
+        "use lacus_agent_types::ToolDefinition",
+        "use lacus_agent_types::ToolResult",
+        "use lacus_agent_types::ToolSource"
+      ]
+    },
+    {
+      "from": "lacus_app_server::session_history",
+      "to": "lacus_app_server::agents",
+      "references": [
+        "path AgentIndex",
+        "use crate::agents::AgentIndex"
+      ]
+    },
+    {
+      "from": "lacus_app_server::session_history",
+      "to": "lacus_app_server::protocol",
+      "references": [
+        "path Catalog",
+        "path PROTOCOL_VERSION",
+        "path SessionSummary",
+        "use crate::protocol::Catalog",
+        "use crate::protocol::PROTOCOL_VERSION",
+        "use crate::protocol::SessionSummary"
+      ]
+    },
+    {
+      "from": "lacus_app_server::session_history",
+      "to": "lacus_app_server::secret_mask",
+      "references": [
+        "path hide_secrets",
+        "use crate::secret_mask::hide_secrets"
+      ]
+    },
+    {
+      "from": "lacus_app_server::session_history",
+      "to": "lacus_app_server::storage::search",
+      "references": [
+        "path TranscriptHit",
+        "path TranscriptMessage",
+        "use crate::storage::TranscriptHit",
+        "use crate::storage::TranscriptMessage"
+      ]
+    },
+    {
       "from": "lacus_app_server::session_typescript",
       "to": "lacus_agent_capabilities::methods",
       "references": [
@@ -28535,7 +28681,9 @@
       "from": "lacus_app_server::storage",
       "to": "lacus_app_server::storage::search",
       "references": [
-        "mod search"
+        "mod search",
+        "use search::TranscriptHit",
+        "use search::TranscriptMessage"
       ]
     },
     {

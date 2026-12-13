@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, inject, nextTick, onBeforeUnmount, ref, watch, type Component } from "vue"
-import { Brain, Check, ChevronRight, Copy, FilePen, FileText, Globe, Link2, LoaderCircle, MessageCircleQuestion, Search, SquareTerminal, Terminal, Users, Wrench } from "lucide-vue-next"
+import { Brain, Check, ChevronRight, Copy, FilePen, FileText, Globe, History, Link2, LoaderCircle, MessageCircleQuestion, Search, SquareTerminal, Terminal, Users, Wrench } from "lucide-vue-next"
 import { useI18n } from "vue-i18n"
 import { copyText } from "../../../clipboard"
 import ChatMarkdown from "../../../components/ChatMarkdown.vue"
@@ -35,7 +35,7 @@ const label = computed(() => {
 
 const ICONS: Record<ToolCategory, Component> = {
   read: FileText, edit: FilePen, command: SquareTerminal, search: Search, web_search: Globe, web_fetch: Link2,
-  terminal: Terminal, delegate: Users, question: MessageCircleQuestion, unknown: Wrench,
+  terminal: Terminal, history: History, delegate: Users, question: MessageCircleQuestion, unknown: Wrench,
 }
 const icon = computed(() => props.item.kind === "thinking" ? Brain : ICONS[props.item.category])
 const running = computed(() => props.item.kind === "thinking" ? props.item.running : props.item.status === "running")

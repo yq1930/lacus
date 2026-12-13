@@ -17,6 +17,7 @@ pub use lacus_agent_capabilities::file_access::WorktreeDirectory;
 #[cfg(feature = "testing")]
 pub use metadata::testing;
 pub use metadata::{MetadataError, SessionMetadata, Title, TitleFields, TitleSource};
+pub(crate) use search::{TranscriptHit, TranscriptMessage};
 pub use sqlite::{
     FORMAT as STORE_FORMAT, SqliteStorage, SqliteStoragePlugin, Vacuumed, vacuum_store,
 };

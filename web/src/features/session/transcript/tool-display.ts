@@ -19,6 +19,18 @@ const NAME_LABELS: Record<string, TranslationKey> = {
   glob: "tool.glob",
 }
 
+/** The `sessions` tool's actions, which look through the operator's other Sessions. */
+const SESSIONS_LABELS: Record<string, TranslationKey> = {
+  list: "tool.sessionsList",
+  search: "tool.sessionsSearch",
+  read: "tool.sessionsRead",
+}
+
+/** Whether a label is one of the `sessions` tool's. */
+export function isSessionsLabel(labelKey: TranslationKey): boolean {
+  return Object.values(SESSIONS_LABELS).includes(labelKey)
+}
+
 function normalize(toolName: string): string {
   const raw = toolName.trim().toLowerCase()
   return raw.split(/(?:__|[./\s:-])+/).filter(Boolean).at(-1) ?? raw
@@ -47,6 +59,7 @@ export function resolveToolDisplay(toolName: string, input: Record<string, unkno
   if (name === "browser") return { renderer: "web", labelKey: "tool.browser" }
   if (name === "computer") return { renderer: "generic", labelKey: "tool.computer" }
   if (name === "terminal") return { renderer: "generic", labelKey: input.action === "list" ? "tool.terminalList" : "tool.terminalRead" }
+  if (name === "sessions") return { renderer: "generic", labelKey: SESSIONS_LABELS[String(input.action)] ?? "tool.sessionsList" }
   return { renderer: "generic", labelKey: "prompt.useTool" }
 }
 

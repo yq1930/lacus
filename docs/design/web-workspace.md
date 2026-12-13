@@ -118,8 +118,11 @@ Compatibility: the bare `/ws` keeps today's rules (`hello` and `daemon.ping` onl
 The authenticated Web entry exposes `session.search` on the native Session
 store. It searches adopted user messages and settled assistant text from the
 main lines of visible, unarchived Sessions. The daemon derives an in-memory
-full-text index from committed events. Each hit carries the Session ID,
-message sequence and a short matching excerpt.
+full-text index from committed events; a user message is the operator's
+own text, without the runtime blocks after its first (a loaded Skill's
+block). Each hit carries the Session ID, message sequence and a short
+matching excerpt. The model's `sessions` tool searches through the same
+index (§4.20).
 
 `session.prompts {sessionId, branchId}` lists the operator messages a line
 took at or below its head when the call began, oldest first, with the
@@ -1152,6 +1155,18 @@ As Claude Code's desktop lists what a review found and fixes the findings on req
 | Cards | markstream hands each ```findings block to `FindingsBlock`. A block holding a JSON array of 1 to 60 objects with a title (or `{"findings": [...]}`) shows as one card listing them; a field a finding cannot use is left out, the severity's common synonyms are read as one of the four, and a location written in the file field (`src/a.ts:42`, `src/a.ts#L42`) is split into file and line. Each finding shows its severity badge (critical filled, high in the danger colour, medium in the warning colour), "Needs a check" when unsure, its title, its location as a link to the line (the reply's link handling opens it in the file view, §4.6), and its failure and fix. Any other block shows as code; while the block streams, a line says the findings are being written |
 | Fixing | On the Session's latest reply, when the transcript gives it the send function of quick replies (§4.16), each finding has a box, ticked at first unless it is unsure, and the header a box for all of them; the button sends one message asking to fix the ticked findings, each on its line with its severity and location, saying the rest are to be left when not all are ticked. On every other reply the cards show without boxes or button |
 | Text | Copy, the message menu's copy, `/copy`, `/export` and the rail's preview write the block out as a numbered list in the interface's language: severity, title and location on the first line, the failure and the fix under it (`replyWords`); a block shown as code stays |
+
+### 4.20 Past sessions
+
+As Claude Code's desktop searches its session transcripts, the model looks through the operator's other Sessions on this computer with a read-only `sessions` tool: what was asked and answered in an earlier Session, the fix another one made, the history of a decision. The `SessionHistory` process row, which loads after `Agents`, registers a Session part, `SessionHistoryTool`, that gives the tool to every Session but a member's (a member's work is its leader's task) when the index stores Sessions natively. Its risk is `read_filesystem`, so every preset admits it.
+
+| Action | Input → result |
+| --- | --- |
+| `list` | `{query?, folder?, limit?}` → up to `limit` Sessions (20 by default, at most 50) that have messages, the most recently active first: each one's title, id, folder, how long ago it was active and the start of its first message. The calling Session, members and archived Sessions are left out; `query` keeps the Sessions whose id, title, folder, first message or model contains it (the catalog's filter), and `folder` the ones in that folder or below it. It looks through the 500 Sessions active last |
+| `search` | `{query, folder?}` → the messages that contain `query` (at most 128 characters), best first, grouped by Session: each match's number, whether the user or the assistant wrote it, and its text around the words; ten Sessions and three matches of each at most, with a count of the rest. It searches what `session.search` searches (§2.6), the adopted user messages and settled reply text of the main lines of unarchived top-level Sessions, through the same index; the calling Session and Sessions outside `folder` are left out of the matches, not out of the index |
+| `read` | `{session, around? \| before? \| after?, limit?}` → one Session's conversation from the store: its record (title, folder, when it started and was last active, archived or not), then `limit` messages (20 by default, at most 50) in the order the model saw them, each with its number and writer, a user message with how long ago it was sent. Without a number it returns the last messages; `around` a match's number centers on that message, `before` and `after` page back and forward. A message shows its first 4,000 characters and a read 40,000 bytes at most, keeping the messages nearest what it asked for; notes say how many messages come before and after and the number to page with. Tool calls and their results are left out. It also reads an archived Session, a member's, or the calling one; one the store does not list (deleted, closed or internal) is unknown |
+
+Numbers are the messages' sequences on their Session's main line, as `session.search` hits carry them. Secrets in titles, folders, previews, matches and messages are hidden as in text sent off this computer (`secret_mask::hide_secrets`). The Web workspace shows a call as "Search past sessions", "Read a past session" or "List past sessions" with the query beside it, and a work group counts the calls as looking through past sessions.
 
 ## 5. Build and release
 

@@ -9,10 +9,10 @@
 import type { ReviewMark, TimelineRow } from "../../../projection"
 import type { ToolResult } from "../../../rpc/protocol"
 import type { TranscriptView } from "../../../stores/preferences"
-import { diffLines, resolveToolDisplay } from "./tool-display"
+import { diffLines, isSessionsLabel, resolveToolDisplay } from "./tool-display"
 
 /** What a work group's summary counts a tool call as. */
-export type ToolCategory = "read" | "edit" | "command" | "search" | "web_search" | "web_fetch" | "terminal" | "delegate" | "question" | "unknown"
+export type ToolCategory = "read" | "edit" | "command" | "search" | "web_search" | "web_fetch" | "terminal" | "history" | "delegate" | "question" | "unknown"
 
 export type WorkItem =
   /** `startedAt` is when the request began; `durationMs` is how long the written thought took from it. */
@@ -194,7 +194,8 @@ function toolCategory(name: string, input: Record<string, unknown>): ToolCategor
     case "file": return labelKey === "tool.read" ? "read" : "edit"
     case "web": return labelKey === "tool.webSearch" ? "web_search" : "web_fetch"
     case "question": return "question"
-    case "generic": return labelKey === "tool.terminalRead" || labelKey === "tool.terminalList" ? "terminal" : "unknown"
+    case "generic": return labelKey === "tool.terminalRead" || labelKey === "tool.terminalList" ? "terminal"
+      : isSessionsLabel(labelKey) ? "history" : "unknown"
   }
 }
 
@@ -211,7 +212,7 @@ function toolPrimary(category: ToolCategory, input: Record<string, unknown>): st
     return named === "" || TERMINAL_ID.test(named) ? undefined : clip(named)
   }
   const keys = category === "command" ? ["command"]
-    : category === "web_search" ? ["query"]
+    : category === "web_search" || category === "history" ? ["query"]
       : category === "web_fetch" ? ["url", "target", "selector", "action"]
         : category === "search" ? ["pattern", "path"]
           : category === "delegate" ? ["prompt", "content", "action"]

@@ -922,12 +922,30 @@ impl AgentIndex {
             .await
     }
 
+    /// Whether the index keeps its Sessions in the native store, which
+    /// catalogs, searches and stored transcripts read.
+    pub(crate) fn stores_sessions(&self) -> bool {
+        self.session_store.is_some()
+    }
+
     pub(crate) async fn search_sessions(
         &self,
         query: &str,
         version: u32,
         cancel: CancellationToken,
     ) -> lacus_agent_runtime::Result<Vec<crate::protocol::SessionSearchHit>> {
+        let (store, visible) = self.search_scope(version, cancel.clone()).await?;
+        store.search_transcripts(visible, query, 30, cancel).await
+    }
+
+    /// The Sessions a transcript search covers, as the store lists them:
+    /// top-level and not archived. The search index keeps only these.
+    async fn search_scope(
+        &self,
+        version: u32,
+        cancel: CancellationToken,
+    ) -> lacus_agent_runtime::Result<(&Arc<SessionStore>, Vec<crate::protocol::SessionSummary>)>
+    {
         let store = self.session_store.as_ref().ok_or_else(|| {
             AgentError::InvalidInput("Session search needs native storage".into())
         })?;
@@ -943,7 +961,7 @@ impl AgentIndex {
                 version,
                 hosts,
                 closed.into_iter().collect(),
-                cancel.clone(),
+                cancel,
             )
             .await?;
         let visible = page
@@ -951,7 +969,76 @@ impl AgentIndex {
             .into_iter()
             .filter(|summary| summary.session.parent_session_id.is_none())
             .collect();
-        store.search_transcripts(visible, query, 30, cancel).await
+        Ok((store, visible))
+    }
+
+    /// Up to `limit` messages matching `query` over the Sessions
+    /// [`Self::search_sessions`] covers, best first, with those Sessions'
+    /// records: the `sessions` tool's search.
+    pub(crate) async fn search_history(
+        &self,
+        query: &str,
+        limit: usize,
+        cancel: CancellationToken,
+    ) -> lacus_agent_runtime::Result<(
+        Vec<crate::protocol::SessionSummary>,
+        Vec<crate::storage::TranscriptHit>,
+    )> {
+        let (store, visible) = self
+            .search_scope(crate::protocol::PROTOCOL_VERSION, cancel.clone())
+            .await?;
+        let hits = store
+            .search_transcript_hits(&visible, query, limit, cancel)
+            .await?;
+        Ok((visible, hits))
+    }
+
+    /// Session `id`'s record and stored conversation, the `sessions` tool's
+    /// read: `None` when the store lists no such Session this index hosts,
+    /// as for one deleted, closed or internal.
+    pub(crate) async fn stored_transcript(
+        &self,
+        id: &str,
+        cancel: CancellationToken,
+    ) -> lacus_agent_runtime::Result<
+        Option<(
+            crate::protocol::SessionSummary,
+            Vec<crate::storage::TranscriptMessage>,
+        )>,
+    > {
+        let store = self.session_store.as_ref().ok_or_else(|| {
+            AgentError::InvalidInput("Reading a Session needs native storage".into())
+        })?;
+        let (hosts, closed) = self.catalog_scope();
+        let page = store
+            .catalog(
+                crate::protocol::Catalog {
+                    query: Some(id.to_owned()),
+                    with_acp_sessions: true,
+                    ..Default::default()
+                },
+                None,
+                crate::protocol::PROTOCOL_VERSION,
+                hosts,
+                closed.into_iter().collect(),
+                cancel.clone(),
+            )
+            .await?;
+        let Some(summary) = page
+            .sessions
+            .into_iter()
+            .find(|summary| summary.session.session_id.eq_ignore_ascii_case(id))
+        else {
+            return Ok(None);
+        };
+        let messages = store
+            .transcript(
+                &summary.session.session_id,
+                summary.session.sequence,
+                cancel,
+            )
+            .await?;
+        Ok(Some((summary, messages)))
     }
 
     pub(crate) async fn session_stats(

@@ -50,6 +50,7 @@ pub mod runtime_manager;
 mod scratch;
 pub mod secret_mask;
 pub mod session_grants;
+mod session_history;
 pub mod session_typescript;
 pub mod settings;
 pub mod settings_methods;
@@ -1065,6 +1066,9 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
             },
         )?);
     }
+    rows.push(register_part(&mut builtins, builder.catalog(), |names| {
+        Ok(Box::new(session_history::SessionHistoryPlugin::new(names)?))
+    })?);
     rows.push(register_part(&mut builtins, builder.catalog(), |_| {
         Ok(Box::new(ui_leaf::UiHostPlugin))
     })?);
