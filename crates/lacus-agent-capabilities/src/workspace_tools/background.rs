@@ -75,6 +75,28 @@ struct State {
     closing: bool,
     closed: bool,
     tasks: HashMap<String, Task>,
+    /// The captures of the commands calls still wait on, by call id.
+    calls: HashMap<String, Arc<Output>>,
+}
+
+/// A command's call waits on it: its capture stays readable by call id.
+pub(super) struct Foreground {
+    exec: Arc<BackgroundExec>,
+    call_id: String,
+    output: Arc<Output>,
+}
+
+impl Drop for Foreground {
+    fn drop(&mut self) {
+        let mut state = self.exec.state.lock().unwrap();
+        if state
+            .calls
+            .get(&self.call_id)
+            .is_some_and(|output| Arc::ptr_eq(output, &self.output))
+        {
+            state.calls.remove(&self.call_id);
+        }
+    }
 }
 
 pub struct BackgroundExec {
@@ -206,6 +228,37 @@ impl BackgroundExec {
                 .tasks
                 .get(task_id)
                 .and_then(|task| task.output.clone())
+                .ok_or(TaskError::Unknown)?
+        };
+        Ok(output.preview().await)
+    }
+
+    /// Lists the capture of a command its call waits on, for [`Self::call_output`],
+    /// until the returned guard drops.
+    pub(super) fn foreground(self: &Arc<Self>, call_id: &str, output: Arc<Output>) -> Foreground {
+        self.state
+            .lock()
+            .unwrap()
+            .calls
+            .insert(call_id.to_owned(), output.clone());
+        Foreground {
+            exec: self.clone(),
+            call_id: call_id.to_owned(),
+            output,
+        }
+    }
+
+    /// Reads the live capture of a command its call still waits on.
+    pub async fn call_output(&self, call_id: &str) -> Result<String, TaskError> {
+        let output = {
+            let state = self.state.lock().unwrap();
+            if state.closed {
+                return Err(TaskError::Closed);
+            }
+            state
+                .calls
+                .get(call_id)
+                .cloned()
                 .ok_or(TaskError::Unknown)?
         };
         Ok(output.preview().await)

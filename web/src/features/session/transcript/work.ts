@@ -20,6 +20,7 @@ export type WorkItem =
   | {
     id: string
     kind: "tool"
+    callId: string
     name: string
     category: ToolCategory
     /** The collapsed row's inline summary: command, pattern, URL or file name. */
@@ -87,6 +88,7 @@ export function groupRows(rows: readonly TimelineRow[], view: TranscriptView = "
       work.push({
         id: row.key,
         kind: "tool",
+        callId: row.callId,
         name: row.name,
         category,
         ...(primary === undefined ? {} : { primary }),

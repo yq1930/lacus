@@ -8,8 +8,8 @@ Owner: [workspace_tools/mod.rs](../../../../crates/lacus-agent-capabilities/src/
 [files.rs](../../../../crates/lacus-agent-capabilities/src/workspace_tools/files.rs),
 [exec.rs](../../../../crates/lacus-agent-capabilities/src/workspace_tools/exec.rs).
 Provides ToolHost for read, write, edit, glob, grep, present, exec and exec_stop, and registers the
-leaf namespace `session.exec.output` with `sessionMethods` for the active
-command's bounded tail preview. It also registers the namespace `session.files`
+leaf namespace `session.exec.output` with `sessionMethods` for the bounded tail
+preview of a detached command, or of one its `exec` call still waits on. It also registers the namespace `session.files`
 with `sessionMethods`: `session.files.search` returns the files of the Session's
 workspace an `@` mention offers, ranked as the TUI picker ranks them
 (`workspace_tools/mentions.rs`); a query that names a path outside the workspace
@@ -584,7 +584,9 @@ a filesystem lock, permission grant or cross-process compare-and-swap.
 
 Owner: [workspace_tools/background.rs](../../../../crates/lacus-agent-capabilities/src/workspace_tools/background.rs).
 Owns commands transferred from foreground execution, their terminal records and
-bounded completion notices on the calling branch.
+bounded completion notices on the calling branch. It also lists, by call id, the
+captures of the commands `exec` calls still wait on, from their start until the
+call ends or hands the command over, for `session.exec.output`.
 
 ### Dependencies
 

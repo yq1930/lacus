@@ -13,7 +13,7 @@ export type QaPair = { question: string; answer: string }
 export type ToolPanel = { sections: PanelSection[]; diff: DiffLine[]; written: string; qa: QaPair[] }
 
 // Panels scroll at 240px; the cap only keeps a huge result from flooding the DOM.
-const MAX_PANEL_CHARS = 20_000
+export const MAX_PANEL_CHARS = 20_000
 
 function clip(text: string): string {
   return text.length <= MAX_PANEL_CHARS ? text : `${text.slice(0, MAX_PANEL_CHARS)}…`

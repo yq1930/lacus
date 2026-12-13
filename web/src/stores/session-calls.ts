@@ -69,6 +69,11 @@ export function sessionCalls(deps: {
     return client().call("session.exec.output", { sessionId, branchId, taskId }, readExecOutput)
   }
 
+  /** The output so far of a command its call still waits on. */
+  function callOutput(sessionId: string, branchId: string, callId: string): Promise<string> {
+    return client().call("session.exec.output", { sessionId, branchId, callId }, readExecOutput)
+  }
+
   async function stopTask(sessionId: string, branchId: string, taskId: string): Promise<void> {
     await client().call("session.exec.stop", { sessionId, branchId, taskId }, readAck)
   }
@@ -307,5 +312,5 @@ export function sessionCalls(deps: {
     adoptModel(sessionId, result.model)
   }
 
-  return { submit, retry, stop, createLine, endLine, memberApproval, respond, allowAlways, allowForSession, answerQuestion, setPlanning, reviewPlan, sessionMethods, requestSuggestion, respondSuggestion, compact, askAside, writeGoal, writeLoop, usage, usageReport, fork, prompts, searchFiles, readFile, turnChanges, rewindTurn, withdrawInput, editQueuedInput, autoReviews, sessionPermission, setPermission, setEffort, setAutoCompact, setModel, taskOutput, stopTask }
+  return { submit, retry, stop, createLine, endLine, memberApproval, respond, allowAlways, allowForSession, answerQuestion, setPlanning, reviewPlan, sessionMethods, requestSuggestion, respondSuggestion, compact, askAside, writeGoal, writeLoop, usage, usageReport, fork, prompts, searchFiles, readFile, turnChanges, rewindTurn, withdrawInput, editQueuedInput, autoReviews, sessionPermission, setPermission, setEffort, setAutoCompact, setModel, taskOutput, callOutput, stopTask }
 }

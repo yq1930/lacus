@@ -171,6 +171,7 @@ function noModel(): void {
         :empty="t('lines.empty')"
         variant="panel"
         :session-id="sessionId"
+        :branch-id="branchId"
         @changes="changesDialog?.open($event)"
         @branch="branchHere"
         @open-line="openLine"

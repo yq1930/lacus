@@ -49,10 +49,13 @@ name:
 }
 ```
 
-Request: `{sessionId: string, branchId: string, taskId: string}`. All fields are
-required and non-empty; unknown fields are rejected at the method boundary.
-The native params DTO declares all three fields, including `sessionId` used by
-Rpc routing, with `rename_all = "camelCase"` and `deny_unknown_fields`.
+Request: `{sessionId: string, branchId: string, taskId: string}`, or
+`{sessionId: string, branchId: string, callId: string}` for a command its `exec`
+call still waits on in the foreground, before it ends or moves to the background.
+Exactly one of `taskId` and `callId` is given, and every field given is
+non-empty; unknown fields are rejected at the method boundary. The native params
+DTO declares all four fields, including `sessionId` used by Rpc routing, with
+`rename_all = "camelCase"` and `deny_unknown_fields`.
 Reply: `{text: string}`. An empty string means the active command has emitted
 no preview text. It is not a substitute for an unknown task or failed read.
 
@@ -70,13 +73,14 @@ unchanged.
 
 Each call resolves the named branch through WorkspaceTools' existing
 `TreeCommands`, then asks that branch's BackgroundExec for the active task's
-capture. No Session part retains branch business state. A task id from another
+capture, or the waiting call's. No Session part retains branch business state. A task id from another
 branch or Session cannot select an output file.
 
 | Condition | Result |
 | --- | --- |
 | Active task, including no output yet | Current preview in `text` |
 | Task unknown, no longer active, or only present in replay | Existing `exec_task_unknown` application error, with message `No live output is available for this task`; never open a path from the request or historical events |
+| Call unknown, or its command ended or moved to the background | `exec_call_unknown` application error, with message `No live output is available for this call`; a moved command is read by its task id |
 | WorkspaceTools is not installed, such as the shell-only assembly | Existing `unknown_method`; no substitute file read |
 | Branch/provider unavailable or unloading | Existing branch/C1 availability and interruption errors |
 | Malformed request on an available Session | Existing invalid-params error |

@@ -2457,6 +2457,10 @@ async fn run_process(
     if background {
         return hand_off(branch, call, context, request, process, true, &cancel).await;
     }
+    let _live = branch
+        .service::<BackgroundExec>()
+        .ok()
+        .map(|background| background.foreground(&call.id, process.output.clone()));
 
     let handoff = async {
         if tools.member {

@@ -1309,6 +1309,7 @@ const en = {
   "work.pane": "opened a pane once | opened panes {count} times",
   "work.loop": "paced the loop once | paced the loop {count} times",
   "work.imageGone": "Earlier image not kept",
+  "work.liveOutput": "Live output",
   "work.webSearch": "searched the web once | searched the web {count} times",
   "backend.deniedByUser": "You denied this call",
   "backend.leaderRejected": "The main session rejected this call",

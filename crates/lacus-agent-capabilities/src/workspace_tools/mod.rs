@@ -569,31 +569,48 @@ impl DynPlugin for WorkspaceToolsPlugin {
                         struct Params {
                             session_id: String,
                             branch_id: String,
-                            task_id: String,
+                            task_id: Option<String>,
+                            call_id: Option<String>,
                         }
                         let Params {
                             session_id,
                             branch_id,
                             task_id,
+                            call_id,
                         } = params(value)?;
-                        if session_id.is_empty() || branch_id.is_empty() || task_id.is_empty() {
+                        let (id, by_call) = match (task_id, call_id) {
+                            (Some(id), None) => (id, false),
+                            (None, Some(id)) => (id, true),
+                            _ => {
+                                return Err(RpcError::invalid("Give one of taskId and callId"));
+                            }
+                        };
+                        if session_id.is_empty() || branch_id.is_empty() || id.is_empty() {
                             return Err(RpcError::invalid(
-                                "sessionId, branchId and taskId must not be empty",
+                                "sessionId, branchId and taskId or callId must not be empty",
                             ));
                         }
-                        let text = tree
+                        let commands = tree
                             .get(&branch_id)?
-                            .service::<background::BackgroundExec>()?
-                            .output(&task_id)
-                            .await
-                            .map_err(|error| match error {
-                                background::TaskError::Unknown => RpcError::app(
-                                    -32000,
-                                    "exec_task_unknown",
-                                    "No live output is available for this task",
-                                ),
-                                background::TaskError::Closed => RpcError::reloading(),
-                            })?;
+                            .service::<background::BackgroundExec>()?;
+                        let read = if by_call {
+                            commands.call_output(&id).await
+                        } else {
+                            commands.output(&id).await
+                        };
+                        let text = read.map_err(|error| match error {
+                            background::TaskError::Unknown if by_call => RpcError::app(
+                                -32000,
+                                "exec_call_unknown",
+                                "No live output is available for this call",
+                            ),
+                            background::TaskError::Unknown => RpcError::app(
+                                -32000,
+                                "exec_task_unknown",
+                                "No live output is available for this task",
+                            ),
+                            background::TaskError::Closed => RpcError::reloading(),
+                        })?;
                         Ok(serde_json::json!({"text":text}))
                     })
                 }),

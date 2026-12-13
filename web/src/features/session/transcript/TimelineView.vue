@@ -4,7 +4,7 @@ import { useI18n } from "vue-i18n"
 import { useVirtualizer } from "@tanstack/vue-virtual"
 import { Check, ChevronDown, Copy, FileDiff, GitBranch, GitFork, LoaderCircle, Pin, Play, RotateCcw, Square, Users, Volume2 } from "lucide-vue-next"
 import type { TimelineRow, TranscriptRows } from "../../../projection"
-import type { ModelRetry, RetryCause, SessionChapter, SessionPrompt } from "../../../rpc/protocol"
+import { MAIN_BRANCH, type ModelRetry, type RetryCause, type SessionChapter, type SessionPrompt } from "../../../rpc/protocol"
 import { copyText } from "../../../clipboard"
 import { replyWords } from "../../../reply-words"
 import ImagePreviewDialog from "../../../components/ImagePreviewDialog.vue"
@@ -27,6 +27,7 @@ import { RAIL_MIN_MARKERS, railMarkers, timelineMarkers, type RailMarker } from 
 import { useComposerDrafts } from "../composer/composer-drafts"
 import { readAloudSupported, speak, speakableText, stopSpeaking } from "./read-aloud"
 import { formatElapsedSeconds, formatTimelineTimestamp, formatTurnTime, TIMELINE_NOW } from "./timeline-time"
+import { COMMAND_PLACE } from "./live-output"
 import { usageSummary } from "../composer/usage-format"
 import { purposeText } from "../../panes/lines/line-state"
 import { loopEndedWords } from "../loop-words"
@@ -68,6 +69,8 @@ const props = defineProps<{
   empty?: string
   variant?: "main" | "panel"
   sessionId?: string
+  /** The line the transcript shows, the main line unless given. */
+  branchId?: string
   prompts?: readonly SessionPrompt[]
   chapterMarks?: readonly SessionChapter[]
   loadThrough?: (sequence: number) => Promise<boolean>
@@ -178,6 +181,7 @@ function toggleItem(item: WorkItem): void {
 const runStart = ref<number>()
 const now = ref(Date.now())
 provide(TIMELINE_NOW, now)
+provide(COMMAND_PLACE, computed(() => props.sessionId === undefined ? undefined : { sessionId: props.sessionId, branchId: props.branchId ?? MAIN_BRANCH }))
 let ticker: ReturnType<typeof setInterval> | undefined
 watch(() => props.running, (running) => {
   clearInterval(ticker)

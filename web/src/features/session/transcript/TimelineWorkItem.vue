@@ -8,19 +8,23 @@ import DiffLines from "../../../components/DiffLines.vue"
 import { useSecretMask } from "../../../secret-mask"
 import { toolImage } from "../../../tool-images"
 import { resolveToolDisplay, type DiffLine } from "./tool-display"
-import { inputString as toolInput, toolPanel, type PanelSection } from "./tool-panel"
+import { inputString as toolInput, MAX_PANEL_CHARS, toolPanel, type PanelSection } from "./tool-panel"
 import { formatElapsedSeconds, TIMELINE_NOW } from "./timeline-time"
 import { editStats, thoughtLine, thoughtTail, type ToolCategory, type WorkItem } from "./work"
+import { COMMAND_PLACE, outputTail, useLiveOutput } from "./live-output"
 import { localizeBackendText } from "../backend-text"
 
 /**
  * One step of a turn's work: an icon for its kind, then what it did. A tool call names
  * its action and target and opens on its input and output; a finished thought shows the
  * first thing it says and opens in full; a thought under way shows the lines it has just
- * written under its row. `live` is the step a folded group shows while it runs: a thought
- * as those lines alone, a tool call as a row that does not open.
+ * written under its row, and a command under way the last lines of its output. `live` is
+ * the step a folded group shows while it runs: a thought as those lines alone, a tool call
+ * as a row that does not open.
  */
 const props = withDefaults(defineProps<{ item: WorkItem; expanded: boolean; live?: boolean }>(), { live: false })
+/** The lines of its output a command under way shows under its row. */
+const COMMAND_TAIL_LINES = 3
 const emit = defineEmits<{ toggle: []; openImage: [src: string] }>()
 const { t, locale } = useI18n()
 const now = inject(TIMELINE_NOW, undefined)
@@ -74,12 +78,38 @@ function inputString(key: string): string | undefined {
   return tool.value === undefined ? undefined : toolInput(tool.value, key)
 }
 
+/** A command its call waits on: its output so far, the last lines folded and all of it open. */
+const liveCall = computed(() => tool.value?.name === "exec" && tool.value.status === "running" ? tool.value.callId : undefined)
+const liveOutput = useLiveOutput(inject(COMMAND_PLACE, undefined), liveCall)
+const liveText = computed(() => liveCall.value === undefined ? "" : liveOutput.value.replace(/\s+$/, "").slice(-MAX_PANEL_CHARS))
+const commandTail = computed(() => liveText.value !== "" && (props.live || !props.expanded) ? outputTail(shown.value(liveText.value), COMMAND_TAIL_LINES) : [])
+
 const isError = computed(() => tool.value?.status === "error")
 const images = computed(() => props.live ? [] : (tool.value?.result?.images ?? []).map((key) => ({ key, url: toolImage(key) })))
 const reviewReason = computed(() => tool.value?.review === undefined ? "" : localizeBackendText(t, tool.value.review.reason))
 /** The opened call's code panel: its sections and the diff, written file and answers they draw. */
 const panel = computed(() => tool.value === undefined ? undefined : toolPanel(tool.value, t))
-const sections = computed<PanelSection[]>(() => panel.value?.sections ?? [])
+const sections = computed<PanelSection[]>(() => {
+  const own = panel.value?.sections ?? []
+  return liveText.value === "" ? own : [...own, { id: "live", label: t("work.liveOutput"), copy: liveText.value, body: "pre" }]
+})
+const panelBox = ref<HTMLElement | null>(null)
+/** An opened panel shows the end of the live output and follows it, until the reader scrolls up from the end. */
+let following = true
+async function follow(): Promise<void> {
+  await nextTick()
+  const box = panelBox.value
+  if (box !== null && following && liveText.value !== "") box.scrollTop = box.scrollHeight
+}
+function panelScrolled(): void {
+  const box = panelBox.value
+  if (box !== null) following = box.scrollHeight - box.scrollTop - box.clientHeight <= 24
+}
+watch(panelBox, () => {
+  following = true
+  void follow()
+})
+watch(liveText, () => void follow())
 const qa = computed(() => panel.value?.qa ?? [])
 const written = computed(() => panel.value?.written ?? "")
 /** The diff as shown: masking keeps the line breaks, so each line keeps its sign and number. */
@@ -132,6 +162,7 @@ async function copy(section: PanelSection): Promise<void> {
       <ChevronRight v-if="!live && hasDetails" :size="14" class="timeline-work-chevron" :class="{ 'is-expanded': expanded }" aria-hidden="true" />
     </button>
     <p v-if="tail" ref="tailBox" class="timeline-thought-tail" :class="{ 'is-clipped': tailClipped, 'is-live': live }" aria-hidden="true"><span ref="tailText">{{ tail }}</span></p>
+    <div v-if="commandTail.length" class="timeline-command-tail" aria-hidden="true"><span v-for="(line, index) in commandTail" :key="index">{{ line || " " }}</span></div>
     <p v-if="tool?.review && !live" class="timeline-work-review" :title="reviewReason">{{ t(tool.review.blocked ? "work.autoBlocked" : "work.autoApproved", { reason: reviewReason }) }}</p>
     <div v-if="images.length" class="timeline-work-images">
       <template v-for="image in images" :key="image.key">
@@ -144,7 +175,7 @@ async function copy(section: PanelSection): Promise<void> {
 
     <div v-if="!live && expanded && hasDetails" class="timeline-work-item-details">
       <div v-if="item.kind === 'thinking'" class="timeline-thinking-quote" data-find><ChatMarkdown :content="thinkingText" :final="!item.running" :message-id="item.id" /></div>
-      <div v-else class="tool-panel">
+      <div v-else ref="panelBox" class="tool-panel" @scroll.passive="panelScrolled">
         <template v-for="section in sections" :key="section.id">
           <div class="tool-panel-label">
             <span :title="section.label">{{ section.label }}</span>

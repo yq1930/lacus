@@ -1311,6 +1311,7 @@ const zhCN: Messages = {
   "work.pane": "打开面板 {count} 次",
   "work.loop": "安排循环 {count} 次",
   "work.imageGone": "较早的图片未保留",
+  "work.liveOutput": "实时输出",
   "work.webSearch": "网络搜索 {count} 次",
   "backend.deniedByUser": "你拒绝了这次调用",
   "backend.leaderRejected": "主会话拒绝了这次调用",
