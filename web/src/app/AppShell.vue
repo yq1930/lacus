@@ -26,6 +26,7 @@ import { useKeepAwake } from "./keep-awake"
 import { useBackgroundRuns } from "./background-runs"
 import { useInterruptedRuns } from "./interrupted-runs"
 import { useMenuBar } from "./menu-bar"
+import { useQuickEntryShortcut } from "./quick-entry"
 import SessionSwitcher from "./SessionSwitcher.vue"
 import ShortcutsDialog from "./ShortcutsDialog.vue"
 import { matchShortcut, shortcutContext, withKeys, type ShortcutCommand } from "./shortcuts"
@@ -66,6 +67,7 @@ if (!soloWindow) {
   useBackgroundRuns()
   useInterruptedRuns()
   useMenuBar()
+  useQuickEntryShortcut()
   useAutoArchive(() => [sessionId.value, splitId.value])
   useAutoFix()
 }

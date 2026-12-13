@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-quick-entry-close"
+description = "Enables the quick_entry_close command without any pre-configured scope."
+commands.allow = ["quick_entry_close"]
+
+[[permission]]
+identifier = "deny-quick-entry-close"
+description = "Denies the quick_entry_close command without any pre-configured scope."
+commands.deny = ["quick_entry_close"]

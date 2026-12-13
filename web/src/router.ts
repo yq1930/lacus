@@ -40,6 +40,8 @@ export const router = createRouter({
         { path: "diagnostics", name: "settings-diagnostics", component: () => import("./features/settings/DiagnosticsSettings.vue") },
       ],
     },
+    // The desktop app's quick entry window: AppRoot draws the box there instead of the workspace.
+    { path: "/quick", name: "quick", component: { render: () => null } },
     { path: "/:pathMatch(.*)*", name: "not-found", component: NotFoundView },
   ],
 })

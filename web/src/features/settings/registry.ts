@@ -1,10 +1,11 @@
 import type { Component } from "vue"
 import { Activity, Archive, Bell, BookMarked, Box, Brain, Cog, Gitlab, Globe, Monitor, Moon, MousePointerClick, Palette, Plug, Settings2, ShieldCheck, SlidersHorizontal, Sun, UserCircle, Wrench } from "lucide-vue-next"
+import { quickEntryFailed } from "../../app/quick-entry"
 import { canChooseWorkspace as inDesktop } from "../../desktop"
 import type { TranslationKey } from "../../i18n"
 import { useAppearanceStore } from "../../stores/appearance"
 import { useConnectionStore } from "../../stores/connection"
-import { AUTO_COMPACT_WINDOWS, TRANSCRIPT_VIEWS, usePreferencesStore, type TranscriptView } from "../../stores/preferences"
+import { AUTO_COMPACT_WINDOWS, QUICK_ENTRY_DEFAULT, TRANSCRIPT_VIEWS, usePreferencesStore, type TranscriptView } from "../../stores/preferences"
 import { usePromptSuggestionStore } from "../../stores/prompt-suggestion"
 
 /**
@@ -26,7 +27,7 @@ export type SettingsPage = { id: SettingsPageId; group: typeof SETTINGS_GROUPS[n
 export const SETTINGS_PAGES: readonly SettingsPage[] = [
   { id: "account", group: "groupApp", icon: UserCircle, offline: true, keywords: ["sign in sign out plan usage credits", "登录 退出 套餐 用量 额度"] },
   { id: "appearance", group: "groupApp", icon: Palette, offline: true, keywords: ["theme dark light font size language transcript", "主题 深色 浅色 字号 语言 对话视图"] },
-  { id: "general", group: "groupApp", icon: Cog, offline: true, keywords: ["keep awake sleep archive pull request suggestion", "休眠 归档 PR 建议"] },
+  { id: "general", group: "groupApp", icon: Cog, offline: true, keywords: ["keep awake sleep archive pull request suggestion shortcut", "休眠 归档 PR 建议 快捷键"] },
   { id: "notifications", group: "groupApp", icon: Bell, keywords: ["notifications push WeCom Feishu Lark DingTalk webhook bot", "通知 推送 企业微信 飞书 钉钉 群机器人 Webhook"] },
   { id: "agent", group: "groupAgent", icon: Settings2, keywords: ["default model subagent member auxiliary title", "默认模型 子代理 成员 辅助模型 标题"] },
   { id: "providers", group: "groupAgent", icon: Brain, offline: true, keywords: ["model API key endpoint OpenAI Anthropic", "模型 密钥 接口"] },
@@ -56,12 +57,13 @@ type Base = {
 }
 
 /**
- * A preference row: a switch, segmented buttons or a drop-down, read and
- * written through the store that keeps it.
+ * A preference row: a switch, segmented buttons, a drop-down or a recorded
+ * global shortcut, read and written through the store that keeps it.
  */
 export type Setting =
   | Base & { control: "switch"; get: () => boolean; set: (value: boolean) => void }
   | Base & { control: "buttons" | "select"; options: readonly SettingOption[]; get: () => string | number; set: (value: string | number) => void }
+  | Base & { control: "shortcut"; fallback: string; failed: () => boolean; get: () => string; set: (value: string) => void }
 
 const FONT_SIZES = [12, 13, 14, 15, 16, 18] as const
 
@@ -114,6 +116,16 @@ export const SETTINGS: readonly Setting[] = [
     available: () => inDesktop,
     get: () => usePreferencesStore().menuBar,
     set: (value) => { usePreferencesStore().menuBar = value },
+  },
+  {
+    id: "quick-entry", page: "general", control: "shortcut", label: ["Quick task shortcut", "快速派活快捷键"],
+    description: ["Press it in any app to bring up a small box; a task typed there starts in a new session in the folder you worked in last, without leaving the app you are in.", "在任何应用里按下它会弹出一个小输入框；在里面写的任务直接在新会话里开始，默认用最近的文件夹，不用离开当前应用。"],
+    keywords: ["global shortcut hotkey quick entry launcher spotlight task", "全局快捷键 热键 快速输入 派活 任务"],
+    available: () => inDesktop,
+    fallback: QUICK_ENTRY_DEFAULT,
+    failed: () => quickEntryFailed.value,
+    get: () => usePreferencesStore().quickEntry,
+    set: (value) => { usePreferencesStore().quickEntry = value },
   },
   {
     id: "auto-archive", page: "general", control: "switch", label: ["Archive sessions when their pull request or merge request merges or closes", "PR 或合并请求合并、关闭后自动归档"],

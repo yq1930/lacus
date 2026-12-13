@@ -38,6 +38,15 @@ pub(crate) fn in_local_workspace(app: &AppHandle, window: &WebviewWindow) -> Res
     Ok(window::shows_workspace(window.label()) && app.state::<Arc<Desktop>>().service.in_workspace(&url))
 }
 
+/// Whether `id` has the shape of a Session id, fit for a page path.
+pub(crate) fn is_session_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || character == '-')
+}
+
 #[tauri::command]
 pub fn workspace_boot_failed(app: AppHandle, window: WebviewWindow) -> Result<(), String> {
     if window.label() == window::MAIN && in_local_workspace(&app, &window)? {
@@ -58,12 +67,7 @@ pub fn open_session_window(
     if !in_local_workspace(&app, &window)? {
         return Err("Session windows open only from the local workspace".into());
     }
-    if session_id.is_empty()
-        || session_id.len() > 64
-        || !session_id
-            .chars()
-            .all(|character| character.is_ascii_alphanumeric() || character == '-')
-    {
+    if !is_session_id(&session_id) {
         return Err("Not a Session id".into());
     }
     let mut url = app

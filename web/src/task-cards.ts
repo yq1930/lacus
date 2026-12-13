@@ -7,11 +7,9 @@
  */
 import { shallowReactive } from "vue"
 import { newSessionPreset } from "./features/session/new-session-preset"
-import { MAIN_BRANCH } from "./rpc/protocol"
+import { useStartSession } from "./features/session/start-session"
 import { useChatStore } from "./stores/chat"
-import { useConnectionStore } from "./stores/connection"
 import { useGitStore } from "./stores/git"
-import { usePreferencesStore } from "./stores/preferences"
 import { useSessionsStore } from "./stores/sessions"
 
 /** The fence's info string that makes a code block a suggested task. */
@@ -108,24 +106,21 @@ export function setTaskCard(key: string, state: Omit<TaskCardState, "at"> | unde
 export function useStartTask(): (sourceId: string, task: SuggestedTask) => Promise<string> {
   const sessions = useSessionsStore()
   const chat = useChatStore()
-  const connection = useConnectionStore()
   const git = useGitStore()
-  const preferences = usePreferencesStore()
-  return async (sourceId, task) => {
+  const start = useStartSession()
+  return (sourceId, task) => {
     const source = sessions.byId.get(sourceId)
     const view = chat.views[sourceId]
     const cwd = source === undefined || sessions.isScratch(source.cwd) ? "" : source.cwd
-    const environment = cwd === "" ? cwd : git.linkedMain(cwd) ?? cwd
     const model = view?.model ?? source?.model
-    const sessionId = await sessions.create(cwd, model, view?.reasoningEffort, environment)
-      // A model gone since the Session started: the folder's default instead.
-      .catch(() => sessions.create(cwd, undefined, undefined, environment))
-    await sessions.rename(sessionId, task.title).catch(() => undefined)
-    if (preferences.autoCompactWindow > 0) await chat.setAutoCompact(sessionId, preferences.autoCompactWindow).catch(() => undefined)
-    // Without its mode the Session still runs, in the daemon's default.
-    if (connection.supports("session.permission.get") && connection.supports("session.permission.update")) await chat.setPermission(sessionId, newSessionPreset()).catch(() => undefined)
-    await chat.submit(sessionId, MAIN_BRANCH, task.prompt, { images: [], pastes: [], files: [] })
-    void sessions.refresh()
-    return sessionId
+    return start({
+      cwd,
+      environment: cwd === "" ? cwd : git.linkedMain(cwd) ?? cwd,
+      ...(model === undefined ? {} : { model }),
+      ...(view?.reasoningEffort === undefined ? {} : { effort: view.reasoningEffort }),
+      preset: newSessionPreset(),
+      title: task.title,
+      text: task.prompt,
+    })
   }
 }

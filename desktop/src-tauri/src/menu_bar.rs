@@ -4,7 +4,11 @@
 //! Session even with every window closed. The main window reports them, and
 //! whether the user wants the item at all (General settings).
 
-use crate::{Desktop, commands::in_local_workspace, quit, window};
+use crate::{
+    Desktop,
+    commands::{in_local_workspace, is_session_id},
+    quick, quit, window,
+};
 use std::sync::{Arc, Mutex};
 use tauri::{
     AppHandle, Manager, WebviewWindow, Wry,
@@ -16,6 +20,7 @@ use tauri::{
 const ID: &str = "lacus";
 const OPEN: &str = "menu-bar-open";
 const NEW_SESSION: &str = "menu-bar-new-session";
+const QUICK_ENTRY: &str = "menu-bar-quick-entry";
 const ALL_SESSIONS: &str = "menu-bar-all-sessions";
 const QUIT: &str = "menu-bar-quit";
 /// The prefix of a Session's item; the Session id follows.
@@ -144,14 +149,7 @@ pub fn menu_bar_status(
 fn entries(reported: Vec<Reported>) -> Vec<Entry> {
     reported
         .into_iter()
-        .filter(|entry| {
-            !entry.id.is_empty()
-                && entry.id.len() <= 64
-                && entry
-                    .id
-                    .chars()
-                    .all(|character| character.is_ascii_alphanumeric() || character == '-')
-        })
+        .filter(|entry| is_session_id(&entry.id))
         .take(REPORTED)
         .map(|entry| {
             let waits_for = match entry.waits_for.as_deref() {
@@ -186,6 +184,21 @@ fn title(text: &str) -> String {
         shown.push_str("未命名会话");
     }
     shown.replace('&', "&&")
+}
+
+/// Draws the menu again with what it last showed, as when the quick entry
+/// shortcut it names changes.
+pub fn refresh(app: &AppHandle) {
+    let shown = app
+        .state::<Arc<Desktop>>()
+        .menu_bar
+        .shown
+        .lock()
+        .unwrap()
+        .clone();
+    if let Some(status) = shown {
+        let _ = show(app, &status);
+    }
 }
 
 fn show(app: &AppHandle, status: &Status) -> tauri::Result<()> {
@@ -250,6 +263,11 @@ fn menu(app: &AppHandle, status: &Status) -> tauri::Result<Menu<Wry>> {
         menu.append(&item(ALL_SESSIONS, "全部会话…")?)?;
     }
     menu.append(&PredefinedMenuItem::separator(app)?)?;
+    // The shortcut shows beside the item, so the menu teaches it.
+    let shortcut = app.state::<Arc<Desktop>>().quick.accelerator();
+    let quick_entry = MenuItem::with_id(app, QUICK_ENTRY, "快速派活…", true, shortcut.as_deref())
+        .or_else(|_| item(QUICK_ENTRY, "快速派活…"))?;
+    menu.append(&quick_entry)?;
     menu.append(&item(NEW_SESSION, "新建会话")?)?;
     menu.append(&item(OPEN, "打开 Lacus")?)?;
     menu.append(&PredefinedMenuItem::separator(app)?)?;
@@ -290,6 +308,7 @@ pub fn handle(app: &AppHandle, id: &str) {
     match id {
         OPEN => window::show(app),
         NEW_SESSION => window::page_command(app, "newSession"),
+        QUICK_ENTRY => quick::toggle(app),
         ALL_SESSIONS => navigate(app, "/sessions"),
         QUIT => quit::request(app, quit::Stop::Quit),
         _ => {
@@ -302,7 +321,7 @@ pub fn handle(app: &AppHandle, id: &str) {
 
 /// Brings forward the window the Session is open in, or shows it in the
 /// main window.
-fn open_session(app: &AppHandle, session: &str) {
+pub(crate) fn open_session(app: &AppHandle, session: &str) {
     if let Some(own) = app.get_webview_window(&format!("{}{session}", window::SESSION_PREFIX)) {
         let _ = own.unminimize();
         let _ = own.show();

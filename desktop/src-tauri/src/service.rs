@@ -134,6 +134,7 @@ impl Service {
         self.current.store(0, Ordering::Release);
         *self.workspace.lock().unwrap() = None;
         window::close_sessions(app);
+        crate::quick::discard(app);
         if let Some(window) = app.get_webview_window(window::MAIN)
             && let Ok(boot) = Url::parse(window::BOOT_URL)
         {
@@ -302,6 +303,7 @@ impl Service {
                 ))
                 .window(window::MAIN)
                 .window(format!("{}*", window::SESSION_PREFIX))
+                .window(crate::quick::LABEL)
                 .local(false)
                 .remote(format!("{origin}/*"))
                 .permission("allow-choose-workspace")
@@ -313,6 +315,9 @@ impl Service {
                 .permission("allow-open-session-window")
                 .permission("allow-open-ssh-host")
                 .permission("allow-open-workspace-path")
+                .permission("allow-quick-entry-close")
+                .permission("allow-quick-entry-ready")
+                .permission("allow-quick-entry-shortcut")
                 .permission("allow-quit-guard")
                 .permission("allow-remove-ssh-host")
                 .permission("allow-save-file")

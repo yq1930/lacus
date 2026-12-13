@@ -33,6 +33,31 @@ export const overlayTitleBar = inDesktopShell && navigator.userAgent.includes("M
  */
 export const soloWindow = canChooseWorkspace && new URLSearchParams(window.location.search).has("solo")
 
+/**
+ * This window is the quick entry box a global shortcut brings up over any
+ * app (`/quick`): it shows only the box, and the main window keeps the
+ * background work.
+ */
+export const quickWindow = canChooseWorkspace && window.location.pathname === "/quick"
+
+/**
+ * Sets the desktop app's quick entry shortcut, an accelerator such as
+ * `Control+Alt+KeyL`; empty turns it off. Rejects when it cannot be registered.
+ */
+export async function setQuickEntryShortcut(shortcut: string): Promise<void> {
+  await shell?.core.invoke("quick_entry_shortcut", { shortcut })
+}
+
+/** Tells the desktop app the quick entry box has drawn, so its window shows. */
+export function quickEntryReady(): void {
+  void shell?.core.invoke("quick_entry_ready").catch(() => undefined)
+}
+
+/** Puts the quick entry box away; with a Session, the main window opens it. */
+export function closeQuickEntry(session?: string): void {
+  void shell?.core.invoke("quick_entry_close", { session: session ?? null }).catch(() => undefined)
+}
+
 /** Opens a Session in a desktop window of its own, or brings that window forward. */
 export async function openSessionWindow(sessionId: string): Promise<void> {
   if (!shell) throw new Error("Session windows need the desktop app")

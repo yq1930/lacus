@@ -8,6 +8,7 @@ mod environment;
 mod menu;
 mod menu_bar;
 mod preview;
+mod quick;
 mod quit;
 mod service;
 mod ssh;
@@ -41,6 +42,7 @@ pub struct Desktop {
     /// How many Sessions run, so quitting asks first.
     quit: quit::QuitGuard,
     menu_bar: menu_bar::MenuBar,
+    quick: quick::QuickEntry,
     previews: preview::Previews,
     ssh: Arc<ssh::Ssh>,
     /// The WebKit store every workspace window shares (see `window::webview_store_id`).
@@ -57,6 +59,11 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(
+            tauri_plugin_global_shortcut::Builder::new()
+                .with_handler(quick::on_shortcut)
+                .build(),
+        )
         .invoke_handler(tauri::generate_handler![
             apps::installed_apps,
             apps::open_in_app,
@@ -67,6 +74,9 @@ fn main() {
             commands::open_workspace_path,
             commands::save_file,
             preview::show_preview,
+            quick::quick_entry_close,
+            quick::quick_entry_ready,
+            quick::quick_entry_shortcut,
             quit::quit_guard,
             ssh::open_ssh_host,
             ssh::remove_ssh_host,
@@ -99,6 +109,7 @@ fn main() {
                 awake: awake::KeepAwake::default(),
                 quit: quit::QuitGuard::default(),
                 menu_bar: menu_bar::MenuBar::default(),
+                quick: quick::QuickEntry::default(),
                 previews: preview::Previews::default(),
                 ssh: Arc::default(),
                 store,

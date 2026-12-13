@@ -8,6 +8,7 @@ import { useAppearanceStore } from "../../stores/appearance"
 import { useConnectionStore } from "../../stores/connection"
 import { usePromptSuggestionStore } from "../../stores/prompt-suggestion"
 import { reloadSettingsOnReconnect } from "./context"
+import ShortcutField from "./ShortcutField.vue"
 import { SETTINGS, type Bilingual, type SettingOption } from "./registry"
 
 /** A page of the browser's preferences, its rows drawn from the settings registry. */
@@ -62,6 +63,7 @@ watch(() => route.hash, async (hash) => {
           <p v-if="row.description" :id="`setting-${row.id}-description`">{{ text(row.description) }}</p>
         </div>
         <button v-if="row.control === 'switch'" type="button" role="switch" class="ui-switch" :aria-checked="row.get()" :aria-labelledby="`setting-${row.id}-label`" :aria-describedby="row.description ? `setting-${row.id}-description` : undefined" @click="row.set(!row.get())" />
+        <ShortcutField v-else-if="row.control === 'shortcut'" :value="row.get()" :fallback="row.fallback" :failed="row.failed()" :labelledby="`setting-${row.id}-label`" :describedby="row.description ? `setting-${row.id}-description` : undefined" @change="row.set" />
         <select v-else-if="row.control === 'select'" class="ui-field" data-size="md" :value="row.get()" :aria-labelledby="`setting-${row.id}-label`" @change="row.set(($event.target as HTMLSelectElement).value)">
           <option v-for="option in row.options" :key="option.value" :value="option.value">{{ optionLabel(option) }}</option>
         </select>

@@ -1,9 +1,13 @@
 <script setup lang="ts">
-import { computed, watch } from "vue"
+import { computed, defineAsyncComponent, watch } from "vue"
 import { useI18n } from "vue-i18n"
 import AppShell from "./AppShell.vue"
 import BrandMark from "../components/BrandMark.vue"
+import { quickWindow } from "../desktop"
 import { useConnectionStore } from "../stores/connection"
+
+/** The quick entry window shows only its box, loaded on its own. */
+const QuickEntryPage = defineAsyncComponent(() => import("../features/quick/QuickEntryPage.vue"))
 
 const { t } = useI18n()
 const connection = useConnectionStore()
@@ -22,17 +26,20 @@ watch([showShell, title], ([shell, next]) => {
 </script>
 
 <template>
-  <a class="skip-link" href="#main">{{ t("common.skipToContent") }}</a>
-  <AppShell v-if="showShell" />
-  <main v-else-if="connection.phase === 'connecting' || connection.phase === 'reconnecting'" id="main" class="boot-page" tabindex="-1" aria-busy="true">
-    <BrandMark animated class="boot-mark" />
-    <h1 class="sr-only">{{ title }}</h1>
-  </main>
-  <main v-else id="main" class="auth-page" tabindex="-1">
-    <span class="auth-signal" aria-hidden="true" />
-    <p class="eyebrow">{{ t("brand.webHost") }}</p>
-    <h1>{{ title }}</h1>
-    <p v-if="connection.phase === 'unauthenticated'">{{ t("auth.expiredDescription") }}</p>
-    <p v-else>{{ t("auth.versionDescription") }}</p>
-  </main>
+  <QuickEntryPage v-if="quickWindow && showShell" />
+  <template v-else>
+    <a v-if="!quickWindow" class="skip-link" href="#main">{{ t("common.skipToContent") }}</a>
+    <AppShell v-if="showShell" />
+    <main v-else-if="connection.phase === 'connecting' || connection.phase === 'reconnecting'" id="main" class="boot-page" tabindex="-1" aria-busy="true">
+      <BrandMark animated class="boot-mark" />
+      <h1 class="sr-only">{{ title }}</h1>
+    </main>
+    <main v-else id="main" class="auth-page" tabindex="-1">
+      <span class="auth-signal" aria-hidden="true" />
+      <p class="eyebrow">{{ t("brand.webHost") }}</p>
+      <h1>{{ title }}</h1>
+      <p v-if="connection.phase === 'unauthenticated'">{{ t("auth.expiredDescription") }}</p>
+      <p v-else>{{ t("auth.versionDescription") }}</p>
+    </main>
+  </template>
 </template>

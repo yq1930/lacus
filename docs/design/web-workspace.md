@@ -958,6 +958,7 @@ The page's shortcuts are one table, `app/shortcuts.ts`, in the shape of Claude C
 | Panes | Show or hide the file tree; go to a file | ⇧⌘Y; ⌘P | ⌃⇧Y; ⌘P |
 | Composer | Mode menu, model menu of the active pane | ⇧⌘M or ⌥⌘M, ⇧⌘I | ⌥⌘M, ⇧⌘I |
 | Composer | Add files or photos to the active pane's message | ⌘U | ⌘U |
+| Anywhere | Quick task from any app (§4.15), set in General settings | ⌃⌥L | — |
 
 Off the Mac, ⌘ reads as Ctrl. A pane command does nothing for a Session without that view (Files without `session.files.read`, Terminal without terminals). A new terminal and going to a file show their view first; switching terminals and the file tree act only on the view shown. The view takes the command through `panes.request` once it is mounted. The composer of the active pane opens its menu, or its file chooser, on `ui.composerMenu` within the key press (a chooser opens only from one), as it takes panel text on `ui.composerInsert`.
 
@@ -1053,6 +1054,25 @@ A reply suggests separate work for later where it writes a fenced code block who
 | Streaming | markstream hands each ```task block to `TaskBlock`, as it hands a widget block to `WidgetBlock`. While the fence is open the block is a line saying a task is being written; a block whose JSON holds no `title` and `prompt`, or one outside a Session's transcript, shows as code |
 | Card | The label, the title and the brief, three lines until expanded, with Copy brief. "Start in a new session" creates a Session in the suggesting Session's folder (a new scratch directory for one without a folder) and environment, with its model and effort, falling back to the folder's default model when that one cannot be used. It is titled as the card, takes the mode a new Session starts in (the one last chosen on the new-session page), and is sent the brief as its first message. The page stays where it is: a toast offers Open |
 | State | A started card shows "Started in a new session", the Session's state dot and Open; Dismiss folds the card to one line with Undo. The states are kept in `localStorage` (`lacus.taskCards.v1`, the latest 300) by the suggesting Session and the card's text, so a transcript read again, or another window, shows what was done with each card |
+
+### 4.15 Quick entry
+
+As Claude's desktop app brings up a box over whatever is on screen, Lacus's desktop app has a global shortcut, ⌃⌥L unless changed, that opens a small box in front of the app in use: a task typed there starts in a new Session without switching to Lacus, and the box hands the focus back.
+
+```text
+┌──────────────────────────────────────────────────────────────────────────┐
+│ ◐  Make the date parser keep time zones                                  │
+│                                                                          │
+├──────────────────────────────────────────────────────────────────────────┤
+│ [lacus ▾] [Accept edits ▾]  Claude Opus 5.5    ↩ Start  ⌘↩ Start and open  esc Close │
+└──────────────────────────────────────────────────────────────────────────┘
+```
+
+| Surface | Behavior |
+| --- | --- |
+| Shortcut | General settings, "Quick task shortcut": click the field and press a key with at least two of ⌃ ⌥ ⌘ (⇧ may join them); Esc cancels, Delete or the cross turns it off, the arrow restores ⌃⌥L. The choice is a browser preference (`quickEntry`, an accelerator such as `Control+Alt+KeyL`); the main window's page registers it with the desktop host (`quick_entry_shortcut`) and says so under the field when the system refuses it. macOS does not report another app holding the same keys. The menu bar's menu lists "Quick task…" with the shortcut |
+| Window | The `quick` window loads the `/quick` route of the local service's page, which draws only the box (`features/quick/QuickEntryPage.vue`). It is built on first use and kept: always on top, on every Space, without title bar buttons, near the top of the screen the pointer is on. Clicking elsewhere hides it and keeps the draft; Esc keeps the draft too and gives the focus back to the app that had it. The shortcut pressed while the box is in front puts it away |
+| Starting | ↩ (not while an input method composes) starts the task in a new Session, through `useStartSession`, as a suggested task's card does (§4.14): in the folder picked in the box, by default the one worked in last (a new scratch directory for no folder), in the mode new Sessions start in (Auto, Accept edits or Plan; Full access is offered only when it is that mode already, since the composer asks before it), with the folder's default model or a usable one in its place. The box shows "Started:" and the first line for a moment and puts itself away; ⌘↩ opens the Session in the main window instead. A start that fails keeps the draft and says why |
 
 ## 5. Build and release
 
