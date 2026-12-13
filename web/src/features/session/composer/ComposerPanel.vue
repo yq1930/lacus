@@ -17,7 +17,7 @@ import WorkspaceFileDialog from "../../../components/WorkspaceFileDialog.vue"
 import ImagePreviewDialog from "../../../components/ImagePreviewDialog.vue"
 import RowActionMenu from "../../../components/RowActionMenu.vue"
 import { FILE_ACCEPT, useComposerAttachments } from "./composer-attachments"
-import { ARGUMENT_COMMANDS, COMMAND_ARGUMENTS, SETTINGS_COMMANDS, commandWords, promptCommand, useCommandMenu, type MenuEntry } from "./composer-commands"
+import { ARGUMENT_COMMANDS, COMMAND_ARGUMENTS, SETTINGS_COMMANDS, commandWords, promptCommand, useCommandMenu, type CommandEntry, type MenuEntry } from "./composer-commands"
 import { createComposerDraft, useComposerDrafts, type ComposerDraft } from "./composer-drafts"
 import { useHistoryRecall } from "./composer-history"
 import { useMentionPicker } from "./composer-mentions"
@@ -182,12 +182,9 @@ watch(() => props.draftKey, () => {
 // The draft also changes from outside the field: a send, a failed send, a stop that returns queued messages.
 watch(text, () => void nextTick(resize))
 
-const { matches, commandMode, open: menuOpen, active: activeIndex, move: moveCommand } = useCommandMenu({
-  text,
-  focused,
-  composing,
-  dismissed,
-  commands: () => [
+/** The built-in commands, each with whether it applies here now. */
+function builtInCommands(): CommandEntry[] {
+  return [
     { category: "model", name: "models", available: props.modelSelectable && models.available && !changingModel.value },
     { category: "session", name: "branch", available: props.createBranch !== undefined },
     { category: "session", name: "compact", available: props.sessionCommands?.compact !== undefined },
@@ -218,7 +215,15 @@ const { matches, commandMode, open: menuOpen, active: activeIndex, move: moveCom
     { category: "session", name: "context", available: contextShown.value || props.sessionCommands?.usage !== undefined },
     { category: "session", name: "help", available: true },
     ...Object.keys(SETTINGS_COMMANDS).map((name) => ({ category: "settings", name, available: name !== "output-style" || connection.supports("settings.view") })),
-  ],
+  ]
+}
+
+const { matches, commandMode, open: menuOpen, active: activeIndex, move: moveCommand } = useCommandMenu({
+  text,
+  focused,
+  composing,
+  dismissed,
+  commands: builtInCommands,
   listSkills: () => props.listSkills,
 })
 /** As Claude Code's composer: the context window's dial, once there is a reading of it. */
@@ -295,7 +300,7 @@ async function submit(): Promise<void> {
     text.value = ""
     await nextTick()
     resize()
-    if (styleWords === "") await openSettings("output-style", target)
+    if (styleWords === "") await openSettings("output-style", () => restoreCommand(target, "/output-style"))
     else if (!await outputStyle.choose(styleWords)) restoreCommand(target, message)
     return
   }
@@ -428,14 +433,20 @@ function restoreCommand(target: ComposerDraft, words: string): void {
   if (target.text === "") target.text = words
 }
 
-async function runCommand(name: string): Promise<void> {
+/**
+ * Runs a built-in command. From the menu its `/name` in the field gives way; from the command palette
+ * (`palette`) the draft stays, unless the command takes words and so fills the field with its name.
+ */
+async function runCommand(name: string, palette = false): Promise<void> {
   if (composing.value) return
   error.value = ""
   const target = draft.value
   // WebKit takes a clipboard write only within the key press or click that asked for it.
   const copying = name === "copy" ? props.sessionCommands?.copy?.() : undefined
   const argument = ARGUMENT_COMMANDS.includes(name)
-  text.value = argument ? `/${name} ` : ""
+  if (argument || !palette) text.value = argument ? `/${name} ` : ""
+  // A failed command goes back into the field only where it was typed there.
+  const giveBack = (): void => { if (!palette) restoreCommand(target, `/${name}`) }
   await nextTick()
   resize()
   if (argument) field.value?.focus()
@@ -448,30 +459,42 @@ async function runCommand(name: string): Promise<void> {
       await router.push({ name: "chat-new", ...(cwd === undefined ? {} : { query: { cwd } }) })
     } catch (cause) {
       error.value = cause instanceof Error ? cause.message : String(cause)
-      restoreCommand(target, `/${name}`)
+      giveBack()
     }
   } else if (name === "permissions") modeMenu.value?.open()
-  else if (name === "copy") { if (await copying === false) restoreCommand(target, `/${name}`) }
+  else if (name === "copy") { if (await copying === false) giveBack() }
   else if (name === "export") props.sessionCommands?.export?.("")
-  else if (name === "compact" || name === "usage" || name === "fork") { if (await props.sessionCommands?.[name]?.() === false) restoreCommand(target, `/${name}`) }
+  else if (name === "compact" || name === "usage" || name === "fork") { if (await props.sessionCommands?.[name]?.() === false) giveBack() }
   else if (name === "status" || name === "diff" || name === "tasks" || name === "workflow" || name === "rewind") props.sessionCommands?.[name]?.()
   else if (name === "resume") ui.switcherOpen = true
   else if (name === "help") ui.shortcutsOpen = true
   else if (name === "context") {
     if (contextMenu.value) contextMenu.value.open()
-    else if (await props.sessionCommands?.usage?.() === false) restoreCommand(target, `/${name}`)
-  } else if (Object.hasOwn(SETTINGS_COMMANDS, name)) await openSettings(name, target)
+    else if (await props.sessionCommands?.usage?.() === false) giveBack()
+  } else if (Object.hasOwn(SETTINGS_COMMANDS, name)) await openSettings(name, giveBack)
 }
 
 /** Opens the Settings page a command names, as Claude Code's `/config`, `/mcp` and the like open theirs; a failed navigation gives the command back. */
-async function openSettings(name: string, target: ComposerDraft): Promise<void> {
+async function openSettings(name: string, giveBack: () => void): Promise<void> {
   const page = SETTINGS_COMMANDS[name]
   try {
     await router.push(page ? `/settings/${page}` : "/settings")
   } catch (cause) {
     error.value = cause instanceof Error ? cause.message : String(cause)
-    restoreCommand(target, `/${name}`)
+    giveBack()
   }
+}
+
+/**
+ * What the command palette offers of the built-in commands: the ones available here that none of its
+ * own rows already runs (a new Session, the switcher, the shortcuts, Settings, the model and mode
+ * menus). One that takes words fills the field with its name, so it is offered only while the draft is empty.
+ */
+const PALETTE_SKIPPED: ReadonlySet<string> = new Set(["new", "clear", "resume", "help", "models", "permissions"])
+function paletteCommands(): { category: string; name: string }[] {
+  return builtInCommands()
+    .filter((command) => command.available && command.category !== "settings" && !PALETTE_SKIPPED.has(command.name) && (draftEmpty.value || !ARGUMENT_COMMANDS.includes(command.name)))
+    .map(({ category, name }) => ({ category, name }))
 }
 
 /** How soon a second Escape must follow the first to count as Esc Esc, and when the last one came. */
@@ -588,7 +611,9 @@ function onDragOver(event: DragEvent): void {
 }
 
 defineExpose({
-  focus: () => field.value?.focus(), quote, insert, openMenu,
+  focus: () => field.value?.focus(), quote, insert, openMenu, paletteCommands,
+  /** Runs a command the command palette chose, leaving the draft as it is. */
+  runFromPalette: (name: string) => { void runCommand(name, true) },
   /** Files dropped elsewhere on the pane attach here, as a drop on the composer would. */
   attach: (dropped: File[]) => { if (props.attachments) void addFiles(dropped) },
 })

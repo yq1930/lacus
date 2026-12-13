@@ -1,4 +1,4 @@
-import { computed, ref, watch } from "vue"
+import { computed, ref, shallowRef, watch } from "vue"
 import { defineStore } from "pinia"
 import { approvalKeyboardBranch } from "../features/panes/lines/line-state"
 import { useAppearanceStore } from "./appearance"
@@ -40,6 +40,12 @@ export type ComposerMenuRequest = { pane: Pane; menu: "mode" | "model" | "attach
 
 /** Escape pressed in a pane outside its text fields, which stops that pane's run. */
 export type InterruptRequest = { pane: Pane; id: number }
+
+/** A pane's composer as the command palette sees it: the built-in commands it offers now, and running one there. */
+export type PaneComposer = { commands: () => readonly { category: string; name: string }[]; run: (name: string) => void }
+
+/** Words the command palette starts a new Session with, which the new Session page takes once. */
+export type NewSessionText = { text: string; id: number }
 
 export type NewLineRequest = {
   sessionId: string
@@ -168,6 +174,9 @@ export const useUiStore = defineStore("ui", () => {
   const interruptRequest = ref<InterruptRequest>()
   /** ⌘F: the pane whose transcript opens its find bar. */
   const findRequest = ref<InterruptRequest>()
+  /** The composers on the page by pane, whose commands the command palette lists and runs. */
+  const composers = shallowRef<Partial<Record<Pane, PaneComposer>>>({})
+  const newSessionText = ref<NewSessionText>()
   /** Whether the keyboard shortcuts dialog is open. */
   const shortcutsOpen = ref(false)
   /** Whether the Session switcher is open. */
@@ -323,6 +332,21 @@ export const useUiStore = defineStore("ui", () => {
     findRequest.value = { pane, id: ++insertSeq }
   }
 
+  /** Puts `composer` in `pane`'s place; the function returned takes it out again, unless another took its place since. */
+  function registerComposer(pane: Pane, composer: PaneComposer): () => void {
+    composers.value = { ...composers.value, [pane]: composer }
+    return () => {
+      if (composers.value[pane] !== composer) return
+      const rest = { ...composers.value }
+      delete rest[pane]
+      composers.value = rest
+    }
+  }
+
+  function requestNewSessionText(text: string): void {
+    newSessionText.value = { text, id: ++insertSeq }
+  }
+
   /**
    * Whether the keyboard answers `branchId`'s approval: the right panel counts
    * only for the routed Session, whose panes it shows.
@@ -370,6 +394,7 @@ export const useUiStore = defineStore("ui", () => {
     sessionGroups, sessionGroupOf, moveToSessionGroup, createSessionGroup, renameSessionGroup, deleteSessionGroup,
     viewingSessionId, unread, viewSession, markUnread, setUnread, splitSessionId, splitAvailable, activePane, openSplit, closeSplit,
     reviewNotes, addReviewNote, removeReviewNote, clearReviewNotes, composerInsert, requestComposerInsert, composerMenu, requestComposerMenu, interruptRequest, requestInterrupt, findRequest, requestFind, shortcutsOpen, switcherOpen, statsTab,
+    composers, registerComposer, newSessionText, requestNewSessionText,
     approvalKeyboard,
     requestNewLine, closeNewLine, requestEndLine, closeEndLine, resetSessionTabs,
   }

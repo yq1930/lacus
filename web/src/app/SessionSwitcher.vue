@@ -2,28 +2,50 @@
 import { computed, nextTick, ref, useId, watch, type Component } from "vue"
 import { useRoute, useRouter, type RouteLocationRaw } from "vue-router"
 import { useI18n } from "vue-i18n"
-import { CalendarClock, CodeXml, CornerDownLeft, Folder, LoaderCircle, MessageSquare, MessageSquarePlus, X } from "lucide-vue-next"
+import { CalendarClock, Check, CodeXml, CornerDownLeft, Folder, LoaderCircle, MessageSquare, MessageSquarePlus, X } from "lucide-vue-next"
 import { useSessionState, type SessionState } from "../features/sidebar/session-state"
 import { sessionName, useSessionsStore } from "../stores/sessions"
 import { useConnectionStore } from "../stores/connection"
-import { useUiStore } from "../stores/ui"
+import { useUiStore, type Pane } from "../stores/ui"
 import type { SessionSearchHit, SessionSummary } from "../rpc/protocol"
 import { readSessionSearch } from "../rpc/read"
 import { readScheduleJobs, type ScheduleJob } from "../rpc/schedule"
+import { usePaletteActions, type PaletteAction } from "./palette-actions"
+import type { ShortcutCommand } from "./shortcuts"
 
-type Category = "all" | "sessions" | "messages" | "workspaces" | "schedules"
+/**
+ * ⌘K: the switcher and command palette. It finds Sessions, message text, folders and schedules, and
+ * runs actions (Claude Code desktop's command palette): the shell's commands, the pane's `/` commands,
+ * the preferences and the Settings pages. A leading `>` searches the actions alone, as in VS Code.
+ */
+const props = defineProps<{
+  /** The pane the operator is in, whose composer's commands the actions list. */
+  pane: Pane
+  /** Runs a command of the shortcut table, or with `dry` says whether it would do anything here. */
+  command: (command: ShortcutCommand, dry: boolean) => boolean
+}>()
+
+type Category = "all" | "sessions" | "messages" | "workspaces" | "schedules" | "actions"
+/** A row opens a page (`to`) or runs an action (`run`). */
 type Row = {
   key: string
   icon: Component
   label: string
-  to: RouteLocationRaw
+  to?: RouteLocationRaw
+  run?: () => void
   secondary?: string
   snippet?: string
   state?: SessionState
+  keys?: string
+  meta?: string
+  current?: boolean
+  keepsDrawer?: boolean
 }
 
 const LIMIT = 50
 const RECENT_LIMIT = 8
+/** How many actions "All" shows among the other results; the Actions category shows every match. */
+const ACTION_LIMIT = 8
 const { t } = useI18n()
 const route = useRoute()
 const router = useRouter()
@@ -46,7 +68,11 @@ const jobsError = ref(false)
 let inFlight: Promise<SessionSearchHit[]> | undefined
 const bodySearch = computed(() => connection.supports("session.search"))
 const scheduleSearch = computed(() => connection.supports("schedule.list"))
-const queryText = computed(() => query.value.trim())
+const actionGroups = usePaletteActions({ pane: () => props.pane, command: (command, dry) => props.command(command, dry) })
+/** A leading `>` searches the actions alone, whatever the category. */
+const actionMode = computed(() => query.value.trimStart().startsWith(">"))
+const scope = computed<Category>(() => actionMode.value ? "actions" : category.value)
+const queryText = computed(() => (actionMode.value ? query.value.trimStart().slice(1) : query.value).trim())
 const words = computed(() => queryText.value.toLocaleLowerCase().split(/\s+/).filter(Boolean))
 
 const categories = computed<{ value: Category; label: string }[]>(() => [
@@ -55,9 +81,10 @@ const categories = computed<{ value: Category; label: string }[]>(() => [
   ...(bodySearch.value ? [{ value: "messages" as const, label: t("switcher.messages") }] : []),
   { value: "workspaces", label: t("switcher.workspaces") },
   ...(scheduleSearch.value ? [{ value: "schedules" as const, label: t("schedules.title") }] : []),
+  { value: "actions", label: t("switcher.actions") },
 ])
-const searchesMessages = computed(() => bodySearch.value && (category.value === "all" || category.value === "messages"))
-const searchesSchedules = computed(() => scheduleSearch.value && (category.value === "schedules" || category.value === "all" && queryText.value !== ""))
+const searchesMessages = computed(() => bodySearch.value && (scope.value === "all" || scope.value === "messages"))
+const searchesSchedules = computed(() => scheduleSearch.value && (scope.value === "schedules" || scope.value === "all" && queryText.value !== ""))
 const current = computed(() => typeof route.params.sessionId === "string" ? route.params.sessionId : undefined)
 const sessionsByRecency = computed(() => sessions.workspaces
   .flatMap((workspace) => workspace.sessions.map((session) => ({ session, workspace: workspace.name })))
@@ -68,6 +95,29 @@ function matched(...fields: (string | undefined)[]): boolean {
   const text = fields.join(" ").toLocaleLowerCase()
   return words.value.every((word) => text.includes(word))
 }
+
+/**
+ * The actions that match: those whose label begins with the words first, then those a name of theirs
+ * holds, then those only their keywords hint at; each in its own order.
+ */
+function matchedActions(actions: readonly PaletteAction[]): PaletteAction[] {
+  const start = queryText.value.toLocaleLowerCase()
+  const named = (action: PaletteAction): boolean => {
+    const names = `${action.label} ${action.aliases}`.toLocaleLowerCase()
+    return words.value.every((word) => names.includes(word))
+  }
+  return actions
+    .filter((action) => matched(action.label, action.meta, action.aliases, action.keywords))
+    .map((action, index) => ({ action, index, rank: action.label.toLocaleLowerCase().startsWith(start) ? 0 : named(action) ? 1 : 2 }))
+    .sort((left, right) => left.rank - right.rank || left.index - right.index)
+    .map(({ action }) => action)
+}
+
+/** A new Session in the current Session's folder, or the folder the new-Session page is in. */
+const newSessionRoute = computed<RouteLocationRaw>(() => {
+  const cwd = current.value === undefined ? route.query.cwd : sessions.byId.get(current.value)?.cwd
+  return { name: "chat-new", query: typeof cwd === "string" ? { cwd } : undefined }
+})
 
 function sessionRow({ session, workspace }: { session: SessionSummary; workspace: string }, hit?: SessionSearchHit): Row {
   return {
@@ -86,12 +136,30 @@ const groups = computed(() => {
   const add = (id: string, label: string, rows: Row[]): void => {
     if (rows.length) result.push({ id, label, rows })
   }
-  if (category.value === "all" || category.value === "sessions") {
-    const recent = category.value === "all" && queryText.value === ""
+  const all = scope.value === "all"
+  if (all || scope.value === "sessions") {
+    const recent = all && queryText.value === ""
     add("sessions", t(recent ? "switcher.recent" : "switcher.sessions"), sessionsByRecency.value
       .filter(({ session, workspace }) => matched(session.title, session.preview, workspace, session.cwd))
       .slice(0, recent ? RECENT_LIMIT : LIMIT)
       .map((item) => sessionRow(item)))
+  }
+  if (all && queryText.value !== "") {
+    // Ahead of the results that arrive later, so the rows above them stay put; the last starts a
+    // Session with the words, as Claude Code's palette does.
+    const text = queryText.value
+    add("actions", t("switcher.actions"), [
+      ...matchedActions(actionGroups.value.flatMap((group) => group.rows)).slice(0, ACTION_LIMIT),
+      {
+        key: "action:new-with",
+        icon: MessageSquarePlus,
+        label: t("switcher.newWith", { text }),
+        run: () => {
+          ui.requestNewSessionText(text)
+          void router.push(newSessionRoute.value)
+        },
+      },
+    ])
   }
   if (searchesMessages.value) {
     // One row per Session: hits come best first, so its first hit is the one it opens at.
@@ -102,7 +170,7 @@ const groups = computed(() => {
       return known === undefined ? [] : [sessionRow(known, hit)]
     }))
   }
-  if (category.value === "workspaces" || category.value === "all" && queryText.value !== "") {
+  if (scope.value === "workspaces" || all && queryText.value !== "") {
     add("workspaces", t("switcher.workspaces"), sessions.workspaces
       .filter((workspace) => matched(workspace.name, workspace.cwd))
       .slice(0, LIMIT)
@@ -124,13 +192,13 @@ const groups = computed(() => {
         to: { name: "schedules", query: { job: job.id } },
       })))
   }
-  if (category.value === "all" && queryText.value === "") {
-    const cwd = current.value === undefined ? route.query.cwd : sessions.byId.get(current.value)?.cwd
+  if (scope.value === "actions") for (const group of actionGroups.value) add(group.id, group.label, matchedActions(group.rows))
+  if (all && queryText.value === "") {
     add("actions", t("switcher.actions"), [{
       key: "action:new",
       icon: MessageSquarePlus,
       label: t("sidebar.newSession"),
-      to: { name: "chat-new", query: typeof cwd === "string" ? { cwd } : undefined },
+      to: newSessionRoute.value,
     }])
   }
   return result
@@ -199,6 +267,8 @@ watch(() => ui.switcherOpen, async (open) => {
 }, { immediate: true })
 
 function selectCategory(value: Category): void {
+  // Another category than the actions a leading `>` chose keeps the words typed after it.
+  if (actionMode.value && value !== "actions") query.value = queryText.value
   category.value = value
   activeKey.value = undefined
   field.value?.focus()
@@ -214,10 +284,16 @@ function move(step: 1 | -1): void {
   })
 }
 
+/**
+ * Opens a row's page or runs its action, once the dialog has closed and given the focus back, so a
+ * menu or field the action opens takes it. An action runs within the key press or click, as a file
+ * chooser and the clipboard need.
+ */
 function go(row: Row): void {
   dialog.value?.close()
-  ui.drawerOpen = false
-  void router.push(row.to)
+  if (!row.keepsDrawer) ui.drawerOpen = false
+  if (row.run !== undefined) row.run()
+  else if (row.to !== undefined) void router.push(row.to)
 }
 
 function onKeydown(event: KeyboardEvent): void {
@@ -263,14 +339,14 @@ function onClick(event: MouseEvent): void {
           aria-expanded="true"
           :aria-controls="id"
           :aria-activedescendant="picked ? rowId(picked) : undefined"
-          :placeholder="t('common.search')"
+          :placeholder="t('switcher.placeholder')"
           :aria-label="t('switcher.title')"
           @keydown="onKeydown"
         >
         <button type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :aria-label="t('common.close')" @click="dialog?.close()"><X aria-hidden="true" /></button>
       </div>
       <div class="switcher-categories" role="group" :aria-label="t('switcher.categories')">
-        <button v-for="item in categories" :key="item.value" type="button" class="ui-button" data-variant="ghost" data-size="sm" :aria-pressed="category === item.value" @click="selectCategory(item.value)">
+        <button v-for="item in categories" :key="item.value" type="button" class="ui-button" data-variant="ghost" data-size="sm" :aria-pressed="scope === item.value" @click="selectCategory(item.value)">
           {{ item.label }}
         </button>
       </div>
@@ -301,25 +377,30 @@ function onClick(event: MouseEvent): void {
             <span class="switcher-title">{{ row.label }}<small v-if="row.secondary" class="switcher-secondary"> · {{ row.secondary }}</small></span>
             <small v-if="row.snippet !== undefined" class="switcher-snippet">{{ row.snippet }}</small>
           </span>
-          <CornerDownLeft v-if="row === picked" aria-hidden="true" />
+          <span v-if="row.meta !== undefined" :class="row.meta.startsWith('/') ? 'ui-menu-meta' : 'switcher-state'">{{ row.meta }}</span>
+          <kbd v-if="row.keys !== undefined" class="ui-menu-meta switcher-keycap">{{ row.keys }}</kbd>
+          <span v-if="row.current" class="switcher-current"><Check aria-hidden="true" /><span class="sr-only">{{ t("switcher.current") }}</span></span>
+          <CornerDownLeft v-if="row === picked" class="switcher-enter" aria-hidden="true" />
         </button>
       </div>
       <p v-if="searching || loadingJobs" class="menu-empty" role="status">{{ t("switcher.searching") }}</p>
       <p v-else-if="searchError || jobsError" class="menu-empty" role="status">{{ t("switcher.searchFailed") }}</p>
-      <p v-else-if="rows.length === 0" class="menu-empty" role="status">{{ t(category === "messages" && queryText === "" ? "switcher.messagePrompt" : "switcher.none") }}</p>
+      <p v-else-if="rows.length === 0" class="menu-empty" role="status">{{ t(scope === "messages" && queryText === "" ? "switcher.messagePrompt" : "switcher.none") }}</p>
     </div>
     <footer class="switcher-keys" aria-hidden="true">
       <span>{{ t("common.close") }} <kbd>Esc</kbd></span>
       <span v-if="query === ''">{{ t("switcher.switchCategory") }} <kbd>←</kbd><kbd>→</kbd></span>
+      <span v-if="query === ''">{{ t("switcher.actionsOnly") }} <kbd>&gt;</kbd></span>
       <span>{{ t("switcher.move") }} <kbd>↑</kbd><kbd>↓</kbd></span>
-      <span>{{ t("switcher.open") }} <kbd>↵</kbd></span>
+      <span>{{ t(picked?.run !== undefined ? "switcher.run" : "switcher.open") }} <kbd>↵</kbd></span>
     </footer>
   </dialog>
 </template>
 
 <style scoped>
-.session-switcher { width: min(672px, calc(100vw - var(--space-8))); margin: auto; padding: 0; border-radius: var(--radius-2xl); }
-.session-switcher[open] { display: flex; height: min(576px, 84dvh); flex-direction: column; }
+/* The column and height hold while it fades out, too, as an action closes it; only `display` waits for [open]. */
+.session-switcher { width: min(672px, calc(100vw - var(--space-8))); height: min(576px, 84dvh); flex-direction: column; margin: auto; padding: 0; border-radius: var(--radius-2xl); }
+.session-switcher[open] { display: flex; }
 .session-switcher::backdrop { background: rgb(2 7 19 / 38%); }
 .switcher-header { padding: var(--space-3) var(--space-5); border-bottom: 1px solid var(--border); }
 .switcher-field { display: flex; align-items: center; gap: var(--space-2); }
@@ -341,6 +422,12 @@ function onClick(event: MouseEvent): void {
 .switcher-title, .switcher-snippet { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .switcher-secondary, .switcher-snippet { color: var(--muted-foreground); font-size: var(--text-sm); }
 .switcher-list .message-match { height: auto; min-height: var(--space-12); padding-block: var(--space-2); }
+.switcher-state { flex: none; color: var(--muted-foreground); font-size: var(--text-sm); }
+.switcher-keycap { padding: 1px 5px; border: 1px solid var(--border); border-radius: var(--control-xs-radius); }
+/* relative: its hidden label would otherwise sit far down the list and make the dialog itself scroll. */
+.switcher-current { position: relative; display: grid; flex: none; place-items: center; color: var(--foreground); }
+.switcher-current svg { width: 16px; height: 16px; }
+.switcher-list .ui-menu-item .switcher-enter { flex: none; }
 .switcher-keys { display: flex; flex-wrap: wrap; gap: var(--space-2) var(--space-4); padding: var(--space-3) var(--space-5); border-top: 1px solid var(--border); color: var(--muted-foreground); font-size: var(--text-xs); }
 .switcher-keys kbd { margin-left: var(--space-1); padding: 1px 4px; border: 1px solid var(--border); border-radius: var(--control-xs-radius); font: inherit; }
 

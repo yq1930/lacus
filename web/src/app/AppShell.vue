@@ -123,9 +123,10 @@ let viewToast: number | undefined
 const activePane = computed<Pane>(() => ui.activePane === "split" && splitId.value !== undefined ? "split" : "main")
 
 /** Steps the Session in the active pane through the transcript views. */
-function cycleTranscript(): boolean {
+function cycleTranscript(dry = false): boolean {
   const target = route.name !== "chat-session" ? undefined : activePane.value === "split" ? splitId.value : sessionId.value
   if (target === undefined) return false
+  if (dry) return true
   const view = panes.cycleTranscript(target)
   const toast = useToastStore()
   if (viewToast !== undefined) toast.dismiss(viewToast)
@@ -134,101 +135,113 @@ function cycleTranscript(): boolean {
 }
 
 /** Shows or hides one view of the right panel, where the Session has it. */
-function togglePane(view: DetailView): boolean {
+function togglePane(view: DetailView, dry = false): boolean {
   const id = sessionId.value
   if (route.name !== "chat-session" || id === undefined) return false
   if ((view === "files" && !files.readable(id)) || (view === "terminal" && !terminals.available)) return false
-  panes.toggle(id, view)
+  if (!dry) panes.toggle(id, view)
   return true
 }
 
 /** Closes the right panel, or the pane beside the routed Session. */
-function closePane(): boolean {
-  if (detailOpen.value && sessionId.value !== undefined) panes.close(sessionId.value)
-  else if (splitId.value !== undefined) ui.closeSplit()
+function closePane(dry = false): boolean {
+  if (detailOpen.value && sessionId.value !== undefined) { if (!dry) panes.close(sessionId.value) }
+  else if (splitId.value !== undefined) { if (!dry) ui.closeSplit() }
   else return false
   return true
 }
 
 /** Hands `command` to a view of the routed Session's panel, showing the view, or only where it already shows. */
-function paneCommand(view: DetailView, command: PaneCommand, whereShown = false): boolean {
+function paneCommand(view: DetailView, command: PaneCommand, whereShown = false, dry = false): boolean {
   const id = sessionId.value
   if (route.name !== "chat-session" || id === undefined) return false
   if ((view === "files" && !files.readable(id)) || (view === "terminal" && !terminals.available)) return false
   if (whereShown && !(layout.value?.open === true && layout.value.view === view)) return false
-  panes.send(id, view, command)
+  if (!dry) panes.send(id, view, command)
   return true
 }
 
-function openComposerMenu(menu: "mode" | "model" | "attach"): boolean {
+function openComposerMenu(menu: "mode" | "model" | "attach", dry = false): boolean {
   if (route.name !== "chat-new" && route.name !== "chat-session") return false
-  ui.requestComposerMenu(activePane.value, menu)
+  if (!dry) ui.requestComposerMenu(activePane.value, menu)
   return true
 }
 
-/** What each command of the shortcut table does here; false when it does nothing on this page. */
-const commands: Record<ShortcutCommand, () => boolean> = {
-  showShortcuts: () => {
-    ui.shortcutsOpen = !ui.shortcutsOpen
+/**
+ * What each command of the shortcut table does here; false when it does nothing on this page. With
+ * `dry` it only says so, for the command palette, which lists the ones that would do something.
+ */
+const commands: Record<ShortcutCommand, (dry?: boolean) => boolean> = {
+  showShortcuts: (dry) => {
+    if (!dry) ui.shortcutsOpen = !ui.shortcutsOpen
     return true
   },
-  toggleSidebar: () => {
+  toggleSidebar: (dry) => {
     if (soloWindow) return false
+    if (dry) return true
     if (ui.shellMode === "compact") ui.drawerOpen = !ui.drawerOpen
     else ui.sidebarCollapsed = !ui.sidebarCollapsed
     return true
   },
   // A Session window leaves these to the app menu, which runs them in the main window.
-  newSession: () => {
+  newSession: (dry) => {
     if (soloWindow) return false
+    if (dry) return true
     const cwd = sessionId.value === undefined ? undefined : sessions.byId.get(sessionId.value)?.cwd
     void router.push({ name: "chat-new", ...(cwd === undefined ? {} : { query: { cwd } }) })
     return true
   },
-  searchSessions: () => {
+  searchSessions: (dry) => {
     if (soloWindow) return false
-    ui.switcherOpen = !ui.switcherOpen
+    if (!dry) ui.switcherOpen = !ui.switcherOpen
     return true
   },
-  openSettings: () => {
+  openSettings: (dry) => {
     if (soloWindow) return false
-    if (!settingsRoute.value) void router.push("/settings")
+    if (!dry && !settingsRoute.value) void router.push("/settings")
     return true
   },
   cycleTranscriptMode: cycleTranscript,
-  toggleDiff: () => togglePane("changes"),
-  toggleFiles: () => togglePane("files"),
-  togglePreview: () => togglePane("preview"),
-  toggleTerminal: () => togglePane("terminal"),
+  toggleDiff: (dry) => togglePane("changes", dry),
+  toggleFiles: (dry) => togglePane("files", dry),
+  togglePreview: (dry) => togglePane("preview", dry),
+  toggleTerminal: (dry) => togglePane("terminal", dry),
   closePane,
-  toggleExpandPane: () => {
+  toggleExpandPane: (dry) => {
     if (!detailOpen.value || sessionId.value === undefined) return false
-    panes.toggleExpanded(sessionId.value)
+    if (!dry) panes.toggleExpanded(sessionId.value)
     return true
   },
-  newTerminal: () => paneCommand("terminal", "newTerminal"),
-  nextTerminal: () => paneCommand("terminal", "nextTerminal", true),
-  prevTerminal: () => paneCommand("terminal", "prevTerminal", true),
-  toggleFileList: () => paneCommand("files", "toggleFileList", true),
-  goToFile: () => paneCommand("files", "goToFile"),
-  openModeMenu: () => openComposerMenu("mode"),
-  openModelMenu: () => openComposerMenu("model"),
-  attachFiles: () => openComposerMenu("attach"),
+  newTerminal: (dry) => paneCommand("terminal", "newTerminal", false, dry),
+  nextTerminal: (dry) => paneCommand("terminal", "nextTerminal", true, dry),
+  prevTerminal: (dry) => paneCommand("terminal", "prevTerminal", true, dry),
+  toggleFileList: (dry) => paneCommand("files", "toggleFileList", true, dry),
+  goToFile: (dry) => paneCommand("files", "goToFile", false, dry),
+  openModeMenu: (dry) => openComposerMenu("mode", dry),
+  openModelMenu: (dry) => openComposerMenu("model", dry),
+  attachFiles: (dry) => openComposerMenu("attach", dry),
   switchPane,
-  findInSession: () => {
+  findInSession: (dry) => {
     if (route.name !== "chat-session") return false
-    ui.requestFind(activePane.value)
+    if (!dry) ui.requestFind(activePane.value)
     return true
   },
-  moveToBackground: () => {
+  // Whether a command runs in the foreground is not known ahead, so the palette does not offer this.
+  moveToBackground: (dry) => {
     const target = route.name !== "chat-session" ? undefined : activePane.value === "split" ? splitId.value : sessionId.value
-    return target !== undefined && moveRunningCommands(target)
+    return !dry && target !== undefined && moveRunningCommands(target)
   },
 }
 
+/** Runs a command of the shortcut table for the command palette, or with `dry` says whether it would do anything. */
+function paletteCommand(command: ShortcutCommand, dry: boolean): boolean {
+  return commands[command](dry)
+}
+
 /** Moves the keyboard to the other Session of a split view: its composer takes the focus. */
-function switchPane(): boolean {
+function switchPane(dry = false): boolean {
   if (splitId.value === undefined) return false
+  if (dry) return true
   const next: Pane = activePane.value === "split" ? "main" : "split"
   ui.activePane = next
   void nextTick(() => root.value?.querySelector<HTMLTextAreaElement>(`${next === "split" ? ".split-region" : ".main-region"} textarea.composer-input`)?.focus())
@@ -456,6 +469,6 @@ function pressMain(event: PointerEvent): void {
     <NewLineDialog v-if="ui.newLine" />
     <EndLineDialog v-if="ui.endingLine" />
     <ShortcutsDialog />
-    <SessionSwitcher />
+    <SessionSwitcher :pane="activePane" :command="paletteCommand" />
   </div>
 </template>

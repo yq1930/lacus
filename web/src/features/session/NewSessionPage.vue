@@ -54,6 +54,17 @@ watch(() => ui.composerMenu, (request) => {
   ui.composerMenu = undefined
   composer.value?.openMenu(request.menu)
 }, { flush: "sync" })
+// The command palette lists and runs the composer's `/` commands, and starts a Session with the
+// words typed into it: they go at the end of this folder's draft, once the composer is there.
+onBeforeUnmount(ui.registerComposer("main", {
+  commands: () => composer.value?.paletteCommands() ?? [],
+  run: (name) => composer.value?.runFromPalette(name),
+}))
+watch([() => ui.newSessionText, composer], ([request, panel]) => {
+  if (request === undefined || !panel) return
+  ui.newSessionText = undefined
+  void panel.insert(request.text)
+}, { flush: "post" })
 let active = true
 onBeforeUnmount(() => { active = false })
 

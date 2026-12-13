@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, provide, ref, watch } from "vue"
+import { computed, nextTick, onBeforeUnmount, provide, ref, watch } from "vue"
 import { RouterLink, useRoute, useRouter } from "vue-router"
 import { useI18n } from "vue-i18n"
 import { ArrowLeftRight, Menu, PanelRight, Paperclip, RotateCcw, Square, TextSearch, X } from "lucide-vue-next"
@@ -273,6 +273,11 @@ watch(() => ui.composerMenu, (request) => {
   ui.composerMenu = undefined
   composer.value?.openMenu(request.menu)
 }, { flush: "sync" })
+// The command palette lists and runs the `/` commands of the composer in the pane it was opened from.
+onBeforeUnmount(ui.registerComposer(props.pane ?? "main", {
+  commands: () => composer.value?.paletteCommands() ?? [],
+  run: (name) => composer.value?.runFromPalette(name),
+}))
 
 const listSkills = computed(() => {
   const cwd = summary.value?.cwd

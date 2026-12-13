@@ -1,0 +1,147 @@
+import { computed, type Component, type ComputedRef } from "vue"
+import { useI18n } from "vue-i18n"
+import type { RouteLocationRaw } from "vue-router"
+import { AppWindow, ArrowLeftRight, Brain, Eye, FileDiff, FileSearch, Files, Keyboard, Maximize2, PanelLeft, PanelRightClose, Paperclip, Plus, Settings, ShieldCheck, SlidersHorizontal, SquareSlash, SquareTerminal, TextSearch } from "lucide-vue-next"
+import en, { type TranslationKey } from "../i18n/en"
+import { settingsMessages } from "../i18n/settings"
+import { useSettingsText } from "../i18n/settings-general"
+import { SETTINGS, SETTINGS_PAGES, type Bilingual, type SettingOption } from "../features/settings/registry"
+import { useToastStore } from "../stores/toast"
+import { useUiStore, type Pane } from "../stores/ui"
+import { SHORTCUT_HELP, keyText, shortcutContext, shortcutKeys, type ShortcutCommand } from "./shortcuts"
+
+/**
+ * The command palette's actions, in the shape of Claude Code desktop's: the shell's commands, the
+ * active pane's `/` commands, the preferences and the Settings pages, each a row that runs or opens
+ * something rather than a Session.
+ */
+export type PaletteAction = {
+  key: string
+  icon: Component
+  label: string
+  /** The keys that run it too, shown as a key cap. */
+  keys?: string
+  /** Its `/` command, or a switch's state, shown after the label. */
+  meta?: string
+  /** The option in force, of a preference's options. */
+  current?: boolean
+  /** Its other names, which the search ranks as the label: its English name, its command. */
+  aliases: string
+  /** Words that only hint at it, ranked after the names: a setting's or a page's keywords. */
+  keywords?: string
+  /** Runs it within the key press or click that chose it, as a file chooser and the clipboard need. */
+  run?: () => void
+  /** The page it opens, for one that only navigates. */
+  to?: RouteLocationRaw
+  /** It shows or hides the sidebar itself, so choosing it leaves the narrow layout's drawer to it. */
+  keepsDrawer?: boolean
+}
+
+export type ActionGroup = { id: "shell" | "commands" | "preferences" | "pages"; label: string; rows: PaletteAction[] }
+
+/** The shell commands the palette lists, in this order, each only where it does something. */
+const SHELL_COMMANDS: readonly { command: ShortcutCommand; icon: Component }[] = [
+  { command: "findInSession", icon: TextSearch },
+  { command: "toggleDiff", icon: FileDiff },
+  { command: "toggleFiles", icon: Files },
+  { command: "togglePreview", icon: AppWindow },
+  { command: "toggleTerminal", icon: SquareTerminal },
+  { command: "newTerminal", icon: Plus },
+  { command: "goToFile", icon: FileSearch },
+  { command: "toggleExpandPane", icon: Maximize2 },
+  { command: "closePane", icon: PanelRightClose },
+  { command: "switchPane", icon: ArrowLeftRight },
+  { command: "openModeMenu", icon: ShieldCheck },
+  { command: "openModelMenu", icon: Brain },
+  { command: "attachFiles", icon: Paperclip },
+  { command: "cycleTranscriptMode", icon: Eye },
+  { command: "toggleSidebar", icon: PanelLeft },
+  { command: "showShortcuts", icon: Keyboard },
+  { command: "openSettings", icon: Settings },
+]
+
+const SHORTCUT_LABELS = new Map(SHORTCUT_HELP.flatMap((help) => "command" in help ? [[help.command, help.label] as const] : []))
+
+/**
+ * The palette's action groups for `pane`, the pane the operator is in. `command` runs a shell command
+ * there, or with `dry` only says whether it would do anything, which leaves out the ones that would not.
+ */
+export function usePaletteActions(options: { pane: () => Pane; command: (command: ShortcutCommand, dry: boolean) => boolean }): ComputedRef<ActionGroup[]> {
+  const { t } = useI18n()
+  const { t: settingsText } = useI18n({ messages: settingsMessages })
+  const s = useSettingsText()
+  const ui = useUiStore()
+  const keys = shortcutContext()
+  const both = (text: Bilingual | undefined): string => text === undefined ? "" : `${text[0]} ${text[1]}`
+  const optionLabel = (option: SettingOption): string => typeof option.label === "string" ? t(option.label) : s(option.label[0], option.label[1])
+  const optionWords = (option: SettingOption): string => typeof option.label === "string" ? `${en[option.label]} ${t(option.label)}` : both(option.label)
+  const announce = (title: string): void => { useToastStore().push({ tone: "info", title }) }
+
+  return computed(() => {
+    const shell = SHELL_COMMANDS.filter(({ command }) => options.command(command, true)).map(({ command, icon }): PaletteAction => {
+      const label = SHORTCUT_LABELS.get(command)
+      const key = shortcutKeys(command, keys)[0]
+      return {
+        key: `shell:${command}`, icon, label: label === undefined ? command : t(label),
+        ...(key === undefined ? {} : { keys: keyText(key, keys.mac) }),
+        aliases: `${command} ${label === undefined ? "" : en[label]}`,
+        run: () => { options.command(command, false) },
+        ...(command === "toggleSidebar" ? { keepsDrawer: true } : {}),
+      }
+    })
+
+    const pane = options.pane()
+    const commands = (ui.composers[pane]?.commands() ?? []).map(({ name }): PaletteAction => {
+      const description = `composer.command.${name}` as TranslationKey
+      return {
+        key: `command:${name}`, icon: SquareSlash, label: t(description), meta: `/${name}`,
+        aliases: `${name} ${en[description] ?? ""}`,
+        run: () => ui.composers[pane]?.run(name),
+      }
+    })
+
+    const preferences = SETTINGS.filter((setting) => setting.available?.() ?? true).flatMap((setting): PaletteAction[] => {
+      const name = s(setting.label[0], setting.label[1])
+      const keywords = both(setting.keywords)
+      if (setting.control === "switch") {
+        const on = setting.get()
+        return [{
+          key: `preference:${setting.id}`, icon: SlidersHorizontal, label: name, meta: t(on ? "switcher.on" : "switcher.off"), aliases: both(setting.label), keywords,
+          run: () => {
+            setting.set(!on)
+            announce(t(on ? "switcher.turnedOff" : "switcher.turnedOn", { name }))
+          },
+        }]
+      }
+      if (setting.control === "shortcut") return []
+      const current = setting.get()
+      return setting.options.map((option) => {
+        const value = optionLabel(option)
+        return {
+          key: `preference:${setting.id}:${option.value}`, icon: option.icon ?? SlidersHorizontal,
+          label: t("switcher.optionLabel", { setting: name, option: value }), current: option.value === current,
+          // The option's own names rank it, so "dark" finds Dark ahead of the theme's other options.
+          aliases: `${both(setting.label)} ${optionWords(option)}`, keywords,
+          run: () => {
+            setting.set(option.value)
+            announce(t("switcher.optionSet", { setting: name, option: value }))
+          },
+        }
+      })
+    })
+
+    const pages = SETTINGS_PAGES.map((page): PaletteAction => ({
+      key: `page:${page.id}`, icon: page.icon, label: settingsText(page.id),
+      aliases: `${settingsMessages.en[page.id]} ${settingsMessages["zh-CN"][page.id]}`, keywords: both(page.keywords),
+      to: `/settings/${page.id}`,
+    }))
+
+    const groups: ActionGroup[] = [
+      { id: "shell", label: t("switcher.quickActions"), rows: shell },
+      { id: "commands", label: t("switcher.commands"), rows: commands },
+      { id: "preferences", label: t("switcher.preferences"), rows: preferences },
+      { id: "pages", label: t("switcher.settingsPages"), rows: pages },
+    ]
+    return groups.filter((group) => group.rows.length > 0)
+  })
+}

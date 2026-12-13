@@ -99,7 +99,7 @@ function mount(t, branchId, questions = [], component, stores = {}) {
     models: { available: false, load: async () => {} },
     sessions: { byId: new Map() },
     toast: { push() {} },
-    ui: { shellMode: "wide", approvalKeyboard: () => false },
+    ui: { shellMode: "wide", approvalKeyboard: () => false, registerComposer: () => () => {} },
     ...stores,
   }
   const root = node("root")
