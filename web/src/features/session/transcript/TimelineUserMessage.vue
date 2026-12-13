@@ -1,9 +1,11 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue"
+import { computed, nextTick, onBeforeUnmount, ref, watch } from "vue"
 import { useI18n } from "vue-i18n"
-import { Check, ChevronDown, Copy, GitBranch, Quote, Repeat, Undo2 } from "lucide-vue-next"
+import { Check, ChevronDown, Copy, GitBranch, Pencil, Quote, Repeat, Undo2, X } from "lucide-vue-next"
 import { copyText } from "../../../clipboard"
+import { linkMentions, unlinkMentions, type FileMention } from "../../../mentions"
 import type { ImageBlock } from "../../../rpc/protocol"
+import type { MessageEditing } from "../rewind"
 import { useSecretMask } from "../../../secret-mask"
 import { withoutLoadedReferences } from "../../../skill-references"
 import { formatTimelineTimestamp } from "./timeline-time"
@@ -12,8 +14,10 @@ import { formatTimelineTimestamp } from "./timeline-time"
  * `reveal`: the find bar's current match falls in the message, which opens past its clipped height.
  * `loopRun`: the message is that run of the line's `/loop`, which a label above it says.
  * `rewindable`: the Session can go back to before the message (rewind.ts), its code, its conversation or both.
+ * `edit`: the message, under its row key `rowKey`, can be edited in place and sent instead, as Claude Code's
+ * Rewind and send (use-rewind.ts `resend`); `editBlocked` says why not now.
  */
-const props = defineProps<{ text: string; skills?: string[]; images?: readonly ImageBlock[]; at: number; quotable: boolean; branchable: boolean; rewindable?: boolean; reveal?: boolean; loopRun?: number }>()
+const props = defineProps<{ text: string; skills?: string[]; images?: readonly ImageBlock[]; at: number; quotable: boolean; branchable: boolean; rewindable?: boolean; edit?: MessageEditing; editBlocked?: string; rowKey?: string; reveal?: boolean; loopRun?: number }>()
 const emit = defineEmits<{ quote: [text: string]; branch: [text: string]; rewind: []; openImage: [src: string] }>()
 const { t, locale } = useI18n()
 const shown = useSecretMask()
@@ -30,12 +34,112 @@ const hasText = computed(() => props.text.trim() !== "")
 const words = computed(() => withoutLoadedReferences(props.text, props.skills ?? []))
 const sources = computed(() => (props.images ?? []).map((image) => `data:${image.source.mediaType};base64,${image.source.data}`))
 
-onMounted(async () => {
-  await nextTick()
-  // Long messages clip at 300px until expanded.
-  overflows.value = (content.value?.scrollHeight ?? 0) > 300
+// Long messages clip at 300px until expanded, measured as the bubble shows: at once, or when an edit closes.
+watch(content, (element) => { if (element) overflows.value = element.scrollHeight > 300 }, { flush: "post" })
+
+/** The edit under way: its words with file links as `@path` again, the pictures kept, and whether the files since go back too. */
+const editing = ref(false)
+const draft = ref("")
+const kept = ref<ImageBlock[]>([])
+let mentions: FileMention[] = []
+const restoreCode = ref(false)
+/** The files changed since that could be restored, read when the edit opens. */
+const restoreCount = ref(0)
+const sending = ref(false)
+const failure = ref("")
+const field = ref<HTMLTextAreaElement>()
+const editButton = ref<HTMLButtonElement>()
+const editable = computed(() => props.edit !== undefined && props.rowKey !== undefined && props.editBlocked === undefined)
+const sendable = computed(() => !sending.value && props.edit !== undefined && props.editBlocked === undefined && (draft.value.trim() !== "" || kept.value.length > 0))
+const keptSources = computed(() => kept.value.map((image) => `data:${image.source.mediaType};base64,${image.source.data}`))
+
+// The list lets go of rows far from view: an edit under way waits in `parked` and comes back as it was left.
+const parked = props.rowKey === undefined ? undefined : props.edit?.parked.get(props.rowKey)
+if (parked !== undefined && props.rowKey !== undefined) {
+  props.edit?.parked.delete(props.rowKey)
+  draft.value = parked.draft
+  mentions = parked.mentions
+  kept.value = parked.images
+  restoreCode.value = parked.restoreCode
+  restoreCount.value = parked.restoreCount
+  editing.value = true
+}
+onBeforeUnmount(() => {
+  clearTimeout(copiedTimer)
+  const key = props.rowKey
+  if (editing.value && key !== undefined) props.edit?.parked.set(key, { draft: draft.value, mentions, images: kept.value, restoreCode: restoreCode.value, restoreCount: restoreCount.value })
 })
-onBeforeUnmount(() => clearTimeout(copiedTimer))
+
+/** Opens the edit, from the row's button or the message menu; an edit already open takes the focus again. */
+function startEdit(): void {
+  if (editing.value) {
+    field.value?.focus()
+    return
+  }
+  if (!editable.value) return
+  const plain = unlinkMentions(props.text)
+  draft.value = plain.text
+  mentions = plain.mentions
+  kept.value = [...(props.images ?? [])]
+  restoreCode.value = false
+  restoreCount.value = 0
+  failure.value = ""
+  editing.value = true
+  const key = props.rowKey
+  if (key !== undefined) props.edit?.restorable(key).then((count) => { if (editing.value) restoreCount.value = count }, () => {})
+  void nextTick(() => {
+    const element = field.value
+    if (!element) return
+    element.focus()
+    element.setSelectionRange(element.value.length, element.value.length)
+  })
+}
+
+function cancelEdit(): void {
+  editing.value = false
+  failure.value = ""
+  void nextTick(() => editButton.value?.focus())
+}
+
+async function sendEdit(): Promise<void> {
+  const key = props.rowKey
+  if (!sendable.value || key === undefined || props.edit === undefined) return
+  sending.value = true
+  failure.value = ""
+  try {
+    await props.edit.send(key, { text: linkMentions(draft.value, mentions), images: kept.value }, restoreCode.value && restoreCount.value > 0)
+    editing.value = false
+  } catch (cause) {
+    failure.value = cause instanceof Error ? cause.message : String(cause)
+  } finally {
+    sending.value = false
+  }
+}
+
+/** Enter sends and Shift+Enter breaks the line, as in the composer; Escape leaves the edit. */
+function onEditKey(event: KeyboardEvent): void {
+  if (event.isComposing || event.keyCode === 229) return
+  if (event.key === "Escape") {
+    event.preventDefault()
+    event.stopPropagation()
+    if (!sending.value) cancelEdit()
+    return
+  }
+  if (event.key === "Enter" && !event.shiftKey && !event.altKey) {
+    event.preventDefault()
+    void sendEdit()
+  }
+}
+
+/** The field grows with its words, up to half the window. */
+function resizeField(): void {
+  const element = field.value
+  if (!element) return
+  element.style.height = "auto"
+  element.style.height = `${Math.min(element.scrollHeight, Math.round(window.innerHeight * 0.5))}px`
+}
+watch(draft, () => void nextTick(resizeField))
+watch(field, (element) => { if (element) resizeField() }, { flush: "post" })
 
 async function copy(): Promise<void> {
   await copyText(props.text)
@@ -43,43 +147,67 @@ async function copy(): Promise<void> {
   clearTimeout(copiedTimer)
   copiedTimer = setTimeout(() => { copied.value = false }, 1500)
 }
+
+defineExpose({ startEdit })
 </script>
 
 <template>
   <article class="user-message" data-role="user">
     <strong class="sr-only">{{ t("chat.you") }}</strong>
     <span v-if="loopRun !== undefined" class="user-loop"><Repeat :size="12" aria-hidden="true" />{{ t("loop.runLabel", { count: loopRun }) }}</span>
-    <div v-if="sources.length" class="user-images">
-      <button v-for="(src, index) in sources" :key="index" type="button" class="user-image" :aria-label="t('message.viewImage')" aria-haspopup="dialog" @click="emit('openImage', src)">
-        <img :src="src" :alt="t('message.image')" width="96" height="96" decoding="async" draggable="false">
-      </button>
-    </div>
-    <div v-if="words.trim() !== ''" class="user-bubble">
-      <div ref="content" class="user-bubble-content" :class="{ 'is-clipped': overflows && !expanded }" data-find>{{ shown(words) }}</div>
-      <button v-if="overflows" type="button" class="ui-button user-bubble-expand" data-variant="ghost" data-size="xs" :aria-expanded="expanded" @click="expanded = !expanded">
-        <ChevronDown aria-hidden="true" :class="{ 'is-expanded': expanded }" />
-        <span>{{ expanded ? t("message.collapse") : t("message.expand") }}</span>
-      </button>
-    </div>
-    <div v-if="skills?.length" class="user-skills">
-      <div v-for="skill in skills" :key="skill" class="user-skill">{{ t("message.skillLoaded", { name: skill }) }}</div>
-    </div>
-    <div class="user-actions">
-      <span class="user-sent-time timestamp">{{ sentTime }}</span>
-      <button v-if="hasText" class="ui-icon-button" data-variant="ghost" data-size="sm" type="button" v-tooltip="t('message.copy')" :aria-label="t('message.copy')" @click="copy">
-        <Check v-if="copied" class="is-copied" aria-hidden="true" />
-        <Copy v-else aria-hidden="true" />
-      </button>
-      <button v-if="rewindable" class="ui-icon-button" data-variant="ghost" data-size="sm" type="button" v-tooltip="t('message.rewind')" :aria-label="t('message.rewind')" @click="emit('rewind')">
-        <Undo2 aria-hidden="true" />
-      </button>
-      <button v-if="branchable && hasText" class="ui-icon-button" data-variant="ghost" data-size="sm" type="button" v-tooltip="t('message.branch')" :aria-label="t('message.branch')" @click="emit('branch', text)">
-        <GitBranch aria-hidden="true" />
-      </button>
-      <button v-if="quotable && hasText" class="ui-icon-button" data-variant="ghost" data-size="sm" type="button" v-tooltip="t('message.quote')" :aria-label="t('message.quote')" @click="emit('quote', text)">
-        <Quote aria-hidden="true" />
-      </button>
-    </div>
+    <!-- A right click in the edit keeps the field's own menu (paste and the like), not the message's. -->
+    <form v-if="editing" class="user-edit" @submit.prevent="sendEdit" @contextmenu.stop>
+      <div v-if="keptSources.length" class="user-images user-edit-images">
+        <div v-for="(src, index) in keptSources" :key="index" class="user-image user-edit-image">
+          <img :src="src" :alt="t('message.image')" width="96" height="96" decoding="async" draggable="false">
+          <button type="button" class="ui-icon-button user-edit-remove" data-variant="secondary" data-size="sm" :disabled="sending" v-tooltip="t('message.editRemoveImage')" :aria-label="t('message.editRemoveImage')" @click="kept.splice(index, 1)"><X aria-hidden="true" /></button>
+        </div>
+      </div>
+      <textarea ref="field" v-model="draft" class="user-edit-field" rows="1" :aria-label="t('message.editLabel')" :readonly="sending" @keydown="onEditKey" />
+      <label v-if="restoreCount > 0" class="ui-choice user-edit-code"><input v-model="restoreCode" class="ui-check" type="checkbox" :disabled="sending">{{ t("message.editRestore", { count: restoreCount }, restoreCount) }}</label>
+      <p class="user-edit-note" :data-blocked="editBlocked === undefined ? undefined : ''">{{ editBlocked ?? t("message.editNote") }}</p>
+      <p v-if="failure" class="user-edit-error" role="alert">{{ failure }}</p>
+      <div class="user-edit-actions">
+        <button type="button" class="ui-button" data-variant="secondary" data-size="sm" :disabled="sending" @click="cancelEdit">{{ t("common.cancel") }}</button>
+        <button type="submit" class="ui-button" data-variant="primary" data-size="sm" :disabled="!sendable">{{ t("message.editSend") }}</button>
+      </div>
+    </form>
+    <template v-else>
+      <div v-if="sources.length" class="user-images">
+        <button v-for="(src, index) in sources" :key="index" type="button" class="user-image" :aria-label="t('message.viewImage')" aria-haspopup="dialog" @click="emit('openImage', src)">
+          <img :src="src" :alt="t('message.image')" width="96" height="96" decoding="async" draggable="false">
+        </button>
+      </div>
+      <div v-if="words.trim() !== ''" class="user-bubble">
+        <div ref="content" class="user-bubble-content" :class="{ 'is-clipped': overflows && !expanded }" data-find>{{ shown(words) }}</div>
+        <button v-if="overflows" type="button" class="ui-button user-bubble-expand" data-variant="ghost" data-size="xs" :aria-expanded="expanded" @click="expanded = !expanded">
+          <ChevronDown aria-hidden="true" :class="{ 'is-expanded': expanded }" />
+          <span>{{ expanded ? t("message.collapse") : t("message.expand") }}</span>
+        </button>
+      </div>
+      <div v-if="skills?.length" class="user-skills">
+        <div v-for="skill in skills" :key="skill" class="user-skill">{{ t("message.skillLoaded", { name: skill }) }}</div>
+      </div>
+      <div class="user-actions">
+        <span class="user-sent-time timestamp">{{ sentTime }}</span>
+        <button v-if="hasText" class="ui-icon-button" data-variant="ghost" data-size="sm" type="button" v-tooltip="t('message.copy')" :aria-label="t('message.copy')" @click="copy">
+          <Check v-if="copied" class="is-copied" aria-hidden="true" />
+          <Copy v-else aria-hidden="true" />
+        </button>
+        <button v-if="editable" ref="editButton" class="ui-icon-button" data-variant="ghost" data-size="sm" type="button" v-tooltip="t('message.edit')" :aria-label="t('message.edit')" @click="startEdit">
+          <Pencil aria-hidden="true" />
+        </button>
+        <button v-if="rewindable" class="ui-icon-button" data-variant="ghost" data-size="sm" type="button" v-tooltip="t('message.rewind')" :aria-label="t('message.rewind')" @click="emit('rewind')">
+          <Undo2 aria-hidden="true" />
+        </button>
+        <button v-if="branchable && hasText" class="ui-icon-button" data-variant="ghost" data-size="sm" type="button" v-tooltip="t('message.branch')" :aria-label="t('message.branch')" @click="emit('branch', text)">
+          <GitBranch aria-hidden="true" />
+        </button>
+        <button v-if="quotable && hasText" class="ui-icon-button" data-variant="ghost" data-size="sm" type="button" v-tooltip="t('message.quote')" :aria-label="t('message.quote')" @click="emit('quote', text)">
+          <Quote aria-hidden="true" />
+        </button>
+      </div>
+    </template>
   </article>
 </template>
 
@@ -104,4 +232,22 @@ async function copy(): Promise<void> {
 .user-sent-time { margin-right: var(--space-1); white-space: nowrap; }
 .is-copied { color: var(--success); }
 @media (hover: none) { .user-actions { opacity: 1; } }
+/* The edit takes the bubble's place, wide enough to write in, framed as the composer is. */
+.user-edit {
+  display: grid; width: min(100%, 680px); gap: var(--space-2); padding: var(--space-3);
+  border: 1px solid var(--border-strong); border-radius: var(--radius-lg); background: var(--control-bg); box-shadow: var(--shadow-xs);
+}
+.user-edit:focus-within { border-color: var(--primary); box-shadow: var(--focus-ring); }
+.user-edit-images { max-width: none; justify-content: flex-start; }
+.user-edit-image { position: relative; cursor: default; }
+.user-edit-remove { position: absolute; top: var(--space-1); right: var(--space-1); }
+.user-edit-field {
+  width: 100%; min-height: calc(1em * var(--leading-relaxed)); padding: 0; overflow-y: auto; border: 0; background: transparent;
+  color: var(--foreground); font: inherit; font-size: var(--text-base); line-height: var(--leading-relaxed); outline: none; resize: none;
+}
+.user-edit-code { font-size: var(--text-sm); }
+.user-edit-note { margin: 0; color: var(--muted-foreground); font-size: var(--text-sm); }
+.user-edit-note[data-blocked] { color: var(--warning); }
+.user-edit-error { margin: 0; color: var(--danger); font-size: var(--text-sm); }
+.user-edit-actions { display: flex; justify-content: flex-end; gap: var(--space-2); }
 </style>

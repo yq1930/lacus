@@ -289,9 +289,9 @@ WorkspaceTools 的 Session 部件不是 Capability：它不按序号折叠事实
 
 ## 11. 回退到某条消息（Web）
 
-照 Claude Code 的 rewind（`/rewind`、Esc Esc、消息上的“Rewind”）：从主线的某条用户消息回到它之前，
-回退代码、对话或两者。Web 只组合已有的公开方法：对话用 `session.fork` 的切点，代码用 §5 的两个方法；
-App Server、Timeline 与存储都不变（`web/src/features/session/RewindDialog.vue`、`rewind.ts`）。
+照 Claude Code 的 rewind（`/rewind`、Esc Esc、消息上的“Rewind”与“Edit”）：从主线的某条用户消息回到它之前，
+回退代码、对话或两者，或改过这条消息再发。Web 只组合已有的公开方法：对话用 `session.fork` 的切点，代码用 §5 的两个方法；
+App Server、Timeline 与存储都不变（`web/src/features/session/RewindDialog.vue`、`rewind.ts`、`use-rewind.ts`）。
 
 入口：
 
@@ -324,18 +324,27 @@ App Server、Timeline 与存储都不变（`web/src/features/session/RewindDialo
 
 **顺序。** 先 fork 后还原：fork 被拒绝时什么都没动；反过来，还原之后 fork 再被拒，就只回退了一半。
 
+**编辑后发送。** 照 Claude Code 的“Edit”（Rewind and send）：消息操作行与右键菜单里的“编辑”把气泡换成原地编辑框，
+文字（文件链接变回 `@路径`）可改、图片可删，Enter 发送、Shift+Enter 换行、Esc 取消并把焦点还给“编辑”。
+“回退并发送”先 fork 到消息之前；编辑框里勾了“同时恢复之后改过的 N 个文件”才照“代码”一段撤销文件，默认只回退对话，
+与 Claude Code 的编辑一致；再在新会话主线 `session.submit` 改过的消息，转到新会话并归档原会话。发送即开始新的一轮，
+所以没有“撤销”。文件没有全部恢复时不发送；没发出去（还原停下或发送失败）的消息放回新会话的输入框，提示条说明原因。
+编辑中的内容在消息行被虚拟列表卸载时暂存在页面里，滚回来原样恢复。不可用时（下一段）消息上的“编辑”隐藏，
+已打开的编辑框说明原因且不能发送。
+
 **不可用时。** daemon 未连接、会话运行或停止中、有待处理的审批、提问或计划审阅、协作成员仍在工作、
 循环（`/loop`）进行中时，消息上的入口隐藏，`/rewind` 打开的确认框说明原因且不能确认，与 Claude Code
 工作时不能回退一致。fork 因切点不是停靠点被拒绝（一轮未结束、输入待处理、后台任务在运行或未唤醒，见
 `agents.rs` 的 `RestPoint`），或成员会话不能分叉时，确认框换成用户能懂的说法。
 
 **规则核对。** 只改 Web 客户端：不新增方法、事件、配置或状态，调用的 `session.fork`、`session.files.changes`、
-`session.files.rewind`、`session.archive` 都是公开方法，各自的规则不变（§9 不受影响）。模型看到的只有 fork
-复制的前缀与还原记录（§5.4），没有新的上下文路径。
+`session.files.rewind`、`session.archive`、`session.submit` 都是公开方法，各自的规则不变（§9 不受影响）。模型看到的只有 fork
+复制的前缀、还原记录（§5.4）与编辑后发送的一条普通用户消息，没有新的上下文路径。
 
 **验收。** 隔离 home、本地模拟模型：一条消息之后两轮各改一个文件；“代码和对话”得到新会话、草稿是那条消息、
 两个文件都回到消息之前、原会话已归档，“撤销”回到原会话且文件不变；“仅代码”留在原会话；运行中 `/rewind`
-显示原因且不能确认；Esc Esc 打开消息列表。
+显示原因且不能确认；Esc Esc 打开消息列表。编辑一条消息并勾选恢复文件后回退并发送：新会话里是改过的消息与回复、
+之后改过的文件已恢复、原会话已归档；运行中编辑框说明原因且不能发送；编辑中滚出列表再滚回，内容还在。
 
 ## Appendix A. Rust binding
 

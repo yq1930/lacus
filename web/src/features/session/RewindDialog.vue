@@ -1,18 +1,14 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, useId } from "vue"
 import { useI18n } from "vue-i18n"
-import { useRouter } from "vue-router"
 import { ArrowLeft, FilePlus, FileText } from "lucide-vue-next"
 import type { TranslationKey } from "../../i18n"
-import { RpcError } from "../../rpc/client"
 import { MAIN_BRANCH, type FileChange, type TurnChanges } from "../../rpc/protocol"
 import { useChatStore } from "../../stores/chat"
-import { useSessionsStore } from "../../stores/sessions"
 import { useToastStore } from "../../stores/toast"
-import { useComposerDrafts } from "./composer/composer-drafts"
-import { restoreMessages } from "./composer/queued-draft"
-import { forkRefusal, rewindCommands, rewindFiles, turnsSince, type RewindMessage, type RewindScope, type RewindTurn } from "./rewind"
+import { rewindCommands, rewindFiles, turnsSince, type RewindMessage, type RewindScope, type RewindTurn } from "./rewind"
 import { formatTimelineTimestamp } from "./transcript/timeline-time"
+import { useRewind } from "./use-rewind"
 
 /**
  * Rewind, as Claude Code's (file-rewind.md §11): back to before a message of the main line, its
@@ -31,11 +27,9 @@ const props = defineProps<{
   backgroundTasks: number
 }>()
 const { t, locale } = useI18n()
-const router = useRouter()
 const chat = useChatStore()
-const sessions = useSessionsStore()
 const toast = useToastStore()
-const drafts = useComposerDrafts()
+const rewinding = useRewind()
 const id = useId()
 const dialog = ref<HTMLDialogElement>()
 const list = ref<HTMLElement>()
@@ -51,8 +45,6 @@ const loading = ref(false)
 const busy = ref(false)
 const error = ref("")
 let request = 0
-/** How long a rewind's toast offers Undo. */
-const UNDO_MS = 10_000
 
 const STATUS_KEYS = {
   restored: "changes.status.restored",
@@ -78,15 +70,8 @@ function messageOf(cause: unknown): string {
   return cause instanceof Error ? cause.message : String(cause)
 }
 
-/** Sentences one after another, each ending in a full stop, as the locale writes them. */
-function sentences(parts: readonly string[]): string {
-  const zh = locale.value.startsWith("zh")
-  return parts.filter((part) => part !== "").map((part) => /[。！？.!?]$/.test(part) ? part : `${part}${zh ? "。" : "."}`).join(zh ? "" : " ")
-}
-
 function shown(path: string): string {
-  const root = props.cwd?.replace(/[\\/]+$/, "")
-  return root !== undefined && root !== "" && (path.startsWith(`${root}/`) || path.startsWith(`${root}\\`)) ? path.slice(root.length + 1) : path
+  return rewinding.shown(path, props.cwd)
 }
 
 /** The message as the list and the quote show it: its words, or that it carried only pictures. */
@@ -158,27 +143,6 @@ function onListKey(event: KeyboardEvent): void {
   buttons[Math.max(0, Math.min(buttons.length - 1, next))]?.focus()
 }
 
-/**
- * Undoes the file changes of `turns`, the latest first, each turn's restorable files as they are
- * when it comes up; stops at the first failure, as `session.files.rewind` stops in place.
- */
-async function restore(sessionId: string, turns: readonly RewindTurn[]): Promise<{ restored: number; stopped?: string }> {
-  const done = new Set<string>()
-  for (const turn of turns) {
-    try {
-      const found = await chat.turnChanges(sessionId, MAIN_BRANCH, turn.turnId)
-      const paths = found.files.filter((file) => file.status === "restorable").map((file) => file.path)
-      if (paths.length === 0) continue
-      const result = await chat.rewindTurn(sessionId, MAIN_BRANCH, turn.turnId, paths)
-      for (const path of [...result.restored, ...result.removed]) done.add(path)
-      if (result.failed !== undefined) return { restored: done.size, stopped: t("changes.stopped", { path: shown(result.failed.path), message: result.failed.message }) }
-    } catch (cause) {
-      return { restored: done.size, stopped: cause instanceof RpcError && cause.appError === "rewind_conflict" ? t("rewind.conflict") : messageOf(cause) }
-    }
-  }
-  return { restored: done.size }
-}
-
 async function run(): Promise<void> {
   const message = target.value
   if (message === undefined || busy.value || loading.value || props.unavailable !== undefined || !scopes.value.includes(scope.value)) return
@@ -190,60 +154,29 @@ async function run(): Promise<void> {
   let forked: string | undefined
   if (chosen !== "code") {
     try {
-      forked = await chat.fork(sessionId, message.cut)
+      forked = await rewinding.forkBefore(sessionId, message.cut)
     } catch (cause) {
       busy.value = false
-      const refused = forkRefusal(messageOf(cause))
-      error.value = refused === undefined ? messageOf(cause) : t(refused)
+      error.value = messageOf(cause)
       return
     }
   }
-  const outcome = chosen === "conversation" ? { restored: 0 } : await restore(sessionId, turnsSince(props.turns, message))
-  const restored = outcome.restored > 0 ? t("timeline.filesRewound", { count: outcome.restored }, outcome.restored) : ""
-  if (forked === undefined) {
-    busy.value = false
-    if (outcome.stopped === undefined) {
-      if (restored !== "") toast.push({ tone: "success", title: restored })
-      close()
-      return
-    }
-    // Stopped part way: what is left shows here, read again, for another try.
-    choose(message)
-    error.value = sentences([restored, outcome.stopped])
+  const outcome = chosen === "conversation" ? { restored: 0 } : await rewinding.restore(sessionId, turnsSince(props.turns, message), props.cwd)
+  if (forked !== undefined) {
+    close()
+    await rewinding.leave(sessionId, forked, message, outcome)
     return
   }
-  restoreMessages(drafts.get(`session:${forked}:main`), [message])
-  close()
-  sessions.announce()
-  void sessions.refresh()
-  await router.push({ name: "chat-session", params: { sessionId: forked } })
-  let archived = true
-  try {
-    await sessions.setArchived(sessionId, true)
-  } catch {
-    archived = false
+  busy.value = false
+  const restored = rewinding.restoredWords(outcome)
+  if (outcome.stopped === undefined) {
+    if (restored !== "") toast.push({ tone: "success", title: restored })
+    close()
+    return
   }
-  const into = forked
-  toast.push({
-    tone: outcome.stopped === undefined ? "success" : "danger",
-    title: t("rewind.done"),
-    description: sentences([restored, outcome.stopped ?? "", t(archived ? "rewind.archived" : "rewind.notArchived")]),
-    ...(archived ? { action: { label: t("rewind.undo"), run: () => undo(sessionId, into) } } : {}),
-    // Time to look at the new conversation before deciding to take it back; hovering holds it.
-    ...(outcome.stopped === undefined ? { durationMs: UNDO_MS } : { sticky: true }),
-  })
-}
-
-/** Takes a rewind's conversation back, as Claude Code's Undo rewind: the archived one returns and the fork is archived; files stay as they are. */
-async function undo(original: string, forked: string): Promise<void> {
-  try {
-    await sessions.setArchived(original, false)
-    await router.push({ name: "chat-session", params: { sessionId: original } })
-    await sessions.setArchived(forked, true)
-    drafts.discardSession(forked)
-  } catch (cause) {
-    toast.push({ tone: "danger", title: t("rewind.undoFailed"), description: messageOf(cause) })
-  }
+  // Stopped part way: what is left shows here, read again, for another try.
+  choose(message)
+  error.value = rewinding.sentences([restored, outcome.stopped])
 }
 
 onBeforeUnmount(close)

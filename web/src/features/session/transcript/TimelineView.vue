@@ -31,11 +31,13 @@ import { COMMAND_PLACE } from "./live-output"
 import { usageSummary } from "../composer/usage-format"
 import { purposeText } from "../../panes/lines/line-state"
 import { loopEndedWords } from "../loop-words"
+import type { MessageEditing } from "../rewind"
 
 /**
  * `quotable`: the composer is shown, so a message can be quoted into it.
  * `branchable`: the shown line is open, so a user message can open a child line.
  * `rewindable`: the Session can go back to before a user message (rewind.ts); one sent mid-turn cannot.
+ * `edit`: a user message can be edited in place and sent instead (rewind.ts); `editBlocked` says why not now.
  * `variant`: the main column or the narrower line panel.
  * `fileChanges`: the Session lists and undoes a turn's file changes.
  * `nextSteps`: the latest turn that changed files offers to review or commit them.
@@ -66,6 +68,8 @@ const props = defineProps<{
   quotable: boolean
   branchable?: boolean
   rewindable?: boolean
+  edit?: MessageEditing
+  editBlocked?: string
   fileChanges?: boolean
   nextSteps?: boolean
   empty?: string
@@ -92,6 +96,12 @@ const findBar = ref<InstanceType<typeof TimelineFindBar>>()
 const messageMenu = ref<InstanceType<typeof MessageContextMenu>>()
 /** One viewer for the whole timeline: a row unmounts as the view follows new output, which would take an open dialog with it. */
 const imagePreview = ref<InstanceType<typeof ImagePreviewDialog>>()
+/** The user messages on the list now, by row key, so the message menu's Edit opens the editor in that row. */
+const userRows = new Map<string, InstanceType<typeof TimelineUserMessage>>()
+function trackUserRow(key: string, row: Element | ComponentPublicInstance | null): void {
+  if (row === null) userRows.delete(key)
+  else userRows.set(key, row as InstanceType<typeof TimelineUserMessage>)
+}
 /** Moving back down to within this distance of the end follows new output again. */
 const FOLLOW_THRESHOLD_PX = 96
 const following = ref(true)
@@ -761,7 +771,7 @@ onBeforeUnmount(() => {
               <h2 class="timeline-chapter-title"><span data-find>{{ shown(entry.title) }}</span></h2>
               <p v-if="entry.summary" class="timeline-chapter-summary" data-find>{{ shown(entry.summary) }}</p>
             </div>
-            <TimelineUserMessage v-else-if="entry.row.kind === 'user'" :reveal="find.revealedUser.value === entry.row.key" :loop-run="entry.row.loopRun" :text="entry.row.text" :skills="entry.row.skills" :images="entry.row.images" :at="entry.row.at" :quotable="quotable" :branchable="branchable === true" :rewindable="rewindable === true && entry.row.midTurn !== true" @branch="onBranch(entry.row, $event)" @rewind="emit('rewind', entry.row)" @quote="emit('quote', $event)" @open-image="imagePreview?.open($event)" @contextmenu.prevent="messageMenu?.open($event, entry.row)" />
+            <TimelineUserMessage v-else-if="entry.row.kind === 'user'" :reveal="find.revealedUser.value === entry.row.key" :loop-run="entry.row.loopRun" :text="entry.row.text" :skills="entry.row.skills" :images="entry.row.images" :at="entry.row.at" :quotable="quotable" :branchable="branchable === true" :rewindable="rewindable === true && entry.row.midTurn !== true" :edit="entry.row.midTurn === true ? undefined : edit" :edit-blocked="editBlocked" :row-key="entry.row.key" :ref="(row) => trackUserRow(entry.row.key, row)" @branch="onBranch(entry.row, $event)" @rewind="emit('rewind', entry.row)" @quote="emit('quote', $event)" @open-image="imagePreview?.open($event)" @contextmenu.prevent="messageMenu?.open($event, entry.row)" />
             <TimelineAssistantMessage v-else-if="entry.row.kind === 'assistant'" :text="entry.row.text" :final="!entry.row.streaming" :message-id="entry.row.key" :actions="!turns.replies.has(entry.row.key)" :reply="entry.row.key === replyKey ? reply : undefined" @contextmenu.prevent="messageMenu?.open($event, entry.row)" />
             <button
               v-else-if="entry.row.kind === 'line'"
@@ -880,7 +890,7 @@ onBeforeUnmount(() => {
         </span>
       </button>
     </nav>
-    <MessageContextMenu ref="messageMenu" :quotable="quotable" :branchable="branchable === true" :rewindable="rewindable === true" @quote="emit('quote', $event)" @branch="(text, cut) => emit('branch', text, cut)" @rewind="emit('rewind', $event)" />
+    <MessageContextMenu ref="messageMenu" :quotable="quotable" :branchable="branchable === true" :rewindable="rewindable === true" :editable="edit !== undefined && editBlocked === undefined" @quote="emit('quote', $event)" @branch="(text, cut) => emit('branch', text, cut)" @rewind="emit('rewind', $event)" @edit="userRows.get($event.key)?.startEdit()" />
     <ImagePreviewDialog ref="imagePreview" :label="t('message.viewImage')" :alt="t('message.image')" />
     <Transition name="jump-latest">
       <button v-if="!following" class="ui-icon-button jump-latest" data-variant="secondary" data-size="md" type="button" :aria-label="t('timeline.scrollToBottom')" v-tooltip="t('timeline.scrollToBottom')" @click="jumpToLatest">

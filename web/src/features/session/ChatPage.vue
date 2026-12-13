@@ -26,7 +26,8 @@ import MembersBar from "./MembersBar.vue"
 import SideQuestionCard from "./SideQuestionCard.vue"
 import TurnChangesDialog from "./transcript/TurnChangesDialog.vue"
 import RewindDialog from "./RewindDialog.vue"
-import type { RewindMessage, RewindTurn } from "./rewind"
+import { turnsSince, type MessageEditing, type RewindMessage, type RewindTurn } from "./rewind"
+import { useRewind } from "./use-rewind"
 import { useComposerDrafts } from "./composer/composer-drafts"
 import { restoreQueued } from "./composer/queued-draft"
 import { carriesFiles } from "./composer/file-drop"
@@ -161,6 +162,22 @@ const rewindUnavailable = computed(() => {
   return undefined
 })
 const runningTasks = computed(() => (view.value?.backgroundTasks ?? []).filter((task) => task.finish === undefined).length)
+const rewinding = useRewind()
+/** A user message's edit, sent in its place where the Session forks (file-rewind.md §11), with the files since restored when asked. */
+const messageEditing: MessageEditing = {
+  restorable: async (key) => {
+    const message = rewindMessages.value.find((one) => one.key === key)
+    return message === undefined || !fileChanges.value ? 0 : rewinding.restorableSince(props.sessionId, turnsSince(rewindTurns.value, message))
+  },
+  send: async (key, edit, restoreCode) => {
+    const message = rewindMessages.value.find((one) => one.key === key)
+    if (message === undefined) throw new Error(t("rewind.refused.turn"))
+    const blocked = rewindUnavailable.value
+    if (blocked !== undefined) throw new Error(blocked)
+    await rewinding.resend(props.sessionId, message.cut, restoreCode && fileChanges.value ? turnsSince(rewindTurns.value, message) : undefined, edit, summary.value?.cwd)
+  },
+  parked: new Map(),
+}
 const split = computed(() => props.pane === "split")
 /** The main line's messages, oldest first and the queued ones last, for the composer's ↑ recall. */
 const sentMessages = computed(() => [
@@ -524,6 +541,8 @@ async function setPermission(preset: PermissionPreset): Promise<void> {
       :continuable-turn="connection.phase === 'connected' ? view.lastTurnEnd : undefined"
       :branchable="branchable && !approval && questions.length === 0 && reviews.length === 0"
       :rewindable="rewindable && rewindUnavailable === undefined"
+      :edit="canFork && rewindable ? messageEditing : undefined"
+      :edit-blocked="rewindUnavailable"
       :file-changes="fileChanges"
       :next-steps="commands?.review !== undefined"
       :prompts="prompts"

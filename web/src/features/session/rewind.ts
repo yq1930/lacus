@@ -1,11 +1,27 @@
 import type { TranslationKey } from "../../i18n"
+import type { FileMention } from "../../mentions"
 import type { FileChange, ImageBlock, TurnChanges } from "../../rpc/protocol"
+import type { SentMessage } from "./composer/queued-draft"
 
 /**
  * Going back to before a message of the main line, as Claude Code's rewind does (file-rewind.md §11):
  * the conversation through a fork at the message's cut, the code by undoing the file changes of every
  * turn since, the latest turn first.
  */
+
+/**
+ * What a user message's editor calls, by the message's row key (use-rewind.ts `resend`): how many of
+ * the files changed since could be restored with it, and the send of the edit in the message's place.
+ * `parked` keeps the edits whose rows the list let go of as it scrolled, which they take up on return.
+ */
+export type MessageEditing = {
+  restorable: (key: string) => Promise<number>
+  send: (key: string, edit: SentMessage, restoreCode: boolean) => Promise<void>
+  parked: Map<string, ParkedEdit>
+}
+
+/** An edit under way while its row is off the list: its words, their file links, its pictures and its choice of files. */
+export type ParkedEdit = { draft: string; mentions: FileMention[]; images: ImageBlock[]; restoreCode: boolean; restoreCount: number }
 
 /** A main-line message a rewind can go back before: one not sent while a turn ran. */
 export type RewindMessage = { key: string; text: string; images: readonly ImageBlock[]; at: number; cut: number }
