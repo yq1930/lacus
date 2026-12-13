@@ -158,3 +158,33 @@ A child branch reads only its own facts, so it starts with no loop. The loop blo
 - There are no cron expressions or clock times. [Scheduler](Scheduler.md) runs jobs on a schedule, each in its own Session.
 - A loop runs only while the Lacus daemon runs and its Session is loaded. Nothing loads the Sessions of open loops when the daemon starts.
 - A branch has at most one loop, and the web workspace starts loops only on the main line.
+
+## 7. Security
+
+Repeat writes only `input/message` on the branch it serves. A run is the user's prompt again, under the Session's Permission and Approval policy; a loop grants no authority. Neither the user nor the model can forge a Repeat block: the operator's input entry takes no raw blocks, and Repeat escapes the prompt and the reason it puts in its own blocks. `schedule_wakeup` is admitted under `session`. A loop's cost is bounded: one loop per branch, one run in flight, at least a minute between runs, and an end after seven days.
+
+## 8. Rule check
+
+Rules: [principles §1 and §4](../../architecture/rust-agent/principles.md), [ADR 002](../../adr/002-plugin-scope.md) D1–D5.
+
+| Rule | How this document complies |
+| --- | --- |
+| §4.1 Command events for others' state | Every change is an input Repeat consumes itself; Repeat never deletes or applies inputs, and it reads InputQueue's `input/consumed` and `input/deleted`. |
+| §4.2 No recall after handoff | Repeat never withdraws a run it wrote: a run already written runs once, and a later clear ends only the runs after it. |
+| §4.3 Only before callbacks, never block | Not applicable: Repeat registers no before callback; its tool and methods check only their own input and whether a loop is in force. |
+| §4.4 No business meaning in core | No change to Timeline, Dispatcher, InputQueue or Loop; the blocks are ordinary raw blocks under one ordinary key. |
+| §4.5 Batch | The fold advances over every delivered fact in sequence order; the branch part decides in its own task from the consumed fold only. |
+| §4.6 Context only from handed-off events | Loop blocks and runs reach the model only once adopted; a deleted set never starts its loop. |
+| §4.7 Public events and services only | Repeat reads only the public contracts of `branch/start`, `session/forked`, `input/*` and `turn/*`, writes through `Branch::input`, and the Session part reads `RepeatLoop` through the branch facade. |
+| §4.8 Requirements to mechanism owners | None; §9. |
+| §4.9 Only facts later decisions use enter the Timeline | Each input is model context and an input to the fold; the fold, the hold and the pending write stay in memory and are rebuilt from facts. |
+| §1 Capability and App Server boundary | Both parts are Capabilities in their own crate, installed by the `lacus` profile; Rpc only dispatches `sessionMethods`. |
+| ADR 002 D1 Scope | The tool and the methods are Session services; the loop, its fold and its decisions are branch state. |
+| ADR 002 D2 No wiring modules | Repeat registers its own method namespace and tool; nothing names Repeat. |
+| ADR 002 D3 Scope dependencies | The branch part depends on branch services and the enclosing Session's `SessionLifecycle` and `TreeCommands`; the Session part depends on no branch service and reads a branch's `RepeatLoop` per call. |
+| ADR 002 D4 Configuration | No configuration: the limits are part of the contract. |
+| ADR 002 D5 Language-neutral contracts | The tool, the methods and the block formats are language-neutral; `text.rs` is their Rust spelling. |
+
+## 9. Requirements raised to mechanism owners
+
+None.
