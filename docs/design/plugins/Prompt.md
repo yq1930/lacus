@@ -110,6 +110,7 @@ Each built-in entry moves verbatim to the capability that writes its markers, an
 | 10 | `lacus-notification` | BackgroundExec | branch | The exec notification |
 | 20 | `lacus-agent-report` | Collaboration's Session part | session | The report of delegated work |
 | 30 | `lacus-agent-message` | Collaboration's Session part | session | A message from another agent |
+| 35 | `lacus-worktree` | Collaboration's Session part | session | The Git worktree a member works in |
 | 40 | `lacus-branch-line` | TimelineTree | session | Which line of the Session this is |
 | 40 | `lacus-branch-lines` | BranchLine | branch | The roster on `main`; the tie on `order` leaves the identity's entry first |
 | 50 | `lacus-branch-message`, `lacus-branch-idle`, `lacus-branch-ended` | BranchLine | branch | A message from another line, and the runtime's reports about a line |

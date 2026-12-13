@@ -817,6 +817,15 @@ pub enum CollaborationTarget {
     },
 }
 
+/// Where a new member works, when not in its leader's directory
+/// ([Collaboration §8](../../../docs/design/plugins/Collaboration.md#8-a-members-own-worktree)).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CollaborationIsolation {
+    /// A Git worktree of its own, on a new branch from the leader's HEAD.
+    Worktree,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CollaborationRequestData {
@@ -825,6 +834,10 @@ pub struct CollaborationRequestData {
     pub call_id: String,
     pub target: CollaborationTarget,
     pub prompt: String,
+    /// Absent for a member that works in its leader's directory; histories
+    /// written before the field have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isolation: Option<CollaborationIsolation>,
 }
 
 /// Payload of `collaboration/cancel` and `collaboration/close`.

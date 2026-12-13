@@ -14,6 +14,8 @@ const zhCN: Messages = {
   "members.working": "{count} 个成员仍在工作",
   "members.runningCount": "{count} 个进行中",
   "members.view": "查看",
+  "members.worktree": "独立工作树",
+  "members.worktreeHint": "这个成员在自己的 Git 工作树和分支里工作，主会话合并它的分支后，改动才会进到你的文件夹",
   "members.status.running": "进行中",
   "members.status.completed": "已完成",
   "members.status.failed": "失败",

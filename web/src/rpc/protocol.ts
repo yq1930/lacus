@@ -203,7 +203,7 @@ export type EventContent =
   | { kind: "exec-started"; taskId: string; callId: string; description: string }
   | { kind: "exec-ended"; taskId: string; status: ExecStatus; result: ToolResult }
   /** Work handed to a team member; `sessionId` when it goes to a member already on the team. */
-  | { kind: "member-request"; prompt: string; sessionId?: string }
+  | { kind: "member-request"; prompt: string; sessionId?: string; worktree?: true }
   /** The outcome of a `collaboration/*` operation, by the operation's event id: the member's Session, or why not. */
   | { kind: "member-delivered"; opEventId: string; sessionId?: string; error?: string }
   | { kind: "member-result"; requestEventId: string; sessionId: string; text: string; status: MemberOutcome; reason?: string }

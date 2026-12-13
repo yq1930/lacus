@@ -110,6 +110,7 @@ Prompt 自己的两个调用点留在原处：ContextPreparation 放置它发布
 | 10 | `lacus-notification` | BackgroundExec | 分支 | exec 通知 |
 | 20 | `lacus-agent-report` | Collaboration 的 Session 部件 | Session | 委派工作的结果 |
 | 30 | `lacus-agent-message` | Collaboration 的 Session 部件 | Session | 另一个 agent 的消息 |
+| 35 | `lacus-worktree` | Collaboration 的 Session 部件 | Session | 成员干活的 Git 工作树 |
 | 40 | `lacus-branch-line` | TimelineTree | Session | 你是这个 Session 的哪条线 |
 | 40 | `lacus-branch-lines` | BranchLine | 分支 | `main` 上的线列表；`order` 相同时身份条目在前 |
 | 50 | `lacus-branch-message`、`lacus-branch-idle`、`lacus-branch-ended` | BranchLine | 分支 | 另一条线发来的消息，以及运行时关于某条线的报告 |

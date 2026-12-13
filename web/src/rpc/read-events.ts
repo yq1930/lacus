@@ -211,7 +211,12 @@ function content(type: string, name: string, data: Json, at: string): EventConte
       return { kind: "turn-start", turnId: str(data, "turn_id", at) }
     case "collaboration/request": {
       const sessionId = requestedSession(data.target, `${at}.target`)
-      return { kind: "member-request", prompt: str(data, "prompt", at), ...(sessionId === undefined ? {} : { sessionId }) }
+      return {
+        kind: "member-request",
+        prompt: str(data, "prompt", at),
+        ...(sessionId === undefined ? {} : { sessionId }),
+        ...(data.isolation === "worktree" ? { worktree: true as const } : {}),
+      }
     }
     case "collaboration/delivered": {
       const opEventId = str(data, "op_event_id", at)

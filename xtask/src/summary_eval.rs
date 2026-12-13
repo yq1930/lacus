@@ -33,7 +33,7 @@ use lacus_agent_capabilities::{
         HostError, ModelChunk, ModelHost, ModelStopReason, ModelStream, ProviderConnectionResolver,
         ResolveContextModel, StrategyOutcome,
     },
-    model_provider::invoke_with_recovery,
+    model_provider::{RetryScope, invoke_with_recovery},
     summary_strategy::{
         LengthSentence, ProductSummaryStrategyConfig, SummaryReasoning, SummaryStrategy, TargetRule,
     },
@@ -1311,6 +1311,7 @@ pub(crate) async fn complete_detailed(
         cancel,
         &mut (),
         |stream: ModelStream, _, _, _| Box::pin(collected(stream)),
+        RetryScope::Side,
     )
     .await?;
     Ok(reply)

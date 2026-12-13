@@ -83,7 +83,7 @@ struct Check {
     url: Option<String>,
 }
 
-fn git(cwd: &Path) -> Command {
+pub(crate) fn git(cwd: &Path) -> Command {
     let mut command = Command::new("git");
     command
         .arg("-C")
@@ -98,7 +98,7 @@ fn git(cwd: &Path) -> Command {
 }
 
 /// The command's stdout, or why it failed: stderr, or the spawn error.
-async fn run(mut command: Command, limit: Duration) -> Result<String, Failure> {
+pub(crate) async fn run(mut command: Command, limit: Duration) -> Result<String, Failure> {
     match tokio::time::timeout(limit, command.output()).await {
         Err(_) => Err(Failure::Failed("timed out".into())),
         Ok(Err(error)) if error.kind() == std::io::ErrorKind::NotFound => Err(Failure::Missing),
@@ -112,9 +112,41 @@ async fn run(mut command: Command, limit: Duration) -> Result<String, Failure> {
     }
 }
 
-enum Failure {
+pub(crate) enum Failure {
     Missing,
     Failed(String),
+}
+
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Missing => f.write_str("Git is not installed"),
+            Self::Failed(message) => f.write_str(message),
+        }
+    }
+}
+
+/// Where a worktree on `branch` of the repository whose main worktree is
+/// `main` goes under `worktrees`: one directory per repository, named after
+/// it and a hash of its path, holding one directory per branch.
+pub(crate) fn worktree_path(worktrees: &Path, main: &str, branch: &str) -> PathBuf {
+    let repository = Path::new(main)
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "repository".into());
+    let digest = Sha256::digest(main.as_bytes());
+    let group = format!("{repository}-{}", hex(&digest[..4]));
+    let leaf: String = branch
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || c == '-' || c == '_' || c == '.' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    worktrees.join(group).join(leaf)
 }
 
 fn git_failed(failure: Failure) -> RpcError {
@@ -370,23 +402,7 @@ impl GitWorkspace {
         let (Some(root), Some(main)) = (found.root, found.main) else {
             return Err(not_repository());
         };
-        let repository = Path::new(&main)
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "repository".into());
-        let digest = Sha256::digest(main.as_bytes());
-        let group = format!("{repository}-{}", hex(&digest[..4]));
-        let leaf: String = branch
-            .chars()
-            .map(|c| {
-                if c.is_alphanumeric() || c == '-' || c == '_' || c == '.' {
-                    c
-                } else {
-                    '-'
-                }
-            })
-            .collect();
-        let path = worktrees.join(group).join(leaf);
+        let path = worktree_path(worktrees, &main, branch);
         if path.exists() {
             return Err(RpcError::app(
                 -32000,

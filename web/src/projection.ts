@@ -31,6 +31,8 @@ export type MemberTask = {
   sessionId?: string
   prompt: string
   startedAt: number
+  /** The member works in a Git worktree of its own: made with `isolation: "worktree"`, it keeps it for later work. */
+  worktree?: true
   finish?: { at: number; status: MemberOutcome; text: string }
 }
 
@@ -177,9 +179,20 @@ export class Projection {
         if (task) this.backgroundTasks.set(content.taskId, { ...task, finish: { at: event.createAt, status: content.status, result: content.result } })
         break
       }
-      case "member-request":
-        this.members.set(event.id, { requestId: event.id, prompt: content.prompt, startedAt: event.createAt, ...(content.sessionId === undefined ? {} : { sessionId: content.sessionId }) })
+      case "member-request": {
+        const sessionId = content.sessionId
+        // A member made with its own worktree keeps working there for later work too.
+        const worktree = content.worktree === true
+          || (sessionId !== undefined && [...this.members.values()].some((task) => task.sessionId === sessionId && task.worktree === true))
+        this.members.set(event.id, {
+          requestId: event.id,
+          prompt: content.prompt,
+          startedAt: event.createAt,
+          ...(sessionId === undefined ? {} : { sessionId }),
+          ...(worktree ? { worktree: true as const } : {}),
+        })
         break
+      }
       case "member-delivered": {
         // Deliveries of a cancel, close or message name their own operation, not a request.
         const task = this.members.get(content.opEventId)

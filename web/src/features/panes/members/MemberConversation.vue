@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, watch } from "vue"
 import { useI18n } from "vue-i18n"
-import { ChevronLeft, LoaderCircle, Square } from "lucide-vue-next"
+import { ChevronLeft, GitBranch, LoaderCircle, Square } from "lucide-vue-next"
 import { MAIN_BRANCH } from "../../../rpc/protocol"
 import { useChatStore, type SessionMember } from "../../../stores/chat"
 import TimelineView from "../../session/transcript/TimelineView.vue"
@@ -33,6 +33,9 @@ function loadOlder(): Promise<boolean> {
         <ChevronLeft aria-hidden="true" />
       </button>
       <strong>{{ memberTask(member) }}</strong>
+      <span v-if="member.worktree" class="member-worktree" v-tooltip="t('members.worktreeHint')">
+        <GitBranch :size="12" aria-hidden="true" />{{ t("members.worktree") }}
+      </span>
       <span class="member-state" :data-status="status">{{ t(`members.status.${status}`) }}</span>
       <button v-if="status === 'running' && view?.running" type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :aria-label="t('members.stop')" v-tooltip="t('members.stop')" @click="stop">
         <Square aria-hidden="true" />
@@ -64,6 +67,7 @@ function loadOlder(): Promise<boolean> {
 .member-crumb { display: flex; min-width: 0; flex: none; align-items: center; gap: var(--space-2); padding: var(--space-2) var(--space-3); border-bottom: 1px solid var(--border); }
 .member-crumb strong { min-width: 0; flex: 1; overflow: hidden; color: var(--foreground); font-size: var(--text-md); font-weight: var(--weight-medium); text-overflow: ellipsis; white-space: nowrap; }
 .member-state { flex: none; color: var(--muted-foreground); font-size: var(--text-xs); }
+.member-worktree { display: inline-flex; flex: none; align-items: center; gap: 3px; color: var(--muted-foreground); font-size: var(--text-xs); }
 .member-state[data-status="running"] { color: var(--primary-ink); }
 .member-state[data-status="failed"] { color: var(--danger); }
 .member-loading { display: flex; min-height: 0; flex: 1; align-items: center; justify-content: center; gap: var(--space-2); color: var(--muted-foreground); font-size: var(--text-sm); }

@@ -3748,6 +3748,7 @@ async fn an_operation_of_a_turn_interrupted_before_a_reload_is_refused() {
                 call_id: "late".into(),
                 target: lacus_agent_types::CollaborationTarget::Agent { agent_id },
                 prompt: "hello".into(),
+                isolation: None,
             })
             .into(),
         )
@@ -5533,6 +5534,7 @@ async fn missing_permission_state_refuses_a_committed_member_request_without_cre
         let request = timeline.append(EventKind::CollaborationRequest(lacus_agent_types::CollaborationRequestData {
             turn_id: "sampling-failure".into(), request_id: "sampling-failure".into(), call_id: "sampling-failure".into(),
             target: lacus_agent_types::CollaborationTarget::Agent { agent_id }, prompt: "hello".into(),
+            isolation: None,
         }).into()).unwrap();
         let plugins = ctx.diagnostics().plugins;
         let parent = plugins.iter().find(|plugin| plugin.instance == ctx.instance()).unwrap().parent;

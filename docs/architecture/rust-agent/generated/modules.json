@@ -335,6 +335,7 @@
       "parent": null,
       "file": "crates/lacus-agent-attachments/src/lib.rs",
       "unexpandedMacros": [
+        "format",
         "vec"
       ]
     },
@@ -1314,6 +1315,17 @@
       ]
     },
     {
+      "id": "lacus_agent_capabilities::workspace_tools::files::office",
+      "crate": "lacus_agent_capabilities",
+      "parent": "lacus_agent_capabilities::workspace_tools::files",
+      "file": "crates/lacus-agent-capabilities/src/workspace_tools/files/office.rs",
+      "unexpandedMacros": [
+        "format",
+        "matches",
+        "vec"
+      ]
+    },
+    {
       "id": "lacus_agent_capabilities::workspace_tools::files::present",
       "crate": "lacus_agent_capabilities",
       "parent": "lacus_agent_capabilities::workspace_tools::files",
@@ -2101,6 +2113,17 @@
       ]
     },
     {
+      "id": "lacus_app_server::collaboration::worktree",
+      "crate": "lacus_app_server",
+      "parent": "lacus_app_server::collaboration",
+      "file": "crates/lacus-app-server/src/collaboration/worktree.rs",
+      "unexpandedMacros": [
+        "format",
+        "json",
+        "tracing::warn"
+      ]
+    },
+    {
       "id": "lacus_app_server::collaboration_model_policy",
       "crate": "lacus_app_server",
       "parent": "lacus_app_server",
@@ -2649,6 +2672,7 @@
       "file": "crates/lacus-app-server/src/notifications/session.rs",
       "unexpandedMacros": [
         "format",
+        "matches",
         "tokio::select",
         "vec"
       ]
@@ -7324,6 +7348,14 @@
     },
     {
       "from": "lacus_agent_attachments",
+      "to": "lacus_agent_capabilities::workspace_tools::files::office",
+      "references": [
+        "path office_extension",
+        "use lacus_agent_capabilities::workspace_tools::files::office_extension"
+      ]
+    },
+    {
+      "from": "lacus_agent_attachments",
       "to": "lacus_agent_runtime::assembly",
       "references": [
         "path AgentBuilder",
@@ -8305,6 +8337,7 @@
       "from": "lacus_agent_capabilities::auxiliary_model",
       "to": "lacus_agent_capabilities::model_provider::recovery",
       "references": [
+        "path crate::model_provider::RetryScope::Side",
         "path invoke_with_recovery",
         "use crate::model_provider::invoke_with_recovery"
       ]
@@ -10931,8 +10964,10 @@
       "to": "lacus_agent_capabilities::model_provider::recovery",
       "references": [
         "mod recovery",
+        "path RetryScope::Turn",
         "path recovery::invoke",
         "use recovery::Consume",
+        "use recovery::RetryScope",
         "use recovery::invoke"
       ]
     },
@@ -10941,6 +10976,7 @@
       "to": "lacus_agent_capabilities::output",
       "references": [
         "path Output::new",
+        "path Output::show_retry",
         "path OutputGate",
         "path OutputGate::default",
         "path StartedCall",
@@ -11110,16 +11146,37 @@
       "references": [
         "path CredentialRecoveryPhase",
         "path CredentialRecoveryPhase::Recovered",
+        "path CredentialRecoveryPhase::default",
         "path CredentialRejection",
         "path CredentialRejection::Recoverable",
         "path CredentialRejection::Terminal",
         "path CredentialRejection::Unrelated",
         "path HostError",
+        "path HostError::Cancelled",
         "path HostError::Failed",
+        "path HostErrorKind::Http",
+        "path HostErrorKind::Transport",
         "path ModelFailureFacts",
+        "path ModelFailureOrigin::Transport",
         "path ModelHost",
         "path ModelStream",
-        "path ResolvedModelConnection"
+        "path ResolvedModelConnection",
+        "path RetryBudget",
+        "path RetryBudget::SHORT"
+      ]
+    },
+    {
+      "from": "lacus_agent_capabilities::model_provider::recovery",
+      "to": "lacus_agent_runtime::contracts",
+      "references": [
+        "path ModelRetry",
+        "path RetryCause::CutOff",
+        "path RetryCause::EmptyReply",
+        "path RetryCause::Http",
+        "path RetryCause::Network",
+        "path RetryCause::Other",
+        "use lacus_agent_runtime::ModelRetry",
+        "use lacus_agent_runtime::RetryCause"
       ]
     },
     {
@@ -11176,8 +11233,10 @@
       "references": [
         "path ModelProgress",
         "path ModelProgress::default",
+        "path ModelRetry",
         "path ToolProgress",
         "use lacus_agent_runtime::ModelProgress",
+        "use lacus_agent_runtime::ModelRetry",
         "use lacus_agent_runtime::ToolProgress"
       ]
     },
@@ -13455,6 +13514,7 @@
       "from": "lacus_agent_capabilities::summary_strategy",
       "to": "lacus_agent_capabilities::model_provider::recovery",
       "references": [
+        "path crate::model_provider::RetryScope::Side",
         "path invoke_with_recovery",
         "use crate::model_provider::invoke_with_recovery"
       ]
@@ -14935,6 +14995,14 @@
     },
     {
       "from": "lacus_agent_capabilities::workspace_tools::files",
+      "to": "lacus_agent_capabilities::workspace_tools::files::office",
+      "references": [
+        "mod office",
+        "use office::office_extension"
+      ]
+    },
+    {
+      "from": "lacus_agent_capabilities::workspace_tools::files",
       "to": "lacus_agent_capabilities::workspace_tools::files::present",
       "references": [
         "mod present"
@@ -15376,6 +15444,22 @@
     },
     {
       "from": "lacus_agent_capabilities::workspace_tools::files::read",
+      "to": "lacus_agent_capabilities::workspace_tools::files::office",
+      "references": [
+        "path OFFICE_MAX_BYTES",
+        "path Office",
+        "path Office::from_extension",
+        "path ZIP_MAGIC",
+        "path office",
+        "path office::extract",
+        "use super::office",
+        "use super::office::OFFICE_MAX_BYTES",
+        "use super::office::Office",
+        "use super::office::ZIP_MAGIC"
+      ]
+    },
+    {
+      "from": "lacus_agent_capabilities::workspace_tools::files::read",
       "to": "lacus_agent_types",
       "references": [
         "path JsonObject",
@@ -15691,6 +15775,22 @@
         "path codec::encoding_rs_of",
         "path codec::resolve_encoding",
         "use super::codec"
+      ]
+    },
+    {
+      "from": "lacus_agent_capabilities::workspace_tools::files::view",
+      "to": "lacus_agent_capabilities::workspace_tools::files::office",
+      "references": [
+        "path OFFICE_MAX_BYTES",
+        "path Office",
+        "path Office::from_extension",
+        "path ZIP_MAGIC",
+        "path office",
+        "path office::extract",
+        "use super::office",
+        "use super::office::OFFICE_MAX_BYTES",
+        "use super::office::Office",
+        "use super::office::ZIP_MAGIC"
       ]
     },
     {
@@ -19211,6 +19311,13 @@
     },
     {
       "from": "lacus_app_server::agents",
+      "to": "lacus_app_server::approval",
+      "references": [
+        "path crate::approval::pending"
+      ]
+    },
+    {
+      "from": "lacus_app_server::agents",
       "to": "lacus_app_server::protocol",
       "references": [
         "path AgentInfo",
@@ -20397,6 +20504,7 @@
       "references": [
         "path context_block::element",
         "path context_block::preview",
+        "path context_block::raw",
         "use lacus_agent_capabilities::context_block"
       ]
     },
@@ -20614,6 +20722,8 @@
         "path CollaborationDelivery::Error",
         "path CollaborationDelivery::Ok",
         "path CollaborationErrorCode",
+        "path CollaborationIsolation",
+        "path CollaborationIsolation::Worktree",
         "path CollaborationMessageData",
         "path CollaborationMessageMode",
         "path CollaborationMessageMode::Append",
@@ -20647,6 +20757,7 @@
         "path EventKind::TurnEnd",
         "path EventKind::TurnStart",
         "path InputAppliedData",
+        "path InputBlock",
         "path InputDeletedData",
         "path InputMessageData",
         "path InputMode",
@@ -20748,6 +20859,17 @@
         "path approvals::LEADER_UNDECIDED",
         "path approvals::Route",
         "path approvals::install"
+      ]
+    },
+    {
+      "from": "lacus_app_server::collaboration",
+      "to": "lacus_app_server::collaboration::worktree",
+      "references": [
+        "mod worktree",
+        "path worktree",
+        "path worktree::Made",
+        "path worktree::MemberWorktrees",
+        "path worktree::MemberWorktrees::new"
       ]
     },
     {
@@ -20948,6 +21070,21 @@
       "references": [
         "path CollaborationSession",
         "path success"
+      ]
+    },
+    {
+      "from": "lacus_app_server::collaboration::worktree",
+      "to": "lacus_app_server::git_workspace",
+      "references": [
+        "path Failure::Failed",
+        "path Failure::Missing",
+        "path git",
+        "path run",
+        "path worktree_path",
+        "use crate::git_workspace::Failure",
+        "use crate::git_workspace::git",
+        "use crate::git_workspace::run",
+        "use crate::git_workspace::worktree_path"
       ]
     },
     {
@@ -21520,6 +21657,7 @@
       "from": "lacus_app_server::connection",
       "to": "lacus_app_server::approval",
       "references": [
+        "path crate::approval::pending",
         "path crate::approval::respond"
       ]
     },
@@ -25085,6 +25223,7 @@
         "path EventKind::ApprovalCancelled",
         "path EventKind::ApprovalRequest",
         "path EventKind::ApprovalRespond",
+        "path EventKind::InputMessage",
         "path EventKind::ModelContent",
         "path EventKind::Text",
         "path EventKind::ToolCall",
@@ -25123,6 +25262,13 @@
         "path NoticeKind::TurnFailed",
         "use super::text::Notice",
         "use super::text::NoticeKind"
+      ]
+    },
+    {
+      "from": "lacus_app_server::notifications::session",
+      "to": "lacus_app_server::storage::catalog",
+      "references": [
+        "path crate::storage::scheduled_run_name"
       ]
     },
     {
@@ -25994,6 +26140,7 @@
         "path HttpModelConnection",
         "path ModelConnection::Bedrock",
         "path ModelConnection::Http",
+        "path ModelFailurePolicy",
         "path ModelHost",
         "path ModelNetwork",
         "path ModelNetwork::default",
@@ -26004,6 +26151,8 @@
         "path ResolveModelConnection",
         "path ResolveModelSelection",
         "path ResolvedModelConnection",
+        "path RetryBudget",
+        "path RetryBudget::LONG",
         "path SelectableModels",
         "path SelectableModelsHost",
         "path lacus_agent_capabilities::host::adopted_preferences"
@@ -29216,8 +29365,10 @@
       "to": "lacus_agent_runtime::contracts",
       "references": [
         "path ModelProgress",
+        "path RetryCause",
         "path TimelineInfo",
         "use lacus_agent_runtime::ModelProgress",
+        "use lacus_agent_runtime::RetryCause",
         "use lacus_agent_runtime::TimelineInfo"
       ]
     },
@@ -42364,6 +42515,14 @@
     {
       "module": "lacus_agent_capabilities::workspace_tools::files::codec",
       "path": "char::is_ascii_alphanumeric"
+    },
+    {
+      "module": "lacus_agent_capabilities::workspace_tools::files::office",
+      "path": "char::from_u32"
+    },
+    {
+      "module": "lacus_agent_capabilities::workspace_tools::files::office",
+      "path": "char::is_ascii_alphabetic"
     },
     {
       "module": "lacus_agent_runtime::assembly",

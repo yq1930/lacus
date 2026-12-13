@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from "vue"
 import { useI18n } from "vue-i18n"
-import { Ban, CircleCheck, CircleX, LoaderCircle, Square } from "lucide-vue-next"
+import { Ban, CircleCheck, CircleX, GitBranch, LoaderCircle, Square } from "lucide-vue-next"
 import { useChatStore, type SessionMember } from "../../../stores/chat"
 import { usePanesStore } from "../../../stores/panes"
 import { formatElapsedSeconds } from "../../session/transcript/timeline-time"
@@ -49,6 +49,7 @@ function elapsed(member: SessionMember): string {
           <CircleX v-else-if="memberStatus(member) === 'failed'" :size="14" class="member-icon" data-status="failed" aria-hidden="true" />
           <Ban v-else :size="14" class="member-icon" aria-hidden="true" />
           <span class="member-task">{{ memberTask(member) || t("members.member") }}</span>
+          <GitBranch v-if="member.worktree" :size="13" class="member-worktree" role="img" :aria-label="t('members.worktree')" v-tooltip="t('members.worktreeHint')" />
           <span class="member-meta">{{ t(`members.status.${memberStatus(member)}`) }} · {{ elapsed(member) }}</span>
         </button>
       </li>
@@ -67,6 +68,7 @@ function elapsed(member: SessionMember): string {
 .member-icon[data-status="running"] { color: var(--primary); }
 .member-icon[data-status="failed"] { color: var(--danger); }
 .member-task { min-width: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.member-worktree { flex: none; color: var(--muted-foreground); }
 .member-meta { flex: none; color: var(--muted-foreground); font-size: var(--text-xs); font-variant-numeric: tabular-nums; }
 .members-empty { margin: 0; padding: var(--space-6) var(--space-4); color: var(--muted-foreground); font-size: var(--text-sm); text-align: center; }
 </style>

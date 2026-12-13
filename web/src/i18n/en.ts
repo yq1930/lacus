@@ -12,6 +12,8 @@ const en = {
   "members.working": "{count} member still working | {count} members still working",
   "members.runningCount": "{count} working",
   "members.view": "View",
+  "members.worktree": "Own worktree",
+  "members.worktreeHint": "Works in a Git worktree and branch of its own; its changes reach your folder once the leader merges the branch",
   "members.status.running": "Working",
   "members.status.completed": "Done",
   "members.status.failed": "Failed",

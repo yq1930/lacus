@@ -1,0 +1,418 @@
+//! A member's own Git worktree ([Collaboration §8](../../../../docs/design/plugins/Collaboration.md#8-a-members-own-worktree)):
+//! made on a new branch from the leader's HEAD when a request asks for
+//! isolation, named in the member's task, described in its report, and
+//! removed once it holds nothing its leader's HEAD lacks.
+//!
+//! The worktrees live where the Web workspace makes its own
+//! (`<product home>/worktrees`, [`worktree_path`]), so the workspace treats
+//! them as the worktrees it manages.
+
+use crate::git_workspace::{Failure, git, run, worktree_path};
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+/// A checkout of a large repository takes a while.
+const ADD_TIMEOUT: Duration = Duration::from_secs(120);
+const GIT_TIMEOUT: Duration = Duration::from_secs(20);
+/// The branch prefix the Web workspace's worktrees use too.
+const PREFIX: &str = "lacus/";
+const SLUG_LIMIT: usize = 24;
+
+/// `<product home>/worktrees`, where members' worktrees are made.
+pub(super) struct MemberWorktrees {
+    dir: PathBuf,
+}
+
+/// A worktree made for a member.
+pub(super) struct Made {
+    /// The worktree's root.
+    pub root: PathBuf,
+    /// The member's directory: the leader's directory's place in its own
+    /// worktree, or the root when the worktree lacks it.
+    pub cwd: PathBuf,
+    pub branch: String,
+    /// The leader's commit it was made from.
+    pub base: String,
+}
+
+/// A member's worktree when its work is reported or the member is closed.
+pub(super) enum Settled {
+    /// It held nothing the leader's HEAD lacks, so it is gone, and its
+    /// branch too unless Git kept it.
+    Removed { branch: String, branch_kept: bool },
+    /// It holds commits the leader's HEAD lacks or uncommitted files.
+    Kept {
+        root: PathBuf,
+        branch: String,
+        commits: u64,
+        uncommitted: u64,
+    },
+    /// Git could not say what it holds.
+    Unreadable {
+        root: PathBuf,
+        branch: String,
+        error: String,
+    },
+}
+
+impl MemberWorktrees {
+    pub fn new(dir: PathBuf) -> Self {
+        Self { dir }
+    }
+
+    fn dir(&self) -> PathBuf {
+        std::fs::canonicalize(&self.dir).unwrap_or_else(|_| self.dir.clone())
+    }
+
+    /// Makes a worktree on a new branch `lacus/<name>-<6 hex>` from the HEAD
+    /// of the worktree `leader` is in.
+    pub async fn create(&self, leader: &Path, name: &str) -> Result<Made, String> {
+        let (root, main) = toplevel(leader).await?;
+        let base = head(&root)
+            .await
+            .map_err(|error| format!("the repository has no commit to start from ({error})"))?;
+        let suffix = uuid::Uuid::new_v4().simple().to_string();
+        let branch = format!("{PREFIX}{}-{}", slug(name), &suffix[..6]);
+        let path = worktree_path(&self.dir, &main, &branch);
+        if path.exists() {
+            return Err(format!("{} already exists", path.display()));
+        }
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        }
+        let mut command = git(&root);
+        command
+            .args(["worktree", "add", "-b", &branch, "--"])
+            .arg(&path)
+            .arg(&base);
+        if let Err(error) = run(command, ADD_TIMEOUT).await {
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::remove_dir(parent);
+            }
+            return Err(error.to_string());
+        }
+        let path = std::fs::canonicalize(&path).unwrap_or(path);
+        Ok(Made {
+            cwd: place_in(&path, &root, leader),
+            root: path,
+            branch,
+            base,
+        })
+    }
+
+    /// Undoes [`create`](Self::create) for a member that never started:
+    /// nothing in the worktree is the member's. `leader` is the directory
+    /// it was made from.
+    pub async fn discard(&self, made: &Made, leader: &Path) {
+        let mut command = git(leader);
+        command
+            .args(["worktree", "remove", "--force", "--"])
+            .arg(&made.root);
+        if let Err(error) = run(command, GIT_TIMEOUT).await {
+            tracing::warn!(%error, root = %made.root.display(), "Member worktree cleanup failed");
+            return;
+        }
+        if let Some(parent) = made.root.parent() {
+            let _ = std::fs::remove_dir(parent);
+        }
+        let mut command = git(leader);
+        command.args(["branch", "-D", "--", &made.branch]);
+        let _ = run(command, GIT_TIMEOUT).await;
+    }
+
+    /// The root of the member worktree `member` works in: one made under
+    /// [`dir`](Self::dir), and not the worktree `leader` works in, which a
+    /// member sharing its leader's directory shares too.
+    fn root_of(&self, member: &Path, leader: &Path) -> Option<PathBuf> {
+        let dir = self.dir();
+        let mut parts = member.strip_prefix(&dir).ok()?.components();
+        let root = dir.join(parts.next()?).join(parts.next()?);
+        let leader = std::fs::canonicalize(leader).unwrap_or_else(|_| leader.to_path_buf());
+        (!leader.starts_with(&root)).then_some(root)
+    }
+
+    /// The branch and root of the member worktree `member` works in, while
+    /// it exists.
+    pub async fn describe(&self, member: &Path, leader: &Path) -> Option<(String, PathBuf)> {
+        let root = self.root_of(member, leader)?;
+        let branch = branch(&root).await?;
+        Some((branch, root))
+    }
+
+    /// Makes the member worktree `member` worked in again when it was
+    /// removed: on its old branch when Git kept it, else on that branch made
+    /// anew from the HEAD of the worktree `leader` is in. `None` when the
+    /// member has no worktree of its own or it is still there.
+    pub async fn restore(&self, member: &Path, leader: &Path) -> Result<Option<Made>, String> {
+        let Some(root) = self.root_of(member, leader) else {
+            return Ok(None);
+        };
+        if root.exists() {
+            return Ok(None);
+        }
+        let leaf = root
+            .file_name()
+            .map(|leaf| leaf.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let Some(name) = leaf.strip_prefix("lacus-") else {
+            return Err(format!("{} is gone", root.display()));
+        };
+        let branch = format!("{PREFIX}{name}");
+        let (leader_root, _) = toplevel(leader).await?;
+        let base = head(&leader_root).await?;
+        let mut prune = git(&leader_root);
+        prune.args(["worktree", "prune"]);
+        let _ = run(prune, GIT_TIMEOUT).await;
+        if let Some(parent) = root.parent() {
+            std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        }
+        let mut exists = git(&leader_root);
+        exists.args(["rev-parse", "--verify", "--quiet"]);
+        exists.arg(format!("refs/heads/{branch}"));
+        let kept = run(exists, GIT_TIMEOUT).await.is_ok();
+        let mut command = git(&leader_root);
+        command.args(["worktree", "add"]);
+        if kept {
+            command.arg("--").arg(&root).arg(&branch);
+        } else {
+            command.args(["-b", &branch, "--"]).arg(&root).arg(&base);
+        }
+        run(command, ADD_TIMEOUT)
+            .await
+            .map_err(|error| error.to_string())?;
+        let base = match kept {
+            true => head(&root).await.unwrap_or(base),
+            false => base,
+        };
+        Ok(Some(Made {
+            cwd: member.to_path_buf(),
+            root,
+            branch,
+            base,
+        }))
+    }
+
+    /// What the member worktree `member` works in holds against the HEAD of
+    /// the worktree `leader` is in; a worktree that holds nothing more is
+    /// removed, with its branch. `None` when the member has no worktree of
+    /// its own or it is gone.
+    pub async fn settle(&self, member: &Path, leader: &Path) -> Option<Settled> {
+        let (branch, root) = self.describe(member, leader).await?;
+        let unreadable = |error: String| Settled::Unreadable {
+            root: root.clone(),
+            branch: branch.clone(),
+            error,
+        };
+        let leader_head = match head(leader).await {
+            Ok(head) => head,
+            Err(error) => return Some(unreadable(error)),
+        };
+        let mut status = git(&root);
+        status.args(["status", "--porcelain"]);
+        let uncommitted = match run(status, GIT_TIMEOUT).await {
+            Ok(text) => text.lines().filter(|line| !line.is_empty()).count() as u64,
+            Err(error) => return Some(unreadable(error.to_string())),
+        };
+        let mut count = git(&root);
+        count.args(["rev-list", "--count"]);
+        count.arg(format!("{leader_head}..HEAD"));
+        let commits = match run(count, GIT_TIMEOUT).await {
+            Ok(text) => text.trim().parse().unwrap_or(0),
+            Err(error) => return Some(unreadable(error.to_string())),
+        };
+        if commits > 0 || uncommitted > 0 {
+            return Some(Settled::Kept {
+                root,
+                branch,
+                commits,
+                uncommitted,
+            });
+        }
+        let mut remove = git(leader);
+        remove.args(["worktree", "remove", "--"]).arg(&root);
+        if let Err(error) = run(remove, GIT_TIMEOUT).await {
+            return Some(unreadable(error.to_string()));
+        }
+        if let Some(parent) = root.parent() {
+            let _ = std::fs::remove_dir(parent);
+        }
+        let mut delete = git(leader);
+        delete.args(["branch", "-d", "--", &branch]);
+        let branch_kept = run(delete, GIT_TIMEOUT).await.is_err();
+        Some(Settled::Removed {
+            branch,
+            branch_kept,
+        })
+    }
+}
+
+impl Settled {
+    /// The report's line about the worktree, for the leader's model.
+    pub fn report_line(&self) -> String {
+        match self {
+            Self::Removed {
+                branch,
+                branch_kept: false,
+            } => format!(
+                "Worktree: the member changed nothing, so its worktree and branch \"{branch}\" were removed."
+            ),
+            Self::Removed {
+                branch,
+                branch_kept: true,
+            } => format!(
+                "Worktree: the member changed nothing, so its worktree was removed; Git kept branch \"{branch}\"."
+            ),
+            Self::Kept {
+                root,
+                branch,
+                commits,
+                uncommitted,
+            } => {
+                let mut line = format!(
+                    "Worktree: branch \"{branch}\" at \"{}\" holds {} your HEAD lacks and {}.",
+                    root.display(),
+                    counted(*commits, "commit"),
+                    counted(*uncommitted, "uncommitted file"),
+                );
+                if *uncommitted > 0 {
+                    line.push_str(
+                        " Uncommitted files reach the branch only once the member commits them.",
+                    );
+                }
+                if *commits > 0 {
+                    line.push_str(" Merge the branch to take its commits.");
+                }
+                line.push_str(" Closing the member removes the worktree only when your HEAD has all its commits and nothing is uncommitted; otherwise the worktree stays.");
+                line
+            }
+            Self::Unreadable {
+                root,
+                branch,
+                error,
+            } => format!(
+                "Worktree: branch \"{branch}\" at \"{}\"; what it holds could not be read: {error}",
+                root.display()
+            ),
+        }
+    }
+
+    /// The `worktree` field of a `close` result.
+    pub fn close_field(&self) -> Value {
+        match self {
+            Self::Removed {
+                branch,
+                branch_kept,
+            } => json!({"branch": branch, "removed": true, "branchKept": branch_kept}),
+            Self::Kept {
+                root,
+                branch,
+                commits,
+                uncommitted,
+            } => json!({
+                "branch": branch,
+                "path": root,
+                "removed": false,
+                "commits": commits,
+                "uncommitted": uncommitted,
+            }),
+            Self::Unreadable {
+                root,
+                branch,
+                error,
+            } => json!({"branch": branch, "path": root, "removed": false, "error": error}),
+        }
+    }
+}
+
+fn counted(count: u64, noun: &str) -> String {
+    match count {
+        0 => format!("no {noun}"),
+        1 => format!("1 {noun}"),
+        count => format!("{count} {noun}s"),
+    }
+}
+
+/// The member's directory in its worktree `made`: where `leader` lies in
+/// the leader's worktree `leader_root`, when the new worktree has it.
+fn place_in(made: &Path, leader_root: &Path, leader: &Path) -> PathBuf {
+    let leader = std::fs::canonicalize(leader).unwrap_or_else(|_| leader.to_path_buf());
+    let leader_root =
+        std::fs::canonicalize(leader_root).unwrap_or_else(|_| leader_root.to_path_buf());
+    match leader.strip_prefix(&leader_root) {
+        Ok(relative) if !relative.as_os_str().is_empty() && made.join(relative).is_dir() => {
+            made.join(relative)
+        }
+        _ => made.to_path_buf(),
+    }
+}
+
+/// A branch name made of `name`: lowercase ASCII letters and digits joined
+/// by single hyphens, at most [`SLUG_LIMIT`] characters, `member` when none
+/// is left.
+fn slug(name: &str) -> String {
+    let mut slug = String::new();
+    for c in name.chars() {
+        if c.is_ascii_alphanumeric() {
+            slug.push(c.to_ascii_lowercase());
+        } else if !slug.is_empty() && !slug.ends_with('-') {
+            slug.push('-');
+        }
+        if slug.len() >= SLUG_LIMIT {
+            break;
+        }
+    }
+    let slug = slug.trim_end_matches('-');
+    match slug.is_empty() {
+        true => "member".into(),
+        false => slug.into(),
+    }
+}
+
+/// The root of the worktree `dir` is in, and the repository's main
+/// worktree.
+async fn toplevel(dir: &Path) -> Result<(PathBuf, String), String> {
+    let mut command = git(dir);
+    command.args([
+        "rev-parse",
+        "--path-format=absolute",
+        "--show-toplevel",
+        "--git-common-dir",
+    ]);
+    let found = run(command, GIT_TIMEOUT)
+        .await
+        .map_err(|error| match error {
+            Failure::Missing => "Git is not installed".to_owned(),
+            Failure::Failed(_) => "the leader's directory is not in a Git repository".to_owned(),
+        })?;
+    let mut lines = found.lines();
+    let (Some(root), Some(common)) = (lines.next(), lines.next()) else {
+        return Err("the leader's directory is not in a Git repository".into());
+    };
+    let common = Path::new(common);
+    let main = match common.file_name() {
+        Some(name) if name == ".git" => common.parent().map(Path::to_path_buf),
+        _ => None,
+    }
+    .unwrap_or_else(|| PathBuf::from(root));
+    Ok((PathBuf::from(root), main.to_string_lossy().into_owned()))
+}
+
+async fn head(dir: &Path) -> Result<String, String> {
+    let mut command = git(dir);
+    command.args(["rev-parse", "--verify", "HEAD"]);
+    run(command, GIT_TIMEOUT)
+        .await
+        .map(|head| head.trim().to_owned())
+        .map_err(|error| error.to_string())
+}
+
+async fn branch(dir: &Path) -> Option<String> {
+    let mut command = git(dir);
+    command.args(["symbolic-ref", "--short", "-q", "HEAD"]);
+    run(command, GIT_TIMEOUT)
+        .await
+        .ok()
+        .map(|branch| branch.trim().to_owned())
+        .filter(|branch| !branch.is_empty())
+}

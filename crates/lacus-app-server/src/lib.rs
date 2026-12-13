@@ -1040,10 +1040,17 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
     }
     {
         let local_execution = config.local_execution();
+        let product_home = config.product_home.clone();
         rows.push(register_part(
             &mut builtins,
             builder.catalog(),
-            move |names| Ok(Box::new(CollaborationPlugin::new(names, local_execution)?)),
+            move |names| {
+                Ok(Box::new(CollaborationPlugin::new(
+                    names,
+                    local_execution,
+                    product_home.clone(),
+                )?))
+            },
         )?);
     }
     rows.push(register_part(&mut builtins, builder.catalog(), |_| {

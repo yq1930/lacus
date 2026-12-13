@@ -1599,6 +1599,7 @@ fn every_call_ending_is_folded_onto_its_one_line() {
             agent_id: "reviewer".into(),
         },
         prompt: "review it".into(),
+        isolation: None,
     }));
     recorded.push(results(
         "t1",
@@ -1673,6 +1674,7 @@ fn every_call_ending_is_folded_onto_its_one_line() {
             agent_id: "reviewer".into(),
         },
         prompt: "review it again".into(),
+        isolation: None,
     }));
     recorded.push(results(
         "t1",

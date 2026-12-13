@@ -518,6 +518,15 @@ ProjectionCheckpoint = {
 - **冻结样本**：`crates/lacus-agent-types/tests/fixtures/` 不变。v1 wire 的 `input/message` 只有 `{text,mode?}`，没有该字段的视图。
 - **以后加索引时**：若查找延迟需要索引，按 `timeline_tool_use_starts` 的方式从事件正文派生表达式索引，字段仍留在事件中。SQL 结构随之改变，届时单独做格式决定。
 
+### 成员工作树格式决定
+
+成员独立工作树（[Collaboration §8](../plugins/Collaboration.md#8-a-members-own-worktree)）的格式决定：**不改格式**，v34 不变，不迁移。
+
+- `collaboration/request` 的 `data` 增加可选字段 `isolation`（目前只有 `"worktree"`），只在设置时写入；没有该字段的已有事件照常读取，字节不变。
+- 工作树本身不进存储：成员 Session 的 `cwd` 就是工作树里的目录，分支、提交与改动随时向 Git 读取。
+- 降级：事件类型拒绝未知字段，旧二进制读不了带 `isolation` 的请求事件，与其他新增可选事件字段相同；只有用过独立工作树的会话受影响。
+- **冻结样本**：`crates/lacus-agent-types/tests/fixtures/` 不变。
+
 ### #329 格式决定
 
 Provider 完整管理 #329 的格式决定沿用当时当前的 **v19，不额外改变格式号或 SQL 结构**（#364 已决定 v18 → v19；其后 #427 升到 v20、#527 升到 v21、#556 升到 v23、#555 升到 v24，本决定随之保持）；具体合同见[Provider 管理 §6](provider-management.md#6-persistence-existing-sessions-and-migration)。
