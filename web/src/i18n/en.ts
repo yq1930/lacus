@@ -234,6 +234,8 @@ const en = {
   "taskCard.open": "Open",
   "taskCard.started": "Started: {title}",
   "taskCard.startFailed": "Couldn't start this task",
+  "quickReply.label": "Quick replies",
+  "quickReply.failed": "Couldn't send this reply",
   "files.title": "Files",
   "files.tabs": "Open files",
   "files.close": "Close file",

@@ -1080,6 +1080,22 @@ As Claude's desktop app brings up a box over whatever is on screen, Lacus's desk
 | Window | The `quick` window loads the `/quick` route of the local service's page, which draws only the box (`features/quick/QuickEntryPage.vue`). It is built on first use and kept as a non-activating panel, as Spotlight's is: it takes the keyboard while the app in front stays the active app, with its menu bar and windows where they were. It floats on top, on every Space, without title bar buttons, near the top of the screen the pointer is on. Clicking elsewhere hides it and keeps the draft; Esc keeps the draft too, and the keyboard goes back to the app in front. The shortcut pressed while the box is in front puts it away |
 | Starting | ↩ (not while an input method composes) starts the task in a new Session, through `useStartSession`, as a suggested task's card does (§4.14): in the folder picked in the box, by default the one worked in last (a new scratch directory for no folder), in the mode new Sessions start in (Auto, Accept edits or Plan; Full access is offered only when it is that mode already, since the composer asks before it), with the folder's default model or a usable one in its place. The box shows "Started:" and the first line for a moment and puts itself away; ⌘↩ opens the Session in the main window instead. A start that fails keeps the draft and says why |
 
+### 4.16 Quick replies
+
+As Claude Code's desktop draws buttons under an answer that ends with a decision for the user, a reply that ends by leaving the next step to the user writes a fenced code block whose info string is `choices` after its question: a JSON array of the replies the user is most likely to send, in the user's own words. Under the Session's latest reply the block shows as buttons; a click sends that text as the user's message. Only the Web workspace draws it; the CLI shows the code.
+
+```text
+  The overflow is fixed and the 12 form tests pass.
+  The change isn't committed yet. Commit and push it to the feature branch?
+  [Commit and push]  [Not yet]  [Commit only, don't push]
+```
+
+| Surface | Behavior |
+| --- | --- |
+| Model | The `lacus/choices` prompt source, registered by the `Widget` Session part beside `lacus/widget` and `lacus/tasks` (§4.13, §4.14), adds a system entry at order 47 to every Session but a member's: when to write the block (a decision that is the user's to make, never a rhetorical question, one answered with free text, or a report to another agent), 2 to 4 replies under 40 characters in the user's language with the recommended one first, the question alone on the line before, the block last and at most one. A question that has to be answered before the task can go on belongs to `ask_user`, and the model is told not to end with a question just to offer buttons |
+| Buttons | markstream hands each ```choices block to `ChoicesBlock`. A block holding a JSON array of 1 to 6 non-empty strings (repeats dropped) shows its replies as buttons, which wrap a long one inside the button; any other block shows as code. The buttons show only under the Session's latest message when it is a finished reply, while no turn runs and no approval, question or plan review waits: the transcript gives that reply the send function (`QUICK_REPLY`), and every other reply draws nothing for its block. A click sends the text as the composer sends a message, leaving the draft as it is; the buttons wait for the send, and a failure says why and leaves them to try again |
+| Text | The reply's words are kept without the block where they leave the transcript: Copy, the message menu's copy, `/copy`, `/export` and the rail's preview (`withoutChoices`); a block shown as code stays. Read aloud skips code blocks already. With the block drawing nothing on an earlier reply, the paragraph before it ends the reply and keeps no bottom margin |
+
 ## 5. Build and release
 
 A normal Rust build skips the frontend. `npm run build --prefix web` runs `vue-tsc` and builds the web assets for a local checkout. For desktop packaging, [the macOS build script](../../scripts/build-macos-app.mjs) creates one frontend for the app and its Linux backends, including the protocol record described in §2.4.

@@ -6,6 +6,7 @@ import { Check, ChevronDown, Copy, FileDiff, GitBranch, GitFork, LoaderCircle, P
 import type { TimelineRow, TranscriptRows } from "../../../projection"
 import type { ModelRetry, RetryCause, SessionPrompt } from "../../../rpc/protocol"
 import { copyText } from "../../../clipboard"
+import { withoutChoices } from "../../../quick-replies"
 import ImagePreviewDialog from "../../../components/ImagePreviewDialog.vue"
 import MessageContextMenu from "./MessageContextMenu.vue"
 import TimelineAssistantMessage from "./TimelineAssistantMessage.vue"
@@ -41,6 +42,7 @@ import { purposeText } from "../../panes/lines/line-state"
  * beside the loaded ones, and `loadThrough` loads the history back to one the rail jumps to.
  * `forkable`: a turn's footer offers to fork the Session at the turn's end.
  * `continuableTurn`: the end of the line's latest turn; when that turn failed, its notice offers to retry.
+ * `reply`: sends a quick reply (§4.16), while the user may answer; the latest reply's ```choices block gets it.
  */
 const props = defineProps<{
   rows?: readonly TimelineRow[]
@@ -68,6 +70,7 @@ const props = defineProps<{
   continuableTurn?: number
   /** Shell mode runs started here that the timeline does not hold yet, or never will (`!!`). */
   shellRuns?: readonly ShellRun[]
+  reply?: (text: string) => Promise<void>
 }>()
 const emit = defineEmits<{ quote: [text: string]; branch: [text: string, cut: number]; openLine: [branchId: string]; openMember: [requestId: string]; changes: [turnId: string]; review: []; commit: []; fork: [at: number]; stopShell: [runId: string]; dismissShell: [runId: string]; retry: [] }>()
 const { t, locale } = useI18n()
@@ -140,6 +143,18 @@ const settled = computed(() => groupRows(settledRows.value, view.value))
 const activeRows = computed(() => props.transcript?.active ?? props.rows ?? emptyRows)
 const active = computed(() => groupRows(activeRows.value, view.value))
 const count = computed(() => settled.value.length + active.value.length)
+/** The reply quick replies answer: the latest message, when it is the model's and complete, while no turn runs. */
+const replyKey = computed(() => {
+  if (props.running || props.reply === undefined) return undefined
+  for (const rows of [activeRows.value, settledRows.value]) {
+    for (let index = rows.length - 1; index >= 0; index -= 1) {
+      const row = rows[index]!
+      if (row.kind === "user") return undefined
+      if (row.kind === "assistant") return row.streaming ? undefined : row.key
+    }
+  }
+  return undefined
+})
 function rowAt(index: number) {
   return index < settled.value.length ? settled.value[index]! : active.value[index - settled.value.length]!
 }
@@ -406,7 +421,7 @@ const copiedTurn = ref<string>()
 let copiedTimer: ReturnType<typeof setTimeout> | undefined
 async function copyReply(key: string, text: string): Promise<void> {
   try {
-    await copyText(text)
+    await copyText(withoutChoices(text))
     copiedTurn.value = key
     clearTimeout(copiedTimer)
     copiedTimer = setTimeout(() => { copiedTurn.value = undefined }, 1500)
@@ -720,7 +735,7 @@ onBeforeUnmount(() => {
               @toggle-item="toggleItem"
             />
             <TimelineUserMessage v-else-if="entry.row.kind === 'user'" :reveal="find.revealedUser.value === entry.row.key" :text="entry.row.text" :skills="entry.row.skills" :images="entry.row.images" :at="entry.row.at" :quotable="quotable" :branchable="branchable === true" @branch="onBranch(entry.row, $event)" @quote="emit('quote', $event)" @open-image="imagePreview?.open($event)" @contextmenu.prevent="messageMenu?.open($event, entry.row)" />
-            <TimelineAssistantMessage v-else-if="entry.row.kind === 'assistant'" :text="entry.row.text" :final="!entry.row.streaming" :message-id="entry.row.key" :actions="!turns.replies.has(entry.row.key)" @contextmenu.prevent="messageMenu?.open($event, entry.row)" />
+            <TimelineAssistantMessage v-else-if="entry.row.kind === 'assistant'" :text="entry.row.text" :final="!entry.row.streaming" :message-id="entry.row.key" :actions="!turns.replies.has(entry.row.key)" :reply="entry.row.key === replyKey ? reply : undefined" @contextmenu.prevent="messageMenu?.open($event, entry.row)" />
             <button
               v-else-if="entry.row.kind === 'line'"
               type="button"

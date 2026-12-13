@@ -1,9 +1,10 @@
 <script setup lang="ts">
-import { ref } from "vue"
+import { computed, ref } from "vue"
 import { useI18n } from "vue-i18n"
 import { Copy, Download, GitBranch, Image as ImageIcon, Link, Quote, TextCursorInput, TextQuote } from "lucide-vue-next"
 import RowActionMenu from "../../../components/RowActionMenu.vue"
 import { copyText } from "../../../clipboard"
+import { withoutChoices } from "../../../quick-replies"
 import { useImageActions } from "../../../image-actions"
 import type { TimelineRow } from "../../../projection"
 import { useToastStore } from "../../../stores/toast"
@@ -21,6 +22,8 @@ const toast = useToastStore()
 const menu = ref<InstanceType<typeof RowActionMenu>>()
 const images = useImageActions()
 const target = ref<{ row: MessageRow; selection: string; link?: string; image?: string }>()
+/** The whole message as it is copied or quoted: a reply without its quick replies (§4.16). */
+const written = computed(() => target.value === undefined ? "" : target.value.row.kind === "user" ? target.value.row.text : withoutChoices(target.value.row.text))
 
 function open(event: MouseEvent, row: MessageRow): void {
   const message = event.currentTarget as Element
@@ -59,8 +62,8 @@ defineExpose({ open })
         <button v-if="quotable" type="button" class="ui-menu-item" @click="emit('quote', target.selection)"><TextQuote aria-hidden="true" />{{ t("message.quoteSelection") }}</button>
         <hr class="ui-menu-separator">
       </template>
-      <button type="button" class="ui-menu-item" @click="copy(target.row.text)"><Copy aria-hidden="true" />{{ t(target.row.kind === "user" ? "message.copy" : "message.copyMarkdown") }}</button>
-      <button v-if="quotable" type="button" class="ui-menu-item" @click="emit('quote', target.row.text)"><Quote aria-hidden="true" />{{ t("message.quote") }}</button>
+      <button type="button" class="ui-menu-item" @click="copy(written)"><Copy aria-hidden="true" />{{ t(target.row.kind === "user" ? "message.copy" : "message.copyMarkdown") }}</button>
+      <button v-if="quotable" type="button" class="ui-menu-item" @click="emit('quote', written)"><Quote aria-hidden="true" />{{ t("message.quote") }}</button>
       <button v-if="branchable && target.row.kind === 'user'" type="button" class="ui-menu-item" @click="emit('branch', target.row.text, target.row.cut)"><GitBranch aria-hidden="true" />{{ t("message.branch") }}</button>
       <template v-if="target.link">
         <hr class="ui-menu-separator">

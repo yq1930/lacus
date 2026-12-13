@@ -2,6 +2,7 @@ import { computed, type ComputedRef, type Ref } from "vue"
 import { useRouter } from "vue-router"
 import { useI18n } from "vue-i18n"
 import { copyText } from "../../clipboard"
+import { withoutChoices } from "../../quick-replies"
 import { goalCall, goalJudge, goalObjective, parseGoalRequest, type Goal } from "../../goal"
 import { MAIN_BRANCH, type ContextUsage, type SessionSummary } from "../../rpc/protocol"
 import { useChatStore, type SessionView } from "../../stores/chat"
@@ -264,7 +265,7 @@ export function useSessionCommands(options: {
       return true
     }
     try {
-      await copyText(reply.text)
+      await copyText(withoutChoices(reply.text))
       toast.push({ tone: "success", title: t("copy.done") })
       return true
     } catch (cause) {

@@ -1,10 +1,12 @@
 //! Reply blocks the Web workspace draws in place of their code: a fenced code
 //! block whose info string is `widget` as a live picture
-//! (`docs/design/web-workspace.md` §4.13), and one whose info string is
-//! `task` as a card that starts the suggested task in a new Session (§4.14).
-//! The daemon's part is telling the model about them: the `lacus/widget` and
-//! `lacus/tasks` system prompt sources of every Session but a member's, whose
-//! replies go to another agent rather than to the user.
+//! (`docs/design/web-workspace.md` §4.13), one whose info string is `task` as
+//! a card that starts the suggested task in a new Session (§4.14), and one
+//! whose info string is `choices` as buttons that send a reply to the question
+//! the reply ends with (§4.16). The daemon's part is telling the model about
+//! them: the `lacus/widget`, `lacus/tasks` and `lacus/choices` system prompt
+//! sources of every Session but a member's, whose replies go to another agent
+//! rather than to the user.
 
 use lacus_agent_capabilities::{
     host::{HostError, HostFuture, LoadPrompt},
@@ -27,6 +29,9 @@ const ORDER: i32 = 45;
 const TASKS_SOURCE: &str = "lacus/tasks";
 /// Right after the widget guide.
 const TASKS_ORDER: i32 = 46;
+const CHOICES_SOURCE: &str = "lacus/choices";
+/// Right after the tasks guide.
+const CHOICES_ORDER: i32 = 47;
 
 const GUIDE: &str = "# Visuals
 
@@ -46,6 +51,14 @@ When your work turns up a separate task worth doing later, such as a bug you not
 - prompt: a complete brief, in the user's language, for an agent that has not seen this conversation: what to do, the files or area, what you already found, and what done looks like.
 - Suggest only work that stands on its own outside what the user asked for. Never suggest what you are about to do anyway, a step of the current task, or a one-line change: do those, or ask.
 - At most three cards in a reply, one per independent task, after your answer. Never write one in a report to another agent.";
+
+const CHOICES_GUIDE: &str = "# Quick replies
+
+When your reply ends with a question that leaves the next step to the user, such as whether to go ahead, which of two ways to take, or whether to commit or push, follow that question with a fenced code block whose info string is `choices`, holding a JSON array of 2 to 4 strings: the replies the user is most likely to send, each worded as the user would say it, in the user's language and under 40 characters, the one you recommend first. The Lacus workspace draws them as buttons under your reply; a click sends that text as the user's message, and the user can still type anything else.
+
+- Put the question alone on the line before the block, and the block last in the reply. At most one block in a reply.
+- Only for a decision that is the user's to make. Never for a rhetorical question, for one the user answers with free text such as a name or a description, or in a report to another agent.
+- Do not end with a question just to offer buttons: when the next step is clear and yours to take, take it. A question that has to be answered before you can go on with the task belongs to the ask_user tool.";
 
 /// The `Widgets` process row: mounts the Session part.
 pub struct WidgetsPlugin {
@@ -111,6 +124,11 @@ impl DynPlugin for WidgetSessionPlugin {
             if config.collaboration_role != CollaborationRole::Member {
                 prompts.register(ctx, SOURCE, Arc::new(Guide(GUIDE, ORDER)))?;
                 prompts.register(ctx, TASKS_SOURCE, Arc::new(Guide(TASKS_GUIDE, TASKS_ORDER)))?;
+                prompts.register(
+                    ctx,
+                    CHOICES_SOURCE,
+                    Arc::new(Guide(CHOICES_GUIDE, CHOICES_ORDER)),
+                )?;
             }
             Ok(Effect::Done)
         })

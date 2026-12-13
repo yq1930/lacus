@@ -236,6 +236,8 @@ const zhCN: Messages = {
   "taskCard.open": "打开",
   "taskCard.started": "已开始：{title}",
   "taskCard.startFailed": "无法开始这个任务",
+  "quickReply.label": "快捷回复",
+  "quickReply.failed": "无法发送这条回复",
   "files.title": "文件",
   "files.tabs": "打开的文件",
   "files.close": "关闭文件",

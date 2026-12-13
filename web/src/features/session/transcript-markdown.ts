@@ -1,12 +1,13 @@
 import type { TimelineRow } from "../../projection"
+import { withoutChoices } from "../../quick-replies"
 
 /** The words the export writes around the transcript, in the reader's language. */
 export type ExportLabels = { user: string; assistant: string; tool: string; error: string }
 
 /**
  * A Session's main line as Markdown, for `/export`: the user's messages and
- * the replies under headings, each tool call on one quoted line. Thinking and
- * the bookkeeping rows (lines, turn summaries) are left out.
+ * the replies under headings, each tool call on one quoted line. Thinking,
+ * the bookkeeping rows (lines, turn summaries) and quick replies are left out.
  */
 export function transcriptMarkdown(title: string, rows: readonly TimelineRow[], labels: ExportLabels): string {
   const parts = [`# ${title}`]
@@ -20,9 +21,9 @@ export function transcriptMarkdown(title: string, rows: readonly TimelineRow[], 
       speaker = undefined
       say("user")
       parts.push(row.text.trim())
-    } else if (row.kind === "assistant" && row.text.trim() !== "") {
+    } else if (row.kind === "assistant" && withoutChoices(row.text).trim() !== "") {
       say("assistant")
-      parts.push(row.text.trim())
+      parts.push(withoutChoices(row.text).trim())
     } else if (row.kind === "tool") {
       say("assistant")
       parts.push(`> ${labels.tool} \`${row.name}\`${brief(row.input)}`)

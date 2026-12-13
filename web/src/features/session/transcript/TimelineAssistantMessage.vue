@@ -1,23 +1,28 @@
 <script setup lang="ts">
-import { onBeforeUnmount, ref } from "vue"
+import { computed, onBeforeUnmount, provide, ref } from "vue"
 import { useI18n } from "vue-i18n"
 import { Check, Copy } from "lucide-vue-next"
 import ChatMarkdown from "../../../components/ChatMarkdown.vue"
 import { copyText } from "../../../clipboard"
+import { QUICK_REPLY, withoutChoices } from "../../../quick-replies"
 import { useToastStore } from "../../../stores/toast"
 
-/** `actions: false` leaves the copy button to the turn footer below the reply. */
-const props = withDefaults(defineProps<{ text: string; final: boolean; messageId: string; actions?: boolean }>(), { actions: true })
+/**
+ * `actions: false` leaves the copy button to the turn footer below the reply. `reply` sends a quick reply
+ * (§4.16): given to the Session's latest reply while the user may answer it, the buttons of its ```choices block.
+ */
+const props = withDefaults(defineProps<{ text: string; final: boolean; messageId: string; actions?: boolean; reply?: (text: string) => Promise<void> }>(), { actions: true, reply: undefined })
 const { t } = useI18n()
 const toast = useToastStore()
 const copied = ref(false)
+provide(QUICK_REPLY, computed(() => props.reply))
 let copiedTimer: ReturnType<typeof setTimeout> | undefined
 
 onBeforeUnmount(() => clearTimeout(copiedTimer))
 
 async function copy(): Promise<void> {
   try {
-    await copyText(props.text)
+    await copyText(withoutChoices(props.text))
     copied.value = true
     clearTimeout(copiedTimer)
     copiedTimer = setTimeout(() => { copied.value = false }, 1500)

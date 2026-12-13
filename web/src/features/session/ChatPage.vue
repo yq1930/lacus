@@ -306,6 +306,8 @@ function send(text: string, attachments: DraftAttachments): Promise<void> {
   transcript.value?.jumpToLatest()
   return chat.submit(props.sessionId, MAIN_BRANCH, text, attachments)
 }
+/** A quick reply under the latest reply (§4.16) sends its words as the composer would, while the composer is there. */
+const quickReply = computed(() => prompted.value || view.value?.status !== "ready" ? undefined : (text: string) => send(text, { images: [], pastes: [] }))
 
 /** Runs the main line again after its latest turn failed; a second press waits for the first. */
 const retrying = ref(false)
@@ -488,6 +490,7 @@ async function setPermission(preset: PermissionPreset): Promise<void> {
       :load-through="(sequence) => chat.loadOlder(sessionId, sequence)"
       :forkable="connection.supports('session.fork')"
       :shell-runs="shellRuns.of(sessionId)"
+      :reply="quickReply"
       @fork="forkAt"
       @changes="changesDialog?.open($event)"
       @review="commands?.review('')"

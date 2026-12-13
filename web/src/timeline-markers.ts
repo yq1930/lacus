@@ -7,6 +7,7 @@
  */
 import type { SessionPrompt } from "./rpc/protocol"
 import type { DisplayRow } from "./features/session/transcript/work"
+import { withoutChoices } from "./quick-replies"
 
 export const RAIL_MIN_MARKERS = 2
 const PREVIEW_CHARS = 180
@@ -38,7 +39,7 @@ export function timelineMarkers(display: readonly DisplayRow[]): TimelineMarker[
       return
     }
     const last = markers.at(-1)
-    if (row.kind === "assistant" && last !== undefined && last.reply === undefined && row.text.trim() !== "") last.reply = previewText(row.text)
+    if (row.kind === "assistant" && last !== undefined && last.reply === undefined && row.text.trim() !== "") last.reply = previewText(withoutChoices(row.text))
   })
   return markers
 }

@@ -131,6 +131,8 @@
    a slot of its own, so those two are the first slot's and the last slot's. */
 .chat-markdown > :first-child > .node-content > :first-child { margin-top: 0; }
 .chat-markdown > :last-child > .node-content > :last-child { margin-bottom: 0; }
+/* A block that draws nothing here, such as the quick replies of an earlier reply, leaves an empty last slot: the one before it ends the reply. */
+.chat-markdown > :has(+ :last-child > .node-content:empty) > .node-content > :last-child { margin-bottom: 0; }
 .chat-markdown :where(pre, table) { max-width: 100%; overflow: auto; }
 /* markstream's own rules: bold at 700 (a true bold on the variable face) and inline code at .8125em of the parent. */
 .chat-markdown .strong-node { font-weight: var(--weight-semibold); }
