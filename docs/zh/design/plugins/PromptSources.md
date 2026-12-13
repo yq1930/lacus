@@ -11,6 +11,7 @@ PromptSources 提供 Session 的具名提示词来源和 Session 的提示词注
 | 来源 | 投递 | 顺序 | 作者 | 分类 |
 | --- | --- | --- | --- | --- |
 | `lacus/base` | System | 0 | PromptSources | 策略 |
+| `lacus/output-style` | System | 20 | App Server 的 OutputStyle 部分（§3.1） | 策略 |
 | `lacus/session` | System | 50 | 宿主或 profile | 内容 |
 | `lacus/instructions/project` | Context（`<lacus-rule>`） | 100 | 项目 | 内容 |
 | `lacus/instructions/user` | Context（`<lacus-rule>`） | 110 | 用户 | 内容 |
@@ -63,6 +64,14 @@ shell 指引也是策略。它是环境来源为操作者的 shell 携带的那�
 **没有选择就没有块。** 操作者没有选过语言时——跟随系统默认——来源不产生条目，base 那句话的规则成立。
 
 **载体。** App Server 用自己的 `reply-language` 设置来源（`reply-language.json`，用户作用域）保存这项选择：`{"language": 代码}`，代码取界面语言之一（`en`、`zh-CN`、`ja`、`ko`、`zh-Hant`、`id`、`de`、`fr`、`es`、`pt-BR`、`pt-PT`），没有或为 `null` 表示没选。网页工作区的 Agent 默认设置写它；CLI 的 `/language` 仍只把界面语言存进客户端自己的文件。App Server 的 `ReplyLanguage` Session 部分（[reply_language.rs](../../../../crates/lacus-app-server/src/reply_language.rs)）向 PromptRegistry 注册 `lacus/language`，每次加载时读这个来源。成员的 Session 没有这个来源：成员写给派它的 agent，而不是操作者。它不在 PromptSourcesBranch 核对的来源里，所以 Prompt 在分支打开时采纳这个条目，改动作用于之后开始的 Session。
+
+### 3.1 回复风格来源
+
+操作者可以选模型在工作时怎样对自己书写，和 Claude Code 的 output styles 一样：**默认**，即 base 提示词的语气；**讲解**，额外写出关于当前代码的模式与取舍的简短讲解，放在 `> [!TIP]` 提示框里；**学习**，同样写讲解，并把值得动手的小段代码留给操作者写、标成 `TODO(human)`，等操作者写完再继续。
+
+**块。** 来源 `lacus/output-style`，投递 System，顺序 20，排在它所调整语气的 base 提示词之后。正文是所选风格的指引，以 `# Output style: …` 开头；默认风格不产生条目。这段指引和 base 提示词的语气一样是策略（[面向模型的提示词 §8](../model-prompts.md#8-一次改动怎样判定)）。
+
+**载体。** App Server 的 `output-style` 设置来源（`output-style.json`，用户作用域）：`{"style": "explanatory" | "learning"}`，没有或为 `null` 表示默认。网页工作区的 Agent 默认设置写它。App Server 的 `OutputStyle` Session 部分（[output_style.rs](../../../../crates/lacus-app-server/src/output_style.rs)）向 PromptRegistry 注册这个来源，每次加载时读设置；成员的 Session 和回复语言一样没有它。它是系统条目，在分支打开时被采纳：改动作用于之后开始的 Session，不会让进行中 Session 的缓存前缀分叉。
 
 ## 4. 依赖
 
@@ -120,3 +129,5 @@ impl PromptSourcesPlugin {
 ```
 
 语言来源在本插件之外绑定，由 App Server 的 `ReplyLanguage` 部分完成：名字 `lacus/language`、投递 `State`、顺序 220，选了语言时正文来自 `reply-language` 设置，没选时不产生条目。
+
+回复风格来源以同样方式绑定，由 App Server 的 `OutputStyle` 部分完成：名字 `lacus/output-style`、投递 `System`、顺序 20，正文是 `output-style` 设置所指风格的指引，默认风格不产生条目。

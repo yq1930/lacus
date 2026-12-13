@@ -338,6 +338,14 @@ export function readReplyLanguageSettings(value: unknown): ReplyLanguageSettings
   return { revision: string(source.revision), language: language === undefined || language === null ? "" : string(language) }
 }
 
+/** The output style new Sessions write in: "" for the default, else `explanatory` or `learning`. */
+export type OutputStyleSettings = { revision: string; style: string }
+export function readOutputStyleSettings(value: unknown): OutputStyleSettings {
+  const source = object(value)
+  const style = object(source.document).style
+  return { revision: string(source.revision), style: style === undefined || style === null ? "" : string(style) }
+}
+
 export type ComputerApp = { bundleId: string; name: string }
 export type ComputerSettings = { revision: string; document: Record<string, unknown>; enabled: boolean; apps: ComputerApp[] }
 export function readComputerSettings(value: unknown): ComputerSettings {

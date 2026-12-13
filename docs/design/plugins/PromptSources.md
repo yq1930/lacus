@@ -11,6 +11,7 @@ Each source is one name with an owner, a delivery and a class ([model-facing pro
 | Source | Delivery | Order | Author | Class |
 | --- | --- | --- | --- | --- |
 | `lacus/base` | System | 0 | PromptSources | Policy |
+| `lacus/output-style` | System | 20 | The App Server's OutputStyle part (§3.1) | Policy |
 | `lacus/session` | System | 50 | The host or the profile | Content |
 | `lacus/instructions/project` | Context (`<lacus-rule>`) | 100 | The project | Content |
 | `lacus/instructions/user` | Context (`<lacus-rule>`) | 110 | The user | Content |
@@ -63,6 +64,14 @@ The body states the setting itself, and asks for nothing: a state block is read 
 **No selection, no block.** When the operator has chosen no language — the system default — the source produces no entry and the base sentence's rule stands.
 
 **The carrier.** The App Server carries the choice in its `reply-language` Settings source (`reply-language.json`, user scope): `{"language": code}`, the code one of the interface locales' (`en`, `zh-CN`, `ja`, `ko`, `zh-Hant`, `id`, `de`, `fr`, `es`, `pt-BR`, `pt-PT`), absent or `null` for no choice. The Web workspace's Agent defaults set it; the CLI's `/language` still saves only the interface locale, in the client's own file. The App Server's `ReplyLanguage` Session part ([reply_language.rs](../../../crates/lacus-app-server/src/reply_language.rs)) registers `lacus/language` with PromptRegistry and reads the source on each load. A member's Session has no such source: a member writes to the agent that assigned it, not to the operator. The source is not one PromptSourcesBranch checks, so Prompt adopts the entry when a branch opens and a change reaches the Sessions started after it.
+
+### 3.1 The output style source
+
+The operator chooses how the model writes to them while it works, as Claude Code's output styles do: **Default**, the base prompt's tone; **Explanatory**, which adds short insights about the patterns and trade-offs of the code at hand, as `> [!TIP]` callouts; **Learning**, which adds the same insights and hands the operator small, instructive pieces of code to write, marked `TODO(human)`, waiting for them before going on.
+
+**The block.** Source `lacus/output-style`, delivery System, order 20, so it follows the base prompt whose tone it adjusts. Its body is the chosen style's guidance, headed `# Output style: …`; the default style produces no entry. The guidance is policy, like the base prompt's tone ([model-facing prompts §8](../model-prompts.md#8-judging-a-change)).
+
+**The carrier.** The App Server's `output-style` Settings source (`output-style.json`, user scope): `{"style": "explanatory" | "learning"}`, absent or `null` for the default. The Web workspace's Agent defaults set it. The App Server's `OutputStyle` Session part ([output_style.rs](../../../crates/lacus-app-server/src/output_style.rs)) registers the source with PromptRegistry and reads the setting on each load; a member's Session has none, as for the reply language. Being a system entry, it is adopted when a branch opens: a change reaches the Sessions started after it and never forks a running Session's cached prefix.
 
 ## 4. Dependencies
 
@@ -121,3 +130,5 @@ impl PromptSourcesPlugin {
 ```
 
 The language source is bound outside this plugin, by the App Server's `ReplyLanguage` part: name `lacus/language`, delivery `State`, order 220, the body from the `reply-language` setting when one is chosen and no entry when none is.
+
+The output style source is bound the same way, by the App Server's `OutputStyle` part: name `lacus/output-style`, delivery `System`, order 20, the body the guidance of the style the `output-style` setting names and no entry for the default.

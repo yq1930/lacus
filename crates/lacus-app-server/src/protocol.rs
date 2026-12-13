@@ -335,6 +335,7 @@ pub const WEB_PROJECTED_SETTINGS_SOURCES: &[&str] = &[
     "notifications",
     "auxiliary-model",
     "reply-language",
+    "output-style",
 ];
 
 pub const LOCAL_EXECUTION_METHODS: [&str; 10] = [

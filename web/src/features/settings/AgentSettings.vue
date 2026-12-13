@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from "vue"
 import { useSettingsText } from "../../i18n/settings-general"
-import { readAuxiliaryModelSettings, readDefaultSelection, readExecShell, readModelPolicy, readReplyLanguageSettings, readRevision, readSelectedModel, type AuxiliaryModelSettings, type DefaultSelection, type ExecShellView, type ModelPolicyView, type ReplyLanguageSettings } from "../../rpc/general-settings"
+import { readAuxiliaryModelSettings, readDefaultSelection, readExecShell, readModelPolicy, readOutputStyleSettings, readReplyLanguageSettings, readRevision, readSelectedModel, type AuxiliaryModelSettings, type DefaultSelection, type ExecShellView, type ModelPolicyView, type OutputStyleSettings, type ReplyLanguageSettings } from "../../rpc/general-settings"
 import { useConnectionStore } from "../../stores/connection"
 import { useModelsStore } from "../../stores/models"
 import GeneralSettingsStatus from "./GeneralSettingsStatus.vue"
@@ -21,6 +21,16 @@ const reply = ref<ReplyLanguageSettings>()
 const replyLanguage = ref("")
 /** The languages replies can be set to, by interface locale code and in the interface's picker order, each named in itself. */
 const REPLY_LANGUAGES = [["en", "English"], ["zh-CN", "简体中文"], ["ja", "日本語"], ["ko", "한국어"], ["zh-Hant", "繁體中文"], ["id", "Bahasa Indonesia"], ["de", "Deutsch"], ["fr", "Français"], ["es", "Español"], ["pt-BR", "Português (Brasil)"], ["pt-PT", "Português (Portugal)"]] as const
+const style = ref<OutputStyleSettings>()
+const outputStyle = ref("")
+/** The output styles, as Claude Code's: what each one changes in how the agent writes to you. */
+const OUTPUT_STYLES = computed(() => [
+  { value: "", name: s('Default', '默认'), note: s('Gets the task done with short, direct replies.', '专注完成任务，回复简短直接。') },
+  { value: "explanatory", name: s('Explanatory', '讲解'), note: s('Also explains the patterns and trade-offs in your code, in tip callouts.', '边做边讲解代码里的模式和取舍，写在“提示”框里。') },
+  { value: "learning", name: s('Learning', '学习'), note: s('Explains as it goes and leaves small, instructive pieces of code for you to write, marked TODO(human).', '边做边讲解，并把值得动手的小段代码留给你写，标成 TODO(human)。') },
+])
+/** What the chosen style changes, then when it applies; the space between the two sentences is the English text's own. */
+const styleNote = computed(() => `${OUTPUT_STYLES.value.find((option) => option.value === outputStyle.value)?.note ?? ""}${s(' Applies to sessions started afterwards.', '对之后新开的会话生效。')}`)
 const loaded = ref(false)
 const cwd = ref("")
 const loadedCwd = ref("")
@@ -39,6 +49,7 @@ function reset(): void {
   memberModel.value = currentPolicy.value
   auxiliaryModel.value = currentAuxiliary.value
   replyLanguage.value = reply.value?.language ?? ""
+  outputStyle.value = style.value?.style ?? ""
   shellPath.value = shell.value?.executablePath ?? ""
 }
 async function load(): Promise<void> {
@@ -48,12 +59,13 @@ async function load(): Promise<void> {
   try {
     if (!connection.supports("provider.selection")) throw new Error(s('Default model selection is not available on this server.', '此服务器不支持默认模型选择。'))
     const path = cwd.value.trim()
-    const [next, nextPolicy, nextShell, nextAuxiliary, nextReply] = await Promise.all([connection.client.call("provider.selection", path ? { cwd: path } : {}, readDefaultSelection), connection.supports("collaboration.model_policy") ? connection.client.call("collaboration.model_policy", {}, readModelPolicy) : undefined, connection.supports("host.exec_shell.get") ? connection.client.call("host.exec_shell.get", {}, readExecShell) : undefined, connection.supports("settings.view") ? connection.client.call("settings.view", { source: "auxiliary-model", scope: "user" }, readAuxiliaryModelSettings).catch(() => undefined) : undefined, connection.supports("settings.view") ? connection.client.call("settings.view", { source: "reply-language", scope: "user" }, readReplyLanguageSettings).catch(() => undefined) : undefined, models.load()])
+    const [next, nextPolicy, nextShell, nextAuxiliary, nextReply, nextStyle] = await Promise.all([connection.client.call("provider.selection", path ? { cwd: path } : {}, readDefaultSelection), connection.supports("collaboration.model_policy") ? connection.client.call("collaboration.model_policy", {}, readModelPolicy) : undefined, connection.supports("host.exec_shell.get") ? connection.client.call("host.exec_shell.get", {}, readExecShell) : undefined, connection.supports("settings.view") ? connection.client.call("settings.view", { source: "auxiliary-model", scope: "user" }, readAuxiliaryModelSettings).catch(() => undefined) : undefined, connection.supports("settings.view") ? connection.client.call("settings.view", { source: "reply-language", scope: "user" }, readReplyLanguageSettings).catch(() => undefined) : undefined, connection.supports("settings.view") ? connection.client.call("settings.view", { source: "output-style", scope: "user" }, readOutputStyleSettings).catch(() => undefined) : undefined, models.load()])
     snapshot.value = next
     policy.value = nextPolicy
     shell.value = nextShell
     auxiliary.value = nextAuxiliary
     reply.value = nextReply
+    style.value = nextStyle
     loadedCwd.value = path
     reset()
     loaded.value = true
@@ -87,6 +99,9 @@ async function apply(): Promise<void> {
     if (reply.value && replyLanguage.value !== reply.value.language) {
       reply.value = await connection.client.call("settings.edit", { source: "reply-language", scope: "user", expectedRevision: reply.value.revision, document: replyLanguage.value ? { language: replyLanguage.value } : {}, clear: [] }, readReplyLanguageSettings)
     }
+    if (style.value && outputStyle.value !== style.value.style) {
+      style.value = await connection.client.call("settings.edit", { source: "output-style", scope: "user", expectedRevision: style.value.revision, document: outputStyle.value ? { style: outputStyle.value } : {}, clear: [] }, readOutputStyleSettings)
+    }
     if (shell.value && shellPath.value !== (shell.value.executablePath ?? "")) {
       shell.value = await connection.client.call("host.exec_shell.update", { expectedRevision: shell.value.revision, ...(shellPath.value ? { executablePath: shellPath.value } : {}) }, readExecShell)
     }
@@ -109,7 +124,7 @@ onMounted(load)
   <article class="settings-page">
     <header>
       <h2 data-route-heading tabindex="-1">{{ s('Agent defaults', 'Agent 默认设置') }}</h2>
-      <p>{{ s('Choose the default model and reply language for new sessions. Changes apply immediately.', '为新会话选择默认模型和回复语言。更改立即生效。') }}</p>
+      <p>{{ s('Choose the default model, reply language and output style for new sessions. Changes apply immediately.', '为新会话选择默认模型、回复语言和回复风格。更改立即生效。') }}</p>
     </header>
     <form class="settings-panel settings-scope" @submit.prevent="load">
       <label>
@@ -141,6 +156,15 @@ onMounted(load)
         <select v-model="replyLanguage" class="ui-field" data-size="md" aria-labelledby="agent-reply-language" aria-describedby="agent-reply-note" :disabled="busy || !connection.supports('settings.edit')" @change="apply">
           <option value="">{{ s('Same as my messages', '跟随我的消息') }}</option>
           <option v-for="[code, name] in REPLY_LANGUAGES" :key="code" :value="code">{{ name }}</option>
+        </select>
+      </section>
+      <section v-if="style" class="settings-control-line" aria-labelledby="agent-output-style">
+        <div class="settings-control-label">
+          <h3 id="agent-output-style">{{ s('Output style', '回复风格') }}</h3>
+          <p id="agent-output-style-note">{{ styleNote }}</p>
+        </div>
+        <select v-model="outputStyle" class="ui-field" data-size="md" aria-labelledby="agent-output-style" aria-describedby="agent-output-style-note" :disabled="busy || !connection.supports('settings.edit')" @change="apply">
+          <option v-for="option in OUTPUT_STYLES" :key="option.value" :value="option.value">{{ option.name }}</option>
         </select>
       </section>
       <section v-if="policy" class="settings-control-line" aria-labelledby="agent-subagent-policy">

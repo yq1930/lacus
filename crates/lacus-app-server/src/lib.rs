@@ -35,6 +35,7 @@ pub mod model_catalog;
 pub mod model_log;
 mod notifications;
 mod outbound;
+mod output_style;
 pub mod permission_rules;
 #[cfg(windows)]
 mod pipe_client;
@@ -853,6 +854,9 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
         })?);
         rows.push(register_part(&mut builtins, builder.catalog(), |names| {
             Ok(Box::new(reply_language::ReplyLanguagePlugin::new(names)?))
+        })?);
+        rows.push(register_part(&mut builtins, builder.catalog(), |names| {
+            Ok(Box::new(output_style::OutputStylePlugin::new(names)?))
         })?);
         let git_home = config.product_home.clone();
         rows.push(register_part(
