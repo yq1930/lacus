@@ -2,7 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue"
 import { RouterLink, useRoute, useRouter, type RouteLocationRaw } from "vue-router"
 import { useI18n } from "vue-i18n"
-import { CalendarClock, Ellipsis, FolderOpen, ListFilter, PanelLeftClose, Plus, Puzzle, Search } from "lucide-vue-next"
+import { CalendarClock, Ellipsis, PanelLeftClose, Plus, Puzzle, Search, SlidersHorizontal } from "lucide-vue-next"
 import { useConnectionStore } from "../../stores/connection"
 import RowActionMenu from "../../components/RowActionMenu.vue"
 import { shortcutText, withKeys } from "../../app/shortcuts"
@@ -12,7 +12,7 @@ import OpenInMenu from "../session/header/OpenInMenu.vue"
 import SidebarWorkspaceGroup from "./SidebarWorkspaceGroup.vue"
 import SidebarSessionRow from "./SidebarSessionRow.vue"
 import { useSessionsStore } from "../../stores/sessions"
-import { groupKey, useUiStore, type SessionGroupEntry } from "../../stores/ui"
+import { groupKey, useUiStore, type SessionGroupEntry, type SidebarItem } from "../../stores/ui"
 import type { SessionSummary } from "../../rpc/protocol"
 import WorkspaceOpenDialog from "./WorkspaceOpenDialog.vue"
 import SessionRenameDialog from "./SessionRenameDialog.vue"
@@ -21,6 +21,8 @@ import SidebarSessionGroup from "./SidebarSessionGroup.vue"
 import SidebarViewMenu from "./SidebarViewMenu.vue"
 import SidebarCustomGroup from "./SidebarCustomGroup.vue"
 import SessionGroupDialog from "./SessionGroupDialog.vue"
+import SidebarEditDialog from "./SidebarEditDialog.vue"
+import { offeredSidebarItems, SIDEBAR_ITEM_META } from "./sidebar-items"
 import { useSessionActions, type SessionAction } from "./session-actions"
 import { useSessionState } from "./session-state"
 import { groupByDate, groupByState, sortSessions } from "./sidebar-list"
@@ -50,6 +52,7 @@ const workspaceScroll = ref<HTMLDivElement>()
 const workspaceDialog = ref<InstanceType<typeof WorkspaceOpenDialog>>()
 const renameDialog = ref<InstanceType<typeof SessionRenameDialog>>()
 const groupDialog = ref<InstanceType<typeof SessionGroupDialog>>()
+const editDialog = ref<InstanceType<typeof SidebarEditDialog>>()
 const confirm = ref<InstanceType<typeof ConfirmDialog>>()
 const actions = useSessionActions()
 const busy = actions.busy
@@ -58,6 +61,16 @@ const stateOf = useSessionState()
 async function go(to: RouteLocationRaw): Promise<void> {
   await router.push(to)
   emit("navigate")
+}
+
+/** The shortcuts this backend offers: the chosen ones at the top of the sidebar, the rest under More. */
+const offered = computed(() => offeredSidebarItems(connection))
+const atTop = (item: SidebarItem) => offered.value.includes(item) && ui.sidebarItems.includes(item)
+const underMore = computed(() => offered.value.filter((item) => !ui.sidebarItems.includes(item)))
+
+function openItem(item: SidebarItem): void {
+  if (item === "search") openSearch()
+  else void go({ name: item === "plugins" ? "settings-plugins" : "schedules" })
 }
 async function openWorkspace(cwd: string): Promise<void> {
   sessions.rememberWorkspace(cwd)
@@ -277,25 +290,40 @@ onBeforeUnmount(clearDrag)
       <RouterLink class="sidebar-new" :data-active="route.name === 'chat-new'" :to="newSessionTo" @click="$emit('navigate')">
         <Plus aria-hidden="true" /><span>{{ t("sidebar.new") }}</span>
       </RouterLink>
-      <button class="sidebar-item" type="button" aria-haspopup="dialog" @click="openSearch">
+      <button v-if="atTop('search')" class="sidebar-item" type="button" aria-haspopup="dialog" @click="openSearch">
         <Search aria-hidden="true" /><span>{{ t("common.search") }}</span><kbd class="ui-kbd">{{ shortcutText("searchSessions") }}</kbd>
       </button>
-      <RouterLink class="sidebar-item" :to="{ name: 'settings-plugins' }" @click="$emit('navigate')">
+      <RouterLink v-if="atTop('plugins')" class="sidebar-item" :to="{ name: 'settings-plugins' }" @click="$emit('navigate')">
         <Puzzle aria-hidden="true" /><span>{{ t("sidebar.plugins") }}</span>
       </RouterLink>
-      <RowActionMenu :label="t('sidebar.more')">
+      <RouterLink v-if="atTop('schedules')" class="sidebar-item" :to="{ name: 'schedules' }" @click="$emit('navigate')">
+        <CalendarClock aria-hidden="true" /><span>{{ t("schedules.title") }}</span>
+      </RouterLink>
+      <!-- As Claude Code's: the shortcuts not shown above, and the choice of which are. -->
+      <RowActionMenu :label="t('sidebar.more')" side="right">
         <template #trigger="{ open, expanded }">
           <button class="sidebar-item" type="button" aria-haspopup="dialog" :aria-expanded="expanded" @click.stop="open($event.currentTarget as HTMLElement)">
             <Ellipsis aria-hidden="true" /><span>{{ t("sidebar.more") }}</span>
           </button>
         </template>
-        <button type="button" class="ui-menu-item" @click="workspaceDialog?.open(activeCwd ?? '')"><FolderOpen aria-hidden="true" />{{ t("workspace.open") }}</button>
-        <button v-if="connection.supports('schedule.list')" type="button" class="ui-menu-item" @click="go('/schedules')"><CalendarClock aria-hidden="true" />{{ t("schedules.title") }}</button>
-        <hr class="ui-menu-separator">
-        <button type="button" class="ui-menu-item" :aria-pressed="filterOpen" @click="toggleSidebarFilter"><ListFilter aria-hidden="true" />{{ t("sidebar.filter") }}</button>
-        <SidebarViewMenu />
+        <button v-for="item in underMore" :key="item" type="button" class="ui-menu-item" @click="openItem(item)">
+          <component :is="SIDEBAR_ITEM_META[item].icon" aria-hidden="true" /><span>{{ t(SIDEBAR_ITEM_META[item].label) }}</span><kbd v-if="item === 'search'" class="ui-menu-meta">{{ shortcutText("searchSessions") }}</kbd>
+        </button>
+        <hr v-if="underMore.length" class="ui-menu-separator">
+        <button type="button" class="ui-menu-item" @click="editDialog?.open()"><SlidersHorizontal aria-hidden="true" /><span>{{ t("sidebar.edit") }}</span></button>
       </RowActionMenu>
     </nav>
+
+    <!-- The Sessions heading, as Claude Code's: how the list is grouped, sorted and filtered, and a folder to open. -->
+    <div class="sidebar-list-head">
+      <p class="section-label">{{ t("sidebar.sessions") }}</p>
+      <div class="sidebar-list-actions">
+        <SidebarViewMenu :filtering="filterOpen" @filter="toggleSidebarFilter" @new-group="groupDialog?.openCreate()" />
+        <button type="button" class="ui-icon-button sidebar-list-add" data-variant="ghost" data-size="xs" :aria-label="t('workspace.open')" v-tooltip="t('workspace.open')" @click="workspaceDialog?.open(activeCwd ?? '')">
+          <Plus aria-hidden="true" />
+        </button>
+      </div>
+    </div>
 
     <div v-if="filterOpen" class="ui-field-wrap sidebar-search">
       <Search aria-hidden="true" />
@@ -376,6 +404,7 @@ onBeforeUnmount(clearDrag)
   <WorkspaceOpenDialog ref="workspaceDialog" @select="openWorkspace" />
   <SessionRenameDialog ref="renameDialog" />
   <SessionGroupDialog ref="groupDialog" />
+  <SidebarEditDialog ref="editDialog" />
   <ConfirmDialog ref="confirm" />
 </template>
 

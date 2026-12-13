@@ -5,6 +5,7 @@ import { useI18n } from "vue-i18n"
 import { Activity, ChartColumn, Check, ChevronDown, ChevronRight, CircleQuestionMark, Globe, Keyboard, LogIn, LogOut, Settings } from "lucide-vue-next"
 import BrandMark from "../../components/BrandMark.vue"
 import ConfirmDialog from "../../components/ConfirmDialog.vue"
+import { useSubmenus } from "../../components/menu-submenus"
 import { shortcutText } from "../../app/shortcuts"
 import { settingsMessages } from "../../i18n/settings"
 import { useAccountStore } from "../../stores/account"
@@ -20,8 +21,6 @@ type Language = "" | "zh-CN" | "en"
 const SUBMENU_WIDTH = 200
 const GAP = 4
 const MARGIN = 8
-/** With a submenu open, another row takes over only once the pointer rests on it, so the pointer can cross rows on its way into the submenu. */
-const SUBMENU_DELAY = 150
 
 /** The sidebar's account chip and its menu, as Claude Code desktop's: who is signed in and on what plan, and what opens from there. */
 const emit = defineEmits<{ navigate: [] }>()
@@ -38,11 +37,7 @@ const menu = ref<HTMLDialogElement>()
 const confirm = ref<InstanceType<typeof ConfirmDialog>>()
 const expanded = ref(false)
 const frame = ref({ left: 0, top: 0, width: 0 })
-const submenu = ref<Submenu>()
-const submenuTop = ref(0)
-/** A window too narrow for the submenu beside the menu shows it inside the menu, under its row. */
-const inline = ref(false)
-let hoverTimer: number | undefined
+const { submenu, submenuTop, inline, openSubmenu, hover, keepSubmenu, items, onKey, onCancel, reset } = useSubmenus<Submenu>({ menu, left: () => frame.value.left, top: () => frame.value.top, id, width: SUBMENU_WIDTH })
 const settingsKeys = shortcutText("openSettings")
 const shortcutsKeys = shortcutText("showShortcuts")
 const signedIn = computed(() => account.name !== undefined)
@@ -58,7 +53,7 @@ async function open(): Promise<void> {
   const element = menu.value
   const anchor = chip.value?.getBoundingClientRect()
   if (!element || !anchor) return
-  submenu.value = undefined
+  reset()
   const width = Math.min(Math.max(anchor.width, 220), window.innerWidth - 2 * MARGIN)
   frame.value = { left: Math.max(MARGIN, Math.min(anchor.left, window.innerWidth - width - MARGIN)), top: anchor.top, width }
   element.showModal()
@@ -71,87 +66,12 @@ async function open(): Promise<void> {
 }
 
 function close(): void {
-  window.clearTimeout(hoverTimer)
-  submenu.value = undefined
+  reset()
   menu.value?.close()
 }
 
-/** Opens a submenu beside the menu, its first item level with its row. */
-async function openSubmenu(kind: Submenu, row: HTMLElement, focus = false): Promise<void> {
-  window.clearTimeout(hoverTimer)
-  const element = menu.value
-  if (!element) return
-  inline.value = frame.value.left + element.offsetWidth + GAP + SUBMENU_WIDTH > window.innerWidth - MARGIN
-  submenu.value = kind
-  await nextTick()
-  const panel = document.getElementById(`${id}-${kind}`)
-  if (!panel) return
-  if (!inline.value) {
-    const origin = frame.value.top + element.clientTop
-    const wanted = row.offsetTop - panel.clientTop - (panel.querySelector("button")?.offsetTop ?? 0)
-    submenuTop.value = Math.max(MARGIN - origin, Math.min(wanted, window.innerHeight - MARGIN - panel.offsetHeight - origin))
-  }
-  if (focus) (panel.querySelector<HTMLElement>('[aria-checked="true"]') ?? panel.querySelector("button"))?.focus()
-}
-
-function closeSubmenu(restoreFocus = false): void {
-  const kind = submenu.value
-  submenu.value = undefined
-  if (restoreFocus && kind !== undefined) menu.value?.querySelector<HTMLElement>(`[data-submenu="${kind}"]`)?.focus()
-}
-
-/** The pointer on a row opens that row's submenu, or closes the open one. */
-function hover(kind?: Submenu, row?: HTMLElement): void {
-  window.clearTimeout(hoverTimer)
-  if (kind === submenu.value) return
-  const change = () => kind === undefined || row === undefined ? closeSubmenu() : void openSubmenu(kind, row)
-  if (submenu.value === undefined) change()
-  else hoverTimer = window.setTimeout(change, SUBMENU_DELAY)
-}
-
-function keepSubmenu(): void {
-  window.clearTimeout(hoverTimer)
-}
-
-/** The buttons of the menu itself, or of one submenu. */
-function items(scope: HTMLElement): HTMLElement[] {
-  const owner = scope.hasAttribute("data-panel") ? scope : null
-  return [...scope.querySelectorAll<HTMLElement>("button")].filter((item) => item.closest("[data-panel]") === owner)
-}
-
-function onKey(event: KeyboardEvent): void {
-  const target = event.target as HTMLElement
-  const panel = target.closest<HTMLElement>("[data-panel]")
-  const kind = target.dataset.submenu as Submenu | undefined
-  if (event.key === "ArrowLeft" && panel) {
-    event.preventDefault()
-    closeSubmenu(true)
-    return
-  }
-  if (event.key === "ArrowRight" && kind !== undefined) {
-    event.preventDefault()
-    void openSubmenu(kind, target, true)
-    return
-  }
-  if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key) || !menu.value) return
-  event.preventDefault()
-  const list = items(panel ?? menu.value)
-  const index = list.indexOf(target)
-  const next = list[event.key === "Home" ? 0 : event.key === "End" ? list.length - 1 : (index + (event.key === "ArrowDown" ? 1 : -1) + list.length) % list.length]
-  next?.focus()
-  if (!panel && submenu.value !== undefined && next?.dataset.submenu !== submenu.value) closeSubmenu()
-}
-
-/** Escape closes an open submenu first, then the menu. */
-function onCancel(event: Event): void {
-  if (submenu.value === undefined) return
-  event.preventDefault()
-  closeSubmenu(true)
-}
-
 function onClosed(): void {
-  window.clearTimeout(hoverTimer)
-  submenu.value = undefined
+  reset()
   expanded.value = false
 }
 

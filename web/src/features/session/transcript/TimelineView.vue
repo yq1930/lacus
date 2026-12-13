@@ -2,7 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, provide, ref, watch, type ComponentPublicInstance } from "vue"
 import { useI18n } from "vue-i18n"
 import { useVirtualizer } from "@tanstack/vue-virtual"
-import { Check, ChevronDown, ChevronUp, Copy, FileDiff, GitBranch, GitFork, LoaderCircle, Pin, RotateCcw, Square, Users, Volume2 } from "lucide-vue-next"
+import { Check, ChevronDown, Copy, FileDiff, GitBranch, GitFork, LoaderCircle, Pin, RotateCcw, Square, Users, Volume2 } from "lucide-vue-next"
 import type { TimelineRow, TranscriptRows } from "../../../projection"
 import type { ModelRetry, RetryCause, SessionPrompt } from "../../../rpc/protocol"
 import { copyText } from "../../../clipboard"
@@ -82,6 +82,17 @@ const imagePreview = ref<InstanceType<typeof ImagePreviewDialog>>()
 /** Moving back down to within this distance of the end follows new output again. */
 const FOLLOW_THRESHOLD_PX = 96
 const following = ref(true)
+/** Within this distance of the top, or a view's height if that is more, earlier history loads by itself. */
+const OLDER_PREFETCH_PX = 1200
+/** An automatic load of earlier history under way, from its request until the transcript has it. */
+let fetchingOlder = false
+/** The row at the top of the view, by its key, and where its top sits from the view's top edge. */
+type ReadingPlace = { key: string; top: number }
+/** Earlier rows on their way in: where the reader was just before they arrived, once they have. */
+let arriving: { place: ReadingPlace | undefined; arrived: boolean } | undefined
+/** A load of earlier history slow enough to show it, rather than flash for a moment. */
+const slowOlder = ref(false)
+let slowOlderTimer: ReturnType<typeof setTimeout> | undefined
 /** The view's scroll position at the last scroll event, to tell which way a scrollbar drag moved it. */
 let lastTop = 0
 /** The view's height at the last scroll: a scroll that comes with a change of it is the layout's, not the reader's. */
@@ -430,21 +441,83 @@ onBeforeUnmount(() => {
   if (reading.value !== undefined) stopSpeaking()
 })
 
-async function showOlder(load = props.loadOlder): Promise<void> {
+/**
+ * Where the reader is, read from the rows on screen: the virtualizer may already count rows that
+ * have yet to be laid out.
+ */
+function readingPlace(): ReadingPlace | undefined {
   const element = viewport.value
-  const offset = (element?.scrollTop ?? 0) - (list.value?.offsetTop ?? 0)
-  const anchor = virtualizer.value.getVirtualItems().find((item) => item.end > offset)
+  if (element === undefined) return undefined
+  const edge = element.getBoundingClientRect().top + element.clientTop
+  for (const row of element.querySelectorAll<HTMLElement>(".virtual-timeline-row")) {
+    const box = row.getBoundingClientRect()
+    if (box.bottom > edge && row.dataset.key !== undefined) return { key: row.dataset.key, top: box.top - edge }
+  }
+  return undefined
+}
+
+/**
+ * Loads earlier rows above the reader without moving what they read: the row at the top of the
+ * view when the rows arrive stays where it was. That is read as they arrive, not as the load
+ * starts, so a scroll the reader made meanwhile, as a flick carries on, stays too.
+ */
+async function showOlder(load = props.loadOlder): Promise<void> {
   following.value = false
-  if (!await load?.() || anchor === undefined) return
-  await nextTick()
-  const index = settled.value.findIndex((row) => row.key === anchor.key)
-  const activeIndex = index === -1 ? active.value.findIndex((row) => row.key === anchor.key) : -1
+  const arrival = { place: readingPlace(), arrived: false }
+  arriving = arrival
+  try {
+    if (!await load?.()) return
+    await nextTick()
+  } finally {
+    if (arriving === arrival) arriving = undefined
+  }
+  const element = viewport.value
+  const place = arrival.place
+  if (!arrival.arrived || place === undefined || element === undefined) return
+  const index = settled.value.findIndex((row) => String(row.key) === place.key)
+  const activeIndex = index === -1 ? active.value.findIndex((row) => String(row.key) === place.key) : -1
   const position = index >= 0 ? index : activeIndex < 0 ? -1 : settled.value.length + activeIndex
   if (position === -1) return
   virtualizer.value.getTotalSize()
   const start = virtualizer.value.measurementsCache[position]?.start
-  if (start !== undefined && element !== undefined) element.scrollTop = start + offset - anchor.start + (list.value?.offsetTop ?? 0)
+  if (start !== undefined) element.scrollTop = start + (list.value?.offsetTop ?? 0) - place.top
 }
+
+// Read before the rows that arrived are laid out, and before measuring them moves the view.
+watch(settledRows, () => {
+  if (arriving === undefined) return
+  arriving.place = readingPlace() ?? arriving.place
+  arriving.arrived = true
+}, { flush: "pre" })
+
+/**
+ * Earlier history loads by itself as the reader nears the top, as Claude Code's transcript does,
+ * and while the rows loaded do not fill the view. A failed load waits for its retry.
+ */
+function loadOlderNearTop(): void {
+  const element = viewport.value
+  const load = props.loadOlder
+  if (element === undefined || load === undefined || fetchingOlder || props.loadingOlder || props.olderError || returning !== undefined) return
+  if (element.scrollTop > Math.max(OLDER_PREFETCH_PX, element.clientHeight)) return
+  const fits = element.scrollHeight - element.clientHeight <= 1
+  // Following the end of rows taller than the view: it has yet to scroll there.
+  if (following.value && !fits) return
+  fetchingOlder = true
+  // Rows that fit keep following their end; anywhere else the reader keeps their row.
+  const done: Promise<unknown> = following.value ? load() : showOlder()
+  void done.finally(() => {
+    fetchingOlder = false
+    void nextTick(loadOlderNearTop)
+  })
+}
+
+watch(() => props.loadingOlder === true, (loading) => {
+  clearTimeout(slowOlderTimer)
+  if (loading) slowOlderTimer = setTimeout(() => { slowOlder.value = true }, 250)
+  else slowOlder.value = false
+})
+watch(() => props.loadOlder, () => { void nextTick(loadOlderNearTop) })
+onBeforeUnmount(() => clearTimeout(slowOlderTimer))
 
 function measure(element: Element | ComponentPublicInstance | null): void {
   if (element instanceof Element) virtualizer.value.measureElement(element)
@@ -470,6 +543,7 @@ function onScroll(): void {
   else if (up === false && distance <= FOLLOW_THRESHOLD_PX) following.value = true
   lastTop = top
   readingOffset.value = top - (list.value?.offsetTop ?? 0) + element.clientHeight / 3
+  loadOlderNearTop()
 }
 
 /** The reader moves the view: a move up stops following at once, before output can pull it back. */
@@ -529,6 +603,7 @@ function jumpToLatest(): void {
 watch([count, totalSize, () => active.value.at(-1) ?? settled.value.at(-1), () => props.running, () => props.shellRuns?.length, () => props.shellRuns?.at(-1)?.output.length], () => {
   if (returning !== undefined) returnToPlace()
   else if (following.value) void toEnd()
+  void nextTick(loadOlderNearTop)
 })
 
 /**
@@ -560,6 +635,7 @@ function settle(): void {
 // The cards and the queue below the view change its height without a scroll: keep the end in view.
 const resized = new ResizeObserver(() => {
   if (returning === undefined && following.value) void toEnd()
+  void nextTick(loadOlderNearTop)
 })
 window.addEventListener("pointerup", released)
 window.addEventListener("pointercancel", released)
@@ -577,7 +653,7 @@ onMounted(() => {
     if (returnToPlace()) return
     following.value = true
   }
-  void toEnd()
+  void toEnd().then(loadOlderNearTop)
 })
 onBeforeUnmount(() => {
   const element = viewport.value
@@ -596,15 +672,14 @@ onBeforeUnmount(() => {
 
 <template>
   <div ref="shell" class="timeline-shell" :data-variant="variant ?? 'main'" :data-view="view" :data-rail="showRail || undefined">
-    <div v-if="loadOlder" class="timeline-history">
-      <button type="button" class="ui-button" data-variant="ghost" data-size="sm" :disabled="loadingOlder" @click="showOlder()">
-        <LoaderCircle v-if="loadingOlder" class="is-spinning" aria-hidden="true" />
-        <ChevronUp v-else aria-hidden="true" />
-        {{ t(loadingOlder ? "timeline.loadingOlder" : "timeline.loadOlder") }}
-      </button>
-      <span v-if="olderError" role="alert">{{ t("timeline.olderFailed") }}</span>
+    <!-- Earlier history loads as the reader scrolls up; over the top of the view, a slow load shows and a failed one offers to try again. -->
+    <div v-if="loadOlder && ((loadingOlder && slowOlder) || (olderError && !loadingOlder))" class="timeline-older-anchor">
+      <p class="timeline-older" :role="loadingOlder ? 'status' : 'alert'" :data-find="find.open.value || undefined">
+        <template v-if="loadingOlder"><LoaderCircle class="is-spinning" aria-hidden="true" />{{ t("timeline.loadingOlder") }}</template>
+        <template v-else>{{ t("timeline.olderFailed") }}<button type="button" class="ui-button" data-variant="ghost" data-size="xs" @click="showOlder()">{{ t("timeline.retry") }}</button></template>
+      </p>
     </div>
-    <!-- Under the history row, over the top of the view: the find bar never hides the button that loads earlier messages. -->
+    <!-- Over the top of the view, as a browser's find bar. -->
     <div v-if="find.open.value" class="timeline-find-anchor">
       <TimelineFindBar
         ref="findBar"
@@ -632,6 +707,7 @@ onBeforeUnmount(() => {
           class="virtual-timeline-row"
           :class="{ 'is-jump-target': item.index === jumpTarget }"
           :data-index="item.index"
+          :data-key="String(item.key)"
           :style="{ position: 'absolute', top: `${item.start}px`, left: 0, width: '100%' }"
         >
           <template v-for="entry in [rowAt(item.index)]" :key="entry.key">
@@ -765,7 +841,12 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
-.timeline-history { display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: var(--space-2); padding-block: var(--space-1); color: var(--muted-foreground); font-size: var(--text-sm); }
+.timeline-older-anchor { position: relative; z-index: 3; height: 0; }
+.timeline-older { position: absolute; top: var(--space-2); left: 50%; display: inline-flex; align-items: center; gap: var(--space-2); margin: 0; padding: var(--space-1) var(--space-2) var(--space-1) var(--space-3); border: 1px solid var(--border); border-radius: 999px; background: var(--card); box-shadow: var(--shadow-pop); color: var(--muted-foreground); font-size: var(--text-sm); white-space: nowrap; transform: translateX(-50%); }
+.timeline-older:has(> svg) { padding-right: var(--space-3); }
+.timeline-older > svg { width: 14px; height: 14px; flex: none; }
+/* The find bar holds the top right corner: the note goes below it. */
+.timeline-older[data-find] { top: calc(var(--space-2) + 48px); }
 /* The rail sits at the transcript's left edge, centered; its markers stretch to the right on hover.
    A narrow transcript widens its left padding so the messages clear the rail. */
 .timeline-shell[data-rail] > .timeline { padding-left: max(clamp(var(--space-3), 4vw, var(--space-12)), 44px); }

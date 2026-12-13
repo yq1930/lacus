@@ -67,6 +67,14 @@
 .sidebar-search > .ui-field:not(:hover, :focus) { border-color: transparent; background: var(--hover); box-shadow: none; }
 .workspace-scroll { min-height: 0; flex: 1; overflow-x: hidden; overflow-y: auto; padding: var(--space-1) var(--space-2) var(--space-3); }
 .section-label { margin: var(--space-2) var(--space-2) var(--space-1); color: var(--muted-foreground); font-size: var(--text-2xs); font-weight: var(--weight-medium); letter-spacing: .08em; text-transform: uppercase; }
+/* The Sessions heading over the list, as Claude Code's: its buttons show while the pointer or focus is on it, or while one is in use. */
+.sidebar-list-head { display: flex; flex: none; align-items: center; gap: 2px; padding: 0 var(--space-2); }
+.sidebar-list-head > .section-label { min-width: 0; flex: 1; margin: 0 var(--space-2); }
+.sidebar-list-actions { display: flex; flex: none; align-items: center; gap: 2px; opacity: 0; transition: opacity var(--duration-hover) ease; }
+.sidebar-list-head:is(:hover, :focus-within) .sidebar-list-actions, .sidebar-list-actions:has([aria-expanded="true"], [data-active]) { opacity: 1; }
+.sidebar-list-add { color: var(--muted-foreground); }
+.sidebar-list-add:hover { color: var(--foreground); }
+@media (hover: none) { .sidebar-list-actions { opacity: 1; } }
 /* Desktop ProjectItem: a rule under the builtin workspace, above the project groups. */
 .builtin-workspace-separator { height: 1px; margin: var(--space-1) var(--space-2); border: 0; background: color-mix(in oklab, var(--muted-foreground) 30%, transparent); }
 .sidebar-empty, .session-empty { margin: var(--space-3) var(--space-2); color: var(--muted-foreground); font-size: var(--text-sm); line-height: var(--leading-snug); }

@@ -11,6 +11,11 @@ export type SidebarGroupBy = "project" | "date" | "state" | "none"
 export type SidebarSortBy = "recency" | "alpha" | "created"
 const GROUP_BY: readonly SidebarGroupBy[] = ["project", "date", "state", "none"]
 const SORT_BY: readonly SidebarSortBy[] = ["recency", "alpha", "created"]
+/** A sidebar shortcut that can sit at the top of the sidebar or under its More menu, as Claude Code's "Edit sidebar". */
+export type SidebarItem = "search" | "plugins" | "schedules"
+export const SIDEBAR_ITEMS: readonly SidebarItem[] = ["search", "plugins", "schedules"]
+/** The shortcuts shown at the top until the operator chooses: the rest wait under More. */
+export const DEFAULT_SIDEBAR_ITEMS: readonly SidebarItem[] = ["search", "plugins"]
 
 /** The pane a Session shows in: the routed one, or the one beside it in split view. */
 export type Pane = "main" | "split"
@@ -77,11 +82,13 @@ type Persisted = {
   sidebarSortBy: SidebarSortBy
   workspaceOrder: string[]
   sessionGroups: SessionGroupEntry[]
+  /** The shortcuts at the top of the sidebar; the others are under its More menu. */
+  sidebarItems: SidebarItem[]
 }
 
 /** localStorage is outside the app: read it once, keeping only well-formed fields. */
 function readPersisted(): Persisted {
-  const fallback: Persisted = { sidebarCollapsed: false, collapsedWorkspaces: [], lastSessionId: undefined, detailWidth: DETAIL_MIN, pinnedSessions: [], splitSessionId: undefined, sidebarGroupBy: "project", sidebarSortBy: "recency", workspaceOrder: [], sessionGroups: [] }
+  const fallback: Persisted = { sidebarCollapsed: false, collapsedWorkspaces: [], lastSessionId: undefined, detailWidth: DETAIL_MIN, pinnedSessions: [], splitSessionId: undefined, sidebarGroupBy: "project", sidebarSortBy: "recency", workspaceOrder: [], sessionGroups: [], sidebarItems: [...DEFAULT_SIDEBAR_ITEMS] }
   try {
     const value: unknown = JSON.parse(localStorage.getItem(STORAGE_KEY) ?? "null")
     if (value === null || typeof value !== "object") return fallback
@@ -100,6 +107,9 @@ function readPersisted(): Persisted {
       sidebarSortBy: SORT_BY.find((value) => value === stored.sidebarSortBy) ?? fallback.sidebarSortBy,
       workspaceOrder: Array.isArray(stored.workspaceOrder) ? [...new Set(stored.workspaceOrder.filter((item): item is string => typeof item === "string"))] : [],
       sessionGroups: readSessionGroups(stored.sessionGroups),
+      sidebarItems: Array.isArray(stored.sidebarItems)
+        ? SIDEBAR_ITEMS.filter((item) => (stored.sidebarItems as unknown[]).includes(item))
+        : fallback.sidebarItems,
     }
   } catch {
     return fallback
@@ -135,6 +145,7 @@ export const useUiStore = defineStore("ui", () => {
   const sidebarSortBy = ref(persisted.sidebarSortBy)
   const workspaceOrder = ref(persisted.workspaceOrder)
   const sessionGroups = ref(persisted.sessionGroups)
+  const sidebarItems = ref(persisted.sidebarItems)
   const newLine = ref<NewLineRequest | undefined>()
   const endingLine = ref<EndLineRequest | undefined>()
   /** The Session on screen, if any; a run that ends elsewhere leaves its Session unread. */
@@ -161,7 +172,7 @@ export const useUiStore = defineStore("ui", () => {
   /** The pane the operator last pressed or focused; it takes the keyboard's approvals. */
   const activePane = ref<Pane>("main")
 
-  watch([sidebarCollapsed, collapsedWorkspaces, lastSessionId, detailWidth, pinnedSessions, splitSessionId, sidebarGroupBy, sidebarSortBy, workspaceOrder, sessionGroups], () => {
+  watch([sidebarCollapsed, collapsedWorkspaces, lastSessionId, detailWidth, pinnedSessions, splitSessionId, sidebarGroupBy, sidebarSortBy, workspaceOrder, sessionGroups, sidebarItems], () => {
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify({
         sidebarCollapsed: sidebarCollapsed.value,
@@ -174,6 +185,7 @@ export const useUiStore = defineStore("ui", () => {
         sidebarSortBy: sidebarSortBy.value,
         workspaceOrder: workspaceOrder.value,
         sessionGroups: sessionGroups.value,
+        sidebarItems: sidebarItems.value,
       }))
     } catch {
     }
@@ -198,6 +210,11 @@ export const useUiStore = defineStore("ui", () => {
 
   function unpin(sessionId: string): void {
     pinnedSessions.value = pinnedSessions.value.filter((id) => id !== sessionId)
+  }
+
+  /** Shows a shortcut at the top of the sidebar, or moves it under More; the top keeps a fixed order. */
+  function setSidebarItem(item: SidebarItem, shown: boolean): void {
+    sidebarItems.value = SIDEBAR_ITEMS.filter((each) => each === item ? shown : sidebarItems.value.includes(each))
   }
 
   /** The group a Session sits in, if any. */
@@ -339,7 +356,7 @@ export const useUiStore = defineStore("ui", () => {
     sidebarCollapsed, lastSessionId, drawerOpen, shellWidth, shellMode, setShellWidth,
     isWorkspaceExpanded, toggleWorkspace, pinnedSessions, togglePinned, unpin,
     detailWidth, newLine, endingLine, setDetailWidth,
-    sidebarGroupBy, sidebarSortBy, workspaceOrder,
+    sidebarGroupBy, sidebarSortBy, workspaceOrder, sidebarItems, setSidebarItem,
     sessionGroups, sessionGroupOf, moveToSessionGroup, createSessionGroup, renameSessionGroup, deleteSessionGroup,
     viewingSessionId, unread, viewSession, markUnread, setUnread, splitSessionId, splitAvailable, activePane, openSplit, closeSplit,
     reviewNotes, addReviewNote, removeReviewNote, clearReviewNotes, composerInsert, requestComposerInsert, composerMenu, requestComposerMenu, interruptRequest, requestInterrupt, findRequest, requestFind, shortcutsOpen, switcherOpen, statsTab,
