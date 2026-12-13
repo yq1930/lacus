@@ -1,15 +1,19 @@
-//! Quick entry: a global shortcut opens a small window over whichever app is
-//! in front, where a task typed and sent starts in a new Session without
-//! leaving that app. The main window's page sets the shortcut from General
-//! settings; the window shows the page's `/quick` route on the local
-//! service's origin, and hides again once it has started the task, on Escape
-//! or when another window takes the focus. Put away, it hands the focus back
-//! to the app that had it.
+//! Quick entry: a global shortcut opens a small box over whichever app is in
+//! front, where a task typed and sent starts in a new Session without leaving
+//! that app. The main window's page sets the shortcut from General settings;
+//! the box shows the page's `/quick` route on the local service's origin, and
+//! hides again once it has started the task, on Escape or when another window
+//! takes the focus. Like Spotlight's, the box is a panel that takes the
+//! keyboard without making Lacus the active app: the app in front keeps its
+//! menu bar and its windows where they are, and has the keyboard again when
+//! the box goes.
 
 use crate::{Desktop, window};
+use objc2::{MainThreadOnly, define_class, ffi, runtime::AnyObject};
 use objc2_app_kit::{
-    NSApplicationActivationOptions, NSRunningApplication, NSWindow, NSWindowButton, NSWorkspace,
+    NSPanel, NSResponder, NSWindow, NSWindowButton, NSWindowCollectionBehavior, NSWindowStyleMask,
 };
+use objc2_foundation::NSObject;
 use std::{
     str::FromStr,
     sync::{
@@ -39,9 +43,9 @@ pub struct QuickEntry {
     changing: tokio::sync::Mutex<()>,
     /// The window's page has drawn, so showing it shows the box at once.
     ready: AtomicBool,
-    /// The process of the app that was in front when the box came up, when
-    /// it was another app's.
-    previous: Mutex<Option<libc::pid_t>>,
+    /// The window is the panel (`make_panel`), which takes the keyboard
+    /// without activating Lacus; otherwise showing it activates Lacus.
+    panel: AtomicBool,
 }
 
 impl QuickEntry {
@@ -50,6 +54,29 @@ impl QuickEntry {
         self.shortcut.lock().unwrap().map(Shortcut::into_string)
     }
 }
+
+// The class the box's window takes (`make_panel`). A panel with the
+// non-activating style may be the key window while another app stays active.
+define_class!(
+    // SAFETY: NSPanel may be subclassed. The class adds no instance variables
+    // and overrides two getters with the signatures AppKit declares.
+    #[unsafe(super(NSPanel, NSWindow, NSResponder, NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "LacusQuickPanel"]
+    struct QuickPanel;
+
+    impl QuickPanel {
+        #[unsafe(method(canBecomeKeyWindow))]
+        fn can_become_key_window(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(canBecomeMainWindow))]
+        fn can_become_main_window(&self) -> bool {
+            false
+        }
+    }
+);
 
 /// The global shortcut's handler: a press shows the box, or puts it away
 /// when it is in front already.
@@ -66,7 +93,7 @@ pub fn on_shortcut(app: &AppHandle, _shortcut: &Shortcut, event: ShortcutEvent) 
 pub fn toggle(app: &AppHandle) {
     if let Some(quick) = app.get_webview_window(LABEL) {
         if quick.is_visible().unwrap_or(false) && quick.is_focused().unwrap_or(false) {
-            put_away(app, &quick);
+            put_away(&quick);
         } else {
             present(app, &quick);
         }
@@ -103,7 +130,7 @@ pub fn toggle(app: &AppHandle) {
         window::show(app);
         return;
     };
-    hide_window_controls(&quick);
+    make_panel(app, &quick);
     let hider = quick.clone();
     quick.on_window_event(move |event| {
         // Clicking elsewhere puts the box away, as Spotlight does; the draft stays.
@@ -111,7 +138,6 @@ pub fn toggle(app: &AppHandle) {
             let _ = hider.hide();
         }
     });
-    remember_previous(app);
     place(app, &quick);
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
@@ -124,59 +150,46 @@ pub fn toggle(app: &AppHandle) {
                 .ready
                 .swap(true, Ordering::AcqRel)
         {
-            show(&quick);
+            show(&app, &quick);
         }
     });
 }
 
 /// Brings the box forward on the screen the pointer is on, ready for a new task.
 fn present(app: &AppHandle, quick: &WebviewWindow) {
-    remember_previous(app);
     place(app, quick);
-    show(quick);
+    show(app, quick);
 }
 
-fn show(quick: &WebviewWindow) {
-    let _ = quick.show();
-    let _ = quick.set_focus();
+fn show(app: &AppHandle, quick: &WebviewWindow) {
+    if app
+        .state::<Arc<Desktop>>()
+        .quick
+        .panel
+        .load(Ordering::Acquire)
+    {
+        let target = quick.clone();
+        let _ = quick.run_on_main_thread(move || {
+            let Ok(pointer) = target.ns_window() else {
+                return;
+            };
+            // SAFETY: Tauri hands out the NSWindow of a live window, and this runs on the main thread.
+            let panel = unsafe { &*pointer.cast::<NSWindow>() };
+            // Key without activating Lacus: the app in front stays the active one.
+            panel.orderFrontRegardless();
+            panel.makeKeyWindow();
+        });
+    } else {
+        let _ = quick.show();
+        let _ = quick.set_focus();
+    }
     let _ = quick.eval("window.dispatchEvent(new CustomEvent(\"lacus:quick-entry\"))");
 }
 
-/// Hides the box and gives the focus back to the app that had it.
-fn put_away(app: &AppHandle, quick: &WebviewWindow) {
+/// Hides the box; the keyboard goes back to the app in front, which never
+/// stopped being the active one.
+fn put_away(quick: &WebviewWindow) {
     let _ = quick.hide();
-    let Some(pid) = app
-        .state::<Arc<Desktop>>()
-        .quick
-        .previous
-        .lock()
-        .unwrap()
-        .take()
-    else {
-        return;
-    };
-    let _ = app.run_on_main_thread(move || {
-        if let Some(previous) = NSRunningApplication::runningApplicationWithProcessIdentifier(pid) {
-            previous.activateWithOptions(NSApplicationActivationOptions::empty());
-        }
-    });
-}
-
-/// Notes the app in front before the box takes the focus, unless it is Lacus.
-fn remember_previous(app: &AppHandle) {
-    let handle = app.clone();
-    let _ = app.run_on_main_thread(move || {
-        let front = NSWorkspace::sharedWorkspace()
-            .frontmostApplication()
-            .map(|running| running.processIdentifier())
-            .filter(|pid| *pid != std::process::id() as libc::pid_t);
-        *handle
-            .state::<Arc<Desktop>>()
-            .quick
-            .previous
-            .lock()
-            .unwrap() = front;
-    });
 }
 
 /// Centres the box near the top of the screen the pointer is on.
@@ -202,24 +215,51 @@ fn place(app: &AppHandle, quick: &WebviewWindow) {
     let _ = quick.set_position(PhysicalPosition::new(x.round() as i32, y.round() as i32));
 }
 
-/// The box keeps the window's rounded corners and shadow, without its buttons.
-fn hide_window_controls(quick: &WebviewWindow) {
+/// Makes the box's window a non-activating panel, as Spotlight's is, and
+/// hides its title bar buttons; the window keeps its rounded corners and
+/// shadow. Runs on the main thread, before the window is first shown.
+fn make_panel(app: &AppHandle, quick: &WebviewWindow) {
     let target = quick.clone();
+    let app = app.clone();
     let _ = quick.run_on_main_thread(move || {
         let Ok(pointer) = target.ns_window() else {
             return;
         };
-        // SAFETY: Tauri hands out the NSWindow of a live window, and this runs on the main thread.
-        let ns_window = unsafe { &*pointer.cast::<NSWindow>() };
+        // SAFETY: Tauri hands out the NSWindow of a live window, and this runs
+        // on the main thread. The window's class becomes `QuickPanel`, whose
+        // instances are no larger than the window's: NSPanel adds no instance
+        // variables to NSWindow, and the window keeps the allocation of its
+        // own class, whose variables tao still reads where they were.
+        unsafe {
+            ffi::object_setClass(
+                pointer.cast::<AnyObject>(),
+                <QuickPanel as objc2::ClassType>::class(),
+            );
+        }
+        // SAFETY: as above; the window is a QuickPanel, so an NSPanel, now.
+        let panel = unsafe { &*pointer.cast::<NSPanel>() };
+        panel.setStyleMask(panel.styleMask() | NSWindowStyleMask::NonactivatingPanel);
+        panel.setFloatingPanel(true);
+        panel.setHidesOnDeactivate(false);
+        panel.setCollectionBehavior(
+            panel.collectionBehavior()
+                | NSWindowCollectionBehavior::CanJoinAllSpaces
+                | NSWindowCollectionBehavior::FullScreenAuxiliary
+                | NSWindowCollectionBehavior::IgnoresCycle,
+        );
         for kind in [
             NSWindowButton::CloseButton,
             NSWindowButton::MiniaturizeButton,
             NSWindowButton::ZoomButton,
         ] {
-            if let Some(button) = ns_window.standardWindowButton(kind) {
+            if let Some(button) = panel.standardWindowButton(kind) {
                 button.setHidden(true);
             }
         }
+        app.state::<Arc<Desktop>>()
+            .quick
+            .panel
+            .store(true, Ordering::Release);
     });
 }
 
@@ -287,13 +327,13 @@ pub fn quick_entry_ready(app: AppHandle, window: WebviewWindow) -> Result<(), St
             .ready
             .swap(true, Ordering::AcqRel)
     {
-        show(&window);
+        show(&app, &window);
     }
     Ok(())
 }
 
 /// The box is done: it hides, and with `session` the main window opens that
-/// Session (⌘↩ in the box); without one, the app that had the focus gets it back.
+/// Session (⌘↩ in the box).
 #[tauri::command]
 pub fn quick_entry_close(
     app: AppHandle,
@@ -305,17 +345,11 @@ pub fn quick_entry_close(
     }
     match session {
         Some(session) if crate::commands::is_session_id(&session) => {
-            app.state::<Arc<Desktop>>()
-                .quick
-                .previous
-                .lock()
-                .unwrap()
-                .take();
             let _ = window.hide();
             crate::menu_bar::open_session(&app, &session);
         }
         Some(_) => return Err("Not a Session id".into()),
-        None => put_away(&app, &window),
+        None => put_away(&window),
     }
     Ok(())
 }
