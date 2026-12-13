@@ -57,8 +57,11 @@ export type MemberTask = {
 export type ReviewMark = { reason: string; blocked: boolean }
 
 export type TimelineRow =
-  /** `loopRun`: the message is that run of the branch's `/loop` (repeat.ts). */
-  | { kind: "user"; key: string; text: string; skills?: string[]; images?: readonly ImageBlock[]; at: number; sequence: number; cut: number; loopRun?: number }
+  /**
+   * `loopRun`: the message is that run of the branch's `/loop` (repeat.ts). `midTurn`: it came while a
+   * turn ran, so the cut before it falls inside that turn, where no fork starts.
+   */
+  | { kind: "user"; key: string; text: string; skills?: string[]; images?: readonly ImageBlock[]; at: number; sequence: number; cut: number; loopRun?: number; midTurn?: true }
   | { kind: "assistant"; key: string; text: string; streaming: boolean; sequence?: number }
   /** `startedAt` is when the request began, which a thought under way counts from; `elapsedMs` is the time from it to the written thought. */
   | { kind: "thinking"; key: string; text: string; streaming: boolean; startedAt?: number; elapsedMs?: number }
@@ -257,6 +260,7 @@ export class Projection {
               sequence: event.sequence,
               cut: Math.max(0, event.sequence - 1),
               ...(run === undefined ? {} : { loopRun: run }),
+              ...(this.turnStart === undefined ? {} : { midTurn: true as const }),
             },
           })
         }

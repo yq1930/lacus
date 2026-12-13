@@ -35,6 +35,7 @@ import { loopEndedWords } from "../loop-words"
 /**
  * `quotable`: the composer is shown, so a message can be quoted into it.
  * `branchable`: the shown line is open, so a user message can open a child line.
+ * `rewindable`: the Session can go back to before a user message (rewind.ts); one sent mid-turn cannot.
  * `variant`: the main column or the narrower line panel.
  * `fileChanges`: the Session lists and undoes a turn's file changes.
  * `nextSteps`: the latest turn that changed files offers to review or commit them.
@@ -64,6 +65,7 @@ const props = defineProps<{
   retry?: ModelRetry
   quotable: boolean
   branchable?: boolean
+  rewindable?: boolean
   fileChanges?: boolean
   nextSteps?: boolean
   empty?: string
@@ -80,7 +82,7 @@ const props = defineProps<{
   shellRuns?: readonly ShellRun[]
   reply?: (text: string) => Promise<void>
 }>()
-const emit = defineEmits<{ quote: [text: string]; branch: [text: string, cut: number]; openLine: [branchId: string]; openMember: [requestId: string]; changes: [turnId: string]; review: []; commit: []; fork: [at: number]; stopShell: [runId: string]; dismissShell: [runId: string]; retry: [] }>()
+const emit = defineEmits<{ quote: [text: string]; branch: [text: string, cut: number]; rewind: [message: Extract<TimelineRow, { kind: "user" }>]; openLine: [branchId: string]; openMember: [requestId: string]; changes: [turnId: string]; review: []; commit: []; fork: [at: number]; stopShell: [runId: string]; dismissShell: [runId: string]; retry: [] }>()
 const { t, locale } = useI18n()
 const toast = useToastStore()
 const shell = ref<HTMLElement>()
@@ -759,7 +761,7 @@ onBeforeUnmount(() => {
               <h2 class="timeline-chapter-title"><span data-find>{{ shown(entry.title) }}</span></h2>
               <p v-if="entry.summary" class="timeline-chapter-summary" data-find>{{ shown(entry.summary) }}</p>
             </div>
-            <TimelineUserMessage v-else-if="entry.row.kind === 'user'" :reveal="find.revealedUser.value === entry.row.key" :loop-run="entry.row.loopRun" :text="entry.row.text" :skills="entry.row.skills" :images="entry.row.images" :at="entry.row.at" :quotable="quotable" :branchable="branchable === true" @branch="onBranch(entry.row, $event)" @quote="emit('quote', $event)" @open-image="imagePreview?.open($event)" @contextmenu.prevent="messageMenu?.open($event, entry.row)" />
+            <TimelineUserMessage v-else-if="entry.row.kind === 'user'" :reveal="find.revealedUser.value === entry.row.key" :loop-run="entry.row.loopRun" :text="entry.row.text" :skills="entry.row.skills" :images="entry.row.images" :at="entry.row.at" :quotable="quotable" :branchable="branchable === true" :rewindable="rewindable === true && entry.row.midTurn !== true" @branch="onBranch(entry.row, $event)" @rewind="emit('rewind', entry.row)" @quote="emit('quote', $event)" @open-image="imagePreview?.open($event)" @contextmenu.prevent="messageMenu?.open($event, entry.row)" />
             <TimelineAssistantMessage v-else-if="entry.row.kind === 'assistant'" :text="entry.row.text" :final="!entry.row.streaming" :message-id="entry.row.key" :actions="!turns.replies.has(entry.row.key)" :reply="entry.row.key === replyKey ? reply : undefined" @contextmenu.prevent="messageMenu?.open($event, entry.row)" />
             <button
               v-else-if="entry.row.kind === 'line'"
@@ -878,7 +880,7 @@ onBeforeUnmount(() => {
         </span>
       </button>
     </nav>
-    <MessageContextMenu ref="messageMenu" :quotable="quotable" :branchable="branchable === true" @quote="emit('quote', $event)" @branch="(text, cut) => emit('branch', text, cut)" />
+    <MessageContextMenu ref="messageMenu" :quotable="quotable" :branchable="branchable === true" :rewindable="rewindable === true" @quote="emit('quote', $event)" @branch="(text, cut) => emit('branch', text, cut)" @rewind="emit('rewind', $event)" />
     <ImagePreviewDialog ref="imagePreview" :label="t('message.viewImage')" :alt="t('message.image')" />
     <Transition name="jump-latest">
       <button v-if="!following" class="ui-icon-button jump-latest" data-variant="secondary" data-size="md" type="button" :aria-label="t('timeline.scrollToBottom')" v-tooltip="t('timeline.scrollToBottom')" @click="jumpToLatest">

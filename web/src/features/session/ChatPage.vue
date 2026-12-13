@@ -25,6 +25,8 @@ import LoopBar from "./LoopBar.vue"
 import MembersBar from "./MembersBar.vue"
 import SideQuestionCard from "./SideQuestionCard.vue"
 import TurnChangesDialog from "./transcript/TurnChangesDialog.vue"
+import RewindDialog from "./RewindDialog.vue"
+import type { RewindMessage, RewindTurn } from "./rewind"
 import { useComposerDrafts } from "./composer/composer-drafts"
 import { restoreQueued } from "./composer/queued-draft"
 import { carriesFiles } from "./composer/file-drop"
@@ -140,6 +142,25 @@ const storesPastes = computed(() => view.value?.methods.includes("attachment.put
 const searchFiles = computed(() => view.value?.methods.includes("session.files.search") ? (query: string) => chat.searchFiles(props.sessionId, query) : undefined)
 const fileChanges = computed(() => view.value?.methods.includes("session.files.changes") === true && view.value.methods.includes("session.files.rewind"))
 const changesDialog = ref<InstanceType<typeof TurnChangesDialog>>()
+const rewindDialog = ref<InstanceType<typeof RewindDialog>>()
+/** Rewind (file-rewind.md §11) goes back to before a main-line message: its conversation where the Session forks, its code where it undoes a turn's changes. */
+const canFork = computed(() => connection.supports("session.fork"))
+const rewindable = computed(() => view.value?.status === "ready" && (canFork.value || fileChanges.value))
+/** The loaded main line's messages a rewind can go back before, oldest first: not one sent while a turn ran. */
+const rewindMessages = computed<RewindMessage[]>(() => (view.value?.rows ?? []).flatMap((row) => row.kind === "user" && row.midTurn !== true ? [{ key: row.key, text: row.text, images: row.images ?? [], at: row.at, cut: row.cut }] : []))
+const rewindTurns = computed<RewindTurn[]>(() => (view.value?.rows ?? []).flatMap((row) => row.kind === "turn-summary" ? [{ turnId: row.turnId, sequence: row.sequence, files: row.files }] : []))
+/** Why nothing can be rewound now: the Session works or waits on the operator, or the daemon is out of reach. */
+const rewindUnavailable = computed(() => {
+  const session = view.value
+  if (connection.phase !== "connected") return t("rewind.busy.offline")
+  if (session === undefined) return undefined
+  if (session.sessionRunning || session.running || session.stopping) return t("rewind.busy.running")
+  if (session.approvals.length > 0 || session.questions.length > 0 || session.reviews.length > 0) return t("rewind.busy.prompt")
+  if (membersWorking.value) return t("rewind.busy.members")
+  if (session.loop !== undefined) return t("rewind.busy.loop")
+  return undefined
+})
+const runningTasks = computed(() => (view.value?.backgroundTasks ?? []).filter((task) => task.finish === undefined).length)
 const split = computed(() => props.pane === "split")
 /** The main line's messages, oldest first and the queued ones last, for the composer's ↑ recall. */
 const sentMessages = computed(() => [
@@ -201,7 +222,11 @@ async function commit(): Promise<void> {
     failure(cause)
   }
 }
-const sessionCommands = computed(() => commands.value ? { ...commands.value, tasks: () => panes.show(props.sessionId, "tasks") } : undefined)
+const sessionCommands = computed(() => commands.value ? {
+  ...commands.value,
+  tasks: () => panes.show(props.sessionId, "tasks"),
+  ...(rewindable.value ? { rewind: () => rewindDialog.value?.open() } : {}),
+} : undefined)
 /** The header's panel button shows the right panel again on the view it last had, or hides it. */
 const detailOpen = computed(() => panes.of(props.sessionId).open)
 function toggleDetail(): void {
@@ -448,6 +473,18 @@ async function setPermission(preset: PermissionPreset): Promise<void> {
       :load="(turnId) => chat.turnChanges(sessionId, MAIN_BRANCH, turnId)"
       :rewind="(turnId, paths) => chat.rewindTurn(sessionId, MAIN_BRANCH, turnId, paths)"
     />
+    <RewindDialog
+      v-if="rewindable"
+      ref="rewindDialog"
+      :session-id="sessionId"
+      :messages="rewindMessages"
+      :turns="rewindTurns"
+      :cwd="summary?.cwd"
+      :can-fork="canFork"
+      :can-restore="fileChanges"
+      :unavailable="rewindUnavailable"
+      :background-tasks="runningTasks"
+    />
     <div class="chat-page-top">
       <header class="session-header" data-tauri-drag-region="deep">
         <button v-if="ui.shellMode === 'compact'" class="ui-icon-button session-nav" data-variant="ghost" data-size="md" type="button" :aria-label="t('sidebar.openMenu')" @click="ui.drawerOpen = true"><Menu aria-hidden="true" /></button>
@@ -486,6 +523,7 @@ async function setPermission(preset: PermissionPreset): Promise<void> {
       :quotable="!approval && questions.length === 0 && reviews.length === 0"
       :continuable-turn="connection.phase === 'connected' ? view.lastTurnEnd : undefined"
       :branchable="branchable && !approval && questions.length === 0 && reviews.length === 0"
+      :rewindable="rewindable && rewindUnavailable === undefined"
       :file-changes="fileChanges"
       :next-steps="commands?.review !== undefined"
       :prompts="prompts"
@@ -495,6 +533,7 @@ async function setPermission(preset: PermissionPreset): Promise<void> {
       :shell-runs="shellRuns.of(sessionId)"
       :reply="quickReply"
       @fork="forkAt"
+      @rewind="(message) => rewindDialog?.open({ key: message.key, text: message.text, images: message.images ?? [], at: message.at, cut: message.cut })"
       @changes="changesDialog?.open($event)"
       @review="commands?.review('')"
       @commit="commit"

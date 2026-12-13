@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue"
 import { useI18n } from "vue-i18n"
-import { Check, ChevronDown, Copy, GitBranch, Quote, Repeat } from "lucide-vue-next"
+import { Check, ChevronDown, Copy, GitBranch, Quote, Repeat, Undo2 } from "lucide-vue-next"
 import { copyText } from "../../../clipboard"
 import type { ImageBlock } from "../../../rpc/protocol"
 import { useSecretMask } from "../../../secret-mask"
@@ -11,9 +11,10 @@ import { formatTimelineTimestamp } from "./timeline-time"
 /**
  * `reveal`: the find bar's current match falls in the message, which opens past its clipped height.
  * `loopRun`: the message is that run of the line's `/loop`, which a label above it says.
+ * `rewindable`: the Session can go back to before the message (rewind.ts), its code, its conversation or both.
  */
-const props = defineProps<{ text: string; skills?: string[]; images?: readonly ImageBlock[]; at: number; quotable: boolean; branchable: boolean; reveal?: boolean; loopRun?: number }>()
-const emit = defineEmits<{ quote: [text: string]; branch: [text: string]; openImage: [src: string] }>()
+const props = defineProps<{ text: string; skills?: string[]; images?: readonly ImageBlock[]; at: number; quotable: boolean; branchable: boolean; rewindable?: boolean; reveal?: boolean; loopRun?: number }>()
+const emit = defineEmits<{ quote: [text: string]; branch: [text: string]; rewind: []; openImage: [src: string] }>()
 const { t, locale } = useI18n()
 const shown = useSecretMask()
 const content = ref<HTMLElement>()
@@ -68,6 +69,9 @@ async function copy(): Promise<void> {
       <button v-if="hasText" class="ui-icon-button" data-variant="ghost" data-size="sm" type="button" v-tooltip="t('message.copy')" :aria-label="t('message.copy')" @click="copy">
         <Check v-if="copied" class="is-copied" aria-hidden="true" />
         <Copy v-else aria-hidden="true" />
+      </button>
+      <button v-if="rewindable" class="ui-icon-button" data-variant="ghost" data-size="sm" type="button" v-tooltip="t('message.rewind')" :aria-label="t('message.rewind')" @click="emit('rewind')">
+        <Undo2 aria-hidden="true" />
       </button>
       <button v-if="branchable && hasText" class="ui-icon-button" data-variant="ghost" data-size="sm" type="button" v-tooltip="t('message.branch')" :aria-label="t('message.branch')" @click="emit('branch', text)">
         <GitBranch aria-hidden="true" />

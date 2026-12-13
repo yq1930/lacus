@@ -33,6 +33,8 @@ type SessionCommands = {
   compact?: () => CommandRun
   usage?: () => CommandRun
   fork?: () => CommandRun
+  /** Goes back to before an earlier message: its code, its conversation or both. */
+  rewind?: () => void
   /** Receives the words after `/goal`; empty shows the goal. */
   goal?: (words: string) => CommandRun
   /** Receives the words after `/loop`; empty shows the loop, `stop` ends it. */
@@ -55,8 +57,9 @@ type SessionCommands = {
 /**
  * The message composer: a growing text field, the model menu, the send button
  * and, while a run is in flight, a stop button beside it. Enter sends,
- * Shift+Enter breaks the line, Escape stops a run, Shift+Tab steps through the
- * work modes and ↑/↓ recall the line's earlier messages into an empty draft.
+ * Shift+Enter breaks the line, Escape stops a run and, pressed twice at rest,
+ * rewinds to an earlier message; Shift+Tab steps through the work modes and
+ * ↑/↓ recall the line's earlier messages into an empty draft.
  * Where the Session runs shell commands, `!command` runs one for the agent to
  * see and `!!command` one only the operator sees. A suggested next message
  * shows in the empty field; Tab or → puts it in the draft without sending it.
@@ -190,6 +193,7 @@ const { matches, commandMode, open: menuOpen, active: activeIndex, move: moveCom
     { category: "session", name: "compact", available: props.sessionCommands?.compact !== undefined },
     { category: "session", name: "usage", available: props.sessionCommands?.usage !== undefined },
     { category: "session", name: "fork", available: props.sessionCommands?.fork !== undefined },
+    { category: "session", name: "rewind", available: props.sessionCommands?.rewind !== undefined },
     { category: "session", name: "rename", available: props.sessionCommands?.rename !== undefined },
     { category: "session", name: "btw", available: props.sessionCommands?.btw !== undefined },
     { category: "session", name: "goal", available: props.sessionCommands?.goal !== undefined },
@@ -450,7 +454,7 @@ async function runCommand(name: string): Promise<void> {
   else if (name === "copy") { if (await copying === false) restoreCommand(target, `/${name}`) }
   else if (name === "export") props.sessionCommands?.export?.("")
   else if (name === "compact" || name === "usage" || name === "fork") { if (await props.sessionCommands?.[name]?.() === false) restoreCommand(target, `/${name}`) }
-  else if (name === "status" || name === "diff" || name === "tasks" || name === "workflow") props.sessionCommands?.[name]?.()
+  else if (name === "status" || name === "diff" || name === "tasks" || name === "workflow" || name === "rewind") props.sessionCommands?.[name]?.()
   else if (name === "resume") ui.switcherOpen = true
   else if (name === "help") ui.shortcutsOpen = true
   else if (name === "context") {
@@ -469,6 +473,10 @@ async function openSettings(name: string, target: ComposerDraft): Promise<void> 
     restoreCommand(target, `/${name}`)
   }
 }
+
+/** How soon a second Escape must follow the first to count as Esc Esc, and when the last one came. */
+const DOUBLE_ESCAPE_MS = 500
+let lastEscape = Number.NEGATIVE_INFINITY
 
 function onKeydown(event: KeyboardEvent): void {
   if (event.isComposing || composing.value || event.keyCode === 229) return
@@ -502,6 +510,17 @@ function onKeydown(event: KeyboardEvent): void {
     return
   }
   const plain = !event.altKey && !event.ctrlKey && !event.metaKey
+  // As Claude Code's Esc Esc: a second Escape soon after the first, in an empty draft at rest, goes back to an earlier message.
+  if (event.key === "Escape" && plain && !event.shiftKey && !event.repeat && !props.running && draftEmpty.value && props.sessionCommands?.rewind !== undefined && document.querySelector("details.composer-popover[open]") === null) {
+    const previous = lastEscape
+    lastEscape = event.timeStamp
+    if (event.timeStamp - previous < DOUBLE_ESCAPE_MS) {
+      event.preventDefault()
+      lastEscape = Number.NEGATIVE_INFINITY
+      props.sessionCommands.rewind()
+      return
+    }
+  } else if (event.key !== "Escape") lastEscape = Number.NEGATIVE_INFINITY
   if (offer.value !== undefined && plain && !event.shiftKey && (event.key === "Tab" || event.key === "ArrowRight")) {
     event.preventDefault()
     void acceptSuggestion()

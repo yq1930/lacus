@@ -67,7 +67,7 @@ function onClick(event: MouseEvent): void {
             <dd>
               <template v-for="(caps, index) in row.alternatives" :key="index">
                 <span v-if="index > 0" class="shortcuts-or">/</span>
-                <kbd v-for="cap in caps" :key="cap" class="ui-kbd">{{ cap }}</kbd>
+                <kbd v-for="(cap, at) in caps" :key="at" class="ui-kbd">{{ cap }}</kbd>
               </template>
             </dd>
           </div>

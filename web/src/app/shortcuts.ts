@@ -104,8 +104,9 @@ export function shortcutKeys(command: ShortcutCommand, context: ShortcutContext)
 const MAC_MODIFIERS = [["ctrl", "⌃"], ["alt", "⌥"], ["shift", "⇧"], ["cmd", "⌘"]] as const
 const KEY_NAMES: Record<string, string> = { enter: "Enter", esc: "Esc", tab: "Tab", up: "↑", down: "↓", pageup: "PgUp", pagedown: "PgDn" }
 
-/** A key combination as the key caps to show, in the platform's order and names. */
+/** A key combination as the key caps to show, in the platform's order and names; a sequence (`esc esc`) shows each press. */
 export function keyCaps(key: string, mac: boolean): string[] {
+  if (key.includes(" ")) return key.split(" ").flatMap((press) => keyCaps(press, mac))
   const wanted = modifiers(key)
   const last = key.split("+").at(-1) ?? ""
   const held = mac
@@ -116,7 +117,7 @@ export function keyCaps(key: string, mac: boolean): string[] {
 
 /** A key combination as one piece of text: ⌘⇧D on the Mac, Ctrl+Shift+D elsewhere. */
 export function keyText(key: string, mac: boolean): string {
-  return keyCaps(key, mac).join(mac ? "" : "+")
+  return key.split(" ").map((press) => keyCaps(press, mac).join(mac ? "" : "+")).join(" ")
 }
 
 /** The preferred keys of `command` here as text, if it has any. */
@@ -172,4 +173,5 @@ export const SHORTCUT_HELP: readonly ShortcutHelp[] = [
   { group: "composer", label: "shortcuts.modelMenu", command: "openModelMenu" },
   { group: "composer", label: "shortcuts.attachFiles", command: "attachFiles" },
   { group: "composer", label: "shortcuts.recall", keys: ["up"] },
+  { group: "composer", label: "shortcuts.rewind", keys: ["esc esc"] },
 ]

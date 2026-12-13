@@ -11,6 +11,8 @@ export type ToastInput = {
   action?: { label: string; run: () => unknown }
   /** Stays until dismissed or acted on: news found while the operator may be looking elsewhere, such as at startup. */
   sticky?: boolean
+  /** How long it stays when not sticky, for an action worth more than the usual moment to decide on. */
+  durationMs?: number
 }
 
 export type Toast = ToastInput & { id: number }
@@ -33,8 +35,9 @@ export const useToastStore = defineStore("toast", () => {
   /** (Re)starts the auto-dismiss countdown; hovering a toast pauses it. A sticky one has none. */
   function resume(id: number): void {
     clearTimeout(timers.get(id))
-    if (toasts.value.find((toast) => toast.id === id)?.sticky === true) return
-    timers.set(id, setTimeout(() => dismiss(id), DISMISS_AFTER_MS))
+    const toast = toasts.value.find((shown) => shown.id === id)
+    if (toast?.sticky === true) return
+    timers.set(id, setTimeout(() => dismiss(id), toast?.durationMs ?? DISMISS_AFTER_MS))
   }
 
   function pause(id: number): void {

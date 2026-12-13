@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from "vue"
 import { useI18n } from "vue-i18n"
-import { Copy, Download, GitBranch, Image as ImageIcon, Link, Quote, TextCursorInput, TextQuote } from "lucide-vue-next"
+import { Copy, Download, GitBranch, Image as ImageIcon, Link, Quote, TextCursorInput, TextQuote, Undo2 } from "lucide-vue-next"
 import RowActionMenu from "../../../components/RowActionMenu.vue"
 import { copyText } from "../../../clipboard"
 import { replyWords } from "../../../reply-words"
@@ -15,8 +15,8 @@ type MessageRow = Extract<TimelineRow, { kind: "user" | "assistant" }>
  * What a right click on a message offers, as Claude Code's: the selected text,
  * the whole message as it was written, and the link or picture under the pointer.
  */
-defineProps<{ quotable: boolean; branchable: boolean }>()
-const emit = defineEmits<{ quote: [text: string]; branch: [text: string, cut: number] }>()
+defineProps<{ quotable: boolean; branchable: boolean; rewindable: boolean }>()
+const emit = defineEmits<{ quote: [text: string]; branch: [text: string, cut: number]; rewind: [message: Extract<TimelineRow, { kind: "user" }>] }>()
 const { t } = useI18n()
 const toast = useToastStore()
 const menu = ref<InstanceType<typeof RowActionMenu>>()
@@ -65,6 +65,7 @@ defineExpose({ open })
       <button type="button" class="ui-menu-item" @click="copy(written)"><Copy aria-hidden="true" />{{ t(target.row.kind === "user" ? "message.copy" : "message.copyMarkdown") }}</button>
       <button v-if="quotable" type="button" class="ui-menu-item" @click="emit('quote', written)"><Quote aria-hidden="true" />{{ t("message.quote") }}</button>
       <button v-if="branchable && target.row.kind === 'user'" type="button" class="ui-menu-item" @click="emit('branch', target.row.text, target.row.cut)"><GitBranch aria-hidden="true" />{{ t("message.branch") }}</button>
+      <button v-if="rewindable && target.row.kind === 'user' && target.row.midTurn !== true" type="button" class="ui-menu-item" @click="emit('rewind', target.row)"><Undo2 aria-hidden="true" />{{ t("message.rewind") }}</button>
       <template v-if="target.link">
         <hr class="ui-menu-separator">
         <button type="button" class="ui-menu-item" @click="copy(target.link)"><Link aria-hidden="true" />{{ t("message.copyLink") }}</button>
