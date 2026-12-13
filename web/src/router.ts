@@ -31,6 +31,7 @@ export const router = createRouter({
         { path: "modality", name: "settings-modality", component: () => import("./features/settings/ModalitySettings.vue") },
         { path: "memory", name: "settings-memory", component: () => import("./features/settings/MemorySettings.vue") },
         { path: "mcp/:serverId?", name: "settings-mcp", component: () => import("./features/settings/McpSettings.vue") },
+        { path: "hooks", name: "settings-hooks", component: () => import("./features/settings/HookSettings.vue") },
         { path: "plugins/:pluginId?", name: "settings-plugins", component: () => import("./features/settings/PluginSettings.vue") },
         { path: "skills/:skillId?", name: "settings-skills", component: () => import("./features/settings/SkillSettings.vue") },
         { path: "web", name: "settings-web", component: () => import("./features/settings/WebSearchSettings.vue") },

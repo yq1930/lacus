@@ -477,7 +477,7 @@ AcpGateway 自己的设计把 Hooks 对 `session.submit` 的 `input_blocked` 拒
 | `hooks.save` | `{expectedRevision, document}` | `{revision}`；以 CAS 写 `hooks` 的用户作用域，由其 `BusinessDocument` 校验 |
 | `hooks.set_enabled` | `{cwd, enabled, expectedRevision}` | `{revision}`；为 Settings 给 `cwd` 授权的项目根以 CAS 写 `hooks-projects` |
 
-项目文件在仓库中编辑，不经这些方法。`hooks-plugins` 只由所有者操作写入（§1），这里的方法都不写它。Hooks 没有写配置的工具，也没有 agent 可达的写配置路径。原生客户端的管理界面是 `hooks.catalog`、`hooks.save` 与 `hooks.set_enabled` 的客户端界面：`/hooks` 面板、`lacus hooks list|enable|disable`、`lacus hooks edit` 与 `lacus hooks set PATH`（[CLI 命令](../cli-commands.md#命令)）。
+项目文件在仓库中编辑，不经这些方法。`hooks-plugins` 只由所有者操作写入（§1），这里的方法都不写它。Hooks 没有写配置的工具，也没有 agent 可达的写配置路径。原生客户端的管理界面是 `hooks.catalog`、`hooks.save` 与 `hooks.set_enabled` 的客户端界面：`/hooks` 面板、`lacus hooks list|enable|disable`、`lacus hooks edit` 与 `lacus hooks set PATH`（[CLI 命令](../cli-commands.md#命令)）。本机回环的 Web 工作区也能调用这三个方法（App Server 的 `WEB_MANAGEMENT_METHODS`），它的“设置 › 钩子”页就是这些方法在 Web 上的界面：列出每个来源的处理器及其状态，新增、编辑、删除用户的处理器，以 JSON 编辑用户文档，开关 `disableAllHooks`，并在用户确认后启用所选工作区的项目。每次修改都用页面读到的修订号替换整份用户文档。
 
 ## 附录 B. 完整冲突表
 
@@ -572,7 +572,7 @@ AcpGateway 自己的设计把 Hooks 对 `session.submit` 的 `input_blocked` 拒
 
 ## 附录 G. 从 Claude Code 与 Codex 迁移
 
-Lacus 不读取 Claude 或 Codex 的文件，也没有导入命令。迁移时复制 `hooks` 对象：把 `~/.claude/settings.json` 或 `~/.codex/hooks.json` 中的复制到用户文档（用 `lacus hooks edit`、`lacus hooks set PATH` 或 `/hooks` 面板中的 Ctrl+E，它们调用 `hooks.save`），把仓库的 `.claude/settings.json`、`.claude/settings.local.json` 或 `.codex/hooks.json` 中的复制到 `.lacus/hooks.json`，然后启用该工作区（`hooks.set_enabled`）。Codex 在 `config.toml` 中的 `[hooks]` 表需改写为 JSON。脚本只要仅使用下面的兼容部分，就继续可用。
+Lacus 不读取 Claude 或 Codex 的文件，也没有导入命令。迁移时复制 `hooks` 对象：把 `~/.claude/settings.json` 或 `~/.codex/hooks.json` 中的复制到用户文档（用 `lacus hooks edit`、`lacus hooks set PATH`、`/hooks` 面板中的 Ctrl+E，或 Web 钩子页的“编辑 JSON”——它可以只收 `hooks` 对象，并把 `CLAUDE_PROJECT_DIR` 写成 `LACUS_PROJECT_DIR`；它们都调用 `hooks.save`），把仓库的 `.claude/settings.json`、`.claude/settings.local.json` 或 `.codex/hooks.json` 中的复制到 `.lacus/hooks.json`，然后启用该工作区（`hooks.set_enabled`）。Codex 在 `config.toml` 中的 `[hooks]` 表需改写为 JSON。脚本只要仅使用下面的兼容部分，就继续可用。
 
 ### G.1 事件
 

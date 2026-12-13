@@ -546,6 +546,7 @@ optional account feature must not prevent identity or usage from loading.
 | Subagents | The agents the user defined for kinds of work, the `agents` source through `settings.view` and `settings.edit`: a list with each one's description, tools and model; a dialog that creates or edits one — a name of lowercase hyphen-joined words, a description of when to use it, instructions, all tools, the read-only ones (`read`, `glob`, `grep`) or the tools named, and a model or the subagent model policy's choice — refusing a name another agent has; and a confirmed delete. Sessions started afterwards know them ([Collaboration §9](plugins/Collaboration.md#9-agents-the-operator-defined)) |
 | Modality | Operation defaults for image generation, editing, enhancement and understanding from `modality.capabilities`, written with `modality.configure` and its snapshot revision; understanding's Session consumer is a requirement on Agent/Prompt |
 | MCP | List, add/edit transports, enable/disable, test, authentication/sign-out, confirmed removal and user↔project scope migration; secret fields stay omitted from edits and a move never writes them into `.mcp.json` |
+| Hooks | The handlers of every hook source through `hooks.catalog` for the workspace the user picks (most recent first): the user's, each with its moment, tool matcher, command, timeout, failure mode and state, opened to edit and deleted after a confirmation; the project's `.lacus/hooks.json` read-only with its enable switch, which asks before it turns on; and the plugins'. A dialog adds or edits a command handler (moment, tool matcher for tool moments, command, timeout, carry on or block on failure, background); Edit JSON replaces the user document, taking Claude Code's `hooks` object alone and naming the field where a document goes wrong; a switch sets `disableAllHooks`. Writes go through `hooks.save` and `hooks.set_enabled` with the revisions the page read ([Hooks A.7](plugins/Hooks.md#a7-management-methods)) |
 | Plugins | List, enable/disable, installation/update/removal and the owner's typed settings surfaces |
 | Skills | List, enable/disable, source installation, update and confirmed removal |
 | Web search | The `web` source's search service, its endpoint and the proxy through `settings.view` and `settings.edit`: the API key and the proxy are write-only, shown only as set, kept when left empty and removed only when asked |
@@ -768,6 +769,9 @@ and `computer.request` are the `computer` namespace's only methods, and `notific
 is the `notifications` namespace's only one. All five
 `memory.*` methods are admitted: they reach only the memory store. Both `browser.*`
 methods are admitted: they reach only the Sessions' own headless browsers (§4.23).
+All three `hooks.*` methods are admitted: they read the hook documents and write
+only the user's document and project enablement, as the native `/hooks` panel
+does ([Hooks A.7](plugins/Hooks.md#a7-management-methods)).
 
 Audit every added read for secret-bearing fields before enabling it. Return only
 owner-provided safe projections; any missing safe projection is a requirement for

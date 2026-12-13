@@ -243,7 +243,7 @@ onMounted(() => void load())
 <style scoped>
 .memory-open { padding: 0; border: 0; background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; }
 .memory-open:disabled { cursor: default; }
-.memory-open:focus-visible { border-radius: var(--radius-md); box-shadow: var(--focus-ring); outline: none; }
+.memory-open:focus-visible { border-radius: var(--control-md-radius); box-shadow: var(--focus-ring); outline: none; }
 .memory-project-title select { width: auto; max-width: 60%; margin-left: auto; }
 .memory-content { min-height: 240px; font-family: var(--font-mono); font-size: var(--text-sm); resize: vertical; }
 .memory-delete { margin-right: auto; }

@@ -240,7 +240,7 @@ onMounted(() => void load())
 <style scoped>
 .subagent-open { padding: 0; border: 0; background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; }
 .subagent-open:disabled { cursor: default; }
-.subagent-open:focus-visible { border-radius: var(--radius-md); box-shadow: var(--focus-ring); outline: none; }
+.subagent-open:focus-visible { border-radius: var(--control-md-radius); box-shadow: var(--focus-ring); outline: none; }
 .subagent-meta { display: flex; flex-wrap: wrap; column-gap: var(--space-3); }
 .subagent-instructions { min-height: 200px; font-family: var(--font-mono); font-size: var(--text-sm); resize: vertical; }
 .subagent-delete { margin-right: auto; }

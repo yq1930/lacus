@@ -1,5 +1,5 @@
 import type { Component } from "vue"
-import { Activity, Archive, Bell, BookMarked, Bot, Box, Brain, Cog, Gitlab, Globe, Monitor, Moon, MousePointerClick, Palette, Plug, Settings2, ShieldCheck, SlidersHorizontal, Sun, UserCircle, Wrench } from "lucide-vue-next"
+import { Activity, Archive, Bell, BookMarked, Bot, Box, Brain, Cog, Gitlab, Globe, Monitor, Moon, MousePointerClick, Palette, Plug, Settings2, ShieldCheck, SlidersHorizontal, Sun, UserCircle, Webhook, Wrench } from "lucide-vue-next"
 import { quickEntryFailed } from "../../app/quick-entry"
 import { canChooseWorkspace as inDesktop } from "../../desktop"
 import type { TranslationKey } from "../../i18n"
@@ -17,7 +17,7 @@ import { usePromptSuggestionStore } from "../../stores/prompt-suggestion"
 /** Text in English and Chinese, as the settings pages write it. */
 export type Bilingual = readonly [english: string, chinese: string]
 
-export type SettingsPageId = "account" | "appearance" | "general" | "notifications" | "agent" | "agents" | "providers" | "modality" | "memory" | "mcp" | "plugins" | "skills" | "web" | "computer" | "gitlab" | "permissions" | "archived" | "diagnostics"
+export type SettingsPageId = "account" | "appearance" | "general" | "notifications" | "agent" | "agents" | "providers" | "modality" | "memory" | "mcp" | "hooks" | "plugins" | "skills" | "web" | "computer" | "gitlab" | "permissions" | "archived" | "diagnostics"
 
 export const SETTINGS_GROUPS = ["groupApp", "groupAgent", "groupExtensions", "groupHistory"] as const
 
@@ -36,6 +36,7 @@ export const SETTINGS_PAGES: readonly SettingsPage[] = [
   { id: "memory", group: "groupAgent", icon: BookMarked, keywords: ["memory remember sessions preferences", "记忆 记住 跨会话 偏好"] },
   { id: "permissions", group: "groupAgent", icon: ShieldCheck, keywords: ["allow deny rules tools sandbox", "允许 拒绝 规则 工具 沙箱"] },
   { id: "mcp", group: "groupExtensions", icon: Wrench, keywords: ["server tools", "服务器 工具"] },
+  { id: "hooks", group: "groupExtensions", icon: Webhook, keywords: ["hooks commands PreToolUse PostToolUse Stop UserPromptSubmit SessionStart scripts claude code", "钩子 命令 脚本 调用工具前 工具后 回合结束 发出消息 会话开始 自动运行"] },
   { id: "plugins", group: "groupExtensions", icon: Plug, keywords: ["extension install", "扩展 安装"] },
   { id: "skills", group: "groupExtensions", icon: Box, keywords: ["skill instructions", "技能 指令"] },
   { id: "web", group: "groupExtensions", icon: Globe, keywords: ["search fetch browse", "搜索 抓取 联网"] },

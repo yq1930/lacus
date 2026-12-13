@@ -372,6 +372,48 @@ export function definedAgentsDocument(agents: readonly DefinedAgent[]): Record<s
   return { agents: Object.fromEntries(agents.map(({ name, description, instructions, tools, model }) => [name, { description, instructions, ...(tools ? { tools } : {}), ...(model ? { model } : {}) }])) }
 }
 
+/** The moments a hook runs at, in the order the Hooks page offers them. */
+export const HOOK_EVENTS = ["PreToolUse", "PermissionRequest", "PostToolUse", "PostToolUseFailure", "UserPromptSubmit", "Stop", "SessionStart", "Notification"] as const
+export type HookEvent = typeof HOOK_EVENTS[number]
+export type HookState = "ok" | "unsupported" | "invalid"
+/** One handler as `hooks.catalog` lists it, in source and document order. */
+export type HookEntry = { source: string; event: string; matcher: string | undefined; command: string | undefined; timeout: number; onFailure: "continue" | "block"; async: boolean; state: HookState }
+/** A hook source: `user`, `project` or `plugin:<id>`. */
+export type HookSource = { source: string; path: string | undefined; enabled: boolean; state: "ok" | "missing" | "invalid"; message: string | undefined }
+export type HooksCatalog = {
+  userRevision: string
+  /** The user's document as stored, which `hooks.save` replaces whole. */
+  userDocument: Record<string, unknown>
+  projectsRevision: string
+  disableAllHooks: boolean
+  sources: HookSource[]
+  hooks: HookEntry[]
+}
+export function readHooksCatalog(value: unknown): HooksCatalog {
+  const source = object(value)
+  return {
+    userRevision: string(source.userRevision),
+    userDocument: object(source.userDocument),
+    projectsRevision: string(source.projectsRevision),
+    disableAllHooks: boolean(source.disableAllHooks),
+    sources: array(source.sources, (item) => {
+      const entry = object(item)
+      return { source: string(entry.source), path: optionalString(entry.path), enabled: boolean(entry.enabled), state: choice(entry.state, ["ok", "missing", "invalid"]), message: optionalString(entry.message) }
+    }),
+    hooks: array(source.hooks, (item) => {
+      const entry = object(item)
+      return {
+        source: string(entry.source), event: string(entry.event),
+        matcher: optionalString(entry.matcher),
+        command: optionalString(entry.command),
+        timeout: number(entry.timeout), onFailure: choice(entry.onFailure, ["continue", "block"]),
+        async: boolean(entry.async), state: choice(entry.state, ["ok", "unsupported", "invalid"]),
+      }
+    }),
+  }
+}
+export function readHooksRevision(value: unknown): string { return string(object(value).revision) }
+
 export type ComputerApp = { bundleId: string; name: string }
 export type ComputerSettings = { revision: string; document: Record<string, unknown>; enabled: boolean; apps: ComputerApp[] }
 export function readComputerSettings(value: unknown): ComputerSettings {

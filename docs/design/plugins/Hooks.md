@@ -476,7 +476,7 @@ Context and reasons are each at most 16 KiB per hook. Fields Lacus does not supp
 | `hooks.save` | `{expectedRevision, document}` | `{revision}`; CAS write of the user scope of `hooks`, validated by its `BusinessDocument` |
 | `hooks.set_enabled` | `{cwd, enabled, expectedRevision}` | `{revision}`; CAS write of `hooks-projects` for the project root Settings authorizes for `cwd` |
 
-The project file is edited in the repository, not through these methods. `hooks-plugins` is written only by the owner operations (§1), never by a method here. Hooks has no tool and no agent-reachable path that writes configuration. The native client's management surfaces are the client surface for `hooks.catalog`, `hooks.save` and `hooks.set_enabled`: the `/hooks` panel, `lacus hooks list|enable|disable`, `lacus hooks edit` and `lacus hooks set PATH` ([CLI commands](../cli-commands.md#commands)).
+The project file is edited in the repository, not through these methods. `hooks-plugins` is written only by the owner operations (§1), never by a method here. Hooks has no tool and no agent-reachable path that writes configuration. The native client's management surfaces are the client surface for `hooks.catalog`, `hooks.save` and `hooks.set_enabled`: the `/hooks` panel, `lacus hooks list|enable|disable`, `lacus hooks edit` and `lacus hooks set PATH` ([CLI commands](../cli-commands.md#commands)). The loopback Web workspace reaches the three methods too (App Server's `WEB_MANAGEMENT_METHODS`), and its Settings › Hooks page is the Web surface for them ([Web workspace](../web-workspace.md)): it lists every source's handlers with their states, adds, edits and deletes the user's handlers, edits the user document as JSON, turns `disableAllHooks` on and off, and enables the project of a workspace the user picks only after a confirmation. Each change replaces the whole user document with the revision the page read.
 
 ## Appendix B. Full conflict table
 
@@ -571,7 +571,7 @@ Neither is part of this design, and both stay unsupported.
 
 ## Appendix G. Migrating from Claude Code and Codex
 
-Lacus does not read Claude or Codex files and has no import command. To migrate, copy the `hooks` object: from `~/.claude/settings.json` or `~/.codex/hooks.json` into the user document (`lacus hooks edit`, `lacus hooks set PATH`, or Ctrl+E in `/hooks`, which call `hooks.save`), and from a repository's `.claude/settings.json`, `.claude/settings.local.json` or `.codex/hooks.json` into `.lacus/hooks.json`, then enable that workspace (`hooks.set_enabled`). Codex `[hooks]` tables in `config.toml` are rewritten as JSON. Scripts keep working when they use only the compatible parts below.
+Lacus does not read Claude or Codex files and has no import command. To migrate, copy the `hooks` object: from `~/.claude/settings.json` or `~/.codex/hooks.json` into the user document (`lacus hooks edit`, `lacus hooks set PATH`, Ctrl+E in `/hooks`, or Edit JSON on the Web Hooks page, which takes the `hooks` object alone and writes `CLAUDE_PROJECT_DIR` as `LACUS_PROJECT_DIR`; all of them call `hooks.save`), and from a repository's `.claude/settings.json`, `.claude/settings.local.json` or `.codex/hooks.json` into `.lacus/hooks.json`, then enable that workspace (`hooks.set_enabled`). Codex `[hooks]` tables in `config.toml` are rewritten as JSON. Scripts keep working when they use only the compatible parts below.
 
 ### G.1 Events
 
