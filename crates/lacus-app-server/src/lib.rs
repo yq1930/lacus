@@ -60,6 +60,7 @@ mod ui_host;
 mod ui_leaf;
 pub mod web;
 mod web_entry;
+mod widgets;
 
 use agents::{AgentIndex, AgentsPlugin};
 pub use agents::{SessionPermissions, SessionRef, SessionsError};
@@ -845,6 +846,9 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
         })?);
         rows.push(register_part(&mut builtins, builder.catalog(), |names| {
             Ok(Box::new(terminals::TerminalsPlugin::new(names)?))
+        })?);
+        rows.push(register_part(&mut builtins, builder.catalog(), |names| {
+            Ok(Box::new(widgets::WidgetsPlugin::new(names)?))
         })?);
         let git_home = config.product_home.clone();
         rows.push(register_part(

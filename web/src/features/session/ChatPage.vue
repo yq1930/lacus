@@ -27,6 +27,7 @@ import { useComposerDrafts } from "./composer/composer-drafts"
 import { restoreQueued } from "./composer/queued-draft"
 import { carriesFiles } from "./composer/file-drop"
 import { LINK_CONTEXT } from "../../components/link-context"
+import { WIDGET_PROMPT } from "../../widgets"
 import { unlinkMentions } from "../../mentions"
 import { useSessionCommands } from "./session-commands"
 import { useModelFallback } from "./model-fallback"
@@ -148,6 +149,8 @@ const approvalKeyboard = computed(() => split.value === (ui.activePane === "spli
 /** Whether main's question and plan cards may take focus: the pane is active and main shows, by the approvals' rule. */
 const promptKeyboard = computed(() => split.value === (ui.activePane === "split") && ui.approvalKeyboard(props.sessionId, MAIN_BRANCH, [{ branchId: MAIN_BRANCH }]))
 const composer = ref<InstanceType<typeof ComposerPanel>>()
+/** A widget's `sendPrompt`: its text goes into the message box, for the user to send. */
+provide(WIDGET_PROMPT, (text: string) => { void composer.value?.insert(text) })
 /** Files dragged in from outside over any part of the pane, while the composer is there to take them. */
 const dropping = ref(false)
 

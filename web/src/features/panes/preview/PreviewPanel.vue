@@ -9,6 +9,8 @@ import { useConnectionStore } from "../../../stores/connection"
 import { ARTIFACT_PAGE, artifactDocument, localUrl, usePreviewsStore, type LaunchConfig } from "../../../stores/previews"
 import { useSessionsStore } from "../../../stores/sessions"
 import { useToastStore } from "../../../stores/toast"
+import { useUiStore } from "../../../stores/ui"
+import { promptGate } from "../../../widgets"
 
 /**
  * The detail panel's preview of a Session: a dev server on this computer in a
@@ -24,6 +26,7 @@ const connection = useConnectionStore()
 const previews = usePreviewsStore()
 const sessions = useSessionsStore()
 const toast = useToastStore()
+const ui = useUiStore()
 const logView = ref<HTMLElement>()
 /** The launch file the agent is asked to write, in Claude Code's format. */
 const LAUNCH_EXAMPLE = JSON.stringify({ version: "0.0.1", configurations: [{ name: "web", runtimeExecutable: "npm", runtimeArgs: ["run", "dev"], port: 5173 }] })
@@ -106,12 +109,24 @@ const artifactFrame = ref<HTMLIFrameElement>()
 /** The run whose frame has its document. */
 let delivered: number | undefined
 
-/** The artifact page says it is ready: it gets the artifact's document, once each run. */
+const allowPrompt = promptGate()
+
+/**
+ * The artifact page says it is ready: it gets the artifact's document, once
+ * each run. A widget's `sendPrompt` goes into the Session's message box, as
+ * from the reply.
+ */
 function onFrameMessage(event: MessageEvent): void {
   const frame = artifactFrame.value?.contentWindow
   const { artifact, reload } = preview.value
-  if (frame == null || event.source !== frame || artifact === undefined || delivered === reload) return
-  if ((event.data as { lacusArtifact?: unknown } | null)?.lacusArtifact !== "ready") return
+  if (frame == null || event.source !== frame || artifact === undefined) return
+  const data = event.data as { lacusArtifact?: unknown; lacusWidget?: unknown; text?: unknown } | null
+  if (artifact.kind === "widget" && data?.lacusWidget === "prompt") {
+    const text = allowPrompt(artifactFrame.value, data.text)
+    if (text !== undefined) ui.requestComposerInsert(props.sessionId, text)
+    return
+  }
+  if (delivered === reload || data?.lacusArtifact !== "ready") return
   delivered = reload
   frame.postMessage({ html: artifactDocument(artifact) }, "*")
 }
@@ -150,7 +165,7 @@ watch(() => shown.value?.logs, async () => {
     <form class="preview-bar" @submit.prevent="go">
       <button v-if="preview.url || preview.serverId || preview.artifact" type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :aria-label="t('preview.servers')" v-tooltip="t('preview.servers')" @click="previews.leave(sessionId)"><LayoutList aria-hidden="true" /></button>
       <template v-if="preview.artifact">
-        <span class="preview-artifact" v-tooltip="t('preview.isolated')"><ShieldCheck aria-hidden="true" />{{ preview.artifact.kind === "svg" ? t("preview.svg") : t("preview.html") }}</span>
+        <span class="preview-artifact" v-tooltip="t('preview.isolated')"><ShieldCheck aria-hidden="true" />{{ t(`preview.${preview.artifact.kind}`) }}</span>
         <button type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :aria-label="t('preview.rerun')" v-tooltip="t('preview.rerun')" @click="previews.reload(sessionId)"><RefreshCw aria-hidden="true" /></button>
         <button type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :aria-label="t('preview.copyCode')" v-tooltip="t('preview.copyCode')" @click="copyCode"><Copy aria-hidden="true" /></button>
       </template>
@@ -165,7 +180,7 @@ watch(() => shown.value?.logs, async () => {
       </template>
     </form>
     <div class="preview-body">
-      <iframe v-if="preview.artifact" ref="artifactFrame" :key="`artifact#${preview.reload}`" class="preview-frame" :src="ARTIFACT_PAGE" :title="preview.artifact.kind === 'svg' ? t('preview.svg') : t('preview.html')" sandbox="allow-scripts" />
+      <iframe v-if="preview.artifact" ref="artifactFrame" :key="`artifact#${preview.reload}`" class="preview-frame" :src="ARTIFACT_PAGE" :title="t(`preview.${preview.artifact.kind}`)" sandbox="allow-scripts" />
       <iframe v-else-if="preview.url" :key="`${preview.url}#${preview.reload}`" class="preview-frame" :src="preview.url" :title="t('preview.title')" sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-modals allow-downloads" />
       <div v-if="shown && shown.exited" class="preview-cover">
         <p>{{ t("preview.stopped") }}<template v-if="shown.exitCode !== undefined"> {{ t("preview.exitCode", { code: shown.exitCode }) }}</template></p>

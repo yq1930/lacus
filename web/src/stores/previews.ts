@@ -4,6 +4,7 @@ import { RpcError } from "../rpc/client"
 import { readAck } from "../rpc/read"
 import { readOpenedTerminal, readTerminalChunk, readTerminals } from "../rpc/terminal"
 import { showPreview } from "../desktop"
+import { widgetDocument, widgetTheme } from "../widgets"
 import { useChatStore } from "./chat"
 import { useConnectionStore } from "./connection"
 import { usePanesStore } from "./panes"
@@ -14,8 +15,8 @@ export type LaunchConfig = { name: string; command: string[]; port?: number; url
 /** A dev server running in a terminal of the Session, with its output as plain text. */
 export type PreviewServer = { terminalId: string; name: string; url?: string; ready: boolean; exited: boolean; exitCode?: number; logs: string }
 
-/** HTML or SVG code from a reply, which the preview runs in a frame of its own. */
-export type Artifact = { kind: "html" | "svg"; code: string }
+/** HTML or SVG code from a reply, or a reply's ```widget block, which the preview runs in a frame of its own. */
+export type Artifact = { kind: "html" | "svg" | "widget"; code: string }
 
 /** What the preview shows: an address and the server it belongs to, or an artifact. `reload` is new on every reload. */
 export type Preview = { url?: string; serverId?: string; artifact?: Artifact; reload: number }
@@ -53,9 +54,10 @@ export function artifactTitle(artifact: Artifact): string | undefined {
   return title === undefined || title === "" ? undefined : title.slice(0, 80)
 }
 
-/** The document an artifact becomes: HTML as written, an SVG drawn on a page of its own. */
+/** The document an artifact becomes: HTML as written, an SVG drawn on a page of its own, a widget as the transcript draws it. */
 export function artifactDocument(artifact: Artifact): string {
   const code = artifact.code.trim()
+  if (artifact.kind === "widget") return widgetDocument(code, widgetTheme(), "pane")
   if (artifact.kind === "svg") return `<!doctype html><style>html,body{height:100%;margin:0}body{display:grid;place-items:center;background:#fff}body>svg{max-width:100%}</style>${code}`
   return /^<!doctype/i.test(code) ? code : `<!doctype html>${code}`
 }

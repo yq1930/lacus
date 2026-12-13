@@ -3426,6 +3426,16 @@
       ]
     },
     {
+      "id": "lacus_app_server::widgets",
+      "crate": "lacus_app_server",
+      "parent": "lacus_app_server",
+      "file": "crates/lacus-app-server/src/widgets.rs",
+      "unexpandedMacros": [
+        "format",
+        "vec"
+      ]
+    },
+    {
       "id": "lacus_cli",
       "crate": "lacus_cli",
       "parent": null,
@@ -19084,6 +19094,14 @@
       ]
     },
     {
+      "from": "lacus_app_server",
+      "to": "lacus_app_server::widgets",
+      "references": [
+        "mod widgets",
+        "path widgets::WidgetsPlugin::new"
+      ]
+    },
+    {
       "from": "lacus_app_server::@bin:lacus-app-server",
       "to": "lacus_agent_capabilities::workspace_tools::files",
       "references": [
@@ -29953,6 +29971,73 @@
       "references": [
         "path run_ws",
         "use crate::transport::run_ws"
+      ]
+    },
+    {
+      "from": "lacus_app_server::widgets",
+      "to": "lacus_agent_capabilities::host",
+      "references": [
+        "path HostError::Cancelled",
+        "path HostFuture",
+        "path LoadPrompt",
+        "use lacus_agent_capabilities::host::HostError",
+        "use lacus_agent_capabilities::host::HostFuture",
+        "use lacus_agent_capabilities::host::LoadPrompt"
+      ]
+    },
+    {
+      "from": "lacus_app_server::widgets",
+      "to": "lacus_agent_capabilities::prompt_registry",
+      "references": [
+        "path PromptRegistry",
+        "use lacus_agent_capabilities::prompt_registry::PromptRegistry"
+      ]
+    },
+    {
+      "from": "lacus_app_server::widgets",
+      "to": "lacus_agent_runtime::config",
+      "references": [
+        "path CollaborationRole::Member",
+        "path SessionConfig",
+        "use lacus_agent_runtime::CollaborationRole",
+        "use lacus_agent_runtime::SessionConfig"
+      ]
+    },
+    {
+      "from": "lacus_app_server::widgets",
+      "to": "lacus_agent_runtime::contracts",
+      "references": [
+        "path PromptSourceTarget",
+        "use lacus_agent_runtime::PromptSourceTarget"
+      ]
+    },
+    {
+      "from": "lacus_app_server::widgets",
+      "to": "lacus_agent_runtime::names",
+      "references": [
+        "path Names",
+        "use lacus_agent_runtime::Names"
+      ]
+    },
+    {
+      "from": "lacus_app_server::widgets",
+      "to": "lacus_agent_runtime::parts",
+      "references": [
+        "path PartRegistry",
+        "path PartRegistry::register",
+        "path PartScope::Session",
+        "use lacus_agent_runtime::PartRegistry",
+        "use lacus_agent_runtime::PartScope"
+      ]
+    },
+    {
+      "from": "lacus_app_server::widgets",
+      "to": "lacus_agent_types::prompt",
+      "references": [
+        "path PromptDelivery::System",
+        "path PromptEntry",
+        "use lacus_agent_types::PromptDelivery",
+        "use lacus_agent_types::PromptEntry"
       ]
     },
     {

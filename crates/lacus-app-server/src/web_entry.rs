@@ -42,6 +42,13 @@ const ARTIFACT_PAGE: &str = "/artifact.html";
 /// document it becomes reaches nothing of the workspace; its scripts run and it
 /// loads web resources as pages do, but it makes no requests of its own.
 const ARTIFACT_CSP: &str = "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' https: blob:; style-src 'unsafe-inline' https: data:; img-src data: blob: https:; font-src data: https:; media-src data: blob: https:; connect-src 'none'; form-action 'none'";
+/// The page a reply's `widget` block is drawn in, inside the transcript.
+const WIDGET_PAGE: &str = "/widget.html";
+/// The widget page's own policy: the artifact page's sandbox without the web.
+/// A widget draws as its reply is shown, without the user asking, so all it
+/// runs and shows is inline: no requests, scripts, styles, fonts or images
+/// from anywhere, which would also tell a server that the reply was read.
+const WIDGET_CSP: &str = "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; connect-src 'none'; form-action 'none'; base-uri 'none'";
 
 /// Process-wide owner of the entry; at most one is open. The daemon-owned
 /// `enabled` switch and the local connections that called `web.open` (the
@@ -469,7 +476,7 @@ async fn guard_host(
 
 async fn secure_headers(mut response: Response) -> Response {
     let headers = response.headers_mut();
-    // The artifact page brings its own.
+    // The artifact and widget pages bring their own.
     if !headers.contains_key(header::CONTENT_SECURITY_POLICY) {
         headers.insert(
             header::CONTENT_SECURITY_POLICY,
@@ -630,11 +637,16 @@ async fn asset(
         Some(asset) if immutable => {
             return send(path, asset, "public, max-age=31536000, immutable", &headers);
         }
-        Some(asset) if path == ARTIFACT_PAGE => {
+        Some(asset) if path == ARTIFACT_PAGE || path == WIDGET_PAGE => {
+            let policy = if path == WIDGET_PAGE {
+                WIDGET_CSP
+            } else {
+                ARTIFACT_CSP
+            };
             let mut response = send(path, asset, "no-cache", &headers);
             response.headers_mut().insert(
                 header::CONTENT_SECURITY_POLICY,
-                HeaderValue::from_static(ARTIFACT_CSP),
+                HeaderValue::from_static(policy),
             );
             return response;
         }

@@ -1,5 +1,10 @@
 import type { Component } from "vue"
 import type { Mermaid } from "mermaid"
+import { WIDGET_LANGUAGE } from "../widgets"
+import WidgetBlock from "./WidgetBlock.vue"
+
+/** The renderer's `custom-id`: a ```widget block draws as the picture it holds (WidgetBlock). */
+export const MARKDOWN_COMPONENTS = "lacus"
 
 let loading: Promise<Component> | undefined
 
@@ -9,9 +14,10 @@ let loading: Promise<Component> | undefined
  * `module => module.default` kept all of it).
  */
 export function loadMarkdownRenderer(): Promise<Component> {
-  return loading ??= import("markstream-vue").then(({ default: renderer, setMermaidLoader, setMermaidWorker }) => {
+  return loading ??= import("markstream-vue").then(({ default: renderer, setCustomComponents, setMermaidLoader, setMermaidWorker }) => {
     setMermaidLoader(loadMermaid)
     setMermaidWorker(inlineMermaidParser())
+    setCustomComponents(MARKDOWN_COMPONENTS, { [WIDGET_LANGUAGE]: WidgetBlock })
     return renderer
   })
 }

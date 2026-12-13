@@ -75,7 +75,7 @@ Tokens never appear in logs, diagnostics, the Timeline or protocol replies other
 | `GET /assets/*` | None | The frontend directory's files (confined to it; or, with `embedded-web`, the embedded build, gzip when the browser accepts it); `Cache-Control: max-age=31536000, immutable` |
 | other `GET` | None | `index.html` (SPA fallback), `Cache-Control: no-store` |
 
-Every response carries `Content-Security-Policy: default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; frame-src 'self' http://localhost:* http://127.0.0.1:* https://localhost:* https://127.0.0.1:*; frame-ancestors 'none'` (`frame-src` admits the dev servers on this computer that the preview pane shows, §4.9), except `/artifact.html`, whose own sandboxed policy §4.9 gives, plus `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer`.
+Every response carries `Content-Security-Policy: default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; frame-src 'self' http://localhost:* http://127.0.0.1:* https://localhost:* https://127.0.0.1:*; frame-ancestors 'none'` (`frame-src` admits the dev servers on this computer that the preview pane shows, §4.9), except `/artifact.html` and `/widget.html`, whose own sandboxed policies §4.9 and §4.13 give, plus `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer`.
 
 ### 2.4 Assets
 
@@ -926,7 +926,7 @@ The Preview tab shows a dev server on this computer in a frame, as Claude Code's
 | Page | A frame (`sandbox`: scripts, same origin, forms, popups, modals and downloads, no top navigation) that the address bar points at an address on this computer; any other address is refused. Reload loads it again and "Open in default browser" opens it outside. Navigation inside the frame does not change the address bar |
 | Logs | The shown server's output as plain text, colours and redrawn lines removed, below the page; the last 200,000 characters are kept |
 | Reloads | A page load finds the Session's servers among its terminals (`terminal.list`, those with a `command`) and reads their output again. The Session's panes remember the server its preview showed and the address; the preview shows it again while that server runs and forgets it otherwise. A page opened from a link without its server is not kept |
-| Artifacts | HTML and SVG from a reply run here too: a code block's Preview (its `⋮` menu), or the card a finished turn's footer shows for each whole HTML page (`<!doctype html>` or `<html>`) and SVG image of its last reply, named by its `<title>` or first `<h1>`. The frame (`sandbox`: scripts only) loads `/artifact.html`, which the entry serves under a policy of its own (`sandbox allow-scripts; default-src 'none'`, scripts, styles, images, fonts and media inline or over HTTPS, `connect-src 'none'`, `form-action 'none'`); the page says it is ready and the pane posts it the document, which it writes over itself. So the artifact runs in an origin of its own, reaching nothing of the workspace (no storage, cookies or parent page) and making no requests, while its scripts and handlers work. Run again loads it afresh; Copy code copies its source. Artifacts are not remembered |
+| Artifacts | HTML and SVG from a reply run here too: a code block's Preview (its `⋮` menu), or the card a finished turn's footer shows for each whole HTML page (`<!doctype html>` or `<html>`) and SVG image of its last reply, named by its `<title>` or first `<h1>`. The frame (`sandbox`: scripts only) loads `/artifact.html`, which the entry serves under a policy of its own (`sandbox allow-scripts; default-src 'none'`, scripts, styles, images, fonts and media inline or over HTTPS, `connect-src 'none'`, `form-action 'none'`); the page says it is ready and the pane posts it the document, which it writes over itself. So the artifact runs in an origin of its own, reaching nothing of the workspace (no storage, cookies or parent page) and making no requests, while its scripts and handlers work. Run again loads it afresh; Copy code copies its source. A widget (§4.13) opens here from its own toolbar, drawn as the transcript draws it but under this page's policy. Artifacts are not remembered |
 
 The macOS desktop window lets a frame show an origin only after the page announced it (the `show_preview` command), since WebKit hands the window's navigation rule the frame's navigations too; other addresses still open in the default browser.
 
@@ -999,6 +999,31 @@ Runs
 | Definitions | `workflow.list` for the workspace: name, source, description and the issues of an invalid one. A project definition has a switch that writes `projectEnabled[cwd][name]` into the read document with `settings.update` and its revision; a conflict asks to try again. Run is offered for an enabled, valid definition |
 | Start | One field per parameter, filled with its default, and, when opened from a Session, whether the run reports to its main line (`report_to`). A field left at its default is not sent, so the owner applies the whole default rather than the listing's preview |
 | Runs | `workflow.status` without a run, newest first, read every 3 s while one runs and every 30 s otherwise: state, name, workspace, start and stages completed. A run opens to its parameters, its stages with their state, reason, Markdown result and a link to the stage's Session, its log and, while it runs, Stop (`workflow.stop`) |
+
+### 4.13 Widgets
+
+A reply draws a picture where it writes a fenced code block whose info string is `widget`, as Claude Code's desktop draws a widget: an HTML fragment or one `<svg>`, written by the model for a chart of numbers it has, a diagram, a timeline, a comparison or a small interactive explanation. The block shows the picture in place of its code, at the reply's width (the chat column, at most 768 px) and the height its content takes. Only the Web workspace draws it; the CLI shows the code.
+
+```text
+  Here is where the time went:
+┌───────────────────────────────────────────────────────── [</>] [⧉] [⤢] ┐
+│  model ███████████████████████ 70%                                     │
+│  tools █████████ 30%                                                   │
+└────────────────────────────────────────────────────────────────────────┘
+  The model's share is mostly waiting for the first token.
+```
+
+| Surface | Behavior |
+| --- | --- |
+| Model | The `lacus/widget` prompt source (`Widget` Session part, `crates/lacus-app-server/src/widgets.rs`) adds a system entry, policy text ([model prompts §9.2](model-prompts.md#92-every-capability-that-writes-model-facing-text)), at order 45 to every Session but a member's, whose replies go to another agent: when to draw, the width and height, no network, the theme's CSS variables and `sendPrompt`. A Session started before it keeps its system prompt, as every opened Session does |
+| Streaming | markstream hands each ```widget block to `WidgetBlock` (`setCustomComponents` under the renderer's custom id). While the fence is open the block is a line saying it is being drawn, with its line count; the picture starts once the fence closes or the reply ends |
+| Frame | `sandbox="allow-scripts"`, loading `/widget.html`, which the entry serves under its own policy: the artifact page's sandbox without the web (`sandbox allow-scripts; default-src 'none'`, inline scripts and styles, `data:` and `blob:` images, fonts and media, `connect-src 'none'`, `form-action 'none'`, `base-uri 'none'`). A widget draws without the user asking, so it loads and sends nothing: a request would also tell its server that the reply was read. The page says it is ready and the block posts the document, which it writes over itself |
+| Document | The theme as a `:root` rule of CSS variables (`--foreground`, `--muted-foreground`, `--background`, `--card`, `--muted`, `--border`, `--primary`, `--accent`, `--success`, `--warning`, `--danger`, `--font-sans`, `--font-mono`, `--series-0`…`--series-7`, read from the workspace's tokens), a transparent page in the reply's type, and a reporter that runs before the widget: it posts the page's height whenever it changes, the first script error, and `sendPrompt(text)` |
+| Height | The frame follows the reported height, from 16 to 2,400 px; a taller widget scrolls inside, and below that the page never scrolls, so a scroll bar shown always cannot narrow it and leave an empty bar. The transcript drops rows far out of view and builds them again, so a block starts at the height its widget last had (the last 200 kept) and the rows below stay put |
+| Theme | A change of theme reaches a drawn widget as its variables, without drawing it again |
+| `sendPrompt` | Text (at most 4,000 characters) put at the end of the message box for the user to send, from the reply or the preview panel. It is taken only during a click in the frame (its user activation, and the frame holding the page's focus), at most once every half second, and only where a message box is |
+| Errors | The first uncaught script error shows under the picture; WebKit mutes the details in a frame with no origin of its own, and then the line only says the script failed |
+| Toolbar | On hover or focus: the code instead of the picture and back, Copy code, and, where the Session has a detail panel, Open in preview (§4.9), where the page has the panel's height, scrolls in it and keeps a margin |
 
 ## 5. Build and release
 

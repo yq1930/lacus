@@ -1,0 +1,22 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Widget</title>
+</head>
+<body>
+<script>
+// A reply's ```widget block is drawn in this page, in the transcript. The block
+// sends the document once the page says it is ready, and the page becomes it.
+// The server serves the page under its own policy: a sandbox of its own origin
+// that runs inline scripts and styles, and loads and sends nothing.
+addEventListener("message", function (event) {
+  if (event.source !== parent || !event.data || event.data.lacusWidget !== "show" || typeof event.data.html !== "string") return
+  document.open()
+  document.write(event.data.html)
+  document.close()
+})
+parent.postMessage({ lacusWidget: "ready" }, "*")
+</script>
+</body>
+</html>
