@@ -21,7 +21,7 @@
 | [Memory](../../../design/plugins/Memory.md) | Settings 来源 `memory`、`memory.*` 方法、用户与项目记忆的存储；密钥打码规则 | `memory` 工具来源：开关打开时提供该工具；`lacus/memory/*` 提示词来源 | — | — |
 | [Lsp](Lsp.md) | Settings 来源 `lsp`（App Server row） | `lsp` 工具、本 Session 的语言服务器进程 | — | — |
 | [Terminals](../../../design/web-workspace.md#44-terminals) | `terminal.*` 方法、操作者的终端 | `terminal` 工具：模型读取本 Session 的终端 | — | — |
-| [Widgets](../../../design/web-workspace.md#413-widgets) | 注册它的部件 | `lacus/widget` 提示来源：Web 工作区如何画出回复里的 `widget` 代码块；成员没有 | — | — |
+| [Widgets](../../../design/web-workspace.md#413-widgets) | 注册它的部件 | `lacus/widget` 与 `lacus/tasks` 提示来源：Web 工作区如何画出回复里的 `widget` 代码块，以及把 `task` 代码块画成开始建议任务的卡片（[§4.14](../../../design/web-workspace.md#414-suggested-tasks)）；成员没有 | — | — |
 | [ContextCompaction](ContextCompaction.md)（Loop 与 ContextPreparation 的补充） | — | `ContextModelHost`、摘要 `CompactionStrategyHost`、`session.context.*` | Loop 中的 `context/compact` 指令与压缩步骤；ContextPreparation 中的 K 轮切点与用量查询 | P2 |
 | [Prompt](Prompt.md) | — | `guideEntries`：输入指南的框架、生效的条目及其组合 | `Prompt`：它发布的配置所采用的 System 携带按生效条目组合出的指南；宿主准备的请求承载同一份组合，由 Loop 放置 | #548 |
 | [PromptSources](PromptSources.md) | — | 具名来源、它们在出厂配置里的策略文字，以及状态与规则两条条目 | — | #548 |

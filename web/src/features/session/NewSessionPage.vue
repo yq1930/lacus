@@ -8,6 +8,7 @@ import ComposerPanel from "./composer/ComposerPanel.vue"
 import EnvironmentDialog from "./EnvironmentDialog.vue"
 import EnvironmentMenu from "./EnvironmentMenu.vue"
 import SshHostDialog from "./SshHostDialog.vue"
+import { newSessionPreset, rememberNewSessionPreset } from "./new-session-preset"
 import { useSessionState } from "../sidebar/session-state"
 import { canChooseWorkspace } from "../../desktop"
 import { readSkills } from "../../rpc/general-settings"
@@ -38,9 +39,7 @@ const models = useModelsStore()
 const connection = useConnectionStore()
 const git = useGitStore()
 const planning = ref(false)
-/** Where the preset last chosen here is kept, so the next new Session starts with it. */
-const PRESET_KEY = "lacus.newSession.preset"
-const preset = ref<PermissionPreset>(storedPreset() ?? "workspace-write")
+const preset = ref<PermissionPreset>(newSessionPreset())
 const permissionControl = computed(() => connection.supports("session.permission.get") && connection.supports("session.permission.update")
   ? { policy: { preset: preset.value, allowedTools: [], disallowedTools: [] }, select: async (next: PermissionPreset) => { choosePreset(next) } }
   : undefined)
@@ -113,17 +112,9 @@ function choose(dir: string): void {
   composer.value?.focus()
 }
 
-function storedPreset(): PermissionPreset | undefined {
-  try {
-    const value = localStorage.getItem(PRESET_KEY)
-    // Ask and Read only, which the mode menu no longer offers, fall back to the default.
-    return value === "workspace-write" || value === "auto" || value === "full-access" ? value : undefined
-  } catch { return undefined }
-}
-
 function choosePreset(next: PermissionPreset): void {
   preset.value = next
-  try { localStorage.setItem(PRESET_KEY, next) } catch { /* the choice still applies to this Session */ }
+  rememberNewSessionPreset(next)
 }
 
 async function send(text: string, attachments: DraftAttachments): Promise<void> {
