@@ -154,6 +154,6 @@ onBeforeUnmount(() => {
 .task-toolbar { display: flex; justify-content: space-between; gap: var(--space-2); }
 .task-toolbar strong { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .task-command { display: block; white-space: pre-wrap; overflow-wrap: anywhere; }
-.task-output { min-height: 100px; max-height: 50vh; margin: 0; overflow: auto; padding: var(--space-3); background: var(--muted); border-radius: var(--radius-md); font: var(--text-sm)/1.5 var(--font-mono); white-space: pre-wrap; overflow-wrap: anywhere; }
+.task-output { min-height: 100px; max-height: 50vh; margin: 0; overflow: auto; padding: var(--space-3); background: var(--muted); border-radius: var(--radius-lg); font: var(--text-sm)/1.5 var(--font-mono); white-space: pre-wrap; overflow-wrap: anywhere; }
 .task-actions { display: flex; justify-content: flex-end; gap: var(--space-2); }
 </style>

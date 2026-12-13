@@ -79,8 +79,8 @@ function context(event: MouseEvent): void {
 </template>
 
 <style scoped>
-.sessions-row { display: flex; min-width: 0; align-items: center; gap: var(--space-1); border-radius: var(--radius-md); }
-.sessions-open { display: flex; min-width: 0; flex: 1; align-items: center; gap: var(--space-3); padding: 10px var(--space-3); border-radius: var(--radius-md); color: inherit; text-decoration: none; cursor: pointer; }
+.sessions-row { display: flex; min-width: 0; align-items: center; gap: var(--space-1); border-radius: var(--control-md-radius); }
+.sessions-open { display: flex; min-width: 0; flex: 1; align-items: center; gap: var(--space-3); padding: 10px var(--space-3); border-radius: var(--control-md-radius); color: inherit; text-decoration: none; cursor: pointer; }
 div.sessions-open { cursor: default; }
 .sessions-open:hover { background: var(--hover); }
 .sessions-open:focus-visible { outline: none; box-shadow: var(--focus-ring); }
