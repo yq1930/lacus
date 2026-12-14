@@ -421,10 +421,12 @@ async fn usage(
     if cancel.is_cancelled() {
         return Err(RpcError::interrupted());
     }
-    let places: Vec<(PathBuf, &SessionFootprint)> = cwds
-        .into_iter()
-        .zip(footprints.iter())
+    let every: Vec<(PathBuf, &SessionFootprint)> =
+        cwds.into_iter().zip(footprints.iter()).collect();
+    let places: Vec<(PathBuf, &SessionFootprint)> = every
+        .iter()
         .filter(|(_, session)| !session.internal)
+        .map(|(cwd, session)| (cwd.clone(), *session))
         .collect();
     let facts = futures_util::future::join_all(
         measured
@@ -450,6 +452,8 @@ async fn usage(
         )
         .collect();
     worktrees.sort_by_key(|worktree| Reverse(worktree.bytes));
+    // A folder an internal Session still runs in is no deleted chat's: its
+    // removal is refused (`storage.scratch.remove`), so the page counts it too.
     let mut scratch: Vec<FolderRow> = measured
         .scratch
         .iter()
@@ -457,7 +461,7 @@ async fn usage(
             path: text(path),
             bytes: *bytes,
             modified_at: millis(*modified),
-            sessions: sessions_in(path, &places),
+            sessions: sessions_in(path, &every),
         })
         .collect();
     scratch.sort_by_key(|folder| Reverse(folder.bytes));

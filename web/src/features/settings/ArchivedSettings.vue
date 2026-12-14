@@ -30,8 +30,13 @@ const projects = ref<string[]>([])
 const loadedQuery = ref("")
 const loadedProject = ref("")
 const busy = ref(false)
-/** A search that arrived while one was running runs when it ends. */
+/** A search that arrived while a search, a delete or an unarchive was running runs when it ends. */
 let queued = false
+/** Ends what kept the page busy, then runs the search that waited on it. */
+function settle(): void {
+  busy.value = false
+  if (queued) { queued = false; void load() }
+}
 const error = ref("")
 
 async function load(more = false): Promise<void> {
@@ -47,10 +52,7 @@ async function load(more = false): Promise<void> {
     loadedProject.value = path
     if (!path) projects.value = [...new Set([...projects.value, ...result.sessions.map((session) => session.cwd).filter((cwd) => hasProject(cwd))])]
   } catch (cause) { error.value = messageFrom(cause) }
-  finally {
-    busy.value = false
-    if (queued) { queued = false; void load() }
-  }
+  finally { settle() }
 }
 
 function hasProject(cwd: string): boolean {
@@ -89,7 +91,7 @@ async function remove(session: SessionSummary): Promise<void> {
     if (page.value) page.value.sessions = page.value.sessions.filter((item) => item.sessionId !== session.sessionId)
     drafts.discardSession(session.sessionId)
   } catch (cause) { error.value = messageFrom(cause) }
-  finally { busy.value = false }
+  finally { settle() }
 }
 async function restore(session: SessionSummary): Promise<void> {
   if (busy.value) return
@@ -99,7 +101,7 @@ async function restore(session: SessionSummary): Promise<void> {
     await sessions.setArchived(session.sessionId, false)
     if (page.value) page.value.sessions = page.value.sessions.filter((item) => item.sessionId !== session.sessionId)
   } catch (cause) { error.value = messageFrom(cause) }
-  finally { busy.value = false }
+  finally { settle() }
 }
 
 let searchTimer: ReturnType<typeof setTimeout> | undefined

@@ -1355,11 +1355,10 @@ impl Worker {
                     }
                     Err(error) => self.report(error.to_string(), true),
                 }
+                // The Lacus account meters the app's use whatever model runs
+                // it, so a signed-in account reports with any provider.
                 if let Some(provider_id) = account_provider
-                    && self
-                        .model
-                        .as_ref()
-                        .is_some_and(|model| model.provider_id == provider_id)
+                    && matches!(self.account(&provider_id).await, Ok(Some(_)))
                 {
                     let usage = self.account_usage(&provider_id).await;
                     self.send(Update::UsageReport(usage));
@@ -1631,16 +1630,22 @@ impl Worker {
             Command::OauthCancel => self.login_cancel().await,
             Command::OauthPaste(url) => self.login_complete(url, None).await,
             Command::AccountProvider => {
-                let provider = self.managed_account().await;
-                let provider_id = provider.as_ref().map(|p| p.provider_id.clone());
-                self.send(Update::AccountProvider(provider));
-                let account = match provider_id {
-                    Some(provider_id) => self
-                        .account(&provider_id)
-                        .await
-                        .map_err(|error| error.to_string()),
-                    None => Err(PLUGIN_MISSING.to_owned()),
+                // A failed read is reported as it is: only a daemon without
+                // the method has no account provider.
+                let (provider, account) = match self.managed_account().await {
+                    Ok(provider) => {
+                        let account = match provider.as_ref().map(|p| p.provider_id.clone()) {
+                            Some(provider_id) => self
+                                .account(&provider_id)
+                                .await
+                                .map_err(|error| error.to_string()),
+                            None => Err(PLUGIN_MISSING.to_owned()),
+                        };
+                        (provider, account)
+                    }
+                    Err(error) => (None, Err(error)),
                 };
+                self.send(Update::AccountProvider(provider));
                 self.send(Update::Login(account));
             }
             Command::LoginStatus(provider_id) => {
@@ -3469,7 +3474,9 @@ impl Worker {
     }
 
     /// A process can bind at most one provider to the account namespace.
-    async fn managed_account(&mut self) -> Option<ManagedAccount> {
+    /// The build's managed account provider: none when the daemon has no
+    /// account methods, an error when it could not answer.
+    async fn managed_account(&mut self) -> Result<Option<ManagedAccount>, String> {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct Provider {
@@ -3477,16 +3484,21 @@ impl Worker {
             display_name: String,
             login_methods: Vec<String>,
         }
-        let providers: Vec<Provider> = self
-            .client
-            .typed("account.providers", json!({}))
-            .await
-            .ok()?;
-        providers.into_iter().next().map(|provider| ManagedAccount {
+        let providers: Vec<Provider> = match self.client.typed("account.providers", json!({})).await
+        {
+            Ok(providers) => providers,
+            Err(error) => {
+                return match error.downcast_ref::<client::RpcError>().and_then(app_error) {
+                    Some("unknown_method") => Ok(None),
+                    _ => Err(error.to_string()),
+                };
+            }
+        };
+        Ok(providers.into_iter().next().map(|provider| ManagedAccount {
             provider_id: provider.provider_id,
             name: crate::sanitize::safe(&provider.display_name),
             login_methods: provider.login_methods,
-        })
+        }))
     }
 
     /// The signed-in account of a managed provider, or none when signed out.

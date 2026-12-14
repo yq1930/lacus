@@ -23,8 +23,10 @@ export const useAccountStore = defineStore("account", () => {
       providerId.value = provider?.providerId
       name.value = state?.authenticated ? state.identity?.name ?? state.identity?.email ?? state.preview : undefined
       email.value = state?.authenticated ? state.identity?.email : undefined
+      // The plan comes from the account service, which may be out of reach:
+      // a failed read leaves the plan unknown, not the operator signed out.
       plan.value = name.value === undefined || provider === undefined ? undefined
-        : (await connection.client.call("account.usage", { providerId: provider.providerId }, readUsage)).plan?.name
+        : await connection.client.call("account.usage", { providerId: provider.providerId }, readUsage).then((usage) => usage.plan?.name, () => undefined)
     } catch {
       providerId.value = undefined
       name.value = undefined

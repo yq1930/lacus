@@ -72,10 +72,12 @@ async function load(): Promise<void> {
 
 function describe(spec: ScheduleSpec): string {
   const form = formFrom(spec)
+  // A stored zone other than the service's own follows the time it applies to.
+  const time = form.tz === "" ? form.time : `${form.time} (${form.tz})`
   switch (form.frequency) {
-    case "daily": return t("schedules.describe.daily", { time: form.time })
-    case "weekdays": return t("schedules.describe.weekdays", { time: form.time })
-    case "weekly": return t("schedules.describe.weekly", { day: weekdayName(form.weekday, locale.value), time: form.time })
+    case "daily": return t("schedules.describe.daily", { time })
+    case "weekdays": return t("schedules.describe.weekdays", { time })
+    case "weekly": return t("schedules.describe.weekly", { day: weekdayName(form.weekday, locale.value), time })
     case "interval": return t(form.intervalUnit === "hours" ? "schedules.describe.hours" : "schedules.describe.minutes", { count: form.interval })
     case "once": return t("schedules.describe.once", { time: "at" in spec ? formatWhen(new Date(spec.at), locale.value) : form.at })
     case "cron": return t("schedules.describe.cron", { cron: "cron" in spec ? `${spec.cron}${spec.tz ? ` (${spec.tz})` : ""}` : form.cron })

@@ -7,6 +7,7 @@ import type { ModelId, SessionSummary } from "../rpc/protocol"
 import { useConnectionStore } from "./connection"
 import { useEnvironmentsStore } from "./environments"
 import { useGitStore } from "./git"
+import { adopt, onStoredElsewhere } from "./storage-sync"
 import { useUiStore } from "./ui"
 
 /**
@@ -32,6 +33,7 @@ export const useSessionsStore = defineStore("sessions", () => {
   const members = ref<SessionSummary[]>([])
   const recentWorkspaces = ref(readRecentWorkspaces())
   watch(recentWorkspaces, (value) => { try { localStorage.setItem(RECENT_KEY, JSON.stringify(value)) } catch {} })
+  onStoredElsewhere(RECENT_KEY, () => adopt(recentWorkspaces, readRecentWorkspaces()))
   /** False until the first directory reply. */
   const loaded = ref(false)
   const error = ref("")
@@ -169,7 +171,10 @@ export const useSessionsStore = defineStore("sessions", () => {
   }
 
   function forgetWorkspace(cwd: string): void {
-    recentWorkspaces.value = recentWorkspaces.value.filter((path) => path !== cwd)
+    // A linked worktree is listed under its main repository's folder, so
+    // forgetting that folder forgets the worktrees listed under it too.
+    const git = useGitStore()
+    recentWorkspaces.value = recentWorkspaces.value.filter((path) => path !== cwd && git.linkedMain(path) !== cwd)
   }
 
   function applyTitle(sessionId: string, change: { title: string | undefined; titleRevision: number }): void {

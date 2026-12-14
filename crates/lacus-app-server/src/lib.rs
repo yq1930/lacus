@@ -852,6 +852,11 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
         rows.push(register_part(&mut builtins, builder.catalog(), |names| {
             Ok(Box::new(terminals::TerminalsPlugin::new(names)?))
         })?);
+        // `show_pane` checks its calls against the terminals and the host's
+        // home, which only a host with local execution has.
+        rows.push(register_part(&mut builtins, builder.catalog(), |names| {
+            Ok(Box::new(show_pane::ShowPanePlugin::new(names)?))
+        })?);
         rows.push(register_part(&mut builtins, builder.catalog(), |names| {
             Ok(Box::new(widgets::WidgetsPlugin::new(names)?))
         })?);
@@ -1083,6 +1088,7 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
     {
         let local_execution = config.local_execution();
         let product_home = config.product_home.clone();
+        let prompts = builder.has_feature(lacus_agent_capabilities::prompt_sources::FEATURE);
         rows.push(register_part(
             &mut builtins,
             builder.catalog(),
@@ -1091,6 +1097,7 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
                     names,
                     local_execution,
                     product_home.clone(),
+                    prompts,
                 )?))
             },
         )?);
@@ -1109,9 +1116,6 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
             move |names| Ok(Box::new(ConnectionPlugin::new(names, config.clone())?)),
         )?);
     }
-    rows.push(register_part(&mut builtins, builder.catalog(), |names| {
-        Ok(Box::new(show_pane::ShowPanePlugin::new(names)?))
-    })?);
     {
         let config = config.clone();
         let root = root.clone();

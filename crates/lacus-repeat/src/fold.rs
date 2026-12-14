@@ -4,7 +4,7 @@
 //! and the model's never do.
 
 use crate::text::{self, End, LIFETIME_MS, MARKER};
-use lacus_agent_types::{AgentEvent, EventKind, InputBlock};
+use lacus_agent_types::{AgentEvent, EventKind, InputBlock, TurnOutcome};
 use std::collections::BTreeMap;
 
 /// Where the latest run is.
@@ -39,6 +39,10 @@ pub struct Loop {
     pub run: RunState,
     /// The next run the model scheduled since the latest run.
     pub wake: Option<Wake>,
+    /// When the latest run's turn ended, in milliseconds.
+    pub ended_at: u64,
+    /// Runs in a row whose turn failed or was interrupted.
+    pub failed: u32,
 }
 
 impl Loop {
@@ -50,10 +54,34 @@ impl Loop {
     pub fn due(&self) -> Option<u64> {
         match self.every {
             Some(every) => Some(self.last_run_at.saturating_add(every.saturating_mul(1_000))),
-            None => self.wake.as_ref().map(|wake| wake.at),
+            None => self
+                .wake
+                .as_ref()
+                .map(|wake| wake.at)
+                .or_else(|| self.retry_at()),
         }
     }
+
+    /// When a paced loop runs again after a run whose turn failed or was
+    /// interrupted before it could schedule the next one: one minute after
+    /// the first such run, doubling for each one after it, up to
+    /// [`RETRIES`] in a row.
+    pub fn retry_at(&self) -> Option<u64> {
+        (self.every.is_none()
+            && self.run == RunState::Done
+            && self.wake.is_none()
+            && (1..=RETRIES).contains(&self.failed))
+        .then(|| {
+            self.ended_at
+                .saturating_add(RETRY_MS.saturating_mul(1 << (self.failed - 1)))
+        })
+    }
 }
+
+/// Failed runs in a row a paced loop retries before it ends.
+pub const RETRIES: u32 = 3;
+/// The first retry's delay, in milliseconds.
+const RETRY_MS: u64 = 60_000;
 
 #[derive(Debug, Default)]
 pub struct Fold {
@@ -120,12 +148,19 @@ impl Fold {
                 self.open = false;
             }
             EventKind::TurnStart(_) => self.open = true,
-            EventKind::TurnEnd(_) => {
+            EventKind::TurnEnd(data) => {
                 self.open = false;
                 if let Some(looped) = &mut self.looped
                     && looped.run == RunState::Running
                 {
                     looped.run = RunState::Done;
+                    looped.ended_at = event.create_at;
+                    looped.failed = match data.outcome {
+                        TurnOutcome::Completed { .. } => 0,
+                        TurnOutcome::Failed { .. } | TurnOutcome::Cancelled { .. } => {
+                            looped.failed.saturating_add(1)
+                        }
+                    };
                 }
             }
             EventKind::InputConsumed(data) => {
@@ -145,7 +180,12 @@ impl Fold {
                     if looped.runs == 1 {
                         self.looped = None;
                     } else {
+                        // A run removed from the queue is skipped: a timed
+                        // loop's next one comes an interval after it, and a
+                        // paced loop has no retry pending, for it never ran.
                         looped.run = RunState::Done;
+                        looped.last_run_at = event.create_at;
+                        looped.failed = 0;
                     }
                 }
             }
@@ -186,6 +226,8 @@ impl Fold {
                     last_run_at: event.create_at,
                     run: RunState::Queued,
                     wake: None,
+                    ended_at: event.create_at,
+                    failed: 0,
                 });
             }
             (Some("loop"), Some("clear")) => {
@@ -235,7 +277,11 @@ impl Fold {
         if now >= expires {
             return Decision::End(End::Expired);
         }
-        if looped.every.is_none() && looped.run == RunState::Done && looped.wake.is_none() {
+        if looped.every.is_none()
+            && looped.run == RunState::Done
+            && looped.wake.is_none()
+            && looped.retry_at().is_none()
+        {
             return Decision::End(End::Unscheduled);
         }
         match looped.due() {

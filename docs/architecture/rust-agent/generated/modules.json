@@ -10970,6 +10970,7 @@
         "path EventKind::TurnStart",
         "path ExtensionEvent::new",
         "path InputAppliedData",
+        "path InputBlock",
         "path InputDeletedData",
         "path InputMessageData",
         "path InputMode",
@@ -18598,6 +18599,13 @@
     },
     {
       "from": "lacus_app_server",
+      "to": "lacus_agent_capabilities::prompt_sources",
+      "references": [
+        "path lacus_agent_capabilities::prompt_sources::FEATURE"
+      ]
+    },
+    {
+      "from": "lacus_app_server",
       "to": "lacus_agent_capabilities::prompt_suggestion",
       "references": [
         "path lacus_agent_capabilities::prompt_suggestion::PromptSuggestionSettingsHost"
@@ -21713,7 +21721,7 @@
       "to": "lacus_app_server::settings::declared",
       "references": [
         "path SourceDeclaration",
-        "path Writer::Owner",
+        "path Writer::Client",
         "use crate::settings::SourceDeclaration",
         "use crate::settings::Writer"
       ]

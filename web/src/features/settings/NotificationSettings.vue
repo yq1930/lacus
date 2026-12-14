@@ -87,12 +87,13 @@ async function save(): Promise<void> {
   try {
     const channels = Object.fromEntries(CHANNELS.map(({ id, secret }) => {
       const webhook = form[id].webhook.trim()
-      const typed = secret === undefined ? "" : form[id].secret.trim()
+      // Removing a channel hides its secret field, so a secret typed before is not kept.
+      const typed = secret === undefined || form[id].forget ? "" : form[id].secret.trim()
       return [id, { enabled: form[id].enabled, ...(webhook === "" ? {} : { webhook }), ...(typed === "" ? {} : { secret: typed }) }]
     }))
     const clear = CHANNELS.flatMap(({ id, secret }) => !form[id].forget ? [] : [
       ...(form[id].webhook.trim() === "" ? [`/channels/${id}/webhook`] : []),
-      ...(secret !== undefined && form[id].secret.trim() === "" ? [`/channels/${id}/secret`] : []),
+      ...(secret !== undefined ? [`/channels/${id}/secret`] : []),
     ])
     const document = { ...current.document, channels, events: { ...events }, language: locale.value.startsWith("zh") ? "zh" : "en" }
     apply(await connection.client.call("settings.edit", { source: "notifications", scope: "user", expectedRevision: current.revision, document, clear }, readNotificationSettings))
@@ -102,7 +103,10 @@ async function save(): Promise<void> {
 }
 function forget(id: NotificationChannel): void {
   form[id].forget = !form[id].forget
-  if (form[id].forget) form[id].enabled = false
+  if (form[id].forget) {
+    form[id].enabled = false
+    form[id].secret = ""
+  }
 }
 async function test(id: NotificationChannel): Promise<void> {
   if (testing.value !== undefined) return

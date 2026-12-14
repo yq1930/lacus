@@ -1,12 +1,18 @@
 import { randomUUID } from 'node:crypto'
 import { z } from 'zod'
-import type { FileLease, FileScope, PermissionPolicy } from '../../../npm/plugin.js'
+import type { FileLease, FileScope, PermissionPolicy, PermissionPreset } from '../../../npm/plugin.js'
 import { definitionSchema, issues, logEntries, logMessageBytes, resultBytes, stageReasonBytes, stages, WorkflowError } from './definition.ts'
 
 const id = z.string().min(1)
 const timestamp = z.iso.datetime({ precision: 3 })
+// Every preset the server may return as a run's cap, `auto` included: a
+// preset missing here would make the whole file unreadable. The check below
+// fails the type check when the SDK gains one this list lacks.
+const presets = ['read-only', 'ask', 'workspace-write', 'auto', 'full-access'] as const satisfies readonly PermissionPreset[]
+const everyPreset: Exclude<PermissionPreset, (typeof presets)[number]> extends never ? true : never = true
+void everyPreset
 const policy = z.object({
-  preset: z.enum(['read-only', 'ask', 'workspace-write', 'full-access']),
+  preset: z.enum(presets),
   allowedTools: z.array(z.string()), disallowedTools: z.array(z.string()),
 }) satisfies z.ZodType<PermissionPolicy>
 const address = z.strictObject({ session_id: id, branch_id: id })
@@ -204,6 +210,9 @@ export class RunStore {
         }
         const changed = change(runs)
         if (write) {
+          // A change the file could not be read back with is refused, so one
+          // bad run never makes every run unreadable.
+          if (!storedSchema.safeParse({ version: 2, runs }).success) throw new WorkflowError('invalid_data')
           const reply = await file.replace(JSON.stringify({ version: 2, runs }))
           if (!reply.ok) throw new WorkflowError(reply.error)
           committed = { token: await this.commit(), runs }

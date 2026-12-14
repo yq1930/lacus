@@ -1,5 +1,6 @@
 import { ref, watch } from "vue"
 import { defineStore } from "pinia"
+import { adopt, onStoredElsewhere } from "./storage-sync"
 
 /** How a transcript shows the agent's work: grouped and folded, with its thinking open, or with everything open. */
 export type TranscriptView = "normal" | "thinking" | "verbose"
@@ -82,6 +83,17 @@ export const usePreferencesStore = defineStore("preferences", () => {
         openWith: openWith.value,
       }))
     } catch { /* best effort: full or disabled storage keeps the choice for this page load */ }
+  })
+  onStoredElsewhere(STORAGE_KEY, () => {
+    const stored = readPersisted()
+    adopt(transcriptView, stored.transcriptView)
+    adopt(keepAwake, stored.keepAwake)
+    adopt(autoArchive, stored.autoArchive)
+    adopt(autoCompactWindow, stored.autoCompactWindow)
+    adopt(maskSecrets, stored.maskSecrets)
+    adopt(menuBar, stored.menuBar)
+    adopt(quickEntry, stored.quickEntry)
+    adopt(openWith, stored.openWith)
   })
 
   return { transcriptView, keepAwake, autoArchive, autoCompactWindow, maskSecrets, menuBar, quickEntry, openWith }

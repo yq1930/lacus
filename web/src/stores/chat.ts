@@ -126,7 +126,7 @@ type Channel = {
   states: Map<string, { running: boolean; stopping: boolean }>
   /** Set once history has applied: what arrives after this happens now and may alert the user. */
   live: boolean
-  /** The questions already seen waiting, so each alerts once. */
+  /** The questions, plan reviews and approvals already seen waiting, so each alerts once: a reconnect sends the waiting approvals again. */
   asked: Set<string>
   /** While `syncing`, every notification waits here so history applies first. */
   syncing: boolean
@@ -202,6 +202,7 @@ export const useChatStore = defineStore("chat", () => {
       channel.main.projection.model = model
       publish(channel)
     },
+    unconfirmed: () => translate("composer.submitUnknown"),
   })
   const { sessionMethods, sessionPermission, autoReviews } = calls
 
@@ -420,7 +421,11 @@ export const useChatStore = defineStore("chat", () => {
       case "approval.request":
         if (!view.approvals.some((approval) => approval.requestId === notification.request.requestId && approval.branchId === notification.request.branchId)) {
           view.approvals = [...view.approvals, notification.request]
-          alertUser(channel, "desktop.needsApproval")
+          const seen = `approval:${notification.request.branchId}:${notification.request.requestId}`
+          if (!channel.asked.has(seen)) {
+            channel.asked.add(seen)
+            alertUser(channel, "desktop.needsApproval")
+          }
         }
         break
       case "approval.resolved":

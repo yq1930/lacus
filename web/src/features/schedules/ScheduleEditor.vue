@@ -8,7 +8,7 @@ import { readSavedJob, type ScheduleJob, type ScheduleMode } from "../../rpc/sch
 import { useConnectionStore } from "../../stores/connection"
 import { useModelsStore } from "../../stores/models"
 import { useSessionsStore } from "../../stores/sessions"
-import { formFrom, specFrom, weekdayName, type ScheduleForm } from "./schedule-form"
+import { formFrom, specFrom, weekdayName, zoned, type ScheduleForm } from "./schedule-form"
 
 /** Creates or edits a scheduled task; saving replaces its authority with the host's (Scheduler §3.3). */
 const emit = defineEmits<{ saved: [job: ScheduleJob] }>()
@@ -158,6 +158,7 @@ defineExpose({ open })
             <input v-else-if="form.frequency === 'once'" v-model="form.at" class="ui-field" type="datetime-local" :aria-label="t('schedules.at')" required />
             <input v-else-if="form.frequency === 'cron'" v-model="form.cron" class="ui-field" spellcheck="false" placeholder="0 9 * * 1-5" :aria-label="t('schedules.cron')" required />
           </span>
+          <p v-if="zoned(form.frequency) && form.tz !== ''" class="ui-field-hint">{{ t("schedules.timeZone", { tz: form.tz }) }}</p>
         </div>
         <div class="schedule-grid">
           <label>

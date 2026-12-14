@@ -22,9 +22,12 @@ export class RpcError extends Error {
   }
 }
 
-/** The request could not complete because the socket closed. */
+/** The request could not complete because the socket closed; `sent` is false for one never sent, the socket being closed already. */
 export class ConnectionLost extends Error {
   override name = "ConnectionLost"
+  constructor(message: string, readonly sent = true) {
+    super(message)
+  }
 }
 
 /** No reply within the request's timeout; the connection itself may still be fine, so it is probed. */
@@ -111,7 +114,7 @@ export class RpcClient {
   /** Sends one request and decodes its result with `read`; `progress` receives the call's `management.progress` data until the reply. */
   call<T>(method: string, params: Record<string, unknown>, read: (value: unknown) => T, timeoutMs = REQUEST_TIMEOUT_MS, progress?: (data: unknown) => void): Promise<T> {
     const socket = this.socket
-    if (socket === undefined || socket.readyState !== WebSocket.OPEN) return Promise.reject(new ConnectionLost("Not connected"))
+    if (socket === undefined || socket.readyState !== WebSocket.OPEN) return Promise.reject(new ConnectionLost("Not connected", false))
     const id = this.nextId++
     return new Promise<unknown>((resolve, reject) => {
       const timer = setTimeout(() => {

@@ -343,7 +343,7 @@ impl Terminals {
                 "Too many terminals are open",
             ));
         }
-        let (executable, mut args) = login_shell(&platform.env);
+        let (mut executable, mut args) = login_shell(&platform.env);
         let started = request
             .command
             .as_ref()
@@ -357,6 +357,7 @@ impl Terminals {
                 .unwrap_or_default()
         });
         if let Some(command) = &request.command {
+            executable = command_shell(executable);
             args = program_args(command);
         }
         let mut pty = platform
@@ -595,6 +596,26 @@ fn login_shell(env: &[(OsString, OsString)]) -> (PathBuf, Vec<OsString>) {
         })
         .unwrap_or_else(|| "/bin/sh".into());
     (shell, vec!["-l".into()])
+}
+
+/// The shell that runs a command in its place: the login shell when it is a
+/// POSIX shell, which `program_args` needs; otherwise, as for a fish or
+/// nushell login, the first of zsh, bash and sh, still as a login shell.
+fn command_shell(login: PathBuf) -> PathBuf {
+    const POSIX: [&str; 8] = ["sh", "bash", "zsh", "dash", "ksh", "mksh", "yash", "ash"];
+    if cfg!(windows)
+        || login
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| POSIX.contains(&name))
+    {
+        return login;
+    }
+    ["/bin/zsh", "/bin/bash"]
+        .into_iter()
+        .map(PathBuf::from)
+        .find(|path| path.is_file())
+        .unwrap_or_else(|| "/bin/sh".into())
 }
 
 /// The login shell's arguments that run `command` in its place: `exec "$0"

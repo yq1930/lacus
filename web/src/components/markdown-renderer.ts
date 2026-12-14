@@ -90,7 +90,13 @@ function token(name: string): string {
  */
 function onLake(code: string): string {
   return code.replace(/^%%\{init: (\{.*?\})\}%%\n/, (directive, json: string) => {
-    const init = JSON.parse(json) as { theme?: string }
+    let init: { theme?: string }
+    try {
+      init = JSON.parse(json) as { theme?: string }
+    } catch {
+      // A directive Mermaid reads but JSON does not (single quotes, say) is the diagram's own.
+      return directive
+    }
     if (init.theme !== "default" && init.theme !== "dark") return directive
     const ink = token("--foreground")
     const themeVariables = {

@@ -3,6 +3,7 @@ import { computed, onMounted, ref, watch } from "vue"
 import { Braces, Plus, X } from "lucide-vue-next"
 import ConfirmDialog from "../../components/ConfirmDialog.vue"
 import { useSettingsText } from "../../i18n/settings-general"
+import { RpcError } from "../../rpc/client"
 import { HOOK_EVENTS, readHooksCatalog, readHooksRevision, type HookEntry, type HookEvent, type HooksCatalog } from "../../rpc/general-settings"
 import { useConnectionStore } from "../../stores/connection"
 import { useGitStore } from "../../stores/git"
@@ -10,7 +11,7 @@ import { useSessionsStore } from "../../stores/sessions"
 import { useUiStore } from "../../stores/ui"
 import GeneralSettingsStatus from "./GeneralSettingsStatus.vue"
 import { bindSettingsDirty, messageFrom, reloadSettingsOnReconnect } from "./context"
-import { defaultTimeout, pastedDocument, readableDocument, shapeProblem, toolEvent, userRows, withAllDisabled, withHandler, withoutHandler, type HookDraft, type HookPlace, type HookRow } from "./hooks-document"
+import { defaultTimeout, MOVED, NOT_OBJECT, pastedDocument, readableDocument, shapeProblem, toolEvent, userRows, withAllDisabled, withHandler, withoutHandler, type HookDraft, type HookPlace, type HookRow } from "./hooks-document"
 
 const s = useSettingsText()
 const connection = useConnectionStore()
@@ -27,8 +28,8 @@ const projectError = ref("")
 const busy = ref(false)
 const error = ref("")
 const draft = ref<HookDraft>()
-/** The handler the draft edits; none while it adds one. */
-const editing = ref<HookPlace>()
+/** The handler the draft edits, as it was opened; none while it adds one. */
+const editing = ref<HookRow>()
 const original = ref("")
 const text = ref("")
 const textOriginal = ref("")
@@ -119,7 +120,11 @@ async function run(task: () => Promise<void>, onError: (message: string) => void
     await task()
     return true
   } catch (cause) {
-    onError(messageFrom(cause))
+    // The catalog is read again below, so a conflict says so in the page's words.
+    const conflict = cause instanceof RpcError && cause.appError === "hooks_conflict"
+    onError(conflict
+      ? s("Hooks changed elsewhere and were reloaded. Check your change and save again.", "钩子在别处改过，已重新载入，请检查后再保存。")
+      : cause instanceof Error && cause.message === MOVED ? s(MOVED, "钩子已不在页面读取时的位置，请重新加载后再试。") : messageFrom(cause))
     await readCatalog().catch(() => undefined)
     return false
   } finally { busy.value = false }
@@ -134,7 +139,7 @@ function open(row?: HookRow): void {
     onFailure: row?.onFailure ?? "continue",
     async: row?.async ?? false,
   }
-  editing.value = row ? { event: row.event, group: row.group, index: row.index } : undefined
+  editing.value = row ? { ...row } : undefined
   original.value = JSON.stringify(draft.value)
   dialogError.value = ""
   editor.value?.showModal()
@@ -149,12 +154,32 @@ async function closeEditor(): Promise<void> {
   if (draft.value !== undefined && JSON.stringify(draft.value) !== original.value && await confirm.value?.open(s("Discard unsaved changes?", "放弃未保存的更改？"), { confirmLabel: s("Discard", "放弃") }) !== true) return
   finishEditing()
 }
+/**
+ * Where the edited handler is in the document read last. A conflict reloads the document, which may
+ * have moved the handler or put another one at its place; one changed or removed meanwhile has none.
+ */
+function placeNow(opened: HookRow): HookPlace | undefined {
+  const same = (row: HookRow) => row.event === opened.event && row.matcher === opened.matcher && row.type === opened.type
+    && row.command === opened.command && row.timeout === opened.timeout && row.onFailure === opened.onFailure && row.async === opened.async
+  const there = rows.value.find((row) => row.event === opened.event && row.group === opened.group && row.index === opened.index)
+  if (there !== undefined && same(there)) return there
+  const found = rows.value.filter(same)
+  return found.length === 1 ? found[0] : undefined
+}
 async function saveDraft(): Promise<void> {
   const current = draft.value
   const document = catalog.value?.userDocument
   if (!current || !document) return
   dialogError.value = ""
-  const saved = await run(() => save(withHandler(document, current, editing.value)), (message) => { dialogError.value = message })
+  const opened = editing.value
+  const place = opened === undefined ? undefined : placeNow(opened)
+  if (opened !== undefined && place === undefined) {
+    // Saved at its old place, the draft would replace whichever handler is there now.
+    editing.value = undefined
+    dialogError.value = s("This hook was changed or deleted elsewhere after you opened it. Save again to add your version as a new hook.", "打开之后，这个钩子在别处被修改或删除了。再次保存会把你的版本添加为新钩子。")
+    return
+  }
+  const saved = await run(() => save(withHandler(document, current, place)), (message) => { dialogError.value = message })
   if (saved) finishEditing()
 }
 
@@ -203,10 +228,11 @@ async function saveSource(): Promise<void> {
   dialogError.value = ""
   let document: Record<string, unknown>
   try { document = pastedDocument(text.value) } catch (cause) {
-    dialogError.value = s(`This is not a JSON object: ${messageFrom(cause)}`, `这不是一个 JSON 对象：${messageFrom(cause)}`)
+    const detail = cause instanceof Error && cause.message === NOT_OBJECT ? s(NOT_OBJECT, "顶层需要是一个 JSON 对象") : messageFrom(cause)
+    dialogError.value = s(`This is not a JSON object: ${detail}`, `这不是一个 JSON 对象：${detail}`)
     return
   }
-  const problem = shapeProblem(document)
+  const problem = shapeProblem(document, s)
   if (problem) {
     dialogError.value = s(`This is not a hook document: ${problem}`, `这不是有效的钩子文档：${problem}`)
     return

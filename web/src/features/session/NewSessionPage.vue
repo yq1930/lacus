@@ -15,6 +15,8 @@ import { readSkills } from "../../rpc/general-settings"
 import { RpcError } from "../../rpc/client"
 import { MAIN_BRANCH, type DraftAttachments, type ModelId, type PermissionPreset } from "../../rpc/protocol"
 import { useChatStore } from "../../stores/chat"
+import { SubmitUnconfirmed } from "../../stores/session-calls"
+import { useToastStore } from "../../stores/toast"
 import { useConnectionStore } from "../../stores/connection"
 import { useGitStore } from "../../stores/git"
 import { useModelsStore } from "../../stores/models"
@@ -34,6 +36,7 @@ const route = useRoute()
 const router = useRouter()
 const sessions = useSessionsStore()
 const chat = useChatStore()
+const toast = useToastStore()
 const preferences = usePreferencesStore()
 const models = useModelsStore()
 const connection = useConnectionStore()
@@ -128,25 +131,83 @@ function choosePreset(next: PermissionPreset): void {
   rememberNewSessionPreset(next)
 }
 
+/** What a failed send made: its worktree's directory, and the Session it started with the model and effort it had. */
+type Made = { directory: string, session?: { id: string, model: string, effort: string | undefined } }
+/**
+ * What failed sends already made, by folder and branch, for their retry: making the worktree again
+ * would stop at the branch it took, and the Session again would leave the first one behind.
+ */
+const made = new Map<string, Made>()
+
 async function send(text: string, attachments: DraftAttachments): Promise<void> {
   if (cwd.value === "" && sessions.scratchRoot === undefined) throw new Error(t("newThread.workspaceRequired"))
   // Before a worktree is made for a Session that could not start.
   if (noModel.value) throw new Error(t("newThread.noModelError"))
   const chosen = cwd.value
-  const directory = worktree.value && inRepository.value ? (await git.createWorktree(chosen, branch.value.trim() || suggestedBranch)).path : chosen
+  const wanted = worktree.value && inRepository.value ? branch.value.trim() || suggestedBranch : undefined
+  const key = JSON.stringify([chosen, wanted ?? null])
+  let record = made.get(key)
+  if (record === undefined) {
+    record = { directory: wanted === undefined ? chosen : (await git.createWorktree(chosen, wanted)).path }
+    made.set(key, record)
+  }
   // A worktree Session is listed under its main repository, which replaces a typed alias of it.
-  if (directory !== chosen) sessions.rememberWorkspace(git.places[chosen]?.main ?? chosen, chosen)
+  if (record.directory !== chosen) sessions.rememberWorkspace(git.places[chosen]?.main ?? chosen, chosen)
+  let sessionId: string
+  try {
+    sessionId = await start(record, chosen, text, attachments)
+  } catch (cause) {
+    // A Session deleted since the failed send cannot take it: a new one does.
+    if (!(cause instanceof RpcError && cause.appError === "session_closed" && record.session !== undefined)) throw cause
+    record.session = undefined
+    sessionId = await start(record, chosen, text, attachments)
+  }
+  if (made.get(key) === record) made.delete(key)
+  if (active && cwd.value === chosen) await router.push({ name: "chat-session", params: { sessionId } })
+}
+
+/** Starts the Session `record` holds, or a new one, and sends the first message; answers the Session's id. */
+async function start(record: Made, chosen: string, text: string, attachments: DraftAttachments): Promise<string> {
   // A substitute is sent as shown: left out, the App Server would pick by its own order.
   const selected = picked.value ?? substitute.value ?? (reasoningEffort.value === undefined ? undefined : model.value)
-  const sessionId = await sessions.create(directory, selected, reasoningEffort.value, chosen).catch((cause: unknown) => { throw modelFailure(cause) })
+  const shape = JSON.stringify(selected === undefined ? null : [selected.providerId, selected.modelId])
+  const earlier = record.session
+  let sessionId: string
+  if (earlier === undefined) {
+    sessionId = await sessions.create(record.directory, selected, reasoningEffort.value, chosen).catch((cause: unknown) => { throw modelFailure(cause) })
+    record.session = { id: sessionId, model: shape, effort: reasoningEffort.value }
+  } else {
+    // The Session made by the failed send takes what was chosen since.
+    sessionId = earlier.id
+    if (selected !== undefined && earlier.model !== shape) {
+      await chat.setModel(sessionId, selected).catch((cause: unknown) => { throw modelFailure(cause) })
+      earlier.model = shape
+    }
+    if (earlier.effort !== reasoningEffort.value) {
+      await chat.setEffort(sessionId, reasoningEffort.value)
+      earlier.effort = reasoningEffort.value
+    }
+  }
   chat.open(sessionId)
-  // A window the model cannot take is left out: its own compacts earlier anyway.
+  // A window the model cannot take is left out: its own compacts earlier anyway. A Session made before
+  // goes back to its model's window when the setting was cleared meanwhile.
   if (preferences.autoCompactWindow > 0) await chat.setAutoCompact(sessionId, preferences.autoCompactWindow).catch(() => undefined)
+  else if (earlier !== undefined) await chat.setAutoCompact(sessionId, "auto").catch(() => undefined)
   // The preset first: plan mode keeps the preset it replaces to restore on approval.
   if (permissionControl.value !== undefined) await chat.setPermission(sessionId, preset.value)
-  if (planning.value) await chat.setPlanning(sessionId, true)
-  await chat.submit(sessionId, MAIN_BRANCH, text, attachments)
-  if (active && cwd.value === chosen) await router.push({ name: "chat-session", params: { sessionId } })
+  if (planning.value || (earlier !== undefined && connection.supports("session.plan.set"))) await chat.setPlanning(sessionId, planning.value)
+  try {
+    await chat.submit(sessionId, MAIN_BRANCH, text, attachments)
+  } catch (cause) {
+    // The message may be in the Session already: show it there, where the user can see whether it
+    // arrived. The words stay in this page's draft with the note, for a send the user decides on.
+    if (cause instanceof SubmitUnconfirmed && active && cwd.value === chosen) {
+      toast.push({ tone: "info", title: cause.message })
+      await router.push({ name: "chat-session", params: { sessionId } })
+    }
+    throw cause
+  }
+  return sessionId
 }
 
 /** The App Server's model resolution failures, in the page's words; any other failure as it came. */

@@ -305,6 +305,12 @@ impl AgentBuilder {
         }
         self
     }
+    /// Whether a feature named `name` was added ([`Self::feature`]): a part
+    /// that waits for a service only that feature provides asks for it only
+    /// then.
+    pub fn has_feature(&self, name: &str) -> bool {
+        self.assembly.features.contains_key(name)
+    }
     /// Adds `feature` ([`Self::feature`]) and makes each of its parts part
     /// of the profile ([`Self::require_part`]): what an install function of
     /// the profile does for the features it installs.

@@ -713,14 +713,16 @@ impl Page {
                 text.push_str(&format!("\n- {control}"));
             }
         }
-        let errors = self.console.lock().unwrap().take_errors();
-        if !errors.is_empty() {
-            text.push_str(&format!("\n\nNew console errors ({}):", errors.len()));
-            for error in errors.iter().take(REPORTED_ERRORS) {
+        let (errors, count) = self.console.lock().unwrap().take_errors();
+        if count > 0 {
+            text.push_str(&format!("\n\nNew console errors ({count}):"));
+            for error in &errors {
                 text.push_str(&format!("\n- {error}"));
             }
-            if errors.len() > REPORTED_ERRORS {
-                text.push_str("\n- … use action console for the rest.");
+            if count > errors.len() {
+                text.push_str(&format!(
+                    "\n- … use action console for the latest {CONSOLE_LIMIT} console messages."
+                ));
             }
         }
         Ok(ToolResult::text(text))
@@ -1414,11 +1416,13 @@ impl Screen {
 }
 
 /// The page's console messages and errors, newest last, and the errors not yet
-/// reported with a page.
+/// reported with a page: the first [`REPORTED_ERRORS`] of them and how many
+/// there are, so a page that keeps failing between snapshots holds no more.
 #[derive(Default)]
 struct Console {
     entries: VecDeque<String>,
     errors: Vec<String>,
+    unreported: usize,
 }
 
 impl Console {
@@ -1461,7 +1465,10 @@ impl Console {
             text.lines().take(6).collect::<Vec<_>>().join("\n  ")
         );
         if level == "error" {
-            self.errors.push(line.clone());
+            self.unreported += 1;
+            if self.errors.len() < REPORTED_ERRORS {
+                self.errors.push(line.clone());
+            }
         }
         self.entries.push_back(line);
         if self.entries.len() > CONSOLE_LIMIT {
@@ -1469,12 +1476,17 @@ impl Console {
         }
     }
 
-    fn take_errors(&mut self) -> Vec<String> {
-        std::mem::take(&mut self.errors)
+    /// The new errors' first lines and how many there were.
+    fn take_errors(&mut self) -> (Vec<String>, usize) {
+        (
+            std::mem::take(&mut self.errors),
+            std::mem::take(&mut self.unreported),
+        )
     }
 
     fn report(&mut self) -> String {
         self.errors.clear();
+        self.unreported = 0;
         if self.entries.is_empty() {
             return "The console is empty.".into();
         }

@@ -1,5 +1,6 @@
 import { alwaysCommand, alwaysRule, fileGrant, sameRule } from "../approvals"
-import { RpcError } from "../rpc/client"
+import { ConnectionLost, RpcError } from "../rpc/client"
+import { obj } from "../rpc/read-core"
 import type { GoalCall, GoalJudge } from "../goal"
 import { MAIN_BRANCH, type ApprovalDecision, type ApprovalRequest, type AutoReview, type DraftAttachments, type FileCandidate, type FileView, type ModelId, type PendingPlan, type PendingQuestion, type PermissionPolicy, type PermissionPreset, type QuestionAnswer, type QueueEditResult, type RewindResult, type SuggestionReply, type TurnChanges, type UserInput, type WithdrawResult } from "../rpc/protocol"
 import { readRevision, readRules } from "../rpc/general-settings"
@@ -9,11 +10,33 @@ import type { PermissionOutcome, SessionView } from "./chat"
 /** The part of the connection's client the calls use. */
 type Caller = { call<T>(method: string, params: Record<string, unknown>, read: (value: unknown) => T): Promise<T> }
 
+/**
+ * The `session.submit` errors that guarantee it took no input (the App
+ * Server's submission contract); after any other, and after a lost
+ * connection, it may have.
+ */
+const NOT_TAKEN = new Set(["invalid_params", "session_invalid_input", "session_closed", "session_build_failed", "service_reloading", "unknown_method", "input_blocked"])
+/** JSON-RPC's own errors: the request was refused before any method ran. */
+const REFUSED = new Set([-32700, -32600, -32601, -32602])
+/** How long a submit lost with its connection is looked up, as the service comes back. */
+const LOST_LOOKUP_MS = 20_000
+/** How long a submit the service answered with an error is looked up. */
+const ANSWERED_LOOKUP_MS = 3_000
+
+function readTaken(value: unknown): boolean {
+  return obj(value, "session.input_lookup").status === "accepted"
+}
+
 /** What an attached Office file is, for the line that names it to the model. */
 function officeNoun(name: string): string {
   if (/\.x[a-z]+$/i.test(name)) return "Excel workbook"
   if (/\.p[a-z]+$/i.test(name)) return "PowerPoint presentation"
   return "Word document"
+}
+
+/** A submit the service may have taken without saying so: sending it again could send it twice. */
+export class SubmitUnconfirmed extends Error {
+  override name = "SubmitUnconfirmed"
 }
 
 export function removeApproval(view: SessionView, branchId: string, requestId: string): void {
@@ -32,8 +55,10 @@ export function sessionCalls(deps: {
   supports: (method: string) => boolean
   views: Record<string, SessionView>
   adoptModel: (sessionId: string, model: ModelId) => void
+  /** The words for a submit the service may have taken without saying so. */
+  unconfirmed: () => string
 }) {
-  const { client, supports, views, adoptModel } = deps
+  const { client, supports, views, adoptModel, unconfirmed } = deps
 
   /** `queue` waits for the turn under way to end; `steer` enters it at its next tool result. */
   async function submit(sessionId: string, branchId: string, text: string, attachments: DraftAttachments = { images: [], pastes: [] }, mode: "queue" | "steer" = "queue"): Promise<void> {
@@ -49,10 +74,36 @@ export function sessionCalls(deps: {
       const size = file.pdfBase64 !== undefined ? "PDF" : file.officeBase64 !== undefined ? officeNoun(file.name) : `${file.text.split("\n").length} lines`
       body = `${body}${body === "" ? "" : "\n"}[File: ${name}; ${path} (${size})]`
     }
-    const params: Record<string, unknown> = { sessionId, branchId, submissionId: crypto.randomUUID(), mode }
+    const submissionId = crypto.randomUUID()
+    const params: Record<string, unknown> = { sessionId, branchId, submissionId, mode }
     if (attachments.images.length === 0) params.text = body
     else params.user = { content: [...(body === "" ? [] : [{ type: "text", text: body }]), ...attachments.images] }
-    await client().call("session.submit", params, readAck)
+    try {
+      await client().call("session.submit", params, readAck)
+    } catch (cause) {
+      // Never sent, or refused in a way that proves nothing was taken.
+      if (cause instanceof ConnectionLost && !cause.sent) throw cause
+      if (cause instanceof RpcError && (REFUSED.has(cause.code) || (cause.appError !== undefined && NOT_TAKEN.has(cause.appError)))) throw cause
+      if (!supports("session.input_lookup")) throw cause
+      // The input may have been taken: sending it again would send it twice.
+      const answered = cause instanceof RpcError
+      if (await taken(sessionId, branchId, submissionId, answered ? ANSWERED_LOOKUP_MS : LOST_LOOKUP_MS)) return
+      // An answer the lookup does not contradict says why nothing was taken; `submission_unknown` is the service not knowing either.
+      if (answered && cause.appError !== "submission_unknown") throw cause
+      throw new SubmitUnconfirmed(unconfirmed())
+    }
+  }
+
+  /** Whether the service took the input `submissionId` names, asked each second for `within` milliseconds. */
+  async function taken(sessionId: string, branchId: string, submissionId: string, within: number): Promise<boolean> {
+    const deadline = Date.now() + within
+    do {
+      await new Promise((resolve) => setTimeout(resolve, 1_000))
+      try {
+        if (await client().call("session.input_lookup", { sessionId, branchId, submissionId }, readTaken)) return true
+      } catch { /* not connected again yet, or the Session not attached yet: ask again */ }
+    } while (Date.now() < deadline)
+    return false
   }
 
   /** Runs the line again after a failed turn: the model reads a note to carry on, and nothing the operator wrote is sent again. */

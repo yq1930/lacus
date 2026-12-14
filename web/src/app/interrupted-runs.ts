@@ -1,6 +1,6 @@
 import { computed, watch } from "vue"
 import { useI18n } from "vue-i18n"
-import { canChooseWorkspace, quitGuard } from "../desktop"
+import { canChooseWorkspace, quitGuard, remoteHost } from "../desktop"
 import { interruptCause } from "../projection"
 import { MAIN_BRANCH, type SessionEvent, type SessionSummary } from "../rpc/protocol"
 import { readHistory } from "../rpc/read"
@@ -92,7 +92,7 @@ export function useInterruptedRuns(): void {
   const { t } = useI18n()
 
   const running = computed(() => sessions.summaries.filter((session) => session.running && session.archived !== true).length)
-  if (canChooseWorkspace) watch(running, (count) => quitGuard(count), { immediate: true })
+  if (canChooseWorkspace || remoteHost !== undefined) watch(running, (count) => quitGuard(count), { immediate: true })
 
   async function latestEnd(sessionId: string): Promise<number | undefined> {
     const page = await connection.client.call("session.history", { sessionId, branchId: MAIN_BRANCH, latestTurn: true }, readHistory)

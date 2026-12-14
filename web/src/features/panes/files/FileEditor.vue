@@ -77,7 +77,9 @@ function insert(text: string): void {
 }
 
 function onKey(event: KeyboardEvent): void {
-  if (event.isComposing) return
+  // WebKit sends the Enter that commits an input method's text after
+  // compositionend, with keyCode 229.
+  if (event.isComposing || event.keyCode === 229) return
   const mod = event.metaKey || event.ctrlKey
   if (mod && !event.altKey && event.key.toLowerCase() === "s") {
     event.preventDefault()

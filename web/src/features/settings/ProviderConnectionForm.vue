@@ -72,6 +72,10 @@ function adopt(): void {
 watch(() => props.provider, () => { if (!dirty.value) adopt() }, { immediate: true })
 watch(snapshot, (current) => { dirty.value = current !== baseline.value })
 watch(driver, () => { if (!props.provider && !authTypes.value.includes(auth.value)) auth.value = authTypes.value[0] ?? "anonymous" })
+/** Bedrock keys typed without their pair, which the server would refuse as a whole. */
+function awsIncomplete(): boolean {
+  return auth.value === "aws_bedrock" && !clearKey.value && (accessKey.value !== "" || key.value !== "" || sessionToken.value !== "") && (accessKey.value === "" || key.value === "")
+}
 function credential(): Record<string, unknown> | undefined {
   if (clearKey.value) return { action: "clear" }
   if (auth.value === "aws_bedrock" && (accessKey.value || key.value || sessionToken.value)) return { action: "set_aws", value: { accessKeyId: accessKey.value, secretAccessKey: key.value, ...(sessionToken.value ? { sessionToken: sessionToken.value } : {}) } }
@@ -106,6 +110,10 @@ function newConnection(): Record<string, unknown> {
 }
 async function save(): Promise<void> {
   if (saving.value || connection.phase !== "connected" || conflict.value) return
+  if (awsIncomplete()) {
+    error.value = t("awsPair")
+    return
+  }
   saving.value = true
   error.value = ""
   try {
@@ -128,6 +136,10 @@ async function save(): Promise<void> {
   } finally { saving.value = false }
 }
 async function probe(): Promise<void> {
+  if (awsIncomplete()) {
+    error.value = t("awsPair")
+    return
+  }
   saving.value = true
   error.value = ""
   try {
@@ -150,9 +162,9 @@ onBeforeUnmount(() => { key.value = ""; accessKey.value = ""; sessionToken.value
       </template>
       <template v-if="!accountOwned">
         <label><span>{{ t("baseUrl") }}</span><input v-model="baseUrl" class="ui-field" type="url" required autocomplete="off" /></label>
-        <label v-if="auth === 'aws_bedrock'"><span>AWS Access Key ID</span><input v-model="accessKey" class="ui-field" type="password" autocomplete="new-password" /></label>
+        <label v-if="auth === 'aws_bedrock'"><span>AWS Access Key ID</span><input v-model="accessKey" class="ui-field" type="password" autocomplete="new-password" :placeholder="provider?.connection?.credentialConfigured ? t('keepSecret') : ''" :disabled="clearKey" /></label>
         <label v-if="auth !== 'anonymous'"><span>{{ auth === 'aws_bedrock' ? 'AWS Secret Access Key' : t("apiKey") }}</span><input v-model="key" class="ui-field" type="password" autocomplete="new-password" :placeholder="provider?.connection?.credentialConfigured ? t('keepSecret') : ''" :disabled="clearKey" /></label>
-        <label v-if="auth === 'aws_bedrock'"><span>AWS Session Token</span><input v-model="sessionToken" class="ui-field" type="password" autocomplete="new-password" /></label>
+        <label v-if="auth === 'aws_bedrock'"><span>AWS Session Token</span><input v-model="sessionToken" class="ui-field" type="password" autocomplete="new-password" :disabled="clearKey" /></label>
         <label v-if="provider?.connection?.credentialConfigured" class="settings-check"><input v-model="clearKey" type="checkbox" />{{ t("clearSecret") }}</label>
         <details><summary>{{ t("headers") }}</summary><div class="settings-form" style="margin-top: 12px">
           <div v-for="(header, index) in headers" :key="index" class="settings-header-field">

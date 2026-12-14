@@ -35,7 +35,8 @@ const RUNNABLE: [&str; 17] = [
 
 pub(crate) fn in_local_workspace(app: &AppHandle, window: &WebviewWindow) -> Result<bool, String> {
     let url = window.url().map_err(|error| error.to_string())?;
-    Ok(window::shows_workspace(window.label()) && app.state::<Arc<Desktop>>().service.in_workspace(&url))
+    Ok(window::shows_workspace(window.label())
+        && app.state::<Arc<Desktop>>().service.in_workspace(&url))
 }
 
 /// Whether `id` has the shape of a Session id, fit for a page path.
@@ -222,14 +223,18 @@ pub fn open_workspace_path(
         return Err("Opening files is only available in the local workspace".into());
     }
     let target = existing(&path).ok_or_else(|| format!("{path} does not exist"))?;
+    // What opens is the file the links end at: a link named like a document
+    // must not open a target of a kind that runs, so the checks and the
+    // open both use the resolved path.
+    let resolved = std::fs::canonicalize(&target).map_err(|error| error.to_string())?;
     let opener = app.opener();
-    if reveal || !openable(&target) {
+    if reveal || !openable(&resolved) {
         return opener
             .reveal_item_in_dir(&target)
             .map_err(|error| error.to_string());
     }
     opener
-        .open_path(target.to_string_lossy(), None::<&str>)
+        .open_path(resolved.to_string_lossy(), None::<&str>)
         .or_else(|_| opener.reveal_item_in_dir(&target))
         .map_err(|error| error.to_string())
 }

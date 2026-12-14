@@ -125,7 +125,7 @@ function scroll(event: WheelEvent): void {
 }
 
 function keydown(event: KeyboardEvent): void {
-  if (event.isComposing || event.metaKey || event.ctrlKey || event.altKey || !KEYS.has(event.key)) return
+  if (event.isComposing || event.keyCode === 229 || event.metaKey || event.ctrlKey || event.altKey || !KEYS.has(event.key)) return
   event.preventDefault()
   send({ kind: "key", key: event.key })
 }

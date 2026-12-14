@@ -36,28 +36,28 @@ flowchart LR
     p56["PartRegistry"]
     p55["Transport"]
     p54["Rpc"]
-    p53["ShowPane"]
-    p52["Connection"]
-    p51["UiHost"]
-    p50["SessionHistory"]
-    p49["Collaboration"]
-    p48["Agents"]
-    p47["CollaborationDirectory"]
-    p46["AgentDirectory"]
-    p45["PluginManager"]
-    p44["memory"]
-    p43["Environments"]
-    p42["CollaborationModelPolicy"]
-    p41["HooksSettings"]
-    p40["PermissionRules"]
-    p39["SkillsCatalog"]
-    p38["ExecutionBackend"]
-    p37["StorageUsage"]
-    p36["Scratch"]
-    p35["GitWorkspace"]
-    p34["output-style"]
-    p33["reply-language"]
-    p32["widgets"]
+    p53["Connection"]
+    p52["UiHost"]
+    p51["SessionHistory"]
+    p50["Collaboration"]
+    p49["Agents"]
+    p48["CollaborationDirectory"]
+    p47["AgentDirectory"]
+    p46["PluginManager"]
+    p45["memory"]
+    p44["Environments"]
+    p43["CollaborationModelPolicy"]
+    p42["HooksSettings"]
+    p41["PermissionRules"]
+    p40["SkillsCatalog"]
+    p39["ExecutionBackend"]
+    p38["StorageUsage"]
+    p37["Scratch"]
+    p36["GitWorkspace"]
+    p35["output-style"]
+    p34["reply-language"]
+    p33["widgets"]
+    p32["ShowPane"]
     p31["Terminals"]
     p30["ExecShellSettings"]
     p29["HostPlatform"]
@@ -115,65 +115,65 @@ flowchart LR
   p56 -->|"lacus_agent_runtime::parts::PartRegistry"| p58
   p56 -->|"lacus_agent_runtime::parts::PartRegistry"| p57
   p16 -->|"lacus_app_server::settings::SettingsService"| p57
-  p52 -->|"lacus_app_server::connection::ConnectionHub"| p55
+  p53 -->|"lacus_app_server::connection::ConnectionHub"| p55
   p3 -->|"lacus_app_server::control::ServerControl"| p55
   p6 -->|"lacus_app_server::storage::sqlite::SqliteStorage"| p55
-  p48 -->|"lacus_app_server::agents::AgentIndex"| p54
-  p49 -->|"lacus_app_server::collaboration::Collaboration"| p54
-  p52 -->|"lacus_app_server::connection::ConnectionHub"| p54
+  p49 -->|"lacus_app_server::agents::AgentIndex"| p54
+  p50 -->|"lacus_app_server::collaboration::Collaboration"| p54
+  p53 -->|"lacus_app_server::connection::ConnectionHub"| p54
   p3 -->|"lacus_app_server::control::ServerControl"| p54
   p8 -->|"lacus_app_server::methods::ManagementMethods"| p54
   p2 -->|"rutis_loader::loader::Loader"| p54
-  p52 -->|"lacus_agent_capabilities::environment_clients::SessionClientsHost"| p53
-  p29 -->|"lacus_agent_capabilities::host_platform::HostPlatform"| p53
   p56 -->|"lacus_agent_runtime::parts::PartRegistry"| p53
-  p31 -->|"lacus_app_server::terminals::TerminalNames"| p53
-  p56 -->|"lacus_agent_runtime::parts::PartRegistry"| p52
-  p3 -->|"lacus_app_server::control::ServerControl"| p52
-  p51 -->|"lacus_app_server::ui_host::UiHost"| p52
+  p3 -->|"lacus_app_server::control::ServerControl"| p53
+  p52 -->|"lacus_app_server::ui_host::UiHost"| p53
+  p56 -->|"lacus_agent_runtime::parts::PartRegistry"| p51
+  p49 -->|"lacus_app_server::agents::AgentIndex"| p51
   p56 -->|"lacus_agent_runtime::parts::PartRegistry"| p50
-  p48 -->|"lacus_app_server::agents::AgentIndex"| p50
+  p49 -->|"lacus_app_server::agents::AgentIndex"| p50
+  p48 -->|"lacus_app_server::collaboration::CollaborationDirectory"| p50
+  p16 -->|"lacus_app_server::settings::SettingsService"| p50
   p56 -->|"lacus_agent_runtime::parts::PartRegistry"| p49
-  p48 -->|"lacus_app_server::agents::AgentIndex"| p49
-  p47 -->|"lacus_app_server::collaboration::CollaborationDirectory"| p49
+  p47 -->|"lacus_app_server::agents::AgentDirectory"| p49
   p16 -->|"lacus_app_server::settings::SettingsService"| p49
-  p56 -->|"lacus_agent_runtime::parts::PartRegistry"| p48
-  p46 -->|"lacus_app_server::agents::AgentDirectory"| p48
-  p16 -->|"lacus_app_server::settings::SettingsService"| p48
-  p6 -->|"lacus_app_server::storage::sqlite::SqliteStorage"| p48
-  p7 -->|"lacus_app_server::storage::timeline::SessionStore"| p48
-  p2 -->|"rutis_loader::loader::Loader"| p48
+  p6 -->|"lacus_app_server::storage::sqlite::SqliteStorage"| p49
+  p7 -->|"lacus_app_server::storage::timeline::SessionStore"| p49
+  p2 -->|"rutis_loader::loader::Loader"| p49
+  p56 -->|"lacus_agent_runtime::parts::PartRegistry"| p46
+  p8 -->|"lacus_app_server::methods::ManagementMethods"| p46
+  p2 -->|"rutis_loader::loader::Loader"| p46
   p56 -->|"lacus_agent_runtime::parts::PartRegistry"| p45
   p8 -->|"lacus_app_server::methods::ManagementMethods"| p45
-  p2 -->|"rutis_loader::loader::Loader"| p45
-  p56 -->|"lacus_agent_runtime::parts::PartRegistry"| p44
+  p16 -->|"lacus_app_server::settings::SettingsService"| p45
   p8 -->|"lacus_app_server::methods::ManagementMethods"| p44
   p16 -->|"lacus_app_server::settings::SettingsService"| p44
   p8 -->|"lacus_app_server::methods::ManagementMethods"| p43
   p16 -->|"lacus_app_server::settings::SettingsService"| p43
+  p4 -->|"lacus_agent_capabilities::file_storage::FileStorage"| p42
   p8 -->|"lacus_app_server::methods::ManagementMethods"| p42
   p16 -->|"lacus_app_server::settings::SettingsService"| p42
-  p4 -->|"lacus_agent_capabilities::file_storage::FileStorage"| p41
   p8 -->|"lacus_app_server::methods::ManagementMethods"| p41
   p16 -->|"lacus_app_server::settings::SettingsService"| p41
+  p29 -->|"lacus_agent_capabilities::host_platform::HostPlatform"| p40
+  p56 -->|"lacus_agent_runtime::parts::PartRegistry"| p40
   p8 -->|"lacus_app_server::methods::ManagementMethods"| p40
   p16 -->|"lacus_app_server::settings::SettingsService"| p40
   p29 -->|"lacus_agent_capabilities::host_platform::HostPlatform"| p39
-  p56 -->|"lacus_agent_runtime::parts::PartRegistry"| p39
   p8 -->|"lacus_app_server::methods::ManagementMethods"| p39
-  p16 -->|"lacus_app_server::settings::SettingsService"| p39
-  p29 -->|"lacus_agent_capabilities::host_platform::HostPlatform"| p38
   p8 -->|"lacus_app_server::methods::ManagementMethods"| p38
+  p7 -->|"lacus_app_server::storage::timeline::SessionStore"| p38
   p8 -->|"lacus_app_server::methods::ManagementMethods"| p37
-  p7 -->|"lacus_app_server::storage::timeline::SessionStore"| p37
   p8 -->|"lacus_app_server::methods::ManagementMethods"| p36
-  p8 -->|"lacus_app_server::methods::ManagementMethods"| p35
+  p16 -->|"lacus_app_server::settings::SettingsService"| p36
+  p56 -->|"lacus_agent_runtime::parts::PartRegistry"| p35
   p16 -->|"lacus_app_server::settings::SettingsService"| p35
   p56 -->|"lacus_agent_runtime::parts::PartRegistry"| p34
   p16 -->|"lacus_app_server::settings::SettingsService"| p34
   p56 -->|"lacus_agent_runtime::parts::PartRegistry"| p33
-  p16 -->|"lacus_app_server::settings::SettingsService"| p33
+  p53 -->|"lacus_agent_capabilities::environment_clients::SessionClientsHost"| p32
+  p29 -->|"lacus_agent_capabilities::host_platform::HostPlatform"| p32
   p56 -->|"lacus_agent_runtime::parts::PartRegistry"| p32
+  p31 -->|"lacus_app_server::terminals::TerminalNames"| p32
   p29 -->|"lacus_agent_capabilities::host_platform::HostPlatform"| p31
   p56 -->|"lacus_agent_runtime::parts::PartRegistry"| p31
   p8 -->|"lacus_app_server::methods::ManagementMethods"| p31
@@ -197,7 +197,7 @@ flowchart LR
   p16 -->|"lacus_app_server::settings::SettingsService"| p23
   p4 -->|"lacus_agent_capabilities::file_storage::FileStorage"| p22
   p16 -->|"lacus_app_server::settings::SettingsService"| p22
-  p46 -->|"dyn rutis_bridge::session::services::HostDispatch#sessions"| p21
+  p47 -->|"dyn rutis_bridge::session::services::HostDispatch#sessions"| p21
   p56 -->|"lacus_agent_runtime::parts::PartRegistry"| p21
   p8 -->|"lacus_app_server::methods::ManagementMethods"| p21
   p16 -->|"lacus_app_server::settings::SettingsService"| p21
@@ -217,7 +217,7 @@ flowchart LR
   p8 -->|"lacus_app_server::methods::ManagementMethods"| p15
   p16 -->|"lacus_app_server::settings::SettingsService"| p15
   p5 -->|"lacus_agent_capabilities::host::ModelHost"| p14
-  p48 -->|"lacus_app_server::agents::AgentIndex"| p14
+  p49 -->|"lacus_app_server::agents::AgentIndex"| p14
   p12 -->|"lacus_app_server::codex_oauth::OpenAICodexOAuthService"| p14
   p13 -->|"lacus_app_server::grok_oauth::GrokOAuthService"| p14
   p9 -->|"lacus_app_server::managed_provider::ManagedProviders"| p14

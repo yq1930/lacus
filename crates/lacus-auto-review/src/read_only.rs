@@ -2,7 +2,7 @@
 //! ([AutoReview §3.3](../../../docs/design/plugins/AutoReview.md)): an `exec`
 //! script of plain commands from a fixed list that only read inside the
 //! workspace. Whatever this check does not recognize is left to the review.
-use crate::rules::{canonical, normalize};
+use crate::rules::{canonical, names_parent, normalize, physical};
 use lacus_agent_types::ApprovalCallData;
 use serde_json::Value;
 use std::{
@@ -117,11 +117,21 @@ pub(crate) fn admits(
     let (Some(mut dir), Some(commands)) = (start, plain(script)) else {
         return false;
     };
-    let mut piped = false;
+    // A command runs where a `cd` before it went only when nothing but `&&`
+    // and `|` joins them, and when that `cd` could not be skipped: after
+    // `||`, or after `;` once the `cd` may have failed, the command may run
+    // where the script started.
+    let (mut piped, mut moved, mut joined) = (false, false, Link::Then);
     !commands.is_empty()
         && commands.iter().all(|command| {
+            let cd = command.words.first().is_some_and(|word| word.text == "cd");
+            if (cd && joined == Link::Or) || (moved && matches!(joined, Link::Or | Link::Then)) {
+                return false;
+            }
+            moved |= cd;
             let reads = scope.reads(&mut dir, command, piped);
             piped = command.next == Link::Pipe;
+            joined = command.next;
             reads
         })
 }
@@ -325,23 +335,34 @@ struct Scope {
 }
 
 impl Scope {
-    /// `word` as a path from `dir` with symbolic links settled; `None` when
+    /// `word` as a path from `dir`, before any link is settled; `None` when
     /// `~user` or a variable hides it.
-    fn resolve(&self, dir: &Path, word: &str) -> Option<PathBuf> {
-        let path = if word == "~" || word.starts_with("~/") {
-            self.home.as_ref()?.join(word[1..].trim_start_matches('/'))
+    fn written(&self, dir: &Path, word: &str) -> Option<PathBuf> {
+        if word == "~" || word.starts_with("~/") {
+            Some(self.home.as_ref()?.join(word[1..].trim_start_matches('/')))
         } else if word.starts_with('~') || word.contains('$') {
-            return None;
+            None
         } else {
-            dir.join(word)
-        };
-        Some(canonical(normalize(&path)))
+            Some(dir.join(word))
+        }
     }
 
-    /// `word` as an existing directory inside the workspace.
+    /// `word` as a path from `dir` with symbolic links settled as the kernel
+    /// settles them, so a `..` after a link leaves the link's target.
+    fn resolve(&self, dir: &Path, word: &str) -> Option<PathBuf> {
+        Some(physical(&self.written(dir, word)?))
+    }
+
+    /// `word` as an existing directory inside the workspace, in the form
+    /// the shell keeps: `cd` folds a `..` on the path as written, `git -C`
+    /// and `cd -P` settle it on the link's target, and a word where the two
+    /// lead apart is not admitted.
     fn directory(&self, dir: &Path, word: &str) -> Option<PathBuf> {
-        let path = self.resolve(dir, word)?;
-        (path.starts_with(&self.workspace) && path.is_dir()).then_some(path)
+        let written = self.written(dir, word)?;
+        let logical = normalize(&written);
+        let path = physical(&written);
+        (canonical(logical.clone()) == path && path.starts_with(&self.workspace) && path.is_dir())
+            .then_some(logical)
     }
 
     /// Whether every file `word` can name from `dir` is inside the workspace.
@@ -361,6 +382,9 @@ impl Scope {
                 .resolve(dir, word)
                 .is_some_and(|path| path.starts_with(&self.workspace));
         }
+        if names_parent(pattern.rsplit('/').next().unwrap_or(pattern)) {
+            return false;
+        }
         let parent = match word.rsplit_once('/') {
             Some(("", _)) => Some(PathBuf::from("/")),
             Some((parent, _))
@@ -372,7 +396,9 @@ impl Scope {
                 None
             }
             Some((parent, _)) => self.resolve(dir, parent),
-            None => Some(dir.to_path_buf()),
+            // `dir` is kept as the shell keeps it, which a link such as
+            // macOS's `/tmp` may lead apart from the settled workspace.
+            None => Some(physical(dir)),
         };
         let Some(parent) = parent.filter(|parent| parent.starts_with(&self.workspace)) else {
             return false;
@@ -542,7 +568,8 @@ impl Scope {
     /// Whether the repository `git` finds from `dir` starts inside the
     /// workspace; one that starts above it holds files outside it.
     fn repository(&self, dir: &Path) -> bool {
-        dir.ancestors()
+        physical(dir)
+            .ancestors()
             .take_while(|ancestor| ancestor.starts_with(&self.workspace))
             .any(|ancestor| ancestor.join(".git").exists())
     }

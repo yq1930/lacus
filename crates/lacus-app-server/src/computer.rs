@@ -121,7 +121,9 @@ fn source_declaration() -> SourceDeclaration {
                 }
             }
         }),
-        user_only: vec!["/enabled".into()],
+        // Only the user turns computer use on or allows an app: the model
+        // cannot add one through the plugin tool's owner writes.
+        user_only: vec!["/enabled".into(), "/apps".into()],
     }
 }
 
@@ -747,7 +749,9 @@ impl SessionState {
         self.act(input, app).await
     }
 
-    /// Adds the app the user just allowed to the source's allowed apps.
+    /// Adds the app the user just allowed to the source's allowed apps. The
+    /// write is the user's choice on the approval card, so it goes through
+    /// the client path that may change the user-only `apps`.
     async fn allow(&self, app: &AppInfo, cancel: &CancellationToken) -> Result<(), String> {
         let failed =
             |error: SettingsError| format!("Cannot save {} as allowed: {error}.", app.name);
@@ -775,7 +779,7 @@ impl SessionState {
                     SettingsScope::User,
                     &snapshot.revision,
                     document,
-                    Writer::Owner,
+                    Writer::Client,
                     cancel,
                 )
                 .await

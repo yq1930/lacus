@@ -72,6 +72,8 @@ pub struct Service {
     /// The latest run whose start has connected or failed.
     settled: tokio::sync::watch::Sender<u64>,
     quitting: AtomicBool,
+    /// A restart is under way; another one asked meanwhile does nothing.
+    restarting: AtomicBool,
 }
 
 impl Service {
@@ -88,6 +90,7 @@ impl Service {
             reported: AtomicU64::new(0),
             settled: tokio::sync::watch::channel(0).0,
             quitting: AtomicBool::new(false),
+            restarting: AtomicBool::new(false),
         }
     }
 
@@ -131,6 +134,11 @@ impl Service {
     /// Stops the current run and starts a new one; the window shows the boot
     /// page meanwhile. A restart reads the login shell and system proxy again.
     pub fn restart(self: &Arc<Self>, app: &AppHandle) {
+        // A second restart would stop the run the first one starts, which
+        // then reads as the service failing.
+        if self.restarting.swap(true, Ordering::AcqRel) {
+            return;
+        }
         self.current.store(0, Ordering::Release);
         *self.workspace.lock().unwrap() = None;
         window::close_sessions(app);
@@ -148,6 +156,7 @@ impl Service {
             if !service.quitting.load(Ordering::Acquire) {
                 service.start(&app);
             }
+            service.restarting.store(false, Ordering::Release);
         });
     }
 

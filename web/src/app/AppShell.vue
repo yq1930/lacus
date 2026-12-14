@@ -281,8 +281,9 @@ function interruptPane(event: KeyboardEvent): Pane | undefined {
 
 function onKey(event: KeyboardEvent): void {
   if (event.key === "Escape") {
-    // A menu that took the key itself, as a submenu closing, stays open.
-    if (event.defaultPrevented) return
+    // A menu that took the key itself, as a submenu closing, stays open; an
+    // Escape that cancels an input method's candidates is the input method's.
+    if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return
     const menus = document.querySelectorAll<HTMLDetailsElement>(POPOVERS)
     for (const menu of menus) menu.open = false
     if (menus.length > 0) return

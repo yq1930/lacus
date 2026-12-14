@@ -1,6 +1,6 @@
 import { ref, watch } from "vue"
 import { defineStore } from "pinia"
-import { RpcError } from "../rpc/client"
+import { ConnectionLost, RequestTimeout, RpcError } from "../rpc/client"
 import { readAck } from "../rpc/read"
 import { readOpenedTerminal, readTerminalChunk, readTerminals } from "../rpc/terminal"
 import { showPreview } from "../desktop"
@@ -266,6 +266,25 @@ export const usePreviewsStore = defineStore("previews", () => {
     if (previews.value[sessionId]?.serverId === terminalId) leave(sessionId)
   }
 
+  /**
+   * Resolves a moment after the connection is up again, so that a restarted
+   * service, which forgets the servers, has been noticed first.
+   */
+  function reconnected(): Promise<void> {
+    const settle = () => new Promise<void>((resolve) => setTimeout(resolve, 1_000))
+    if (connection.phase === "connected") return settle()
+    return new Promise((resolve) => {
+      const stop = watch(
+        () => connection.phase,
+        (phase) => {
+          if (phase !== "connected") return
+          stop()
+          void settle().then(resolve)
+        },
+      )
+    })
+  }
+
   /** Reads a server's output until it exits, and shows it once the output names its address. */
   async function follow(sessionId: string, terminalId: string, port?: number): Promise<void> {
     if (following.has(terminalId)) return
@@ -276,7 +295,16 @@ export const usePreviewsStore = defineStore("previews", () => {
       for (;;) {
         const server = find(sessionId, terminalId)
         if (server === undefined) return
-        const chunk = await connection.client.call("terminal.read", { terminalId, cursor, waitMs: 5_000 }, readTerminalChunk, 15_000)
+        let chunk
+        try {
+          chunk = await connection.client.call("terminal.read", { terminalId, cursor, waitMs: 5_000 }, readTerminalChunk, 15_000)
+        } catch (cause) {
+          // The server's terminal outlives the connection: read on from the
+          // same place once it is back.
+          if (!(cause instanceof ConnectionLost || cause instanceof RequestTimeout)) throw cause
+          await reconnected()
+          continue
+        }
         cursor = chunk.cursor
         const logs = `${chunk.reset ? "" : server.logs}${cleanLog(chunk.data)}`.slice(-LOG_MAX)
         const named = server.ready ? undefined : servedUrl(logs, port)

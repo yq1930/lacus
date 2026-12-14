@@ -21,7 +21,7 @@ The `computer` Settings source has a user file only, `computer.json`:
 | Member | Meaning |
 | --- | --- |
 | `enabled` (default `false`) | Whether Sessions offer the tool. User-only: only a client write changes it, so only the user turns computer use on. |
-| `apps` (default `[]`) | The apps the user allowed, each `{bundleId, name}`. Computer adds an app after the user allows it on an approval card; the user removes apps in Settings. |
+| `apps` (default `[]`) | The apps the user allowed, each `{bundleId, name}`. User-only: Computer adds an app after the user allows it on an approval card, through the client path, and the user removes apps in Settings; the plugin tool's owner writes cannot add one. |
 
 Memory, none of it rebuilt from the Timeline:
 
@@ -126,7 +126,7 @@ Argument errors, missing permissions, apps not found or not allowed, and failed 
 
 ## 7. Security
 
-- Off by default. `enabled` is user-only, so the plugin's own writes cannot turn it on; only the user's edit in Settings does ([ADR 003](../../adr/003-approval-scope.md)).
+- Off by default. `enabled` and `apps` are user-only, so the plugin's own writes cannot turn it on or allow an app; only the user's edit in Settings or answer on a card does ([ADR 003](../../adr/003-approval-scope.md)).
 - macOS asks the user to grant Accessibility and Screen Recording to Lacus. Only the Settings page's buttons ask; the tool never does.
 - Each app needs the user's consent on an approval card the first time. An app is added to `apps` only when the very call the user allowed runs, so an advice that failed or was skipped never grants an app. The allowed apps are listed in Settings, where the user removes them.
 - The read-only preset denies the tool. FullAccess still asks for a new app.

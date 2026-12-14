@@ -89,6 +89,9 @@ and original `input/deleted` together. The replacement's
 `lacus:queue-position=<sequence>` event tag carries the original queue position
 for display and survives subsequent edits. The private `input-queue/edit`
 command fixes the replacement ID so replay can complete a pending edit once.
+An edit, and a withdrawal with `steer`, change only the user's words: when the
+replacement carries no blocks of its own it keeps the held input's blocks, so a
+plugin's block, such as a loop's set or run, is not dropped with the words.
 
 ### Tests
 

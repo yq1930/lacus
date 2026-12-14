@@ -9,6 +9,7 @@ import type { MessageEditing } from "../rewind"
 import { useSecretMask } from "../../../secret-mask"
 import { withoutLoadedReferences } from "../../../skill-references"
 import { formatTimelineTimestamp } from "./timeline-time"
+import { useToastStore } from "../../../stores/toast"
 
 /**
  * `reveal`: the find bar's current match falls in the message, which opens past its clipped height.
@@ -142,7 +143,12 @@ watch(draft, () => void nextTick(resizeField))
 watch(field, (element) => { if (element) resizeField() }, { flush: "post" })
 
 async function copy(): Promise<void> {
-  await copyText(props.text)
+  try {
+    await copyText(props.text)
+  } catch {
+    useToastStore().push({ tone: "danger", title: t("chat.copyFailed") })
+    return
+  }
   copied.value = true
   clearTimeout(copiedTimer)
   copiedTimer = setTimeout(() => { copied.value = false }, 1500)

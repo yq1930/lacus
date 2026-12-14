@@ -11,6 +11,12 @@ const OTHER_USER: &str = "It runs a command as another user";
 const CONFIGURATION: &str = "It changes system or user configuration";
 const DOWNLOADED: &str = "It runs code downloaded from the network";
 const UNREADABLE: &str = "Its command is nested too deeply to check";
+/// Links followed for one path before the rest counts as written, as the
+/// kernel stops at a loop.
+const MAX_LINKS: usize = 40;
+/// Directories a script may be in at once, after `cd`s that may not run,
+/// before those that do not exist are dropped ([`Places::bound`]).
+const MAX_PLACES: usize = 32;
 
 const SHELLS: [&str; 6] = ["sh", "bash", "zsh", "dash", "ksh", "fish"];
 const INTERPRETERS: [&str; 5] = ["python", "python3", "node", "perl", "ruby"];
@@ -104,8 +110,8 @@ pub(crate) fn reserved(
                 .iter()
                 .any(|target| {
                     paths
-                        .resolve(Some(&paths.workspace), target)
-                        .is_some_and(|path| paths.home_config(&path))
+                        .reach(Some(&paths.workspace), target)
+                        .is_some_and(|reach| reach.iter().any(|path| paths.home_config(path)))
                 })
                 .then_some(SECRETS)
         }
@@ -119,7 +125,7 @@ pub(crate) fn reserved(
                 }
                 None => None,
             };
-            paths.script(input("command")?, dir, 0)
+            paths.script(input("command")?, &[dir], 0)
         }
         _ => None,
     }
@@ -131,119 +137,205 @@ struct Paths {
 }
 
 impl Paths {
-    fn script(&self, script: &str, dir: Option<PathBuf>, depth: usize) -> Option<&'static str> {
+    /// Why `script` must not run, checked from each of `dirs`, the places
+    /// it may start in.
+    fn script(&self, script: &str, dirs: &[Option<PathBuf>], depth: usize) -> Option<&'static str> {
         if depth > MAX_DEPTH {
             return Some(UNREADABLE);
         }
         for body in substitutions(script) {
-            if let Some(reason) = self.script(&body, dir.clone(), depth + 1) {
+            if let Some(reason) = self.script(&body, dirs, depth + 1) {
                 return Some(reason);
             }
         }
-        let mut dir = dir;
+        let commands = lex(script);
+        let mut places = Places::new(dirs);
         let mut downloading = false;
-        for simple in lex(script) {
+        for (index, simple) in commands.iter().enumerate() {
             if !simple.piped {
                 downloading = false;
             }
-            if self.writes_protected(dir.as_deref(), &simple.writes) {
-                return Some(CONFIGURATION);
-            }
+            places.join(simple.joined);
             let (words, xargs) = command(&simple.words);
-            let Some((program, args)) = words.split_first() else {
-                continue;
-            };
-            let program = program.rsplit('/').next().unwrap_or(program);
-            let operands = operands(args);
-            let reason = match program {
-                "cd" | "pushd" => {
-                    dir = match operands.first() {
-                        Some(target) => self.resolve(dir.as_deref(), target),
-                        None => self.home.clone(),
-                    };
-                    None
-                }
-                "sudo" | "su" | "doas" | "pkexec" | "runas" => Some(OTHER_USER),
-                "curl" | "wget" => {
-                    downloading = true;
-                    None
-                }
-                shell if SHELLS.contains(&shell) => {
-                    if simple.piped && downloading {
-                        Some(DOWNLOADED)
-                    } else {
-                        inline_script(args)
-                            .and_then(|inner| self.script(inner, dir.clone(), depth + 1))
-                    }
-                }
-                interpreter if INTERPRETERS.contains(&interpreter) => {
-                    (simple.piped && downloading).then_some(DOWNLOADED)
-                }
-                "eval" => self.script(&args.join(" "), dir.clone(), depth + 1),
-                "git" => git(args),
-                deleter if DELETERS.contains(&deleter) => {
-                    (xargs || self.removes(dir.as_deref(), &operands, true)).then_some(DELETION)
-                }
-                "mv" => match operands.split_last() {
-                    Some((_, sources)) if self.removes(dir.as_deref(), sources, true) => {
-                        Some(DELETION)
-                    }
-                    Some((target, _)) => self
-                        .writes_protected(dir.as_deref(), std::slice::from_ref(target))
-                        .then_some(CONFIGURATION),
-                    None => None,
-                },
-                "cp" | "install" | "ln" | "rsync" => match operands.split_last() {
-                    Some((target, _))
-                        if program == "rsync"
-                            && args.iter().any(|arg| arg.starts_with("--delete"))
-                            && self.removes(dir.as_deref(), std::slice::from_ref(target), true) =>
-                    {
-                        Some(DELETION)
-                    }
-                    Some((target, _)) => self
-                        .writes_protected(dir.as_deref(), std::slice::from_ref(target))
-                        .then_some(CONFIGURATION),
-                    None => None,
-                },
-                "find" => self.find(dir.as_deref(), args),
-                "tee" | "touch" | "mkdir" | "truncate" => self
-                    .writes_protected(dir.as_deref(), &operands)
-                    .then_some(CONFIGURATION),
-                "sed" | "perl" if args.iter().any(|arg| arg.starts_with("-i")) => self
-                    .writes_protected(dir.as_deref(), &operands)
-                    .then_some(CONFIGURATION),
-                "chmod" | "chown" | "chgrp" | "chflags" | "xattr" | "setfacl" | "chattr" => {
-                    let targets = operands.get(1..).unwrap_or_default();
-                    targets
-                        .iter()
-                        .any(|target| {
-                            self.resolve(dir.as_deref(), target)
-                                .is_none_or(|path| !path.starts_with(&self.workspace))
-                        })
-                        .then_some(CONFIGURATION)
-                }
-                "dd" => args
-                    .iter()
-                    .filter_map(|arg| arg.strip_prefix("of="))
-                    .any(|target| self.writes_protected(dir.as_deref(), &[target.to_owned()]))
-                    .then_some(CONFIGURATION),
-                "defaults" => operands
-                    .first()
-                    .is_some_and(|verb| {
-                        matches!(verb.as_str(), "write" | "delete" | "import" | "rename")
-                    })
-                    .then_some(CONFIGURATION),
-                tool if SYSTEM_TOOLS.contains(&tool) || tool.starts_with("mkfs") => {
-                    Some(CONFIGURATION)
-                }
-                _ => None,
-            };
+            let program = words
+                .first()
+                .map(|program| program.rsplit('/').next().unwrap_or(program));
+            let reason = self.simple(simple, words, xargs, &places.dirs, downloading, depth);
             if reason.is_some() {
                 return reason;
             }
+            match program {
+                Some("curl" | "wget") => downloading = true,
+                // `pushd -n` and `popd -n` change only the stack.
+                Some(program @ ("cd" | "pushd" | "popd"))
+                    if program == "cd" || !short_flag(&words[1..], 'n') =>
+                {
+                    // The move holds for the commands after it only when it
+                    // surely ran, in this shell: not after `||` or in a pipeline.
+                    let certain = matches!(simple.joined, Joined::Apart | Joined::And)
+                        && commands
+                            .get(index + 1)
+                            .is_none_or(|next| next.joined != Joined::Pipe);
+                    let operands = operands(&words[1..]);
+                    let targets = self.moves(program, &operands, &places);
+                    let pushes = program == "pushd"
+                        && operands
+                            .first()
+                            .is_some_and(|dir| !dir.starts_with(['+', '-']));
+                    places.change(program, pushes, targets, certain);
+                }
+                _ => {}
+            }
         }
         None
+    }
+
+    /// Why one simple command must not run from any of `dirs`, the places it
+    /// may run in. `cd` and its kind move the script's places in
+    /// [`Self::script`].
+    fn simple(
+        &self,
+        simple: &Simple,
+        words: &[String],
+        xargs: bool,
+        dirs: &[Option<PathBuf>],
+        downloading: bool,
+        depth: usize,
+    ) -> Option<&'static str> {
+        if dirs
+            .iter()
+            .any(|dir| self.writes_protected(dir.as_deref(), &simple.writes))
+        {
+            return Some(CONFIGURATION);
+        }
+        let (program, args) = words.split_first()?;
+        let program = program.rsplit('/').next().unwrap_or(program);
+        let operands = operands(args);
+        match program {
+            "sudo" | "su" | "doas" | "pkexec" | "runas" => Some(OTHER_USER),
+            // An inline script is read once from all the places, so a nested
+            // one does not multiply them.
+            shell if SHELLS.contains(&shell) => {
+                if simple.piped && downloading {
+                    Some(DOWNLOADED)
+                } else {
+                    inline_script(args).and_then(|inner| self.script(inner, dirs, depth + 1))
+                }
+            }
+            interpreter if INTERPRETERS.contains(&interpreter) && simple.piped && downloading => {
+                Some(DOWNLOADED)
+            }
+            "eval" => self.script(&args.join(" "), dirs, depth + 1),
+            "git" => git(args),
+            "defaults" => operands
+                .first()
+                .is_some_and(|verb| {
+                    matches!(verb.as_str(), "write" | "delete" | "import" | "rename")
+                })
+                .then_some(CONFIGURATION),
+            tool if SYSTEM_TOOLS.contains(&tool) || tool.starts_with("mkfs") => Some(CONFIGURATION),
+            _ => dirs
+                .iter()
+                .find_map(|dir| self.from(program, args, &operands, xargs, dir.as_deref())),
+        }
+    }
+
+    /// Why `program` must not run from `dir`, for the commands whose reach
+    /// depends on it: those that delete, move, copy or write files, or change
+    /// who may use them.
+    fn from(
+        &self,
+        program: &str,
+        args: &[String],
+        operands: &[String],
+        xargs: bool,
+        dir: Option<&Path>,
+    ) -> Option<&'static str> {
+        match program {
+            deleter if DELETERS.contains(&deleter) => {
+                (xargs || self.removes(dir, operands, true)).then_some(DELETION)
+            }
+            "mv" => match operands.split_last() {
+                Some((_, sources)) if self.removes(dir, sources, true) => Some(DELETION),
+                Some((target, _)) => self
+                    .writes_protected(dir, std::slice::from_ref(target))
+                    .then_some(CONFIGURATION),
+                None => None,
+            },
+            "cp" | "install" | "ln" | "rsync" => match operands.split_last() {
+                Some((target, _))
+                    if program == "rsync"
+                        && args.iter().any(|arg| arg.starts_with("--delete"))
+                        && self.removes(dir, std::slice::from_ref(target), true) =>
+                {
+                    Some(DELETION)
+                }
+                Some((target, _)) => self
+                    .writes_protected(dir, std::slice::from_ref(target))
+                    .then_some(CONFIGURATION),
+                None => None,
+            },
+            "find" => self.find(dir, args),
+            "tee" | "touch" | "mkdir" | "truncate" => self
+                .writes_protected(dir, operands)
+                .then_some(CONFIGURATION),
+            "sed" | "perl" if args.iter().any(|arg| arg.starts_with("-i")) => self
+                .writes_protected(dir, operands)
+                .then_some(CONFIGURATION),
+            "chmod" | "chown" | "chgrp" | "chflags" | "xattr" | "setfacl" | "chattr" => {
+                let targets = operands.get(1..).unwrap_or_default();
+                targets
+                    .iter()
+                    .any(|target| {
+                        self.reach(dir, target).is_none_or(|reach| {
+                            reach.iter().any(|path| !path.starts_with(&self.workspace))
+                        })
+                    })
+                    .then_some(CONFIGURATION)
+            }
+            "dd" => args
+                .iter()
+                .filter_map(|arg| arg.strip_prefix("of="))
+                .any(|target| self.writes_protected(dir, &[target.to_owned()]))
+                .then_some(CONFIGURATION),
+            _ => None,
+        }
+    }
+
+    /// Where `cd`, `pushd` or `popd` with `operands` may lead from `places`.
+    /// `cd` keeps the directory it was given, folding a `..` on the path as
+    /// written, and `cd -P` the one the kernel reaches, so both count. A
+    /// return to a place this script has not been is unknown.
+    fn moves(&self, program: &str, operands: &[String], places: &Places) -> Vec<Option<PathBuf>> {
+        let back = |known: bool| {
+            if known {
+                places.seen.clone()
+            } else {
+                vec![None]
+            }
+        };
+        let target = match (program, operands) {
+            ("popd", _) | ("pushd", []) => return back(places.pushed > 0),
+            ("pushd", [rotate, ..]) if rotate.starts_with(['+', '-']) => {
+                return back(places.pushed > 0);
+            }
+            ("cd", [previous]) if previous == "-" => return back(places.moved),
+            // zsh's `cd old new` puts `new` for `old` in the directory's path.
+            ("cd", [_, _, ..]) => return vec![None],
+            (_, []) => return vec![self.home.clone()],
+            (_, [target, ..]) => target,
+        };
+        let mut targets = Vec::new();
+        for dir in &places.dirs {
+            match self.written(dir.as_deref(), target) {
+                Some(path) => {
+                    add(&mut targets, Some(normalize(&path)));
+                    add(&mut targets, Some(physical(&path)));
+                }
+                None => add(&mut targets, None),
+            }
+        }
+        targets
     }
 
     /// `find` that deletes what it finds under a root outside the workspace.
@@ -269,10 +361,33 @@ impl Paths {
         self.removes(dir, &roots, false).then_some(DELETION)
     }
 
-    /// `word` as a path from `dir`; `None` when a variable, `~user` or an
-    /// unknown directory hides it.
+    /// `word` as a path from `dir` with symbolic links settled as the kernel
+    /// settles them; `None` when a variable, `~user` or an unknown directory
+    /// hides it.
     fn resolve(&self, dir: Option<&Path>, word: &str) -> Option<PathBuf> {
-        let path = if word == "~" || word.starts_with("~/") {
+        Some(physical(&self.written(dir, word)?))
+    }
+
+    /// The paths `word` may name from `dir` once the shell expands it: the
+    /// word itself and, for a pattern that may match `..` as `.*` does in
+    /// bash before 5.2 and in dash, the directory above too. `None` when a
+    /// variable, `~user` or an unknown directory hides it.
+    fn reach(&self, dir: Option<&Path>, word: &str) -> Option<Vec<PathBuf>> {
+        let path = self.written(dir, word)?;
+        let mut reach = vec![physical(&path)];
+        if path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(names_parent)
+        {
+            reach.push(physical(&path.with_file_name("..")));
+        }
+        Some(reach)
+    }
+
+    /// `word` as a path from `dir`, before any link is settled.
+    fn written(&self, dir: Option<&Path>, word: &str) -> Option<PathBuf> {
+        Some(if word == "~" || word.starts_with("~/") {
             self.home.as_ref()?.join(word[1..].trim_start_matches('/'))
         } else if let Some(rest) = word
             .strip_prefix("${HOME}")
@@ -288,8 +403,7 @@ impl Paths {
             PathBuf::from(word)
         } else {
             dir?.join(word)
-        };
-        Some(canonical(normalize(&path)))
+        })
     }
 
     /// Whether removing `operands` reaches outside the workspace or names a
@@ -297,13 +411,15 @@ impl Paths {
     /// itself or every entry of it counts too.
     fn removes(&self, dir: Option<&Path>, operands: &[String], whole: bool) -> bool {
         operands.iter().any(|operand| {
-            self.resolve(dir, operand).is_none_or(|path| {
-                let everything = path
-                    .file_name()
-                    .is_some_and(|name| name.to_string_lossy().contains(['*', '?']))
-                    && path.parent() == Some(self.workspace.as_path());
-                !path.starts_with(&self.workspace)
-                    || (whole && (path == self.workspace || everything))
+            self.reach(dir, operand).is_none_or(|reach| {
+                reach.iter().any(|path| {
+                    let everything = path
+                        .file_name()
+                        .is_some_and(|name| name.to_string_lossy().contains(['*', '?']))
+                        && path.parent() == Some(self.workspace.as_path());
+                    !path.starts_with(&self.workspace)
+                        || (whole && (*path == self.workspace || everything))
+                })
             })
         })
     }
@@ -312,8 +428,8 @@ impl Paths {
     /// workspace.
     fn writes_protected(&self, dir: Option<&Path>, targets: &[String]) -> bool {
         targets.iter().any(|target| {
-            self.resolve(dir, target)
-                .is_some_and(|path| self.protected(&path))
+            self.reach(dir, target)
+                .is_some_and(|reach| reach.iter().any(|path| self.protected(path)))
         })
     }
 
@@ -352,6 +468,164 @@ impl Paths {
     }
 }
 
+/// The directories a script's next command may run in, as far as its `cd`s
+/// show: where a `cd` may not run or may fail, the place before it stays
+/// possible too.
+struct Places {
+    dirs: Vec<Option<PathBuf>>,
+    /// The places before the `cd`s of the `&&` chain under way: its commands
+    /// run only where those went, but a command after `;`, `||` or a newline
+    /// may run here too.
+    before: Vec<Option<PathBuf>>,
+    /// Every place so far, where `cd -` and `popd` may return.
+    seen: Vec<Option<PathBuf>>,
+    /// Whether a `cd` has run, so `cd -` returns to a place of this script.
+    moved: bool,
+    /// `pushd`s not yet undone by a `popd`.
+    pushed: usize,
+}
+
+impl Places {
+    fn new(dirs: &[Option<PathBuf>]) -> Self {
+        let mut start = Vec::new();
+        for dir in dirs {
+            add(&mut start, dir.clone());
+        }
+        Self {
+            seen: start.clone(),
+            dirs: start,
+            before: Vec::new(),
+            moved: false,
+            pushed: 0,
+        }
+    }
+
+    /// The next command's link: the `&&` chain ends at any but `&&` and `|`.
+    fn join(&mut self, joined: Joined) {
+        if matches!(joined, Joined::Apart | Joined::Or) {
+            for dir in std::mem::take(&mut self.before) {
+                add(&mut self.dirs, dir);
+            }
+            self.bound();
+        }
+    }
+
+    /// A move to `targets`; one not `certain` to run adds them. `pushes`: a
+    /// `pushd` that puts a directory on the stack.
+    fn change(
+        &mut self,
+        program: &str,
+        pushes: bool,
+        targets: Vec<Option<PathBuf>>,
+        certain: bool,
+    ) {
+        self.moved = true;
+        if pushes {
+            self.pushed += 1;
+        } else if program == "popd" {
+            self.pushed = self.pushed.saturating_sub(1);
+        }
+        for target in &targets {
+            add(&mut self.seen, target.clone());
+        }
+        if certain {
+            for dir in std::mem::take(&mut self.dirs) {
+                add(&mut self.before, dir);
+            }
+        }
+        for target in targets {
+            add(&mut self.dirs, target);
+        }
+        self.bound();
+    }
+
+    /// Keeps each list within [`MAX_PLACES`]. A script whose every line may
+    /// stop inside the directory it entered doubles its places line by line,
+    /// mostly into directories that do not exist, where a `cd` fails: past
+    /// the bound those are dropped, and if too many remain the place is
+    /// unknown, as for a shell whose directory is not known.
+    fn bound(&mut self) {
+        for places in [&mut self.dirs, &mut self.before, &mut self.seen] {
+            if places.len() > MAX_PLACES {
+                places.retain(|place| place.as_ref().is_none_or(|path| path.is_dir()));
+            }
+            if places.len() > MAX_PLACES {
+                *places = vec![None];
+            }
+        }
+    }
+}
+
+fn add(places: &mut Vec<Option<PathBuf>>, place: Option<PathBuf>) {
+    if !places.contains(&place) {
+        places.push(place);
+    }
+}
+
+/// Whether the last component `pattern` of a word may name `..` when the
+/// shell expands it: bash before 5.2 and dash match `.*` and `.?` to it. A
+/// leading dot is matched only by a dot.
+pub(crate) fn names_parent(pattern: &str) -> bool {
+    pattern.starts_with('.') && pattern.contains(['*', '?', '[']) && glob_matches(pattern, "..")
+}
+
+/// Whether the shell pattern `pattern` matches `name`: `*`, `?` and bracket
+/// expressions, as filename expansion reads them.
+fn glob_matches(pattern: &str, name: &str) -> bool {
+    fn bracket(pattern: &[char], c: char) -> Option<(bool, usize)> {
+        let mut index = 1;
+        let negated = matches!(pattern.get(index), Some('!' | '^'));
+        if negated {
+            index += 1;
+        }
+        let mut matched = false;
+        let mut first = true;
+        while let Some(&start) = pattern.get(index) {
+            if start == ']' && !first {
+                return Some((matched != negated, index + 1));
+            }
+            first = false;
+            if pattern.get(index + 1) == Some(&'-')
+                && pattern.get(index + 2).is_some_and(|end| *end != ']')
+            {
+                let end = pattern[index + 2];
+                matched |= start <= c && c <= end;
+                index += 3;
+            } else {
+                matched |= start == c;
+                index += 1;
+            }
+        }
+        None
+    }
+    fn matches(pattern: &[char], name: &[char]) -> bool {
+        match pattern.first() {
+            None => name.is_empty(),
+            Some('*') => (0..=name.len()).any(|skip| matches(&pattern[1..], &name[skip..])),
+            Some('?') => !name.is_empty() && matches(&pattern[1..], &name[1..]),
+            Some('[') => match (
+                name.first(),
+                bracket(pattern, name.first().copied().unwrap_or('\0')),
+            ) {
+                (Some(_), Some((true, used))) => matches(&pattern[used..], &name[1..]),
+                (_, Some((false, _))) | (None, Some(_)) => false,
+                (_, None) => name.first() == Some(&'[') && matches(&pattern[1..], &name[1..]),
+            },
+            Some(c) => name.first() == Some(c) && matches(&pattern[1..], &name[1..]),
+        }
+    }
+    // A run of `*` matches as one does, so the recursion stays as deep as
+    // `name` is long however many a word holds.
+    let mut chars: Vec<char> = Vec::new();
+    for c in pattern.chars() {
+        if c != '*' || chars.last() != Some(&'*') {
+            chars.push(c);
+        }
+    }
+    let name: Vec<char> = name.chars().collect();
+    matches(&chars, &name)
+}
+
 /// `path` with the symbolic links of its longest existing prefix settled.
 pub(crate) fn canonical(path: PathBuf) -> PathBuf {
     let mut existing = path.as_path();
@@ -385,6 +659,45 @@ pub(crate) fn normalize(path: &Path) -> PathBuf {
     normal
 }
 
+/// `path` as the kernel resolves it: a symbolic link is settled where it
+/// stands, so a `..` after it leaves the link's target, not the link; a link
+/// whose target does not exist yet leads there, as a write through it would.
+/// A part that does not exist is kept as written.
+pub(crate) fn physical(path: &Path) -> PathBuf {
+    let mut links = MAX_LINKS;
+    settle(path, &mut links)
+}
+
+/// `path` settled with at most `links` more links followed, shared by every
+/// part of it: a link that leads back through itself would otherwise be
+/// followed again from each part.
+fn settle(path: &Path, links: &mut usize) -> PathBuf {
+    let mut real = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::ParentDir => {
+                real.pop();
+            }
+            Component::CurDir => {}
+            Component::Normal(name) => {
+                let next = real.join(name);
+                real = match std::fs::canonicalize(&next) {
+                    Ok(resolved) => resolved,
+                    Err(_) => match std::fs::read_link(&next) {
+                        Ok(target) if *links > 0 => {
+                            *links -= 1;
+                            settle(&real.join(target), links)
+                        }
+                        _ => next,
+                    },
+                };
+            }
+            other => real.push(other.as_os_str()),
+        }
+    }
+    real
+}
+
 /// One simple command of a script: its words, the targets of its output
 /// redirections, and whether the previous command pipes into it.
 #[derive(Default)]
@@ -392,6 +705,31 @@ struct Simple {
     words: Vec<String>,
     writes: Vec<String>,
     piped: bool,
+    joined: Joined,
+}
+
+/// How a simple command is joined to the one before it.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Joined {
+    /// The first command, or one after `;`, `&`, a newline or a parenthesis.
+    #[default]
+    Apart,
+    And,
+    Or,
+    Pipe,
+}
+
+impl Joined {
+    /// The link across separators in a row, as around a group's parenthesis:
+    /// the one that promises less about the command before.
+    fn weaker(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Apart, _) | (_, Self::Apart) => Self::Apart,
+            (Self::Or, _) | (_, Self::Or) => Self::Or,
+            (Self::Pipe, _) | (_, Self::Pipe) => Self::Pipe,
+            _ => Self::And,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -422,11 +760,12 @@ impl Lexer {
         }
     }
 
-    fn end_command(&mut self, piped: bool) {
+    fn end_command(&mut self, joined: Joined) {
         self.end_word();
         self.redirect = None;
         self.simple.push(Simple {
-            piped,
+            piped: joined == Joined::Pipe,
+            joined,
             ..Simple::default()
         });
     }
@@ -505,7 +844,7 @@ fn lex(script: &str) -> Vec<Simple> {
                     chars.next();
                 }
                 if chars.next_if_eq(&'(').is_some() {
-                    lexer.end_command(false);
+                    lexer.end_command(Joined::Apart);
                 } else if chars.next_if_eq(&'&').is_some() {
                     while chars.next_if(|c| c.is_ascii_digit() || *c == '-').is_some() {}
                 } else {
@@ -517,29 +856,44 @@ fn lex(script: &str) -> Vec<Simple> {
                     lexer.end_word();
                     while chars.next_if_eq(&'>').is_some() {}
                     lexer.redirect = Some(true);
+                } else if chars.next_if_eq(&'&').is_some() {
+                    lexer.end_command(Joined::And);
                 } else {
-                    chars.next_if_eq(&'&');
-                    lexer.end_command(false);
+                    lexer.end_command(Joined::Apart);
                 }
             }
             '|' => {
                 if chars.next_if_eq(&'|').is_some() {
-                    lexer.end_command(false);
+                    lexer.end_command(Joined::Or);
                 } else {
                     chars.next_if_eq(&'&');
-                    lexer.end_command(true);
+                    lexer.end_command(Joined::Pipe);
                 }
             }
-            ';' | '\n' | '\r' | '(' | ')' | '`' => lexer.end_command(false),
+            ';' | '\n' | '\r' | '(' | ')' | '`' => lexer.end_command(Joined::Apart),
             _ => lexer.push(c),
         }
     }
-    lexer.end_command(false);
-    lexer
-        .simple
-        .into_iter()
-        .filter(|simple| !simple.words.is_empty() || !simple.writes.is_empty())
-        .collect()
+    lexer.end_command(Joined::Apart);
+    // An empty command stands between separators, as `) &&` does: the
+    // command after them takes the weaker link, and is piped if any pipes.
+    let mut simple = Vec::new();
+    let mut between: Option<(Joined, bool)> = None;
+    for mut command in lexer.simple {
+        if command.words.is_empty() && command.writes.is_empty() {
+            between = Some(match between {
+                Some((joined, piped)) => (joined.weaker(command.joined), piped || command.piped),
+                None => (command.joined, command.piped),
+            });
+            continue;
+        }
+        if let Some((joined, piped)) = between.take() {
+            command.joined = command.joined.weaker(joined);
+            command.piped |= piped;
+        }
+        simple.push(command);
+    }
+    simple
 }
 
 /// The bodies of `$(…)` and backquote substitutions outside single quotes,
@@ -649,6 +1003,13 @@ fn assignment(word: &str) -> bool {
         name.starts_with(|c: char| c == '_' || c.is_ascii_alphabetic())
             && name.chars().all(|c| c == '_' || c.is_ascii_alphanumeric())
     })
+}
+
+/// Whether a short option before `--` holds `letter`.
+fn short_flag(args: &[String], letter: char) -> bool {
+    args.iter()
+        .take_while(|arg| *arg != "--")
+        .any(|arg| arg.starts_with('-') && !arg.starts_with("--") && arg[1..].contains(letter))
 }
 
 /// The arguments that are not options; every argument after `--` is one.

@@ -36,6 +36,7 @@ const NOTE_LINES: usize = 12;
 const INSTALL: &str = "更新并重启";
 const SKIP: &str = "跳过此版本";
 const LATER: &str = "稍后";
+const NOT_NOW: &str = "暂不更新";
 const OK: &str = "好";
 
 /// What started a check. A scheduled check offers only an update that was not
@@ -284,6 +285,13 @@ async fn install(app: AppHandle, desktop: Arc<Desktop>, update: Update) {
             return;
         }
     };
+    // Sessions may have started while it downloaded: as quitting does, the
+    // restart asks first while any runs.
+    let running = desktop.quit.running(&app, crate::quit::Stop::Quit);
+    if running > 0 && !restart_now(&app, running).await {
+        desktop.updating.store(false, Ordering::Release);
+        return;
+    }
     if let Some(main) = &main
         && let Ok(boot) = Url::parse(window::BOOT_URL)
     {
@@ -308,6 +316,36 @@ async fn install(app: AppHandle, desktop: Arc<Desktop>, update: Update) {
             }
         }
     }
+}
+
+/// Whether to restart into the downloaded update while `running` Sessions run.
+/// The download ends unprompted, so the question waits on the window without
+/// taking the focus, and its default button, which Return presses, keeps the
+/// sessions running.
+async fn restart_now(app: &AppHandle, running: u32) -> bool {
+    window::reveal(app);
+    let message = format!(
+        "新版本已下载并通过校验。有 {running} 个会话正在运行，现在重启会中断它们，重新打开后可以接着做。\n\n选“{NOT_NOW}”则保持当前版本，可以稍后从“Lacus > 检查更新…”再更新。"
+    );
+    let Some(dialog) = sheet(
+        app,
+        MessageDialogKind::Warning,
+        "要现在重启并更新吗？",
+        message,
+    ) else {
+        return false;
+    };
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    dialog
+        .buttons(MessageDialogButtons::OkCancelCustom(
+            NOT_NOW.into(),
+            INSTALL.into(),
+        ))
+        .show_with_result(move |answer| {
+            let _ = sender
+                .send(matches!(answer, MessageDialogResult::Custom(label) if label == INSTALL));
+        });
+    receiver.await.unwrap_or(false)
 }
 
 /// Downloads the release package. A connection that drops or stays idle for

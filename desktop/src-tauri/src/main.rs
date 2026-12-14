@@ -39,7 +39,8 @@ pub struct Desktop {
     /// Application icons as data URLs, by bundle path; `None` when one has none.
     icons: Mutex<HashMap<PathBuf, Option<String>>>,
     awake: awake::KeepAwake,
-    /// How many Sessions run, so quitting asks first.
+    /// How many Sessions run, so quitting and closing an SSH host's window
+    /// ask first.
     quit: quit::QuitGuard,
     menu_bar: menu_bar::MenuBar,
     quick: quick::QuickEntry,
@@ -132,6 +133,15 @@ fn main() {
         } if label == window::MAIN => {
             api.prevent_close();
             window::hide(app);
+        }
+        RunEvent::WindowEvent {
+            label,
+            event: WindowEvent::CloseRequested { api, .. },
+            ..
+        } if label.starts_with(ssh::PREFIX) => {
+            if quit::confirm_close(app, &label) {
+                api.prevent_close();
+            }
         }
         RunEvent::WindowEvent {
             label,

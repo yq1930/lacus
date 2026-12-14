@@ -20,6 +20,8 @@ export const useGitStore = defineStore("git", () => {
     try {
       const found = await connection.client.call("git.inspect", { paths: unknown }, readPlaces)
       places.value = { ...places.value, ...Object.fromEntries(found.map((place) => [place.path, place])) }
+    } catch {
+      // Best effort, as its callers do not wait for it: the paths stay unknown and are asked about again.
     } finally {
       for (const path of unknown) asking.delete(path)
     }
@@ -51,13 +53,13 @@ export const useGitStore = defineStore("git", () => {
   }
 
   async function createWorktree(cwd: string, branch: string): Promise<CreatedWorktree> {
-    const created = await connection.client.call("git.worktree.create", { cwd, branch }, readCreatedWorktree, 60_000)
+    const created = await connection.client.call("git.worktree.create", { cwd, branch }, readCreatedWorktree, 150_000)
     places.value = { ...places.value, [created.path]: { path: created.path, root: created.path, main: places.value[cwd]?.main ?? cwd, branch: created.branch } }
     return created
   }
 
   async function removeWorktree(path: string): Promise<void> {
-    await connection.client.call("git.worktree.remove", { path }, readAck, 60_000)
+    await connection.client.call("git.worktree.remove", { path }, readAck, 150_000)
     const { [path]: _, ...rest } = places.value
     places.value = rest
   }

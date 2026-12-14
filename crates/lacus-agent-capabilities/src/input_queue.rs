@@ -59,6 +59,9 @@ struct Entry {
     position: u64,
     /// This queue decided to write its `input/applied`.
     released: bool,
+    /// The input's blocks, which an edit or a steer of its words keeps: a
+    /// plugin's block, such as a loop's, is not the user's to drop.
+    blocks: Vec<InputBlock>,
 }
 /// What InputQueue derives from the events it consumes.
 #[derive(Default)]
@@ -87,6 +90,7 @@ impl QueueState {
                     user: data.user.is_some(),
                     position: event.sequence,
                     released: false,
+                    blocks: data.blocks.clone(),
                 });
                 let held_queue = self.entries.iter().any(|entry| {
                     !entry.released && entry.mode == InputMode::Queue && entry.id != event.id
@@ -137,7 +141,7 @@ impl QueueState {
                 }
             }
             EventKind::Extension(data) if data.key() == EDIT_KEY => {
-                let edit: Edit = serde_json::from_value(data.data().clone())
+                let mut edit: Edit = serde_json::from_value(data.data().clone())
                     .map_err(|error| AgentError::fault("InputQueue", error.to_string()))?;
                 match self.entries.iter_mut().find(|entry| {
                     entry.id == edit.input_id
@@ -147,6 +151,9 @@ impl QueueState {
                 }) {
                     Some(entry) => {
                         entry.id.clone_from(&edit.replacement_id);
+                        if edit.replacement.blocks.is_empty() {
+                            edit.replacement.blocks.clone_from(&entry.blocks);
+                        }
                         vec![Decision::Replace(edit, entry.position)]
                     }
                     None => Vec::new(),
@@ -290,12 +297,26 @@ impl InputQueue {
         command
             .validate_external()
             .map_err(|reason| AgentError::InvalidInput(reason.into()))?;
+        let held_blocks = steer.is_some().then(|| {
+            self.state
+                .lock()
+                .unwrap()
+                .entries
+                .iter()
+                .find(|entry| entry.id == command.input_id && !entry.released)
+                .map(|entry| entry.blocks.clone())
+                .unwrap_or_default()
+        });
         let mut drafts = vec![EventKind::InputWithdraw(command).into()];
-        if let Some(input) = steer {
+        if let Some(mut input) = steer {
             if input.mode != Some(InputMode::Steer) {
                 return Err(AgentError::InvalidInput(
                     "a replacement input must be Steer".into(),
                 ));
+            }
+            // The words go on as Steer with the blocks the held input had.
+            if input.blocks.is_empty() {
+                input.blocks = held_blocks.unwrap_or_default();
             }
             input
                 .validate()

@@ -28,6 +28,11 @@ const STDERR_TAIL_BYTES: usize = 2 * 1024;
 const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(60);
 const CANCEL_GRACE: Duration = Duration::from_secs(2);
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
+/// A message fits the pipe at once while the server reads its input; one
+/// that still waits this long means the server stopped reading, and a
+/// write that waited on would hold the input, and every later query and
+/// the shutdown, forever.
+const WRITE_LIMIT: Duration = Duration::from_secs(10);
 
 /// What a server process runs with; a call whose launch differs replaces it.
 #[derive(Clone, Debug, PartialEq)]
@@ -434,19 +439,28 @@ impl Server {
         let Some(pipe) = stdin.as_mut() else {
             return Err(self.fault());
         };
-        let written = async {
+        let written = timeout(WRITE_LIMIT, async {
             pipe.write_all(format!("Content-Length: {}\r\n\r\n", body.len()).as_bytes())
                 .await?;
             pipe.write_all(&body).await?;
             pipe.flush().await
-        }
+        })
         .await;
-        drop(stdin);
-        if let Err(error) = written {
-            self.stop(&format!("stopped reading its input ({error})"));
-            return Err(self.fault());
+        match written {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(error)) => {
+                drop(stdin);
+                self.stop(&format!("stopped reading its input ({error})"));
+                Err(self.fault())
+            }
+            Err(_) => {
+                // A half-written message leaves the stream unusable.
+                stdin.take();
+                drop(stdin);
+                self.stop("stopped reading its input");
+                Err(self.fault())
+            }
         }
-        Ok(())
     }
 
     fn receive(self: Arc<Self>, message: Value) {

@@ -142,10 +142,16 @@ fn about(app: &AppHandle) -> AboutMetadata<'static> {
 }
 
 pub fn handle(app: &AppHandle, event: MenuEvent) {
-    let main = || app.get_webview_window(window::MAIN);
+    // The window in front, as for any app's View menu; else the main one.
+    let front = || {
+        app.webview_windows()
+            .into_values()
+            .find(|window| window.is_focused().unwrap_or(false))
+            .or_else(|| app.get_webview_window(window::MAIN))
+    };
     match event.id().as_ref() {
         RELOAD => {
-            if let Some(window) = main() {
+            if let Some(window) = front() {
                 let _ = window.reload();
             }
         }
@@ -155,7 +161,7 @@ pub fn handle(app: &AppHandle, event: MenuEvent) {
         ZOOM_OUT => window::zoom(app, Zoom::Out),
         ZOOM_RESET => window::zoom(app, Zoom::Reset),
         DEVTOOLS => {
-            if let Some(window) = main() {
+            if let Some(window) = front() {
                 if window.is_devtools_open() {
                     window.close_devtools();
                 } else {

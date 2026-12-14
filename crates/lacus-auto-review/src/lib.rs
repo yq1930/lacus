@@ -52,7 +52,9 @@ const BLOCKS_IN_ALL: u32 = 20;
 /// A review that takes longer gives no answer, and the ask stands.
 const TIMEOUT: Duration = Duration::from_secs(30);
 const REQUEST_CHARS: usize = 4000;
-const CALL_CHARS: usize = 8000;
+/// A call whose input is longer is not reviewed: a cut call could hide its
+/// end from the review, so the user is asked instead.
+const CALL_CHARS: usize = 24_000;
 const REASON_CHARS: usize = 300;
 const CONTEXT_PAGE: u64 = 200;
 const RECORD_PAGE: u64 = 500;
@@ -60,6 +62,8 @@ const RECORD_PAGE: u64 = 500;
 /// reading inside the workspace.
 const READ_ONLY: &str = "read-only";
 const READ_ONLY_REASON: &str = "It only reads files in the workspace";
+/// The ask for a call too long for the review to read in full.
+const TOO_LONG: &str = "Auto mode: the call is too long to review";
 /// The key of the block that tells a branch's model whether auto mode is on.
 const MODE_KEY: &str = "auto:mode";
 /// What the main model reads while its branch is in auto mode, and when it
@@ -463,6 +467,13 @@ impl ReviewAsk for Reviewer {
             let Some(auxiliary) = self.ctx.get_at(&self.auxiliary) else {
                 return Ok(AskReview::None);
             };
+            if serde_json::to_string(&request.call.input)
+                .map_or(true, |call| call.chars().count() > CALL_CHARS)
+            {
+                return Ok(AskReview::Ask {
+                    reason: TOO_LONG.into(),
+                });
+            }
             let (user_request, adopted) = self.context().await;
             let configured = match self.ctx.get_at(&self.settings) {
                 Some(settings) => auxiliary_model_settings::configured(&settings, &cancel).await,
@@ -687,7 +698,7 @@ fn prompt(
         escape(user_request.unwrap_or("")),
         escape(&request.call.name),
         escape(request.risk.as_deref().unwrap_or("unclassified")),
-        escape(&truncate(&call, CALL_CHARS)),
+        escape(&call),
         escape(&request.reason),
     )
 }

@@ -21,7 +21,7 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use tokio::sync::Notify;
+use tokio::sync::{Mutex as AsyncMutex, Notify, OwnedMutexGuard};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 /// The facts the fold reads.
@@ -53,10 +53,20 @@ fn now_ms() -> u64 {
 }
 
 /// The loop of one branch as the Session part needs it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Current {
     /// The interval in seconds; `None` when the model paces the loop.
     pub every: Option<u64>,
+    /// The latest run's input while no turn has taken it.
+    pub queued: Option<Queued>,
+}
+
+/// A run written that no turn has taken yet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Queued {
+    pub input_id: String,
+    /// Whether it is the set itself, the loop's first run.
+    pub set: bool,
 }
 
 /// A branch's loop, for `schedule_wakeup` and the `session.repeat.*`
@@ -68,11 +78,36 @@ pub struct RepeatLoop {
 impl lacus_agent_runtime::PublicService for RepeatLoop {}
 
 impl RepeatLoop {
+    /// Holds the part's decisions while the user's stop is written: until
+    /// the guard drops, the part writes no run and no end of its own, and a
+    /// write it has under way finishes first. Without it, a run withdrawn
+    /// for the stop would let the part decide from the queue's deletion
+    /// before the stop lands.
+    pub async fn hold(&self) -> OwnedMutexGuard<()> {
+        self.owner.gate.clone().lock_owned().await
+    }
+
+    /// Makes the part wait for the fact at `sequence`, written for this loop
+    /// by someone else, before it decides again, as it waits for its own.
+    pub fn wrote(&self, sequence: u64) {
+        let mut state = self.owner.state.lock().unwrap();
+        if sequence > state.seen {
+            let sequence = state
+                .awaiting
+                .map_or(sequence, |(awaited, _)| awaited.max(sequence));
+            state.awaiting = Some((sequence, Instant::now() + WRITE_SETTLES));
+        }
+    }
+
     /// The loop in force on this branch, once its facts are read.
     pub fn current(&self) -> Option<Current> {
         let state = self.owner.state.lock().unwrap();
         state.fold.looped.as_ref().map(|looped| Current {
             every: looped.every,
+            queued: (looped.run == crate::fold::RunState::Queued).then(|| Queued {
+                input_id: looped.last_run_id.clone(),
+                set: looped.runs == 1,
+            }),
         })
     }
 }
@@ -129,6 +164,7 @@ impl DynPlugin for RepeatBranch {
                 stop: CancellationToken::new(),
                 tasks: TaskTracker::new(),
                 changed: Notify::new(),
+                gate: Arc::new(AsyncMutex::new(())),
                 state: Mutex::new(State::default()),
             });
             let cleanup = owner.clone();
@@ -195,6 +231,8 @@ struct Owner {
     tasks: TaskTracker,
     /// Wakes the run loop when the fold changes.
     changed: Notify,
+    /// Held while the part decides and writes, and by [`RepeatLoop::hold`].
+    gate: Arc<AsyncMutex<()>>,
     state: Mutex<State>,
 }
 
@@ -259,6 +297,10 @@ impl Owner {
             if self.stop.is_cancelled() {
                 return;
             }
+            let gate = tokio::select! {
+                _ = self.stop.cancelled() => return,
+                gate = self.gate.lock() => gate,
+            };
             let decision = {
                 let mut state = self.state.lock().unwrap();
                 match (state.fold.looped.is_some(), state.hold.is_some()) {
@@ -278,15 +320,13 @@ impl Owner {
                     state.fold.decide(now_ms())
                 }
             };
-            match decision {
+            let input = match decision {
                 Decision::Run { prompt, run, every } => {
-                    self.write(text::run(&self.branch_id, &prompt, run, every))
-                        .await;
+                    text::run(&self.branch_id, &prompt, run, every)
                 }
-                Decision::End(end) => {
-                    self.write(text::clear(&self.branch_id, end, "")).await;
-                }
+                Decision::End(end) => text::clear(&self.branch_id, end, ""),
                 Decision::Wait(until) => {
+                    drop(gate);
                     let pause = until.map_or(LOOK_AGAIN, |until| {
                         Duration::from_millis(until.saturating_sub(now_ms()).max(1)).min(LOOK_AGAIN)
                     });
@@ -295,26 +335,34 @@ impl Owner {
                         _ = &mut notified => {}
                         _ = tokio::time::sleep(pause) => {}
                     }
+                    continue;
+                }
+            };
+            let written = self.write(input).await;
+            drop(gate);
+            if !written {
+                tokio::select! {
+                    _ = self.stop.cancelled() => return,
+                    _ = tokio::time::sleep(RETRY) => {}
                 }
             }
         }
     }
 
-    /// Writes one input and waits to decide again until it comes back.
-    async fn write(&self, input: InputMessageData) {
+    /// Writes one input and waits to decide again until it comes back;
+    /// `false` when the write failed.
+    async fn write(&self, input: InputMessageData) -> bool {
         match self.tree.input(self.branch_id.clone(), input).await {
             Ok(event) => {
                 let mut state = self.state.lock().unwrap();
                 if event.sequence > state.seen {
                     state.awaiting = Some((event.sequence, Instant::now() + WRITE_SETTLES));
                 }
+                true
             }
             Err(error) => {
                 tracing::warn!(branch = %self.branch_id, %error, "Repeat write failed");
-                tokio::select! {
-                    _ = self.stop.cancelled() => {}
-                    _ = tokio::time::sleep(RETRY) => {}
-                }
+                false
             }
         }
     }

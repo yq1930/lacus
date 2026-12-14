@@ -843,7 +843,7 @@
           {
             "service": "lacus_app_server::connection::ConnectionHub",
             "scope": null,
-            "provider": 52,
+            "provider": 53,
             "generation": 1
           },
           {
@@ -862,7 +862,7 @@
         "reads": [
           {
             "service": "lacus_app_server::connection::ConnectionHub",
-            "provider": 52,
+            "provider": 53,
             "declared": true,
             "external": true
           },
@@ -916,19 +916,19 @@
           {
             "service": "lacus_app_server::agents::AgentIndex",
             "scope": null,
-            "provider": 48,
+            "provider": 49,
             "generation": 1
           },
           {
             "service": "lacus_app_server::collaboration::Collaboration",
             "scope": null,
-            "provider": 49,
+            "provider": 50,
             "generation": 1
           },
           {
             "service": "lacus_app_server::connection::ConnectionHub",
             "scope": null,
-            "provider": 52,
+            "provider": 53,
             "generation": 1
           },
           {
@@ -953,13 +953,13 @@
         "reads": [
           {
             "service": "lacus_app_server::agents::AgentIndex",
-            "provider": 48,
+            "provider": 49,
             "declared": true,
             "external": true
           },
           {
             "service": "lacus_app_server::connection::ConnectionHub",
-            "provider": 52,
+            "provider": 53,
             "declared": true,
             "external": true
           },
@@ -985,87 +985,6 @@
       },
       {
         "id": 53,
-        "parent": 2,
-        "name": "ShowPane",
-        "state": "Active",
-        "generation": 1,
-        "injects": [
-          {
-            "service": "lacus_agent_capabilities::environment_clients::SessionClientsHost",
-            "scope": null,
-            "status": "Ready"
-          },
-          {
-            "service": "lacus_agent_capabilities::host_platform::HostPlatform",
-            "scope": null,
-            "status": "Ready"
-          },
-          {
-            "service": "lacus_agent_runtime::parts::PartRegistry",
-            "scope": null,
-            "status": "Ready"
-          },
-          {
-            "service": "lacus_app_server::terminals::TerminalNames",
-            "scope": null,
-            "status": "Ready"
-          }
-        ],
-        "resolved": [
-          {
-            "service": "lacus_agent_capabilities::environment_clients::SessionClientsHost",
-            "scope": null,
-            "provider": 52,
-            "generation": 1
-          },
-          {
-            "service": "lacus_agent_capabilities::host_platform::HostPlatform",
-            "scope": null,
-            "provider": 29,
-            "generation": 1
-          },
-          {
-            "service": "lacus_agent_runtime::parts::PartRegistry",
-            "scope": null,
-            "provider": 56,
-            "generation": 1
-          },
-          {
-            "service": "lacus_app_server::terminals::TerminalNames",
-            "scope": null,
-            "provider": 31,
-            "generation": 1
-          }
-        ],
-        "reads": [
-          {
-            "service": "lacus_agent_capabilities::environment_clients::SessionClientsHost",
-            "provider": 52,
-            "declared": true,
-            "external": true
-          },
-          {
-            "service": "lacus_agent_capabilities::host_platform::HostPlatform",
-            "provider": 29,
-            "declared": true,
-            "external": true
-          },
-          {
-            "service": "lacus_agent_runtime::parts::PartRegistry",
-            "provider": 56,
-            "declared": true,
-            "external": true
-          },
-          {
-            "service": "lacus_app_server::terminals::TerminalNames",
-            "provider": 31,
-            "declared": true,
-            "external": true
-          }
-        ]
-      },
-      {
-        "id": 52,
         "parent": 2,
         "name": "Connection",
         "state": "Active",
@@ -1103,7 +1022,7 @@
           {
             "service": "lacus_app_server::ui_host::UiHost",
             "scope": null,
-            "provider": 51,
+            "provider": 52,
             "generation": 1
           }
         ],
@@ -1122,14 +1041,14 @@
           },
           {
             "service": "lacus_app_server::ui_host::UiHost",
-            "provider": 51,
+            "provider": 52,
             "declared": true,
             "external": true
           }
         ]
       },
       {
-        "id": 51,
+        "id": 52,
         "parent": 2,
         "name": "UiHost",
         "state": "Active",
@@ -1139,7 +1058,7 @@
         "reads": []
       },
       {
-        "id": 50,
+        "id": 51,
         "parent": 2,
         "name": "SessionHistory",
         "state": "Active",
@@ -1166,7 +1085,7 @@
           {
             "service": "lacus_app_server::agents::AgentIndex",
             "scope": null,
-            "provider": 48,
+            "provider": 49,
             "generation": 1
           }
         ],
@@ -1179,14 +1098,14 @@
           },
           {
             "service": "lacus_app_server::agents::AgentIndex",
-            "provider": 48,
+            "provider": 49,
             "declared": true,
             "external": true
           }
         ]
       },
       {
-        "id": 49,
+        "id": 50,
         "parent": 2,
         "name": "Collaboration",
         "state": "Active",
@@ -1223,13 +1142,13 @@
           {
             "service": "lacus_app_server::agents::AgentIndex",
             "scope": null,
-            "provider": 48,
+            "provider": 49,
             "generation": 1
           },
           {
             "service": "lacus_app_server::collaboration::CollaborationDirectory",
             "scope": null,
-            "provider": 47,
+            "provider": 48,
             "generation": 1
           },
           {
@@ -1248,13 +1167,13 @@
           },
           {
             "service": "lacus_app_server::agents::AgentIndex",
-            "provider": 48,
+            "provider": 49,
             "declared": true,
             "external": true
           },
           {
             "service": "lacus_app_server::collaboration::CollaborationDirectory",
-            "provider": 47,
+            "provider": 48,
             "declared": true,
             "external": true
           },
@@ -1267,7 +1186,7 @@
         ]
       },
       {
-        "id": 48,
+        "id": 49,
         "parent": 2,
         "name": "Agents",
         "state": "Active",
@@ -1314,7 +1233,7 @@
           {
             "service": "lacus_app_server::agents::AgentDirectory",
             "scope": null,
-            "provider": 46,
+            "provider": 47,
             "generation": 1
           },
           {
@@ -1351,7 +1270,7 @@
           },
           {
             "service": "lacus_app_server::agents::AgentDirectory",
-            "provider": 46,
+            "provider": 47,
             "declared": true,
             "external": true
           },
@@ -1382,7 +1301,7 @@
         ]
       },
       {
-        "id": 47,
+        "id": 48,
         "parent": 2,
         "name": "CollaborationDirectory",
         "state": "Active",
@@ -1392,7 +1311,7 @@
         "reads": []
       },
       {
-        "id": 46,
+        "id": 47,
         "parent": 2,
         "name": "AgentDirectory",
         "state": "Active",
@@ -1402,7 +1321,7 @@
         "reads": []
       },
       {
-        "id": 45,
+        "id": 46,
         "parent": 2,
         "name": "PluginManager",
         "state": "Active",
@@ -1466,7 +1385,7 @@
         ]
       },
       {
-        "id": 44,
+        "id": 45,
         "parent": 2,
         "name": "memory",
         "state": "Active",
@@ -1530,7 +1449,7 @@
         ]
       },
       {
-        "id": 43,
+        "id": 44,
         "parent": 2,
         "name": "Environments",
         "state": "Active",
@@ -1577,7 +1496,7 @@
         ]
       },
       {
-        "id": 42,
+        "id": 43,
         "parent": 2,
         "name": "CollaborationModelPolicy",
         "state": "Active",
@@ -1624,7 +1543,7 @@
         ]
       },
       {
-        "id": 41,
+        "id": 42,
         "parent": 2,
         "name": "HooksSettings",
         "state": "Active",
@@ -1688,7 +1607,7 @@
         ]
       },
       {
-        "id": 40,
+        "id": 41,
         "parent": 2,
         "name": "PermissionRules",
         "state": "Active",
@@ -1735,7 +1654,7 @@
         ]
       },
       {
-        "id": 39,
+        "id": 40,
         "parent": 2,
         "name": "SkillsCatalog",
         "state": "Active",
@@ -1816,7 +1735,7 @@
         ]
       },
       {
-        "id": 38,
+        "id": 39,
         "parent": 2,
         "name": "ExecutionBackend",
         "state": "Active",
@@ -1863,7 +1782,7 @@
         ]
       },
       {
-        "id": 37,
+        "id": 38,
         "parent": 2,
         "name": "StorageUsage",
         "state": "Active",
@@ -1910,7 +1829,7 @@
         ]
       },
       {
-        "id": 36,
+        "id": 37,
         "parent": 2,
         "name": "Scratch",
         "state": "Active",
@@ -1940,7 +1859,7 @@
         ]
       },
       {
-        "id": 35,
+        "id": 36,
         "parent": 2,
         "name": "GitWorkspace",
         "state": "Active",
@@ -1987,7 +1906,7 @@
         ]
       },
       {
-        "id": 34,
+        "id": 35,
         "parent": 2,
         "name": "output-style",
         "state": "Active",
@@ -2034,7 +1953,7 @@
         ]
       },
       {
-        "id": 33,
+        "id": 34,
         "parent": 2,
         "name": "reply-language",
         "state": "Active",
@@ -2081,7 +2000,7 @@
         ]
       },
       {
-        "id": 32,
+        "id": 33,
         "parent": 2,
         "name": "widgets",
         "state": "Active",
@@ -2105,6 +2024,87 @@
           {
             "service": "lacus_agent_runtime::parts::PartRegistry",
             "provider": 56,
+            "declared": true,
+            "external": true
+          }
+        ]
+      },
+      {
+        "id": 32,
+        "parent": 2,
+        "name": "ShowPane",
+        "state": "Active",
+        "generation": 1,
+        "injects": [
+          {
+            "service": "lacus_agent_capabilities::environment_clients::SessionClientsHost",
+            "scope": null,
+            "status": "Ready"
+          },
+          {
+            "service": "lacus_agent_capabilities::host_platform::HostPlatform",
+            "scope": null,
+            "status": "Ready"
+          },
+          {
+            "service": "lacus_agent_runtime::parts::PartRegistry",
+            "scope": null,
+            "status": "Ready"
+          },
+          {
+            "service": "lacus_app_server::terminals::TerminalNames",
+            "scope": null,
+            "status": "Ready"
+          }
+        ],
+        "resolved": [
+          {
+            "service": "lacus_agent_capabilities::environment_clients::SessionClientsHost",
+            "scope": null,
+            "provider": 53,
+            "generation": 1
+          },
+          {
+            "service": "lacus_agent_capabilities::host_platform::HostPlatform",
+            "scope": null,
+            "provider": 29,
+            "generation": 1
+          },
+          {
+            "service": "lacus_agent_runtime::parts::PartRegistry",
+            "scope": null,
+            "provider": 56,
+            "generation": 1
+          },
+          {
+            "service": "lacus_app_server::terminals::TerminalNames",
+            "scope": null,
+            "provider": 31,
+            "generation": 1
+          }
+        ],
+        "reads": [
+          {
+            "service": "lacus_agent_capabilities::environment_clients::SessionClientsHost",
+            "provider": 53,
+            "declared": true,
+            "external": true
+          },
+          {
+            "service": "lacus_agent_capabilities::host_platform::HostPlatform",
+            "provider": 29,
+            "declared": true,
+            "external": true
+          },
+          {
+            "service": "lacus_agent_runtime::parts::PartRegistry",
+            "provider": 56,
+            "declared": true,
+            "external": true
+          },
+          {
+            "service": "lacus_app_server::terminals::TerminalNames",
+            "provider": 31,
             "declared": true,
             "external": true
           }
@@ -2663,7 +2663,7 @@
           {
             "service": "dyn rutis_bridge::session::services::HostDispatch#sessions",
             "scope": null,
-            "provider": 46,
+            "provider": 47,
             "generation": 1
           },
           {
@@ -2688,7 +2688,7 @@
         "reads": [
           {
             "service": "dyn rutis_bridge::session::services::HostDispatch#sessions",
-            "provider": 46,
+            "provider": 47,
             "declared": true,
             "external": true
           },
@@ -3098,7 +3098,7 @@
           {
             "service": "lacus_app_server::agents::AgentIndex",
             "scope": null,
-            "provider": 48,
+            "provider": 49,
             "generation": 1
           },
           {
@@ -3141,7 +3141,7 @@
           },
           {
             "service": "lacus_app_server::agents::AgentIndex",
-            "provider": 48,
+            "provider": 49,
             "declared": true,
             "external": true
           },
@@ -3490,13 +3490,13 @@
       },
       {
         "service": "dyn rutis_bridge::session::services::HostDispatch#sessionPermissions",
-        "provider": 46,
+        "provider": 47,
         "generation": 1,
         "removing": false
       },
       {
         "service": "dyn rutis_bridge::session::services::HostDispatch#sessions",
-        "provider": 46,
+        "provider": 47,
         "generation": 1,
         "removing": false
       },
@@ -3514,7 +3514,7 @@
       },
       {
         "service": "lacus_agent_capabilities::environment_clients::SessionClientsHost",
-        "provider": 52,
+        "provider": 53,
         "generation": 1,
         "removing": false
       },
@@ -3592,7 +3592,7 @@
       },
       {
         "service": "lacus_agent_capabilities::skills::catalog::SkillsCatalog",
-        "provider": 39,
+        "provider": 40,
         "generation": 1,
         "removing": false
       },
@@ -3604,19 +3604,19 @@
       },
       {
         "service": "lacus_app_server::agents::AgentDirectory",
-        "provider": 46,
+        "provider": 47,
         "generation": 1,
         "removing": false
       },
       {
         "service": "lacus_app_server::agents::AgentIndex",
-        "provider": 48,
+        "provider": 49,
         "generation": 1,
         "removing": false
       },
       {
         "service": "lacus_app_server::agents::sessions::SessionPermissions",
-        "provider": 46,
+        "provider": 47,
         "generation": 1,
         "removing": false
       },
@@ -3628,19 +3628,19 @@
       },
       {
         "service": "lacus_app_server::collaboration::Collaboration",
-        "provider": 49,
+        "provider": 50,
         "generation": 1,
         "removing": false
       },
       {
         "service": "lacus_app_server::collaboration::CollaborationDirectory",
-        "provider": 47,
+        "provider": 48,
         "generation": 1,
         "removing": false
       },
       {
         "service": "lacus_app_server::connection::ConnectionHub",
-        "provider": 52,
+        "provider": 53,
         "generation": 1,
         "removing": false
       },
@@ -3658,7 +3658,7 @@
       },
       {
         "service": "lacus_app_server::hooks_settings::HooksService",
-        "provider": 41,
+        "provider": 42,
         "generation": 1,
         "removing": false
       },
@@ -3742,7 +3742,7 @@
       },
       {
         "service": "lacus_app_server::ui_host::UiHost",
-        "provider": 51,
+        "provider": 52,
         "generation": 1,
         "removing": false
       },

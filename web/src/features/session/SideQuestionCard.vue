@@ -13,8 +13,16 @@ const emit = defineEmits<{ close: [] }>()
 const { t } = useI18n()
 
 // Capture phase: the composer's own Escape stops the run, and this one only dismisses.
+// An open menu, and a field with an Escape of its own (editing a sent or queued
+// message, the find bar, the composer's mention or command list), take it first.
 function onKeydown(event: KeyboardEvent): void {
-  if (event.key !== "Escape" || event.isComposing || document.querySelector("dialog[open]") !== null) return
+  if (event.key !== "Escape" || event.isComposing || event.keyCode === 229 || document.querySelector("dialog[open]") !== null) return
+  if (document.querySelector("details.session-menu[open], details.composer-popover[open]") !== null) return
+  const target = event.target
+  if (target instanceof HTMLElement && (target.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName))) {
+    const restingComposer = target.classList.contains("composer-input") && target.getAttribute("aria-expanded") !== "true"
+    if (!restingComposer) return
+  }
   event.preventDefault()
   event.stopPropagation()
   emit("close")

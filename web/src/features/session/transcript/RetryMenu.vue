@@ -133,7 +133,7 @@ function onKey(event: KeyboardEvent): void {
 /** Enter in the search field retries with the first model it leaves, unless an input method is composing. */
 function pickFirst(event: KeyboardEvent): void {
   const first = shown.value[0]
-  if (event.isComposing || first === undefined) return
+  if (event.isComposing || event.keyCode === 229 || first === undefined) return
   event.preventDefault()
   void run(first)
 }

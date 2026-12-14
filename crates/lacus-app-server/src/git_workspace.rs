@@ -33,6 +33,10 @@ const WORKTREE_CREATE: &str = "git.worktree.create";
 const WORKTREE_REMOVE: &str = "git.worktree.remove";
 pub(crate) const GIT_TIMEOUT: Duration = Duration::from_secs(10);
 const GH_TIMEOUT: Duration = Duration::from_secs(20);
+/// Adding a worktree checks out every file and removing one deletes them,
+/// ignored builds included, which takes far longer than a query in a large
+/// repository; a git killed half-way leaves a half-written worktree behind.
+const WORKTREE_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_PATHS: usize = 200;
 
 #[derive(Deserialize)]
@@ -296,6 +300,16 @@ impl GitWorkspace {
             let branch = branch(Path::new(&request.cwd)).await;
             return reply(instance.pull_request(&project, branch.as_deref()).await);
         }
+        // gh runs in the folder: a folder deleted since, such as a removed
+        // worktree's, would otherwise fail its start as a missing gh.
+        if !Path::new(&request.cwd).is_dir() {
+            return reply(json!({
+                "available": false,
+                "provider": "github",
+                "reason": "folder_missing",
+                "message": "The folder no longer exists",
+            }));
+        }
         let mut command = Command::new("gh");
         command
             .current_dir(&request.cwd)
@@ -416,7 +430,7 @@ impl GitWorkspace {
         command
             .args(["worktree", "add", "-b", branch, "--"])
             .arg(&path);
-        run(command, GIT_TIMEOUT).await.map_err(git_failed)?;
+        run(command, WORKTREE_TIMEOUT).await.map_err(git_failed)?;
         let path = std::fs::canonicalize(&path).unwrap_or(path);
         reply(json!({ "path": path, "branch": branch }))
     }
@@ -437,7 +451,7 @@ impl GitWorkspace {
         }
         let mut command = git(Path::new(&main));
         command.args(["worktree", "remove", "--"]).arg(&root);
-        run(command, GIT_TIMEOUT).await.map_err(git_failed)?;
+        run(command, WORKTREE_TIMEOUT).await.map_err(git_failed)?;
         if let Some(group) = Path::new(&root).parent() {
             let _ = std::fs::remove_dir(group);
         }

@@ -45,6 +45,9 @@ pub type Today = Arc<dyn Fn() -> String + Send + Sync>;
 /// zone changes; polling the files avoids watchers tied to branch lifetimes.
 const DATE_CHECK: Duration = Duration::from_secs(60);
 
+/// The feature [`install`] adds, which provides the prompt registry.
+pub const FEATURE: &str = "PromptSources";
+
 /// Registers PromptSources with the process-local clock.
 pub fn install(builder: &mut AgentBuilder) {
     install_with_clock(builder, Arc::new(local_today), DATE_CHECK);
@@ -54,7 +57,7 @@ pub fn install(builder: &mut AgentBuilder) {
 /// `every`.
 pub fn install_with_clock(builder: &mut AgentBuilder, today: Today, every: Duration) {
     builder.require_feature(
-        lacus_agent_runtime::Feature::new("PromptSources")
+        lacus_agent_runtime::Feature::new(FEATURE)
             .session("PromptRegistry", |names| {
                 Ok(Box::new(PromptRegistryPlugin::new(names)?))
             })

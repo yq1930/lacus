@@ -40,8 +40,12 @@ async function open(app: DesktopApp): Promise<void> {
 }
 
 async function copyPath(): Promise<void> {
-  await copyText(props.path)
-  toast.push({ tone: "success", title: t("chat.pathCopied"), description: props.path })
+  try {
+    await copyText(props.path)
+    toast.push({ tone: "success", title: t("chat.pathCopied"), description: props.path })
+  } catch {
+    toast.push({ tone: "danger", title: t("chat.copyFailed") })
+  }
 }
 </script>
 

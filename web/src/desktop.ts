@@ -18,6 +18,9 @@ export const inDesktopShell = typeof window !== "undefined" && window.__TAURI__ 
 /** The desktop app's commands, in its own workspace's windows only. */
 const shell = inDesktopShell && remoteHost === undefined ? window.__TAURI__ : undefined
 
+/** The desktop app in an SSH host's window, which may only report what runs (`quitGuard`). */
+const remoteShell = inDesktopShell && remoteHost !== undefined ? window.__TAURI__ : undefined
+
 export const canChooseWorkspace = shell !== undefined
 
 /**
@@ -137,9 +140,12 @@ export function keepAwake(active: boolean): void {
   void shell?.core.invoke("keep_awake", { active }).catch(() => undefined)
 }
 
-/** How many Sessions run: quitting the desktop app, which stops their turns, asks first while any does. */
+/**
+ * How many Sessions run: quitting the desktop app, which stops their turns,
+ * asks first while any does; in an SSH host's window, so does closing it.
+ */
 export function quitGuard(running: number): void {
-  void shell?.core.invoke("quit_guard", { running }).catch(() => undefined)
+  void (shell ?? remoteShell)?.core.invoke("quit_guard", { running }).catch(() => undefined)
 }
 
 /** A Session the desktop app's menu bar item lists, and what one waiting on the operator waits for. */

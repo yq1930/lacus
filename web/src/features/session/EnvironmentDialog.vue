@@ -196,8 +196,10 @@ function dismissAdder(event: KeyboardEvent): void {
   adder.value.querySelector("summary")?.focus()
 }
 
-/** Enter in the search field takes the typed directory, else the first match. */
-function useTyped(): void {
+/** Enter in the search field takes the typed directory, else the first match, unless an input method is committing text. */
+function useTyped(event: KeyboardEvent): void {
+  if (event.isComposing || event.keyCode === 229) return
+  event.preventDefault()
   const path = typedPath.value || offered.value[0]
   if (path !== undefined) addFolder(path)
 }
@@ -297,7 +299,7 @@ defineExpose({ open })
               <div class="composer-popover-content ui-popover environment-adder-content" role="menu" :aria-label="t('environment.addFolder')">
                 <label class="ui-menu-search">
                   <Search aria-hidden="true" />
-                  <input ref="search" v-model="typed" type="text" spellcheck="false" autocapitalize="off" :placeholder="searchLabel" :aria-label="searchLabel" @keydown.enter.prevent="useTyped">
+                  <input ref="search" v-model="typed" type="text" spellcheck="false" autocapitalize="off" :placeholder="searchLabel" :aria-label="searchLabel" @keydown.enter="useTyped">
                 </label>
                 <div v-if="typedPath || offered.length || needle" class="environment-adder-list">
                   <button v-if="typedPath" type="button" role="menuitem" class="ui-menu-item" @click="addFolder(typedPath)">

@@ -151,7 +151,7 @@ Rows follow the sections of the [feature list](../feature-list.md), which descri
 | `/settings`: subagent model, auxiliary model, default multimodal model, execution shell, sandbox, prompt language | designed elsewhere, no client UI | — | overview B.1, [Modality](plugins/Modality.md) |
 | `/settings`: VS Code focus, resource monitoring, plan usage display | none | — | |
 | `/settings`: ACP Session display | done: a saved "Show ACP sessions" switch, off by default; `/resume` labels rows by creation origin | — | [AcpGateway](plugins/AcpGateway.md#a5-client-labels), [Session classification](appserver/session-classification.md) |
-| `/usage` | context usage and, when the active model uses the managed account provider, account usage | — | [CLI usage report](cli-commands.md#usage-report) |
+| `/usage` | context usage and, when the managed account provider has a signed-in account, account usage | — | [CLI usage report](cli-commands.md#usage-report) |
 | `/stats` | out | — | [overview](overview.md) App. A |
 | `/debug`, debug-log configuration | none (only the daemon's `daemon.log`) | — | [Web workspace §4.3](web-workspace.md#diagnostics-the-legacy-logging-controls) |
 | `/tui` mode switch | done | — | [Tui](plugins/Tui.md) |

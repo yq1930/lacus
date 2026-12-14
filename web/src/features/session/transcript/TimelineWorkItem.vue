@@ -15,6 +15,7 @@ import { COMMAND_PLACE, moveCommand, outputTail, useLiveOutput, type CommandSour
 import { shortcutText } from "../../../app/shortcuts"
 import { useChatStore } from "../../../stores/chat"
 import { localizeBackendText } from "../backend-text"
+import { useToastStore } from "../../../stores/toast"
 
 /**
  * One step of a turn's work: an icon for its kind, then what it did. A tool call names
@@ -158,7 +159,12 @@ let copiedTimer: ReturnType<typeof setTimeout> | undefined
 onBeforeUnmount(() => clearTimeout(copiedTimer))
 
 async function copy(section: PanelSection): Promise<void> {
-  await copyText(section.copy)
+  try {
+    await copyText(section.copy)
+  } catch {
+    useToastStore().push({ tone: "danger", title: t("chat.copyFailed") })
+    return
+  }
   copiedId.value = section.id
   clearTimeout(copiedTimer)
   copiedTimer = setTimeout(() => { copiedId.value = undefined }, 1500)

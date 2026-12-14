@@ -1,6 +1,7 @@
 import { ref, watch } from "vue"
 import { defineStore } from "pinia"
 import { TRANSCRIPT_VIEWS, usePreferencesStore, type TranscriptView } from "./preferences"
+import { adopt, onStoredElsewhere } from "./storage-sync"
 
 /** What the right panel shows for a Session. */
 export type DetailView = "details" | "changes" | "files" | "preview" | "plan" | "tasks" | "members" | "terminal" | "git" | "lines"
@@ -108,6 +109,12 @@ export const usePanesStore = defineStore("panes", () => {
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify({ layouts: layouts.value, transcripts: transcripts.value, chapters: chapters.value }))
     } catch { /* best effort: full or disabled storage keeps the panes for this page load */ }
+  })
+  onStoredElsewhere(STORAGE_KEY, () => {
+    const stored = readPersisted()
+    adopt(layouts, stored.layouts)
+    adopt(transcripts, stored.transcripts)
+    adopt(chapters, stored.chapters)
   })
 
   function of(sessionId: string): SessionPanes {

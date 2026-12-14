@@ -67,7 +67,7 @@ A block is `<lacus-repeat name="value" …>`, then the body lines, then `</lacus
 | wake | Append | none | `kind="wake" at="<ms>" delay="<seconds>" branch`. The body says when the next run is and gives the model's reason. |
 | clear | Append | none | `kind="loop" op="clear" reason="user"` (or `model`, `unscheduled`, `expired`, `forked`) `branch`, plus `note` when the model gave a reason. Keyed `repeat:loop`, with retire. |
 
-Because the loop block is keyed, the context carries at most one live loop rule. A clear retires it, so the rule leaves the context once the loop ends.
+Because the loop block is keyed, the context carries at most one live loop rule. A clear retires it, so the rule leaves the context once the loop ends. `session.repeat.clear` first withdraws a run that no turn has taken yet, so it neither runs after the stop nor, for the set itself, brings the rule back when a later turn takes it; a set withdrawn this way ends the loop before it began, and no clear is written.
 
 A run is the prompt as the user's own words plus a run block, so the model does the task as if the user had sent it again. The guide entry tells the model what the blocks mean. It also tells the model to keep a run's reply short when nothing changed.
 
@@ -105,7 +105,7 @@ The fold is built at load, by reading the branch's facts in pages of 256 with th
 | clear block | No loop. |
 | `input/consumed` of the latest run | Queued becomes running. |
 | `turn/start`, `turn/end` | Inside a turn, or not. At a turn end a running run is done. |
-| `input/deleted` of the latest run, still queued | A deleted set never started its loop, so there is no loop. A deleted later run is done. |
+| `input/deleted` of the latest run, still queued | A deleted set never started its loop, so there is no loop. A deleted later run is done and skipped: it was written now, as far as a timed loop's interval goes, and a paced loop has no retry pending. |
 
 Only Repeat's own blocks count. Nothing the user or the model writes as text changes the fold.
 
@@ -115,15 +115,15 @@ The part decides at each change of the fold and whenever the next due time arriv
 
 1. With no loop, if a fork copied one (§4.4), it ends it with reason `forked`. Otherwise it waits.
 2. Once seven days have passed since the set, it ends the loop with reason `expired`.
-3. In a paced loop whose latest run is done with no wake, it ends the loop with reason `unscheduled`.
-4. Once the next run is due (for a timed loop, an interval after the latest run was written; for a paced loop, the wake time), the branch is outside a turn, and the latest run is done, it writes the next run. If the branch is still busy, it waits for the turn to end. Runs never overlap, and they never pile up.
+3. In a paced loop whose latest run is done with no wake, it ends the loop with reason `unscheduled`, unless that run's turn failed or was interrupted: then the next run is due one minute after the turn ended, two after a second such run in a row and four after a third, and a fourth in a row ends the loop.
+4. Once the next run is due (for a timed loop, an interval after the latest run was written or deleted; for a paced loop, the wake time or the retry of rule 3), the branch is outside a turn, and the latest run is done, it writes the next run. If the branch is still busy, it waits for the turn to end. Runs never overlap, and they never pile up.
 5. Otherwise it waits until the next run is due, or the expiry if that comes first.
 
 ### 4.3 Timing and the Session
 
 - **Clock.** Decisions use the wall clock. The part never sleeps longer than 30 s at a time, so a computer that slept does not push a run back by the time it slept.
 - **Missed runs.** A run that came due while its Session was not loaded runs once when the Session loads again; missed runs are not run one by one. A timed loop's next run then comes an interval later. The daemon does not load Sessions by itself, so after a restart a loop resumes once its Session is opened.
-- **Writes.** After a write, the part waits up to 60 s for the written input to come back before it decides again. A failed write is logged and retried after 30 s.
+- **Writes.** After a write, the part waits up to 60 s for the written input to come back before it decides again. A failed write is logged and retried after 30 s. While `session.repeat.clear` withdraws a run and writes the stop, the part decides nothing, after finishing a write it has under way; it then waits for the stop to come back as for its own writes, so the queue's deletion neither ends the loop on its own nor lets a run in before the stop.
 - **Hold.** While a loop is in force, the part holds its Session (`SessionLifecycle::take_hold`), so the loop keeps running when no window shows the Session. A hold never delays or refuses a close. The part drops the hold when the loop ends.
 
 ### 4.4 Forks and child branches
@@ -169,8 +169,8 @@ Rules: [principles §1 and §4](../../architecture/rust-agent/principles.md), [A
 
 | Rule | How this document complies |
 | --- | --- |
-| §4.1 Command events for others' state | Every change is an input Repeat consumes itself; Repeat never deletes or applies inputs, and it reads InputQueue's `input/consumed` and `input/deleted`. |
-| §4.2 No recall after handoff | Repeat never withdraws a run it wrote: a run already written runs once, and a later clear ends only the runs after it. |
+| §4.1 Command events for others' state | Every change of the loop is an input Repeat consumes itself. Repeat never deletes or applies inputs: `session.repeat.clear` asks InputQueue to withdraw a queued run through the queue's own command (`input/withdraw`), and Repeat reads `input/consumed` and `input/deleted`. |
+| §4.2 No recall after handoff | Repeat recalls no run a turn has taken: `session.repeat.clear` withdraws only a run InputQueue still holds, and a run handed to Loop runs once; a later clear ends only the runs after it. |
 | §4.3 Only before callbacks, never block | Not applicable: Repeat registers no before callback; its tool and methods check only their own input and whether a loop is in force. |
 | §4.4 No business meaning in core | No change to Timeline, Dispatcher, InputQueue or Loop; the blocks are ordinary raw blocks under one ordinary key. |
 | §4.5 Batch | The fold advances over every delivered fact in sequence order; the branch part decides in its own task from the consumed fold only. |

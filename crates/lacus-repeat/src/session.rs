@@ -9,6 +9,7 @@ use crate::text::{
 };
 use lacus_agent_capabilities::{
     host::{HostError, HostFuture, ToolExecutionContext},
+    input_queue::{InputQueue, Withdrawal},
     methods::{Interruption, MethodDecl, RpcError, SessionMethods, reply},
     prompt_guide::{GuideEntries, GuideEntry, GuideScope},
     timeline_tree::TreeCommands,
@@ -17,7 +18,7 @@ use lacus_agent_capabilities::{
 use lacus_agent_runtime::{
     AgentError, BoxFuture, CAPABILITY_RELOADING, CollaborationRole, Names, SessionConfig,
 };
-use lacus_agent_types::{ToolCall, ToolDefinition, ToolResult, ToolSource};
+use lacus_agent_types::{InputWithdrawData, ToolCall, ToolDefinition, ToolResult, ToolSource};
 use rutis::Ctx;
 use rutis::host::{CtxHost, DynPlugin, Effect, Key, TypeKey};
 use serde_json::{Value, json};
@@ -155,15 +156,54 @@ impl Methods {
                 text::set(&branch, prompt, every)
             }
             "session.repeat.clear" => {
-                if current(&self.tree, &branch)
-                    .map_err(RpcError::from)?
-                    .is_none()
-                {
+                let repeat = self
+                    .tree
+                    .get(&branch)
+                    .and_then(|branch| branch.service::<RepeatLoop>())
+                    .map_err(RpcError::from)?;
+                // The branch part decides nothing until the stop is written,
+                // so the queue's deletion below neither ends the loop on its
+                // own nor lets a next run in before the stop.
+                let _held = repeat.hold().await;
+                let Some(current) = repeat.current() else {
                     return Err(RpcError::invalid(format!(
                         "no loop is running on branch {branch}"
                     )));
+                };
+                // A run no turn has taken yet would still run after the
+                // clear, and a set taken after it would bring the loop's
+                // rule back into the context: it leaves the queue first. A
+                // set that leaves it ends the loop before it began.
+                if let Some(queued) = current.queued {
+                    let queue = self
+                        .tree
+                        .get(&branch)
+                        .and_then(|branch| branch.service::<InputQueue>())
+                        .map_err(RpcError::from)?;
+                    let (answer, _) = queue
+                        .withdraw(
+                            InputWithdrawData {
+                                input_id: queued.input_id,
+                                reason: Some("The loop was stopped".into()),
+                            },
+                            None,
+                        )
+                        .await
+                        .map_err(RpcError::from)?;
+                    if let Withdrawal::Deleted { sequence } = answer {
+                        repeat.wrote(sequence);
+                        if queued.set {
+                            return reply(json!({ "sequence": sequence }));
+                        }
+                    }
                 }
-                text::clear(&branch, End::User, "")
+                let event = self
+                    .tree
+                    .input(branch.clone(), text::clear(&branch, End::User, ""))
+                    .await
+                    .map_err(RpcError::from)?;
+                repeat.wrote(event.sequence);
+                return reply(json!({ "sequence": event.sequence }));
             }
             _ => return Err(RpcError::invalid(format!("unknown method {method}"))),
         };

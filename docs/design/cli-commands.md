@@ -211,11 +211,11 @@ A queued message the strip does not show adds its count to the hint: `+3 more ·
 ## Usage report
 
 In both TUI modes, `/usage` prints the main branch's context usage. When the
-active model's provider matches the provider reported by `account.providers`,
-it also queries `account.usage` and prints the available plan, credits, rolling
-windows and feature meters.
-Other model providers keep context-only output; signing in alone does not
-enable the account report. The `/login` account view remains available.
+provider reported by `account.providers` has a signed-in account, it also
+queries `account.usage` and prints the available plan, credits, rolling
+windows and feature meters, whichever provider the active model uses: the
+Lacus account meters the app's use, not one provider's. Signed out, the output
+stays context-only. The `/login` account view remains available.
 
 Context and account failures are reported independently: unavailable context
 usage does not hide account usage, and an account error does not discard the

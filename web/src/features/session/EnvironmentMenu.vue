@@ -117,8 +117,10 @@ function openHost(host: SshHost): void {
   void ssh.open(host.id)
 }
 
-/** Enter in the search field takes the first folder that matches, else no folder. */
-function chooseFirst(): void {
+/** Enter in the search field takes the first folder that matches, else no folder, unless an input method is committing text. */
+function chooseFirst(event: KeyboardEvent): void {
+  if (event.isComposing || event.keyCode === 229) return
+  event.preventDefault()
   const first = shown.value[0]?.cwd ?? (noneShown.value ? "" : undefined)
   if (first !== undefined) choose(first)
 }
@@ -192,7 +194,7 @@ function closeMore(): void {
     <div ref="content" class="composer-popover-content ui-popover environment-content" role="menu" :aria-label="t('newThread.selectEnvironment')" :data-side="variant === 'card' ? cardPlacement?.side : undefined" :style="variant === 'card' ? cardStyle : undefined">
       <label class="ui-menu-search">
         <Search aria-hidden="true" />
-        <input ref="search" v-model="query" type="text" spellcheck="false" autocapitalize="off" :placeholder="t('environment.search')" :aria-label="t('environment.search')" @input="moreOpen = false" @keydown.enter.prevent="chooseFirst">
+        <input ref="search" v-model="query" type="text" spellcheck="false" autocapitalize="off" :placeholder="t('environment.search')" :aria-label="t('environment.search')" @input="moreOpen = false" @keydown.enter="chooseFirst">
       </label>
       <p class="ui-menu-label">{{ remoteHost ?? t("environment.local") }}</p>
       <div class="environment-list">

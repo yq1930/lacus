@@ -22,6 +22,14 @@ pub(super) const ZIP_MAGIC: &[u8] = b"PK\x03\x04";
 const PART_MAX_BYTES: u64 = 64 * 1024 * 1024;
 /// The inflated bytes all parts of one file may take together.
 const TOTAL_MAX_BYTES: u64 = 256 * 1024 * 1024;
+/// The most text one file's lines hold. The empty cells between a sheet's
+/// filled ones, and a table's missing cells, are written out, so a small
+/// file can describe far more text than it holds; past this the rest is left
+/// out, and a last line says so.
+const TEXT_MAX_BYTES: usize = 64 * 1024 * 1024;
+/// The highest counter a letter list writes as letters (`zzz…`, thirty of
+/// them); past it the number is written in digits.
+const LETTER_MAX: u64 = 26 * 30;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Office {
@@ -334,28 +342,56 @@ fn relationship_id(element: &BytesStart<'_>) -> Option<String> {
         })
 }
 
-/// Lines with runs of blank lines folded to one and none at either end.
+/// Lines with runs of blank lines folded to one and none at either end, up
+/// to [`TEXT_MAX_BYTES`] of text.
 #[derive(Default)]
-struct Lines(Vec<String>);
+struct Lines {
+    lines: Vec<String>,
+    bytes: usize,
+    full: bool,
+}
 
 impl Lines {
     fn push(&mut self, line: impl Into<String>) {
+        if self.full {
+            return;
+        }
         let line = line.into();
         let line = line.trim_end();
         if line.trim().is_empty() {
-            if self.0.last().is_some_and(|last| !last.is_empty()) {
-                self.0.push(String::new());
+            // A blank line still adds its line break to the text.
+            if self.lines.last().is_some_and(|last| !last.is_empty()) {
+                if self.bytes >= TEXT_MAX_BYTES {
+                    self.full = true;
+                } else {
+                    self.bytes += 1;
+                    self.lines.push(String::new());
+                }
             }
+        } else if self.bytes + line.len() > TEXT_MAX_BYTES {
+            self.full = true;
         } else {
-            self.0.push(line.to_owned());
+            self.bytes += line.len() + 1;
+            self.lines.push(line.to_owned());
         }
     }
 
+    /// Whether the text reached [`TEXT_MAX_BYTES`]: what follows is left out.
+    fn full(&self) -> bool {
+        self.full
+    }
+
     fn finish(mut self) -> Vec<String> {
-        while self.0.last().is_some_and(String::is_empty) {
-            self.0.pop();
+        while self.lines.last().is_some_and(String::is_empty) {
+            self.lines.pop();
         }
-        self.0
+        if self.full {
+            self.lines.push(format!(
+                "[The rest of the file is not shown: its text passes {} MB]",
+                TEXT_MAX_BYTES / (1024 * 1024)
+            ));
+        }
+        self.lines
     }
 }
 
@@ -368,6 +404,9 @@ fn table_lines(rows: &[Vec<String>], lines: &mut Lines) {
     }
     lines.push("");
     for (index, row) in rows.iter().enumerate() {
+        if lines.full() {
+            return;
+        }
         let cells: Vec<String> = (0..width)
             .map(|column| {
                 row.get(column)
@@ -955,7 +994,7 @@ impl Numbering {
             num.clone_into(last);
         }
         counters[level] = Some(match counters[level] {
-            Some(value) => value + 1,
+            Some(value) => value.saturating_add(1),
             None => start(level),
         });
         for deeper in &mut counters[level + 1..] {
@@ -1002,7 +1041,7 @@ fn counter_text(value: u64, format: &str) -> String {
     const STEMS: [char; 10] = ['甲', '乙', '丙', '丁', '戊', '己', '庚', '辛', '壬', '癸'];
     match format {
         "decimalZero" => format!("{value:02}"),
-        "lowerLetter" | "upperLetter" if value > 0 => {
+        "lowerLetter" | "upperLetter" if (1..=LETTER_MAX).contains(&value) => {
             // Word repeats the letter past z: y, z, aa, bb.
             let letter = (b'a' + ((value - 1) % 26) as u8) as char;
             let text = letter.to_string().repeat(((value - 1) / 26 + 1) as usize);
@@ -1133,6 +1172,9 @@ fn excel(package: &mut Package<'_>) -> Result<OfficeText, String> {
     let mut lines = Lines::default();
     let mut has_text = false;
     for (index, (name, id, hidden)) in sheets.iter().enumerate() {
+        if lines.full() {
+            break;
+        }
         let hidden = if *hidden { " (hidden)" } else { "" };
         let part = id.as_deref().and_then(|id| relationships.part(id));
         let rows = match part {
@@ -1168,6 +1210,9 @@ fn excel(package: &mut Package<'_>) -> Result<OfficeText, String> {
             column_name(first_column),
         ));
         for (row, cells) in &rows {
+            if lines.full() {
+                break;
+            }
             let width = cells
                 .last()
                 .map_or(0, |(column, _)| column - first_column + 1);
@@ -1217,7 +1262,7 @@ fn sheet_rows(
                 let row = attr(element, "r")
                     .and_then(|row| row.parse().ok())
                     .unwrap_or(next_row);
-                next_row = row + 1;
+                next_row = row.saturating_add(1);
                 rows.push((row, Vec::new()));
             }
             "c" => {

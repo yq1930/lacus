@@ -3,6 +3,7 @@ import { defineStore } from "pinia"
 import { approvalKeyboardBranch } from "../features/panes/lines/line-state"
 import { useAppearanceStore } from "./appearance"
 import { usePanesStore } from "./panes"
+import { adopt, onStoredElsewhere } from "./storage-sync"
 
 export type ShellMode = "compact" | "regular" | "wide"
 
@@ -189,15 +190,22 @@ export const useUiStore = defineStore("ui", () => {
   /** The pane the operator last pressed or focused; it takes the keyboard's approvals. */
   const activePane = ref<Pane>("main")
 
+  /** This window's own place, as it was read or last written. */
+  const ownPlace = () => ({ sidebarCollapsed: sidebarCollapsed.value, lastSessionId: lastSessionId.value, detailWidth: detailWidth.value, splitSessionId: splitSessionId.value })
+  let placeWritten = JSON.stringify(ownPlace())
   watch([sidebarCollapsed, collapsedWorkspaces, lastSessionId, detailWidth, pinnedSessions, splitSessionId, sidebarGroupBy, sidebarSortBy, workspaceOrder, sessionGroups, sidebarItems, sidebarShowEmpty, sidebarShowMembers], () => {
     try {
+      // A window writes its own place only when it changed it: one that only took up another
+      // window's sidebar change leaves the place stored, the window used last, as it is.
+      const mine = ownPlace()
+      const changed = JSON.stringify(mine) !== placeWritten
+      placeWritten = JSON.stringify(mine)
+      const stored = changed ? undefined : readPersisted()
+      const place = stored === undefined ? mine : { sidebarCollapsed: stored.sidebarCollapsed, lastSessionId: stored.lastSessionId, detailWidth: stored.detailWidth, splitSessionId: stored.splitSessionId }
       localStorage.setItem(STORAGE_KEY, JSON.stringify({
-        sidebarCollapsed: sidebarCollapsed.value,
+        ...place,
         collapsedWorkspaces: collapsedWorkspaces.value,
-        lastSessionId: lastSessionId.value,
-        detailWidth: detailWidth.value,
         pinnedSessions: pinnedSessions.value,
-        splitSessionId: splitSessionId.value,
         sidebarGroupBy: sidebarGroupBy.value,
         sidebarSortBy: sidebarSortBy.value,
         workspaceOrder: workspaceOrder.value,
@@ -209,6 +217,20 @@ export const useUiStore = defineStore("ui", () => {
     } catch {
     }
   }, { deep: true })
+  // What the sidebar lists is the same in every window; whether it is
+  // collapsed, the panel's width and the Sessions shown are each window's own.
+  onStoredElsewhere(STORAGE_KEY, () => {
+    const stored = readPersisted()
+    adopt(collapsedWorkspaces, stored.collapsedWorkspaces)
+    adopt(pinnedSessions, stored.pinnedSessions)
+    adopt(sidebarGroupBy, stored.sidebarGroupBy)
+    adopt(sidebarSortBy, stored.sidebarSortBy)
+    adopt(workspaceOrder, stored.workspaceOrder)
+    adopt(sessionGroups, stored.sessionGroups)
+    adopt(sidebarItems, stored.sidebarItems)
+    adopt(sidebarShowEmpty, stored.sidebarShowEmpty)
+    adopt(sidebarShowMembers, stored.sidebarShowMembers)
+  })
 
   useAppearanceStore()
 

@@ -693,15 +693,24 @@ fn read(
             .position(|message| past(message.sequence))
             .unwrap_or(total)
     };
+    // The number a note gives to page with is a message's own: paging from
+    // its place, not from the numbers around it, skips none of the messages
+    // whose numbers are out of order.
+    let place = |number: u64| {
+        messages
+            .iter()
+            .position(|message| message.sequence == number)
+    };
     // The window, and the message an around read keeps at its middle.
     let (mut start, mut end, anchor) = match window {
         Window::Last => (total.saturating_sub(limit), total, None),
         Window::Before(number) => {
-            let end = first(&|sequence| sequence >= number);
+            let end = place(number).unwrap_or_else(|| first(&|sequence| sequence >= number));
             (end.saturating_sub(limit), end, None)
         }
         Window::After(number) => {
-            let start = first(&|sequence| sequence > number);
+            let start = place(number)
+                .map_or_else(|| first(&|sequence| sequence > number), |index| index + 1);
             (start, (start + limit).min(total), None)
         }
         Window::Around(number) => {

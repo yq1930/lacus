@@ -143,6 +143,22 @@ impl Ssh {
         }
     }
 
+    /// The name of the host whose window is `label`.
+    pub fn name(&self, app: &AppHandle, label: &str) -> Option<String> {
+        let id = label.strip_prefix(PREFIX)?;
+        self.host(app, id).ok().map(|host| host.name)
+    }
+
+    /// The labels of the host windows whose link is up.
+    pub fn linked(&self) -> HashSet<String> {
+        self.links
+            .lock()
+            .unwrap()
+            .keys()
+            .map(|id| format!("{PREFIX}{id}"))
+            .collect()
+    }
+
     /// Whether the host window `label` may show `url`: its workspace's origin only.
     pub fn allows(&self, label: &str, url: &Url) -> bool {
         let Some(id) = label.strip_prefix(PREFIX) else {
@@ -163,14 +179,15 @@ impl Ssh {
         let stops: Vec<_> = links
             .into_iter()
             .filter_map(|(id, link)| {
-                let host = hosts.iter().find(|host| host.id == id)?.clone();
                 let Link {
                     mut holder,
                     mut forward,
                     build,
                     ..
                 } = link;
+                // A host no longer listed still has its ssh processes end.
                 stop_children([&mut forward, &mut holder]);
+                let host = hosts.iter().find(|host| host.id == id)?.clone();
                 Some(std::thread::spawn(move || stop_remote(&host, &build)))
             })
             .collect();
@@ -228,19 +245,24 @@ pub fn save_ssh_host(
     {
         return Err(format!("已有名为“{}”的 SSH 主机。", host.name));
     }
+    let mut previous = None;
     match hosts.iter_mut().find(|other| other.id == host.id) {
         Some(existing) => {
-            let changed = existing.destination != host.destination
-                || existing.port != host.port
-                || existing.identity_file != host.identity_file;
-            if changed {
-                close_window(&app, existing);
+            if !same_address(existing, &host) {
+                previous = Some(existing.clone());
             }
             *existing = host.clone();
         }
         None => hosts.push(host.clone()),
     }
+    // Saved first, so a connection to the old address that lands meanwhile
+    // is dropped (connect_and_show). The link reached the old address: it
+    // ends there, and the window that showed it closes.
     ssh.store(&app, hosts)?;
+    if let Some(previous) = previous {
+        ssh.disconnect(&previous);
+        close_window(&app, &previous);
+    }
     Ok(host)
 }
 
@@ -254,13 +276,17 @@ pub async fn remove_ssh_host(
     require_local(&app, &window)?;
     let ssh = ssh(&app);
     let host = ssh.host(&app, &id)?;
-    close_window(&app, &host);
     let hosts = ssh
         .list(&app)
         .into_iter()
         .filter(|other| other.id != id)
         .collect();
-    ssh.store(&app, hosts)
+    // Unlisted first, so a connection that lands meanwhile is dropped
+    // (connect_and_show); the link ends with the address it reached.
+    ssh.store(&app, hosts)?;
+    ssh.disconnect(&host);
+    close_window(&app, &host);
+    Ok(())
 }
 
 /// Connects to a host and opens its window, or brings the open one forward.
@@ -300,22 +326,58 @@ async fn connect_and_show(app: &AppHandle, ssh: &Arc<Ssh>, host: &Host) -> Resul
             .await
             .map_err(|error| error.to_string())??
     };
+    let changed = || format!("{} 在连接时被删除或修改了，请重新连接。", host.name);
     let origin = connected.origin.clone();
     let label = format!("{PREFIX}{}", host.id);
     if let Err(error) = grant(app, ssh, &label, &origin) {
         stop_link(host, connected);
         return Err(error);
     }
-    ssh.links.lock().unwrap().insert(host.id.clone(), connected);
+    // Removed or changed while connecting: what answered is not the host
+    // the list now names. The check and the insert share the links' lock,
+    // which saving and removing a host take to end its link.
+    let replaced = {
+        let mut links = ssh.links.lock().unwrap();
+        if ssh
+            .host(app, &host.id)
+            .ok()
+            .is_none_or(|listed| !same_address(&listed, host))
+        {
+            drop(links);
+            stop_link(host, connected);
+            return Err(changed());
+        }
+        links.insert(host.id.clone(), connected)
+    };
+    if let Some(mut replaced) = replaced {
+        // A link opened meanwhile reaches the same remote service: only its
+        // own ssh processes end.
+        stop_children([&mut replaced.forward, &mut replaced.holder]);
+    }
     watch(app, ssh, host, run);
     if let Err(error) = show(app, host, &label, url) {
         ssh.disconnect(host);
         return Err(error);
     }
+    // Removed while the window opened: the removal ended this link and found
+    // no window to close yet.
+    let ours = ssh
+        .links
+        .lock()
+        .unwrap()
+        .get(&host.id)
+        .is_some_and(|link| link.run == run);
+    if !ours {
+        if let Some(window) = app.get_webview_window(&label) {
+            let _ = window.destroy();
+        }
+        return Err(changed());
+    }
     Ok(())
 }
 
-/// Lets the host's window drag and zoom itself, nothing else.
+/// Lets the host's window drag and zoom itself and say how many Sessions
+/// run there, nothing else.
 fn grant(app: &AppHandle, ssh: &Ssh, label: &str, origin: &str) -> Result<(), Failure> {
     let key = format!("{label} {origin}");
     if ssh.granted.lock().unwrap().contains(&key) {
@@ -330,6 +392,7 @@ fn grant(app: &AppHandle, ssh: &Ssh, label: &str, origin: &str) -> Result<(), Fa
             .window(label)
             .local(false)
             .remote(format!("{origin}/*"))
+            .permission("allow-quit-guard")
             .permission("core:window:allow-start-dragging")
             .permission("core:window:allow-internal-toggle-maximize"),
     )
@@ -374,10 +437,25 @@ pub fn closed(app: &AppHandle, label: &str) {
     let Some(id) = label.strip_prefix(PREFIX) else {
         return;
     };
+    app.state::<Arc<Desktop>>().quit.closed(label);
     let ssh = ssh(app);
-    if let Ok(host) = ssh.host(app, id) {
-        ssh.disconnect(&host);
+    match ssh.host(app, id) {
+        Ok(host) => ssh.disconnect(&host),
+        // A host no longer listed: its ssh processes still end.
+        Err(_) => {
+            let link = ssh.links.lock().unwrap().remove(id);
+            if let Some(mut link) = link {
+                stop_children([&mut link.forward, &mut link.holder]);
+            }
+        }
     }
+}
+
+/// Whether two saves of a host reach the same place.
+fn same_address(left: &Host, right: &Host) -> bool {
+    left.destination == right.destination
+        && left.port == right.port
+        && left.identity_file == right.identity_file
 }
 
 /// When the link ends without Lacus asking, says so in the host's window and
@@ -686,11 +764,12 @@ fn probe(host: &Host, build: &str) -> Result<Probe, Failure> {
 }
 
 /// Streams the payload into a fresh directory, swaps it in and drops the
-/// copies of other builds.
+/// copies of other builds, first stopping the service one of them may still
+/// run: a build of the same version would otherwise go on using it.
 fn install(host: &Host, payload: &Payload, probe: &Probe) -> Result<(), Failure> {
     let build = &payload.build;
     let script = format!(
-        "set -e; umask 077; {}; r=\"$HOME/.lacus/server\"; t=\"$d.part\"; mkdir -p \"$r\"; rm -rf \"$t\"; mkdir \"$t\"; tar -xzf - -C \"$t\"; test -x \"$t/lacus-cli\"; touch \"$t/.complete\"; rm -rf \"$d\"; mv \"$t\" \"$d\"; for o in \"$r\"/*; do if test \"$o\" != \"$d\"; then rm -rf \"$o\"; fi; done",
+        "set -e; umask 077; {}; r=\"$HOME/.lacus/server\"; t=\"$d.part\"; mkdir -p \"$r\"; rm -rf \"$t\"; mkdir \"$t\"; tar -xzf - -C \"$t\"; test -x \"$t/lacus-cli\"; touch \"$t/.complete\"; rm -rf \"$d\"; mv \"$t\" \"$d\"; for o in \"$r\"/*; do if test \"$o\" != \"$d\"; then if test -x \"$o/lacus-cli\"; then \"$o/lacus-cli\" --home \"$h\" daemon stop >/dev/null 2>&1 || true; fi; rm -rf \"$o\"; fi; done",
         remote_paths(build)
     );
     let mut source = payload

@@ -473,7 +473,16 @@ fn classify(call: Call<'_>) -> Item<'_> {
     };
     match call.name.as_str() {
         "read" => {
-            let detail = base_name(call.path()).to_owned();
+            // A read of several files names each one, as its preview does.
+            let detail = match call.input.and_then(|input| input.get("paths")?.as_array()) {
+                Some(paths) => paths
+                    .iter()
+                    .filter_map(|path| path.as_str())
+                    .map(base_name)
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                None => base_name(call.path()).to_owned(),
+            };
             explore(call, ExploreKind::File, "Read", detail)
         }
         "glob" => {

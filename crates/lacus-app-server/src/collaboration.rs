@@ -673,12 +673,16 @@ pub(crate) struct CollaborationPlugin {
     index: Key<AgentIndex>,
     directory: Key<CollaborationDirectory>,
     parts: Key<lacus_agent_runtime::PartRegistry>,
+    /// Whether the assembly has prompt sources, so its Sessions have a
+    /// prompt registry for the `lacus/agents` state source.
+    prompts: bool,
 }
 impl CollaborationPlugin {
     pub fn new(
         names: &Names<'_>,
         local_execution: bool,
         product_home: Option<PathBuf>,
+        prompts: bool,
     ) -> rutis::Result<Self> {
         Ok(Self {
             settings: local_execution
@@ -688,6 +692,7 @@ impl CollaborationPlugin {
             index: names.key()?,
             directory: names.key()?,
             parts: names.key()?,
+            prompts,
         })
     }
 }
@@ -757,11 +762,18 @@ impl DynPlugin for CollaborationPlugin {
             service.reconcile().await;
             ctx.provide_as::<Collaboration>(service)?;
             use lacus_agent_runtime::PartScope;
-            parts.register(ctx, PartScope::Session, "CollaborationSession", |mount| {
-                Ok(Some(
-                    Box::new(CollaborationSessionPlugin::new(mount.names)?) as Box<dyn DynPlugin>,
-                ))
-            })?;
+            let prompts = self.prompts;
+            parts.register(
+                ctx,
+                PartScope::Session,
+                "CollaborationSession",
+                move |mount| {
+                    Ok(Some(
+                        Box::new(CollaborationSessionPlugin::new(mount.names, prompts)?)
+                            as Box<dyn DynPlugin>,
+                    ))
+                },
+            )?;
             parts.register(ctx, PartScope::Branch, "CollaborationTimeline", |mount| {
                 Ok(Some(
                     Box::new(CollaborationTimelinePlugin::new(mount.names)?) as Box<dyn DynPlugin>,
@@ -2996,7 +3008,9 @@ struct CollaborationSessionPlugin {
     factory: Option<Key<CollaborationConfig>>,
 }
 impl CollaborationSessionPlugin {
-    fn new(names: &Names<'_>) -> rutis::Result<Self> {
+    /// `prompts` says whether the assembly has prompt sources: the
+    /// registry's name is in every catalog, so the catalog does not tell.
+    fn new(names: &Names<'_>, prompts: bool) -> rutis::Result<Self> {
         Ok(Self {
             collaboration: names.key()?,
             identity: names.key()?,
@@ -3007,8 +3021,7 @@ impl CollaborationSessionPlugin {
             guide: names.key()?,
             methods: names.key()?,
             service: names.key()?,
-            prompts: names
-                .registered::<PromptRegistry>()
+            prompts: (prompts && names.registered::<PromptRegistry>())
                 .then(|| names.key::<PromptRegistry>())
                 .transpose()?,
             factory: names
