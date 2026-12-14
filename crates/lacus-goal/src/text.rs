@@ -514,7 +514,15 @@ pub type Marker = std::collections::BTreeMap<String, String>;
 
 /// The attributes of a block's leading `<lacus-goal ...>` marker, if any.
 pub fn marker(text: &str) -> Option<Marker> {
-    let rest = text.strip_prefix("<lacus-goal ")?;
+    marker_of(text, "lacus-goal")
+}
+
+/// The attributes of a block's leading `<element ...>` marker, if any.
+pub fn marker_of(text: &str, element: &str) -> Option<Marker> {
+    let rest = text
+        .strip_prefix('<')?
+        .strip_prefix(element)?
+        .strip_prefix(' ')?;
     let end = rest.find('>')?;
     let attrs = &rest[..end];
     let mut marker = Marker::new();

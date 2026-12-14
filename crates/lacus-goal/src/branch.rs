@@ -3,6 +3,7 @@
 //! tasks. On a branch Goal created for an evaluation it takes the evaluator
 //! role instead (Pursuit §4.2).
 
+use crate::budget::{self, Budget};
 use crate::fold::{self, Conclusion, ConclusionAction, Decision, Fold, TurnEnd};
 use crate::text::{self, GoalTexts};
 use lacus_agent_capabilities::timeline_tree::TreeCommands;
@@ -28,7 +29,8 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 const SOURCE: &str = "goal";
 
-/// The facts the fold consumes (A.6).
+/// The facts the fold consumes (A.6), with the two only the token target
+/// reads (§11): `input/applied` and `model/usage`.
 const KEYS: &[&str] = &[
     "branch/start",
     "session/forked",
@@ -36,8 +38,10 @@ const KEYS: &[&str] = &[
     "branch/create-failed",
     "branch/ended",
     "input/message",
+    "input/applied",
     "input/consumed",
     "input/deleted",
+    "model/usage",
     "turn/start",
     "turn/end",
     "stop/interrupt",
@@ -200,6 +204,8 @@ struct Role {
 #[derive(Default)]
 struct State {
     fold: Fold,
+    /// The token target (§11), folded from the same events.
+    budget: Budget,
     /// The opening event the fold started at.
     start: Option<u64>,
     role: Option<Role>,
@@ -313,6 +319,7 @@ impl Owner {
         // any live event.
         self.decide_end();
         self.settle();
+        self.budget_decide();
         let start = self.state.lock().unwrap().start;
         if let Some(start) = start {
             self.decide_start(start);
@@ -324,7 +331,11 @@ impl Owner {
     /// rebuild's facts take decisions only through its closing steps.
     fn ingest(self: &Arc<Self>, event: &AgentEvent, live: bool) {
         let turn_start = self.state.lock().unwrap().fold.turn_start;
-        self.state.lock().unwrap().fold.apply(event);
+        {
+            let mut state = self.state.lock().unwrap();
+            state.fold.apply(event);
+            state.budget.apply(event);
+        }
         let sequence = event.sequence;
         if fold::is_opening(&event.kind) {
             self.state.lock().unwrap().start = Some(sequence);
@@ -360,7 +371,11 @@ impl Owner {
                     }
                 }
             }
-            EventKind::TurnEnd(data) => self.turn_decision(sequence, turn_start, data.clone()),
+            EventKind::TurnEnd(data) => {
+                self.turn_decision(sequence, turn_start, data.clone());
+                self.budget_decide();
+            }
+            EventKind::InputApplied(_) => self.budget_start(),
             EventKind::StopInterrupt(data) if data.scope == InterruptScope::Turn => {
                 self.interrupted(sequence)
             }
@@ -371,8 +386,13 @@ impl Owner {
                     self.concluded(sequence, conclusion);
                 }
                 self.settle();
+                // A run's start block can land after its first turn ended.
+                self.budget_decide();
             }
-            EventKind::InputDeleted(_) => self.decide_end(),
+            EventKind::InputDeleted(_) => {
+                self.decide_end();
+                self.budget_decide();
+            }
             _ => {}
         }
     }
@@ -834,6 +854,74 @@ impl Owner {
                         };
                         owner.tree.input(owner.branch_id.clone(), input).await?;
                     }
+                }
+                Ok(())
+            })
+        });
+    }
+
+    /// Writes the `kind="start"` block of the token target an operator
+    /// message just started (§11). A run without one stays inert, so a
+    /// message from before token targets never continues a branch on load.
+    fn budget_start(self: &Arc<Self>) {
+        let input = self
+            .state
+            .lock()
+            .unwrap()
+            .budget
+            .unstarted()
+            .map(|run| run.input.clone());
+        let Some(input) = input else {
+            return;
+        };
+        self.task(format!("budget-start:{input}"), move |owner| {
+            Box::pin(async move {
+                owner.resolved().await;
+                if owner.stopped() {
+                    return Ok(());
+                }
+                let start = {
+                    let mut state = owner.state.lock().unwrap();
+                    if state.role.is_some() {
+                        return Ok(());
+                    }
+                    state.budget.take_start(&input)
+                };
+                if let Some(start) = start {
+                    owner.tree.input(owner.branch_id.clone(), start).await?;
+                }
+                Ok(())
+            })
+        });
+    }
+
+    /// The token target's decision for the latest turn end, when it owes one
+    /// (§11): a continuation or the block that ends the run. An evaluator
+    /// line never takes one.
+    fn budget_decide(self: &Arc<Self>) {
+        let end = {
+            let state = self.state.lock().unwrap();
+            budget::decide(&state.budget, &state.fold).map(|(end, _)| end)
+        };
+        let Some(end) = end else {
+            return;
+        };
+        self.task(format!("budget:{end}"), move |owner| {
+            Box::pin(async move {
+                owner.resolved().await;
+                if owner.stopped() {
+                    return Ok(());
+                }
+                let input = {
+                    let mut guard = owner.state.lock().unwrap();
+                    let state = &mut *guard;
+                    if state.role.is_some() {
+                        return Ok(());
+                    }
+                    state.budget.take_decision(&state.fold, end)
+                };
+                if let Some(input) = input {
+                    owner.tree.input(owner.branch_id.clone(), input).await?;
                 }
                 Ok(())
             })

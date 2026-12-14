@@ -47,7 +47,7 @@ pub enum TurnStatus {
 }
 
 impl TurnStatus {
-    fn of(outcome: &TurnOutcome) -> Self {
+    pub(crate) fn of(outcome: &TurnOutcome) -> Self {
         match outcome {
             TurnOutcome::Completed { .. } => Self::Completed,
             TurnOutcome::Failed { .. } => Self::Failed,

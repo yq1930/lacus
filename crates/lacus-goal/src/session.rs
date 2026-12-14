@@ -65,6 +65,15 @@ impl DynPlugin for GoalSession {
                     text: text::ENTRY.into(),
                 },
             )?;
+            guide.register(
+                ctx,
+                GuideScope::Session,
+                GuideEntry {
+                    markers: vec![crate::budget::ELEMENT.into()],
+                    order: 56,
+                    text: crate::budget::ENTRY.into(),
+                },
+            )?;
             tools.register(
                 ctx,
                 ToolContribution {

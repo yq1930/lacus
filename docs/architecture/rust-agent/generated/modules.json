@@ -5995,6 +5995,16 @@
       ]
     },
     {
+      "id": "lacus_goal::budget",
+      "crate": "lacus_goal",
+      "parent": "lacus_goal",
+      "file": "crates/lacus-goal/src/budget.rs",
+      "unexpandedMacros": [
+        "format",
+        "vec"
+      ]
+    },
+    {
       "id": "lacus_goal::fold",
       "crate": "lacus_goal",
       "parent": "lacus_goal",
@@ -42735,6 +42745,13 @@
     },
     {
       "from": "lacus_goal",
+      "to": "lacus_goal::budget",
+      "references": [
+        "mod budget"
+      ]
+    },
+    {
+      "from": "lacus_goal",
       "to": "lacus_goal::fold",
       "references": [
         "mod fold"
@@ -42856,6 +42873,7 @@
         "path EventKind::BranchCreate",
         "path EventKind::BranchCreateFailed",
         "path EventKind::BranchEnded",
+        "path EventKind::InputApplied",
         "path EventKind::InputDeleted",
         "path EventKind::InputMessage",
         "path EventKind::ModelStart",
@@ -42882,6 +42900,21 @@
       "references": [
         "path SettingsService",
         "use lacus_app_server::settings::SettingsService"
+      ]
+    },
+    {
+      "from": "lacus_goal::branch",
+      "to": "lacus_goal::budget",
+      "references": [
+        "path Budget",
+        "path budget::Decision::Continue",
+        "path budget::Decision::End",
+        "path budget::continuation_input",
+        "path budget::decide",
+        "path budget::end_input",
+        "path budget::start_input",
+        "use crate::budget",
+        "use crate::budget::Budget"
       ]
     },
     {
@@ -42941,6 +42974,69 @@
         "path text::start_clear",
         "use crate::text",
         "use crate::text::GoalTexts"
+      ]
+    },
+    {
+      "from": "lacus_goal::budget",
+      "to": "lacus_agent_types::content",
+      "references": [
+        "path ContentBlock::Image",
+        "path ContentBlock::Text",
+        "use lacus_agent_types::ContentBlock"
+      ]
+    },
+    {
+      "from": "lacus_goal::budget",
+      "to": "lacus_agent_types::events",
+      "references": [
+        "path AgentEvent",
+        "path EventKind::BranchStart",
+        "path EventKind::InputApplied",
+        "path EventKind::InputDeleted",
+        "path EventKind::InputMessage",
+        "path EventKind::ModelUsage",
+        "path EventKind::SessionForked",
+        "path EventKind::StopInterrupt",
+        "path EventKind::TurnEnd",
+        "path EventKind::TurnStart",
+        "path InputBlock",
+        "path InputBlock::Raw",
+        "path InputMessageData",
+        "path InputMode",
+        "path InputMode::Append",
+        "path InputMode::Queue",
+        "path InputMode::Steer",
+        "path InterruptScope::Turn",
+        "use lacus_agent_types::AgentEvent",
+        "use lacus_agent_types::EventKind",
+        "use lacus_agent_types::InputBlock",
+        "use lacus_agent_types::InputMessageData",
+        "use lacus_agent_types::InputMode",
+        "use lacus_agent_types::InterruptScope"
+      ]
+    },
+    {
+      "from": "lacus_goal::budget",
+      "to": "lacus_goal::fold",
+      "references": [
+        "path Fold",
+        "path TurnStatus",
+        "path TurnStatus::Cancelled",
+        "path TurnStatus::Failed",
+        "path TurnStatus::of",
+        "path sequence_of",
+        "use crate::fold::Fold",
+        "use crate::fold::TurnStatus",
+        "use crate::fold::sequence_of"
+      ]
+    },
+    {
+      "from": "lacus_goal::budget",
+      "to": "lacus_goal::text",
+      "references": [
+        "path marker_of",
+        "use crate::text::escape",
+        "use crate::text::marker_of"
       ]
     },
     {
@@ -43118,6 +43214,13 @@
         "use lacus_agent_types::ToolDefinition",
         "use lacus_agent_types::ToolResult",
         "use lacus_agent_types::ToolSource"
+      ]
+    },
+    {
+      "from": "lacus_goal::session",
+      "to": "lacus_goal::budget",
+      "references": [
+        "path crate::budget::ENTRY"
       ]
     },
     {

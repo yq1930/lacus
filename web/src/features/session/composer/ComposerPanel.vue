@@ -2,10 +2,12 @@
 import { computed, nextTick, onMounted, ref, useId, watch } from "vue"
 import { useRoute, useRouter } from "vue-router"
 import { useI18n } from "vue-i18n"
-import { ArrowUp, FileSearch, FileText, Paperclip, Plus, Square, SquareTerminal, X } from "lucide-vue-next"
+import { ArrowUp, FileSearch, FileText, Gauge, Paperclip, Plus, Square, SquareTerminal, X } from "lucide-vue-next"
 import type { ContextUsage, DraftAttachments, FileCandidate, ModelId, PermissionPreset, PermissionPolicy } from "../../../rpc/protocol"
 import type { ShellMode } from "../../../rpc/shell"
 import { linkMentions } from "../../../mentions"
+import { parseTokenTarget } from "../../../budget"
+import { formatTokens } from "./usage-format"
 import { useModelsStore } from "../../../stores/models"
 import { useConnectionStore } from "../../../stores/connection"
 import { useSessionsStore } from "../../../stores/sessions"
@@ -134,6 +136,8 @@ const shellCommand = computed(() => {
   const mode: ShellMode = text.value.startsWith("!!") ? "private" : "record"
   return { mode, command: text.value.slice(mode === "private" ? 2 : 1) }
 })
+// A token target the message sets (`+500k`, budget.ts): the App Server continues the reply until it is spent.
+const tokenTarget = computed(() => shellCommand.value === undefined ? parseTokenTarget(text.value) : undefined)
 const sending = computed({ get: () => draft.value.sending, set: (value) => { draft.value.sending = value } })
 const changingModel = ref(false)
 const changingEffort = ref(false)
@@ -675,6 +679,7 @@ defineExpose({
         <p class="command-keys">{{ t("composer.mentionKeys") }}</p>
       </div>
       <p v-if="shellCommand" class="composer-shell-hint"><span class="ui-badge" data-tone="info"><SquareTerminal :size="13" aria-hidden="true" />{{ t(shellCommand.mode === "private" ? "composer.shellPrivate" : "composer.shellRecord") }}</span></p>
+      <p v-else-if="tokenTarget !== undefined" class="composer-shell-hint"><span class="ui-badge" data-tone="info" :title="t('budget.hint')"><Gauge :size="13" aria-hidden="true" />{{ t("budget.composerHint", { target: formatTokens(tokenTarget) }) }}</span></p>
       <div class="composer-input-row">
         <input v-if="attachments" ref="upload" type="file" class="sr-only" tabindex="-1" :aria-label="t('composer.attachFiles')" :accept="FILE_ACCEPT" multiple @change="chooseFiles" />
         <RowActionMenu v-if="attachments || searchFiles" :label="t('composer.add')" :icon="Plus">

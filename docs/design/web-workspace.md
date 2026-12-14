@@ -1212,6 +1212,12 @@ As Claude Code's browser pane lets the user watch Claude browse and take over, t
 
 Clicking the frame passes the click to the page (a double click as one) and sends the keyboard there, which an outline around the frame marks: typed, pasted and composed text goes in as it is committed, and Enter, Backspace, Escape, Delete, the arrows, Home, End, Page Up and Page Down are pressed in the page; Tab and the shortcuts with ⌘, Ctrl or ⌥ stay with the window. The wheel scrolls the page. Input reaches the page in order through `browser.input`, and a run of failures says once that it did not. Where the service has no `browser.view`, the preview offers no model browser.
 
+### 4.24 Token target
+
+As Claude Code's `+500k` does, a message that starts or ends with `+500k` (`万` and `亿` too) or says `use 2M tokens` gives that request an output-token target, and the Session continues itself until about 90% of it is spent ([Goal §11](plugins/Goal.md#11-token-target)). The composer parses the same grammar (`web/src/budget.ts`) and, before sending, shows the target it read and that the request is continued below 90%.
+
+While a run is open a bar over the composer shows the tokens spent of the target, a meter with a mark at 90%, the continuations so far and, once it has a pace, the time left; its Stop stops the turn, which ends the run. The transcript shows the start, each continuation with what is spent, and the end with its reason (reached, no new progress, stopped or failed) as notices. The client folds the run from the `<lacus-budget>` blocks, the `input/applied` modes and `model/usage` (`BudgetFold`); continuation blocks carry `spent`, so history read from the middle of a run still shows it.
+
 ## 5. Build and release
 
 A normal Rust build skips the frontend. `npm run build --prefix web` runs `vue-tsc` and builds the web assets for a local checkout. For desktop packaging, [the macOS build script](../../scripts/build-macos-app.mjs) creates one frontend for the app and its Linux backends, including the protocol record described in §2.4.

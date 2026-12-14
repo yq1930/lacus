@@ -171,8 +171,10 @@ function content(type: string, name: string, data: Json, at: string): EventConte
       const images = input.content.flatMap((block) => imageBlock(block) ?? [])
       return { kind: "input", text, user: input, skills: skills.length === 0 ? undefined : skills, ...(images.length === 0 ? {} : { images }), blocks }
     }
-    case "input/applied":
-      return { kind: "input-applied", inputId: str(data, "input_id", at) }
+    case "input/applied": {
+      const mode = optStr(data, "mode", at)
+      return { kind: "input-applied", inputId: str(data, "input_id", at), ...(mode === undefined ? {} : { mode }) }
+    }
     case "permission/changed":
       return { kind: "permission-changed", policy: readPermissionPolicy(data.policy, `${at}.policy`) }
     case "input/deleted":

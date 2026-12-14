@@ -11,6 +11,7 @@
  * Rows are immutable values: a change replaces the row, so a published copy of
  * `rows` re-renders only the rows that changed.
  */
+import { BudgetFold, budgetNotice, type BudgetNotice, type TokenTarget } from "./budget"
 import { GoalFold, type Goal } from "./goal"
 import { PlanningFold } from "./planning"
 import { loopEnded, loopRun, RepeatFold, type Loop, type LoopEnd } from "./repeat"
@@ -83,6 +84,8 @@ export type TimelineRow =
   | { kind: "files-rewound"; key: string; count: number }
   /** The branch's `/loop` ended: why, and the reason the model gave when it ended it. */
   | { kind: "loop-ended"; key: string; reason: LoopEnd; note?: string }
+  /** A token target (`+500k`) started, continued the line, or ended (budget.ts). */
+  | ({ kind: "budget"; key: string } & BudgetNotice)
   /** A member's result came back: the request it answers, by the task's first line. */
   | { kind: "member-result"; key: string; requestId: string; task: string; status: MemberOutcome }
 
@@ -155,6 +158,8 @@ export class Projection {
   readonly planningFold = new PlanningFold()
   /** The branch's `/loop`, folded from its events (repeat.ts). */
   readonly repeatFold = new RepeatFold()
+  /** The branch's token target, folded from its events (budget.ts). */
+  readonly budgetFold = new BudgetFold()
   /** `exit_plan_mode` calls whose batch has no `step/tool-result` yet, oldest first. */
   private plans: Array<{ requestId: string; callId: string; plan: string }> = []
 
@@ -166,6 +171,11 @@ export class Projection {
   /** The `/loop` in force on this branch. */
   get loop(): Loop | undefined {
     return this.repeatFold.loop()
+  }
+
+  /** The token target the branch is working toward. */
+  get budget(): TokenTarget | undefined {
+    return this.budgetFold.target()
   }
 
   /** When the turn under way started, by its `turn/start`. */
@@ -195,6 +205,7 @@ export class Projection {
     this.goalFold.apply(event)
     this.planningFold.apply(event)
     this.repeatFold.apply(event)
+    this.budgetFold.apply(event)
     const content = event.content
     switch (content.kind) {
       case "exec-started": {
@@ -286,6 +297,11 @@ export class Projection {
         const ended = loopEnded(content.blocks)
         if (ended !== undefined) {
           if (visible) this.push({ kind: "loop-ended", key: `loop-ended-${event.sequence}`, ...ended })
+          break
+        }
+        const budget = budgetNotice(content.blocks)
+        if (budget !== undefined) {
+          if (visible) this.push({ kind: "budget", key: `budget-${event.sequence}`, ...budget })
           break
         }
         const notice = branchNotice(content.text, content.mode) ?? rewindNotice(content.text)

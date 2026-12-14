@@ -5,6 +5,7 @@
 //! continuation.
 
 mod branch;
+mod budget;
 mod fold;
 mod session;
 mod text;

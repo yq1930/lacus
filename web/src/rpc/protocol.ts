@@ -185,7 +185,8 @@ export type MemberOutcome = "completed" | "failed" | "cancelled"
 export type EventContent =
   | { kind: "input"; text?: string; user?: UserInput; skills?: string[]; images?: ImageBlock[]; blocks: RawBlock[] }
   | { kind: "source-input"; text: string; mode?: string; blocks: RawBlock[] }
-  | { kind: "input-applied"; inputId: string }
+  /** `mode`: how the input was taken; `steer` joins the running turn. */
+  | { kind: "input-applied"; inputId: string; mode?: string }
   | { kind: "input-deleted"; inputId: string }
   | { kind: "permission-changed"; policy: PermissionPolicy }
   | { kind: "branch-start" }

@@ -312,6 +312,20 @@ The keyed-baseline half of D6 is F1's contract and is covered by its
 `keyed_blocks_replay_verbatim_after_repeated_compaction_until_retired` and manual-compaction
 flows; the product compaction profile does not load TypeScript rows in tests.
 
+## 11. Token target
+
+As Claude Code's token budget does, the operator can give one request an output-token target, and the branch part continues the branch until about that many output tokens are spent. The target lives in `budget.rs` and is folded and decided by `GoalBranch` next to the goal, so a running goal and a target never both continue one turn.
+
+| Part | Behavior |
+| --- | --- |
+| Setting | An operator message (an `input/message` with `user` whose first block does not start with `<lacus-`) sets a target when its text starts or ends with `+N` and a unit (`k`, `m` or `b` in either case; `万` and `亿` after a sign), with an optional `tokens` after it and, at the end, one `.`, `!` or `?` (ASCII or full width), or says `use N tokens` or `spend N tokens` with an ASCII unit. The target is between 1,000 and 1,000,000,000 tokens. Member inputs carry no `user`, so a member never has one |
+| Run | When `input/applied` applies such a message, a run opens with that input as its request, and each `model/usage` after it adds its completion tokens to `spent`. A later operator message without a target ends the run when it is applied, unless it steers the running turn; one with a target starts a new run. A run belongs to its branch, like a goal |
+| Start | On the live `input/applied`, the branch part writes `<lacus-budget kind="start">` as an Append input. A rebuild writes no start, so a run that never got one stays inert |
+| Decision | Once per `turn/end` after the request, keyed by that end's sequence (`after`): a cancelled turn, or a turn-scope `stop/interrupt` after the request, ends the run as `interrupted`; a failed turn as `failed`; 90% of the target spent as `reached`. Otherwise an open turn, a pending Queue or Steer input or a running goal decides nothing, 3 continuations whose last two turns each produced under 500 output tokens end the run as `stalled`, and anything else writes a continuation (Queue) |
+| Blocks | `<lacus-budget kind="start\|continuation\|end" input target [spent] [count] [after] [reason]>` with a short English body, without `key`: the fold reads them from the branch's events, so compaction does not change it. The `<lacus-budget>` guide entry (order 56) explains them, and they grant no permission |
+
+The Web workspace shows the run ([web workspace §4.24](../web-workspace.md#424-token-target)); the TUI shows the blocks as input rows.
+
 ## Appendix A. Interface details
 
 ### A.1 Tool `goal_update`

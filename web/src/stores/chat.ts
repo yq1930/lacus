@@ -5,6 +5,7 @@ import { Lines, type LineView } from "../lines"
 import { ConnectionLost, RequestTimeout, RpcError } from "../rpc/client"
 import type { Goal } from "../goal"
 import type { Loop } from "../repeat"
+import type { TokenTarget } from "../budget"
 import { canChooseWorkspace as inDesktopShell, notifyDesktop, soloWindow } from "../desktop"
 import { translate, type TranslationKey } from "../i18n"
 import { MAIN_BRANCH, type ApprovalRequest, type AutoReview, type ModelId, type ModelProgress, type ModelRetry, type Notification, type PendingPlan, type PendingQuestion, type PermissionPolicy, type QueuedInput, type SessionEvent, type SuggestionOffer, type TodoItem } from "../rpc/protocol"
@@ -77,6 +78,8 @@ export type SessionView = {
   goal: Goal | undefined
   /** The main line's `/loop`, folded from its events. */
   loop: Loop | undefined
+  /** The token target (`+500k`) the main line is working toward, folded from its events. */
+  budget: TokenTarget | undefined
   /** Messages queued on the main line while it runs, oldest first. */
   queued: readonly QueuedInput[]
   model: ModelId | undefined
@@ -226,6 +229,7 @@ export const useChatStore = defineStore("chat", () => {
       permission: undefined,
       goal: undefined,
       loop: undefined,
+      budget: undefined,
       queued: [],
       model: stored?.model,
       reasoningEffort: undefined,
@@ -778,6 +782,7 @@ export const useChatStore = defineStore("chat", () => {
     view.lines = channel.lines.views()
     view.goal = channel.main.projection.goal
     view.loop = channel.main.projection.loop
+    view.budget = channel.main.projection.budget
     view.queued = channel.main.projection.queued()
     view.questions = [
       ...channel.main.projection.waiting().map((ask) => ({ branchId: MAIN_BRANCH, ...ask })),

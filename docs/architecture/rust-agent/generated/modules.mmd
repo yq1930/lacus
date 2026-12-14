@@ -578,12 +578,13 @@ flowchart LR
   m574["lacus_client::wire"]
   m575["lacus_goal"]
   m576["lacus_goal::branch"]
-  m577["lacus_goal::fold"]
-  m578["lacus_goal::fold::tests"]
-  m579["lacus_goal::session"]
-  m580["lacus_goal::session::tests"]
-  m581["lacus_goal::text"]
-  m582["lacus_session_title"]
+  m577["lacus_goal::budget"]
+  m578["lacus_goal::fold"]
+  m579["lacus_goal::fold::tests"]
+  m580["lacus_goal::session"]
+  m581["lacus_goal::session::tests"]
+  m582["lacus_goal::text"]
+  m583["lacus_session_title"]
   m0 --> m1
   m0 -.-> m2
   m0 -.-> m3
@@ -4040,8 +4041,9 @@ flowchart LR
   m575 --> m282
   m575 --> m576
   m575 -.-> m577
-  m575 --> m579
-  m575 --> m581
+  m575 -.-> m578
+  m575 --> m580
+  m575 --> m582
   m576 --> m85
   m576 --> m101
   m576 --> m131
@@ -4054,38 +4056,44 @@ flowchart LR
   m576 --> m163
   m576 --> m281
   m576 --> m577
-  m576 --> m581
+  m576 --> m578
+  m576 --> m582
+  m577 --> m161
   m577 --> m163
-  m577 -.-> m578
-  m577 --> m581
+  m577 --> m578
+  m577 --> m582
   m578 --> m163
-  m578 --> m577
-  m578 --> m581
-  m579 --> m58
-  m579 --> m67
-  m579 --> m74
-  m579 --> m101
-  m579 --> m105
-  m579 --> m141
-  m579 --> m174
-  m579 -.-> m580
-  m579 --> m581
-  m580 --> m579
-  m581 --> m163
-  m582 --> m58
-  m582 --> m67
-  m582 --> m83
-  m582 --> m85
-  m582 --> m97
-  m582 --> m129
-  m582 --> m131
-  m582 --> m141
-  m582 --> m143
-  m582 --> m161
+  m578 -.-> m579
+  m578 --> m582
+  m579 --> m163
+  m579 --> m578
+  m579 --> m582
+  m580 --> m58
+  m580 --> m67
+  m580 --> m74
+  m580 --> m101
+  m580 --> m105
+  m580 --> m141
+  m580 --> m174
+  m580 --> m577
+  m580 -.-> m581
+  m580 --> m582
+  m581 --> m580
   m582 --> m163
-  m582 --> m171
-  m582 --> m187
-  m582 --> m281
-  m582 --> m282
-  m582 --> m296
-  m582 --> m301
+  m583 --> m58
+  m583 --> m67
+  m583 --> m83
+  m583 --> m85
+  m583 --> m97
+  m583 --> m129
+  m583 --> m131
+  m583 --> m141
+  m583 --> m143
+  m583 --> m161
+  m583 --> m163
+  m583 --> m171
+  m583 --> m187
+  m583 --> m281
+  m583 --> m282
+  m583 --> m296
+  m583 --> m301

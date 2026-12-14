@@ -31,6 +31,7 @@ import { COMMAND_PLACE } from "./live-output"
 import { usageSummary } from "../composer/usage-format"
 import { purposeText } from "../../panes/lines/line-state"
 import { loopEndedWords } from "../loop-words"
+import { budgetNoticeWords } from "../budget-words"
 import type { MessageEditing } from "../rewind"
 
 /**
@@ -847,6 +848,7 @@ onBeforeUnmount(() => {
               <TurnDeliverables :files="entry.row.deliveries ?? []" :reply="footerOf(entry.row.key).reply" />
             </div>
             <p v-else-if="entry.row.kind === 'loop-ended'" class="timeline-notice">{{ loopEndedWords(entry.row.reason, entry.row.note, t) }}</p>
+            <p v-else-if="entry.row.kind === 'budget'" class="timeline-notice">{{ budgetNoticeWords(entry.row, t) }}</p>
             <p v-else-if="entry.row.kind === 'files-rewound'" class="timeline-notice">{{ t("timeline.filesRewound", { count: entry.row.count }, entry.row.count) }}</p>
             <p v-else class="timeline-notice">{{ t("timeline.noticeStopped") }}</p>
           </template>

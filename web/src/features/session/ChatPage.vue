@@ -22,6 +22,7 @@ import TranscriptViewMenu from "./header/TranscriptViewMenu.vue"
 import TodoPanel from "../panes/plan/TodoPanel.vue"
 import GoalBar from "./GoalBar.vue"
 import LoopBar from "./LoopBar.vue"
+import BudgetBar from "./BudgetBar.vue"
 import MembersBar from "./MembersBar.vue"
 import SideQuestionCard from "./SideQuestionCard.vue"
 import TurnChangesDialog from "./transcript/TurnChangesDialog.vue"
@@ -575,6 +576,9 @@ async function setPermission(preset: PermissionPreset): Promise<void> {
     </div>
     <div v-if="view.loop" class="composer-panel">
       <LoopBar :session-id="sessionId" :loop="view.loop" :running="view.running" :writable="view.methods.includes('session.repeat.set') && connection.phase === 'connected'" />
+    </div>
+    <div v-if="view.budget" class="composer-panel">
+      <BudgetBar :budget="view.budget" :running="view.running" :stopping="view.stopping" @stop="stopRun" />
     </div>
     <div v-if="view.todos.length" class="composer-panel">
       <TodoPanel :todos="view.todos" />
