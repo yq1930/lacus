@@ -16,6 +16,9 @@ use std::{
 /// A longer script goes to the review: every word of an admitted one is
 /// settled against the file system.
 const SCRIPT_BYTES: usize = 2000;
+/// Directories a script may be in at once; a script that may be in more is
+/// not admitted.
+const MAX_PLACES: usize = 16;
 /// Characters a shell may expand against the entries of a directory; the
 /// last three only under zsh's extended globbing.
 const WILDCARDS: [char; 6] = ['*', '?', '[', '^', '#', '~'];
@@ -92,7 +95,8 @@ const TAG_FILTERS: [&str; 7] = [
 
 /// Whether `call` is an `exec` command that only reads inside `workspace`. It
 /// reads the file system to settle symbolic links, so it runs off the async
-/// executor.
+/// executor. It follows `cd` to a bare name because exec's shell clears
+/// `CDPATH` (HostPlatform).
 pub fn admits(
     call: &ApprovalCallData,
     risk: Option<&str>,
@@ -116,25 +120,17 @@ pub fn admits(
         Some(cwd) => scope.directory(&scope.workspace, cwd),
         None => Some(scope.workspace.clone()),
     };
-    let (Some(mut dir), Some(commands)) = (start, plain(script)) else {
+    let (Some(dir), Some(commands)) = (start, plain(script)) else {
         return false;
     };
-    // A command runs where a `cd` before it went only when nothing but `&&`
-    // and `|` joins them, and when that `cd` could not be skipped: after
-    // `||`, or after `;` once the `cd` may have failed, the command may run
-    // where the script started.
-    let (mut piped, mut moved, mut joined) = (false, false, Link::Then);
+    // `cd` is followed by `places`; every other command must read only
+    // inside the workspace from each directory it may run in.
     !commands.is_empty()
-        && commands.iter().all(|command| {
-            let cd = command.words.first().is_some_and(|word| word.text == "cd");
-            if (cd && joined == Link::Or) || (moved && matches!(joined, Link::Or | Link::Then)) {
-                return false;
-            }
-            moved |= cd;
-            let reads = scope.reads(&mut dir, command, piped);
-            piped = command.next == Link::Pipe;
-            joined = command.next;
-            reads
+        && scope.places(dir, &commands).is_some_and(|places| {
+            commands.iter().zip(&places).all(|(command, dirs)| {
+                command.words.first().is_some_and(|word| word.text == "cd")
+                    || dirs.iter().all(|dir| scope.reads(dir, command))
+            })
         })
 }
 
@@ -331,6 +327,13 @@ fn ends_word(next: Option<&char>) -> bool {
     next.is_none_or(|c| matches!(c, ' ' | '\t' | '\n' | ';' | '|' | '&'))
 }
 
+/// Adds `place` to `places` once.
+fn add(places: &mut Vec<PathBuf>, place: PathBuf) {
+    if !places.contains(&place) {
+        places.push(place);
+    }
+}
+
 struct Scope {
     workspace: PathBuf,
     home: Option<PathBuf>,
@@ -365,6 +368,73 @@ impl Scope {
         let path = physical(&written);
         (canonical(logical.clone()) == path && path.starts_with(&self.workspace) && path.is_dir())
             .then_some(logical)
+    }
+
+    /// Where `cd target` goes from `dir`: an existing directory inside the
+    /// workspace, as [`Self::directory`] settles it. exec's shell clears
+    /// `CDPATH`, so a bare name is read from `dir`. An empty word, a word the
+    /// shell may expand, an option, `-` (the previous directory), zsh's
+    /// directory stack entries (`+1`, `-1`) and zsh's `=name` are not
+    /// followed.
+    fn enters(&self, dir: &Path, target: &Word) -> Option<PathBuf> {
+        if target.is_empty() || target.expands || target.starts_with(['-', '+', '=']) {
+            return None;
+        }
+        self.directory(dir, target)
+    }
+
+    /// The directories each of `commands` may run in, from `start`, or `None`
+    /// when a `cd` is not followed: one in a pipeline, one without exactly one
+    /// operand, one whose operand is not a directory inside the workspace from
+    /// every directory it may run in, or one after which the script may be in
+    /// more than [`MAX_PLACES`] directories.
+    ///
+    /// A `cd` may fail and leave the directory as it was, and after `||` it
+    /// may be skipped with a status of zero. So a command after `&&` or `|`
+    /// runs only where the commands before it may be, while one after `;`, a
+    /// newline or `||` may also run where the `&&` chain under way started,
+    /// before its `cd`s.
+    fn places(&self, start: PathBuf, commands: &[Command]) -> Option<Vec<Vec<PathBuf>>> {
+        let (mut dirs, mut before) = (vec![start], Vec::new());
+        let mut joined = Link::Then;
+        let mut places = Vec::with_capacity(commands.len());
+        for command in commands {
+            if matches!(joined, Link::Then | Link::Or) {
+                for dir in std::mem::take(&mut before) {
+                    add(&mut dirs, dir);
+                }
+            }
+            places.push(dirs.clone());
+            if let [program, args @ ..] = command.words.as_slice()
+                && program.text == "cd"
+            {
+                // A `cd` in a pipeline runs in a subshell, or, as zsh's last
+                // command of one, in this shell.
+                let [target] = args else {
+                    return None;
+                };
+                if joined == Link::Pipe || command.next == Link::Pipe {
+                    return None;
+                }
+                let targets = dirs
+                    .iter()
+                    .map(|dir| self.enters(dir, target))
+                    .collect::<Option<Vec<_>>>()?;
+                if joined != Link::Or {
+                    for dir in std::mem::take(&mut dirs) {
+                        add(&mut before, dir);
+                    }
+                }
+                for target in targets {
+                    add(&mut dirs, target);
+                }
+                if dirs.len() + before.len() > MAX_PLACES {
+                    return None;
+                }
+            }
+            joined = command.next;
+        }
+        Some(places)
     }
 
     /// Whether every file `word` can name from `dir` is inside the workspace.
@@ -472,34 +542,13 @@ impl Scope {
         }
     }
 
-    /// Whether one command only reads inside the workspace. `cd` moves `dir`
-    /// for the commands after it.
-    fn reads(&self, dir: &mut PathBuf, command: &Command, piped: bool) -> bool {
+    /// Whether one command other than `cd` only reads inside the workspace
+    /// when it runs in `dir`; [`Self::places`] follows `cd`.
+    fn reads(&self, dir: &Path, command: &Command) -> bool {
         let Some((program, args)) = command.words.split_first() else {
             return false;
         };
         match program.text.as_str() {
-            // `cd` must succeed for the paths after it to be read from where
-            // this check places them, so only `&&` may follow it. A bare name
-            // could come from `CDPATH`.
-            "cd" => {
-                let [target] = args else {
-                    return false;
-                };
-                if piped
-                    || !matches!(command.next, Link::And | Link::End)
-                    || !target.starts_with(['/', '.', '~'])
-                {
-                    return false;
-                }
-                match self.directory(dir, target) {
-                    Some(next) => {
-                        *dir = next;
-                        true
-                    }
-                    None => false,
-                }
-            }
             "echo" | "printf" | "which" | "basename" | "dirname" | "tr" | "true" | "false" => true,
             "pwd" | "uniq" => args.iter().all(|arg| arg.starts_with('-')),
             "date" => args.iter().all(|arg| {

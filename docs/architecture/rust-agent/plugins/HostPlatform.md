@@ -128,7 +128,13 @@ itself and returns `(ProcessSpec, ExecShellRuntime)`. The returned runtime is th
 same selection used to build the process, so callers can apply shell-specific
 policies without another read. `cwd` is an already resolved working directory.
 The builder preserves shell flags, forced environment overrides and runtime PATH
-prefixes, including Git Bash mapping. It does not start the user's command.
+prefixes, including Git Bash mapping. A POSIX command starts with
+`unset CDPATH || exit 1; `, which runs after the login profile: with `CDPATH`
+(zsh's `cdpath`) set, `cd name` may go to a directory under one of its entries
+instead of the working directory, and the read-only command rule
+([ADR 024](../../../adr/024-read-only-commands.md) D5) reads `cd name` from the
+working directory. A profile that makes `CDPATH` read-only stops the command.
+The builder does not start the user's command.
 
 `spawn` closes the child's standard input. `spawn_with_stdin(spec, bytes)`
 starts the same tree and writes `bytes` to that input from a task of the

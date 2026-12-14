@@ -943,7 +943,8 @@
       "file": "crates/lacus-agent-capabilities/src/read_only_command.rs",
       "unexpandedMacros": [
         "cfg",
-        "matches"
+        "matches",
+        "vec"
       ]
     },
     {

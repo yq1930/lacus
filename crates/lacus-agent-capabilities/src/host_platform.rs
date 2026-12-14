@@ -510,6 +510,13 @@ const RUNTIME_BIN_ENV_KEYS: [&str; 5] = [
     "LACUS_BUNDLED_GIT_BIN",
 ];
 const PLUGIN_BIN_DIRS_ENV: &str = "LACUS_PLUGIN_BIN_DIRS";
+/// Starts every POSIX command, after the login profile has run. A profile may
+/// set `CDPATH` (zsh's `cdpath`), with which `cd name` may go to a directory
+/// under one of its entries instead of the working directory; the read-only
+/// command rule (ADR 024 D5) reads `cd name` from the working directory. A
+/// profile that makes `CDPATH` read-only stops the command: zsh stops at the
+/// failed `unset` itself, and bash would go on with it set.
+const CLEAR_CDPATH: &str = "unset CDPATH || exit 1; ";
 
 impl HostPlatform {
     /// Builds a command with the current exec shell and returns that same shell.
@@ -545,7 +552,7 @@ impl HostPlatform {
         }
         let env = build_env(self);
         let command = if kind == ShellKind::Posix {
-            prepend_runtime_path(
+            let command = prepend_runtime_path(
                 command,
                 &env,
                 self,
@@ -557,7 +564,8 @@ impl HostPlatform {
             .map_err(|reason| ProcessSpecError {
                 code: "EXEC_SHELL_PATH_MAPPING_FAILED",
                 reason,
-            })?
+            })?;
+            format!("{CLEAR_CDPATH}{command}")
         } else {
             command.to_owned()
         };
