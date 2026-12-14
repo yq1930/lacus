@@ -11623,6 +11623,7 @@
         "path read_only_command::admits_each",
         "path read_only_command::command_words",
         "path read_only_command::script_words",
+        "path read_only_command::unadmitted",
         "use crate::read_only_command"
       ]
     },
@@ -18534,6 +18535,7 @@
       "from": "lacus_agent_types::events",
       "to": "lacus_agent_types::permission",
       "references": [
+        "path CommandRule",
         "path PermissionChangedData"
       ]
     },
@@ -30990,6 +30992,14 @@
         "use lacus_agent_types::ApprovalDecision",
         "use lacus_agent_types::BranchSource",
         "use lacus_agent_types::EventKind"
+      ]
+    },
+    {
+      "from": "lacus_app_server::tree_protocol",
+      "to": "lacus_agent_types::permission",
+      "references": [
+        "path CommandRule",
+        "use lacus_agent_types::CommandRule"
       ]
     },
     {

@@ -1072,6 +1072,7 @@ const en = {
   "prompt.approvalOptions": "Approval options",
   "prompt.allowOnce": "Allow once",
   "prompt.allowAlways": "Always allow",
+  "prompt.allowAlwaysRules": "Always allow: {rules}",
   "prompt.allowSession": "Allow for this session",
   "question.awaitingAnswer": "Awaiting answer",
   "question.back": "Back",

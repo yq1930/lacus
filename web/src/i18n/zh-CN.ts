@@ -1074,6 +1074,7 @@ const zhCN: Messages = {
   "prompt.approvalOptions": "审批选项",
   "prompt.allowOnce": "仅允许这次",
   "prompt.allowAlways": "总是允许",
+  "prompt.allowAlwaysRules": "总是允许：{rules}",
   "prompt.allowSession": "本会话内允许",
   "question.awaitingAnswer": "等待回答",
   "question.back": "上一题",

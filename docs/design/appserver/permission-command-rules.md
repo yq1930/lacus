@@ -265,18 +265,23 @@ Delivered by the CLI permission controls (#257; [CLI design](../cli-commands.md#
 
 ```
  Client                         PermissionRules             Approval
-   | approval.request {call: exec, command "cargo test -p x"} (shown)
+   | approval.request {call: exec, command "cargo test -p x", alwaysRules} (shown)
    | user picks "always"
    | permission.rules ------------>| {revision r1, rules}
-   | permission.set_rules(r1, rules + {command, exact, allow}) -> {revision r2}
+   | permission.set_rules(r1, rules + alwaysRules) -> {revision r2}
    |   (conflict: read again and retry)
    | approval.respond allow ------------------------------------>| recheck, call runs
 ```
 
-The client proposes the rule from `call.input.command` (default `exact`; the user may shorten it to
-a prefix). Approval and `approval/respond` are unchanged, so the answer and the rule are two
-separate writes: if the rule write fails, the client can still answer once. A command that is not
-simple cannot become an allow rule (§3.1), so the client offers "always" only for simple commands.
+The server proposes the rules in the request's `alwaysRules`
+([ADR 026](../../adr/026-always-allow-saves-a-rule-per-command.md)): an exact rule for each command
+of the call that would otherwise ask, with its wrappers taken off, so a compound command can be
+allowed always too. The client saves the proposed rules that are not already present in one
+`permission.set_rules` write. The TUI still proposes the rule from `call.input.command` (default
+`exact`; the user may shorten it to a prefix) and offers "always" only for simple commands.
+Approval and `approval/respond` are unchanged, so the answer and the rules are separate writes: if
+the rule write fails, the client can still answer once. A command that a rule cannot express gets no
+rule, and then "always" is not offered.
 
 ### 5.5 What the model sees
 

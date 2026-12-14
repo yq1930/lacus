@@ -241,17 +241,19 @@ allow 规则不能解除预设拒绝或文件检查，deny 规则在所有预设
 
 ```
  客户端                         PermissionRules             Approval
-   | approval.request {call: exec, command "cargo test -p x"}（展示）
+   | approval.request {call: exec, command "cargo test -p x", alwaysRules}（展示）
    | 用户选择"总是"
    | permission.rules ------------>| {revision r1, rules}
-   | permission.set_rules(r1, rules + {command, exact, allow}) -> {revision r2}
+   | permission.set_rules(r1, rules + alwaysRules) -> {revision r2}
    |   （冲突：重新读取后重试）
    | approval.respond allow ------------------------------------>| 复核，调用执行
 ```
 
-客户端根据 `call.input.command` 拟出规则（默认 `exact`；用户可以缩短为前缀）。Approval 和
-`approval/respond` 不变，所以回答与规则是两次独立的写入：规则写入失败时，客户端仍可以只允许这一次。
-非简单命令不能成为 allow 规则（§3.1），所以客户端只对简单命令提供"总是"。
+服务端在请求的 `alwaysRules` 里提议规则（[ADR 026](../../../adr/026-always-allow-saves-a-rule-per-command.md)）：
+对本次调用里本会询问的每条命令给一条 exact 规则，去掉包装，所以复合命令也能"总是允许"。客户端把其中
+尚不存在的规则用一次 `permission.set_rules` 写入。TUI 仍从 `call.input.command` 提议规则（默认
+`exact`，用户可缩短成前缀），只对简单命令提供"总是"。Approval 与 `approval/respond` 不变，所以回答和规则
+是两次独立写入：规则写入失败时客户端仍可只允许一次。规则无法表达的命令不给规则，此时不提供"总是"。
 
 ### 5.5 模型看到什么
 

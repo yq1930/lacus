@@ -62,4 +62,5 @@ needs nothing.
 - Deny rules catch `A=1 git push`, `sudo git push`, `/usr/bin/git push`, `timeout 5 git push`,
   `g\it push` and `sh -c 'git push'`; they may also deny a command that only mentions those words
   after a wrapper.
-- "Always allow" still saves a rule only for a simple command.
+- "Always allow" saves a rule for each command of a compound command that asked
+  ([ADR 026](026-always-allow-saves-a-rule-per-command.md)).

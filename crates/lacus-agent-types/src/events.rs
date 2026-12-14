@@ -49,6 +49,12 @@ pub struct ApprovalRequestData {
     pub source: BranchSource,
     pub call: ApprovalCallData,
     pub reason: String,
+    /// The allow command rules an "always allow" answer saves so that the same
+    /// call runs without a question ([ADR
+    /// 026](../../../docs/adr/026-always-allow-saves-a-rule-per-command.md));
+    /// empty when no rule can.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub always_rules: Vec<CommandRule>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

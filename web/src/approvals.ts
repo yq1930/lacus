@@ -29,6 +29,24 @@ export function sameRule(existing: CommandRule, rule: CommandRule): boolean {
   return existing.decision === rule.decision && existing.match === rule.match && existing.command.split(/\s+/).filter((word) => word !== "").join(" ") === rule.command
 }
 
+/**
+ * The allow rules an "always allow" answer saves, or `undefined` when it saves none: the rules the
+ * server proposed (ADR 026), else, from a server that proposes none, the exact rule for a simple
+ * command.
+ */
+export function alwaysRules(request: ApprovalRequest): CommandRule[] | undefined {
+  if (request.alwaysRules !== undefined) return request.alwaysRules.length > 0 ? request.alwaysRules : undefined
+  const command = alwaysCommand(request)
+  return command === undefined ? undefined : [alwaysRule(command)]
+}
+
+/** Whether `rules` save something other than the command as written, so the prompt names them. */
+export function namesRules(request: ApprovalRequest, rules: CommandRule[]): boolean {
+  const command = request.call.input.command
+  const written = typeof command === "string" ? command.split(/\s+/).filter((word) => word !== "").join(" ") : ""
+  return rules.length !== 1 || rules[0]!.command !== written
+}
+
 /** The session grant a file tool's approval may add: its path, read or write. */
 export function fileGrant(request: ApprovalRequest): { path: string; kind: "file"; mode: "read" | "write" } | undefined {
   const tool = request.call.name

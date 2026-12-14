@@ -40,7 +40,14 @@ Ranking rule: a gap that stops a run (P0) comes first. Gaps that need only one e
 
 ### 2.2 Approval options
 
-- "Always allow" appears when the server supports `permission.rules` and `permission.set_rules`, and the call is `exec` or `execute` with one simple command (no `; & | \` ( ) < > $` or line breaks). It writes an exact allow rule for the command's words unless an identical rule exists, then answers `allow`. A revision conflict or failed write leaves the approval open and shows the error.
+- "Always allow" appears when the server supports `permission.rules` and `permission.set_rules` and
+  the request proposes rules in `alwaysRules`
+  ([ADR 026](../adr/026-always-allow-saves-a-rule-per-command.md)); from a server without that
+  field, when the call is `exec` or `execute` with one simple command (no `; & | \` ( ) < > $` or line
+  breaks). It writes the proposed rules that are not already present, or the exact rule for the
+  simple command, in one `permission.set_rules` write, then answers `allow`; the option names the
+  rules when they are not the command as written. A revision conflict or failed write leaves the
+  approval open and shows the error.
 - "Allow for this session" appears for `read`, `write` and `edit` calls with a `path`. It calls `session.grants.add` with kind `file` and mode `read` or `write`, then answers `allow`. If the grant is not saved, the approval stays open and the error shows.
 
 These two rules match the TUI's behavior in `crates/lacus-cli/src/permission.rs` and `session_host.rs`, except that the TUI still allows once when a rule write fails. The web prompt does not, so a failed write never turns into an unplanned allow.

@@ -3,7 +3,9 @@
 //! branch's dispatched `permission/changed` events. The user's command rules,
 //! read through the Session's `CommandRulesHost` on each decision, deny or
 //! approve commands of process-starting calls, seeing through compound
-//! commands and wrappers (ADR 025). A file read or write reads the Session's
+//! commands and wrappers (ADR 025). An approval question about a command
+//! carries the exact rules an "always allow" answer saves, one for each
+//! command that asked (ADR 026). A file read or write reads the Session's
 //! `fileAccessFacts` service, which resolves the workspace, system, owned and
 //! grant facts; without that service a write keeps the workspace-only rule and
 //! a read the preset rule.
@@ -630,21 +632,14 @@ impl Permission {
         Ok(Decision::Allow)
     }
 
-    /// How `call`'s `exec` script stands against the allow rules `allows` and
-    /// the read-only rule ([read_only_command::admits_each], ADR 024 and 025),
-    /// read as a POSIX shell reads it: `Some(true)` when an allow rule accepted
-    /// one of its commands and every other only reads or is accepted too,
-    /// `Some(false)` when every command only reads, `None` otherwise. Without
-    /// HostPlatform, a POSIX exec shell or an absolute workspace it is `None`.
-    /// Rules are compared after [`command_wrappers::unwrapped`]. The check reads
-    /// the file system, so it runs off the async executor.
-    async fn script_admission(
+    /// The workspace and home a script check reads `call` with: `call` is an
+    /// `exec` call, the workspace path is absolute and HostPlatform's exec
+    /// shell is a POSIX shell. `None` otherwise.
+    async fn script_scope(
         &self,
         call: &ApprovalCallData,
-        risk: Option<&str>,
-        allows: Vec<CommandRule>,
         cancel: &CancellationToken,
-    ) -> Result<Option<bool>, HostError> {
+    ) -> Result<Option<(PathBuf, PathBuf)>, HostError> {
         if call.name != "exec" || !self.cwd.is_absolute() {
             return Ok(None);
         }
@@ -661,33 +656,36 @@ impl Permission {
         ) {
             return Ok(None);
         }
-        let (call, risk, workspace, home) = (
-            call.clone(),
-            risk.map(str::to_owned),
-            self.cwd.clone(),
-            platform.home.clone(),
-        );
+        Ok(Some((self.cwd.clone(), platform.home.clone())))
+    }
+
+    /// How `call`'s `exec` script stands against the allow rules `allows` and
+    /// the read-only rule ([read_only_command::admits_each], ADR 024 and 025),
+    /// read as a POSIX shell reads it: `Some(true)` when an allow rule accepted
+    /// one of its commands and every other only reads or is accepted too,
+    /// `Some(false)` when every command only reads, `None` otherwise. Without
+    /// HostPlatform, a POSIX exec shell or an absolute workspace it is `None`.
+    /// Rules are compared after [`command_wrappers::unwrapped`]. The check reads
+    /// the file system, so it runs off the async executor.
+    async fn script_admission(
+        &self,
+        call: &ApprovalCallData,
+        risk: Option<&str>,
+        allows: Vec<CommandRule>,
+        cancel: &CancellationToken,
+    ) -> Result<Option<bool>, HostError> {
+        let Some((workspace, home)) = self.script_scope(call, cancel).await? else {
+            return Ok(None);
+        };
+        let (call, risk) = (call.clone(), risk.map(str::to_owned));
         let admission = tokio::task::spawn_blocking(move || {
-            let rules: Vec<(Vec<String>, CommandMatch)> = allows
-                .iter()
-                .filter_map(|rule| {
-                    read_only_command::command_words(&rule.command)
-                        .filter(|words| !words.is_empty())
-                        .map(|words| (words, rule.matching))
-                })
-                .collect();
+            let rules = allow_words(&allows);
             read_only_command::admits_each(
                 &call,
                 risk.as_deref(),
                 &workspace,
                 Some(&home),
-                &|words| {
-                    let words = command_wrappers::unwrapped(words);
-                    rules.iter().any(|(expected, matching)| match matching {
-                        CommandMatch::Exact => words == expected.as_slice(),
-                        CommandMatch::Prefix => words.starts_with(expected),
-                    })
-                },
+                &|words| allowed_by(&rules, words),
             )
         });
         let admitted = tokio::select! {
@@ -695,6 +693,68 @@ impl Permission {
             _ = cancel.cancelled() => return Err(HostError::Cancelled(CANCELLED.into())),
         };
         Ok(admitted)
+    }
+
+    /// The allow rules an "always allow" answer to `call` saves so that the
+    /// same call runs without a question afterwards ([ADR
+    /// 026](../../../docs/adr/026-always-allow-saves-a-rule-per-command.md)).
+    /// For an `exec` script read as [`Self::script_admission`] reads it: an
+    /// exact rule for each command that no allow rule accepts and that does
+    /// not only read, its wrappers taken off. Otherwise, for a simple command,
+    /// the exact rule for its words. Empty when the call runs no command, a
+    /// rule could not express a command's words, or the rules cannot be read.
+    pub async fn always_rules(
+        &self,
+        call: &ApprovalCallData,
+        risk: Option<&str>,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<CommandRule>, HostError> {
+        let Some(serde_json::Value::String(command)) = call.input.get("command") else {
+            return Ok(Vec::new());
+        };
+        if Risk::of(risk) != Risk::Execute {
+            return Ok(Vec::new());
+        }
+        let allows: Vec<CommandRule> = match self.rules.0.rules(cancel.clone()).await {
+            Ok(rules) => rules
+                .into_iter()
+                .filter(|rule| rule.decision == CommandRuleDecision::Allow)
+                .collect(),
+            Err(HostError::Cancelled(reason)) => return Err(HostError::Cancelled(reason)),
+            Err(_) => return Ok(Vec::new()),
+        };
+        if let Some((workspace, home)) = self.script_scope(call, cancel).await? {
+            let (call, risk) = (call.clone(), risk.map(str::to_owned));
+            let needed = tokio::task::spawn_blocking(move || {
+                let rules = allow_words(&allows);
+                read_only_command::unadmitted(
+                    &call,
+                    risk.as_deref(),
+                    &workspace,
+                    Some(&home),
+                    &|words| allowed_by(&rules, words),
+                )
+            });
+            let needed = tokio::select! {
+                result = needed => result.unwrap_or(None),
+                _ = cancel.cancelled() => return Err(HostError::Cancelled(CANCELLED.into())),
+            };
+            if let Some(needed) = needed {
+                return Ok(exact_rules(&needed));
+            }
+        }
+        if command.contains(COMMAND_SEPARATORS) {
+            return Ok(Vec::new());
+        }
+        let words: Vec<_> = command.split_whitespace().collect();
+        if words.is_empty() {
+            return Ok(Vec::new());
+        }
+        Ok(vec![CommandRule {
+            command: words.join(" "),
+            matching: CommandMatch::Exact,
+            decision: CommandRuleDecision::Allow,
+        }])
     }
 
     /// Resolves the call's file target before admission, like the tool owner
@@ -917,6 +977,55 @@ fn denies(rule: &CommandRule, words: &[&str]) -> bool {
                         .all(|(word, rule)| word == rule)
             }
         })
+}
+
+/// The allow rules' commands as the shell reads them, for comparing a
+/// script's commands with them (ADR 025).
+fn allow_words(allows: &[CommandRule]) -> Vec<(Vec<String>, CommandMatch)> {
+    allows
+        .iter()
+        .filter_map(|rule| {
+            read_only_command::command_words(&rule.command)
+                .filter(|words| !words.is_empty())
+                .map(|words| (words, rule.matching))
+        })
+        .collect()
+}
+
+/// Whether one of `rules` accepts a command's `words`, compared after
+/// [`command_wrappers::unwrapped`] (ADR 025 D2).
+fn allowed_by(rules: &[(Vec<String>, CommandMatch)], words: &[String]) -> bool {
+    let words = command_wrappers::unwrapped(words);
+    rules.iter().any(|(expected, matching)| match matching {
+        CommandMatch::Exact => words == expected.as_slice(),
+        CommandMatch::Prefix => words.starts_with(expected),
+    })
+}
+
+/// Exact allow rules for `commands`, each with its wrappers taken off
+/// ([`command_wrappers::unwrapped`]), in order and without repeats; none at all
+/// when a rule cannot express one of them: a rule's command is whitespace-split
+/// words without separators that the shell must read back as the same words.
+fn exact_rules(commands: &[Vec<String>]) -> Vec<CommandRule> {
+    let mut rules: Vec<CommandRule> = Vec::new();
+    for words in commands {
+        let words = command_wrappers::unwrapped(words);
+        let text = words.join(" ");
+        if words.is_empty()
+            || text.contains(COMMAND_SEPARATORS)
+            || read_only_command::command_words(&text).as_deref() != Some(words)
+        {
+            return Vec::new();
+        }
+        if !rules.iter().any(|rule| rule.command == text) {
+            rules.push(CommandRule {
+                command: text,
+                matching: CommandMatch::Exact,
+                decision: CommandRuleDecision::Allow,
+            });
+        }
+    }
+    rules
 }
 
 /// `allowedTools`, then the preset by risk; `disallowedTools` comes first.

@@ -110,6 +110,10 @@ impl Approval {
         if cancel.is_cancelled() {
             return Err(HostError::Cancelled(CANCELLED.into()));
         }
+        let always_rules = self
+            .permission
+            .always_rules(&call.call, risk, &cancel)
+            .await?;
         let checked = call.call.clone();
         let (response, received) = oneshot::channel();
         let registered = cancel.clone();
@@ -120,6 +124,7 @@ impl Approval {
                 source: call.source,
                 call: call.call,
                 reason,
+                always_rules,
             })
             .into(),
             |event| {

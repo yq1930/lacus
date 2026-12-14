@@ -2314,6 +2314,7 @@ mod tests {
                         input: JsonObject::new(),
                     },
                     reason: "needs permission".into(),
+                    always_rules: Vec::new(),
                 }),
             ),
             event(
@@ -2455,6 +2456,7 @@ mod tests {
                 input: JsonObject::new(),
             },
             reason: "needs permission".into(),
+            always_rules: Vec::new(),
         }
     }
 

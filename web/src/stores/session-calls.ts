@@ -1,4 +1,4 @@
-import { alwaysCommand, alwaysRule, fileGrant, sameRule } from "../approvals"
+import { alwaysRules, fileGrant, sameRule } from "../approvals"
 import { ConnectionLost, RpcError } from "../rpc/client"
 import { obj } from "../rpc/read-core"
 import type { GoalCall, GoalJudge } from "../goal"
@@ -163,14 +163,14 @@ export function sessionCalls(deps: {
     if (view !== undefined) removeApproval(view, approval.branchId, approval.requestId)
   }
 
-  /** Allows the approval and, for a simple command, saves an exact allow rule first. */
+  /** Allows the approval after saving the allow rules its "always" answer proposes (ADR 026). */
   async function allowAlways(sessionId: string, approval: ApprovalRequest): Promise<void> {
-    const command = alwaysCommand(approval)
-    if (command === undefined) throw new Error("This approval has no simple command to allow")
-    const rule = alwaysRule(command)
+    const proposed = alwaysRules(approval)
+    if (proposed === undefined) throw new Error("This approval has no command rule to save")
     const rules = await client().call("permission.rules", {}, readRules)
-    if (!rules.commandRules.some((existing) => sameRule(existing, rule))) {
-      await client().call("permission.set_rules", { expectedRevision: rules.revision, commandRules: [...rules.commandRules, rule] }, readRevision)
+    const missing = proposed.filter((rule) => !rules.commandRules.some((existing) => sameRule(existing, rule)))
+    if (missing.length > 0) {
+      await client().call("permission.set_rules", { expectedRevision: rules.revision, commandRules: [...rules.commandRules, ...missing] }, readRevision)
     }
     await respond(sessionId, approval, "allow")
   }

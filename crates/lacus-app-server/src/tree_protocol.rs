@@ -1,7 +1,9 @@
 //! Version 2 product views of the Session broadcast; positions are branch sequences.
 use lacus_agent_capabilities::session_broadcast::SessionNotice;
 use lacus_agent_runtime::{BranchStatus, ModelProgress, RetryCause, TimelineInfo};
-use lacus_agent_types::{AgentEvent, ApprovalCallData, ApprovalDecision, BranchSource, EventKind};
+use lacus_agent_types::{
+    AgentEvent, ApprovalCallData, ApprovalDecision, BranchSource, CommandRule, EventKind,
+};
 use serde::Serialize;
 use std::sync::Arc;
 
@@ -304,6 +306,8 @@ pub struct ApprovalRequest {
     pub source: BranchSource,
     pub call: ApprovalCallData,
     pub reason: String,
+    /// The rules an "always allow" answer saves (ADR 026); empty when none.
+    pub always_rules: Vec<CommandRule>,
 }
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]

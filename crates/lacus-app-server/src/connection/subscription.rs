@@ -366,6 +366,7 @@ fn approval_request(
             source: request.source,
             call: request.call,
             reason: request.reason,
+            always_rules: request.always_rules,
         })
     }
 }

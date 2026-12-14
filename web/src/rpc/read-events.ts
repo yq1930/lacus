@@ -403,6 +403,16 @@ function readApproval(params: Json): ApprovalRequest {
   const call = obj(params.call, `${at}.call`)
   const source = obj(params.source, `${at}.source`)
   const callId = source.kind === "tool" ? str(source, "call_id", `${at}.source`) : undefined
+  const alwaysRules = params.alwaysRules === undefined ? undefined : arr(params.alwaysRules, `${at}.alwaysRules`).map((item, index): NonNullable<ApprovalRequest["alwaysRules"]>[number] => {
+    const where = `${at}.alwaysRules[${index}]`
+    const rule = obj(item, where)
+    const command = str(rule, "command", where)
+    const match = str(rule, "match", where)
+    if (match !== "exact" && match !== "prefix") fail(`${where}.match`, "exact or prefix")
+    const decision = str(rule, "decision", where)
+    if (decision !== "allow" && decision !== "deny") fail(`${where}.decision`, "allow or deny")
+    return { command, match, decision }
+  })
   return {
     sessionId: str(params, "sessionId", at),
     branchId: str(params, "branchId", at),
@@ -410,6 +420,7 @@ function readApproval(params: Json): ApprovalRequest {
     ...(callId === undefined ? {} : { callId }),
     call: { name: str(call, "name", `${at}.call`), input: obj(call.input, `${at}.call.input`) },
     reason: str(params, "reason", at),
+    ...(alwaysRules === undefined ? {} : { alwaysRules }),
   }
 }
 

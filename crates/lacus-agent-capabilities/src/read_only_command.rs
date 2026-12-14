@@ -109,20 +109,28 @@ pub fn admits(
     admits_each(call, risk, workspace, home, &|_| false) == Some(false)
 }
 
-/// Whether every command of `call`'s `exec` script, read as for [`admits`],
-/// either only reads inside `workspace` or is one `allowed` accepts ([ADR
-/// 025](../../../docs/adr/025-command-rules-see-compound-commands.md)):
-/// `Some(true)` when `allowed` accepted at least one command, `Some(false)`
-/// when every command only reads, and `None` when a command does neither or
-/// the script is not one this check reads. `allowed` gets each command's words
-/// as the shell reads them, quotes removed; `cd` is followed, not given to it.
-pub fn admits_each(
+/// How one command of a script stands against an allow check and the
+/// read-only rule.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Standing {
+    /// The allow check accepted it.
+    Allowed,
+    /// It only reads inside the workspace from every directory it may run in.
+    Reads,
+    /// Neither.
+    Neither,
+}
+
+/// Each command of `call`'s `exec` script other than `cd`, with its words as
+/// the shell reads them and how it stands, read as for [`admits_each`];
+/// `None` when the script is not one this check reads.
+fn standings(
     call: &ApprovalCallData,
     risk: Option<&str>,
     workspace: &Path,
     home: Option<&Path>,
     allowed: &dyn Fn(&[String]) -> bool,
-) -> Option<bool> {
+) -> Option<Vec<(Vec<String>, Standing)>> {
     if !cfg!(unix) || risk != Some("execute_process") || call.name != "exec" {
         return None;
     }
@@ -145,19 +153,90 @@ pub fn admits_each(
         return None;
     }
     let places = scope.places(dir, &commands)?;
-    let mut accepted = false;
-    for (command, dirs) in commands.iter().zip(&places) {
-        if command.words.first().is_some_and(|word| word.text == "cd") {
-            continue;
-        }
-        let words: Vec<String> = command.words.iter().map(|word| word.text.clone()).collect();
-        if allowed(&words) {
-            accepted = true;
-        } else if !dirs.iter().all(|dir| scope.reads(dir, command)) {
-            return None;
-        }
+    Some(
+        commands
+            .iter()
+            .zip(&places)
+            .filter(|(command, _)| !command.words.first().is_some_and(|word| word.text == "cd"))
+            .map(|(command, dirs)| {
+                let words: Vec<String> =
+                    command.words.iter().map(|word| word.text.clone()).collect();
+                let standing = if allowed(&words) {
+                    Standing::Allowed
+                } else if dirs.iter().all(|dir| scope.reads(dir, command)) {
+                    Standing::Reads
+                } else {
+                    Standing::Neither
+                };
+                (words, standing)
+            })
+            .collect(),
+    )
+}
+
+/// Whether every command of `call`'s `exec` script, read as for [`admits`],
+/// either only reads inside `workspace` or is one `allowed` accepts ([ADR
+/// 025](../../../docs/adr/025-command-rules-see-compound-commands.md)):
+/// `Some(true)` when `allowed` accepted at least one command, `Some(false)`
+/// when every command only reads, and `None` when a command does neither or
+/// the script is not one this check reads. `allowed` gets each command's words
+/// as the shell reads them, quotes removed; `cd` is followed, not given to it.
+pub fn admits_each(
+    call: &ApprovalCallData,
+    risk: Option<&str>,
+    workspace: &Path,
+    home: Option<&Path>,
+    allowed: &dyn Fn(&[String]) -> bool,
+) -> Option<bool> {
+    let standings = standings(call, risk, workspace, home, allowed)?;
+    if standings
+        .iter()
+        .any(|(_, standing)| *standing == Standing::Neither)
+    {
+        return None;
     }
-    Some(accepted)
+    Some(
+        standings
+            .iter()
+            .any(|(_, standing)| *standing == Standing::Allowed),
+    )
+}
+
+/// The words of each command of `call`'s `exec` script, read as for
+/// [`admits_each`], that need an allow rule: the commands `allowed` does not
+/// accept and that do not only read; or, when every command only reads, every
+/// command, since auto does not lift read-only commands and its review can
+/// still ask, so a rule for each lets the script run; empty when every command
+/// is allowed or only reads and at least one is allowed. `None` when the script
+/// is not one this check reads. Permission proposes an allow rule for each
+/// ([ADR 026](../../../docs/adr/026-always-allow-saves-a-rule-per-command.md)).
+pub fn unadmitted(
+    call: &ApprovalCallData,
+    risk: Option<&str>,
+    workspace: &Path,
+    home: Option<&Path>,
+    allowed: &dyn Fn(&[String]) -> bool,
+) -> Option<Vec<Vec<String>>> {
+    let standings = standings(call, risk, workspace, home, allowed)?;
+    if standings
+        .iter()
+        .any(|(_, standing)| *standing == Standing::Neither)
+    {
+        return Some(
+            standings
+                .into_iter()
+                .filter(|(_, standing)| *standing == Standing::Neither)
+                .map(|(words, _)| words)
+                .collect(),
+        );
+    }
+    if standings
+        .iter()
+        .any(|(_, standing)| *standing == Standing::Allowed)
+    {
+        return Some(Vec::new());
+    }
+    Some(standings.into_iter().map(|(words, _)| words).collect())
 }
 
 /// The words of each command of `text` as the shell reads them, when this

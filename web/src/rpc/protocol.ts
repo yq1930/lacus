@@ -269,6 +269,8 @@ export type ApprovalRequest = {
   callId?: string
   call: { name: string; input: Record<string, unknown> }
   reason: string
+  /** The allow rules an "always allow" answer saves (ADR 026); absent from a server that does not propose them. */
+  alwaysRules?: Array<{ command: string; match: "exact" | "prefix"; decision: "allow" | "deny" }>
 }
 
 /** One question of an `ask_user` call, as the model wrote it and the boundary checked it. */
