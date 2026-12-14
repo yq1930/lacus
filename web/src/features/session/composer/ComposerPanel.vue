@@ -19,7 +19,7 @@ import WorkspaceFileDialog from "../../../components/WorkspaceFileDialog.vue"
 import ImagePreviewDialog from "../../../components/ImagePreviewDialog.vue"
 import RowActionMenu from "../../../components/RowActionMenu.vue"
 import { FILE_ACCEPT, useComposerAttachments } from "./composer-attachments"
-import { ARGUMENT_COMMANDS, COMMAND_ARGUMENTS, SETTINGS_COMMANDS, commandWords, promptCommand, useCommandMenu, type CommandEntry, type MenuEntry } from "./composer-commands"
+import { ARGUMENT_COMMANDS, COMMAND_ARGUMENTS, COMMAND_SKILLS, SETTINGS_COMMANDS, commandWords, promptCommand, skillMessage, useCommandMenu, type CommandEntry, type MenuEntry } from "./composer-commands"
 import { createComposerDraft, useComposerDrafts, type ComposerDraft } from "./composer-drafts"
 import { useHistoryRecall } from "./composer-history"
 import { useMentionPicker } from "./composer-mentions"
@@ -315,13 +315,21 @@ async function submit(): Promise<void> {
   // Skill; a failed send gives back what was typed.
   const asked = dismissed.value || branchWords !== undefined ? undefined : promptCommand(message)
   const request = asked === undefined ? message : asked.words === "" ? t(asked.prompt) : `${t(asked.prompt)}\n\n${t(asked.focus, { focus: asked.words })}`
-  const outgoing = asked?.skill === undefined ? request : `$skill: ${asked.skill}\n${request}`
+  let outgoing = asked?.skill === undefined ? request : `$skill: ${asked.skill}\n${request}`
   sending.value = true
   error.value = ""
   // The words leave the field as the send starts, so what is typed meanwhile is a new message; a
   // failure puts them back ahead of it. Attachments stay until the server takes them.
   target.text = ""
+  const listSkills = props.listSkills
   try {
+    // A typed `/skill-name words` loads that Skill with the words as its arguments.
+    if (asked === undefined && !dismissed.value && branchWords === undefined && message.startsWith("/") && listSkills !== undefined) {
+      let listed: Array<{ name: string; description: string; argumentHint?: string }>
+      try { listed = await listSkills() } catch { listed = [] }
+      const rewritten = skillMessage(message, listed.filter((skill) => !COMMAND_SKILLS.has(skill.name)))
+      if (rewritten !== undefined) outgoing = rewritten
+    }
     if (branchWords !== undefined) {
       if (!props.createBranch) throw new Error(t("composer.branchUnavailable"))
       await props.createBranch(branchWords)

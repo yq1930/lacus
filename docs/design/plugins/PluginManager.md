@@ -12,7 +12,7 @@ A plugin is a directory with a manifest. It may carry code (a rutis plugin in Ty
 | --- | --- | --- |
 | `plugins.json`, the default configuration file, the startup layer (§2, §3.1) | yes | |
 | Install from a local path or Git, update, remove, list (§3.2–§3.6) | yes | |
-| Marketplaces in Claude Code's format and Claude Code plugins (§2.6, §3.8) | no (after M1) | Claude Code commands and agents; marketplace commands in the CLI and the `plugin` tool |
+| Marketplaces in Claude Code's format and Claude Code plugins (§2.6, §3.8) | no (after M1) | Claude Code agents; marketplace commands in the CLI and the `plugin` tool |
 | Plugin code: create, turn on/off, replace, reload loader rows (§3) | yes, TypeScript and Python, once their runtimes are supplied (§2.5) | |
 | `plugin.*` management methods and `lacus plugin` commands (§6, A.1) | yes | client notifications of changes |
 | Agent tools through a Session part (§6) | yes | |
@@ -128,7 +128,7 @@ The repository's own TypeScript plugins (`runtime/plugins/*`) get a `lacus-plugi
 | `installed[].name` | The manifest name at install or last reload, or the entry's name when the plugin is read from its definition (§2.6). |
 | `installed[].source` | `{path}` for a local directory, used in place and never copied; `{git, ref?, commit, subdir?}` for Git, where `subdir` is a directory of the repository to keep. |
 | `installed[].origin` | `{market, plugin}` when the plugin was installed from a marketplace entry (§3.8). |
-| `installed[].definition` | The marketplace entry's definition when the plugin was installed from one (§2.6): `{name, strict?, components?}`. `name` is the entry's name; `strict` is written only when `false` (it defaults to true); `components` holds the component members the entry wrote unchanged: `skills`, `mcpServers`, `hooks`, `lspServers`, `commands` and `agents`. An update that follows the entry replaces it (§3.8). |
+| `installed[].definition` | The marketplace entry's definition when the plugin was installed from one (§2.6): `{name, strict?, marketRoot?, components?}`. `name` is the entry's name; `strict` is written only when `false` (it defaults to true); `marketRoot` is written only when `true` and says the entry's source is the marketplace's root directory; `components` holds the component members the entry wrote unchanged: `skills`, `mcpServers`, `hooks`, `lspServers`, `commands` and `agents`. An update that follows the entry replaces it (§3.8). |
 | `installed[].dir` | The directory that is loaded: the local path itself, or the clone under `<home>/plugins/<id>/<commit>`. |
 | `installed[].kinds` | The kinds the plugin carries at install or last reload, after the reading rules of §2.6. |
 | `names.<name>.use` | Which plugin the name uses: an installed id, `"builtin"` or `"default"`. Absent: the built-in plugin of that name if there is one, else the default plugin of that name. |
@@ -178,28 +178,31 @@ A TypeScript row is named by its entry file's absolute path. A Python plugin is 
 
 ### 2.6 Claude Code plugins
 
-A plugin directory without `lacus-plugin.json` but with `.claude-plugin/plugin.json` is read as a Claude Code plugin; so is one that a marketplace entry defines (§2.2). `name` is required: non-empty and without control characters. In `.claude-plugin/plugin.json`, no member other than `name` and the four below is read.
+A plugin directory without `lacus-plugin.json` but with `.claude-plugin/plugin.json` is read as a Claude Code plugin; so is one that a marketplace entry defines (§2.2). `name` is required: non-empty and without control characters. In `.claude-plugin/plugin.json`, no member other than `name` and the five below is read.
 
 | Key | Kind | Meaning |
 | --- | --- | --- |
 | `name` | — | The plugin's name. |
-| `skills` | skills | A path inside the plugin, or a list whose first path is taken; absent, the `skills/` directory when there is one. |
+| `skills` | skills | A path or a list of paths inside the plugin, each a skills root (of `<name>/SKILL.md` directories) or a Skill directory that holds `SKILL.md` itself; `.` is the plugin root. The listed paths are added after the `skills/` directory. When the entry's source is the marketplace root and the entry lists `skills`, the listed paths replace the default `skills/` directory. Without a `skills/` directory, without this member and with a `SKILL.md` at the plugin root, the whole plugin is one Skill. |
+| `commands` | skills | A path or a list of paths inside the plugin, each a `.md` command file or a directory of them, or an object mapping command names to commands. A command file is written as a `SKILL.md`: frontmatter is optional and the fields and argument substitution are the same. The paths replace the default `commands/` directory. An object maps each command name to a `source` file or `content` text, one of the two, with optional `description`, `argumentHint` and `allowedTools`; `model` is not used. |
 | `mcpServers` | MCP | A path inside the plugin, or a document written in the manifest itself; absent, `.mcp.json` when there is one. |
 | `hooks` | hooks | A path inside the plugin, or a document written in place; absent, `hooks/hooks.json` when there is one. |
 | `lspServers` | lsp | A path inside the plugin, or a document written in the manifest itself; absent, `.lsp.json` when there is one. |
 
 A Claude Code plugin has no code kind. Paths follow §2.1: relative, resolved inside the plugin after symbolic links, and refused when they leave it.
 
+A Claude Code plugin's Skills and commands are named `<plugin name>:<name>`, with whitespace and `:` in the plugin's name replaced by `-`. A command file takes one segment for each directory below its command root: `commands/db/migrate.md` is `<plugin name>:db:migrate`. A frontmatter `name` replaces only the last segment. When a Skill and a command of one plugin have the same name, the Skill wins. In a Skill's or command's body, `${CLAUDE_PLUGIN_ROOT}` and `${LACUS_PLUGIN_ROOT}` are replaced by the plugin's directory; `${CLAUDE_PLUGIN_DATA}` and `${CLAUDE_PROJECT_DIR}` are left as written. A plugin in Lacus's format has no prefix.
+
 The owner of the `lsp` kind is Lsp ([Lsp §3.4](Lsp.md#34-plugin-servers)).
 
-**Plugins a marketplace entry defines.** An entry installed from a marketplace records its definition in `plugins.json` (§2.2): `{name, strict?, components?}`. `name` is the entry's name; `strict` defaults to true and is written only when `false`; `components` holds the component members the entry wrote unchanged: `skills`, `mcpServers`, `hooks`, `lspServers`, `commands` and `agents`. A plugin is read as follows:
+**Plugins a marketplace entry defines.** An entry installed from a marketplace records its definition in `plugins.json` (§2.2): `{name, strict?, marketRoot?, components?}`. `name` is the entry's name; `strict` defaults to true and is written only when `false`; `marketRoot` is written only when `true` and says the entry's source is the marketplace's root directory; `components` holds the component members the entry wrote unchanged: `skills`, `mcpServers`, `hooks`, `lspServers`, `commands` and `agents`. A plugin is read as follows:
 
 1. With `lacus-plugin.json`, as §2.1 describes; the definition is not used.
-2. With `.claude-plugin/plugin.json`, the file is read as above and the definition supplies the rest: with `strict: false`, every component member comes from the definition and none from the file; with `strict: true`, only the members the file does not write come from the definition. The name comes from the file.
+2. With `.claude-plugin/plugin.json`, the file is read as above and the definition supplies the rest: with `strict: false`, every component other than `skills` and `commands` comes from the definition and none from the file, while `skills` and `commands` come from the definition when the entry writes them and otherwise from the file; with `strict: true`, only the members the file does not write come from the definition, and the entry's `skills` and `commands` are added after the file's. The name comes from the file.
 3. With neither manifest but with a definition, the plugin is read entirely from the definition, and its name is the entry's.
 4. With neither manifest nor definition, it is refused with `invalid_manifest`, as before.
 
-In cases 2 and 3, the default locations still apply for a kind no member names: `skills/`, `.mcp.json`, `hooks/hooks.json` and `.lsp.json` when present. A path in the definition resolves inside the plugin directory after symbolic links, as a manifest path does (§2.1).
+In cases 2 and 3, the default locations still apply: `skills/` is always scanned, except for a marketplace-root entry that lists `skills`; `commands/` is scanned when no `commands` member is written; and `.mcp.json`, `hooks/hooks.json` and `.lsp.json` apply when present for a kind no member names. A path in the definition resolves inside the plugin directory after symbolic links, as a manifest path does (§2.1).
 
 **Documents in Lacus's shape.** PluginManager gives the owners documents in the shape they expect (§3.7):
 
@@ -207,7 +210,7 @@ In cases 2 and 3, the default locations still apply for a kind no member names: 
 - Every hook command is prefixed with `export CLAUDE_PLUGIN_ROOT="$LACUS_PLUGIN_ROOT" CLAUDE_PROJECT_DIR="$LACUS_PROJECT_DIR"; `, because Claude Code hook commands and the scripts they run read those variables, which Lacus does not set for other sources ([Hooks G.3](Hooks.md#g3-differences)). The command as written becomes the handler's `commandWindows` when the handler has none, since `export` belongs to a POSIX shell.
 - A language server document is passed to Lsp unchanged; Lsp converts it ([Lsp §3.4](Lsp.md#34-plugin-servers)).
 
-Claude Code commands (`commands/`), agents (`agents/`) and output styles are not read yet.
+Claude Code agents (`agents/`) and output styles are not read yet.
 
 ## 3. Flows
 
@@ -325,7 +328,7 @@ In the `url` and `git-subdir` shapes, `url` may also be `owner/repo` (a GitHub r
 - a relative entry of a Git marketplace is the marketplace's repository at the commit the marketplace was fetched at, with the entry's directory;
 - a Git entry is its repository at `sha`, else at the tip of `ref`, else of the default branch.
 
-An entry installed from a marketplace is recorded with `origin: {market, plugin}` and the entry's `definition` (§2.2). Every Git plugin, relative entries of a Git marketplace included, is fetched with depth 1 and only its directory checked out. The plugin's directory is then kept as `<home>/plugins/<id>/<commit>`. The record is `{git, ref?, commit, subdir?}`. A plugin for which Lacus registers nothing (only commands or agents) is refused with `unsupported_plugin` before anything is recorded.
+An entry installed from a marketplace is recorded with `origin: {market, plugin}` and the entry's `definition` (§2.2). Every Git plugin, relative entries of a Git marketplace included, is fetched with depth 1 and only its directory checked out. The plugin's directory is then kept as `<home>/plugins/<id>/<commit>`. The record is `{git, ref?, commit, subdir?}`. A plugin for which Lacus registers nothing (only agents) is refused with `unsupported_plugin` before anything is recorded.
 
 **Update.** `plugin.update {id}` of a Git plugin with an `origin` and no `ref` takes it to the source its marketplace entry names now, as the marketplace stands after `plugin.market.update`. An entry pinned to the installed commit is not fetched; when the entry's definition has changed, the update records the new `definition` and `kinds` and registers the plugin's content again. When the update follows the entry, the recorded `definition` is replaced by the entry's definition at that time; when the entry is gone, it keeps the recorded one. When the marketplace or the entry is gone, or the caller gives a `ref`, it fetches the recorded repository as a Git plugin does (§3.5).
 
@@ -333,7 +336,7 @@ An entry installed from a marketplace is recorded with `origin: {market, plugin}
 
 **Marketplace remove.** `plugin.market.remove {name}`: the marketplace leaves the record and its Git checkout is deleted; plugins installed from it stay installed from their own sources.
 
-**List.** `plugin.market.list {}` returns each marketplace with its `source` (Git URLs without credentials), `updated`, `description?`, `owner?` and `error?` when the catalog cannot be read, and its entries: the display members, `source` (`{kind: "market"}`, `{kind: "git", url, subdir?}` or `{kind: "unsupported", type}`), `components` when the plugin's files are inside the marketplace (`manifest`, `skills` count, `mcp`, `hooks`, `code`, `commands` count, `agents` count, `lsp`), `installable`, `reason?` (`unsupported_source` or `nothing_usable`) and `installed` (the ids installed from this entry). `components` is computed after applying the entry's definition (§2.6), so a `strict: false` entry's language servers, MCP servers and other components written in the entry count too. The official marketplace's language-server plugins are written this way; what the definition does not supply comes from the marketplace's files: for a Git marketplace, its checked-out `.json` and `.md` files. A plugin whose directory is inside the marketplace is always read as §2.6 describes, since the entry's definition can define it alone; `manifest` is true when §2.6 can read the plugin (from its manifest file or from the entry's definition alone). `components` is absent in two cases only: when the plugin's directory is not inside the marketplace, as with a plugin from an external Git source; and for a Git marketplace that checked out only `.json` and `.md` files, when the plugin cannot be read from those files.
+**List.** `plugin.market.list {}` returns each marketplace with its `source` (Git URLs without credentials), `updated`, `description?`, `owner?` and `error?` when the catalog cannot be read, and its entries: the display members, `source` (`{kind: "market"}`, `{kind: "git", url, subdir?}` or `{kind: "unsupported", type}`), `components` when the plugin's files are inside the marketplace (`manifest`, `skills` count, `mcp`, `hooks`, `code`, `commands` count, `agents` count, `lsp`), `installable`, `reason?` (`unsupported_source` or `nothing_usable`) and `installed` (the ids installed from this entry). `components` is computed after applying the entry's definition (§2.6), so a `strict: false` entry's language servers, MCP servers and other components written in the entry count too. The `commands` count is the commands the plugin reads, those defined by name included, and an entry with skills or commands is installable; one with only agents is `nothing_usable`. The official marketplace's language-server plugins are written this way; what the definition does not supply comes from the marketplace's files: for a Git marketplace, its checked-out `.json` and `.md` files. A plugin whose directory is inside the marketplace is always read as §2.6 describes, since the entry's definition can define it alone; `manifest` is true when §2.6 can read the plugin (from its manifest file or from the entry's definition alone). `components` is absent in two cases only: when the plugin's directory is not inside the marketplace, as with a plugin from an external Git source; and for a Git marketplace that checked out only `.json` and `.md` files, when the plugin cannot be read from those files.
 
 ## 4. Timing and conflicts
 
@@ -424,7 +427,7 @@ None to rutis: every loader operation used exists in rutis-loader 0.19.3.
 | --- | --- |
 | Blocked by | Owners read only user and project sources; there is no way to hand them a plugin's content. |
 | Existing mechanisms considered | A `pluginContents` service owners read (owners would look for plugins; rejected); content as loader rows (Lacus product state in rutis; rejected). |
-| Generic capability | A process operation `register({plugin, dir, document})` that adds or replaces the content of `plugin` (a plugin id, §3.7), and `withdraw({plugin})`, plus a read of what the owner refused for `plugin`. The owner keeps registered content as its own state, persists it in its own storage, and restores it after its own reload. Mcp prefixes server ids with `plugin` (`<plugin>:<server>`); Hooks names the source `plugin:<plugin>` and gives commands `LACUS_PLUGIN_ROOT = dir`; SkillsCatalog reads Skills under `dir`; Lsp keeps a plugin's servers by plugin id and runs them under `<plugin>:<server>`. |
+| Generic capability | A process operation `register({plugin, dir, document})` that adds or replaces the content of `plugin` (a plugin id, §3.7), and `withdraw({plugin})`, plus a read of what the owner refused for `plugin`. The owner keeps registered content as its own state, persists it in its own storage, and restores it after its own reload. Mcp prefixes server ids with `plugin` (`<plugin>:<server>`); Hooks names the source `plugin:<plugin>` and gives commands `LACUS_PLUGIN_ROOT = dir`; SkillsCatalog receives the plugin's Skill paths, command paths, commands defined by name and name prefix, and scans and names them; Lsp keeps a plugin's servers by plugin id and runs them under `<plugin>:<server>`. |
 | Effect on sequence, batch, interrupt, reload | As each owner's existing sources: a change is a data update the owner announces its own way. |
 | Owner and issue | SkillsCatalog, Mcp, Hooks and Lsp ([Hooks](Hooks.md), [Lsp](Lsp.md)). |
 

@@ -6,7 +6,10 @@ use super::record::{self, Definition, Manifest, Source};
 use super::{Manager, PluginError};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use std::path::{Path, PathBuf};
+use std::{
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+};
 
 /// A marketplace's catalog, at its root.
 pub const MARKET_FILE: &str = ".claude-plugin/marketplace.json";
@@ -14,7 +17,7 @@ pub const MARKET_FILE: &str = ".claude-plugin/marketplace.json";
 const CATALOG_PATTERN: &str = "/.claude-plugin/";
 const RECORD_VERSION: u32 = 1;
 /// Most `SKILL.md` files and Markdown commands or agents counted for one
-/// plugin, and how deep its skills directory is searched.
+/// plugin, and how deep its skills or commands directories are searched.
 const COUNT_LIMIT: usize = 500;
 const SKILL_DEPTH: usize = 4;
 
@@ -154,6 +157,7 @@ pub fn definition(entry: &Entry) -> Definition {
         name: entry.name.clone(),
         strict: !matches!(entry.fields.get("strict"), Some(Value::Bool(false))),
         components,
+        market_root: matches!(entry.source, EntrySource::Relative(None)),
     }
 }
 
@@ -424,8 +428,11 @@ fn components(dir: &Path, entry: &Entry, partial: bool) -> Option<Value> {
     };
     let skills = manifest
         .as_ref()
-        .and_then(|manifest| manifest.skills.as_deref())
-        .map(|root| count_skills(root, 0))
+        .map(|manifest| count_manifest_skills(&manifest.skills))
+        .unwrap_or_default();
+    let commands = manifest
+        .as_ref()
+        .map(count_manifest_commands)
         .unwrap_or_default();
     Some(json!({
         "manifest": manifest.is_some(),
@@ -433,13 +440,33 @@ fn components(dir: &Path, entry: &Entry, partial: bool) -> Option<Value> {
         "mcp": manifest.as_ref().is_some_and(|manifest| manifest.mcp.is_some()),
         "hooks": manifest.as_ref().is_some_and(|manifest| manifest.hooks.is_some()),
         "code": manifest.as_ref().is_some_and(|manifest| manifest.code.is_some()),
-        "commands": count_markdown(&dir.join("commands")),
+        "commands": commands,
         "agents": count_markdown(&dir.join("agents")),
         "lsp": manifest.as_ref().is_some_and(|manifest| manifest.lsp.is_some()),
     }))
 }
 
-fn count_skills(dir: &Path, depth: usize) -> usize {
+fn count_manifest_skills(paths: &[PathBuf]) -> usize {
+    let mut seen = BTreeSet::new();
+    let mut count = 0;
+    for path in paths {
+        count = (count + count_skills_at(path, &mut seen)).min(COUNT_LIMIT);
+        if count >= COUNT_LIMIT {
+            break;
+        }
+    }
+    count
+}
+
+fn count_skills_at(path: &Path, seen: &mut BTreeSet<PathBuf>) -> usize {
+    let skill = path.join("SKILL.md");
+    if skill.is_file() {
+        return if mark_seen(skill, seen) { 1 } else { 0 };
+    }
+    count_skills(path, 0, seen)
+}
+
+fn count_skills(dir: &Path, depth: usize, seen: &mut BTreeSet<PathBuf>) -> usize {
     if depth > SKILL_DEPTH {
         return 0;
     }
@@ -452,16 +479,73 @@ fn count_skills(dir: &Path, depth: usize) -> usize {
         if !path.is_dir() {
             continue;
         }
-        count += if path.join("SKILL.md").is_file() {
-            1
+        let skill = path.join("SKILL.md");
+        count += if skill.is_file() {
+            if mark_seen(skill, seen) { 1 } else { 0 }
         } else {
-            count_skills(&path, depth + 1)
+            count_skills(&path, depth + 1, seen)
         };
         if count >= COUNT_LIMIT {
             return COUNT_LIMIT;
         }
     }
     count
+}
+
+fn count_manifest_commands(manifest: &Manifest) -> usize {
+    let mut seen = BTreeSet::new();
+    let mut count = 0;
+    for path in &manifest.commands {
+        if count >= COUNT_LIMIT {
+            break;
+        }
+        if path.is_file() {
+            if mark_seen(path.clone(), &mut seen) {
+                count += 1;
+            }
+        } else if path.is_dir() {
+            count = (count + count_command_dir(path, 0, &mut seen)).min(COUNT_LIMIT);
+        }
+    }
+    (count + manifest.defined.len()).min(COUNT_LIMIT)
+}
+
+fn count_command_dir(dir: &Path, depth: usize, seen: &mut BTreeSet<PathBuf>) -> usize {
+    if depth > SKILL_DEPTH {
+        return 0;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut count = 0;
+    for entry in entries.flatten() {
+        if entry.file_name().to_string_lossy().starts_with('.') {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if kind.is_dir() {
+            count += count_command_dir(&path, depth + 1, seen);
+        } else if kind.is_file()
+            && path.extension().is_some_and(|extension| extension == "md")
+            && mark_seen(path, seen)
+        {
+            count += 1;
+        }
+        if count >= COUNT_LIMIT {
+            return COUNT_LIMIT;
+        }
+    }
+    count
+}
+
+/// Records a counted file by canonical path; `true` when it was not counted
+/// yet.
+fn mark_seen(path: PathBuf, seen: &mut BTreeSet<PathBuf>) -> bool {
+    let canonical = std::fs::canonicalize(&path).unwrap_or(path);
+    seen.insert(canonical)
 }
 
 fn count_markdown(dir: &Path) -> usize {
@@ -485,7 +569,7 @@ pub fn usable(manifest: &Manifest) -> Result<(), PluginError> {
         return Err(PluginError::new(
             "unsupported_plugin",
             format!(
-                "{} has no skills, MCP servers, hooks, language servers or plugin code Lacus runs",
+                "{} has no skills, commands, MCP servers, hooks, language servers or plugin code Lacus runs",
                 manifest.name
             ),
         ));
@@ -565,6 +649,7 @@ fn entry_view(market: &Market, entry: &Entry, installed: Vec<String>) -> Value {
             .iter()
             .any(|key| components[*key] == true)
             || components["skills"].as_u64().unwrap_or_default() > 0
+            || components["commands"].as_u64().unwrap_or_default() > 0
     });
     let reason = match &entry.source {
         EntrySource::Unsupported(_) => Some("unsupported_source"),

@@ -50,10 +50,7 @@ fn layout(dirs: &Dirs) -> Layout {
         &project.join("a/SKILL.md"),
         &skill_file("a", "project a", "PROJECT-A"),
     );
-    dirs.write(
-        &project.join("c/SKILL.md"),
-        "---\nname: c\n---\nno description\n",
-    );
+    dirs.write(&project.join("c/SKILL.md"), "---\nname: c\n---\n");
     dirs.write(
         &project.join("nested/d/SKILL.md"),
         &skill_file("d", "use when: colons appear", "BODY-D"),
@@ -550,13 +547,13 @@ impl SkillSettings for SlowFirstResponse {
     fn set_plugin(
         self: std::sync::Arc<Self>,
         plugin: String,
-        root: Option<std::path::PathBuf>,
+        registration: Option<lacus_agent_capabilities::skill_settings::PluginSkills>,
         cancel: tokio_util::sync::CancellationToken,
     ) -> rutis::host::BoxFuture<
         'static,
         std::result::Result<String, lacus_agent_capabilities::skill_settings::SkillSettingsError>,
     > {
-        self.inner.clone().set_plugin(plugin, root, cancel)
+        self.inner.clone().set_plugin(plugin, registration, cancel)
     }
     fn set_installation(
         self: std::sync::Arc<Self>,
@@ -685,13 +682,13 @@ impl SkillSettings for FailingReads {
     fn set_plugin(
         self: std::sync::Arc<Self>,
         plugin: String,
-        root: Option<std::path::PathBuf>,
+        registration: Option<lacus_agent_capabilities::skill_settings::PluginSkills>,
         cancel: tokio_util::sync::CancellationToken,
     ) -> rutis::host::BoxFuture<
         'static,
         std::result::Result<String, lacus_agent_capabilities::skill_settings::SkillSettingsError>,
     > {
-        self.inner.clone().set_plugin(plugin, root, cancel)
+        self.inner.clone().set_plugin(plugin, registration, cancel)
     }
     fn set_installation(
         self: std::sync::Arc<Self>,
@@ -1327,7 +1324,10 @@ async fn a_change_under_a_selected_skill_makes_the_preview_stale() {
         &catalog.preview(&source, "acme-skills", None).await.unwrap(),
         "writing/review",
     );
-    dirs.write(&source.join("writing/review/SKILL.md"), "not a Skill");
+    dirs.write(
+        &source.join("writing/review/SKILL.md"),
+        "---\nnot a Skill\n",
+    );
     let gone = catalog
         .install(
             "acme-skills",
@@ -1978,13 +1978,13 @@ impl SkillSettings for FailingRecord {
     fn set_plugin(
         self: Arc<Self>,
         plugin: String,
-        root: Option<PathBuf>,
+        registration: Option<lacus_agent_capabilities::skill_settings::PluginSkills>,
         cancel: tokio_util::sync::CancellationToken,
     ) -> rutis::host::BoxFuture<
         'static,
         std::result::Result<String, lacus_agent_capabilities::skill_settings::SkillSettingsError>,
     > {
-        self.inner.clone().set_plugin(plugin, root, cancel)
+        self.inner.clone().set_plugin(plugin, registration, cancel)
     }
     fn set_installation(
         self: Arc<Self>,

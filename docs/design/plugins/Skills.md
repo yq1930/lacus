@@ -221,7 +221,9 @@ name is simply a new installation, and installing it changes no plugin state. `s
 anything else, a plugin id included.
 Plugin packages that carry Skills stay visible in the same settings page and keep their lifecycle
 (`plugin.enable`, `plugin.disable`, `plugin.update`, `plugin.remove`), and their Skills keep the
-`plugin:<plugin id>:` ids and the `pluginSkills` roots SkillsCatalog already holds.
+`plugin:<plugin id>:` ids and the `pluginSkills` registrations SkillsCatalog holds. A Claude Code
+plugin's Skills and commands carry its `<plugin name>:` prefix
+([PluginManager §2.6](PluginManager.md#26-claude-code-plugins)).
 
 ### 2.7 Errors
 
@@ -452,7 +454,8 @@ trip, and no AgentLoop change. The design is:
   referenced Skill's arguments and replace placeholders such as `$ARGUMENTS` as
   [Loading](../../architecture/rust-agent/plugins/Skills.md#loading) describes. `/` is the only
   trigger, and `@` stays the file picker. A Skill whose name contains whitespace cannot be
-  referenced, and the palette does not list it.
+  referenced, and the palette does not list it. When no Skill has exactly the referenced name,
+  the only enabled Skill whose name ends with `:<name>` is loaded.
 - **Lookup is the `skill` tool's view.** The check reads `SessionSkills::current()`: the enabled
   Skills of the Session's current view. A disabled or unknown name adds nothing, and a view
   error, a stopped part or a reloading part adds nothing: an error is no opinion. Each Skill is

@@ -76,7 +76,8 @@ pub fn register_parts(ctx: &Ctx, parts: &std::sync::Arc<PartRegistry>) -> Result
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SkillDefinition {
     /// TS `getSkillId`: `user:<rel>` or `workspace:<skills dir>:<rel>`; a
-    /// plugin's Skill is `plugin:<plugin id>:<rel>`.
+    /// plugin's Skill is `plugin:<plugin id>:<rel>` and a plugin command is
+    /// `plugin:<plugin id>:command:<rel>`.
     pub id: String,
     pub name: String,
     pub description: String,
@@ -317,6 +318,27 @@ impl SkillView {
             disabled,
             list,
         }
+    }
+
+    /// The Skill `name` names: the one of that name, else the one Skill whose
+    /// name ends with `:<name>`, so a plugin's Skill is found without its prefix.
+    pub fn find(&self, name: &str) -> Option<&Arc<SkillDefinition>> {
+        if name.is_empty() {
+            return None;
+        }
+        if let Some(skill) = self.skills.get(name) {
+            return Some(skill);
+        }
+        let suffix = format!(":{name}");
+        let mut matches = self
+            .skills
+            .values()
+            .filter(|skill| skill.name.ends_with(&suffix));
+        let found = matches.next()?;
+        if matches.next().is_some() {
+            return None;
+        }
+        Some(found)
     }
 }
 

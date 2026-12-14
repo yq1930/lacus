@@ -1019,7 +1019,9 @@
       "crate": "lacus_agent_capabilities",
       "parent": "lacus_agent_capabilities",
       "file": "crates/lacus-agent-capabilities/src/skill_settings.rs",
-      "unexpandedMacros": []
+      "unexpandedMacros": [
+        "vec"
+      ]
     },
     {
       "id": "lacus_agent_capabilities::skills",
@@ -13239,6 +13241,7 @@
       "from": "lacus_agent_capabilities::skills::catalog",
       "to": "lacus_agent_capabilities::skill_settings",
       "references": [
+        "path PluginSkills",
         "path SOURCE",
         "path SettingsVersion",
         "path SkillInstallSource",
@@ -13250,6 +13253,7 @@
         "path SkillSettingsError::Conflict",
         "path SkillSettingsHost",
         "path SkillSettingsSnapshot",
+        "use crate::skill_settings::PluginSkills",
         "use crate::skill_settings::SOURCE",
         "use crate::skill_settings::SettingsVersion",
         "use crate::skill_settings::SkillInstallSource",
@@ -13331,14 +13335,15 @@
       "to": "lacus_agent_capabilities::skills::discovery",
       "references": [
         "path RootKind",
-        "path RootKind::Plugin",
         "path RootKind::Preview",
         "path RootKind::Project",
         "path RootKind::User",
         "path RootSnapshot",
+        "path scan_plugin",
         "path scan_root",
         "use super::discovery::RootKind",
         "use super::discovery::RootSnapshot",
+        "use super::discovery::scan_plugin",
         "use super::discovery::scan_root"
       ]
     },
@@ -13382,6 +13387,16 @@
       "references": [
         "path SessionLoader",
         "use lacus_agent_runtime::SessionLoader"
+      ]
+    },
+    {
+      "from": "lacus_agent_capabilities::skills::discovery",
+      "to": "lacus_agent_capabilities::skill_settings",
+      "references": [
+        "path DefinedCommand",
+        "path PluginSkills",
+        "use crate::skill_settings::DefinedCommand",
+        "use crate::skill_settings::PluginSkills"
       ]
     },
     {
@@ -26090,6 +26105,14 @@
     },
     {
       "from": "lacus_app_server::plugin_manager",
+      "to": "lacus_agent_capabilities::skill_settings",
+      "references": [
+        "path PluginSkills",
+        "use lacus_agent_capabilities::skill_settings::PluginSkills"
+      ]
+    },
+    {
+      "from": "lacus_app_server::plugin_manager",
       "to": "lacus_agent_capabilities::skills",
       "references": [
         "path SkillIssue",
@@ -26360,6 +26383,14 @@
         "use super::record::Definition",
         "use super::record::Manifest",
         "use super::record::Source"
+      ]
+    },
+    {
+      "from": "lacus_app_server::plugin_manager::record",
+      "to": "lacus_agent_capabilities::skill_settings",
+      "references": [
+        "path DefinedCommand",
+        "use lacus_agent_capabilities::skill_settings::DefinedCommand"
       ]
     },
     {
@@ -28870,6 +28901,8 @@
       "from": "lacus_app_server::skills_management",
       "to": "lacus_agent_capabilities::skill_settings",
       "references": [
+        "path PluginSkills",
+        "path PluginSkills::root",
         "path SOURCE",
         "path SettingsVersion",
         "path SkillInstallSource",
@@ -28882,6 +28915,7 @@
         "path SkillSettingsError::Invalid",
         "path SkillSettingsHost",
         "path SkillSettingsSnapshot",
+        "use lacus_agent_capabilities::skill_settings::PluginSkills",
         "use lacus_agent_capabilities::skill_settings::SOURCE",
         "use lacus_agent_capabilities::skill_settings::SettingsVersion",
         "use lacus_agent_capabilities::skill_settings::SkillInstallSource",

@@ -260,8 +260,10 @@ v13: the schema and format version are unchanged, and older binaries ignore it.
 `user/mcp-plugins` holds the MCP documents plugins registered with Mcp
 (`{"plugins":{"<plugin id>":{"dir":"<plugin directory>","mcpServers":{…}}}}`,
 [PluginManager §3.7](../plugins/PluginManager.md#37-content-registration)), and
-`user/skills` may carry `pluginSkills` (`{"<plugin id>":"<skills root>"}`); both
-are additive in the same way.
+`user/skills` may carry `pluginSkills`
+(`{"<plugin id>":{"dir":"<plugin directory>","skills":[…],"commands":[…],"defined":[{"name":…,"source"|"content":…,"description":…,"argumentHint":…,"allowedTools":[…]}],"namespace":…}}`);
+the older shape, `{"<plugin id>":"<skills root>"}`, is still read and rewritten
+to this one at the plugin's next registration. Both are additive in the same way.
 Generic Settings persistence retains these exact payload shapes, not loader
 patches or UUID snapshots. Business interpretation and validation belong to the namespace owner.
 Unknown extension fields and disabled Skill IDs are preserved.

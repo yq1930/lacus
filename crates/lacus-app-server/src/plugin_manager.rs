@@ -16,6 +16,7 @@ use crate::methods::ManagementMethods;
 use crate::settings::{SettingsService, SourceDeclaration};
 use acquire::PluginsDir;
 use lacus_agent_capabilities::methods::{Interruption, MethodDecl, Progress, RpcError};
+use lacus_agent_capabilities::skill_settings::PluginSkills;
 use lacus_agent_capabilities::skills::{SkillIssue, SkillsCatalog};
 use lacus_agent_runtime::{Names, PartRegistry, PartScope};
 use market::MARKET_METHODS;
@@ -100,6 +101,20 @@ fn own_id<'a>(name: &'a str, used: &'a Use) -> Option<&'a str> {
 /// A Python plugin's package: its id with `-` as `_`.
 fn python_package(id: &str) -> String {
     id.replace('-', "_")
+}
+
+/// A Claude Code plugin's Skill namespace: its name with whitespace and `:`
+/// replaced by `-`.
+fn namespace(name: &str) -> String {
+    name.chars()
+        .map(|c| {
+            if c.is_whitespace() || c == ':' {
+                '-'
+            } else {
+                c
+            }
+        })
+        .collect()
 }
 
 /// The loader module of a plugin's code. A Python entry is
@@ -825,11 +840,18 @@ impl Owners {
     ) {
         let cancel = self.ctx.cancellation_token();
         if kinds.contains(&Kind::Skills) {
-            match (self.ctx.get_at(&self.skills), &manifest.skills) {
-                (None, Some(_)) => outcome.skipped.push(Kind::Skills),
-                (None, None) => {}
-                (Some(catalog), Some(root)) => {
-                    match catalog.register_plugin(plugin, root.clone()).await {
+            match (self.ctx.get_at(&self.skills), manifest.has_skills()) {
+                (None, true) => outcome.skipped.push(Kind::Skills),
+                (None, false) => {}
+                (Some(catalog), true) => {
+                    let registration = PluginSkills {
+                        dir: dir.to_owned(),
+                        skills: manifest.skills.clone(),
+                        commands: manifest.commands.clone(),
+                        defined: manifest.defined.clone(),
+                        namespace: manifest.claude.then(|| namespace(&manifest.name)),
+                    };
+                    match catalog.register_plugin(plugin, registration).await {
                         Ok(issues) => {
                             if let Some(error) = skill_issues(issues) {
                                 outcome.refused.push(refused(Kind::Skills, error));
@@ -838,7 +860,7 @@ impl Owners {
                         Err(error) => outcome.refused.push(refused(Kind::Skills, error)),
                     }
                 }
-                (Some(catalog), None) => {
+                (Some(catalog), false) => {
                     if let Err(error) = catalog.withdraw_plugin(plugin).await {
                         tracing::warn!(%plugin, %error, "Skills withdrawal refused");
                     }
@@ -1006,7 +1028,7 @@ impl Owners {
     /// `register`: its content is not there to be refused.
     async fn refused(&self, plugin: &str, manifest: &Manifest) -> Vec<Refusal> {
         let mut found = Vec::new();
-        if manifest.skills.is_some()
+        if manifest.has_skills()
             && let Some(catalog) = self.ctx.get_at(&self.skills)
         {
             match catalog.plugin_issues(plugin).await {

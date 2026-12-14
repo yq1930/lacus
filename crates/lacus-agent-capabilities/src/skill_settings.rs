@@ -21,11 +21,69 @@ pub type SettingsVersion = String;
 pub struct SkillSettingsSnapshot {
     pub version: SettingsVersion,
     pub disabled: BTreeSet<String>,
-    /// The skills roots registered by plugins, by plugin id.
-    pub plugins: BTreeMap<String, PathBuf>,
+    /// What plugins registered, by plugin id.
+    pub plugins: BTreeMap<String, PluginSkills>,
     /// The installations the user made from a local directory or a Git
     /// repository, by installation id.
     pub installations: BTreeMap<String, SkillInstallation>,
+}
+
+/// What a plugin registered with the Skills catalog.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginSkills {
+    /// The plugin's directory, which `${CLAUDE_PLUGIN_ROOT}` and
+    /// `${LACUS_PLUGIN_ROOT}` name in its Skills and commands.
+    pub dir: PathBuf,
+    /// Skills roots or Skill directories, scanned in order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skills: Vec<PathBuf>,
+    /// Command files (`.md`) or directories of them, scanned in order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub commands: Vec<PathBuf>,
+    /// Commands the plugin's manifest defines by name.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub defined: Vec<DefinedCommand>,
+    /// The prefix of every name, `<namespace>:<name>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
+}
+
+/// A command a plugin manifest defines by name: a Markdown file (`source`)
+/// or its text (`content`), exactly one of the two.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DefinedCommand {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub argument_hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_tools: Vec<String>,
+}
+
+impl PluginSkills {
+    /// A registration of one skills root and nothing else, as plugins
+    /// registered before commands: the root is also the directory.
+    pub fn root(root: PathBuf) -> Self {
+        Self {
+            dir: root.clone(),
+            skills: vec![root],
+            commands: Vec::new(),
+            defined: Vec::new(),
+            namespace: None,
+        }
+    }
+
+    /// Whether it registers nothing.
+    pub fn is_empty(&self) -> bool {
+        self.skills.is_empty() && self.commands.is_empty() && self.defined.is_empty()
+    }
 }
 
 /// Where an installation was acquired from. A Git source keeps the URL as the
@@ -126,13 +184,14 @@ pub trait SkillSettings: Send + Sync + 'static {
         cancel: CancellationToken,
     ) -> BoxFuture<'static, Result<SettingsVersion, SkillSettingsError>>;
 
-    /// Records `root` as the skills root of `plugin`, or forgets the plugin
-    /// when `root` is `None`, preserving every other field. It applies to
-    /// the current version, whatever it is.
+    /// Records `registration` as what `plugin` registered with the Skills
+    /// catalog, or forgets the plugin when `registration` is `None`,
+    /// preserving every other field. It applies to the current version,
+    /// whatever it is.
     fn set_plugin(
         self: Arc<Self>,
         plugin: String,
-        root: Option<PathBuf>,
+        registration: Option<PluginSkills>,
         cancel: CancellationToken,
     ) -> BoxFuture<'static, Result<SettingsVersion, SkillSettingsError>>;
 

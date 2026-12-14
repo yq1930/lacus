@@ -69,12 +69,29 @@ storage changes outside the catalog announces those writes there; the catalog
 reads back its own writes, so `MemorySkillSettings` (xtask, tests) announces
 nothing.
 
-A plugin's skills root is registered with `register_plugin(plugin, root)` and
-withdrawn with `withdraw_plugin(plugin)` ([PluginManager §3.7](../../../design/plugins/PluginManager.md#37-content-registration)).
-The catalog keeps the roots in its settings (`pluginSkills`), so they come back
-after its reload; registering scans the root at once and returns its issues, and
-`plugin_issues(plugin)` reads them later. Its Skills have ids
-`plugin:<plugin id>:<path>`.
+A plugin's Skills and commands are registered with `register_plugin(plugin, registration)`
+and withdrawn with `withdraw_plugin(plugin)` ([PluginManager §3.7](../../../design/plugins/PluginManager.md#37-content-registration)).
+`registration` is a `PluginSkills { dir, skills, commands, defined, namespace }`: `dir` is the
+plugin's directory, which `${CLAUDE_PLUGIN_ROOT}` and `${LACUS_PLUGIN_ROOT}` name; `skills` are
+Skill roots or Skill directories; `commands` are `.md` command files or directories of them;
+`defined` are commands the plugin's manifest defines by name, each a `name` with a `source` file
+or its `content` and optional `description`, `argumentHint` and `allowedTools`; and `namespace`
+is the prefix of its names, absent for a plugin in Lacus's format. The catalog keeps the
+registrations in its settings (`pluginSkills`), so they come back after its reload; registering
+scans at once and returns its issues, and `plugin_issues(plugin)` reads them later. It scans the
+Skill paths, then the command paths, then the defined commands, Skills before commands, so a
+Skill wins over a command of the same name. A name takes `namespace` as its prefix; a command
+file adds one segment for each directory below its command path, and a frontmatter `name`
+replaces the last segment; a defined command uses its name. A Skill's id is
+`plugin:<plugin id>:<path>`, a command file's `plugin:<plugin id>:command:<path>` with its `.md`
+suffix, and a defined command's `plugin:<plugin id>:command:<name>`. Loading replaces
+`${CLAUDE_PLUGIN_ROOT}` and `${LACUS_PLUGIN_ROOT}` with the plugin directory, and
+`${SKILL_ROOT}` and `${CLAUDE_SKILL_DIR}` of a command with the directory of its file, or with
+the plugin directory when the command is defined by `content`. In settings, `pluginSkills` maps
+each plugin id to that registration
+(`{"<plugin id>":{"dir":…,"skills":[…],"commands":[…],"defined":[{"name":…,"source"|"content":…,"description":…,"argumentHint":…,"allowedTools":[…]}],"namespace":…}}`);
+the older shape, `{"<plugin id>":"<skills root>"}`, is still read and rewritten to the object at
+its next registration.
 
 A queried entry reports the root it was found in as its source: `user`,
 `project` or `plugin:<plugin id>`. A client groups entries by that field and
@@ -186,7 +203,8 @@ The `skill` tool accepts an optional `arguments` string. An operator's
 loads the Skill with the operator's own words in that message, minus the
 `$skill:` references, as its arguments. A reference loads a Skill regardless of
 `user-invocable` and `disable-model-invocation`. Arguments split into items at
-whitespace; a quoted run is one item.
+whitespace; a quoted run is one item. A name resolves to the Skill of exactly
+that name first, else to the only Skill whose name ends with `:<name>`.
 
 Loading replaces placeholders in the body:
 

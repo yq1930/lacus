@@ -59,6 +59,36 @@ export function commandWords(message: string, name: string): string | undefined 
 }
 
 /**
+ * The message a typed `/name words` stands for when `name` names one of `skills`: its `$skill:`
+ * reference and the words, so the Skill loads with them as its arguments; else undefined. A Skill
+ * is named by its full name, or, when only one Skill's name ends with `:name`, by that last part.
+ */
+export function skillMessage(message: string, skills: readonly { name: string }[]): string | undefined {
+  const match = /^\/([^\s/]+)(?:\s+([\s\S]*))?$/.exec(message)
+  if (match === null) return undefined
+  const name = match[1]!
+  const exact = skills.find((skill) => skill.name === name)
+  const skill = exact ?? (() => {
+    const suffix = `:${name}`
+    const ending = skills.filter((candidate) => candidate.name.endsWith(suffix))
+    return ending.length === 1 ? ending[0] : undefined
+  })()
+  if (skill === undefined) return undefined
+  const words = match[2]?.trim()
+  return `$skill: ${skill.name}${words ? ` ${words}` : ""}`
+}
+
+/** Whether `name` starts with `typed`, or a part after one of its `:` starts with it. */
+function nameMatches(name: string, typed: string): boolean {
+  const lower = name.toLowerCase()
+  if (lower.startsWith(typed)) return true
+  for (let at = lower.indexOf(":"); at !== -1; at = lower.indexOf(":", at + 1)) {
+    if (lower.slice(at + 1).startsWith(typed)) return true
+  }
+  return false
+}
+
+/**
  * The `/` menu of a composer: open for a leading `/` and a command-name prefix,
  * listing the available built-in commands and then the Skills `listSkills`
  * returns, filtered by the prefix. It stays closed while an IME composes and
@@ -74,7 +104,7 @@ export function useCommandMenu(options: {
   listSkills: () => (() => Promise<Array<{ name: string; description: string; argumentHint?: string }>>) | undefined
 }) {
   const { text, focused, composing, dismissed } = options
-  const prefix = computed(() => /^\/[\w-]*$/.test(text.value) ? text.value.slice(1).toLowerCase() : undefined)
+  const prefix = computed(() => /^\/[^\s/]*$/.test(text.value) ? text.value.slice(1).toLowerCase() : undefined)
   const skills = ref<Array<{ name: string; description: string; argumentHint?: string }>>([])
   watch(() => prefix.value !== undefined, async (typing) => {
     const list = options.listSkills()
@@ -89,7 +119,7 @@ export function useCommandMenu(options: {
     const categories = [...new Set(commands.map((command) => command.category))]
     commands.sort((left, right) => categories.indexOf(left.category) - categories.indexOf(right.category))
     const skillEntries = skills.value.filter((skill) => !COMMAND_SKILLS.has(skill.name)).map((skill) => ({ category: "skill", name: skill.name, description: skill.description, argument: skill.argumentHint }))
-    return [...commands, ...skillEntries].filter((entry) => entry.name.toLowerCase().startsWith(typed))
+    return [...commands, ...skillEntries].filter((entry) => nameMatches(entry.name, typed))
   })
   const commandMode = computed(() => !composing.value && !dismissed.value && matches.value.length > 0)
   const open = computed(() => focused.value && commandMode.value)

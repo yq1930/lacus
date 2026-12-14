@@ -701,14 +701,14 @@ impl CheckSubmission for SkillSubmitCheck {
                 if cancel.is_cancelled() {
                     return Err(interrupted());
                 }
-                if !seen.insert(name.clone())
-                    || already.contains(&crate::context_block::attr(&name))
+                let Some(skill) = view.find(&name) else {
+                    continue;
+                };
+                if already.contains(&crate::context_block::attr(&skill.name))
+                    || !seen.insert(skill.name.clone())
                 {
                     continue;
                 }
-                let Some(skill) = view.skills.get(&name) else {
-                    continue;
-                };
                 blocks.push(crate::context_block::element(
                     "lacus-skill",
                     &[("name", skill.name.as_str())],
@@ -870,7 +870,7 @@ impl ToolHandler for SkillTool {
                 Ok(view) => view,
                 Err(error) => return Ok(failure(format!("Skills unavailable: {error}"))),
             };
-            let skill = match view.skills.get(name) {
+            let skill = match view.find(name) {
                 Some(skill) => skill.clone(),
                 None if view.disabled.contains(name) => {
                     return Ok(failure(format!("Skill is disabled: {name}")));

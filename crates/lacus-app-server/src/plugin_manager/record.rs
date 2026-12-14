@@ -2,6 +2,7 @@
 //! record), the default configuration file and plugin manifests
 //! (PluginManager §2).
 use super::PluginError;
+use lacus_agent_capabilities::skill_settings::DefinedCommand;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::{
@@ -56,6 +57,13 @@ pub struct Definition {
     /// `hooks`, `lspServers`, `commands`, `agents`.
     #[serde(default, skip_serializing_if = "Map::is_empty")]
     pub components: Map<String, Value>,
+    /// The entry's source is the marketplace's root directory (§2.6).
+    #[serde(
+        rename = "marketRoot",
+        default,
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub market_root: bool,
 }
 
 fn strict_by_default() -> bool {
@@ -221,7 +229,9 @@ impl Defaults {
 pub struct Manifest {
     pub name: String,
     pub code: Option<Code>,
-    pub skills: Option<PathBuf>,
+    pub skills: Vec<PathBuf>,
+    pub commands: Vec<PathBuf>,
+    pub defined: Vec<DefinedCommand>,
     pub mcp: Option<Content>,
     pub hooks: Option<Content>,
     pub lsp: Option<Content>,
@@ -363,7 +373,9 @@ impl Manifest {
         Ok(Self {
             name: file.name,
             code,
-            skills: path(file.skills, "skills")?,
+            skills: path(file.skills, "skills")?.into_iter().collect(),
+            commands: Vec::new(),
+            defined: Vec::new(),
             mcp: path(file.mcp, "mcp")?.map(Content::File),
             hooks: path(file.hooks, "hooks")?.map(Content::File),
             lsp: None,
@@ -372,10 +384,11 @@ impl Manifest {
     }
 
     /// A Claude Code plugin (§2.6): its manifest or its marketplace entry
-    /// names it, and its content is where they point or else at the
-    /// conventional places, `skills/`, `.mcp.json`, `hooks/hooks.json` and
-    /// `.lsp.json`. Commands and agents are not content kinds Lacus
-    /// registers.
+    /// names it, and its skills, commands, MCP, hook and language server
+    /// content is where they point or else at the conventional places,
+    /// `skills/`, `commands/`, `.mcp.json`, `hooks/hooks.json` and
+    /// `.lsp.json`. Skills and commands are registered; agents are not
+    /// content kinds Lacus registers.
     fn read_claude(
         dir: &Path,
         file: Option<ClaudeManifestFile>,
@@ -390,17 +403,143 @@ impl Manifest {
         if name.is_empty() || name.chars().any(char::is_control) {
             return Err(invalid("name", "must be a non-empty name"));
         }
-        let skills = match first_path(
-            member(
-                file.as_ref().and_then(|file| file.skills.as_ref()),
-                definition,
-                "skills",
-            ),
+        let skill_values = members(
+            file.as_ref().and_then(|file| file.skills.as_ref()),
+            definition,
             "skills",
-        )? {
-            Some(relative) => Some(inside(dir, relative, "skills")?),
-            None => conventional(dir, "skills", true),
-        };
+        );
+        let mut listed_skills = Vec::new();
+        for value in skill_values.iter().copied() {
+            match value {
+                Value::String(relative) => skill_path(dir, relative, &mut listed_skills)?,
+                Value::Array(items) => {
+                    if items.iter().any(|item| !item.is_string()) {
+                        return Err(invalid("skills", "must name paths"));
+                    }
+                    for item in items {
+                        let relative = item.as_str().expect("a string item");
+                        skill_path(dir, relative, &mut listed_skills)?;
+                    }
+                }
+                _ => return Err(invalid("skills", "must be a path")),
+            }
+        }
+        let entry_skills = definition
+            .and_then(|definition| definition.components.get("skills"))
+            .filter(|value| !value.is_null());
+        let market_root_skills =
+            definition.is_some_and(|definition| definition.market_root) && entry_skills.is_some();
+        let mut skills = Vec::new();
+        if !market_root_skills && let Some(default) = conventional(dir, "skills", true) {
+            skills.push(default);
+        }
+        skills.extend(listed_skills);
+        if skills.is_empty()
+            && skill_values.is_empty()
+            && !dir.join("skills").is_dir()
+            && dir.join("SKILL.md").is_file()
+        {
+            skills.push(dir.to_owned());
+        }
+        let skills = dedupe_paths(skills);
+        let command_values = members(
+            file.as_ref().and_then(|file| file.commands.as_ref()),
+            definition,
+            "commands",
+        );
+        let mut commands = Vec::new();
+        let mut defined = Vec::new();
+        if command_values.is_empty() {
+            if let Some(default) = conventional(dir, "commands", true) {
+                commands.push(default);
+            }
+        } else {
+            for value in command_values.iter().copied() {
+                match value {
+                    Value::String(relative) => command_path(dir, relative, &mut commands)?,
+                    Value::Array(items) => {
+                        if items.iter().any(|item| !item.is_string()) {
+                            return Err(invalid("commands", "must name paths"));
+                        }
+                        for item in items {
+                            let relative = item.as_str().expect("a string item");
+                            command_path(dir, relative, &mut commands)?;
+                        }
+                    }
+                    Value::Object(fields) => {
+                        for (key, value) in fields {
+                            let field = format!("commands.{key}");
+                            if key.is_empty()
+                                || key.chars().any(|c| c.is_whitespace() || c.is_control())
+                            {
+                                return Err(invalid(&field, "must be a command name"));
+                            }
+                            let Some(values) = value.as_object() else {
+                                return Err(invalid(&field, "must be an object"));
+                            };
+                            let (source, content) =
+                                match (values.get("source"), values.get("content")) {
+                                    (Some(Value::String(source)), None) => {
+                                        let source_field = format!("{field}.source");
+                                        let path = inside(dir, source, &source_field)?;
+                                        if !path.is_file() {
+                                            return Err(invalid(&source_field, "is not a file"));
+                                        }
+                                        (Some(path), None)
+                                    }
+                                    (None, Some(Value::String(content))) => {
+                                        (None, Some(content.clone()))
+                                    }
+                                    _ => {
+                                        return Err(invalid(
+                                            &field,
+                                            "must set one of source or content",
+                                        ));
+                                    }
+                                };
+                            let string_field = |name: &str| -> Result<Option<String>, PluginError> {
+                                match values.get(name) {
+                                    None => Ok(None),
+                                    Some(Value::String(value)) => Ok(Some(value.clone())),
+                                    Some(_) => {
+                                        Err(invalid(&format!("{field}.{name}"), "must be a string"))
+                                    }
+                                }
+                            };
+                            let description = string_field("description")?;
+                            let argument_hint = string_field("argumentHint")?;
+                            let allowed_tools = match values.get("allowedTools") {
+                                None => Vec::new(),
+                                Some(Value::Array(items)) if items.iter().all(Value::is_string) => {
+                                    items
+                                        .iter()
+                                        .map(|item| {
+                                            item.as_str().expect("a string tool").to_owned()
+                                        })
+                                        .collect()
+                                }
+                                Some(_) => {
+                                    return Err(invalid(
+                                        &format!("{field}.allowedTools"),
+                                        "must name tools",
+                                    ));
+                                }
+                            };
+                            defined.push(DefinedCommand {
+                                name: key.clone(),
+                                source,
+                                content,
+                                description,
+                                argument_hint,
+                                allowed_tools,
+                            });
+                        }
+                    }
+                    _ => return Err(invalid("commands", "must name paths or commands")),
+                }
+            }
+        }
+        let commands = dedupe_paths(commands);
         let content = |value: Option<&Value>, field: &str, default: &str| {
             Ok::<_, PluginError>(match value {
                 Some(Value::Object(_)) => Some(Content::Inline(value.cloned().unwrap())),
@@ -417,6 +556,8 @@ impl Manifest {
             name,
             code: None,
             skills,
+            commands,
+            defined,
             mcp: content(
                 member(
                     file.as_ref().and_then(|file| file.mcp_servers.as_ref()),
@@ -451,7 +592,7 @@ impl Manifest {
     pub fn kinds(&self) -> Vec<Kind> {
         [
             (self.code.is_some(), Kind::Code),
-            (self.skills.is_some(), Kind::Skills),
+            (self.has_skills(), Kind::Skills),
             (self.mcp.is_some(), Kind::Mcp),
             (self.hooks.is_some(), Kind::Hooks),
             (self.lsp.is_some(), Kind::Lsp),
@@ -460,16 +601,24 @@ impl Manifest {
         .filter_map(|(present, kind)| present.then_some(kind))
         .collect()
     }
+
+    /// Whether the manifest carries anything SkillsCatalog registers.
+    pub fn has_skills(&self) -> bool {
+        !self.skills.is_empty() || !self.commands.is_empty() || !self.defined.is_empty()
+    }
 }
 
-/// The fields of a Claude Code manifest Lacus reads; the others (version,
-/// author, commands, agents and so on) are left alone.
+/// The fields of a Claude Code manifest Lacus reads: its name, skills and
+/// commands, and its MCP, hooks and language server documents; the others
+/// (version, author, agents and so on) are left alone.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ClaudeManifestFile {
     name: String,
     #[serde(default)]
     skills: Option<Value>,
+    #[serde(default)]
+    commands: Option<Value>,
     #[serde(default)]
     mcp_servers: Option<Value>,
     #[serde(default)]
@@ -491,6 +640,64 @@ fn member<'a>(
         Some(definition) => file.or_else(|| definition.components.get(key)),
         None => file,
     }
+}
+
+/// The values a list-type member takes, in order, skipping `null`: the
+/// entry's alone when the entry is not strict and sets it; otherwise the
+/// file's and then the entry's, each when it has one.
+fn members<'a>(
+    file: Option<&'a Value>,
+    definition: Option<&'a Definition>,
+    key: &str,
+) -> Vec<&'a Value> {
+    let entry = definition
+        .and_then(|definition| definition.components.get(key))
+        .filter(|value| !value.is_null());
+    if definition.is_some_and(|definition| !definition.strict) && entry.is_some() {
+        return entry.into_iter().collect();
+    }
+    file.filter(|value| !value.is_null())
+        .into_iter()
+        .chain(entry)
+        .collect()
+}
+
+/// A Skill path resolved inside `dir`; it must be a directory.
+fn skill_path(dir: &Path, relative: &str, skills: &mut Vec<PathBuf>) -> Result<(), PluginError> {
+    let path = inside(dir, relative, "skills")?;
+    if !path.is_dir() {
+        return Err(invalid("skills", "is not a directory"));
+    }
+    skills.push(path);
+    Ok(())
+}
+
+/// A command path resolved inside `dir`; it must be a directory or a
+/// Markdown file.
+fn command_path(
+    dir: &Path,
+    relative: &str,
+    commands: &mut Vec<PathBuf>,
+) -> Result<(), PluginError> {
+    let path = inside(dir, relative, "commands")?;
+    let is_directory = path.is_dir();
+    let is_markdown = path.is_file() && path.extension().is_some_and(|extension| extension == "md");
+    if !is_directory && !is_markdown {
+        return Err(invalid("commands", "must name .md files or directories"));
+    }
+    commands.push(path);
+    Ok(())
+}
+
+/// Removes repeated paths, keeping the first of each.
+fn dedupe_paths(paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut unique = Vec::with_capacity(paths.len());
+    for path in paths {
+        if !unique.contains(&path) {
+            unique.push(path);
+        }
+    }
+    unique
 }
 
 /// A manifest member naming one path, or a list of them whose first one is

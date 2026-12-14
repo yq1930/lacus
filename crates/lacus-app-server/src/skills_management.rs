@@ -17,8 +17,8 @@ use lacus_agent_capabilities::skills::{
 use lacus_agent_capabilities::{
     host_platform::HostPlatform,
     skill_settings::{
-        SOURCE, SettingsVersion, SkillInstallSource, SkillInstallation, SkillSettings,
-        SkillSettingsError, SkillSettingsHost, SkillSettingsSnapshot,
+        PluginSkills, SOURCE, SettingsVersion, SkillInstallSource, SkillInstallation,
+        SkillSettings, SkillSettingsError, SkillSettingsHost, SkillSettingsSnapshot,
     },
 };
 use lacus_agent_runtime::Names;
@@ -36,13 +36,30 @@ use tokio_util::sync::CancellationToken;
 /// into the user skills root.
 const STAGING: &str = ".agents/.staging";
 
+/// A plugin's registration as stored: before commands it was the skills root
+/// alone.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+enum StoredPluginSkills {
+    Root(PathBuf),
+    Registration(PluginSkills),
+}
+impl StoredPluginSkills {
+    fn plugin_skills(&self) -> PluginSkills {
+        match self {
+            Self::Root(root) => PluginSkills::root(root.clone()),
+            Self::Registration(registration) => registration.clone(),
+        }
+    }
+}
+
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SkillDocument {
     disabled_skill_ids: Vec<String>,
-    /// Skills roots registered by plugins, by plugin id.
+    /// What plugins registered, by plugin id.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    plugin_skills: BTreeMap<String, PathBuf>,
+    plugin_skills: BTreeMap<String, StoredPluginSkills>,
     /// Installations the user made from a local directory or a Git
     /// repository, by installation id.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -67,12 +84,19 @@ impl BusinessDocument for SkillDocument {
         {
             return Err(SettingsError::Invalid("empty Skill id"));
         }
-        if self
-            .plugin_skills
-            .iter()
-            .any(|(plugin, root)| plugin.trim().is_empty() || !root.is_absolute())
-        {
-            return Err(SettingsError::Invalid("invalid plugin Skills root"));
+        for (plugin, stored) in &self.plugin_skills {
+            match stored {
+                StoredPluginSkills::Root(root) => {
+                    if plugin.trim().is_empty() || !root.is_absolute() {
+                        return Err(SettingsError::Invalid("invalid plugin Skills root"));
+                    }
+                }
+                StoredPluginSkills::Registration(registration) => {
+                    if !valid_plugin_registration(plugin, registration) {
+                        return Err(SettingsError::Invalid("invalid plugin Skills registration"));
+                    }
+                }
+            }
         }
         for (id, installation) in &self.installations {
             if !valid_installation_id(id) {
@@ -102,6 +126,38 @@ impl BusinessDocument for SkillDocument {
     }
 }
 
+fn valid_plugin_registration(plugin: &str, registration: &PluginSkills) -> bool {
+    if plugin.trim().is_empty()
+        || !registration.dir.is_absolute()
+        || !registration.skills.iter().all(|path| path.is_absolute())
+        || !registration.commands.iter().all(|path| path.is_absolute())
+        || registration.is_empty()
+    {
+        return false;
+    }
+    if let Some(namespace) = &registration.namespace
+        && (namespace.is_empty()
+            || namespace
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control() || c == ':'))
+    {
+        return false;
+    }
+    registration.defined.iter().all(|command| {
+        let valid_name = !command.name.is_empty()
+            && !command
+                .name
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control());
+        let valid_body = match (&command.source, &command.content) {
+            (Some(source), None) => source.is_absolute(),
+            (None, Some(_)) => true,
+            _ => false,
+        };
+        valid_name && valid_body
+    })
+}
+
 /// Adapts the owner's business document to the reusable Skill catalog port.
 /// Settings announces its writes; the catalog listens to them itself.
 struct SkillStorage {
@@ -120,7 +176,12 @@ impl SkillSettings for SkillStorage {
             Ok(SkillSettingsSnapshot {
                 version: snapshot.revision,
                 disabled: snapshot.document.disabled_skill_ids.into_iter().collect(),
-                plugins: snapshot.document.plugin_skills,
+                plugins: snapshot
+                    .document
+                    .plugin_skills
+                    .into_iter()
+                    .map(|(plugin, stored)| (plugin, stored.plugin_skills()))
+                    .collect(),
                 installations: snapshot.document.installations,
             })
         })
@@ -162,10 +223,10 @@ impl SkillSettings for SkillStorage {
     fn set_plugin(
         self: Arc<Self>,
         plugin: String,
-        root: Option<PathBuf>,
+        registration: Option<PluginSkills>,
         cancel: CancellationToken,
     ) -> BoxFuture<'static, Result<SettingsVersion, SkillSettingsError>> {
-        Box::pin(async move { SkillStorage::set_plugin(&self, plugin, root, cancel).await })
+        Box::pin(async move { SkillStorage::set_plugin(&self, plugin, registration, cancel).await })
     }
     fn set_installation(
         self: Arc<Self>,
@@ -182,7 +243,7 @@ impl SkillStorage {
     async fn set_plugin(
         &self,
         plugin: String,
-        root: Option<PathBuf>,
+        registration: Option<PluginSkills>,
         cancel: CancellationToken,
     ) -> Result<SettingsVersion, SkillSettingsError> {
         loop {
@@ -191,15 +252,25 @@ impl SkillStorage {
                 .read::<SkillDocument>(SettingsScope::User, &cancel)
                 .await?;
             let mut document = current.document;
-            let unchanged = match &root {
-                Some(root) => document.plugin_skills.get(&plugin) == Some(root),
+            let unchanged = match &registration {
+                Some(registration) => {
+                    document
+                        .plugin_skills
+                        .get(&plugin)
+                        .map(StoredPluginSkills::plugin_skills)
+                        .as_ref()
+                        == Some(registration)
+                }
                 None => !document.plugin_skills.contains_key(&plugin),
             };
             if unchanged {
                 return Ok(current.revision);
             }
-            match &root {
-                Some(root) => document.plugin_skills.insert(plugin.clone(), root.clone()),
+            match &registration {
+                Some(registration) => document.plugin_skills.insert(
+                    plugin.clone(),
+                    StoredPluginSkills::Registration(registration.clone()),
+                ),
                 None => document.plugin_skills.remove(&plugin),
             };
             match self

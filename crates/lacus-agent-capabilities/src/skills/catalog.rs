@@ -2,15 +2,15 @@ use super::{
     CatalogEntry, CatalogVersion, CatalogView, InstallOutcome, PreviewConflict, PreviewShadow,
     PreviewSkill, RefreshTarget, Replace, SelectedSkill, SkillIssue, SkillPreview, SkillSource,
     SkillStatus, SkillsError,
-    discovery::{RootKind, RootSnapshot, scan_root},
+    discovery::{RootKind, RootSnapshot, scan_plugin, scan_root},
     install,
 };
 use crate::{
     host_platform::HostPlatform,
     settings::{SettingsChanged, settings_changes},
     skill_settings::{
-        SOURCE, SettingsVersion, SkillInstallSource, SkillInstallation, SkillSettings,
-        SkillSettingsError, SkillSettingsHost, SkillSettingsSnapshot,
+        PluginSkills, SOURCE, SettingsVersion, SkillInstallSource, SkillInstallation,
+        SkillSettings, SkillSettingsError, SkillSettingsHost, SkillSettingsSnapshot,
     },
 };
 use lacus_agent_runtime::{Names, PartRegistry};
@@ -46,8 +46,8 @@ pub fn catalog_changes() -> &'static str {
 
 struct CatalogState {
     user: Option<Arc<RootSnapshot>>,
-    /// Scanned plugin roots, by plugin id, with the root they were scanned at.
-    plugins: BTreeMap<String, (PathBuf, Arc<RootSnapshot>)>,
+    /// Scanned plugin registrations, by plugin id, with what they registered.
+    plugins: BTreeMap<String, (PluginSkills, Arc<RootSnapshot>)>,
     projects: HashMap<PathBuf, Arc<RootSnapshot>>,
     settings: Result<SkillSettingsSnapshot, SkillsError>,
     version: CatalogVersion,
@@ -79,6 +79,20 @@ async fn scan(root: PathBuf, kind: RootKind) -> Result<RootSnapshot, SkillIssue>
                 reason: "scan task failed".into(),
             })
         })
+}
+
+async fn first_plugin_scan(plugin: String, registration: PluginSkills) -> Arc<RootSnapshot> {
+    let dir = registration.dir.clone();
+    let snapshot = tokio::task::spawn_blocking(move || scan_plugin(&plugin, &registration))
+        .await
+        .unwrap_or_else(|_| RootSnapshot {
+            skills: Vec::new(),
+            issues: vec![SkillIssue::RootUnreadable {
+                root: dir,
+                reason: "scan task failed".into(),
+            }],
+        });
+    Arc::new(snapshot)
 }
 
 impl SkillsCatalog {
@@ -131,12 +145,12 @@ impl SkillsCatalog {
             .map_err(Clone::clone)?;
         state
             .plugins
-            .retain(|plugin, (root, _)| registered.get(plugin) == Some(root));
-        for (plugin, root) in registered {
+            .retain(|plugin, (registration, _)| registered.get(plugin) == Some(&*registration));
+        for (plugin, registration) in registered {
             if let std::collections::btree_map::Entry::Vacant(entry) = state.plugins.entry(plugin) {
-                let kind = RootKind::Plugin(entry.key().clone());
-                let snapshot = Self::first_scan(root.clone(), kind).await;
-                entry.insert((root, snapshot));
+                let plugin_id = entry.key().clone();
+                let snapshot = first_plugin_scan(plugin_id, registration.clone()).await;
+                entry.insert((registration, snapshot));
             }
         }
         let project_root = cwd.and_then(|cwd| self.project_root(cwd));
@@ -275,26 +289,33 @@ impl SkillsCatalog {
         Ok((entry, view.version))
     }
 
-    /// Registers `root` as the skills root of `plugin`, replacing what the
-    /// plugin registered before, and scans it now. The registration is kept
+    /// Registers the Skills and commands of `plugin`, replacing what the
+    /// plugin registered before, and scans them now. The registration is kept
     /// in the settings and restored after the catalog reloads. Returns the
-    /// issues of the scan: Skills that do not parse, or an unreadable root.
+    /// issues of the scan: Skills or commands that do not parse, or an
+    /// unreadable root.
     pub async fn register_plugin(
         &self,
         plugin: &str,
-        root: PathBuf,
+        registration: PluginSkills,
     ) -> Result<Vec<SkillIssue>, SkillsError> {
         self.check_open()?;
         self.settings
             .clone()
-            .set_plugin(plugin.into(), Some(root.clone()), self.closed.child_token())
+            .set_plugin(
+                plugin.into(),
+                Some(registration.clone()),
+                self.closed.child_token(),
+            )
             .await
             .map_err(|error| SkillsError::SettingsWrite(error.to_string()))?;
         self.reload_settings().await?;
-        let snapshot = Self::first_scan(root.clone(), RootKind::Plugin(plugin.into())).await;
+        let snapshot = first_plugin_scan(plugin.into(), registration.clone()).await;
         let issues = snapshot.issues.clone();
         let mut state = self.state.lock().await;
-        state.plugins.insert(plugin.into(), (root, snapshot));
+        state
+            .plugins
+            .insert(plugin.into(), (registration, snapshot));
         self.advance(&mut state);
         Ok(issues)
     }
@@ -310,14 +331,15 @@ impl SkillsCatalog {
         self.reload_settings().await
     }
 
-    /// The plugin ids whose skills roots the catalog holds.
+    /// The plugin ids whose Skills and commands registrations the catalog
+    /// holds.
     pub async fn plugins(&self) -> Result<Vec<String>, SkillsError> {
         self.query(None).await?;
         Ok(self.state.lock().await.plugins.keys().cloned().collect())
     }
 
-    /// The issues of the skills root `plugin` registered, as the catalog
-    /// holds them now.
+    /// The issues of the Skills and commands `plugin` registered, as the
+    /// catalog holds them now.
     pub async fn plugin_issues(&self, plugin: &str) -> Result<Vec<SkillIssue>, SkillsError> {
         self.query(None).await?;
         Ok(self
@@ -863,13 +885,13 @@ impl SkillSettings for MemorySkillSettings {
     fn set_plugin(
         self: Arc<Self>,
         plugin: String,
-        root: Option<PathBuf>,
+        registration: Option<PluginSkills>,
         _: CancellationToken,
     ) -> BoxFuture<'static, Result<SettingsVersion, SkillSettingsError>> {
         Box::pin(async move {
             let mut state = self.state.lock().unwrap();
-            match root {
-                Some(root) => state.plugins.insert(plugin, root),
+            match registration {
+                Some(registration) => state.plugins.insert(plugin, registration),
                 None => state.plugins.remove(&plugin),
             };
             let next = state.version.parse::<u64>().unwrap_or_default() + 1;

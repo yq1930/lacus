@@ -51,6 +51,7 @@ function meta(entry: Entry): string[] {
   if (plugin.components !== undefined) {
     const components = plugin.components
     if (components.skills > 0) parts.push(s(`${components.skills} skills`, `${components.skills} 个技能`))
+    if (components.commands > 0) parts.push(s(`${components.commands} commands`, `${components.commands} 个命令`))
     if (components.mcp) parts.push("MCP")
     if (components.hooks) parts.push(s("Hooks", "钩子"))
     if (components.lsp) parts.push(s("Language servers", "语言服务器"))
@@ -58,19 +59,18 @@ function meta(entry: Entry): string[] {
   }
   return parts
 }
-/** The commands and agents a plugin has that Lacus does not run yet. */
+/** The agents a plugin has that Lacus does not run yet. */
 function unsupported(plugin: MarketPlugin): string[] {
   const components = plugin.components
   if (components === undefined) return []
   const parts: string[] = []
-  if (components.commands > 0) parts.push(s(`${components.commands} commands`, `${components.commands} 个命令`))
   if (components.agents > 0) parts.push(s(`${components.agents} agents`, `${components.agents} 个代理`))
   return parts
 }
 function reasonTitle(plugin: MarketPlugin): string | undefined {
   switch (plugin.reason) {
     case "unsupported_source": return s("Lacus cannot install from this kind of source yet.", "Lacus 暂不支持从这种来源安装。")
-    case "nothing_usable": return s("It only has parts Lacus does not run yet, such as commands or agents.", "它只有 Lacus 暂不支持的内容，比如命令或代理。")
+    case "nothing_usable": return s("It only has parts Lacus does not run yet, such as agents.", "它只有 Lacus 暂不支持的内容，比如代理。")
     default: return undefined
   }
 }
