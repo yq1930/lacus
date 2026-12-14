@@ -15,6 +15,36 @@ in every branch. The App Server's
 plugin of the same name mounts this catalog, adds its management methods and
 registers the same parts.
 
+### SKILL.md
+
+A Skill is a directory with a `SKILL.md` file. Its frontmatter is optional:
+without one, the whole file is the body. A file that starts with `---` opens a
+frontmatter block that must close with `---`; an unclosed block or one that fails
+to parse is an issue with reason `invalid frontmatter`.
+
+`name` defaults to the Skill directory's name. `description` defaults to the
+body's first non-empty line with leading `#` removed; a Skill with neither a
+frontmatter `description` nor such a line is an issue with reason
+`missing description`. A `name` or `description` in frontmatter overrides those
+defaults.
+
+| Field | Meaning |
+| --- | --- |
+| `argument-hint` | Argument hint shown after the Skill's name in menus. |
+| `arguments` | Named arguments: a list or a whitespace-separated string whose names are identifiers. |
+| `disable-model-invocation` | When true, the Skill is absent from the model-facing list and the `skill` tool refuses it; only an operator's `$skill:` reference loads it. |
+| `user-invocable` | When false, the Web and TUI `/` menus omit the Skill; the model can still load it and a typed `$skill:` reference still loads it. |
+| `allowedTools`, `allowed-tools` | Tool names shown as the Skill's allowed tools: a list or a string split at commas or whitespace outside parentheses. Descriptive only; it grants no permissions. |
+
+Booleans accept `true`, `false`, `yes`, `no`, `on`, `off`, `1` and `0`.
+`disable-model-invocation` defaults to false and `user-invocable` to true.
+`argument-hint` may be written unquoted as `[name]`, for example
+`[pr-number] [priority]`. In an unquoted single-line value, `#` preceded by
+whitespace starts a comment.
+
+Loading replaces `${SKILL_ROOT}` and `${CLAUDE_SKILL_DIR}` with the Skill
+directory and `${SKILLS_DIR}` with the scanned root.
+
 ### Dependencies
 
 | Service | Purpose |
@@ -49,6 +79,10 @@ after its reload; registering scans the root at once and returns its issues, and
 A queried entry reports the root it was found in as its source: `user`,
 `project` or `plugin:<plugin id>`. A client groups entries by that field and
 never reads the id's spelling, which names an absolute path for a project.
+Each entry also carries `argumentHint`, present when the Skill declares
+`argument-hint` and omitted otherwise, `userInvocable`, false for a Skill with
+`user-invocable: false`, and `modelInvocable`, false for a Skill with
+`disable-model-invocation: true`.
 
 ### Installations
 
@@ -126,22 +160,63 @@ the instructions are mixed.
 
 | Text | Class and sentences |
 | --- | --- |
-| `lacus/skills/instructions`, in the system prefix | Protocol: "A skill is a local instruction bundle stored in a SKILL.md file." states what a skill is, "Discovery: The latest `<lacus-state source="lacus/skills/list">` lists the skills available in this session, each with a name and, when space allows, a description." names the state source the list arrives in, "A `$skill: name` marker names the exact skill to load." names a marker, "Use `skill({ "skill_name": "<name>" })` to load the full SKILL.md instructions." states the call shape, and "A `$skill: name` marker followed in the same message by a `<lacus-skill name="name">` block means that skill is already loaded: follow the block and do not call `skill` for it." states which path loaded it. Policy: the trigger rules, loading, multiple-match, missing-or-blocked, context-hygiene and safety guidance, and "Use the `skill` tool to load the full instructions before applying a skill." |
-| `lacus/skills/list`, as a `<lacus-state>` block | Protocol: the format — one `- <name>: <description>` or `- <name>` line per enabled skill, names listed always and descriptions added cheapest first within the character budget, escaped — and the source name the block carries. The names and descriptions are the skills' own data |
+| `lacus/skills/instructions`, in the system prefix | Protocol: "A skill is a local instruction bundle stored in a SKILL.md file." states what a skill is, "Discovery: The latest `<lacus-state source="lacus/skills/list">` lists the skills available in this session, each with a name and, when space allows, a description." names the state source the list arrives in, "A `$skill: name` marker names the exact skill to load." names a marker, "Use `skill({ "skill_name": "<name>" })` to load the full SKILL.md instructions." states the call shape, "Pass any arguments the user gave for the skill as "arguments"." states how the model passes the user's arguments, and "A `$skill: name` marker followed in the same message by a `<lacus-skill name="name">` block means that skill is already loaded: follow the block and do not call `skill` for it." states which path loaded it. Policy: the trigger rules, loading, multiple-match, missing-or-blocked, context-hygiene and safety guidance, and "Use the `skill` tool to load the full instructions before applying a skill." |
+| `lacus/skills/list`, as a `<lacus-state>` block | Protocol: the format — one `- <name>: <description>` or `- <name>` line per enabled skill the model may invoke, names listed always and descriptions added cheapest first within the character budget, escaped — and the source name the block carries. A Skill with `disable-model-invocation` is omitted. The names and descriptions are the skills' own data |
 
 The list arrives in a `<lacus-state>` block, so its guide entry is Prompt's
 ([Prompt §4](../../../design/plugins/Prompt.md#4-the-built-in-entries-and-their-writers)):
 Skills writes no marker of its own and contributes no entry. The `skill` tool's
-declaration is built-in and mixed: its schema is protocol, and so is "Load and
-apply a named skill's full SKILL.md instructions." because it states what the
-tool loads; the rest is policy — the `BLOCKING REQUIREMENT` rule, what makes a
-request match a skill, and invoking the tool before answering. Those policy
-sentences have no factory member yet, and get one in the change that first
-evaluates a candidate for them. Its result is
-Skills' own: the `Skill:`, `Description:`, `File:`, `Allowed tools:`
-and `Instructions:` layout and the refusals "Invalid input: skill_name must be a
-string", "Skills unavailable: …", "Skill is disabled: …" and "Unknown skill: …" are
-protocol, and the loaded body is the skill author's own text.
+declaration is built-in and mixed: its schema is protocol — `skill_name` and the
+optional `arguments` string — and so is "Load and apply a named skill's full
+SKILL.md instructions." because it states what the tool loads; the rest is
+policy — the `BLOCKING REQUIREMENT` rule, what makes a request match a skill,
+and invoking the tool before answering. Those policy sentences have no factory
+member yet, and get one in the change that first evaluates a candidate for
+them. Its result is Skills' own: the `Skill:`, `Description:`, `File:`,
+`Allowed tools:` and `Instructions:` layout, the loading rules in
+[Loading](#loading), and the refusals "Invalid input: skill_name must be a
+string", "Skills unavailable: …", "Skill is disabled: …" and "Unknown skill: …"
+are protocol, and the loaded body is the skill author's own text. The tool
+refuses a Skill with `disable-model-invocation`.
+
+### Loading
+
+The `skill` tool accepts an optional `arguments` string. An operator's
+`$skill: <name>` reference ([Skills §9](../../../design/plugins/Skills.md#9-references-load-with-the-operators-input))
+loads the Skill with the operator's own words in that message, minus the
+`$skill:` references, as its arguments. A reference loads a Skill regardless of
+`user-invocable` and `disable-model-invocation`. Arguments split into items at
+whitespace; a quoted run is one item.
+
+Loading replaces placeholders in the body:
+
+- `$ARGUMENTS` becomes the whole argument string.
+- `$ARGUMENTS[N]` becomes item N, counted from 0; it stays as written when there
+  is no such item.
+- `$N` and `$name` are replaced only when the Skill declares `argument-hint` or
+  `arguments`. `$N` is item N, counted from 0, and stays as written when there is
+  no such item; `$name` is the argument at the position the name has in
+  `arguments`, and is empty when there is no such item. Bodies without those
+  declarations keep shell examples such as `$1` unchanged.
+- `\$` is kept as both characters unless it immediately precedes a placeholder
+  form: `ARGUMENTS` (followed by `[` or a non-name character), or, when the
+  Skill declares `argument-hint` or `arguments`, a numeric `$N` or a declared
+  `$name`. Only then is the backslash dropped, with the following text kept
+  literally and not substituted.
+
+When the `skill` tool loads a Skill with arguments and no placeholder consumes
+them, `ARGUMENTS: <arguments>` is appended to the loaded text. An operator
+reference appends nothing, because the words are already in the message.
+
+Claude Code command forms in a body — an inline `` !`command` `` or a fenced
+block whose opening fence is ```` ```! ```` — are not executed when Lacus loads
+the Skill. Loading removes the `!` from each and lists those commands at the
+start of the instructions, telling the model to run them first with its own
+shell tool in the Session working directory and then use their output as the
+instructions say. The commands therefore pass through normal tool approval and
+permissions, as in Claude Code's auto mode. The `skill` tool and a `$skill:`
+reference render the loaded text with one function and differ only in whether
+`ARGUMENTS:` is appended.
 
 ### Dependencies
 
@@ -154,7 +229,7 @@ protocol, and the loaded body is the skill author's own text.
 | `S:SkillsConfig` | The factory configuration of this plugin, registered and provided by `skills::install_with_config`; its `instructions` text replaces the built-in skill instructions when set, and a profile that registers the parts without the install declares and reads none. |
 | `S:PromptRegistry` | Register the list and instructions sources, until this part unloads. |
 | `S:ToolRegistry` | Register the `skill` tool, until this part unloads. |
-| `S:SubmitChecks` | Register the check `skills` with the Session's submit checks, until this part unloads: `$skill: <name>` references in operator input load those Skills with the same input ([Skills §9](../../../design/plugins/Skills.md#9-references-load-with-the-operators-input)). |
+| `S:SubmitChecks` | Register the check `skills` with the Session's submit checks, until this part unloads: `$skill: <name>` references in operator input load those Skills with the same input ([Skills §9](../../../design/plugins/Skills.md#9-references-load-with-the-operators-input)), with the operator's own words without the references as their arguments; a reference loads a Skill even when `user-invocable` is false or `disable-model-invocation` is true. |
 
 ### Content instances
 

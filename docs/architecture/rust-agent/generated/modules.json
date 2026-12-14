@@ -1062,8 +1062,7 @@
       "file": "crates/lacus-agent-capabilities/src/skills/discovery.rs",
       "unexpandedMacros": [
         "format",
-        "matches",
-        "vec"
+        "matches"
       ]
     },
     {
@@ -33027,7 +33026,9 @@
       "to": "lacus_cli::model::session",
       "references": [
         "path ActionKind",
+        "path EntryState::ModelOnly",
         "path EntryState::Shadowed",
+        "path EntryState::UserOnly",
         "path ManagementAction",
         "path ManagementAction::Add",
         "path ManagementAction::Inspect",
@@ -37612,9 +37613,11 @@
         "path Area::Skills",
         "path Area::Workflow",
         "path EntryState::Invalid",
+        "path EntryState::ModelOnly",
         "path EntryState::ReadOnly",
         "path EntryState::Shadowed",
         "path EntryState::Unavailable",
+        "path EntryState::UserOnly",
         "path ManagementAction",
         "path ManagementAction::Inspect",
         "path ManagementAction::List",

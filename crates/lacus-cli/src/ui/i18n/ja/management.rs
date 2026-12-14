@@ -13,6 +13,8 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "command rules" => "コマンドルール",
         "enabled" => "有効",
         "shadowed by {name}" => "{name} が優先",
+        "user only" => "ユーザーのみ",
+        "model only" => "モデルのみ",
         "Reloaded." => "再読み込みしました。",
         "Enabled {name}." => "{name} を有効にしました。",
         "Disabled {name}." => "{name} を無効にしました。",

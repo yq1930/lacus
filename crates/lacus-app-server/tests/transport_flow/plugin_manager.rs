@@ -1498,7 +1498,7 @@ async fn plugin_content_reaches_sessions_through_its_owners() {
 
     write_content_plugin(&source, "kit", &["lint"], json!({"docs": {"command": ""}}));
     std::fs::create_dir_all(source.join("skills/broken")).unwrap();
-    std::fs::write(source.join("skills/broken/SKILL.md"), "no frontmatter").unwrap();
+    std::fs::write(source.join("skills/broken/SKILL.md"), "---\nname: broken\n").unwrap();
     let reloaded = call(&mut client, "plugin.reload", json!({"name":"kit"})).await;
     let kinds: Vec<&Value> = reloaded["result"]["refused"]
         .as_array()

@@ -533,6 +533,11 @@ pub enum EntryState {
     /// The owner does not let the client write the entry; the entry's detail
     /// says why.
     ReadOnly,
+    /// Only the user can invoke it: the Skill sets `disable-model-invocation`.
+    UserOnly,
+    /// Only the model can invoke it: the Skill sets `user-invocable: false`,
+    /// so the `/` menu does not list it.
+    ModelOnly,
 }
 
 /// An action kind the client offers. Every kind has one key in every panel.

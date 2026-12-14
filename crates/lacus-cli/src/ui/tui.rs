@@ -1881,9 +1881,11 @@ impl App {
                         .into_iter()
                         .filter(|entry| {
                             // A name with whitespace cannot be referenced
-                            // (Skills §9), so it is not offered.
+                            // (Skills §9), so it is not offered; a Skill that
+                            // sets `user-invocable: false` is not listed either.
                             entry.enabled
                                 && entry.shadowed_by.is_none()
+                                && entry.user_invocable
                                 && !entry.name.chars().any(char::is_whitespace)
                         })
                         .map(|entry| crate::ui::composer::palette::Skill {
@@ -1891,6 +1893,7 @@ impl App {
                             description: entry.description,
                             display_name: None,
                             display_description: None,
+                            argument_hint: entry.argument_hint,
                         })
                         .collect(),
                 );
@@ -8609,6 +8612,9 @@ mod tests {
             file_path: format!("/home/.agents/skills/{name}/SKILL.md"),
             enabled,
             shadowed_by: shadowed_by.map(str::to_owned),
+            argument_hint: None,
+            user_invocable: true,
+            model_invocable: true,
         };
         app.apply(Update::Skills(vec![
             entry("commit", true, None),

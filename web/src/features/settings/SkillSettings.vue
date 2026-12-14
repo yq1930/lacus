@@ -232,9 +232,10 @@ onMounted(() => load())
       <div class="settings-panel">
         <section v-for="skill in group.skills" :key="skill.filePath" class="settings-item skill-row" :aria-labelledby="`skill-${skill.id}`">
           <div class="settings-item-main">
-            <h4 :id="`skill-${skill.id}`" class="settings-item-title">{{ skill.name }}</h4>
+            <h4 :id="`skill-${skill.id}`" class="settings-item-title">{{ skill.name }}<span v-if="!skill.modelInvocable" class="ui-badge" data-size="sm" :title="s('Only you can invoke this skill; the model does not see it.', '只有你能调用这个技能，模型看不到它。')">{{ s('User only', '仅用户调用') }}</span><span v-if="!skill.userInvocable" class="ui-badge" data-size="sm" :title="s('Not listed in the / menu; the model loads it when it is relevant.', '不在 / 菜单中列出，模型会在需要时加载它。')">{{ s('Model only', '仅模型调用') }}</span></h4>
             <p v-if="skill.description" class="settings-item-desc">{{ skill.description }}</p>
             <p class="settings-item-meta" :title="skill.filePath"><template v-if="group.key === 'plugin'">{{ skill.source.slice('plugin:'.length) }} · </template>{{ skill.filePath }}</p>
+            <p v-if="skill.argumentHint" class="settings-item-meta">{{ s('Arguments', '参数') }}: {{ skill.argumentHint }}</p>
             <p v-if="skill.allowedTools.length" class="settings-item-meta">{{ s('Tools', '工具') }}: {{ skill.allowedTools.join(', ') }}</p>
             <p v-if="skill.shadowedBy" class="ui-field-hint" data-tone="warning">{{ s(`Hidden by ${skill.shadowedBy}`, `被 ${skill.shadowedBy} 覆盖`) }}</p>
           </div>

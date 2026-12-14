@@ -53,6 +53,7 @@ The CLI owns terminal and command interactions; the App Server owns host configu
 - Input history: use Up/Down to retrieve submitted prompts and `!` / `!!` command history, stored per working directory; availability depends on cursor position and draft state. The Web composer recalls the Session's earlier messages into an empty draft the same way.
 - Command completion: use `/` to find commands and Skills; execute a selected command or complete it before entering arguments.
 - Skill references: choose a Skill through the `/` command palette, or type `$skill: <name>`; the reference loads that Skill with the message it is submitted with. Inserting a reference does not send the message. `/` is the only trigger, and `@` remains the file picker.
+- Skill compatibility: Skills accept Claude Code's optional frontmatter (including `argument-hint`, `arguments` and `allowed-tools`), take arguments (`$ARGUMENTS`, `$0`, `$1`, … and named arguments), and support `disable-model-invocation` and `user-invocable`.
 - File references: use `@` to search project paths, browse directories and select files; ordinary files are passed as paths for the Agent to read as needed.
 - Pasted and dropped paths: recognize existing paths, including multiple paths, quoted paths and `file://` URLs. Ordinary files become path references; supported images become attachments. Drag-and-drop depends on the terminal passing paths.
 - Multiline paste: display long or multiline text as a compact block and restore the full text on submission.

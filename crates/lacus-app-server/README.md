@@ -120,9 +120,14 @@ the methods, typed errors, account ownership and accepted old-v19 rewrite loss. 
 
 On protected local protocol-v3 connections, `skills.catalog({cwd?})` returns the catalog's
 `version`, its `entries` and its `issues`. An entry is `{id, source, name, description,
-filePath, allowedTools, enabled, shadowedBy}`: `source` is `user`, `project` or
+filePath, allowedTools, enabled, shadowedBy, argumentHint, userInvocable, modelInvocable}`:
+`source` is `user`, `project` or
 `plugin:<plugin id>`, the root the Skill was found in; `shadowedBy` names the Skill whose
 same name takes precedence. Clients group entries by `source` and never parse `id`.
+`argumentHint` appears only when the Skill declares `argument-hint`; `userInvocable` is false
+when the Skill sets `user-invocable: false` and clients leave it out of their `/` menu;
+`modelInvocable` is false when the Skill sets `disable-model-invocation: true`, so the model
+cannot see or call it and only a user's `$skill:` reference can load it.
 `skills.set_enabled({cwd?, id, enabled})` writes the user's disabled set and returns the new
 `version`; `skills.refresh({cwd?})` rescans the user and project roots and returns the
 `version` and the `issues` of the rescan. The three persist in SQLite under native storage;

@@ -902,6 +902,12 @@ fn rows(catalog: &skills::Catalog) -> Vec<String> {
             if let Some(by) = &entry.shadowed_by {
                 state.push_str(&format!(", shadowed by {}", safe_line(by)));
             }
+            if !entry.model_invocable {
+                state.push_str(", user only");
+            }
+            if !entry.user_invocable {
+                state.push_str(", model only");
+            }
             format!(
                 "{}\t{}\t{}\t{}\t{}",
                 safe_line(&entry.name),

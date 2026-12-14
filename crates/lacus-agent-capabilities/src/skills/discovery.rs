@@ -147,34 +147,110 @@ fn parse_skill(
         reason: error.kind().to_string(),
     })?;
     let text = String::from_utf8(bytes).map_err(|_| invalid("not valid UTF-8"))?;
-    let (data, body) = parse_frontmatter(&text).ok_or_else(|| invalid("missing frontmatter"))?;
+    let (data, body) = parse_frontmatter(&text).map_err(|()| invalid("invalid frontmatter"))?;
     let field = |key: &str| match data.get(key) {
-        Some(Yaml::Str(value)) if !value.trim().is_empty() => Some(value.trim().to_owned()),
+        Some(Yaml::Str(value) | Yaml::Scalar(value)) if !value.trim().is_empty() => {
+            Some(value.trim().to_owned())
+        }
         _ => None,
     };
-    let name = field("name").ok_or_else(|| invalid("missing name"))?;
-    let description = field("description").ok_or_else(|| invalid("missing description"))?;
+    let name = match field("name") {
+        Some(name) => name,
+        None => skill_dir
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .filter(|name| !name.trim().is_empty())
+            .ok_or_else(|| invalid("missing name"))?,
+    };
+    let description = match field("description") {
+        Some(description) => description,
+        None => body
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .map(|line| line.trim_start_matches('#').trim().to_owned())
+            .filter(|line| !line.is_empty())
+            .ok_or_else(|| invalid("missing description"))?,
+    };
+    let arguments = match data.get("arguments") {
+        None => Vec::new(),
+        Some(Yaml::List(items)) => items.clone(),
+        Some(Yaml::Str(value)) | Some(Yaml::Scalar(value)) => {
+            value.split_whitespace().map(str::to_owned).collect()
+        }
+        Some(Yaml::Other) => return Err(invalid("invalid arguments")),
+    };
+    if arguments.iter().any(|name| !valid_argument_name(name)) {
+        return Err(invalid("invalid arguments"));
+    }
+    let model_invocable = match data.get("disable-model-invocation") {
+        Some(value) => {
+            !yaml_bool(value).ok_or_else(|| invalid("invalid disable-model-invocation"))?
+        }
+        None => true,
+    };
+    let user_invocable = match data.get("user-invocable") {
+        Some(value) => yaml_bool(value).ok_or_else(|| invalid("invalid user-invocable"))?,
+        None => true,
+    };
     if body.is_empty() {
         return Err(invalid("empty body"));
     }
     let body = body
         .replace("${SKILL_ROOT}", &skill_dir.to_string_lossy())
+        .replace("${CLAUDE_SKILL_DIR}", &skill_dir.to_string_lossy())
         .replace("${SKILLS_DIR}", &root.to_string_lossy());
     Ok(SkillDefinition {
         id: skill_id(skill_dir, root, kind),
         name,
         description,
-        allowed_tools: normalize_allowed_tools(data.get("allowedTools")),
+        allowed_tools: normalize_allowed_tools(
+            data.get("allowedTools")
+                .or_else(|| data.get("allowed-tools")),
+        ),
+        argument_hint: parse_argument_hint(data.get("argument-hint")),
+        arguments,
+        model_invocable,
+        user_invocable,
         file_path: manifest.to_owned(),
         body,
     })
 }
 
+fn valid_argument_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    matches!(chars.next(), Some(c) if c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn parse_argument_hint(raw: Option<&Yaml>) -> Option<String> {
+    match raw {
+        Some(Yaml::Str(value) | Yaml::Scalar(value)) => {
+            let value = value.trim();
+            (!value.is_empty()).then(|| value.to_owned())
+        }
+        Some(Yaml::List(items)) if !items.is_empty() => Some(format!("[{}]", items.join(", "))),
+        _ => None,
+    }
+}
+
+fn yaml_bool(value: &Yaml) -> Option<bool> {
+    let raw = match value {
+        Yaml::Str(value) | Yaml::Scalar(value) => value.trim(),
+        _ => return None,
+    };
+    match raw.to_ascii_lowercase().as_str() {
+        "true" | "yes" | "on" | "1" => Some(true),
+        "false" | "no" | "off" | "0" => Some(false),
+        _ => None,
+    }
+}
+
 /// Mirrors TS `normalizeAllowedTools`; descriptive only.
 fn normalize_allowed_tools(raw: Option<&Yaml>) -> Vec<String> {
-    let items: Vec<&str> = match raw {
-        Some(Yaml::Str(item)) => vec![item],
-        Some(Yaml::List(items)) => items.iter().map(String::as_str).collect(),
+    let items: Vec<String> = match raw {
+        Some(Yaml::Str(item)) => split_allowed_tools(item),
+        Some(Yaml::List(items)) => items.clone(),
         _ => return Vec::new(),
     };
     let mut result = std::collections::BTreeSet::new();
@@ -203,26 +279,57 @@ fn normalize_allowed_tools(raw: Option<&Yaml>) -> Vec<String> {
     result.into_iter().collect()
 }
 
+/// Splits an `allowed-tools` string at commas or whitespace outside
+/// parentheses.
+fn split_allowed_tools(value: &str) -> Vec<String> {
+    let mut items = Vec::new();
+    let mut current = String::new();
+    let mut depth = 0usize;
+    for c in value.chars() {
+        if c == '(' {
+            depth += 1;
+            current.push(c);
+        } else if c == ')' {
+            depth = depth.saturating_sub(1);
+            current.push(c);
+        } else if depth == 0 && (c == ',' || c.is_whitespace()) {
+            let trimmed = current.trim();
+            if !trimmed.is_empty() {
+                items.push(trimmed.to_owned());
+            }
+            current.clear();
+        } else {
+            current.push(c);
+        }
+    }
+    let trimmed = current.trim();
+    if !trimmed.is_empty() {
+        items.push(trimmed.to_owned());
+    }
+    items
+}
+
 #[derive(Debug, Clone, PartialEq)]
 enum Yaml {
     Str(String),
+    Scalar(String),
     List(Vec<String>),
     Other,
 }
 
-/// Mirrors TS `parseSkillFile` over `parseFrontmatter`: a closed, non-empty
-/// frontmatter block is required.
-fn parse_frontmatter(input: &str) -> Option<(BTreeMap<String, Yaml>, String)> {
+/// Mirrors TS `parseSkillFile` over `parseFrontmatter`: frontmatter is
+/// optional; a file that starts with `---` must close it and parse.
+fn parse_frontmatter(input: &str) -> Result<(BTreeMap<String, Yaml>, String), ()> {
     let text = input.trim_start_matches('\u{feff}').trim_start();
     if !text.starts_with("---") {
-        return None;
+        return Ok((BTreeMap::new(), text.trim().to_owned()));
     }
-    let after_open = 3 + text[3..].find('\n')?;
-    let close = after_open + text[after_open..].find("\n---")?;
+    let after_open = 3 + text[3..].find('\n').ok_or(())?;
+    let close = after_open + text[after_open..].find("\n---").ok_or(())?;
     let block = text.get(after_open + 1..close).unwrap_or("");
-    let body = text[close + 4..].trim().to_owned();
-    let data = parse_simple_yaml(block)?;
-    (!data.is_empty()).then_some((data, body))
+    let body = text.get(close + 4..).unwrap_or("").trim().to_owned();
+    let data = parse_simple_yaml(block).ok_or(())?;
+    Ok((data, body))
 }
 
 /// Mirrors TS `parseSimpleYaml`; `None` where TS throws.
@@ -241,7 +348,7 @@ fn parse_simple_yaml(block: &str) -> Option<BTreeMap<String, Yaml>> {
             continue;
         };
         let key = trimmed[..colon].trim().to_owned();
-        let raw = trimmed[colon + 1..].trim();
+        let raw = strip_inline_comment(trimmed[colon + 1..].trim());
         if matches!(raw, "|" | "|-" | ">" | ">-") {
             let (collected, next) = collect_indented_block(&lines, i + 1);
             let value = if raw.starts_with('|') {
@@ -268,7 +375,7 @@ fn parse_simple_yaml(block: &str) -> Option<BTreeMap<String, Yaml>> {
             while j < lines.len() {
                 let next = lines[j].trim();
                 if let Some(item) = next.strip_prefix("- ") {
-                    items.push(unquote(item.trim()).to_owned());
+                    items.push(unquote(strip_inline_comment(item)).to_owned());
                     j += 1;
                 } else if next.is_empty() || next.starts_with('#') {
                     j += 1;
@@ -306,6 +413,36 @@ fn parse_simple_yaml(block: &str) -> Option<BTreeMap<String, Yaml>> {
     Some(result)
 }
 
+/// Strips a YAML inline comment from one single-line value: a leading `#`
+/// yields an empty value, a quoted value ends at its closing quote when only
+/// a comment or whitespace follows, and an unquoted value ends at the first
+/// `#` preceded by whitespace.
+fn strip_inline_comment(raw: &str) -> &str {
+    let value = raw.trim();
+    if value.starts_with('#') {
+        return "";
+    }
+    if value.starts_with('"') || value.starts_with('\'') {
+        let quote = value.as_bytes()[0] as char;
+        if let Some(offset) = value[1..].find(quote) {
+            let end = 1 + offset + 1;
+            let rest = value[end..].trim();
+            if rest.is_empty() || rest.starts_with('#') {
+                return &value[..end];
+            }
+        }
+        return value;
+    }
+    let mut previous_whitespace = false;
+    for (index, ch) in value.char_indices() {
+        if ch == '#' && index > 0 && previous_whitespace {
+            return value[..index].trim();
+        }
+        previous_whitespace = ch.is_whitespace();
+    }
+    value
+}
+
 fn collect_indented_block(lines: &[&str], start: usize) -> (Vec<String>, usize) {
     let mut collected = Vec::new();
     let mut indent = None;
@@ -332,15 +469,15 @@ fn collect_indented_block(lines: &[&str], start: usize) -> (Vec<String>, usize) 
 }
 
 fn parse_scalar(raw: &str) -> Yaml {
-    if matches!(raw, "true" | "false" | "null" | "~") {
+    if matches!(raw, "null" | "~") {
         return Yaml::Other;
     }
     let unquoted = unquote(raw);
     if unquoted.len() != raw.len() {
         return Yaml::Str(unquoted.to_owned());
     }
-    if raw.parse::<f64>().is_ok_and(|number| !number.is_nan()) {
-        return Yaml::Other;
+    if matches!(raw, "true" | "false") || raw.parse::<f64>().is_ok_and(|number| !number.is_nan()) {
+        return Yaml::Scalar(raw.to_owned());
     }
     Yaml::Str(raw.to_owned())
 }

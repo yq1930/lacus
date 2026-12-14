@@ -82,6 +82,10 @@ pub struct SkillDefinition {
     pub description: String,
     /// Descriptive only; never grants permissions.
     pub allowed_tools: Vec<String>,
+    pub argument_hint: Option<String>,
+    pub arguments: Vec<String>,
+    pub model_invocable: bool,
+    pub user_invocable: bool,
     pub file_path: PathBuf,
     pub body: String,
 }
@@ -270,10 +274,15 @@ pub struct SkillView {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SkillSummary {
     pub id: String,
     pub name: String,
     pub description: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub argument_hint: Option<String>,
+    pub user_invocable: bool,
+    pub model_invocable: bool,
 }
 
 const METADATA_BUDGET_CHARS: usize = 4000;
@@ -283,13 +292,20 @@ impl SkillView {
         skills: BTreeMap<String, Arc<SkillDefinition>>,
         disabled: BTreeSet<String>,
     ) -> Self {
-        let list = (!skills.is_empty()).then(|| render_skill_metadata(&skills));
+        let list = skills
+            .values()
+            .any(|skill| skill.model_invocable)
+            .then(|| render_skill_metadata(&skills));
         let identity = serde_json::json!({
             "skills": skills.values().map(|skill| serde_json::json!([
                 skill.id,
                 skill.name,
                 skill.description,
                 skill.allowed_tools,
+                skill.argument_hint,
+                skill.arguments,
+                skill.model_invocable,
+                skill.user_invocable,
                 skill.file_path.to_string_lossy(),
                 skill.body,
             ])).collect::<Vec<_>>(),
@@ -309,7 +325,10 @@ impl SkillView {
 /// descriptions come from SKILL.md files and are escaped.
 fn render_skill_metadata(skills: &BTreeMap<String, Arc<SkillDefinition>>) -> String {
     let cost = |skill: &SkillDefinition| format!(": {}", skill.description).encode_utf16().count();
-    let mut by_cost: Vec<_> = skills.values().collect();
+    let mut by_cost: Vec<_> = skills
+        .values()
+        .filter(|skill| skill.model_invocable)
+        .collect();
     by_cost.sort_by_key(|skill| cost(skill));
     let mut used = 0;
     let mut described = BTreeSet::new();
@@ -321,6 +340,7 @@ fn render_skill_metadata(skills: &BTreeMap<String, Arc<SkillDefinition>>) -> Str
     }
     let list = skills
         .values()
+        .filter(|skill| skill.model_invocable)
         .map(|skill| {
             let name = crate::context_block::text(&skill.name);
             if described.contains(skill.name.as_str()) {
@@ -347,7 +367,7 @@ A skill is a local instruction bundle stored in a SKILL.md file. Use the `skill`
 ### How to use skills
 - Discovery: The latest <lacus-state source=\"lacus/skills/list\"> lists the skills available in this session, each with a name and, when space allows, a description.
 - Trigger rules: When the user's request matches an available skill, calling the `skill` tool is a BLOCKING REQUIREMENT. A request matches a skill when the user names the skill or the request clearly aligns with the skill name or description. Invoke the relevant `skill` tool BEFORE generating any response about the task. A `$skill: name` marker names the exact skill to load.
-- Loading: Use `skill({ \"skill_name\": \"<name>\" })` to load the full SKILL.md instructions. After the tool returns, follow the loaded instructions. A `$skill: name` marker followed in the same message by a `<lacus-skill name=\"name\">` block means that skill is already loaded: follow the block and do not call `skill` for it. A marker without such a block is loaded with the tool.
+- Loading: Use `skill({ \"skill_name\": \"<name>\" })` to load the full SKILL.md instructions. Pass any arguments the user gave for the skill as \"arguments\". After the tool returns, follow the loaded instructions. A `$skill: name` marker followed in the same message by a `<lacus-skill name=\"name\">` block means that skill is already loaded: follow the block and do not call `skill` for it. A marker without such a block is loaded with the tool.
 - Multiple matches: When multiple skills apply, load the smallest set that covers the request and apply them in a practical order.
 - Missing or blocked: If a named skill is unavailable or cannot be loaded, say so briefly and continue with the best fallback.
 - Context hygiene: Load full skill instructions only for skills you will use for the current request.

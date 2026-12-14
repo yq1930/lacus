@@ -85,6 +85,7 @@ pub struct Skill {
     pub description: String,
     pub display_name: Option<String>,
     pub display_description: Option<String>,
+    pub argument_hint: Option<String>,
 }
 
 impl Skill {
@@ -160,12 +161,18 @@ pub fn rows_for(query: &str, context: Context, skills: &[Skill]) -> Vec<Row> {
         .collect();
     let skill_rows: Vec<Row> = matched_skills
         .iter()
-        .map(|skill| Row {
-            kind: Kind::Skill(skill.name.clone()),
-            label: format!("${}", skill.name),
-            detail: skill.detail(),
-            key: None,
-            unavailable: false,
+        .map(|skill| {
+            let label = match &skill.argument_hint {
+                Some(hint) => format!("${} {hint}", skill.name),
+                None => format!("${}", skill.name),
+            };
+            Row {
+                kind: Kind::Skill(skill.name.clone()),
+                label,
+                detail: skill.detail(),
+                key: None,
+                unavailable: false,
+            }
         })
         .collect();
     if skill_rows.is_empty() {
@@ -592,12 +599,14 @@ mod tests {
                 description: "Import Claude Code session timeline".into(),
                 display_name: None,
                 display_description: None,
+                argument_hint: None,
             },
             Skill {
                 name: "codex-import".into(),
                 description: "Import Codex timeline".into(),
                 display_name: None,
                 display_description: None,
+                argument_hint: None,
             },
         ]
     }
@@ -632,6 +641,7 @@ mod tests {
             description: "Start a fresh session".into(),
             display_name: None,
             display_description: None,
+            argument_hint: None,
         }];
         for query in ["new", "ne"] {
             let rows = rows_for(query, SCROLLBACK, &skills);

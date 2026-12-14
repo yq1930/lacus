@@ -28,6 +28,18 @@ pub struct Entry {
     pub file_path: String,
     pub enabled: bool,
     pub shadowed_by: Option<String>,
+    #[serde(default)]
+    pub argument_hint: Option<String>,
+    /// A daemon older than this fact reports neither invocability field; its
+    /// Skills were invocable both ways.
+    #[serde(default = "invocable_by_default")]
+    pub user_invocable: bool,
+    #[serde(default = "invocable_by_default")]
+    pub model_invocable: bool,
+}
+
+fn invocable_by_default() -> bool {
+    true
 }
 
 /// A Skill the catalog could not use.
@@ -109,6 +121,12 @@ pub(super) fn view(catalog: &Catalog, actions: &[ActionKind]) -> ManagementView 
         let mut states = Vec::new();
         if let Some(by) = &entry.shadowed_by {
             states.push(EntryState::Shadowed { by: by.clone() });
+        }
+        if !entry.model_invocable {
+            states.push(EntryState::UserOnly);
+        }
+        if !entry.user_invocable {
+            states.push(EntryState::ModelOnly);
         }
         groups.push(
             entry.source.as_deref().unwrap_or(t("skills")),

@@ -447,7 +447,10 @@ trip, and no AgentLoop change. The design is:
   branch's first input is built from the prompt alone.
 - **The marker is plain text.** A reference is `$skill:`, optional spaces, then the run of
   non-whitespace characters that follows, matched exactly against the enabled Skill names. Plain
-  text keeps the composer free of atomic tokens and needs no argument syntax; `/` is the only
+  text keeps the composer free of atomic tokens and the marker itself needs no argument syntax:
+  the operator's own words in the same message, with the `$skill:` references removed, are the
+  referenced Skill's arguments and replace placeholders such as `$ARGUMENTS` as
+  [Loading](../../architecture/rust-agent/plugins/Skills.md#loading) describes. `/` is the only
   trigger, and `@` stays the file picker. A Skill whose name contains whitespace cannot be
   referenced, and the palette does not list it.
 - **Lookup is the `skill` tool's view.** The check reads `SessionSkills::current()`: the enabled

@@ -13,6 +13,8 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "command rules" => "Aturan perintah",
         "enabled" => "aktif",
         "shadowed by {name}" => "tertutup oleh {name}",
+        "user only" => "hanya pengguna",
+        "model only" => "hanya model",
         "Reloaded." => "Dimuat ulang.",
         "Enabled {name}." => "{name} diaktifkan.",
         "Disabled {name}." => "{name} dinonaktifkan.",

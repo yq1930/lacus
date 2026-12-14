@@ -80,17 +80,18 @@ picking an earlier message and scrolling to the top or bottom are also omitted;
 `Tab`, `Home` and `End` keep their fullscreen message-picker and scroll bindings
 outside the menu.
 
-A Skill row reads `$name` with its description. Only
-an enabled Skill that no other root shadows is listed; a name containing whitespace
-is not listed either, because a reference ends at the first whitespace. The list follows the
-Session's catalog: the client rereads it on attach, on a Session switch, after
-`/reload-skills`, and after a change in `/skills`. A daemon that does not serve
-`skills.catalog` shows the commands alone, without an error. Choosing a Skill row,
-with `Enter` or `Tab`, fills `$skill: <name> ` and never sends; the marker is part
-of the message text. Skills come after commands; a Skill leads only when its name
-starts with the query and no command name or alias does, so a name shared with a
-command keeps both rows, the command first. `/` is the only trigger: `@` stays the
-file picker.
+A Skill row reads `$name` with its description; a Skill that declares
+`argument-hint` shows it after its name. Only an enabled Skill that no other
+root shadows is listed; a Skill with `user-invocable: false` is not listed, and
+a name containing whitespace is not listed either, because a reference ends at
+the first whitespace. The list follows the Session's catalog: the client rereads
+it on attach, on a Session switch, after `/reload-skills`, and after a change in
+`/skills`. A daemon that does not serve `skills.catalog` shows the commands
+alone, without an error. Choosing a Skill row, with `Enter` or `Tab`, fills
+`$skill: <name> ` and never sends; the marker is part of the message text. Skills
+come after commands; a Skill leads only when its name starts with the query and
+no command name or alias does, so a name shared with a command keeps both rows,
+the command first. `/` is the only trigger: `@` stays the file picker.
 
 The menu fits the available terminal columns and rows in both modes. Command
 names take priority over descriptions and shortcut labels. A shortcut that
@@ -707,8 +708,9 @@ feature to recognise the newer contract.
 
 Entries are grouped under source headings — user, project, `plugin:<id>`, built-in — as the
 owner reports them; a hook source is itself an entry, under the heading `sources`. Each entry has a
-label, a detail, its states (enabled, disabled, invalid, unavailable, shadowed, read-only) and the
-actions it offers. An entry its owner does not let the client write (plugin-owned, locked) offers
+label, a detail, its states (enabled, disabled, invalid, unavailable, shadowed, read-only; `user only`
+for a Skill with `disable-model-invocation`, and `model only` for a Skill with `user-invocable: false`)
+and the actions it offers. An entry its owner does not let the client write (plugin-owned, locked) offers
 no write action, and its detail says why. What the owner could not use is listed after the entries
 as its issues. An entry may carry the operation's input document when the run kind takes one: Ctrl+T
 opens the external editor on it first, and sends what it leaves with the run.

@@ -283,6 +283,10 @@ pub struct SkillEntry {
     pub allowed_tools: Vec<String>,
     pub enabled: bool,
     pub shadowed_by: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub argument_hint: Option<String>,
+    pub user_invocable: bool,
+    pub model_invocable: bool,
 }
 #[derive(Debug, Serialize)]
 pub struct SkillIssue {
@@ -705,6 +709,9 @@ impl DynPlugin for SkillsCatalogPlugin {
                                                 SkillStatus::Active => None,
                                                 SkillStatus::Shadowed { by } => Some(by),
                                             },
+                                            argument_hint: entry.definition.argument_hint.clone(),
+                                            user_invocable: entry.definition.user_invocable,
+                                            model_invocable: entry.definition.model_invocable,
                                         })
                                         .collect(),
                                     issues: view.issues.into_iter().map(issue).collect(),

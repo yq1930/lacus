@@ -86,7 +86,7 @@ watch(cwd, (dir) => { if (dir !== "") void git.inspect([dir]) }, { immediate: tr
 const listSkills = computed(() => {
   if (!connection.supports("skills.catalog")) return undefined
   const scope = cwd.value === "" ? {} : { cwd: cwd.value }
-  return async () => (await connection.client.call("skills.catalog", scope, readSkills)).entries.filter((skill) => skill.enabled && skill.shadowedBy === undefined)
+  return async () => (await connection.client.call("skills.catalog", scope, readSkills)).entries.filter((skill) => skill.enabled && skill.shadowedBy === undefined && skill.userInvocable)
 })
 watch(() => sessions.workspaces, (workspaces) => {
   if (seeded || workspaces[0] === undefined) return

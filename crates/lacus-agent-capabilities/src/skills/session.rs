@@ -67,6 +67,9 @@ impl SessionSkills {
                 id: skill.id.clone(),
                 name: skill.name.clone(),
                 description: skill.description.clone(),
+                argument_hint: skill.argument_hint.clone(),
+                user_invocable: skill.user_invocable,
+                model_invocable: skill.model_invocable,
             })
             .collect())
     }
@@ -307,6 +310,10 @@ fn skill_definition() -> ToolDefinition {
                     "skill_name": {
                         "type": "string",
                         "description": "Skill name to load from the listed skills catalog"
+                    },
+                    "arguments": {
+                        "type": "string",
+                        "description": "Arguments for the skill, as the user would type them after its name"
                     }
                 },
                 "required": ["skill_name"]
@@ -317,7 +324,7 @@ fn skill_definition() -> ToolDefinition {
 
 /// The text a loaded Skill carries: the `skill` tool's result and the block a
 /// referenced Skill adds to the operator's input share it.
-fn skill_text(skill: &SkillDefinition) -> String {
+fn skill_text(skill: &SkillDefinition, arguments: Option<&str>, append_unused: bool) -> String {
     let mut parts = vec![
         format!("Skill: {}", skill.name),
         format!("Description: {}", skill.description),
@@ -326,8 +333,319 @@ fn skill_text(skill: &SkillDefinition) -> String {
     if !skill.allowed_tools.is_empty() {
         parts.push(format!("Allowed tools: {}", skill.allowed_tools.join(", ")));
     }
-    parts.extend(["".into(), "Instructions:".into(), skill.body.clone()]);
+    parts.extend([
+        "".into(),
+        "Instructions:".into(),
+        render_instructions(skill, arguments, append_unused),
+    ]);
     parts.join("\n")
+}
+
+/// Renders a Skill body for one load: `$ARGUMENTS`/positional/named
+/// placeholders are substituted, an unused argument string is appended when
+/// `append_unused` is set, and injected shell commands are listed before the
+/// instructions.
+fn render_instructions(
+    skill: &SkillDefinition,
+    arguments: Option<&str>,
+    append_unused: bool,
+) -> String {
+    let raw_arguments = arguments.unwrap_or("").trim();
+    let items = split_arguments(raw_arguments);
+    let accepts_arguments = skill.argument_hint.is_some() || !skill.arguments.is_empty();
+    let (mut rendered, received) = substitute_arguments(
+        &skill.body,
+        &skill.arguments,
+        &items,
+        raw_arguments,
+        accepts_arguments,
+    );
+    if append_unused && !raw_arguments.is_empty() && !received {
+        rendered.push_str("\n\nARGUMENTS: ");
+        rendered.push_str(raw_arguments);
+    }
+    let (with_commands, commands) = extract_commands(&rendered);
+    if commands.is_empty() {
+        return with_commands;
+    }
+    let mut text = String::from(
+        "Before following these instructions, run each of these shell commands in the session's working directory with your shell tool, and use its output wherever the instructions show the command:\n",
+    );
+    for (index, command) in commands.iter().enumerate() {
+        match command {
+            InjectedCommand::Inline(command) => {
+                text.push_str(&format!("{}. `{command}`\n", index + 1));
+            }
+            InjectedCommand::Fence(content) => {
+                text.push_str(&format!("{}. ```\n{content}\n```\n", index + 1));
+            }
+        }
+    }
+    text.push('\n');
+    text.push_str(&with_commands);
+    text
+}
+
+fn split_arguments(input: &str) -> Vec<String> {
+    let mut items = Vec::new();
+    let mut current = String::new();
+    let mut started = false;
+    let mut quote: Option<char> = None;
+    for ch in input.chars() {
+        match quote {
+            Some(active) if ch == active => quote = None,
+            Some(_) => current.push(ch),
+            None if ch == '"' || ch == '\'' => {
+                quote = Some(ch);
+                started = true;
+            }
+            None if ch.is_whitespace() => {
+                if started {
+                    items.push(std::mem::take(&mut current));
+                    started = false;
+                }
+            }
+            None => {
+                current.push(ch);
+                started = true;
+            }
+        }
+    }
+    if started {
+        items.push(current);
+    }
+    items
+}
+
+fn is_name_byte(byte: Option<u8>) -> bool {
+    byte.is_some_and(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+}
+
+fn escapes_placeholder(
+    body: &str,
+    dollar: usize,
+    names: &[String],
+    accepts_arguments: bool,
+) -> bool {
+    let rest = &body[dollar + 1..];
+    let next = dollar + 1;
+    if rest.starts_with("ARGUMENTS") {
+        let after = next + "ARGUMENTS".len();
+        let character = body.as_bytes().get(after).copied();
+        if character == Some(b'[') || !is_name_byte(character) {
+            return true;
+        }
+    }
+    if !accepts_arguments {
+        return false;
+    }
+    let bytes = body.as_bytes();
+    if bytes.get(next).is_some_and(u8::is_ascii_digit) {
+        let digits_len = bytes[next..]
+            .iter()
+            .take_while(|byte| byte.is_ascii_digit())
+            .count();
+        return !is_name_byte(bytes.get(next + digits_len).copied());
+    }
+    names.iter().any(|name| {
+        rest.starts_with(name.as_str()) && !is_name_byte(bytes.get(next + name.len()).copied())
+    })
+}
+
+fn substitute_arguments(
+    body: &str,
+    names: &[String],
+    items: &[String],
+    raw_arguments: &str,
+    accepts_arguments: bool,
+) -> (String, bool) {
+    let bytes = body.as_bytes();
+    let mut output = String::with_capacity(body.len());
+    let mut received = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' if bytes.get(i + 1) == Some(&b'$') => {
+                if escapes_placeholder(body, i + 1, names, accepts_arguments) {
+                    output.push('$');
+                } else {
+                    output.push('\\');
+                    output.push('$');
+                }
+                i += 2;
+            }
+            b'$' => {
+                let rest = &body[i + 1..];
+                if let Some(after) = rest.strip_prefix("ARGUMENTS") {
+                    let after_pos = i + 1 + "ARGUMENTS".len();
+                    if let Some(bracketed) = after.strip_prefix('[') {
+                        let digits_len = bracketed.bytes().take_while(u8::is_ascii_digit).count();
+                        if digits_len > 0 && bracketed.as_bytes().get(digits_len) == Some(&b']') {
+                            let end = after_pos + 1 + digits_len + 1;
+                            let index = bracketed[..digits_len].parse::<usize>().ok();
+                            match index.and_then(|index| items.get(index)) {
+                                Some(item) => {
+                                    output.push_str(item);
+                                    received = true;
+                                }
+                                None => output.push_str(&body[i..end]),
+                            }
+                            i = end;
+                            continue;
+                        }
+                    } else if !is_name_byte(bytes.get(after_pos).copied()) {
+                        output.push_str(raw_arguments);
+                        received = true;
+                        i = after_pos;
+                        continue;
+                    }
+                }
+                if accepts_arguments {
+                    if bytes.get(i + 1).is_some_and(u8::is_ascii_digit) {
+                        let digits_len = bytes[i + 1..]
+                            .iter()
+                            .take_while(|byte| byte.is_ascii_digit())
+                            .count();
+                        let after_pos = i + 1 + digits_len;
+                        if !is_name_byte(bytes.get(after_pos).copied()) {
+                            let index = body[i + 1..after_pos].parse::<usize>().ok();
+                            match index.and_then(|index| items.get(index)) {
+                                Some(item) => {
+                                    output.push_str(item);
+                                    received = true;
+                                }
+                                None => output.push_str(&body[i..after_pos]),
+                            }
+                            i = after_pos;
+                            continue;
+                        }
+                    } else {
+                        let mut matched = None;
+                        for (index, name) in names.iter().enumerate() {
+                            if rest.starts_with(name.as_str()) {
+                                let after_pos = i + 1 + name.len();
+                                if !is_name_byte(bytes.get(after_pos).copied()) {
+                                    matched = Some((index, after_pos));
+                                    break;
+                                }
+                            }
+                        }
+                        if let Some((index, after_pos)) = matched {
+                            if let Some(item) = items.get(index) {
+                                output.push_str(item);
+                                received = true;
+                            }
+                            i = after_pos;
+                            continue;
+                        }
+                    }
+                }
+                output.push('$');
+                i += 1;
+            }
+            _ => {
+                let ch = body[i..].chars().next().unwrap();
+                output.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+    }
+    (output, received)
+}
+
+enum InjectedCommand {
+    Inline(String),
+    Fence(String),
+}
+
+fn split_line_ending(line: &str) -> (&str, &str) {
+    if let Some(line) = line.strip_suffix("\r\n") {
+        (line, "\r\n")
+    } else if let Some(line) = line.strip_suffix('\n') {
+        (line, "\n")
+    } else {
+        (line, "")
+    }
+}
+
+fn extract_commands(body: &str) -> (String, Vec<InjectedCommand>) {
+    let lines: Vec<&str> = body.split_inclusive('\n').collect();
+    let mut output = String::with_capacity(body.len());
+    let mut commands = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut i = 0;
+    while i < lines.len() {
+        let (line, ending) = split_line_ending(lines[i]);
+        if line.starts_with("```!") {
+            let close = (i + 1..lines.len()).find(|&j| {
+                let (candidate, _) = split_line_ending(lines[j]);
+                candidate.trim() == "```"
+            });
+            if let Some(j) = close {
+                output.push_str("```");
+                output.push_str(ending);
+                let mut content_lines = Vec::with_capacity(j - i - 1);
+                for content in &lines[i + 1..j] {
+                    output.push_str(content);
+                    let (content_line, _) = split_line_ending(content);
+                    content_lines.push(content_line.to_owned());
+                }
+                output.push_str(lines[j]);
+                let content = content_lines.join("\n");
+                if seen.insert(content.clone()) {
+                    commands.push(InjectedCommand::Fence(content));
+                }
+                i = j + 1;
+                continue;
+            }
+        }
+        let transformed = inject_inline_commands(line, &mut commands, &mut seen);
+        output.push_str(&transformed);
+        output.push_str(ending);
+        i += 1;
+    }
+    (output, commands)
+}
+
+fn inject_inline_commands(
+    line: &str,
+    commands: &mut Vec<InjectedCommand>,
+    seen: &mut std::collections::BTreeSet<String>,
+) -> String {
+    let bytes = line.as_bytes();
+    let mut output = String::with_capacity(line.len());
+    let mut copy_from = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'!'
+            && (i == 0
+                || line[..i]
+                    .chars()
+                    .next_back()
+                    .is_some_and(char::is_whitespace))
+            && bytes.get(i + 1) == Some(&b'`')
+            && let Some(offset) = line[i + 2..].find('`')
+        {
+            let end = i + 2 + offset;
+            let command = &line[i + 2..end];
+            if !command.is_empty() {
+                output.push_str(&line[copy_from..i]);
+                output.push('`');
+                output.push_str(command);
+                output.push('`');
+                if seen.insert(command.to_owned()) {
+                    commands.push(InjectedCommand::Inline(command.to_owned()));
+                }
+                i = end + 1;
+                copy_from = i;
+                continue;
+            }
+        }
+        let ch = line[i..].chars().next().unwrap();
+        i += ch.len_utf8();
+    }
+    output.push_str(&line[copy_from..]);
+    output
 }
 
 /// The `skills` submit check (Hooks A.6.2): an operator's `$skill: <name>`
@@ -361,6 +679,7 @@ impl CheckSubmission for SkillSubmitCheck {
             if names.is_empty() {
                 return Ok(nothing);
             }
+            let arguments = skill_arguments(&user.content);
             // A stopped part, or an unavailable view, has no opinion.
             if self.stopped.is_cancelled() {
                 return Ok(nothing);
@@ -393,12 +712,30 @@ impl CheckSubmission for SkillSubmitCheck {
                 blocks.push(crate::context_block::element(
                     "lacus-skill",
                     &[("name", skill.name.as_str())],
-                    &skill_text(skill),
+                    &skill_text(skill, arguments.as_deref(), false),
                 ));
             }
             Ok(SubmitCheckReply::Proceed { blocks })
         })
     }
+}
+
+/// The arguments an operator's message carries for a `$skill:` reference: its
+/// own text blocks without the references, joined and trimmed, or `None` when
+/// they say nothing else.
+fn skill_arguments(content: &[ContentBlock]) -> Option<String> {
+    let mut words = Vec::new();
+    for (index, block) in content.iter().enumerate() {
+        if runtime_block(index, block) {
+            continue;
+        }
+        if let ContentBlock::Text { text } = block {
+            words.push(unreferenced(text));
+        }
+    }
+    let words = words.join("\n");
+    let arguments = words.trim();
+    (!arguments.is_empty()).then(|| arguments.to_owned())
 }
 
 /// Whether a text block after the first is runtime content: the prompt guide
@@ -540,7 +877,17 @@ impl ToolHandler for SkillTool {
                 }
                 None => return Ok(failure(format!("Unknown skill: {name}"))),
             };
-            let content = skill_text(&skill);
+            if !skill.model_invocable {
+                return Ok(failure(format!(
+                    "Skill {} can only be invoked by the user",
+                    skill.name
+                )));
+            }
+            let arguments = call
+                .input
+                .get("arguments")
+                .and_then(|arguments| arguments.as_str());
+            let content = skill_text(&skill, arguments, true);
             let structured = serde_json::json!({
                 "success": true,
                 "name": skill.name,

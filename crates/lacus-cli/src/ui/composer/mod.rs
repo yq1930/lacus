@@ -2047,6 +2047,7 @@ mod tests {
             description: "Writes commit messages".into(),
             display_name: None,
             display_description: None,
+            argument_hint: None,
         }]);
         typed(&mut c, "/comm");
         assert_eq!(c.handle_key(key(KeyCode::Tab)), Outcome::Handled);
@@ -2096,6 +2097,7 @@ mod tests {
                 description: "Writes commit messages".into(),
                 display_name: None,
                 display_description: None,
+                argument_hint: None,
             }]);
             typed(&mut c, "/comm");
             assert_eq!(c.handle_key(key(code)), Outcome::Handled);

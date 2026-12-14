@@ -13,6 +13,8 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "command rules" => "명령 규칙",
         "enabled" => "활성",
         "shadowed by {name}" => "{name}에 의해 가려짐",
+        "user only" => "사용자 전용",
+        "model only" => "모델 전용",
         "Reloaded." => "다시 로드했습니다.",
         "Enabled {name}." => "{name}을(를) 활성화했습니다.",
         "Disabled {name}." => "{name}을(를) 비활성화했습니다.",

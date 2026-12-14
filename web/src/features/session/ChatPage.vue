@@ -336,7 +336,7 @@ onBeforeUnmount(ui.registerComposer(props.pane ?? "main", {
 const listSkills = computed(() => {
   const cwd = summary.value?.cwd
   if (cwd === undefined || !connection.supports("skills.catalog")) return undefined
-  return async () => (await connection.client.call("skills.catalog", { cwd }, readSkills)).entries.filter((skill) => skill.enabled && skill.shadowedBy === undefined)
+  return async () => (await connection.client.call("skills.catalog", { cwd }, readSkills)).entries.filter((skill) => skill.enabled && skill.shadowedBy === undefined && skill.userInvocable)
 })
 watch(() => props.sessionId, () => { contextUsage.value = undefined })
 watch(() => [props.sessionId, view.value?.status, view.value?.running] as const, async ([, status, running]) => {

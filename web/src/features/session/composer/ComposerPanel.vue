@@ -80,7 +80,7 @@ const props = withDefaults(defineProps<{
   /** False where a draft cannot carry attachments. */
   attachments?: boolean
   /** The Skills a `/` command can reference; the menu lists only built-in commands without it. */
-  listSkills?: () => Promise<Array<{ name: string; description: string }>>
+  listSkills?: () => Promise<Array<{ name: string; description: string; argumentHint?: string }>>
   /** The latest context window reading, shown beside the model as a dial that opens what fills it. */
   contextUsage?: ContextUsage
   /** Plan mode of the line, when it can be switched here; the mode menu offers it beside the presets. */
@@ -660,7 +660,7 @@ defineExpose({
           @click.stop="runMenuEntry(command)"
         >
           <span class="command-category">{{ index === 0 || matches[index - 1]?.category !== command.category ? t(`composer.category.${command.category}`) : '' }}</span>
-          <span class="command-name">/{{ command.name }}<span v-if="command.category !== 'skill' && COMMAND_ARGUMENTS[command.name] !== undefined" class="command-argument">{{ ` ${COMMAND_ARGUMENTS[command.name]}` }}</span></span>
+          <span class="command-name">/{{ command.name }}<span v-if="command.category !== 'skill' && COMMAND_ARGUMENTS[command.name] !== undefined" class="command-argument">{{ ` ${COMMAND_ARGUMENTS[command.name]}` }}</span><span v-else-if="command.category === 'skill' && command.argument" class="command-argument">{{ ` ${command.argument}` }}</span></span>
           <span class="command-description">{{ command.category === 'skill' ? command.description : t(`composer.command.${command.name}`) }}</span>
         </button>
         <p class="command-keys">{{ t("composer.commandKeys") }}</p>

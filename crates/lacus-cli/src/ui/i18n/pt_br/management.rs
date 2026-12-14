@@ -13,6 +13,8 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "command rules" => "Regras de comando",
         "enabled" => "ativado",
         "shadowed by {name}" => "ocultado por {name}",
+        "user only" => "somente usuário",
+        "model only" => "somente modelo",
         "Reloaded." => "Recarregado.",
         "Enabled {name}." => "{name} ativado.",
         "Disabled {name}." => "{name} desativado.",

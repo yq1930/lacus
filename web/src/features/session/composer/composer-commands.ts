@@ -1,7 +1,7 @@
 import { computed, ref, watch, type Ref } from "vue"
 
 /** A row of the `/` menu: a built-in command or a Skill. */
-export type MenuEntry = { category: string; name: string; description?: string }
+export type MenuEntry = { category: string; name: string; description?: string; argument?: string }
 
 /** A built-in command, listed only when `available`. */
 export type CommandEntry = { category: string; name: string; available: boolean }
@@ -71,11 +71,11 @@ export function useCommandMenu(options: {
   composing: Ref<boolean>
   dismissed: Ref<boolean>
   commands: () => readonly CommandEntry[]
-  listSkills: () => (() => Promise<Array<{ name: string; description: string }>>) | undefined
+  listSkills: () => (() => Promise<Array<{ name: string; description: string; argumentHint?: string }>>) | undefined
 }) {
   const { text, focused, composing, dismissed } = options
   const prefix = computed(() => /^\/[\w-]*$/.test(text.value) ? text.value.slice(1).toLowerCase() : undefined)
-  const skills = ref<Array<{ name: string; description: string }>>([])
+  const skills = ref<Array<{ name: string; description: string; argumentHint?: string }>>([])
   watch(() => prefix.value !== undefined, async (typing) => {
     const list = options.listSkills()
     if (!typing || list === undefined) return
@@ -88,7 +88,7 @@ export function useCommandMenu(options: {
     // Each category's commands together, in the order the categories first appear, so a heading shows once.
     const categories = [...new Set(commands.map((command) => command.category))]
     commands.sort((left, right) => categories.indexOf(left.category) - categories.indexOf(right.category))
-    const skillEntries = skills.value.filter((skill) => !COMMAND_SKILLS.has(skill.name)).map((skill) => ({ category: "skill", name: skill.name, description: skill.description }))
+    const skillEntries = skills.value.filter((skill) => !COMMAND_SKILLS.has(skill.name)).map((skill) => ({ category: "skill", name: skill.name, description: skill.description, argument: skill.argumentHint }))
     return [...commands, ...skillEntries].filter((entry) => entry.name.toLowerCase().startsWith(typed))
   })
   const commandMode = computed(() => !composing.value && !dismissed.value && matches.value.length > 0)

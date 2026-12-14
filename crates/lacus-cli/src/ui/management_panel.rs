@@ -878,6 +878,8 @@ fn states(entry: &ManagementEntry) -> Vec<String> {
             EntryState::Shadowed { by } => tf("shadowed by {name}", &[("name", by)]),
             EntryState::Unavailable => t("unavailable").to_owned(),
             EntryState::ReadOnly => t("read-only").to_owned(),
+            EntryState::UserOnly => t("user only").to_owned(),
+            EntryState::ModelOnly => t("model only").to_owned(),
         });
     }
     states
