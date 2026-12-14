@@ -36,7 +36,7 @@ const dialogError = ref("")
 const query = useRoute().query
 const requested = typeof query.cwd === "string" && query.cwd !== "" ? query.cwd : undefined
 const projects = computed(() => {
-  const known = sessions.workspaces.filter((workspace) => workspace.cwd !== "").map(({ cwd, name }) => ({ cwd, name }))
+  const known = sessions.folders.filter((workspace) => workspace.cwd !== "").map(({ cwd, name }) => ({ cwd, name }))
   return requested === undefined || known.some((project) => project.cwd === requested) ? known : [{ cwd: requested, name: workspaceName(requested) }, ...known]
 })
 const dirty = computed(() => draft.value !== undefined && JSON.stringify(draft.value) !== original.value)

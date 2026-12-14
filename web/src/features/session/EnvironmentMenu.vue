@@ -48,7 +48,7 @@ const CARD_ROOM = 320
 function px(value: number | undefined): string { return value === undefined ? "auto" : `${value}px` }
 
 const offersNone = computed(() => sessions.scratchRoot !== undefined)
-const environments = computed(() => sessions.workspaces.filter((workspace) => workspace.cwd !== ""))
+const environments = computed(() => sessions.folders.filter((workspace) => workspace.cwd !== ""))
 const needle = computed(() => query.value.trim().toLocaleLowerCase())
 function matches(workspace: Workspace): boolean {
   return workspace.name.toLocaleLowerCase().includes(needle.value) || workspace.cwd.toLocaleLowerCase().includes(needle.value)

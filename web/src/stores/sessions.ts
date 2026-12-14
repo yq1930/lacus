@@ -64,7 +64,10 @@ export const useSessionsStore = defineStore("sessions", () => {
   /** The Sessions the sidebar and the switcher list: the operator's own, and the members where the sidebar shows them. */
   const listed = computed(() => useUiStore().sidebarShowMembers ? [...summaries.value, ...members.value] : summaries.value)
 
-  /** Workspaces by latest activity, then the environments kept without one; sessions in each by latest activity. */
+  /**
+   * The recent folders, then the other workspaces by latest activity; sessions in each by latest activity.
+   * A folder that only has an environment is not one: removing it from the recent folders takes it off the sidebar.
+   */
   const workspaces = computed<Workspace[]>(() => {
     const git = useGitStore()
     const workspaceOf = (cwd: string) => isScratch(cwd) ? "" : git.linkedMain(cwd) ?? cwd
@@ -81,11 +84,16 @@ export const useSessionsStore = defineStore("sessions", () => {
     }).sort((left, right) => right.updatedAt - left.updatedAt)
     const recentPaths = [...new Set(recentWorkspaces.value.map(workspaceOf))]
     const recent = recentPaths.map((cwd) => saved.find((workspace) => workspace.cwd === cwd) ?? { cwd, name: workspaceName(cwd), sessions: [], updatedAt: 0 })
-    const known = new Set([...recentPaths, ...groups.keys()])
+    return [...recent, ...saved.filter((workspace) => !recentPaths.includes(workspace.cwd))]
+  })
+
+  /** The workspaces, then the folders kept only by an environment, by name: the folders a folder picker offers. */
+  const folders = computed<Workspace[]>(() => {
+    const known = new Set(workspaces.value.map((workspace) => workspace.cwd))
     const kept = useEnvironmentsStore().list.filter((environment) => !known.has(environment.folder))
       .map((environment) => ({ cwd: environment.folder, name: environment.name, sessions: [], updatedAt: 0 }))
       .sort((left, right) => left.name.localeCompare(right.name))
-    return [...recent, ...saved.filter((workspace) => !recentPaths.includes(workspace.cwd)), ...kept]
+    return [...workspaces.value, ...kept]
   })
 
   /** Asks for the scratch root until the service names one. */
@@ -229,7 +237,7 @@ export const useSessionsStore = defineStore("sessions", () => {
     return result
   }
 
-  return { summaries, members, listed, loaded, error, byId, workspaces, scratchRoot, isScratch, refresh, announce, create, setRunning, forget, setArchived, setArchivedEach, removeEach, rememberWorkspace, forgetWorkspace, applyTitle, rename, remove }
+  return { summaries, members, listed, loaded, error, byId, workspaces, folders, scratchRoot, isScratch, refresh, announce, create, setRunning, forget, setArchived, setArchivedEach, removeEach, rememberWorkspace, forgetWorkspace, applyTitle, rename, remove }
 })
 
 /**

@@ -49,7 +49,7 @@ const POLICY_LABELS: Record<PermissionPreset, string> = {
 }
 const policies = computed(() => OFFERED.includes(policy.value) ? OFFERED : [...OFFERED, policy.value])
 const spec = computed(() => specFrom(form.value))
-const workspaces = computed(() => sessions.workspaces.flatMap((workspace) => workspace.cwd || []))
+const workspaces = computed(() => sessions.folders.flatMap((workspace) => workspace.cwd || []))
 const weekdays = computed(() => [1, 2, 3, 4, 5, 6, 0].map((day) => ({ day, label: weekdayName(day, locale.value) })))
 const modelChoices = computed(() => (models.providers ?? []).map((provider) => ({ name: provider.name, models: provider.models.map((entry) => ({ key: `${provider.providerId}\n${entry.id}`, name: entry.name })) })))
 const valid = computed(() => name.value.trim() !== "" && prompt.value.trim() !== "" && cwd.value.trim() !== "" && spec.value !== undefined && maxRunMinutes.value >= 1)

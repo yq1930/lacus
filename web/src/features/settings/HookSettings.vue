@@ -53,7 +53,7 @@ function eventLabel(event: string): string {
 }
 
 /** The folders the sidebar knows, the most recent first. */
-const projects = computed(() => sessions.workspaces.filter((workspace) => workspace.cwd !== "").map(({ cwd, name }) => ({ cwd, name })))
+const projects = computed(() => sessions.folders.filter((workspace) => workspace.cwd !== "").map(({ cwd, name }) => ({ cwd, name })))
 /** The project of the Session last open, else the most recent one. */
 function currentProject(): string {
   const last = ui.lastSessionId === undefined ? undefined : sessions.byId.get(ui.lastSessionId)
