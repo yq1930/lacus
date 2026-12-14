@@ -2,7 +2,7 @@ use super::{
     CatalogEntry, CatalogVersion, CatalogView, InstallOutcome, PreviewConflict, PreviewShadow,
     PreviewSkill, RefreshTarget, Replace, SelectedSkill, SkillIssue, SkillPreview, SkillSource,
     SkillStatus, SkillsError,
-    discovery::{RootKind, RootSnapshot, scan_plugin, scan_root},
+    discovery::{RootKind, RootSnapshot, scan_claude, scan_plugin, scan_root},
     install,
 };
 use crate::{
@@ -25,6 +25,7 @@ use tokio::sync::watch;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 const SKILLS_DIR: &str = ".agents/skills";
+const CLAUDE_DIR: &str = ".claude";
 
 /// The catalog advanced to `version`: a root was rescanned or the disabled set
 /// changed. It never carries the view; a listener queries the catalog.
@@ -56,6 +57,8 @@ struct CatalogState {
 /// Process-wide Skill discovery and global enablement.
 pub struct SkillsCatalog {
     user_root: PathBuf,
+    /// The user's Claude Code directory, `~/.claude`, read after the user root.
+    user_claude: PathBuf,
     settings: Arc<dyn SkillSettings>,
     state: tokio::sync::Mutex<CatalogState>,
     /// Serializes settings reloads so a later read is never overwritten by
@@ -69,6 +72,7 @@ pub struct SkillsCatalog {
     closed: CancellationToken,
 }
 
+/// Scans a root without a scope's Claude Code directory; previews use this.
 async fn scan(root: PathBuf, kind: RootKind) -> Result<RootSnapshot, SkillIssue> {
     let path = root.clone();
     tokio::task::spawn_blocking(move || scan_root(&path, kind))
@@ -79,6 +83,29 @@ async fn scan(root: PathBuf, kind: RootKind) -> Result<RootSnapshot, SkillIssue>
                 reason: "scan task failed".into(),
             })
         })
+}
+
+/// Scans one scope's own root, then its Claude Code directory when present.
+async fn scan_scope(
+    root: PathBuf,
+    claude: Option<PathBuf>,
+    kind: RootKind,
+) -> Result<RootSnapshot, SkillIssue> {
+    let path = root.clone();
+    tokio::task::spawn_blocking(move || {
+        let mut snapshot = scan_root(&path, kind.clone())?;
+        if let Some(claude) = claude {
+            scan_claude(&claude, &kind, &mut snapshot);
+        }
+        Ok(snapshot)
+    })
+    .await
+    .unwrap_or_else(|_| {
+        Err(SkillIssue::RootUnreadable {
+            root,
+            reason: "scan task failed".into(),
+        })
+    })
 }
 
 async fn first_plugin_scan(plugin: String, registration: PluginSkills) -> Arc<RootSnapshot> {
@@ -104,7 +131,8 @@ impl SkillsCatalog {
         }
     }
 
-    /// The project root of `cwd`, unless it is the user root.
+    /// The project root of `cwd`, unless it is the user root. Its scope also
+    /// reads the project's Claude Code directory, `cwd/.claude`.
     fn project_root(&self, cwd: &Path) -> Option<PathBuf> {
         let root = cwd.join(SKILLS_DIR);
         let same = matches!(
@@ -114,12 +142,32 @@ impl SkillsCatalog {
         (!same).then_some(root)
     }
 
-    /// A root that cannot be read on first use is recorded as an issue.
-    async fn first_scan(root: PathBuf, kind: RootKind) -> Arc<RootSnapshot> {
-        Arc::new(scan(root, kind).await.unwrap_or_else(|issue| RootSnapshot {
-            skills: Vec::new(),
-            issues: vec![issue],
-        }))
+    /// The project's Claude Code directory, `<cwd>/.claude`, unless it is the
+    /// user's. Its scope reads its Skills and commands after the project root.
+    fn project_claude(&self, cwd: &Path) -> Option<PathBuf> {
+        let claude = cwd.join(CLAUDE_DIR);
+        let same = matches!(
+            (claude.canonicalize(), self.user_claude.canonicalize()),
+            (Ok(a), Ok(b)) if a == b
+        );
+        (!same).then_some(claude)
+    }
+
+    /// A scope root (and its Claude Code directory) that cannot be read on
+    /// first use is recorded as an issue.
+    async fn first_scan(
+        root: PathBuf,
+        claude: Option<PathBuf>,
+        kind: RootKind,
+    ) -> Arc<RootSnapshot> {
+        Arc::new(
+            scan_scope(root, claude, kind)
+                .await
+                .unwrap_or_else(|issue| RootSnapshot {
+                    skills: Vec::new(),
+                    issues: vec![issue],
+                }),
+        )
     }
 
     pub async fn query(&self, cwd: Option<&Path>) -> Result<CatalogView, SkillsError> {
@@ -136,7 +184,14 @@ impl SkillsCatalog {
         }
         let mut state = self.state.lock().await;
         if state.user.is_none() {
-            state.user = Some(Self::first_scan(self.user_root.clone(), RootKind::User).await);
+            state.user = Some(
+                Self::first_scan(
+                    self.user_root.clone(),
+                    Some(self.user_claude.clone()),
+                    RootKind::User,
+                )
+                .await,
+            );
         }
         let registered = state
             .settings
@@ -157,7 +212,8 @@ impl SkillsCatalog {
         if let Some(root) = &project_root
             && !state.projects.contains_key(root)
         {
-            let snapshot = Self::first_scan(root.clone(), RootKind::Project).await;
+            let claude = cwd.and_then(|cwd| self.project_claude(cwd));
+            let snapshot = Self::first_scan(root.clone(), claude, RootKind::Project).await;
             state.projects.insert(root.clone(), snapshot);
         }
         let roots =
@@ -352,7 +408,8 @@ impl SkillsCatalog {
             .unwrap_or_default())
     }
 
-    /// Rescans whole roots; any unreadable root keeps every old snapshot.
+    /// Rescans whole scope roots and their Claude Code directories; any
+    /// unreadable root keeps every old snapshot.
     pub async fn refresh(
         &self,
         target: RefreshTarget,
@@ -369,17 +426,26 @@ impl SkillsCatalog {
         };
         let user = match target.user {
             true => Some(
-                scan(self.user_root.clone(), RootKind::User)
-                    .await
-                    .map_err(root_error)?,
+                scan_scope(
+                    self.user_root.clone(),
+                    Some(self.user_claude.clone()),
+                    RootKind::User,
+                )
+                .await
+                .map_err(root_error)?,
             ),
             false => None,
         };
-        let project = match target.project.and_then(|cwd| self.project_root(&cwd)) {
-            Some(root) => Some((
-                root.clone(),
-                scan(root, RootKind::Project).await.map_err(root_error)?,
-            )),
+        let project = match target.project.and_then(|cwd| {
+            let root = self.project_root(&cwd)?;
+            Some((root, self.project_claude(&cwd)))
+        }) {
+            Some((root, claude)) => {
+                let snapshot = scan_scope(root.clone(), claude, RootKind::Project)
+                    .await
+                    .map_err(root_error)?;
+                Some((root, snapshot))
+            }
             None => None,
         };
         let mut issues = Vec::new();
@@ -664,12 +730,16 @@ impl SkillsCatalog {
             .clone())
     }
 
-    /// Rescans the user root and advances the version; the caller holds the
-    /// operating lock.
+    /// Rescans the user scope (the user root and its Claude Code directory)
+    /// and advances the version; the caller holds the operating lock.
     async fn rescan_user(&self) -> Result<(CatalogVersion, Vec<SkillIssue>), SkillsError> {
-        let snapshot = scan(self.user_root.clone(), RootKind::User)
-            .await
-            .map_err(root_error)?;
+        let snapshot = scan_scope(
+            self.user_root.clone(),
+            Some(self.user_claude.clone()),
+            RootKind::User,
+        )
+        .await
+        .map_err(root_error)?;
         let issues = snapshot.issues.clone();
         let mut state = self.state.lock().await;
         state.user = Some(Arc::new(snapshot));
@@ -798,6 +868,7 @@ impl SkillsCatalogPlugin {
             .map_err(|error| SkillsError::SettingsRead(error.to_string()));
         let catalog = Arc::new(SkillsCatalog {
             user_root: platform.home.join(SKILLS_DIR),
+            user_claude: platform.home.join(CLAUDE_DIR),
             settings: settings.clone(),
             state: tokio::sync::Mutex::new(CatalogState {
                 user: None,

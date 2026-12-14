@@ -108,6 +108,285 @@ impl Scan<'_> {
     }
 }
 
+/// Appends the Skills and commands of a scope's Claude Code directory
+/// (`~/.claude` or a project's `.claude`) to the scope's `snapshot`, after its
+/// own root: `skills/` as Skill directories and `commands/` as command files, as
+/// Claude Code reads them. A file already found (through a symbolic link) or a
+/// Skill whose name and file equal an earlier one's is left out without an
+/// issue. A missing directory adds nothing.
+pub(crate) fn scan_claude(claude: &Path, kind: &RootKind, snapshot: &mut RootSnapshot) {
+    let seen = snapshot
+        .skills
+        .iter()
+        .map(|skill| {
+            skill
+                .file_path
+                .canonicalize()
+                .unwrap_or_else(|_| skill.file_path.clone())
+        })
+        .collect();
+    let mut scan = ClaudeScan {
+        claude,
+        kind,
+        count: 0,
+        seen,
+        visited: HashSet::new(),
+        snapshot,
+    };
+    scan.scan_skills_root();
+    scan.scan_commands_root();
+    if scan.count >= MAX_SCAN_FILES {
+        scan.snapshot.issues.push(SkillIssue::ScanLimitReached {
+            root: claude.to_owned(),
+        });
+    }
+}
+
+struct ClaudeScan<'a> {
+    claude: &'a Path,
+    kind: &'a RootKind,
+    count: usize,
+    seen: HashSet<PathBuf>,
+    visited: HashSet<PathBuf>,
+    snapshot: &'a mut RootSnapshot,
+}
+
+impl ClaudeScan<'_> {
+    fn limit_reached(&self) -> bool {
+        self.count >= MAX_SCAN_FILES
+    }
+
+    fn check_root_dir(&mut self, path: &Path) -> bool {
+        match std::fs::metadata(path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return false,
+            Err(error) => {
+                self.snapshot.issues.push(SkillIssue::RootUnreadable {
+                    root: path.to_owned(),
+                    reason: error.kind().to_string(),
+                });
+                return false;
+            }
+            Ok(meta) if !meta.is_dir() => return false,
+            Ok(_) => {}
+        }
+        if let Err(error) = std::fs::read_dir(path) {
+            self.snapshot.issues.push(SkillIssue::RootUnreadable {
+                root: path.to_owned(),
+                reason: error.kind().to_string(),
+            });
+            return false;
+        }
+        true
+    }
+
+    fn scan_skills_root(&mut self) {
+        if self.limit_reached() {
+            return;
+        }
+        let root = self.claude.join("skills");
+        if !self.check_root_dir(&root) {
+            return;
+        }
+        self.walk_skills(&root, 0, &root);
+    }
+
+    fn walk_skills(&mut self, dir: &Path, depth: usize, skills_root: &Path) {
+        if self.limit_reached() || depth > MAX_DEPTH {
+            return;
+        }
+        let Ok(real) = dir.canonicalize() else {
+            return;
+        };
+        if !self.visited.insert(real) {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        let mut names: Vec<_> = entries
+            .filter_map(|entry| entry.ok().map(|entry| entry.file_name()))
+            .collect();
+        names.sort();
+        for name in names {
+            if self.limit_reached() {
+                return;
+            }
+            let name = name.to_string_lossy().into_owned();
+            if name.starts_with('.') {
+                continue;
+            }
+            let path = dir.join(&name);
+            if !std::fs::metadata(&path).is_ok_and(|meta| meta.is_dir()) {
+                continue;
+            }
+            if depth == 0 && name.eq_ignore_ascii_case("synced") {
+                continue;
+            }
+            let manifest = path.join(SKILL_FILENAME);
+            match std::fs::metadata(&manifest) {
+                Ok(meta) if meta.is_file() => {
+                    self.add_skill(&path, &manifest, skills_root);
+                }
+                Ok(_) => {}
+                Err(_) => self.walk_skills(&path, depth + 1, skills_root),
+            }
+        }
+    }
+
+    fn add_skill(&mut self, skill_dir: &Path, manifest: &Path, skills_root: &Path) {
+        if self.limit_reached() {
+            return;
+        }
+        let canonical = manifest
+            .canonicalize()
+            .unwrap_or_else(|_| manifest.to_owned());
+        if !self.seen.insert(canonical) {
+            return;
+        }
+        self.count += 1;
+        let mut skill = match parse_skill(manifest, skill_dir, skills_root, self.kind) {
+            Ok(skill) => skill,
+            Err(issue) => {
+                self.snapshot.issues.push(issue);
+                return;
+            }
+        };
+        if self.same_content(&skill.name, manifest) {
+            return;
+        }
+        skill.id = claude_id(skill_dir, self.claude, self.kind);
+        self.snapshot.skills.push(Arc::new(skill));
+    }
+
+    fn scan_commands_root(&mut self) {
+        if self.limit_reached() {
+            return;
+        }
+        let root = self.claude.join("commands");
+        if !self.check_root_dir(&root) {
+            return;
+        }
+        self.visited.clear();
+        self.walk_commands(&root, 0, &root, &[]);
+    }
+
+    fn walk_commands(
+        &mut self,
+        dir: &Path,
+        depth: usize,
+        commands_root: &Path,
+        segments: &[String],
+    ) {
+        if self.limit_reached() || depth > MAX_DEPTH {
+            return;
+        }
+        let Ok(real) = dir.canonicalize() else {
+            return;
+        };
+        if !self.visited.insert(real) {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        let mut names: Vec<_> = entries
+            .filter_map(|entry| entry.ok().map(|entry| entry.file_name()))
+            .collect();
+        names.sort();
+        for name in names {
+            if self.limit_reached() {
+                return;
+            }
+            let name = name.to_string_lossy().into_owned();
+            if name.starts_with('.') {
+                continue;
+            }
+            let path = dir.join(&name);
+            let Ok(meta) = std::fs::metadata(&path) else {
+                continue;
+            };
+            if meta.is_dir() {
+                let mut child_segments = segments.to_vec();
+                child_segments.push(name);
+                self.walk_commands(&path, depth + 1, commands_root, &child_segments);
+            } else if meta.is_file() && is_markdown(&path) {
+                self.add_command_file(&path, commands_root, segments);
+            }
+        }
+    }
+
+    fn add_command_file(&mut self, file: &Path, commands_root: &Path, segments: &[String]) {
+        if self.limit_reached() {
+            return;
+        }
+        let canonical = file.canonicalize().unwrap_or_else(|_| file.to_owned());
+        if !self.seen.insert(canonical) {
+            return;
+        }
+        self.count += 1;
+        let text = match read_skill_text(file) {
+            Ok(text) => text,
+            Err(issue) => {
+                self.snapshot.issues.push(issue);
+                return;
+            }
+        };
+        let file_name = file
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let stem = file_name.strip_suffix(".md").unwrap_or(&file_name);
+        let mut parsed = match parse_skill_text(file, &text, Some(stem), None) {
+            Ok(parsed) => parsed,
+            Err(issue) => {
+                self.snapshot.issues.push(issue);
+                return;
+            }
+        };
+        let mut name_parts = segments.to_vec();
+        name_parts.push(stem.to_owned());
+        parsed.name = name_parts.join(":");
+        if self.same_content(&parsed.name, file) {
+            return;
+        }
+        let file_dir = file.parent().unwrap_or(commands_root);
+        let definition = build_definition(
+            parsed,
+            claude_id(file, self.claude, self.kind),
+            file.to_owned(),
+            file_dir,
+            commands_root,
+            None,
+        );
+        self.snapshot.skills.push(Arc::new(definition));
+    }
+
+    fn same_content(&self, name: &str, file: &Path) -> bool {
+        if !self.snapshot.skills.iter().any(|skill| skill.name == name) {
+            return false;
+        }
+        let Ok(candidate) = std::fs::read(file) else {
+            return false;
+        };
+        self.snapshot.skills.iter().any(|skill| {
+            skill.name == name
+                && std::fs::read(&skill.file_path).is_ok_and(|bytes| bytes == candidate)
+        })
+    }
+}
+
+/// The id of a Skill or command under a scope's Claude Code directory.
+fn claude_id(path: &Path, claude: &Path, kind: &RootKind) -> String {
+    let rel = plugin_rel(path, claude);
+    match kind {
+        RootKind::User => format!("claude:{rel}"),
+        RootKind::Project | RootKind::Preview => format!(
+            "workspace:{}:{rel}",
+            claude.to_string_lossy().replace('\\', "/")
+        ),
+    }
+}
+
 /// Mirrors TS `getSkillId`.
 fn skill_id(skill_dir: &Path, root: &Path, kind: &RootKind) -> String {
     let rel = skill_dir

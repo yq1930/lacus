@@ -77,7 +77,10 @@ pub fn register_parts(ctx: &Ctx, parts: &std::sync::Arc<PartRegistry>) -> Result
 pub struct SkillDefinition {
     /// TS `getSkillId`: `user:<rel>` or `workspace:<skills dir>:<rel>`; a
     /// plugin's Skill is `plugin:<plugin id>:<rel>` and a plugin command is
-    /// `plugin:<plugin id>:command:<rel>`.
+    /// `plugin:<plugin id>:command:<rel>`. A user Claude Code directory's Skill
+    /// or command is `claude:<rel>` (`claude:skills/<rel>` or
+    /// `claude:commands/<rel>.md`); a project Claude Code directory's is
+    /// `workspace:<project>/.claude:<rel>`.
     pub id: String,
     pub name: String,
     pub description: String,

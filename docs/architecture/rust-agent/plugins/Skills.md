@@ -7,8 +7,9 @@ The Skills plugin is SkillsCatalog at the process. It registers Skills in every 
 Owner: [skills/catalog.rs](../../../../crates/lacus-agent-capabilities/src/skills/catalog.rs)
 and [discovery.rs](../../../../crates/lacus-agent-capabilities/src/skills/discovery.rs).
 The Skills plugin. It owns process-wide skill discovery caches and enablement,
-combining the user `.agents/skills` root, the skills roots plugins registered
-and the project `.agents/skills` root, in that order of precedence, into
+combining the user `.agents/skills` root and the user's Claude Code directory,
+the skills roots plugins registered, and the project `.agents/skills` root and the
+project's Claude Code directory, in that order of precedence, into
 queryable views with issues, and registers the Skills parts that read them:
 [Skills](Skills.md#skills) in every Session and [SkillsBranch](Skills.md#skillsbranch)
 in every branch. The App Server's
@@ -45,11 +46,36 @@ whitespace starts a comment.
 Loading replaces `${SKILL_ROOT}` and `${CLAUDE_SKILL_DIR}` with the Skill
 directory and `${SKILLS_DIR}` with the scanned root.
 
+### Claude Code directories
+
+Beside each scope's own root the catalog reads that scope's Claude Code directory, as Claude
+Code does: `~/.claude` under the host platform's home after the user root, and the project's
+`.claude` after the project root, unless it is the user's. In it, `skills/` holds Skills,
+found as in a root, except that a folder named `synced` in any case directly under `skills/`
+is skipped, as Claude Code skips it; `commands/` holds commands: every `.md` file below it,
+skipping entries whose names start with `.`, named by its path below `commands/` with each `/`
+replaced by `:` and the file name without `.md`, so `commands/frontend/component.md` is
+`frontend:component`. As in Claude Code, a command's frontmatter `name` is not read; the rest
+of its frontmatter is a Skill's. Loading replaces a command's `${SKILL_ROOT}` and
+`${CLAUDE_SKILL_DIR}` with the directory of its file and `${SKILLS_DIR}` with `commands/`.
+
+Within a scope the order is its root, then `skills/`, then `commands/`, so a Skill wins over a
+command of the same name, and the user's win over a project's, which is Claude Code's
+precedence. A Skill or command whose file was already found, through a symbolic link for
+example, or whose name and file content equal an earlier one's, is left out without an issue,
+so a `~/.claude/skills` that mirrors `~/.agents/skills` adds nothing; one that only shares a
+name is shadowed. Ids are `claude:<path below ~/.claude>` for the user's
+(`claude:skills/<rel>`, `claude:commands/<rel>.md`), never `user:`, which names the user
+root where installations live, and `workspace:<project>/.claude:<path below it>` for a
+project's. Their source is `user` or `project`, like their scope's root. A `skills/` or
+`commands/` that cannot be read is an issue and a missing one adds nothing; the directories are
+read again on a refresh (`/reload-skills`), as the roots are, and are not watched.
+
 ### Dependencies
 
 | Service | Purpose |
 | --- | --- |
-| `P:HostPlatform` | Resolve the user home root. |
+| `P:HostPlatform` | Resolve the user home root and the user's Claude Code directory. |
 | `P:SkillSettingsHost` | Read and update enablement. |
 | `P:PartRegistry` | Register the Skills parts, until this plugin unloads. |
 

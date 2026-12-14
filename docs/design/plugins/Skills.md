@@ -16,7 +16,8 @@ How an operator's `$skill:` reference loads a Skill with the same input is §9.
 ## 1. Scope and non-goals
 
 The owner is SkillsCatalog, the process part that already scans the user `.agents/skills` root,
-the roots plugins registered and the project root. It gains one thing: a *Skill installation* —
+the roots plugins registered and the project root, each scope with its Claude Code directory
+([architecture](../../architecture/rust-agent/plugins/Skills.md#claude-code-directories)). It gains one thing: a *Skill installation* —
 a record of a source the user chose, the Skills taken from it, and the files it owns under the
 user root.
 

@@ -150,7 +150,7 @@ The CLI owns terminal and command interactions; the App Server owns host configu
 - Claude Code agent files: the agents in `~/.claude/agents` and a project's `.claude/agents` join the custom subagents under their own names, a project's taking precedence; Settings › Subagents lists the user's read-only.
 - `/skills`: view, invoke, install, remove, enable and disable Skills.
 - `/reload-skills`: reload Skills.
-- Skill sources: user directories, project directories, plugins and configured Skill directories.
+- Skill sources: user directories, project directories, plugins and configured Skill directories, and Claude Code's `~/.claude/skills`, `~/.claude/commands` and a project's `.claude/skills` and `.claude/commands`, where `commands/frontend/component.md` is `/frontend:component`; copies of a Skill already found are left out.
 - Plan mode: the Agent investigates read-only and submits a Markdown plan with `exit_plan_mode`; the user approves it or asks for changes, and approval restores the earlier permission preset ([Planning](design/plugins/Planning.md)). It replaces the `plan` Skill.
 - `AGENTS.md`: load project and global working conventions. The default `init` Skill writes or refreshes the project's file from what the repository contains.
 - `/mcp`: manage MCP services and tools.

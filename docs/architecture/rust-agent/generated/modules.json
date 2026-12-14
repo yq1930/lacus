@@ -13387,10 +13387,12 @@
         "path RootKind::Project",
         "path RootKind::User",
         "path RootSnapshot",
+        "path scan_claude",
         "path scan_plugin",
         "path scan_root",
         "use super::discovery::RootKind",
         "use super::discovery::RootSnapshot",
+        "use super::discovery::scan_claude",
         "use super::discovery::scan_plugin",
         "use super::discovery::scan_root"
       ]
