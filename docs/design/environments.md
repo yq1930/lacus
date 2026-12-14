@@ -60,9 +60,10 @@ A document that fails validation (a relative folder, a repeated folder, a name o
 characters without control characters, checks folders and variables as §2.3 does, and replaces the
 environment of the same folder.
 
-`inspect` says whether each path is an absolute directory and, for one that is, the
-`AGENTS.md` a Session there reads as project instructions: the nearest one at or above it, short
-of the user's home, whose `AGENTS.md` is the user's instructions instead.
+`inspect` says whether each path is an absolute directory and, for one that is, the instruction
+file a Session there reads as project instructions: the nearest `AGENTS.md` at or above it and
+below the user's home, or without one the nearest Claude Code `CLAUDE.md`, `.claude/CLAUDE.md`
+or `CLAUDE.local.md` in that range.
 
 `instructions.create` creates an empty `AGENTS.md` in the folder and returns its path; an existing
 file is returned as it is.
@@ -103,6 +104,7 @@ config, and a Collaboration member gets its leader's.
 - Prompt. The environment context lists each folder as `<additional_directory>`, and the nearest
   `AGENTS.md` of each joins the project instructions after the one for `cwd`; a file already read
   and the user's own `AGENTS.md` are not read again ([PromptSources](plugins/PromptSources.md)).
+  Additional directories read only `AGENTS.md`, not Claude Code's files.
 
 ## 3. Events and state
 

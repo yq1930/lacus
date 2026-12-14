@@ -3,7 +3,7 @@
 //! the runtime environment and date states. Prompt delivers them; each loaded
 //! branch checks the changing ones and has Prompt adopt changes.
 use crate::{
-    context_block,
+    claude_instructions, context_block,
     host::{HostError, HostFuture, LoadPrompt, PromptHost},
     host_platform::{
         ExecShellRuntime, HostPlatform, Os, OutputEncoding, ShellEdition, ShellStatus,
@@ -275,6 +275,8 @@ fn read_project_instructions(path: &Path) -> Result<String, HostError> {
 /// `~/AGENTS.md` is ignored when unreadable or when it is the project file.
 /// The nearest `AGENTS.md` of each additional directory joins the project
 /// body the same way, unless it is a file already read or `~/AGENTS.md`.
+/// When an `AGENTS.md` is missing, reads Claude Code's instruction files
+/// instead; see `claude_instructions`.
 #[derive(PartialEq)]
 struct Instructions {
     project: Option<String>,
@@ -287,6 +289,28 @@ fn nearest_instructions(dir: &Path) -> Option<PathBuf> {
         .find(|candidate| candidate.exists())
 }
 
+fn push_agents_instructions(
+    path: &Path,
+    read: &mut Vec<Option<PathBuf>>,
+    sections: &mut Vec<String>,
+) -> Result<(), HostError> {
+    let file = path.canonicalize().ok();
+    if file.is_some() && read.contains(&file) {
+        return Ok(());
+    }
+    read.push(file);
+    let content = read_project_instructions(path)?;
+    let content = content.trim();
+    if !content.is_empty() {
+        sections.push(format!(
+            "# Project instructions ({}; applies to this directory and below)\n{}",
+            context_block::text(&path.display().to_string()),
+            context_block::text(content)
+        ));
+    }
+    Ok(())
+}
+
 fn read_instructions(
     cwd: &Path,
     additional_directories: &[PathBuf],
@@ -295,46 +319,43 @@ fn read_instructions(
     let project_path = nearest_instructions(cwd);
     let user_path = home.join("AGENTS.md");
     let user_file = user_path.canonicalize().ok();
-    let mut read: Vec<Option<PathBuf>> = Vec::new();
-    let mut sections = Vec::new();
-    let candidates = project_path.iter().cloned().chain(
-        additional_directories
-            .iter()
-            .filter_map(|dir| nearest_instructions(dir))
-            .filter(|path| user_file.is_none() || path.canonicalize().ok() != user_file),
-    );
-    for path in candidates {
-        let file = path.canonicalize().ok();
-        if file.is_some() && read.contains(&file) {
-            continue;
-        }
-        read.push(file);
-        let content = read_project_instructions(&path)?;
-        let content = content.trim();
-        if !content.is_empty() {
-            sections.push(format!(
-                "# Project instructions ({}; applies to this directory and below)\n{}",
-                context_block::text(&path.display().to_string()),
-                context_block::text(content)
-            ));
-        }
-    }
-    let project = (!sections.is_empty()).then(|| sections.join("\n\n"));
     let same = project_path.as_ref().is_some_and(|project| {
         matches!(
             (project.canonicalize(), user_path.canonicalize()),
             (Ok(a), Ok(b)) if a == b
         )
     });
-    let user = std::fs::read_to_string(&user_path)
-        .ok()
-        .filter(|content| !same && !content.trim().is_empty())
-        .map(|content| {
-            format!(
-                "# User instructions (~/AGENTS.md)\n{}",
-                context_block::text(content.trim())
-            )
-        });
+    let mut read: Vec<Option<PathBuf>> = Vec::new();
+    let mut sections = Vec::new();
+    if let Some(path) = &project_path {
+        push_agents_instructions(path, &mut read, &mut sections)?;
+    }
+    if project_path.is_none() || same {
+        sections.extend(claude_instructions::project_sections(cwd, home, &mut read));
+    }
+    for path in additional_directories
+        .iter()
+        .map(PathBuf::as_path)
+        .filter_map(nearest_instructions)
+        .filter(|path| user_file.is_none() || path.canonicalize().ok() != user_file)
+    {
+        push_agents_instructions(&path, &mut read, &mut sections)?;
+    }
+    let project = (!sections.is_empty()).then(|| sections.join("\n\n"));
+    let user = if user_path.exists() {
+        std::fs::read_to_string(&user_path)
+            .ok()
+            .filter(|content| !same && !content.trim().is_empty())
+            .map(|content| {
+                format!(
+                    "# User instructions (~/AGENTS.md)\n{}",
+                    context_block::text(content.trim())
+                )
+            })
+    } else {
+        let parts = claude_instructions::user_sections(home, cwd, &mut read);
+        (!parts.is_empty()).then(|| parts.join("\n\n"))
+    };
     Ok(Instructions { project, user })
 }
 

@@ -73,8 +73,8 @@ Three requirements follow. Protocol changes only with the behaviour it describes
 | --- | --- | --- |
 | Product | the texts of its built-in capabilities | it changes no protocol without the behaviour, and no other author's text |
 | Host or profile | the Session system prompt, and the trusted sources loaded through the host's prompt loading | the base and the skills instructions are not its to remove; the guide is appended after it |
-| Project | its `AGENTS.md`, carried as project-scope rules, and its skills | it changes no protocol, and a project rule grants no permission |
-| User | their own messages; `~/AGENTS.md` and their own output style ([PromptSources §3.1](plugins/PromptSources.md#31-the-output-style-source)) as user-scope rules; the settings that select values — the model, the execution shell, the answer language, the summary's reasoning setting ([ContextCompaction §13.2](plugins/ContextCompaction.md#132-summaryreasoning)) | it changes no protocol, and a user rule grants no permission |
+| Project | its `AGENTS.md`, or Claude Code's `CLAUDE.md` files and `.claude/rules` where it has none, carried as project-scope rules, and its skills | it changes no protocol, and a project rule grants no permission |
+| User | their own messages; `~/AGENTS.md`, or without it `~/.claude/CLAUDE.md` and `~/.claude/rules`, and their own output style ([PromptSources §3.1](plugins/PromptSources.md#31-the-output-style-source)) as user-scope rules; the settings that select values — the model, the execution shell, the answer language, the summary's reasoning setting ([ContextCompaction §13.2](plugins/ContextCompaction.md#132-summaryreasoning)) | it changes no protocol, and a user rule grants no permission |
 | Plugin, built-in or contributed | the texts it registers or writes: its sources, its tool declarations, its markers, and their guide entries | the same limits, and no entry that is not its own marker's |
 
 Three limits hold for every scope:

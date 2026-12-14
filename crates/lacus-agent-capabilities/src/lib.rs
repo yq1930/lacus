@@ -3,6 +3,7 @@ pub mod agent_loop;
 pub mod approval;
 pub mod auxiliary_model;
 pub(crate) mod branch_input;
+mod claude_instructions;
 pub mod claude_tools;
 pub mod context_block;
 pub mod context_methods;

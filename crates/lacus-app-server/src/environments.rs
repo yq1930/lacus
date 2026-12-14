@@ -172,7 +172,7 @@ pub(crate) async fn checked_directories(
 
 struct Environments {
     settings: Arc<SettingsService>,
-    /// Where the user's own `AGENTS.md` lives; inspection stops below it.
+    /// Where the user's own instruction files live; inspection stops below it.
     home: Option<PathBuf>,
 }
 
@@ -268,8 +268,10 @@ impl Environments {
         reply(json!({}))
     }
 
-    /// Whether each path is a directory, and the `AGENTS.md` its Sessions
-    /// would read as project instructions, short of the user's own.
+    /// Whether each path is a directory, and the instruction file its Sessions
+    /// would read as project instructions: `AGENTS.md`, or without one Claude
+    /// Code's `CLAUDE.md`, `.claude/CLAUDE.md` or `CLAUDE.local.md`, short of
+    /// the user's own.
     async fn inspect(&self, request: InspectRequest) -> Result<Value, RpcError> {
         if request.paths.len() > MAX_INSPECTED {
             return Err(RpcError::invalid(format!(
@@ -287,13 +289,28 @@ impl Environments {
                         .flatten()
                         .filter(|canonical| canonical.is_dir());
                     let instructions = directory.as_deref().and_then(|directory| {
-                        directory
+                        let ancestors = directory
                             .ancestors()
                             .take_while(|ancestor| {
                                 home.as_deref().is_none_or(|home| !home.starts_with(ancestor))
                             })
+                            .collect::<Vec<_>>();
+                        ancestors
+                            .iter()
                             .map(|ancestor| ancestor.join("AGENTS.md"))
                             .find(|candidate| candidate.is_file())
+                            .or_else(|| {
+                                ancestors
+                                    .iter()
+                                    .flat_map(|ancestor| {
+                                        [
+                                            ancestor.join("CLAUDE.md"),
+                                            ancestor.join(".claude").join("CLAUDE.md"),
+                                            ancestor.join("CLAUDE.local.md"),
+                                        ]
+                                    })
+                                    .find(|candidate| candidate.is_file())
+                            })
                     });
                     json!({
                         "path": path,

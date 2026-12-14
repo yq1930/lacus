@@ -78,6 +78,13 @@ Instructions come from the public AGENTS.md search logic, not private agent
 documentation: the nearest file of `cwd`, then of each of the Session's
 `additionalDirectories`, skipping a file already read and `~/AGENTS.md`. Sources must be loaded then adopted by Prompt before reaching
 model context. Polling does not guarantee immediate visibility of file changes.
+When the working directory and the directories above it hold no `AGENTS.md`, or
+the nearest one is the user's `~/AGENTS.md`,
+[claude_instructions.rs](../../../../crates/lacus-agent-capabilities/src/claude_instructions.rs)
+reads Claude Code's instruction files; without `~/AGENTS.md`, it reads
+`~/.claude/CLAUDE.md` and `~/.claude/rules` too. It shares the read set with the
+`AGENTS.md` search, so a file already read is not carried again. A project-level
+`@path` import reads only files inside that file's directory.
 The environment source reads `HostPlatform::exec_shell()` on each load, so the
 existing refresh/adoption flow also picks up exec shell preference changes.
 Explicit refresh, like periodic checks, refreshes only instructions, environment

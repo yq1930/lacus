@@ -401,6 +401,17 @@
       "unexpandedMacros": []
     },
     {
+      "id": "lacus_agent_capabilities::claude_instructions",
+      "crate": "lacus_agent_capabilities",
+      "parent": "lacus_agent_capabilities",
+      "file": "crates/lacus-agent-capabilities/src/claude_instructions.rs",
+      "unexpandedMacros": [
+        "format",
+        "tracing::debug",
+        "vec"
+      ]
+    },
+    {
       "id": "lacus_agent_capabilities::claude_tools",
       "crate": "lacus_agent_capabilities",
       "parent": "lacus_agent_capabilities",
@@ -7600,6 +7611,13 @@
     },
     {
       "from": "lacus_agent_capabilities",
+      "to": "lacus_agent_capabilities::claude_instructions",
+      "references": [
+        "mod claude_instructions"
+      ]
+    },
+    {
+      "from": "lacus_agent_capabilities",
       "to": "lacus_agent_capabilities::claude_tools",
       "references": [
         "mod claude_tools"
@@ -8583,6 +8601,29 @@
         "use lacus_agent_types::EventDraft",
         "use lacus_agent_types::EventKind",
         "use lacus_agent_types::InputMessageData"
+      ]
+    },
+    {
+      "from": "lacus_agent_capabilities::claude_instructions",
+      "to": "lacus_agent_capabilities::context_block",
+      "references": [
+        "path context_block::text",
+        "use crate::context_block"
+      ]
+    },
+    {
+      "from": "lacus_agent_capabilities::claude_instructions",
+      "to": "lacus_agent_capabilities::frontmatter",
+      "references": [
+        "path Yaml",
+        "path Yaml::List",
+        "path Yaml::Scalar",
+        "path Yaml::Str",
+        "path frontmatter_body",
+        "path parse_frontmatter",
+        "use crate::frontmatter::Yaml",
+        "use crate::frontmatter::frontmatter_body",
+        "use crate::frontmatter::parse_frontmatter"
       ]
     },
     {
@@ -11983,6 +12024,15 @@
       "references": [
         "path PromptEntry",
         "path PromptScope::Branch"
+      ]
+    },
+    {
+      "from": "lacus_agent_capabilities::prompt_sources",
+      "to": "lacus_agent_capabilities::claude_instructions",
+      "references": [
+        "path claude_instructions::project_sections",
+        "path claude_instructions::user_sections",
+        "use crate::claude_instructions"
       ]
     },
     {
@@ -44055,6 +44105,14 @@
     {
       "module": "lacus_agent_aimux::recording",
       "path": "F::Output"
+    },
+    {
+      "module": "lacus_agent_capabilities::claude_instructions",
+      "path": "char::is_whitespace"
+    },
+    {
+      "module": "lacus_agent_capabilities::claude_instructions",
+      "path": "char::len_utf8"
     },
     {
       "module": "lacus_agent_capabilities::file_storage::windows",

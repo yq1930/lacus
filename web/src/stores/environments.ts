@@ -10,7 +10,7 @@ import { useGitStore } from "./git"
  */
 export type Environment = { folder: string; name: string; additionalDirectories: string[]; env: Record<string, string> }
 
-/** Whether a path is a directory, and the `AGENTS.md` its Sessions read, short of the user's own. */
+/** Whether a path is a directory, and the instruction file its Sessions read (`AGENTS.md`, or Claude Code's `CLAUDE.md` where there is none), short of the user's own. */
 export type FolderFacts = { path: string; directory: boolean; instructions?: string }
 
 function readEnvironment(value: unknown, at: string): Environment {

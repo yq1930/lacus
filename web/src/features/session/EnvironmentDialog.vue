@@ -157,6 +157,13 @@ function parentName(path: string): string {
   return folderName(path.replace(/[\\/]+$/, "").replace(/[\\/][^\\/]*$/, "") || "/")
 }
 
+/** The instruction file's name as the chip shows it: `.claude/CLAUDE.md` keeps its folder. */
+function instructionName(path: string): string {
+  const parts = path.split(/[\\/]/)
+  const name = parts.at(-1) ?? path
+  return parts.at(-2) === ".claude" ? `.claude/${name}` : name
+}
+
 function addFolder(path: string): void {
   if (adder.value) adder.value.open = false
   error.value = ""
@@ -336,9 +343,9 @@ defineExpose({ open })
               </template>
               <template v-if="facts[folder]?.directory">
                 <button v-if="facts[folder]?.instructions && canChooseWorkspace" type="button" class="ui-button" data-variant="ghost" data-size="xs" :title="t('environment.openInstructions', { path: facts[folder]?.instructions })" @click="openInstructions(facts[folder]!.instructions!)">
-                  <FileText aria-hidden="true" />AGENTS.md
+                  <FileText aria-hidden="true" />{{ instructionName(facts[folder]!.instructions!) }}
                 </button>
-                <span v-else-if="facts[folder]?.instructions" class="environment-row-meta" :title="facts[folder]?.instructions"><FileText aria-hidden="true" />AGENTS.md</span>
+                <span v-else-if="facts[folder]?.instructions" class="environment-row-meta" :title="facts[folder]?.instructions"><FileText aria-hidden="true" />{{ instructionName(facts[folder]!.instructions!) }}</span>
                 <button v-else type="button" class="ui-button" data-variant="ghost" data-size="xs" @click="addInstructions(folder)">
                   <Plus aria-hidden="true" />{{ t("environment.addInstructions") }}
                 </button>
