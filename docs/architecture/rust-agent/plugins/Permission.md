@@ -4,7 +4,9 @@ The Permission plugin registers two branch parts: Permission, which decides each
 
 ## Permission
 
-Owner: [permission.rs](../../../../crates/lacus-agent-capabilities/src/permission.rs).
+Owner: [permission.rs](../../../../crates/lacus-agent-capabilities/src/permission.rs);
+the read-only command rule is in
+[read_only_command.rs](../../../../crates/lacus-agent-capabilities/src/read_only_command.rs).
 Evaluates tool risk, the fixed file-access facts, explicit allow/deny policy and
 the user's command rules, and exposes versioned branch-local permission state.
 The facts service is owned by the Session part in
@@ -33,7 +35,9 @@ other call, workspace writes included ([ADR 022](../../../adr/022-the-ask-preset
 `workspace-write` allows workspace writes and Session tools, asking for the rest, `auto` decides
 as `workspace-write` and puts its questions to the reviewers first ([ADR 023](../../../adr/023-the-auto-preset.md)),
 and `full-access` runs every call without asking. The presets rank in that order, which caps and
-containment compare. Tool lists refine that,
+containment compare. Under `read-only`, `ask` and `workspace-write`, an `exec` command that only
+reads inside the workspace runs without asking ([ADR 024](../../../adr/024-read-only-commands.md);
+see [Read-only commands](#read-only-commands)). Tool lists refine that,
 one name at a time; they never lift an explicit deny, a file check or process isolation.
 
 The type ignores keys it does not name. Policies written while ADR 017's `fileAccess` and
@@ -53,7 +57,9 @@ rules are unchanged. A client updating the preset sends the tool lists it read, 
 | `B:Timeline` | Write changes and read ancestor policies. |
 
 `S:FileAccessFacts` and `P:HostPlatform` are looked up when a file call is
-decided, after the part is active, not while it loads; a composition without the
+decided, after the part is active, not while it loads; `P:HostPlatform` is also
+looked up when an `exec` call is decided, for the shell kind and home, and
+without it no command is admitted as read-only. A composition without the
 App Server facts part decides a write by the workspace alone and keeps a read's
 file-scope fallback, and one without HostPlatform keeps the fallback for relative
 targets. Neither is an injected dependency, so their absence does not gate the
@@ -100,6 +106,24 @@ its reason. A call Permission or an
 advisor allowed or denied is not reviewed, nor an advisor's ask, which is that advisor's question
 for the user, and `decide`, the recheck after an answer, asks no
 reviewer. Cancellation drops a pending review as it drops advice.
+
+### Read-only commands
+
+Under `read-only`, `ask` and `workspace-write`, an `exec` call that only reads inside the
+workspace runs without asking ([ADR 024](../../../adr/024-read-only-commands.md)). The rule is
+[`read_only_command::admits`](../../../../crates/lacus-agent-capabilities/src/read_only_command.rs),
+the one AutoReview applies under `auto`; both use the same check. `disallowedTools` and the
+user's deny command rules are settled first and still win; the rule only turns the preset's own
+question or denial into an allow. After the allow, Hooks and other advisors are still asked, and
+can still deny the call or turn it into a question; the recheck after an answer applies the rule
+too.
+
+The rule needs HostPlatform, a POSIX exec shell and an absolute workspace path (the Session's
+`cwd`); without them the preset decides as before. Additional directories are not the workspace,
+as [AutoReview §3.3](../../../design/plugins/AutoReview.md#33-read-only-commands) says. It reads
+the file system on a blocking thread, off the async executor, and can be cancelled. If the policy
+changes while it runs, Permission decides the call again. Under `auto`, Permission leaves the
+command to AutoReview, whose reviewer applies the same rule after its reserved check.
 
 ### Events and lifetime
 
@@ -298,7 +322,7 @@ write ask, and an outside read that asks until a read grant admits it.
 [local_product.rs](../../../../tests/integration/tests/local_product.rs) verifies
 real workspace writes, per-call external write/edit approvals despite explicit
 tool allows, outside reads, denied edits, host output targets, parent symlinks,
-unresolvable targets and the unchanged read-only/full-access presets.
+unresolvable targets and the read-only and full-access presets.
 
 [cli_flow.rs](../../../../crates/lacus/tests/cli_flow.rs) verifies that a
 non-interactive run answers an outside-read approval with the ordinary denial

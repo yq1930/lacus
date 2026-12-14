@@ -62,6 +62,8 @@ Paths are resolved against the call's `cwd` (or the workspace for `exec`), with 
 
 A model's `exec` call whose script only reads inside the workspace is admitted without the review model ([ADR 023 D8](../../adr/023-the-auto-preset.md#d8-read-only-commands-are-admitted-by-rule)): its review costs a model call and has nothing to weigh. The check is a rule on the command's text that errs toward the review: a script is admitted only when all of the following hold, and anything else goes to the review model as before.
 
+The rule is `read_only_command::admits` in [read_only_command.rs](../../../crates/lacus-agent-capabilities/src/read_only_command.rs). Permission uses it directly without a review under `read-only`, `ask` and `workspace-write` ([ADR 024](../../adr/024-read-only-commands.md)); under `auto` it runs after the reserved check.
+
 | Part | Admitted |
 | --- | --- |
 | Shell | The exec shell is a POSIX shell on a Unix host, and the script is at most 2,000 bytes |

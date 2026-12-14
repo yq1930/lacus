@@ -3,7 +3,9 @@
 Decision status: Proposed. Revised 2026-12-10: the review blocks the calls it does not admit
 instead of asking about them (D2, D3, D6), as Claude Code's auto mode does. Revised 2026-12-11: the
 model is told while its branch is in `auto` (D7), and a command that only reads inside the workspace
-is admitted by rule, without the review model (D8).
+is admitted by rule, without the review model (D8). Revised 2026-12-15: D8's rule lives with
+Permission, which applies it under the other presets that ask
+([ADR 024](024-read-only-commands.md)).
 
 ## Context
 
@@ -91,7 +93,10 @@ review model, as Claude Code runs read-only commands without asking. The rule is
 errs toward the review: plain commands from a fixed list, no option that writes or runs a program,
 and every path settled inside the workspace. Reserved calls (D3) are checked first. The admission is
 recorded as D4 says, naming the rule in place of a model. [AutoReview §3.3](../design/plugins/AutoReview.md#33-read-only-commands)
-keeps the list; it may grow stricter, and a looser one is a revision of this decision.
+describes the list; its code is in
+[read_only_command.rs](../../crates/lacus-agent-capabilities/src/read_only_command.rs), shared by
+AutoReview and Permission ([ADR 024](024-read-only-commands.md)). It may grow stricter, and a
+looser one is a revision of this decision.
 
 ## Consequences
 

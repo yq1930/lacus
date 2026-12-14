@@ -22,7 +22,9 @@ async fn command_rules_written_by_the_client_apply_to_the_next_call() {
     let native = home.join("rust");
     let work = home.join("work");
     std::fs::create_dir_all(work.join(".lacus")).unwrap();
-    let allow = json!({"command":"printf","match":"prefix","decision":"allow"});
+    // `touch` writes a file and asks by default; read-only commands run
+    // without asking (ADR 024).
+    let allow = json!({"command":"touch","match":"prefix","decision":"allow"});
     std::fs::write(
         work.join(".lacus/permission.json"),
         json!({ "commandRules": [allow] }).to_string(),
@@ -87,7 +89,8 @@ async fn command_rules_written_by_the_client_apply_to_the_next_call() {
     let session = server.agent().unwrap().get_session(&sid).unwrap();
     let branch = json!({"sessionId":sid,"branchId":"main"});
     assert_ok(&client.rpc("session.attach", json!({"sessionId":sid})).await);
-    let exec = json!({"sessionId":sid,"branchId":"main","text":"tool:exec {\"command\":\"printf ruled\"}"});
+    let exec =
+        json!({"sessionId":sid,"branchId":"main","text":"tool:exec {\"command\":\"touch ruled\"}"});
     let last_result = async || {
         chain_events(&session, "main", ..)
             .await
@@ -136,7 +139,7 @@ async fn command_rules_written_by_the_client_apply_to_the_next_call() {
             .await["error"]["data"]["appError"],
         "permission_rules_conflict"
     );
-    let separator = json!({"command":"printf a; rm","match":"exact","decision":"allow"});
+    let separator = json!({"command":"touch a; rm","match":"exact","decision":"allow"});
     assert_eq!(
         client
             .rpc(
@@ -155,7 +158,7 @@ async fn command_rules_written_by_the_client_apply_to_the_next_call() {
     assert_ne!(last_result().await.is_error, Some(true));
     assert_eq!(requests().await, 1);
 
-    let deny = json!({"command":"printf","match":"prefix","decision":"deny"});
+    let deny = json!({"command":"touch","match":"prefix","decision":"deny"});
     assert_ok(
         &client
             .rpc(
@@ -170,7 +173,7 @@ async fn command_rules_written_by_the_client_apply_to_the_next_call() {
     assert_eq!(denied.is_error, Some(true));
     assert_eq!(
         denied.content,
-        ToolContent::Text("Command denied by command rule `printf` (prefix)".into())
+        ToolContent::Text("Command denied by command rule `touch` (prefix)".into())
     );
     assert_eq!(requests().await, 1);
     server.shutdown();

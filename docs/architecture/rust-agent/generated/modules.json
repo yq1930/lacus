@@ -840,6 +840,7 @@
       "file": "crates/lacus-agent-capabilities/src/permission.rs",
       "unexpandedMacros": [
         "format",
+        "matches",
         "tokio::select",
         "vec"
       ]
@@ -933,6 +934,16 @@
       "file": "crates/lacus-agent-capabilities/src/prompt_suggestion.rs",
       "unexpandedMacros": [
         "tokio::pin"
+      ]
+    },
+    {
+      "id": "lacus_agent_capabilities::read_only_command",
+      "crate": "lacus_agent_capabilities",
+      "parent": "lacus_agent_capabilities",
+      "file": "crates/lacus-agent-capabilities/src/read_only_command.rs",
+      "unexpandedMacros": [
+        "cfg",
+        "matches"
       ]
     },
     {
@@ -7866,6 +7877,13 @@
     },
     {
       "from": "lacus_agent_capabilities",
+      "to": "lacus_agent_capabilities::read_only_command",
+      "references": [
+        "mod read_only_command"
+      ]
+    },
+    {
+      "from": "lacus_agent_capabilities",
       "to": "lacus_agent_capabilities::recall",
       "references": [
         "mod recall"
@@ -11569,7 +11587,17 @@
       "to": "lacus_agent_capabilities::host_platform",
       "references": [
         "path HostPlatform",
-        "use crate::host_platform::HostPlatform"
+        "use crate::host_platform::HostPlatform",
+        "use crate::host_platform::ShellKind",
+        "use crate::host_platform::ShellStatus"
+      ]
+    },
+    {
+      "from": "lacus_agent_capabilities::permission",
+      "to": "lacus_agent_capabilities::read_only_command",
+      "references": [
+        "path read_only_command::admits",
+        "use crate::read_only_command"
       ]
     },
     {
@@ -12422,6 +12450,14 @@
       "references": [
         "path ModelRequest",
         "use lacus_agent_types::ModelRequest"
+      ]
+    },
+    {
+      "from": "lacus_agent_capabilities::read_only_command",
+      "to": "lacus_agent_types::events",
+      "references": [
+        "path ApprovalCallData",
+        "use lacus_agent_types::ApprovalCallData"
       ]
     },
     {
@@ -44167,6 +44203,10 @@
     {
       "module": "lacus_agent_capabilities::host",
       "path": "T::deserialize"
+    },
+    {
+      "module": "lacus_agent_capabilities::read_only_command",
+      "path": "char::is_ascii_digit"
     },
     {
       "module": "lacus_agent_capabilities::recall",

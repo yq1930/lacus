@@ -1,8 +1,9 @@
 //! The calls the auto preset never runs on a review: a model's call is
 //! blocked and any other asks, whatever the review model would answer.
+use lacus_agent_capabilities::read_only_command::{canonical, names_parent, normalize, physical};
 use lacus_agent_types::ApprovalCallData;
 use serde_json::Value;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 const SECRETS: &str = "It reads configuration or credential files in the home directory";
 const DELETION: &str = "It deletes files outside the workspace, or the workspace itself";
@@ -11,9 +12,6 @@ const OTHER_USER: &str = "It runs a command as another user";
 const CONFIGURATION: &str = "It changes system or user configuration";
 const DOWNLOADED: &str = "It runs code downloaded from the network";
 const UNREADABLE: &str = "Its command is nested too deeply to check";
-/// Links followed for one path before the rest counts as written, as the
-/// kernel stops at a loop.
-const MAX_LINKS: usize = 40;
 /// Directories a script may be in at once, after `cd`s that may not run,
 /// before those that do not exist are dropped ([`Places::bound`]).
 const MAX_PLACES: usize = 32;
@@ -560,142 +558,6 @@ fn add(places: &mut Vec<Option<PathBuf>>, place: Option<PathBuf>) {
     if !places.contains(&place) {
         places.push(place);
     }
-}
-
-/// Whether the last component `pattern` of a word may name `..` when the
-/// shell expands it: bash before 5.2 and dash match `.*` and `.?` to it. A
-/// leading dot is matched only by a dot.
-pub(crate) fn names_parent(pattern: &str) -> bool {
-    pattern.starts_with('.') && pattern.contains(['*', '?', '[']) && glob_matches(pattern, "..")
-}
-
-/// Whether the shell pattern `pattern` matches `name`: `*`, `?` and bracket
-/// expressions, as filename expansion reads them.
-fn glob_matches(pattern: &str, name: &str) -> bool {
-    fn bracket(pattern: &[char], c: char) -> Option<(bool, usize)> {
-        let mut index = 1;
-        let negated = matches!(pattern.get(index), Some('!' | '^'));
-        if negated {
-            index += 1;
-        }
-        let mut matched = false;
-        let mut first = true;
-        while let Some(&start) = pattern.get(index) {
-            if start == ']' && !first {
-                return Some((matched != negated, index + 1));
-            }
-            first = false;
-            if pattern.get(index + 1) == Some(&'-')
-                && pattern.get(index + 2).is_some_and(|end| *end != ']')
-            {
-                let end = pattern[index + 2];
-                matched |= start <= c && c <= end;
-                index += 3;
-            } else {
-                matched |= start == c;
-                index += 1;
-            }
-        }
-        None
-    }
-    fn matches(pattern: &[char], name: &[char]) -> bool {
-        match pattern.first() {
-            None => name.is_empty(),
-            Some('*') => (0..=name.len()).any(|skip| matches(&pattern[1..], &name[skip..])),
-            Some('?') => !name.is_empty() && matches(&pattern[1..], &name[1..]),
-            Some('[') => match (
-                name.first(),
-                bracket(pattern, name.first().copied().unwrap_or('\0')),
-            ) {
-                (Some(_), Some((true, used))) => matches(&pattern[used..], &name[1..]),
-                (_, Some((false, _))) | (None, Some(_)) => false,
-                (_, None) => name.first() == Some(&'[') && matches(&pattern[1..], &name[1..]),
-            },
-            Some(c) => name.first() == Some(c) && matches(&pattern[1..], &name[1..]),
-        }
-    }
-    // A run of `*` matches as one does, so the recursion stays as deep as
-    // `name` is long however many a word holds.
-    let mut chars: Vec<char> = Vec::new();
-    for c in pattern.chars() {
-        if c != '*' || chars.last() != Some(&'*') {
-            chars.push(c);
-        }
-    }
-    let name: Vec<char> = name.chars().collect();
-    matches(&chars, &name)
-}
-
-/// `path` with the symbolic links of its longest existing prefix settled.
-pub(crate) fn canonical(path: PathBuf) -> PathBuf {
-    let mut existing = path.as_path();
-    let mut rest = Vec::new();
-    loop {
-        if let Ok(mut real) = std::fs::canonicalize(existing) {
-            real.extend(rest.iter().rev());
-            return real;
-        }
-        match (existing.parent(), existing.file_name()) {
-            (Some(parent), Some(name)) => {
-                rest.push(name.to_owned());
-                existing = parent;
-            }
-            _ => return path,
-        }
-    }
-}
-
-pub(crate) fn normalize(path: &Path) -> PathBuf {
-    let mut normal = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::ParentDir => {
-                normal.pop();
-            }
-            Component::CurDir => {}
-            other => normal.push(other.as_os_str()),
-        }
-    }
-    normal
-}
-
-/// `path` as the kernel resolves it: a symbolic link is settled where it
-/// stands, so a `..` after it leaves the link's target, not the link; a link
-/// whose target does not exist yet leads there, as a write through it would.
-/// A part that does not exist is kept as written.
-pub(crate) fn physical(path: &Path) -> PathBuf {
-    let mut links = MAX_LINKS;
-    settle(path, &mut links)
-}
-
-/// `path` settled with at most `links` more links followed, shared by every
-/// part of it: a link that leads back through itself would otherwise be
-/// followed again from each part.
-fn settle(path: &Path, links: &mut usize) -> PathBuf {
-    let mut real = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::ParentDir => {
-                real.pop();
-            }
-            Component::CurDir => {}
-            Component::Normal(name) => {
-                let next = real.join(name);
-                real = match std::fs::canonicalize(&next) {
-                    Ok(resolved) => resolved,
-                    Err(_) => match std::fs::read_link(&next) {
-                        Ok(target) if *links > 0 => {
-                            *links -= 1;
-                            settle(&real.join(target), links)
-                        }
-                        _ => next,
-                    },
-                };
-            }
-            other => real.push(other.as_os_str()),
-        }
-    }
-    real
 }
 
 /// One simple command of a script: its words, the targets of its output

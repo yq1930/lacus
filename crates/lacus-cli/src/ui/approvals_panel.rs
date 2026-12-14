@@ -2,8 +2,8 @@
 //!
 //! ```text
 //! Permissions
-//! > Read only        reads only; writes and commands are refused
-//!   Ask              asks before every write and command
+//! > Read only        reads only; refuses writes and commands that are not read-only
+//!   Ask              asks before every write and every command that is not read-only
 //!   Workspace write  writes inside the workspace; asks outside it
 //!   Auto             a review model runs low-risk calls and blocks the rest
 //!   Full access      no path limits; tools run without asking
@@ -115,8 +115,10 @@ fn preset_label(preset: PermissionPreset) -> &'static str {
 
 fn consequence(preset: PermissionPreset) -> &'static str {
     match preset {
-        PermissionPreset::ReadOnly => "reads only; writes and commands are refused",
-        PermissionPreset::Ask => "asks before every write and command",
+        PermissionPreset::ReadOnly => {
+            "reads only; refuses writes and commands that are not read-only"
+        }
+        PermissionPreset::Ask => "asks before every write and every command that is not read-only",
         PermissionPreset::WorkspaceWrite => "writes inside the workspace; asks outside it",
         PermissionPreset::Auto => "a review model runs low-risk calls and blocks the rest",
         PermissionPreset::FullAccess => "no path limits; tools run without asking",

@@ -914,6 +914,11 @@ fn sleep(millis: u64) -> String {
     format!("sleep {}", millis as f64 / 1000.0)
 }
 
+/// An `exec` call that asks under `workspace-write`: `true` and other
+/// read-only commands run without a question (ADR 024), so they would never
+/// reach the approval these tests watch.
+const ASKING_EXEC: &str = "tool:exec {\"command\":\"exit 0\"}";
+
 fn marker_command(path: &Path, text: &str) -> String {
     format!("printf '{text}' >> {}", path.display())
 }
@@ -1572,7 +1577,7 @@ async fn permission_request_answers_through_approval() {
         }))],
     })));
     let session = env.session_with(PermissionPreset::WorkspaceWrite).await;
-    turn(&session, "tool:exec {\"command\":\"true\"}").await;
+    turn(&session, ASKING_EXEC).await;
     assert!(
         wait_event(&session, |kind| match kind {
             EventKind::ApprovalRespond(data) => Some(data.decision),
@@ -1589,7 +1594,7 @@ async fn permission_request_answers_through_approval() {
             "command": "printf '{\"hookSpecificOutput\":{\"decision\":{\"behavior\":\"deny\"}}}'",
         }))],
     })));
-    turn(&session, "tool:exec {\"command\":\"true\"}").await;
+    turn(&session, ASKING_EXEC).await;
     assert_eq!(last_result(&session).await.is_error, Some(true));
     env.close().await;
 }
@@ -1609,7 +1614,7 @@ async fn a_failed_permission_request_with_block_denies_the_approval() {
         }))],
     })));
     let session = env.session_with(PermissionPreset::WorkspaceWrite).await;
-    turn(&session, "tool:exec {\"command\":\"true\"}").await;
+    turn(&session, ASKING_EXEC).await;
     assert!(failed.exists(), "the hook command did not run");
     assert_eq!(
         wait_event(&session, |kind| match kind {
@@ -1648,7 +1653,7 @@ async fn a_failed_permission_request_with_continue_answers_allow() {
         }],
     })));
     let session = env.session_with(PermissionPreset::WorkspaceWrite).await;
-    turn(&session, "tool:exec {\"command\":\"true\"}").await;
+    turn(&session, ASKING_EXEC).await;
     assert!(failed.exists(), "the failing handler did not run");
     let answered: Vec<ApprovalDecision> = events(&session)
         .await
@@ -1677,7 +1682,7 @@ async fn a_timed_out_permission_request_with_block_denies_the_approval() {
     })));
     let session = env.session_with(PermissionPreset::WorkspaceWrite).await;
     let started = std::time::Instant::now();
-    turn(&session, "tool:exec {\"command\":\"true\"}").await;
+    turn(&session, ASKING_EXEC).await;
     assert!(
         started.elapsed() < Duration::from_secs(5),
         "the hook was not cut off"
@@ -1711,11 +1716,7 @@ async fn a_user_answer_cancels_the_hook_and_does_not_delay_the_next_point() {
     })));
     let session = env.session_with(PermissionPreset::WorkspaceWrite).await;
     session
-        .submit(
-            "tool:exec {\"command\":\"true\"}".into(),
-            InputMode::Queue,
-            "main",
-        )
+        .submit(ASKING_EXEC.into(), InputMode::Queue, "main")
         .await
         .unwrap();
     let approval_id = wait_event(&session, |kind| match kind {
@@ -1803,11 +1804,7 @@ async fn a_permission_request_does_not_wait_for_a_running_post_tool_hook() {
     }
     assert!(started.exists(), "the PostToolUse hook did not start");
     session
-        .submit(
-            "tool:exec {\"command\":\"true\"}".into(),
-            InputMode::Queue,
-            "main",
-        )
+        .submit(ASKING_EXEC.into(), InputMode::Queue, "main")
         .await
         .unwrap();
     let approval_id = wait_event(&session, |kind| match kind {
@@ -1865,11 +1862,7 @@ async fn notification_runs_on_an_approval_and_writes_nothing() {
     })));
     let session = env.session_with(PermissionPreset::WorkspaceWrite).await;
     session
-        .submit(
-            "tool:exec {\"command\":\"true\"}".into(),
-            InputMode::Queue,
-            "main",
-        )
+        .submit(ASKING_EXEC.into(), InputMode::Queue, "main")
         .await
         .unwrap();
     let approval_id = wait_event(&session, |kind| match kind {
@@ -3311,7 +3304,7 @@ async fn a_pasted_permission_matcher_runs_without_an_adopted_tool_part() {
         }],
     })));
     let session = env.session_with(PermissionPreset::WorkspaceWrite).await;
-    turn(&session, "tool:exec {\"command\":\"true\"}").await;
+    turn(&session, ASKING_EXEC).await;
     assert!(
         ran.exists(),
         "the Bash matcher did not select exec at PermissionRequest"
@@ -3338,7 +3331,7 @@ async fn a_pasted_post_tool_matchers_run_for_exec_and_read_without_an_adopted_to
         ],
     })));
     let session = env.session().await;
-    turn(&session, "tool:exec {\"command\":\"true\"}").await;
+    turn(&session, ASKING_EXEC).await;
     wait_file(&bash_ok, "the Bash matcher did not select exec").await;
     turn(&session, "tool:exec {\"command\":\"exit 1\"}").await;
     wait_file(
@@ -3393,7 +3386,7 @@ async fn a_pasted_matcher_does_not_select_the_other_tool() {
     wait_file(&read, "the Read matcher did not select read").await;
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(!bash.exists(), "the Bash matcher selected read");
-    turn(&session, "tool:exec {\"command\":\"true\"}").await;
+    turn(&session, ASKING_EXEC).await;
     wait_file(&bash, "the Bash matcher did not select exec").await;
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(
@@ -3460,7 +3453,7 @@ async fn matchers_keep_selecting_tools_with_an_adopted_tool_part() {
         ],
     })));
     let session = env.session().await;
-    turn(&session, "tool:exec {\"command\":\"true\"}").await;
+    turn(&session, ASKING_EXEC).await;
     wait_file(&bash, "the Bash matcher did not select exec").await;
     turn(&session, "tool:lookup {\"query\":\"x\"}").await;
     wait_file(&mcp, "the MCP alias did not select lookup").await;

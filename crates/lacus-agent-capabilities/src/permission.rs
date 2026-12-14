@@ -18,7 +18,8 @@
 use crate::{
     file_access::FileAccessFacts,
     host::{HostError, HostFuture},
-    host_platform::HostPlatform,
+    host_platform::{HostPlatform, ShellKind, ShellStatus},
+    read_only_command,
     workspace_tools::files::{canonical_prefix, resolve_path},
 };
 use lacus_agent_runtime::{
@@ -562,7 +563,7 @@ impl Permission {
                 ),
             });
         }
-        Ok(match decide(&policy, name, risk) {
+        let decision = match decide(&policy, name, risk) {
             Decision::Ask { .. }
                 if !command.contains(COMMAND_SEPARATORS)
                     && rules.iter().any(|rule| {
@@ -572,7 +573,70 @@ impl Permission {
                 Decision::Allow
             }
             decision => decision,
-        })
+        };
+        // ADR 024: under read-only, ask and workspace-write, a command that only
+        // reads inside the workspace runs without a question. Deny rules and
+        // disallowedTools were settled above; auto leaves it to its reviewer, which
+        // applies the same rule after its reserved check.
+        if matches!(decision, Decision::Allow)
+            || !matches!(
+                policy.preset,
+                PermissionPreset::ReadOnly
+                    | PermissionPreset::Ask
+                    | PermissionPreset::WorkspaceWrite
+            )
+        {
+            return Ok(decision);
+        }
+        if !self.reads_only(call, risk, cancel).await? {
+            return Ok(decision);
+        }
+        if self.state.get().version != dispatched.version {
+            return Box::pin(self.decide(call, risk, cancel)).await;
+        }
+        Ok(Decision::Allow)
+    }
+
+    /// Whether `call` is an `exec` command that only reads inside the workspace
+    /// ([read_only_command], ADR 024), read as a POSIX shell reads it. Without
+    /// HostPlatform, a POSIX exec shell or an absolute workspace it is not. The
+    /// rule reads the file system, so it runs off the async executor.
+    async fn reads_only(
+        &self,
+        call: &ApprovalCallData,
+        risk: Option<&str>,
+        cancel: &CancellationToken,
+    ) -> Result<bool, HostError> {
+        if call.name != "exec" || !self.cwd.is_absolute() {
+            return Ok(false);
+        }
+        let Some(platform) = self.ctx.get_at(&self.platform) else {
+            return Ok(false);
+        };
+        let shell = tokio::select! {
+            shell = platform.exec_shell() => shell,
+            _ = cancel.cancelled() => return Err(HostError::Cancelled(CANCELLED.into())),
+        };
+        if !matches!(
+            shell,
+            ShellStatus::Available(shell) if shell.edition.kind() == ShellKind::Posix
+        ) {
+            return Ok(false);
+        }
+        let (call, risk, workspace, home) = (
+            call.clone(),
+            risk.map(str::to_owned),
+            self.cwd.clone(),
+            platform.home.clone(),
+        );
+        let read_only = tokio::task::spawn_blocking(move || {
+            read_only_command::admits(&call, risk.as_deref(), &workspace, Some(&home))
+        });
+        let admitted = tokio::select! {
+            result = read_only => result.unwrap_or(false),
+            _ = cancel.cancelled() => return Err(HostError::Cancelled(CANCELLED.into())),
+        };
+        Ok(admitted)
     }
 
     /// Resolves the call's file target before admission, like the tool owner

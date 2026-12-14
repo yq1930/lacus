@@ -26,7 +26,7 @@ An interrupt, a close or a reload cancels the wait as for `ask_user` ([Questions
 
 **`session.plan.set {sessionId, branchId?, active}`** (mutating, `branchId` defaults to `main`) turns plan mode on or off and replies `{active, changed}`; `changed` is false when the branch already was in that mode. **`session.plan.respond {sessionId, branchId, requestId, callId, approved, feedback?}`** decides a waiting `exit_plan_mode` call, named as `session.question.respond` names an `ask_user` call; `feedback` goes only with `approved: false`, and a call that is not waiting fails `plan_not_pending`.
 
-**Plan mode on.** The branch's permission preset becomes `read-only` and its plan block records the preset it replaced. **Plan mode off** (approval or the user): that preset comes back only while the branch is still `read-only`, so a preset the user chose meanwhile stays, and the plan block says plan mode is off. A permission conflict fails the method with `permission_conflict` and changes nothing.
+**Plan mode on.** The branch's permission preset becomes `read-only` and its plan block records the preset it replaced. Commands that only read inside the workspace still run ([ADR 024](../../adr/024-read-only-commands.md)). **Plan mode off** (approval or the user): that preset comes back only while the branch is still `read-only`, so a preset the user chose meanwhile stays, and the plan block says plan mode is off. A permission conflict fails the method with `permission_conflict` and changes nothing.
 
 ## 3. Events and state
 

@@ -6,7 +6,6 @@
 //! the review gives no answer, for a call no model made, or once blocks pile
 //! up. While a branch is in auto mode its model is told so, and to ask rarely.
 
-mod read_only;
 mod rules;
 
 use lacus_agent_capabilities::{
@@ -14,6 +13,7 @@ use lacus_agent_capabilities::{
     host_platform::{HostPlatform, ShellKind, ShellStatus},
     methods::{Interruption, MethodDecl, RpcError, SessionMethods, reply},
     permission::{AskReview, AskReviewRequest, Permission, PermissionState, ReviewAsk},
+    read_only_command,
     session_broadcast::{self, SessionNotice},
     timeline_tree::TreeCommands,
 };
@@ -436,7 +436,12 @@ impl ReviewAsk for Reviewer {
                 let reserved = rules::reserved(&call, risk.as_deref(), &workspace, home.as_deref());
                 let read_only = reserved.is_none()
                     && posix
-                    && read_only::admits(&call, risk.as_deref(), &workspace, home.as_deref());
+                    && read_only_command::admits(
+                        &call,
+                        risk.as_deref(),
+                        &workspace,
+                        home.as_deref(),
+                    );
                 (reserved, read_only)
             })
             .await

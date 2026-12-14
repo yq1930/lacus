@@ -838,8 +838,8 @@ run 就是 `mcp.test`：它执行或联系已存条目一次，不写入领域�
 ```text
 ╭─ Permissions ─────────────────────────────────────────────────╮
 │ >                                                             │
-│   Read only            reads only; writes and commands are    │
-│                        refused                                │
+│   Read only            reads only; refuses writes and         │
+│                        commands that are not read-only        │
 │   Workspace write      writes inside the workspace; asks      │
 │                        outside it                             │
 │   Full access          no path limits; tools run without      │
@@ -1304,7 +1304,7 @@ Permission 拥有由 `session.create {permissionPolicy}` 初始化、经带版�
 
 ```text
 /permissions
-  > Read only        reads only; writes and commands are refused
+  > Read only        reads only; refuses writes and commands that are not read-only
     Workspace write  writes inside the workspace; asks outside it
     Full access      no path limits; tools run without asking
     Command rules    >
@@ -1436,7 +1436,7 @@ Command rules 行打开[命令规则领域](#命令规则领域)的管理面板�
 
 ```text
 Permissions (main branch)
-> Read only        reads only; writes and commands are refused
+> Read only        reads only; refuses writes and commands that are not read-only
   Workspace write  writes inside the workspace; asks outside it
   Full access      no path limits; tools run without asking
   Command rules                             >

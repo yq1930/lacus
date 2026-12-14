@@ -868,7 +868,7 @@ const en = {
   "composer.mode.full-access": "Full access",
   "composer.mode.plan": "Plan",
   "composer.mode.read-only": "Read only",
-  "composer.mode.description.workspace-write": "Edits workspace files directly; asks before commands and other actions",
+  "composer.mode.description.workspace-write": "Edits workspace files and runs read-only commands directly; asks before other commands and actions",
   "composer.mode.description.auto": "A review model runs low-risk actions and blocks the rest; rarely asks",
   "composer.mode.description.full-access": "Runs everything without asking, except explicit denies",
   "composer.mode.description.plan": "Investigates and proposes a plan; resumes the previous mode once approved",

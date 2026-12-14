@@ -870,7 +870,7 @@ const zhCN: Messages = {
   "composer.mode.full-access": "完全访问",
   "composer.mode.plan": "规划",
   "composer.mode.read-only": "只读",
-  "composer.mode.description.workspace-write": "直接修改工作区内的文件，运行命令等操作先询问",
+  "composer.mode.description.workspace-write": "直接修改工作区内的文件，只读命令直接运行，其他命令等操作先询问",
   "composer.mode.description.auto": "审批模型判断后，低风险操作直接执行，其余拦下，很少询问",
   "composer.mode.description.full-access": "所有操作直接执行，明确禁止的除外",
   "composer.mode.description.plan": "只调查并提交计划，批准后恢复原模式执行",

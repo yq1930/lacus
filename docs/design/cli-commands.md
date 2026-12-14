@@ -1244,8 +1244,8 @@ this area's panel, and Esc there returns to the Permissions panel.
 ```text
 ╭─ Permissions ─────────────────────────────────────────────────╮
 │ >                                                             │
-│   Read only            reads only; writes and commands are    │
-│                        refused                                │
+│   Read only            reads only; refuses writes and         │
+│                        commands that are not read-only        │
 │   Workspace write      writes inside the workspace; asks      │
 │                        outside it                             │
 │   Full access          no path limits; tools run without      │
@@ -1852,7 +1852,7 @@ remain `session.grants.add/remove` ([ADR 012](../adr/012-session-grants.md)).
 
 ```text
 /permissions
-  > Read only        reads only; writes and commands are refused
+  > Read only        reads only; refuses writes and commands that are not read-only
     Workspace write  writes inside the workspace; asks outside it
     Full access      no path limits; tools run without asking
     Command rules    >
@@ -2069,7 +2069,7 @@ long the opening read takes; the compact grammar belongs to the line prompt.
 
 ```text
 Permissions (main branch)
-> Read only        reads only; writes and commands are refused
+> Read only        reads only; refuses writes and commands that are not read-only
   Workspace write  writes inside the workspace; asks outside it
   Full access      no path limits; tools run without asking
   Command rules                             >

@@ -1,13 +1,15 @@
-//! The commands the auto preset runs without a review
-//! ([AutoReview §3.3](../../../docs/design/plugins/AutoReview.md)): an `exec`
-//! script of plain commands from a fixed list that only read inside the
-//! workspace. Whatever this check does not recognize is left to the review.
-use crate::rules::{canonical, names_parent, normalize, physical};
+//! The rule for a command that only reads inside the workspace ([ADR
+//! 024](../../../docs/adr/024-read-only-commands.md)): an `exec` script of plain
+//! commands from a fixed list that only read there. Permission applies it under
+//! the `read-only`, `ask` and `workspace-write` presets, which run such a call
+//! without asking. Under `auto`, AutoReview applies it after its reserved check
+//! ([AutoReview §3.3](../../../docs/design/plugins/AutoReview.md#33-read-only-commands)).
+//! Whatever this check does not recognize is not admitted.
 use lacus_agent_types::ApprovalCallData;
 use serde_json::Value;
 use std::{
     iter::Peekable,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     str::Chars,
 };
 
@@ -91,7 +93,7 @@ const TAG_FILTERS: [&str; 7] = [
 /// Whether `call` is an `exec` command that only reads inside `workspace`. It
 /// reads the file system to settle symbolic links, so it runs off the async
 /// executor.
-pub(crate) fn admits(
+pub fn admits(
     call: &ApprovalCallData,
     risk: Option<&str>,
     workspace: &Path,
@@ -696,4 +698,144 @@ fn prints_lines(script: &str) -> bool {
             None => line(range.trim()),
         }
     })
+}
+
+/// Links followed for one path before the rest counts as written, as the
+/// kernel stops at a loop.
+const MAX_LINKS: usize = 40;
+
+/// Whether the last component `pattern` of a word may name `..` when the
+/// shell expands it: bash before 5.2 and dash match `.*` and `.?` to it. A
+/// leading dot is matched only by a dot.
+pub fn names_parent(pattern: &str) -> bool {
+    pattern.starts_with('.') && pattern.contains(['*', '?', '[']) && glob_matches(pattern, "..")
+}
+
+/// Whether the shell pattern `pattern` matches `name`: `*`, `?` and bracket
+/// expressions, as filename expansion reads them.
+fn glob_matches(pattern: &str, name: &str) -> bool {
+    fn bracket(pattern: &[char], c: char) -> Option<(bool, usize)> {
+        let mut index = 1;
+        let negated = matches!(pattern.get(index), Some('!' | '^'));
+        if negated {
+            index += 1;
+        }
+        let mut matched = false;
+        let mut first = true;
+        while let Some(&start) = pattern.get(index) {
+            if start == ']' && !first {
+                return Some((matched != negated, index + 1));
+            }
+            first = false;
+            if pattern.get(index + 1) == Some(&'-')
+                && pattern.get(index + 2).is_some_and(|end| *end != ']')
+            {
+                let end = pattern[index + 2];
+                matched |= start <= c && c <= end;
+                index += 3;
+            } else {
+                matched |= start == c;
+                index += 1;
+            }
+        }
+        None
+    }
+    fn matches(pattern: &[char], name: &[char]) -> bool {
+        match pattern.first() {
+            None => name.is_empty(),
+            Some('*') => (0..=name.len()).any(|skip| matches(&pattern[1..], &name[skip..])),
+            Some('?') => !name.is_empty() && matches(&pattern[1..], &name[1..]),
+            Some('[') => match (
+                name.first(),
+                bracket(pattern, name.first().copied().unwrap_or('\0')),
+            ) {
+                (Some(_), Some((true, used))) => matches(&pattern[used..], &name[1..]),
+                (_, Some((false, _))) | (None, Some(_)) => false,
+                (_, None) => name.first() == Some(&'[') && matches(&pattern[1..], &name[1..]),
+            },
+            Some(c) => name.first() == Some(c) && matches(&pattern[1..], &name[1..]),
+        }
+    }
+    // A run of `*` matches as one does, so the recursion stays as deep as
+    // `name` is long however many a word holds.
+    let mut chars: Vec<char> = Vec::new();
+    for c in pattern.chars() {
+        if c != '*' || chars.last() != Some(&'*') {
+            chars.push(c);
+        }
+    }
+    let name: Vec<char> = name.chars().collect();
+    matches(&chars, &name)
+}
+
+/// `path` with the symbolic links of its longest existing prefix settled.
+pub fn canonical(path: PathBuf) -> PathBuf {
+    let mut existing = path.as_path();
+    let mut rest = Vec::new();
+    loop {
+        if let Ok(mut real) = std::fs::canonicalize(existing) {
+            real.extend(rest.iter().rev());
+            return real;
+        }
+        match (existing.parent(), existing.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name.to_owned());
+                existing = parent;
+            }
+            _ => return path,
+        }
+    }
+}
+
+pub fn normalize(path: &Path) -> PathBuf {
+    let mut normal = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::ParentDir => {
+                normal.pop();
+            }
+            Component::CurDir => {}
+            other => normal.push(other.as_os_str()),
+        }
+    }
+    normal
+}
+
+/// `path` as the kernel resolves it: a symbolic link is settled where it
+/// stands, so a `..` after it leaves the link's target, not the link; a link
+/// whose target does not exist yet leads there, as a write through it would.
+/// A part that does not exist is kept as written.
+pub fn physical(path: &Path) -> PathBuf {
+    let mut links = MAX_LINKS;
+    settle(path, &mut links)
+}
+
+/// `path` settled with at most `links` more links followed, shared by every
+/// part of it: a link that leads back through itself would otherwise be
+/// followed again from each part.
+fn settle(path: &Path, links: &mut usize) -> PathBuf {
+    let mut real = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::ParentDir => {
+                real.pop();
+            }
+            Component::CurDir => {}
+            Component::Normal(name) => {
+                let next = real.join(name);
+                real = match std::fs::canonicalize(&next) {
+                    Ok(resolved) => resolved,
+                    Err(_) => match std::fs::read_link(&next) {
+                        Ok(target) if *links > 0 => {
+                            *links -= 1;
+                            settle(&real.join(target), links)
+                        }
+                        _ => next,
+                    },
+                };
+            }
+            other => real.push(other.as_os_str()),
+        }
+    }
+    real
 }
