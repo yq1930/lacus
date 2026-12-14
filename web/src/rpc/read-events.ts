@@ -95,12 +95,14 @@ function toolResult(value: unknown, at: string): ToolResult {
       const description = optStr(file, "description", where)
       return { path: str(file, "path", where), ...(description === undefined ? {} : { description }) }
     })
+  // `terminal_run`'s terminal; read loosely like the answers.
+  const terminal = typeof structured?.terminalId === "string" && typeof structured.title === "string" ? { id: structured.terminalId, title: structured.title } : undefined
   const effects = source.effects === undefined || source.effects === null ? [] : arr(source.effects, `${at}.effects`)
   const filesWritten = effects.flatMap((item, index) => {
     const effect = obj(item, `${at}.effects[${index}]`)
     return effect.kind === "fileWritten" ? [str(effect, "path", `${at}.effects[${index}]`)] : []
   })
-  return { text, ...(images.length === 0 ? {} : { images }), isError: source.isError === true, ...(diff === undefined ? {} : { diff }), ...(approved === undefined ? {} : { approved }), ...(filesWritten.length === 0 ? {} : { filesWritten }), ...(deliveredFiles === undefined ? {} : { deliveredFiles }), ...(answers === undefined ? {} : { answers, declined }) }
+  return { text, ...(images.length === 0 ? {} : { images }), isError: source.isError === true, ...(diff === undefined ? {} : { diff }), ...(approved === undefined ? {} : { approved }), ...(filesWritten.length === 0 ? {} : { filesWritten }), ...(deliveredFiles === undefined ? {} : { deliveredFiles }), ...(answers === undefined ? {} : { answers, declined }), ...(terminal === undefined ? {} : { terminal }) }
 }
 
 function rawBlocks(blocks: unknown, at: string): RawBlock[] {

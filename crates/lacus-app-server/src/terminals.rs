@@ -3,8 +3,10 @@
 //! shell starts ([web workspace §4.4](../../../docs/design/web-workspace.md#44-terminals)).
 //! The process owns them, so they outlive page reloads and a Session's idle
 //! unload; unloading the plugin ends every one. Each Session's `terminal`
-//! tool reads the Session's own ([`tool`]), and its `show_pane` tool names
-//! one to show by [`TerminalNames`].
+//! tool reads the Session's own ([`tool`]), its `terminal_run` tool starts a
+//! command in a new one and stops or closes them ([`run`]), and its
+//! `show_pane` tool names one to show by [`TerminalNames`].
+mod run;
 mod text;
 mod tool;
 
@@ -296,6 +298,16 @@ impl Terminals {
     }
 
     async fn open(&self, platform: &HostPlatform, request: OpenRequest) -> Result<Value, RpcError> {
+        let (id, terminal) = self.start(platform, request).await?;
+        reply(json!({"terminalId": id, "cwd": terminal.cwd, "title": terminal.title}))
+    }
+
+    /// Opens a terminal as `terminal.open` asks, with its id.
+    async fn start(
+        &self,
+        platform: &HostPlatform,
+        request: OpenRequest,
+    ) -> Result<(String, Arc<Terminal>), RpcError> {
         if request.owner.is_empty() {
             return Err(RpcError::invalid("owner must not be empty"));
         }
@@ -383,7 +395,7 @@ impl Terminals {
             .lock()
             .unwrap()
             .insert(id.clone(), terminal.clone());
-        reply(json!({"terminalId": id, "cwd": terminal.cwd, "title": terminal.title}))
+        Ok((id, terminal))
     }
 
     /// The terminals `owner` opened, with their ids, in opening order.
@@ -660,11 +672,12 @@ impl DynPlugin for TerminalsPlugin {
                 self.names.clone(),
                 Arc::new(TerminalNames(terminals.clone())),
             )?;
-            let read = terminals.clone();
+            let (session, session_platform) = (terminals.clone(), platform.clone());
             PartRegistry::register(&parts, ctx, PartScope::Session, tool::PART, move |mount| {
                 Ok(Some(Box::new(tool::TerminalSessionPlugin::new(
                     mount.names,
-                    read.clone(),
+                    session.clone(),
+                    session_platform.clone(),
                 )?)))
             })?;
             methods.register(

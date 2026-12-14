@@ -1,15 +1,17 @@
 //! The `terminal` tool: the model reads the terminals beside its Session, the
-//! operator's shells and the dev servers its preview started
+//! operator's shells, the dev servers its preview started and the commands the
+//! model started with `terminal_run` ([`super::run`])
 //! ([web workspace §4.4](../../../../docs/design/web-workspace.md#44-terminals)).
-//! It only reads; typing into a terminal stays with the operator.
+//! It only reads; the Session part registers `terminal_run` beside it.
 
-use super::{Terminal, Terminals, complete, text};
+use super::{Terminal, Terminals, complete, run, text};
 use crate::secret_mask::hide_secrets;
 use lacus_agent_capabilities::{
     host::{HostFuture, ToolExecutionContext},
+    host_platform::HostPlatform,
     tool_registry::{ToolContribution, ToolHandler, ToolRegistry},
 };
-use lacus_agent_runtime::{Names, SessionIdentity};
+use lacus_agent_runtime::{CollaborationRole, Names, SessionConfig, SessionIdentity};
 use lacus_agent_types::{JsonObject, ToolCall, ToolDefinition, ToolResult, ToolSource};
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
@@ -35,7 +37,10 @@ const QUIET: Duration = Duration::from_millis(500);
 /// The bytes of output a read returns at most; the last ones are kept.
 const TEXT_LIMIT: usize = 40_000;
 
-const DESCRIPTION: &str = "Read the terminals the user has open beside this Session in the Lacus workspace (its Terminal tab), including dev servers the preview started. list names them; read returns one's recent output as plain text, as the terminal shows it. Use it when the user refers to something in a terminal, such as an error they just saw or whether a command they ran passed, or to see what a dev server printed. waitMs first waits for new output, such as a test run or a dev server reacting to an edit. It cannot type into a terminal; run commands with exec. To point the user at a terminal, link it as [its title](#terminal/ID).";
+const DESCRIPTION: &str = "Read the terminals the user has open beside this Session in the Lacus workspace (its Terminal tab), including dev servers the preview started. list names them; read returns one's recent output as plain text, as the terminal shows it. Use it when the user refers to something in a terminal, such as an error they just saw or whether a command they ran passed, or to see what a dev server printed. waitMs first waits for new output, such as a test run or a dev server reacting to an edit. To point the user at a terminal, link it as [its title](#terminal/ID).";
+/// How the description ends for a Session with `terminal_run` and for one without.
+const RUN_HINT: &str = " It only reads: run a command whose output you need with exec, and start one the user should see and keep, such as a dev server, with terminal_run.";
+const EXEC_HINT: &str = " It cannot type into a terminal; run commands with exec.";
 
 fn schema() -> Value {
     json!({
@@ -68,19 +73,28 @@ fn schema() -> Value {
     })
 }
 
-/// The Session's `terminal` tool over the process's terminals.
+/// The Session's `terminal` tool over the process's terminals, and its
+/// `terminal_run` tool but in a member's Session, whose terminals no one sees.
 pub(super) struct TerminalSessionPlugin {
     identity: Key<SessionIdentity>,
+    config: Key<SessionConfig>,
     tools: Key<ToolRegistry>,
     terminals: Arc<Terminals>,
+    platform: Arc<HostPlatform>,
 }
 
 impl TerminalSessionPlugin {
-    pub(super) fn new(names: &Names<'_>, terminals: Arc<Terminals>) -> rutis::Result<Self> {
+    pub(super) fn new(
+        names: &Names<'_>,
+        terminals: Arc<Terminals>,
+        platform: Arc<HostPlatform>,
+    ) -> rutis::Result<Self> {
         Ok(Self {
             identity: names.key()?,
+            config: names.key()?,
             tools: names.key()?,
             terminals,
+            platform,
         })
     }
 }
@@ -91,19 +105,28 @@ impl DynPlugin for TerminalSessionPlugin {
     }
 
     fn injects(&self) -> Vec<TypeKey> {
-        vec![self.identity.erase(), self.tools.erase()]
+        vec![
+            self.identity.erase(),
+            self.config.erase(),
+            self.tools.erase(),
+        ]
     }
 
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let identity = ctx.require_at(&self.identity)?;
+            let config = ctx.require_at(&self.config)?;
             let tools = ctx.require_at(&self.tools)?;
+            let runs = config.collaboration_role != CollaborationRole::Member;
             tools.register(
                 ctx,
                 ToolContribution {
                     definition: ToolDefinition {
                         name: NAME.into(),
-                        description: DESCRIPTION.into(),
+                        description: format!(
+                            "{DESCRIPTION}{}",
+                            if runs { RUN_HINT } else { EXEC_HINT }
+                        ),
                         input_schema: serde_json::from_value(schema()).expect("valid tool schema"),
                         source: ToolSource::Extension,
                         risk: Some("read_filesystem".into()),
@@ -116,6 +139,17 @@ impl DynPlugin for TerminalSessionPlugin {
                     }),
                 },
             )?;
+            if runs {
+                tools.register(
+                    ctx,
+                    run::contribution(
+                        identity.session_id.clone(),
+                        config.cwd.clone(),
+                        self.terminals.clone(),
+                        self.platform.clone(),
+                    ),
+                )?;
+            }
             Ok(Effect::Done)
         })
     }
@@ -211,7 +245,7 @@ impl TerminalTool {
         let waited = if wait.is_zero() {
             None
         } else {
-            Some(wait_for_output(&chosen.1, wait, cancel).await?)
+            Some(wait_for_output(&chosen.1, wait, QUIET, cancel).await?)
         };
         Ok(ToolResult::text(read(&owned, chosen, lines, waited)))
     }
@@ -254,7 +288,7 @@ pub(super) fn pick<'a>(owned: &'a [Owned], name: Option<&str>) -> Result<&'a Own
 }
 
 /// Whether a terminal still runs, as a read and a list say it.
-fn status(terminal: &Terminal) -> String {
+pub(super) fn status(terminal: &Terminal) -> String {
     match terminal.output.lock().unwrap().exit {
         None => "running".into(),
         Some(Some(code)) => format!("exited with code {code}"),
@@ -264,7 +298,7 @@ fn status(terminal: &Terminal) -> String {
 
 /// `title (id …), command `…`, in cwd`, with secrets hidden as in the output:
 /// a command line can hold a token.
-fn describe(id: &str, terminal: &Terminal) -> String {
+pub(super) fn describe(id: &str, terminal: &Terminal) -> String {
     let mut described = format!("{} (id {id})", hide_secrets(&terminal.title));
     if let Some(command) = &terminal.command {
         let words: Vec<_> = command.iter().map(|word| shell_word(word)).collect();
@@ -319,11 +353,12 @@ fn list(owned: &[Owned]) -> String {
     listed
 }
 
-/// Waits up to `wait` for output after now, then until the terminal pauses;
-/// whether new output came.
-async fn wait_for_output(
+/// Waits up to `wait` for output after now, then until the terminal has
+/// printed nothing for `quiet`; whether new output came.
+pub(super) async fn wait_for_output(
     terminal: &Terminal,
     wait: Duration,
+    quiet: Duration,
     cancel: &CancellationToken,
 ) -> Result<bool, String> {
     let deadline = Instant::now() + wait.min(Duration::from_millis(MAX_WAIT_MS));
@@ -342,7 +377,7 @@ async fn wait_for_output(
         }
         let now = Instant::now();
         let wake = match last_output {
-            Some(at) => (at + QUIET).min(deadline),
+            Some(at) => (at + quiet).min(deadline),
             None => deadline,
         };
         if exited || now >= wake {
@@ -360,7 +395,12 @@ async fn wait_for_output(
     }
 }
 
-fn read(owned: &[Owned], (id, terminal): &Owned, lines: usize, waited: Option<bool>) -> String {
+pub(super) fn read(
+    owned: &[Owned],
+    (id, terminal): &Owned,
+    lines: usize,
+    waited: Option<bool>,
+) -> String {
     let (bytes, sizes, dropped) = {
         let output = terminal.output.lock().unwrap();
         let end = if output.ended {

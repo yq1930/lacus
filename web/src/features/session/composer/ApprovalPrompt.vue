@@ -4,7 +4,9 @@ import { useI18n } from "vue-i18n"
 import { Users } from "lucide-vue-next"
 import type { ApprovalDecision, ApprovalRequest, MemberApprovalDescriptor } from "../../../rpc/protocol"
 import { RpcError } from "../../../rpc/client"
+import { getActivePinia } from "pinia"
 import { useChatStore } from "../../../stores/chat"
+import type { TerminalSummary } from "../../../rpc/terminal"
 import { alwaysCommand, fileGrant } from "../../../approvals"
 import { approvalKeyDecision } from "../../panes/lines/line-state"
 import { memberTask } from "../../panes/members/member-state"
@@ -92,11 +94,24 @@ function text(key: string): string | undefined {
 const name = computed(() => action.value.name.trim().toLowerCase())
 /** The app a computer use call would control. */
 const computerApp = computed(() => name.value === "computer" ? text("app") : undefined)
+/**
+ * The terminal a `terminal_run` call would stop or close: its title and folder where the Terminal
+ * tab lists it by the id the call names. The list is read from the terminals store's state, so the
+ * card does not bring in the store and the connection behind it.
+ */
+const terminalTarget = computed(() => {
+  const named = name.value === "terminal_run" && input.value.action !== "run" ? text("terminal") : undefined
+  if (named === undefined) return undefined
+  const state = getActivePinia()?.state.value.terminals as { bySession?: Record<string, TerminalSummary[]> } | undefined
+  const listed = state?.bySession?.[props.sessionId]?.find((terminal) => terminal.terminalId === named || terminal.title === named)
+  return listed === undefined ? { title: named } : { title: listed.title, cwd: listed.cwd }
+})
 const edit = computed(() => name.value === "edit" ? diffLines(input.value, undefined) : [])
 const content = computed(() => name.value === "write" ? text("content") : undefined)
-/** Input fields other than the ones a panel already shows. */
+/** Input fields other than the ones a panel already shows; a `terminal_run` call's action is its title's, and its wait no one decides on. */
 const extra = computed(() => Object.entries(input.value)
   .filter(([key]) => !["command", "cwd", "path", "pattern", "oldText", "newText", "content", "query", "url"].includes(key))
+  .filter(([key]) => name.value !== "terminal_run" || !["action", "waitMs"].includes(key))
   .map(([key, value]) => ({ key, value: typeof value === "string" ? value : JSON.stringify(value) })))
 
 type Choice = ApprovalDecision | "always" | "session"
@@ -227,6 +242,10 @@ watch(() => props.keyboard, () => props.keyboard === false ? detach() : attach()
         <div v-if="text('url')">url: {{ text("url") }}</div>
         <div v-if="text('path')" class="approval-muted">path: {{ text("path") }}</div>
       </div>
+    </div>
+    <div v-else-if="terminalTarget" class="approval-panel">
+      <div class="approval-panel-header">{{ terminalTarget.title }}</div>
+      <div v-if="terminalTarget.cwd" class="approval-panel-body approval-muted">cwd: {{ terminalTarget.cwd }}</div>
     </div>
     <div v-else class="approval-panel">
       <div class="approval-panel-header is-mono">{{ action.name }}</div>

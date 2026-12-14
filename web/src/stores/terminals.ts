@@ -24,16 +24,25 @@ export const useTerminalsStore = defineStore("terminals", () => {
   function load(sessionId: string): Promise<void> {
     let pending = loads.get(sessionId)
     if (pending === undefined) {
-      pending = connection.client.call("terminal.list", { owner: sessionId }, readTerminals).then((terminals) => {
+      // A list a later one replaced, or a restart dropped, changes nothing.
+      const current: Promise<void> = connection.client.call("terminal.list", { owner: sessionId }, readTerminals).then((terminals) => {
+        if (loads.get(sessionId) !== current) return
         bySession.value = { ...bySession.value, [sessionId]: terminals }
         if (!terminals.some((terminal) => terminal.terminalId === active.value[sessionId])) activate(sessionId, terminals.at(-1)?.terminalId)
       }, (cause: unknown) => {
-        loads.delete(sessionId)
+        if (loads.get(sessionId) === current) loads.delete(sessionId)
         throw cause
       })
+      pending = current
       loads.set(sessionId, pending)
     }
     return pending
+  }
+
+  /** Lists a Session's terminals again, as the server has them now: the model started one with `terminal_run`. */
+  function reload(sessionId: string): Promise<void> {
+    loads.delete(sessionId)
+    return load(sessionId)
   }
 
   async function open(sessionId: string, cwd: string): Promise<void> {
@@ -68,5 +77,5 @@ export const useTerminalsStore = defineStore("terminals", () => {
     forget(sessionId, terminalId)
   }
 
-  return { bySession, active, available, load, open, activate, markExited, forget, close }
+  return { bySession, active, available, load, reload, open, activate, markExited, forget, close }
 })

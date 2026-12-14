@@ -157,8 +157,15 @@ const PUBLISH_INTERVAL_MS = 16
 const SHOW_PANE_TOOL = "show_pane"
 /** The tool whose `open` calls show the model's browser in the preview (web workspace §4.23). */
 const BROWSER_TOOL = "browser"
+/** The tool that starts commands in the Session's terminals, and stops and closes them (web workspace §4.4). */
+const TERMINAL_RUN_TOOL = "terminal_run"
 
-/** Opens the pane a `show_pane` call asked for, given the call's input, or the model's browser for `{ pane: "browser" }`. */
+/**
+ * Opens the pane a `show_pane` call asked for, given the call's input, or the
+ * model's browser for `{ pane: "browser" }`. A terminal `terminal_run` started
+ * comes as `{ pane: "terminal", terminal, started: true }`, and one it closed as
+ * `{ closed: "terminal", terminal }`, which leaves the Terminal tab's list.
+ */
 export type PaneOpener = (sessionId: string, input: Record<string, unknown>) => void
 
 function stream(): BranchStream {
@@ -453,9 +460,10 @@ export const useChatStore = defineStore("chat", () => {
   }
 
   /**
-   * The inputs of the `show_pane` calls an event completes without an error, and
-   * `{ pane: "browser" }` for a `browser` call that opened a page, read before
-   * it applies, while the calls still wait for their results.
+   * The inputs of the `show_pane` calls an event completes without an error,
+   * `{ pane: "browser" }` for a `browser` call that opened a page, and the
+   * terminal a `terminal_run` call started or closed, read before it applies,
+   * while the calls still wait for their results.
    */
   function shownPanes(stream: BranchStream, event: SessionEvent): Record<string, unknown>[] {
     const content = event.content
@@ -464,6 +472,11 @@ export const useChatStore = defineStore("chat", () => {
     return results.flatMap(({ callId, result }) => {
       const call = result.isError ? undefined : stream.projection.pendingTool(callId)
       if (call?.name === SHOW_PANE_TOOL) return [call.input]
+      if (call?.name === TERMINAL_RUN_TOOL && result.terminal !== undefined) {
+        if (call.input.action === "run") return [{ pane: "terminal", terminal: result.terminal.id, started: true }]
+        if (call.input.action === "close") return [{ closed: "terminal", terminal: result.terminal.id }]
+        return []
+      }
       return call?.name === BROWSER_TOOL && call.input.action === "open" ? [{ pane: "browser" }] : []
     })
   }

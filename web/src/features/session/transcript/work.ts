@@ -84,7 +84,7 @@ export function groupRows(rows: readonly TimelineRow[], view: TranscriptView = "
         continue
       }
       const category = toolCategory(row.name, row.input)
-      const primary = toolPrimary(category, row.input)
+      const primary = toolPrimary(category, row.input, row.result)
       work.push({
         id: row.key,
         kind: "tool",
@@ -196,24 +196,30 @@ function toolCategory(name: string, input: Record<string, unknown>): ToolCategor
     case "file": return labelKey === "tool.read" ? "read" : "edit"
     case "web": return labelKey === "tool.webSearch" ? "web_search" : "web_fetch"
     case "question": return "question"
-    case "generic": return labelKey === "tool.terminalRead" || labelKey === "tool.terminalList" ? "terminal"
+    case "generic": return TERMINAL_LABELS.includes(labelKey) ? "terminal"
       : isSessionsLabel(labelKey) ? "history"
         : isPaneLabel(labelKey) ? "pane"
           : labelKey === "tool.loopWake" || labelKey === "tool.loopStop" ? "loop" : "unknown"
   }
 }
 
-function toolPrimary(category: ToolCategory, input: Record<string, unknown>): string | undefined {
+/** The labels of the calls that read, stop or close the Session's terminals. */
+const TERMINAL_LABELS: readonly string[] = ["tool.terminalRead", "tool.terminalList", "tool.terminalStop", "tool.terminalClose"]
+
+function toolPrimary(category: ToolCategory, input: Record<string, unknown>, result?: ToolResult): string | undefined {
   const paths = readPaths(input)
   if (category === "read" && paths.length > 0) return clip(paths.map(fileName).join(", "))
   if (category === "question") {
     const first = Array.isArray(input.questions) ? input.questions[0] as Record<string, unknown> | undefined : undefined
     return typeof first?.question === "string" && first.question.trim() !== "" ? clip(first.question.trim()) : undefined
   }
-  // A terminal named by its title reads as that title; an id says nothing to the reader.
+  // A terminal named by its title reads as that title; an id says nothing to the reader, so a
+  // terminal `terminal_run` stopped or closed by its id reads as the title its result gives.
   if (category === "terminal" || (category === "pane" && input.pane === "terminal")) {
     const named = typeof input.terminal === "string" ? input.terminal.trim() : ""
-    return named === "" || TERMINAL_ID.test(named) ? undefined : clip(named)
+    if (named !== "" && !TERMINAL_ID.test(named)) return clip(named)
+    const title = result?.terminal?.title.trim() ?? ""
+    return title === "" ? undefined : clip(title)
   }
   // A loop's pacing reads as the reason the model gave, else the wait it chose.
   if (category === "loop") {

@@ -3339,6 +3339,18 @@
       ]
     },
     {
+      "id": "lacus_app_server::terminals::run",
+      "crate": "lacus_app_server",
+      "parent": "lacus_app_server::terminals",
+      "file": "crates/lacus-app-server/src/terminals/run.rs",
+      "unexpandedMacros": [
+        "format",
+        "json",
+        "unreachable",
+        "vec"
+      ]
+    },
+    {
       "id": "lacus_app_server::terminals::text",
       "crate": "lacus_app_server",
       "parent": "lacus_app_server::terminals",
@@ -29971,6 +29983,13 @@
     },
     {
       "from": "lacus_app_server::terminals",
+      "to": "lacus_app_server::terminals::run",
+      "references": [
+        "mod run"
+      ]
+    },
+    {
+      "from": "lacus_app_server::terminals",
       "to": "lacus_app_server::terminals::text",
       "references": [
         "mod text"
@@ -29985,6 +30004,94 @@
         "path tool::PART",
         "path tool::TerminalSessionPlugin::new",
         "path tool::pick"
+      ]
+    },
+    {
+      "from": "lacus_app_server::terminals::run",
+      "to": "lacus_agent_capabilities::host",
+      "references": [
+        "path HostFuture",
+        "path ToolExecutionContext",
+        "use lacus_agent_capabilities::host::HostFuture",
+        "use lacus_agent_capabilities::host::ToolExecutionContext"
+      ]
+    },
+    {
+      "from": "lacus_app_server::terminals::run",
+      "to": "lacus_agent_capabilities::host_platform",
+      "references": [
+        "path HostPlatform",
+        "path Os::Windows",
+        "use lacus_agent_capabilities::host_platform::HostPlatform",
+        "use lacus_agent_capabilities::host_platform::Os"
+      ]
+    },
+    {
+      "from": "lacus_app_server::terminals::run",
+      "to": "lacus_agent_capabilities::tool_registry",
+      "references": [
+        "path ToolContribution",
+        "path ToolHandler",
+        "use lacus_agent_capabilities::tool_registry::ToolContribution",
+        "use lacus_agent_capabilities::tool_registry::ToolHandler"
+      ]
+    },
+    {
+      "from": "lacus_app_server::terminals::run",
+      "to": "lacus_agent_types",
+      "references": [
+        "path JsonObject",
+        "use lacus_agent_types::JsonObject"
+      ]
+    },
+    {
+      "from": "lacus_app_server::terminals::run",
+      "to": "lacus_agent_types::tool",
+      "references": [
+        "path ToolCall",
+        "path ToolDefinition",
+        "path ToolResult",
+        "path ToolResult::error",
+        "path ToolResult::text",
+        "path ToolSource::Extension",
+        "use lacus_agent_types::ToolCall",
+        "use lacus_agent_types::ToolDefinition",
+        "use lacus_agent_types::ToolEffect",
+        "use lacus_agent_types::ToolResult",
+        "use lacus_agent_types::ToolSource"
+      ]
+    },
+    {
+      "from": "lacus_app_server::terminals::run",
+      "to": "lacus_app_server::secret_mask",
+      "references": [
+        "path hide_secrets",
+        "use crate::secret_mask::hide_secrets"
+      ]
+    },
+    {
+      "from": "lacus_app_server::terminals::run",
+      "to": "lacus_app_server::terminals",
+      "references": [
+        "path MAX_TITLE",
+        "path OpenRequest",
+        "path Terminal",
+        "path Terminals",
+        "use super::MAX_TITLE",
+        "use super::OpenRequest",
+        "use super::Terminal",
+        "use super::Terminals"
+      ]
+    },
+    {
+      "from": "lacus_app_server::terminals::run",
+      "to": "lacus_app_server::terminals::tool",
+      "references": [
+        "path tool::NONE_OPEN",
+        "path tool::describe",
+        "path tool::pick",
+        "path tool::wait_for_output",
+        "use super::tool"
       ]
     },
     {
@@ -30015,6 +30122,14 @@
     },
     {
       "from": "lacus_app_server::terminals::tool",
+      "to": "lacus_agent_capabilities::host_platform",
+      "references": [
+        "path HostPlatform",
+        "use lacus_agent_capabilities::host_platform::HostPlatform"
+      ]
+    },
+    {
+      "from": "lacus_app_server::terminals::tool",
       "to": "lacus_agent_capabilities::tool_registry",
       "references": [
         "path ToolContribution",
@@ -30029,7 +30144,11 @@
       "from": "lacus_app_server::terminals::tool",
       "to": "lacus_agent_runtime::config",
       "references": [
+        "path CollaborationRole::Member",
+        "path SessionConfig",
         "path SessionIdentity",
+        "use lacus_agent_runtime::CollaborationRole",
+        "use lacus_agent_runtime::SessionConfig",
         "use lacus_agent_runtime::SessionIdentity"
       ]
     },
@@ -30083,6 +30202,14 @@
         "use super::Terminal",
         "use super::Terminals",
         "use super::complete"
+      ]
+    },
+    {
+      "from": "lacus_app_server::terminals::tool",
+      "to": "lacus_app_server::terminals::run",
+      "references": [
+        "path run::contribution",
+        "use super::run"
       ]
     },
     {
@@ -42907,12 +43034,7 @@
       "to": "lacus_goal::budget",
       "references": [
         "path Budget",
-        "path budget::Decision::Continue",
-        "path budget::Decision::End",
-        "path budget::continuation_input",
         "path budget::decide",
-        "path budget::end_input",
-        "path budget::start_input",
         "use crate::budget",
         "use crate::budget::Budget"
       ]
@@ -44143,6 +44265,10 @@
     {
       "module": "lacus_app_server::storage::timeline",
       "path": "Value::Text"
+    },
+    {
+      "module": "lacus_app_server::terminals::run",
+      "path": "char::is_control"
     },
     {
       "module": "lacus_app_server::transport",

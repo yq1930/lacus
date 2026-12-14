@@ -126,6 +126,8 @@ export type ToolResult = {
   /** An `ask_user` call's answers, in question order (`structuredContent.answers`), and whether the user declined. */
   answers?: Array<{ selected: string[]; custom?: string }>
   declined?: boolean
+  /** The terminal a `terminal_run` call started, stopped or closed (`structuredContent.terminalId` and `.title`). */
+  terminal?: { id: string; title: string }
 }
 
 export type ExecStatus = "completed" | "failed" | "cancelled"

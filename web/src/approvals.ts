@@ -12,7 +12,8 @@ const COMMAND_SEPARATORS = /[;&|`()<>$\r\n]/
 
 /** The simple command an "always allow" answer may save, or `undefined`. */
 export function alwaysCommand(request: ApprovalRequest): string | undefined {
-  if (request.call.name !== "exec" && request.call.name !== "execute") return undefined
+  const name = request.call.name
+  if (name !== "exec" && name !== "execute" && !(name === "terminal_run" && request.call.input.action === "run")) return undefined
   const command = request.call.input.command
   if (typeof command !== "string" || COMMAND_SEPARATORS.test(command) || command.trim() === "") return undefined
   return command

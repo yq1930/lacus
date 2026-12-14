@@ -25,9 +25,11 @@ function lineNumber(input: Record<string, unknown>, key: string): number | undef
  * its calls complete in a Session this window has open, the way the user's own
  * links open them: a file in the file view at its lines, a terminal in the
  * Terminal tab, a page in the preview. A `browser` call that opens a page shows
- * the model's browser in the preview (§4.23). The keyboard stays where the user
- * left it: the model opening a pane is not the user moving to it, so a terminal
- * it shows never takes the keys the user is typing.
+ * the model's browser in the preview (§4.23), and a `terminal_run` call shows
+ * the terminal it started and drops the one it closed from the tab (§4.4). The
+ * keyboard stays where the user left it: the model opening a pane is not the
+ * user moving to it, so a terminal it shows never takes the keys the user is
+ * typing.
  */
 export function useToolPanes(): void {
   const { t } = useI18n()
@@ -38,7 +40,9 @@ export function useToolPanes(): void {
   const previews = usePreviewsStore()
   const toast = useToastStore()
 
-  async function showTerminal(sessionId: string, name: string | undefined): Promise<void> {
+  async function showTerminal(sessionId: string, name: string | undefined, started = false): Promise<void> {
+    // A terminal the model just started is listed first: a Terminal tab that shows no terminal opens a shell of its own.
+    if (started && terminals.available) await terminals.reload(sessionId).catch(() => undefined)
     panes.reveal(sessionId, "terminal")
     if (name === undefined || !terminals.available) return
     await terminals.load(sessionId)
@@ -52,6 +56,11 @@ export function useToolPanes(): void {
   }
 
   async function open(sessionId: string, input: Record<string, unknown>): Promise<void> {
+    if (input.closed === "terminal") {
+      const id = text(input, "terminal")
+      if (id !== undefined) terminals.forget(sessionId, id)
+      return
+    }
     switch (input.pane) {
       case "changes": {
         const path = text(input, "path")
@@ -68,7 +77,7 @@ export function useToolPanes(): void {
         return
       }
       case "terminal":
-        await showTerminal(sessionId, text(input, "terminal"))
+        await showTerminal(sessionId, text(input, "terminal"), input.started === true)
         return
       case "browser":
         previews.showBrowser(sessionId, true)

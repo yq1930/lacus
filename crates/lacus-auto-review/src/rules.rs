@@ -110,10 +110,13 @@ pub(crate) fn reserved(
                 .then_some(SECRETS)
         }
         Some("execute_process") => {
-            // A persistent shell keeps the directory its last command left.
+            // A persistent shell keeps the directory its last command left;
+            // `exec` and `terminal_run` start in the Session's directory.
             let dir = match input("cwd") {
                 Some(cwd) => paths.resolve(Some(&paths.workspace), cwd),
-                None if call.name == "exec" => Some(paths.workspace.clone()),
+                None if matches!(call.name.as_str(), "exec" | "terminal_run") => {
+                    Some(paths.workspace.clone())
+                }
                 None => None,
             };
             paths.script(input("command")?, dir, 0)
