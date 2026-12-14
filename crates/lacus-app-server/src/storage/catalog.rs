@@ -392,6 +392,73 @@ impl SessionStore {
             Ok(CatalogResult { sessions, next_cursor })
         }).await
     }
+
+    /// Every Session in the catalog with what the storage page shows of it:
+    /// where it runs, its title, when it last changed, whether it is archived
+    /// or Lacus's own, and the bytes of its timeline's events, content and
+    /// snapshots. A reading of the database, not a listing for clients.
+    pub(crate) async fn footprints(&self) -> Result<Vec<SessionFootprint>> {
+        self.timeline
+            .db
+            .run_read(|connection| {
+                let mut statement = connection
+                    .prepare(
+                        "SELECT c.session_id, c.cwd, m.title, c.updated_at_ms, a.session_id IS NOT NULL, s.origin = 'internal', \
+                         COALESCE((SELECT SUM(LENGTH(CAST(body AS BLOB))) FROM timeline_events e WHERE e.session_id=c.session_id), 0) \
+                         + COALESCE((SELECT SUM(LENGTH(CAST(body AS BLOB))) FROM timeline_content t WHERE t.session_id=c.session_id), 0) \
+                         + COALESCE((SELECT SUM(LENGTH(CAST(state AS BLOB))) FROM timeline_snapshots p WHERE p.session_id=c.session_id), 0) \
+                         FROM session_catalog c JOIN agent_sessions s ON s.session_id=c.session_id \
+                         LEFT JOIN session_metadata m ON m.session_id=c.session_id \
+                         LEFT JOIN session_archives a ON a.session_id=c.session_id",
+                    )
+                    .map_err(error)?;
+                let rows = statement
+                    .query_map([], |row| {
+                        Ok(SessionFootprint {
+                            session_id: row.get(0)?,
+                            cwd: row.get(1)?,
+                            title: row.get(2)?,
+                            updated_at: read_sequence(row, 3)?,
+                            archived: row.get(4)?,
+                            internal: row.get(5)?,
+                            bytes: row.get::<_, i64>(6)?.max(0) as u64,
+                        })
+                    })
+                    .map_err(error)?;
+                rows.collect::<rusqlite::Result<_>>().map_err(error)
+            })
+            .await
+    }
+
+    /// Whether some Session, archived or not, runs in `directory` or below it.
+    pub(crate) async fn directory_in_use(&self, directory: String) -> Result<bool> {
+        let below = format!("{directory}{}", std::path::MAIN_SEPARATOR);
+        self.timeline
+            .db
+            .run_read(move |connection| {
+                connection
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM session_catalog WHERE cwd=?1 OR substr(cwd, 1, length(?2))=?2)",
+                        params![directory, below],
+                        |row| row.get(0),
+                    )
+                    .map_err(error)
+            })
+            .await
+    }
+}
+
+/// A Session as the storage page counts it ([`SessionStore::footprints`]).
+pub(crate) struct SessionFootprint {
+    pub session_id: String,
+    pub cwd: String,
+    pub title: Option<String>,
+    /// Unix milliseconds of the last main-branch event.
+    pub updated_at: u64,
+    pub archived: bool,
+    /// Started by Lacus for its own work, such as a title; never listed.
+    pub internal: bool,
+    pub bytes: u64,
 }
 
 #[cfg(all(test, unix))]

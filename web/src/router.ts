@@ -40,6 +40,7 @@ export const router = createRouter({
         { path: "gitlab", name: "settings-gitlab", component: () => import("./features/settings/GitLabSettings.vue") },
         { path: "permissions/:page?", name: "settings-permissions", component: () => import("./features/settings/PermissionsSettings.vue") },
         { path: "archived", name: "settings-archived", component: () => import("./features/settings/ArchivedSettings.vue") },
+        { path: "storage", name: "settings-storage", component: () => import("./features/settings/StorageSettings.vue") },
         { path: "diagnostics", name: "settings-diagnostics", component: () => import("./features/settings/DiagnosticsSettings.vue") },
       ],
     },

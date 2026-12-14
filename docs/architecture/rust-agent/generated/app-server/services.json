@@ -23,7 +23,7 @@
         "reads": []
       },
       {
-        "id": 80,
+        "id": 81,
         "parent": 2,
         "name": "Attachments",
         "state": "Active",
@@ -39,21 +39,21 @@
           {
             "service": "lacus_agent_runtime::parts::PartRegistry",
             "scope": null,
-            "provider": 55,
+            "provider": 56,
             "generation": 1
           }
         ],
         "reads": [
           {
             "service": "lacus_agent_runtime::parts::PartRegistry",
-            "provider": 55,
+            "provider": 56,
             "declared": true,
             "external": true
           }
         ]
       },
       {
-        "id": 79,
+        "id": 80,
         "parent": 2,
         "name": "goal",
         "state": "Active",
@@ -74,7 +74,7 @@
           {
             "service": "lacus_agent_runtime::parts::PartRegistry",
             "scope": null,
-            "provider": 55,
+            "provider": 56,
             "generation": 1
           },
           {
@@ -87,7 +87,7 @@
         "reads": [
           {
             "service": "lacus_agent_runtime::parts::PartRegistry",
-            "provider": 55,
+            "provider": 56,
             "declared": true,
             "external": true
           },
@@ -100,7 +100,7 @@
         ]
       },
       {
-        "id": 78,
+        "id": 79,
         "parent": 2,
         "name": "Questions",
         "state": "Active",
@@ -116,21 +116,21 @@
           {
             "service": "lacus_agent_runtime::parts::PartRegistry",
             "scope": null,
-            "provider": 55,
+            "provider": 56,
             "generation": 1
           }
         ],
         "reads": [
           {
             "service": "lacus_agent_runtime::parts::PartRegistry",
-            "provider": 55,
+            "provider": 56,
             "declared": true,
             "external": true
           }
         ]
       },
       {
-        "id": 77,
+        "id": 78,
         "parent": 2,
         "name": "PromptSuggestion",
         "state": "Active",
@@ -146,21 +146,21 @@
           {
             "service": "lacus_agent_runtime::parts::PartRegistry",
             "scope": null,
-            "provider": 55,
+            "provider": 56,
             "generation": 1
           }
         ],
         "reads": [
           {
             "service": "lacus_agent_runtime::parts::PartRegistry",
-            "provider": 55,
+            "provider": 56,
             "declared": true,
             "external": true
           }
         ]
       },
       {
-        "id": 76,
+        "id": 77,
         "parent": 2,
         "name": "PrepareModelHost",
         "state": "Active",
@@ -176,21 +176,21 @@
           {
             "service": "lacus_agent_runtime::parts::PartRegistry",
             "scope": null,
-            "provider": 55,
+            "provider": 56,
             "generation": 1
           }
         ],
         "reads": [
           {
             "service": "lacus_agent_runtime::parts::PartRegistry",
-            "provider": 55,
+            "provider": 56,
             "declared": true,
             "external": true
           }
         ]
       },
       {
-        "id": 75,
+        "id": 76,
         "parent": 2,
         "name": "ContextCompaction",
         "state": "Active",
@@ -206,21 +206,21 @@
           {
             "service": "lacus_agent_runtime::parts::PartRegistry",
             "scope": null,
-            "provider": 55,
+            "provider": 56,
             "generation": 1
           }
         ],
         "reads": [
           {
             "service": "lacus_agent_runtime::parts::PartRegistry",
-            "provider": 55,
+            "provider": 56,
             "declared": true,
             "external": true
           }
         ]
       },
       {
-        "id": 74,
+        "id": 75,
         "parent": 2,
         "name": "CommandRules",
         "state": "Active",
@@ -236,21 +236,21 @@
           {
             "service": "lacus_agent_runtime::parts::PartRegistry",
             "scope": null,
-            "provider": 55,
+            "provider": 56,
             "generation": 1
           }
         ],
         "reads": [
           {
             "service": "lacus_agent_runtime::parts::PartRegistry",
-            "provider": 55,
+            "provider": 56,
             "declared": true,
             "external": true
           }
         ]
       },
       {
-        "id": 73,
+        "id": 74,
         "parent": 2,
         "name": "PromptSources",
         "state": "Active",
@@ -266,21 +266,21 @@
           {
             "service": "lacus_agent_runtime::parts::PartRegistry",
             "scope": null,
-            "provider": 55,
+            "provider": 56,
             "generation": 1
           }
         ],
         "reads": [
           {
             "service": "lacus_agent_runtime::parts::PartRegistry",
-            "provider": 55,
+            "provider": 56,
             "declared": true,
             "external": true
           }
         ]
       },
       {
-        "id": 72,
+        "id": 73,
         "parent": 2,
         "name": "ShellInput",
         "state": "Active",
@@ -296,21 +296,21 @@
           {
             "service": "lacus_agent_runtime::parts::PartRegistry",
             "scope": null,
-            "provider": 55,
+            "provider": 56,
             "generation": 1
           }
         ],
         "reads": [
           {
             "service": "lacus_agent_runtime::parts::PartRegistry",
-            "provider": 55,
+            "provider": 56,
             "declared": true,
             "external": true
           }
         ]
       },
       {
-        "id": 71,
+        "id": 72,
         "parent": 2,
         "name": "Recall",
         "state": "Active",
@@ -326,21 +326,21 @@
           {
             "service": "lacus_agent_runtime::parts::PartRegistry",
             "scope": null,
-            "provider": 55,
+            "provider": 56,
             "generation": 1
           }
         ],
         "reads": [
           {
             "service": "lacus_agent_runtime::parts::PartRegistry",
-            "provider": 55,
+            "provider": 56,
             "declared": true,
             "external": true
           }
         ]
       },
       {
-        "id": 70,
+        "id": 71,
         "parent": 2,
         "name": "Wait",
         "state": "Active",
@@ -356,21 +356,21 @@
           {
             "service": "lacus_agent_runtime::parts::PartRegistry",
             "scope": null,
-            "provider": 55,
+            "provider": 56,
             "generation": 1
           }
         ],
         "reads": [
           {
             "service": "lacus_agent_runtime::parts::PartRegistry",
-            "provider": 55,
+            "provider": 56,
             "declared": true,
             "external": true
           }
         ]
       },
       {
-        "id": 69,
+        "id": 70,
         "parent": 2,
         "name": "WorkspaceTools",
         "state": "Active",
@@ -386,21 +386,21 @@
           {
             "service": "lacus_agent_runtime::parts::PartRegistry",
             "scope": null,
-            "provider": 55,
+            "provider": 56,
             "generation": 1
           }
         ],
         "reads": [
           {
             "service": "lacus_agent_runtime::parts::PartRegistry",
-            "provider": 55,
+            "provider": 56,
             "declared": true,
             "external": true
           }
         ]
       },
       {
-        "id": 68,
+        "id": 69,
         "parent": 2,
         "name": "BranchTool",
         "state": "Active",
@@ -416,21 +416,21 @@
           {
             "service": "lacus_agent_runtime::parts::PartRegistry",
             "scope": null,
-            "provider": 55,
+            "provider": 56,
             "generation": 1
           }
         ],
         "reads": [
           {
             "service": "lacus_agent_runtime::parts::PartRegistry",
-            "provider": 55,
+            "provider": 56,
             "declared": true,
             "external": true
           }
         ]
       },
       {
-        "id": 67,
+        "id": 68,
         "parent": 2,
         "name": "ToolExecution",
         "state": "Active",
@@ -446,21 +446,21 @@
           {
             "service": "lacus_agent_runtime::parts::PartRegistry",
             "scope": null,
-            "provider": 55,
+            "provider": 56,
             "generation": 1
           }
         ],
         "reads": [
           {
             "service": "lacus_agent_runtime::parts::PartRegistry",
-            "provider": 55,
+            "provider": 56,
             "declared": true,
             "external": true
           }
         ]
       },
       {
-        "id": 66,
+        "id": 67,
         "parent": 2,
         "name": "Permission",
         "state": "Active",
@@ -476,21 +476,21 @@
           {
             "service": "lacus_agent_runtime::parts::PartRegistry",
             "scope": null,
-            "provider": 55,
+            "provider": 56,
             "generation": 1
           }
         ],
         "reads": [
           {
             "service": "lacus_agent_runtime::parts::PartRegistry",
-            "provider": 55,
+            "provider": 56,
             "declared": true,
             "external": true
           }
         ]
       },
       {
-        "id": 65,
+        "id": 66,
         "parent": 2,
         "name": "ModelProvider",
         "state": "Active",
@@ -506,21 +506,21 @@
           {
             "service": "lacus_agent_runtime::parts::PartRegistry",
             "scope": null,
-            "provider": 55,
+            "provider": 56,
             "generation": 1
           }
         ],
         "reads": [
           {
             "service": "lacus_agent_runtime::parts::PartRegistry",
-            "provider": 55,
+            "provider": 56,
             "declared": true,
             "external": true
           }
         ]
       },
       {
-        "id": 64,
+        "id": 65,
         "parent": 2,
         "name": "Loop",
         "state": "Active",
@@ -536,21 +536,21 @@
           {
             "service": "lacus_agent_runtime::parts::PartRegistry",
             "scope": null,
-            "provider": 55,
+            "provider": 56,
             "generation": 1
           }
         ],
         "reads": [
           {
             "service": "lacus_agent_runtime::parts::PartRegistry",
-            "provider": 55,
+            "provider": 56,
             "declared": true,
             "external": true
           }
         ]
       },
       {
-        "id": 63,
+        "id": 64,
         "parent": 2,
         "name": "Prompt",
         "state": "Active",
@@ -566,21 +566,21 @@
           {
             "service": "lacus_agent_runtime::parts::PartRegistry",
             "scope": null,
-            "provider": 55,
+            "provider": 56,
             "generation": 1
           }
         ],
         "reads": [
           {
             "service": "lacus_agent_runtime::parts::PartRegistry",
-            "provider": 55,
+            "provider": 56,
             "declared": true,
             "external": true
           }
         ]
       },
       {
-        "id": 62,
+        "id": 63,
         "parent": 2,
         "name": "ContextPreparation",
         "state": "Active",
@@ -596,21 +596,21 @@
           {
             "service": "lacus_agent_runtime::parts::PartRegistry",
             "scope": null,
-            "provider": 55,
+            "provider": 56,
             "generation": 1
           }
         ],
         "reads": [
           {
             "service": "lacus_agent_runtime::parts::PartRegistry",
-            "provider": 55,
+            "provider": 56,
             "declared": true,
             "external": true
           }
         ]
       },
       {
-        "id": 61,
+        "id": 62,
         "parent": 2,
         "name": "ToolRegistry",
         "state": "Active",
@@ -626,21 +626,21 @@
           {
             "service": "lacus_agent_runtime::parts::PartRegistry",
             "scope": null,
-            "provider": 55,
+            "provider": 56,
             "generation": 1
           }
         ],
         "reads": [
           {
             "service": "lacus_agent_runtime::parts::PartRegistry",
-            "provider": 55,
+            "provider": 56,
             "declared": true,
             "external": true
           }
         ]
       },
       {
-        "id": 60,
+        "id": 61,
         "parent": 2,
         "name": "InputQueue",
         "state": "Active",
@@ -656,21 +656,21 @@
           {
             "service": "lacus_agent_runtime::parts::PartRegistry",
             "scope": null,
-            "provider": 55,
+            "provider": 56,
             "generation": 1
           }
         ],
         "reads": [
           {
             "service": "lacus_agent_runtime::parts::PartRegistry",
-            "provider": 55,
+            "provider": 56,
             "declared": true,
             "external": true
           }
         ]
       },
       {
-        "id": 59,
+        "id": 60,
         "parent": 2,
         "name": "SessionMethods",
         "state": "Active",
@@ -686,21 +686,21 @@
           {
             "service": "lacus_agent_runtime::parts::PartRegistry",
             "scope": null,
-            "provider": 55,
+            "provider": 56,
             "generation": 1
           }
         ],
         "reads": [
           {
             "service": "lacus_agent_runtime::parts::PartRegistry",
-            "provider": 55,
+            "provider": 56,
             "declared": true,
             "external": true
           }
         ]
       },
       {
-        "id": 58,
+        "id": 59,
         "parent": 2,
         "name": "TimelineTree",
         "state": "Active",
@@ -716,21 +716,21 @@
           {
             "service": "lacus_agent_runtime::parts::PartRegistry",
             "scope": null,
-            "provider": 55,
+            "provider": 56,
             "generation": 1
           }
         ],
         "reads": [
           {
             "service": "lacus_agent_runtime::parts::PartRegistry",
-            "provider": 55,
+            "provider": 56,
             "declared": true,
             "external": true
           }
         ]
       },
       {
-        "id": 57,
+        "id": 58,
         "parent": 2,
         "name": "SessionBroadcast",
         "state": "Active",
@@ -746,21 +746,21 @@
           {
             "service": "lacus_agent_runtime::parts::PartRegistry",
             "scope": null,
-            "provider": 55,
+            "provider": 56,
             "generation": 1
           }
         ],
         "reads": [
           {
             "service": "lacus_agent_runtime::parts::PartRegistry",
-            "provider": 55,
+            "provider": 56,
             "declared": true,
             "external": true
           }
         ]
       },
       {
-        "id": 56,
+        "id": 57,
         "parent": 2,
         "name": "session-title",
         "state": "Active",
@@ -781,7 +781,7 @@
           {
             "service": "lacus_agent_runtime::parts::PartRegistry",
             "scope": null,
-            "provider": 55,
+            "provider": 56,
             "generation": 1
           },
           {
@@ -794,7 +794,7 @@
         "reads": [
           {
             "service": "lacus_agent_runtime::parts::PartRegistry",
-            "provider": 55,
+            "provider": 56,
             "declared": true,
             "external": true
           },
@@ -807,7 +807,7 @@
         ]
       },
       {
-        "id": 55,
+        "id": 56,
         "parent": 2,
         "name": "PartRegistry",
         "state": "Active",
@@ -817,7 +817,7 @@
         "reads": []
       },
       {
-        "id": 54,
+        "id": 55,
         "parent": 2,
         "name": "Transport",
         "state": "Active",
@@ -843,7 +843,7 @@
           {
             "service": "lacus_app_server::connection::ConnectionHub",
             "scope": null,
-            "provider": 51,
+            "provider": 52,
             "generation": 1
           },
           {
@@ -862,7 +862,7 @@
         "reads": [
           {
             "service": "lacus_app_server::connection::ConnectionHub",
-            "provider": 51,
+            "provider": 52,
             "declared": true,
             "external": true
           },
@@ -875,7 +875,7 @@
         ]
       },
       {
-        "id": 53,
+        "id": 54,
         "parent": 2,
         "name": "Rpc",
         "state": "Active",
@@ -916,19 +916,19 @@
           {
             "service": "lacus_app_server::agents::AgentIndex",
             "scope": null,
-            "provider": 47,
+            "provider": 48,
             "generation": 1
           },
           {
             "service": "lacus_app_server::collaboration::Collaboration",
             "scope": null,
-            "provider": 48,
+            "provider": 49,
             "generation": 1
           },
           {
             "service": "lacus_app_server::connection::ConnectionHub",
             "scope": null,
-            "provider": 51,
+            "provider": 52,
             "generation": 1
           },
           {
@@ -953,13 +953,13 @@
         "reads": [
           {
             "service": "lacus_app_server::agents::AgentIndex",
-            "provider": 47,
+            "provider": 48,
             "declared": true,
             "external": true
           },
           {
             "service": "lacus_app_server::connection::ConnectionHub",
-            "provider": 51,
+            "provider": 52,
             "declared": true,
             "external": true
           },
@@ -984,7 +984,7 @@
         ]
       },
       {
-        "id": 52,
+        "id": 53,
         "parent": 2,
         "name": "ShowPane",
         "state": "Active",
@@ -1015,7 +1015,7 @@
           {
             "service": "lacus_agent_capabilities::environment_clients::SessionClientsHost",
             "scope": null,
-            "provider": 51,
+            "provider": 52,
             "generation": 1
           },
           {
@@ -1027,7 +1027,7 @@
           {
             "service": "lacus_agent_runtime::parts::PartRegistry",
             "scope": null,
-            "provider": 55,
+            "provider": 56,
             "generation": 1
           },
           {
@@ -1040,7 +1040,7 @@
         "reads": [
           {
             "service": "lacus_agent_capabilities::environment_clients::SessionClientsHost",
-            "provider": 51,
+            "provider": 52,
             "declared": true,
             "external": true
           },
@@ -1052,7 +1052,7 @@
           },
           {
             "service": "lacus_agent_runtime::parts::PartRegistry",
-            "provider": 55,
+            "provider": 56,
             "declared": true,
             "external": true
           },
@@ -1065,7 +1065,7 @@
         ]
       },
       {
-        "id": 51,
+        "id": 52,
         "parent": 2,
         "name": "Connection",
         "state": "Active",
@@ -1091,7 +1091,7 @@
           {
             "service": "lacus_agent_runtime::parts::PartRegistry",
             "scope": null,
-            "provider": 55,
+            "provider": 56,
             "generation": 1
           },
           {
@@ -1103,14 +1103,14 @@
           {
             "service": "lacus_app_server::ui_host::UiHost",
             "scope": null,
-            "provider": 50,
+            "provider": 51,
             "generation": 1
           }
         ],
         "reads": [
           {
             "service": "lacus_agent_runtime::parts::PartRegistry",
-            "provider": 55,
+            "provider": 56,
             "declared": true,
             "external": true
           },
@@ -1122,14 +1122,14 @@
           },
           {
             "service": "lacus_app_server::ui_host::UiHost",
-            "provider": 50,
+            "provider": 51,
             "declared": true,
             "external": true
           }
         ]
       },
       {
-        "id": 50,
+        "id": 51,
         "parent": 2,
         "name": "UiHost",
         "state": "Active",
@@ -1139,7 +1139,7 @@
         "reads": []
       },
       {
-        "id": 49,
+        "id": 50,
         "parent": 2,
         "name": "SessionHistory",
         "state": "Active",
@@ -1160,33 +1160,33 @@
           {
             "service": "lacus_agent_runtime::parts::PartRegistry",
             "scope": null,
-            "provider": 55,
+            "provider": 56,
             "generation": 1
           },
           {
             "service": "lacus_app_server::agents::AgentIndex",
             "scope": null,
-            "provider": 47,
+            "provider": 48,
             "generation": 1
           }
         ],
         "reads": [
           {
             "service": "lacus_agent_runtime::parts::PartRegistry",
-            "provider": 55,
+            "provider": 56,
             "declared": true,
             "external": true
           },
           {
             "service": "lacus_app_server::agents::AgentIndex",
-            "provider": 47,
+            "provider": 48,
             "declared": true,
             "external": true
           }
         ]
       },
       {
-        "id": 48,
+        "id": 49,
         "parent": 2,
         "name": "Collaboration",
         "state": "Active",
@@ -1217,19 +1217,19 @@
           {
             "service": "lacus_agent_runtime::parts::PartRegistry",
             "scope": null,
-            "provider": 55,
+            "provider": 56,
             "generation": 1
           },
           {
             "service": "lacus_app_server::agents::AgentIndex",
             "scope": null,
-            "provider": 47,
+            "provider": 48,
             "generation": 1
           },
           {
             "service": "lacus_app_server::collaboration::CollaborationDirectory",
             "scope": null,
-            "provider": 46,
+            "provider": 47,
             "generation": 1
           },
           {
@@ -1242,19 +1242,19 @@
         "reads": [
           {
             "service": "lacus_agent_runtime::parts::PartRegistry",
-            "provider": 55,
+            "provider": 56,
             "declared": true,
             "external": true
           },
           {
             "service": "lacus_app_server::agents::AgentIndex",
-            "provider": 47,
+            "provider": 48,
             "declared": true,
             "external": true
           },
           {
             "service": "lacus_app_server::collaboration::CollaborationDirectory",
-            "provider": 46,
+            "provider": 47,
             "declared": true,
             "external": true
           },
@@ -1267,7 +1267,7 @@
         ]
       },
       {
-        "id": 47,
+        "id": 48,
         "parent": 2,
         "name": "Agents",
         "state": "Active",
@@ -1308,13 +1308,13 @@
           {
             "service": "lacus_agent_runtime::parts::PartRegistry",
             "scope": null,
-            "provider": 55,
+            "provider": 56,
             "generation": 1
           },
           {
             "service": "lacus_app_server::agents::AgentDirectory",
             "scope": null,
-            "provider": 45,
+            "provider": 46,
             "generation": 1
           },
           {
@@ -1345,13 +1345,13 @@
         "reads": [
           {
             "service": "lacus_agent_runtime::parts::PartRegistry",
-            "provider": 55,
+            "provider": 56,
             "declared": true,
             "external": true
           },
           {
             "service": "lacus_app_server::agents::AgentDirectory",
-            "provider": 45,
+            "provider": 46,
             "declared": true,
             "external": true
           },
@@ -1382,7 +1382,7 @@
         ]
       },
       {
-        "id": 46,
+        "id": 47,
         "parent": 2,
         "name": "CollaborationDirectory",
         "state": "Active",
@@ -1392,7 +1392,7 @@
         "reads": []
       },
       {
-        "id": 45,
+        "id": 46,
         "parent": 2,
         "name": "AgentDirectory",
         "state": "Active",
@@ -1402,7 +1402,7 @@
         "reads": []
       },
       {
-        "id": 44,
+        "id": 45,
         "parent": 2,
         "name": "PluginManager",
         "state": "Active",
@@ -1428,7 +1428,7 @@
           {
             "service": "lacus_agent_runtime::parts::PartRegistry",
             "scope": null,
-            "provider": 55,
+            "provider": 56,
             "generation": 1
           },
           {
@@ -1447,7 +1447,7 @@
         "reads": [
           {
             "service": "lacus_agent_runtime::parts::PartRegistry",
-            "provider": 55,
+            "provider": 56,
             "declared": true,
             "external": true
           },
@@ -1466,7 +1466,7 @@
         ]
       },
       {
-        "id": 43,
+        "id": 44,
         "parent": 2,
         "name": "memory",
         "state": "Active",
@@ -1492,7 +1492,7 @@
           {
             "service": "lacus_agent_runtime::parts::PartRegistry",
             "scope": null,
-            "provider": 55,
+            "provider": 56,
             "generation": 1
           },
           {
@@ -1511,7 +1511,7 @@
         "reads": [
           {
             "service": "lacus_agent_runtime::parts::PartRegistry",
-            "provider": 55,
+            "provider": 56,
             "declared": true,
             "external": true
           },
@@ -1530,7 +1530,7 @@
         ]
       },
       {
-        "id": 42,
+        "id": 43,
         "parent": 2,
         "name": "Environments",
         "state": "Active",
@@ -1577,7 +1577,7 @@
         ]
       },
       {
-        "id": 41,
+        "id": 42,
         "parent": 2,
         "name": "CollaborationModelPolicy",
         "state": "Active",
@@ -1624,7 +1624,7 @@
         ]
       },
       {
-        "id": 40,
+        "id": 41,
         "parent": 2,
         "name": "HooksSettings",
         "state": "Active",
@@ -1688,7 +1688,7 @@
         ]
       },
       {
-        "id": 39,
+        "id": 40,
         "parent": 2,
         "name": "PermissionRules",
         "state": "Active",
@@ -1735,7 +1735,7 @@
         ]
       },
       {
-        "id": 38,
+        "id": 39,
         "parent": 2,
         "name": "SkillsCatalog",
         "state": "Active",
@@ -1772,7 +1772,7 @@
           {
             "service": "lacus_agent_runtime::parts::PartRegistry",
             "scope": null,
-            "provider": 55,
+            "provider": 56,
             "generation": 1
           },
           {
@@ -1797,7 +1797,7 @@
           },
           {
             "service": "lacus_agent_runtime::parts::PartRegistry",
-            "provider": 55,
+            "provider": 56,
             "declared": true,
             "external": true
           },
@@ -1816,7 +1816,7 @@
         ]
       },
       {
-        "id": 37,
+        "id": 38,
         "parent": 2,
         "name": "ExecutionBackend",
         "state": "Active",
@@ -1857,6 +1857,53 @@
           {
             "service": "lacus_app_server::methods::ManagementMethods",
             "provider": 8,
+            "declared": true,
+            "external": true
+          }
+        ]
+      },
+      {
+        "id": 37,
+        "parent": 2,
+        "name": "StorageUsage",
+        "state": "Active",
+        "generation": 1,
+        "injects": [
+          {
+            "service": "lacus_app_server::methods::ManagementMethods",
+            "scope": null,
+            "status": "Ready"
+          },
+          {
+            "service": "lacus_app_server::storage::timeline::SessionStore",
+            "scope": null,
+            "status": "Ready"
+          }
+        ],
+        "resolved": [
+          {
+            "service": "lacus_app_server::methods::ManagementMethods",
+            "scope": null,
+            "provider": 8,
+            "generation": 1
+          },
+          {
+            "service": "lacus_app_server::storage::timeline::SessionStore",
+            "scope": null,
+            "provider": 7,
+            "generation": 1
+          }
+        ],
+        "reads": [
+          {
+            "service": "lacus_app_server::methods::ManagementMethods",
+            "provider": 8,
+            "declared": true,
+            "external": true
+          },
+          {
+            "service": "lacus_app_server::storage::timeline::SessionStore",
+            "provider": 7,
             "declared": true,
             "external": true
           }
@@ -1961,7 +2008,7 @@
           {
             "service": "lacus_agent_runtime::parts::PartRegistry",
             "scope": null,
-            "provider": 55,
+            "provider": 56,
             "generation": 1
           },
           {
@@ -1974,7 +2021,7 @@
         "reads": [
           {
             "service": "lacus_agent_runtime::parts::PartRegistry",
-            "provider": 55,
+            "provider": 56,
             "declared": true,
             "external": true
           },
@@ -2008,7 +2055,7 @@
           {
             "service": "lacus_agent_runtime::parts::PartRegistry",
             "scope": null,
-            "provider": 55,
+            "provider": 56,
             "generation": 1
           },
           {
@@ -2021,7 +2068,7 @@
         "reads": [
           {
             "service": "lacus_agent_runtime::parts::PartRegistry",
-            "provider": 55,
+            "provider": 56,
             "declared": true,
             "external": true
           },
@@ -2050,14 +2097,14 @@
           {
             "service": "lacus_agent_runtime::parts::PartRegistry",
             "scope": null,
-            "provider": 55,
+            "provider": 56,
             "generation": 1
           }
         ],
         "reads": [
           {
             "service": "lacus_agent_runtime::parts::PartRegistry",
-            "provider": 55,
+            "provider": 56,
             "declared": true,
             "external": true
           }
@@ -2096,7 +2143,7 @@
           {
             "service": "lacus_agent_runtime::parts::PartRegistry",
             "scope": null,
-            "provider": 55,
+            "provider": 56,
             "generation": 1
           },
           {
@@ -2115,7 +2162,7 @@
           },
           {
             "service": "lacus_agent_runtime::parts::PartRegistry",
-            "provider": 55,
+            "provider": 56,
             "declared": true,
             "external": true
           },
@@ -2273,7 +2320,7 @@
           {
             "service": "lacus_agent_runtime::parts::PartRegistry",
             "scope": null,
-            "provider": 55,
+            "provider": 56,
             "generation": 1
           },
           {
@@ -2286,7 +2333,7 @@
         "reads": [
           {
             "service": "lacus_agent_runtime::parts::PartRegistry",
-            "provider": 55,
+            "provider": 56,
             "declared": true,
             "external": true
           },
@@ -2320,7 +2367,7 @@
           {
             "service": "lacus_agent_runtime::parts::PartRegistry",
             "scope": null,
-            "provider": 55,
+            "provider": 56,
             "generation": 1
           },
           {
@@ -2333,7 +2380,7 @@
         "reads": [
           {
             "service": "lacus_agent_runtime::parts::PartRegistry",
-            "provider": 55,
+            "provider": 56,
             "declared": true,
             "external": true
           },
@@ -2399,7 +2446,7 @@
           {
             "service": "lacus_agent_runtime::parts::PartRegistry",
             "scope": null,
-            "provider": 55,
+            "provider": 56,
             "generation": 1
           },
           {
@@ -2436,7 +2483,7 @@
           },
           {
             "service": "lacus_agent_runtime::parts::PartRegistry",
-            "provider": 55,
+            "provider": 56,
             "declared": true,
             "external": true
           },
@@ -2616,13 +2663,13 @@
           {
             "service": "dyn rutis_bridge::session::services::HostDispatch#sessions",
             "scope": null,
-            "provider": 45,
+            "provider": 46,
             "generation": 1
           },
           {
             "service": "lacus_agent_runtime::parts::PartRegistry",
             "scope": null,
-            "provider": 55,
+            "provider": 56,
             "generation": 1
           },
           {
@@ -2641,13 +2688,13 @@
         "reads": [
           {
             "service": "dyn rutis_bridge::session::services::HostDispatch#sessions",
-            "provider": 45,
+            "provider": 46,
             "declared": true,
             "external": true
           },
           {
             "service": "lacus_agent_runtime::parts::PartRegistry",
-            "provider": 55,
+            "provider": 56,
             "declared": true,
             "external": true
           },
@@ -2692,7 +2739,7 @@
           {
             "service": "lacus_agent_runtime::parts::PartRegistry",
             "scope": null,
-            "provider": 55,
+            "provider": 56,
             "generation": 1
           },
           {
@@ -2711,7 +2758,7 @@
         "reads": [
           {
             "service": "lacus_agent_runtime::parts::PartRegistry",
-            "provider": 55,
+            "provider": 56,
             "declared": true,
             "external": true
           },
@@ -2751,7 +2798,7 @@
           {
             "service": "lacus_agent_runtime::parts::PartRegistry",
             "scope": null,
-            "provider": 55,
+            "provider": 56,
             "generation": 1
           },
           {
@@ -2764,7 +2811,7 @@
         "reads": [
           {
             "service": "lacus_agent_runtime::parts::PartRegistry",
-            "provider": 55,
+            "provider": 56,
             "declared": true,
             "external": true
           },
@@ -2798,7 +2845,7 @@
           {
             "service": "lacus_agent_runtime::parts::PartRegistry",
             "scope": null,
-            "provider": 55,
+            "provider": 56,
             "generation": 1
           },
           {
@@ -2811,7 +2858,7 @@
         "reads": [
           {
             "service": "lacus_agent_runtime::parts::PartRegistry",
-            "provider": 55,
+            "provider": 56,
             "declared": true,
             "external": true
           },
@@ -3051,7 +3098,7 @@
           {
             "service": "lacus_app_server::agents::AgentIndex",
             "scope": null,
-            "provider": 47,
+            "provider": 48,
             "generation": 1
           },
           {
@@ -3094,7 +3141,7 @@
           },
           {
             "service": "lacus_app_server::agents::AgentIndex",
-            "provider": 47,
+            "provider": 48,
             "declared": true,
             "external": true
           },
@@ -3419,7 +3466,7 @@
       },
       {
         "service": "dyn rutis_bridge::session::services::HostDispatch#partRegistry",
-        "provider": 55,
+        "provider": 56,
         "generation": 1,
         "removing": false
       },
@@ -3443,13 +3490,13 @@
       },
       {
         "service": "dyn rutis_bridge::session::services::HostDispatch#sessionPermissions",
-        "provider": 45,
+        "provider": 46,
         "generation": 1,
         "removing": false
       },
       {
         "service": "dyn rutis_bridge::session::services::HostDispatch#sessions",
-        "provider": 45,
+        "provider": 46,
         "generation": 1,
         "removing": false
       },
@@ -3467,7 +3514,7 @@
       },
       {
         "service": "lacus_agent_capabilities::environment_clients::SessionClientsHost",
-        "provider": 51,
+        "provider": 52,
         "generation": 1,
         "removing": false
       },
@@ -3545,31 +3592,31 @@
       },
       {
         "service": "lacus_agent_capabilities::skills::catalog::SkillsCatalog",
-        "provider": 38,
+        "provider": 39,
         "generation": 1,
         "removing": false
       },
       {
         "service": "lacus_agent_runtime::parts::PartRegistry",
-        "provider": 55,
+        "provider": 56,
         "generation": 1,
         "removing": false
       },
       {
         "service": "lacus_app_server::agents::AgentDirectory",
-        "provider": 45,
+        "provider": 46,
         "generation": 1,
         "removing": false
       },
       {
         "service": "lacus_app_server::agents::AgentIndex",
-        "provider": 47,
+        "provider": 48,
         "generation": 1,
         "removing": false
       },
       {
         "service": "lacus_app_server::agents::sessions::SessionPermissions",
-        "provider": 45,
+        "provider": 46,
         "generation": 1,
         "removing": false
       },
@@ -3581,19 +3628,19 @@
       },
       {
         "service": "lacus_app_server::collaboration::Collaboration",
-        "provider": 48,
+        "provider": 49,
         "generation": 1,
         "removing": false
       },
       {
         "service": "lacus_app_server::collaboration::CollaborationDirectory",
-        "provider": 46,
+        "provider": 47,
         "generation": 1,
         "removing": false
       },
       {
         "service": "lacus_app_server::connection::ConnectionHub",
-        "provider": 51,
+        "provider": 52,
         "generation": 1,
         "removing": false
       },
@@ -3611,7 +3658,7 @@
       },
       {
         "service": "lacus_app_server::hooks_settings::HooksService",
-        "provider": 40,
+        "provider": 41,
         "generation": 1,
         "removing": false
       },
@@ -3689,13 +3736,13 @@
       },
       {
         "service": "lacus_app_server::transport::ListenAddresses",
-        "provider": 54,
+        "provider": 55,
         "generation": 1,
         "removing": false
       },
       {
         "service": "lacus_app_server::ui_host::UiHost",
-        "provider": 50,
+        "provider": 51,
         "generation": 1,
         "removing": false
       },

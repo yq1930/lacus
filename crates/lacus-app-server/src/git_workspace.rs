@@ -31,7 +31,7 @@ const PULL_REQUEST: &str = "git.pr";
 const PULL_REQUEST_LOGS: &str = "git.pr.logs";
 const WORKTREE_CREATE: &str = "git.worktree.create";
 const WORKTREE_REMOVE: &str = "git.worktree.remove";
-const GIT_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const GIT_TIMEOUT: Duration = Duration::from_secs(10);
 const GH_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_PATHS: usize = 200;
 
@@ -64,14 +64,14 @@ struct RemoveRequest {
 /// repository's main worktree, and the checked-out branch.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct Place {
+pub(crate) struct Place {
     path: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    root: Option<String>,
+    pub(crate) root: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    main: Option<String>,
+    pub(crate) main: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    branch: Option<String>,
+    pub(crate) branch: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -156,7 +156,7 @@ fn git_failed(failure: Failure) -> RpcError {
     }
 }
 
-async fn place(path: &str) -> Place {
+pub(crate) async fn place(path: &str) -> Place {
     let dir = Path::new(path);
     let mut place = Place {
         path: path.to_owned(),

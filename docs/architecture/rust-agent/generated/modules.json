@@ -3325,6 +3325,19 @@
       ]
     },
     {
+      "id": "lacus_app_server::storage_usage",
+      "crate": "lacus_app_server",
+      "parent": "lacus_app_server",
+      "file": "crates/lacus-app-server/src/storage_usage.rs",
+      "unexpandedMacros": [
+        "cfg",
+        "format",
+        "json",
+        "unreachable",
+        "vec"
+      ]
+    },
+    {
       "id": "lacus_app_server::terminals",
       "crate": "lacus_app_server",
       "parent": "lacus_app_server",
@@ -19153,6 +19166,15 @@
     },
     {
       "from": "lacus_app_server",
+      "to": "lacus_app_server::storage_usage",
+      "references": [
+        "mod storage_usage",
+        "path storage_usage::Layout",
+        "path storage_usage::StorageUsagePlugin::new"
+      ]
+    },
+    {
+      "from": "lacus_app_server",
       "to": "lacus_app_server::terminals",
       "references": [
         "mod terminals",
@@ -28925,6 +28947,7 @@
       "references": [
         "mod catalog",
         "use catalog::ACTIVITY_KINDS",
+        "use catalog::SessionFootprint",
         "use catalog::activity",
         "use catalog::initialize_session_catalog",
         "use catalog::scheduled_run_name",
@@ -29922,6 +29945,74 @@
         "path error",
         "use super::SqliteStorage",
         "use super::sqlite::error"
+      ]
+    },
+    {
+      "from": "lacus_app_server::storage_usage",
+      "to": "lacus_agent_capabilities::methods",
+      "references": [
+        "path RpcError",
+        "path RpcError::app",
+        "path RpcError::interrupted",
+        "path params",
+        "path reply",
+        "use lacus_agent_capabilities::methods::Interruption",
+        "use lacus_agent_capabilities::methods::MethodDecl",
+        "use lacus_agent_capabilities::methods::RpcError",
+        "use lacus_agent_capabilities::methods::params",
+        "use lacus_agent_capabilities::methods::reply"
+      ]
+    },
+    {
+      "from": "lacus_app_server::storage_usage",
+      "to": "lacus_agent_runtime::names",
+      "references": [
+        "path Names",
+        "use lacus_agent_runtime::Names"
+      ]
+    },
+    {
+      "from": "lacus_app_server::storage_usage",
+      "to": "lacus_app_server::git_workspace",
+      "references": [
+        "path GIT_TIMEOUT",
+        "path git_workspace::git",
+        "path git_workspace::place",
+        "path git_workspace::run",
+        "use crate::git_workspace",
+        "use crate::git_workspace::GIT_TIMEOUT"
+      ]
+    },
+    {
+      "from": "lacus_app_server::storage_usage",
+      "to": "lacus_app_server::methods",
+      "references": [
+        "path ManagementMethods",
+        "use crate::methods::ManagementMethods"
+      ]
+    },
+    {
+      "from": "lacus_app_server::storage_usage",
+      "to": "lacus_app_server::storage",
+      "references": [
+        "path COMMAND_OUTPUT_DIRECTORY",
+        "use crate::storage::COMMAND_OUTPUT_DIRECTORY"
+      ]
+    },
+    {
+      "from": "lacus_app_server::storage_usage",
+      "to": "lacus_app_server::storage::catalog",
+      "references": [
+        "path SessionFootprint",
+        "use crate::storage::SessionFootprint"
+      ]
+    },
+    {
+      "from": "lacus_app_server::storage_usage",
+      "to": "lacus_app_server::storage::timeline",
+      "references": [
+        "path SessionStore",
+        "use crate::storage::SessionStore"
       ]
     },
     {

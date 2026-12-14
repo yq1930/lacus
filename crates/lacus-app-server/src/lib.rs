@@ -57,6 +57,7 @@ pub mod settings_methods;
 mod show_pane;
 mod skills_management;
 pub mod storage;
+mod storage_usage;
 mod terminals;
 mod transport;
 mod tree_protocol;
@@ -882,6 +883,33 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
                 )?))
             },
         )?);
+        // A product home always comes with the database, so SessionStore is there.
+        if let (Some(home), Some(database)) = (&config.product_home, &config.database_path) {
+            let current = std::env::current_dir()?;
+            let database = current.join(database);
+            let native = current.join(
+                config
+                    .target_home
+                    .clone()
+                    .or_else(|| database.parent().map(PathBuf::from))
+                    .unwrap_or_else(|| home.join("rust")),
+            );
+            let layout = Arc::new(storage_usage::Layout {
+                home: home.clone(),
+                database,
+                native,
+            });
+            rows.push(register_part(
+                &mut builtins,
+                builder.catalog(),
+                move |names| {
+                    Ok(Box::new(storage_usage::StorageUsagePlugin::new(
+                        names,
+                        layout.clone(),
+                    )?))
+                },
+            )?);
+        }
         rows.push(register_part(&mut builtins, builder.catalog(), |names| {
             Ok(Box::new(execution_settings::ExecutionBackendPlugin::new(
                 names,

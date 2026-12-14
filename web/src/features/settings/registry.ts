@@ -1,5 +1,5 @@
 import type { Component } from "vue"
-import { Activity, Archive, Bell, BookMarked, Bot, Box, Brain, Cog, Gitlab, Globe, Monitor, Moon, MousePointerClick, Palette, PenLine, Plug, Settings2, ShieldCheck, SlidersHorizontal, Sun, UserCircle, Webhook, Wrench } from "lucide-vue-next"
+import { Activity, Archive, Bell, BookMarked, Bot, Box, Brain, Cog, Gitlab, Globe, HardDrive, Monitor, Moon, MousePointerClick, Palette, PenLine, Plug, Settings2, ShieldCheck, SlidersHorizontal, Sun, UserCircle, Webhook, Wrench } from "lucide-vue-next"
 import { quickEntryFailed } from "../../app/quick-entry"
 import { canChooseWorkspace as inDesktop } from "../../desktop"
 import type { TranslationKey } from "../../i18n"
@@ -17,7 +17,7 @@ import { usePromptSuggestionStore } from "../../stores/prompt-suggestion"
 /** Text in English and Chinese, as the settings pages write it. */
 export type Bilingual = readonly [english: string, chinese: string]
 
-export type SettingsPageId = "account" | "appearance" | "general" | "notifications" | "agent" | "agents" | "styles" | "providers" | "modality" | "memory" | "mcp" | "hooks" | "plugins" | "skills" | "web" | "computer" | "gitlab" | "permissions" | "archived" | "diagnostics"
+export type SettingsPageId = "account" | "appearance" | "general" | "notifications" | "agent" | "agents" | "styles" | "providers" | "modality" | "memory" | "mcp" | "hooks" | "plugins" | "skills" | "web" | "computer" | "gitlab" | "permissions" | "archived" | "storage" | "diagnostics"
 
 export const SETTINGS_GROUPS = ["groupApp", "groupAgent", "groupExtensions", "groupHistory"] as const
 
@@ -44,6 +44,7 @@ export const SETTINGS_PAGES: readonly SettingsPage[] = [
   { id: "computer", group: "groupExtensions", icon: MousePointerClick, keywords: ["computer use desktop apps control accessibility screen recording mac", "电脑操作 桌面 应用 控制 辅助功能 屏幕录制"] },
   { id: "gitlab", group: "groupExtensions", icon: Gitlab, keywords: ["merge request pipeline CI token", "合并请求 流水线 令牌"] },
   { id: "archived", group: "groupHistory", icon: Archive, keywords: ["archive restore sessions", "归档 恢复 会话"] },
+  { id: "storage", group: "groupHistory", icon: HardDrive, keywords: ["storage disk space size worktrees clean up free", "存储 磁盘空间 占用 大小 工作树 清理 释放"] },
   { id: "diagnostics", group: "groupHistory", icon: Activity, keywords: ["logs logging debug", "日志 调试"] },
 ]
 

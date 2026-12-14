@@ -9,7 +9,9 @@ mod stats;
 mod timeline;
 
 pub use catalog::initialize_session_catalog;
-pub(crate) use catalog::{ACTIVITY_KINDS, activity, scheduled_run_name, truncate_preview};
+pub(crate) use catalog::{
+    ACTIVITY_KINDS, SessionFootprint, activity, scheduled_run_name, truncate_preview,
+};
 #[cfg(feature = "testing")]
 pub use codec::NodeLoads;
 pub use export::export_timeline;

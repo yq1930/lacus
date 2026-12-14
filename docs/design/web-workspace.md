@@ -565,6 +565,7 @@ optional account feature must not prevent identity or usage from loading.
 | Notifications | The `notifications` source through `settings.view` and `settings.edit`: a switch, the webhook and, for Feishu and DingTalk, the signing secret for each of the WeCom, Feishu and DingTalk group bots, both write-only (shown only as set, kept when left empty, removed only when asked); the events to push; the page's language for the messages; a test message for each saved bot through `notifications.test` ([Notifications](plugins/Notifications.md)) |
 | Permissions | The default execution/network settings as the TUI's single [Process isolation](host-platform-isolation.md#process-isolation) choice (Off, Sandboxed · No network, Sandboxed · Network allowed), written when chosen and confirmed first when the boundary widens; and user-scope command-rule management (exact/prefix allow/deny; project scope, patterns and per-rule ask are rejected, [§10.1](appserver/permission-command-rules.md#101-legacy-rule-kinds)), confirmed before saving an Allow rule. The isolation row reads `host.execution.backend` and shows the owner's sandbox-backend reason when the host has none; the browser never infers the platform |
 | Archived sessions | `session.archive` commits the classification before the sidebar refreshes; `session.catalog {archived:true}` searches archived rows, restore clears the classification, and permanent deletion keeps its confirmation. Older servers without archive support display saved history. |
+| Storage | What Lacus keeps on this computer and the cleanup of its worktrees and of the folders deleted chats left, through `storage.*` (§4.25) |
 | Diagnostics | Safe version, protocol, connection and metadata with refresh, the model-request recording switch, and the start-up rule for process logs instead of a log-mode control ([logging controls](#diagnostics-the-legacy-logging-controls)) |
 
 Use the current owner's semantics when old terminology no longer describes the
@@ -781,6 +782,8 @@ methods are admitted: they reach only the Sessions' own headless browsers (§4.2
 All three `hooks.*` methods are admitted: they read the hook documents and write
 only the user's document and project enablement, as the native `/hooks` panel
 does ([Hooks A.7](plugins/Hooks.md#a7-management-methods)).
+All three `storage.*` methods are admitted: they measure the product home and remove
+only folders directly under its `worktrees` groups and its `scratch` directory (§4.25).
 
 Audit every added read for secret-bearing fields before enabling it. Return only
 owner-provided safe projections; any missing safe projection is a requirement for
@@ -1229,6 +1232,20 @@ Clicking the frame passes the click to the page (a double click as one) and send
 As Claude Code's `+500k` does, a message that starts or ends with `+500k` (`万` and `亿` too) or says `use 2M tokens` gives that request an output-token target, and the Session continues itself until about 90% of it is spent ([Goal §11](plugins/Goal.md#11-token-target)). The composer parses the same grammar (`web/src/budget.ts`) and, before sending, shows the target it read and that the request is continued below 90%.
 
 While a run is open a bar over the composer shows the tokens spent of the target, a meter with a mark at 90%, the continuations so far and, once it has a pace, the time left; its Stop stops the turn, which ends the run. The transcript shows the start, each continuation with what is spent, and the end with its reason (reached, no new progress, stopped or failed) as notices. The client folds the run from the `<lacus-budget>` blocks, the `input/applied` modes and `model/usage` (`BudgetFold`); continuation blocks carry `spent`, so history read from the middle of a run still shows it.
+
+### 4.25 Storage
+
+As Claude Code's desktop shows its storage and cleans up its worktrees, Settings › Storage shows what Lacus keeps on this computer and removes what it no longer needs. The `StorageUsage` process row, which loads when the host has a product home (and so the database), registers three management methods:
+
+| Method | Input → result |
+| --- | --- |
+| `storage.usage` | `{}` → `{home, partial, disk, parts, worktrees, scratch, sessions}`: the product home's bytes on disk by part, `history` (the database and its journal files), `files` (the Session files beside it), `output` (command output), `worktrees`, `scratch`, `logs` (the daemon log, recorded model requests and diagnostics), `program` (the execution home's link to the daemon's executable, nothing while it is a hard link to the app's own file) and `other`; `disk`, the free and total bytes of its volume; each folder under `<product home>/worktrees/<repository>/<branch>` with its main worktree, branch, uncommitted entries (`git status --porcelain`, untracked ones included), size, newest change and the Sessions that run in it or below it; each folder under `<product home>/scratch` the same way; and the number of Sessions, the archived ones and the eight largest by stored timeline. Lacus's internal Sessions are left out. A file with several links counts once. A walk that takes more than 20 seconds stops there and says `partial` |
+| `storage.worktrees.remove` | `{path, discardChanges?}` → `{}`: removes a worktree under `<product home>/worktrees` with `git worktree remove`, which keeps the branch and refuses uncommitted changes unless `discardChanges` adds `--force`; a folder there that is no longer a worktree is deleted only with `discardChanges` (`worktree_broken` otherwise). Any other path is `worktree_unmanaged`. The repository's folder goes once empty |
+| `storage.scratch.remove` | `{path}` → `{}`: deletes a folder directly under `<product home>/scratch` that no Session in the store, archived or not, runs in or below (`scratch_in_use`); any other path is `scratch_unmanaged` |
+
+The page shows the total with the disk's free space, a bar for each part and its size, then the worktrees, the folders of chats without a folder and the largest Sessions. A worktree row names its branch, its repository and its last activity, the newer of its newest file change and its Sessions' activity, and lists its Sessions; a badge says that a Session in it is running (which disables removing it), that it has uncommitted changes, that it is no longer a Git worktree, or that its Sessions are archived or it has none. Removing one asks first and says what stays: the branch and its commits, while files Git ignores, such as `.env` files and build output, go with it; a worktree with changes, or a folder that is no longer one, says that what it holds is lost. "Clean up…" removes at once the worktrees with no activity for 7, 30, 60 or 90 days (30 by default), those with uncommitted changes only when asked, and lists them with what they free first. After a removal the page archives the worktree's Sessions that are not yet archived, drops its folder from the recent ones and measures again. The folders of chats without a folder that no Session runs in, which deleting a chat leaves, are deleted together after a confirmation. A largest Session opens from its row, and the archived count leads to Archived sessions. A service without `storage.usage` gets a note instead of the page.
+
+Nothing is removed on its own: as [worktree access §4](worktree-access.md#4-持久使用关联与清理边界) requires, each removal is the user's confirmed choice, and the service reads Git's state again when it removes.
 
 ## 5. Build and release
 
