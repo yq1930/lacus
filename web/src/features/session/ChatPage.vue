@@ -27,7 +27,7 @@ import MembersBar from "./MembersBar.vue"
 import SideQuestionCard from "./SideQuestionCard.vue"
 import TurnChangesDialog from "./transcript/TurnChangesDialog.vue"
 import RewindDialog from "./RewindDialog.vue"
-import { turnsSince, type MessageEditing, type RewindMessage, type RewindTurn } from "./rewind"
+import { modelChoices, modelsNamed, sameModel, turnsSince, type MessageEditing, type ModelChoice, type RewindMessage, type RewindTurn, type TurnRetry } from "./rewind"
 import { useRewind } from "./use-rewind"
 import { useComposerDrafts } from "./composer/composer-drafts"
 import { restoreQueued } from "./composer/queued-draft"
@@ -179,6 +179,58 @@ const messageEditing: MessageEditing = {
   },
   parked: new Map(),
 }
+/**
+ * A message sent again in a fork before it (file-rewind.md §11), as a turn's Retry and `/retry` do:
+ * with `model` when another, the files since restored when asked.
+ */
+async function retryMessage(key: string, model: ModelChoice | undefined, restoreCode: boolean): Promise<void> {
+  const message = rewindMessages.value.find((one) => one.key === key)
+  if (message === undefined) throw new Error(t("rewind.refused.turn"))
+  const blocked = rewindUnavailable.value
+  if (blocked !== undefined) throw new Error(blocked)
+  const turns = restoreCode && fileChanges.value ? turnsSince(rewindTurns.value, message) : undefined
+  await rewinding.resend(props.sessionId, message.cut, turns, { text: message.text, images: message.images }, summary.value?.cwd, model === undefined ? {} : { model })
+}
+/** A turn's Retry, where the Session can fork and nothing holds it now. */
+const turnRetry = computed<TurnRetry | undefined>(() => canFork.value && rewindable.value && rewindUnavailable.value === undefined
+  ? { model: view.value?.model, restorable: messageEditing.restorable, run: retryMessage }
+  : undefined)
+/**
+ * `/retry [model]`: the latest message that can be sent again, with the model the words name (one by
+ * its name or id, or the only one whose name holds them), else with the Session's. False when nothing
+ * was sent, so the composer gives the command back.
+ */
+async function retryLatest(words: string): Promise<boolean> {
+  // The latest message, not the latest one a fork can go back before: one sent while a turn ran says why it cannot be retried.
+  const latest = [...(view.value?.rows ?? [])].reverse().find((row) => row.kind === "user")
+  const message = latest === undefined ? undefined : rewindMessages.value.find((one) => one.key === latest.key)
+  const blocked = rewindUnavailable.value ?? (latest === undefined ? t("retry.nothing") : message === undefined ? t("retry.midTurn") : undefined)
+  if (blocked !== undefined || message === undefined) {
+    toast.push({ tone: "danger", title: t("retry.unavailable"), description: blocked })
+    return false
+  }
+  let model: ModelChoice | undefined
+  if (words !== "") {
+    if (models.providers === undefined && models.available) await models.load()
+    const choices = modelChoices(models.providers ?? [], view.value?.model)
+    const found = modelsNamed(words, choices)
+    // The same model from more than one provider is still one model: the Session's provider's comes first.
+    const one = found.length > 0 && found.every((choice) => choice.modelId === found[0]!.modelId) ? found[0] : undefined
+    if (one === undefined) {
+      const names = [...new Set((found.length === 0 ? choices : found).map((choice) => choice.name))].slice(0, 8)
+      toast.push({ tone: "danger", title: t(found.length === 0 ? "retry.unknownModel" : "retry.ambiguousModel", { name: words }), ...(names.length === 0 ? {} : { description: t("retry.modelChoices", { names: names.join(t("retry.nameSeparator")) }) }) })
+      return false
+    }
+    model = sameModel(one, view.value?.model) ? undefined : one
+  }
+  try {
+    await retryMessage(message.key, model, false)
+    return true
+  } catch (cause) {
+    toast.push({ tone: "danger", title: t("retry.failed"), description: cause instanceof Error ? cause.message : String(cause) })
+    return false
+  }
+}
 const split = computed(() => props.pane === "split")
 /** The main line's messages, oldest first and the queued ones last, for the composer's ↑ recall. */
 const sentMessages = computed(() => [
@@ -244,6 +296,7 @@ const sessionCommands = computed(() => commands.value ? {
   ...commands.value,
   tasks: () => panes.show(props.sessionId, "tasks"),
   ...(rewindable.value ? { rewind: () => rewindDialog.value?.open() } : {}),
+  ...(canFork.value && rewindable.value ? { retry: retryLatest } : {}),
 } : undefined)
 /** The header's panel button shows the right panel again on the view it last had, or hides it. */
 const detailOpen = computed(() => panes.of(props.sessionId).open)
@@ -555,6 +608,7 @@ async function setPermission(preset: PermissionPreset): Promise<void> {
       :chapter-marks="chapterMarks"
       :load-through="(sequence) => chat.loadOlder(sessionId, sequence)"
       :forkable="connection.supports('session.fork')"
+      :retry-turn="turnRetry"
       :shell-runs="shellRuns.of(sessionId)"
       :reply="quickReply"
       @fork="forkAt"

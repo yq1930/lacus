@@ -13,7 +13,7 @@ export const ARGUMENT_COMMANDS: readonly string[] = ["branch", "goal", "loop", "
 export const COMMAND_ARGUMENTS: Readonly<Record<string, string>> = {
   branch: "<prompt>", goal: "[args]", loop: "[interval] <prompt>", effort: "[args]", init: "[focus]", review: "[focus]",
   "security-review": "[focus]", "deep-review": "[focus]", rename: "[name]", btw: "<question>", export: "[file]",
-  "output-style": "[style]",
+  "output-style": "[style]", retry: "[model]",
 }
 
 /**

@@ -9,6 +9,7 @@ import { copyText } from "../../../clipboard"
 import { replyWords } from "../../../reply-words"
 import ImagePreviewDialog from "../../../components/ImagePreviewDialog.vue"
 import MessageContextMenu from "./MessageContextMenu.vue"
+import RetryMenu from "./RetryMenu.vue"
 import TimelineAssistantMessage from "./TimelineAssistantMessage.vue"
 import TimelineContents from "./TimelineContents.vue"
 import TimelineUserMessage from "./TimelineUserMessage.vue"
@@ -32,7 +33,7 @@ import { usageSummary } from "../composer/usage-format"
 import { purposeText } from "../../panes/lines/line-state"
 import { loopEndedWords } from "../loop-words"
 import { budgetNoticeWords } from "../budget-words"
-import type { MessageEditing } from "../rewind"
+import type { MessageEditing, TurnRetry } from "../rewind"
 
 /**
  * `quotable`: the composer is shown, so a message can be quoted into it.
@@ -50,6 +51,8 @@ import type { MessageEditing } from "../rewind"
  * `chapterMarks`: every chapter marked on the main line (`session.prompts`), which the rail
  * and the contents list as they do the messages.
  * `forkable`: a turn's footer offers to fork the Session at the turn's end.
+ * `retryTurn`: a turn an operator message started offers to send that message again in a fork, its
+ * model or another (rewind.ts); none while it cannot be done.
  * `continuableTurn`: the end of the line's latest turn; when that turn failed, its notice offers to retry.
  * `reply`: sends a quick reply (§4.16), while the user may answer; the latest reply's ```choices block gets it.
  */
@@ -82,6 +85,7 @@ const props = defineProps<{
   chapterMarks?: readonly SessionChapter[]
   loadThrough?: (sequence: number) => Promise<boolean>
   forkable?: boolean
+  retryTurn?: TurnRetry
   continuableTurn?: number
   /** Shell mode runs started here that the timeline does not hold yet, or never will (`!!`). */
   shellRuns?: readonly ShellRun[]
@@ -401,28 +405,36 @@ async function jumpToMarker(marker: RailMarker): Promise<void> {
   if (!loaded || !jumpToMessage(marker.sequence)) toast.push({ tone: "danger", title: t("timeline.messageUnavailable") })
 }
 
-/** Per turn summary, by its key: the turn's last reply and the message that started it. */
-type TurnFooter = { reply?: string; prompt?: number }
+/**
+ * Per turn summary, by its key: the turn's last reply, the message that started it, and that message's
+ * row key where a retry can send it again.
+ */
+type TurnFooter = { reply?: string; prompt?: number; promptKey?: string }
 const turns = computed(() => {
   const footers = new Map<string, TurnFooter>()
   /** The replies a footer copies and reads, which then show no actions of their own. */
   const replies = new Set<string>()
   let reply: { key: string; text: string } | undefined
   let prompt: number | undefined
+  let promptKey: string | undefined
   for (let index = 0; index < count.value; index++) {
     const entry = rowAt(index)
     if (entry.kind !== "row") continue
     const row = entry.row
     if (row.kind === "user") {
       prompt = row.sequence
+      // A message sent while a turn ran has no rest point before it to fork at: the turn's retry
+      // sends again the message that started the turn.
+      if (row.midTurn !== true) promptKey = row.key
       reply = undefined
     } else if (row.kind === "assistant" && row.text.trim() !== "") {
       reply = { key: row.key, text: row.text }
     } else if (row.kind === "turn-summary") {
-      footers.set(row.key, { ...(reply === undefined ? {} : { reply: reply.text }), ...(prompt === undefined ? {} : { prompt }) })
+      footers.set(row.key, { ...(reply === undefined ? {} : { reply: reply.text }), ...(prompt === undefined ? {} : { prompt }), ...(promptKey === undefined ? {} : { promptKey }) })
       if (reply !== undefined) replies.add(reply.key)
       reply = undefined
       prompt = undefined
+      promptKey = undefined
     }
   }
   return { footers, replies }
@@ -827,6 +839,7 @@ onBeforeUnmount(() => {
                 <button v-if="forkable" class="ui-icon-button" data-variant="ghost" data-size="sm" type="button" v-tooltip="t('timeline.forkHere')" :aria-label="t('timeline.forkHere')" @click="emit('fork', entry.row.sequence)">
                   <GitFork aria-hidden="true" />
                 </button>
+                <RetryMenu v-if="retryTurn !== undefined && footer.promptKey !== undefined" :retry="retryTurn" :prompt-key="footer.promptKey" />
                 <button v-if="pinnable && footer.prompt !== undefined" class="ui-icon-button" data-variant="ghost" data-size="sm" type="button" :aria-pressed="chapters.has(footer.prompt)" v-tooltip="t(chapters.has(footer.prompt) ? 'timeline.unpinChapter' : 'timeline.pinChapter')" :aria-label="t(chapters.has(footer.prompt) ? 'timeline.unpinChapter' : 'timeline.pinChapter')" @click="panes.toggleChapter(sessionId!, footer.prompt)">
                   <Pin :class="{ 'is-pinned': chapters.has(footer.prompt) }" aria-hidden="true" />
                 </button>

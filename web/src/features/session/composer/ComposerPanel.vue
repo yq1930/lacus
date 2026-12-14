@@ -37,6 +37,8 @@ type SessionCommands = {
   fork?: () => CommandRun
   /** Goes back to before an earlier message: its code, its conversation or both. */
   rewind?: () => void
+  /** Receives the words after `/retry`, a model to retry the latest message with; empty keeps the model. */
+  retry?: (words: string) => CommandRun
   /** Receives the words after `/goal`; empty shows the goal. */
   goal?: (words: string) => CommandRun
   /** Receives the words after `/loop`; empty shows the loop, `stop` ends it. */
@@ -195,6 +197,7 @@ function builtInCommands(): CommandEntry[] {
     { category: "session", name: "usage", available: props.sessionCommands?.usage !== undefined },
     { category: "session", name: "fork", available: props.sessionCommands?.fork !== undefined },
     { category: "session", name: "rewind", available: props.sessionCommands?.rewind !== undefined },
+    { category: "session", name: "retry", available: props.sessionCommands?.retry !== undefined },
     { category: "session", name: "rename", available: props.sessionCommands?.rename !== undefined },
     { category: "session", name: "btw", available: props.sessionCommands?.btw !== undefined },
     { category: "session", name: "goal", available: props.sessionCommands?.goal !== undefined },
@@ -288,7 +291,7 @@ async function submit(): Promise<void> {
     await runCommand("branch")
     return
   }
-  for (const name of ["goal", "loop", "effort", "rename", "btw", "export"] as const) {
+  for (const name of ["goal", "loop", "effort", "rename", "btw", "export", "retry"] as const) {
     const handler = props.sessionCommands?.[name]
     const words = dismissed.value || handler === undefined ? undefined : commandWords(message, name)
     if (handler === undefined || words === undefined) continue
@@ -468,6 +471,7 @@ async function runCommand(name: string, palette = false): Promise<void> {
   } else if (name === "permissions") modeMenu.value?.open()
   else if (name === "copy") { if (await copying === false) giveBack() }
   else if (name === "export") props.sessionCommands?.export?.("")
+  else if (name === "retry") { if (await props.sessionCommands?.retry?.("") === false) giveBack() }
   else if (name === "compact" || name === "usage" || name === "fork") { if (await props.sessionCommands?.[name]?.() === false) giveBack() }
   else if (name === "status" || name === "diff" || name === "tasks" || name === "workflow" || name === "rewind") props.sessionCommands?.[name]?.()
   else if (name === "resume") ui.switcherOpen = true

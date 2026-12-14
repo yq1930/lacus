@@ -1,7 +1,7 @@
 import { useI18n } from "vue-i18n"
 import { useRouter } from "vue-router"
 import { RpcError } from "../../rpc/client"
-import { MAIN_BRANCH } from "../../rpc/protocol"
+import { MAIN_BRANCH, type ModelId } from "../../rpc/protocol"
 import { useChatStore } from "../../stores/chat"
 import { useSessionsStore } from "../../stores/sessions"
 import { useToastStore } from "../../stores/toast"
@@ -13,6 +13,9 @@ import { forkRefusal, rewindFiles, type RewindTurn } from "./rewind"
 const UNDO_MS = 10_000
 
 export type Restored = { restored: number; stopped?: string }
+
+/** A retry's send (`resend`): the message as it was, with the model it runs on when another, named as the menu shows it. */
+export type RetryOptions = { model?: ModelId & { name: string } }
 
 function messageOf(cause: unknown): string {
   return cause instanceof Error ? cause.message : String(cause)
@@ -133,23 +136,33 @@ export function useRewind() {
    * restored when `turns` are given, and the edit sent in the fork, which opens in the original's place.
    * A refused fork throws and changes nothing; once the fork exists, a restore that stops part way or
    * a send that fails leaves the edit in the fork's composer to send when the operator is ready.
+   * `retry` sends the message as it was, as a turn's Retry does, the fork switched to `retry.model`
+   * first when one is given; a switch that fails sends nothing either.
    */
-  async function resend(sessionId: string, cut: number, turns: readonly RewindTurn[] | undefined, edit: SentMessage, cwd: string | undefined): Promise<void> {
+  async function resend(sessionId: string, cut: number, turns: readonly RewindTurn[] | undefined, edit: SentMessage, cwd: string | undefined, retry?: RetryOptions): Promise<void> {
     const forked = await forkBefore(sessionId, cut)
     const outcome = turns === undefined ? { restored: 0 } : await restore(sessionId, turns, cwd)
-    let unsent = outcome.stopped === undefined ? undefined : t("rewind.notSent")
+    let unsent = outcome.stopped === undefined ? undefined : t(retry === undefined ? "rewind.notSent" : "retry.notSent")
+    if (unsent === undefined && retry?.model !== undefined) {
+      try {
+        await chat.setModel(forked, { providerId: retry.model.providerId, modelId: retry.model.modelId })
+      } catch (cause) {
+        unsent = t("retry.modelFailed", { model: retry.model.name, message: messageOf(cause) })
+      }
+    }
     if (unsent === undefined) {
       try {
         await chat.submit(forked, MAIN_BRANCH, edit.text, { images: [...edit.images], pastes: [] })
       } catch (cause) {
-        unsent = t("rewind.sendFailed", { message: messageOf(cause) })
+        unsent = t(retry === undefined ? "rewind.sendFailed" : "retry.sendFailed", { message: messageOf(cause) })
       }
     }
     if (unsent !== undefined) restoreMessages(drafts.get(`session:${forked}:main`), [edit])
     const archived = await moveTo(sessionId, forked)
     const after = t(archived ? "rewind.archived" : "rewind.notArchived")
+    const sent = retry === undefined ? t("rewind.sent") : retry.model === undefined ? t("retry.sent") : t("retry.sentWith", { model: retry.model.name })
     toast.push(unsent === undefined
-      ? { tone: "success", title: t("rewind.sent"), description: sentences([restoredWords(outcome), after]) }
+      ? { tone: "success", title: sent, description: sentences([restoredWords(outcome), after]) }
       : { tone: "danger", title: t("rewind.done"), description: sentences([restoredWords(outcome), outcome.stopped ?? "", unsent, after]), sticky: true })
   }
 
