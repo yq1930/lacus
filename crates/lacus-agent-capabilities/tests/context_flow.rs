@@ -752,7 +752,7 @@ async fn compaction_restores_counts_and_uses_the_committed_context_baseline() {
         .unwrap();
     assert_eq!(budget.baseline_source, BaselineSource::FullEstimate);
     assert_eq!(
-        budget.estimated_input_tokens, 1321.,
+        budget.estimated_input_tokens, 1325.,
         "budget is measured before the hook rewrites the committed baseline"
     );
     agent.close().await.unwrap();

@@ -282,7 +282,7 @@ async fn timeline_export_reads_a_live_product_home_and_its_copies() {
         let (mut daemon, socket) = launch_product(&directory).await;
         let mut client = connect(&socket).await;
 
-        let capabilities = lacus_agent_types::CatalogCapabilities::with_limits(4_400, 200);
+        let capabilities = lacus_agent_types::CatalogCapabilities::with_limits(16_000, 200);
         assert_ok(&client.rpc("provider.create", json!({"providerId":"018ec73f-0000-7000-8000-000000000004","displayName":"Window","connection":{"driverKind":"openai-compatible","baseUrl":format!("http://{endpoint}/v1"),"auth":{"type":"bearer"},"credential":{"action":"set","value":CREDENTIAL}},"models":[{"modelId":"small","displayName":"small","status":"active","capabilities":capabilities}],"enabled":true})).await);
         assert_ok(
             &client

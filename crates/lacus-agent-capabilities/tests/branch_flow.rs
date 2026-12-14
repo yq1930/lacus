@@ -2884,12 +2884,10 @@ async fn tool_call(session: &Session, branch: &str, arguments: &str) -> ToolResu
     soon(session.idle(branch)).await.unwrap();
     soon(async {
         loop {
-            if let Some(result) = tool_results(session, branch)
-                .await
-                .into_iter()
-                .skip(before)
-                .last()
-            {
+            // The first result is this command's own. A compaction that
+            // falls inside the turn pins the command, and the mock model
+            // may answer it once more after the call it already made.
+            if let Some(result) = tool_results(session, branch).await.into_iter().nth(before) {
                 return result;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -4827,7 +4825,10 @@ async fn a_nested_line_is_told_its_own_parent_at_open() {
     builder
         .timeline_store(Arc::new(MemoryTimelineStore::default()))
         .session_value(Arc::new(HistoryRenderer::default()))
-        .process_value(Arc::new(ModelHost(Arc::new(EchoModel))))
+        // A compaction that falls inside a running turn pins its command and
+        // replays the keyed line blocks after it; FlowModel still answers
+        // the command.
+        .process_value(Arc::new(ModelHost(Arc::new(FlowModel))))
         .session_value(Arc::new(ToolHost(Arc::new(MockTools))))
         .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))))
         .session_value(Arc::new(ContextModelHost(Some(Arc::new(Compact)))))

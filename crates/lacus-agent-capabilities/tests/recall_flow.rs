@@ -654,9 +654,10 @@ async fn only_the_kinds_of_the_allowlist_are_told_and_nothing_in_context_is_miss
             .unwrap()
             .strip_prefix("user: read the rules + ")
             .expect("the input's own line");
+        // The kinds in order, cut at 120 characters inside the fourth one.
         assert!(
             blocks.starts_with(
-                "lacus-rule source=AGENTS.md scope=branch op=replace, lacus-state source=AGENTS.md, lacus-notification task=b1, lacus-ended"
+                "lacus-rule source=AGENTS.md scope=branch op=replace, lacus-state source=AGENTS.md, lacus-notification task=b1, lacus-en"
             ),
             "{blocks}"
         );

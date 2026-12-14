@@ -207,7 +207,12 @@ async fn product_compaction_runs_automatically_on_request_and_settles_after_a_cr
         .unwrap();
         let mut server = launch_binary(&directory).await;
         let mut client = connect(&server).await;
-        let capabilities = lacus_agent_types::CatalogCapabilities::with_limits(16_000, 200);
+        // The built-in instructions take a small part of this window, so a
+        // sized turn fits the retained tail beside the resident parts and
+        // the automatic cut falls at the running turn's start: nothing of
+        // that turn is pinned (ContextCompaction §5.3, §5.9).
+        let window = 32_000;
+        let capabilities = lacus_agent_types::CatalogCapabilities::with_limits(window, 200);
         assert_ok(&client.rpc("provider.create", json!({"providerId":"018ec73f-0000-7000-8000-000000000004","displayName":"Window","connection":{"driverKind":"openai-compatible","baseUrl":format!("http://{endpoint}/v1"),"auth":{"type":"anonymous"}},"models":[{"modelId":"small","displayName":"small","status":"active","capabilities":capabilities}],"enabled":true})).await);
         assert_ok(
             &client
@@ -224,9 +229,9 @@ async fn product_compaction_runs_automatically_on_request_and_settles_after_a_cr
             .rpc("session.context.usage", json!({"sessionId":sid,"branchId":"main"}))
             .await;
         assert_ok(&usage);
-        assert_eq!(usage["result"]["contextWindow"], 16000.0);
+        assert_eq!(usage["result"]["contextWindow"], window as f64);
         assert_eq!(usage["result"]["outputTokens"], 200.0);
-        assert_eq!(usage["result"]["thresholdTokens"], 16000.0 - (0.169_f64 * 16000.0).round());
+        assert_eq!(usage["result"]["thresholdTokens"], window as f64 - (0.169_f64 * window as f64).round());
         assert_eq!(usage["result"]["baselineSource"], "full_estimate");
         let threshold = usage["result"]["thresholdTokens"].as_f64().unwrap();
         let overhead = usage["result"]["estimatedInputTokens"].as_f64().unwrap();
@@ -624,7 +629,7 @@ async fn summary_reasoning_comes_from_factory_configuration() {
         let mut client = connect(&server).await;
         let capabilities = lacus_agent_types::CatalogCapabilities {
             reasoning: true,
-            ..lacus_agent_types::CatalogCapabilities::with_limits(4_800, 200)
+            ..lacus_agent_types::CatalogCapabilities::with_limits(16_000, 200)
         };
         assert_ok(&client.rpc("provider.create", json!({"providerId":"018ec73f-0000-7000-8000-000000000005","displayName":"Reasoning","connection":{"driverKind":"openai-compatible","baseUrl":format!("http://{endpoint}/v1"),"auth":{"type":"anonymous"}},"models":[{"modelId":"thinking","displayName":"thinking","status":"active","capabilities":capabilities,"metadata":{"reasoning":{"supported":true,"effortOptions":["low","high"],"off":{"kind":"thinking_type","value":"disabled"}}}}],"enabled":true})).await);
         assert_ok(
@@ -742,12 +747,30 @@ async fn an_automatic_compaction_skips_a_cut_that_removes_no_more_than_its_repla
         .unwrap();
         let mut server = launch_binary(&directory).await;
         let mut client = connect(&server).await;
-        // The fixed request (about 3,310 estimated tokens), the shell-input
-        // and memory guides included, crosses the threshold at 83.1% of the
-        // window while the first request (about 3,575) still leaves room for
+        // The window follows the fixed request, so the built-in instructions
+        // can grow without moving this test off its case: a probe session on
+        // a wide window measures the fixed request, and the window is set 15%
+        // above it. The threshold, at 83.1% of the window, then falls below
+        // the fixed request, while the first request (the fixed one plus the
+        // first turn's input and environment blocks) still leaves room for
         // the requested output, so the turn meets no output-budget recovery
         // and the threshold skip is what it measures.
-        let (context_window, max_output_tokens) = (3_870, 200);
+        let wide = lacus_agent_types::CatalogCapabilities::with_limits(64_000, 200);
+        assert_ok(&client.rpc("provider.create", json!({"providerId":"018ec73f-0000-7000-8000-000000000007","displayName":"Probe","connection":{"driverKind":"openai-compatible","baseUrl":format!("http://{endpoint}/v1"),"auth":{"type":"anonymous"}},"models":[{"modelId":"small","displayName":"small","status":"active","capabilities":wide}],"enabled":true})).await);
+        let probed = client
+            .rpc("provider.select", json!({"providerId":"018ec73f-0000-7000-8000-000000000007","modelId":"small"}))
+            .await;
+        assert_ok(&probed);
+        let probe = client
+            .rpc("session.create", json!({"cwd":directory,"tools":[]}))
+            .await;
+        assert_ok(&probe);
+        let fixed = client
+            .rpc("session.context.usage", json!({"sessionId":probe["result"]["sessionId"],"branchId":"main"}))
+            .await;
+        assert_ok(&fixed);
+        let fixed = fixed["result"]["estimatedInputTokens"].as_f64().unwrap();
+        let (context_window, max_output_tokens) = ((fixed * 1.15).round() as u64, 200);
         let capabilities = lacus_agent_types::CatalogCapabilities::with_limits(
             context_window,
             max_output_tokens,
@@ -755,7 +778,7 @@ async fn an_automatic_compaction_skips_a_cut_that_removes_no_more_than_its_repla
         assert_ok(&client.rpc("provider.create", json!({"providerId":"018ec73f-0000-7000-8000-000000000006","displayName":"Tight","connection":{"driverKind":"openai-compatible","baseUrl":format!("http://{endpoint}/v1"),"auth":{"type":"anonymous"}},"models":[{"modelId":"small","displayName":"small","status":"active","capabilities":capabilities}],"enabled":true})).await);
         assert_ok(
             &client
-                .rpc("provider.select", json!({"providerId":"018ec73f-0000-7000-8000-000000000006","modelId":"small"}))
+                .rpc("provider.select", json!({"providerId":"018ec73f-0000-7000-8000-000000000006","modelId":"small","expectedVersion":probed["result"]["version"]}))
                 .await,
         );
         let created = client

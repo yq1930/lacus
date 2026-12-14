@@ -5354,10 +5354,12 @@ async fn new_members_sample_requesting_branch_policy_and_reused_members_keep_the
         let lead = leader(&mut client, allowed()).await;
         let lead_session = agent.get_session(&lead).unwrap();
         let policy = json!({"preset":"workspace-write","allowedTools":["agent","echo","wait"],"disallowedTools":["forbidden"]});
-        lead_session.service::<lacus_agent_capabilities::permission::Permission>("main").unwrap().update(0, serde_json::from_value(policy.clone()).unwrap()).await.unwrap();
+        // The policy's own version, not the last event: a runtime input such as
+        // the client presence snapshot can land on main after the update.
+        let written = lead_session.service::<lacus_agent_capabilities::permission::Permission>("main").unwrap().update(0, serde_json::from_value(policy.clone()).unwrap()).await.unwrap();
         let cut = events(&lead_session).await.last().unwrap().sequence;
         let branch = lead_session.branch("main".into(), cut, lacus_agent_runtime::BranchOptions { prompt: "Permission inheritance child".into(), source: lacus_agent_types::BranchSource::Host { operation_id: "permission-inheritance".into() } }).await.unwrap();
-        lead_session.service::<lacus_agent_capabilities::permission::Permission>("main").unwrap().update(cut, serde_json::from_value(json!({"preset":"full-access"})).unwrap()).await.unwrap();
+        lead_session.service::<lacus_agent_capabilities::permission::Permission>("main").unwrap().update(written, serde_json::from_value(json!({"preset":"full-access"})).unwrap()).await.unwrap();
         let agent_id = client.rpc("agent.list", json!({})).await["result"][0]["agentId"].as_str().unwrap().to_owned();
         lead_session.submit(tool(json!({"action":"request","agentId":agent_id,"prompt":"hello"})), lacus_agent_types::InputMode::Queue, &branch).await.unwrap();
         lead_session.idle(&branch).await.unwrap();
