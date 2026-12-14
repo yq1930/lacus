@@ -2,7 +2,7 @@
 //! Code's `.claude-plugin/marketplace.json` shape, added from a local
 //! directory or from Git, and the sources their entries install from.
 use super::acquire::{self, Staging};
-use super::record::{self, CLAUDE_MANIFEST, Manifest, Source};
+use super::record::{self, Definition, Manifest, Source};
 use super::{Manager, PluginError};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -129,6 +129,32 @@ pub struct Entry {
     pub name: String,
     pub fields: Map<String, Value>,
     pub source: EntrySource,
+}
+
+/// The definition an entry gives its plugin (§2.6): its name, its `strict`,
+/// and the component members it writes.
+pub fn definition(entry: &Entry) -> Definition {
+    let components = [
+        "skills",
+        "mcpServers",
+        "hooks",
+        "lspServers",
+        "commands",
+        "agents",
+    ]
+    .into_iter()
+    .filter_map(|key| {
+        entry
+            .fields
+            .get(key)
+            .map(|value| (key.to_owned(), value.clone()))
+    })
+    .collect();
+    Definition {
+        name: entry.name.clone(),
+        strict: !matches!(entry.fields.get("strict"), Some(Value::Bool(false))),
+        components,
+    }
 }
 
 /// Where an entry's plugin comes from.
@@ -391,7 +417,7 @@ fn checkout_patterns(catalog: &Catalog) -> Vec<String> {
 /// `partial` is set a manifest that cannot be read there is unknown (`None`)
 /// rather than empty.
 fn components(dir: &Path, entry: &Entry, partial: bool) -> Option<Value> {
-    let manifest = match Manifest::read(dir) {
+    let manifest = match Manifest::read_defined(dir, Some(&definition(entry))) {
         Ok(manifest) => Some(manifest),
         Err(_) if partial => return None,
         Err(_) => None,
@@ -401,14 +427,6 @@ fn components(dir: &Path, entry: &Entry, partial: bool) -> Option<Value> {
         .and_then(|manifest| manifest.skills.as_deref())
         .map(|root| count_skills(root, 0))
         .unwrap_or_default();
-    let claude: Option<Value> = std::fs::read(dir.join(CLAUDE_MANIFEST))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok());
-    let lsp = entry.fields.contains_key("lspServers")
-        || claude
-            .as_ref()
-            .is_some_and(|manifest| manifest.get("lspServers").is_some())
-        || dir.join(".lsp.json").is_file();
     Some(json!({
         "manifest": manifest.is_some(),
         "skills": skills,
@@ -417,7 +435,7 @@ fn components(dir: &Path, entry: &Entry, partial: bool) -> Option<Value> {
         "code": manifest.as_ref().is_some_and(|manifest| manifest.code.is_some()),
         "commands": count_markdown(&dir.join("commands")),
         "agents": count_markdown(&dir.join("agents")),
-        "lsp": lsp,
+        "lsp": manifest.as_ref().is_some_and(|manifest| manifest.lsp.is_some()),
     }))
 }
 
@@ -467,7 +485,7 @@ pub fn usable(manifest: &Manifest) -> Result<(), PluginError> {
         return Err(PluginError::new(
             "unsupported_plugin",
             format!(
-                "{} has no skills, MCP servers, hooks or plugin code Lacus runs",
+                "{} has no skills, MCP servers, hooks, language servers or plugin code Lacus runs",
                 manifest.name
             ),
         ));
@@ -543,7 +561,7 @@ fn entry_view(market: &Market, entry: &Entry, installed: Vec<String>) -> Value {
         .local_dir(entry)
         .and_then(|dir| components(&dir, entry, partial));
     let usable = components.as_ref().is_none_or(|components| {
-        ["mcp", "hooks", "code"]
+        ["mcp", "hooks", "lsp", "code"]
             .iter()
             .any(|key| components[*key] == true)
             || components["skills"].as_u64().unwrap_or_default() > 0
@@ -905,7 +923,7 @@ impl Manager {
         &self,
         market: &str,
         plugin: &str,
-    ) -> Result<(String, Resolved), PluginError> {
+    ) -> Result<(String, Resolved, Definition), PluginError> {
         let markets = Markets::read(&self.markets_path())?;
         let market = markets.find(market)?;
         let catalog = Catalog::read(&market.dir)?;
@@ -919,6 +937,10 @@ impl Manager {
                     format!("{plugin:?} is not in the marketplace {:?}", market.name),
                 )
             })?;
-        Ok((market.name.clone(), market.resolve(entry)?))
+        Ok((
+            market.name.clone(),
+            market.resolve(entry)?,
+            definition(entry),
+        ))
     }
 }

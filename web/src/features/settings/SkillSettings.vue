@@ -25,7 +25,7 @@ const s = useSettingsText()
 const connection = useConnectionStore()
 const toast = useToastStore()
 const confirm = ref<InstanceType<typeof ConfirmDialog>>()
-const ask = async (text: string, options: { confirmLabel: string; detail: string }) => await confirm.value?.open(text, options) === true
+const ask = async (text: string, options: { confirmLabel: string; detail: string; variant?: "danger" | "primary" }) => await confirm.value?.open(text, options) === true
 const catalog = ref<SkillsView>()
 const cwd = ref("")
 const loadedCwd = ref("")

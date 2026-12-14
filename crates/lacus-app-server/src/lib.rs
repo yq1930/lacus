@@ -1369,6 +1369,7 @@ pub(crate) fn register_names(catalog: &mut lacus_agent_runtime::names::ServiceCa
     register::<mcp::McpAuth>(catalog, None);
     register::<mcp::Publication>(catalog, None);
     register::<hooks_settings::HooksService>(catalog, None);
+    register::<lsp::LspService>(catalog, None);
     register::<methods::ManagementMethods>(catalog, None);
     register::<modality::ModalityAdapterService>(catalog, None);
     register::<runtime_manager::RuntimeService>(catalog, None);

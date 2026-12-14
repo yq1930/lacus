@@ -2338,6 +2338,7 @@
       "unexpandedMacros": [
         "format",
         "json",
+        "matches",
         "tokio::pin",
         "tokio::select",
         "vec"
@@ -18872,7 +18873,8 @@
       "to": "lacus_app_server::lsp",
       "references": [
         "mod lsp",
-        "path lsp::LspPlugin::new"
+        "path lsp::LspPlugin::new",
+        "path lsp::LspService"
       ]
     },
     {
@@ -23430,7 +23432,13 @@
       "from": "lacus_app_server::lsp",
       "to": "lacus_app_server::settings",
       "references": [
+        "path BusinessDocument",
+        "path SettingsError::Conflict",
+        "path SettingsError::Invalid",
         "path SettingsService",
+        "path crate::settings::Result",
+        "use crate::settings::BusinessDocument",
+        "use crate::settings::SettingsError",
         "use crate::settings::SettingsService"
       ]
     },
@@ -26130,6 +26138,14 @@
     },
     {
       "from": "lacus_app_server::plugin_manager",
+      "to": "lacus_app_server::lsp",
+      "references": [
+        "path LspService",
+        "use crate::lsp::LspService"
+      ]
+    },
+    {
+      "from": "lacus_app_server::plugin_manager",
       "to": "lacus_app_server::mcp",
       "references": [
         "path McpService",
@@ -26194,14 +26210,17 @@
         "path Defaults",
         "path Defaults::default",
         "path Defaults::read",
+        "path Definition",
         "path Installed",
         "path Kind",
         "path Kind::Code",
         "path Kind::Hooks",
+        "path Kind::Lsp",
         "path Kind::Mcp",
         "path Kind::Skills",
         "path Manifest",
         "path Manifest::read",
+        "path Manifest::read_defined",
         "path Origin",
         "path Record",
         "path Record::read",
@@ -26212,6 +26231,7 @@
         "use record::Choice",
         "use record::Content",
         "use record::Defaults",
+        "use record::Definition",
         "use record::Installed",
         "use record::Kind",
         "use record::Manifest",
@@ -26265,8 +26285,10 @@
       "from": "lacus_app_server::plugin_manager::acquire",
       "to": "lacus_app_server::plugin_manager::record",
       "references": [
+        "path Definition",
         "path Manifest",
-        "path Manifest::read",
+        "path Manifest::read_defined",
+        "use super::record::Definition",
         "use super::record::Manifest"
       ]
     },
@@ -26326,9 +26348,9 @@
       "from": "lacus_app_server::plugin_manager::market",
       "to": "lacus_app_server::plugin_manager::record",
       "references": [
-        "path CLAUDE_MANIFEST",
+        "path Definition",
         "path Manifest",
-        "path Manifest::read",
+        "path Manifest::read_defined",
         "path Source",
         "path Source::Git",
         "path Source::Path",
@@ -26336,7 +26358,7 @@
         "path record::unreadable",
         "path record::write_atomic",
         "use super::record",
-        "use super::record::CLAUDE_MANIFEST",
+        "use super::record::Definition",
         "use super::record::Manifest",
         "use super::record::Source"
       ]
@@ -44064,6 +44086,14 @@
     {
       "module": "lacus_app_server::environments",
       "path": "char::is_control"
+    },
+    {
+      "module": "lacus_app_server::lsp",
+      "path": "ToString::to_string"
+    },
+    {
+      "module": "lacus_app_server::lsp",
+      "path": "char::is_whitespace"
     },
     {
       "module": "lacus_app_server::managed_oauth",

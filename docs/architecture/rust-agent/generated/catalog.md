@@ -27,6 +27,7 @@ Each catalog name a part of the assembly provides or injects. A name that crosse
 | `loader` | process | rutis-loader | Rust-only | — |
 | `loaderService` | process | rutis-loader | yes | — |
 | `localId` | process | root | yes | — |
+| `lspService` | process | lsp | Rust-only | — |
 | `managedProviders` | process | ManagedProviders | Rust-only | — |
 | `managementMethods` | process | ManagementMethods | Rust-only | — |
 | `mcpAuth` | process | Mcp | Rust-only | — |

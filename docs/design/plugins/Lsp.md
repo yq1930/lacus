@@ -2,14 +2,14 @@
 
 Status: Implemented as a built-in Rust plugin in `lacus-app-server`. Language: Rust. Scope: [ADR 002](../../adr/002-plugin-scope.md) (Session). Reference: the deepseek-harness LSP seam (`docs/subsystems/lsp.md`, `packages/lsp/{lsp,lsp-stdio,tool-lsp}`).
 
-Lsp is a Session plugin that gives the model one read-only tool, `lsp`, with four semantic queries: `goToDefinition`, `findReferences`, `goToImplementation` and `hover`. It registers the tool with the Session's `toolRegistry` ([tool contributions](../../architecture/rust-agent/tool-contributions.md); [session-boundary A.5](../contracts/session-boundary.md#a5-tool-contribution)). A language server answers each call. Lsp starts the server for the Session's workspace at the first call that needs it, keeps it while its part is loaded, and stops it when the part unloads: when the Session closes or is unloaded while idle. Servers come from the user's Settings source `lsp` and from four built-in commands looked up on `PATH`. Lsp writes no Timeline event, since every call and result is already a tool call fact. It reads its configuration at use time, so editing it never reloads anything ([ADR 002 D4](../../adr/002-plugin-scope.md#d4-structural-configuration-and-business-configuration-are-separate)).
+Lsp is a Session plugin that gives the model one read-only tool, `lsp`, with four semantic queries: `goToDefinition`, `findReferences`, `goToImplementation` and `hover`. It registers the tool with the Session's `toolRegistry` ([tool contributions](../../architecture/rust-agent/tool-contributions.md); [session-boundary A.5](../contracts/session-boundary.md#a5-tool-contribution)). A language server answers each call. Lsp starts the server for the Session's workspace at the first call that needs it, keeps it while its part is loaded, and stops it when the part unloads: when the Session closes or is unloaded while idle. Servers come from the user's Settings source `lsp`, from servers that enabled plugins registered ([§3.4](#34-plugin-servers)), and from four built-in commands looked up on `PATH`. Lsp writes no Timeline event, since every call and result is already a tool call fact. It reads its configuration at use time, so editing it never reloads anything ([ADR 002 D4](../../adr/002-plugin-scope.md#d4-structural-configuration-and-business-configuration-are-separate)).
 
 ## 1. Structure
 
 ```mermaid
 flowchart LR
   subgraph PROC["Process"]
-    Settings["Settings: lsp business source"]
+    Settings["Settings: lsp, lsp-plugins sources"]
   end
   subgraph SESS["Session"]
     Lsp["Lsp: tool lsp, language-server processes"]:::new
@@ -20,7 +20,7 @@ flowchart LR
     Exec["ToolBinding, ToolExecutor, Approval, Permission"]
   end
   Servers["Language servers (stdio child processes)"]
-  Lsp -->|"read source lsp at use"| Settings
+  Lsp -->|"read sources lsp, lsp-plugins at use"| Settings
   Lsp -->|"workspace root"| Config
   Lsp -->|"registers lsp"| ToolRegistry
   Lsp -->|"start on demand, query, stop at close"| Servers
@@ -31,10 +31,10 @@ flowchart LR
 
 | Part | Scope | Depends on | Provides |
 | --- | --- | --- | --- |
-| `lsp` | Process, where the App Server executes locally | `settings`, `partRegistry` | Registers the `lsp` Settings source and the Session part `Lsp` |
+| `lsp` | Process, where the App Server executes locally | `settings`, `partRegistry` | Registers the `lsp` and `lsp-plugins` Settings sources and the Session part `Lsp`; provides `LspService` |
 | `Lsp` | Session | `settings`, `toolRegistry`, `sessionConfig` | Registers `lsp`; owns the Session's language-server processes; provides no name |
 
-**Contracts depended on:** the implemented [C4 tool binding](../session-typescript.md), [Settings declared sources](../appserver/settings-service.md), `SessionConfig.cwd`, and Permission's existing `read_filesystem` risk. **Contracts defined here:** the `lsp` tool, its result format and error codes, and the `lsp` document.
+**Contracts depended on:** the implemented [C4 tool binding](../session-typescript.md), [Settings declared sources](../appserver/settings-service.md), `SessionConfig.cwd`, and Permission's existing `read_filesystem` risk. **Contracts defined here:** the `lsp` tool, its result format and error codes, the `lsp` and `lsp-plugins` documents, and `LspService`.
 
 Lsp is a built-in process row, registered with the rows of local execution (HostPlatform, WorkspaceTools, MCP), because its servers are local child processes that read the local workspace. Like Web it adds no registry or host port. [PluginManager](PluginManager.md) owns the built-in row's on/off state, as for Web; explicit `plugin.reload` returns `not_reloadable`. A Settings reload reloads the dependent `Lsp` parts: their registrations are withdrawn, their servers stopped, and the tool is offered again once the next generation registers it, without a Session reload (#241).
 
@@ -43,6 +43,7 @@ Lsp is a built-in process row, registered with the rows of local execution (Host
 | Data | Owner | Lifetime |
 | --- | --- | --- |
 | `servers` in the `lsp` document | Settings (written by clients only) | Read at every call |
+| `plugins` in the `lsp-plugins` document | Settings (written by PluginManager through `LspService`) | Read at every call; kept across an Lsp reload or restart |
 | Language-server processes, one per server id | `Lsp` (Session) | From the first call that selects the server until the part unloads (Session close or idle unload), the server ends, or a call finds its launch changed |
 | In-flight calls | `Lsp` (Session) | One call |
 
@@ -59,7 +60,7 @@ sequenceDiagram
   participant S as Settings
   participant P as Language server
   X->>L: execute(ToolCall: operation, path, line, character)
-  L->>S: read source lsp
+  L->>S: read sources lsp and lsp-plugins
   L->>L: resolve path inside the workspace, select a server by extension
   alt no running server for this launch
     L->>P: spawn; initialize; initialized
@@ -83,11 +84,12 @@ sequenceDiagram
 
 ### 3.2 Server selection
 
-A configured server lists the extensions it serves in `extensionToLanguage`, which also gives each extension's LSP language id. For an extension:
+A server, configured in the `lsp` source or registered by a plugin, lists the extensions it serves in `extensionToLanguage`, which also gives each extension's LSP language id. For an extension:
 
-1. The configured server that lists it is used. Two that list it fail the call with `LSP_SETTINGS_INVALID`.
-2. Else the built-in server that lists it, unless a configured server has its id. A configured entry replaces the built-in of the same id entirely.
-3. Else the call fails with `LSP_UNAVAILABLE`.
+1. The server in the user's `lsp` configuration that lists it is used. Two that list it fail the call with `LSP_SETTINGS_INVALID`.
+2. Else the plugin server that lists it, if any: the first by plugin id and then by server id. It runs under the id `<plugin>:<server>`. A plugin server never replaces a built-in server of the same id; it only sorts before the built-in servers for the extensions it lists.
+3. Else the built-in server that lists it, unless a configured server has its id. A configured entry replaces the built-in of the same id entirely.
+4. Else the call fails with `LSP_UNAVAILABLE`.
 
 | Built-in id | Command | Extensions |
 | --- | --- | --- |
@@ -108,6 +110,29 @@ A built-in command is looked up on the App Server's `PATH` when its server start
 - **Requests from the server.** `workspace/configuration` gets `null` for each item, `workspace/workspaceFolders` the workspace, and `workspace/applyEdit` `applied: false`; progress, capability registration and refresh requests get an empty result. Anything else is "method not found". Lsp never applies an edit or runs a server command.
 - **Replacement.** A call whose launch (id, command, arguments, environment, initialization options, workspace) differs from the running server's, or that finds the server ended, retires it after its current query and starts another.
 - **Unload.** When the part unloads, because the Session closes or is unloaded while idle ([idle unload](../appserver/idle-unload.md)), Lsp cancels its in-flight calls, then sends each server `shutdown` and `exit`, closes its input, and stops a process that has not exited within 2 seconds. A restored Session starts its servers again at their next call.
+
+### 3.4 Plugin servers
+
+The `lsp` row provides `LspService`, which PluginManager calls when it registers or withdraws a plugin's language servers ([PluginManager §3.7](PluginManager.md#37-content-registration)):
+
+| Method | Meaning |
+| --- | --- |
+| `register_plugin(plugin, dir, document)` | Adds or replaces the plugin's servers: `plugin` is its id, `dir` its directory, and `document` its Claude Code `lspServers` object, server id → configuration. |
+| `withdraw_plugin(plugin)` | Removes the plugin's servers. |
+| `plugins()` | The plugin ids whose servers Lsp holds. |
+| `plugin_refusal(plugin)` | Why the most recent registration of that plugin was refused, if it was. |
+
+Lsp stores the registrations in the Settings source `lsp-plugins` (user file `lsp-plugins.json`): `{"plugins": {<plugin id>: {"dir", "servers"}}}`. They survive an Lsp reload and a restart, since Lsp reads the source again.
+
+At registration Lsp converts the document:
+
+- It keeps each server's `command`, `args`, `env`, `extensionToLanguage` and `initializationOptions`.
+- It replaces `${CLAUDE_PLUGIN_ROOT}` and `${LACUS_PLUGIN_ROOT}` in the command, each argument and each environment value with the plugin's directory.
+- It lowercases every extension. When two keys become equal, the one already in lowercase wins (`.c` over `.C`).
+- It ignores every other member, such as `settings`, `workspaceFolder`, `startupTimeout`, `shutdownTimeout`, `restartOnCrash`, `maxRestarts` and `loggingConfig`.
+- It refuses the whole document when a server names a `transport` other than `stdio`.
+
+A refused document gives the plugin no servers, and `plugin_refusal` gives the reason, which PluginManager shows in `refused`. Every call reads `lsp-plugins`; a read failure or a document that does not match fails the call with `LSP_SETTINGS_INVALID`.
 
 ## 4. Timing and conflicts
 
@@ -154,14 +179,16 @@ Lsp writes no marker and contributes no guide entry.
 | --- | --- | --- |
 | `lsp` | Tool registered with `toolRegistry` (Session), risk `read_filesystem` | One of four read-only queries at a position |
 | `lsp` source | Business configuration in Lsp's Settings source, read at use | Configured language servers |
+| `lsp-plugins` source | Settings source written through `LspService`, read at each call | Servers registered by plugins |
+| `LspService` | Process service of the `lsp` row, called by PluginManager | Registers, withdraws and reports plugin language servers |
 
 No Session methods, `managementMethods` or CLI subcommand; clients configure servers with `settings.read`/`settings.update`.
 
 ### 6.1 Registration and source
 
-The process row `lsp` is registered with the App Server where it executes locally. Its apply registers the Settings source `lsp` (user file `lsp.json`, no project file, user-only `/servers`) and the Session part `Lsp` with `partRegistry`. Each Session mounts that part; it injects `settings`, `toolRegistry` and `sessionConfig`, registers its cleanup and the tool, and performs no I/O until a call.
+The process row `lsp` is registered with the App Server where it executes locally. Its apply registers the Settings source `lsp` (user file `lsp.json`, no project file, user-only `/servers`), the source `lsp-plugins` (user file `lsp-plugins.json`, no project file, whose shape is in §3.4) and the Session part `Lsp` with `partRegistry`, and provides `LspService` to PluginManager (§3.4). Each Session mounts that part; it injects `settings`, `toolRegistry` and `sessionConfig`, registers its cleanup and the tool, and performs no I/O until a call.
 
-The source has no project file and its servers are user-only because a server's command runs without approval whenever a call selects it: a command that runs because of configuration needs no host-local approval, and only the user's local configuration may enable one ([ADR 003](../../adr/003-approval-scope.md)). A project file would let a repository choose commands to run.
+The source has no project file and its servers are user-only because a server's command runs without approval whenever a call selects it: a command that runs because of configuration needs no host-local approval, and only the user's local configuration may enable one ([ADR 003](../../adr/003-approval-scope.md)). A project file would let a repository choose commands to run. Plugin servers run because the user installed and enabled their plugin, not because of this source ([PluginManager §7](PluginManager.md#7-security)).
 
 ```json
 {
@@ -193,13 +220,14 @@ The source has no project file and its servers are user-only because a server's 
 }
 ```
 
-Every call reads the user-scoped `lsp` source; a read failure or a document that does not match fails the call with `LSP_SETTINGS_INVALID` and starts nothing.
+Every call reads the user-scoped `lsp` and `lsp-plugins` sources; a read failure or a document that does not match fails the call with `LSP_SETTINGS_INVALID` and starts nothing.
 
 ## 7. Security
 
 - Admission: `lsp` declares `read_filesystem`; every call passes Approval and Permission.
 - The queried file must resolve inside the Session workspace. Result locations may point outside it, for example into a standard library, and are only reported.
 - Servers are trusted local programs that run with the App Server's authority and environment, as MCP stdio servers do; Lsp adds no sandbox, and the `Process isolation` switches, which govern model commands, do not apply to them.
+- A plugin's servers run because the user installed and enabled the plugin, and the install confirmation says so ([PluginManager §7](PluginManager.md#7-security)). The `lsp` source stays user-only and `lsp-plugins` is a user file, so a repository still cannot add a server.
 - Lsp refuses `workspace/applyEdit` and sends no `workspace/executeCommand`.
 - The built-in rust-analyzer runs no build scripts, proc macros or `cargo check`. Other server behavior is the server's own, for example rust-analyzer's `cargo metadata` resolving dependencies.
 
@@ -215,10 +243,10 @@ Neither part is a Capability: neither injects `dispatcher` or `timeline` ([plugi
 | Principles §4 rule 4 (no business meaning in core) | No core change; the tool uses the generic tool registration contract. |
 | Principles §4 rule 5 (batch) | Not applicable: Lsp decides from call arguments and configuration, not from events. |
 | Principles §4 rule 6 (context from handed-over events) | Results reach the model only as `step/tool-result` facts written by ToolExecutor. |
-| Principles §4 rule 7 (public events and services only) | Lsp uses only `toolRegistry`, `sessionConfig` and the Settings business source. |
+| Principles §4 rule 7 (public events and services only) | Lsp uses only `toolRegistry`, `sessionConfig` and the Settings business sources. |
 | Principles §4 rule 8 (requirements to mechanism owners) | None raised (§9). |
 | Principles §4 rule 9 (only facts later decisions use) | Lsp writes no event; its processes are I/O resources settled at close, not state. |
-| Principles §1 (Capability and App Server boundary) | Not a Capability. Like Web, Lsp is a built-in App Server row (`lsp`) with a Session part (`Lsp`): its configuration is a Settings source and its servers run only where the App Server executes locally. It adds no host port. |
+| Principles §1 (Capability and App Server boundary) | Not a Capability. Like Web, Lsp is a built-in App Server row (`lsp`) with a Session part (`Lsp`): its configuration is in Settings sources and its servers run only where the App Server executes locally. It adds no host port. |
 | ADR 002 D1 (scope follows state) | Session scope: the processes serve one Session's workspace and end when its part unloads; nothing is shared across Sessions. |
 | ADR 002 D2 (no wiring modules) | No wiring module; the built-in servers are a table in the part. |
 | ADR 002 D3 (dependencies follow scope) | Settings is a process service, `toolRegistry` and `sessionConfig` belong to the Session; a missing required service fails the part's assembly and the Session continues without it. |
@@ -259,11 +287,11 @@ Every error is an error `ToolResult` (`isError: true`) with content `lsp failed:
 | Code | Meaning |
 | --- | --- |
 | `LSP_INVALID_INPUT` | A parameter violates A.1, or the file is missing, outside the workspace, not a regular file, larger than 4 MiB or not UTF-8 |
-| `LSP_UNAVAILABLE` | No server is configured or built in for the extension, its command is not found, or it could not start (exited, refused `initialize`, chose another position encoding, no answer within 60 seconds); the message carries the server's stderr tail |
+| `LSP_UNAVAILABLE` | No server is configured, registered by a plugin or built in for the extension, its command is not found, or it could not start (exited, refused `initialize`, chose another position encoding, no answer within 60 seconds); the message carries the server's stderr tail |
 | `LSP_UNSUPPORTED_OPERATION` | The server does not advertise the operation |
 | `LSP_SERVER_FAILED` | A started server exited, answered with an error, or sent a malformed result |
 | `LSP_TIMEOUT` | The 60-second budget ended: waiting for an earlier query, for start or loading, or for the reply |
-| `LSP_SETTINGS_INVALID` | The `lsp` source could not be read, does not match, or two servers list the extension |
+| `LSP_SETTINGS_INVALID` | The `lsp` or `lsp-plugins` source could not be read or does not match, or two servers in `lsp` list the extension |
 | `LSP_CANCELLED` | The call was cancelled or the Session is closing |
 
 ### A.4 Assumptions

@@ -1,7 +1,7 @@
 //! Acquiring a plugin directory (PluginManager §7): ids, the one path rule
 //! under `<home>/plugins`, and Git clones.
 use super::PluginError;
-use super::record::Manifest;
+use super::record::{Definition, Manifest};
 use std::path::{Path, PathBuf};
 use tokio::process::Command;
 
@@ -693,16 +693,20 @@ pub fn check_links(root: &Path, dir: &Path) -> Result<(), PluginError> {
 
 /// Reads a cloned plugin's manifest from its work tree.
 pub fn manifest_of(staging: &Staging) -> Result<Manifest, PluginError> {
-    manifest_at(staging, None)
+    manifest_at(staging, None, None)
 }
 
 /// Reads the manifest of the plugin at `subdir` of a clone's work tree, or
-/// at its root.
-pub fn manifest_at(staging: &Staging, subdir: Option<&str>) -> Result<Manifest, PluginError> {
+/// at its root, with its marketplace entry's `definition`.
+pub fn manifest_at(
+    staging: &Staging,
+    subdir: Option<&str>,
+    definition: Option<&Definition>,
+) -> Result<Manifest, PluginError> {
     let root = match subdir {
         Some(subdir) => work_dir(staging).join(subdir),
         None => work_dir(staging),
     };
     let root = std::fs::canonicalize(root).map_err(acquire_failed)?;
-    Manifest::read(&root)
+    Manifest::read_defined(&root, definition)
 }

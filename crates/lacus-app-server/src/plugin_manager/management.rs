@@ -26,7 +26,7 @@ pub(super) fn error(error: PluginError) -> RpcError {
         "not_updatable" => "Local plugins cannot be updated from Git; reload them instead",
         "unsupported_source" => "This plugin's source type is not supported yet",
         "unsupported_plugin" => {
-            "This plugin has no skills, MCP servers, hooks or plugin code that Lacus can run yet"
+            "This plugin has no skills, MCP servers, hooks, language servers or plugin code that Lacus can run yet"
         }
         "not_removable" => "Built-in and default plugins cannot be removed",
         "not_reloadable" => "Built-in plugins require a rebuild; replace them instead",

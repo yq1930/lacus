@@ -15,7 +15,7 @@ const MESSAGES = new Map<string, string>([
   ["plugin_locked", "这个插件已锁定，不能停用或替换"],
   ["not_updatable", "本地插件不能从 Git 更新，请改用重新加载"],
   ["unsupported_source", "暂不支持这个插件的来源类型"],
-  ["unsupported_plugin", "这个插件里没有 Lacus 现在能运行的技能、MCP 服务器、钩子或插件代码"],
+  ["unsupported_plugin", "这个插件里没有 Lacus 现在能运行的技能、MCP 服务器、钩子、语言服务器或插件代码"],
   ["not_removable", "内置插件和默认插件不能移除"],
   ["not_reloadable", "内置插件需要重新构建，请改用替换"],
   ["name_changed", "插件名称变了，请把这个来源当作新插件安装"],

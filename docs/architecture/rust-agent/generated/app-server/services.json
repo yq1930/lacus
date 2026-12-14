@@ -3663,6 +3663,12 @@
         "removing": false
       },
       {
+        "service": "lacus_app_server::lsp::LspService",
+        "provider": 26,
+        "generation": 1,
+        "removing": false
+      },
+      {
         "service": "lacus_app_server::managed_provider::ManagedProviders",
         "provider": 9,
         "generation": 1,

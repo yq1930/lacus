@@ -2,7 +2,7 @@
 //! configuration of a host, kept in `<home>/plugins.json`. It keeps no
 //! runtime state: rows are rutis-loader's, content is its owners'. It
 //! carries out a configuration change by giving the loader and the content
-//! owners (SkillsCatalog, Mcp, Hooks) commands.
+//! owners (SkillsCatalog, Mcp, Hooks, Lsp) commands.
 pub(crate) mod acquire;
 mod management;
 mod market;
@@ -10,6 +10,7 @@ mod record;
 mod tools;
 
 use crate::hooks_settings::HooksService;
+use crate::lsp::LspService;
 use crate::mcp::McpService;
 use crate::methods::ManagementMethods;
 use crate::settings::{SettingsService, SourceDeclaration};
@@ -19,7 +20,7 @@ use lacus_agent_capabilities::skills::{SkillIssue, SkillsCatalog};
 use lacus_agent_runtime::{Names, PartRegistry, PartScope};
 use market::MARKET_METHODS;
 pub use record::Defaults;
-use record::{Choice, Content, Installed, Kind, Manifest, Origin, Record, Source};
+use record::{Choice, Content, Definition, Installed, Kind, Manifest, Origin, Record, Source};
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use rutis_loader::report::{EntryInfo, EntryStatus};
@@ -188,7 +189,9 @@ impl State {
                 .and_then(|used| dir_of(&record, &defaults, &name, &used));
             if let Some(Ok(Manifest {
                 code: Some(code), ..
-            })) = dir.as_deref().map(Manifest::read)
+            })) = dir
+                .as_ref()
+                .map(|(dir, definition)| Manifest::read_defined(dir, definition.as_ref()))
             {
                 register_names(catalog, &code);
             }
@@ -274,13 +277,13 @@ impl State {
                 });
                 off.push(name.clone());
             }
-            let Some(dir) = used
+            let Some((dir, definition)) = used
                 .as_ref()
                 .and_then(|used| dir_of(record, &self.defaults, &name, used))
             else {
                 continue;
             };
-            match Manifest::read(&dir) {
+            match Manifest::read_defined(&dir, definition.as_ref()) {
                 Ok(Manifest {
                     code: Some(code), ..
                 }) if missing_instance_names(catalog, &code).is_empty() => {
@@ -335,11 +338,11 @@ impl State {
             else {
                 continue;
             };
-            let Some(dir) = dir_of(&record, &self.defaults, &name, &used) else {
+            let Some((dir, definition)) = dir_of(&record, &self.defaults, &name, &used) else {
                 continue;
             };
             let plugin = own_id(&name, &used).expect("not a built-in").to_owned();
-            match Manifest::read(&dir) {
+            match Manifest::read_defined(&dir, definition.as_ref()) {
                 Ok(manifest) => {
                     let mut outcome = Outcome::default();
                     owners
@@ -517,11 +520,20 @@ fn using(
     }
 }
 
-fn dir_of(record: &Record, defaults: &Defaults, name: &str, used: &Use) -> Option<PathBuf> {
+/// The directory a used plugin is in, with the marketplace entry's
+/// definition recorded for it (§2.6).
+fn dir_of(
+    record: &Record,
+    defaults: &Defaults,
+    name: &str,
+    used: &Use,
+) -> Option<(PathBuf, Option<Definition>)> {
     match used {
         Use::Builtin => None,
-        Use::Default => defaults.plugins.get(name).cloned(),
-        Use::Installed(id) => record.installed(id).map(|entry| entry.dir.clone()),
+        Use::Default => defaults.plugins.get(name).cloned().map(|dir| (dir, None)),
+        Use::Installed(id) => record
+            .installed(id)
+            .map(|entry| (entry.dir.clone(), entry.definition.clone())),
     }
 }
 
@@ -594,16 +606,18 @@ pub(crate) struct Owners {
     skills: Key<SkillsCatalog>,
     mcp: Key<McpService>,
     hooks: Key<HooksService>,
+    lsp: Key<LspService>,
     /// Content refusals PluginManager made itself, by plugin id and kind
     /// (§3.7). In memory only.
     refusals: Arc<Mutex<BTreeMap<(String, Kind), String>>>,
 }
 
 /// The row names of the content owners and the kind each takes.
-const OWNERS: [(&str, Kind); 3] = [
+const OWNERS: [(&str, Kind); 4] = [
     ("SkillsCatalog", Kind::Skills),
     ("Mcp", Kind::Mcp),
     ("HooksSettings", Kind::Hooks),
+    ("lsp", Kind::Lsp),
 ];
 
 /// A content refusal: the kind and the error it came with (§3.7).
@@ -635,7 +649,7 @@ fn read_content(
         match kind {
             Kind::Mcp => claude_mcp(&mut document, dir),
             Kind::Hooks => claude_hooks(&mut document),
-            Kind::Code | Kind::Skills => {}
+            Kind::Code | Kind::Skills | Kind::Lsp => {}
         }
     }
     Ok(document)
@@ -755,6 +769,7 @@ impl Owners {
             skills: names.key()?,
             mcp: names.key()?,
             hooks: names.key()?,
+            lsp: names.key()?,
             refusals,
         })
     }
@@ -784,6 +799,14 @@ impl Owners {
             match hooks.plugins(&self.ctx.cancellation_token()).await {
                 Ok(plugins) => held.extend(plugins),
                 Err(error) => tracing::warn!(%error, "Hooks plugin documents unreadable"),
+            }
+        }
+        if kinds.contains(&Kind::Lsp)
+            && let Some(lsp) = self.ctx.get_at(&self.lsp)
+        {
+            match lsp.plugins(&self.ctx.cancellation_token()).await {
+                Ok(plugins) => held.extend(plugins),
+                Err(error) => tracing::warn!(%error, "Language server plugin documents unreadable"),
             }
         }
         held
@@ -891,6 +914,40 @@ impl Owners {
                 }
             }
         }
+        if kinds.contains(&Kind::Lsp) {
+            // Only a failed read keeps PluginManager's refusal of the kind.
+            // Every other outcome clears it: the document read and handed
+            // over, the kind not carried by the manifest, and the kind
+            // skipped because its owner is absent, which read nothing
+            // (§3.7).
+            self.clear_refusal(plugin, Kind::Lsp);
+            match (self.ctx.get_at(&self.lsp), &manifest.lsp) {
+                (None, Some(_)) => outcome.skipped.push(Kind::Lsp),
+                (None, None) => {}
+                (Some(lsp), Some(content)) => {
+                    match read_content(manifest, Kind::Lsp, content, dir) {
+                        Ok(document) => {
+                            if let Err(error) = lsp
+                                .register_plugin(plugin.into(), dir.into(), document, &cancel)
+                                .await
+                            {
+                                outcome.refused.push(refused(Kind::Lsp, error.to_string()));
+                            }
+                        }
+                        Err(error) => {
+                            let _ = lsp.withdraw_plugin(plugin.into(), &cancel).await;
+                            self.keep_refusal(plugin, Kind::Lsp, &error);
+                            outcome.refused.push(refused(Kind::Lsp, error));
+                        }
+                    }
+                }
+                (Some(lsp), None) => {
+                    if let Err(error) = lsp.withdraw_plugin(plugin.into(), &cancel).await {
+                        tracing::warn!(%plugin, %error, "LSP withdrawal refused");
+                    }
+                }
+            }
+        }
     }
 
     /// Withdraws `plugin`'s content of `kinds` from each present owner, and
@@ -917,6 +974,12 @@ impl Owners {
             && let Err(error) = hooks.withdraw_plugin(plugin.into(), &cancel).await
         {
             tracing::warn!(%plugin, %error, "Hooks withdrawal refused");
+        }
+        if kinds.contains(&Kind::Lsp)
+            && let Some(lsp) = self.ctx.get_at(&self.lsp)
+            && let Err(error) = lsp.withdraw_plugin(plugin.into(), &cancel).await
+        {
+            tracing::warn!(%plugin, %error, "LSP withdrawal refused");
         }
     }
 
@@ -977,6 +1040,20 @@ impl Owners {
                 .or_else(|| hooks.plugin_refusal(plugin));
             if let Some(error) = error {
                 found.push(refused(Kind::Hooks, error));
+            }
+        }
+        if manifest.lsp.is_some()
+            && let Some(lsp) = self.ctx.get_at(&self.lsp)
+        {
+            let error = self
+                .refusals
+                .lock()
+                .unwrap()
+                .get(&(plugin.to_owned(), Kind::Lsp))
+                .cloned()
+                .or_else(|| lsp.plugin_refusal(plugin));
+            if let Some(error) = error {
+                found.push(refused(Kind::Lsp, error));
             }
         }
         found
@@ -1159,7 +1236,7 @@ impl Manager {
         phase("fetch");
         let mut placed: Option<PathBuf> = None;
         let result = async {
-            let (id, manifest, source, dir, origin) = match params.source {
+            let (id, manifest, source, dir, origin, definition) = match params.source {
                 SourceParams::Path { path } => {
                     let dir = std::fs::canonicalize(&path).map_err(|error| {
                         PluginError::new("invalid_source", format!("{}: {error}", path.display()))
@@ -1167,7 +1244,14 @@ impl Manager {
                     phase("check");
                     let manifest = Manifest::read(&dir)?;
                     let id = self.new_id(params.id.as_deref(), &manifest)?;
-                    (id, manifest, Source::Path { path: dir.clone() }, dir, None)
+                    (
+                        id,
+                        manifest,
+                        Source::Path { path: dir.clone() },
+                        dir,
+                        None,
+                        None,
+                    )
                 }
                 SourceParams::Git { git, reference } => {
                     acquire::check_git_url(&git)?;
@@ -1186,15 +1270,15 @@ impl Manager {
                         commit,
                         subdir: None,
                     };
-                    (id, manifest, source, dir, None)
+                    (id, manifest, source, dir, None, None)
                 }
                 SourceParams::Market { market, plugin } => {
-                    let (market, resolved) = self.market_entry(&market, &plugin)?;
+                    let (market, resolved, definition) = self.market_entry(&market, &plugin)?;
                     let origin = Some(Origin { market, plugin });
                     match resolved {
                         market::Resolved::Path(dir) => {
                             phase("check");
-                            let manifest = Manifest::read(&dir)?;
+                            let manifest = Manifest::read_defined(&dir, Some(&definition))?;
                             market::usable(&manifest)?;
                             let id = self.new_id(params.id.as_deref(), &manifest)?;
                             (
@@ -1203,6 +1287,7 @@ impl Manager {
                                 Source::Path { path: dir.clone() },
                                 dir,
                                 origin,
+                                Some(definition),
                             )
                         }
                         market::Resolved::Git {
@@ -1221,14 +1306,18 @@ impl Manager {
                             )
                             .await?;
                             phase("check");
-                            let manifest = acquire::manifest_at(&staging, subdir.as_deref())?;
+                            let manifest = acquire::manifest_at(
+                                &staging,
+                                subdir.as_deref(),
+                                Some(&definition),
+                            )?;
                             market::usable(&manifest)?;
                             let id = self.new_id(params.id.as_deref(), &manifest)?;
                             let target = self.state.dirs.clone_dir(&id, &commit)?;
                             let dir =
                                 staging.place_from(&self.state.dirs, subdir.as_deref(), &target)?;
                             placed = Some(dir.clone());
-                            let manifest = Manifest::read(&dir)?;
+                            let manifest = Manifest::read_defined(&dir, Some(&definition))?;
                             (
                                 id,
                                 manifest,
@@ -1240,6 +1329,7 @@ impl Manager {
                                 },
                                 dir,
                                 origin,
+                                Some(definition),
                             )
                         }
                     }
@@ -1252,6 +1342,7 @@ impl Manager {
                 dir,
                 kinds: manifest.kinds(),
                 origin,
+                definition,
             };
             let locked = self.locked(&manifest.name);
             let turn_on = enable && !locked;
@@ -1451,7 +1542,7 @@ impl Manager {
             }
             self.using(&record, name)
         };
-        let dir = match &used {
+        let (dir, definition, local_market) = match &used {
             None => {
                 return Err(PluginError::new(
                     "plugin_not_found",
@@ -1466,11 +1557,33 @@ impl Manager {
             }
             Some(used) => {
                 let record = self.state.record.lock().unwrap();
-                dir_of(&record, &self.state.defaults, name, used)
-                    .expect("a used plugin has a directory")
+                let (dir, definition) = dir_of(&record, &self.state.defaults, name, used)
+                    .expect("a used plugin has a directory");
+                let local_market = match used {
+                    Use::Installed(id) => record.installed(id).and_then(|entry| {
+                        if matches!(&entry.source, Source::Path { .. }) {
+                            entry.origin.clone()
+                        } else {
+                            None
+                        }
+                    }),
+                    _ => None,
+                };
+                (dir, definition, local_market)
             }
         };
-        let manifest = Manifest::read(&dir)?;
+        // A plugin whose directory is the local marketplace's is read with
+        // the entry's definition as the marketplace has it now (§2.6, §3.8).
+        let definition = match local_market {
+            Some(origin) => match self.market_entry(&origin.market, &origin.plugin) {
+                Ok((_, market::Resolved::Path(path), definition)) if path == dir => {
+                    Some(definition)
+                }
+                _ => definition,
+            },
+            None => definition,
+        };
+        let manifest = Manifest::read_defined(&dir, definition.as_ref())?;
         if manifest.name != name {
             return Err(PluginError::new(
                 "name_changed",
@@ -1488,6 +1601,7 @@ impl Manager {
                 |record| {
                     if let Some(entry) = record.installed.iter_mut().find(|entry| entry.id == id) {
                         entry.kinds = kinds;
+                        entry.definition = definition;
                     }
                     Ok(())
                 },
@@ -1533,7 +1647,9 @@ impl Manager {
                 }
             }
         }
-        outcome.status = Some(self.status(&row));
+        if manifest.code.is_some() {
+            outcome.status = Some(self.status(&row));
+        }
         Ok(Value::Object(outcome.into_map()))
     }
 
@@ -1567,7 +1683,7 @@ impl Manager {
         // A plugin installed from a marketplace follows its entry's Git
         // source, which may pin a commit, unless the caller gives a ref;
         // every other update fetches the recorded source again (§3.8).
-        let (url, reference, sha, subdir) = if reference.is_none()
+        let (url, reference, sha, subdir, definition) = if reference.is_none()
             && let Some(origin) = &entry.origin
             && let Ok((
                 _,
@@ -1577,15 +1693,17 @@ impl Manager {
                     sha,
                     subdir,
                 },
+                definition,
             )) = self.market_entry(&origin.market, &origin.plugin)
         {
-            (url, reference, sha, subdir)
+            (url, reference, sha, subdir, Some(definition))
         } else {
             (
                 git.clone(),
                 reference.or_else(|| recorded.clone()),
                 None,
                 recorded_subdir.clone(),
+                entry.definition.clone(),
             )
         };
         phase("fetch");
@@ -1609,28 +1727,71 @@ impl Manager {
             .await?
         };
         if &commit == old {
-            if &reference != recorded {
-                self.commit(
-                    |_, ()| entry.name.clone(),
-                    |record| {
-                        if let Some(Installed {
-                            source:
-                                Source::Git {
-                                    reference: stored, ..
-                                },
-                            ..
-                        }) = record.installed.iter_mut().find(|current| current.id == id)
-                        {
-                            stored.clone_from(&reference);
-                        }
-                        Ok(())
-                    },
-                )?;
+            if definition == entry.definition {
+                if &reference != recorded {
+                    self.commit(
+                        |_, ()| entry.name.clone(),
+                        |record| {
+                            if let Some(Installed {
+                                source:
+                                    Source::Git {
+                                        reference: stored, ..
+                                    },
+                                ..
+                            }) = record.installed.iter_mut().find(|current| current.id == id)
+                            {
+                                stored.clone_from(&reference);
+                            }
+                            Ok(())
+                        },
+                    )?;
+                }
+                return Ok(json!({"commit": commit}));
             }
-            return Ok(json!({"commit": commit}));
+            // The entry's definition changed while its commit did not: the
+            // plugin's content may differ even though nothing was fetched.
+            let manifest = Manifest::read_defined(&entry.dir, definition.as_ref())?;
+            if manifest.name != entry.name {
+                return Err(PluginError::new(
+                    "name_changed",
+                    format!("the entry now names {:?}; install it again", manifest.name),
+                ));
+            }
+            let kinds = manifest.kinds();
+            let ((), change) = self.commit(
+                |_, ()| entry.name.clone(),
+                |record| {
+                    let current = record
+                        .installed
+                        .iter_mut()
+                        .find(|current| current.id == id)
+                        .ok_or_else(|| not_found(&id))?;
+                    if let Source::Git {
+                        reference: stored, ..
+                    } = &mut current.source
+                        && &reference != recorded
+                    {
+                        stored.clone_from(&reference);
+                    }
+                    current.definition = definition;
+                    current.kinds = kinds;
+                    Ok(())
+                },
+            )?;
+            let mut reply = if change.after == Some(Use::Installed(id.clone())) {
+                let mut outcome = Outcome::default();
+                self.owners
+                    .register(&id, &entry.dir, &manifest, &CONTENT, &mut outcome)
+                    .await;
+                outcome.into_map()
+            } else {
+                Map::new()
+            };
+            reply.insert("commit".into(), json!(commit));
+            return Ok(Value::Object(reply));
         }
         phase("check");
-        let manifest = acquire::manifest_at(&staging, subdir.as_deref())?;
+        let manifest = acquire::manifest_at(&staging, subdir.as_deref(), definition.as_ref())?;
         if manifest.name != entry.name {
             return Err(PluginError::new(
                 "name_changed",
@@ -1639,7 +1800,7 @@ impl Manager {
         }
         let target = self.state.dirs.clone_dir(&id, &commit)?;
         let dir = staging.place_from(&self.state.dirs, subdir.as_deref(), &target)?;
-        let manifest = match Manifest::read(&dir) {
+        let manifest = match Manifest::read_defined(&dir, definition.as_ref()) {
             Ok(manifest) => manifest,
             Err(error) => {
                 let _ = self.state.dirs.delete(&dir);
@@ -1662,6 +1823,7 @@ impl Manager {
                 };
                 current.dir = dir.clone();
                 current.kinds = manifest.kinds();
+                current.definition = definition;
                 Ok(())
             },
         );
@@ -1731,7 +1893,10 @@ impl Manager {
             let record = self.state.record.lock().unwrap();
             dir_of(&record, &self.state.defaults, name, used)
         };
-        let manifest = match dir.as_deref().map(Manifest::read) {
+        let manifest = match dir
+            .as_ref()
+            .map(|(dir, definition)| Manifest::read_defined(dir, definition.as_ref()))
+        {
             Some(Ok(manifest)) => manifest,
             // `apply` above already withdrew a plugin whose manifest it could
             // not read.
@@ -1745,7 +1910,7 @@ impl Manager {
         };
         let mut outcome = Outcome::default();
         let plugin = own_id(name, used).expect("not a built-in");
-        let dir = dir.expect("a used plugin has a directory");
+        let (dir, _) = dir.expect("a used plugin has a directory");
         self.owners
             .register(plugin, &dir, &manifest, &CONTENT, &mut outcome)
             .await;
@@ -1829,7 +1994,9 @@ impl Manager {
                     candidates.push(json!({"id": "builtin", "kinds": ["code"]}));
                 }
                 if let Some(dir) = self.state.defaults.plugins.get(&name) {
-                    let kinds = Manifest::read(dir).map(|m| m.kinds()).unwrap_or_default();
+                    let kinds = Manifest::read_defined(dir, None)
+                        .map(|m| m.kinds())
+                        .unwrap_or_default();
                     candidates.push(json!({"id": "default", "kinds": kinds}));
                 }
                 for entry in record.installed.iter().filter(|entry| entry.name == name) {
@@ -1856,9 +2023,9 @@ impl Manager {
                     None => {}
                     Some(Use::Builtin) => fields.extend(object(self.status(&name))),
                     Some(used) => {
-                        match dir_of(&record, &self.state.defaults, &name, used)
-                            .map(|dir| Manifest::read(&dir))
-                        {
+                        match dir_of(&record, &self.state.defaults, &name, used).map(
+                            |(dir, definition)| Manifest::read_defined(&dir, definition.as_ref()),
+                        ) {
                             Some(Ok(manifest)) => {
                                 if manifest.code.is_some() {
                                     fields.extend(object(self.status(&row_id(&name))));
@@ -1893,7 +2060,7 @@ fn object(value: Value) -> Map<String, Value> {
 }
 
 /// The content kinds PluginManager registers with owners.
-const CONTENT: [Kind; 3] = [Kind::Skills, Kind::Mcp, Kind::Hooks];
+const CONTENT: [Kind; 4] = [Kind::Skills, Kind::Mcp, Kind::Hooks, Kind::Lsp];
 
 fn status_value(loader: &Loader, entry: &EntryInfo) -> Value {
     let pending = || {
@@ -1931,6 +2098,7 @@ pub(crate) struct PluginManagerPlugin {
     skills: Key<SkillsCatalog>,
     mcp: Key<McpService>,
     hooks: Key<HooksService>,
+    lsp: Key<LspService>,
     runtimes: Key<crate::runtime_manager::RuntimeService>,
     settings: Key<SettingsService>,
 }
@@ -1945,6 +2113,7 @@ impl PluginManagerPlugin {
             skills: names.key()?,
             mcp: names.key()?,
             hooks: names.key()?,
+            lsp: names.key()?,
             runtimes: names.key()?,
             settings: names.key()?,
         })
@@ -1972,6 +2141,7 @@ impl DynPlugin for PluginManagerPlugin {
                     skills: self.skills.clone(),
                     mcp: self.mcp.clone(),
                     hooks: self.hooks.clone(),
+                    lsp: self.lsp.clone(),
                     refusals: self.state.refusals.clone(),
                 },
                 ctx: ctx.clone(),

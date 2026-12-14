@@ -38,6 +38,32 @@ pub struct Installed {
     /// The marketplace entry it was installed from (§3.8).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<Origin>,
+    /// The marketplace entry's definition, recorded at install from a
+    /// marketplace (§2.6).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub definition: Option<Definition>,
+}
+
+/// What a marketplace entry says about its plugin besides its source (§2.6).
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Definition {
+    pub name: String,
+    /// `false` when the entry defines the plugin entirely.
+    #[serde(default = "strict_by_default", skip_serializing_if = "is_strict")]
+    pub strict: bool,
+    /// The entry's component members as written: `skills`, `mcpServers`,
+    /// `hooks`, `lspServers`, `commands`, `agents`.
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub components: Map<String, Value>,
+}
+
+fn strict_by_default() -> bool {
+    true
+}
+
+fn is_strict(strict: &bool) -> bool {
+    *strict
 }
 
 /// A marketplace and the name of the plugin in it.
@@ -83,6 +109,7 @@ pub enum Kind {
     Skills,
     Mcp,
     Hooks,
+    Lsp,
 }
 
 impl Record {
@@ -197,8 +224,9 @@ pub struct Manifest {
     pub skills: Option<PathBuf>,
     pub mcp: Option<Content>,
     pub hooks: Option<Content>,
-    /// Read from [`CLAUDE_MANIFEST`]: its MCP and hook documents are in
-    /// Claude Code's shape (§2.6).
+    pub lsp: Option<Content>,
+    /// Read as a Claude Code plugin (§2.6): its MCP, hook and language
+    /// server documents are in Claude Code's shape.
     pub claude: bool,
 }
 
@@ -269,12 +297,35 @@ impl Manifest {
     /// Code plugin's `.claude-plugin/plugin.json` (§2.6). `dir` is
     /// canonical.
     pub fn read(dir: &Path) -> Result<Self, PluginError> {
-        if std::fs::symlink_metadata(dir.join(MANIFEST))
-            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-            && std::fs::symlink_metadata(dir.join(CLAUDE_MANIFEST)).is_ok()
-        {
-            return Self::read_claude(dir);
+        Self::read_defined(dir, None)
+    }
+
+    /// Reads a plugin's manifest with the marketplace entry's `definition`
+    /// (§2.6): the entry supplies what the manifest does not say, or all of
+    /// the plugin when it is not strict and no manifest is there.
+    pub fn read_defined(dir: &Path, definition: Option<&Definition>) -> Result<Self, PluginError> {
+        let missing = |path: &Path| {
+            std::fs::symlink_metadata(path)
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        };
+        if !missing(&dir.join(MANIFEST)) {
+            return Self::read_lacus(dir);
         }
+        let file = if missing(&dir.join(CLAUDE_MANIFEST)) {
+            None
+        } else {
+            let path = inside(dir, CLAUDE_MANIFEST, CLAUDE_MANIFEST)?;
+            let bytes = std::fs::read(&path).map_err(|error| invalid(CLAUDE_MANIFEST, error))?;
+            Some(serde_json::from_slice(&bytes).map_err(|error| invalid(CLAUDE_MANIFEST, error))?)
+        };
+        if file.is_some() || definition.is_some() {
+            return Self::read_claude(dir, file, definition);
+        }
+        Self::read_lacus(dir)
+    }
+
+    /// Reads `<dir>/lacus-plugin.json`.
+    fn read_lacus(dir: &Path) -> Result<Self, PluginError> {
         let path = inside(dir, MANIFEST, MANIFEST)?;
         let bytes = std::fs::read(&path).map_err(|error| invalid(MANIFEST, error))?;
         let file: ManifestFile =
@@ -315,23 +366,38 @@ impl Manifest {
             skills: path(file.skills, "skills")?,
             mcp: path(file.mcp, "mcp")?.map(Content::File),
             hooks: path(file.hooks, "hooks")?.map(Content::File),
+            lsp: None,
             claude: false,
         })
     }
 
-    /// A Claude Code plugin (§2.6): its manifest names it, and its content
-    /// is where the manifest points or else at the conventional places,
-    /// `skills/`, `.mcp.json` and `hooks/hooks.json`. Commands, agents and
-    /// language servers are not content kinds Lacus registers.
-    fn read_claude(dir: &Path) -> Result<Self, PluginError> {
-        let path = inside(dir, CLAUDE_MANIFEST, CLAUDE_MANIFEST)?;
-        let bytes = std::fs::read(&path).map_err(|error| invalid(CLAUDE_MANIFEST, error))?;
-        let file: ClaudeManifestFile =
-            serde_json::from_slice(&bytes).map_err(|error| invalid(CLAUDE_MANIFEST, error))?;
-        if file.name.is_empty() || file.name.chars().any(char::is_control) {
+    /// A Claude Code plugin (§2.6): its manifest or its marketplace entry
+    /// names it, and its content is where they point or else at the
+    /// conventional places, `skills/`, `.mcp.json`, `hooks/hooks.json` and
+    /// `.lsp.json`. Commands and agents are not content kinds Lacus
+    /// registers.
+    fn read_claude(
+        dir: &Path,
+        file: Option<ClaudeManifestFile>,
+        definition: Option<&Definition>,
+    ) -> Result<Self, PluginError> {
+        let name = match &file {
+            Some(file) => file.name.clone(),
+            None => definition
+                .map(|definition| definition.name.clone())
+                .unwrap_or_default(),
+        };
+        if name.is_empty() || name.chars().any(char::is_control) {
             return Err(invalid("name", "must be a non-empty name"));
         }
-        let skills = match first_path(file.skills.as_ref(), "skills")? {
+        let skills = match first_path(
+            member(
+                file.as_ref().and_then(|file| file.skills.as_ref()),
+                definition,
+                "skills",
+            ),
+            "skills",
+        )? {
             Some(relative) => Some(inside(dir, relative, "skills")?),
             None => conventional(dir, "skills", true),
         };
@@ -348,11 +414,36 @@ impl Manifest {
             })
         };
         Ok(Self {
-            name: file.name,
+            name,
             code: None,
             skills,
-            mcp: content(file.mcp_servers.as_ref(), "mcpServers", ".mcp.json")?,
-            hooks: content(file.hooks.as_ref(), "hooks", "hooks/hooks.json")?,
+            mcp: content(
+                member(
+                    file.as_ref().and_then(|file| file.mcp_servers.as_ref()),
+                    definition,
+                    "mcpServers",
+                ),
+                "mcpServers",
+                ".mcp.json",
+            )?,
+            hooks: content(
+                member(
+                    file.as_ref().and_then(|file| file.hooks.as_ref()),
+                    definition,
+                    "hooks",
+                ),
+                "hooks",
+                "hooks/hooks.json",
+            )?,
+            lsp: content(
+                member(
+                    file.as_ref().and_then(|file| file.lsp_servers.as_ref()),
+                    definition,
+                    "lspServers",
+                ),
+                "lspServers",
+                ".lsp.json",
+            )?,
             claude: true,
         })
     }
@@ -363,6 +454,7 @@ impl Manifest {
             (self.skills.is_some(), Kind::Skills),
             (self.mcp.is_some(), Kind::Mcp),
             (self.hooks.is_some(), Kind::Hooks),
+            (self.lsp.is_some(), Kind::Lsp),
         ]
         .into_iter()
         .filter_map(|(present, kind)| present.then_some(kind))
@@ -371,7 +463,7 @@ impl Manifest {
 }
 
 /// The fields of a Claude Code manifest Lacus reads; the others (version,
-/// author, commands, agents, `lspServers` and so on) are left alone.
+/// author, commands, agents and so on) are left alone.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ClaudeManifestFile {
@@ -382,6 +474,23 @@ struct ClaudeManifestFile {
     mcp_servers: Option<Value>,
     #[serde(default)]
     hooks: Option<Value>,
+    #[serde(default)]
+    lsp_servers: Option<Value>,
+}
+
+/// The value a manifest member takes: the entry's when the entry is not
+/// strict, else the file's, else the entry's.
+fn member<'a>(
+    file: Option<&'a Value>,
+    definition: Option<&'a Definition>,
+    key: &str,
+) -> Option<&'a Value> {
+    let file = file.filter(|value| !value.is_null());
+    match definition {
+        Some(definition) if !definition.strict => definition.components.get(key),
+        Some(definition) => file.or_else(|| definition.components.get(key)),
+        None => file,
+    }
 }
 
 /// A manifest member naming one path, or a list of them whose first one is

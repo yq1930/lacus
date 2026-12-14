@@ -30,15 +30,17 @@ const state = computed(() => {
     default: return { tone: "warning", label: props.plugin.status }
   }
 })
-const kinds = computed(() => current.value?.kinds.map((kind) => {
+function kindLabel(kind: string): string {
   switch (kind) {
     case "code": return s("Code", "代码")
     case "skills": return s("Skills", "技能")
     case "mcp": return "MCP"
     case "hooks": return s("Hooks", "钩子")
+    case "lsp": return s("Language servers", "语言服务器")
     default: return kind
   }
-}).join(s(", ", "、")))
+}
+const kinds = computed(() => current.value?.kinds.map((kind) => kindLabel(kind)).join(s(", ", "、")))
 </script>
 
 <template>
@@ -48,7 +50,7 @@ const kinds = computed(() => current.value?.kinds.map((kind) => {
       <h4 :id="`plugin-${plugin.name}`" class="settings-item-title">{{ plugin.name }}<span v-if="plugin.locked" class="ui-badge" data-size="sm">{{ s('Locked', '已锁定') }}</span></h4>
       <p class="settings-item-meta">{{ state.label }}<template v-if="kinds"> · {{ kinds }}</template><template v-if="current && !shippedCandidate(current.id) && current.id !== plugin.name"> · {{ current.id }}</template><template v-if="origin"> · {{ s(`From ${origin.market}`, `来自 ${origin.market}`) }}</template></p>
       <p v-if="plugin.error" class="ui-field-hint" data-tone="danger">{{ plugin.error }}</p>
-      <p v-for="refusal in plugin.refused" :key="refusal.kind" class="ui-field-hint" data-tone="danger">{{ refusal.kind }}: {{ refusal.error }}</p>
+      <p v-for="refusal in plugin.refused" :key="refusal.kind" class="ui-field-hint" data-tone="danger">{{ kindLabel(refusal.kind) }}{{ s(": ", "：") }}{{ refusal.error }}</p>
     </div>
     <div class="settings-item-actions">
       <button

@@ -2,7 +2,9 @@
 //! workspace ([design](../../../docs/design/plugins/Lsp.md)).
 mod server;
 
-use crate::settings::{SettingsScope, SettingsService, SourceDeclaration};
+use crate::settings::{
+    BusinessDocument, SettingsError, SettingsScope, SettingsService, SourceDeclaration,
+};
 use lacus_agent_capabilities::{
     host::{HostFuture, ToolExecutionContext},
     tool_registry::{ToolContribution, ToolHandler, ToolRegistry},
@@ -11,12 +13,12 @@ use lacus_agent_runtime::{Names, PartRegistry, PartScope, SessionConfig};
 use lacus_agent_types::{ToolCall, ToolContent, ToolDefinition, ToolResult, ToolSource};
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use server::{Answer, Launch, Location, Query, Server};
 use std::{
     collections::{BTreeMap, HashMap},
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -41,17 +43,81 @@ struct LspDocument {
     servers: BTreeMap<String, ServerConfig>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+/// The language servers plugins registered, by plugin id (PluginManager §3.7).
+/// PluginManager's owner operations write them and Lsp keeps them here, so a
+/// registration survives Lsp's reload; a server's call id is `<plugin>:<server>`.
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LspPlugins {
+    #[serde(default)]
+    pub plugins: BTreeMap<String, LspPluginServers>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+/// One plugin's directory and the servers it registered.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LspPluginServers {
+    pub dir: PathBuf,
+    pub servers: BTreeMap<String, ServerConfig>,
+}
+impl BusinessDocument for LspPlugins {
+    const NAMESPACE: &'static str = "lsp-plugins";
+    const USER_FILE: &'static str = "lsp-plugins.json";
+
+    fn validate(&self) -> crate::settings::Result<()> {
+        let invalid = self.extra.contains_key("plugins")
+            || self.plugins.iter().any(|(plugin, registration)| {
+                plugin.trim().is_empty()
+                    || !registration.dir.is_absolute()
+                    || registration.servers.is_empty()
+                    || registration.servers.iter().any(|(id, server)| {
+                        id.trim().is_empty()
+                            || id.chars().any(char::is_whitespace)
+                            || server.command.is_empty()
+                            || server.extension_to_language.is_empty()
+                            || server
+                                .extension_to_language
+                                .iter()
+                                .any(|(extension, language)| {
+                                    !valid_extension(extension) || language.is_empty()
+                                })
+                    })
+            });
+        if invalid {
+            return Err(SettingsError::Invalid(
+                "invalid language server plugin registration",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// `^\.[a-z0-9_+-]+$`: the extension form Lsp selects servers by.
+fn valid_extension(extension: &str) -> bool {
+    extension.strip_prefix('.').is_some_and(|rest| {
+        !rest.is_empty()
+            && rest.bytes().all(|byte| {
+                byte.is_ascii_lowercase()
+                    || byte.is_ascii_digit()
+                    || matches!(byte, b'_' | b'+' | b'-')
+            })
+    })
+}
+
+/// One language server's command and the extensions it serves.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct ServerConfig {
-    command: String,
-    #[serde(default)]
-    args: Vec<String>,
-    #[serde(default)]
-    env: BTreeMap<String, String>,
-    extension_to_language: BTreeMap<String, String>,
-    #[serde(default)]
-    initialization_options: Option<Value>,
+pub struct ServerConfig {
+    pub command: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+    pub extension_to_language: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initialization_options: Option<Value>,
 }
 
 pub fn source_declaration() -> SourceDeclaration {
@@ -155,10 +221,13 @@ fn built_in() -> [(&'static str, ServerConfig); 4] {
     ]
 }
 
-/// The server for files with `extension`: the configured one that lists it,
-/// else the built-in one that lists it and is not replaced.
+/// The server for files with `extension`: the user's `lsp` server that lists
+/// it, else the first plugin server that lists it in plugin id then server id
+/// order, else the built-in server that lists it and is not replaced by a
+/// configured server of its id.
 fn select(
     mut document: LspDocument,
+    plugins: &LspPlugins,
     extension: &str,
 ) -> Result<Option<(String, ServerConfig)>, LspError> {
     let claims: Vec<String> = document
@@ -168,18 +237,279 @@ fn select(
         .map(|(id, _)| id.clone())
         .collect();
     match claims.as_slice() {
-        [] => Ok(built_in()
-            .into_iter()
-            .find(|(id, server)| {
-                !document.servers.contains_key(*id)
-                    && server.extension_to_language.contains_key(extension)
-            })
-            .map(|(id, server)| (id.to_owned(), server))),
-        [id] => Ok(document.servers.remove_entry(id)),
-        [first, second, ..] => Err(LspError::settings(format!(
-            "{first} and {second} both list {extension} in lsp.json."
-        ))),
+        [] => {}
+        [id] => return Ok(document.servers.remove_entry(id)),
+        [first, second, ..] => {
+            return Err(LspError::settings(format!(
+                "{first} and {second} both list {extension} in lsp.json."
+            )));
+        }
     }
+    if let Some((id, server)) = plugins.plugins.iter().find_map(|(plugin, registration)| {
+        registration
+            .servers
+            .iter()
+            .find(|(_, server)| server.extension_to_language.contains_key(extension))
+            .map(|(server, config)| (format!("{plugin}:{server}"), config.clone()))
+    }) {
+        return Ok(Some((id, server)));
+    }
+    Ok(built_in()
+        .into_iter()
+        .find(|(id, server)| {
+            !document.servers.contains_key(*id)
+                && server.extension_to_language.contains_key(extension)
+        })
+        .map(|(id, server)| (id.to_owned(), server)))
+}
+
+/// Lsp's owner operations (PluginManager §3.7): PluginManager registers and
+/// withdraws a plugin's `lspServers` document here, and Lsp keeps it in
+/// `lsp-plugins`.
+pub struct LspService {
+    settings: Arc<SettingsService>,
+    /// Why the last registration of a plugin was refused, by plugin id.
+    refused: Mutex<BTreeMap<String, String>>,
+}
+impl LspService {
+    /// Adds or replaces the language servers of `plugin` (a plugin id,
+    /// PluginManager §3.7), replacing `${CLAUDE_PLUGIN_ROOT}` and
+    /// `${LACUS_PLUGIN_ROOT}` in its command, every argument and every
+    /// environment value with `dir`. The registration is kept in
+    /// `lsp-plugins.json` and survives Lsp's reload. A document that does not
+    /// convert or validate is refused: the plugin then has none, and
+    /// [`Self::plugin_refusal`] reports why.
+    pub async fn register_plugin(
+        &self,
+        plugin: String,
+        dir: PathBuf,
+        document: Value,
+        cancel: &CancellationToken,
+    ) -> crate::settings::Result<()> {
+        let registration = plugin_servers(document, &dir).and_then(|servers| {
+            let registration = LspPluginServers { dir, servers };
+            LspPlugins {
+                plugins: BTreeMap::from([(plugin.clone(), registration.clone())]),
+                extra: BTreeMap::new(),
+            }
+            .validate()
+            .map(|()| registration)
+            .map_err(|error| error.to_string())
+        });
+        let (result, refusal) = match registration {
+            Ok(registration) => {
+                let result = self
+                    .set_plugin(plugin.clone(), Some(registration), cancel)
+                    .await;
+                let refusal = result.as_ref().err().map(ToString::to_string);
+                (result, refusal)
+            }
+            Err(reason) => {
+                let _ = self.set_plugin(plugin.clone(), None, cancel).await;
+                (
+                    Err(SettingsError::Invalid("invalid language server document")),
+                    Some(reason),
+                )
+            }
+        };
+        let mut refused = self.refused.lock().unwrap();
+        match refusal {
+            Some(reason) => {
+                refused.insert(plugin, reason);
+            }
+            None => {
+                refused.remove(&plugin);
+            }
+        };
+        result
+    }
+
+    /// Withdraws the language servers of `plugin`; nothing when it registered
+    /// none.
+    pub async fn withdraw_plugin(
+        &self,
+        plugin: String,
+        cancel: &CancellationToken,
+    ) -> crate::settings::Result<()> {
+        self.refused.lock().unwrap().remove(&plugin);
+        self.set_plugin(plugin, None, cancel).await
+    }
+
+    /// Why Lsp refused the last document `plugin` registered.
+    pub fn plugin_refusal(&self, plugin: &str) -> Option<String> {
+        self.refused.lock().unwrap().get(plugin).cloned()
+    }
+
+    /// The plugin ids whose language servers Lsp holds.
+    pub async fn plugins(
+        &self,
+        cancel: &CancellationToken,
+    ) -> crate::settings::Result<Vec<String>> {
+        Ok(self
+            .settings
+            .read::<LspPlugins>(SettingsScope::User, cancel)
+            .await?
+            .document
+            .plugins
+            .into_keys()
+            .collect())
+    }
+
+    /// Registers or withdraws one entry. Registrations of different plugins
+    /// commute, so a lost race on the shared document is retried rather than
+    /// reported as a conflict the caller cannot observe.
+    async fn set_plugin(
+        &self,
+        plugin: String,
+        registration: Option<LspPluginServers>,
+        cancel: &CancellationToken,
+    ) -> crate::settings::Result<()> {
+        loop {
+            let current = self
+                .settings
+                .read::<LspPlugins>(SettingsScope::User, cancel)
+                .await?;
+            let mut document = current.document;
+            if document.plugins.get(&plugin) == registration.as_ref() {
+                return Ok(());
+            }
+            match &registration {
+                Some(registration) => {
+                    document
+                        .plugins
+                        .insert(plugin.clone(), registration.clone());
+                }
+                None => {
+                    document.plugins.remove(&plugin);
+                }
+            }
+            match self
+                .settings
+                .update(SettingsScope::User, &current.revision, document, cancel)
+                .await
+            {
+                Ok(_) => return Ok(()),
+                Err(SettingsError::Conflict) => continue,
+                Err(error) => return Err(error),
+            }
+        }
+    }
+}
+
+/// A plugin's `lspServers` document as Lsp server configurations. Both
+/// `${CLAUDE_PLUGIN_ROOT}` and `${LACUS_PLUGIN_ROOT}` become `dir`, and
+/// extensions are lowercased with an already lowercase key winning.
+fn plugin_servers(document: Value, dir: &Path) -> Result<BTreeMap<String, ServerConfig>, String> {
+    let Value::Object(document) = document else {
+        return Err("lspServers must be an object of language servers".into());
+    };
+    if document.is_empty() {
+        return Err("lspServers must be an object of language servers".into());
+    }
+    let root = dir.to_string_lossy();
+    let root = root.as_ref();
+    let expand = |value: &str| {
+        value
+            .replace("${CLAUDE_PLUGIN_ROOT}", root)
+            .replace("${LACUS_PLUGIN_ROOT}", root)
+    };
+    let mut servers = BTreeMap::new();
+    for (id, value) in document {
+        let Value::Object(fields) = value else {
+            return Err(format!("language server {id} must be an object"));
+        };
+        if let Some(transport) = fields.get("transport")
+            && transport.as_str() != Some("stdio")
+        {
+            let transport = transport
+                .as_str()
+                .map_or_else(|| transport.to_string(), str::to_owned);
+            return Err(format!(
+                "language server {id} uses transport {transport}; Lacus runs stdio servers only"
+            ));
+        }
+        let command = fields
+            .get("command")
+            .and_then(Value::as_str)
+            .filter(|command| !command.is_empty())
+            .ok_or_else(|| format!("language server {id} needs a non-empty command"))?;
+        let args = match fields.get("args") {
+            None => Vec::new(),
+            Some(Value::Array(args)) => args
+                .iter()
+                .map(|arg| {
+                    arg.as_str()
+                        .map(expand)
+                        .ok_or_else(|| format!("language server {id}: args must be strings"))
+                })
+                .collect::<Result<Vec<_>, _>>()?,
+            Some(_) => {
+                return Err(format!(
+                    "language server {id}: args must be an array of strings"
+                ));
+            }
+        };
+        let env = match fields.get("env") {
+            None => BTreeMap::new(),
+            Some(Value::Object(env)) => env
+                .iter()
+                .map(|(name, value)| {
+                    value
+                        .as_str()
+                        .map(|value| (name.clone(), expand(value)))
+                        .ok_or_else(|| {
+                            format!("language server {id}: env value for {name} must be a string")
+                        })
+                })
+                .collect::<Result<BTreeMap<_, _>, _>>()?,
+            Some(_) => {
+                return Err(format!(
+                    "language server {id}: env must be an object of strings"
+                ));
+            }
+        };
+        let languages = match fields.get("extensionToLanguage") {
+            Some(Value::Object(languages)) if !languages.is_empty() => languages,
+            _ => {
+                return Err(format!(
+                    "language server {id} needs a non-empty extensionToLanguage object"
+                ));
+            }
+        };
+        let mut extension_to_language = BTreeMap::new();
+        let mut extensions: Vec<_> = languages.iter().collect();
+        extensions.sort_by(|left, right| left.0.cmp(right.0));
+        for (extension, language) in extensions {
+            let language = language
+                .as_str()
+                .filter(|language| !language.is_empty())
+                .ok_or_else(|| {
+                    format!(
+                        "language server {id}: extension {extension} needs a non-empty language"
+                    )
+                })?;
+            let key = extension.to_lowercase();
+            if !valid_extension(&key) {
+                return Err(format!(
+                    "language server {id}: extension {key} is not valid"
+                ));
+            }
+            if extension.as_str() == key.as_str() || !extension_to_language.contains_key(&key) {
+                extension_to_language.insert(key, language.to_owned());
+            }
+        }
+        servers.insert(
+            id,
+            ServerConfig {
+                command: expand(command),
+                args,
+                env,
+                extension_to_language,
+                initialization_options: fields.get("initializationOptions").cloned(),
+            },
+        );
+    }
+    Ok(servers)
 }
 
 #[derive(Clone, Debug)]
@@ -368,6 +698,11 @@ impl DynPlugin for LspPlugin {
             let settings = ctx.require_at(&self.settings)?;
             let parts = ctx.require_at(&self.parts)?;
             settings.register_declared(ctx, source_declaration())?;
+            settings.register::<LspPlugins>(ctx)?;
+            ctx.provide_as::<LspService>(Arc::new(LspService {
+                settings: settings.clone(),
+                refused: Mutex::default(),
+            }))?;
             PartRegistry::register(&parts, ctx, PartScope::Session, "Lsp", |mount| {
                 Ok(Some(Box::new(LspSessionPlugin::new(mount.names)?)))
             })?;
@@ -523,6 +858,17 @@ impl SessionState {
                     LspError::settings("The lsp settings could not be read.")
                 }
             })?;
+        let plugins = self
+            .settings
+            .read::<LspPlugins>(SettingsScope::User, stop)
+            .await
+            .map_err(|_| {
+                if stop.is_cancelled() {
+                    LspError::cancelled()
+                } else {
+                    LspError::settings("The language servers plugins registered could not be read.")
+                }
+            })?;
         let document: LspDocument = serde_json::from_value(snapshot.document)
             .map_err(|_| LspError::settings("The lsp settings are invalid."))?;
         let root = tokio::fs::canonicalize(&self.cwd).await.map_err(|_| {
@@ -545,7 +891,7 @@ impl SessionState {
             .extension()
             .map(|extension| format!(".{}", extension.to_string_lossy().to_lowercase()))
             .unwrap_or_default();
-        let Some((id, config)) = select(document, &extension)? else {
+        let Some((id, config)) = select(document, &plugins.document, &extension)? else {
             return Err(LspError::unavailable(if extension.is_empty() {
                 format!(
                     "No language server is configured or detected for {}.",

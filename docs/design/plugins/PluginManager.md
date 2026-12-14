@@ -2,9 +2,9 @@
 
 Status: Draft, aligned with the maintainer on 2026-10-27. Requirements: [plugin management](../plugin-management.md) (#432). Issues: #3, #384. Scope: [ADR 002](../../adr/002-plugin-scope.md) (process: installation is per host). Language: Rust. Milestone: M1 for the parts marked in §0.
 
-PluginManager keeps the plugin configuration of a host: which plugins are installed, where they came from, which plugin each name uses, and which names are turned off. It keeps this configuration in its own file, `plugins.json`, in Lacus's own format. It keeps no runtime state, except, in memory, the content it refused itself (§3.7). Whether a plugin is loaded, running or failed is rutis' state, read from rutis-loader. What content an owner holds (skills, MCP servers, hooks) is that owner's state. PluginManager carries out a configuration change by giving commands to the owners: rutis-loader for plugin code, and SkillsCatalog, Mcp and Hooks for content. Each owner decides and keeps its own state.
+PluginManager keeps the plugin configuration of a host: which plugins are installed, where they came from, which plugin each name uses, and which names are turned off. It keeps this configuration in its own file, `plugins.json`, in Lacus's own format. It keeps no runtime state, except, in memory, the content it refused itself (§3.7). Whether a plugin is loaded, running or failed is rutis' state, read from rutis-loader. What content an owner holds (skills, MCP servers, hooks, language servers) is that owner's state. PluginManager carries out a configuration change by giving commands to the owners: rutis-loader for plugin code, and SkillsCatalog, Mcp, Hooks and Lsp for content. Each owner decides and keeps its own state.
 
-A plugin is a directory with a manifest. It may carry code (a rutis plugin in TypeScript or Python), content (skills, MCP configuration, hooks), or both. Plugins are identified by **name**. Several plugins with the same name may be installed, but only one of them is used at a time. Turning another one on replaces the one in use. This is how a built-in plugin is replaced.
+A plugin is a directory with a manifest. It may carry code (a rutis plugin in TypeScript or Python), content (skills, MCP configuration, hooks, language servers), or both. Plugins are identified by **name**. Several plugins with the same name may be installed, but only one of them is used at a time. Turning another one on replaces the one in use. This is how a built-in plugin is replaced.
 
 ## 0. Implementation boundary
 
@@ -12,13 +12,13 @@ A plugin is a directory with a manifest. It may carry code (a rutis plugin in Ty
 | --- | --- | --- |
 | `plugins.json`, the default configuration file, the startup layer (§2, §3.1) | yes | |
 | Install from a local path or Git, update, remove, list (§3.2–§3.6) | yes | |
-| Marketplaces in Claude Code's format and Claude Code plugins (§2.6, §3.8) | no (after M1) | Claude Code commands, agents and language servers; marketplace commands in the CLI and the `plugin` tool |
+| Marketplaces in Claude Code's format and Claude Code plugins (§2.6, §3.8) | no (after M1) | Claude Code commands and agents; marketplace commands in the CLI and the `plugin` tool |
 | Plugin code: create, turn on/off, replace, reload loader rows (§3) | yes, TypeScript and Python, once their runtimes are supplied (§2.5) | |
 | `plugin.*` management methods and `lacus plugin` commands (§6, A.1) | yes | client notifications of changes |
 | Agent tools through a Session part (§6) | yes | |
 | The default CLI loads the built-in SessionTitle, Scheduler, Goal and Web and the configured default plugins (deep-review, plugin-authoring, project-init, security-review) | yes | |
 | Settings sources registered at run time by every plugin itself (§9 R1) | yes, built-in and TypeScript plugins together | |
-| Content kinds: skills, MCP configuration, hooks (§3, §9 R2) | skills and MCP if their owners land in time; hooks (Hooks is M1) | |
+| Content kinds: skills, MCP configuration, hooks, language servers (§3, §9 R2) | skills and MCP if their owners land in time; hooks (Hooks is M1) | |
 
 M1's acceptance is: a user or the agent writes a TypeScript plugin, installs it from a local path, uses its tools, edits it and reloads it, and the change takes effect without a restart; the default CLI starts with the default plugins loaded. Plugin code needs its runtime, which #476 supplies.
 
@@ -30,7 +30,7 @@ flowchart LR
     PM["PluginManager<br/>plugins.json, plugin.* methods"]:::new
     LOADER["rutis-loader<br/>rows: built-in, default, installed"]
     RPC["Rpc"]
-    OWN["Content owners<br/>SkillsCatalog, Mcp, Hooks"]
+    OWN["Content owners<br/>SkillsCatalog, Mcp, Hooks, Lsp"]
     SET["Settings"]
     CODE["Plugin code rows"]
     PT["PluginTools (Session part)<br/>plugin tool"]:::new
@@ -124,12 +124,13 @@ The repository's own TypeScript plugins (`runtime/plugins/*`) get a `lacus-plugi
 
 | Field | Meaning |
 | --- | --- |
-| `installed[].id` | Unique among installed plugins; the key of the record and the name of the clone directory. Matches `[a-z0-9_-]{1,64}` (lowercase, so two ids never name one directory on a case-insensitive file system) and is not `builtin` or `default` (§7). When the caller gives none, the id is the manifest name lowercased (`Hooks` → `hooks`); a collision after lowercasing is `plugin_exists`, and the caller then gives another id. The example's `hooks-plus` was given by the caller (`--id hooks-plus`). |
-| `installed[].name` | The manifest name at install or last reload. |
+| `installed[].id` | Unique among installed plugins; the key of the record and the name of the clone directory. Matches `[a-z0-9_-]{1,64}` (lowercase, so two ids never name one directory on a case-insensitive file system) and is not `builtin` or `default` (§7). When the caller gives none, the id is the plugin's name lowercased (`Hooks` → `hooks`); a collision after lowercasing is `plugin_exists`, and the caller then gives another id. The example's `hooks-plus` was given by the caller (`--id hooks-plus`). |
+| `installed[].name` | The manifest name at install or last reload, or the entry's name when the plugin is read from its definition (§2.6). |
 | `installed[].source` | `{path}` for a local directory, used in place and never copied; `{git, ref?, commit, subdir?}` for Git, where `subdir` is a directory of the repository to keep. |
 | `installed[].origin` | `{market, plugin}` when the plugin was installed from a marketplace entry (§3.8). |
+| `installed[].definition` | The marketplace entry's definition when the plugin was installed from one (§2.6): `{name, strict?, components?}`. `name` is the entry's name; `strict` is written only when `false` (it defaults to true); `components` holds the component members the entry wrote unchanged: `skills`, `mcpServers`, `hooks`, `lspServers`, `commands` and `agents`. An update that follows the entry replaces it (§3.8). |
 | `installed[].dir` | The directory that is loaded: the local path itself, or the clone under `<home>/plugins/<id>/<commit>`. |
-| `installed[].kinds` | The kinds the manifest carried at install or last reload. |
+| `installed[].kinds` | The kinds the plugin carries at install or last reload, after the reading rules of §2.6. |
 | `names.<name>.use` | Which plugin the name uses: an installed id, `"builtin"` or `"default"`. Absent: the built-in plugin of that name if there is one, else the default plugin of that name. |
 | `names.<name>.off` | `true` when the user turned the name off. |
 
@@ -166,7 +167,7 @@ Shipped with Lacus, read-only, given to the App Server with `--defaults PATH` (t
 | --- | --- | --- |
 | Which rows exist and their `EntryStatus` | rutis-loader | `Loader::entries()`, `Loader::get(id)`, `Loader::waits`; shown as in A.1 |
 | Which built-in rutis plugins exist | the App Server's assembly | rows of the `assembly` layer in `Loader::entries()`; the row id is the plugin's name |
-| Skills, MCP servers, hooks registered from a plugin | SkillsCatalog, Mcp, Hooks | the owner's own methods |
+| Skills, MCP servers, hooks, language servers registered from a plugin | SkillsCatalog, Mcp, Hooks, Lsp | the owner's own methods |
 | A plugin's business configuration | the plugin's Settings sources | Settings |
 
 ### 2.5 Runtimes
@@ -177,7 +178,7 @@ A TypeScript row is named by its entry file's absolute path. A Python plugin is 
 
 ### 2.6 Claude Code plugins
 
-A plugin directory without `lacus-plugin.json` but with `.claude-plugin/plugin.json` is read as a Claude Code plugin. `name` is required: non-empty and without control characters. No member other than `name` and the three below is read.
+A plugin directory without `lacus-plugin.json` but with `.claude-plugin/plugin.json` is read as a Claude Code plugin; so is one that a marketplace entry defines (§2.2). `name` is required: non-empty and without control characters. In `.claude-plugin/plugin.json`, no member other than `name` and the four below is read.
 
 | Key | Kind | Meaning |
 | --- | --- | --- |
@@ -185,15 +186,28 @@ A plugin directory without `lacus-plugin.json` but with `.claude-plugin/plugin.j
 | `skills` | skills | A path inside the plugin, or a list whose first path is taken; absent, the `skills/` directory when there is one. |
 | `mcpServers` | MCP | A path inside the plugin, or a document written in the manifest itself; absent, `.mcp.json` when there is one. |
 | `hooks` | hooks | A path inside the plugin, or a document written in place; absent, `hooks/hooks.json` when there is one. |
+| `lspServers` | lsp | A path inside the plugin, or a document written in the manifest itself; absent, `.lsp.json` when there is one. |
 
 A Claude Code plugin has no code kind. Paths follow §2.1: relative, resolved inside the plugin after symbolic links, and refused when they leave it.
+
+The owner of the `lsp` kind is Lsp ([Lsp §3.4](Lsp.md#34-plugin-servers)).
+
+**Plugins a marketplace entry defines.** An entry installed from a marketplace records its definition in `plugins.json` (§2.2): `{name, strict?, components?}`. `name` is the entry's name; `strict` defaults to true and is written only when `false`; `components` holds the component members the entry wrote unchanged: `skills`, `mcpServers`, `hooks`, `lspServers`, `commands` and `agents`. A plugin is read as follows:
+
+1. With `lacus-plugin.json`, as §2.1 describes; the definition is not used.
+2. With `.claude-plugin/plugin.json`, the file is read as above and the definition supplies the rest: with `strict: false`, every component member comes from the definition and none from the file; with `strict: true`, only the members the file does not write come from the definition. The name comes from the file.
+3. With neither manifest but with a definition, the plugin is read entirely from the definition, and its name is the entry's.
+4. With neither manifest nor definition, it is refused with `invalid_manifest`, as before.
+
+In cases 2 and 3, the default locations still apply for a kind no member names: `skills/`, `.mcp.json`, `hooks/hooks.json` and `.lsp.json` when present. A path in the definition resolves inside the plugin directory after symbolic links, as a manifest path does (§2.1).
 
 **Documents in Lacus's shape.** PluginManager gives the owners documents in the shape they expect (§3.7):
 
 - Claude Code allows listing the servers at the top level; an MCP document without an `mcpServers` member gets an `mcpServers` member around its servers. `${CLAUDE_PLUGIN_ROOT}` in any string is replaced by the plugin's directory, and a server `cwd` that starts with it is made relative to the directory, where stdio entries run.
 - Every hook command is prefixed with `export CLAUDE_PLUGIN_ROOT="$LACUS_PLUGIN_ROOT" CLAUDE_PROJECT_DIR="$LACUS_PROJECT_DIR"; `, because Claude Code hook commands and the scripts they run read those variables, which Lacus does not set for other sources ([Hooks G.3](Hooks.md#g3-differences)). The command as written becomes the handler's `commandWindows` when the handler has none, since `export` belongs to a POSIX shell.
+- A language server document is passed to Lsp unchanged; Lsp converts it ([Lsp §3.4](Lsp.md#34-plugin-servers)).
 
-Claude Code commands (`commands/`), agents (`agents/`), language servers (`lspServers`, `.lsp.json`) and output styles are not read yet.
+Claude Code commands (`commands/`), agents (`agents/`) and output styles are not read yet.
 
 ## 3. Flows
 
@@ -242,7 +256,7 @@ When a content owner itself is turned on (Hooks, for example), PluginManager reg
 
 `plugin.reload {name}` reloads the plugin the name uses. The host watches no files; the call is the signal that something changed.
 
-1. Read the manifest again. A read that fails refuses the reload (`invalid_manifest`) before changing anything: the plugin keeps its last good row and content until the next change of the record, from any command, or a restart. Both read the manifest again and run none of the plugin's content while it cannot be read (§3.1). If its name changed, refuse (`name_changed`); the user installs it again under the new name.
+1. Read the manifest again. A read that fails refuses the reload (`invalid_manifest`) before changing anything: the plugin keeps its last good row and content until the next change of the record, from any command, or a restart. Both read the manifest again and run none of the plugin's content while it cannot be read (§3.1). If its name changed, refuse (`name_changed`); the user installs it again under the new name. A plugin installed from a marketplace whose directory is inside the marketplace (a local marketplace, or a relative entry in the marketplace) reads the entry's current definition again on reload and records it; when the entry is gone, it keeps the recorded definition.
 2. Code: `Loader::reload("plugin:<name>")`, and nothing else: there is no resolver cache to clear, since the runtime describes the module again at every resolution. rutis re-imports the plugin's entry module (modules it imports are not re-imported; [requirement 3](../plugin-management.md)) and starts a new generation; its parts in Sessions and branches are replaced and its dependents reload. If the manifest's `code` fields changed, PluginManager reconciles the derived layer, which carries the row with the new fields.
 3. Content: register each kind again with its present owner; the new document replaces the old one. A kind the manifest no longer carries is withdrawn.
 4. Update `kinds` in `plugins.json` if they changed.
@@ -260,9 +274,9 @@ A name using a built-in Rust plugin cannot be reloaded (`not_reloadable`): it ne
 
 ### 3.7 Content registration
 
-For each kind P carries and each owner present, PluginManager calls the owner's `register({plugin, dir, document})` and, to withdraw, `withdraw({plugin})`, where `plugin` is the plugin's id: its installed id, or a default plugin's name (§7), so it is safe in server ids and file names. When a name switches from one plugin to another, the old plugin's content is withdrawn; a kind the plugin no longer carries is withdrawn. The owner keeps what was registered as its own state, persists it, and restores it after its own reload. PluginManager does not watch owners and registers nothing again on their behalf. An owner that is absent when PluginManager would call it is skipped; the reply names the skipped kinds. An owner reports the plugin ids it holds. At startup, and when PluginManager turns an owner's name on, PluginManager registers that kind of content of every plugin in use and withdraws it for every other id the owner holds; owners never look for plugins. So content restored by an owner for a plugin removed while the owner was off, or left by a process that stopped between writing `plugins.json` and commanding the owner, does not run again, and a refusal is reported again after a restart.
+For each kind P carries and each owner present, PluginManager calls the owner's `register({plugin, dir, document})` and, to withdraw, `withdraw({plugin})`, where `plugin` is the plugin's id: its installed id, or a default plugin's name (§7), so it is safe in server ids and file names. Lsp provides `LspService`, whose `register_plugin` and `withdraw_plugin` do this ([Lsp §3.4](Lsp.md#34-plugin-servers)). When a name switches from one plugin to another, the old plugin's content is withdrawn; a kind the plugin no longer carries is withdrawn. The owner keeps what was registered as its own state, persists it, and restores it after its own reload. PluginManager does not watch owners and registers nothing again on their behalf. An owner that is absent when PluginManager would call it is skipped; the reply names the skipped kinds. An owner reports the plugin ids it holds. Lsp reports the ids with `plugins()` and a refusal with `plugin_refusal(plugin)` ([Lsp §3.4](Lsp.md#34-plugin-servers)). At startup, and when PluginManager turns an owner's name on, PluginManager registers that kind of content of every plugin in use and withdraws it for every other id the owner holds; owners never look for plugins. So content restored by an owner for a plugin removed while the owner was off, or left by a process that stopped between writing `plugins.json` and commanding the owner, does not run again, and a refusal is reported again after a restart.
 
-An owner validates what it is given. Content it refuses (an MCP document that fails Mcp's validation, a Skill whose `SKILL.md` does not parse) does not stop the plugin's other content or code: the reply names it under `refused`, and `plugin.list` shows what the owners report for the plugin at the time of the call. PluginManager refuses a JSON content file it cannot read or that is not JSON. It keeps that refusal in memory, keyed by plugin id and kind, only while the last read of that kind failed: any later handling of the kind that reads nothing or reads it successfully clears it (the document handed over, the manifest no longer naming the kind, the kind skipped because its owner is absent), as do withdrawing the kind and removing the plugin. `plugin.list` shows it in the same `refused` entry, in place of the owner's, and only while the kind's owner is present; the replies of `plugin.install`, `plugin.enable`, `plugin.reload` and `plugin.update` name it under `refused`. A refusal in the startup or owner-on reconcile is logged at `warn` with the plugin id, the kind and the error.
+An owner validates what it is given. Content it refuses (an MCP document that fails Mcp's validation, a Skill whose `SKILL.md` does not parse, a language server document Lsp refuses) does not stop the plugin's other content or code: the reply names it under `refused`, and `plugin.list` shows what the owners report for the plugin at the time of the call. PluginManager refuses a JSON content file it cannot read or that is not JSON. It keeps that refusal in memory, keyed by plugin id and kind, only while the last read of that kind failed: any later handling of the kind that reads nothing or reads it successfully clears it (the document handed over, the manifest no longer naming the kind, the kind skipped because its owner is absent), as do withdrawing the kind and removing the plugin. `plugin.list` shows it in the same `refused` entry, in place of the owner's, and only while the kind's owner is present; the replies of `plugin.install`, `plugin.enable`, `plugin.reload` and `plugin.update` name it under `refused`. A refusal in the startup or owner-on reconcile is logged at `warn` with the plugin id, the kind and the error.
 
 ### 3.8 Marketplaces
 
@@ -311,15 +325,15 @@ In the `url` and `git-subdir` shapes, `url` may also be `owner/repo` (a GitHub r
 - a relative entry of a Git marketplace is the marketplace's repository at the commit the marketplace was fetched at, with the entry's directory;
 - a Git entry is its repository at `sha`, else at the tip of `ref`, else of the default branch.
 
-Every Git plugin, relative entries of a Git marketplace included, is fetched with depth 1 and only its directory checked out. The plugin's directory is then kept as `<home>/plugins/<id>/<commit>`. The record is `{git, ref?, commit, subdir?}`, with `origin: {market, plugin}` on the installed entry. A plugin for which Lacus registers nothing (only commands, agents or language servers) is refused with `unsupported_plugin` before anything is recorded.
+An entry installed from a marketplace is recorded with `origin: {market, plugin}` and the entry's `definition` (§2.2). Every Git plugin, relative entries of a Git marketplace included, is fetched with depth 1 and only its directory checked out. The plugin's directory is then kept as `<home>/plugins/<id>/<commit>`. The record is `{git, ref?, commit, subdir?}`. A plugin for which Lacus registers nothing (only commands or agents) is refused with `unsupported_plugin` before anything is recorded.
 
-**Update.** `plugin.update {id}` of a Git plugin with an `origin` and no `ref` takes it to the source its marketplace entry names now, as the marketplace stands after `plugin.market.update`. An entry pinned to the installed commit is not fetched. When the marketplace or the entry is gone, or the caller gives a `ref`, it fetches the recorded repository as a Git plugin does (§3.5).
+**Update.** `plugin.update {id}` of a Git plugin with an `origin` and no `ref` takes it to the source its marketplace entry names now, as the marketplace stands after `plugin.market.update`. An entry pinned to the installed commit is not fetched; when the entry's definition has changed, the update records the new `definition` and `kinds` and registers the plugin's content again. When the update follows the entry, the recorded `definition` is replaced by the entry's definition at that time; when the entry is gone, it keeps the recorded one. When the marketplace or the entry is gone, or the caller gives a `ref`, it fetches the recorded repository as a Git plugin does (§3.5).
 
 **Marketplace update.** `plugin.market.update {name}`: a Git marketplace fetches its tip again the same way as Add, and at a new commit its new checkout replaces the old one; a local one is read again. When the tip has not moved, the update stops after fetching the catalog and leaves the checkout and its entry files as they are. Installed plugins do not change.
 
 **Marketplace remove.** `plugin.market.remove {name}`: the marketplace leaves the record and its Git checkout is deleted; plugins installed from it stay installed from their own sources.
 
-**List.** `plugin.market.list {}` returns each marketplace with its `source` (Git URLs without credentials), `updated`, `description?`, `owner?` and `error?` when the catalog cannot be read, and its entries: the display members, `source` (`{kind: "market"}`, `{kind: "git", url, subdir?}` or `{kind: "unsupported", type}`), `components` when the plugin's files are inside the marketplace (`manifest`, `skills` count, `mcp`, `hooks`, `code`, `commands` count, `agents` count, `lsp`), `installable`, `reason?` (`unsupported_source` or `nothing_usable`) and `installed` (the ids installed from this entry). `components` comes from the marketplace's files: for a Git marketplace, its checked-out `.json` and `.md` files; it is absent when the manifest cannot be read from them.
+**List.** `plugin.market.list {}` returns each marketplace with its `source` (Git URLs without credentials), `updated`, `description?`, `owner?` and `error?` when the catalog cannot be read, and its entries: the display members, `source` (`{kind: "market"}`, `{kind: "git", url, subdir?}` or `{kind: "unsupported", type}`), `components` when the plugin's files are inside the marketplace (`manifest`, `skills` count, `mcp`, `hooks`, `code`, `commands` count, `agents` count, `lsp`), `installable`, `reason?` (`unsupported_source` or `nothing_usable`) and `installed` (the ids installed from this entry). `components` is computed after applying the entry's definition (§2.6), so a `strict: false` entry's language servers, MCP servers and other components written in the entry count too. The official marketplace's language-server plugins are written this way; what the definition does not supply comes from the marketplace's files: for a Git marketplace, its checked-out `.json` and `.md` files. A plugin whose directory is inside the marketplace is always read as §2.6 describes, since the entry's definition can define it alone; `manifest` is true when §2.6 can read the plugin (from its manifest file or from the entry's definition alone). `components` is absent in two cases only: when the plugin's directory is not inside the marketplace, as with a plugin from an external Git source; and for a Git marketplace that checked out only `.json` and `.md` files, when the plugin cannot be read from those files.
 
 ## 4. Timing and conflicts
 
@@ -351,14 +365,14 @@ PluginManager adds no text of its own to model context beyond the `plugin` tool.
 - Project initialization: the default plugin `project-init` carries one Skill, `init`, which writes or refreshes the workspace's `AGENTS.md` from what the repository contains. It is content only, as plugin-authoring is.
 - Security review: the default plugin `security-review` carries one Skill, `security-review`, which reviews the uncommitted changes, or the branch's commits that are not on the main line, for vulnerabilities an attacker could use and reports each with its severity, location, exploit path and fix. It is content only as well.
 - Deep review: the default plugin `deep-review` carries one Skill, `deep-review`, which reviews the same changes with a team: it requests members that review correctness, security, regressions and performance, and tests and contracts at the same time, then members that try to refute each finding, and reports only the confirmed findings, with the unsettled ones apart. It is content only too, and works through the collaboration `agent` tool; where that tool is missing, the agent makes the same passes itself and says so. The composer's `/init`, `/security-review` and `/deep-review` load these three Skills ([Web workspace](../web-workspace.md)).
-- Owner operations PluginManager calls: `register` / `withdraw` on SkillsCatalog, Mcp and Hooks (§9 R2).
+- Owner operations PluginManager calls: `register` / `withdraw` on SkillsCatalog, Mcp, Hooks and Lsp (§9 R2); Lsp names them `register_plugin` / `withdraw_plugin` ([Lsp §3.4](Lsp.md#34-plugin-servers)).
 
 ## 7. Security
 
-Installing and turning on are host configuration done through management methods or tool calls; enabled plugin code runs without host-local approval ([ADR 003](../../adr/003-approval-scope.md)). PluginManager adds no scope, approval or trust step ([requirements](../plugin-management.md)). What it guards is the acquisition itself:
+Installing and turning on are host configuration done through management methods or tool calls; enabled plugin code runs without host-local approval ([ADR 003](../../adr/003-approval-scope.md)). The install confirmation says that plugins run code and configured commands, their MCP servers, hooks and language servers included, with the user's privileges. PluginManager adds no scope, approval or trust step ([requirements](../plugin-management.md)). What it guards is the acquisition itself:
 
 - Git sources are `https://` or `ssh://` URLs only; other schemes (`file://`, `ext::`, scp-style paths) and arguments starting with `-` are refused before Git runs. Clones run with submodules off (`--no-recurse-submodules`), hooks off (`core.hooksPath` set to an empty directory), `protocol.file.allow=never` and no terminal prompt. Marketplace fetches use the same Git rules.
-- **Paths.** One rule covers every operation that touches the file system for a plugin: install (staging, clone, rename), update, remove and the startup cleanup. Before any file system change, PluginManager checks that the id, whether the caller gave it or it came from the manifest name, matches `[a-z0-9_-]{1,64}` and is not `builtin` or `default`, and that every directory it is about to create, rename or delete resolves to exactly one of `<home>/plugins/.staging/<random>`, `<home>/plugins/.python`, `<home>/plugins/<id>`, `<home>/plugins/<id>/<commit>`, `<home>/plugins/.markets`, `<home>/plugins/.markets/<market>` or `<home>/plugins/.markets/<market>/<commit>` (`.staging`, `.python` and `.markets` cannot be ids, since an id has no dot; `<market>` is checked by the id rule after lowercasing). The Python links in `.python` are replaced or removed as links; what they point to is never touched. A failed check refuses the operation with `invalid_id` or `path_outside_plugins` and changes nothing: no directory, no `plugins.json` write, no loader command. A local-path plugin's own directory is never created, renamed or deleted, so the rule does not apply to it.
+- **Paths.** One rule covers every operation that touches the file system for a plugin: install (staging, clone, rename), update, remove and the startup cleanup. Before any file system change, PluginManager checks that the id, whether the caller gave it or it came from the plugin's name, matches `[a-z0-9_-]{1,64}` and is not `builtin` or `default`, and that every directory it is about to create, rename or delete resolves to exactly one of `<home>/plugins/.staging/<random>`, `<home>/plugins/.python`, `<home>/plugins/<id>`, `<home>/plugins/<id>/<commit>`, `<home>/plugins/.markets`, `<home>/plugins/.markets/<market>` or `<home>/plugins/.markets/<market>/<commit>` (`.staging`, `.python` and `.markets` cannot be ids, since an id has no dot; `<market>` is checked by the id rule after lowercasing). The Python links in `.python` are replaced or removed as links; what they point to is never touched. A failed check refuses the operation with `invalid_id` or `path_outside_plugins` and changes nothing: no directory, no `plugins.json` write, no loader command. A local-path plugin's own directory is never created, renamed or deleted, so the rule does not apply to it.
 - A clone goes to `<home>/plugins/.staging/<random>` and is renamed into place only after its manifest and paths are checked. A marketplace fetch uses the same staging and rename, and is kept only after its catalog and paths are checked. A failure deletes the staging directory; startup deletes leftovers and clones no entry refers to.
 - No manifest path may leave the plugin directory after following symbolic links; a symbolic link inside a Git clone that points outside it is refused. Links in the kept directory are checked as in a clone.
 - An entry's relative path must stay inside the marketplace after symbolic links.
@@ -380,7 +394,7 @@ PluginManager is not a Capability: it has no Timeline state, writes no Timeline 
 | Principles §4 rule 5 (batch) | Not applicable. |
 | Principles §4 rule 6 (context from handed-over events) | Nothing enters model context except tool results (§5). |
 | Principles §4 rule 7 (public events and services only) | rutis-loader's public `Loader` API, `managementMethods`, `partRegistry`, `toolRegistry` and the owners' public services. |
-| Principles §4 rule 8 (requirements to mechanism owners) | §9: Settings, SkillsCatalog, Mcp, Hooks, ToolExecutor and Permission; none to rutis. |
+| Principles §4 rule 8 (requirements to mechanism owners) | §9: Settings, SkillsCatalog, Mcp, Hooks, Lsp, ToolExecutor and Permission; none to rutis. |
 | Principles §4 rule 9 (only facts later decisions use) | Configuration lives in `plugins.json`, the only record; runtime state is read from its owners. |
 | Principles §1 (Capability and App Server boundary) | A process plugin of the App Server; no Capability. |
 | ADR 002 D1 (scope follows state) | Process: installation is per host. `PluginTools` is a Session part only because tools are registered per Session. |
@@ -404,15 +418,15 @@ None to rutis: every loader operation used exists in rutis-loader 0.19.3.
 | Effect on sequence, batch, interrupt, reload | No Timeline effect. A reload registers again from the new generation. |
 | Owner and issue | Settings (App Server); to be filed with #384. |
 
-**R2. SkillsCatalog, Mcp, Hooks: register plugin content and keep it (M1 for all three; SkillsCatalog and Mcp if they land in time).**
+**R2. SkillsCatalog, Mcp, Hooks, Lsp: register plugin content and keep it (M1 for all four; SkillsCatalog and Mcp if they land in time).**
 
 | Item | Content |
 | --- | --- |
 | Blocked by | Owners read only user and project sources; there is no way to hand them a plugin's content. |
 | Existing mechanisms considered | A `pluginContents` service owners read (owners would look for plugins; rejected); content as loader rows (Lacus product state in rutis; rejected). |
-| Generic capability | A process operation `register({plugin, dir, document})` that adds or replaces the content of `plugin` (a plugin id, §3.7), and `withdraw({plugin})`, plus a read of what the owner refused for `plugin`. The owner keeps registered content as its own state, persists it in its own storage, and restores it after its own reload. Mcp prefixes server ids with `plugin` (`<plugin>:<server>`); Hooks names the source `plugin:<plugin>` and gives commands `LACUS_PLUGIN_ROOT = dir`; SkillsCatalog reads Skills under `dir`. |
+| Generic capability | A process operation `register({plugin, dir, document})` that adds or replaces the content of `plugin` (a plugin id, §3.7), and `withdraw({plugin})`, plus a read of what the owner refused for `plugin`. The owner keeps registered content as its own state, persists it in its own storage, and restores it after its own reload. Mcp prefixes server ids with `plugin` (`<plugin>:<server>`); Hooks names the source `plugin:<plugin>` and gives commands `LACUS_PLUGIN_ROOT = dir`; SkillsCatalog reads Skills under `dir`; Lsp keeps a plugin's servers by plugin id and runs them under `<plugin>:<server>`. |
 | Effect on sequence, batch, interrupt, reload | As each owner's existing sources: a change is a data update the owner announces its own way. |
-| Owner and issue | SkillsCatalog, Mcp, Hooks ([Hooks](Hooks.md)). |
+| Owner and issue | SkillsCatalog, Mcp, Hooks and Lsp ([Hooks](Hooks.md), [Lsp](Lsp.md)). |
 
 **R3. ToolExecutor and Permission: the risk of one call (M1).**
 

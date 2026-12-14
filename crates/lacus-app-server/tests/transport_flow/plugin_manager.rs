@@ -156,7 +156,7 @@ async fn plugin_client_replies_hide_git_credentials_and_runtime_errors() {
     assert_eq!(app_error(&invalid), "invalid_source");
     assert_eq!(
         invalid["error"]["message"],
-        "Use a local directory or an https:// or ssh:// Git URL; check the source and ref"
+        "Use a local directory, a GitHub owner/repo, or an https:// or ssh:// Git URL; check the source and ref"
     );
     for secret in ["invalid-user", "invalid-password", "query-secret"] {
         assert!(!invalid.to_string().contains(secret));
