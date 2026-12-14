@@ -16,7 +16,9 @@
 - 命中的 `deny` 规则在任何预设和显式工具审批选择下都拒绝该调用。
 - 命中的 `allow` 规则只回答 Approval 本来要问的问题：把 `Ask` 变成 `Allow`，绝不把策略的 `Deny`
   变成 `Allow`，也不绕过文件检查。
-- `allow` 只匹配简单命令（不含 shell 分隔、重定向或替换）；`deny` 对命令被分隔后的每一段检查。
+- `allow` 匹配简单命令，或 `exec` 脚本里其余命令都只读时的每一条命令
+  （[ADR 025](../../../adr/025-command-rules-see-compound-commands.md)），比较前先去掉 `timeout`
+  等包装；`deny` 对命令被分隔后的每一段检查，并能看穿包装、环境变量前缀和程序路径。
 
 规则有两条写入途径，都经同一个所有者：客户端管理方法 `permission.rules` 与 `permission.set_rules`
 （以 Settings 修订号做 CAS）；"总是允许"也由此实现：客户端先 `set_rules` 写入，再发普通的
@@ -172,14 +174,23 @@ WorkspaceTools 的 `exec` 和 ShellTools 的 `execute`，两者都已接收 `com
 
 - 词：按空白拆分；不解释引号。
 - 分隔字符：`;` `&` `|` `` ` `` `(` `)` `<` `>` `$` 以及换行/回车。
-- **简单命令**：不含任何分隔字符。只有简单命令能命中 `allow` 规则。`cargo test; rm -rf x` 或
+- **简单命令**：不含任何分隔字符，按原样的词匹配 `allow` 规则。`cargo test; rm -rf x` 或
   `cargo test > out` 不会命中 `allow cargo test`，回落到预设（通常是一次审批提问）。
 - **段**：在每个分隔字符处切开命令。`deny` 规则命中任意一段即命中，所以 `echo ok && git push` 和
   `x=$(git push)` 都命中 `deny git push`。切分不理会引号，引号里的分隔字符可能造成误拒；这是失败即
   关闭，理由里写明规则。
+- **复合命令**（[ADR 025](../../../adr/025-command-rules-see-compound-commands.md)）：`exec` 脚本里
+  每条命令要么被 allow 规则接受、要么只在工作区内读取（[ADR 024](../../../adr/024-read-only-commands.md)），
+  且至少一条被规则接受时，整条脚本放行。脚本按只读规则的读法解析：去掉引号、跟随 `cd`；规则里的命令
+  也这样读。
+- **包装**：allow 规则比较前，先去掉命令开头的 `timeout`、`time`、`nice`、`nohup`、`stdbuf`、单独的
+  `command`，以及固定几个无害变量的 `NAME=value`。deny 规则还会按去掉引号、跳过 `NAME=value`、程序名
+  取路径最后一段来试；遇到会把其余词当命令运行的程序（`sudo`、`env`、`xargs`、`sh -c` 等）时，从其后
+  每个词开始再试。只读规则能解析的脚本，deny 规则也拿 shell 读出的每条命令的词再试一次，引号或转义
+  藏不住命令。
 
-这是字符检查，不是 shell 解析器，针对的是模型常用的命令形式。它看不穿 `sh -c`、别名、环境变量前缀
-（`A=1 git push`）、绝对路径或脚本；这些只能靠预设或 OS 隔离拒绝。
+deny 匹配是字符检查，不是 shell 解析器，针对的是模型常用的命令形式。它看不穿别名或脚本；这些只能靠
+预设或 OS 隔离拒绝。
 
 ### 5.2 判定顺序
 
@@ -192,7 +203,11 @@ WorkspaceTools 的 `exec` 和 ShellTools 的 `execute`，两者都已接收 `com
   3. 文件调用的文件范围闸门                        -> Deny | Ask，或继续
   4. call.name 在 allowedTools 中                   -> Allow
   5. 预设风险规则          -> Allow | Ask | Deny
-  6. 工具结果为 Ask 且 allow 规则命中该简单命令      -> Allow
+  6. 工具结果为 Ask，且 allow 规则命中该简单命令，
+     或 exec 脚本每条命令都被规则接受或只读、
+     至少一条被规则接受（ADR 025）               -> Allow
+  7. read-only、ask 或 workspace-write 下 exec
+     脚本每条命令都只读（ADR 024）               -> Allow
 ```
 
 文件范围和工具询问合并为一次针对本次调用的审批。命令 allow 只回答工具问题；文件闸门和隔离不属于命令规则策略。

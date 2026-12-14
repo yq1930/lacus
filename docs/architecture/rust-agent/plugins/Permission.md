@@ -125,6 +125,19 @@ the file system on a blocking thread, off the async executor, and can be cancell
 changes while it runs, Permission decides the call again. Under `auto`, Permission leaves the
 command to AutoReview, whose reviewer applies the same rule after its reserved check.
 
+### Compound commands
+
+An allow command rule also lifts an `exec` script whose commands are each accepted by an allow rule
+or recognized by the read-only rule, when a rule accepts at least one
+([ADR 025](../../../adr/025-command-rules-see-compound-commands.md)). The check is
+[`read_only_command::admits_each`](../../../../crates/lacus-agent-capabilities/src/read_only_command.rs),
+with the read-only rule's preconditions and blocking thread. Allow rules are compared after
+[`command_wrappers::unwrapped`](../../../../crates/lacus-agent-capabilities/src/command_wrappers.rs)
+takes safe wrappers off; deny rules are also tried against `command_wrappers::deny_candidates`,
+and, for a script the read-only rule reads, against each command's words from
+`read_only_command::script_words`. It applies wherever an allow rule lifts a simple command; under
+`auto` a script of read-only commands alone still goes to AutoReview.
+
 ### Events and lifetime
 
 Produces and consumes `permission/changed`. Updates become effective when

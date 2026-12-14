@@ -419,6 +419,13 @@
       "unexpandedMacros": []
     },
     {
+      "id": "lacus_agent_capabilities::command_wrappers",
+      "crate": "lacus_agent_capabilities",
+      "parent": "lacus_agent_capabilities",
+      "file": "crates/lacus-agent-capabilities/src/command_wrappers.rs",
+      "unexpandedMacros": []
+    },
+    {
       "id": "lacus_agent_capabilities::context_block",
       "crate": "lacus_agent_capabilities",
       "parent": "lacus_agent_capabilities",
@@ -7637,6 +7644,13 @@
     },
     {
       "from": "lacus_agent_capabilities",
+      "to": "lacus_agent_capabilities::command_wrappers",
+      "references": [
+        "mod command_wrappers"
+      ]
+    },
+    {
+      "from": "lacus_agent_capabilities",
       "to": "lacus_agent_capabilities::context_block",
       "references": [
         "mod context_block"
@@ -11566,6 +11580,15 @@
     },
     {
       "from": "lacus_agent_capabilities::permission",
+      "to": "lacus_agent_capabilities::command_wrappers",
+      "references": [
+        "path command_wrappers::deny_candidates",
+        "path command_wrappers::unwrapped",
+        "use crate::command_wrappers"
+      ]
+    },
+    {
+      "from": "lacus_agent_capabilities::permission",
       "to": "lacus_agent_capabilities::file_access",
       "references": [
         "path FileAccessFacts",
@@ -11597,7 +11620,9 @@
       "from": "lacus_agent_capabilities::permission",
       "to": "lacus_agent_capabilities::read_only_command",
       "references": [
-        "path read_only_command::admits",
+        "path read_only_command::admits_each",
+        "path read_only_command::command_words",
+        "path read_only_command::script_words",
         "use crate::read_only_command"
       ]
     },
@@ -11716,6 +11741,7 @@
       "to": "lacus_agent_types::permission",
       "references": [
         "path COMMAND_SEPARATORS",
+        "path CommandMatch",
         "path CommandMatch::Exact",
         "path CommandMatch::Prefix",
         "path CommandRule",

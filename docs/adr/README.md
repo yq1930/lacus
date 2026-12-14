@@ -33,6 +33,7 @@ original text.
 | [022 — The ask preset](022-the-ask-preset.md) | Accepted | Amends 018 D1: a fourth preset, ranked between read-only and workspace-write, asks for every write |
 | [023 — The auto preset](023-the-auto-preset.md) | Proposed | Amends 018 D1 and 022 D2: a fifth preset, ranked between workspace-write and full-access, puts its questions to a review model first |
 | [024 — Read-only commands run without a question](024-read-only-commands.md) | Proposed | Amends 018 D1 and 022: read-only, ask and workspace-write run a command that only reads inside the workspace, by 023 D8's rule |
+| [025 — Command rules see compound commands and wrappers](025-command-rules-see-compound-commands.md) | Proposed | Amends the permission command rules design §5.1: allow rules lift compound commands with 024's read-only rule, and deny rules see through wrappers |
 
 上游基线提交 aaaffa57。
 This baseline includes lifecycle fixes not necessarily present on the default branch.

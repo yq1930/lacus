@@ -2,10 +2,11 @@
 //! policy. The policy is `SessionConfig.permission_policy` folded with this
 //! branch's dispatched `permission/changed` events. The user's command rules,
 //! read through the Session's `CommandRulesHost` on each decision, deny or
-//! approve commands of process-starting calls. A file read or write reads the
-//! Session's `fileAccessFacts` service, which resolves the workspace, system,
-//! owned and grant facts; without that service a write keeps the
-//! workspace-only rule and a read the preset rule.
+//! approve commands of process-starting calls, seeing through compound
+//! commands and wrappers (ADR 025). A file read or write reads the Session's
+//! `fileAccessFacts` service, which resolves the workspace, system, owned and
+//! grant facts; without that service a write keeps the workspace-only rule and
+//! a read the preset rule.
 //!
 //! The admission decision also asks the advisors registered with it (Hooks
 //! A.6.1): a branch part registers one with [`Permission::register_advice`]
@@ -16,6 +17,7 @@
 //! [`Permission::decide`] stays the plain decision, for the admission's
 //! recheck after an answer.
 use crate::{
+    command_wrappers,
     file_access::FileAccessFacts,
     host::{HostError, HostFuture},
     host_platform::{HostPlatform, ShellKind, ShellStatus},
@@ -546,11 +548,25 @@ impl Permission {
                 });
             }
         };
+        // ADR 025 D3: a deny rule is tried against every separated segment as
+        // written and, when the read-only rule can read the script, against
+        // each command's words as the shell reads them, split again at
+        // whitespace, so quoting or escaping a word does not hide a command.
+        let shell_words = read_only_command::script_words(command).unwrap_or_default();
         if let Some(rule) = rules.iter().find(|rule| {
             rule.decision == CommandRuleDecision::Deny
-                && command
+                && (command
                     .split(COMMAND_SEPARATORS)
-                    .any(|segment| matches(rule, segment))
+                    .any(|segment| denies(rule, &segment.split_whitespace().collect::<Vec<_>>()))
+                    || shell_words.iter().any(|words| {
+                        denies(
+                            rule,
+                            &words
+                                .iter()
+                                .flat_map(|word| word.split_whitespace())
+                                .collect::<Vec<_>>(),
+                        )
+                    }))
         }) {
             let matching = match rule.matching {
                 CommandMatch::Exact => "exact",
@@ -575,20 +591,37 @@ impl Permission {
             decision => decision,
         };
         // ADR 024: under read-only, ask and workspace-write, a command that only
-        // reads inside the workspace runs without a question. Deny rules and
-        // disallowedTools were settled above; auto leaves it to its reviewer, which
-        // applies the same rule after its reserved check.
+        // reads inside the workspace runs without a question. ADR 025: where an
+        // allow rule answers the question, it also answers it for an `exec`
+        // script whose other commands only read or are allowed by a rule. Deny
+        // rules and disallowedTools were settled above; under auto a script that
+        // only reads still goes to the reviewer, which applies ADR 024's rule
+        // after its reserved check.
         if matches!(decision, Decision::Allow)
-            || !matches!(
-                policy.preset,
-                PermissionPreset::ReadOnly
-                    | PermissionPreset::Ask
-                    | PermissionPreset::WorkspaceWrite
-            )
+            || matches!(policy.preset, PermissionPreset::FullAccess)
         {
             return Ok(decision);
         }
-        if !self.reads_only(call, risk, cancel).await? {
+        let read_only = matches!(
+            policy.preset,
+            PermissionPreset::ReadOnly | PermissionPreset::Ask | PermissionPreset::WorkspaceWrite
+        );
+        let allows: Vec<CommandRule> = if matches!(decision, Decision::Ask { .. }) {
+            rules
+                .iter()
+                .filter(|rule| rule.decision == CommandRuleDecision::Allow)
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if !read_only && allows.is_empty() {
+            return Ok(decision);
+        }
+        let Some(by_rule) = self.script_admission(call, risk, allows, cancel).await? else {
+            return Ok(decision);
+        };
+        if !by_rule && !read_only {
             return Ok(decision);
         }
         if self.state.get().version != dispatched.version {
@@ -597,21 +630,26 @@ impl Permission {
         Ok(Decision::Allow)
     }
 
-    /// Whether `call` is an `exec` command that only reads inside the workspace
-    /// ([read_only_command], ADR 024), read as a POSIX shell reads it. Without
-    /// HostPlatform, a POSIX exec shell or an absolute workspace it is not. The
-    /// rule reads the file system, so it runs off the async executor.
-    async fn reads_only(
+    /// How `call`'s `exec` script stands against the allow rules `allows` and
+    /// the read-only rule ([read_only_command::admits_each], ADR 024 and 025),
+    /// read as a POSIX shell reads it: `Some(true)` when an allow rule accepted
+    /// one of its commands and every other only reads or is accepted too,
+    /// `Some(false)` when every command only reads, `None` otherwise. Without
+    /// HostPlatform, a POSIX exec shell or an absolute workspace it is `None`.
+    /// Rules are compared after [`command_wrappers::unwrapped`]. The check reads
+    /// the file system, so it runs off the async executor.
+    async fn script_admission(
         &self,
         call: &ApprovalCallData,
         risk: Option<&str>,
+        allows: Vec<CommandRule>,
         cancel: &CancellationToken,
-    ) -> Result<bool, HostError> {
+    ) -> Result<Option<bool>, HostError> {
         if call.name != "exec" || !self.cwd.is_absolute() {
-            return Ok(false);
+            return Ok(None);
         }
         let Some(platform) = self.ctx.get_at(&self.platform) else {
-            return Ok(false);
+            return Ok(None);
         };
         let shell = tokio::select! {
             shell = platform.exec_shell() => shell,
@@ -621,7 +659,7 @@ impl Permission {
             shell,
             ShellStatus::Available(shell) if shell.edition.kind() == ShellKind::Posix
         ) {
-            return Ok(false);
+            return Ok(None);
         }
         let (call, risk, workspace, home) = (
             call.clone(),
@@ -629,11 +667,31 @@ impl Permission {
             self.cwd.clone(),
             platform.home.clone(),
         );
-        let read_only = tokio::task::spawn_blocking(move || {
-            read_only_command::admits(&call, risk.as_deref(), &workspace, Some(&home))
+        let admission = tokio::task::spawn_blocking(move || {
+            let rules: Vec<(Vec<String>, CommandMatch)> = allows
+                .iter()
+                .filter_map(|rule| {
+                    read_only_command::command_words(&rule.command)
+                        .filter(|words| !words.is_empty())
+                        .map(|words| (words, rule.matching))
+                })
+                .collect();
+            read_only_command::admits_each(
+                &call,
+                risk.as_deref(),
+                &workspace,
+                Some(&home),
+                &|words| {
+                    let words = command_wrappers::unwrapped(words);
+                    rules.iter().any(|(expected, matching)| match matching {
+                        CommandMatch::Exact => words == expected.as_slice(),
+                        CommandMatch::Prefix => words.starts_with(expected),
+                    })
+                },
+            )
         });
         let admitted = tokio::select! {
-            result = read_only => result.unwrap_or(false),
+            result = admission => result.unwrap_or(None),
             _ = cancel.cancelled() => return Err(HostError::Cancelled(CANCELLED.into())),
         };
         Ok(admitted)
@@ -838,6 +896,27 @@ fn matches(rule: &CommandRule, command: &str) -> bool {
         CommandMatch::Exact => words == expected,
         CommandMatch::Prefix => words.starts_with(&expected),
     }
+}
+
+/// Whether deny `rule` matches a command read as `words`: as they are, or as
+/// [`command_wrappers::deny_candidates`] reads them (ADR 025 D3).
+fn denies(rule: &CommandRule, words: &[&str]) -> bool {
+    let expected: Vec<_> = rule.command.split_whitespace().collect();
+    command_wrappers::deny_candidates(words)
+        .iter()
+        .any(|candidate| match rule.matching {
+            CommandMatch::Exact => candidate
+                .iter()
+                .map(String::as_str)
+                .eq(expected.iter().copied()),
+            CommandMatch::Prefix => {
+                candidate.len() >= expected.len()
+                    && candidate
+                        .iter()
+                        .zip(&expected)
+                        .all(|(word, rule)| word == rule)
+            }
+        })
 }
 
 /// `allowedTools`, then the preset by risk; `disallowedTools` comes first.

@@ -5,6 +5,7 @@ pub mod auxiliary_model;
 pub(crate) mod branch_input;
 mod claude_instructions;
 pub mod claude_tools;
+pub mod command_wrappers;
 pub mod context_block;
 pub mod context_methods;
 pub mod context_model;

@@ -18,8 +18,10 @@ nothing subscribes.
 - A matching `deny` rule denies the call, under every preset.
 - A matching `allow` rule only answers the question Approval would otherwise ask: it turns `Ask`
   into `Allow`. It never turns a policy `Deny` into `Allow` or bypasses file checks.
-- `allow` matches only a simple command (no shell separators, redirection or substitution).
-  `deny` is checked against every separated segment of the command.
+- `allow` matches a simple command, or every command of an `exec` script whose other commands
+  only read ([ADR 025](../../adr/025-command-rules-see-compound-commands.md)), after wrappers
+  such as `timeout` are taken off. `deny` is checked against every separated segment of the
+  command, and sees through wrappers, environment prefixes and program paths.
 
 Rules are written in two ways, both through the same owner: the client management methods
 `permission.rules` and `permission.set_rules` (CAS on the Settings revision), and therefore also an
@@ -186,17 +188,29 @@ both already take `command`. Permission names no tool. Other calls never read th
 
 - Words: split on whitespace; quotes are not interpreted.
 - Separator characters: `;` `&` `|` `` ` `` `(` `)` `<` `>` `$` and newline / carriage return.
-- **Simple command**: contains no separator character. Only a simple command can match an `allow`
-  rule. `cargo test; rm -rf x` or `cargo test > out` never matches `allow cargo test` and falls back
-  to the preset (normally an approval question).
+- **Simple command**: contains no separator character. It matches an `allow` rule by its words
+  as written. `cargo test; rm -rf x` or `cargo test > out` never matches `allow cargo test` and
+  falls back to the preset (normally an approval question).
 - **Segments**: the command split at every separator character. A `deny` rule matches when it
   matches any segment, so `echo ok && git push` and `x=$(git push)` match `deny git push`.
   Splitting ignores quoting, so a separator inside quotes can create a false deny; that fails
   closed and the reason names the rule.
+- **Compound commands** ([ADR 025](../../adr/025-command-rules-see-compound-commands.md)): an
+  `exec` script whose commands are each accepted by an allow rule or only read inside the
+  workspace ([ADR 024](../../adr/024-read-only-commands.md)), with at least one accepted by a
+  rule, is allowed as a whole. It is read as the read-only rule reads it, with quotes removed
+  and `cd` followed; a rule's command is read the same way.
+- **Wrappers**: an allow rule is compared after the command's front loses `timeout`, `time`,
+  `nice`, `nohup`, `stdbuf`, a bare `command` and `NAME=value` for a fixed list of harmless
+  variables. A deny rule is also tried with quotes removed, past `NAME=value` words, with the
+  program named by its last path component, and, after a program that runs the rest of its
+  words (`sudo`, `env`, `xargs`, `sh -c` and the like), from every later word. When the script is
+  one the read-only rule reads, a deny rule is also tried against each command's words as the
+  shell reads them, so quoting or escaping a word does not hide it.
 
-This is a check on characters, not a shell parser. It is meant for the model's ordinary command
-forms. It does not see through `sh -c`, aliases, environment prefixes (`A=1 git push`), absolute
-paths or scripts; those are denied only by presets or OS isolation.
+Deny matching is a check on characters, not a shell parser. It is meant for the model's ordinary
+command forms. It does not see through aliases or scripts; those are denied only by presets or
+OS isolation.
 
 ### 5.2 Decision order
 
@@ -210,7 +224,11 @@ paths or scripts; those are denied only by presets or OS isolation.
   4. call.name in allowedTools                     -> Allow
   5. preset risk rules  -> Allow | Ask | Deny
   6. tool result is Ask and an allow rule matches the
-     simple command                                -> Allow
+     simple command, or every command of the exec
+     script is allowed by a rule or only reads, at
+     least one by a rule (ADR 025)                  -> Allow
+  7. read-only, ask or workspace-write and every
+     command of the exec script only reads (ADR 024) -> Allow
 ```
 
 File-scope and tool questions are combined into one call-specific approval. A command allow

@@ -4,6 +4,9 @@
 //! the `read-only`, `ask` and `workspace-write` presets, which run such a call
 //! without asking. Under `auto`, AutoReview applies it after its reserved check
 //! ([AutoReview §3.3](../../../docs/design/plugins/AutoReview.md#33-read-only-commands)).
+//! Permission also applies it with the user's allow command rules, which may
+//! accept a script's other commands ([ADR
+//! 025](../../../docs/adr/025-command-rules-see-compound-commands.md)).
 //! Whatever this check does not recognize is not admitted.
 use lacus_agent_types::ApprovalCallData;
 use serde_json::Value;
@@ -103,14 +106,29 @@ pub fn admits(
     workspace: &Path,
     home: Option<&Path>,
 ) -> bool {
+    admits_each(call, risk, workspace, home, &|_| false) == Some(false)
+}
+
+/// Whether every command of `call`'s `exec` script, read as for [`admits`],
+/// either only reads inside `workspace` or is one `allowed` accepts ([ADR
+/// 025](../../../docs/adr/025-command-rules-see-compound-commands.md)):
+/// `Some(true)` when `allowed` accepted at least one command, `Some(false)`
+/// when every command only reads, and `None` when a command does neither or
+/// the script is not one this check reads. `allowed` gets each command's words
+/// as the shell reads them, quotes removed; `cd` is followed, not given to it.
+pub fn admits_each(
+    call: &ApprovalCallData,
+    risk: Option<&str>,
+    workspace: &Path,
+    home: Option<&Path>,
+    allowed: &dyn Fn(&[String]) -> bool,
+) -> Option<bool> {
     if !cfg!(unix) || risk != Some("execute_process") || call.name != "exec" {
-        return false;
+        return None;
     }
-    let Some(script) = call.input.get("command").and_then(Value::as_str) else {
-        return false;
-    };
+    let script = call.input.get("command").and_then(Value::as_str)?;
     if script.len() > SCRIPT_BYTES {
-        return false;
+        return None;
     }
     let scope = Scope {
         workspace: canonical(normalize(workspace)),
@@ -121,17 +139,49 @@ pub fn admits(
         None => Some(scope.workspace.clone()),
     };
     let (Some(dir), Some(commands)) = (start, plain(script)) else {
-        return false;
+        return None;
     };
-    // `cd` is followed by `places`; every other command must read only
-    // inside the workspace from each directory it may run in.
-    !commands.is_empty()
-        && scope.places(dir, &commands).is_some_and(|places| {
-            commands.iter().zip(&places).all(|(command, dirs)| {
-                command.words.first().is_some_and(|word| word.text == "cd")
-                    || dirs.iter().all(|dir| scope.reads(dir, command))
-            })
-        })
+    if commands.is_empty() {
+        return None;
+    }
+    let places = scope.places(dir, &commands)?;
+    let mut accepted = false;
+    for (command, dirs) in commands.iter().zip(&places) {
+        if command.words.first().is_some_and(|word| word.text == "cd") {
+            continue;
+        }
+        let words: Vec<String> = command.words.iter().map(|word| word.text.clone()).collect();
+        if allowed(&words) {
+            accepted = true;
+        } else if !dirs.iter().all(|dir| scope.reads(dir, command)) {
+            return None;
+        }
+    }
+    Some(accepted)
+}
+
+/// The words of each command of `text` as the shell reads them, when this
+/// check reads it as plain commands; `None` otherwise. Permission tries deny
+/// rules against them too, so a quoted or escaped word does not hide a command
+/// ([ADR 025](../../../docs/adr/025-command-rules-see-compound-commands.md)
+/// D3).
+pub fn script_words(text: &str) -> Option<Vec<Vec<String>>> {
+    Some(
+        plain(text)?
+            .iter()
+            .map(|command| command.words.iter().map(|word| word.text.clone()).collect())
+            .collect(),
+    )
+}
+
+/// The words of `text` when it is one plain command, read as [`admits_each`]
+/// reads a script's commands; `None` otherwise. Permission reads an allow
+/// rule's command with it.
+pub fn command_words(text: &str) -> Option<Vec<String>> {
+    match script_words(text)?.as_mut_slice() {
+        [words] => Some(std::mem::take(words)),
+        _ => None,
+    }
 }
 
 /// How a command connects to the one after it.
