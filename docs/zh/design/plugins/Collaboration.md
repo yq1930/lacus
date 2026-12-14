@@ -195,6 +195,8 @@ leader 同时派出的成员默认都在它的目录里干活，两个成员同�
 
 **工具。** 定义里的 `tools` 就是成员的挂载列表：以这些名称注册的工具，加上每个成员为团队保留的 `agent`。工具来源提供的工具（例如记忆和 MCP 服务器的工具）不在挂载列表里，照常提供（[ToolRegistry](../../../../crates/lacus-agent-capabilities/src/tool_registry.rs)）。
 
-**leader 读到什么。** 工具含 `agent` 的 leader Session 有 `lacus/agents` 状态来源（顺序 310，在技能列表之后）：先是一句 policy——一项工作符合某个已定义代理的描述时，用它的 agentId 请求它，而不是默认 Agent；它的说明、工具和模型来自定义，所以 prompt 仍要交代任务——然后每个代理一行：名称、agentId 和压成一行的描述，超过 300 个字符截断。名称和描述是用户的内容，经过转义。没有定义代理或来源读不出时，没有这个条目。Prompt 在分支打开时采用它，所以之后定义的代理在之后新开的 Session 里生效，进行中的 Session 用 `list` 也能找到。
+**来自插件的代理。** Claude Code 插件带来的代理（[PluginManager §2.6](PluginManager.md#26-claude-code-插件)）排在用户自己定义的代理之后，按插件 id、再按文件顺序；重名时先到者保留。它们的 agentId 是 `custom:<插件名>:<名字>`，即插件名加上 §2.6 中的代理名（在子文件夹里时还带文件夹段）。`list`、`inspect`、`request` 与 `lacus/agents` 状态条目都包含它们；它们的 `tools` 是从文件映射出的 Lacus 工具，模型由子代理模型策略（§7）决定，文件自己的字段不读取。`agents-plugins` 读不出时——例如 PluginAgents 关闭时——没有插件代理，不影响用户自己定义的代理。
+
+**leader 读到什么。** 工具含 `agent` 的 leader Session 有 `lacus/agents` 状态来源（顺序 310，在技能列表之后）：先是一句 policy——“These agents suit particular kinds of work: the operator defined them or installed them with plugins. When a piece of work fits one's description, request that agent by its agentId instead of the default Agent; its instructions, tools and model come from its definition, so your prompt still gives it the task.”——然后每个代理一行：名称、agentId 和压成一行的描述，超过 300 个字符截断。名称和描述是用户或插件的内容，经过转义。没有定义或安装代理，或来源读不出时，没有这个条目。Prompt 在分支打开时采用它，所以之后定义或安装的代理在之后新开的 Session 里生效，进行中的 Session 用 `list` 也能找到。
 
 **兼容。** 事件不变：请求已定义的代理就是带临时 profile 的 `collaboration/request`，所有版本都能读。`custom:` agentId 是新增的 protocol，含有它的历史和其他 agentId 一样读取。

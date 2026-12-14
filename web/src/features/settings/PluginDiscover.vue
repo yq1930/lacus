@@ -52,6 +52,7 @@ function meta(entry: Entry): string[] {
     const components = plugin.components
     if (components.skills > 0) parts.push(s(`${components.skills} skills`, `${components.skills} 个技能`))
     if (components.commands > 0) parts.push(s(`${components.commands} commands`, `${components.commands} 个命令`))
+    if (components.agents > 0) parts.push(s(`${components.agents} subagents`, `${components.agents} 个子代理`))
     if (components.mcp) parts.push("MCP")
     if (components.hooks) parts.push(s("Hooks", "钩子"))
     if (components.lsp) parts.push(s("Language servers", "语言服务器"))
@@ -59,18 +60,10 @@ function meta(entry: Entry): string[] {
   }
   return parts
 }
-/** The agents a plugin has that Lacus does not run yet. */
-function unsupported(plugin: MarketPlugin): string[] {
-  const components = plugin.components
-  if (components === undefined) return []
-  const parts: string[] = []
-  if (components.agents > 0) parts.push(s(`${components.agents} agents`, `${components.agents} 个代理`))
-  return parts
-}
 function reasonTitle(plugin: MarketPlugin): string | undefined {
   switch (plugin.reason) {
     case "unsupported_source": return s("Lacus cannot install from this kind of source yet.", "Lacus 暂不支持从这种来源安装。")
-    case "nothing_usable": return s("It only has parts Lacus does not run yet, such as agents.", "它只有 Lacus 暂不支持的内容，比如代理。")
+    case "nothing_usable": return s("It has nothing Lacus runs yet.", "它没有 Lacus 现在能运行的内容。")
     default: return undefined
   }
 }
@@ -114,7 +107,6 @@ function reasonTitle(plugin: MarketPlugin): string | undefined {
               </h4>
               <p v-if="entry.plugin.description" class="settings-item-desc">{{ entry.plugin.description }}</p>
               <p v-if="meta(entry).length" class="settings-item-meta">{{ meta(entry).join(' · ') }}</p>
-              <p v-if="unsupported(entry.plugin).length" class="settings-item-meta">{{ s('Not supported yet: ', '暂不支持：') }}{{ unsupported(entry.plugin).join(s(', ', '、')) }}</p>
             </div>
             <div class="settings-item-actions">
               <span v-if="entry.plugin.installed.length" class="ui-badge" data-tone="success">{{ s('Installed', '已安装') }}</span>

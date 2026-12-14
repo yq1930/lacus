@@ -181,7 +181,7 @@ export function readPlugins(value: unknown): PluginEntry[] {
 export type MarketSource = { path: string } | { git: string; ref: string | undefined; commit: string }
 /** Where a marketplace entry installs from: the marketplace itself, another Git repository, or a source Lacus does not install. */
 export type MarketPluginSource = { kind: "market" } | { kind: "git"; url: string; subdir: string | undefined } | { kind: "unsupported"; type: string }
-/** What a marketplace entry's own files hold: what Lacus runs, and the Claude Code parts it does not. */
+/** What a marketplace entry's own files hold that Lacus runs. */
 export type MarketComponents = { manifest: boolean; skills: number; mcp: boolean; hooks: boolean; code: boolean; commands: number; agents: number; lsp: boolean }
 export type MarketPluginReason = "unsupported_source" | "nothing_usable"
 export type MarketPlugin = {
@@ -493,6 +493,24 @@ export function readDefinedAgentsSettings(value: unknown): DefinedAgentsSettings
 /** The stored document of the agents: each by name, with the fields the user set. */
 export function definedAgentsDocument(agents: readonly DefinedAgent[]): Record<string, unknown> {
   return { agents: Object.fromEntries(agents.map(({ name, description, instructions, tools, model }) => [name, { description, instructions, ...(tools ? { tools } : {}), ...(model ? { model } : {}) }])) }
+}
+
+/** An agent a plugin brings: its name with the plugin's prefix, what it is for, and the Lacus tools it is limited to, when it is. */
+export type PluginAgent = { name: string; description: string; tools: string[] | undefined }
+/** `agents.plugins`: each plugin's agents, by plugin id. */
+export function readPluginAgents(value: unknown): PluginAgent[] {
+  const source = object(value)
+  return array(source.plugins, (item) => {
+    const plugin = object(item)
+    return array(plugin.agents, (item): PluginAgent => {
+      const agent = object(item)
+      return {
+        name: string(agent.name),
+        description: string(agent.description),
+        tools: agent.tools === undefined || agent.tools === null ? undefined : array(agent.tools, string),
+      }
+    })
+  }).flat()
 }
 
 /** The moments a hook runs at, in the order the Hooks page offers them. */

@@ -401,6 +401,13 @@
       "unexpandedMacros": []
     },
     {
+      "id": "lacus_agent_capabilities::claude_tools",
+      "crate": "lacus_agent_capabilities",
+      "parent": "lacus_agent_capabilities",
+      "file": "crates/lacus-agent-capabilities/src/claude_tools.rs",
+      "unexpandedMacros": []
+    },
+    {
       "id": "lacus_agent_capabilities::context_block",
       "crate": "lacus_agent_capabilities",
       "parent": "lacus_agent_capabilities",
@@ -582,6 +589,16 @@
         "offset_of",
         "unreachable",
         "vec"
+      ]
+    },
+    {
+      "id": "lacus_agent_capabilities::frontmatter",
+      "crate": "lacus_agent_capabilities",
+      "parent": "lacus_agent_capabilities",
+      "file": "crates/lacus-agent-capabilities/src/frontmatter.rs",
+      "unexpandedMacros": [
+        "format",
+        "matches"
       ]
     },
     {
@@ -2748,6 +2765,20 @@
         "format",
         "json",
         "tokio::select",
+        "vec"
+      ]
+    },
+    {
+      "id": "lacus_app_server::plugin_agents",
+      "crate": "lacus_app_server",
+      "parent": "lacus_app_server",
+      "file": "crates/lacus-app-server/src/plugin_agents.rs",
+      "unexpandedMacros": [
+        "format",
+        "matches",
+        "tracing::debug",
+        "tracing::warn",
+        "unreachable",
         "vec"
       ]
     },
@@ -7566,6 +7597,13 @@
     },
     {
       "from": "lacus_agent_capabilities",
+      "to": "lacus_agent_capabilities::claude_tools",
+      "references": [
+        "mod claude_tools"
+      ]
+    },
+    {
+      "from": "lacus_agent_capabilities",
       "to": "lacus_agent_capabilities::context_block",
       "references": [
         "mod context_block"
@@ -7647,6 +7685,13 @@
       "references": [
         "mod file_storage",
         "path file_storage::FileStorage"
+      ]
+    },
+    {
+      "from": "lacus_agent_capabilities",
+      "to": "lacus_agent_capabilities::frontmatter",
+      "references": [
+        "mod frontmatter"
       ]
     },
     {
@@ -13391,6 +13436,29 @@
     },
     {
       "from": "lacus_agent_capabilities::skills::discovery",
+      "to": "lacus_agent_capabilities::claude_tools",
+      "references": [
+        "path crate::claude_tools::split_tool_list"
+      ]
+    },
+    {
+      "from": "lacus_agent_capabilities::skills::discovery",
+      "to": "lacus_agent_capabilities::frontmatter",
+      "references": [
+        "path Frontmatter",
+        "path Yaml",
+        "path Yaml::List",
+        "path Yaml::Other",
+        "path Yaml::Scalar",
+        "path Yaml::Str",
+        "path parse_frontmatter",
+        "use crate::frontmatter::Frontmatter",
+        "use crate::frontmatter::Yaml",
+        "use crate::frontmatter::parse_frontmatter"
+      ]
+    },
+    {
+      "from": "lacus_agent_capabilities::skills::discovery",
       "to": "lacus_agent_capabilities::skill_settings",
       "references": [
         "path DefinedCommand",
@@ -19032,6 +19100,15 @@
     },
     {
       "from": "lacus_app_server",
+      "to": "lacus_app_server::plugin_agents",
+      "references": [
+        "mod plugin_agents",
+        "path plugin_agents::PluginAgentsPlugin::new",
+        "path plugin_agents::PluginAgentsService"
+      ]
+    },
+    {
+      "from": "lacus_app_server",
       "to": "lacus_app_server::plugin_files",
       "references": [
         "mod plugin_files",
@@ -21402,6 +21479,13 @@
         "path PromptEntry",
         "use lacus_agent_types::PromptDelivery",
         "use lacus_agent_types::PromptEntry"
+      ]
+    },
+    {
+      "from": "lacus_app_server::collaboration::defined",
+      "to": "lacus_app_server::plugin_agents",
+      "references": [
+        "path crate::plugin_agents::profiles"
       ]
     },
     {
@@ -26060,6 +26144,107 @@
       ]
     },
     {
+      "from": "lacus_app_server::plugin_agents",
+      "to": "lacus_agent_capabilities::claude_tools",
+      "references": [
+        "path STANDARD_MEMBER_TOOLS",
+        "path claude_tools::lacus_tool_names",
+        "path claude_tools::split_tool_list",
+        "use lacus_agent_capabilities::claude_tools",
+        "use lacus_agent_capabilities::claude_tools::STANDARD_MEMBER_TOOLS"
+      ]
+    },
+    {
+      "from": "lacus_app_server::plugin_agents",
+      "to": "lacus_agent_capabilities::frontmatter",
+      "references": [
+        "path Yaml",
+        "path Yaml::List",
+        "path Yaml::Other",
+        "path Yaml::Scalar",
+        "path Yaml::Str",
+        "path Yaml::text",
+        "path frontmatter::frontmatter_body",
+        "path frontmatter::parse_frontmatter",
+        "use lacus_agent_capabilities::frontmatter",
+        "use lacus_agent_capabilities::frontmatter::Yaml"
+      ]
+    },
+    {
+      "from": "lacus_app_server::plugin_agents",
+      "to": "lacus_agent_capabilities::methods",
+      "references": [
+        "path RpcError",
+        "path RpcError::app",
+        "path RpcError::reloading",
+        "path params",
+        "path reply",
+        "use lacus_agent_capabilities::methods::Interruption",
+        "use lacus_agent_capabilities::methods::MethodDecl",
+        "use lacus_agent_capabilities::methods::RpcError",
+        "use lacus_agent_capabilities::methods::params",
+        "use lacus_agent_capabilities::methods::reply"
+      ]
+    },
+    {
+      "from": "lacus_app_server::plugin_agents",
+      "to": "lacus_agent_capabilities::settings",
+      "references": [
+        "path SettingsScope::User",
+        "use crate::settings::SettingsScope"
+      ]
+    },
+    {
+      "from": "lacus_app_server::plugin_agents",
+      "to": "lacus_agent_runtime::names",
+      "references": [
+        "path Names",
+        "use lacus_agent_runtime::Names"
+      ]
+    },
+    {
+      "from": "lacus_app_server::plugin_agents",
+      "to": "lacus_agent_types::profile",
+      "references": [
+        "path AgentProfile",
+        "use lacus_agent_types::AgentProfile"
+      ]
+    },
+    {
+      "from": "lacus_app_server::plugin_agents",
+      "to": "lacus_app_server::methods",
+      "references": [
+        "path ManagementMethods",
+        "use crate::methods::ManagementMethods"
+      ]
+    },
+    {
+      "from": "lacus_app_server::plugin_agents",
+      "to": "lacus_app_server::protocol",
+      "references": [
+        "path Empty",
+        "use crate::protocol::Empty"
+      ]
+    },
+    {
+      "from": "lacus_app_server::plugin_agents",
+      "to": "lacus_app_server::settings",
+      "references": [
+        "path BusinessDocument",
+        "path SettingsError",
+        "path SettingsError::Cancelled",
+        "path SettingsError::Closed",
+        "path SettingsError::Conflict",
+        "path SettingsError::Invalid",
+        "path SettingsError::UnknownSource",
+        "path SettingsService",
+        "path crate::settings::Result",
+        "use crate::settings::BusinessDocument",
+        "use crate::settings::SettingsError",
+        "use crate::settings::SettingsService"
+      ]
+    },
+    {
       "from": "lacus_app_server::plugin_files",
       "to": "lacus_agent_capabilities::file_storage",
       "references": [
@@ -26184,6 +26369,16 @@
     },
     {
       "from": "lacus_app_server::plugin_manager",
+      "to": "lacus_app_server::plugin_agents",
+      "references": [
+        "path PluginAgentSources",
+        "path PluginAgentsService",
+        "use crate::plugin_agents::PluginAgentSources",
+        "use crate::plugin_agents::PluginAgentsService"
+      ]
+    },
+    {
+      "from": "lacus_app_server::plugin_manager",
       "to": "lacus_app_server::plugin_manager::acquire",
       "references": [
         "mod acquire",
@@ -26235,6 +26430,7 @@
         "path Definition",
         "path Installed",
         "path Kind",
+        "path Kind::Agents",
         "path Kind::Code",
         "path Kind::Hooks",
         "path Kind::Lsp",
@@ -44271,6 +44467,10 @@
     {
       "module": "lacus_app_server::pipe_client",
       "path": "OwnedHandle::from_raw_handle"
+    },
+    {
+      "module": "lacus_app_server::plugin_agents",
+      "path": "char::is_whitespace"
     },
     {
       "module": "lacus_app_server::plugin_manager::acquire",

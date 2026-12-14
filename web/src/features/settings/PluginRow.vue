@@ -34,6 +34,7 @@ function kindLabel(kind: string): string {
   switch (kind) {
     case "code": return s("Code", "代码")
     case "skills": return s("Skills", "技能")
+    case "agents": return s("Subagents", "子代理")
     case "mcp": return "MCP"
     case "hooks": return s("Hooks", "钩子")
     case "lsp": return s("Language servers", "语言服务器")

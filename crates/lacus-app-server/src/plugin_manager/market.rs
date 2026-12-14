@@ -416,10 +416,9 @@ fn checkout_patterns(catalog: &Catalog) -> Vec<String> {
 }
 
 /// What Lacus can read of a plugin it has the files of: the content kinds
-/// it registers, and the Claude Code parts it does not run yet. A Git
-/// marketplace's checkout holds only `.json` and `.md` files, so when
-/// `partial` is set a manifest that cannot be read there is unknown (`None`)
-/// rather than empty.
+/// it registers. A Git marketplace's checkout holds only `.json` and `.md`
+/// files, so when `partial` is set a manifest that cannot be read there is
+/// unknown (`None`) rather than empty.
 fn components(dir: &Path, entry: &Entry, partial: bool) -> Option<Value> {
     let manifest = match Manifest::read_defined(dir, Some(&definition(entry))) {
         Ok(manifest) => Some(manifest),
@@ -441,7 +440,10 @@ fn components(dir: &Path, entry: &Entry, partial: bool) -> Option<Value> {
         "hooks": manifest.as_ref().is_some_and(|manifest| manifest.hooks.is_some()),
         "code": manifest.as_ref().is_some_and(|manifest| manifest.code.is_some()),
         "commands": commands,
-        "agents": count_markdown(&dir.join("agents")),
+        "agents": manifest
+            .as_ref()
+            .map(|manifest| count_markdown_paths(&manifest.agents))
+            .unwrap_or_default(),
         "lsp": manifest.as_ref().is_some_and(|manifest| manifest.lsp.is_some()),
     }))
 }
@@ -493,9 +495,13 @@ fn count_skills(dir: &Path, depth: usize, seen: &mut BTreeSet<PathBuf>) -> usize
 }
 
 fn count_manifest_commands(manifest: &Manifest) -> usize {
+    (count_markdown_paths(&manifest.commands) + manifest.defined.len()).min(COUNT_LIMIT)
+}
+
+fn count_markdown_paths(paths: &[PathBuf]) -> usize {
     let mut seen = BTreeSet::new();
     let mut count = 0;
-    for path in &manifest.commands {
+    for path in paths {
         if count >= COUNT_LIMIT {
             break;
         }
@@ -507,7 +513,7 @@ fn count_manifest_commands(manifest: &Manifest) -> usize {
             count = (count + count_command_dir(path, 0, &mut seen)).min(COUNT_LIMIT);
         }
     }
-    (count + manifest.defined.len()).min(COUNT_LIMIT)
+    count
 }
 
 fn count_command_dir(dir: &Path, depth: usize, seen: &mut BTreeSet<PathBuf>) -> usize {
@@ -548,28 +554,13 @@ fn mark_seen(path: PathBuf, seen: &mut BTreeSet<PathBuf>) -> bool {
     seen.insert(canonical)
 }
 
-fn count_markdown(dir: &Path) -> usize {
-    std::fs::read_dir(dir)
-        .map(|entries| {
-            entries
-                .flatten()
-                .filter(|entry| {
-                    entry.path().extension().is_some_and(|ext| ext == "md")
-                        && entry.file_type().is_ok_and(|kind| kind.is_file())
-                })
-                .take(COUNT_LIMIT)
-                .count()
-        })
-        .unwrap_or_default()
-}
-
 /// Whether the content of `manifest` is anything Lacus runs.
 pub fn usable(manifest: &Manifest) -> Result<(), PluginError> {
     if manifest.kinds().is_empty() {
         return Err(PluginError::new(
             "unsupported_plugin",
             format!(
-                "{} has no skills, commands, MCP servers, hooks, language servers or plugin code Lacus runs",
+                "{} has no skills, commands, agents, MCP servers, hooks, language servers or plugin code Lacus runs",
                 manifest.name
             ),
         ));
@@ -650,6 +641,7 @@ fn entry_view(market: &Market, entry: &Entry, installed: Vec<String>) -> Value {
             .any(|key| components[*key] == true)
             || components["skills"].as_u64().unwrap_or_default() > 0
             || components["commands"].as_u64().unwrap_or_default() > 0
+            || components["agents"].as_u64().unwrap_or_default() > 0
     });
     let reason = match &entry.source {
         EntrySource::Unsupported(_) => Some("unsupported_source"),

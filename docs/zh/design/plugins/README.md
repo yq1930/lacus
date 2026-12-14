@@ -47,6 +47,6 @@
 
 | 作用域 | 部分 |
 | --- | --- |
-| 进程部件 | daemon 内的 Provider（管理补充提案）、Scheduler、Workflow、ExternalAgent、Modality、PluginManager、RuntimeManager、RemoteGateway、Skills（安装）、PromptSuggestion（Settings 来源）、Lsp（Settings 来源）、Terminals（终端及其方法）、SessionHistory（注册它的部件）、ShowPane（注册它的部件）、Repeat（注册它的部件）、Widgets（注册它的部件）、Memory（Settings 来源与存储）、Notifications（Settings 来源与投递）；接入方宿主进程内的 AcpGateway |
+| 进程部件 | daemon 内的 Provider（管理补充提案）、Scheduler、Workflow、ExternalAgent、Modality、PluginManager、PluginAgents（`agents-plugins` 来源与 `agents.plugins` 方法）、RuntimeManager、RemoteGateway、Skills（安装）、PromptSuggestion（Settings 来源）、Lsp（Settings 来源）、Terminals（终端及其方法）、SessionHistory（注册它的部件）、ShowPane（注册它的部件）、Repeat（注册它的部件）、Widgets（注册它的部件）、Memory（Settings 来源与存储）、Notifications（Settings 来源与投递）；接入方宿主进程内的 AcpGateway |
 | Session 部件 | Questions、Planning、ShellInput、Attachments、SessionTitle、PromptSuggestion、Goal、Repeat、Web、Memory、Notifications、Lsp、Terminal、SessionHistoryTool、ShowPaneTool、Widget、Recall、Hooks、Scheduler、Workflow、PromptSources、Prompt（条目表） |
 | 分支部件 | Goal（含 Pursuit）、Repeat、Hooks、Prompt |

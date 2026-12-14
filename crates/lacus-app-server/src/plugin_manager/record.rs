@@ -118,6 +118,7 @@ pub enum Kind {
     Mcp,
     Hooks,
     Lsp,
+    Agents,
 }
 
 impl Record {
@@ -232,6 +233,9 @@ pub struct Manifest {
     pub skills: Vec<PathBuf>,
     pub commands: Vec<PathBuf>,
     pub defined: Vec<DefinedCommand>,
+    /// Claude Code agent sources (§2.6): `.md` files, and directories whose
+    /// `.md` files are read recursively.
+    pub agents: Vec<PathBuf>,
     pub mcp: Option<Content>,
     pub hooks: Option<Content>,
     pub lsp: Option<Content>,
@@ -376,6 +380,7 @@ impl Manifest {
             skills: path(file.skills, "skills")?.into_iter().collect(),
             commands: Vec::new(),
             defined: Vec::new(),
+            agents: Vec::new(),
             mcp: path(file.mcp, "mcp")?.map(Content::File),
             hooks: path(file.hooks, "hooks")?.map(Content::File),
             lsp: None,
@@ -384,11 +389,11 @@ impl Manifest {
     }
 
     /// A Claude Code plugin (§2.6): its manifest or its marketplace entry
-    /// names it, and its skills, commands, MCP, hook and language server
-    /// content is where they point or else at the conventional places,
-    /// `skills/`, `commands/`, `.mcp.json`, `hooks/hooks.json` and
-    /// `.lsp.json`. Skills and commands are registered; agents are not
-    /// content kinds Lacus registers.
+    /// names it, and its skills, commands, agents, MCP, hook and language
+    /// server content is where they point or else at the conventional
+    /// places, `skills/`, `commands/`, `agents/`, `.mcp.json`,
+    /// `hooks/hooks.json` and `.lsp.json`. Skills, commands and agents are
+    /// registered.
     fn read_claude(
         dir: &Path,
         file: Option<ClaudeManifestFile>,
@@ -540,6 +545,34 @@ impl Manifest {
             }
         }
         let commands = dedupe_paths(commands);
+        let agent_values = members(
+            file.as_ref().and_then(|file| file.agents.as_ref()),
+            definition,
+            "agents",
+        );
+        let mut agents = Vec::new();
+        if agent_values.is_empty() {
+            if let Some(default) = conventional(dir, "agents", true) {
+                agents.push(default);
+            }
+        } else {
+            for value in agent_values.iter().copied() {
+                match value {
+                    Value::String(relative) => agent_path(dir, relative, &mut agents)?,
+                    Value::Array(items) => {
+                        if items.iter().any(|item| !item.is_string()) {
+                            return Err(invalid("agents", "must name paths"));
+                        }
+                        for item in items {
+                            let relative = item.as_str().expect("a string item");
+                            agent_path(dir, relative, &mut agents)?;
+                        }
+                    }
+                    _ => return Err(invalid("agents", "must name paths")),
+                }
+            }
+        }
+        let agents = dedupe_paths(agents);
         let content = |value: Option<&Value>, field: &str, default: &str| {
             Ok::<_, PluginError>(match value {
                 Some(Value::Object(_)) => Some(Content::Inline(value.cloned().unwrap())),
@@ -558,6 +591,7 @@ impl Manifest {
             skills,
             commands,
             defined,
+            agents,
             mcp: content(
                 member(
                     file.as_ref().and_then(|file| file.mcp_servers.as_ref()),
@@ -596,6 +630,7 @@ impl Manifest {
             (self.mcp.is_some(), Kind::Mcp),
             (self.hooks.is_some(), Kind::Hooks),
             (self.lsp.is_some(), Kind::Lsp),
+            (!self.agents.is_empty(), Kind::Agents),
         ]
         .into_iter()
         .filter_map(|(present, kind)| present.then_some(kind))
@@ -608,9 +643,9 @@ impl Manifest {
     }
 }
 
-/// The fields of a Claude Code manifest Lacus reads: its name, skills and
-/// commands, and its MCP, hooks and language server documents; the others
-/// (version, author, agents and so on) are left alone.
+/// The fields of a Claude Code manifest Lacus reads: its name, skills,
+/// commands and agents, and its MCP, hooks and language server documents;
+/// the others (version, author and so on) are left alone.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ClaudeManifestFile {
@@ -619,6 +654,8 @@ struct ClaudeManifestFile {
     skills: Option<Value>,
     #[serde(default)]
     commands: Option<Value>,
+    #[serde(default)]
+    agents: Option<Value>,
     #[serde(default)]
     mcp_servers: Option<Value>,
     #[serde(default)]
@@ -686,6 +723,19 @@ fn command_path(
         return Err(invalid("commands", "must name .md files or directories"));
     }
     commands.push(path);
+    Ok(())
+}
+
+/// An agent path resolved inside `dir`; it must be a directory or a
+/// Markdown file.
+fn agent_path(dir: &Path, relative: &str, agents: &mut Vec<PathBuf>) -> Result<(), PluginError> {
+    let path = inside(dir, relative, "agents")?;
+    let is_directory = path.is_dir();
+    let is_markdown = path.is_file() && path.extension().is_some_and(|extension| extension == "md");
+    if !is_directory && !is_markdown {
+        return Err(invalid("agents", "must name .md files or directories"));
+    }
+    agents.push(path);
     Ok(())
 }
 

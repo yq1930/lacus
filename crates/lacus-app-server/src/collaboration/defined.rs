@@ -2,7 +2,8 @@
 //! (`agents.json`, user scope) holds each one's description, instructions and,
 //! optionally, its tools and model, by name. A leader addresses one by the
 //! agentId `custom:<name>`, and the `lacus/agents` state source names them to
-//! a leader when its branch opens.
+//! a leader when its branch opens. Agents from plugins (`agents-plugins`, see
+//! `crate::plugin_agents`) come after them, named `<plugin>:<name>`.
 use crate::settings::{SettingsScope, SettingsService, SourceDeclaration};
 use lacus_agent_capabilities::{
     context_block,
@@ -89,8 +90,8 @@ pub(super) fn declaration() -> SourceDeclaration {
     }
 }
 
-/// The defined agents as profiles, in name order, from the source as it
-/// stands.
+/// The defined agents as profiles, in name order, then the agents plugins
+/// registered, from the sources as they stand.
 pub(super) async fn profiles(
     settings: &SettingsService,
     cancel: &CancellationToken,
@@ -101,7 +102,7 @@ pub(super) async fn profiles(
         .map_err(|error| error.to_string())?;
     let document: Document =
         serde_json::from_value(snapshot.document).map_err(|error| error.to_string())?;
-    Ok(document
+    let mut profiles: Vec<AgentProfile> = document
         .agents
         .into_iter()
         .map(|(name, definition)| AgentProfile {
@@ -111,7 +112,9 @@ pub(super) async fn profiles(
             tools: definition.tools,
             model: definition.model,
         })
-        .collect())
+        .collect();
+    profiles.extend(crate::plugin_agents::profiles(settings, cancel).await);
+    Ok(profiles)
 }
 
 pub(super) fn id(name: &str) -> String {
@@ -128,7 +131,7 @@ pub(super) fn name(agent_id: &str) -> Option<&str> {
 /// are escaped.
 fn listing(profiles: &[AgentProfile]) -> String {
     let mut text = String::from(
-        "The operator defined these agents for particular kinds of work. When a piece of work fits one's description, request that agent by its agentId instead of the default Agent; its instructions, tools and model come from the operator's definition, so your prompt still gives it the task.",
+        "These agents suit particular kinds of work: the operator defined them or installed them with plugins. When a piece of work fits one's description, request that agent by its agentId instead of the default Agent; its instructions, tools and model come from its definition, so your prompt still gives it the task.",
     );
     for profile in profiles {
         let words = profile.description.split_whitespace().collect::<Vec<_>>();

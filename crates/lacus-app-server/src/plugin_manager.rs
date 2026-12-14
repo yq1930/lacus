@@ -2,7 +2,7 @@
 //! configuration of a host, kept in `<home>/plugins.json`. It keeps no
 //! runtime state: rows are rutis-loader's, content is its owners'. It
 //! carries out a configuration change by giving the loader and the content
-//! owners (SkillsCatalog, Mcp, Hooks, Lsp) commands.
+//! owners (SkillsCatalog, Mcp, Hooks, Lsp, PluginAgents) commands.
 pub(crate) mod acquire;
 mod management;
 mod market;
@@ -13,6 +13,7 @@ use crate::hooks_settings::HooksService;
 use crate::lsp::LspService;
 use crate::mcp::McpService;
 use crate::methods::ManagementMethods;
+use crate::plugin_agents::{PluginAgentSources, PluginAgentsService};
 use crate::settings::{SettingsService, SourceDeclaration};
 use acquire::PluginsDir;
 use lacus_agent_capabilities::methods::{Interruption, MethodDecl, Progress, RpcError};
@@ -622,17 +623,19 @@ pub(crate) struct Owners {
     mcp: Key<McpService>,
     hooks: Key<HooksService>,
     lsp: Key<LspService>,
+    agents: Key<PluginAgentsService>,
     /// Content refusals PluginManager made itself, by plugin id and kind
     /// (§3.7). In memory only.
     refusals: Arc<Mutex<BTreeMap<(String, Kind), String>>>,
 }
 
 /// The row names of the content owners and the kind each takes.
-const OWNERS: [(&str, Kind); 4] = [
+const OWNERS: [(&str, Kind); 5] = [
     ("SkillsCatalog", Kind::Skills),
     ("Mcp", Kind::Mcp),
     ("HooksSettings", Kind::Hooks),
     ("lsp", Kind::Lsp),
+    ("PluginAgents", Kind::Agents),
 ];
 
 /// A content refusal: the kind and the error it came with (§3.7).
@@ -664,7 +667,7 @@ fn read_content(
         match kind {
             Kind::Mcp => claude_mcp(&mut document, dir),
             Kind::Hooks => claude_hooks(&mut document),
-            Kind::Code | Kind::Skills | Kind::Lsp => {}
+            Kind::Code | Kind::Skills | Kind::Lsp | Kind::Agents => {}
         }
     }
     Ok(document)
@@ -785,6 +788,7 @@ impl Owners {
             mcp: names.key()?,
             hooks: names.key()?,
             lsp: names.key()?,
+            agents: names.key()?,
             refusals,
         })
     }
@@ -822,6 +826,14 @@ impl Owners {
             match lsp.plugins(&self.ctx.cancellation_token()).await {
                 Ok(plugins) => held.extend(plugins),
                 Err(error) => tracing::warn!(%error, "Language server plugin documents unreadable"),
+            }
+        }
+        if kinds.contains(&Kind::Agents)
+            && let Some(agents) = self.ctx.get_at(&self.agents)
+        {
+            match agents.plugins(&self.ctx.cancellation_token()).await {
+                Ok(plugins) => held.extend(plugins),
+                Err(error) => tracing::warn!(%error, "Plugin agent documents unreadable"),
             }
         }
         held
@@ -970,6 +982,34 @@ impl Owners {
                 }
             }
         }
+        if kinds.contains(&Kind::Agents) {
+            match (self.ctx.get_at(&self.agents), manifest.agents.is_empty()) {
+                (None, false) => outcome.skipped.push(Kind::Agents),
+                (None, true) => {}
+                (Some(agents), false) => {
+                    let sources = PluginAgentSources {
+                        dir: dir.to_owned(),
+                        sources: manifest.agents.clone(),
+                        namespace: namespace(&manifest.name),
+                    };
+                    match agents
+                        .register_plugin(plugin.into(), sources, &cancel)
+                        .await
+                    {
+                        Ok(issues) if issues.is_empty() => {}
+                        Ok(issues) => outcome
+                            .refused
+                            .push(refused(Kind::Agents, issues.join("; "))),
+                        Err(error) => outcome.refused.push(refused(Kind::Agents, error)),
+                    }
+                }
+                (Some(agents), true) => {
+                    if let Err(error) = agents.withdraw_plugin(plugin.into(), &cancel).await {
+                        tracing::warn!(%plugin, %error, "Plugin agents withdrawal refused");
+                    }
+                }
+            }
+        }
     }
 
     /// Withdraws `plugin`'s content of `kinds` from each present owner, and
@@ -1002,6 +1042,12 @@ impl Owners {
             && let Err(error) = lsp.withdraw_plugin(plugin.into(), &cancel).await
         {
             tracing::warn!(%plugin, %error, "LSP withdrawal refused");
+        }
+        if kinds.contains(&Kind::Agents)
+            && let Some(agents) = self.ctx.get_at(&self.agents)
+            && let Err(error) = agents.withdraw_plugin(plugin.into(), &cancel).await
+        {
+            tracing::warn!(%plugin, %error, "Plugin agents withdrawal refused");
         }
     }
 
@@ -1077,6 +1123,12 @@ impl Owners {
             if let Some(error) = error {
                 found.push(refused(Kind::Lsp, error));
             }
+        }
+        if !manifest.agents.is_empty()
+            && let Some(agents) = self.ctx.get_at(&self.agents)
+            && let Some(error) = agents.plugin_refusal(plugin)
+        {
+            found.push(refused(Kind::Agents, error));
         }
         found
     }
@@ -2082,7 +2134,13 @@ fn object(value: Value) -> Map<String, Value> {
 }
 
 /// The content kinds PluginManager registers with owners.
-const CONTENT: [Kind; 4] = [Kind::Skills, Kind::Mcp, Kind::Hooks, Kind::Lsp];
+const CONTENT: [Kind; 5] = [
+    Kind::Skills,
+    Kind::Mcp,
+    Kind::Hooks,
+    Kind::Lsp,
+    Kind::Agents,
+];
 
 fn status_value(loader: &Loader, entry: &EntryInfo) -> Value {
     let pending = || {
@@ -2121,6 +2179,7 @@ pub(crate) struct PluginManagerPlugin {
     mcp: Key<McpService>,
     hooks: Key<HooksService>,
     lsp: Key<LspService>,
+    agents: Key<PluginAgentsService>,
     runtimes: Key<crate::runtime_manager::RuntimeService>,
     settings: Key<SettingsService>,
 }
@@ -2136,6 +2195,7 @@ impl PluginManagerPlugin {
             mcp: names.key()?,
             hooks: names.key()?,
             lsp: names.key()?,
+            agents: names.key()?,
             runtimes: names.key()?,
             settings: names.key()?,
         })
@@ -2164,6 +2224,7 @@ impl DynPlugin for PluginManagerPlugin {
                     mcp: self.mcp.clone(),
                     hooks: self.hooks.clone(),
                     lsp: self.lsp.clone(),
+                    agents: self.agents.clone(),
                     refusals: self.state.refusals.clone(),
                 },
                 ctx: ctx.clone(),

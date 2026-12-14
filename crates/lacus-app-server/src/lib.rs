@@ -40,6 +40,7 @@ pub mod permission_rules;
 #[cfg(windows)]
 mod pipe_client;
 pub mod planning;
+mod plugin_agents;
 pub mod plugin_files;
 pub mod plugin_manager;
 pub mod prompt_suggestion_settings;
@@ -946,6 +947,9 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
                 collaboration_model_policy::CollaborationModelPolicyPlugin::new(names)?,
             ))
         })?);
+        rows.push(register_part(&mut builtins, builder.catalog(), |names| {
+            Ok(Box::new(plugin_agents::PluginAgentsPlugin::new(names)?))
+        })?);
         let platform_home = config.platform_home.clone();
         rows.push(register_part(
             &mut builtins,
@@ -1370,6 +1374,7 @@ pub(crate) fn register_names(catalog: &mut lacus_agent_runtime::names::ServiceCa
     register::<mcp::Publication>(catalog, None);
     register::<hooks_settings::HooksService>(catalog, None);
     register::<lsp::LspService>(catalog, None);
+    register::<plugin_agents::PluginAgentsService>(catalog, None);
     register::<methods::ManagementMethods>(catalog, None);
     register::<modality::ModalityAdapterService>(catalog, None);
     register::<runtime_manager::RuntimeService>(catalog, None);

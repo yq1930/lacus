@@ -146,6 +146,7 @@ The CLI owns terminal and command interactions; the App Server owns host configu
 - Git plugin marketplaces: add, view, update and remove marketplaces.
 - Plugin installation: install from a marketplace, local path or Git URL.
 - Plugin commands and Skills: a Claude Code plugin's commands (`commands/` or its manifest's `commands`) and Skills load as Skills named `<plugin>:<name>`, invoked as `/<plugin>:<name>` or by the last part when it is unique; `${CLAUDE_PLUGIN_ROOT}` names the plugin's directory.
+- Plugin subagents: a Claude Code plugin's agents (`agents/` or its manifest's `agents`) join the custom subagents as `<plugin>:<name>`, with their tools mapped to Lacus tools; Settings › Subagents lists them read-only.
 - `/skills`: view, invoke, install, remove, enable and disable Skills.
 - `/reload-skills`: reload Skills.
 - Skill sources: user directories, project directories, plugins and configured Skill directories.

@@ -253,6 +253,7 @@ pub const WEB_MANAGEMENT_METHODS: &[&str] = &[
     "permission.set_rules",
     "collaboration.model_policy",
     "collaboration.set_model_policy",
+    "agents.plugins",
     "modality.capabilities",
     "modality.configure",
     "computer.status",

@@ -2,9 +2,9 @@
 
 状态：草案，2026-10-27 已与维护者对齐。需求：[插件管理](../../../design/plugin-management.md)（#432）。Issue：#3、#384。作用域：[ADR 002](../../adr/002-plugin-scope.md)（进程：安装按宿主进行）。语言：Rust。里程碑：§0 中标出的部分属于 M1。
 
-PluginManager 保存一个宿主的插件配置：装了哪些插件，它们从哪里来，每个名字使用哪个插件，哪些名字被关闭。它把这份配置保存在自己的文件 `plugins.json` 中，格式是 Lacus 自己的格式。它不保存运行时状态，只在内存中记下它自己拒绝的内容（§3.7）。插件是否已加载、正在运行或已失败，是 rutis 的状态，从 rutis-loader 读取。一个所有者持有什么内容（skill、MCP 服务器、hook、语言服务器），是该所有者的状态。PluginManager 通过向所有者下达命令来执行配置变更：插件代码交给 rutis-loader，内容交给 SkillsCatalog、Mcp、Hooks 和 Lsp。每个所有者自己做决定，自己保存状态。
+PluginManager 保存一个宿主的插件配置：装了哪些插件，它们从哪里来，每个名字使用哪个插件，哪些名字被关闭。它把这份配置保存在自己的文件 `plugins.json` 中，格式是 Lacus 自己的格式。它不保存运行时状态，只在内存中记下它自己拒绝的内容（§3.7）。插件是否已加载、正在运行或已失败，是 rutis 的状态，从 rutis-loader 读取。一个所有者持有什么内容（skill、代理、MCP 服务器、hook、语言服务器），是该所有者的状态。PluginManager 通过向所有者下达命令来执行配置变更：插件代码交给 rutis-loader，内容交给 SkillsCatalog、Mcp、Hooks、Lsp 和 PluginAgents。每个所有者自己做决定，自己保存状态。
 
-一个插件是一个带有清单的目录。它可以带代码（TypeScript 或 Python 写的 rutis 插件），可以带内容（skill、MCP 配置、hook、语言服务器），也可以两者都带。插件按**名字**识别。可以安装多个同名插件，但同一时间只使用其中一个。打开另一个，就会替换正在使用的那个。内置插件就是这样被替换的。
+一个插件是一个带有清单的目录。它可以带代码（TypeScript 或 Python 写的 rutis 插件），可以带内容（skill、代理、MCP 配置、hook、语言服务器），也可以两者都带。插件按**名字**识别。可以安装多个同名插件，但同一时间只使用其中一个。打开另一个，就会替换正在使用的那个。内置插件就是这样被替换的。
 
 ## 0. 实施边界
 
@@ -12,7 +12,7 @@ PluginManager 保存一个宿主的插件配置：装了哪些插件，它们从
 | --- | --- | --- |
 | `plugins.json`、默认配置文件、启动层（§2、§3.1） | 是 | |
 | 从本地路径或 Git 安装、更新、移除、列出（§3.2–§3.6） | 是 | |
-| Claude Code 格式的 marketplace 与 Claude Code 插件（§2.6、§3.8） | 否（M1 之后） | Claude Code 的 command 与 agent；CLI 和 `plugin` 工具中的 marketplace 命令 |
+| Claude Code 格式的 marketplace 与 Claude Code 插件（§2.6、§3.8） | 否（M1 之后） | Claude Code 的输出样式；CLI 和 `plugin` 工具中的 marketplace 命令 |
 | 插件代码：创建、打开/关闭、替换、重新加载 loader 行（§3） | 是，TypeScript 和 Python，前提是运行时已经提供（§2.5） | |
 | `plugin.*` 管理方法和 `lacus plugin` 命令（§6、A.1） | 是 | 变更的客户端通知 |
 | 通过 Session 部件提供的 agent 工具（§6） | 是 | |
@@ -30,7 +30,7 @@ flowchart LR
     PM["PluginManager<br/>plugins.json, plugin.* methods"]:::new
     LOADER["rutis-loader<br/>rows: built-in, default, installed"]
     RPC["Rpc"]
-    OWN["Content owners<br/>SkillsCatalog, Mcp, Hooks, Lsp"]
+    OWN["Content owners<br/>SkillsCatalog, Mcp, Hooks, Lsp, PluginAgents"]
     SET["Settings"]
     CODE["Plugin code rows"]
     PT["PluginTools (Session part)<br/>plugin tool"]:::new
@@ -165,7 +165,7 @@ flowchart LR
 | --- | --- | --- |
 | 有哪些行，以及它们的 `EntryStatus` | rutis-loader | `Loader::entries()`、`Loader::get(id)`、`Loader::waits`；按附录 A.1 显示 |
 | 有哪些内置 rutis 插件 | App Server 的装配 | `Loader::entries()` 中 `assembly` 层的行；行 id 就是插件的名字 |
-| 从插件登记的 skill、MCP 服务器、hook、语言服务器 | SkillsCatalog、Mcp、Hooks、Lsp | 所有者自己的方法 |
+| 从插件登记的 skill、代理、MCP 服务器、hook、语言服务器 | SkillsCatalog、Mcp、Hooks、Lsp、PluginAgents | 所有者自己的方法 |
 | 插件的业务配置 | 插件的 Settings 来源 | Settings |
 
 ### 2.5 运行时
@@ -176,28 +176,32 @@ TypeScript 的行以入口文件的绝对路径命名。Python 插件通过 Plug
 
 ### 2.6 Claude Code 插件
 
-没有 `lacus-plugin.json`、但有 `.claude-plugin/plugin.json` 的插件目录，按 Claude Code 插件读取；由 marketplace 条目定义的插件也按 Claude Code 插件读取（§2.2）。`name` 必需：非空，且不含控制字符。在 `.claude-plugin/plugin.json` 中，除 `name` 和下面四项外，其他成员都不读取。
+没有 `lacus-plugin.json`、但有 `.claude-plugin/plugin.json` 的插件目录，按 Claude Code 插件读取；由 marketplace 条目定义的插件也按 Claude Code 插件读取（§2.2）。`name` 必需：非空，且不含控制字符。在 `.claude-plugin/plugin.json` 中，除 `name` 和下面六项外，其他成员都不读取。
 
 | 键 | 种类 | 含义 |
 | --- | --- | --- |
 | `name` | — | 插件的名字。 |
-| `skills` | skill | 插件内的一个路径，或一个路径列表（取第一个）；没有时，用存在时的 `skills/` 目录。 |
+| `skills` | skill | 插件内的一个路径或一个路径列表，每个是技能根目录（其中含 `<名称>/SKILL.md` 目录）或本身就有 `SKILL.md` 的 Skill 目录；`.` 是插件根目录。列出的路径追加在 `skills/` 目录之后。条目来源是 marketplace 根目录且条目列出了 `skills` 时，列出的路径替换默认的 `skills/` 目录。没有 `skills/` 目录、没有这个成员、但插件根目录有 `SKILL.md` 时，整个插件就是一个技能。 |
+| `commands` | skill | 插件内的一个路径或一个路径列表，每个是一个 `.md` 命令文件或包含命令文件的目录；或一个把命令名映射到命令的对象。命令文件的写法和 `SKILL.md` 相同：frontmatter 可选，字段和参数替换与技能相同。列出的路径替换默认的 `commands/` 目录。对象把每个命令名映射到 `source` 文件或 `content` 文本（两者之一），可带 `description`、`argumentHint` 和 `allowedTools`；不读取 `model`。 |
+| `agents` | agent | 插件内的一个路径或一个路径列表，每个是一个 `.md` 代理文件或包含代理文件的目录。列出的路径替换默认的 `agents/` 目录。 |
 | `mcpServers` | MCP | 插件内的一个路径，或清单中直接写出的一份文档；没有时，用存在时的 `.mcp.json`。 |
 | `hooks` | hook | 插件内的一个路径，或清单中直接写出的一份文档；没有时，用存在时的 `hooks/hooks.json`。 |
 | `lspServers` | lsp | 插件内的一个路径，或清单中直接写出的一份文档；没有时，用存在时的 `.lsp.json`。 |
 
 Claude Code 插件没有代码种类。路径遵循 §2.1 的规则：相对路径，跟随符号链接后在插件目录内解析，离开目录即被拒绝。
 
+Claude Code 插件的 Skill 和命令命名为 `<插件名>:<名字>`，插件名中的空白和 `:` 换成 `-`。命令文件在命令根目录之下的每一层目录各占一段：`commands/db/migrate.md` 是 `<插件名>:db:migrate`。frontmatter 的 `name` 只替换最后一段。同一个插件的 Skill 和命令同名时，Skill 胜出。Skill 或命令的正文中，`${CLAUDE_PLUGIN_ROOT}` 和 `${LACUS_PLUGIN_ROOT}` 替换为插件目录；`${CLAUDE_PLUGIN_DATA}` 和 `${CLAUDE_PROJECT_DIR}` 原样保留。Lacus 格式的插件没有前缀。
+
 `lsp` 种类的所有者是 Lsp（[Lsp §3.4](Lsp.md#34-插件服务器)）。
 
-**由 marketplace 条目定义的插件。** 从 marketplace 安装的条目会把它的定义记录在 `plugins.json` 中（§2.2）：`{name, strict?, components?}`。`name` 是条目名；`strict` 默认为 true，只在为 `false` 时写出；`components` 原样保存条目写了的组件成员：`skills`、`mcpServers`、`hooks`、`lspServers`、`commands` 和 `agents`。插件按如下方式读取：
+**由 marketplace 条目定义的插件。** 从 marketplace 安装的条目会把它的定义记录在 `plugins.json` 中（§2.2）：`{name, strict?, marketRoot?, components?}`。`name` 是条目名；`strict` 默认为 true，只在为 `false` 时写出；`marketRoot` 只在为 `true` 时写出，表示条目的来源是 marketplace 的根目录；`components` 原样保存条目写了的组件成员：`skills`、`mcpServers`、`hooks`、`lspServers`、`commands` 和 `agents`。插件按如下方式读取：
 
 1. 有 `lacus-plugin.json`：按 §2.1 读取；不使用定义。
-2. 有 `.claude-plugin/plugin.json`：按上面的方式读取文件，其余由定义提供：`strict: false` 时，所有组件成员只从定义取，不从文件取；`strict: true` 时，只有文件没写的成员才从定义取。名称用文件里的。
+2. 有 `.claude-plugin/plugin.json`：按上面的方式读取文件，其余由定义提供：`strict: false` 时，除 `skills`、`commands` 和 `agents` 外的每个组件成员都只从定义取，不从文件取；`skills`、`commands` 和 `agents` 在条目写了时从定义取，否则从文件取。`strict: true` 时，只有文件没写的成员才从定义取，条目的 `skills`、`commands` 和 `agents` 追加在文件中的之后。名称用文件里的。
 3. 两种清单都没有、但有定义：完全按定义读取，名称用条目名。
 4. 两种清单都没有、也没有定义：照旧报 `invalid_manifest`。
 
-第 2、3 种情况下，没有成员指明种类时，默认位置照样生效：存在时用 `skills/`、`.mcp.json`、`hooks/hooks.json`、`.lsp.json`。条目里的路径和清单里的路径一样，在跟随符号链接后在插件目录内解析（§2.1）。
+第 2、3 种情况下，默认位置照样生效：`skills/` 总是扫描，但来源是 marketplace 根目录且条目列出了 `skills` 时除外；没写 `commands` 成员时扫描 `commands/`；没写 `agents` 成员时扫描 `agents/`；`skills`、`commands`、`agents` 之外的种类没有成员指明时，存在 `.mcp.json`、`hooks/hooks.json` 和 `.lsp.json` 就用它们。条目里的路径和清单里的路径一样，在跟随符号链接后在插件目录内解析（§2.1）。
 
 **文档转为 Lacus 的形状。** PluginManager 把文档交给所有者（§3.7）时，会转成所有者期望的形状：
 
@@ -205,7 +209,11 @@ Claude Code 插件没有代码种类。路径遵循 §2.1 的规则：相对路�
 - 每条 hook 命令都加上前缀 `export CLAUDE_PLUGIN_ROOT="$LACUS_PLUGIN_ROOT" CLAUDE_PROJECT_DIR="$LACUS_PROJECT_DIR"; `，因为 Claude Code 的 hook 命令及其运行的脚本会读取这些变量，而 Lacus 不为其他来源设置它们（[Hooks G.3](Hooks.md#g3-差异)）。处理器没有 `commandWindows` 时，命令原文成为它的 `commandWindows`，因为 `export` 属于 POSIX shell。
 - 语言服务器文档原样交给 Lsp，由 Lsp 转换（[Lsp §3.4](Lsp.md#34-插件服务器)）。
 
-Claude Code 的 command（`commands/`）、agent（`agents/`）和输出样式暂不读取。
+Claude Code 的输出样式暂不读取。
+
+**代理。** Claude Code 插件的代理从它的代理来源读取：默认是 `agents/` 目录；清单或 marketplace 条目的 `agents` 成员（一个路径或路径列表）写了就用列出的路径替换默认的 `agents/`；`strict: true` 的条目同时有清单时，条目的路径追加在清单之后。目录按文件名顺序递归读取，跳过以 `.` 开头的项；来源之下的每个子文件夹在名字中占一段；只读 `.md` 文件。每个文件的 frontmatter 给出 `name`（不合法或没有时用文件名）和 `description`（没有时用正文第一行），正文是指令；frontmatter 损坏的文件仍按文件名加载。名字是 `<插件名>:<文件夹段…>:<名字>`，插件名中的空白和 `:` 换成 `-`。指令中的 `${CLAUDE_PLUGIN_ROOT}` 和 `${LACUS_PLUGIN_ROOT}` 替换为插件目录。所有者是 PluginAgents（§3.7）。
+
+**代理工具与限制。** `tools` 和 `disallowedTools` 按 `claude_tools::lacus_tool_names` 换成 Lacus 工具：`Read` 是 `read`，`Bash` 是 `exec` 加 `exec_stop`，`WebFetch` 是 `web_fetch`，`TodoWrite` 和 `TaskCreate`/`TaskUpdate`/`TaskList`/`TaskGet` 是 `todo_write`，`Task` 和 `Agent` 是 `agent`，其他有对应 Lacus 工具的 Claude Code 名字也这样映射；Lacus 自己的工具名原样保留。括号里的限定参数不保留——Bash 的过滤条件不会收窄工具，命令仍按 Lacus 的权限审批——没有对应 Lacus 工具的名字，例如 `Workflow`、`BashOutput` 和 `mcp__*`，会被丢弃。只写 `disallowedTools` 时，代理得到去掉这些工具的 `STANDARD_MEMBER_TOOLS`。其他 frontmatter 字段——`model`、`color`、`effort`、`maxTurns`、`permissionMode`、`hooks`、`mcpServers` 等——都不读取；模型由子代理模型设置决定。每个插件最多 100 个代理；一次扫描最多读 1000 个文件，最多深入 10 层；超过 4000 字符的描述被截断（加 `…`），指令超过 100000 字符的文件不使用。读不了或无法使用的文件作为该插件 `agents` 种类的拒绝原因报告（`plugin.list` 的 `refused`），不影响其它文件。
 
 ## 3. 流程
 
@@ -272,9 +280,9 @@ Git 插件使用 `plugin.update {id, ref?}`：像 §3.2 那样获取新 commit�
 
 ### 3.7 内容登记
 
-对于 P 带有的每种内容和每个存在的所有者，PluginManager 调用该所有者的 `register({plugin, dir, document})`；撤回时调用 `withdraw({plugin})`，其中 `plugin` 是插件的 id：已安装插件的 id，或默认插件的名字（§7），因此可以安全地用在服务器 id 和文件名中。Lsp 提供 `LspService`，其中的 `register_plugin` 和 `withdraw_plugin` 完成这件事（[Lsp §3.4](Lsp.md#34-插件服务器)）。一个名字从一个插件切换到另一个插件时，撤回旧插件的内容；插件不再带有的种类被撤回。所有者把登记的内容作为自己的状态保存，持久化它，并在自己重新加载后恢复它。PluginManager 不监视所有者，也不代替它们再次登记任何东西。PluginManager 要调用某个所有者而它不存在时，跳过它；回复中列出被跳过的种类。所有者报告它持有哪些插件 id 的内容。Lsp 用 `plugins()` 报告这些 id，用 `plugin_refusal(plugin)` 报告拒绝（[Lsp §3.4](Lsp.md#34-插件服务器)）。在启动时，以及 PluginManager 打开某个所有者的名字时，PluginManager 为每个正在使用的插件登记该种类的内容，并为该所有者持有的其他 id 撤回这种内容；所有者从不查找插件。因此，所有者关闭期间被删除的插件，或进程在写入 `plugins.json` 之后、向所有者发命令之前停止而留下的内容，都不会再次运行；拒绝的原因在重启后会再次报告。
+对于 P 带有的每种内容和每个存在的所有者，PluginManager 调用该所有者的 `register({plugin, dir, document})`；撤回时调用 `withdraw({plugin})`，其中 `plugin` 是插件的 id：已安装插件的 id，或默认插件的名字（§7），因此可以安全地用在服务器 id 和文件名中。Lsp 提供 `LspService`，其中的 `register_plugin` 和 `withdraw_plugin` 完成这件事（[Lsp §3.4](Lsp.md#34-插件服务器)）。PluginAgents 是一个进程行，在部署有本地执行时注册。它拥有 `agents-plugins` Settings 来源（用户文件 `agents-plugins.json`：`{"plugins": {<插件 id>: {"dir", "agents": [{"name", "description", "instructions", "tools"?, "file"}]}}}`），并提供只读管理方法 `agents.plugins` 供 Web 使用。它提供 `PluginAgentsService`，其中 `register_plugin` 接收插件的代理来源（§2.6）而不是文档，`withdraw_plugin` 撤回这些代理，`plugins()` 报告它持有哪些插件 id，`plugin_refusal(plugin)` 报告拒绝。一个名字从一个插件切换到另一个插件时，撤回旧插件的内容；插件不再带有的种类被撤回。所有者把登记的内容作为自己的状态保存，持久化它，并在自己重新加载后恢复它。PluginManager 不监视所有者，也不代替它们再次登记任何东西。PluginManager 要调用某个所有者而它不存在时，跳过它；回复中列出被跳过的种类。所有者报告它持有哪些插件 id 的内容。Lsp 用 `plugins()` 报告这些 id，用 `plugin_refusal(plugin)` 报告拒绝（[Lsp §3.4](Lsp.md#34-插件服务器)）。在启动时，以及 PluginManager 打开某个所有者的名字时，PluginManager 为每个正在使用的插件登记该种类的内容，并为该所有者持有的其他 id 撤回这种内容；所有者从不查找插件。因此，所有者关闭期间被删除的插件，或进程在写入 `plugins.json` 之后、向所有者发命令之前停止而留下的内容，都不会再次运行；拒绝的原因在重启后会再次报告。
 
-所有者校验交给它的内容。它拒绝的内容（不通过 Mcp 校验的 MCP 文档，`SKILL.md` 无法解析的 Skill，Lsp 拒绝的语言服务器文档）不影响插件的其他内容和代码：回复在 `refused` 中列出它，`plugin.list` 显示调用时各所有者对该插件报告的内容。PluginManager 拒绝无法读取或不是合法 JSON 的 JSON 内容文件。它把这种拒绝保存在内存中，按插件 id 和种类记录，只在该种类最近一次读取失败期间保留：之后对该种类的任何处理，只要不读取或读取成功，都会清除它（文档已交给所有者、清单不再带有该种类、该种类因所有者不在场而被跳过），撤回该种类和移除插件也会清除。`plugin.list` 在同一个 `refused` 条目中显示它，代替所有者的拒绝，且只在该种类的所有者在场时显示；`plugin.install`、`plugin.enable`、`plugin.reload` 和 `plugin.update` 的回复也在 `refused` 中列出它。启动和所有者打开时的 reconcile 中的拒绝，按插件 id、种类和错误记录为 `warn` 日志。
+所有者校验交给它的内容。它拒绝的内容（不通过 Mcp 校验的 MCP 文档，`SKILL.md` 无法解析的 Skill，Lsp 拒绝的语言服务器文档，PluginAgents 无法读取或使用的代理文件）不影响插件的其他内容和代码，也不影响其他代理文件：回复在 `refused` 中列出它，`plugin.list` 显示调用时各所有者对该插件报告的内容。PluginManager 拒绝无法读取或不是合法 JSON 的 JSON 内容文件。它把这种拒绝保存在内存中，按插件 id 和种类记录，只在该种类最近一次读取失败期间保留：之后对该种类的任何处理，只要不读取或读取成功，都会清除它（文档已交给所有者、清单不再带有该种类、该种类因所有者不在场而被跳过），撤回该种类和移除插件也会清除。`plugin.list` 在同一个 `refused` 条目中显示它，代替所有者的拒绝，且只在该种类的所有者在场时显示；`plugin.install`、`plugin.enable`、`plugin.reload` 和 `plugin.update` 的回复也在 `refused` 中列出它。启动和所有者打开时的 reconcile 中的拒绝，按插件 id、种类和错误记录为 `warn` 日志。
 
 ### 3.8 Marketplace
 
@@ -323,7 +331,7 @@ marketplace 是一份 Claude Code 格式的插件目录：`.claude-plugin/market
 - Git marketplace 的相对条目是 marketplace 仓库在获取该 marketplace 时的提交，加上条目指定的目录；
 - Git 条目是它的仓库在 `sha` 处；没有 `sha` 时在 `ref` 的最新提交；没有 `ref` 时在默认分支的最新提交。
 
-从 marketplace 安装的条目会记下 `origin: {market, plugin}` 和条目的 `definition`（§2.2）。包括 Git marketplace 的相对条目在内，每个 Git 插件都以深度 1 获取，只检出它的目录。插件目录随后保留为 `<home>/plugins/<id>/<commit>`。记录是 `{git, ref?, commit, subdir?}`。对于 Lacus 没有可登记内容的插件（只有 command 或 agent），在记录任何东西之前以 `unsupported_plugin` 被拒绝。
+从 marketplace 安装的条目会记下 `origin: {market, plugin}` 和条目的 `definition`（§2.2）。包括 Git marketplace 的相对条目在内，每个 Git 插件都以深度 1 获取，只检出它的目录。插件目录随后保留为 `<home>/plugins/<id>/<commit>`。记录是 `{git, ref?, commit, subdir?}`。对于 Lacus 没有可登记任何内容的插件，在记录任何东西之前以 `unsupported_plugin` 被拒绝；说明中列出的可运行内容包含代理。
 
 **更新。** 对于带 `origin` 的 Git 插件，`plugin.update {id}` 未给 `ref` 时，会更新到其 marketplace 条目现在指定的来源，即 `plugin.market.update` 之后的 catalog 状态。条目固定的提交就是已安装的提交时不再获取；条目的定义变了时，只记录新的 `definition` 与 `kinds`，并重新登记插件内容。更新跟随条目时，记录的定义换成条目当时的定义；条目已不存在时保留原来的定义。marketplace 或条目已不存在，或调用方给了 `ref` 时，像 Git 插件一样获取记录中的仓库（§3.5）。
 
@@ -331,7 +339,7 @@ marketplace 是一份 Claude Code 格式的插件目录：`.claude-plugin/market
 
 **移除 marketplace。** `plugin.market.remove {name}`：marketplace 从记录中移除，它的 Git 检出被删除；从它安装的插件仍从各自的来源安装。
 
-**列出。** `plugin.market.list {}` 返回每个 marketplace 及其 `source`（Git URL 不带凭据）、`updated`、`description?`、`owner?`，以及 catalog 无法读取时的 `error?`；还返回它的条目：展示成员、`source`（`{kind: "market"}`、`{kind: "git", url, subdir?}` 或 `{kind: "unsupported", type}`）、插件文件在 marketplace 内时的 `components`（`manifest`、`skills` 数量、`mcp`、`hooks`、`code`、`commands` 数量、`agents` 数量、`lsp`）、`installable`、`reason?`（`unsupported_source` 或 `nothing_usable`）和 `installed`（从这个条目安装的 id）。`components` 在应用条目定义之后算出（§2.6），所以 `strict: false` 条目写在条目里的语言服务器、MCP 等也会计入。官方市场的语言服务器插件就是这种写法；定义没有提供的部分从 marketplace 的文件读取：对 Git marketplace 来说就是它检出的 `.json` 和 `.md` 文件。插件目录在 marketplace 内时，总是按 §2.6 读取这个插件，因为条目定义本身就能定义它；`manifest` 为 true 表示 §2.6 能读出这个插件（来自清单文件，或只来自条目定义）。`components` 只在两种情况下缺省：插件目录不在 marketplace 内，例如外部 Git 等来源的插件；以及 Git marketplace 只检出了 `.json` 和 `.md` 文件，按这些文件读不出插件时。
+**列出。** `plugin.market.list {}` 返回每个 marketplace 及其 `source`（Git URL 不带凭据）、`updated`、`description?`、`owner?`，以及 catalog 无法读取时的 `error?`；还返回它的条目：展示成员、`source`（`{kind: "market"}`、`{kind: "git", url, subdir?}` 或 `{kind: "unsupported", type}`）、插件文件在 marketplace 内时的 `components`（`manifest`、`skills` 数量、`mcp`、`hooks`、`code`、`commands` 数量、`agents` 数量、`lsp`）、`installable`、`reason?`（`unsupported_source` 或 `nothing_usable`）和 `installed`（从这个条目安装的 id）。`components` 在应用条目定义之后算出（§2.6），所以 `strict: false` 条目写在条目里的语言服务器、MCP 等也会计入。`commands` 计数是插件读取的命令数，包括按名称定义的命令；`agents` 计数是插件代理来源（§2.6）中的 `.md` 文件数；有技能、命令或代理的条目可以安装，只有代理不再使其成为 `nothing_usable`。官方市场的语言服务器插件就是这种写法；定义没有提供的部分从 marketplace 的文件读取：对 Git marketplace 来说就是它检出的 `.json` 和 `.md` 文件。插件目录在 marketplace 内时，总是按 §2.6 读取这个插件，因为条目定义本身就能定义它；`manifest` 为 true 表示 §2.6 能读出这个插件（来自清单文件，或只来自条目定义）。`components` 只在两种情况下缺省：插件目录不在 marketplace 内，例如外部 Git 等来源的插件；以及 Git marketplace 只检出了 `.json` 和 `.md` 文件，按这些文件读不出插件时。
 
 ## 4. 时序与冲突
 
@@ -420,9 +428,9 @@ PluginManager 不是 Capability：它没有 Timeline 状态，不写 Timeline �
 | --- | --- |
 | 阻塞点 | 所有者只读取用户来源和项目来源；没有办法把插件的内容交给它们。 |
 | 已考虑的现有机制 | 由所有者读取一个 `pluginContents` 服务（所有者会去查找插件；已否决）；把内容作为 loader 行（Lacus 的产品状态放进 rutis；已否决）。 |
-| 通用能力 | 一个进程操作 `register({plugin, dir, document})`，用于添加或替换 `plugin`（插件 id，§3.7）的内容，以及 `withdraw({plugin})`，再加上读取所有者为 `plugin` 拒绝了什么。所有者把登记的内容作为自己的状态保存，在自己的存储中持久化，并在自己重新加载后恢复它。Mcp 用 `plugin` 作为服务器 id 的前缀（`<plugin>:<server>`）；Hooks 把来源命名为 `plugin:<plugin>`，并给命令设置 `LACUS_PLUGIN_ROOT = dir`；SkillsCatalog 读取 `dir` 下的 Skill；Lsp 按插件 id 保存插件的服务器，并以 `<plugin>:<server>` 运行它们。 |
+| 通用能力 | 一个进程操作 `register({plugin, dir, document})`，用于添加或替换 `plugin`（插件 id，§3.7）的内容，以及 `withdraw({plugin})`，再加上读取所有者为 `plugin` 拒绝了什么。所有者把登记的内容作为自己的状态保存，在自己的存储中持久化，并在自己重新加载后恢复它。Mcp 用 `plugin` 作为服务器 id 的前缀（`<plugin>:<server>`）；Hooks 把来源命名为 `plugin:<plugin>`，并给命令设置 `LACUS_PLUGIN_ROOT = dir`；SkillsCatalog 读取 `dir` 下的 Skill；Lsp 按插件 id 保存插件的服务器，并以 `<plugin>:<server>` 运行它们；PluginAgents 按插件 id 保存插件的代理，名字为 `<plugin>:<name>`。 |
 | 对 sequence、批次、中断、重新加载的影响 | 与每个所有者现有的来源相同：一次变更是一次数据更新，由所有者用自己的方式通告。 |
-| 所有者与 issue | SkillsCatalog、Mcp、Hooks 与 Lsp（[Hooks](Hooks.md)、[Lsp](Lsp.md)）。 |
+| 所有者与 issue | SkillsCatalog、Mcp、Hooks、Lsp 与 PluginAgents（[Hooks](Hooks.md)、[Lsp](Lsp.md)）。 |
 
 
 **R3. ToolExecutor 与 Permission：单次调用的 risk（M1）。**

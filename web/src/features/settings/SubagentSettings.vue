@@ -3,7 +3,7 @@ import { computed, onMounted, ref } from "vue"
 import { Plus, X } from "lucide-vue-next"
 import ConfirmDialog from "../../components/ConfirmDialog.vue"
 import { useSettingsText } from "../../i18n/settings-general"
-import { definedAgentsDocument, readDefinedAgentsSettings, type DefinedAgent, type DefinedAgentsSettings } from "../../rpc/general-settings"
+import { definedAgentsDocument, readDefinedAgentsSettings, readPluginAgents, type DefinedAgent, type DefinedAgentsSettings, type PluginAgent } from "../../rpc/general-settings"
 import type { ModelId } from "../../rpc/protocol"
 import { useConnectionStore } from "../../stores/connection"
 import { useModelsStore } from "../../stores/models"
@@ -23,8 +23,10 @@ const models = useModelsStore()
 const confirm = ref<InstanceType<typeof ConfirmDialog>>()
 const editor = ref<HTMLDialogElement>()
 const snapshot = ref<DefinedAgentsSettings>()
+const pluginAgents = ref<PluginAgent[]>([])
 const busy = ref(false)
 const error = ref("")
+const pluginError = ref("")
 const draft = ref<Draft>()
 /** The name of the agent the draft edits; "" while it makes a new one. */
 const editing = ref("")
@@ -53,13 +55,25 @@ function named(text: string): string[] {
   return [...new Set(text.split(/[\s,，、]+/).filter(Boolean))]
 }
 
+async function loadPluginAgents(): Promise<void> {
+  if (!connection.supports("agents.plugins")) {
+    pluginAgents.value = []
+    pluginError.value = ""
+    return
+  }
+  try {
+    pluginAgents.value = await connection.client.call("agents.plugins", {}, readPluginAgents)
+    pluginError.value = ""
+  } catch (cause) { pluginError.value = messageFrom(cause) }
+}
+
 async function load(): Promise<void> {
   if (busy.value) return
   busy.value = true
   error.value = ""
   try {
     if (!connection.supports("settings.view")) throw new Error(s("This server has no subagents.", "此服务器不支持子代理。"))
-    const [next] = await Promise.all([connection.client.call("settings.view", { source: "agents", scope: "user" }, readDefinedAgentsSettings), models.load()])
+    const [next] = await Promise.all([connection.client.call("settings.view", { source: "agents", scope: "user" }, readDefinedAgentsSettings), models.load(), loadPluginAgents()])
     snapshot.value = next
     if (models.error) error.value = models.error
   } catch (cause) { error.value = messageFrom(cause) }
@@ -181,6 +195,22 @@ onMounted(() => void load())
         </section>
       </div>
     </template>
+    <template v-if="pluginAgents.length > 0 || pluginError">
+      <div class="settings-list-toolbar">
+        <h3>{{ s('From plugins', '来自插件') }}</h3>
+      </div>
+      <p class="settings-item-meta">{{ s('Plugins you installed bring these subagents. They work like yours; to stop using them, turn the plugin off on the Plugins page.', '这些子代理来自你安装的插件，用法和你自己的一样。不想用时，到“插件”页关掉对应插件。') }}</p>
+      <p v-if="pluginError" class="ui-banner" data-tone="danger" role="alert">{{ pluginError }}</p>
+      <div class="settings-panel">
+        <section v-for="agent in pluginAgents" :key="agent.name" class="settings-item">
+          <div class="settings-item-main">
+            <span class="settings-item-title">{{ agent.name }}</span>
+            <span class="settings-item-desc subagent-plugin-desc" :title="agent.description">{{ agent.description }}</span>
+            <span class="settings-item-meta">{{ s('Tools', '工具') }}: {{ agent.tools === undefined ? s('All tools', '全部工具') : agent.tools.length === 0 ? s('None', '无') : toolsLabel(agent.tools) }}</span>
+          </div>
+        </section>
+      </div>
+    </template>
 
     <dialog ref="editor" class="ui-dialog" data-size="lg" aria-labelledby="subagent-editor-title" @cancel.prevent="closeEditor">
       <template v-if="draft">
@@ -248,6 +278,7 @@ onMounted(() => void load())
 .subagent-open:disabled { cursor: default; }
 .subagent-open:focus-visible { border-radius: var(--control-md-radius); box-shadow: var(--focus-ring); outline: none; }
 .subagent-meta { display: flex; flex-wrap: wrap; column-gap: var(--space-3); }
+.subagent-plugin-desc { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
 .subagent-instructions { min-height: 200px; font-family: var(--font-mono); font-size: var(--text-sm); resize: vertical; }
 .subagent-delete { margin-right: auto; }
 .subagent-form { margin-top: var(--space-4); }
