@@ -2793,6 +2793,18 @@
       "unexpandedMacros": []
     },
     {
+      "id": "lacus_app_server::plugin_manager::market",
+      "crate": "lacus_app_server",
+      "parent": "lacus_app_server::plugin_manager",
+      "file": "crates/lacus-app-server/src/plugin_manager/market.rs",
+      "unexpandedMacros": [
+        "format",
+        "json",
+        "matches",
+        "vec"
+      ]
+    },
+    {
       "id": "lacus_app_server::plugin_manager::record",
       "crate": "lacus_app_server",
       "parent": "lacus_app_server::plugin_manager",
@@ -26142,6 +26154,8 @@
         "path acquire::check_git_url",
         "path acquire::check_id",
         "path acquire::clone",
+        "path acquire::fetch",
+        "path acquire::manifest_at",
         "path acquire::manifest_of",
         "use acquire::PluginsDir"
       ]
@@ -26157,21 +26171,38 @@
     },
     {
       "from": "lacus_app_server::plugin_manager",
+      "to": "lacus_app_server::plugin_manager::market",
+      "references": [
+        "mod market",
+        "path MARKET_METHODS",
+        "path market",
+        "path market::NameParams",
+        "path market::Resolved::Git",
+        "path market::Resolved::Path",
+        "path market::usable",
+        "use market::MARKET_METHODS"
+      ]
+    },
+    {
+      "from": "lacus_app_server::plugin_manager",
       "to": "lacus_app_server::plugin_manager::record",
       "references": [
         "mod record",
         "path Choice",
         "path Choice::default",
+        "path Content",
         "path Defaults",
         "path Defaults::default",
         "path Defaults::read",
         "path Installed",
         "path Kind",
+        "path Kind::Code",
         "path Kind::Hooks",
         "path Kind::Mcp",
         "path Kind::Skills",
         "path Manifest",
         "path Manifest::read",
+        "path Origin",
         "path Record",
         "path Record::read",
         "path Source::Git",
@@ -26179,10 +26210,12 @@
         "path record",
         "path record::Code",
         "use record::Choice",
+        "use record::Content",
         "use record::Defaults",
         "use record::Installed",
         "use record::Kind",
         "use record::Manifest",
+        "use record::Origin",
         "use record::Record",
         "use record::Source"
       ]
@@ -26259,6 +26292,53 @@
       "to": "lacus_app_server::plugin_manager::acquire",
       "references": [
         "path super::acquire::git_url_safe"
+      ]
+    },
+    {
+      "from": "lacus_app_server::plugin_manager::market",
+      "to": "lacus_app_server::plugin_manager",
+      "references": [
+        "path Manager",
+        "path PluginError",
+        "path PluginError::new",
+        "use super::Manager",
+        "use super::PluginError"
+      ]
+    },
+    {
+      "from": "lacus_app_server::plugin_manager::market",
+      "to": "lacus_app_server::plugin_manager::acquire",
+      "references": [
+        "path Staging",
+        "path acquire::check_git_url",
+        "path acquire::check_id",
+        "path acquire::check_ref",
+        "path acquire::check_sha",
+        "path acquire::check_subdir",
+        "path acquire::fetch_sparse",
+        "path acquire::widen_sparse",
+        "path acquire::work_dir",
+        "use super::acquire",
+        "use super::acquire::Staging"
+      ]
+    },
+    {
+      "from": "lacus_app_server::plugin_manager::market",
+      "to": "lacus_app_server::plugin_manager::record",
+      "references": [
+        "path CLAUDE_MANIFEST",
+        "path Manifest",
+        "path Manifest::read",
+        "path Source",
+        "path Source::Git",
+        "path Source::Path",
+        "path record",
+        "path record::unreadable",
+        "path record::write_atomic",
+        "use super::record",
+        "use super::record::CLAUDE_MANIFEST",
+        "use super::record::Manifest",
+        "use super::record::Source"
       ]
     },
     {
@@ -44124,6 +44204,14 @@
     {
       "module": "lacus_app_server::pipe_client",
       "path": "OwnedHandle::from_raw_handle"
+    },
+    {
+      "module": "lacus_app_server::plugin_manager::acquire",
+      "path": "char::is_control"
+    },
+    {
+      "module": "lacus_app_server::plugin_manager::market",
+      "path": "char::is_control"
     },
     {
       "module": "lacus_app_server::plugin_manager::record",

@@ -152,7 +152,7 @@ export function readSkillInstall(value: unknown): SkillInstallResult {
 
 export type PluginEntry = {
   name: string; use: string | undefined; off: boolean; locked: boolean; status: string | undefined; error: string | undefined
-  candidates: { id: string; kinds: string[]; git: string | undefined }[]
+  candidates: { id: string; kinds: string[]; git: string | undefined; origin: { market: string; plugin: string } | undefined }[]
   refused: { kind: string; error: string }[]
 }
 export function readPlugins(value: unknown): PluginEntry[] {
@@ -163,7 +163,11 @@ export function readPlugins(value: unknown): PluginEntry[] {
       candidates: array(plugin.candidates, (item) => {
         const candidate = object(item)
         const source = candidate.source === undefined ? undefined : object(candidate.source)
-        return { id: string(candidate.id), kinds: array(candidate.kinds, string), git: source === undefined ? undefined : optionalString(source.git) }
+        const origin = candidate.origin === undefined || candidate.origin === null ? undefined : object(candidate.origin)
+        return {
+          id: string(candidate.id), kinds: array(candidate.kinds, string), git: source === undefined ? undefined : optionalString(source.git),
+          origin: origin === undefined ? undefined : { market: string(origin.market), plugin: string(origin.plugin) },
+        }
       }),
       refused: plugin.refused === undefined ? [] : array(plugin.refused, (item) => {
         const refusal = object(item)
@@ -171,6 +175,104 @@ export function readPlugins(value: unknown): PluginEntry[] {
       }),
     }
   })
+}
+
+/** Where a marketplace came from: its folder, or the Git repository it was cloned from. */
+export type MarketSource = { path: string } | { git: string; ref: string | undefined; commit: string }
+/** Where a marketplace entry installs from: the marketplace itself, another Git repository, or a source Lacus does not install. */
+export type MarketPluginSource = { kind: "market" } | { kind: "git"; url: string; subdir: string | undefined } | { kind: "unsupported"; type: string }
+/** What a marketplace entry's own files hold: what Lacus runs, and the Claude Code parts it does not. */
+export type MarketComponents = { manifest: boolean; skills: number; mcp: boolean; hooks: boolean; code: boolean; commands: number; agents: number; lsp: boolean }
+export type MarketPluginReason = "unsupported_source" | "nothing_usable"
+export type MarketPlugin = {
+  name: string
+  displayName: string | undefined
+  description: string | undefined
+  version: string | undefined
+  category: string | undefined
+  author: string | undefined
+  homepage: string | undefined
+  keywords: string[]
+  source: MarketPluginSource
+  components: MarketComponents | undefined
+  installable: boolean
+  reason: MarketPluginReason | undefined
+  installed: string[]
+}
+export type Market = {
+  name: string
+  description: string | undefined
+  owner: string | undefined
+  source: MarketSource
+  updated: number
+  plugins: MarketPlugin[]
+  error: string | undefined
+}
+function readMarketSource(value: unknown): MarketSource {
+  const source = object(value)
+  const path = optionalString(source.path)
+  if (path !== undefined) return { path }
+  return { git: string(source.git), ref: optionalString(source.ref), commit: string(source.commit) }
+}
+function readMarketPluginSource(value: unknown): MarketPluginSource {
+  const source = object(value)
+  const kind = string(source.kind)
+  if (kind === "market") return { kind }
+  if (kind === "git") return { kind, url: string(source.url), subdir: optionalString(source.subdir) }
+  if (kind === "unsupported") return { kind, type: string(source.type) }
+  return { kind: "unsupported", type: kind }
+}
+function readMarketComponents(value: unknown): MarketComponents {
+  const source = object(value)
+  return {
+    manifest: boolean(source.manifest),
+    skills: number(source.skills),
+    mcp: boolean(source.mcp),
+    hooks: boolean(source.hooks),
+    code: boolean(source.code),
+    commands: number(source.commands),
+    agents: number(source.agents),
+    lsp: boolean(source.lsp),
+  }
+}
+function readMarketPlugin(value: unknown): MarketPlugin {
+  const plugin = object(value)
+  const reason = optionalString(plugin.reason)
+  return {
+    name: string(plugin.name),
+    displayName: optionalString(plugin.displayName),
+    description: optionalString(plugin.description),
+    version: optionalString(plugin.version),
+    category: optionalString(plugin.category),
+    author: optionalString(plugin.author),
+    homepage: optionalString(plugin.homepage),
+    keywords: plugin.keywords === undefined || plugin.keywords === null ? [] : array(plugin.keywords, string),
+    source: readMarketPluginSource(plugin.source),
+    components: plugin.components === undefined || plugin.components === null ? undefined : readMarketComponents(plugin.components),
+    installable: boolean(plugin.installable),
+    reason: reason === "unsupported_source" || reason === "nothing_usable" ? reason : undefined,
+    installed: plugin.installed === undefined || plugin.installed === null ? [] : array(plugin.installed, string),
+  }
+}
+export function readMarkets(value: unknown): Market[] {
+  return array(object(value).markets, (item) => {
+    const market = object(item)
+    return {
+      name: string(market.name),
+      description: optionalString(market.description),
+      owner: optionalString(market.owner),
+      source: readMarketSource(market.source),
+      updated: number(market.updated),
+      plugins: array(market.plugins, readMarketPlugin),
+      error: optionalString(market.error),
+    }
+  })
+}
+/** What `plugin.market.add` and `plugin.market.update` report: the marketplace's name, its plugin count and, for an update, whether it changed. */
+export type MarketResult = { name: string; plugins: number; changed: boolean | undefined }
+export function readMarketResult(value: unknown): MarketResult {
+  const result = object(value)
+  return { name: string(result.name), plugins: number(result.plugins), changed: result.changed === undefined ? undefined : boolean(result.changed) }
 }
 
 export type McpEntry = { id: string; source: "user" | "project" | "plugin"; enabled: boolean; transport: string; auth: string | undefined; referencedVariables: string[]; unsetVariables: string[] }

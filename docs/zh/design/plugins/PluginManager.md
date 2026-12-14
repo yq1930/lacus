@@ -11,7 +11,8 @@ PluginManager 保存一个宿主的插件配置：装了哪些插件，它们从
 | 部分 | M1（2026-11-01） | 之后 |
 | --- | --- | --- |
 | `plugins.json`、默认配置文件、启动层（§2、§3.1） | 是 | |
-| 从本地路径或 Git 安装、更新、移除、列出（§3.2–§3.6） | 是 | marketplace |
+| 从本地路径或 Git 安装、更新、移除、列出（§3.2–§3.6） | 是 | |
+| Claude Code 格式的 marketplace 与 Claude Code 插件（§2.6、§3.8） | 否（M1 之后） | Claude Code 的 command、agent 与语言服务器；CLI 和 `plugin` 工具中的 marketplace 命令 |
 | 插件代码：创建、打开/关闭、替换、重新加载 loader 行（§3） | 是，TypeScript 和 Python，前提是运行时已经提供（§2.5） | |
 | `plugin.*` 管理方法和 `lacus plugin` 命令（§6、A.1） | 是 | 变更的客户端通知 |
 | 通过 Session 部件提供的 agent 工具（§6） | 是 | |
@@ -53,7 +54,7 @@ flowchart LR
 
 ### 2.1 插件目录及其清单
 
-一个插件是一个根目录下有 `lacus-plugin.json` 的目录。清单中出现的键说明插件带有哪些种类。
+一个插件是一个根目录下有 `lacus-plugin.json` 的目录。清单中出现的键说明插件带有哪些种类。没有 `lacus-plugin.json`、但有 `.claude-plugin/plugin.json` 的目录，按 Claude Code 插件读取（§2.6）。
 
 ```json
 {
@@ -125,7 +126,8 @@ flowchart LR
 | --- | --- |
 | `installed[].id` | 在已安装插件中唯一；它是记录的键，也是克隆目录的名字。必须符合 `[a-z0-9_-]{1,64}`（只用小写，所以在不区分大小写的文件系统上，两个 id 不会指向同一个目录），不能是 `builtin` 或 `default`（§7）。调用方没给时，id 是清单名字转成小写（`Hooks` → `hooks`）；转小写后和已装的重复，报 `plugin_exists`，调用方再给一个别的 id。示例中的 `hooks-plus` 是调用方给的（`--id hooks-plus`）。 |
 | `installed[].name` | 安装时或上一次重新加载时清单中的名字。 |
-| `installed[].source` | 本地目录用 `{path}`，原地使用，从不复制；Git 用 `{git, ref?, commit}`。 |
+| `installed[].source` | 本地目录用 `{path}`，原地使用，从不复制；Git 用 `{git, ref?, commit, subdir?}`，其中 `subdir` 是要保留的仓库内目录。 |
+| `installed[].origin` | 从 marketplace 条目安装时为 `{market, plugin}`（§3.8）。 |
 | `installed[].dir` | 被加载的目录：本地路径本身，或 `<home>/plugins/<id>/<commit>` 下的克隆。 |
 | `installed[].kinds` | 安装时或上一次重新加载时清单带有的种类。 |
 | `names.<name>.use` | 这个名字使用哪个插件：一个已安装的 id、`"builtin"` 或 `"default"`。不存在时：如果有该名字的内置插件，就用它，否则用该名字的默认插件。 |
@@ -171,6 +173,26 @@ flowchart LR
 
 TypeScript 的行以入口文件的绝对路径命名。Python 插件通过 PluginManager 维护的链接导入：`<home>/plugins/.python/<package>` 指向插件目录，`<package>` 是插件的 id（默认插件用名字），其中 `-` 换成 `_`；它的行名是 `py:<package>.<入口模块>`，插件在自己的包内使用相对导入。PluginManager 在打开插件时创建链接，更新后把它指向新目录，移除插件时删除它。Python 运行时从 `<home>/plugins/.python/` 导入（#476）。
 
+### 2.6 Claude Code 插件
+
+没有 `lacus-plugin.json`、但有 `.claude-plugin/plugin.json` 的插件目录，按 Claude Code 插件读取。`name` 必需：非空，且不含控制字符。除 `name` 和下面三项外，其他成员都不读取。
+
+| 键 | 种类 | 含义 |
+| --- | --- | --- |
+| `name` | — | 插件的名字。 |
+| `skills` | skill | 插件内的一个路径，或一个路径列表（取第一个）；没有时，用存在时的 `skills/` 目录。 |
+| `mcpServers` | MCP | 插件内的一个路径，或清单中直接写出的一份文档；没有时，用存在时的 `.mcp.json`。 |
+| `hooks` | hook | 插件内的一个路径，或清单中直接写出的一份文档；没有时，用存在时的 `hooks/hooks.json`。 |
+
+Claude Code 插件没有代码种类。路径遵循 §2.1 的规则：相对路径，跟随符号链接后在插件目录内解析，离开目录即被拒绝。
+
+**文档转为 Lacus 的形状。** PluginManager 把文档交给所有者（§3.7）时，会转成所有者期望的形状：
+
+- Claude Code 允许在顶层直接列出服务器；没有 `mcpServers` 成员的 MCP 文档，会补上一个 `mcpServers` 成员来容纳这些服务器。任何字符串中的 `${CLAUDE_PLUGIN_ROOT}` 都替换为插件目录；以该目录开头的服务器 `cwd` 改为相对于该目录的位置，stdio 条目就在那里运行。
+- 每条 hook 命令都加上前缀 `export CLAUDE_PLUGIN_ROOT="$LACUS_PLUGIN_ROOT" CLAUDE_PROJECT_DIR="$LACUS_PROJECT_DIR"; `，因为 Claude Code 的 hook 命令及其运行的脚本会读取这些变量，而 Lacus 不为其他来源设置它们（[Hooks G.3](Hooks.md#g3-差异)）。处理器没有 `commandWindows` 时，命令原文成为它的 `commandWindows`，因为 `export` 属于 POSIX shell。
+
+Claude Code 的 command（`commands/`）、agent（`agents/`）、语言服务器（`lspServers`、`.lsp.json`）和输出样式暂不读取。
+
 ## 3. 流程
 
 下面说明 PluginManager 的配置如何对应到 rutis-loader。loader 有两层。`assembly` 存放内置行。`plugins` 由 `plugins.json` 和默认配置文件推导出来；除了运行中的树，rutis 不保存它的副本。它存放正在使用的默认插件和已安装插件的行，以及对内置行的 `disabled` 覆盖。PluginManager 建的行，行 id 是 `plugin:<name>`：每个名字一行，不会和内置行的 id 冲突，因为内置行被禁用后仍留在组合结果里。
@@ -198,7 +220,7 @@ TypeScript 的行以入口文件的绝对路径命名。Python 插件通过 Plug
 
 ### 3.2 安装
 
-`plugin.install {source, id?, enable?}`。`enable` 默认为 `true`（[需求 2](../../../design/plugin-management.md)：已安装就意味着可用）。
+`plugin.install {source, id?, enable?}`。`enable` 默认为 `true`（[需求 2](../../../design/plugin-management.md)：已安装就意味着可用）。`{market, plugin}` 来源安装 marketplace 的一个条目（§3.8）；下面的获取步骤适用于本地来源和 Git 来源。
 
 1. 调用方给了 `id` 时，先检查它（§7），已经安装的 `id` 直接拒绝（`plugin_exists`），不做任何获取。
 2. 获取（§7）：本地路径在原地检查；Git 来源先克隆到暂存目录并读取清单；没有给 `id` 时，id 取清单名字转成小写，同样检查并拒绝已安装的 id，然后才把暂存目录改名为 `<home>/plugins/<id>/<commit>`。任何失败都会删除暂存目录。
@@ -240,6 +262,63 @@ Git 插件使用 `plugin.update {id, ref?}`：像 §3.2 那样获取新 commit�
 
 所有者校验交给它的内容。它拒绝的内容（不通过 Mcp 校验的 MCP 文档，`SKILL.md` 无法解析的 Skill）不影响插件的其他内容和代码：回复在 `refused` 中列出它，`plugin.list` 显示调用时各所有者对该插件报告的内容。PluginManager 拒绝无法读取或不是合法 JSON 的 JSON 内容文件。它把这种拒绝保存在内存中，按插件 id 和种类记录，只在该种类最近一次读取失败期间保留：之后对该种类的任何处理，只要不读取或读取成功，都会清除它（文档已交给所有者、清单不再带有该种类、该种类因所有者不在场而被跳过），撤回该种类和移除插件也会清除。`plugin.list` 在同一个 `refused` 条目中显示它，代替所有者的拒绝，且只在该种类的所有者在场时显示；`plugin.install`、`plugin.enable`、`plugin.reload` 和 `plugin.update` 的回复也在 `refused` 中列出它。启动和所有者打开时的 reconcile 中的拒绝，按插件 id、种类和错误记录为 `warn` 日志。
 
+### 3.8 Marketplace
+
+marketplace 是一份 Claude Code 格式的插件目录：`.claude-plugin/marketplace.json` 位于目录或仓库根下。Lacus 读取 `name`（必需）、`description`（或 `metadata.description`）、`owner.name`、`metadata.pluginRoot` 和 `plugins`，其中每个条目都需要 `name`。其他条目成员（`displayName`、`description`、`version`、`category`、`author`、`homepage`、`keywords`/`tags`）只展示给用户。
+
+**记录。** `<home>/plugin-markets.json`：
+
+```json
+{
+  "version": 1,
+  "markets": [
+    {
+      "name": "acme",
+      "source": { "git": "https://example.com/acme/plugins.git", "ref": "main", "commit": "4f1c…" },
+      "dir": "<home>/plugins/.markets/acme/4f1c…",
+      "updated": 1761782400
+    }
+  ]
+}
+```
+
+| 字段 | 含义 |
+| --- | --- |
+| `markets[].name` | marketplace 的 `name`；转成小写后必须符合 id 规则（§7）。 |
+| `markets[].source` | 本地目录用 `{path}`，原地读取；Git 用 `{git, ref?, commit}`。 |
+| `markets[].dir` | 读取 catalog 的目录：本地路径本身，或 `<home>/plugins/.markets/<name>/<commit>` 下的检出，其中 `<name>` 转成小写。 |
+| `markets[].updated` | 最后一次添加或更新的 Unix 秒。 |
+
+文件只保存配置；每次调用都从 `dir` 读取 catalog。它和 `plugins.json` 一样原子写入（§2.2）；无法解析或版本不同的文件报 `record_unreadable`，且从不覆盖。marketplace 的变更一次只执行一个。
+
+**添加。** `plugin.market.add {source}` 添加一个 marketplace。`{path}` 原地读取。`{git, ref?}` 或 `{github: "owner/repo"}` 以深度 1 获取，并且不下载文件内容；随后只检出 `.claude-plugin/` 以及各条目自身目录下的 `.json` 和 `.md` 文件，列表读取的就是这些内容。检出目录去掉 `.git` 后保留在 `<home>/plugins/.markets/<name>/<commit>`，其中 `<name>` 是 catalog 名字转成的小写。名字取自 catalog；转成小写后必须符合 id 规则（§7）。同名（忽略大小写）的第二个 marketplace 报 `market_exists`。
+
+**条目来源。** 相对路径是 marketplace 中的一个目录；除非以 `./` 开头，否则前面加上 `metadata.pluginRoot`。其他条目是下面几种形状之一：
+
+| 形状 | 含义 |
+| --- | --- |
+| `{"source": "github", repo, ref?, sha?, path?}` | 一个 GitHub 仓库，可指定 `ref` 或 `sha`，也可指定目录（`path`）。 |
+| `{"source": "url", url, ref?, sha?, path?}` | 按 URL 指定的 Git 仓库，可选成员相同。 |
+| `{"source": "git-subdir", url, path, ref?, sha?}` | Git 仓库中的一个目录。 |
+
+`url` 和 `git-subdir` 形状中，`url` 也可以写成 `owner/repo`（GitHub 仓库）或 `user@host:path`（`ssh://` URL）。其他种类（`npm`、`command` 等）会展示，但不能安装（`unsupported_source`）。
+
+**安装。** `plugin.install {source: {market, plugin}, id?, enable?}` 安装 marketplace `market` 中名为 `plugin` 的条目：
+
+- 本地 marketplace 的相对条目是一个 `{path}` 插件，原地使用；
+- Git marketplace 的相对条目是 marketplace 仓库在获取该 marketplace 时的提交，加上条目指定的目录；
+- Git 条目是它的仓库在 `sha` 处；没有 `sha` 时在 `ref` 的最新提交；没有 `ref` 时在默认分支的最新提交。
+
+包括 Git marketplace 的相对条目在内，每个 Git 插件都以深度 1 获取，只检出它的目录。插件目录随后保留为 `<home>/plugins/<id>/<commit>`。记录是 `{git, ref?, commit, subdir?}`，安装条目上带 `origin: {market, plugin}`。对于 Lacus 没有可登记内容的插件（只有 command、agent 或语言服务器），在记录任何东西之前以 `unsupported_plugin` 被拒绝。
+
+**更新。** 对于带 `origin` 的 Git 插件，`plugin.update {id}` 未给 `ref` 时，会更新到其 marketplace 条目现在指定的来源，即 `plugin.market.update` 之后的 catalog 状态。条目固定的提交就是已安装的提交时不再获取。marketplace 或条目已不存在，或调用方给了 `ref` 时，像 Git 插件一样获取记录中的仓库（§3.5）。
+
+**更新 marketplace。** `plugin.market.update {name}`：Git marketplace 以与添加时相同的方式再次获取它的最新提交；有新提交时，新的检出替换旧的；本地 marketplace 重新读取。最新提交没有变化时，只获取 catalog 就结束，检出和条目文件保持原样。已安装的插件不变。
+
+**移除 marketplace。** `plugin.market.remove {name}`：marketplace 从记录中移除，它的 Git 检出被删除；从它安装的插件仍从各自的来源安装。
+
+**列出。** `plugin.market.list {}` 返回每个 marketplace 及其 `source`（Git URL 不带凭据）、`updated`、`description?`、`owner?`，以及 catalog 无法读取时的 `error?`；还返回它的条目：展示成员、`source`（`{kind: "market"}`、`{kind: "git", url, subdir?}` 或 `{kind: "unsupported", type}`）、插件文件在 marketplace 内时的 `components`（`manifest`、`skills` 数量、`mcp`、`hooks`、`code`、`commands` 数量、`agents` 数量、`lsp`）、`installable`、`reason?`（`unsupported_source` 或 `nothing_usable`）和 `installed`（从这个条目安装的 id）。`components` 从 marketplace 的文件读取：对 Git marketplace 来说就是它检出的 `.json` 和 `.md` 文件；清单无法从这些文件中读取时，不包含 `components`。
+
 ## 4. 时序与冲突
 
 - PluginManager 在内存表上一步完成对 `plugins.json` 的修改，然后写文件，然后 reconcile 由它推导出的层，并向所有者下达命令。针对同一个 id 或名字的第二个操作能看到第一个操作的变更（`plugin_exists`，或者它在新状态上执行）。推导层和 reconcile 一次执行一个，每次都按当时的记录推导，所以最后 reconcile 的层来自最新的记录。rutis-loader 一次执行一个自己的操作。
@@ -253,8 +332,9 @@ PluginManager 除 `plugin` 工具外不向模型上下文加入任何自己的�
 
 ## 6. 接口（摘要）
 
-- 管理方法，命名空间 `plugin`（A.1）：`list`、`install`、`enable`、`disable`、`reload`、`update`、`remove`。
+- 管理方法，命名空间 `plugin`（A.1）：`list`、`install`、`enable`、`disable`、`reload`、`update`、`remove`、`market.list`、`market.add`、`market.update`、`market.remove`。
 - CLI：`lacus plugin list | install <path|git-url> [--ref R] [--id ID] [--no-enable] | enable <name> [--use ID|builtin|default] | disable <name> | reload <name> | update <id> | remove <id>`。
+- CLI 和 `plugin` 工具暂不提供 marketplace 命令；“设置 › 插件”页提供它们（标签页：已安装、发现、市场）。
 - 来自 `PluginTools` 的 agent 工具：一个工具 `plugin`，只有一个字符串参数 `command`，写法与 CLI 参数相同：空白分隔单词，单引号或双引号把内容合成一个单词（含空格的路径要加引号），反斜杠是普通字符，所以 Windows 路径照原样写：
 
   | 命令 | 作用 |
@@ -275,11 +355,13 @@ PluginManager 除 `plugin` 工具外不向模型上下文加入任何自己的�
 
 安装和打开是通过管理方法或工具调用完成的宿主配置；已启用的插件代码运行时不需要宿主本地审批（[ADR 003](../../adr/003-approval-scope.md)）。PluginManager 不增加作用域、审批或信任步骤（[需求](../../../design/plugin-management.md)）。它守护的是获取过程本身：
 
-- Git 来源只接受 `https://` 或 `ssh://` URL；其他协议（`file://`、`ext::`、scp 风格的路径）以及以 `-` 开头的参数，在 Git 运行之前就被拒绝。克隆时关闭子模块（`--no-recurse-submodules`），关闭 hook（`core.hooksPath` 设为一个空目录），设置 `protocol.file.allow=never`，并且不弹出终端提示。
-- **路径。** 所有为插件动文件系统的操作都用同一条规则：安装（暂存、克隆、改名）、更新、移除和启动时的清理。在任何文件系统改动之前，PluginManager 检查两件事：id（无论是调用方给的，还是取自清单名字）符合 `[a-z0-9_-]{1,64}`，且不是 `builtin` 或 `default`；它将要创建、改名或删除的每个目录，解析后恰好是 `<home>/plugins/.staging/<random>`、`<home>/plugins/.python`、`<home>/plugins/<id>` 或 `<home>/plugins/<id>/<commit>` 之一（`.staging` 和 `.python` 不可能是 id，因为 id 里没有点）。`.python` 中的 Python 链接只作为链接被替换或删除，从不改动它们指向的内容。检查不通过时，操作以 `invalid_id` 或 `path_outside_plugins` 被拒绝，什么都不改：不建目录、不写 `plugins.json`、不发 loader 命令。本地路径插件自己的目录从不被创建、改名或删除，所以这条规则不适用于它。
-- 克隆先放到 `<home>/plugins/.staging/<random>`，只有在清单和路径检查通过后才改名放到正式位置。失败时删除暂存目录；启动时删除残留目录以及没有条目引用的克隆。
-- 清单中的任何路径在跟随符号链接之后都不能离开插件目录；Git 克隆内指向克隆外部的符号链接被拒绝。
-- `plugins.json` 以原子方式写入（§2.2）。
+- Git 来源只接受 `https://` 或 `ssh://` URL；其他协议（`file://`、`ext::`、scp 风格的路径）以及以 `-` 开头的参数，在 Git 运行之前就被拒绝。克隆时关闭子模块（`--no-recurse-submodules`），关闭 hook（`core.hooksPath` 设为一个空目录），设置 `protocol.file.allow=never`，并且不弹出终端提示。marketplace 的获取使用同一套 Git 规则。
+- **路径。** 所有为插件动文件系统的操作都用同一条规则：安装（暂存、克隆、改名）、更新、移除和启动时的清理。在任何文件系统改动之前，PluginManager 检查两件事：id（无论是调用方给的，还是取自清单名字）符合 `[a-z0-9_-]{1,64}`，且不是 `builtin` 或 `default`；它将要创建、改名或删除的每个目录，解析后恰好是 `<home>/plugins/.staging/<random>`、`<home>/plugins/.python`、`<home>/plugins/<id>`、`<home>/plugins/<id>/<commit>`、`<home>/plugins/.markets`、`<home>/plugins/.markets/<market>` 或 `<home>/plugins/.markets/<market>/<commit>` 之一（`.staging`、`.python` 和 `.markets` 不可能是 id，因为 id 里没有点；`<market>` 转成小写后按 id 规则检查）。`.python` 中的 Python 链接只作为链接被替换或删除，从不改动它们指向的内容。检查不通过时，操作以 `invalid_id` 或 `path_outside_plugins` 被拒绝，什么都不改：不建目录、不写 `plugins.json`、不发 loader 命令。本地路径插件自己的目录从不被创建、改名或删除，所以这条规则不适用于它。
+- 克隆先放到 `<home>/plugins/.staging/<random>`，只有在清单和路径检查通过后才改名放到正式位置。marketplace 的获取也走同样的暂存与改名，只有在清单和路径检查通过后才保留。失败时删除暂存目录；启动时删除残留目录以及没有条目引用的克隆。
+- 清单中的任何路径在跟随符号链接之后都不能离开插件目录；Git 克隆内指向克隆外部的符号链接被拒绝。marketplace 保留目录中的链接按克隆中的方式检查。
+- 条目的相对路径在跟随符号链接之后必须留在 marketplace 内。
+- 要检出的仓库目录是相对路径，不含 `.`、`..`，也没有以 `-` 开头的部分。
+- `plugins.json` 以原子方式写入（§2.2）；`plugin-markets.json` 也一样（§3.8）。
 
 ## 8. 规则检查
 
@@ -355,19 +437,23 @@ PluginManager 不是 Capability：它没有 Timeline 状态，不写 Timeline �
 
 | 方法 | 参数 | 结果 |
 | --- | --- | --- |
-| `plugin.list` | `{}` | `[{name, use, off, locked, candidates: [{id \| "builtin" \| "default", source?, kinds}], status?, error?, waitingFor?, refused?}]` |
-| `plugin.install` | `{source: {path} \| {git, ref?}, id?, enable?}` | `{id, name, enabled, status?, skipped?: [kind], refused?: [{kind, error}], restartRequired?}` |
+| `plugin.list` | `{}` | `[{name, use, off, locked, candidates: [{id \| "builtin" \| "default", source?, kinds, origin?}], status?, error?, waitingFor?, refused?}]` |
+| `plugin.install` | `{source: {path} \| {git, ref?} \| {market, plugin}, id?, enable?}` | `{id, name, enabled, status?, skipped?: [kind], refused?: [{kind, error}], restartRequired?}` |
 | `plugin.enable` | `{name, use?}` | `{status?, skipped?, refused?, restartRequired?}` |
 | `plugin.disable` | `{name}` | `{}` |
 | `plugin.reload` | `{name}` | `{status?, skipped?, refused?, restartRequired?}` |
 | `plugin.update` | `{id, ref?}` | `{commit, status?, skipped?, refused?, restartRequired?}` |
 | `plugin.remove` | `{id}` | `{}` |
+| `plugin.market.list` | `{}` | `{markets: [{name, source, updated, description?, owner?, error?, plugins: [{name, …, source, components?, installable, reason?, installed}]}]}` |
+| `plugin.market.add` | `{source: {path} \| {git, ref?} \| {github, ref?}}` | `{name, plugins}`（报告阶段 `fetch`、`check`） |
+| `plugin.market.update` | `{name}` | `{name, changed, plugins}` |
+| `plugin.market.remove` | `{name}` | `{name}` |
 
-名字在用的插件带代码时，`status` 是该行在 `Loader::get` 中的 `EntryStatus`：`Inactive` → `pending`（附带 `waitingFor`，即 `Loader::waits` 给出的服务；等待运行时的行给出运行时的连接行 `session-node` 或 `py`），`Unresolved` → `failed`（附带 `error`），`Running` → `running`，`Stopped` → `stopped`。关闭的名字没有在用的插件，显示 `off`，不显示状态。`install` 和 `update` 通过调用的进度接收端报告阶段 `fetch`、`check` 和 `load`。
+名字在用的插件带代码时，`status` 是该行在 `Loader::get` 中的 `EntryStatus`：`Inactive` → `pending`（附带 `waitingFor`，即 `Loader::waits` 给出的服务；等待运行时的行给出运行时的连接行 `session-node` 或 `py`），`Unresolved` → `failed`（附带 `error`），`Running` → `running`，`Stopped` → `stopped`。关闭的名字没有在用的插件，显示 `off`，不显示状态。`install` 和 `update` 通过调用的进度接收端报告阶段 `fetch`、`check` 和 `load`；`plugin.market.add` 报告 `fetch` 和 `check`。
 
 ### A.2 错误
 
-`plugin_exists`、`plugin_not_found`、`invalid_id`、`path_outside_plugins`（两者都在任何文件系统改动之前，§7）、`plugin_locked`、`not_removable`、`not_reloadable`、`not_updatable`、`name_changed`、`invalid_manifest`（带字段和原因）、`invalid_source`（协议或参数被拒绝）、`acquire_failed`（Git 的消息）、`record_unreadable`（启动时）。配置写入之后 loader 或所有者的拒绝不是这次调用的错误：它在结果和 `plugin.list` 中报告。
+`plugin_exists`、`plugin_not_found`、`market_exists`、`market_not_found`、`invalid_id`、`path_outside_plugins`（两者都在任何文件系统改动之前，§7）、`plugin_locked`、`not_removable`、`not_reloadable`、`not_updatable`、`name_changed`、`invalid_manifest`（带字段和原因）、`invalid_market`（没有或无效的 `.claude-plugin/marketplace.json`）、`invalid_source`（协议或参数被拒绝）、`unsupported_source`、`unsupported_plugin`、`acquire_failed`（Git 的消息）、`record_unreadable`（启动时）。配置写入之后 loader 或所有者的拒绝不是这次调用的错误：它在结果和 `plugin.list` 中报告。
 
 ## 附录 B. 冲突表
 

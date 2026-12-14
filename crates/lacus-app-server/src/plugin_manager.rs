@@ -5,6 +5,7 @@
 //! owners (SkillsCatalog, Mcp, Hooks) commands.
 pub(crate) mod acquire;
 mod management;
+mod market;
 mod record;
 mod tools;
 
@@ -16,8 +17,9 @@ use acquire::PluginsDir;
 use lacus_agent_capabilities::methods::{Interruption, MethodDecl, Progress, RpcError};
 use lacus_agent_capabilities::skills::{SkillIssue, SkillsCatalog};
 use lacus_agent_runtime::{Names, PartRegistry, PartScope};
+use market::MARKET_METHODS;
 pub use record::Defaults;
-use record::{Choice, Installed, Kind, Manifest, Record, Source};
+use record::{Choice, Content, Installed, Kind, Manifest, Origin, Record, Source};
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use rutis_loader::report::{EntryInfo, EntryStatus};
@@ -125,6 +127,8 @@ fn is_python(code: &record::Code) -> bool {
 /// the loader starts.
 pub(crate) struct State {
     record_path: PathBuf,
+    /// `<home>/plugin-markets.json` (§3.8): the marketplaces added.
+    markets_path: PathBuf,
     dirs: PluginsDir,
     /// The canonical `pluginFiles` root, when the host has one.
     files: Option<PathBuf>,
@@ -143,6 +147,8 @@ pub(crate) struct State {
     /// Held while the layer is derived from the record and reconciled, so
     /// the layer reconciled last is derived from the latest record.
     applying: tokio::sync::Mutex<()>,
+    /// Held by every marketplace change, so changes run one at a time.
+    markets_lock: tokio::sync::Mutex<()>,
 }
 
 /// The `plugins` layer startup reconciles with (§3.1).
@@ -189,6 +195,7 @@ impl State {
         }
         Ok(Arc::new(Self {
             record_path,
+            markets_path: home.join("plugin-markets.json"),
             dirs: PluginsDir::new(home),
             files: files.map(Path::to_owned),
             defaults,
@@ -198,6 +205,7 @@ impl State {
             builtins: OnceLock::new(),
             catalog: OnceLock::new(),
             applying: tokio::sync::Mutex::new(()),
+            markets_lock: tokio::sync::Mutex::new(()),
         }))
     }
 
@@ -613,13 +621,108 @@ fn refused(kind: Kind, error: impl std::fmt::Display) -> Refusal {
     (kind, error.to_string())
 }
 
-/// A plugin's JSON content document at `path` (§3.7): the one read and parse
-/// for every kind whose owner takes one. The error names the path.
-fn read_content(path: &Path) -> Result<Value, String> {
-    std::fs::read(path)
-        .map_err(|error| error.to_string())
-        .and_then(|bytes| serde_json::from_slice(&bytes).map_err(|error| error.to_string()))
-        .map_err(|error| format!("{}: {error}", path.display()))
+/// A plugin's JSON content document of `kind` (§3.7): the one read and
+/// parse for every kind whose owner takes one. The error names the file. A
+/// Claude Code plugin's document is brought to Lacus's shape (§2.6).
+fn read_content(
+    manifest: &Manifest,
+    kind: Kind,
+    content: &Content,
+    dir: &Path,
+) -> Result<Value, String> {
+    let mut document = content.read()?;
+    if manifest.claude {
+        match kind {
+            Kind::Mcp => claude_mcp(&mut document, dir),
+            Kind::Hooks => claude_hooks(&mut document),
+            Kind::Code | Kind::Skills => {}
+        }
+    }
+    Ok(document)
+}
+
+/// The variable a Claude Code plugin names its own directory with.
+const CLAUDE_ROOT: &str = "${CLAUDE_PLUGIN_ROOT}";
+
+/// A Claude Code `.mcp.json` may list its servers without the `mcpServers`
+/// member, and names its directory `${CLAUDE_PLUGIN_ROOT}`: the servers get
+/// the member, the variable the directory, and a `cwd` under it the same
+/// place relative to the directory, where stdio entries run.
+fn claude_mcp(document: &mut Value, dir: &Path) {
+    if let Value::Object(fields) = document
+        && !fields.contains_key("mcpServers")
+    {
+        *document = json!({"mcpServers": std::mem::take(fields)});
+    }
+    if let Some(Value::Object(servers)) = document.get_mut("mcpServers") {
+        for server in servers.values_mut().filter_map(Value::as_object_mut) {
+            let Some(rest) = server
+                .get("cwd")
+                .and_then(Value::as_str)
+                .and_then(|cwd| cwd.strip_prefix(CLAUDE_ROOT))
+            else {
+                continue;
+            };
+            let rest = rest.trim_start_matches('/').to_owned();
+            if rest.is_empty() {
+                server.remove("cwd");
+            } else {
+                server.insert("cwd".into(), json!(rest));
+            }
+        }
+    }
+    replace_root(document, &dir.to_string_lossy());
+}
+
+fn replace_root(value: &mut Value, root: &str) {
+    match value {
+        Value::String(text) if text.contains(CLAUDE_ROOT) => {
+            *text = text.replace(CLAUDE_ROOT, root);
+        }
+        Value::Array(items) => items.iter_mut().for_each(|item| replace_root(item, root)),
+        Value::Object(fields) => fields
+            .values_mut()
+            .for_each(|item| replace_root(item, root)),
+        _ => {}
+    }
+}
+
+/// What a Claude Code plugin's hook command runs after: the variables its
+/// commands and scripts read, from the ones Lacus sets (Hooks A.3).
+const CLAUDE_HOOK_ENV: &str =
+    "export CLAUDE_PLUGIN_ROOT=\"$LACUS_PLUGIN_ROOT\" CLAUDE_PROJECT_DIR=\"$LACUS_PROJECT_DIR\"; ";
+
+/// Claude Code hook commands and their scripts read `CLAUDE_PLUGIN_ROOT`
+/// and `CLAUDE_PROJECT_DIR`, which Lacus does not set (Hooks G.2): a
+/// Claude Code plugin's commands export them first. The command as written
+/// stays the Windows command when the plugin gives none, as `export` is a
+/// POSIX shell's.
+fn claude_hooks(document: &mut Value) {
+    let Some(Value::Object(events)) = document.get_mut("hooks") else {
+        return;
+    };
+    for group in events
+        .values_mut()
+        .filter_map(Value::as_array_mut)
+        .flatten()
+    {
+        let Some(handlers) = group.get_mut("hooks").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for handler in handlers.iter_mut().filter_map(Value::as_object_mut) {
+            let Some(command) = handler.get("command").and_then(Value::as_str) else {
+                continue;
+            };
+            let command = command.to_owned();
+            handler
+                .entry("commandWindows")
+                .or_insert_with(|| json!(command));
+            handler.insert(
+                "command".into(),
+                json!(format!("{CLAUDE_HOOK_ENV}{command}")),
+            );
+        }
+    }
 }
 
 fn skill_issues(issues: Vec<SkillIssue>) -> Option<String> {
@@ -729,7 +832,8 @@ impl Owners {
             match (self.ctx.get_at(&self.mcp), &manifest.mcp) {
                 (None, Some(_)) => outcome.skipped.push(Kind::Mcp),
                 (None, None) => {}
-                (Some(mcp), Some(path)) => match read_content(path) {
+                (Some(mcp), Some(content)) => match read_content(manifest, Kind::Mcp, content, dir)
+                {
                     Ok(document) => {
                         if let Err(error) = mcp
                             .register_plugin(plugin.into(), dir.into(), document, &cancel)
@@ -761,23 +865,25 @@ impl Owners {
             match (self.ctx.get_at(&self.hooks), &manifest.hooks) {
                 (None, Some(_)) => outcome.skipped.push(Kind::Hooks),
                 (None, None) => {}
-                (Some(hooks), Some(path)) => match read_content(path) {
-                    Ok(document) => {
-                        if let Err(error) = hooks
-                            .register_plugin(plugin.into(), dir.into(), document, &cancel)
-                            .await
-                        {
-                            outcome
-                                .refused
-                                .push(refused(Kind::Hooks, error.to_string()));
+                (Some(hooks), Some(content)) => {
+                    match read_content(manifest, Kind::Hooks, content, dir) {
+                        Ok(document) => {
+                            if let Err(error) = hooks
+                                .register_plugin(plugin.into(), dir.into(), document, &cancel)
+                                .await
+                            {
+                                outcome
+                                    .refused
+                                    .push(refused(Kind::Hooks, error.to_string()));
+                            }
+                        }
+                        Err(error) => {
+                            let _ = hooks.withdraw_plugin(plugin.into(), &cancel).await;
+                            self.keep_refusal(plugin, Kind::Hooks, &error);
+                            outcome.refused.push(refused(Kind::Hooks, error));
                         }
                     }
-                    Err(error) => {
-                        let _ = hooks.withdraw_plugin(plugin.into(), &cancel).await;
-                        self.keep_refusal(plugin, Kind::Hooks, &error);
-                        outcome.refused.push(refused(Kind::Hooks, error));
-                    }
-                },
+                }
                 (Some(hooks), None) => {
                     if let Err(error) = hooks.withdraw_plugin(plugin.into(), &cancel).await {
                         tracing::warn!(%plugin, %error, "Hooks withdrawal refused");
@@ -894,6 +1000,10 @@ enum SourceParams {
         git: String,
         #[serde(rename = "ref")]
         reference: Option<String>,
+    },
+    Market {
+        market: String,
+        plugin: String,
     },
 }
 #[derive(Deserialize)]
@@ -1018,6 +1128,19 @@ impl Manager {
                 };
                 self.remove(&id).await
             }
+            "plugin.market.list" => {
+                let Empty {} = decode(params)?;
+                self.market_list().await
+            }
+            "plugin.market.add" => self.market_add(decode(params)?, &phase).await,
+            "plugin.market.update" => {
+                let market::NameParams { name } = decode(params)?;
+                self.market_update(&name, &phase).await
+            }
+            "plugin.market.remove" => {
+                let market::NameParams { name } = decode(params)?;
+                self.market_remove(&name).await
+            }
             _ => Err(PluginError::new("unknown_method", method.to_owned())),
         }
     }
@@ -1036,7 +1159,7 @@ impl Manager {
         phase("fetch");
         let mut placed: Option<PathBuf> = None;
         let result = async {
-            let (id, manifest, source, dir) = match params.source {
+            let (id, manifest, source, dir, origin) = match params.source {
                 SourceParams::Path { path } => {
                     let dir = std::fs::canonicalize(&path).map_err(|error| {
                         PluginError::new("invalid_source", format!("{}: {error}", path.display()))
@@ -1044,7 +1167,7 @@ impl Manager {
                     phase("check");
                     let manifest = Manifest::read(&dir)?;
                     let id = self.new_id(params.id.as_deref(), &manifest)?;
-                    (id, manifest, Source::Path { path: dir.clone() }, dir)
+                    (id, manifest, Source::Path { path: dir.clone() }, dir, None)
                 }
                 SourceParams::Git { git, reference } => {
                     acquire::check_git_url(&git)?;
@@ -1061,8 +1184,65 @@ impl Manager {
                         git,
                         reference,
                         commit,
+                        subdir: None,
                     };
-                    (id, manifest, source, dir)
+                    (id, manifest, source, dir, None)
+                }
+                SourceParams::Market { market, plugin } => {
+                    let (market, resolved) = self.market_entry(&market, &plugin)?;
+                    let origin = Some(Origin { market, plugin });
+                    match resolved {
+                        market::Resolved::Path(dir) => {
+                            phase("check");
+                            let manifest = Manifest::read(&dir)?;
+                            market::usable(&manifest)?;
+                            let id = self.new_id(params.id.as_deref(), &manifest)?;
+                            (
+                                id,
+                                manifest,
+                                Source::Path { path: dir.clone() },
+                                dir,
+                                origin,
+                            )
+                        }
+                        market::Resolved::Git {
+                            url,
+                            reference,
+                            sha,
+                            subdir,
+                        } => {
+                            let staging = self.state.dirs.stage()?;
+                            let commit = acquire::fetch(
+                                &url,
+                                reference.as_deref(),
+                                sha.as_deref(),
+                                subdir.as_deref(),
+                                &staging,
+                            )
+                            .await?;
+                            phase("check");
+                            let manifest = acquire::manifest_at(&staging, subdir.as_deref())?;
+                            market::usable(&manifest)?;
+                            let id = self.new_id(params.id.as_deref(), &manifest)?;
+                            let target = self.state.dirs.clone_dir(&id, &commit)?;
+                            let dir =
+                                staging.place_from(&self.state.dirs, subdir.as_deref(), &target)?;
+                            placed = Some(dir.clone());
+                            let manifest = Manifest::read(&dir)?;
+                            (
+                                id,
+                                manifest,
+                                Source::Git {
+                                    git: url,
+                                    reference,
+                                    commit,
+                                    subdir,
+                                },
+                                dir,
+                                origin,
+                            )
+                        }
+                    }
                 }
             };
             let entry = Installed {
@@ -1071,6 +1251,7 @@ impl Manager {
                 source,
                 dir,
                 kinds: manifest.kinds(),
+                origin,
             };
             let locked = self.locked(&manifest.name);
             let turn_on = enable && !locked;
@@ -1375,6 +1556,7 @@ impl Manager {
             git,
             reference: recorded,
             commit: old,
+            subdir: recorded_subdir,
         } = &entry.source
         else {
             return Err(PluginError::new(
@@ -1382,10 +1564,50 @@ impl Manager {
                 format!("{id} is a local directory: reload it"),
             ));
         };
-        let reference = reference.or_else(|| recorded.clone());
+        // A plugin installed from a marketplace follows its entry's Git
+        // source, which may pin a commit, unless the caller gives a ref;
+        // every other update fetches the recorded source again (§3.8).
+        let (url, reference, sha, subdir) = if reference.is_none()
+            && let Some(origin) = &entry.origin
+            && let Ok((
+                _,
+                market::Resolved::Git {
+                    url,
+                    reference,
+                    sha,
+                    subdir,
+                },
+            )) = self.market_entry(&origin.market, &origin.plugin)
+        {
+            (url, reference, sha, subdir)
+        } else {
+            (
+                git.clone(),
+                reference.or_else(|| recorded.clone()),
+                None,
+                recorded_subdir.clone(),
+            )
+        };
         phase("fetch");
         let staging = self.state.dirs.stage()?;
-        let commit = acquire::clone(git, reference.as_deref(), &staging).await?;
+        // An entry pinned to the installed commit has nothing to fetch.
+        let pinned = sha
+            .as_deref()
+            .filter(|sha| old.starts_with(&sha.to_ascii_lowercase()));
+        let commit = if pinned.is_some() {
+            old.clone()
+        } else if entry.origin.is_none() && subdir.is_none() {
+            acquire::clone(git, reference.as_deref(), &staging).await?
+        } else {
+            acquire::fetch(
+                &url,
+                reference.as_deref(),
+                sha.as_deref(),
+                subdir.as_deref(),
+                &staging,
+            )
+            .await?
+        };
         if &commit == old {
             if &reference != recorded {
                 self.commit(
@@ -1408,7 +1630,7 @@ impl Manager {
             return Ok(json!({"commit": commit}));
         }
         phase("check");
-        let manifest = acquire::manifest_of(&staging)?;
+        let manifest = acquire::manifest_at(&staging, subdir.as_deref())?;
         if manifest.name != entry.name {
             return Err(PluginError::new(
                 "name_changed",
@@ -1416,7 +1638,7 @@ impl Manager {
             ));
         }
         let target = self.state.dirs.clone_dir(&id, &commit)?;
-        let dir = staging.place(&self.state.dirs, &target)?;
+        let dir = staging.place_from(&self.state.dirs, subdir.as_deref(), &target)?;
         let manifest = match Manifest::read(&dir) {
             Ok(manifest) => manifest,
             Err(error) => {
@@ -1433,9 +1655,10 @@ impl Manager {
                     .find(|current| current.id == id)
                     .ok_or_else(|| not_found(&id))?;
                 current.source = Source::Git {
-                    git: git.clone(),
+                    git: url.clone(),
                     reference: reference.clone(),
                     commit: commit.clone(),
+                    subdir: subdir.clone(),
                 };
                 current.dir = dir.clone();
                 current.kinds = manifest.kinds();
@@ -1610,9 +1833,13 @@ impl Manager {
                     candidates.push(json!({"id": "default", "kinds": kinds}));
                 }
                 for entry in record.installed.iter().filter(|entry| entry.name == name) {
-                    candidates.push(
-                        json!({"id": entry.id, "source": entry.source, "kinds": entry.kinds}),
-                    );
+                    let mut candidate =
+                        json!({"id": entry.id, "source": entry.source, "kinds": entry.kinds});
+                    if let Some(origin) = &entry.origin {
+                        candidate["origin"] =
+                            json!({"market": origin.market, "plugin": origin.plugin});
+                    }
+                    candidates.push(candidate);
                 }
                 let mut item = json!({
                     "name": name,
@@ -1768,9 +1995,20 @@ impl DynPlugin for PluginManagerPlugin {
                 "plugin",
                 METHODS
                     .iter()
+                    .chain(MARKET_METHODS.iter())
                     .map(|name| MethodDecl {
-                        progress: matches!(*name, "plugin.install" | "plugin.update"),
-                        ..MethodDecl::new(name, *name != "plugin.list", Interruption::Report)
+                        progress: matches!(
+                            *name,
+                            "plugin.install"
+                                | "plugin.update"
+                                | "plugin.market.add"
+                                | "plugin.market.update"
+                        ),
+                        ..MethodDecl::new(
+                            name,
+                            !matches!(*name, "plugin.list" | "plugin.market.list"),
+                            Interruption::Report,
+                        )
                     })
                     .collect(),
                 Arc::new(move |method, params, _stopping, progress| {

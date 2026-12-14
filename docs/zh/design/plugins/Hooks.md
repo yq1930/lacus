@@ -614,7 +614,7 @@ Codex 的 `apply_patch` 没有别名：它的输入是补丁，而 Lacus 的 `wr
 | 处理器类型与字段 | `command`、`http`、`mcp_tool`、`prompt`、`agent`；`args`、`if` | 只有 `command`；`args`/`if` 处理器不运行 |
 | 超时 | Claude：600 秒（`UserPromptSubmit` 为 30 秒）；Codex：600 秒 | 同 Claude |
 | stdin | `transcript_path`；`permission_mode`（`default`、`plan`、`acceptEdits`、`bypassPermissions` 等）；`tool_name` 用各产品的名称 | `transcript_path` 由 `lacus export` 读取 Session 取代（A.3）；`permission_mode` 为 `read-only`、`workspace-write` 或 `full-access`；`tool_name` 与 `tool_input` 是 Lacus 的（G.2），所以 MCP 工具的 `tool_name` 是它的 Lacus 名称，不是 `mcp__<server>__<tool>` |
-| 环境 | `CLAUDE_PROJECT_DIR`、`CLAUDE_PLUGIN_ROOT` | `LACUS_PROJECT_DIR`、`LACUS_HOME`；请替换粘贴命令中的 `$CLAUDE_PROJECT_DIR`。Lacus 不设置 `CLAUDE_PLUGIN_ROOT` 与 `GROK_PLUGIN_ROOT`，引用它们的粘贴命令无法解析；插件以 `$LACUS_PLUGIN_ROOT` 提供 Lacus 形式 |
+| 环境 | `CLAUDE_PROJECT_DIR`、`CLAUDE_PLUGIN_ROOT` | `LACUS_PROJECT_DIR`、`LACUS_HOME`；请替换粘贴命令中的 `$CLAUDE_PROJECT_DIR`。Lacus 不设置 `CLAUDE_PLUGIN_ROOT` 与 `GROK_PLUGIN_ROOT`，引用它们的粘贴命令无法解析；插件以 `$LACUS_PLUGIN_ROOT` 提供 Lacus 形式。经 PluginManager 安装的 Claude Code 插件，其每条命令执行前都会导出 `CLAUDE_PROJECT_DIR` 和 `CLAUDE_PLUGIN_ROOT`（[PluginManager §2.6](PluginManager.md)） |
 | `PreToolUse` | `allow` 跳过提问；`updatedInput` 改写输入 | `allow` 跳过提问但从不推翻 Deny；输入从不被改写 |
 | `PermissionRequest` 拒绝 | Claude/Codex 显示 `message` | Approval 的通用文本 |
 | `UserPromptSubmit` 阻止 | 提示词被擦除，显示原因 | `session.submit` 以 `input_blocked` 失败；ACP `refusal` |

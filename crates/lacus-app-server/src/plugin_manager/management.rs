@@ -7,19 +7,30 @@ pub(super) fn error(error: PluginError) -> RpcError {
     let message = match error.code {
         "invalid_params" => "Invalid plugin request; check the required fields",
         "invalid_source" => {
-            "Use a local directory or an https:// or ssh:// Git URL; check the source and ref"
+            "Use a local directory, a GitHub owner/repo, or an https:// or ssh:// Git URL; check the source and ref"
         }
         "invalid_id" => {
             "Installation IDs must match [a-z0-9_-]{1,64} and cannot be builtin or default"
         }
+        "invalid_manifest" => {
+            "Invalid plugin manifest (lacus-plugin.json or .claude-plugin/plugin.json); check it and its paths"
+        }
+        "invalid_market" => {
+            "Not a plugin marketplace: .claude-plugin/marketplace.json is missing or invalid"
+        }
         "plugin_exists" => "This installation ID already exists",
+        "market_exists" => "A marketplace with this name is already added",
         "plugin_not_found" => "Plugin not found or disabled; refresh the catalog",
+        "market_not_found" => "Marketplace not found; refresh the list",
         "plugin_locked" => "This plugin is locked and cannot be disabled or replaced",
         "not_updatable" => "Local plugins cannot be updated from Git; reload them instead",
+        "unsupported_source" => "This plugin's source type is not supported yet",
+        "unsupported_plugin" => {
+            "This plugin has no skills, MCP servers, hooks or plugin code that Lacus can run yet"
+        }
         "not_removable" => "Built-in and default plugins cannot be removed",
         "not_reloadable" => "Built-in plugins require a rebuild; replace them instead",
         "name_changed" => "Plugin name changed; install the source as a new plugin",
-        "invalid_manifest" => "Invalid lacus-plugin.json; check the manifest and its paths",
         "path_outside_plugins" => {
             "Plugin directory is outside the managed root or contains a symbolic link"
         }

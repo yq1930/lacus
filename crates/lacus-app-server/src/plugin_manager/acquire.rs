@@ -23,9 +23,14 @@ pub fn check_id(id: &str) -> Result<(), PluginError> {
     }
 }
 
+/// Where marketplace checkouts live under `<home>/plugins` (§3.8). Startup
+/// cleanup skips it, as it skips every name starting with a dot.
+const MARKETS: &str = ".markets";
+
 /// The directories PluginManager may create, rename or delete. Every one is
 /// checked to be exactly `<home>/plugins/.staging/<random>`,
-/// `<home>/plugins/<id>` or `<home>/plugins/<id>/<commit>` before use.
+/// `<home>/plugins/<id>`, `<home>/plugins/<id>/<commit>` or a marketplace
+/// checkout `<home>/plugins/.markets/<key>/<commit>` before use.
 #[derive(Clone, Debug)]
 pub struct PluginsDir {
     root: PathBuf,
@@ -55,6 +60,16 @@ impl PluginsDir {
         Ok(self.id_dir(id)?.join(commit))
     }
 
+    /// `<root>/.markets/<key>/<commit>`: the checkout of a marketplace added
+    /// from Git (§3.8). `key` follows the id rule.
+    pub fn market_dir(&self, key: &str, commit: &str) -> Result<PathBuf, PluginError> {
+        check_id(key)?;
+        if commit.len() < 7 || !commit.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(outside(commit));
+        }
+        Ok(self.root.join(MARKETS).join(key).join(commit))
+    }
+
     /// Whether `dir` is one of the shapes PluginManager owns, read lexically
     /// and then after resolving what exists of it.
     pub fn check(&self, dir: &Path) -> Result<(), PluginError> {
@@ -68,7 +83,9 @@ impl PluginsDir {
             .collect::<Result<_, _>>()?;
         let shaped = match parts.as_slice() {
             [".staging", random] => !random.is_empty(),
-            [".python"] => true,
+            [".python"] | [MARKETS] => true,
+            [MARKETS, key] => check_id(key).is_ok(),
+            [MARKETS, key, commit] => self.market_dir(key, commit).is_ok(),
             [id] => check_id(id).is_ok(),
             [id, commit] => self.clone_dir(id, commit).is_ok(),
             _ => false,
@@ -246,10 +263,26 @@ impl Staging {
     /// Renames the clone's work tree to `target`, which `dirs` checks; the
     /// rest of the staging directory is deleted on drop.
     pub fn place(self, dirs: &PluginsDir, target: &Path) -> Result<PathBuf, PluginError> {
+        self.place_from(dirs, None, target)
+    }
+
+    /// Renames the work tree's `subdir`, or the whole work tree, to `target`,
+    /// which `dirs` checks; the rest of the staging directory, the clone's
+    /// Git directory with it when only `subdir` moves, is deleted on drop.
+    pub fn place_from(
+        self,
+        dirs: &PluginsDir,
+        subdir: Option<&str>,
+        target: &Path,
+    ) -> Result<PathBuf, PluginError> {
         dirs.check(target)?;
         let parent = target.parent().expect("a clone directory has a parent");
         dirs.create(parent)?;
-        std::fs::rename(work_dir(&self), target).map_err(acquire_failed)?;
+        let from = match subdir {
+            Some(subdir) => work_dir(&self).join(subdir),
+            None => work_dir(&self),
+        };
+        std::fs::rename(from, target).map_err(acquire_failed)?;
         Ok(target.to_owned())
     }
 }
@@ -406,6 +439,228 @@ pub async fn clone(
     Ok(commit)
 }
 
+/// A commit id: 7 to 40 hexadecimal digits.
+pub fn check_sha(sha: &str) -> Result<(), PluginError> {
+    if (7..=40).contains(&sha.len()) && sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Ok(())
+    } else {
+        Err(PluginError::new(
+            "invalid_source",
+            format!("{sha:?} is not a commit id"),
+        ))
+    }
+}
+
+/// A directory inside a repository or a marketplace, written relative:
+/// `./` and a trailing `/` are dropped, and a part that is empty, `.`,
+/// `..` or starts with `-` is refused. `None` for the root itself.
+pub fn check_subdir(path: &str) -> Result<Option<String>, PluginError> {
+    let refused = || {
+        PluginError::new(
+            "invalid_source",
+            format!("{path:?} is not a directory inside the repository"),
+        )
+    };
+    let trimmed = path.trim_end_matches('/');
+    let trimmed = trimmed.strip_prefix("./").unwrap_or(trimmed);
+    if trimmed.is_empty() || trimmed == "." {
+        return Ok(None);
+    }
+    if trimmed.starts_with('/')
+        || trimmed.contains('\\')
+        || trimmed.chars().any(char::is_control)
+        || trimmed
+            .split('/')
+            .any(|part| part.is_empty() || part == "." || part == ".." || part.starts_with('-'))
+    {
+        return Err(refused());
+    }
+    Ok(Some(trimmed.to_owned()))
+}
+
+/// Clones `url` at `reference` into `staging`'s work tree without checking
+/// anything out: no submodules, depth 1, and no blobs of files not checked
+/// out. Creates the staging hooks directory and returns the work tree.
+async fn clone_no_checkout(
+    url: &str,
+    reference: Option<&str>,
+    staging: &Staging,
+) -> Result<PathBuf, PluginError> {
+    let hooks = staging.path().join("hooks");
+    let work = work_dir(staging);
+    std::fs::create_dir(&hooks).map_err(acquire_failed)?;
+    let mut command = git(&hooks);
+    command.args([
+        "clone",
+        "--no-recurse-submodules",
+        "--quiet",
+        "--no-checkout",
+        "--filter=blob:none",
+        "--depth",
+        "1",
+    ]);
+    if let Some(reference) = reference {
+        command.arg("--branch").arg(reference);
+    }
+    command.arg("--").arg(url).arg(&work);
+    run(command).await?;
+    Ok(work)
+}
+
+/// Writes `patterns`, one per line, to the sparse-checkout file of the
+/// clone at `work`.
+fn write_sparse(work: &Path, patterns: &[String]) -> Result<(), PluginError> {
+    let info = work.join(".git").join("info");
+    std::fs::create_dir_all(&info).map_err(acquire_failed)?;
+    let mut text = String::new();
+    for pattern in patterns {
+        text.push_str(pattern);
+        text.push('\n');
+    }
+    std::fs::write(info.join("sparse-checkout"), text).map_err(acquire_failed)
+}
+
+/// Writes `patterns` as the clone's sparse-checkout patterns and turns
+/// sparse checkout on, without cone mode.
+async fn set_sparse(hooks: &Path, work: &Path, patterns: &[String]) -> Result<(), PluginError> {
+    write_sparse(work, patterns)?;
+    for (key, value) in [
+        ("core.sparseCheckout", "true"),
+        ("core.sparseCheckoutCone", "false"),
+    ] {
+        let mut command = git(hooks);
+        command.current_dir(work).args(["config", key, value]);
+        run(command).await?;
+    }
+    Ok(())
+}
+
+/// Fetches `url` into `staging` and checks out `sha`, else the tip of
+/// `reference`, else of the default branch, and returns the commit. Only
+/// that commit is fetched, and only the files of `subdir` are checked out
+/// when it is given (§3.8). The checkout, or `subdir` of it, is checked as
+/// [`clone`] checks a clone.
+pub async fn fetch(
+    url: &str,
+    reference: Option<&str>,
+    sha: Option<&str>,
+    subdir: Option<&str>,
+    staging: &Staging,
+) -> Result<String, PluginError> {
+    check_git_url(url)?;
+    if let Some(reference) = reference {
+        check_ref(reference)?;
+    }
+    if let Some(sha) = sha {
+        check_sha(sha)?;
+    }
+    if let Some(subdir) = subdir {
+        check_subdir(subdir)?;
+    }
+    let hooks = staging.path().join("hooks");
+    let work = clone_no_checkout(url, reference, staging).await?;
+    let in_work = |args: &[&str]| {
+        let mut command = git(&hooks);
+        command.current_dir(&work).args(args);
+        command
+    };
+    // The pinned commit is usually the tip just fetched. Otherwise it is
+    // fetched by its id, which needs the whole id; failing that, the history
+    // is, without its files. Asking Git whether it has the commit would
+    // fetch it lazily from a partial clone, so the tip is compared instead.
+    if let Some(sha) = sha {
+        let tip = run(in_work(&["rev-parse", "HEAD"])).await?;
+        if !tip.starts_with(&sha.to_ascii_lowercase()) {
+            let pinned = in_work(&[
+                "fetch",
+                "--quiet",
+                "--no-tags",
+                "--depth",
+                "1",
+                "origin",
+                sha,
+            ]);
+            if run(pinned).await.is_err() {
+                run(in_work(&[
+                    "fetch",
+                    "--quiet",
+                    "--no-tags",
+                    "--unshallow",
+                    "origin",
+                ]))
+                .await?;
+            }
+        }
+    }
+    if let Some(subdir) = subdir {
+        set_sparse(&hooks, &work, &[format!("/{subdir}/")]).await?;
+    }
+    let target = sha.unwrap_or("HEAD");
+    run(in_work(&["checkout", "--quiet", "--detach", target])).await?;
+    let commit = run(in_work(&["rev-parse", "HEAD"])).await?;
+    let root = match subdir {
+        Some(subdir) => {
+            let root = work.join(subdir);
+            if !std::fs::symlink_metadata(&root).is_ok_and(|meta| meta.is_dir()) {
+                return Err(PluginError::new(
+                    "invalid_source",
+                    format!("{subdir} is not a directory of the repository"),
+                ));
+            }
+            root
+        }
+        None => work,
+    };
+    let root = std::fs::canonicalize(&root).map_err(acquire_failed)?;
+    check_links(&root, &root)?;
+    Ok(commit)
+}
+
+/// Fetches `url` into `staging` at the tip of `reference`, else of the
+/// default branch, checking out only the files that match `patterns`, and
+/// returns the commit (§3.8). Only that commit and those files are fetched.
+/// The checkout is checked as [`clone`] checks a clone.
+pub async fn fetch_sparse(
+    url: &str,
+    reference: Option<&str>,
+    patterns: &[String],
+    staging: &Staging,
+) -> Result<String, PluginError> {
+    check_git_url(url)?;
+    if let Some(reference) = reference {
+        check_ref(reference)?;
+    }
+    let hooks = staging.path().join("hooks");
+    let work = clone_no_checkout(url, reference, staging).await?;
+    let in_work = |args: &[&str]| {
+        let mut command = git(&hooks);
+        command.current_dir(&work).args(args);
+        command
+    };
+    set_sparse(&hooks, &work, patterns).await?;
+    run(in_work(&["checkout", "--quiet", "--detach", "HEAD"])).await?;
+    let commit = run(in_work(&["rev-parse", "HEAD"])).await?;
+    let root = std::fs::canonicalize(&work).map_err(acquire_failed)?;
+    check_links(&root, &root)?;
+    Ok(commit)
+}
+
+/// Rewrites the sparse-checkout patterns of the clone in `staging` with
+/// `patterns` and reapplies them: Git fetches the newly needed files in one
+/// batch. The work tree is checked as [`clone`] checks a clone.
+pub async fn widen_sparse(patterns: &[String], staging: &Staging) -> Result<(), PluginError> {
+    let hooks = staging.path().join("hooks");
+    let work = work_dir(staging);
+    write_sparse(&work, patterns)?;
+    let mut command = git(&hooks);
+    command
+        .current_dir(&work)
+        .args(["sparse-checkout", "reapply"]);
+    run(command).await?;
+    let root = std::fs::canonicalize(&work).map_err(acquire_failed)?;
+    check_links(&root, &root)
+}
+
 /// The checked-out tree of a clone in `staging`.
 pub fn work_dir(staging: &Staging) -> PathBuf {
     staging.path().join("work")
@@ -438,6 +693,16 @@ pub fn check_links(root: &Path, dir: &Path) -> Result<(), PluginError> {
 
 /// Reads a cloned plugin's manifest from its work tree.
 pub fn manifest_of(staging: &Staging) -> Result<Manifest, PluginError> {
-    let work = std::fs::canonicalize(work_dir(staging)).map_err(acquire_failed)?;
-    Manifest::read(&work)
+    manifest_at(staging, None)
+}
+
+/// Reads the manifest of the plugin at `subdir` of a clone's work tree, or
+/// at its root.
+pub fn manifest_at(staging: &Staging, subdir: Option<&str>) -> Result<Manifest, PluginError> {
+    let root = match subdir {
+        Some(subdir) => work_dir(staging).join(subdir),
+        None => work_dir(staging),
+    };
+    let root = std::fs::canonicalize(root).map_err(acquire_failed)?;
+    Manifest::read(&root)
 }

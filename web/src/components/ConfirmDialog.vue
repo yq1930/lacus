@@ -10,14 +10,16 @@ const dialog = ref<HTMLDialogElement>()
 const message = ref("")
 const detail = ref("")
 const label = ref("")
+const variant = ref<"danger" | "primary">("danger")
 let settle: ((value: boolean) => void) | undefined
 
-/** Asks `text`; `detail` adds a line on what follows, `confirmLabel` names the action. */
-function open(text: string, options: { confirmLabel?: string; detail?: string } = {}): Promise<boolean> {
+/** Asks `text`; `detail` adds a line on what follows, `confirmLabel` names the action and `variant` its button tone. */
+function open(text: string, options: { confirmLabel?: string; detail?: string; variant?: "danger" | "primary" } = {}): Promise<boolean> {
   settle?.(false)
   message.value = text
   detail.value = options.detail ?? ""
   label.value = options.confirmLabel ?? t("confirm")
+  variant.value = options.variant ?? "danger"
   return new Promise((resolve) => {
     settle = resolve
     dialog.value?.showModal()
@@ -44,7 +46,7 @@ defineExpose({ open })
     </header>
     <footer class="ui-dialog-footer">
       <button class="ui-button" data-variant="secondary" type="button" autofocus @click="finish(false)">{{ t("cancel") }}</button>
-      <button class="ui-button" data-variant="danger" type="button" @click="finish(true)">{{ label }}</button>
+      <button class="ui-button" :data-variant="variant" type="button" @click="finish(true)">{{ label }}</button>
     </footer>
   </dialog>
 </template>

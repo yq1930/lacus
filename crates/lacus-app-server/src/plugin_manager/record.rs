@@ -12,6 +12,8 @@ use std::{
 
 /// The manifest file at a plugin directory's root.
 pub const MANIFEST: &str = "lacus-plugin.json";
+/// A Claude Code plugin's manifest (§2.6), read when [`MANIFEST`] is absent.
+pub const CLAUDE_MANIFEST: &str = ".claude-plugin/plugin.json";
 const RECORD_VERSION: u32 = 1;
 
 /// `<home>/plugins.json` (§2.2): configuration only.
@@ -33,6 +35,17 @@ pub struct Installed {
     pub source: Source,
     pub dir: PathBuf,
     pub kinds: Vec<Kind>,
+    /// The marketplace entry it was installed from (§3.8).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<Origin>,
+}
+
+/// A marketplace and the name of the plugin in it.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Origin {
+    pub market: String,
+    pub plugin: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -46,6 +59,10 @@ pub enum Source {
         #[serde(rename = "ref", default, skip_serializing_if = "Option::is_none")]
         reference: Option<String>,
         commit: String,
+        /// The repository directory the plugin is, when it is not the
+        /// root; only that directory is kept (§3.8).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subdir: Option<String>,
     },
 }
 
@@ -96,21 +113,7 @@ impl Record {
     /// Writes atomically: a temporary file in the same directory, synced
     /// through its own writable handle, renamed over `path` (§2.2).
     pub fn write(&self, path: &Path) -> std::io::Result<()> {
-        let directory = path.parent().expect("plugins.json has a directory");
-        let temporary = directory.join(format!(".plugins.json.{}", uuid::Uuid::new_v4()));
-        let result = (|| {
-            let mut file = std::fs::File::create(&temporary)?;
-            let mut text = serde_json::to_vec_pretty(self).expect("record serializes");
-            text.push(b'\n');
-            file.write_all(&text)?;
-            file.sync_all()?;
-            drop(file);
-            std::fs::rename(&temporary, path)
-        })();
-        if result.is_err() {
-            let _ = std::fs::remove_file(&temporary);
-        }
-        result
+        write_atomic(path, self)
     }
 
     pub fn installed(&self, id: &str) -> Option<&Installed> {
@@ -118,7 +121,31 @@ impl Record {
     }
 }
 
-fn unreadable(path: &Path, error: impl std::fmt::Display) -> PluginError {
+/// Writes `value` as pretty JSON to a temporary file in `path`'s directory,
+/// synced through its own writable handle, then renames it over `path`.
+pub(super) fn write_atomic(path: &Path, value: &impl Serialize) -> std::io::Result<()> {
+    let directory = path.parent().expect("a configuration file has a directory");
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let temporary = directory.join(format!(".{file_name}.{}", uuid::Uuid::new_v4()));
+    let result = (|| {
+        let mut file = std::fs::File::create(&temporary)?;
+        let mut text = serde_json::to_vec_pretty(value).expect("configuration serializes");
+        text.push(b'\n');
+        file.write_all(&text)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&temporary, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    result
+}
+
+pub(super) fn unreadable(path: &Path, error: impl std::fmt::Display) -> PluginError {
     PluginError::new("record_unreadable", format!("{}: {error}", path.display()))
 }
 
@@ -168,8 +195,32 @@ pub struct Manifest {
     pub name: String,
     pub code: Option<Code>,
     pub skills: Option<PathBuf>,
-    pub mcp: Option<PathBuf>,
-    pub hooks: Option<PathBuf>,
+    pub mcp: Option<Content>,
+    pub hooks: Option<Content>,
+    /// Read from [`CLAUDE_MANIFEST`]: its MCP and hook documents are in
+    /// Claude Code's shape (§2.6).
+    pub claude: bool,
+}
+
+/// A JSON content document a manifest names: a file inside the plugin, or
+/// a document a Claude Code manifest writes in place (§2.6).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Content {
+    File(PathBuf),
+    Inline(Value),
+}
+
+impl Content {
+    /// The document; the error names the file.
+    pub fn read(&self) -> Result<Value, String> {
+        match self {
+            Self::Inline(value) => Ok(value.clone()),
+            Self::File(path) => std::fs::read(path)
+                .map_err(|error| error.to_string())
+                .and_then(|bytes| serde_json::from_slice(&bytes).map_err(|error| error.to_string()))
+                .map_err(|error| format!("{}: {error}", path.display())),
+        }
+    }
 }
 
 /// The rutis row fields of a plugin's code, with `entry` resolved.
@@ -214,8 +265,16 @@ fn invalid(field: &str, reason: impl std::fmt::Display) -> PluginError {
 }
 
 impl Manifest {
-    /// Reads `<dir>/lacus-plugin.json`. `dir` is canonical.
+    /// Reads `<dir>/lacus-plugin.json`, or, when there is none, a Claude
+    /// Code plugin's `.claude-plugin/plugin.json` (§2.6). `dir` is
+    /// canonical.
     pub fn read(dir: &Path) -> Result<Self, PluginError> {
+        if std::fs::symlink_metadata(dir.join(MANIFEST))
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+            && std::fs::symlink_metadata(dir.join(CLAUDE_MANIFEST)).is_ok()
+        {
+            return Self::read_claude(dir);
+        }
         let path = inside(dir, MANIFEST, MANIFEST)?;
         let bytes = std::fs::read(&path).map_err(|error| invalid(MANIFEST, error))?;
         let file: ManifestFile =
@@ -254,8 +313,47 @@ impl Manifest {
             name: file.name,
             code,
             skills: path(file.skills, "skills")?,
-            mcp: path(file.mcp, "mcp")?,
-            hooks: path(file.hooks, "hooks")?,
+            mcp: path(file.mcp, "mcp")?.map(Content::File),
+            hooks: path(file.hooks, "hooks")?.map(Content::File),
+            claude: false,
+        })
+    }
+
+    /// A Claude Code plugin (§2.6): its manifest names it, and its content
+    /// is where the manifest points or else at the conventional places,
+    /// `skills/`, `.mcp.json` and `hooks/hooks.json`. Commands, agents and
+    /// language servers are not content kinds Lacus registers.
+    fn read_claude(dir: &Path) -> Result<Self, PluginError> {
+        let path = inside(dir, CLAUDE_MANIFEST, CLAUDE_MANIFEST)?;
+        let bytes = std::fs::read(&path).map_err(|error| invalid(CLAUDE_MANIFEST, error))?;
+        let file: ClaudeManifestFile =
+            serde_json::from_slice(&bytes).map_err(|error| invalid(CLAUDE_MANIFEST, error))?;
+        if file.name.is_empty() || file.name.chars().any(char::is_control) {
+            return Err(invalid("name", "must be a non-empty name"));
+        }
+        let skills = match first_path(file.skills.as_ref(), "skills")? {
+            Some(relative) => Some(inside(dir, relative, "skills")?),
+            None => conventional(dir, "skills", true),
+        };
+        let content = |value: Option<&Value>, field: &str, default: &str| {
+            Ok::<_, PluginError>(match value {
+                Some(Value::Object(_)) => Some(Content::Inline(value.cloned().unwrap())),
+                Some(Value::Array(items)) if items.first().is_some_and(Value::is_object) => {
+                    Some(Content::Inline(items[0].clone()))
+                }
+                value => match first_path(value, field)? {
+                    Some(relative) => Some(Content::File(inside(dir, relative, field)?)),
+                    None => conventional(dir, default, false).map(Content::File),
+                },
+            })
+        };
+        Ok(Self {
+            name: file.name,
+            code: None,
+            skills,
+            mcp: content(file.mcp_servers.as_ref(), "mcpServers", ".mcp.json")?,
+            hooks: content(file.hooks.as_ref(), "hooks", "hooks/hooks.json")?,
+            claude: true,
         })
     }
 
@@ -270,6 +368,48 @@ impl Manifest {
         .filter_map(|(present, kind)| present.then_some(kind))
         .collect()
     }
+}
+
+/// The fields of a Claude Code manifest Lacus reads; the others (version,
+/// author, commands, agents, `lspServers` and so on) are left alone.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ClaudeManifestFile {
+    name: String,
+    #[serde(default)]
+    skills: Option<Value>,
+    #[serde(default)]
+    mcp_servers: Option<Value>,
+    #[serde(default)]
+    hooks: Option<Value>,
+}
+
+/// A manifest member naming one path, or a list of them whose first one is
+/// taken; anything else is `invalid_manifest`.
+fn first_path<'a>(value: Option<&'a Value>, field: &str) -> Result<Option<&'a str>, PluginError> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(path)) => Ok(Some(path)),
+        Some(Value::Array(items)) => match items.first() {
+            None => Ok(None),
+            Some(Value::String(path)) => Ok(Some(path)),
+            Some(_) => Err(invalid(field, "must name paths")),
+        },
+        Some(_) => Err(invalid(field, "must be a path")),
+    }
+}
+
+/// A conventional content place of a Claude Code plugin, when it is there
+/// and stays inside `dir`.
+fn conventional(dir: &Path, relative: &str, directory: bool) -> Option<PathBuf> {
+    let found = inside(dir, relative, relative).ok()?;
+    let meta = std::fs::metadata(&found).ok()?;
+    (if directory {
+        meta.is_dir()
+    } else {
+        meta.is_file()
+    })
+    .then_some(found)
 }
 
 /// `relative` resolved inside the canonical `dir` after following symbolic

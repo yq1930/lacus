@@ -15,6 +15,7 @@ const connection = useConnectionStore()
 
 const installed = computed(() => props.plugin.candidates.filter((candidate) => !shippedCandidate(candidate.id)))
 const current = computed(() => props.plugin.candidates.find((candidate) => candidate.id === props.plugin.use) ?? props.plugin.candidates[0])
+const origin = computed(() => current.value?.origin)
 /** A plugin is in use once an implementation is chosen; one without code reports no status of its own. */
 const inUse = computed(() => props.plugin.use !== undefined)
 const state = computed(() => {
@@ -45,7 +46,7 @@ const kinds = computed(() => current.value?.kinds.map((kind) => {
     <span class="settings-status" :data-tone="state.tone" aria-hidden="true" />
     <div class="settings-item-main">
       <h4 :id="`plugin-${plugin.name}`" class="settings-item-title">{{ plugin.name }}<span v-if="plugin.locked" class="ui-badge" data-size="sm">{{ s('Locked', '已锁定') }}</span></h4>
-      <p class="settings-item-meta">{{ state.label }}<template v-if="kinds"> · {{ kinds }}</template><template v-if="current && !shippedCandidate(current.id) && current.id !== plugin.name"> · {{ current.id }}</template></p>
+      <p class="settings-item-meta">{{ state.label }}<template v-if="kinds"> · {{ kinds }}</template><template v-if="current && !shippedCandidate(current.id) && current.id !== plugin.name"> · {{ current.id }}</template><template v-if="origin"> · {{ s(`From ${origin.market}`, `来自 ${origin.market}`) }}</template></p>
       <p v-if="plugin.error" class="ui-field-hint" data-tone="danger">{{ plugin.error }}</p>
       <p v-for="refusal in plugin.refused" :key="refusal.kind" class="ui-field-hint" data-tone="danger">{{ refusal.kind }}: {{ refusal.error }}</p>
     </div>
