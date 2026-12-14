@@ -254,6 +254,7 @@ pub const WEB_MANAGEMENT_METHODS: &[&str] = &[
     "collaboration.model_policy",
     "collaboration.set_model_policy",
     "agents.plugins",
+    "agents.files",
     "modality.capabilities",
     "modality.configure",
     "computer.status",

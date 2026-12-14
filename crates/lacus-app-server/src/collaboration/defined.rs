@@ -3,8 +3,15 @@
 //! optionally, its tools and model, by name. A leader addresses one by the
 //! agentId `custom:<name>`, and the `lacus/agents` state source names them to
 //! a leader when its branch opens. Agents from plugins (`agents-plugins`, see
-//! `crate::plugin_agents`) come after them, named `<plugin>:<name>`.
-use crate::settings::{SettingsScope, SettingsService, SourceDeclaration};
+//! `crate::plugin_agents`) are named `<plugin>:<name>`. Agent files in the
+//! user's `~/.claude/agents` and the leader's project `.claude/agents` (see
+//! `crate::plugin_agents::read_agent_dir`) have names without a prefix.
+//! Profiles come in the order project files, defined agents, user files,
+//! plugin agents; when two share a name, the first keeps it.
+use crate::{
+    plugin_agents::{AGENT_FILES_DIR, PluginAgent, read_agent_dir},
+    settings::{SettingsScope, SettingsService, SourceDeclaration},
+};
 use lacus_agent_capabilities::{
     context_block,
     host::{HostError, HostFuture, LoadPrompt},
@@ -14,7 +21,11 @@ use lacus_agent_types::{AgentProfile, ModelId, PromptDelivery, PromptEntry};
 use serde::Deserialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
+    sync::Arc,
+};
 use tokio_util::sync::CancellationToken;
 
 const SOURCE: &str = "agents";
@@ -90,10 +101,13 @@ pub(super) fn declaration() -> SourceDeclaration {
     }
 }
 
-/// The defined agents as profiles, in name order, then the agents plugins
-/// registered, from the sources as they stand.
+/// The agents available as profiles: the project's agent files, the agents
+/// the operator defined in settings (in name order), the user's agent files,
+/// then the agents plugins registered, from the sources as they stand. A name
+/// an earlier profile took is left out.
 pub(super) async fn profiles(
     settings: &SettingsService,
+    files: &AgentFiles,
     cancel: &CancellationToken,
 ) -> Result<Vec<AgentProfile>, String> {
     let snapshot = settings
@@ -102,7 +116,7 @@ pub(super) async fn profiles(
         .map_err(|error| error.to_string())?;
     let document: Document =
         serde_json::from_value(snapshot.document).map_err(|error| error.to_string())?;
-    let mut profiles: Vec<AgentProfile> = document
+    let defined: Vec<AgentProfile> = document
         .agents
         .into_iter()
         .map(|(name, definition)| AgentProfile {
@@ -113,8 +127,65 @@ pub(super) async fn profiles(
             model: definition.model,
         })
         .collect();
-    profiles.extend(crate::plugin_agents::profiles(settings, cancel).await);
+    let user = files.home.as_ref().map(|home| home.join(AGENT_FILES_DIR));
+    let project = files.cwd.as_ref().map(|cwd| cwd.join(AGENT_FILES_DIR));
+    let read = tokio::task::spawn_blocking(move || {
+        let same = user
+            .as_ref()
+            .zip(project.as_ref())
+            .is_some_and(|(user, project)| {
+                matches!(
+                    (std::fs::canonicalize(user), std::fs::canonicalize(project)),
+                    (Ok(user), Ok(project)) if user == project
+                )
+            });
+        let project = if same { None } else { project };
+        let read_dir = |dir: Option<PathBuf>| {
+            let Some(dir) = dir.filter(|dir| dir.is_dir()) else {
+                return Vec::new();
+            };
+            let (agents, issues) = read_agent_dir(&dir);
+            for issue in &issues {
+                tracing::debug!(%issue, "agent file not used");
+            }
+            agents
+        };
+        (read_dir(project), read_dir(user))
+    })
+    .await;
+    let (project_files, user_files) = match read {
+        Ok(result) => result,
+        Err(error) => {
+            tracing::warn!(%error, "agent files could not be read");
+            (Vec::new(), Vec::new())
+        }
+    };
+    let plugin_profiles = crate::plugin_agents::profiles(settings, cancel).await;
+    let mut seen = BTreeSet::new();
+    let profiles = project_files
+        .into_iter()
+        .map(file_profile)
+        .chain(defined)
+        .chain(user_files.into_iter().map(file_profile))
+        .chain(plugin_profiles)
+        .filter_map(|profile| {
+            if !seen.insert(profile.name.clone()) {
+                return None;
+            }
+            Some(profile)
+        })
+        .collect();
     Ok(profiles)
+}
+
+fn file_profile(agent: PluginAgent) -> AgentProfile {
+    AgentProfile {
+        name: agent.name,
+        description: agent.description,
+        system_prompt: agent.instructions,
+        tools: agent.tools,
+        model: None,
+    }
 }
 
 pub(super) fn id(name: &str) -> String {
@@ -131,7 +202,7 @@ pub(super) fn name(agent_id: &str) -> Option<&str> {
 /// are escaped.
 fn listing(profiles: &[AgentProfile]) -> String {
     let mut text = String::from(
-        "These agents suit particular kinds of work: the operator defined them or installed them with plugins. When a piece of work fits one's description, request that agent by its agentId instead of the default Agent; its instructions, tools and model come from its definition, so your prompt still gives it the task.",
+        "These agents suit particular kinds of work: the operator defined them, wrote them as agent files or installed them with plugins. When a piece of work fits one's description, request that agent by its agentId instead of the default Agent; its instructions, tools and model come from its definition, so your prompt still gives it the task.",
     );
     for profile in profiles {
         let words = profile.description.split_whitespace().collect::<Vec<_>>();
@@ -150,9 +221,22 @@ fn listing(profiles: &[AgentProfile]) -> String {
     text
 }
 
-/// Loads the `lacus/agents` state entry: no entry while none is defined or
-/// the source cannot be read.
-pub(super) struct Listing(pub(super) Arc<SettingsService>);
+/// Where agent files are read besides the operator's source (§9): the user's
+/// `~/.claude/agents` and the leader's project `.claude/agents`.
+#[derive(Clone, Debug, Default)]
+pub(super) struct AgentFiles {
+    /// The user's home directory, as the host platform reports it.
+    pub(super) home: Option<PathBuf>,
+    /// The leader Session's directory.
+    pub(super) cwd: Option<PathBuf>,
+}
+
+/// Loads the `lacus/agents` state entry: no entry while no agent is available
+/// or the source cannot be read.
+pub(super) struct Listing {
+    pub(super) settings: Arc<SettingsService>,
+    pub(super) files: AgentFiles,
+}
 
 impl LoadPrompt for Listing {
     fn load(
@@ -164,7 +248,7 @@ impl LoadPrompt for Listing {
             if cancel.is_cancelled() {
                 return Err(HostError::Cancelled("prompt source load cancelled".into()));
             }
-            let profiles = match profiles(&self.0, &cancel).await {
+            let profiles = match profiles(&self.settings, &self.files, &cancel).await {
                 Ok(profiles) if !profiles.is_empty() => profiles,
                 _ => return Ok(None),
             };

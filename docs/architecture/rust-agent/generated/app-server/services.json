@@ -1503,6 +1503,11 @@
         "generation": 1,
         "injects": [
           {
+            "service": "lacus_agent_capabilities::host_platform::HostPlatform",
+            "scope": null,
+            "status": "Ready"
+          },
+          {
             "service": "lacus_app_server::methods::ManagementMethods",
             "scope": null,
             "status": "Ready"
@@ -1514,6 +1519,12 @@
           }
         ],
         "resolved": [
+          {
+            "service": "lacus_agent_capabilities::host_platform::HostPlatform",
+            "scope": null,
+            "provider": 29,
+            "generation": 1
+          },
           {
             "service": "lacus_app_server::methods::ManagementMethods",
             "scope": null,
@@ -1528,6 +1539,12 @@
           }
         ],
         "reads": [
+          {
+            "service": "lacus_agent_capabilities::host_platform::HostPlatform",
+            "provider": 29,
+            "declared": true,
+            "external": true
+          },
           {
             "service": "lacus_app_server::methods::ManagementMethods",
             "provider": 8,

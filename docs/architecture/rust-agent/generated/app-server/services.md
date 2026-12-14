@@ -148,6 +148,7 @@ flowchart LR
   p16 -->|"lacus_app_server::settings::SettingsService"| p46
   p8 -->|"lacus_app_server::methods::ManagementMethods"| p45
   p16 -->|"lacus_app_server::settings::SettingsService"| p45
+  p29 -->|"lacus_agent_capabilities::host_platform::HostPlatform"| p44
   p8 -->|"lacus_app_server::methods::ManagementMethods"| p44
   p16 -->|"lacus_app_server::settings::SettingsService"| p44
   p8 -->|"lacus_app_server::methods::ManagementMethods"| p43

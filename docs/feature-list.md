@@ -147,6 +147,7 @@ The CLI owns terminal and command interactions; the App Server owns host configu
 - Plugin installation: install from a marketplace, local path or Git URL.
 - Plugin commands and Skills: a Claude Code plugin's commands (`commands/` or its manifest's `commands`) and Skills load as Skills named `<plugin>:<name>`, invoked as `/<plugin>:<name>` or by the last part when it is unique; `${CLAUDE_PLUGIN_ROOT}` names the plugin's directory.
 - Plugin subagents: a Claude Code plugin's agents (`agents/` or its manifest's `agents`) join the custom subagents as `<plugin>:<name>`, with their tools mapped to Lacus tools; Settings › Subagents lists them read-only.
+- Claude Code agent files: the agents in `~/.claude/agents` and a project's `.claude/agents` join the custom subagents under their own names, a project's taking precedence; Settings › Subagents lists the user's read-only.
 - `/skills`: view, invoke, install, remove, enable and disable Skills.
 - `/reload-skills`: reload Skills.
 - Skill sources: user directories, project directories, plugins and configured Skill directories.

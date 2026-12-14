@@ -3,7 +3,8 @@
 //! which reads them and stores them in the `agents-plugins` Settings source;
 //! Collaboration offers them as `custom:<plugin>:<name>` agents after the
 //! operator's own defined agents, and the `agents.plugins` method lists them
-//! to the Web.
+//! to the Web. PluginAgents also lists the user's `~/.claude/agents` agents
+//! to the Web through `agents.files`.
 use crate::{
     methods::ManagementMethods,
     protocol::Empty,
@@ -12,6 +13,7 @@ use crate::{
 use lacus_agent_capabilities::{
     claude_tools::{self, STANDARD_MEMBER_TOOLS},
     frontmatter::{self, Yaml},
+    host_platform::HostPlatform,
     methods::{Interruption, MethodDecl, RpcError, params, reply},
 };
 use lacus_agent_runtime::Names;
@@ -48,11 +50,14 @@ pub struct PluginAgentSources {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PluginAgent {
-    /// `<namespace>:<name>`, with the names of the folders it is in between.
+    /// `<namespace>:<name>`, with the names of the folders it is in between;
+    /// for an agent file without a namespace, `<folders…>:<name>` or just the
+    /// name.
     pub name: String,
     pub description: String,
     /// The file's body, with `${CLAUDE_PLUGIN_ROOT}` and
-    /// `${LACUS_PLUGIN_ROOT}` replaced by the plugin directory.
+    /// `${LACUS_PLUGIN_ROOT}` replaced by the plugin directory for a plugin's
+    /// agents; left as written in an agent file read by [`read_agent_dir`].
     pub instructions: String,
     /// The Lacus tools it is limited to; absent for every tool.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -119,7 +124,9 @@ impl BusinessDocument for AgentsPluginsDocument {
 /// the files it could not use as `<path>: <reason>`.
 pub fn read_agents(sources: &PluginAgentSources) -> (Vec<PluginAgent>, Vec<String>) {
     let mut reader = Reader {
-        sources,
+        dir: &sources.dir,
+        namespace: Some(sources.namespace.as_str()),
+        root: Some(sources.dir.to_string_lossy().into_owned()),
         agents: Vec::new(),
         issues: Vec::new(),
         names: BTreeSet::new(),
@@ -135,8 +142,52 @@ pub fn read_agents(sources: &PluginAgentSources) -> (Vec<PluginAgent>, Vec<Strin
     (reader.agents, reader.issues)
 }
 
+/// Where Claude Code keeps agent files, under the user's home directory and
+/// under a project's directory.
+pub const AGENT_FILES_DIR: &str = ".claude/agents";
+
+/// The agent files of a Claude Code agents directory: `~/.claude/agents` or a
+/// project's `.claude/agents`. Read as [`read_agents`] reads a plugin's, with
+/// names that have no namespace (`<folders…>:<name>`, usually just the name)
+/// and `${CLAUDE_PLUGIN_ROOT}` left as written. A missing directory has no
+/// agents and no issue.
+pub fn read_agent_dir(dir: &Path) -> (Vec<PluginAgent>, Vec<String>) {
+    let canonical = match std::fs::canonicalize(dir) {
+        Ok(canonical) => canonical,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return (Vec::new(), Vec::new());
+        }
+        Err(error) => {
+            return (
+                Vec::new(),
+                vec![format!("{}: {}", dir.display(), error.kind())],
+            );
+        }
+    };
+    if !canonical.is_dir() {
+        return (
+            Vec::new(),
+            vec![format!("{}: not a directory", dir.display())],
+        );
+    }
+    let mut reader = Reader {
+        dir: &canonical,
+        namespace: None,
+        root: None,
+        agents: Vec::new(),
+        issues: Vec::new(),
+        names: BTreeSet::new(),
+        files: 0,
+        stopped: false,
+    };
+    reader.walk(&canonical, &mut Vec::new(), 0);
+    (reader.agents, reader.issues)
+}
+
 struct Reader<'a> {
-    sources: &'a PluginAgentSources,
+    dir: &'a Path,
+    namespace: Option<&'a str>,
+    root: Option<String>,
     agents: Vec<PluginAgent>,
     issues: Vec<String>,
     names: BTreeSet<String>,
@@ -159,8 +210,8 @@ impl Reader<'_> {
         }
     }
 
-    /// Canonicalizes `path`, checks that it stays inside the plugin directory
-    /// and returns its metadata.
+    /// Canonicalizes `path`, checks that it stays inside the reader's root
+    /// directory and returns its metadata.
     fn resolve(&mut self, path: &Path) -> Option<std::fs::Metadata> {
         let canonical = match std::fs::canonicalize(path) {
             Ok(canonical) => canonical,
@@ -169,9 +220,13 @@ impl Reader<'_> {
                 return None;
             }
         };
-        if !canonical.starts_with(&self.sources.dir) {
-            self.issues
-                .push(format!("{}: leaves the plugin directory", path.display()));
+        if !canonical.starts_with(self.dir) {
+            let reason = if self.namespace.is_some() {
+                "leaves the plugin directory"
+            } else {
+                "leaves the agents directory"
+            };
+            self.issue(path, reason);
             return None;
         }
         match std::fs::metadata(&canonical) {
@@ -235,10 +290,8 @@ impl Reader<'_> {
 
     fn read_file(&mut self, path: &Path, folders: &[String]) {
         if self.files >= MAX_FILES {
-            self.issues.push(format!(
-                "{}: agent scan limit reached",
-                self.sources.dir.display()
-            ));
+            self.issues
+                .push(format!("{}: agent scan limit reached", self.dir.display()));
             self.stopped = true;
             return;
         }
@@ -274,7 +327,9 @@ impl Reader<'_> {
         };
         let full_name = {
             let mut parts = Vec::with_capacity(folders.len() + 2);
-            parts.push(self.sources.namespace.as_str());
+            if let Some(namespace) = self.namespace {
+                parts.push(namespace);
+            }
             parts.extend(folders.iter().map(String::as_str));
             parts.push(name.as_str());
             parts.join(":")
@@ -296,10 +351,12 @@ impl Reader<'_> {
             .filter(|description| !description.is_empty())
             .unwrap_or_else(|| full_name.clone());
         let description = truncate_description(&description);
-        let root = self.sources.dir.to_string_lossy().into_owned();
-        let instructions = body
-            .replace("${CLAUDE_PLUGIN_ROOT}", &root)
-            .replace("${LACUS_PLUGIN_ROOT}", &root);
+        let instructions = match &self.root {
+            Some(root) => body
+                .replace("${CLAUDE_PLUGIN_ROOT}", root.as_str())
+                .replace("${LACUS_PLUGIN_ROOT}", root.as_str()),
+            None => body,
+        };
         if instructions.chars().count() > MAX_INSTRUCTIONS_CHARS {
             self.issue(path, "instructions too long");
             return;
@@ -560,6 +617,14 @@ struct PluginsView {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
+struct FilesView {
+    dir: PathBuf,
+    agents: Vec<AgentView>,
+    issues: Vec<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct PluginView {
     plugin: String,
     agents: Vec<AgentView>,
@@ -575,16 +640,18 @@ struct AgentView {
 }
 
 /// The process row that owns the `agents-plugins` source, provides
-/// [`PluginAgentsService`] to PluginManager and answers `agents.plugins` for
-/// the Web.
+/// [`PluginAgentsService`] to PluginManager and answers `agents.plugins` and
+/// `agents.files` for the Web.
 pub struct PluginAgentsPlugin {
     settings: Key<SettingsService>,
+    platform: Key<HostPlatform>,
     methods: Key<ManagementMethods>,
 }
 impl PluginAgentsPlugin {
     pub fn new(names: &Names<'_>) -> rutis::Result<Self> {
         Ok(Self {
             settings: names.key()?,
+            platform: names.key()?,
             methods: names.key()?,
         })
     }
@@ -594,11 +661,16 @@ impl DynPlugin for PluginAgentsPlugin {
         "PluginAgents"
     }
     fn injects(&self) -> Vec<TypeKey> {
-        vec![self.settings.erase(), self.methods.erase()]
+        vec![
+            self.settings.erase(),
+            self.platform.erase(),
+            self.methods.erase(),
+        ]
     }
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let settings = ctx.require_at(&self.settings)?;
+            let home = ctx.require_at(&self.platform)?.home.clone();
             let methods = ctx.require_at(&self.methods)?;
             settings.register::<AgentsPluginsDocument>(ctx)?;
             let service = Arc::new(PluginAgentsService {
@@ -609,13 +681,13 @@ impl DynPlugin for PluginAgentsPlugin {
             methods.register(
                 ctx,
                 "agents",
-                vec![MethodDecl::new(
-                    "agents.plugins",
-                    false,
-                    Interruption::Report,
-                )],
+                vec![
+                    MethodDecl::new("agents.plugins", false, Interruption::Report),
+                    MethodDecl::new("agents.files", false, Interruption::Report),
+                ],
                 Arc::new(move |method, value, stopping, _| {
                     let settings = settings.clone();
+                    let home = home.clone();
                     Box::pin(async move {
                         match method.as_str() {
                             "agents.plugins" => {
@@ -642,6 +714,33 @@ impl DynPlugin for PluginAgentsPlugin {
                                     })
                                     .collect();
                                 reply(PluginsView { plugins })
+                            }
+                            "agents.files" => {
+                                let _: Empty = params(value)?;
+                                let dir = home.join(AGENT_FILES_DIR);
+                                let (agents, issues) =
+                                    tokio::task::spawn_blocking(move || read_agent_dir(&dir))
+                                        .await
+                                        .map_err(|_| {
+                                            RpcError::app(
+                                                -32000,
+                                                "agents_failed",
+                                                "agent files could not be read".to_owned(),
+                                            )
+                                        })?;
+                                let agents = agents
+                                    .into_iter()
+                                    .map(|agent| AgentView {
+                                        name: agent.name,
+                                        description: agent.description,
+                                        tools: agent.tools,
+                                    })
+                                    .collect();
+                                reply(FilesView {
+                                    dir: home.join(AGENT_FILES_DIR),
+                                    agents,
+                                    issues,
+                                })
                             }
                             _ => unreachable!("registered plugin agents management method"),
                         }

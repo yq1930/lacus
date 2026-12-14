@@ -497,20 +497,27 @@ export function definedAgentsDocument(agents: readonly DefinedAgent[]): Record<s
 
 /** An agent a plugin brings: its name with the plugin's prefix, what it is for, and the Lacus tools it is limited to, when it is. */
 export type PluginAgent = { name: string; description: string; tools: string[] | undefined }
+function readAgentView(item: unknown): PluginAgent {
+  const agent = object(item)
+  return {
+    name: string(agent.name),
+    description: string(agent.description),
+    tools: agent.tools === undefined || agent.tools === null ? undefined : array(agent.tools, string),
+  }
+}
 /** `agents.plugins`: each plugin's agents, by plugin id. */
 export function readPluginAgents(value: unknown): PluginAgent[] {
   const source = object(value)
   return array(source.plugins, (item) => {
     const plugin = object(item)
-    return array(plugin.agents, (item): PluginAgent => {
-      const agent = object(item)
-      return {
-        name: string(agent.name),
-        description: string(agent.description),
-        tools: agent.tools === undefined || agent.tools === null ? undefined : array(agent.tools, string),
-      }
-    })
+    return array(plugin.agents, readAgentView)
   }).flat()
+}
+/** `agents.files`: the agent files in the user's `~/.claude/agents`, and the files it could not use. */
+export type AgentFiles = { dir: string; agents: PluginAgent[]; issues: string[] }
+export function readAgentFiles(value: unknown): AgentFiles {
+  const source = object(value)
+  return { dir: string(source.dir), agents: array(source.agents, readAgentView), issues: array(source.issues, string) }
 }
 
 /** The moments a hook runs at, in the order the Hooks page offers them. */

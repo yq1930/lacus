@@ -3,7 +3,7 @@ import { computed, onMounted, ref } from "vue"
 import { Plus, X } from "lucide-vue-next"
 import ConfirmDialog from "../../components/ConfirmDialog.vue"
 import { useSettingsText } from "../../i18n/settings-general"
-import { definedAgentsDocument, readDefinedAgentsSettings, readPluginAgents, type DefinedAgent, type DefinedAgentsSettings, type PluginAgent } from "../../rpc/general-settings"
+import { definedAgentsDocument, readAgentFiles, readDefinedAgentsSettings, readPluginAgents, type AgentFiles, type DefinedAgent, type DefinedAgentsSettings, type PluginAgent } from "../../rpc/general-settings"
 import type { ModelId } from "../../rpc/protocol"
 import { useConnectionStore } from "../../stores/connection"
 import { useModelsStore } from "../../stores/models"
@@ -24,9 +24,11 @@ const confirm = ref<InstanceType<typeof ConfirmDialog>>()
 const editor = ref<HTMLDialogElement>()
 const snapshot = ref<DefinedAgentsSettings>()
 const pluginAgents = ref<PluginAgent[]>([])
+const fileAgents = ref<AgentFiles>()
 const busy = ref(false)
 const error = ref("")
 const pluginError = ref("")
+const fileError = ref("")
 const draft = ref<Draft>()
 /** The name of the agent the draft edits; "" while it makes a new one. */
 const editing = ref("")
@@ -50,6 +52,9 @@ function readOnly(tools: readonly string[]): boolean {
 function toolsLabel(tools: readonly string[]): string {
   return readOnly(tools) ? s("Read-only tools", "只读工具") : tools.join(", ")
 }
+function agentToolsLabel(tools: readonly string[] | undefined): string {
+  return tools === undefined ? s("All tools", "全部工具") : tools.length === 0 ? s("None", "无") : toolsLabel(tools)
+}
 /** The tool names the user typed, once each, split at commas, spaces and Chinese list marks. */
 function named(text: string): string[] {
   return [...new Set(text.split(/[\s,，、]+/).filter(Boolean))]
@@ -67,13 +72,25 @@ async function loadPluginAgents(): Promise<void> {
   } catch (cause) { pluginError.value = messageFrom(cause) }
 }
 
+async function loadFileAgents(): Promise<void> {
+  if (!connection.supports("agents.files")) {
+    fileAgents.value = undefined
+    fileError.value = ""
+    return
+  }
+  try {
+    fileAgents.value = await connection.client.call("agents.files", {}, readAgentFiles)
+    fileError.value = ""
+  } catch (cause) { fileError.value = messageFrom(cause) }
+}
+
 async function load(): Promise<void> {
   if (busy.value) return
   busy.value = true
   error.value = ""
   try {
     if (!connection.supports("settings.view")) throw new Error(s("This server has no subagents.", "此服务器不支持子代理。"))
-    const [next] = await Promise.all([connection.client.call("settings.view", { source: "agents", scope: "user" }, readDefinedAgentsSettings), models.load(), loadPluginAgents()])
+    const [next] = await Promise.all([connection.client.call("settings.view", { source: "agents", scope: "user" }, readDefinedAgentsSettings), models.load(), loadPluginAgents(), loadFileAgents()])
     snapshot.value = next
     if (models.error) error.value = models.error
   } catch (cause) { error.value = messageFrom(cause) }
@@ -195,18 +212,43 @@ onMounted(() => void load())
         </section>
       </div>
     </template>
+    <template v-if="fileError || (fileAgents && (fileAgents.agents.length > 0 || fileAgents.issues.length > 0))">
+      <div class="settings-list-toolbar">
+        <h3>{{ s('From ~/.claude/agents', '来自 ~/.claude/agents') }}</h3>
+      </div>
+      <p class="settings-item-meta subagent-source-note">
+        {{ s('Agent files in your Claude Code folder, read as Claude Code reads them. To change one, edit its file; a subagent of yours with the same name is used instead. A project\'s .claude/agents adds subagents for the sessions in that folder.', '这些子代理来自 Claude Code 目录里的代理文件，按 Claude Code 的写法读取。要修改就直接改文件；和你自己的子代理同名时，用你自己的。项目里的 .claude/agents 会给该文件夹里的会话再加上子代理。') }}<template v-if="fileAgents && fileAgents.dir"> <code class="subagent-file-dir" :title="fileAgents.dir">{{ fileAgents.dir }}</code></template>
+      </p>
+      <p v-if="fileError" class="ui-banner" data-tone="danger" role="alert">{{ fileError }}</p>
+      <div v-if="fileAgents && fileAgents.issues.length > 0" class="ui-banner subagent-file-issues" data-tone="warning" role="status">
+        <p>{{ s('These files were not used:', '这些文件没有读进来：') }}</p>
+        <ul>
+          <li v-for="(issue, index) in fileAgents.issues" :key="index">{{ issue }}</li>
+        </ul>
+      </div>
+      <div class="settings-panel">
+        <section v-for="agent in fileAgents?.agents ?? []" :key="agent.name" class="settings-item">
+          <div class="settings-item-main">
+            <span class="settings-item-title">{{ agent.name }}</span>
+            <span class="settings-item-desc subagent-plugin-desc" :title="agent.description">{{ agent.description }}</span>
+            <span class="settings-item-meta">{{ s('Tools', '工具') }}: {{ agentToolsLabel(agent.tools) }}</span>
+            <span v-if="snapshot?.agents.some((own) => own.name === agent.name)" class="settings-item-meta">{{ s('Not used: one of your subagents has this name', '不生效：你的子代理里有同名的') }}</span>
+          </div>
+        </section>
+      </div>
+    </template>
     <template v-if="pluginAgents.length > 0 || pluginError">
       <div class="settings-list-toolbar">
         <h3>{{ s('From plugins', '来自插件') }}</h3>
       </div>
-      <p class="settings-item-meta">{{ s('Plugins you installed bring these subagents. They work like yours; to stop using them, turn the plugin off on the Plugins page.', '这些子代理来自你安装的插件，用法和你自己的一样。不想用时，到“插件”页关掉对应插件。') }}</p>
+      <p class="settings-item-meta subagent-source-note">{{ s('Plugins you installed bring these subagents. They work like yours; to stop using them, turn the plugin off on the Plugins page.', '这些子代理来自你安装的插件，用法和你自己的一样。不想用时，到“插件”页关掉对应插件。') }}</p>
       <p v-if="pluginError" class="ui-banner" data-tone="danger" role="alert">{{ pluginError }}</p>
       <div class="settings-panel">
         <section v-for="agent in pluginAgents" :key="agent.name" class="settings-item">
           <div class="settings-item-main">
             <span class="settings-item-title">{{ agent.name }}</span>
             <span class="settings-item-desc subagent-plugin-desc" :title="agent.description">{{ agent.description }}</span>
-            <span class="settings-item-meta">{{ s('Tools', '工具') }}: {{ agent.tools === undefined ? s('All tools', '全部工具') : agent.tools.length === 0 ? s('None', '无') : toolsLabel(agent.tools) }}</span>
+            <span class="settings-item-meta">{{ s('Tools', '工具') }}: {{ agentToolsLabel(agent.tools) }}</span>
           </div>
         </section>
       </div>
@@ -279,6 +321,12 @@ onMounted(() => void load())
 .subagent-open:focus-visible { border-radius: var(--control-md-radius); box-shadow: var(--focus-ring); outline: none; }
 .subagent-meta { display: flex; flex-wrap: wrap; column-gap: var(--space-3); }
 .subagent-plugin-desc { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+.subagent-file-dir { overflow-wrap: anywhere; }
+.subagent-source-note { margin: calc(-1 * var(--space-2)) 0 var(--space-3); white-space: normal; overflow-wrap: anywhere; }
+.subagent-source-note ~ .ui-banner { margin-bottom: var(--space-3); }
+.subagent-file-issues { flex-direction: column; align-items: stretch; gap: var(--space-1); }
+.subagent-file-issues ul { margin: 0; padding-left: var(--space-4); }
+.subagent-file-issues li { overflow-wrap: anywhere; }
 .subagent-instructions { min-height: 200px; font-family: var(--font-mono); font-size: var(--text-sm); resize: vertical; }
 .subagent-delete { margin-right: auto; }
 .subagent-form { margin-top: var(--space-4); }

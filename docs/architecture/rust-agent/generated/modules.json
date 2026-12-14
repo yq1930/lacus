@@ -2138,7 +2138,10 @@
       "file": "crates/lacus-app-server/src/collaboration/defined.rs",
       "unexpandedMacros": [
         "format",
-        "json"
+        "json",
+        "matches",
+        "tracing::debug",
+        "tracing::warn"
       ]
     },
     {
@@ -20860,6 +20863,14 @@
     },
     {
       "from": "lacus_app_server::collaboration",
+      "to": "lacus_agent_capabilities::host_platform",
+      "references": [
+        "path HostPlatform",
+        "use lacus_agent_capabilities::host_platform::HostPlatform"
+      ]
+    },
+    {
+      "from": "lacus_app_server::collaboration",
       "to": "lacus_agent_capabilities::input_queue",
       "references": [
         "path lacus_agent_capabilities::input_queue::InputQueue"
@@ -21208,6 +21219,7 @@
       "to": "lacus_app_server::collaboration::defined",
       "references": [
         "mod defined",
+        "path defined::AgentFiles",
         "path defined::Listing",
         "path defined::PROMPT_SOURCE",
         "path defined::declaration",
@@ -21485,7 +21497,13 @@
       "from": "lacus_app_server::collaboration::defined",
       "to": "lacus_app_server::plugin_agents",
       "references": [
-        "path crate::plugin_agents::profiles"
+        "path AGENT_FILES_DIR",
+        "path PluginAgent",
+        "path crate::plugin_agents::profiles",
+        "path read_agent_dir",
+        "use crate::plugin_agents::AGENT_FILES_DIR",
+        "use crate::plugin_agents::PluginAgent",
+        "use crate::plugin_agents::read_agent_dir"
       ]
     },
     {
@@ -26168,6 +26186,14 @@
         "path frontmatter::parse_frontmatter",
         "use lacus_agent_capabilities::frontmatter",
         "use lacus_agent_capabilities::frontmatter::Yaml"
+      ]
+    },
+    {
+      "from": "lacus_app_server::plugin_agents",
+      "to": "lacus_agent_capabilities::host_platform",
+      "references": [
+        "path HostPlatform",
+        "use lacus_agent_capabilities::host_platform::HostPlatform"
       ]
     },
     {

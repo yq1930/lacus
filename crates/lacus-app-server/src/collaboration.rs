@@ -23,6 +23,7 @@ use futures_util::{
 use lacus_agent_capabilities::{
     context_block,
     host::{HostError, HostFuture, SelectableModelsHost, ToolExecutionContext},
+    host_platform::HostPlatform,
     prompt_guide::{GuideEntries, GuideEntry, GuideScope},
     prompt_registry::PromptRegistry,
     prompt_state::PromptSnapshot,
@@ -853,6 +854,10 @@ pub struct CollaborationSession {
     /// The deployment's selectable models, when it reads them: the `models`
     /// action is offered exactly then.
     selectable: Option<Arc<SelectableModelsHost>>,
+    /// The user's home directory, whose `.claude/agents` holds agent files
+    /// (§9); absent when the host platform is not provided, and then no agent
+    /// files are read, the project's included.
+    home: Option<PathBuf>,
     state: Mutex<State>,
     interactive: bool,
     approval_tools: bool,
@@ -1170,7 +1175,8 @@ impl CollaborationSession {
         }
     }
 
-    /// The profile of the agent the operator defined under `name` (§9), or
+    /// The profile of the agent available under `name` (§9), whether defined
+    /// in settings, written as an agent file or installed with a plugin, or
     /// what a `request` or `inspect` for it answers instead.
     async fn defined(
         &self,
@@ -1186,11 +1192,13 @@ impl CollaborationSession {
         let Some(settings) = &self.collaboration.settings else {
             return Err(absent());
         };
-        let profiles = defined::profiles(settings, cancel).await.map_err(|error| {
-            Box::new(ToolResult::error(format!(
-                "The agents the operator defined are unavailable: {error}"
-            )))
-        })?;
+        let profiles = defined::profiles(settings, &self.agent_files(), cancel)
+            .await
+            .map_err(|error| {
+                Box::new(ToolResult::error(format!(
+                    "The agents the operator defined are unavailable: {error}"
+                )))
+            })?;
         profiles
             .into_iter()
             .find(|profile| profile.name == name)
@@ -1283,7 +1291,7 @@ impl CollaborationSession {
                     "description": host.profile.description}));
             }
             if let Some(settings) = &self.collaboration.settings {
-                match defined::profiles(settings, cancel).await {
+                match defined::profiles(settings, &self.agent_files(), cancel).await {
                     Ok(profiles) => agents.extend(profiles.into_iter().map(|profile| {
                         json!({"agentId": defined::id(&profile.name), "name": profile.name,
                             "description": profile.description})
@@ -2076,6 +2084,14 @@ impl CollaborationSession {
             .index
             .session(&self.session_id)
             .map(|(_, session)| PathBuf::from(&session.config().cwd))
+    }
+
+    /// Where this leader's agent files are read (§9).
+    fn agent_files(&self) -> defined::AgentFiles {
+        defined::AgentFiles {
+            home: self.home.clone(),
+            cwd: self.home.as_ref().and_then(|_| self.cwd()),
+        }
     }
 
     /// A member's own worktree made again when it was removed (§8), so the
@@ -3083,13 +3099,22 @@ impl DynPlugin for CollaborationSessionPlugin {
                     .tools
                     .as_ref()
                     .is_none_or(|tools| tools.iter().any(|tool| tool == AGENT_TOOL));
+            let home = ctx
+                .get::<HostPlatform>()
+                .map(|platform| platform.home.clone());
             if delegates
                 && let (Some(prompts), Some(settings)) = (&self.prompts, &collaboration.settings)
             {
                 ctx.require_at(prompts)?.register(
                     ctx,
                     defined::PROMPT_SOURCE,
-                    Arc::new(defined::Listing(settings.clone())),
+                    Arc::new(defined::Listing {
+                        settings: settings.clone(),
+                        files: defined::AgentFiles {
+                            home: home.clone(),
+                            cwd: home.as_ref().map(|_| PathBuf::from(&config.cwd)),
+                        },
+                    }),
                 )?;
             }
             let service = Arc::new(CollaborationSession {
@@ -3099,6 +3124,7 @@ impl DynPlugin for CollaborationSessionPlugin {
                 tree,
                 lifecycle,
                 selectable: ctx.get::<SelectableModelsHost>(),
+                home,
                 state: Mutex::new(State::default()),
                 interactive: config.interactive,
                 approval_tools: config.tools.as_ref().is_none_or(|tools| {
