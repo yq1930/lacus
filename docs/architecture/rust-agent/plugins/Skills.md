@@ -33,6 +33,7 @@ defaults.
 | --- | --- |
 | `argument-hint` | Argument hint shown after the Skill's name in menus. |
 | `arguments` | Named arguments: a list or a whitespace-separated string whose names are identifiers. |
+| `when_to_use` | When to use the Skill, added after its description in the model-facing list as Claude Code does; the two together are cut to 1,536 characters there. |
 | `disable-model-invocation` | When true, the Skill is absent from the model-facing list and the `skill` tool refuses it; only an operator's `$skill:` reference loads it. |
 | `user-invocable` | When false, the Web and TUI `/` menus omit the Skill; the model can still load it and a typed `$skill:` reference still loads it. |
 | `allowedTools`, `allowed-tools` | Tool names shown as the Skill's allowed tools: a list or a string split at commas or whitespace outside parentheses. Descriptive only; it grants no permissions. |
@@ -45,6 +46,10 @@ whitespace starts a comment.
 
 Loading replaces `${SKILL_ROOT}` and `${CLAUDE_SKILL_DIR}` with the Skill
 directory and `${SKILLS_DIR}` with the scanned root.
+A loaded Skill's text, after its arguments are inserted, also replaces
+`${CLAUDE_SESSION_ID}` and `${LACUS_SESSION_ID}` with the Session's id and
+`${CLAUDE_PROJECT_DIR}` and `${LACUS_PROJECT_DIR}` with its working directory,
+the directory hooks receive.
 
 ### Claude Code directories
 
@@ -203,8 +208,8 @@ the instructions are mixed.
 
 | Text | Class and sentences |
 | --- | --- |
-| `lacus/skills/instructions`, in the system prefix | Protocol: "A skill is a local instruction bundle stored in a SKILL.md file." states what a skill is, "Discovery: The latest `<lacus-state source="lacus/skills/list">` lists the skills available in this session, each with a name and, when space allows, a description." names the state source the list arrives in, "A `$skill: name` marker names the exact skill to load." names a marker, "Use `skill({ "skill_name": "<name>" })` to load the full SKILL.md instructions." states the call shape, "Pass any arguments the user gave for the skill as "arguments"." states how the model passes the user's arguments, and "A `$skill: name` marker followed in the same message by a `<lacus-skill name="name">` block means that skill is already loaded: follow the block and do not call `skill` for it." states which path loaded it. Policy: the trigger rules, loading, multiple-match, missing-or-blocked, context-hygiene and safety guidance, and "Use the `skill` tool to load the full instructions before applying a skill." |
-| `lacus/skills/list`, as a `<lacus-state>` block | Protocol: the format — one `- <name>: <description>` or `- <name>` line per enabled skill the model may invoke, names listed always and descriptions added cheapest first within the character budget, escaped — and the source name the block carries. A Skill with `disable-model-invocation` is omitted. The names and descriptions are the skills' own data |
+| `lacus/skills/instructions`, in the system prefix | Protocol: "A skill is a local instruction bundle stored in a SKILL.md file." states what a skill is, "Discovery: The latest `<lacus-state source="lacus/skills/list">` lists the skills available in this session, each with a name and, when space allows, a description; a description that ends with … was shortened to fit." names the state source the list arrives in, "A `$skill: name` marker names the exact skill to load." names a marker, "Use `skill({ "skill_name": "<name>" })` to load the full SKILL.md instructions." states the call shape, "Pass any arguments the user gave for the skill as "arguments"." states how the model passes the user's arguments, and "A `$skill: name` marker followed in the same message by a `<lacus-skill name="name">` block means that skill is already loaded: follow the block and do not call `skill` for it." states which path loaded it. Policy: the trigger rules, loading, multiple-match, missing-or-blocked, context-hygiene and safety guidance, and "Use the `skill` tool to load the full instructions before applying a skill." |
+| `lacus/skills/list`, as a `<lacus-state>` block | Protocol: the format — one `- <name>: <description>` or `- <name>` line per enabled skill the model may invoke, names listed always; each description, with `when_to_use` after ` - ` and cut to 1,536 characters, is shown whole when the 8,000-character budget allows, otherwise shortened to an equal share of what is left, shortest first, ending with `…`, or left out when that share is under 24 characters, escaped — and the source name the block carries. A Skill with `disable-model-invocation` is omitted. The names and descriptions are the skills' own data |
 
 The list arrives in a `<lacus-state>` block, so its guide entry is Prompt's
 ([Prompt §4](../../../design/plugins/Prompt.md#4-the-built-in-entries-and-their-writers)):
@@ -267,7 +272,8 @@ reference render the loaded text with one function and differ only in whether
 | Service | Purpose |
 | --- | --- |
 | `P:SkillsCatalog` | Query user/project skills; its `skills.catalog_changed` events drive replacement. |
-| `S:SessionConfig` | Select the Session working directory. |
+| `S:SessionConfig` | Select the Session working directory, which a loaded Skill's `${CLAUDE_PROJECT_DIR}` and `${LACUS_PROJECT_DIR}` stand for. |
+| `S:SessionIdentity` | The Session's id, which a loaded Skill's `${CLAUDE_SESSION_ID}` and `${LACUS_SESSION_ID}` stand for. |
 | `S:SessionLoader` | Lock-free creation of Session-owned content instances. |
 | `S:SessionLifecycle` | Start catalog-driven replacement only after the Session is published. |
 | `S:SkillsConfig` | The factory configuration of this plugin, registered and provided by `skills::install_with_config`; its `instructions` text replaces the built-in skill instructions when set, and a profile that registers the parts without the install declares and reads none. |
@@ -349,7 +355,7 @@ The `skills` check is covered by `crates/lacus-app-server/tests/transport_flow/s
 | 项 | 值 |
 | --- | --- |
 | 作用域 | Session |
-| 注入 | `P:SkillsCatalog`、`S:PromptRegistry`、`S:SessionConfig`、`S:SessionLifecycle`、`S:SessionLoader`、`S:SkillsConfig`、`S:SubmitChecks`、`S:ToolRegistry` |
+| 注入 | `P:SkillsCatalog`、`S:PromptRegistry`、`S:SessionConfig`、`S:SessionIdentity`、`S:SessionLifecycle`、`S:SessionLoader`、`S:SkillsConfig`、`S:SubmitChecks`、`S:ToolRegistry` |
 | 提供 | `S:SessionSkills` |
 | 被注入于 | `SkillsBranch` |
 <!-- /generated -->

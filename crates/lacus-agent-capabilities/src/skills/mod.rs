@@ -84,6 +84,9 @@ pub struct SkillDefinition {
     pub id: String,
     pub name: String,
     pub description: String,
+    /// Claude Code's `when_to_use`: added after the description in the
+    /// model-facing list.
+    pub when_to_use: Option<String>,
     /// Descriptive only; never grants permissions.
     pub allowed_tools: Vec<String>,
     pub argument_hint: Option<String>,
@@ -289,7 +292,13 @@ pub struct SkillSummary {
     pub model_invocable: bool,
 }
 
-const METADATA_BUDGET_CHARS: usize = 4000;
+/// Characters of descriptions the model-facing list holds: Claude Code's
+/// fallback listing budget.
+const METADATA_BUDGET_CHARS: usize = 8000;
+/// Claude Code's cap on one entry's description and `when_to_use` together.
+const ENTRY_MAX_CHARS: usize = 1536;
+/// A description that would be shortened below this is left out.
+const MIN_SHORTENED_CHARS: usize = 24;
 
 impl SkillView {
     pub(crate) fn from_contributions(
@@ -305,6 +314,7 @@ impl SkillView {
                 skill.id,
                 skill.name,
                 skill.description,
+                skill.when_to_use,
                 skill.allowed_tools,
                 skill.argument_hint,
                 skill.arguments,
@@ -345,41 +355,91 @@ impl SkillView {
     }
 }
 
-/// The list of TS `renderSkillMetadata`: every name is listed; descriptions
-/// are added cheapest first within the character budget. Names and
-/// descriptions come from SKILL.md files and are escaped.
+/// Renders the model-facing Skill list: every model-invocable Skill's name is
+/// listed; each description, with `when_to_use` after ` - ` and both cut to
+/// 1,536 characters, is shown whole when the 8,000-character budget allows,
+/// otherwise shortened to an equal share of what is left, shortest first,
+/// ending with `…`, or left out when that share is under 24 characters. Names
+/// and descriptions come from SKILL.md files and are escaped.
 fn render_skill_metadata(skills: &BTreeMap<String, Arc<SkillDefinition>>) -> String {
-    let cost = |skill: &SkillDefinition| format!(": {}", skill.description).encode_utf16().count();
-    let mut by_cost: Vec<_> = skills
-        .values()
-        .filter(|skill| skill.model_invocable)
-        .collect();
-    by_cost.sort_by_key(|skill| cost(skill));
-    let mut used = 0;
-    let mut described = BTreeSet::new();
-    for skill in by_cost {
-        if used + cost(skill) <= METADATA_BUDGET_CHARS {
-            used += cost(skill);
-            described.insert(skill.name.as_str());
+    let mut by_cost = BTreeMap::new();
+    for skill in skills.values().filter(|skill| skill.model_invocable) {
+        let text = listing_text(skill);
+        let cost = 2 + text.encode_utf16().count();
+        by_cost.insert((cost, skill.name.as_str()), text);
+    }
+    let mut remaining = METADATA_BUDGET_CHARS;
+    let mut left = by_cost.len();
+    let mut described = BTreeMap::new();
+    for ((cost, name), text) in by_cost {
+        let share = remaining / left;
+        if cost <= share {
+            remaining -= cost;
+            described.insert(name, text);
+        } else if share >= 2 + MIN_SHORTENED_CHARS {
+            let shortened = shorten(&text, share - 2);
+            remaining -= 2 + shortened.encode_utf16().count();
+            described.insert(name, shortened);
         }
+        left -= 1;
     }
     let list = skills
         .values()
         .filter(|skill| skill.model_invocable)
         .map(|skill| {
             let name = crate::context_block::text(&skill.name);
-            if described.contains(skill.name.as_str()) {
-                format!(
-                    "- {name}: {}",
-                    crate::context_block::text(&skill.description)
-                )
-            } else {
-                format!("- {name}")
+            match described.get(skill.name.as_str()) {
+                Some(description) => {
+                    format!("- {name}: {}", crate::context_block::text(description))
+                }
+                None => format!("- {name}"),
             }
         })
         .collect::<Vec<_>>()
         .join("\n");
     format!("\n{list}\n")
+}
+
+/// The listing text of one Skill: its whitespace-collapsed description and,
+/// when present, `when_to_use` after ` - `, cut to [`ENTRY_MAX_CHARS`].
+fn listing_text(skill: &SkillDefinition) -> String {
+    let mut text = skill
+        .description
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if let Some(when_to_use) = &skill.when_to_use {
+        let when_to_use = when_to_use.split_whitespace().collect::<Vec<_>>().join(" ");
+        text.push_str(" - ");
+        text.push_str(&when_to_use);
+    }
+    shorten(&text, ENTRY_MAX_CHARS)
+}
+
+/// Cuts `text` to at most `max` UTF-16 code units, ending with `…` when cut;
+/// returns the empty string when `max` is zero.
+fn shorten(text: &str, max: usize) -> String {
+    if max == 0 {
+        return String::new();
+    }
+    if text.encode_utf16().count() <= max {
+        return text.to_owned();
+    }
+    let limit = max - 1;
+    let mut shortened = String::new();
+    let mut used = 0;
+    for character in text.chars() {
+        let width = character.len_utf16();
+        if used + width > limit {
+            break;
+        }
+        shortened.push(character);
+        used += width;
+    }
+    let trimmed = shortened.trim_end().len();
+    shortened.truncate(trimmed);
+    shortened.push('…');
+    shortened
 }
 
 /// How to use Skills (TS `renderSkillMetadata`'s instructions): fixed text,
@@ -390,7 +450,7 @@ pub(crate) const INSTRUCTIONS: &str = "<skills_instructions>
 A skill is a local instruction bundle stored in a SKILL.md file. Use the `skill` tool to load the full instructions before applying a skill.
 
 ### How to use skills
-- Discovery: The latest <lacus-state source=\"lacus/skills/list\"> lists the skills available in this session, each with a name and, when space allows, a description.
+- Discovery: The latest <lacus-state source=\"lacus/skills/list\"> lists the skills available in this session, each with a name and, when space allows, a description; a description that ends with … was shortened to fit.
 - Trigger rules: When the user's request matches an available skill, calling the `skill` tool is a BLOCKING REQUIREMENT. A request matches a skill when the user names the skill or the request clearly aligns with the skill name or description. Invoke the relevant `skill` tool BEFORE generating any response about the task. A `$skill: name` marker names the exact skill to load.
 - Loading: Use `skill({ \"skill_name\": \"<name>\" })` to load the full SKILL.md instructions. Pass any arguments the user gave for the skill as \"arguments\". After the tool returns, follow the loaded instructions. A `$skill: name` marker followed in the same message by a `<lacus-skill name=\"name\">` block means that skill is already loaded: follow the block and do not call `skill` for it. A marker without such a block is loaded with the tool.
 - Multiple matches: When multiple skills apply, load the smallest set that covers the request and apply them in a practical order.

@@ -116,7 +116,7 @@ could add. It writes nothing. `cwd` is the project directory the caller has open
 - `issues` are the scan's per-file problems, in the shape `skills.catalog` already returns. A tree
   with issues can still be installed; the selected paths must exist in `skills`.
 - There is no pagination and no cursor: the list is bounded by the scan limits the catalog already
-  applies (1000 `SKILL.md` files, depth 10, 4000-character metadata budget applies to model lists
+  applies (1000 `SKILL.md` files, depth 10, 8000-character metadata budget applies to model lists
   only), and the caller filters the list it holds. A source that exceeds the limit reports
   `ScanLimitReached` and the Skills found so far.
 

@@ -2590,6 +2590,11 @@
             "status": "Ready"
           },
           {
+            "service": "lacus_agent_runtime::config::SessionIdentity@session",
+            "scope": null,
+            "status": "Ready"
+          },
+          {
             "service": "lacus_agent_runtime::config::SessionLifecycle@session",
             "scope": null,
             "status": "Ready"
@@ -2633,6 +2638,12 @@
           },
           {
             "service": "lacus_agent_runtime::config::SessionConfig@session",
+            "scope": null,
+            "provider": 33,
+            "generation": 1
+          },
+          {
+            "service": "lacus_agent_runtime::config::SessionIdentity@session",
             "scope": null,
             "provider": 33,
             "generation": 1
@@ -2683,6 +2694,12 @@
           },
           {
             "service": "lacus_agent_runtime::config::SessionConfig@session",
+            "provider": 33,
+            "declared": true,
+            "external": false
+          },
+          {
+            "service": "lacus_agent_runtime::config::SessionIdentity@session",
             "provider": 33,
             "declared": true,
             "external": false

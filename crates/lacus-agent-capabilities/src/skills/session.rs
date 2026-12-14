@@ -10,7 +10,7 @@ use crate::{
 };
 use lacus_agent_runtime::{
     BranchLifecycle, ConfigureControl, ConfigureUpdate, Names, PromptSourceTarget, SESSION_GROUP,
-    SessionConfig, SessionLifecycle, SessionLoader,
+    SessionConfig, SessionIdentity, SessionLifecycle, SessionLoader,
 };
 use lacus_agent_types::*;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, InstanceId, Key, TypeKey};
@@ -131,6 +131,7 @@ pub struct SkillsPlugin {
     session: InstanceId,
     catalog: Key<SkillsCatalog>,
     config: Key<SessionConfig>,
+    identity: Key<SessionIdentity>,
     loader: Key<SessionLoader>,
     lifecycle: Key<SessionLifecycle>,
     prompts: Key<PromptRegistry>,
@@ -151,6 +152,7 @@ impl SkillsPlugin {
             session: names.instance(SESSION_GROUP)?,
             catalog: names.key()?,
             config: names.key()?,
+            identity: names.key()?,
             loader: names.key()?,
             lifecycle: names.key()?,
             prompts: names.key()?,
@@ -172,6 +174,7 @@ impl DynPlugin for SkillsPlugin {
         let mut keys = vec![
             self.catalog.erase(),
             self.config.erase(),
+            self.identity.erase(),
             self.loader.erase(),
             self.lifecycle.erase(),
             self.prompts.erase(),
@@ -185,6 +188,11 @@ impl DynPlugin for SkillsPlugin {
         Box::pin(async move {
             let catalog = ctx.require_at(&self.catalog)?;
             let config = ctx.require_at(&self.config)?;
+            let identity = ctx.require_at(&self.identity)?;
+            let vars = Arc::new(LoadVars {
+                session_id: identity.session_id.clone(),
+                project_dir: config.cwd.clone(),
+            });
             let loader = ctx.require_at(&self.loader)?;
             let session = ctx.require_at(&self.lifecycle)?;
             let prompts = ctx.require_at(&self.prompts)?;
@@ -277,6 +285,7 @@ impl DynPlugin for SkillsPlugin {
                     handler: Arc::new(SkillTool {
                         skills: skills.clone(),
                         stopped: lifecycle.clone(),
+                        vars: vars.clone(),
                     }),
                 },
             )?;
@@ -287,6 +296,7 @@ impl DynPlugin for SkillsPlugin {
                 Arc::new(SkillSubmitCheck {
                     skills: skills.clone(),
                     stopped: lifecycle,
+                    vars,
                 }),
             )?;
             for source in [INSTRUCTIONS_SOURCE, LIST] {
@@ -324,7 +334,12 @@ fn skill_definition() -> ToolDefinition {
 
 /// The text a loaded Skill carries: the `skill` tool's result and the block a
 /// referenced Skill adds to the operator's input share it.
-fn skill_text(skill: &SkillDefinition, arguments: Option<&str>, append_unused: bool) -> String {
+fn skill_text(
+    skill: &SkillDefinition,
+    arguments: Option<&str>,
+    append_unused: bool,
+    vars: &LoadVars,
+) -> String {
     let mut parts = vec![
         format!("Skill: {}", skill.name),
         format!("Description: {}", skill.description),
@@ -336,30 +351,45 @@ fn skill_text(skill: &SkillDefinition, arguments: Option<&str>, append_unused: b
     parts.extend([
         "".into(),
         "Instructions:".into(),
-        render_instructions(skill, arguments, append_unused),
+        render_instructions(skill, arguments, append_unused, vars),
     ]);
     parts.join("\n")
 }
 
+/// What a loaded Skill's `${…}` session variables stand for.
+struct LoadVars {
+    session_id: String,
+    /// The Session's working directory, as hooks receive it.
+    project_dir: String,
+}
+
 /// Renders a Skill body for one load: `$ARGUMENTS`/positional/named
-/// placeholders are substituted, an unused argument string is appended when
-/// `append_unused` is set, and injected shell commands are listed before the
-/// instructions.
+/// placeholders are substituted, then `${CLAUDE_SESSION_ID}` and
+/// `${LACUS_SESSION_ID}` are replaced with the Session's id and
+/// `${CLAUDE_PROJECT_DIR}` and `${LACUS_PROJECT_DIR}` with its working
+/// directory; an unused argument string is appended when `append_unused` is
+/// set, and injected shell commands are listed before the instructions.
 fn render_instructions(
     skill: &SkillDefinition,
     arguments: Option<&str>,
     append_unused: bool,
+    vars: &LoadVars,
 ) -> String {
     let raw_arguments = arguments.unwrap_or("").trim();
     let items = split_arguments(raw_arguments);
     let accepts_arguments = skill.argument_hint.is_some() || !skill.arguments.is_empty();
-    let (mut rendered, received) = substitute_arguments(
+    let (rendered, received) = substitute_arguments(
         &skill.body,
         &skill.arguments,
         &items,
         raw_arguments,
         accepts_arguments,
     );
+    let mut rendered = rendered
+        .replace("${CLAUDE_SESSION_ID}", &vars.session_id)
+        .replace("${LACUS_SESSION_ID}", &vars.session_id)
+        .replace("${CLAUDE_PROJECT_DIR}", &vars.project_dir)
+        .replace("${LACUS_PROJECT_DIR}", &vars.project_dir);
     if append_unused && !raw_arguments.is_empty() && !received {
         rendered.push_str("\n\nARGUMENTS: ");
         rendered.push_str(raw_arguments);
@@ -655,6 +685,7 @@ struct SkillSubmitCheck {
     skills: Arc<SessionSkills>,
     /// The part's lifetime: a stopped or reloading part adds nothing.
     stopped: CancellationToken,
+    vars: Arc<LoadVars>,
 }
 impl CheckSubmission for SkillSubmitCheck {
     fn check(
@@ -712,7 +743,7 @@ impl CheckSubmission for SkillSubmitCheck {
                 blocks.push(crate::context_block::element(
                     "lacus-skill",
                     &[("name", skill.name.as_str())],
-                    &skill_text(skill, arguments.as_deref(), false),
+                    &skill_text(skill, arguments.as_deref(), false, &self.vars),
                 ));
             }
             Ok(SubmitCheckReply::Proceed { blocks })
@@ -846,6 +877,7 @@ fn references(text: &str, names: &mut Vec<String>) {
 struct SkillTool {
     skills: Arc<SessionSkills>,
     stopped: CancellationToken,
+    vars: Arc<LoadVars>,
 }
 impl ToolHandler for SkillTool {
     fn execute(
@@ -887,7 +919,7 @@ impl ToolHandler for SkillTool {
                 .input
                 .get("arguments")
                 .and_then(|arguments| arguments.as_str());
-            let content = skill_text(&skill, arguments, true);
+            let content = skill_text(&skill, arguments, true, &self.vars);
             let structured = serde_json::json!({
                 "success": true,
                 "name": skill.name,

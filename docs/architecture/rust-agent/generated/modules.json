@@ -13667,9 +13667,11 @@
       "references": [
         "path BranchLifecycle",
         "path SessionConfig",
+        "path SessionIdentity",
         "path SessionLifecycle",
         "use lacus_agent_runtime::BranchLifecycle",
         "use lacus_agent_runtime::SessionConfig",
+        "use lacus_agent_runtime::SessionIdentity",
         "use lacus_agent_runtime::SessionLifecycle"
       ]
     },

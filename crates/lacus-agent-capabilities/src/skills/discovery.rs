@@ -863,6 +863,7 @@ fn is_markdown(path: &Path) -> bool {
 struct ParsedSkillText {
     name: String,
     description: String,
+    when_to_use: Option<String>,
     allowed_tools: Vec<String>,
     argument_hint: Option<String>,
     arguments: Vec<String>,
@@ -971,6 +972,7 @@ fn parse_skill_text(
     Ok(ParsedSkillText {
         name,
         description,
+        when_to_use: field("when_to_use"),
         allowed_tools: normalize_allowed_tools(
             data.get("allowedTools")
                 .or_else(|| data.get("allowed-tools")),
@@ -996,6 +998,7 @@ fn build_definition(
         id,
         name: parsed.name,
         description: parsed.description,
+        when_to_use: parsed.when_to_use,
         allowed_tools: parsed.allowed_tools,
         argument_hint: parsed.argument_hint,
         arguments: parsed.arguments,

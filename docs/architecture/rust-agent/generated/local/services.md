@@ -174,6 +174,7 @@ flowchart LR
   p28 -->|"lacus_agent_capabilities::skills::catalog::SkillsCatalog"| p50
   p52 -->|"lacus_agent_capabilities::tool_registry::ToolRegistry@session"| p50
   p33 -->|"lacus_agent_runtime::config::SessionConfig@session"| p50
+  p33 -->|"lacus_agent_runtime::config::SessionIdentity@session"| p50
   p33 -->|"lacus_agent_runtime::config::SessionLifecycle@session"| p50
   p33 -->|"lacus_agent_runtime::scope::SessionLoader@session"| p50
   p5 -->|"lacus_agent_capabilities::host_platform::HostPlatform"| p49
