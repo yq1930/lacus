@@ -126,6 +126,7 @@ const shown = computed(() => tabs.value.find((tab) => tab.view === current.value
 
 <style scoped>
 .pane-title { display: flex; min-width: 0; height: var(--control-sm); align-items: center; gap: 6px; padding: 0 var(--space-2); border: 0; border-radius: var(--control-sm-radius); background: transparent; color: var(--foreground); font-size: var(--text-md); font-weight: var(--weight-medium); cursor: pointer; }
+.pane-title:focus-visible { outline: none; box-shadow: var(--focus-ring); }
 .pane-title > span:not(.ui-badge) { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .pane-title > svg { flex: none; }
 .pane-title-chevron { width: 14px; height: 14px; color: var(--muted-foreground); transition: transform var(--duration-press) var(--ease-out); }

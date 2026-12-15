@@ -25,6 +25,7 @@ const dialog = ref<HTMLDialogElement>()
 const nameField = ref<HTMLInputElement>()
 const adder = ref<HTMLDetailsElement>()
 const search = ref<HTMLInputElement>()
+const adderSide = ref<"above" | undefined>()
 /** At most this many folders: the first and the additional ones the service takes. */
 const MAX_FOLDERS = 17
 /** The names Lacus sets on every process; the service refuses them too. */
@@ -135,6 +136,7 @@ function load(folder?: string): void {
 }
 
 function close(): void {
+  adderSide.value = undefined
   if (adder.value) adder.value.open = false
   dialog.value?.close()
 }
@@ -189,7 +191,18 @@ function openAdder(): void {
 
 async function onAdderToggle(): Promise<void> {
   typed.value = ""
-  if (adder.value?.open !== true) return
+  if (adder.value?.open !== true) {
+    adderSide.value = undefined
+    return
+  }
+  const rect = typeof adder.value.getBoundingClientRect === "function" ? adder.value.getBoundingClientRect() : undefined
+  if (rect !== undefined && typeof window !== "undefined" && typeof window.innerHeight === "number" && window.innerHeight > 0) {
+    const below = window.innerHeight - rect.bottom
+    const above = rect.top
+    adderSide.value = below < 260 && above > below ? "above" : undefined
+  } else {
+    adderSide.value = undefined
+  }
   await nextTick()
   search.value?.focus()
 }
@@ -298,12 +311,12 @@ defineExpose({ open })
         <section class="environment-field" :aria-labelledby="`${id}-folder`">
           <div class="environment-section-head">
             <span :id="`${id}-folder`" class="environment-label">{{ t("environment.folder") }}</span>
-            <details v-if="folders.length < MAX_FOLDERS" ref="adder" class="composer-popover environment-adder" @toggle="onAdderToggle" @keydown.esc="dismissAdder">
+            <details v-if="folders.length < MAX_FOLDERS" ref="adder" class="composer-popover environment-adder" :data-side="adderSide" @toggle="onAdderToggle" @keydown.esc="dismissAdder">
               <summary class="ui-button" data-variant="ghost" data-size="sm">
                 <Plus aria-hidden="true" />
                 <span>{{ t("environment.add") }}</span>
               </summary>
-              <div class="composer-popover-content ui-popover environment-adder-content" role="menu" :aria-label="t('environment.addFolder')">
+              <div class="composer-popover-content ui-popover environment-adder-content" :data-side="adderSide" role="menu" :aria-label="t('environment.addFolder')">
                 <label class="ui-menu-search">
                   <Search aria-hidden="true" />
                   <input ref="search" v-model="typed" type="text" spellcheck="false" autocapitalize="off" :placeholder="searchLabel" :aria-label="searchLabel" @keydown.enter="useTyped">
@@ -385,6 +398,7 @@ defineExpose({ open })
 .environment-adder > summary { list-style: none; }
 .environment-adder > summary::-webkit-details-marker { display: none; }
 .environment-adder-content { top: calc(100% + var(--space-1)); right: 0; bottom: auto; left: auto; border-radius: var(--radius-xl); padding: var(--space-1) var(--space-2); transform-origin: top right; --popover-enter-y: -4px; }
+.environment-adder[data-side="above"] > .environment-adder-content { top: auto; bottom: calc(100% + var(--space-1)); transform-origin: bottom right; --popover-enter-y: 4px; }
 .environment-adder-list { display: flex; max-height: min(220px, 36dvh); flex-direction: column; gap: 2px; overflow-y: auto; }
 .environment-parent { min-width: 0; max-width: 45%; flex: none; overflow: hidden; color: var(--muted-foreground); font-size: var(--text-sm); text-overflow: ellipsis; white-space: nowrap; }
 .environment-row-title .environment-parent { max-width: none; }

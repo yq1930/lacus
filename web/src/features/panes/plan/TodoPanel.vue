@@ -37,7 +37,8 @@ const current = computed(() => props.todos.find((todo) => todo.status === "in_pr
 
 <style scoped>
 .todo-panel { border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--card); font-size: var(--text-sm); }
-.todo-header { display: flex; align-items: center; gap: var(--space-2); width: 100%; padding: var(--space-2) var(--space-3); border: 0; background: none; color: inherit; font: inherit; cursor: pointer; }
+.todo-header { display: flex; align-items: center; gap: var(--space-2); width: 100%; padding: var(--space-2) var(--space-3); border: 0; border-radius: var(--radius-lg); background: none; color: inherit; font: inherit; cursor: pointer; }
+.todo-header:focus-visible { outline: none; box-shadow: inset 0 0 0 2px var(--ring); }
 .todo-title { font-weight: var(--weight-medium); }
 .todo-count { color: var(--muted-foreground); font-variant-numeric: tabular-nums; }
 .todo-current { min-width: 0; overflow: hidden; color: var(--fg-2); text-overflow: ellipsis; white-space: nowrap; }

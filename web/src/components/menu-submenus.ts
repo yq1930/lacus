@@ -15,6 +15,8 @@ type Options = {
   id: string
   /** How wide a submenu is, to tell whether it fits beside the menu. */
   width: number
+  /** Moves the menu when an inline submenu makes it taller than the room left below. */
+  setTop?: (top: number) => void
 }
 
 /**
@@ -37,17 +39,25 @@ export function useSubmenus<Kind extends string>(options: Options) {
     window.clearTimeout(hoverTimer)
     const element = options.menu.value
     if (!element) return
-    inline.value = options.left() + element.offsetWidth + GAP + options.width > window.innerWidth - MARGIN
+    inline.value = typeof window !== "undefined" && typeof window.innerWidth === "number" && window.innerWidth > 0
+      && options.left() + (element.offsetWidth || 0) + GAP + options.width > window.innerWidth - MARGIN
     submenu.value = kind
     await nextTick()
-    const panel = document.getElementById(`${options.id}-${kind}`)
+    if (inline.value && typeof window !== "undefined" && typeof window.innerHeight === "number" && window.innerHeight > 0) {
+      const clamped = Math.max(MARGIN, Math.min(options.top(), Math.max(MARGIN, window.innerHeight - (element.offsetHeight || 0) - MARGIN)))
+      options.setTop?.(clamped)
+    }
+    const panel = typeof document !== "undefined" && typeof document.getElementById === "function" ? document.getElementById(`${options.id}-${kind}`) : null
     if (!panel) return
     if (!inline.value) {
-      const origin = options.top() + element.clientTop
-      const wanted = row.offsetTop - panel.clientTop - (panel.querySelector("button")?.offsetTop ?? 0)
-      submenuTop.value = Math.max(MARGIN - origin, Math.min(wanted, window.innerHeight - MARGIN - panel.offsetHeight - origin))
+      const origin = options.top() + (element.clientTop || 0)
+      const first = typeof panel.querySelector === "function" ? panel.querySelector<HTMLElement>("button") : null
+      const wanted = (row.offsetTop || 0) - (panel.clientTop || 0) - (first?.offsetTop ?? 0)
+      submenuTop.value = typeof window !== "undefined" && typeof window.innerHeight === "number" && window.innerHeight > 0
+        ? Math.max(MARGIN - origin, Math.min(wanted, window.innerHeight - MARGIN - (panel.offsetHeight || 0) - origin))
+        : wanted
     }
-    if (focus) (panel.querySelector<HTMLElement>('[aria-checked="true"]') ?? panel.querySelector("button"))?.focus()
+    if (focus && typeof panel.querySelector === "function") (panel.querySelector<HTMLElement>('[aria-checked="true"]') ?? panel.querySelector<HTMLElement>("button"))?.focus()
   }
 
   function closeSubmenu(restoreFocus = false): void {
@@ -71,8 +81,9 @@ export function useSubmenus<Kind extends string>(options: Options) {
 
   /** The enabled buttons of the menu itself, or of one submenu. */
   function items(scope: HTMLElement): HTMLElement[] {
-    const owner = scope.hasAttribute("data-panel") ? scope : null
-    return [...scope.querySelectorAll<HTMLElement>("button:not(:disabled)")].filter((item) => item.closest("[data-panel]") === owner)
+    const owner = typeof scope.hasAttribute === "function" && scope.hasAttribute("data-panel") ? scope : null
+    if (typeof scope.querySelectorAll !== "function") return []
+    return [...scope.querySelectorAll<HTMLElement>("button:not(:disabled)")].filter((item) => (typeof item.closest === "function" ? item.closest("[data-panel]") : null) === owner)
   }
 
   function onKey(event: KeyboardEvent): void {

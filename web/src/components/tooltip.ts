@@ -23,6 +23,8 @@ type Target = HTMLElement & { _tooltip?: TooltipValue }
 let tooltip: HTMLDivElement | undefined
 let active: Target | undefined
 let timer: ReturnType<typeof setTimeout> | undefined
+/** The target whose hover tooltip is on its way in. */
+let pendingTarget: Target | undefined
 /** Until this time a hover shows without the delay: the pointer is sweeping a toolbar. */
 let warmUntil = 0
 /** The element the page returns focus to when the window comes back; that focus is not the user's. */
@@ -44,6 +46,7 @@ function element(): HTMLDivElement {
 
 function show(target: Target): void {
   clearTimeout(timer)
+  pendingTarget = undefined
   const value = target._tooltip
   const text = typeof value === "string" ? value : value?.text
   if (!text || !target.isConnected) return
@@ -67,9 +70,27 @@ function place(target: HTMLElement, node: HTMLElement): void {
   const anchor = target.getBoundingClientRect()
   const box = node.getBoundingClientRect()
   const above = anchor.top - GAP - box.height
-  const top = above >= VIEWPORT_MARGIN ? above : anchor.bottom + GAP
+  const below = anchor.bottom + GAP
+  let top: number
+  if (typeof window.innerHeight === "number" && window.innerHeight > 0) {
+    const fitsAbove = above >= VIEWPORT_MARGIN
+    const fitsBelow = below + box.height <= window.innerHeight - VIEWPORT_MARGIN
+    if (fitsAbove) top = above
+    else if (fitsBelow) top = below
+    else {
+      const aboveSpace = anchor.top - GAP - VIEWPORT_MARGIN
+      const belowSpace = window.innerHeight - VIEWPORT_MARGIN - below
+      top = aboveSpace >= belowSpace ? above : below
+    }
+    const maxTop = Math.max(VIEWPORT_MARGIN, window.innerHeight - VIEWPORT_MARGIN - box.height)
+    top = Math.min(Math.max(top, VIEWPORT_MARGIN), maxTop)
+  } else {
+    top = above >= VIEWPORT_MARGIN ? above : below
+  }
   const centered = anchor.left + anchor.width / 2 - box.width / 2
-  const left = Math.min(Math.max(centered, VIEWPORT_MARGIN), window.innerWidth - VIEWPORT_MARGIN - box.width)
+  const left = typeof window.innerWidth === "number" && window.innerWidth > 0
+    ? Math.max(VIEWPORT_MARGIN, Math.min(centered, Math.max(VIEWPORT_MARGIN, window.innerWidth - VIEWPORT_MARGIN - box.width)))
+    : Math.max(VIEWPORT_MARGIN, centered)
   node.style.left = `${Math.round(left)}px`
   node.style.top = `${Math.round(top)}px`
 }
@@ -77,6 +98,7 @@ function place(target: HTMLElement, node: HTMLElement): void {
 function hide(): void {
   clearTimeout(timer)
   timer = undefined
+  pendingTarget = undefined
   if (active === undefined) return
   if (active.getAttribute("aria-describedby") === TOOLTIP_ID) active.removeAttribute("aria-describedby")
   active = undefined
@@ -86,9 +108,16 @@ function hide(): void {
 function onEnter(event: Event): void {
   const target = event.currentTarget as Target
   clearTimeout(timer)
+  pendingTarget = undefined
   if (touchInput) return
   if (performance.now() < warmUntil) show(target)
-  else timer = setTimeout(() => show(target), HOVER_DELAY_MS)
+  else {
+    pendingTarget = target
+    timer = setTimeout(() => {
+      pendingTarget = undefined
+      show(target)
+    }, HOVER_DELAY_MS)
+  }
 }
 
 /** Leaving a shown tooltip keeps the next one warm; press, Escape and scroll dismiss cold. */
@@ -135,6 +164,8 @@ function bindGlobal(): void {
   if (globalBound) return
   globalBound = true
   window.addEventListener("scroll", hide, { capture: true, passive: true })
+  window.addEventListener("resize", hide)
+  window.addEventListener("keydown", onKey as EventListener)
   window.addEventListener("blur", onWindowBlur)
   document.addEventListener("pointermove", onPointerMove, { passive: true })
   document.addEventListener("pointerdown", (event) => { touchInput = event.pointerType === "touch" }, { capture: true, passive: true })
@@ -148,11 +179,21 @@ export const vTooltip: Directive<Target, TooltipValue> = {
   },
   updated(target, binding) {
     target._tooltip = binding.value
+    if (!binding.value && pendingTarget === target) {
+      clearTimeout(timer)
+      timer = undefined
+      pendingTarget = undefined
+    }
     if (active !== target) return
     if (binding.value) show(target)
     else hide()
   },
   beforeUnmount(target) {
+    if (pendingTarget === target) {
+      clearTimeout(timer)
+      timer = undefined
+      pendingTarget = undefined
+    }
     if (active === target) hide()
     for (const [type, listener] of listeners) target.removeEventListener(type, listener)
   },

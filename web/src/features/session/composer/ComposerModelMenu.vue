@@ -9,6 +9,7 @@ import { useConnectionStore } from "../../../stores/connection"
 import { useToastStore } from "../../../stores/toast"
 import { withKeys } from "../../../app/shortcuts"
 import { moveInMenu } from "../../../components/menu-keys"
+import { clampPopoverX } from "../../../components/popover-clamp"
 
 /**
  * The model picker: the current provider's models, numbered for the keyboard,
@@ -25,6 +26,7 @@ const PRIMARY = 9
 const SUBMENU_WIDTH = 320
 const SUBMENU_GAP = 3
 const SUBMENU_MAX_HEIGHT = 420
+const SUBMENU_CLOSE_DELAY = 150
 /** The submenu keeps this far from the window's edges. */
 const VIEWPORT_MARGIN = 8
 const EFFORT_LABELS: Record<string, string> = {
@@ -52,23 +54,50 @@ const content = ref<HTMLElement>()
 const id = useId()
 const query = ref("")
 const submenu = ref<Submenu>()
+const shiftX = ref(0)
+let closeTimer: ReturnType<typeof setTimeout> | undefined
 /**
  * Where the open submenu sits: in the window, beside the menu with its bottom level with its row,
  * above every pane as Claude Code's is (the chat page clips its own overflow); or in the menu on a
  * window too narrow for either side.
  */
-const placement = ref<{ side: "left" | "right" | "inline"; left: number; bottom: number; maxHeight: number }>({ side: "right", left: 0, bottom: 0, maxHeight: SUBMENU_MAX_HEIGHT })
-const panelStyle = computed(() => placement.value.side === "inline"
-  ? undefined
-  : { left: `${placement.value.left}px`, bottom: `${placement.value.bottom}px`, maxHeight: `${placement.value.maxHeight}px` })
+const placement = ref<{ side: "left" | "right" | "inline"; left: number; top?: number; bottom?: number; maxHeight: number }>({ side: "right", left: 0, bottom: 0, maxHeight: SUBMENU_MAX_HEIGHT })
+const panelStyle = computed(() => {
+  const value = placement.value
+  if (value.side === "inline") return undefined
+  return {
+    left: `${value.left}px`,
+    ...(value.top === undefined ? { bottom: `${value.bottom ?? 0}px` } : { top: `${value.top}px` }),
+    maxHeight: `${value.maxHeight}px`,
+  }
+})
+const contentStyle = computed(() => shiftX.value === 0 ? undefined : { translate: `${shiftX.value}px 0` })
+function keepSubmenu(): void {
+  clearTimeout(closeTimer)
+  closeTimer = undefined
+}
+function scheduleCloseSubmenu(): void {
+  clearTimeout(closeTimer)
+  closeTimer = setTimeout(() => {
+    closeTimer = undefined
+    submenu.value = undefined
+  }, SUBMENU_CLOSE_DELAY)
+}
 function closeSubmenu(restoreFocus = false): void {
+  keepSubmenu()
   const kind = submenu.value
   submenu.value = undefined
-  if (restoreFocus && kind !== undefined) content.value?.querySelector<HTMLButtonElement>(`[data-submenu="${kind}"]`)?.focus()
+  if (restoreFocus && kind !== undefined && typeof content.value?.querySelector === "function") content.value.querySelector<HTMLButtonElement>(`[data-submenu="${kind}"]`)?.focus()
 }
-const onResize = () => closeSubmenu(true)
-onMounted(() => window.addEventListener("resize", onResize))
-onBeforeUnmount(() => window.removeEventListener("resize", onResize))
+const onResize = () => {
+  closeSubmenu(true)
+  if (details.value?.open === true) shiftX.value = clampPopoverX(content.value)
+}
+onMounted(() => { if (typeof window !== "undefined") window.addEventListener?.("resize", onResize) })
+onBeforeUnmount(() => {
+  keepSubmenu()
+  if (typeof window !== "undefined") window.removeEventListener?.("resize", onResize)
+})
 
 const providers = computed(() => models.providers ?? [])
 const options = computed<Option[]>(() => providers.value.flatMap((provider) => provider.models.map((model) => ({
@@ -123,6 +152,8 @@ function label(effort: string): string {
 }
 
 function close(): void {
+  keepSubmenu()
+  shiftX.value = 0
   if (details.value) details.value.open = false
 }
 
@@ -137,31 +168,46 @@ function closeToTrigger(): void {
 async function onToggle(): Promise<void> {
   submenu.value = undefined
   query.value = ""
-  if (details.value?.open !== true) return
+  keepSubmenu()
+  if (details.value?.open !== true) {
+    shiftX.value = 0
+    return
+  }
   if (models.providers === undefined) await models.load()
   await nextTick()
-  if (matchMedia("(pointer: coarse)").matches) return
-  const selected = content.value?.querySelector<HTMLElement>('[role="menuitemradio"][aria-checked="true"]')
-  const first = content.value?.querySelector<HTMLElement>('[role="menuitemradio"]')
+  shiftX.value = clampPopoverX(content.value)
+  if (typeof matchMedia === "function" && matchMedia("(pointer: coarse)").matches) return
+  if (typeof content.value?.querySelector !== "function") return
+  const selected = content.value.querySelector<HTMLElement>('[role="menuitemradio"][aria-checked="true"]')
+  const first = content.value.querySelector<HTMLElement>('[role="menuitemradio"]')
   const target = selected ?? first
   target?.focus()
 }
 
 /** Opens a submenu beside the menu, its bottom level with its row. */
 async function openSubmenu(kind: Submenu, row: EventTarget | null, focus = false): Promise<void> {
-  const box = content.value?.getBoundingClientRect()
-  const rect = row instanceof HTMLElement ? row.getBoundingClientRect() : undefined
-  if (box !== undefined && rect !== undefined) {
+  keepSubmenu()
+  const box = typeof content.value?.getBoundingClientRect === "function" ? content.value.getBoundingClientRect() : undefined
+  const rect = row !== null && typeof row === "object" && typeof (row as { getBoundingClientRect?: unknown }).getBoundingClientRect === "function"
+    ? (row as HTMLElement).getBoundingClientRect()
+    : undefined
+  if (box !== undefined && rect !== undefined && typeof window !== "undefined" && typeof window.innerWidth === "number" && typeof window.innerHeight === "number") {
     const right = box.right + SUBMENU_GAP
     const left = box.left - SUBMENU_GAP - SUBMENU_WIDTH
     const side = window.innerWidth < 720 ? "inline"
       : right + SUBMENU_WIDTH <= window.innerWidth - VIEWPORT_MARGIN ? "right"
         : left >= VIEWPORT_MARGIN ? "left" : "inline"
-    placement.value = {
-      side,
-      left: side === "left" ? left : right,
-      bottom: window.innerHeight - rect.bottom,
-      maxHeight: Math.min(SUBMENU_MAX_HEIGHT, rect.bottom - VIEWPORT_MARGIN),
+    const leftEdge = side === "left" ? left : right
+    const roomAbove = rect.bottom - VIEWPORT_MARGIN
+    const roomBelow = window.innerHeight - Math.max(VIEWPORT_MARGIN, rect.top) - VIEWPORT_MARGIN
+    if (roomAbove < 180 && roomBelow > roomAbove) {
+      const top = Math.max(VIEWPORT_MARGIN, rect.top)
+      const availBelow = Math.max(0, window.innerHeight - top - VIEWPORT_MARGIN)
+      placement.value = { side, left: leftEdge, top, maxHeight: Math.min(SUBMENU_MAX_HEIGHT, availBelow) }
+    } else {
+      const bottom = Math.max(VIEWPORT_MARGIN, window.innerHeight - rect.bottom)
+      const availAbove = Math.max(0, window.innerHeight - bottom - VIEWPORT_MARGIN)
+      placement.value = { side, left: leftEdge, bottom, maxHeight: Math.min(SUBMENU_MAX_HEIGHT, availAbove) }
     }
   }
   if (submenu.value !== kind) {
@@ -170,8 +216,10 @@ async function openSubmenu(kind: Submenu, row: EventTarget | null, focus = false
   }
   if (focus) {
     await nextTick()
-    const panel = document.getElementById(`${id}-${kind}`)
-    const first = panel?.querySelector<HTMLElement>('input, [aria-checked="true"]') ?? panel?.querySelector<HTMLElement>("button")
+    const panel = typeof document !== "undefined" && typeof document.getElementById === "function" ? document.getElementById(`${id}-${kind}`) : null
+    const first = typeof panel?.querySelector === "function"
+      ? (panel.querySelector<HTMLElement>('input, [aria-checked="true"]') ?? panel.querySelector<HTMLElement>("button"))
+      : undefined
     first?.focus()
   }
 }
@@ -241,7 +289,7 @@ defineExpose({ open: () => {
       <span class="model-trigger-label">{{ triggerLabel }}</span>
       <span v-if="effortLabel" class="model-trigger-effort">{{ effortLabel }}<TriangleAlert v-if="highestEffort" aria-hidden="true" /></span>
     </summary>
-    <div ref="content" class="composer-popover-content is-end ui-popover model-content" role="menu" :aria-label="t('composer.command.models')" @keydown="onKey">
+    <div ref="content" class="composer-popover-content is-end ui-popover model-content" :style="contentStyle" role="menu" :aria-label="t('composer.command.models')" @keydown="onKey">
       <p v-if="models.providers === undefined && !models.error" class="menu-empty"><LoaderCircle class="is-spinning" aria-hidden="true" />{{ t("composer.modelLoading") }}</p>
       <p v-else-if="models.error && providers.length === 0" class="menu-empty">
         <button type="button" class="ui-button" data-variant="danger-ghost" data-size="sm" @click="models.load()">{{ t("composer.modelLoadRetry") }}</button>
@@ -259,7 +307,7 @@ defineExpose({ open: () => {
             :aria-checked="isCurrent(option)"
             :title="`${option.name} · ${option.providerName}`"
             :aria-keyshortcuts="String(index + 1)"
-            @mouseenter="submenu = undefined"
+            @mouseenter="scheduleCloseSubmenu"
             @click="select(option)"
           >
             <span class="model-name">{{ option.name }}</span>
@@ -278,7 +326,7 @@ defineExpose({ open: () => {
             :data-highlighted="submenu === 'effort' ? '' : undefined"
             data-submenu="effort"
             :aria-controls="submenu === 'effort' ? `${id}-effort` : undefined"
-            @mouseenter="openSubmenu('effort', $event.currentTarget)"
+            @mouseenter="keepSubmenu(); openSubmenu('effort', $event.currentTarget)"
             @click="openSubmenu('effort', $event.currentTarget, true)"
             @keydown.right.prevent="openSubmenu('effort', $event.currentTarget, true)"
           >
@@ -287,7 +335,7 @@ defineExpose({ open: () => {
             <ChevronRight aria-hidden="true" />
           </button>
           <Teleport to="body" :disabled="placement.side === 'inline'">
-            <div v-if="submenu === 'effort'" :id="`${id}-effort`" class="ui-popover model-submenu-panel" role="menu" :aria-label="t('composer.reasoningEffort')" :data-side="placement.side" :style="panelStyle" data-popover-part @keydown="onKey">
+            <div v-if="submenu === 'effort'" :id="`${id}-effort`" class="ui-popover model-submenu-panel" role="menu" :aria-label="t('composer.reasoningEffort')" :data-side="placement.side" :style="panelStyle" data-popover-part @mouseenter="keepSubmenu" @keydown="onKey">
               <p class="model-submenu-hint">{{ t("composer.effortHint") }}</p>
               <button type="button" role="menuitemradio" class="ui-menu-item" :aria-checked="effort === undefined" @click="chooseEffort(undefined)">
                 <span>{{ t("composer.effortDefault") }}</span>
@@ -312,7 +360,7 @@ defineExpose({ open: () => {
             :data-highlighted="submenu === 'more' ? '' : undefined"
             data-submenu="more"
             :aria-controls="submenu === 'more' ? `${id}-more` : undefined"
-            @mouseenter="openSubmenu('more', $event.currentTarget)"
+            @mouseenter="keepSubmenu(); openSubmenu('more', $event.currentTarget)"
             @click="openSubmenu('more', $event.currentTarget, true)"
             @keydown.right.prevent="openSubmenu('more', $event.currentTarget, true)"
           >
@@ -320,7 +368,7 @@ defineExpose({ open: () => {
             <ChevronRight aria-hidden="true" />
           </button>
           <Teleport to="body" :disabled="placement.side === 'inline'">
-            <div v-if="submenu === 'more'" :id="`${id}-more`" class="ui-popover model-submenu-panel model-more" role="menu" :aria-label="t('composer.moreModels')" :data-side="placement.side" :style="panelStyle" data-popover-part @keydown="onKey">
+            <div v-if="submenu === 'more'" :id="`${id}-more`" class="ui-popover model-submenu-panel model-more" role="menu" :aria-label="t('composer.moreModels')" :data-side="placement.side" :style="panelStyle" data-popover-part @mouseenter="keepSubmenu" @keydown="onKey">
               <label class="ui-menu-search">
                 <Search aria-hidden="true" />
                 <input v-model="query" type="text" :placeholder="t('composer.searchModels')" :aria-label="t('composer.searchModels')">
@@ -349,7 +397,7 @@ defineExpose({ open: () => {
         </div>
       </template>
       <hr class="ui-menu-separator">
-      <div class="model-actions" @mouseenter="submenu = undefined">
+      <div class="model-actions" @mouseenter="scheduleCloseSubmenu">
         <button v-if="model && connection.supports('provider.select') && connection.supports('provider.selection')" type="button" role="menuitem" class="ui-menu-item" :disabled="savingDefault || connection.phase !== 'connected'" @click="makeDefault"><Star aria-hidden="true" />{{ t("composer.setDefault") }}</button>
         <RouterLink class="ui-menu-item" role="menuitem" to="/settings/providers" @click="close"><Settings aria-hidden="true" />{{ t("composer.modelSettings") }}</RouterLink>
       </div>

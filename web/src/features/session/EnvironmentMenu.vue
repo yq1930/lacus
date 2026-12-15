@@ -5,6 +5,7 @@ import { Check, ChevronDown, ChevronRight, Laptop, LoaderCircle, Plus, Search, S
 import { canChooseWorkspace, remoteHost, type SshHost } from "../../desktop"
 import { useSessionsStore, workspaceName, type Workspace } from "../../stores/sessions"
 import { useSshHostsStore } from "../../stores/ssh-hosts"
+import { clampPopoverX } from "../../components/popover-clamp"
 
 /**
  * The environments a new Session can start in, opened from the composer as Claude Code lists
@@ -32,9 +33,24 @@ const SHOWN = 3
 const MORE_WIDTH = 260
 const MORE_GAP = 3
 const MORE_MAX_HEIGHT = 320
+const SUBMENU_CLOSE_DELAY = 150
 /** The submenu keeps this far from the window's edges. */
 const VIEWPORT_MARGIN = 8
 const moreOpen = ref(false)
+const shiftX = ref(0)
+const contentStyle = computed(() => shiftX.value === 0 ? undefined : { translate: `${shiftX.value}px 0` })
+let closeTimer: ReturnType<typeof setTimeout> | undefined
+function keepSubmenu(): void {
+  clearTimeout(closeTimer)
+  closeTimer = undefined
+}
+function scheduleCloseMore(): void {
+  clearTimeout(closeTimer)
+  closeTimer = setTimeout(() => {
+    closeTimer = undefined
+    moreOpen.value = false
+  }, SUBMENU_CLOSE_DELAY)
+}
 /** Beside the menu, level with its row (top to top under a card row, else bottom to bottom); in the menu on a window too narrow for either side. */
 const morePlacement = ref<{ side: "left" | "right" | "inline"; left: number; top?: number; bottom?: number; maxHeight: number }>({ side: "right", left: 0, bottom: 0, maxHeight: MORE_MAX_HEIGHT })
 const moreStyle = computed(() => morePlacement.value.side === "inline"
@@ -61,27 +77,37 @@ const hosts = computed(() => ssh.hosts.filter((host) => needle.value === "" || h
 const label = computed(() => props.cwd !== "" || offersNone.value ? workspaceName(props.cwd) : t("newThread.selectEnvironment"))
 
 const onResize = () => {
+  keepSubmenu()
   moreOpen.value = false
   if (props.variant === "card") close()
+  else if (details.value?.open === true) shiftX.value = clampPopoverX(content.value)
 }
 /** A card row's menu is placed in the window, so it follows the row when the page under it scrolls; More, placed by its row, closes. */
 const onScroll = (event: Event) => {
   if (props.variant !== "card" || details.value?.open !== true) return
   const target = event.target instanceof Node ? event.target : null
   if (target && document.getElementById(`${id}-more`)?.contains(target)) return
+  keepSubmenu()
   moreOpen.value = false
   if (!target || !content.value?.contains(target)) placeUnderRow()
 }
 onMounted(() => {
-  window.addEventListener("resize", onResize)
-  window.addEventListener("scroll", onScroll, true)
+  if (typeof window !== "undefined") {
+    window.addEventListener?.("resize", onResize)
+    window.addEventListener?.("scroll", onScroll, true)
+  }
 })
 onBeforeUnmount(() => {
-  window.removeEventListener("resize", onResize)
-  window.removeEventListener("scroll", onScroll, true)
+  keepSubmenu()
+  if (typeof window !== "undefined") {
+    window.removeEventListener?.("resize", onResize)
+    window.removeEventListener?.("scroll", onScroll, true)
+  }
 })
 
 function close(): void {
+  keepSubmenu()
+  shiftX.value = 0
   moreOpen.value = false
   if (details.value) details.value.open = false
 }
@@ -128,21 +154,26 @@ function chooseFirst(event: KeyboardEvent): void {
 function placeUnderRow(): void {
   const row = details.value?.querySelector("summary")?.getBoundingClientRect()
   if (row === undefined) return
-  const below = window.innerHeight - row.bottom - MORE_GAP - VIEWPORT_MARGIN
-  const above = row.top - MORE_GAP - VIEWPORT_MARGIN
+  const width = Math.min(row.width, Math.max(0, window.innerWidth - 2 * VIEWPORT_MARGIN))
+  const left = Math.max(VIEWPORT_MARGIN, Math.min(row.left, Math.max(VIEWPORT_MARGIN, window.innerWidth - width - VIEWPORT_MARGIN)))
+  const below = Math.max(0, window.innerHeight - row.bottom - MORE_GAP - VIEWPORT_MARGIN)
+  const above = Math.max(0, row.top - MORE_GAP - VIEWPORT_MARGIN)
   cardPlacement.value = below >= CARD_ROOM || below >= above
-    ? { side: "below", left: row.left, width: row.width, top: row.bottom + MORE_GAP, maxHeight: below }
-    : { side: "above", left: row.left, width: row.width, bottom: window.innerHeight - row.top + MORE_GAP, maxHeight: above }
+    ? { side: "below", left, width, top: row.bottom + MORE_GAP, maxHeight: below }
+    : { side: "above", left, width, bottom: window.innerHeight - row.top + MORE_GAP, maxHeight: above }
 }
 
 async function onToggle(): Promise<void> {
   moreOpen.value = false
   query.value = ""
+  keepSubmenu()
+  shiftX.value = 0
   if (details.value?.open !== true) return
   if (props.variant === "card") placeUnderRow()
   void ssh.refresh()
   await nextTick()
-  if (!matchMedia("(pointer: coarse)").matches) search.value?.focus()
+  if (props.variant !== "card") shiftX.value = clampPopoverX(content.value)
+  if (!(typeof matchMedia === "function" && matchMedia("(pointer: coarse)").matches)) search.value?.focus()
 }
 
 /** Escape closes the open menu; with it closed, the key goes on. */
@@ -155,28 +186,48 @@ function dismiss(event: KeyboardEvent): void {
 }
 
 async function openMore(row: EventTarget | null, focus = false): Promise<void> {
-  const box = content.value?.getBoundingClientRect()
-  const rect = row instanceof HTMLElement ? row.getBoundingClientRect() : undefined
-  if (box !== undefined && rect !== undefined) {
+  keepSubmenu()
+  const box = typeof content.value?.getBoundingClientRect === "function" ? content.value.getBoundingClientRect() : undefined
+  const rect = row !== null && typeof row === "object" && typeof (row as { getBoundingClientRect?: unknown }).getBoundingClientRect === "function"
+    ? (row as HTMLElement).getBoundingClientRect()
+    : undefined
+  if (box !== undefined && rect !== undefined && typeof window !== "undefined" && typeof window.innerWidth === "number" && typeof window.innerHeight === "number") {
     const right = box.right + MORE_GAP
     const left = box.left - MORE_GAP - MORE_WIDTH
     const side = window.innerWidth < 720 ? "inline"
       : right + MORE_WIDTH <= window.innerWidth - VIEWPORT_MARGIN ? "right"
         : left >= VIEWPORT_MARGIN ? "left" : "inline"
-    morePlacement.value = cardPlacement.value?.side === "below" && props.variant === "card"
-      ? { side, left: side === "left" ? left : right, top: rect.top, maxHeight: Math.min(MORE_MAX_HEIGHT, window.innerHeight - rect.top - VIEWPORT_MARGIN) }
-      : { side, left: side === "left" ? left : right, bottom: window.innerHeight - rect.bottom, maxHeight: Math.min(MORE_MAX_HEIGHT, rect.bottom - VIEWPORT_MARGIN) }
+    const leftEdge = side === "left" ? left : right
+    const roomAbove = rect.bottom - VIEWPORT_MARGIN
+    const roomBelow = window.innerHeight - Math.max(VIEWPORT_MARGIN, rect.top) - VIEWPORT_MARGIN
+    if (props.variant === "card" && cardPlacement.value?.side === "below") {
+      const top = Math.max(VIEWPORT_MARGIN, rect.top)
+      const availBelow = Math.max(0, window.innerHeight - top - VIEWPORT_MARGIN)
+      morePlacement.value = { side, left: leftEdge, top, maxHeight: Math.min(MORE_MAX_HEIGHT, availBelow) }
+    } else if (roomAbove < 180 && roomBelow > roomAbove) {
+      const top = Math.max(VIEWPORT_MARGIN, rect.top)
+      const availBelow = Math.max(0, window.innerHeight - top - VIEWPORT_MARGIN)
+      morePlacement.value = { side, left: leftEdge, top, maxHeight: Math.min(MORE_MAX_HEIGHT, availBelow) }
+    } else {
+      const bottom = Math.max(VIEWPORT_MARGIN, window.innerHeight - rect.bottom)
+      const availAbove = Math.max(0, window.innerHeight - bottom - VIEWPORT_MARGIN)
+      morePlacement.value = { side, left: leftEdge, bottom, maxHeight: Math.min(MORE_MAX_HEIGHT, availAbove) }
+    }
   }
   moreOpen.value = true
   if (!focus) return
   await nextTick()
-  const panel = document.getElementById(`${id}-more`)
-  ;(panel?.querySelector<HTMLElement>('[aria-checked="true"]') ?? panel?.querySelector<HTMLElement>("button"))?.focus()
+  const panel = typeof document !== "undefined" && typeof document.getElementById === "function" ? document.getElementById(`${id}-more`) : null
+  const first = typeof panel?.querySelector === "function"
+    ? (panel.querySelector<HTMLElement>('[aria-checked="true"]') ?? panel.querySelector<HTMLElement>("button"))
+    : undefined
+  first?.focus()
 }
 
 function closeMore(): void {
+  keepSubmenu()
   moreOpen.value = false
-  content.value?.querySelector<HTMLElement>(".environment-more-row")?.focus()
+  if (typeof content.value?.querySelector === "function") content.value.querySelector<HTMLElement>(".environment-more-row")?.focus()
 }
 </script>
 
@@ -191,18 +242,18 @@ function closeMore(): void {
       <span class="environment-trigger-label">{{ label }}</span>
       <ChevronDown class="environment-chevron" aria-hidden="true" />
     </summary>
-    <div ref="content" class="composer-popover-content ui-popover environment-content" role="menu" :aria-label="t('newThread.selectEnvironment')" :data-side="variant === 'card' ? cardPlacement?.side : undefined" :style="variant === 'card' ? cardStyle : undefined">
+    <div ref="content" class="composer-popover-content ui-popover environment-content" role="menu" :aria-label="t('newThread.selectEnvironment')" :data-side="variant === 'card' ? cardPlacement?.side : undefined" :style="variant === 'card' ? cardStyle : contentStyle">
       <label class="ui-menu-search">
         <Search aria-hidden="true" />
-        <input ref="search" v-model="query" type="text" spellcheck="false" autocapitalize="off" :placeholder="t('environment.search')" :aria-label="t('environment.search')" @input="moreOpen = false" @keydown.enter="chooseFirst">
+        <input ref="search" v-model="query" type="text" spellcheck="false" autocapitalize="off" :placeholder="t('environment.search')" :aria-label="t('environment.search')" @input="keepSubmenu(); moreOpen = false" @keydown.enter="chooseFirst">
       </label>
       <p class="ui-menu-label">{{ remoteHost ?? t("environment.local") }}</p>
       <div class="environment-list">
-        <button v-if="noneShown" type="button" role="menuitemradio" class="ui-menu-item" :aria-checked="cwd === ''" @mouseenter="moreOpen = false" @click="choose('')">
+        <button v-if="noneShown" type="button" role="menuitemradio" class="ui-menu-item" :aria-checked="cwd === ''" @mouseenter="scheduleCloseMore" @click="choose('')">
           <span>{{ t("workspace.none") }}</span>
           <Check v-if="cwd === ''" class="ui-menu-check" aria-hidden="true" />
         </button>
-        <div v-for="workspace in shown" :key="workspace.cwd" class="environment-option" role="none" @mouseenter="moreOpen = false">
+        <div v-for="workspace in shown" :key="workspace.cwd" class="environment-option" role="none" @mouseenter="scheduleCloseMore">
           <button type="button" role="menuitemradio" class="ui-menu-item" :aria-checked="workspace.cwd === cwd" :title="workspace.cwd" @click="choose(workspace.cwd)">
             <span>{{ workspace.name }}</span>
             <Check v-if="workspace.cwd === cwd" class="ui-menu-check" aria-hidden="true" />
@@ -219,7 +270,7 @@ function closeMore(): void {
           :aria-expanded="moreOpen"
           :data-highlighted="moreOpen ? '' : undefined"
           :aria-controls="moreOpen ? `${id}-more` : undefined"
-          @mouseenter="openMore($event.currentTarget)"
+          @mouseenter="keepSubmenu(); openMore($event.currentTarget)"
           @click="openMore($event.currentTarget, true)"
           @keydown.right.prevent="openMore($event.currentTarget, true)"
         >
@@ -237,6 +288,7 @@ function closeMore(): void {
             :data-side="morePlacement.side"
             :style="moreStyle"
             data-popover-part
+            @mouseenter="keepSubmenu"
             @keydown.esc.prevent.stop="closeMore"
             @keydown.left.prevent="closeMore"
           >
@@ -251,9 +303,9 @@ function closeMore(): void {
         </Teleport>
       </div>
       <template v-if="canChooseWorkspace && (needle === '' || hosts.length)">
-        <p class="ui-menu-label" @mouseenter="moreOpen = false">{{ t("ssh.section") }}</p>
+        <p class="ui-menu-label" @mouseenter="scheduleCloseMore">{{ t("ssh.section") }}</p>
         <div class="environment-list">
-          <div v-for="host in hosts" :key="host.id" class="environment-option" role="none" @mouseenter="moreOpen = false">
+          <div v-for="host in hosts" :key="host.id" class="environment-option" role="none" @mouseenter="scheduleCloseMore">
             <button type="button" role="menuitem" class="ui-menu-item" :title="ssh.failures[host.id] ?? host.destination" :aria-busy="ssh.connecting.includes(host.id)" @click="openHost(host)">
               <Server aria-hidden="true" />
               <span>{{ host.name }}</span>
@@ -262,14 +314,14 @@ function closeMore(): void {
             </button>
             <button type="button" role="menuitem" class="ui-icon-button environment-edit" data-variant="ghost" data-size="xs" :aria-label="t('ssh.editNamed', { name: host.name })" @click="editHost(host)"><Settings2 aria-hidden="true" /></button>
           </div>
-          <button v-if="needle === ''" type="button" class="ui-menu-item" @mouseenter="moreOpen = false" @click="addHost">
+          <button v-if="needle === ''" type="button" class="ui-menu-item" @mouseenter="scheduleCloseMore" @click="addHost">
             <Plus aria-hidden="true" />
             <span>{{ t("ssh.add") }}</span>
           </button>
         </div>
       </template>
       <hr class="ui-menu-separator">
-      <button type="button" class="ui-menu-item" @mouseenter="moreOpen = false" @click="create">
+      <button type="button" class="ui-menu-item" @mouseenter="scheduleCloseMore" @click="create">
         <Plus aria-hidden="true" />
         <span>{{ t("environment.new") }}</span>
       </button>
@@ -291,6 +343,7 @@ function closeMore(): void {
 .environment-menu[data-variant="card"] > .environment-content { position: fixed; overflow-y: auto; transform-origin: top left; --popover-enter-y: -4px; }
 .environment-menu[data-variant="card"] > .environment-content[data-side="above"] { transform-origin: bottom left; --popover-enter-y: 4px; }
 .environment-content { border-radius: var(--radius-xl); padding: var(--space-1) var(--space-2); }
+.environment-menu:not([data-variant="card"]) > .environment-content { max-height: min(480px, calc(100dvh - 100px)); overflow-y: auto; overscroll-behavior: contain; }
 .environment-content .ui-menu-label { text-transform: none; letter-spacing: 0; }
 .environment-content .ui-menu-check, .environment-more-panel .ui-menu-check { color: var(--info); }
 .environment-list { display: flex; max-height: min(240px, 36dvh); flex-direction: column; gap: 2px; overflow-y: auto; }

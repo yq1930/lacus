@@ -10,10 +10,11 @@ export type ContextActions = {
 </script>
 
 <script setup lang="ts">
-import { computed, nextTick, ref, useId } from "vue"
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, useId } from "vue"
 import { useI18n } from "vue-i18n"
 import { RefreshCw } from "lucide-vue-next"
 import type { ContextPartKind, ContextUsage } from "../../../rpc/protocol"
+import { clampPopoverX } from "../../../components/popover-clamp"
 import { formatTokens } from "./usage-format"
 
 /**
@@ -30,11 +31,19 @@ const props = defineProps<{
 }>()
 const { t } = useI18n()
 const details = ref<HTMLDetailsElement>()
+const content = ref<HTMLElement>()
 const loading = ref(false)
 const compacting = ref(false)
 const saving = ref(false)
 const error = ref("")
 const windowId = useId()
+const shiftX = ref(0)
+const contentStyle = computed(() => shiftX.value === 0 ? undefined : { translate: `${shiftX.value}px 0` })
+const onResize = () => {
+  if (details.value?.open === true) shiftX.value = clampPopoverX(content.value)
+}
+onMounted(() => { if (typeof window !== "undefined") window.addEventListener?.("resize", onResize) })
+onBeforeUnmount(() => { if (typeof window !== "undefined") window.removeEventListener?.("resize", onResize) })
 
 /** Windows offered below the model's, largest first; each still leaves `MIN_ROOM` to fill once a reply's allowance is set aside. */
 const WINDOWS = [800_000, 512_000, 400_000, 256_000, 200_000, 160_000, 128_000, 100_000, 64_000]
@@ -131,10 +140,15 @@ async function chooseWindow(event: Event): Promise<void> {
 }
 
 /** Opening reads the window again; during a run the reading waits for its end. */
-function onToggle(): void {
-  if (details.value?.open !== true) return
+async function onToggle(): Promise<void> {
+  if (details.value?.open !== true) {
+    shiftX.value = 0
+    return
+  }
   error.value = ""
   if (!props.running) void refresh()
+  await nextTick()
+  if (details.value?.open === true) shiftX.value = clampPopoverX(content.value)
 }
 
 /** Opens the popover from `/context`, as the dial does, with focus on the dial so Escape closes it. */
@@ -150,6 +164,7 @@ function dismiss(event: KeyboardEvent): void {
   if (details.value?.open !== true) return
   event.preventDefault()
   event.stopPropagation()
+  shiftX.value = 0
   details.value.open = false
   details.value.querySelector("summary")?.focus()
 }
@@ -160,7 +175,7 @@ function dismiss(event: KeyboardEvent): void {
     <summary class="ui-icon-button context-dial" data-variant="ghost" data-size="sm" :data-near="near ? '' : undefined" aria-haspopup="dialog" :aria-label="label" v-tooltip="label">
       <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="7" class="context-track" /><circle v-if="ratio > 0" cx="8" cy="8" r="2.75" class="context-fill" :stroke-dasharray="`${ratio * 17.28} 17.28`" transform="rotate(-90 8 8)" /></svg>
     </summary>
-    <div class="composer-popover-content is-end ui-popover context-popover" data-width="lg" role="dialog" :aria-label="t('context.title')">
+    <div ref="content" class="composer-popover-content is-end ui-popover context-popover" :style="contentStyle" data-width="lg" role="dialog" :aria-label="t('context.title')">
       <header class="context-heading">
         <h3>{{ t("context.title") }}</h3>
         <button v-if="actions" type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-busy="loading" :aria-label="t('context.refresh')" v-tooltip="t('context.refresh')" @click="refresh"><RefreshCw :class="{ 'is-spinning': loading }" aria-hidden="true" /></button>

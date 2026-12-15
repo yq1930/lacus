@@ -67,7 +67,8 @@ async function stop(): Promise<void> {
 
 <style scoped>
 .loop-bar { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--card); font-size: var(--text-sm); }
-.loop-summary { display: flex; align-items: center; gap: var(--space-2); min-width: 0; padding: var(--space-2) var(--space-3); border: 0; background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+.loop-summary { display: flex; align-items: center; gap: var(--space-2); min-width: 0; padding: var(--space-2) var(--space-3); border: 0; border-radius: var(--radius-lg); background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+.loop-summary:focus-visible { outline: none; box-shadow: inset 0 0 0 2px var(--ring); }
 .loop-icon { flex: none; color: var(--accent-strong); }
 .loop-title { flex: none; font-weight: var(--weight-medium); }
 .loop-summary > .ui-badge { flex: none; }

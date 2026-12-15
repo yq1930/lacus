@@ -9,12 +9,13 @@ export const CYCLE_MODES: readonly WorkMode[] = ["auto", "workspace-write", "pla
 </script>
 
 <script setup lang="ts">
-import { computed, nextTick, ref, type Component } from "vue"
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, type Component } from "vue"
 import { RouterLink } from "vue-router"
 import { useI18n } from "vue-i18n"
 import { Check, ChevronDown, Eye, Hand, ListChecks, PencilLine, ShieldCheck, Zap } from "lucide-vue-next"
 import ConfirmDialog from "../../../components/ConfirmDialog.vue"
 import { moveInMenu } from "../../../components/menu-keys"
+import { clampPopoverX } from "../../../components/popover-clamp"
 import { withKeys } from "../../../app/shortcuts"
 import type { PermissionPolicy } from "../../../rpc/protocol"
 
@@ -31,6 +32,13 @@ const { t } = useI18n()
 const details = ref<HTMLDetailsElement>()
 const content = ref<HTMLDivElement>()
 const confirm = ref<InstanceType<typeof ConfirmDialog>>()
+const shiftX = ref(0)
+const contentStyle = computed(() => shiftX.value === 0 ? undefined : { translate: `${shiftX.value}px 0` })
+const onResize = () => {
+  if (details.value?.open === true) shiftX.value = clampPopoverX(content.value)
+}
+onMounted(() => { if (typeof window !== "undefined") window.addEventListener?.("resize", onResize) })
+onBeforeUnmount(() => { if (typeof window !== "undefined") window.removeEventListener?.("resize", onResize) })
 
 const ICONS: Record<WorkMode, Component> = {
   "ask": Hand,
@@ -50,6 +58,7 @@ async function choose(mode: WorkMode): Promise<void> {
   // Focus on an item would be lost as the menu hides; it goes back to the trigger instead.
   const active = content.value?.ownerDocument?.activeElement
   const inside = active != null && content.value?.contains(active) === true
+  shiftX.value = 0
   if (details.value) details.value.open = false
   if (inside) details.value?.querySelector("summary")?.focus()
   if (confirmed && mode !== props.current) emit("select", mode)
@@ -57,11 +66,16 @@ async function choose(mode: WorkMode): Promise<void> {
 
 /** An opened menu takes focus on the current mode, so its keys reach the menu. */
 async function onToggle(): Promise<void> {
-  if (details.value?.open !== true) return
+  if (details.value?.open !== true) {
+    shiftX.value = 0
+    return
+  }
   await nextTick()
-  if (matchMedia("(pointer: coarse)").matches) return
+  shiftX.value = clampPopoverX(content.value)
+  if (typeof matchMedia === "function" && matchMedia("(pointer: coarse)").matches) return
   const items = content.value
-  ;(items?.querySelector<HTMLElement>('[role="menuitemradio"][aria-checked="true"]') ?? items?.querySelector<HTMLElement>('[role="menuitemradio"]'))?.focus()
+  if (typeof items?.querySelector !== "function") return
+  ;(items.querySelector<HTMLElement>('[role="menuitemradio"][aria-checked="true"]') ?? items.querySelector<HTMLElement>('[role="menuitemradio"]'))?.focus()
 }
 
 /** As in Claude Code, a number key picks the mode at that place; Escape closes the menu. */
@@ -69,6 +83,7 @@ function onKey(event: KeyboardEvent): void {
   if (event.defaultPrevented || event.isComposing || event.keyCode === 229 || event.metaKey || event.ctrlKey || event.altKey) return
   if (event.key === "Escape") {
     event.preventDefault()
+    shiftX.value = 0
     if (details.value) details.value.open = false
     details.value?.querySelector("summary")?.focus()
     return
@@ -92,7 +107,7 @@ defineExpose({ open: () => {
       <span>{{ current === undefined ? t("composer.mode.label") : t(`composer.mode.${current}`) }}</span>
       <ChevronDown class="work-mode-chevron" aria-hidden="true" />
     </summary>
-    <div ref="content" class="composer-popover-content is-end ui-popover work-mode-content" data-width="lg" role="menu" :aria-label="t('composer.mode.label')" @keydown="onKey">
+    <div ref="content" class="composer-popover-content is-end ui-popover work-mode-content" :style="contentStyle" data-width="lg" role="menu" :aria-label="t('composer.mode.label')" @keydown="onKey">
       <button
         v-for="(mode, index) in modes"
         :key="mode"
@@ -130,7 +145,7 @@ defineExpose({ open: () => {
 .work-mode-trigger[data-mode="plan"] { background: var(--accent); color: var(--accent-foreground); }
 .work-mode-chevron { transition: transform var(--duration-press) var(--ease-out); }
 .work-mode-menu[open] .work-mode-chevron { transform: rotate(180deg); }
-.work-mode-content { display: grid; gap: 2px; }
+.work-mode-content { display: grid; gap: 2px; max-height: min(460px, calc(100dvh - 100px)); overflow-y: auto; overscroll-behavior: contain; }
 .work-mode-text { display: grid; min-width: 0; flex: 1; }
 /* The number keeps to the title line, after the check mark as in Claude Code. */
 .work-mode-number { margin-left: 0; line-height: 18px; }

@@ -15,32 +15,102 @@ const expanded = ref(false)
 const left = ref(0)
 const top = ref(0)
 const beside = ref(false)
-function close(): void { dialog.value?.close(); expanded.value = false }
+const above = ref(false)
+function close(): void {
+  if (typeof window !== "undefined") window.removeEventListener?.("resize", close)
+  dialog.value?.close()
+  expanded.value = false
+}
+function onClosed(): void {
+  if (typeof window !== "undefined") window.removeEventListener?.("resize", close)
+  expanded.value = false
+}
 async function open(from?: MouseEvent | HTMLElement): Promise<void> {
   const element = dialog.value
   if (!element) return
-  const below = from instanceof HTMLElement ? from.getBoundingClientRect() : undefined
-  const anchor = below ?? trigger.value?.getBoundingClientRect()
-  const event = from instanceof MouseEvent ? from : undefined
-  const side = props.side === "right" && below !== undefined && below.right + 4 + 208 <= window.innerWidth - 8 ? below : undefined
+  const event = typeof MouseEvent !== "undefined" && from instanceof MouseEvent ? from : undefined
+  const anchor = event === undefined && from !== undefined && typeof (from as { getBoundingClientRect?: unknown }).getBoundingClientRect === "function"
+    ? from as HTMLElement
+    : undefined
+  const below = anchor?.getBoundingClientRect()
+  const origin = below ?? trigger.value?.getBoundingClientRect()
+  const viewportWidth = typeof window !== "undefined" && typeof window.innerWidth === "number" ? window.innerWidth : 0
+  const viewportHeight = typeof window !== "undefined" && typeof window.innerHeight === "number" ? window.innerHeight : 0
+  const side = props.side === "right" && below !== undefined && below.right + 4 + 208 <= viewportWidth - 8 ? below : undefined
   beside.value = side !== undefined
-  left.value = side ? side.right + 4 : Math.max(8, Math.min(below?.left ?? event?.clientX ?? (anchor?.right ?? 0) - 208, window.innerWidth - 216))
-  top.value = side ? side.top : event?.clientY ?? (anchor?.bottom ?? 0) + 4
+  above.value = false
+  const initialLeft = below?.left ?? event?.clientX ?? (origin?.right ?? 0) - 208
+  left.value = side ? side.right + 4 : Math.max(8, viewportWidth > 0 ? Math.min(initialLeft, viewportWidth - 216) : initialLeft)
+  top.value = side ? side.top : event?.clientY ?? (origin?.bottom ?? 0) + 4
   element.showModal()
   expanded.value = true
+  if (typeof window !== "undefined") window.addEventListener?.("resize", close)
   await nextTick()
-  const first = element.querySelector<HTMLButtonElement>("button:not(:disabled)")
-  if (side && first) top.value = side.top + side.height / 2 - element.clientTop - first.offsetTop - first.offsetHeight / 2
-  // A menu that would run off the bottom opens above its anchor (the composer's), or is pulled up to fit.
-  else if (!side && below !== undefined && top.value + element.offsetHeight > window.innerHeight - 8) top.value = below.top - element.offsetHeight - 4
-  top.value = Math.max(8, Math.min(top.value, window.innerHeight - element.offsetHeight - 8))
+  const first = typeof element.querySelector === "function" ? element.querySelector<HTMLButtonElement>("button:not(:disabled)") : undefined
+  const width = element.offsetWidth || 208
+  const height = element.offsetHeight || 0
+  if (side !== undefined) {
+    if (first) top.value = side.top + side.height / 2 - (element.clientTop ?? 0) - first.offsetTop - first.offsetHeight / 2
+    left.value = Math.max(8, Math.min(side.right + 4, Math.max(8, viewportWidth - width - 8)))
+    top.value = Math.max(8, Math.min(top.value, Math.max(8, viewportHeight - height - 8)))
+  } else {
+    if (event !== undefined) {
+      left.value = event.clientX
+      top.value = event.clientY
+      if (viewportHeight > 0 && top.value + height > viewportHeight - 8) {
+        if (event.clientY - height >= 8 || event.clientY - 8 > viewportHeight - 8 - event.clientY) {
+          above.value = true
+          top.value = event.clientY - height
+        }
+      }
+    } else if (origin !== undefined) {
+      if (origin.bottom + 4 + height > viewportHeight - 8 && origin.top - 4 - 8 > viewportHeight - 8 - origin.bottom - 4) {
+        above.value = true
+        top.value = origin.top - height - 4
+      } else {
+        top.value = origin.bottom + 4
+      }
+      left.value = below?.left ?? origin.right - width
+    }
+    if (viewportWidth > 0) left.value = Math.max(8, Math.min(left.value, Math.max(8, viewportWidth - width - 8)))
+    if (viewportHeight > 0) top.value = Math.max(8, Math.min(top.value, Math.max(8, viewportHeight - height - 8)))
+  }
   first?.focus()
+}
+function onDialogClick(event: MouseEvent): void {
+  const element = dialog.value
+  if (!element) return
+  const target = event.target as (HTMLElement & { closest?: (selector: string) => Element | null }) | null
+  if (target !== element) {
+    if (controlOf(target) !== null) close()
+    return
+  }
+  const box = typeof element.getBoundingClientRect === "function" ? element.getBoundingClientRect() : undefined
+  if (box !== undefined && box.width > 0 && box.height > 0
+    && event.clientX >= box.left && event.clientX <= box.right && event.clientY >= box.top && event.clientY <= box.bottom) return
+  close()
+}
+function controlOf(target: HTMLElement | null): Element | null {
+  if (target === null) return null
+  if (typeof target.closest === "function") return target.closest("button:not(:disabled), a")
+  let node = target as unknown as { tagName?: string; type?: string; disabled?: boolean; props?: Record<string, unknown>; parent?: unknown } | null | undefined
+  while (node !== null && node !== undefined) {
+    const tag = (node.tagName ?? node.type ?? "").toLowerCase()
+    if (tag === "button" || tag === "a") {
+      const disabled = node.disabled === true || typeof node.disabled === "string" || node.props?.disabled === true || typeof node.props?.disabled === "string"
+      return disabled ? null : node as unknown as Element
+    }
+    node = node.parent as typeof node
+  }
+  return null
 }
 function key(event: KeyboardEvent): void {
   if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return
   event.preventDefault()
-  const items = [...(dialog.value?.querySelectorAll<HTMLButtonElement>("button:not(:disabled)") ?? [])]
-  const index = items.findIndex((item) => item === document.activeElement)
+  const found = typeof dialog.value?.querySelectorAll === "function" ? dialog.value.querySelectorAll<HTMLButtonElement>("button:not(:disabled)") : []
+  const items = [...found]
+  const focused = typeof document !== "undefined" ? document.activeElement : null
+  const index = items.findIndex((item) => item === focused)
   const next = event.key === "Home" ? 0 : event.key === "End" ? items.length - 1 : (index + (event.key === "ArrowDown" ? 1 : -1) + items.length) % items.length
   items[next]?.focus()
 }
@@ -51,13 +121,14 @@ defineExpose({ open })
 <template>
   <slot v-if="$slots.trigger" name="trigger" :open="open" :expanded="expanded" />
   <button v-else ref="trigger" type="button" class="ui-icon-button" :class="triggerClass" data-variant="ghost" data-size="sm" :aria-label="label" aria-haspopup="dialog" :aria-expanded="expanded" v-tooltip="label" @click.stop="open()"><component :is="icon ?? MoreHorizontal" aria-hidden="true" /></button>
-  <dialog ref="dialog" class="row-action-menu ui-popover" :data-side="beside ? 'right' : undefined" :style="{ left: `${left}px`, top: `${top}px` }" :aria-label="label" @cancel="expanded = false" @close="expanded = false" @keydown="key" @click="($event.target === dialog || ($event.target as HTMLElement).closest('button')) && close()" @contextmenu.prevent.stop="$event.target === dialog && close()">
+  <dialog ref="dialog" class="row-action-menu ui-popover" :data-side="beside ? 'right' : undefined" :data-placement="above ? 'top' : undefined" :style="{ left: `${left}px`, top: `${top}px` }" :aria-label="label" @cancel="expanded = false" @close="onClosed" @keydown="key" @click="onDialogClick" @contextmenu.prevent.stop="$event.target === dialog && close()">
     <slot />
   </dialog>
 </template>
 
 <style scoped>
-.row-action-menu { position: fixed; width: 208px; max-width: calc(100vw - 16px); margin: 0; padding: var(--space-1); }
+.row-action-menu { position: fixed; width: 208px; max-width: calc(100vw - 16px); max-height: calc(100dvh - 16px); margin: 0; padding: var(--space-1); overflow-y: auto; overscroll-behavior: contain; }
 .row-action-menu::backdrop { background: transparent; }
 .row-action-menu[data-side="right"] { transform-origin: top left; }
+.row-action-menu[data-placement="top"] { transform-origin: bottom; --popover-enter-y: 4px; }
 </style>

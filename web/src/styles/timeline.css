@@ -148,6 +148,7 @@
    hover and the expanded row take the --hover fill. */
 .timeline-work-group-toggle, .timeline-work-item-toggle { display: flex; width: calc(100% + var(--space-2)); min-width: 0; height: var(--control-sm); align-items: center; justify-content: flex-start; gap: var(--space-2); margin-left: calc(-1 * var(--space-2)); padding: 0 var(--space-2); border: 0; border-radius: var(--control-sm-radius); background: transparent; color: var(--muted-foreground); font-size: var(--text-md); font-weight: var(--weight-regular); text-align: left; cursor: pointer; transition: background-color var(--duration-hover) ease, color var(--duration-hover) ease; }
 .timeline-work-group-toggle:is(:hover, [aria-expanded="true"]), .timeline-work-item-toggle:is(:hover, [aria-expanded="true"]):not(.is-static) { background: var(--hover); color: var(--foreground); }
+.timeline-work-group-toggle:focus-visible, .timeline-work-item-toggle:focus-visible { outline: none; box-shadow: inset 0 0 0 2px var(--ring); }
 /* An open group's label stays at the top while its rows scroll past, so it can be
    closed from anywhere; the same fill laid on the page colour hides the rows under it.
    Sticky offsets start below the scroller's padding, so the label rises over it. */
@@ -209,7 +210,7 @@
 .thinking-card-tokens, .thinking-card-lines { overflow: hidden; text-overflow: ellipsis; }
 .thinking-card-actions { display: flex; flex: none; align-items: center; gap: var(--space-1); }
 .thinking-card-copy .is-copied { color: var(--success); }
-.thinking-card-outline { display: flex; align-items: center; gap: var(--space-1); padding: var(--space-1) var(--space-2); overflow-x: auto; overflow-y: hidden; border-bottom: 1px solid color-mix(in oklab, var(--border) 65%, transparent); scrollbar-width: thin; }
+.thinking-card-outline { display: flex; align-items: center; gap: var(--space-1); padding: 6px var(--space-2); overflow-x: auto; overflow-y: hidden; border-bottom: 1px solid color-mix(in oklab, var(--border) 65%, transparent); scroll-padding-inline: var(--space-2); scrollbar-width: thin; }
 .thinking-card-outline-pill { display: inline-flex; flex: none; max-width: 220px; min-width: 0; align-items: center; gap: 5px; height: 22px; padding: 0 9px; border: 1px solid color-mix(in oklab, var(--border) 85%, transparent); border-radius: var(--radius-pill); background: color-mix(in oklab, var(--card) 65%, transparent); color: var(--muted-foreground); font: inherit; font-size: var(--text-xs); line-height: 1; cursor: pointer; transition: border-color var(--duration-hover) ease, background-color var(--duration-hover) ease, color var(--duration-hover) ease; }
 .thinking-card-outline-pill:hover { border-color: color-mix(in oklab, var(--primary) 40%, var(--border)); background: color-mix(in oklab, var(--primary) 8%, var(--card)); color: var(--foreground); }
 .thinking-card-outline-pill:focus-visible { outline: none; box-shadow: var(--focus-ring); }

@@ -65,6 +65,7 @@ async function remove(): Promise<void> {
 .session-title { display: flex; min-width: 0; margin: 0; }
 .session-title:focus-visible { outline: none; }
 .session-title-button { display: inline-flex; min-width: 0; flex: 0 1 auto; height: var(--control-sm); align-items: center; gap: var(--space-1); padding: 0 var(--space-2); margin-left: calc(-1 * var(--space-2)); border: 0; border-radius: var(--control-sm-radius); background: transparent; color: var(--foreground); font-size: var(--text-md); font-weight: var(--weight-medium); cursor: pointer; }
+.session-title-button:focus-visible { outline: none; box-shadow: var(--focus-ring); }
 .session-title-button > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .session-title-button > svg { width: 14px; height: 14px; flex: none; color: var(--muted-foreground); transition: transform var(--duration-press) var(--ease-out); }
 .session-title-button[aria-expanded="true"] > svg { transform: rotate(180deg); }

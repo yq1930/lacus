@@ -62,7 +62,8 @@ async function write(call: GoalCall): Promise<void> {
 
 <style scoped>
 .goal-bar { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--card); font-size: var(--text-sm); }
-.goal-summary { display: flex; align-items: center; gap: var(--space-2); min-width: 0; padding: var(--space-2) var(--space-3); border: 0; background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+.goal-summary { display: flex; align-items: center; gap: var(--space-2); min-width: 0; padding: var(--space-2) var(--space-3); border: 0; border-radius: var(--radius-lg); background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+.goal-summary:focus-visible { outline: none; box-shadow: inset 0 0 0 2px var(--ring); }
 .goal-icon { flex: none; color: var(--muted-foreground); }
 .goal-bar[data-status="active"] .goal-icon { color: var(--accent-strong); }
 .goal-title { flex: none; font-weight: var(--weight-medium); }

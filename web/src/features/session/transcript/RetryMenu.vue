@@ -40,6 +40,7 @@ const GAP = 4
 const EDGE = 8
 /** Past this many models the list gets a search field. */
 const SEARCH_FROM = 8
+const width = ref(WIDTH)
 
 const choices = computed(() => modelChoices(models.providers ?? [], props.retry.model))
 const current = computed(() => choices.value.find((choice) => sameModel(choice, props.retry.model)))
@@ -62,7 +63,13 @@ const groups = computed(() => {
 })
 
 function close(): void {
+  if (typeof window !== "undefined") window.removeEventListener?.("resize", close)
   dialog.value?.close()
+  expanded.value = false
+}
+
+function onClosed(): void {
+  if (typeof window !== "undefined") window.removeEventListener?.("resize", close)
   expanded.value = false
 }
 
@@ -78,10 +85,13 @@ async function open(): Promise<void> {
     .then((count) => { if (asked === reading) restorable.value = count })
     .catch(() => { if (asked === reading) restorable.value = 0 })
   if (models.providers === undefined && models.available) void models.load()
-  left.value = Math.max(EDGE, Math.min(anchor.left, window.innerWidth - WIDTH - EDGE))
+  const viewportWidth = typeof window !== "undefined" && typeof window.innerWidth === "number" && window.innerWidth > 0 ? window.innerWidth : WIDTH + 2 * EDGE
+  width.value = Math.max(0, Math.min(WIDTH, viewportWidth - 2 * EDGE))
+  left.value = Math.max(EDGE, Math.min(anchor.left, Math.max(EDGE, viewportWidth - width.value - EDGE)))
   top.value = anchor.bottom + GAP
   element.showModal()
   expanded.value = true
+  if (typeof window !== "undefined") window.addEventListener?.("resize", close)
   await nextTick()
   place()
   element.querySelector<HTMLButtonElement>("[role^='menuitem']")?.focus()
@@ -94,14 +104,17 @@ async function open(): Promise<void> {
 function place(): void {
   const element = dialog.value
   if (!element || !anchor || !expanded.value) return
-  element.style.maxHeight = ""
+  if (element.style) element.style.maxHeight = ""
   const height = element.offsetHeight
-  const below = window.innerHeight - EDGE - anchor.bottom - GAP
+  const viewportHeight = typeof window !== "undefined" && typeof window.innerHeight === "number" && window.innerHeight > 0 ? window.innerHeight : EDGE * 2 + height
+  const below = viewportHeight - EDGE - anchor.bottom - GAP
   const above = anchor.top - GAP - EDGE
   const downward = height <= below || (height > above && below >= above)
-  const room = downward ? below : above
-  element.style.maxHeight = `${room}px`
-  top.value = downward ? anchor.bottom + GAP : anchor.top - GAP - Math.min(height, room)
+  const maxRoom = Math.max(0, viewportHeight - 2 * EDGE)
+  const room = Math.min(maxRoom, Math.max(120, downward ? below : above))
+  if (element.style) element.style.maxHeight = `${room}px`
+  const wanted = downward ? anchor.bottom + GAP : anchor.top - GAP - Math.min(height, room)
+  top.value = Math.max(EDGE, Math.min(wanted, Math.max(EDGE, viewportHeight - EDGE - Math.min(height, room))))
 }
 // The count of files and the models arrive after the menu opens, and it grows with them.
 watch([restorable, () => models.providers, query], () => void nextTick(place))
@@ -138,6 +151,17 @@ function pickFirst(event: KeyboardEvent): void {
   void run(first)
 }
 
+function onClick(event: MouseEvent): void {
+  const element = dialog.value
+  if (!element || event.target !== element) return
+  const box = typeof element.getBoundingClientRect === "function" ? element.getBoundingClientRect() : undefined
+  if (box !== undefined && box.width > 0 && box.height > 0) {
+    if (event.clientX < box.left || event.clientX > box.right || event.clientY < box.top || event.clientY > box.bottom) close()
+    return
+  }
+  close()
+}
+
 async function run(model: ModelChoice | undefined): Promise<void> {
   if (busy.value) return
   busy.value = true
@@ -159,7 +183,7 @@ onBeforeUnmount(close)
     <LoaderCircle v-if="busy" class="is-spinning" aria-hidden="true" />
     <RotateCcw v-else aria-hidden="true" />
   </button>
-  <dialog ref="dialog" class="retry-menu ui-popover" :style="{ left: `${left}px`, top: `${top}px`, width: `${WIDTH}px` }" :aria-label="t('retry.again')" @cancel="expanded = false" @close="expanded = false" @click="$event.target === dialog && close()">
+  <dialog ref="dialog" class="retry-menu ui-popover" :style="{ left: `${left}px`, top: `${top}px`, width: `${width}px` }" :aria-label="t('retry.again')" @cancel="expanded = false" @close="onClosed" @click="onClick">
     <div v-if="expanded" ref="menu" role="menu" :aria-label="t('retry.again')" @keydown="onKey">
       <button type="button" role="menuitem" class="ui-menu-item" @click="run(undefined)">
         <RotateCcw aria-hidden="true" />

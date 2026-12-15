@@ -233,6 +233,20 @@ const { matches, commandMode, open: menuOpen, active: activeIndex, move: moveCom
   commands: builtInCommands,
   listSkills: () => props.listSkills,
 })
+watch([activeIndex, menuOpen], () => {
+  if (!menuOpen.value) return
+  void nextTick(() => {
+    if (typeof document === "undefined" || typeof document.getElementById !== "function") return
+    document.getElementById(`${menuId}-${activeIndex.value}`)?.scrollIntoView?.({ block: "nearest" })
+  })
+})
+watch([candidateActive, mentionShown], () => {
+  if (!mentionShown.value) return
+  void nextTick(() => {
+    if (typeof document === "undefined" || typeof document.getElementById !== "function") return
+    document.getElementById(`${mentionMenuId}-${candidateActive.value}`)?.scrollIntoView?.({ block: "nearest" })
+  })
+})
 /** As Claude Code's composer: the context window's dial, once there is a reading of it. */
 const contextShown = computed(() => props.contextUsage !== undefined && props.contextUsage.contextWindow > 0)
 /** The stop button stays while a run is under way; a draft then puts the send button beside it, which queues. */
@@ -676,17 +690,18 @@ defineExpose({
       <div v-if="mentionShown" :id="mentionMenuId" class="command-menu ui-popover" role="listbox" :aria-label="t('composer.files')">
         <button
           v-for="(candidate, index) in candidates"
+          :id="`${mentionMenuId}-${index}`"
           :key="candidate.absolutePath"
           type="button"
           role="option"
-          class="ui-menu-item command-item"
+          class="ui-menu-item mention-item"
           :aria-selected="index === candidateActive"
           :data-highlighted="index === candidateActive ? '' : undefined"
           @mousedown.prevent
           @mouseenter="candidateActive = index"
           @click.stop="acceptCandidate(candidate)"
         >
-          <span class="command-name">{{ candidate.relativePath }}<template v-if="candidate.dir">/</template></span>
+          <span class="mention-name">{{ candidate.relativePath }}<template v-if="candidate.dir">/</template></span>
         </button>
         <p class="command-keys">{{ t("composer.mentionKeys") }}</p>
       </div>
@@ -712,7 +727,7 @@ defineExpose({
             :aria-label="placeholder ?? t('composer.sendMessage')"
             :aria-controls="menuOpen ? menuId : mentionShown ? mentionMenuId : undefined"
             :aria-expanded="menuOpen || mentionShown"
-            :aria-activedescendant="menuOpen ? `${menuId}-${activeIndex}` : undefined"
+            :aria-activedescendant="menuOpen ? `${menuId}-${activeIndex}` : mentionShown ? `${mentionMenuId}-${candidateActive}` : undefined"
             @input="resize(); updateMention()"
             @keydown="onKeydown"
             @keyup="updateMention"
@@ -767,7 +782,10 @@ defineExpose({
 .command-category, .command-description { color: var(--muted-foreground); }
 .command-category { font-size: var(--text-xs); }
 .command-name { font-family: var(--font-mono); }
+.command-category, .command-name, .command-description { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .command-argument { color: var(--muted-foreground); font-size: var(--text-xs); }
+.mention-item { display: flex; min-width: 0; align-items: center; }
+.mention-name { min-width: 0; flex: 1; overflow: hidden; font-family: var(--font-mono); text-overflow: ellipsis; white-space: nowrap; }
 .draft-attachments { display: flex; flex-wrap: wrap; gap: var(--space-2); padding: var(--space-2) var(--space-3) 0; }
 .draft-chip { display: inline-flex; min-width: 0; align-items: center; gap: var(--space-1); padding: 2px var(--space-1) 2px var(--space-2); border: 1px solid var(--border); border-radius: var(--control-sm-radius); background: var(--muted); font-size: var(--text-xs); }
 .draft-thumb { width: 36px; height: 36px; border-radius: var(--control-xs-radius); object-fit: cover; }
@@ -776,5 +794,9 @@ defineExpose({
 .composer-surface[data-shell] { border-color: color-mix(in oklab, var(--info) 55%, var(--border)); }
 .composer-shell-hint { display: flex; margin: 0; padding: var(--space-1) var(--space-1) 0; }
 .command-keys { margin: var(--space-1) 0 0; padding: var(--space-2); border-top: 1px solid var(--border); color: var(--muted-foreground); font-size: var(--text-xs); }
+@container composer (max-width: 480px) {
+  .command-item { grid-template-columns: auto minmax(0, 1fr); }
+  .command-category { display: none; }
+}
 
 </style>

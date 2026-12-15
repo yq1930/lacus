@@ -37,7 +37,7 @@ const menu = ref<HTMLDialogElement>()
 const confirm = ref<InstanceType<typeof ConfirmDialog>>()
 const expanded = ref(false)
 const frame = ref({ left: 0, top: 0, width: 0 })
-const { submenu, submenuTop, inline, openSubmenu, hover, keepSubmenu, items, onKey, onCancel, reset } = useSubmenus<Submenu>({ menu, left: () => frame.value.left, top: () => frame.value.top, id, width: SUBMENU_WIDTH })
+const { submenu, submenuTop, inline, openSubmenu, hover, keepSubmenu, items, onKey, onCancel, reset } = useSubmenus<Submenu>({ menu, left: () => frame.value.left, top: () => frame.value.top, setTop: (top) => { frame.value.top = top }, id, width: SUBMENU_WIDTH })
 const settingsKeys = shortcutText("openSettings")
 const shortcutsKeys = shortcutText("showShortcuts")
 const signedIn = computed(() => account.name !== undefined)
@@ -58,6 +58,7 @@ async function open(): Promise<void> {
   frame.value = { left: Math.max(MARGIN, Math.min(anchor.left, window.innerWidth - width - MARGIN)), top: anchor.top, width }
   element.showModal()
   expanded.value = true
+  if (typeof window !== "undefined") window.addEventListener?.("resize", onResize)
   await nextTick()
   // The chip sits at the bottom of the sidebar: the menu opens above it, or below it when there is no room above.
   const above = anchor.top - GAP - element.offsetHeight
@@ -65,12 +66,18 @@ async function open(): Promise<void> {
   items(element)[0]?.focus()
 }
 
+function onResize(): void {
+  close()
+}
+
 function close(): void {
+  if (typeof window !== "undefined") window.removeEventListener?.("resize", onResize)
   reset()
   menu.value?.close()
 }
 
 function onClosed(): void {
+  if (typeof window !== "undefined") window.removeEventListener?.("resize", onResize)
   reset()
   expanded.value = false
 }
@@ -124,6 +131,7 @@ onBeforeUnmount(close)
   <dialog
     ref="menu"
     class="account-menu ui-popover"
+    :data-inline-open="inline && submenu !== undefined || undefined"
     :style="{ left: `${frame.left}px`, top: `${frame.top}px`, width: `${frame.width}px` }"
     :aria-label="t('sidebar.account')"
     @cancel="onCancel"
@@ -211,6 +219,7 @@ onBeforeUnmount(close)
 <style scoped>
 .account-chip { display: flex; width: 100%; min-width: 0; height: var(--control-md); align-items: center; gap: var(--space-2); padding: 0 var(--space-2); border: 0; border-radius: var(--control-md-radius); background: transparent; color: inherit; font: inherit; font-size: var(--text-base); text-align: left; cursor: pointer; }
 .account-chip:is(:hover, [aria-expanded="true"]) { background: var(--hover); }
+.account-chip:focus-visible { outline: none; box-shadow: inset 0 0 0 2px var(--ring); }
 .account-avatar { width: 20px; height: 20px; flex: none; }
 .account-name { min-width: 0; overflow: hidden; font-weight: var(--weight-medium); text-overflow: ellipsis; white-space: nowrap; }
 .account-plan { flex: none; margin-left: calc(-1 * var(--space-1)); color: var(--muted-foreground); font-size: var(--text-sm); white-space: nowrap; }
@@ -218,8 +227,9 @@ onBeforeUnmount(close)
 .account-chip > svg:not(.account-avatar) { width: 14px; height: 14px; flex: none; margin-left: auto; color: var(--muted-foreground); }
 /* The submenus sit beside the menu but inside its dialog, the only part of the page a modal dialog leaves clickable. */
 .account-menu { position: fixed; max-width: calc(100vw - 16px); margin: 0; overflow: visible; transform-origin: bottom left; --popover-enter-y: 4px; }
+.account-menu[data-inline-open] { max-height: calc(100dvh - 16px); overflow-y: auto; overscroll-behavior: contain; }
 .account-menu::backdrop { background: transparent; }
 .account-menu-email { margin: 0; padding: 6px var(--space-2) var(--space-1); overflow: hidden; color: var(--muted-foreground); font-size: var(--text-sm); text-overflow: ellipsis; white-space: nowrap; }
-.account-submenu { position: absolute; left: calc(100% + 4px); width: 200px; transform-origin: top left; }
+.account-submenu { position: absolute; left: calc(100% + 4px); width: 200px; max-height: calc(100dvh - 16px); overflow-y: auto; overscroll-behavior: contain; transform-origin: top left; }
 .account-submenu[data-inline] { position: static; width: auto; margin: 0 0 var(--space-1) var(--space-5); border: 0; box-shadow: none; padding: 0; }
 </style>

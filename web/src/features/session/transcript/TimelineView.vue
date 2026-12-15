@@ -895,6 +895,7 @@ onBeforeUnmount(() => {
         :data-current="marker.key === currentMarker || undefined"
         :data-chapter="chapters.has(marker.sequence) || undefined"
         :data-kind="marker.chapter ? 'chapter' : undefined"
+        :data-align="markers.length > 1 && position / (markers.length - 1) > 0.65 ? 'bottom' : undefined"
         :style="{ top: `${position / (markers.length - 1) * 100}%` }"
         :aria-label="marker.chapter ? t('timeline.chapterMarker', { title: shown(marker.prompt) }) : shown(marker.prompt)"
         @click="jumpToMarker(marker)"
@@ -936,7 +937,8 @@ onBeforeUnmount(() => {
 .timeline-marker[data-kind="chapter"][data-current] { width: 20px; opacity: 0.9; }
 .timeline-marker:hover, .timeline-marker:focus-visible { width: 20px; background: var(--foreground); opacity: 1; }
 .timeline-marker[data-kind="chapter"]:is(:hover, :focus-visible) { width: 24px; }
-.timeline-marker-card { position: absolute; top: -10px; left: 28px; display: none; width: 280px; max-height: 160px; overflow: hidden; padding: var(--space-2) var(--space-3); border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--card); box-shadow: var(--shadow-sm); font-size: var(--text-xs); text-align: left; }
+.timeline-marker-card { position: absolute; top: -10px; left: 28px; display: none; width: 280px; max-width: min(280px, calc(100vw - 80px)); max-height: 160px; overflow: hidden; padding: var(--space-2) var(--space-3); border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--card); box-shadow: var(--shadow-sm); font-size: var(--text-xs); text-align: left; pointer-events: none; }
+.timeline-marker[data-align="bottom"] .timeline-marker-card { top: auto; bottom: -10px; }
 .timeline-marker:hover .timeline-marker-card, .timeline-marker:focus-visible .timeline-marker-card { display: grid; gap: var(--space-1); }
 .timeline-marker-prompt { display: -webkit-box; overflow: hidden; -webkit-line-clamp: 3; -webkit-box-orient: vertical; color: var(--foreground); }
 .timeline-marker-reply { display: -webkit-box; overflow: hidden; -webkit-line-clamp: 2; -webkit-box-orient: vertical; color: var(--muted-foreground); }

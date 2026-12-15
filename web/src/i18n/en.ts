@@ -335,6 +335,7 @@ const en = {
   "stats.cumulative": "Cumulative",
   "stats.less": "Less",
   "stats.more": "More",
+  "stats.calendarHint": "Hover or click a day to inspect",
   "stats.app": "App usage",
   "stats.plan": "Plan",
   "stats.range": "Range",

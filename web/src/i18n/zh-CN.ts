@@ -337,6 +337,7 @@ const zhCN: Messages = {
   "stats.cumulative": "累计总量",
   "stats.less": "少",
   "stats.more": "多",
+  "stats.calendarHint": "悬停或点击日期查看详情",
   "stats.app": "应用用量",
   "stats.plan": "个人套餐",
   "stats.range": "时间范围",

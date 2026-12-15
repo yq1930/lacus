@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, useId, watch } from "vue"
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, useId, watch } from "vue"
 import { useRouter } from "vue-router"
 import { useI18n } from "vue-i18n"
 import { Search } from "lucide-vue-next"
@@ -34,7 +34,14 @@ function onKey(event: KeyboardEvent): void {
   const count = hits.value.length
   if (event.key === "ArrowDown" || event.key === "ArrowUp") {
     event.preventDefault()
-    if (count > 0) active.value = (active.value + (event.key === "ArrowDown" ? 1 : -1) + count) % count
+    if (count > 0) {
+      active.value = (active.value + (event.key === "ArrowDown" ? 1 : -1) + count) % count
+      const index = active.value
+      void nextTick(() => {
+        if (typeof document === "undefined" || typeof document.getElementById !== "function") return
+        document.getElementById(`${id}-${index}`)?.scrollIntoView?.({ block: "nearest" })
+      })
+    }
   } else if (event.key === "Enter") {
     event.preventDefault()
     const hit = hits.value[active.value]

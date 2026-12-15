@@ -189,6 +189,7 @@ select.ui-field:disabled { background-color: var(--muted); }
 .ui-tabs > :is(button, a):hover { color: var(--foreground); }
 .ui-tabs > :is(button, a):is([aria-selected="true"], [aria-current="page"]) { color: var(--foreground); box-shadow: inset 0 -2px 0 var(--foreground); }
 .ui-tabs > :is(button, a):focus-visible { border-radius: var(--control-xs-radius); box-shadow: var(--focus-ring); }
+.ui-tabs:not([data-variant="pill"]) > :is(button, a):is([aria-selected="true"], [aria-current="page"]):focus-visible { box-shadow: inset 0 -2px 0 var(--foreground), var(--focus-ring); }
 .ui-tabs[data-variant="pill"] { gap: var(--space-1); border-bottom: 0; }
 .ui-tabs[data-variant="pill"] > :is(button, a) { height: var(--control-sm); padding: 0 10px; border-radius: var(--control-sm-radius); font-size: var(--text-md); }
 .ui-tabs[data-variant="pill"] > :is(button, a):hover { background: var(--hover); }
@@ -287,14 +288,14 @@ select.ui-field:disabled { background-color: var(--muted); }
 /* ---------- Tooltip ---------- */
 /* The icon's eyes and face: deep blue #093768 under ice-white text; a lighter navy in the dark theme. */
 .ui-tooltip {
-  z-index: var(--z-tooltip); display: inline-flex; height: var(--control-sm); align-items: center; gap: var(--space-2); padding: 0 var(--space-2);
+  z-index: var(--z-tooltip); display: inline-flex; height: auto; min-height: var(--control-sm); max-width: min(360px, calc(100vw - 16px)); align-items: center; gap: var(--space-2); padding: 0 var(--space-2); padding-block: 4px;
   border-radius: var(--control-sm-radius); background: #093768; color: #e3f7ff; box-shadow: var(--shadow-pop);
-  font-size: var(--text-sm); white-space: nowrap; pointer-events: none;
+  font-size: var(--text-sm); line-height: 1.4; white-space: normal; overflow-wrap: break-word; pointer-events: none;
 }
 /* The display above beats the UA's hidden-popover rule; a closed v-tooltip must still leave. */
 .ui-tooltip[popover]:not(:popover-open) { display: none; }
 .dark .ui-tooltip { background: #27384e; }
-.ui-tooltip[data-lines] { height: auto; padding-block: var(--space-1); line-height: 1.5; white-space: pre; }
+.ui-tooltip[data-lines] { white-space: pre-wrap; }
 .ui-tooltip .ui-kbd { min-width: 0; height: auto; padding: 0; border: 0; background: transparent; color: #a8c3d0; font-size: var(--text-xs); }
 /* Rich tooltip: multi-line help (permission hints) on a light card, styled like a menu surface. */
 .ui-tooltip[data-rich] {

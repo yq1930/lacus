@@ -61,6 +61,7 @@
 .sidebar-new:hover { background: var(--hover); }
 .sidebar-new[data-active="true"] { background: var(--press); }
 .sidebar-item:is(:hover, [aria-expanded="true"]) { background: var(--hover); }
+.sidebar-new:focus-visible, .sidebar-item:focus-visible, .workspace-toggle:focus-visible, .session-list .session-open:focus-visible { outline: none; box-shadow: inset 0 0 0 2px var(--ring); }
 .sidebar-new > svg, .sidebar-item > svg { width: 16px; height: 16px; flex: none; }
 .sidebar-new > span, .sidebar-item > span { min-width: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .sidebar-search { margin: var(--space-1) var(--space-2) var(--space-2); }

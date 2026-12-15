@@ -196,9 +196,10 @@ function moveTurn(event: KeyboardEvent, index: number): void {
 .usage-turns { display: grid; gap: var(--space-1); margin: 0 0 var(--space-3); }
 .usage-turns figcaption { display: flex; justify-content: space-between; gap: var(--space-2); color: var(--muted-foreground); font-size: var(--text-xs); }
 .usage-turns figcaption small { font-size: inherit; font-variant-numeric: tabular-nums; white-space: nowrap; }
-.usage-turn-strip { display: flex; height: 36px; border-bottom: 1px solid var(--border); }
+.usage-turn-strip { display: flex; height: 36px; padding: 2px 2px 0; border-bottom: 1px solid var(--border); }
 .usage-turn { display: flex; min-width: 0; flex: 1 1 0; align-items: flex-end; justify-content: center; padding-inline: 1px; border-radius: 2px; outline: none; }
 .usage-turn > i { width: 100%; max-width: 12px; border-radius: 4px 4px 0 0; background: var(--primary); }
+.usage-turn:hover { background: var(--hover); }
 .usage-turn:hover > i, .usage-turn:focus-visible > i { background: color-mix(in srgb, var(--primary) 75%, var(--foreground)); }
 .usage-turn:focus-visible { box-shadow: var(--focus-ring); }
 .usage-lines { margin-top: var(--space-2); padding-top: 6px; border-top: 1px solid var(--border); }

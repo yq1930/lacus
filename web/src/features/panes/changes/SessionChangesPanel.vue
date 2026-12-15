@@ -168,6 +168,7 @@ function putIntoComposer(): void {
 .changes-empty { margin: auto; color: var(--muted-foreground); font-size: var(--text-sm); }
 .changes-file { flex: none; overflow: hidden; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--card); }
 .changes-file-toggle { display: flex; width: 100%; min-width: 0; height: var(--control-md); align-items: center; gap: var(--space-2); padding: 0 var(--space-3) 0 var(--space-2); border: 0; background: var(--muted); color: var(--foreground); font: inherit; font-size: var(--text-sm); text-align: left; cursor: pointer; }
+.changes-file-toggle:focus-visible { outline: none; box-shadow: inset 0 0 0 2px var(--ring); }
 .changes-file-toggle > svg { flex: none; color: var(--muted-foreground); transition: transform var(--duration-press) var(--ease-out); }
 .changes-file-toggle > svg.is-expanded { transform: rotate(90deg); }
 .changes-file-path { min-width: 0; flex: 1; overflow: hidden; font-family: var(--font-mono); font-size: var(--text-xs); text-overflow: ellipsis; white-space: nowrap; }

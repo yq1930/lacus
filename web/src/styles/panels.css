@@ -4,7 +4,7 @@
 .detail-panel-body > * { min-height: 0; flex: 1; }
 .panel-tabs { display: flex; min-width: 0; height: 48px; flex: none; align-items: center; gap: var(--space-1); padding: 0 var(--space-2) 0 var(--space-3); border-bottom: 1px solid var(--border); }
 .panel-subtabs { display: flex; min-width: 0; height: 40px; flex: none; align-items: center; gap: var(--space-1); padding: 0 var(--space-2); border-bottom: 1px solid var(--border); }
-.panel-tablist { display: flex; min-width: 0; flex: 1; align-items: center; gap: 2px; overflow-x: auto; scrollbar-width: none; }
+.panel-tablist { display: flex; min-width: 0; flex: 1; align-items: center; gap: 2px; padding: 4px 2px; overflow-x: auto; scrollbar-width: none; }
 .panel-tablist::-webkit-scrollbar { display: none; }
 .panel-tab { display: flex; min-width: 0; height: 28px; flex: none; align-items: center; gap: 6px; padding: 0 var(--space-2); border: 0; border-radius: var(--control-sm-radius); background: transparent; color: var(--muted-foreground); font: inherit; font-size: var(--text-sm); white-space: nowrap; cursor: pointer; }
 .panel-tab:hover, .panel-tab[aria-selected="true"] { color: var(--foreground); }
@@ -13,11 +13,13 @@
 .panel-tab > svg { flex: none; }
 .panel-tab > .ui-badge { min-width: 18px; padding-inline: 4px; }
 .panel-tab[data-ended="true"] { opacity: .6; }
+.panel-tab:focus-visible { outline: none; box-shadow: inset 0 0 0 2px var(--ring); }
 .panel-tab-title { max-width: 150px; overflow: hidden; text-overflow: ellipsis; }
 .panel-tab-wrap { display: flex; min-width: 0; flex: none; align-items: center; border-radius: var(--control-sm-radius); }
 .panel-tab-wrap > .panel-tab { padding-right: var(--space-1); }
 .panel-tab-close { display: grid; width: 22px; height: 22px; flex: none; place-items: center; margin-right: 3px; border: 0; border-radius: var(--control-xs-radius); background: transparent; color: var(--muted-foreground); cursor: pointer; }
 .panel-tab-close:hover { background: var(--hover); color: var(--foreground); }
+.panel-tab-close:focus-visible { outline: none; box-shadow: inset 0 0 0 2px var(--ring); }
 .panel-tab-actions { display: flex; flex: none; align-items: center; gap: 1px; }
 .panel-empty { margin: auto; color: var(--muted-foreground); font-size: var(--text-sm); }
 .panel-tab[data-preview="true"] .panel-tab-title { font-style: italic; }

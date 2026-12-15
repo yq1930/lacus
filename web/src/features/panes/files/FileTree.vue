@@ -125,6 +125,7 @@ async function openFile(path: string, keep: boolean): Promise<void> {
 .file-tree-list { min-height: 0; flex: 1; margin: 0; padding: var(--space-1) 0 var(--space-2); overflow: auto; list-style: none; }
 .file-tree-row { display: flex; width: 100%; min-width: 0; height: 26px; align-items: center; gap: 6px; padding: 0 var(--space-2) 0 calc(var(--space-2) + var(--depth) * 14px); border: 0; background: none; color: var(--foreground); font: inherit; font-size: var(--text-sm); text-align: left; cursor: pointer; }
 .file-tree-row:hover { background: var(--hover); }
+.file-tree-row:focus-visible { outline: none; box-shadow: inset 0 0 0 2px var(--ring); }
 .file-tree-row[aria-current="true"] { background: var(--muted); font-weight: var(--weight-medium); }
 .file-tree-row > svg { width: 14px; height: 14px; flex: none; color: var(--muted-foreground); }
 .file-tree-row > span:last-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

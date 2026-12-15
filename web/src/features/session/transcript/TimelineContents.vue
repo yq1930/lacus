@@ -25,33 +25,48 @@ const dialog = ref<HTMLDialogElement>()
 const menu = ref<HTMLElement>()
 const expanded = ref(false)
 const frame = ref({ left: 0, top: 0 })
+const width = ref(WIDTH)
 const label = computed(() => t("timeline.contentsCount", { count: props.entries.length }, props.entries.length))
 
 async function open(): Promise<void> {
   const element = dialog.value
   const anchor = button.value?.getBoundingClientRect()
   if (!element || !anchor) return
-  frame.value = { left: Math.max(MARGIN, Math.min(anchor.right + GAP, window.innerWidth - WIDTH - MARGIN)), top: anchor.top }
+  const viewportWidth = typeof window !== "undefined" && typeof window.innerWidth === "number" && window.innerWidth > 0 ? window.innerWidth : WIDTH + 2 * MARGIN
+  width.value = Math.max(0, Math.min(WIDTH, viewportWidth - 2 * MARGIN))
+  frame.value = { left: Math.max(MARGIN, Math.min(anchor.right + GAP, Math.max(MARGIN, viewportWidth - width.value - MARGIN))), top: anchor.top }
   element.showModal()
   expanded.value = true
+  if (typeof window !== "undefined") window.addEventListener?.("resize", close)
   await nextTick()
-  frame.value.top = Math.max(MARGIN, Math.min(frame.value.top, window.innerHeight - element.offsetHeight - MARGIN))
-  const items = [...(menu.value?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]') ?? [])]
+  const viewportHeight = typeof window !== "undefined" && typeof window.innerHeight === "number" ? window.innerHeight : 0
+  if (viewportHeight > 0) frame.value.top = Math.max(MARGIN, Math.min(frame.value.top, Math.max(MARGIN, viewportHeight - (element.offsetHeight || 0) - MARGIN)))
+  const items = typeof menu.value?.querySelectorAll === "function" ? [...menu.value.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')] : []
   const current = items.find((item) => item.dataset.current !== undefined) ?? items[0]
-  current?.scrollIntoView({ block: "nearest" })
+  current?.scrollIntoView?.({ block: "nearest" })
   current?.focus()
 }
 
 function close(): void {
+  if (typeof window !== "undefined") window.removeEventListener?.("resize", close)
   dialog.value?.close()
+}
+
+function onClosed(): void {
+  if (typeof window !== "undefined") window.removeEventListener?.("resize", close)
+  expanded.value = false
 }
 
 /** A click outside the list lands on the dialog's backdrop. */
 function onClick(event: MouseEvent): void {
   const element = dialog.value
   if (!element || event.target !== element) return
-  const box = element.getBoundingClientRect()
-  if (event.clientX < box.left || event.clientX > box.right || event.clientY < box.top || event.clientY > box.bottom) close()
+  const box = typeof element.getBoundingClientRect === "function" ? element.getBoundingClientRect() : undefined
+  if (box !== undefined && box.width > 0 && box.height > 0) {
+    if (event.clientX < box.left || event.clientX > box.right || event.clientY < box.top || event.clientY > box.bottom) close()
+    return
+  }
+  close()
 }
 
 function choose(marker: RailMarker): void {
@@ -84,9 +99,9 @@ onBeforeUnmount(close)
   <dialog
     ref="dialog"
     class="timeline-contents ui-popover"
-    :style="{ left: `${frame.left}px`, top: `${frame.top}px`, width: `${WIDTH}px` }"
+    :style="{ left: `${frame.left}px`, top: `${frame.top}px`, width: `${width}px` }"
     :aria-label="t('timeline.contents')"
-    @close="expanded = false"
+    @close="onClosed"
     @click="onClick"
     @keydown="onKey"
   >
