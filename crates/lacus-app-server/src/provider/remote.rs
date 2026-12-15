@@ -314,20 +314,23 @@ fn project(
         }
     }
     let (context, output) = declared_limit_values(source);
-    for value in context.iter().chain(output.iter()) {
-        if !value
+    let valid = |value: &Value| {
+        value
             .as_u64()
             .is_some_and(|n| (1..=MAX_MODEL_TOKENS).contains(&n))
-        {
-            return Err(failure(
-                "Remote model limits must be positive safe JSON integers",
-            ));
-        }
+    };
+    // A listing marks a model with no text output, such as an embedding
+    // model, with an output limit of 0; it declares no maximum.
+    let declared_output = |value: &Value| value.as_u64() == Some(0) || valid(value);
+    if !context.iter().copied().all(valid) || !output.iter().copied().all(declared_output) {
+        return Err(failure(
+            "Remote model limits must be positive safe JSON integers",
+        ));
     }
     if let Some(value) = context.first() {
         descriptor.insert("contextWindow".into(), (*value).clone());
     }
-    if let Some(value) = output.first() {
+    if let Some(value) = output.iter().find(|value| value.as_u64() != Some(0)) {
         descriptor.insert("maxOutputTokens".into(), (*value).clone());
     }
     if let Some(modalities) = item.get("modalities").and_then(|value| value.get("input")) {
