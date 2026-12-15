@@ -1962,6 +1962,8 @@ async fn the_wire_prefix_is_the_turns_own_for_every_protocol() {
             "{kind}: the assistant message is the one history builds"
         );
         if anthropic {
+            assert!(prefix > 0, "{kind}: the turn has messages");
+            let penultimate = prefix - 1;
             assert!(
                 turn_wire.messages.last().is_some_and(has_breakpoint),
                 "the turn's last message carries the tail breakpoint"
@@ -1971,15 +1973,28 @@ async fn the_wire_prefix_is_the_turns_own_for_every_protocol() {
                 "the instruction carries the tail breakpoint"
             );
             assert!(
-                suggestion.messages[..prefix + 1]
-                    .iter()
-                    .all(|message| !has_breakpoint(message)),
-                "no other message carries a breakpoint"
+                has_breakpoint(&suggestion.messages[penultimate]),
+                "the suggestion's rolling breakpoint anchors to the turn's tail"
             );
             assert!(
-                next_wire.messages[..prefix]
+                !has_breakpoint(&suggestion.messages[prefix]),
+                "the assistant message carries no breakpoint"
+            );
+            assert!(
+                suggestion.messages[..penultimate]
                     .iter()
-                    .all(|message| !has_breakpoint(message))
+                    .all(|message| !has_breakpoint(message)),
+                "no earlier suggestion message carries a breakpoint"
+            );
+            assert!(
+                has_breakpoint(&next_wire.messages[penultimate]),
+                "the next turn's rolling breakpoint anchors to the turn's tail"
+            );
+            assert!(
+                next_wire.messages[..penultimate]
+                    .iter()
+                    .all(|message| !has_breakpoint(message)),
+                "no earlier next-turn message carries a breakpoint"
             );
         }
     }

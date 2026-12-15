@@ -59,6 +59,23 @@ impl Drop for SocketFile {
         let _ = self._lock.unlock();
     }
 }
+
+/// The running executable's path and file identity, when known.
+fn executable_info() -> (Option<String>, Option<String>) {
+    let Ok(path) = std::env::current_exe() else {
+        return (None, None);
+    };
+    #[cfg(unix)]
+    let identity = {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(&path)
+            .ok()
+            .map(|metadata| format!("{}:{}", metadata.dev(), metadata.ino()))
+    };
+    #[cfg(not(unix))]
+    let identity = None;
+    (path.to_str().map(str::to_owned), identity)
+}
 #[cfg(unix)]
 async fn unix_bind(
     path: &Path,
@@ -693,6 +710,7 @@ async fn run_connection(
                             continue;
                         }
                     };
+                    let (executable, executable_identity) = executable_info();
                     let _ = connection.sender.send(
                         Outbound::result(
                             request.id,
@@ -771,6 +789,8 @@ async fn run_connection(
                                     );
                                     features
                                 }),
+                                executable,
+                                executable_identity,
                             })),
                         ),
                         false,

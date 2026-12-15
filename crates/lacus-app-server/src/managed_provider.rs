@@ -84,6 +84,8 @@ pub enum ManagedSearchError {
     Unavailable,
     #[error("Managed search failed")]
     SearchFailed,
+    #[error("Managed provider has no search backend")]
+    NoBackend,
 }
 impl From<ManagedError> for ManagedSearchError {
     fn from(error: ManagedError) -> Self {
@@ -94,8 +96,8 @@ impl From<ManagedError> for ManagedSearchError {
             | ManagedError::UnsupportedSchema
             | ManagedError::AccountRecoveryRequired
             | ManagedError::AccountResetBlocked
-            | ManagedError::IdentityRejected
-            | ManagedError::ConfigError => Self::Unavailable,
+            | ManagedError::IdentityRejected => Self::Unavailable,
+            ManagedError::ConfigError => Self::NoBackend,
             ManagedError::AccountChanged
             | ManagedError::StorageError
             | ManagedError::Transient
@@ -496,10 +498,20 @@ impl ManagedProviders {
         request: WebSearchRequest,
         cancel: &CancellationToken,
     ) -> Result<WebSearchResponse, ManagedSearchError> {
+        if self.stop.is_cancelled() || cancel.is_cancelled() {
+            return Err(ManagedSearchError::Unavailable);
+        }
         let provider = self
-            .provider(cancel)
-            .map_err(|_| ManagedSearchError::Unavailable)?;
-        Ok(provider.web_search(request, cancel.clone()).await?)
+            .provider
+            .lock()
+            .unwrap()
+            .clone()
+            .map(|bound| bound.provider)
+            .ok_or(ManagedSearchError::NoBackend)?;
+        provider
+            .web_search(request, cancel.clone())
+            .await
+            .map_err(ManagedSearchError::from)
     }
     pub async fn catalog(
         &self,

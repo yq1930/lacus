@@ -10,5 +10,9 @@
 	</array>
 	<key>CFBundleDisplayName</key>
 	<string>Lacus</string>
+	<key>NSScreenCaptureUsageDescription</key>
+	<string>Lacus 需要屏幕录制权限以在电脑操作时截取应用窗口画面。</string>
+	<key>NSAppleEventsUsageDescription</key>
+	<string>Lacus 需要自动化权限以控制你允许的桌面应用。</string>
 </dict>
 </plist>

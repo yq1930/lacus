@@ -190,3 +190,31 @@ export async function openSshHost(id: string): Promise<void> {
   if (!shell) throw new Error("SSH hosts need the desktop app")
   await shell.core.invoke("open_ssh_host", { id })
 }
+
+/** Whether Lacus.app itself holds a macOS permission, asked from its main process. */
+export type DesktopPermissionInfo = {
+  accessibility: boolean
+  screenRecording: boolean
+  bundlePath?: string
+  adHocSigned: boolean
+}
+
+export async function computerPermissionInfo(): Promise<DesktopPermissionInfo> {
+  if (!shell) throw new Error("Computer permissions need the desktop app")
+  return await shell.core.invoke<DesktopPermissionInfo>("computer_permission_info")
+}
+
+export async function requestComputerPermission(permission: "accessibility" | "screenRecording"): Promise<DesktopPermissionInfo> {
+  if (!shell) throw new Error("Computer permissions need the desktop app")
+  return await shell.core.invoke<DesktopPermissionInfo>("request_computer_permission", { permission })
+}
+
+export async function restartLocalService(): Promise<void> {
+  if (!shell) throw new Error("Restarting the local service needs the desktop app")
+  await shell.core.invoke("restart_local_service")
+}
+
+export async function revealAppBundle(): Promise<void> {
+  if (!shell) throw new Error("Showing Lacus.app needs the desktop app")
+  await shell.core.invoke("reveal_app_bundle")
+}

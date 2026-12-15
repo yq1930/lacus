@@ -678,16 +678,36 @@ impl AgentLoop {
                     source.request_id = request_id.clone();
                     return Ok(source);
                 }
+                let adopted_seq = owner.binding.wait_initial_providers(&cancel).await?;
                 let streamed = owner
                     .history
                     .rendered_stream(&owner.timeline, through, 256)
                     .await?;
-                let (prefix, entries, configuration, prompt) = (
+                let (prefix, entries, mut configuration, prompt) = (
                     crate::context_policy::PolicyContext::from_stream(&streamed),
                     streamed.history,
                     streamed.configuration,
                     streamed.prompt,
                 );
+                let mut bind_through = through;
+                if let Some(sequence) = adopted_seq.filter(|sequence| *sequence > through) {
+                    let page = owner
+                        .timeline
+                        .query(crate::history::newest_chain(
+                            Some("context/configured"),
+                            Some(sequence),
+                            None,
+                            1,
+                        ))
+                        .await?;
+                    if let Some(data) = page.events.iter().find_map(|event| match &event.kind {
+                        EventKind::ContextConfigured(data) => Some(data.clone()),
+                        _ => None,
+                    }) {
+                        configuration = Some(data);
+                        bind_through = through.max(sequence);
+                    }
+                }
                 let history = prefix.messages(&entries);
                 let settings = match &configuration {
                     Some(data) => crate::host::ModelSettings {
@@ -698,7 +718,12 @@ impl AgentLoop {
                             Some(tools) => {
                                 owner
                                     .binding
-                                    .bind(&request_id, through, tools, &data.settings.tool_sources)
+                                    .bind(
+                                        &request_id,
+                                        bind_through,
+                                        tools,
+                                        &data.settings.tool_sources,
+                                    )
                                     .map_err(AgentError::InvalidInput)?;
                                 tools.clone()
                             }

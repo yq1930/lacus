@@ -2,7 +2,7 @@
 
 状态：已实现为 `lacus-app-server` 内置 Rust 插件。总体设计：[overview](../overview.md)（Web）。阶段：P2。语言：Rust。作用域：[ADR 002](../../adr/002-plugin-scope.md)（Session）。
 
-Web 是一个 Session 插件，向模型提供 `web_search` 与 `web_fetch`，这两个工具由它注册到本 Session 的 `toolRegistry`（[工具贡献](../../../architecture/rust-agent/tool-contributions.md)；[session-boundary A.5](../contracts/session-boundary.md#a5-工具贡献)，[ADR 002 D5](../../adr/002-plugin-scope.md)）。搜索交给已配置的内置搜索适配器；抓取下载一个公开页面并返回有界文本。Web 不持有跨 Session 共享的状态，不写任何 Timeline 事件（每次调用与结果本身已是工具调用事实），并在使用时从自己的 Settings 来源 `web` 读取业务配置，因此编辑配置不会重载任何东西（[ADR 002 D4](../../adr/002-plugin-scope.md)）。
+Web 是一个 Session 插件，向模型提供 `web_search` 与 `web_fetch`，这两个工具由它注册到本 Session 的 `toolRegistry`（[工具贡献](../../../architecture/rust-agent/tool-contributions.md)；[session-boundary A.5](../contracts/session-boundary.md#a5-工具贡献)，[ADR 002 D5](../../adr/002-plugin-scope.md)）。搜索交给已配置的内置搜索适配器，在没有托管搜索后端时回退到内置、无需密钥的 DuckDuckGo 适配器；抓取下载一个公开页面并返回有界文本。Web 不持有跨 Session 共享的状态，不写任何 Timeline 事件（每次调用与结果本身已是工具调用事实），并在使用时从自己的 Settings 来源 `web` 读取业务配置，因此编辑配置不会重载任何东西（[ADR 002 D4](../../adr/002-plugin-scope.md)）。
 
 ## 1. 结构
 
@@ -29,12 +29,12 @@ flowchart LR
 
 | 部件 | 作用域 | 依赖 | 提供 |
 | --- | --- | --- | --- |
-| `web` | 进程，当 home 存在时 | `settings`、`partRegistry` | 登记 Settings 来源 `web` 与 Session 部件 `Web` |
+| `web` | 进程，当 home 存在时 | `settings`、`partRegistry`、`managementMethods`、`managedProviders` | 登记 Settings 来源 `web`、Session 部件 `Web` 与 `web.test` 管理方法 |
 | `Web` | Session | `settings`、`toolRegistry`、`managedProviders` | 把 `web_search` 与 `web_fetch` 注册到 `toolRegistry`；持有本 Session 的抓取缓存；不提供任何名称 |
 
 **依赖的契约：** 已实现的 [C4 工具绑定](../../../design/session-typescript.md)、[Settings 具名服务与 row 来源声明](../appserver/settings-service.md)、[托管 Provider 契约](../../../../crates/lacus-app-server/README.md#managed-provider-contract)及 Permission 既有的 `network` 风险。#150 提供工具，#166/#175 提供 Settings，#177 提供 Settings 事件。Web 不消费 Session 广播，不等待 #168。**本文定义的契约：** 两个工具、结果格式和 `web` 业务文档。
 
-Web 是 App Server 的内置进程 row。该 row 登记 Settings 来源 `web` 与 Session 部件，不增加 Web 专属注册表或宿主端口。当 `searchService` 缺省（默认）或为 `{"kind": "account"}` 时，`web_search` 通过 `managedProviders` 发起带认证的 relay 查询，使 OAuth 令牌留在 Rust 托管 Provider 内；当 `searchService` 显式配置为 `brave` 等适配器时，Web 直接请求该适配器。工具按调用读取 Settings，已有事件无需为此再建订阅或缓存失效协议。非致命配置诊断放入既有 `ToolResult.structuredContent`。
+Web 是 App Server 的内置进程 row。该 row 登记 Settings 来源 `web`、Session 部件与 `web.test` 管理方法，不增加 Web 专属注册表或宿主端口。当 `searchService` 缺省（默认）或为 `{"kind": "account"}` 时，`web_search` 通过 `managedProviders` 发起带认证的 relay 查询，使 OAuth 令牌留在 Rust 托管 Provider 内；当 Provider 没有搜索后端（`ConfigError`）或未绑定 Provider 时，Web 回退到内置、无需密钥的 DuckDuckGo 适配器。当 `searchService` 显式配置为 `duckduckgo`/`builtin`、`brave`、`deepseek`、`tavily`、`exa`、`serper`、`bocha` 时，Web 直接请求该适配器。工具按调用读取 Settings，已有事件无需为此再建订阅或缓存失效协议。非致命配置诊断放入既有 `ToolResult.structuredContent`。
 
 搜索 API 密钥是 `searchService.apiKey`，Web Settings 来源中的仅用户字段（[settings-service §1.2](../appserver/settings-service.md#12-决定密钥归其所有者)）。Unix 上的文件存储 profile 以 0600 权限写用户文档。原生 profile 将其作为 `user/web` 存入 SQLite；权限边界是产品 home，Unix 新建目录使用 0700，Windows 继承父目录 DACL；已有目录权限保持不变，数据库没有独立的 0600 保证。`userOnly` 限制写入，不屏蔽本地读取：该字段只经客户端方法 `settings.update` 写入，Web 从不写；本地客户端可经 `settings.read` 读回，远程与配对客户端不能。Web 每次调用随文档读取密钥，从不保留，也不把它放入声明、结果、`structuredContent`、诊断、错误或日志。
 
@@ -83,7 +83,7 @@ sequenceDiagram
   A-->>X: 允许（或询问、拒绝）
   X->>W: execute(ToolCall)
   W->>W: 校验 URL，解析主机，检查每个地址
-  W->>N: GET，固定到已校验 IP（直连，或经 proxy CONNECT IP:port）
+  W->>N: GET，固定到已校验 IP（直连，或经 proxy CONNECT IP:port / host:port）
   N-->>W: 正文，至多 5 MiB
   W-->>X: ToolResult 头部加文本切片
   X->>TL: step/tool-completed，然后整个批次一个 step/tool-result
@@ -109,11 +109,15 @@ sequenceDiagram
       Q-->>M: 命中结果
       M-->>W: 命中结果
       W-->>X: 编号结果列表，域名过滤由 Web 应用
-    else 未登录或无托管 Provider
+    else Provider 无搜索后端或未绑定
+      W->>Q: 内置 DuckDuckGo POST /html/ 表单；失败时 Bing RSS GET 兜底
+      Q-->>W: HTML 或 RSS 命中结果
+      W-->>X: 编号结果列表，域名过滤由 Web 应用
+    else 未登录或不可用
       M-->>W: unavailable
       W-->>X: 错误 search_unavailable
     end
-  else 已配置适配器（brave、deepseek、tavily）
+  else 已配置适配器（duckduckgo/builtin、brave、deepseek、tavily、exa、serper、bocha）
     W->>Q: 经 HTTPS 查询
     Q-->>W: 命中结果
     W-->>X: 编号结果列表，域名过滤由 Web 应用
@@ -122,7 +126,7 @@ sequenceDiagram
   end
 ```
 
-Web 启用时 `web_search` 始终被声明；默认（`searchService` 缺省或为 `{"kind": "account"}`）经 `managedProviders` 向托管提供方请求账户搜索，在有可用账号或配置可用服务之前以 `search_unavailable` 失败（A3）。Lacus 账户本身不提供搜索服务，请在设置中配置支持的搜索适配器。更改在下一次调用时生效。
+Web 启用时 `web_search` 始终被声明；默认（`searchService` 缺省或为 `{"kind": "account"}`）经 `managedProviders` 向托管提供方请求账户搜索；报告没有搜索后端（或未绑定 Provider）时回退到内置、无需密钥的 DuckDuckGo 适配器，而绑定的 Provider 未登录或不可用时返回 `search_unavailable`（A3）。内置 DuckDuckGo 适配器向 HTML 端点提交表单 POST，在未设置自定义 `endpoint` 且请求失败或零命中时回退到 Bing RSS。Lacus 账户本身不提供搜索服务，请在设置中配置支持的搜索适配器。更改在下一次调用时生效。
 
 ## 4. 时序与冲突
 
@@ -182,9 +186,10 @@ Web 不写标记、不贡献 guide 条目；它的声明没有 policy 文本。
 | --- | --- | --- |
 | `web_search` | 注册到 `toolRegistry` 的工具（Session），风险 `network` | 查询已配置的服务；编号结果列表 |
 | `web_fetch` | 注册到 `toolRegistry` 的工具（Session），风险 `network` | 抓取一个公开的 `http(s)` URL；带分页的有界文本切片 |
+| `web.test` | 管理方法（`web` 命名空间），不修改状态 | 用简短查询测试已保存的搜索配置；返回命中结果或搜索错误 |
 | `web` 来源 | Web 的 Settings 来源中的业务配置，使用时读取 | 搜索服务、私有主机例外、代理 |
 
-没有 Session 方法、`managementMethods` 或 CLI 子命令：受保护客户端经已实现的 `settings.read`/`settings.update` 修改配置，不假设已有 `/settings` 界面。细节见附录 A。
+没有 Session 方法或 CLI 子命令：受保护客户端经已实现的 `settings.read`/`settings.update` 修改配置，`web.test` 支撑设置页的测试搜索。不假设已有 `/settings` 界面。细节见附录 A。
 
 ### 6.1 注册与来源
 
@@ -217,20 +222,21 @@ home 存在时，App Server 登记进程 row `web`。其 apply 向 `partRegistry
 }
 ```
 
-执行沿工具 handler，并带上该调用的取消令牌。每次调用读取 user scope 的 `web` 来源。读取失败，或已存文档无法反序列化为 web 文档时，调用以 `settings_unavailable` 失败，不建立连接。Web 不用默认值顶替该文档。配置了 API 密钥适配器时，密钥是 `searchService.apiKey`。当 `searchService` 缺省或为 `{"kind":"account"}` 时，`web_search` 调用 `managedProviders`，不读取 OAuth 令牌。
+执行沿工具 handler，并带上该调用的取消令牌。每次调用读取 user scope 的 `web` 来源。读取失败，或已存文档无法反序列化为 web 文档时，调用以 `settings_unavailable` 失败，不建立连接。Web 不用默认值顶替该文档。配置了 API 密钥适配器时，密钥是 `searchService.apiKey`；DuckDuckGo 不需要密钥。当 `searchService` 缺省或为 `{"kind":"account"}` 时，`web_search` 调用 `managedProviders`，不读取 OAuth 令牌；Provider 没有搜索后端或未绑定时回退到 DuckDuckGo。
 
-Settings 将 `format: "uri"` 作为注解。Web 在构造 HTTP 请求时解析 `searchService.endpoint` 和 `proxy`，不重新校验 Settings 文档。端点无法解析时，`web_search` 返回 `search_unavailable`；代理无法解析时，`web_search` 返回 `search_unavailable`，`web_fetch` 返回 `connect_failed`。均不建立连接、不回退为直连，诊断不包含配置值。
+Settings 将 `format: "uri"` 作为注解。Web 在构造 HTTP 请求时解析 `searchService.endpoint` 和 `proxy`，不重新校验 Settings 文档。端点无法解析时，`web_search` 返回 `search_unavailable`；显式 `proxy` 无法解析时，`web_search` 返回 `search_unavailable`，`web_fetch` 返回 `connect_failed`。缺省 `proxy` 时继承进程环境代理（A.4）。配置不可用时均不建立连接、不回退为直连，诊断不包含配置值。
 
 初始来源是用户文件 `web.json`，按 user scope 读取，不声明 projectFile，也没有隐式用户/项目合并（A16）。私有主机例外由客户端写入；Web 没有写配置工具。App Server 在存在产品 home 时注册内置 Web row；Web 无需安装包。[PluginManager 验收项 5](PluginManager.md#附录-c-验收m1) 规定其启停状态：`plugin.disable {"name":"web"}` 从已打开 Session 的下一轮起撤回其工具；`plugin.enable {"name":"web"}` 在该 Session 及新 Session 中恢复工具。该状态在重启后保留。显式 `plugin.reload` 返回 `not_reloadable`。
 
 ## 7. 安全
 
 - 准入：两个工具都声明 `network`；每次调用都经过 Approval 与 Permission（read-only 拒绝，workspace-write 询问，FullAccess 允许）。
-- SSRF：Web 自行解析名称，按封禁范围检查每个地址，只连接已检查的地址，有无 `proxy` 都一样；跨主机重定向需要一次新调用与新的准入（A.4、A10）。
+- SSRF：Web 自行解析名称，按封禁范围检查每个地址后再连接已检查地址；`proxy` 远端解析仅限已配置的搜索端点与 Fake-IP/`dns_failed` 主机（A.4）；跨主机重定向需要一次新调用与新的准入（A.4、A10）。
 - 无环境权限：仅 `GET`；不带 cookie、已存站点凭据或客户端证书；除模型写出的 URL 外不携带 Session 中的任何内容（A8）。
 - API 密钥：每次调用随文档读取；从不出现在声明、结果、`structuredContent`、诊断或错误中。
 - 经 URL 外泄是 `network` 类别的固有风险，由准入控制。
-- 使用 `proxy` 时，Web 请代理对已校验的 IP 和端口做 HTTP `CONNECT`，从不把主机名交给代理，代理不解析目标名称；TLS SNI 和 `Host` 头用原主机名。固定连接和私有地址保护与直连相同（A.4）。
+- 使用 `proxy` 时，Web 请代理对已校验的 IP 和端口做 HTTP `CONNECT`，代理因此不解析目标名称；当配置为远端解析（搜索端点）或本地 DNS 返回 Fake-IP 基准测试地址或 `dns_failed` 时，Web 改发 `CONNECT <host>:<port>`（A.4）。TLS SNI 和 `Host` 头始终用原主机名。
+- 代理继承：显式 `proxy` 优先并严格校验；否则环境中的 HTTP(S)_PROXY / ALL_PROXY 只作用于公网主机，遵守 `NO_PROXY`，且绝不用于字面回环/私有地址、`.test`/`.local`/`.invalid`/`.localhost` 名称或 `allowPrivateHosts` 中的主机。无效或不支持的环境 scheme 会被忽略。
 
 ## 8. 规则检查
 
@@ -242,7 +248,7 @@ Settings 将 `format: "uri"` 作为注解。Web 在构造 HTTP 请求时解析 `
 | 原则 §4 第 4 条（核心不带业务含义） | 不改核心；工具使用通用的工具注册合同。 |
 | 原则 §4 第 5 条（批次） | 不适用：Web 依据调用参数和配置做决定，不依据事件。 |
 | 原则 §4 第 6 条（上下文只含交接后的事件） | 结果只以 ToolExecutor 写入的 `step/tool-result` 事实进入模型。 |
-| 原则 §4 第 7 条（只用公开事件和服务） | Web 只使用 `toolRegistry`、`managedProviders` 和 Settings 业务来源。 |
+| 原则 §4 第 7 条（只用公开事件和服务） | Web 只使用 `toolRegistry`、`managedProviders`、Settings 业务来源，以及进程 `managementMethods` 表来注册 `web.test`。 |
 | 原则 §4 第 8 条（向机制所有者提需求） | 复用已实现的 C4、`managedProviders` 与 Settings 绑定；适配器 API 密钥是 Web 自己的仅用户字段，账号 OAuth 令牌留在 Rust 托管 Provider 内。 |
 | 原则 §4 第 9 条（只有后续决定要用的事实才进 Timeline） | Web 不写事件；抓取缓存只在内存中。 |
 | 原则 §1（Capability 与 App Server 边界） | Web 是内置 Session Capability。代码是 App Server 进程 row `web` 与 Session 部件 `Web`。不增加 Web 专属宿主端口。 |
@@ -292,6 +298,8 @@ Search results for "<query>" (<n> results)
 
 标题与摘要为纯文本，各占一行，各自至多 500 个 Unicode 标量值。零结果返回 `No results for "<query>".`（不是错误）。不显示服务名。`structuredContent` 为客户端携带 `{ results: [{ title, url, snippet, published_at? }], diagnostics?: [{code, message}] }`。总时限 20 s（A5）。
 
+`web.test` 管理方法接受可选的 `query`（默认 `Lacus`，1 到 500 个字符），读取已保存的 `web` 文档并执行一次最多 3 条结果、无域名过滤的搜索。回复为 `{ results }`，命中形状同上；失败时使用与 `web_search` 相同的错误码，并对 API 密钥脱敏。
+
 ### A.3 `web_fetch`
 
 | 参数 | 类型 | 规则 |
@@ -319,7 +327,7 @@ Characters: <start>-<end> of <total>
 | --- | --- |
 | 方法与头部 | 仅 `GET`；`User-Agent: lacus-web/<version>`；`Accept` 优先 HTML 与文本；不带 cookie、凭据或 referrer（A8） |
 | 限制 | 连接 10 s；整个调用 30 s；解码后正文至多 5 MiB，之后关闭连接并设置 `download_limited`（A5） |
-| 状态码 | 2xx 转换；3xx 按重定向规则；4xx/5xx 为错误 `http_status`，带状态码与原因短语，不含正文 |
+| 状态码 | 2xx 转换；3xx 按重定向规则；4xx/5xx 为错误 `http_status`，带状态码与原因短语，结果不含正文（网络层为诊断读取至多 4 KiB 解码正文） |
 | 重定向 | 至多 5 跳，每跳重新校验。指向不同主机（小写化、去掉前导 `www.`）的重定向不跟随：非错误提示 `Redirected to <url>; call web_fetch with that URL to follow it.`（A10） |
 | `text/html`、`application/xhtml+xml` | 字符集先取头部，再取 `<meta>`，否则以 UTF-8 加替换字符解码；移除 `script`、`style`、`noscript`、`template`、`svg`、`iframe`、导航与表单控件；优先主体内容；转为带绝对链接的 Markdown；规范化空白 |
 | `text/plain`、`text/markdown`、`text/csv`、`application/json`、`application/xml`、`text/xml`、`*+json`、`*+xml` | 解码后的文本原样返回（合法 JSON 美化输出） |
@@ -333,19 +341,21 @@ Characters: <start>-<end> of <total>
 | 规则 | 内容 |
 | --- | --- |
 | 解析 | Web 解析主机名，校验每个解析出的地址，按 DNS 顺序尝试已校验地址，直到连接成功或达到共享连接时限（固定），直连或经 `proxy` 都一样，因此检查与连接之间不可能发生 DNS 重绑定 |
+| 远端解析 | 代理启用且目标是合法域名（非 IP 字面量、非 `localhost`/`*.localhost`）时，已配置的搜索端点启用 `proxy_resolve_remote`，或本地 DNS 返回合成基准测试地址（`198.18.0.0/15`）或 `dns_failed`，Web 以主机名连接（`CONNECT <host>:<port>`）；TLS SNI 与证书校验仍绑定主机名。字面基准测试 IP 目标仍然封禁 |
 | 默认封禁 | 回环（`127.0.0.0/8`、`::1`）、未指定地址、RFC 1918、链路本地（`169.254.0.0/16`、`fe80::/10`，含云元数据）、CGNAT `100.64.0.0/10`、唯一本地 `fc00::/7`、组播、广播、保留范围，以及这些地址的 IPv4 映射与 IPv4 兼容 IPv6 形式；主机名 `localhost` 与 `*.localhost` |
 | 字面 IP | 仅当按相同规则为公网地址时允许 |
 | 端口 | 公网地址上的任意端口（A12） |
 | 例外 | `allowPrivateHosts`：精确主机名或 CIDR；默认为空。这是仅限用户的字段：经客户端方法 `settings.update` 写入，从不由 Web 写入（S8b）。Settings 只检查它是字符串数组；Web 在使用时解析每一项，忽略既不是主机名也不是 CIDR 的项并作为诊断报告 |
-| 代理 | 使用 `proxy` 时，Web 照上面解析并校验，再向代理发 HTTP `CONNECT <已校验 IP>:<端口>`，`http` 和 `https` 都如此；TLS SNI 和 `Host` 头用原主机名；代理从不收到作为连接目标的主机名。代理拒绝 `CONNECT` 时调用以 `connect_failed` 失败（A15） |
+| 代理 | 使用 `proxy` 时，Web 照上面解析并校验，再向代理发 HTTP `CONNECT <已校验 IP>:<端口>`，`http` 和 `https` 都如此（远端解析时改为 `CONNECT <host>:<端口>`）；TLS SNI 和 `Host` 头用原主机名。代理拒绝 `CONNECT` 时调用以 `connect_failed` 失败（A15） |
+| 代理继承 | 缺省 `proxy` 时，https 目标使用 HTTPS_PROXY/`https_proxy`，http 目标使用 HTTP_PROXY/`http_proxy`，它们缺失时回退到仅支持 `http`/`https` URL 的 ALL_PROXY/`all_proxy`。无效或不支持的环境值被忽略。`NO_PROXY`/`no_proxy` 条目（逗号分隔后缀与 `*`）绕过代理；字面回环/私有 IP、`localhost`/`*.localhost`、`.test`/`.local`/`.invalid`/`.localhost` 名称、`allowPrivateHosts` 中的主机，以及设置 `LACUS_WEB_IGNORE_ENV_PROXY=1` 的进程都不使用环境代理 |
 
-Fake-IP DNS 答案同样受此策略约束。合成的基准测试地址（`198.18.0.0/15`）默认封禁；请配置真实地址 DNS 答案，或在 `allowPrivateHosts` 中显式添加可信主机例外。搜索端点与已配置的代理均不会隐式绕过地址校验。
+Fake-IP DNS 答案对字面目标仍受此策略约束。对位于已启用代理之后的主机名，合成基准测试地址按远端解析交由代理解析；已配置的搜索端点启用远端解析以支持基于域名的代理路由。任意目标或已配置代理都不会隐式绕过地址校验。
 
 ### A.5 业务配置（Settings 来源 `web`）
 
 | 字段 | 类型 | 默认值 |
 | --- | --- | --- |
-| `searchService` | `{ kind: "brave" \| "deepseek" \| "tavily" \| "account", endpoint?: string, apiKey?: string }` 或缺省；仅用户。除 `account` 外的适配器都需要 `apiKey`；`endpoint` 替换其默认地址 | 缺省（已登录时经 `managedProviders` 使用 `account`；否则 `web_search` 返回 `search_unavailable`） |
+| `searchService` | `{ kind: "duckduckgo" \| "builtin" \| "brave" \| "deepseek" \| "tavily" \| "exa" \| "serper" \| "bocha" \| "account", endpoint?: string, apiKey?: string }` 或缺省；仅用户。除 `account` 与 DuckDuckGo 外的适配器都需要 `apiKey`；`endpoint` 替换其默认地址 | 缺省（已登录时经 `managedProviders` 使用 `account`；没有搜索后端时回退到内置 DuckDuckGo；否则 `search_unavailable`） |
 | `allowPrivateHosts` | string[] | `[]` |
 | `proxy` | string（URL） | 缺省 |
 
@@ -400,7 +410,7 @@ Fake-IP DNS 答案同样受此策略约束。合成的基准测试地址（`198.
 | `too_many_redirects` | 同主机跳转超过 5 次 |
 | `unsupported_content_type` | 类型不在 A.3 中 |
 | `search_unavailable` | 无可用服务或已登录账号、端点或代理无法解析、适配器不可用或缺少所需的 API 密钥 |
-| `search_failed` | 服务错误或数据无效；消息经缩短并去除秘密 |
+| `search_failed` | 服务错误或数据无效；非 2xx 回复带上 HTTP 状态与至多 200 字符的脱敏详情（来自正文中的错误 JSON 字段或纯文本前 200 字符） |
 | `settings_unavailable` | `web` 来源无法读取，或已存文档与 web 文档不符 |
 | `cancelled` | 调用被取消 |
 
@@ -410,12 +420,12 @@ Fake-IP DNS 答案同样受此策略约束。合成的基准测试地址（`198.
 
 经公开接口的流程测试：测试 Session 中的工具调用、一个只能通过测试用 `allowPrivateHosts` 条目访问的本地 HTTP 服务器、一个伪造的搜索适配器。
 
-1. 无服务时 `web_search` 返回 `search_unavailable`；配置一个服务后下一次调用无需重载即成功；移除后下一次调用失败。 对 schema 合法但无法解析的端点或代理，按 §6.1 返回错误，不建立连接或回退为直连。
-2. `web_search` 格式、域名过滤、零结果、服务错误。
+1. 已绑定但未登录的托管 Provider 返回 `search_unavailable`；无托管 Provider 或无搜索后端的 Provider 回退到 DuckDuckGo；配置适配器后下一次调用无需重载即成功，移除后恢复默认行为。对 schema 合法但无法解析的端点或代理，按 §6.1 返回错误，不建立连接或回退为直连。环境代理继承、`NO_PROXY` 与本地绕过、Fake-IP / `dns_failed` / 远端解析主机隧道、头部覆盖与非 2xx 错误详情遵循 A.4。
+2. `web_search` 格式、域名过滤、零结果、带脱敏 HTTP 详情的服务错误；各内置适配器（DuckDuckGo、Exa、Serper、Bocha）发送其约定请求并解析命中，且默认 DuckDuckGo 端点在失败或零命中时回退到 Bing RSS；`web.test` 返回命中或搜索错误。
 3. `web_fetch` 的 HTML 头部与 Markdown；`start_char` 分页至结尾；`max_chars`；下载上限提示。
 4. 纯文本、JSON、不支持的类型、404、空页面。
 5. 同主机重定向至多 5 次；第六次失败；跨主机重定向返回提示。
-6. 回环、私有、链路本地、IPv4 映射 IPv6、`localhost` 以及解析到私有地址的主机名均被封禁；DNS 重绑定测试未建立连接，直连和使用 `proxy` 都要测（测试代理只收到 `CONNECT <已校验 IP>:<端口>`，SNI 和 `Host` 为主机名）。
+6. 回环、私有、链路本地、IPv4 映射 IPv6、`localhost` 以及解析到私有地址的主机名均被封禁；DNS 重绑定测试未建立连接，直连和使用 `proxy` 都要测（固定目标的测试代理只收到 `CONNECT <已校验 IP>:<端口>`，SNI 和 `Host` 为主机名；已配置搜索端点或 Fake-IP/`dns_failed` 主机会按主机名连接）。
 7. Permission：read-only 拒绝，workspace-write 询问，FullAccess 允许。
 8. 派发前、审批期间与慢响应期间中断（socket 关闭，一个结果）。
 9. 重启结算不重复任何请求。
@@ -440,7 +450,7 @@ Fake-IP DNS 答案同样受此策略约束。合成的基准测试地址（`198.
 | A12 | 公网地址上任意端口 | 判断 | 限制为 80/443 |
 | A13 | 内置适配器列表是实现选择 | overview 未指定服务 | 由 overview 固定某个服务 |
 | A14 | 抓取内容周围不加框定文本 | 判断 | 需要定义模型可见的框定 |
-| A15 | 配置的代理支持对 IP 地址做 HTTP `CONNECT`，`http` 和 `https` 目标都支持 | 维护者决定：有无代理都是同一个固定连接保证 | 只接受主机名的代理不能用；私有地址保护将依赖代理 |
+| A15 | 配置的代理支持固定目标对 IP 地址做 HTTP `CONNECT`，并对远端解析的搜索端点与 Fake-IP/`dns_failed` 主机按主机名 `CONNECT` | 维护者决定：任意目标保持固定连接，同时让 Clash/Mihomo 域名规则作用于搜索服务 | 经域名路由代理的公网搜索不可用；Fake-IP 网络继续被封禁 |
 | A16 | 初始来源只声明用户文件 `web.json`，按 user scope 读取；无隐式项目合并 | 维护者决定 | 先定义项目来源与合并业务语义，再配置既有 projectFile |
 
 ## 附录 F. 实施边界
@@ -450,8 +460,8 @@ Fake-IP DNS 答案同样受此策略约束。合成的基准测试地址（`198.
 | 初始范围 | 工具参数、网络/内容策略及 A1–A16 已获维护者确认。Web 是内置进程 row `web` 及其 Session 部件。可选包的产品安装仍属于 PluginManager。 |
 | 配置诊断 | 非致命且仅供 UI/持久化的配置诊断放入 ToolResult.structuredContent；模型需要采取动作的信息仍必须放在 content，不新增通道 |
 | HTML 转文本 | 扫描器，不是浏览器。后面出现 `>` 的 `<` 即开始一个标签，正文里单独的 `<` 也算。script、style 与导航在这次扫描之前用正则去掉。 |
-| 内容编码 | 解码 `gzip`、`deflate` 与 `identity`。`br` 与其他编码以 `connect_failed` 失败。不完整的 gzip、带 zlib 封装的 deflate 或原始 deflate 流均以 `connect_failed` 失败；若已经达到下载上限，则返回截断后的正文并带 `download_limited`。服务器省略 zlib 封装时回退为原始 deflate。 |
-| User-Agent | `lacus-web/` 加上 `lacus-app-server` 的包版本 |
+| 内容编码 | 解码 `gzip`、`deflate` 与 `identity`。成功回复中 `br` 与其他编码以 `connect_failed` 失败。非 2xx 回复正文最多解码读取 4 KiB（解码出错时回退为原始字节）用于诊断。成功回复中不完整的 gzip、带 zlib 封装的 deflate 或原始 deflate 流均以 `connect_failed` 失败；若已经达到下载上限，则返回截断后的正文并带 `download_limited`。服务器省略 zlib 封装时回退为原始 deflate。 |
+| User-Agent | `lacus-web/` 加上 `lacus-app-server` 的包版本；调用方头部可替换 `Accept`、`Accept-Encoding` 与 `User-Agent`（Brave 要求 `Accept-Encoding: gzip`；DuckDuckGo 发送浏览器风格 User-Agent） |
 
 ## 附录 G. Rust 绑定
 

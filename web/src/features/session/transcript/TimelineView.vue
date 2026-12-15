@@ -19,7 +19,7 @@ import TimelineWorkRow from "./TimelineWorkRow.vue"
 import TimelineFindBar from "./TimelineFindBar.vue"
 import { useTimelineFind } from "./timeline-find"
 import TurnDeliverables from "./TurnDeliverables.vue"
-import { groupRows, type WorkItem } from "./work"
+import { groupRows, TRANSCRIPT_VIEW, type WorkItem } from "./work"
 import { SECRET_MASK, maskSecrets } from "../../../secret-mask"
 import { usePanesStore } from "../../../stores/panes"
 import { usePreferencesStore } from "../../../stores/preferences"
@@ -144,6 +144,7 @@ const expandedGroups = ref<Record<string, boolean>>({ ...place?.groups })
 const expandedItems = ref<Record<string, boolean>>({ ...place?.items })
 const panes = usePanesStore()
 const view = computed(() => props.sessionId === undefined ? "normal" : panes.transcriptOf(props.sessionId))
+provide(TRANSCRIPT_VIEW, view)
 const preferences = usePreferencesStore()
 const masking = computed(() => preferences.maskSecrets)
 provide(SECRET_MASK, masking)

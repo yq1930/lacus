@@ -23,6 +23,7 @@ use lacus_agent_types::{
     ModelRequest, Role, SystemPrompt, SystemPromptPart, ToolContent,
 };
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 
 pub(crate) struct PreparedRequest {
@@ -44,6 +45,32 @@ const ANTHROPIC_CACHE_BREAKPOINTS: usize = 4;
 fn cache_breakpoint() -> SharedProviderOptions {
     provider_namespace("anthropic", json!({"cacheControl": {"type": "ephemeral"}}))
         .expect("a cache breakpoint is an object")
+}
+
+fn mark_message_cache_breakpoint(message: &mut LanguageModelMessage) {
+    if let LanguageModelMessage::User {
+        provider_options, ..
+    }
+    | LanguageModelMessage::Tool {
+        provider_options, ..
+    } = message
+    {
+        *provider_options = Some(cache_breakpoint());
+    }
+}
+
+fn stable_prompt_cache_key(session_id: &str) -> String {
+    if session_id.len() <= 58 && session_id.bytes().all(|byte| (0x21..=0x7e).contains(&byte)) {
+        return format!("lacus:{session_id}");
+    }
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let digest = Sha256::digest(session_id.as_bytes());
+    let mut hash = String::with_capacity(32);
+    for byte in &digest[..16] {
+        hash.push(HEX[(byte >> 4) as usize] as char);
+        hash.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    format!("lacus:{hash}")
 }
 
 pub(crate) fn convert(
@@ -177,18 +204,34 @@ pub(crate) fn convert(
             provider_options: None,
         });
     }
-    if *kind == ProviderKind::Anthropic
-        && cache_breakpoints < ANTHROPIC_CACHE_BREAKPOINTS
-        && let Some(last) = prompt.last_mut()
-    {
-        match last {
-            LanguageModelMessage::User {
-                provider_options, ..
+    if *kind == ProviderKind::Anthropic {
+        let cacheable: Vec<usize> = prompt
+            .iter()
+            .enumerate()
+            .filter_map(|(index, message)| {
+                matches!(
+                    message,
+                    LanguageModelMessage::User { .. } | LanguageModelMessage::Tool { .. }
+                )
+                .then_some(index)
+            })
+            .collect();
+        let tail_is_cacheable = prompt.last().is_some_and(|message| {
+            matches!(
+                message,
+                LanguageModelMessage::User { .. } | LanguageModelMessage::Tool { .. }
+            )
+        });
+        if tail_is_cacheable {
+            if cacheable.len() >= 2 && cache_breakpoints + 2 <= ANTHROPIC_CACHE_BREAKPOINTS {
+                for index in cacheable[cacheable.len() - 2..].iter().copied() {
+                    mark_message_cache_breakpoint(&mut prompt[index]);
+                }
+            } else if cache_breakpoints < ANTHROPIC_CACHE_BREAKPOINTS
+                && let Some(&index) = cacheable.last()
+            {
+                mark_message_cache_breakpoint(&mut prompt[index]);
             }
-            | LanguageModelMessage::Tool {
-                provider_options, ..
-            } => *provider_options = Some(cache_breakpoint()),
-            _ => {}
         }
     }
 
@@ -248,6 +291,28 @@ pub(crate) fn convert(
         preset,
         &mut options,
     )?;
+    if let Some(session_id) = request
+        .metadata
+        .as_ref()
+        .and_then(|metadata| metadata.session_id.as_deref())
+        .filter(|id| !id.is_empty())
+    {
+        let namespace = match kind {
+            ProviderKind::OpenaiChat | ProviderKind::OpenaiResponses => Some("openai"),
+            ProviderKind::XaiResponses => Some("xai"),
+            _ => None,
+        };
+        if let Some(namespace) = namespace {
+            let values = options
+                .provider_options
+                .get_or_insert_default()
+                .entry(namespace.into())
+                .or_default();
+            values
+                .entry("promptCacheKey")
+                .or_insert_with(|| json!(stable_prompt_cache_key(session_id)));
+        }
+    }
     // The OpenAI-compatible Chat model consumes the fields of its generic
     // schema and passes any other namespace field to the request body, which
     // is how the wire keeps `top_k`: its own `topK` switch stays off for the

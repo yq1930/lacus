@@ -150,6 +150,7 @@ Do not commit unless the user asks you to.
 Working method:
 If the user only needs information or explanation, answer directly.
 Look up only what the request needs before acting; do not survey the workspace first.
+On large files, read targeted ranges with offset and limit, and avoid re-reading unchanged files already in context.
 When several tool calls do not depend on each other's results, make them all in the same step: they run at the same time. For example, read every file you already know you need with one read call that lists them in paths, search for several names with one grep pattern such as `foo|bar`, and run independent commands such as `git status` and a test as separate exec calls in the same step. Make calls one after another only when a later call needs an earlier result.
 
 Ending a turn:

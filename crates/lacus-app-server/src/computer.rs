@@ -270,6 +270,11 @@ fn lacus_refused(app: &AppInfo) -> String {
     format!("Computer use cannot control {}: it runs Lacus.", app.name)
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) fn probe_screen_recording() -> bool {
+    platform::probe_screen_recording_in_process()
+}
+
 async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, String> {
@@ -312,13 +317,26 @@ struct Status {
     supported: bool,
     accessibility: bool,
     screen_recording: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    screen_recording_restart_required: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 fn status() -> Status {
+    let supported = platform::SUPPORTED;
+    let accessibility = platform::accessibility();
+    let screen_recording = platform::screen_recording();
+    let screen_recording_cached = platform::screen_recording_cached();
     Status {
-        supported: platform::SUPPORTED,
-        accessibility: platform::accessibility(),
-        screen_recording: platform::screen_recording(),
+        supported,
+        accessibility,
+        screen_recording,
+        screen_recording_restart_required: supported
+            && screen_recording
+            && !screen_recording_cached,
     }
 }
 
@@ -377,19 +395,20 @@ impl DynPlugin for ComputerPlugin {
                         match method.as_str() {
                             "computer.status" => {
                                 let _: Empty = params(value)?;
-                                reply(status())
+                                reply(blocking(status).await.map_err(RpcError::invalid)?)
                             }
                             "computer.request" => {
                                 let request: Request = params(value)?;
                                 if !platform::SUPPORTED {
                                     return Err(RpcError::invalid("Computer use needs macOS."));
                                 }
-                                tokio::task::spawn_blocking(move || {
-                                    platform::request(request.permission)
+                                let updated = tokio::task::spawn_blocking(move || {
+                                    platform::request(request.permission);
+                                    status()
                                 })
                                 .await
                                 .map_err(|_| RpcError::invalid("The permission request failed."))?;
-                                reply(status())
+                                reply(updated)
                             }
                             _ => unreachable!("registered computer management method"),
                         }
@@ -867,7 +886,7 @@ impl SessionState {
     async fn snapshot(&self, app: AppInfo) -> Result<ToolResult, String> {
         let window = self.window(app).await?;
         let text = describe(&window);
-        if !platform::screen_recording() {
+        if !blocking(platform::screen_recording).await? {
             return Ok(ToolResult::text(format!(
                 "{text}\n\nNo screenshot: Lacus does not have the macOS Screen Recording permission."
             )));

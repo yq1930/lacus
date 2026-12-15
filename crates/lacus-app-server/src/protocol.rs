@@ -241,6 +241,7 @@ pub const WEB_MANAGEMENT_METHODS: &[&str] = &[
     "settings.update",
     "settings.view",
     "settings.edit",
+    "web.test",
     "skills.catalog",
     "skills.set_enabled",
     "skills.refresh",
@@ -1273,6 +1274,12 @@ pub struct HelloResult {
     pub daemon_profile: DaemonProfile,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub features: Option<Vec<String>>,
+    /// The running executable's path and file identity, so a desktop-managed
+    /// client can replace a daemon from another build or executable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub executable: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub executable_identity: Option<String>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]

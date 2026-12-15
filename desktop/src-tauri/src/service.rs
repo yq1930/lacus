@@ -215,6 +215,7 @@ impl Service {
             .command(app)
             .map_err(startup)?
             .envs(environment)
+            .env("LACUS_DESKTOP_MANAGED", "1")
             .env("NO_COLOR", "1")
             .env("LACUS_WEB_ASSETS", self.resources.join("web"))
             .env(
@@ -316,6 +317,7 @@ impl Service {
                 .local(false)
                 .remote(format!("{origin}/*"))
                 .permission("allow-choose-workspace")
+                .permission("allow-computer-permission-info")
                 .permission("allow-installed-apps")
                 .permission("allow-keep-awake")
                 .permission("allow-menu-bar-status")
@@ -329,6 +331,9 @@ impl Service {
                 .permission("allow-quick-entry-shortcut")
                 .permission("allow-quit-guard")
                 .permission("allow-remove-ssh-host")
+                .permission("allow-request-computer-permission")
+                .permission("allow-restart-local-service")
+                .permission("allow-reveal-app-bundle")
                 .permission("allow-save-file")
                 .permission("allow-save-ssh-host")
                 .permission("allow-show-preview")
@@ -461,7 +466,11 @@ impl Service {
         let _ =
             tokio::time::timeout(STARTUP_TIMEOUT, settled.wait_for(|run| *run >= started)).await;
         let result: Result<()> = async {
-            let (mut events, child) = self.command(app)?.args(["daemon", "stop"]).spawn()?;
+            let (mut events, child) = self
+                .command(app)?
+                .env("LACUS_DESKTOP_MANAGED", "1")
+                .args(["daemon", "stop"])
+                .spawn()?;
             let stopped = tokio::time::timeout(STOP_TIMEOUT, async {
                 while let Some(event) = events.recv().await {
                     match event {

@@ -1,0 +1,237 @@
+//! Native macOS TCC commands for Settings → Computer use: report the
+//! permissions of the Lacus.app process, ask macOS for one from that process,
+//! and restart or reveal the local service.
+
+use crate::{Desktop, commands::in_local_workspace};
+use serde::Serialize;
+use std::{
+    ffi::c_void,
+    path::{Path, PathBuf},
+    process::Command,
+    sync::{Arc, OnceLock},
+};
+use tauri::{AppHandle, Manager, WebviewWindow};
+use tauri_plugin_opener::OpenerExt;
+use tauri_plugin_shell::ShellExt;
+
+#[repr(C)]
+struct CFDictionaryKeyCallBacks {
+    version: isize,
+    retain: *const c_void,
+    release: *const c_void,
+    copy_description: *const c_void,
+    equal: *const c_void,
+    hash: *const c_void,
+}
+
+#[repr(C)]
+struct CFDictionaryValueCallBacks {
+    version: isize,
+    retain: *const c_void,
+    release: *const c_void,
+    copy_description: *const c_void,
+    equal: *const c_void,
+}
+
+#[link(name = "ApplicationServices", kind = "framework")]
+unsafe extern "C" {
+    safe fn AXIsProcessTrusted() -> bool;
+    fn AXIsProcessTrustedWithOptions(options: *const c_void) -> bool;
+    static kAXTrustedCheckOptionPrompt: *const c_void;
+}
+
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    safe fn CGPreflightScreenCaptureAccess() -> bool;
+    safe fn CGRequestScreenCaptureAccess() -> bool;
+}
+
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    fn CFDictionaryCreate(
+        allocator: *const c_void,
+        keys: *const *const c_void,
+        values: *const *const c_void,
+        num_values: isize,
+        key_callbacks: *const CFDictionaryKeyCallBacks,
+        value_callbacks: *const CFDictionaryValueCallBacks,
+    ) -> *const c_void;
+    fn CFRelease(value: *const c_void);
+    static kCFBooleanTrue: *const c_void;
+    static kCFTypeDictionaryKeyCallBacks: CFDictionaryKeyCallBacks;
+    static kCFTypeDictionaryValueCallBacks: CFDictionaryValueCallBacks;
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopPermissionInfo {
+    accessibility: bool,
+    screen_recording: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bundle_path: Option<String>,
+    ad_hoc_signed: bool,
+}
+
+static AD_HOC_SIGNED: OnceLock<bool> = OnceLock::new();
+
+fn bundle_of_executable(executable: &Path) -> Option<PathBuf> {
+    executable
+        .ancestors()
+        .find(|path| path.extension().is_some_and(|extension| extension == "app"))
+        .map(Path::to_path_buf)
+}
+
+fn bundle_path() -> Option<PathBuf> {
+    let executable = std::env::current_exe().ok()?;
+    let executable = std::fs::canonicalize(&executable).unwrap_or(executable);
+    bundle_of_executable(&executable)
+}
+
+fn is_ad_hoc_codesign(output: &str) -> bool {
+    output.lines().any(|line| {
+        line.contains("Signature=adhoc")
+            || line
+                .split_whitespace()
+                .any(|word| word.starts_with("flags=") && word.contains("adhoc"))
+    })
+}
+
+fn ad_hoc_signed(bundle: Option<&Path>) -> bool {
+    *AD_HOC_SIGNED.get_or_init(|| {
+        let Some(bundle) = bundle else {
+            return false;
+        };
+        Command::new("/usr/bin/codesign")
+            .arg("-dv")
+            .arg(bundle)
+            .output()
+            .is_ok_and(|output| is_ad_hoc_codesign(&String::from_utf8_lossy(&output.stderr)))
+    })
+}
+
+fn prompt_accessibility() -> bool {
+    // SAFETY: the option key and value are framework constants; the dictionary
+    // owns references to them and is released after the call returns.
+    unsafe {
+        let keys: [*const c_void; 1] = [kAXTrustedCheckOptionPrompt];
+        let values: [*const c_void; 1] = [kCFBooleanTrue];
+        let options = CFDictionaryCreate(
+            std::ptr::null(),
+            keys.as_ptr(),
+            values.as_ptr(),
+            1,
+            &raw const kCFTypeDictionaryKeyCallBacks,
+            &raw const kCFTypeDictionaryValueCallBacks,
+        );
+        if options.is_null() {
+            return false;
+        }
+        let trusted = AXIsProcessTrustedWithOptions(options);
+        CFRelease(options);
+        trusted
+    }
+}
+
+async fn screen_recording(app: &AppHandle) -> bool {
+    if CGPreflightScreenCaptureAccess() {
+        return true;
+    }
+    let Ok(command) = app.shell().sidecar("lacus-cli") else {
+        return false;
+    };
+    command
+        .args(["--probe-screen-recording"])
+        .output()
+        .await
+        .is_ok_and(|output| output.status.success())
+}
+
+async fn permission_info(app: &AppHandle) -> Result<DesktopPermissionInfo, String> {
+    let bundle = bundle_path();
+    let screen_recording = screen_recording(app).await;
+    let ad_hoc_signed = {
+        let bundle = bundle.clone();
+        tauri::async_runtime::spawn_blocking(move || ad_hoc_signed(bundle.as_deref()))
+            .await
+            .map_err(|error| error.to_string())?
+    };
+    Ok(DesktopPermissionInfo {
+        accessibility: AXIsProcessTrusted(),
+        screen_recording,
+        bundle_path: bundle.map(|path| path.to_string_lossy().into_owned()),
+        ad_hoc_signed,
+    })
+}
+
+fn request(permission: &str) -> Result<(), String> {
+    let pane = match permission {
+        "accessibility" => {
+            prompt_accessibility();
+            "Privacy_Accessibility"
+        }
+        "screenRecording" => {
+            CGRequestScreenCaptureAccess();
+            "Privacy_ScreenCapture"
+        }
+        other => return Err(format!("Unknown computer permission: {other}")),
+    };
+    let _ = Command::new("/usr/bin/open")
+        .arg(format!(
+            "x-apple.systempreferences:com.apple.preference.security?{pane}"
+        ))
+        .status();
+    Ok(())
+}
+
+/// Reports whether Lacus.app itself has Accessibility and Screen Recording,
+/// its bundle path, and whether its local build is ad-hoc signed.
+#[tauri::command]
+pub async fn computer_permission_info(
+    app: AppHandle,
+    window: WebviewWindow,
+) -> Result<DesktopPermissionInfo, String> {
+    if !in_local_workspace(&app, &window)? {
+        return Err("Computer permissions are only available in the local workspace".into());
+    }
+    permission_info(&app).await
+}
+
+/// Asks macOS for `permission` from the Lacus.app process itself and opens
+/// that page of System Settings.
+#[tauri::command]
+pub async fn request_computer_permission(
+    app: AppHandle,
+    window: WebviewWindow,
+    permission: String,
+) -> Result<DesktopPermissionInfo, String> {
+    if !in_local_workspace(&app, &window)? {
+        return Err("Computer permissions are only available in the local workspace".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || request(&permission))
+        .await
+        .map_err(|error| error.to_string())??;
+    permission_info(&app).await
+}
+
+/// Stops and starts the Desktop-managed local service.
+#[tauri::command]
+pub fn restart_local_service(app: AppHandle, window: WebviewWindow) -> Result<(), String> {
+    if !in_local_workspace(&app, &window)? {
+        return Err("Restarting the local service is only available in the local workspace".into());
+    }
+    app.state::<Arc<Desktop>>().service.restart(&app);
+    Ok(())
+}
+
+/// Shows the running Lacus.app bundle in Finder.
+#[tauri::command]
+pub fn reveal_app_bundle(app: AppHandle, window: WebviewWindow) -> Result<(), String> {
+    if !in_local_workspace(&app, &window)? {
+        return Err("Showing Lacus.app is only available in the local workspace".into());
+    }
+    let bundle = bundle_path().ok_or("Lacus is not running from an application bundle.")?;
+    app.opener()
+        .reveal_item_in_dir(&bundle)
+        .map_err(|error| error.to_string())
+}
+

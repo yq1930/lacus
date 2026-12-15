@@ -2311,12 +2311,12 @@ async fn anthropic_requests_mark_the_system_and_the_conversation_tail_for_cache(
         let requests = server.endpoint.requests.lock().unwrap().clone();
         assert_eq!(requests.len(), 3);
         let breakpoint = json!({"type": "ephemeral"});
-        for (_, _, request) in &requests {
+        for (index, (_, _, request)) in requests.iter().enumerate() {
             let system = request["system"].as_array().unwrap();
             assert_eq!(system.last().unwrap()["cache_control"], breakpoint);
             assert_eq!(
                 request.to_string().matches("\"cache_control\"").count(),
-                2,
+                if index == 0 { 2 } else { 3 },
                 "{request}"
             );
             for tool in request["tools"].as_array().unwrap() {
@@ -2328,6 +2328,28 @@ async fn anthropic_requests_mark_the_system_and_the_conversation_tail_for_cache(
                 breakpoint,
                 "{last}"
             );
+            let cacheable: Vec<&Value> = request["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|message| message["role"] == "user")
+                .collect();
+            assert_eq!(
+                cacheable.len(),
+                match index {
+                    0 => 1,
+                    1 => 2,
+                    _ => 3,
+                },
+                "{request}"
+            );
+            for message in &cacheable[cacheable.len().saturating_sub(2)..] {
+                assert_eq!(
+                    message["content"].as_array().unwrap().last().unwrap()["cache_control"],
+                    breakpoint,
+                    "{message}"
+                );
+            }
         }
         let first = requests[0].2["messages"]
             .as_array()
@@ -2368,7 +2390,6 @@ async fn explicit_system_breakpoints_stay_within_the_four_breakpoint_limit() {
     tokio::time::timeout(Duration::from_secs(30), async {
         for breaks in [2usize, 4, 5] {
             let emitted = breaks.min(4);
-            let message_mark = usize::from(breaks < 4);
             let server = NativeServer::start("anthropic").await;
             let models = server.models();
             let mut builder = builder(models.clone(), Arc::new(MockTools));
@@ -2415,7 +2436,12 @@ async fn explicit_system_breakpoints_stay_within_the_four_breakpoint_limit() {
             }
             let requests = server.endpoint.requests.lock().unwrap().clone();
             assert!(!requests.is_empty(), "breaks {breaks}");
-            for (_, _, request) in &requests {
+            assert_eq!(
+                requests.len(),
+                if breaks < 5 { 2 } else { 1 },
+                "breaks {breaks}"
+            );
+            for (index, (_, _, request)) in requests.iter().enumerate() {
                 let system = request["system"].as_array().unwrap();
                 assert_eq!(system.len(), breaks, "breaks {breaks}: {request}");
                 for (index, part) in system.iter().enumerate() {
@@ -2432,9 +2458,31 @@ async fn explicit_system_breakpoints_stay_within_the_four_breakpoint_limit() {
                         );
                     }
                 }
+                let cacheable = request["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|message| message["role"] == "user")
+                    .count();
+                assert_eq!(
+                    cacheable,
+                    if breaks < 5 && index > 0 { 2 } else { 1 },
+                    "breaks {breaks}: {request}"
+                );
+                let expected_marks = match breaks {
+                    2 => {
+                        if cacheable >= 2 {
+                            2
+                        } else {
+                            1
+                        }
+                    }
+                    4 | 5 => 0,
+                    _ => unreachable!(),
+                };
                 assert_eq!(
                     request.to_string().matches("\"cache_control\"").count(),
-                    emitted + message_mark,
+                    emitted + expected_marks,
                     "breaks {breaks}: {request}"
                 );
             }

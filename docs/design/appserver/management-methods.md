@@ -32,7 +32,8 @@ table, not on any owner ([methods contract §3.2](../contracts/session-boundary.
 The table has no dependencies, so it reloads neither with Rpc nor with an owner.
 The owners register `account`, `account.codex`, `account.grok` and `provider`
 with a product home; `settings` (SettingsMethods) wherever Settings is assembled;
-and `mcp`, `skills` and `permission` with local execution. Adding an owner adds
+`web` (`web.test`) wherever the Web row is assembled; and `mcp`, `skills` and
+`permission` with local execution. Adding an owner adds
 its row, whose `apply` registers its namespace; nothing else in the assembly
 changes. On each call Rpc reads the table for the namespace that holds the name
 and dispatches to its provider; it reads the status of the row that registered

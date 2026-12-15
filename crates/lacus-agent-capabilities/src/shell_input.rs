@@ -16,7 +16,8 @@ use crate::{
     prompt_guide::{GuideEntries, GuideEntry, GuideScope},
     timeline_tree::TreeCommands,
     workspace_tools::exec::{
-        OutputSink, capture_preview, pump, sanitize, signal_name, tail_bytes, truncate_preview,
+        OutputSink, capture_preview, pump, sanitize, signal_name, tail_bytes,
+        truncate_preview_uncollapsed,
     },
 };
 use lacus_agent_runtime::{
@@ -534,7 +535,7 @@ impl RunOutput {
     /// left anything out.
     fn bounded(&self) -> (String, bool) {
         let captured = self.0.lock().unwrap();
-        let text = truncate_preview(&captured.preview);
+        let text = truncate_preview_uncollapsed(&captured.preview);
         let truncated = captured.decoded > captured.preview.len()
             || text.len() < sanitize(&captured.preview).len();
         (text, truncated)

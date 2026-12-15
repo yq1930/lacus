@@ -81,7 +81,9 @@ The screenshot is the window captured by `/usr/sbin/screencapture`, scaled to wi
 
 ### 3.5 Permissions
 
-`computer.status` returns `{supported, accessibility, screenRecording}`: whether this platform has computer use, and whether this process may use the Accessibility API and capture the screen. `computer.request {permission: "accessibility" | "screenRecording"}` asks macOS for the permission, which shows the system prompt and adds Lacus to the list in System Settings, and opens that page of System Settings. Nothing else asks: the tool only reports a missing permission.
+`computer.status` returns `{supported, accessibility, screenRecording, screenRecordingRestartRequired?}`: whether this platform has computer use, whether this process may use the Accessibility API, and whether Screen Recording is allowed now. `CGPreflightScreenCaptureAccess` caches its answer per process, so when it reports false, `screenRecording` asks a fresh child process running the hidden `--probe-screen-recording` flag, which exits `0` when macOS allows screen capture and `1` otherwise. `screenRecordingRestartRequired` is present and true when the live probe allows Screen Recording while this process's own cached preflight still reports false; `/usr/sbin/screencapture` already runs as a fresh child process and works once the live probe is true, while restarting the daemon clears its cached state.
+
+`computer.request {permission: "accessibility" | "screenRecording"}` asks macOS for the permission, which shows the system prompt and adds Lacus to the list in System Settings, and opens that page of System Settings. Nothing else asks: the tool only reports a missing permission.
 
 ## 4. Timing and conflicts
 
@@ -121,6 +123,7 @@ The screenshot is the window captured by `/usr/sbin/screencapture`, scaled to wi
 | `computer` | Settings source, user file `computer.json` | §2 |
 | `computer.status` | Management method, read | §3.5 |
 | `computer.request` | Management method, write | §3.5 |
+| `--probe-screen-recording` | Hidden process flag of `lacus` and `lacus-app-server` | Exits `0` when the fresh process has Screen Recording, `1` otherwise (§3.5) |
 
 Argument errors, missing permissions, apps not found or not allowed, and failed actions are `ToolResult`s with `isError: true` and a sentence the model can act on.
 
@@ -131,7 +134,7 @@ Argument errors, missing permissions, apps not found or not allowed, and failed 
 - Each app needs the user's consent on an approval card the first time. An app is added to `apps` only when the very call the user allowed runs, so an advice that failed or was skipped never grants an app. The allowed apps are listed in Settings, where the user removes them.
 - The read-only preset denies the tool. FullAccess still asks for a new app.
 - A member Session never gets a new app allowed. Its approval requests go to its leader's model, which FullAccess lets answer without a card, so a member is denied a new app and uses only the apps the user already allowed.
-- Computer never controls the app that runs Lacus, so the agent cannot answer its own approval cards in the Lacus window. That app is the app of this process or of one of its parents, or a running app whose bundle holds this process's executable: the desktop app's daemon runs a hard link to the copy in the app's bundle and may outlive the process that started it.
+- Computer never controls the app that runs Lacus, so the agent cannot answer its own approval cards in the Lacus window. That app is the app of this process or of one of its parents, or a running app whose bundle holds this process's executable: the desktop app starts its daemon from the bundled `lacus-cli` inside `Lacus.app/Contents/MacOS`, while a CLI daemon may run a hard link to that copy and outlive the process that started it.
 - Actions stay on the named app: `press` and `menu` go through that app's accessibility elements, keys and text are sent to that app's process, and `click` and `scroll` first check that the window under the point belongs to it.
 - An allowed app can be used for whatever it does. Allowing a terminal, an editor, System Settings or a browser that shows Lacus gives the agent that app's reach; the card names the app so the user decides with that in view.
 

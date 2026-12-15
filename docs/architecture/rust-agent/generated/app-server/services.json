@@ -2900,6 +2900,16 @@
             "status": "Ready"
           },
           {
+            "service": "lacus_app_server::managed_provider::ManagedProviders",
+            "scope": null,
+            "status": "Ready"
+          },
+          {
+            "service": "lacus_app_server::methods::ManagementMethods",
+            "scope": null,
+            "status": "Ready"
+          },
+          {
             "service": "lacus_app_server::settings::SettingsService",
             "scope": null,
             "status": "Ready"
@@ -2913,6 +2923,18 @@
             "generation": 1
           },
           {
+            "service": "lacus_app_server::managed_provider::ManagedProviders",
+            "scope": null,
+            "provider": 9,
+            "generation": 1
+          },
+          {
+            "service": "lacus_app_server::methods::ManagementMethods",
+            "scope": null,
+            "provider": 8,
+            "generation": 1
+          },
+          {
             "service": "lacus_app_server::settings::SettingsService",
             "scope": null,
             "provider": 16,
@@ -2923,6 +2945,18 @@
           {
             "service": "lacus_agent_runtime::parts::PartRegistry",
             "provider": 57,
+            "declared": true,
+            "external": true
+          },
+          {
+            "service": "lacus_app_server::managed_provider::ManagedProviders",
+            "provider": 9,
+            "declared": true,
+            "external": true
+          },
+          {
+            "service": "lacus_app_server::methods::ManagementMethods",
+            "provider": 8,
             "declared": true,
             "external": true
           },

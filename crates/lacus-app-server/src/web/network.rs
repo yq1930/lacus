@@ -21,6 +21,7 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 
 pub const DOWNLOAD_LIMIT: usize = 5 * 1024 * 1024;
+const ERROR_BODY_LIMIT: usize = 4 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -56,6 +57,7 @@ pub struct Diagnostic {
 pub struct NetworkConfig {
     pub allow_private_hosts: Vec<String>,
     pub proxy: Option<Url>,
+    pub proxy_resolve_remote: bool,
 }
 
 pub fn hostname(url: &Url) -> String {
@@ -147,6 +149,124 @@ pub fn proxy_url(value: Option<&str>) -> Result<Option<Url>, WebError> {
         ));
     }
     Ok(Some(proxy))
+}
+
+/// The proxy for `target_url`: an explicit setting is validated strictly,
+/// while an unset setting inherits HTTP(S)_PROXY / ALL_PROXY from the process
+/// environment for public hosts outside NO_PROXY and the local/private test
+/// namespaces. Unusable environment values are ignored.
+pub fn effective_proxy(
+    document_proxy: Option<&str>,
+    target_url: &Url,
+) -> Result<Option<Url>, WebError> {
+    if let Some(value) = document_proxy {
+        return proxy_url(Some(value));
+    }
+    Ok(env_proxy(target_url, &hostname(target_url)))
+}
+
+fn env_proxy(target_url: &Url, host: &str) -> Option<Url> {
+    if std::env::var("LACUS_WEB_IGNORE_ENV_PROXY")
+        .is_ok_and(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true"))
+    {
+        return None;
+    }
+    if !ambient_proxy_eligible(host) || no_proxy_matches(host) {
+        return None;
+    }
+    let scheme_keys: &[&str] = match target_url.scheme() {
+        "https" => &["HTTPS_PROXY", "https_proxy"],
+        "http" => &["HTTP_PROXY", "http_proxy"],
+        _ => return None,
+    };
+    let mut candidates = Vec::new();
+    for key in scheme_keys.iter().chain(["ALL_PROXY", "all_proxy"].iter()) {
+        if let Ok(value) = std::env::var(key) {
+            let value = value.trim();
+            if !value.is_empty() {
+                candidates.push(value.to_owned());
+            }
+        }
+    }
+    candidates
+        .into_iter()
+        .find_map(|value| proxy_url(Some(&value)).ok().flatten())
+}
+
+fn ambient_proxy_eligible(host: &str) -> bool {
+    if host.is_empty() {
+        return false;
+    }
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return is_public_ip(ip);
+    }
+    if matches!(host, "localhost" | "test" | "local" | "invalid") {
+        return false;
+    }
+    ![".test", ".local", ".invalid", ".localhost"]
+        .iter()
+        .any(|suffix| host.ends_with(suffix))
+}
+
+fn no_proxy_matches(host: &str) -> bool {
+    ["NO_PROXY", "no_proxy"].iter().any(|key| {
+        std::env::var(key).is_ok_and(|value| {
+            value
+                .split(',')
+                .any(|entry| no_proxy_entry_matches(host, entry))
+        })
+    })
+}
+
+fn no_proxy_entry_matches(host: &str, raw: &str) -> bool {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return false;
+    }
+    if raw == "*" {
+        return true;
+    }
+    let raw = raw.strip_prefix("*.").unwrap_or(raw);
+    let pattern = strip_no_proxy_port(raw)
+        .trim_start_matches('.')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if pattern.is_empty() {
+        return false;
+    }
+    if let (Ok(host_ip), Ok(pattern_ip)) = (host.parse::<IpAddr>(), pattern.parse::<IpAddr>()) {
+        return host_ip == pattern_ip;
+    }
+    host == pattern || host.ends_with(&format!(".{pattern}"))
+}
+
+fn strip_no_proxy_port(raw: &str) -> &str {
+    if let Some(rest) = raw.strip_prefix('[')
+        && let Some(end) = rest.find(']')
+    {
+        return &rest[..end];
+    }
+    if let Some((host, port)) = raw.rsplit_once(':')
+        && !host.contains(':')
+        && !port.is_empty()
+        && port.bytes().all(|b| b.is_ascii_digit())
+    {
+        return host;
+    }
+    raw
+}
+
+/// Whether `host` is covered by an `allowPrivateHosts` entry (exact hostname
+/// or CIDR for a literal address).
+pub fn listed_private_host(host: &str, entries: &[String]) -> bool {
+    entries.iter().any(|entry| {
+        if entry.contains('/') {
+            host.parse::<IpAddr>()
+                .is_ok_and(|ip| Cidr::parse(entry).is_some_and(|cidr| cidr.matches(ip)))
+        } else {
+            domain(entry).as_deref() == Some(host)
+        }
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -481,6 +601,25 @@ async fn connect_tls(
 }
 
 async fn open_tunnel(proxy: &Url, ip: IpAddr, port: u16) -> Result<Box<dyn AsyncStream>, WebError> {
+    let authority = match ip {
+        IpAddr::V4(v4) => format!("{v4}:{port}"),
+        IpAddr::V6(v6) => format!("[{v6}]:{port}"),
+    };
+    open_tunnel_authority(proxy, &authority).await
+}
+
+async fn open_tunnel_host(
+    proxy: &Url,
+    host: &str,
+    port: u16,
+) -> Result<Box<dyn AsyncStream>, WebError> {
+    open_tunnel_authority(proxy, &format!("{host}:{port}")).await
+}
+
+async fn open_tunnel_authority(
+    proxy: &Url,
+    authority: &str,
+) -> Result<Box<dyn AsyncStream>, WebError> {
     let proxy_host = hostname(proxy);
     let proxy_port = proxy
         .port_or_known_default()
@@ -502,10 +641,6 @@ async fn open_tunnel(proxy: &Url, ip: IpAddr, port: u16) -> Result<Box<dyn Async
         connect_tls(Box::new(tcp), &proxy_host).await?
     } else {
         Box::new(tcp)
-    };
-    let authority = match ip {
-        IpAddr::V4(v4) => format!("{v4}:{port}"),
-        IpAddr::V6(v6) => format!("[{v6}]:{port}"),
     };
     let req = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n");
     stream
@@ -767,6 +902,33 @@ pub async fn post_json(
     .await
 }
 
+/// Sends `body` as a URL-encoded form under the same address policy and limits
+/// as [`get`].
+pub async fn post_form(
+    url: &Url,
+    body: &str,
+    config: &NetworkConfig,
+    cancel: &CancellationToken,
+    diagnostics: &mut Vec<Diagnostic>,
+    headers: &HashMap<String, String>,
+) -> Result<Response, WebError> {
+    let mut headers = headers.clone();
+    headers.insert(
+        "Content-Type".to_owned(),
+        "application/x-www-form-urlencoded".to_owned(),
+    );
+    send(
+        http::Method::POST,
+        url,
+        Bytes::from(body.to_owned()),
+        config,
+        cancel,
+        diagnostics,
+        &headers,
+    )
+    .await
+}
+
 async fn send(
     method: http::Method,
     url: &Url,
@@ -782,7 +944,47 @@ async fn send(
         .port_or_known_default()
         .ok_or_else(|| WebError::new("invalid_input", "Expected an absolute HTTP or HTTPS URL."))?;
     let connect_phase = async {
-        let ips = resolve_addresses(&host, cancel).await?;
+        let proxy = config.proxy.as_ref();
+        if let Some(proxy) = proxy
+            && is_tunnel_hostname(&host)
+            && config.proxy_resolve_remote
+        {
+            let base_stream = open_tunnel_host(proxy, &host, port).await?;
+            return if url.scheme() == "https" {
+                connect_tls(base_stream, &host).await
+            } else {
+                Ok(base_stream)
+            };
+        }
+        let resolved = resolve_addresses(&host, cancel).await;
+        let use_host_tunnel = if proxy.is_some() && is_tunnel_hostname(&host) {
+            match &resolved {
+                Ok(ips) => {
+                    let all_benchmark = !ips.is_empty()
+                        && ips.iter().all(|ip| BENCHMARK_V4.matches(effective_ip(*ip)));
+                    if all_benchmark {
+                        true
+                    } else {
+                        policy.check(ips)?;
+                        false
+                    }
+                }
+                Err(err) if err.code == "dns_failed" => true,
+                Err(err) => return Err(err.clone()),
+            }
+        } else {
+            false
+        };
+        if use_host_tunnel {
+            let proxy = proxy.expect("proxy is active");
+            let base_stream = open_tunnel_host(proxy, &host, port).await?;
+            return if url.scheme() == "https" {
+                connect_tls(base_stream, &host).await
+            } else {
+                Ok(base_stream)
+            };
+        }
+        let ips = resolved?;
         policy.check(&ips)?;
         let mut last_err = WebError::new("connect_failed", "The connection failed.");
         for ip in ips {
@@ -837,26 +1039,32 @@ async fn send(
             Some(p) => format!("{}:{p}", url.host_str().unwrap_or_default()),
             None => url.host_str().unwrap_or_default().to_owned(),
         };
-        let accept = headers
-            .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case("accept"))
-            .map_or(
-                "text/html, text/plain, application/json, application/xml;q=0.9, */*;q=0.1",
-                |(_, value)| value.as_str(),
-            );
+        let header = |name: &str| {
+            headers
+                .iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                .map(|(_, value)| value.as_str())
+        };
+        let accept = header("accept").unwrap_or(
+            "text/html, text/plain, application/json, application/xml;q=0.9, */*;q=0.1",
+        );
+        let user_agent = header("user-agent")
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("lacus-web/{}", env!("CARGO_PKG_VERSION")));
+        let accept_encoding = header("accept-encoding").unwrap_or("gzip, deflate, identity");
         let mut builder = http::Request::builder()
             .method(method)
             .uri(path_and_query)
             .header("Host", host_header)
-            .header(
-                "User-Agent",
-                format!("lacus-web/{}", env!("CARGO_PKG_VERSION")),
-            )
+            .header("User-Agent", user_agent)
             .header("Accept", accept)
-            .header("Accept-Encoding", "gzip, deflate, identity")
+            .header("Accept-Encoding", accept_encoding)
             .header("Connection", "close");
         for (k, v) in headers {
-            if k.eq_ignore_ascii_case("accept") {
+            if ["accept", "accept-encoding", "user-agent"]
+                .iter()
+                .any(|name| k.eq_ignore_ascii_case(name))
+            {
                 continue;
             }
             builder = builder.header(k.as_str(), v.as_str());
@@ -880,21 +1088,24 @@ async fn send(
             .get(http::header::LOCATION)
             .and_then(|v| v.to_str().ok())
             .map(str::to_owned);
-        if !(200..300).contains(&status) {
-            return Ok(Response {
-                status,
-                content_type,
-                location,
-                body: Vec::new(),
-                download_limited: false,
-            });
-        }
+        let success = (200..300).contains(&status);
+        let limit = if success {
+            DOWNLOAD_LIMIT
+        } else {
+            ERROR_BODY_LIMIT
+        };
         let encoding = response
             .headers()
             .get(http::header::CONTENT_ENCODING)
             .and_then(|v| v.to_str().ok());
-        let mut decoder = Decoder::new(encoding, DOWNLOAD_LIMIT)?;
+        let mut decoder = match Decoder::new(encoding, limit) {
+            Ok(decoder) => decoder,
+            Err(err) if success => return Err(err),
+            Err(_) => Decoder::Identity(CappedBuffer::new(limit)),
+        };
         let mut body_stream = response.into_body();
+        let mut raw = Vec::new();
+        let mut decode_failed = false;
         loop {
             let next_frame = tokio::select! {
                 _ = cancel.cancelled() => return Err(WebError::new("cancelled", "Call cancelled.")),
@@ -903,15 +1114,43 @@ async fn send(
             let Some(frame) = next_frame else {
                 break;
             };
-            let frame =
-                frame.map_err(|_| WebError::new("connect_failed", "The connection failed."))?;
-            if let Ok(data) = frame.into_data()
-                && decoder.push(&data)?
-            {
-                break;
+            let frame = match frame {
+                Ok(frame) => frame,
+                Err(_) if success => {
+                    return Err(WebError::new("connect_failed", "The connection failed."));
+                }
+                Err(_) => break,
+            };
+            if let Ok(data) = frame.into_data() {
+                if !success {
+                    let remaining = ERROR_BODY_LIMIT.saturating_sub(raw.len());
+                    if remaining > 0 {
+                        raw.extend_from_slice(&data[..data.len().min(remaining)]);
+                    }
+                }
+                match decoder.push(&data) {
+                    Ok(limited) => {
+                        if limited {
+                            break;
+                        }
+                    }
+                    Err(err) if success => return Err(err),
+                    Err(_) => {
+                        decode_failed = true;
+                        break;
+                    }
+                }
             }
         }
-        let (body, download_limited) = decoder.finish()?;
+        let (body, download_limited) = if decode_failed {
+            (raw, false)
+        } else {
+            match decoder.finish() {
+                Ok((body, limited)) => (body, success && limited),
+                Err(err) if success => return Err(err),
+                Err(_) => (raw, false),
+            }
+        };
         Ok(Response {
             status,
             content_type,
@@ -923,6 +1162,14 @@ async fn send(
     .await;
     conn_task.abort();
     result
+}
+
+fn is_tunnel_hostname(host: &str) -> bool {
+    !host.is_empty()
+        && host != "localhost"
+        && !host.ends_with(".localhost")
+        && host.parse::<IpAddr>().is_err()
+        && domain(host).as_deref() == Some(host)
 }
 
 #[cfg(test)]
@@ -973,6 +1220,7 @@ mod tests {
         NetworkConfig {
             allow_private_hosts: vec![host.to_owned()],
             proxy: proxy_url(proxy).unwrap(),
+            proxy_resolve_remote: false,
         }
     }
 
@@ -1077,6 +1325,7 @@ mod tests {
         let blocked = NetworkConfig {
             allow_private_hosts: Vec::new(),
             proxy: proxy_url(Some(&proxy_base)).unwrap(),
+            proxy_resolve_remote: false,
         };
         let _name = dns("private.test", &["8.8.8.8", "10.0.0.1"]);
         let url = Url::parse("http://private.test/secret").unwrap();
@@ -1101,23 +1350,6 @@ mod tests {
         assert!(targets.lock().unwrap().is_empty(), "{targets:?}");
         assert_eq!(test_dns::hits("private.test"), 1);
 
-        let _fake = dns("fake.test", &["198.18.0.1"]);
-        let url = Url::parse("https://fake.test/hidden").unwrap();
-        let err = match get(
-            &url,
-            &blocked,
-            &CancellationToken::new(),
-            &mut diagnostics,
-            &HashMap::new(),
-        )
-        .await
-        {
-            Err(err) => err,
-            Ok(_) => panic!("expected a blocked address"),
-        };
-        assert_eq!(err.code, "blocked_address", "{err}");
-        assert!(err.message.contains("benchmark"), "{err}");
-        assert!(targets.lock().unwrap().is_empty(), "{targets:?}");
         stop.cancel();
         task.await.unwrap();
     }
@@ -1259,6 +1491,7 @@ mod tests {
             &NetworkConfig {
                 allow_private_hosts: Vec::new(),
                 proxy: None,
+                proxy_resolve_remote: false,
             },
             &CancellationToken::new(),
             &mut Vec::new(),

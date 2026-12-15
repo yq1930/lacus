@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-reveal-app-bundle"
+description = "Enables the reveal_app_bundle command without any pre-configured scope."
+commands.allow = ["reveal_app_bundle"]
+
+[[permission]]
+identifier = "deny-reveal-app-bundle"
+description = "Denies the reveal_app_bundle command without any pre-configured scope."
+commands.deny = ["reveal_app_bundle"]

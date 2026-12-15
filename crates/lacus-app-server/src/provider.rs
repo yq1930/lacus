@@ -2094,6 +2094,50 @@ impl ModelFailurePolicy for ProductFailurePolicy {
 fn product_policy() -> Option<Arc<dyn ModelFailurePolicy>> {
     Some(Arc::new(ProductFailurePolicy))
 }
+
+fn is_opencode_go_url(base_url: &str) -> bool {
+    let Ok(url) = url::Url::parse(base_url) else {
+        return false;
+    };
+    let opencode_host = url.host_str().is_some_and(|host| {
+        let host = host.to_ascii_lowercase();
+        host == "opencode.ai" || host.ends_with(".opencode.ai")
+    });
+    if !opencode_host {
+        return false;
+    }
+    let path = url.path();
+    path.contains("/go/") || path.ends_with("/go")
+}
+
+fn valid_opencode_session_id(id: &str) -> bool {
+    !id.is_empty() && id.trim() == id && id.bytes().all(|byte| (0x20..=0x7e).contains(&byte))
+}
+
+fn apply_opencode_session_header(
+    provider_id: &str,
+    base_url: &str,
+    headers: &mut HashMap<String, String>,
+    metadata: Option<&lacus_agent_types::RequestMetadata>,
+) {
+    if provider_id == "opencode-go" || !is_opencode_go_url(base_url) {
+        return;
+    }
+    let Some(session_id) = metadata
+        .and_then(|metadata| metadata.session_id.as_deref())
+        .filter(|id| valid_opencode_session_id(id))
+    else {
+        return;
+    };
+    if headers
+        .keys()
+        .any(|name| name.eq_ignore_ascii_case("x-opencode-session"))
+    {
+        return;
+    }
+    headers.insert("x-opencode-session".into(), session_id.into());
+}
+
 struct ProductResolver(Arc<ProviderService>);
 impl ResolveModelConnection for ProductResolver {
     fn resolve(
@@ -2278,11 +2322,7 @@ impl ResolveModelConnection for ProductResolver {
                         .metadata
                         .as_ref()
                         .and_then(|m| m.session_id.as_deref())
-                        .filter(|id| {
-                            !id.is_empty()
-                                && id.trim() == *id
-                                && id.bytes().all(|b| (0x20..=0x7e).contains(&b))
-                        })
+                        .filter(|id| valid_opencode_session_id(id))
                         .ok_or_else(|| failure("OpenCode Go requires a printable session ID"))?;
                     headers.retain(|name, _| !name.eq_ignore_ascii_case("x-opencode-session"));
                     headers.insert("x-opencode-session".into(), session_id.into());
@@ -2296,6 +2336,13 @@ impl ResolveModelConnection for ProductResolver {
                         );
                     }
                     base_url = drivers::opencode_go_base_url(&base_url, protocol);
+                } else {
+                    apply_opencode_session_header(
+                        &request.provider_id,
+                        &base_url,
+                        &mut headers,
+                        request.metadata.as_ref(),
+                    );
                 }
                 let mut connection =
                     drivers::connection(&record.driver_kind, protocol, &base_url, headers);

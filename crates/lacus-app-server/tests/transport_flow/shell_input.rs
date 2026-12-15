@@ -852,7 +852,7 @@ async fn a_private_run_replies_exec_bounded_output_and_writes_nothing() {
     let reply = shell
         .run("bytes", "printf 'a\\033[31mb\\377\\n'", "private")
         .await;
-    assert_eq!(reply["result"]["output"], "a[31mb<0xFF>\n");
+    assert_eq!(reply["result"]["output"], "ab<0xFF>\n");
 
     let lines = "i=0; while [ $i -lt 3000 ]; do echo line$i; i=$((i+1)); done";
     let reply = shell.run("lines", lines, "private").await;

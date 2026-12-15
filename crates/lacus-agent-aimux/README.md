@@ -30,11 +30,11 @@ Aimux 无目录或 Session 依赖，独占可释放的 HTTP client。卸载关�
 
 ## Anthropic 提示缓存断点
 
-请求的 `ModelProtocol` 是 anthropic 时，`src/request.rs` 的转换器在请求里最多标两个提示缓存断点；其他协议不带断点，Bedrock 不变。放在哪里是 Lacus 的产品决定：aimux 只负责线上编码（part 或消息上的 `providerOptions.anthropic.cacheControl`，每个请求至多四个断点），自己不放断点。
+请求的 `ModelProtocol` 是 anthropic 时，`src/request.rs` 的转换器在请求里至多标三个隐式提示缓存断点（System 末尾加最近两条用户或工具结果消息）；System 已带显式断点时，消息断点只补到 API 的四个断点上限为止。其他协议不带断点，Bedrock 不变。放在哪里是 Lacus 的产品决定：aimux 只负责线上编码（part 或消息上的 `providerOptions.anthropic.cacheControl`，每个请求至多四个断点），自己不放断点。
 
 - **System 末尾**：System 的最后一个块标一个断点，工具声明与 System 因此合成一个缓存前缀。这个前缀在一次 Session 内保持一份，因为 System 只放静态文本（[model-prompts §5 第 3 条](../../docs/design/model-prompts.md#5-scopes)）；System 已带显式断点（`SystemPromptPart::Text` 的 `cache_control`）时原样保留，不再加 System 断点。
 - **显式断点由生产者负责**：显式标记必须保持在 API 的四个以内，端口原样保留、不裁剪。超过四个时，vendored 转换器在请求里保留前四个、丢弃其余标记并报 unsupported 警告；请求发出之后，Lacus 以 `Unsupported model parameter: cacheControl breakpoint limit` 失败。
-- **最后一条用户或工具结果消息**：在消息级 `providerOptions.anthropic.cacheControl` 标一个断点，由转换器落在该消息最后一个可缓存块上；只有请求仍在四个断点以内时加。
+- **滚动的前一条与最后一条用户或工具结果消息**：最后一条消息是用户或工具结果消息时，在消息级 `providerOptions.anthropic.cacheControl` 标断点，由转换器落在该消息最后一个可缓存块上；请求还有两个断点余量时同时标前一条用户或工具结果消息，只剩一个余量时只标最后一条。多步工具循环、重试或 steering 改变尾部时，前一轮的对话前缀仍能命中缓存，最坏回退到 System 前缀而不是整段未命中。
 - **生命周期**：用 API 默认的五分钟，每次使用刷新；一小时的长期缓存不用。
 - **其他尾部**：最后一条消息既不是用户消息也不是工具结果消息时，不加消息断点。
 - **不变的部分**：Timeline 与存储的请求不变；模型日志记录线上形态，包含断点。

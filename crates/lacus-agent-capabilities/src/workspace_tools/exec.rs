@@ -1718,14 +1718,129 @@ fn escape_byte(byte: u8) -> String {
     format!("<0x{byte:02X}>")
 }
 
-/// Removes control characters except `\t\n\r`, and U+FFF9–U+FFFB.
+/// Removes ANSI escapes, collapses bare carriage-return rewrites, and removes
+/// control characters except `\t\n\r` and U+FFF9–U+FFFB.
 pub fn sanitize(text: &str) -> String {
-    text.chars()
+    let chars: Vec<char> = text.chars().collect();
+    let mut stripped = String::with_capacity(text.len());
+    let mut index = 0;
+    while index < chars.len() {
+        if chars[index] == '\u{1b}' {
+            index = skip_escape(&chars, index);
+        } else {
+            stripped.push(chars[index]);
+            index += 1;
+        }
+    }
+    collapse_carriage_returns(&stripped)
+        .chars()
         .filter(|&ch| {
             !(matches!(ch, '\u{0}'..='\u{8}' | '\u{b}' | '\u{c}' | '\u{e}'..='\u{1f}')
                 || matches!(ch, '\u{7f}'..='\u{9f}' | '\u{fff9}'..='\u{fffb}'))
         })
         .collect()
+}
+
+fn skip_escape(chars: &[char], start: usize) -> usize {
+    let Some(&next) = chars.get(start + 1) else {
+        return start + 1;
+    };
+    match next {
+        '[' => {
+            let mut index = start + 2;
+            while let Some(&ch) = chars.get(index) {
+                if matches!(ch, '\u{30}'..='\u{3f}' | '\u{20}'..='\u{2f}') {
+                    index += 1;
+                } else {
+                    return if matches!(ch, '\u{40}'..='\u{7e}') {
+                        index + 1
+                    } else {
+                        index
+                    };
+                }
+            }
+            index
+        }
+        ']' => {
+            let mut index = start + 2;
+            while let Some(&ch) = chars.get(index) {
+                match ch {
+                    '\u{07}' => return index + 1,
+                    '\u{1b}' if chars.get(index + 1) == Some(&'\\') => return index + 2,
+                    '\n' => return index,
+                    _ => index += 1,
+                }
+            }
+            index
+        }
+        '\u{28}'..='\u{2f}' => (start + 3).min(chars.len()),
+        '\u{40}'..='\u{7e}' => start + 2,
+        _ => start + 1,
+    }
+}
+
+fn collapse_carriage_returns(text: &str) -> String {
+    if !text.contains('\r') {
+        return text.to_owned();
+    }
+    let mut output = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
+        let (content, ending) = if let Some(content) = line.strip_suffix("\r\n") {
+            (content, "\r\n")
+        } else if let Some(content) = line.strip_suffix('\n') {
+            (content, "\n")
+        } else {
+            (line, "")
+        };
+        if content.contains('\r') {
+            output.push_str(
+                content
+                    .rsplit('\r')
+                    .find(|segment| !segment.is_empty())
+                    .unwrap_or(""),
+            );
+        } else {
+            output.push_str(content);
+        }
+        output.push_str(ending);
+    }
+    output
+}
+
+fn collapse_repeated_lines(text: &str) -> String {
+    if text.is_empty() {
+        return String::new();
+    }
+    let trailing_newline = text.ends_with('\n');
+    let mut lines: Vec<&str> = text.split('\n').collect();
+    if trailing_newline {
+        lines.pop();
+    }
+    let mut output: Vec<String> = Vec::with_capacity(lines.len());
+    let mut index = 0;
+    while index < lines.len() {
+        let line = lines[index];
+        let mut end = index + 1;
+        if !line.is_empty() {
+            while end < lines.len() && lines[end] == line {
+                end += 1;
+            }
+        }
+        let count = end - index;
+        if count >= 4 {
+            output.push(line.to_owned());
+            output.push(line.to_owned());
+            output.push(format!("... (repeated {} more times)", count - 2));
+        } else {
+            output.extend((0..count).map(|_| line.to_owned()));
+        }
+        index = end;
+    }
+    let mut collapsed = output.join("\n");
+    if trailing_newline {
+        collapsed.push('\n');
+    }
+    collapsed
 }
 
 /// The tail of `text` within `max` UTF-8 bytes, on a character boundary.
@@ -1754,9 +1869,18 @@ fn head_bytes(text: &str, max: usize) -> &str {
 
 /// TS `truncatePreview`: the last 2000 lines within 50 KiB.
 pub fn truncate_preview(text: &str) -> String {
-    let sanitized = sanitize(text);
+    truncate_preview_lines(&collapse_repeated_lines(&sanitize(text)))
+}
+
+/// Like [`truncate_preview`] without collapsing repeated lines, for
+/// shell-input progress output.
+pub(crate) fn truncate_preview_uncollapsed(text: &str) -> String {
+    truncate_preview_lines(&sanitize(text))
+}
+
+fn truncate_preview_lines(sanitized: &str) -> String {
     if sanitized.is_empty() {
-        return sanitized;
+        return String::new();
     }
     let lines: Vec<&str> = sanitized.split('\n').collect();
     let tail = &lines[lines.len().saturating_sub(OUTPUT_PREVIEW_MAX_LINES)..];
@@ -2622,7 +2746,7 @@ fn settled_content(settled: &Settled, note: Option<&str>) -> String {
             &settled.preview,
             note,
         ),
-        None => append_note(&settled.inline, note),
+        None => append_note(&collapse_repeated_lines(&sanitize(&settled.inline)), note),
     }
 }
 

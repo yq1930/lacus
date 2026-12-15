@@ -22,9 +22,10 @@ use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, InstanceId, Key, TypeKe
 use rutis::{Ctx, Error};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     path::Path,
     sync::{Arc, Mutex},
+    time::Duration,
 };
 use tokio::sync::watch;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
@@ -191,6 +192,7 @@ pub struct McpSession {
     /// The Session instance, which names its tool provider changes.
     session: InstanceId,
     refresh: watch::Sender<()>,
+    initial_settled: watch::Sender<bool>,
     stopped: CancellationToken,
 }
 
@@ -220,6 +222,16 @@ impl McpSession {
     }
     pub fn subscribe(&self) -> watch::Receiver<McpSessionState> {
         self.state.subscribe()
+    }
+    fn mark_initial_settled(&self) {
+        self.initial_settled.send_if_modified(|settled| {
+            if *settled {
+                false
+            } else {
+                *settled = true;
+                true
+            }
+        });
     }
     /// Requests rediscovery, including external file edits and failed connections.
     /// Completion is reflected in state and B's ToolSourcesView, not this return.
@@ -409,6 +421,47 @@ impl ToolProvider for Sources {
             .map(|entry| entry.set.clone())
             .collect()
     }
+    fn settled(&self) -> bool {
+        *self.0.initial_settled.borrow() || self.0.stopped.is_cancelled()
+    }
+    fn wait_settled(&self, cancel: CancellationToken) -> HostFuture<'_, ()> {
+        Box::pin(async move {
+            let timeout = mcp_warmup_timeout();
+            if timeout.is_zero() || self.settled() {
+                return Ok(());
+            }
+            let mut settled = self.0.initial_settled.subscribe();
+            let wait = async {
+                loop {
+                    if *settled.borrow_and_update() {
+                        break;
+                    }
+                    if settled.changed().await.is_err() {
+                        break;
+                    }
+                }
+            };
+            let _ = tokio::time::timeout(timeout, async {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => {}
+                    _ = self.0.stopped.cancelled() => {}
+                    _ = wait => {}
+                }
+            })
+            .await;
+            Ok(())
+        })
+    }
+}
+
+fn mcp_warmup_timeout() -> Duration {
+    const DEFAULT: Duration = Duration::from_millis(3_000);
+    const MAX: Duration = Duration::from_millis(15_000);
+    std::env::var("LACUS_MCP_WARMUP_MS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .map_or(DEFAULT, |ms| Duration::from_millis(ms).min(MAX))
 }
 
 pub struct McpSessionPlugin {
@@ -470,6 +523,7 @@ impl DynPlugin for McpSessionPlugin {
                 ctx: ctx.clone(),
                 session: self.session,
                 refresh: watch::Sender::new(()),
+                initial_settled: watch::Sender::new(false),
                 stopped: stopped.clone(),
             });
             let refresh = owner.refresh.subscribe();
@@ -478,6 +532,7 @@ impl DynPlugin for McpSessionPlugin {
             let drain = tasks.clone();
             let publication = directory.publication.clone();
             ctx.effect(move || async move {
+                cleanup.mark_initial_settled();
                 drain.close();
                 drain.wait().await;
                 cleanup.entries.lock().unwrap().clear();
@@ -527,6 +582,8 @@ async fn reconcile(
 ) {
     let mut active: BTreeMap<String, (McpServerEntry, CancellationToken)> = BTreeMap::new();
     let mut force = false;
+    let mut initial_checked = false;
+    let pending_initial: Arc<Mutex<HashSet<String>>> = Arc::default();
     let closing = session.closing();
     tokio::pin!(closing);
     loop {
@@ -542,6 +599,18 @@ async fn reconcile(
             Ok(catalog) => {
                 owner.state.update(|state| state.catalog_error = None);
                 let entries = catalog.servers;
+                if !initial_checked {
+                    initial_checked = true;
+                    for (id, entry) in &entries {
+                        if entry.enabled() {
+                            pending_initial.lock().unwrap().insert(id.clone());
+                        }
+                    }
+                    let none_pending = pending_initial.lock().unwrap().is_empty();
+                    if none_pending {
+                        owner.mark_initial_settled();
+                    }
+                }
                 active.retain(|id, (entry, cancel)| {
                     let keep = !force
                         && !cancel.is_cancelled()
@@ -565,12 +634,23 @@ async fn reconcile(
                         owner.state.update(|state| {
                             state.servers.insert(id.clone(), McpSourceState::Connecting);
                         });
+                        let initial = {
+                            let pending = pending_initial.lock().unwrap();
+                            pending.contains(&id)
+                        }
+                        .then(|| InitialProbe {
+                            owner: owner.clone(),
+                            pending: pending_initial.clone(),
+                            id: id.clone(),
+                            finished: false,
+                        });
                         tasks.spawn(discover(
                             directory.clone(),
                             owner.clone(),
                             project,
                             id.clone(),
                             cancel.clone(),
+                            initial,
                         ));
                     } else {
                         owner.publish(&id, None, McpSourceState::Disabled, &cancel);
@@ -579,6 +659,10 @@ async fn reconcile(
                 }
             }
             Err(error) => {
+                if !initial_checked {
+                    initial_checked = true;
+                    owner.mark_initial_settled();
+                }
                 owner
                     .state
                     .update(|state| state.catalog_error = Some(error.to_string()));
@@ -596,6 +680,43 @@ async fn reconcile(
     for (_, (_, cancel)) in active {
         cancel.cancel();
     }
+    if !initial_checked {
+        owner.mark_initial_settled();
+    }
+}
+
+struct InitialProbe {
+    owner: Arc<McpSession>,
+    pending: Arc<Mutex<HashSet<String>>>,
+    id: String,
+    finished: bool,
+}
+impl InitialProbe {
+    fn finish(&mut self) {
+        if self.finished {
+            return;
+        }
+        self.finished = true;
+        let last = {
+            let mut pending = self.pending.lock().unwrap();
+            pending.remove(&self.id);
+            pending.is_empty()
+        };
+        if last {
+            self.owner.mark_initial_settled();
+        }
+    }
+}
+impl Drop for InitialProbe {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
+fn finish_initial(initial: &mut Option<InitialProbe>) {
+    if let Some(probe) = initial.as_mut() {
+        probe.finish();
+    }
 }
 
 async fn discover(
@@ -604,6 +725,7 @@ async fn discover(
     project: Option<usize>,
     id: String,
     cancel: CancellationToken,
+    mut initial: Option<InitialProbe>,
 ) {
     let mut lease = None;
     let result = async {
@@ -651,6 +773,7 @@ async fn discover(
                                         McpSourceState::Failed { message },
                                         &cancel,
                                     );
+                                    finish_initial(&mut initial);
                                     wait_for_attempt(
                                         &cancel,
                                         &mut state,
@@ -670,6 +793,7 @@ async fn discover(
                                         McpSourceState::Disconnected { message },
                                         &cancel,
                                     );
+                                    finish_initial(&mut initial);
                                     wait_for_attempt(
                                         &cancel,
                                         &mut state,
@@ -693,11 +817,28 @@ async fn discover(
                     let current = connection.generation();
                     if previous.as_ref() != Some(&tools) || current != generation {
                         let version = uuid::Uuid::new_v4().to_string();
+                        let mut contributions: Vec<_> = tools
+                            .iter()
+                            .filter(|tool| model_visible(tool))
+                            .map(|tool| {
+                                contribution(
+                                    &id,
+                                    tool,
+                                    connection.clone(),
+                                    owner.stopped.clone(),
+                                )
+                            })
+                            .collect();
+                        contributions.sort_by(|left, right| {
+                            left.definition.name.cmp(&right.definition.name)
+                        });
                         let set = Arc::new(ToolSourceSet {
-                            key: format!("mcp:{id}"), version: version.clone(),
-                            tools: tools.iter().filter(|tool| model_visible(tool)).map(|tool| contribution(&id, tool, connection.clone(), owner.stopped.clone())).collect(),
+                            key: format!("mcp:{id}"),
+                            version: version.clone(),
+                            tools: contributions,
                         });
                         owner.publish(&id, Some((set.clone(), connection.clone())), McpSourceState::Ready { version }, &cancel);
+                        finish_initial(&mut initial);
                         published = Some(set);
                         previous = Some(tools);
                         generation = current;
@@ -715,6 +856,7 @@ async fn discover(
                                     McpSourceState::Failed { message },
                                     &cancel,
                                 );
+                                finish_initial(&mut initial);
                                 wait_for_attempt(
                                     &cancel,
                                     &mut state,
@@ -733,6 +875,7 @@ async fn discover(
                                     McpSourceState::Disconnected { message },
                                     &cancel,
                                 );
+                                finish_initial(&mut initial);
                                 wait_for_attempt(
                                     &cancel,
                                     &mut state,
@@ -757,6 +900,7 @@ async fn discover(
             };
             if let Some(expired) = refused {
                 owner.publish(&id, None, McpSourceState::AuthRequired { expired }, &cancel);
+                finish_initial(&mut initial);
                 previous = None;
                 published = None;
                 tokio::select! {
@@ -772,16 +916,20 @@ async fn discover(
         Ok(()) => {}
         Err(error) if withdrawn || matches!(error, McpError::Disabled) => {
             owner.publish(&id, None, McpSourceState::Disabled, &cancel);
+            finish_initial(&mut initial);
             cancel.cancel();
         }
-        Err(error) => owner.publish(
-            &id,
-            None,
-            McpSourceState::Failed {
-                message: error.to_string(),
-            },
-            &cancel,
-        ),
+        Err(error) => {
+            owner.publish(
+                &id,
+                None,
+                McpSourceState::Failed {
+                    message: error.to_string(),
+                },
+                &cancel,
+            );
+            finish_initial(&mut initial);
+        }
     }
 }
 

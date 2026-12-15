@@ -3525,7 +3525,9 @@
       "unexpandedMacros": [
         "format",
         "json",
+        "matches",
         "tokio::select",
+        "unreachable",
         "vec"
       ]
     },
@@ -8204,6 +8206,7 @@
       "to": "lacus_agent_capabilities::history",
       "references": [
         "path HistoryRenderer",
+        "path crate::history::newest_chain",
         "use crate::history::HistoryRenderer"
       ]
     },
@@ -8360,6 +8363,7 @@
         "path EventKind::ContextCompact",
         "path EventKind::ContextCompaction",
         "path EventKind::ContextCompactionStart",
+        "path EventKind::ContextConfigured",
         "path EventKind::ContextPrepare",
         "path EventKind::InputApplied",
         "path EventKind::InputConsumed",
@@ -12870,14 +12874,14 @@
         "path sanitize",
         "path signal_name",
         "path tail_bytes",
-        "path truncate_preview",
+        "path truncate_preview_uncollapsed",
         "use crate::workspace_tools::exec::OutputSink",
         "use crate::workspace_tools::exec::capture_preview",
         "use crate::workspace_tools::exec::pump",
         "use crate::workspace_tools::exec::sanitize",
         "use crate::workspace_tools::exec::signal_name",
         "use crate::workspace_tools::exec::tail_bytes",
-        "use crate::workspace_tools::exec::truncate_preview"
+        "use crate::workspace_tools::exec::truncate_preview_uncollapsed"
       ]
     },
     {
@@ -18993,7 +18997,8 @@
       "to": "lacus_app_server::computer",
       "references": [
         "mod computer",
-        "path computer::ComputerPlugin::new"
+        "path computer::ComputerPlugin::new",
+        "path computer::probe_screen_recording"
       ]
     },
     {
@@ -19479,6 +19484,13 @@
       "to": "lacus_agent_capabilities::workspace_tools::files",
       "references": [
         "path lacus_agent_capabilities::workspace_tools::files::install_process_umask"
+      ]
+    },
+    {
+      "from": "lacus_app_server::@bin:lacus-app-server",
+      "to": "lacus_app_server",
+      "references": [
+        "path lacus_app_server::computer_probe_screen_recording"
       ]
     },
     {
@@ -21902,9 +21914,11 @@
         "path platform::menu",
         "path platform::open",
         "path platform::press",
+        "path platform::probe_screen_recording_in_process",
         "path platform::request",
         "path platform::running_apps",
         "path platform::screen_recording",
+        "path platform::screen_recording_cached",
         "path platform::screenshot",
         "path platform::scroll",
         "path platform::type_text",
@@ -21931,6 +21945,7 @@
         "path platform::request",
         "path platform::running_apps",
         "path platform::screen_recording",
+        "path platform::screen_recording_cached",
         "path platform::screenshot",
         "path platform::scroll",
         "path platform::type_text",
@@ -31139,8 +31154,24 @@
     },
     {
       "from": "lacus_app_server::web",
+      "to": "lacus_agent_capabilities::methods",
+      "references": [
+        "path RpcError::invalid",
+        "path RpcError::service",
+        "path params",
+        "path reply",
+        "use lacus_agent_capabilities::methods::Interruption",
+        "use lacus_agent_capabilities::methods::MethodDecl",
+        "use lacus_agent_capabilities::methods::RpcError",
+        "use lacus_agent_capabilities::methods::params",
+        "use lacus_agent_capabilities::methods::reply"
+      ]
+    },
+    {
+      "from": "lacus_app_server::web",
       "to": "lacus_agent_capabilities::settings",
       "references": [
+        "path SettingsScope::User",
         "use crate::settings::SettingsScope"
       ]
     },
@@ -31202,12 +31233,21 @@
       "to": "lacus_app_server::managed_provider",
       "references": [
         "path ManagedProviders",
+        "path ManagedSearchError::NoBackend",
         "path ManagedSearchError::SearchFailed",
         "path ManagedSearchError::Unavailable",
         "path WebSearchRequest",
         "use crate::managed_provider::ManagedProviders",
         "use crate::managed_provider::ManagedSearchError",
         "use crate::managed_provider::WebSearchRequest"
+      ]
+    },
+    {
+      "from": "lacus_app_server::web",
+      "to": "lacus_app_server::methods",
+      "references": [
+        "path ManagementMethods",
+        "use crate::methods::ManagementMethods"
       ]
     },
     {
@@ -31250,21 +31290,25 @@
         "path WebError",
         "path WebError::new",
         "path domain",
+        "path effective_proxy",
         "path get",
         "path hostname",
+        "path listed_private_host",
         "path parse_url",
+        "path post_form",
         "path post_json",
-        "path proxy_url",
         "use network::DOWNLOAD_LIMIT",
         "use network::Diagnostic",
         "use network::NetworkConfig",
         "use network::WebError",
         "use network::domain",
+        "use network::effective_proxy",
         "use network::get",
         "use network::hostname",
+        "use network::listed_private_host",
         "use network::parse_url",
-        "use network::post_json",
-        "use network::proxy_url"
+        "use network::post_form",
+        "use network::post_json"
       ]
     },
     {

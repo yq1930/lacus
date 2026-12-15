@@ -410,6 +410,22 @@ export function readWebSearchSettings(value: unknown): WebSearchSettings {
   }
 }
 
+/** `web.test`: the hits one test search returned from the saved `web` settings. */
+export type WebTestResult = { results: { title: string; url: string; snippet: string }[] }
+export function readWebTest(value: unknown): WebTestResult {
+  const source = object(value)
+  return {
+    results: array(source.results, (item) => {
+      const hit = object(item)
+      return {
+        title: string(hit.title),
+        url: string(hit.url),
+        snippet: hit.snippet === undefined || hit.snippet === null ? "" : string(hit.snippet),
+      }
+    }),
+  }
+}
+
 /** The `gitlab` source as `settings.view` shows it: the token is write-only, so only whether it is set. */
 export type GitLabSettings = { revision: string; url: string; tokenSet: boolean }
 export function readGitLabSettings(value: unknown): GitLabSettings {
@@ -578,10 +594,16 @@ export function readComputerSettings(value: unknown): ComputerSettings {
   }
 }
 
-export type ComputerStatus = { supported: boolean; accessibility: boolean; screenRecording: boolean }
+export type ComputerStatus = { supported: boolean; accessibility: boolean; screenRecording: boolean; screenRecordingRestartRequired?: boolean }
 export function readComputerStatus(value: unknown): ComputerStatus {
   const source = object(value)
-  return { supported: boolean(source.supported), accessibility: boolean(source.accessibility), screenRecording: boolean(source.screenRecording) }
+  const restartRequired = source.screenRecordingRestartRequired
+  return {
+    supported: boolean(source.supported),
+    accessibility: boolean(source.accessibility),
+    screenRecording: boolean(source.screenRecording),
+    ...(restartRequired === undefined ? {} : { screenRecordingRestartRequired: boolean(restartRequired) }),
+  }
 }
 
 export type MemorySettings = { revision: string; document: Record<string, unknown>; enabled: boolean }

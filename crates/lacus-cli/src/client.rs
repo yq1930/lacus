@@ -154,6 +154,52 @@ fn server_link(native_home: &Path, exe: &Path) -> PathBuf {
     }
 }
 
+fn desktop_managed() -> bool {
+    std::env::var_os("LACUS_DESKTOP_MANAGED").is_some()
+}
+
+/// The executable the daemon runs from: a Desktop-managed daemon runs the
+/// bundled `lacus-cli` directly so macOS TCC keeps it inside `Lacus.app`;
+/// other embedded daemons run from the `<native_home>/lacus-server` link.
+fn daemon_program(
+    server: &Server,
+    native_home: &Path,
+    binary: &Path,
+    desktop_managed: bool,
+) -> PathBuf {
+    if server.embedded && !desktop_managed {
+        server_link(native_home, binary)
+    } else {
+        binary.to_path_buf()
+    }
+}
+
+#[cfg(unix)]
+fn binary_identity(path: &Path) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = std::fs::metadata(path).ok()?;
+    Some(format!("{}:{}", metadata.dev(), metadata.ino()))
+}
+
+#[cfg(not(unix))]
+fn binary_identity(_path: &Path) -> Option<String> {
+    None
+}
+
+/// Whether the daemon reported the executable at `binary` and the same file
+/// identity, so a rebuilt binary at the same path is not reused.
+fn executable_matches(
+    binary: &Path,
+    reported_path: Option<&str>,
+    reported_identity: Option<&str>,
+) -> bool {
+    let Some(identity) = binary_identity(binary) else {
+        return false;
+    };
+    reported_path.is_some_and(|path| Path::new(path) == binary)
+        && reported_identity == Some(identity.as_str())
+}
+
 /// Stops the daemon `client` is connected to and waits for it to close;
 /// `None` means no daemon runs.
 pub async fn stop(client: Option<Client>) -> Result<i32> {
@@ -231,6 +277,7 @@ pub async fn connect_inner(options: &Options, start: bool) -> Result<Option<Clie
     };
     let server = server(options)?;
     let binary = &server.program;
+    let desktop_managed = desktop_managed();
     let connection = ConnectionConfig {
         endpoint: endpoint.clone(),
         server: server.clone(),
@@ -249,7 +296,13 @@ pub async fn connect_inner(options: &Options, start: bool) -> Result<Option<Clie
     match Client::open(&connection, false).await {
         Ok(mut client) => {
             let version = client.hello().await?;
-            if !(start && server.embedded && version != env!("CARGO_PKG_VERSION")) {
+            let different_version =
+                start && server.embedded && version != env!("CARGO_PKG_VERSION");
+            let different_executable = start
+                && server.embedded
+                && desktop_managed
+                && !executable_matches(binary, client.executable(), client.executable_identity());
+            if !different_version && !different_executable {
                 let _ = std::fs::remove_file(&startup_note);
                 return Ok(Some(client));
             }
@@ -292,11 +345,7 @@ pub async fn connect_inner(options: &Options, start: bool) -> Result<Option<Clie
             return Err("Daemon log must be a private file owned by the current user".into());
         }
     }
-    let program = if server.embedded {
-        server_link(&native_home, binary)
-    } else {
-        binary.clone()
-    };
+    let program = daemon_program(&server, &native_home, binary, desktop_managed);
     let mut command = Command::new(&program);
     command.args(server.subcommand());
     for name in [

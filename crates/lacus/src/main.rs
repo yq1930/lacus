@@ -25,6 +25,13 @@ fn install(builder: &mut lacus_agent_runtime::AgentBuilder) {
 }
 
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("--probe-screen-recording") {
+        std::process::exit(if lacus_app_server::computer_probe_screen_recording() {
+            0
+        } else {
+            1
+        });
+    }
     #[cfg(target_os = "macos")]
     lacus_app_server::install_process_umask();
     #[cfg(target_os = "linux")]

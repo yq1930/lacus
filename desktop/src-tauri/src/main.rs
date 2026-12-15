@@ -4,6 +4,7 @@
 mod apps;
 mod awake;
 mod commands;
+mod computer_permissions;
 mod environment;
 mod menu;
 mod menu_bar;
@@ -70,6 +71,10 @@ fn main() {
             apps::open_in_app,
             awake::keep_awake,
             commands::choose_workspace,
+            computer_permissions::computer_permission_info,
+            computer_permissions::request_computer_permission,
+            computer_permissions::restart_local_service,
+            computer_permissions::reveal_app_bundle,
             commands::notify_attention,
             commands::open_session_window,
             commands::open_workspace_path,

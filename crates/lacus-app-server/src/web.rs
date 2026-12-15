@@ -3,26 +3,29 @@ mod network;
 
 use crate::{
     managed_provider::{ManagedProviders, ManagedSearchError, WebSearchRequest},
+    methods::ManagementMethods,
     settings::{SettingsScope, SettingsService, SourceDeclaration},
 };
 use content::{convert, plain_text, redact};
 use lacus_agent_capabilities::{
     host::{HostFuture, ToolExecutionContext},
+    methods::{Interruption, MethodDecl, RpcError, params, reply},
     tool_registry::{ToolContribution, ToolHandler, ToolRegistry},
 };
 use lacus_agent_runtime::{Names, PartRegistry, PartScope};
 use lacus_agent_types::{ToolCall, ToolContent, ToolDefinition, ToolResult, ToolSource};
 use network::{
-    DOWNLOAD_LIMIT, Diagnostic, NetworkConfig, WebError, domain, get, hostname, parse_url,
-    post_json, proxy_url,
+    DOWNLOAD_LIMIT, Diagnostic, NetworkConfig, WebError, domain, effective_proxy, get, hostname,
+    listed_private_host, parse_url, post_form, post_json,
 };
+use regex::Regex;
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, VecDeque},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
@@ -34,6 +37,7 @@ const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 /// An adapter with no domain filter of its own is asked for this many times
 /// the results, since Web drops the filtered ones afterwards.
 const FILTERED_OVERFETCH: usize = 3;
+const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -56,12 +60,17 @@ pub struct SearchServiceConfig {
     pub api_key: Option<String>,
 }
 
-/// The built-in adapters `searchService.kind` names; each needs its `apiKey`.
-#[derive(Clone, Copy)]
+/// The built-in adapters `searchService.kind` names; all but DuckDuckGo need
+/// their `apiKey`.
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum SearchAdapter {
     Brave,
     DeepSeek,
     Tavily,
+    DuckDuckGo,
+    Exa,
+    Serper,
+    Bocha,
 }
 
 impl SearchAdapter {
@@ -70,6 +79,10 @@ impl SearchAdapter {
             "brave" => Some(Self::Brave),
             "deepseek" => Some(Self::DeepSeek),
             "tavily" => Some(Self::Tavily),
+            "duckduckgo" | "builtin" => Some(Self::DuckDuckGo),
+            "exa" => Some(Self::Exa),
+            "serper" => Some(Self::Serper),
+            "bocha" => Some(Self::Bocha),
             _ => None,
         }
     }
@@ -79,7 +92,15 @@ impl SearchAdapter {
             Self::Brave => "https://api.search.brave.com/res/v1/web/search",
             Self::DeepSeek => "https://api.deepseek.com/v1/tools/search",
             Self::Tavily => "https://api.tavily.com/search",
+            Self::DuckDuckGo => "https://html.duckduckgo.com/html/",
+            Self::Exa => "https://api.exa.ai/search",
+            Self::Serper => "https://google.serper.dev/search",
+            Self::Bocha => "https://api.bochaai.com/v1/web-search",
         }
+    }
+
+    fn requires_key(self) -> bool {
+        !matches!(self, Self::DuckDuckGo)
     }
 }
 
@@ -130,9 +151,20 @@ pub fn source_declaration() -> SourceDeclaration {
     }
 }
 
+fn web_proxy(document: &WebDocument, url: &Url) -> Result<Option<Url>, WebError> {
+    if document.proxy.is_none()
+        && listed_private_host(&hostname(url), &document.allow_private_hosts)
+    {
+        return Ok(None);
+    }
+    effective_proxy(document.proxy.as_deref(), url)
+}
+
 pub struct WebPlugin {
     settings: Key<SettingsService>,
     parts: Key<PartRegistry>,
+    methods: Key<ManagementMethods>,
+    managed: Key<ManagedProviders>,
 }
 
 impl WebPlugin {
@@ -140,6 +172,8 @@ impl WebPlugin {
         Ok(Self {
             settings: names.key()?,
             parts: names.key()?,
+            methods: names.key()?,
+            managed: names.key()?,
         })
     }
 }
@@ -150,19 +184,112 @@ impl DynPlugin for WebPlugin {
     }
 
     fn injects(&self) -> Vec<TypeKey> {
-        vec![self.settings.erase(), self.parts.erase()]
+        vec![
+            self.settings.erase(),
+            self.parts.erase(),
+            self.methods.erase(),
+            self.managed.erase(),
+        ]
     }
 
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let settings = ctx.require_at(&self.settings)?;
             let parts = ctx.require_at(&self.parts)?;
+            let methods = ctx.require_at(&self.methods)?;
+            let managed = ctx.require_at(&self.managed)?;
             settings.register_declared(ctx, source_declaration())?;
             PartRegistry::register(&parts, ctx, PartScope::Session, "Web", |mount| {
                 Ok(Some(Box::new(WebSessionPlugin::new(mount.names)?)))
             })?;
+            let tester = Arc::new(WebTester {
+                settings: settings.clone(),
+                managed: managed.clone(),
+            });
+            methods.register(
+                ctx,
+                "web",
+                vec![MethodDecl::new("web.test", false, Interruption::Report)],
+                Arc::new(move |method, value, stopping, _| {
+                    let tester = tester.clone();
+                    Box::pin(async move {
+                        if method != "web.test" {
+                            return Err(RpcError::invalid("Invalid web method"));
+                        }
+                        let request: TestSearchParams = params(value)?;
+                        let query = match request.query.as_deref() {
+                            None => "Lacus",
+                            Some(query) => {
+                                let query = query.trim();
+                                if query.is_empty() || query.chars().count() > 500 {
+                                    return Err(RpcError::service(
+                                        "invalid_input",
+                                        "query must contain 1 to 500 characters.",
+                                    ));
+                                }
+                                query
+                            }
+                        };
+                        match tester.test(query, &stopping).await {
+                            Ok(results) => reply(json!({"results": results})),
+                            Err(err) => Err(RpcError::service(err.code, err.message)),
+                        }
+                    })
+                }),
+            )?;
             Ok(Effect::Done)
         })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct TestSearchParams {
+    #[serde(default)]
+    query: Option<String>,
+}
+
+struct WebTester {
+    settings: Arc<SettingsService>,
+    managed: Arc<ManagedProviders>,
+}
+
+impl WebTester {
+    async fn test(&self, query: &str, cancel: &CancellationToken) -> Result<Vec<Hit>, WebError> {
+        let snapshot = self
+            .settings
+            .read_declared("web", SettingsScope::User, cancel)
+            .await
+            .map_err(|_| {
+                WebError::new("settings_unavailable", "Web settings could not be read.")
+            })?;
+        let document: WebDocument = serde_json::from_value(snapshot.document)
+            .map_err(|_| WebError::new("settings_unavailable", "Web settings are invalid."))?;
+        let secret = document
+            .search_service
+            .as_ref()
+            .and_then(|service| service.api_key.as_deref());
+        let mut diagnostics = Vec::new();
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(20),
+            search_hits(
+                &self.managed,
+                &document,
+                query,
+                query,
+                3,
+                None,
+                None,
+                cancel,
+                &mut diagnostics,
+            ),
+        )
+        .await;
+        let result = match outcome {
+            Ok(result) => result,
+            Err(_) => Err(WebError::new("timeout", "Call timed out.")),
+        };
+        result.map_err(|err| WebError::new(err.code, redact(&err.message, secret)))
     }
 }
 
@@ -471,7 +598,8 @@ impl SessionState {
         let count = parse_integer(args.get("max_chars"), 20_000, 1_000, 50_000)? as usize;
         let config = NetworkConfig {
             allow_private_hosts: document.allow_private_hosts.clone(),
-            proxy: proxy_url(document.proxy.as_deref())?,
+            proxy: web_proxy(document, &url)?,
+            proxy_resolve_remote: false,
         };
         let key = document
             .search_service
@@ -690,154 +818,18 @@ impl SessionState {
             query.to_owned()
         };
         let service = document.search_service.as_ref();
-        let raw = if service.is_none_or(|s| s.kind == "account") {
-            if service.is_some_and(|s| s.endpoint.is_some() || s.api_key.is_some()) {
-                return Err(WebError::new(
-                    "search_unavailable",
-                    "The configured search service is unusable.",
-                ));
-            }
-            let relay_query = if effective_query.chars().count() > 500 {
-                query.to_owned()
-            } else {
-                effective_query
-            };
-            let reply = self
-                .managed
-                .search(
-                    WebSearchRequest {
-                        query: relay_query,
-                        count: count as u32,
-                    },
-                    cancel,
-                )
-                .await
-                .map_err(|err| {
-                    if cancel.is_cancelled() {
-                        WebError::new("cancelled", "Call cancelled.")
-                    } else {
-                        match err {
-                            ManagedSearchError::Unavailable => WebError::new(
-                                "search_unavailable",
-                                "No usable search service is configured. The user can choose one in Settings, under Web search.",
-                            ),
-                            ManagedSearchError::SearchFailed => {
-                                WebError::new("search_failed", "The search service failed.")
-                            }
-                        }
-                    }
-                })?;
-            let mut hits = Vec::with_capacity(reply.results.len());
-            for item in reply.results {
-                let url = parse_url(&item.url).map_err(|_| {
-                    WebError::new("search_failed", "The search service returned invalid data.")
-                })?;
-                let published_at = item
-                    .published_at
-                    .map(|p| plain_text(&p))
-                    .filter(|p| !p.is_empty())
-                    .map(|p| truncate_chars(&p, 500));
-                hits.push(Hit {
-                    title: truncate_chars(&plain_text(&item.title), 500),
-                    url: url.to_string(),
-                    snippet: truncate_chars(&plain_text(&item.snippet), 500),
-                    published_at,
-                });
-            }
-            hits
-        } else if let Some(s) = service
-            && let Some(adapter) = SearchAdapter::named(&s.kind)
-            && let Some(api_key) = s.api_key.as_deref()
-        {
-            let endpoint = s.endpoint.as_deref().unwrap_or(adapter.default_endpoint());
-            let mut url = parse_url(endpoint).map_err(|_| {
-                WebError::new(
-                    "search_unavailable",
-                    "The configured search service is unusable.",
-                )
-            })?;
-            let proxy = proxy_url(document.proxy.as_deref()).map_err(|_| {
-                WebError::new(
-                    "search_unavailable",
-                    "The configured search service is unusable.",
-                )
-            })?;
-            if http::HeaderValue::from_str(api_key).is_err()
-                || api_key.bytes().any(|b| b < 0x20 || b == 0x7f)
-            {
-                return Err(WebError::new(
-                    "search_unavailable",
-                    "The configured search service is unusable.",
-                ));
-            }
-            let config = NetworkConfig {
-                allow_private_hosts: document.allow_private_hosts.clone(),
-                proxy,
-            };
-            let bearer =
-                || HashMap::from([("Authorization".to_owned(), format!("Bearer {api_key}"))]);
-            let response = match adapter {
-                SearchAdapter::Brave => {
-                    url.query_pairs_mut()
-                        .append_pair("q", &effective_query)
-                        .append_pair("count", &count.to_string());
-                    let headers = HashMap::from([
-                        ("Accept".to_owned(), "application/json".to_owned()),
-                        ("X-Subscription-Token".to_owned(), api_key.to_owned()),
-                    ]);
-                    get(&url, &config, cancel, diagnostics, &headers).await?
-                }
-                SearchAdapter::DeepSeek => {
-                    let wanted = if allowed.is_some() || blocked.is_some() {
-                        count * FILTERED_OVERFETCH
-                    } else {
-                        count
-                    };
-                    let body = json!({"query": query, "count": wanted, "need_content": false});
-                    post_json(&url, &body, &config, cancel, diagnostics, &bearer()).await?
-                }
-                SearchAdapter::Tavily => {
-                    let mut body = json!({
-                        "query": query,
-                        "max_results": count,
-                        "include_answer": false,
-                    });
-                    if let Some(allowed) = &allowed {
-                        body["include_domains"] = json!(allowed);
-                    }
-                    if let Some(blocked) = &blocked {
-                        body["exclude_domains"] = json!(blocked);
-                    }
-                    post_json(&url, &body, &config, cancel, diagnostics, &bearer()).await?
-                }
-            };
-            if !(200..300).contains(&response.status) {
-                return Err(WebError::new(
-                    "search_failed",
-                    format!("The search service failed (HTTP {}).", response.status),
-                ));
-            }
-            if response.download_limited {
-                return Err(WebError::new("search_failed", "The search service failed."));
-            }
-            let value: Value = serde_json::from_slice(&response.body).map_err(|_| {
-                WebError::new("search_failed", "The search service returned invalid data.")
-            })?;
-            match adapter {
-                SearchAdapter::Brave => parse_brave(&value, api_key)?,
-                SearchAdapter::DeepSeek => {
-                    parse_results(&value, api_key, &["summary", "snippet"], "date")?
-                }
-                SearchAdapter::Tavily => {
-                    parse_results(&value, api_key, &["content"], "published_date")?
-                }
-            }
-        } else {
-            return Err(WebError::new(
-                "search_unavailable",
-                "No usable search service is configured. The user can choose one in Settings, under Web search.",
-            ));
-        };
+        let raw = search_hits(
+            &self.managed,
+            document,
+            query,
+            &effective_query,
+            count,
+            allowed.as_deref(),
+            blocked.as_deref(),
+            cancel,
+            diagnostics,
+        )
+        .await?;
         let results: Vec<Hit> = raw
             .into_iter()
             .filter(|hit| {
@@ -875,6 +867,791 @@ impl SessionState {
         }
         Ok(ok_result(content, Some(structured)))
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn search_hits(
+    managed: &ManagedProviders,
+    document: &WebDocument,
+    query: &str,
+    effective_query: &str,
+    count: usize,
+    allowed: Option<&[String]>,
+    blocked: Option<&[String]>,
+    cancel: &CancellationToken,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Result<Vec<Hit>, WebError> {
+    let service = document.search_service.as_ref();
+    if service.is_none_or(|s| s.kind == "account") {
+        if service.is_some_and(|s| s.endpoint.is_some() || s.api_key.is_some()) {
+            return Err(WebError::new(
+                "search_unavailable",
+                "The configured search service is unusable.",
+            ));
+        }
+        let relay_query = if effective_query.chars().count() > 500 {
+            query
+        } else {
+            effective_query
+        };
+        match managed
+            .search(
+                WebSearchRequest {
+                    query: relay_query.to_owned(),
+                    count: count as u32,
+                },
+                cancel,
+            )
+            .await
+        {
+            Ok(reply) => {
+                let mut hits = Vec::with_capacity(reply.results.len());
+                for item in reply.results {
+                    let url = parse_url(&item.url).map_err(|_| {
+                        WebError::new("search_failed", "The search service returned invalid data.")
+                    })?;
+                    let published_at = item
+                        .published_at
+                        .map(|p| plain_text(&p))
+                        .filter(|p| !p.is_empty())
+                        .map(|p| truncate_chars(&p, 500));
+                    hits.push(Hit {
+                        title: truncate_chars(&plain_text(&item.title), 500),
+                        url: url.to_string(),
+                        snippet: truncate_chars(&plain_text(&item.snippet), 500),
+                        published_at,
+                    });
+                }
+                return Ok(hits);
+            }
+            Err(ManagedSearchError::NoBackend) => {
+                return query_adapter(
+                    SearchAdapter::DuckDuckGo,
+                    None,
+                    document,
+                    query,
+                    effective_query,
+                    count,
+                    allowed,
+                    blocked,
+                    cancel,
+                    diagnostics,
+                )
+                .await;
+            }
+            Err(err) => {
+                if cancel.is_cancelled() {
+                    return Err(WebError::new("cancelled", "Call cancelled."));
+                }
+                return match err {
+                    ManagedSearchError::Unavailable => Err(WebError::new(
+                        "search_unavailable",
+                        "No usable search service is configured. The user can choose one in Settings, under Web search.",
+                    )),
+                    ManagedSearchError::SearchFailed => {
+                        Err(WebError::new("search_failed", "The search service failed."))
+                    }
+                    ManagedSearchError::NoBackend => unreachable!("handled above"),
+                };
+            }
+        }
+    }
+    let unavailable = || {
+        WebError::new(
+            "search_unavailable",
+            "No usable search service is configured. The user can choose one in Settings, under Web search.",
+        )
+    };
+    let Some(s) = service else {
+        return Err(unavailable());
+    };
+    let Some(adapter) = SearchAdapter::named(&s.kind) else {
+        return Err(unavailable());
+    };
+    if adapter.requires_key() && s.api_key.is_none() {
+        return Err(unavailable());
+    }
+    if let Some(api_key) = s.api_key.as_deref()
+        && (http::HeaderValue::from_str(api_key).is_err()
+            || api_key.bytes().any(|b| b < 0x20 || b == 0x7f))
+    {
+        return Err(WebError::new(
+            "search_unavailable",
+            "The configured search service is unusable.",
+        ));
+    }
+    query_adapter(
+        adapter,
+        Some(s),
+        document,
+        query,
+        effective_query,
+        count,
+        allowed,
+        blocked,
+        cancel,
+        diagnostics,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn query_adapter(
+    adapter: SearchAdapter,
+    service: Option<&SearchServiceConfig>,
+    document: &WebDocument,
+    query: &str,
+    effective_query: &str,
+    count: usize,
+    allowed: Option<&[String]>,
+    blocked: Option<&[String]>,
+    cancel: &CancellationToken,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Result<Vec<Hit>, WebError> {
+    let api_key = service.and_then(|s| s.api_key.as_deref());
+    let key = api_key.unwrap_or_default();
+    let endpoint = service
+        .and_then(|s| s.endpoint.as_deref())
+        .unwrap_or(adapter.default_endpoint());
+    let unusable = || {
+        WebError::new(
+            "search_unavailable",
+            "The configured search service is unusable.",
+        )
+    };
+    let mut url = parse_url(endpoint).map_err(|_| unusable())?;
+    if adapter == SearchAdapter::DuckDuckGo {
+        let custom_endpoint = service.and_then(|s| s.endpoint.as_deref()).is_some();
+        let fallback = bing_rss_url(effective_query);
+        return query_duckduckgo(
+            &url,
+            &fallback,
+            custom_endpoint,
+            api_key,
+            document,
+            effective_query,
+            cancel,
+            diagnostics,
+        )
+        .await;
+    }
+    let proxy = web_proxy(document, &url).map_err(|_| unusable())?;
+    let config = NetworkConfig {
+        allow_private_hosts: document.allow_private_hosts.clone(),
+        proxy,
+        proxy_resolve_remote: true,
+    };
+    let bearer = || HashMap::from([("Authorization".to_owned(), format!("Bearer {key}"))]);
+    let response = match adapter {
+        SearchAdapter::Brave => {
+            url.query_pairs_mut()
+                .append_pair("q", effective_query)
+                .append_pair("count", &count.to_string());
+            let headers = HashMap::from([
+                ("Accept".to_owned(), "application/json".to_owned()),
+                ("Accept-Encoding".to_owned(), "gzip".to_owned()),
+                ("X-Subscription-Token".to_owned(), key.to_owned()),
+            ]);
+            get(&url, &config, cancel, diagnostics, &headers).await?
+        }
+        SearchAdapter::DeepSeek => {
+            let wanted = if allowed.is_some() || blocked.is_some() {
+                count * FILTERED_OVERFETCH
+            } else {
+                count
+            };
+            let body = json!({"query": query, "count": wanted, "need_content": false});
+            post_json(&url, &body, &config, cancel, diagnostics, &bearer()).await?
+        }
+        SearchAdapter::Tavily => {
+            let mut body = json!({
+                "query": query,
+                "max_results": count,
+                "include_answer": false,
+            });
+            if let Some(allowed) = allowed {
+                body["include_domains"] = json!(allowed);
+            }
+            if let Some(blocked) = blocked {
+                body["exclude_domains"] = json!(blocked);
+            }
+            post_json(&url, &body, &config, cancel, diagnostics, &bearer()).await?
+        }
+        SearchAdapter::DuckDuckGo => unreachable!("DuckDuckGo is handled above"),
+        SearchAdapter::Exa => {
+            let body = json!({
+                "query": effective_query,
+                "numResults": count,
+                "contents": {"highlights": true},
+            });
+            let headers = HashMap::from([
+                ("Accept".to_owned(), "application/json".to_owned()),
+                ("x-api-key".to_owned(), key.to_owned()),
+            ]);
+            post_json(&url, &body, &config, cancel, diagnostics, &headers).await?
+        }
+        SearchAdapter::Serper => {
+            let body = json!({"q": effective_query, "num": count});
+            let headers = HashMap::from([
+                ("Accept".to_owned(), "application/json".to_owned()),
+                ("X-API-KEY".to_owned(), key.to_owned()),
+            ]);
+            post_json(&url, &body, &config, cancel, diagnostics, &headers).await?
+        }
+        SearchAdapter::Bocha => {
+            let body = json!({"query": effective_query, "count": count, "summary": true});
+            let headers = HashMap::from([
+                ("Accept".to_owned(), "application/json".to_owned()),
+                ("Authorization".to_owned(), format!("Bearer {key}")),
+            ]);
+            post_json(&url, &body, &config, cancel, diagnostics, &headers).await?
+        }
+    };
+    if !(200..300).contains(&response.status) {
+        return Err(search_error(response.status, &response.body, api_key));
+    }
+    if response.download_limited {
+        return Err(WebError::new("search_failed", "The search service failed."));
+    }
+    let value: Value = serde_json::from_slice(&response.body)
+        .map_err(|_| WebError::new("search_failed", "The search service returned invalid data."))?;
+    match adapter {
+        SearchAdapter::Brave => parse_brave(&value, key),
+        SearchAdapter::DeepSeek => parse_results(&value, key, &["summary", "snippet"], "date"),
+        SearchAdapter::Tavily => parse_results(&value, key, &["content"], "published_date"),
+        SearchAdapter::Exa => parse_exa(&value, key),
+        SearchAdapter::Serper => parse_serper(&value, key),
+        SearchAdapter::Bocha => parse_bocha(&value, key),
+        SearchAdapter::DuckDuckGo => unreachable!("DuckDuckGo responses are HTML"),
+    }
+}
+
+fn search_error(status: u16, body: &[u8], key: Option<&str>) -> WebError {
+    let message = match search_error_detail(body, key) {
+        Some(detail) => format!("The search service failed (HTTP {status}): {detail}"),
+        None => format!("The search service failed (HTTP {status})."),
+    };
+    WebError::new("search_failed", message)
+}
+
+fn search_error_detail(body: &[u8], key: Option<&str>) -> Option<String> {
+    let text = String::from_utf8_lossy(body);
+    let detail = error_detail_from_json(&text).or_else(|| {
+        let plain = plain_text(&text);
+        (!plain.is_empty()).then_some(plain)
+    })?;
+    let cleaned = plain_text(&detail);
+    if cleaned.is_empty() {
+        return None;
+    }
+    Some(truncate_chars(&redact(&cleaned, key), 200))
+}
+
+fn error_detail_from_json(text: &str) -> Option<String> {
+    let value: Value = serde_json::from_str(text).ok()?;
+    let obj = value.as_object()?;
+    let pick = |text: Option<&str>| {
+        text.map(str::to_owned)
+            .filter(|text| !text.trim().is_empty())
+    };
+    if let Some(error) = obj.get("error") {
+        if let Some(text) = pick(error.as_str()) {
+            return Some(text);
+        }
+        if let Some(error) = error.as_object() {
+            if let Some(text) = pick(error.get("detail").and_then(Value::as_str)) {
+                return Some(text);
+            }
+            if let Some(text) = pick(error.get("message").and_then(Value::as_str)) {
+                return Some(text);
+            }
+        }
+    }
+    if let Some(detail) = obj.get("detail") {
+        if let Some(detail) = detail.as_object() {
+            if let Some(text) = pick(detail.get("error").and_then(Value::as_str)) {
+                return Some(text);
+            }
+            if let Some(text) = pick(detail.get("message").and_then(Value::as_str)) {
+                return Some(text);
+            }
+        }
+        if let Some(text) = pick(detail.as_str()) {
+            return Some(text);
+        }
+    }
+    for name in ["message", "msg"] {
+        if let Some(text) = pick(obj.get(name).and_then(Value::as_str)) {
+            return Some(text);
+        }
+    }
+    None
+}
+
+fn bing_rss_url(query: &str) -> Url {
+    let mut url = Url::parse("https://www.bing.com/search").expect("valid Bing URL");
+    url.query_pairs_mut()
+        .append_pair("format", "rss")
+        .append_pair("q", query);
+    url
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn query_duckduckgo(
+    url: &Url,
+    fallback: &Url,
+    custom_endpoint: bool,
+    api_key: Option<&str>,
+    document: &WebDocument,
+    effective_query: &str,
+    cancel: &CancellationToken,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Result<Vec<Hit>, WebError> {
+    let unusable = || {
+        WebError::new(
+            "search_unavailable",
+            "The configured search service is unusable.",
+        )
+    };
+    let proxy = web_proxy(document, url).map_err(|_| unusable())?;
+    let config = NetworkConfig {
+        allow_private_hosts: document.allow_private_hosts.clone(),
+        proxy,
+        proxy_resolve_remote: true,
+    };
+    let result =
+        fetch_duckduckgo(url, &config, api_key, effective_query, cancel, diagnostics).await;
+    if custom_endpoint {
+        return result;
+    }
+    if let Ok(hits) = result
+        && !hits.is_empty()
+    {
+        return Ok(hits);
+    }
+    let proxy = web_proxy(document, fallback).map_err(|_| unusable())?;
+    let config = NetworkConfig {
+        allow_private_hosts: document.allow_private_hosts.clone(),
+        proxy,
+        proxy_resolve_remote: true,
+    };
+    fetch_bing_rss(fallback, &config, api_key, cancel, diagnostics).await
+}
+
+async fn fetch_duckduckgo(
+    url: &Url,
+    config: &NetworkConfig,
+    api_key: Option<&str>,
+    effective_query: &str,
+    cancel: &CancellationToken,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Result<Vec<Hit>, WebError> {
+    let headers = HashMap::from([
+        ("Accept".to_owned(), "text/html".to_owned()),
+        (
+            "Referer".to_owned(),
+            "https://html.duckduckgo.com/".to_owned(),
+        ),
+        ("User-Agent".to_owned(), BROWSER_USER_AGENT.to_owned()),
+    ]);
+    let form = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("q", effective_query)
+        .append_pair("b", "")
+        .finish();
+    let response = post_form(url, &form, config, cancel, diagnostics, &headers).await?;
+    if !(200..300).contains(&response.status) {
+        return Err(search_error(response.status, &response.body, api_key));
+    }
+    if response.download_limited {
+        return Err(WebError::new("search_failed", "The search service failed."));
+    }
+    parse_duckduckgo(&String::from_utf8_lossy(&response.body))
+}
+
+async fn fetch_bing_rss(
+    url: &Url,
+    config: &NetworkConfig,
+    api_key: Option<&str>,
+    cancel: &CancellationToken,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Result<Vec<Hit>, WebError> {
+    let headers = HashMap::from([
+        (
+            "Accept".to_owned(),
+            "application/rss+xml, application/xml;q=0.9, */*;q=0.1".to_owned(),
+        ),
+        ("User-Agent".to_owned(), BROWSER_USER_AGENT.to_owned()),
+    ]);
+    let response = get(url, config, cancel, diagnostics, &headers).await?;
+    if !(200..300).contains(&response.status) {
+        return Err(search_error(response.status, &response.body, api_key));
+    }
+    if response.download_limited {
+        return Err(WebError::new("search_failed", "The search service failed."));
+    }
+    Ok(parse_bing_rss(&String::from_utf8_lossy(&response.body)))
+}
+
+fn parse_bing_rss(xml: &str) -> Vec<Hit> {
+    static ITEM: OnceLock<Regex> = OnceLock::new();
+    static TITLE: OnceLock<Regex> = OnceLock::new();
+    static LINK: OnceLock<Regex> = OnceLock::new();
+    static DESCRIPTION: OnceLock<Regex> = OnceLock::new();
+    static PUB_DATE: OnceLock<Regex> = OnceLock::new();
+    let item_re = ITEM.get_or_init(|| {
+        Regex::new(r"(?is)<item\b[^>]*>(.*?)</item\s*>").expect("valid RSS item regex")
+    });
+    let title_re = TITLE.get_or_init(|| {
+        Regex::new(r"(?is)<title\b[^>]*>(.*?)</title\s*>").expect("valid RSS title regex")
+    });
+    let link_re = LINK.get_or_init(|| {
+        Regex::new(r"(?is)<link\b[^>]*>(.*?)</link\s*>").expect("valid RSS link regex")
+    });
+    let description_re = DESCRIPTION.get_or_init(|| {
+        Regex::new(r"(?is)<description\b[^>]*>(.*?)</description\s*>")
+            .expect("valid RSS description regex")
+    });
+    let pub_date_re = PUB_DATE.get_or_init(|| {
+        Regex::new(r"(?is)<pubDate\b[^>]*>(.*?)</pubDate\s*>").expect("valid RSS pubDate regex")
+    });
+    let mut hits = Vec::new();
+    for caps in item_re.captures_iter(xml) {
+        let block = caps.get(1).map_or("", |m| m.as_str());
+        let title = clean_rss_text(rss_field(title_re, block));
+        let link = clean_rss_text(rss_field(link_re, block));
+        if title.is_empty() || link.is_empty() {
+            continue;
+        }
+        let Ok(url) = parse_url(&link) else {
+            continue;
+        };
+        let snippet = clean_rss_text(rss_field(description_re, block));
+        let published_at = Some(clean_rss_text(rss_field(pub_date_re, block)))
+            .filter(|published| !published.is_empty())
+            .map(|published| truncate_chars(&published, 500));
+        hits.push(Hit {
+            title: truncate_chars(&title, 500),
+            url: url.to_string(),
+            snippet: truncate_chars(&snippet, 500),
+            published_at,
+        });
+    }
+    hits
+}
+
+fn rss_field<'a>(re: &Regex, item: &'a str) -> &'a str {
+    re.captures(item)
+        .and_then(|caps| caps.get(1))
+        .map_or("", |m| m.as_str())
+}
+
+fn clean_rss_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw.trim();
+    while let Some(start) = rest.find("<![CDATA[") {
+        let before = html_escape::decode_html_entities(&rest[..start]);
+        append_rss_text(&mut out, &before);
+        let after = &rest[start + "<![CDATA[".len()..];
+        match after.find("]]>") {
+            Some(end) => {
+                append_rss_text(&mut out, &after[..end]);
+                rest = &after[end + "]]>".len()..];
+            }
+            None => {
+                append_rss_text(&mut out, after);
+                rest = "";
+                break;
+            }
+        }
+    }
+    if !rest.is_empty() {
+        let rest = html_escape::decode_html_entities(rest);
+        append_rss_text(&mut out, &rest);
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn append_rss_text(out: &mut String, html: &str) {
+    static TAGS: OnceLock<Regex> = OnceLock::new();
+    let tags = TAGS.get_or_init(|| {
+        Regex::new(r"(?is)<!--.*?-->|</?[a-z][a-z0-9:-]*(?:\s[^>]*)?/?>")
+            .expect("valid HTML tag regex")
+    });
+    let stripped = tags.replace_all(html, "");
+    out.push_str(&html_escape::decode_html_entities(&stripped));
+}
+
+fn parse_duckduckgo(html: &str) -> Result<Vec<Hit>, WebError> {
+    static ANCHOR: OnceLock<Regex> = OnceLock::new();
+    let anchor = ANCHOR
+        .get_or_init(|| Regex::new(r"(?is)<a\b([^>]*)>(.*?)</a\s*>").expect("valid anchor regex"));
+    let mut titles = Vec::new();
+    for caps in anchor.captures_iter(html) {
+        let whole = caps.get(0).unwrap();
+        let attrs = caps.get(1).map(|m| m.as_str()).unwrap_or_default();
+        if !has_class(attrs, "result__a") {
+            continue;
+        }
+        let Some(href) = href_attr(attrs) else {
+            continue;
+        };
+        let title = plain_text(caps.get(2).map(|m| m.as_str()).unwrap_or_default());
+        if title.is_empty() {
+            continue;
+        }
+        titles.push((whole.start(), whole.end(), href, title));
+    }
+    if titles.is_empty() {
+        return Ok(Vec::new());
+    }
+    let base = Url::parse("https://duckduckgo.com/").expect("valid base URL");
+    let mut hits = Vec::with_capacity(titles.len());
+    for (index, (_, end, href, title)) in titles.iter().enumerate() {
+        let next = titles
+            .get(index + 1)
+            .map(|(start, ..)| *start)
+            .unwrap_or(html.len());
+        let Some(target) = duckduckgo_target(&base, href) else {
+            continue;
+        };
+        let snippet = html
+            .get(*end..next)
+            .and_then(extract_snippet_text)
+            .map(|text| plain_text(&text))
+            .unwrap_or_default();
+        hits.push(Hit {
+            title: truncate_chars(title, 500),
+            url: target.to_string(),
+            snippet: truncate_chars(&snippet, 500),
+            published_at: None,
+        });
+    }
+    Ok(hits)
+}
+
+fn has_class(attrs: &str, class: &str) -> bool {
+    class_attr(attrs).is_some_and(|value| value.split_whitespace().any(|token| token == class))
+}
+
+fn class_attr(attrs: &str) -> Option<String> {
+    static CLASS: OnceLock<Regex> = OnceLock::new();
+    let regex = CLASS.get_or_init(|| {
+        Regex::new(r#"(?is)(?:^|\s)class\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>"']+))"#)
+            .expect("valid class attribute regex")
+    });
+    attr_capture(regex, attrs)
+}
+
+fn href_attr(attrs: &str) -> Option<String> {
+    static HREF: OnceLock<Regex> = OnceLock::new();
+    let regex = HREF.get_or_init(|| {
+        Regex::new(r#"(?is)(?:^|\s)href\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>"']+))"#)
+            .expect("valid href attribute regex")
+    });
+    attr_capture(regex, attrs)
+}
+
+fn attr_capture(regex: &Regex, attrs: &str) -> Option<String> {
+    let caps = regex.captures(attrs)?;
+    let value = caps.get(1).or(caps.get(2)).or(caps.get(3))?.as_str();
+    Some(html_escape::decode_html_entities(value).into_owned())
+}
+
+fn extract_snippet_text(html: &str) -> Option<String> {
+    static OPEN: OnceLock<Regex> = OnceLock::new();
+    static CLOSE: OnceLock<Regex> = OnceLock::new();
+    let open = OPEN.get_or_init(|| {
+        Regex::new(
+            r#"(?is)<([a-z][a-z0-9]*)\b[^>]*\bclass\s*=\s*(?:"[^"]*\bresult__snippet\b[^"]*"|'[^']*\bresult__snippet\b[^']*'|[^\s>]*\bresult__snippet\b[^\s>]*)[^>]*>"#,
+        )
+        .expect("valid snippet open regex")
+    });
+    let close = CLOSE
+        .get_or_init(|| Regex::new(r"(?is)</([a-z][a-z0-9]*)\s*>").expect("valid close tag regex"));
+    let caps = open.captures(html)?;
+    let tag = caps.get(1)?.as_str();
+    let start = caps.get(0)?.end();
+    let rest = &html[start..];
+    let end = close
+        .captures_iter(rest)
+        .find(|caps| {
+            caps.get(1)
+                .is_some_and(|name| name.as_str().eq_ignore_ascii_case(tag))
+        })?
+        .get(0)?
+        .start();
+    Some(rest[..end].to_owned())
+}
+
+fn duckduckgo_target(base: &Url, href: &str) -> Option<Url> {
+    let joined = base.join(href.trim()).ok()?;
+    let target = if joined
+        .host_str()
+        .is_some_and(|host| host == "duckduckgo.com" || host.ends_with(".duckduckgo.com"))
+        && (joined.path() == "/l" || joined.path().ends_with("/l/"))
+    {
+        let encoded = joined
+            .query_pairs()
+            .find(|(key, _)| key == "uddg")
+            .map(|(_, value)| value.into_owned())?;
+        parse_url(&encoded).ok()?
+    } else {
+        joined
+    };
+    parse_url(target.as_str()).ok()
+}
+
+fn optional_text(item: &serde_json::Map<String, Value>, name: &str) -> Result<String, WebError> {
+    match item.get(name) {
+        None | Some(Value::Null) => Ok(String::new()),
+        Some(Value::String(text)) => Ok(text.clone()),
+        Some(_) => Err(WebError::new(
+            "search_failed",
+            "The search service returned invalid data.",
+        )),
+    }
+}
+
+fn joined_text(value: Option<&Value>) -> Result<String, WebError> {
+    match value {
+        None | Some(Value::Null) => Ok(String::new()),
+        Some(Value::String(text)) => Ok(text.clone()),
+        Some(Value::Array(items)) => {
+            let mut parts = Vec::with_capacity(items.len());
+            for item in items {
+                parts.push(
+                    item.as_str()
+                        .ok_or_else(|| {
+                            WebError::new(
+                                "search_failed",
+                                "The search service returned invalid data.",
+                            )
+                        })?
+                        .to_owned(),
+                );
+            }
+            Ok(parts.join(" "))
+        }
+        Some(_) => Err(WebError::new(
+            "search_failed",
+            "The search service returned invalid data.",
+        )),
+    }
+}
+
+fn hit_from_parts(
+    title: &str,
+    raw_url: &str,
+    snippet: &str,
+    published_at: &str,
+    key: &str,
+) -> Result<Hit, WebError> {
+    let bad = || WebError::new("search_failed", "The search service returned invalid data.");
+    let url = parse_url(raw_url).map_err(|_| bad())?;
+    if redact(url.as_str(), Some(key)) != url.as_str() {
+        return Err(bad());
+    }
+    let published_at = Some(plain_text(published_at))
+        .filter(|published| !published.is_empty())
+        .map(|published| truncate_chars(&redact(&published, Some(key)), 500));
+    Ok(Hit {
+        title: truncate_chars(&redact(&plain_text(title), Some(key)), 500),
+        url: url.to_string(),
+        snippet: truncate_chars(&redact(&plain_text(snippet), Some(key)), 500),
+        published_at,
+    })
+}
+
+fn parse_exa(value: &Value, key: &str) -> Result<Vec<Hit>, WebError> {
+    let bad = || WebError::new("search_failed", "The search service returned invalid data.");
+    let results = value
+        .get("results")
+        .and_then(Value::as_array)
+        .ok_or_else(bad)?;
+    let mut hits = Vec::with_capacity(results.len());
+    for item in results {
+        let item = item.as_object().ok_or_else(bad)?;
+        let raw_url = item.get("url").and_then(Value::as_str).ok_or_else(bad)?;
+        let title = optional_text(item, "title")?;
+        let mut snippet = joined_text(item.get("highlights"))?;
+        if snippet.trim().is_empty() {
+            for name in ["summary", "snippet", "text"] {
+                snippet = optional_text(item, name)?;
+                if !snippet.trim().is_empty() {
+                    break;
+                }
+            }
+        }
+        let published_at = optional_text(item, "publishedDate")?;
+        hits.push(hit_from_parts(
+            &title,
+            raw_url,
+            &snippet,
+            &published_at,
+            key,
+        )?);
+    }
+    Ok(hits)
+}
+
+fn parse_serper(value: &Value, key: &str) -> Result<Vec<Hit>, WebError> {
+    let bad = || WebError::new("search_failed", "The search service returned invalid data.");
+    let results = value
+        .get("organic")
+        .and_then(Value::as_array)
+        .ok_or_else(bad)?;
+    let mut hits = Vec::with_capacity(results.len());
+    for item in results {
+        let item = item.as_object().ok_or_else(bad)?;
+        let raw_url = item
+            .get("link")
+            .or_else(|| item.get("url"))
+            .and_then(Value::as_str)
+            .ok_or_else(bad)?;
+        let title = optional_text(item, "title")?;
+        let snippet = optional_text(item, "snippet")?;
+        let published_at = optional_text(item, "date")?;
+        hits.push(hit_from_parts(
+            &title,
+            raw_url,
+            &snippet,
+            &published_at,
+            key,
+        )?);
+    }
+    Ok(hits)
+}
+
+fn parse_bocha(value: &Value, key: &str) -> Result<Vec<Hit>, WebError> {
+    let bad = || WebError::new("search_failed", "The search service returned invalid data.");
+    let results = value
+        .get("data")
+        .and_then(|data| data.get("webPages"))
+        .and_then(|pages| pages.get("value"))
+        .and_then(Value::as_array)
+        .ok_or_else(bad)?;
+    let mut hits = Vec::with_capacity(results.len());
+    for item in results {
+        let item = item.as_object().ok_or_else(bad)?;
+        let raw_url = item.get("url").and_then(Value::as_str).ok_or_else(bad)?;
+        let mut title = optional_text(item, "name")?;
+        if title.trim().is_empty() {
+            title = optional_text(item, "title")?;
+        }
+        let mut snippet = optional_text(item, "snippet")?;
+        if snippet.trim().is_empty() {
+            snippet = optional_text(item, "summary")?;
+        }
+        let published_at = optional_text(item, "datePublished")?;
+        hits.push(hit_from_parts(
+            &title,
+            raw_url,
+            &snippet,
+            &published_at,
+            key,
+        )?);
+    }
+    Ok(hits)
 }
 
 fn parse_brave(value: &Value, key: &str) -> Result<Vec<Hit>, WebError> {

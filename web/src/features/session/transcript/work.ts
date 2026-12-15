@@ -9,7 +9,11 @@
 import type { ReviewMark, TimelineRow } from "../../../projection"
 import type { ToolResult } from "../../../rpc/protocol"
 import type { TranscriptView } from "../../../stores/preferences"
+import type { InjectionKey, Ref } from "vue"
 import { diffLines, isPaneLabel, isSessionsLabel, resolveToolDisplay } from "./tool-display"
+
+/** The transcript view the timeline shows, for controls that depend on it. */
+export const TRANSCRIPT_VIEW: InjectionKey<Readonly<Ref<TranscriptView>>> = Symbol("transcript-view")
 
 /** What a work group's summary counts a tool call as. */
 export type ToolCategory = "read" | "edit" | "command" | "search" | "web_search" | "web_fetch" | "terminal" | "history" | "pane" | "loop" | "delegate" | "question" | "unknown"

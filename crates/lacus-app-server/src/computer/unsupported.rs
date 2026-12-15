@@ -12,6 +12,10 @@ pub(super) fn accessibility() -> bool {
     false
 }
 
+pub(super) fn screen_recording_cached() -> bool {
+    false
+}
+
 pub(super) fn screen_recording() -> bool {
     false
 }

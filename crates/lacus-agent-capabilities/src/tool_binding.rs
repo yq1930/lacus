@@ -44,13 +44,21 @@ struct State {
     /// each request declares the registry's current host and contributed
     /// tools (`bind_current`), so only another source's tools need adoption.
     declares_tools: bool,
+    /// The adopted configuration was deferred while external providers settle.
+    deferred_reconcile: bool,
+    /// The timeline sequence of a `context/configured` committed by adoption.
+    adopted_sequence: Option<u64>,
+    /// The bounded warmup for unsettled providers already ran.
+    warmup_waited: bool,
     snapshots: HashMap<String, Snapshot>,
 }
 
 pub struct ToolBinding {
     registry: Arc<ToolRegistry>,
+    prompt: Arc<Prompt>,
     state: Mutex<State>,
     changed: tokio::sync::Notify,
+    adopting: tokio::sync::Mutex<()>,
 }
 
 /// The registry's tool part and the sets it was built from.
@@ -67,6 +75,12 @@ fn current(registry: &ToolRegistry) -> (ToolSetAdoption, Vec<Arc<ToolSourceSet>>
             .collect(),
     };
     (adoption, sets)
+}
+
+fn has_external_sources(sources: &[ToolSourceVersion]) -> bool {
+    sources
+        .iter()
+        .any(|source| !crate::tool_registry::is_contributed(&source.key))
 }
 
 impl ToolBinding {
@@ -241,6 +255,14 @@ impl ToolBinding {
                 state.adopted = Some(adoption);
             }
             Ok(())
+        } else if configuration.settings.tools.is_some()
+            && has_external_sources(&configuration.settings.tool_sources)
+            && self.registry.has_unsettled_providers()
+        {
+            let mut state = self.state.lock().unwrap();
+            state.declares_tools = true;
+            state.deferred_reconcile = true;
+            Ok(())
         } else {
             self.adopt(prompt, cancel).await
         }
@@ -253,15 +275,27 @@ impl ToolBinding {
         prompt: &Prompt,
         cancel: &CancellationToken,
     ) -> lacus_agent_runtime::Result<()> {
+        self.adopt_returning_sequence(prompt, cancel)
+            .await
+            .map(|_| ())
+    }
+
+    async fn adopt_returning_sequence(
+        &self,
+        prompt: &Prompt,
+        cancel: &CancellationToken,
+    ) -> lacus_agent_runtime::Result<Option<u64>> {
+        let _serial = self.adopting.lock().await;
         let (adoption, sets) = current(&self.registry);
         {
             let mut state = self.state.lock().unwrap();
-            if state.adopted.as_ref() == Some(&adoption) {
-                return Ok(());
+            let deferred = std::mem::replace(&mut state.deferred_reconcile, false);
+            if !deferred && state.adopted.as_ref() == Some(&adoption) {
+                return Ok(state.adopted_sequence);
             }
             if !state.declares_tools && only_contributed(&adoption) {
                 state.adopted = Some(adoption);
-                return Ok(());
+                return Ok(state.adopted_sequence);
             }
         }
         match prompt.adopt_tools(adoption.clone(), cancel.clone()).await? {
@@ -270,15 +304,55 @@ impl ToolBinding {
                 state.pins.push((sequence, sets));
                 state.adopted = Some(adoption);
                 state.declares_tools = true;
+                state.adopted_sequence = Some(sequence);
+                Ok(Some(sequence))
             }
             ToolAdoptOutcome::Unchanged => {
                 let mut state = self.state.lock().unwrap();
                 state.pins.push((0, sets));
                 state.adopted = Some(adoption);
+                Ok(state.adopted_sequence)
             }
-            ToolAdoptOutcome::Superseded => {}
+            ToolAdoptOutcome::Superseded => Ok(None),
         }
-        Ok(())
+    }
+
+    /// Waits for unsettled tool providers and adopts a tool configuration that
+    /// changed while they were settling, returning the sequence of the new
+    /// `context/configured` when one was committed.
+    pub(crate) async fn wait_initial_providers(
+        &self,
+        cancel: &CancellationToken,
+    ) -> lacus_agent_runtime::Result<Option<u64>> {
+        let (adopted, deferred, waited) = {
+            let state = self.state.lock().unwrap();
+            (
+                state.adopted.is_some(),
+                state.deferred_reconcile,
+                state.warmup_waited,
+            )
+        };
+        if !deferred && !adopted {
+            return Ok(None);
+        }
+        if !deferred && (waited || !self.registry.has_unsettled_providers()) {
+            let (adoption, _) = current(&self.registry);
+            {
+                let state = self.state.lock().unwrap();
+                if state.adopted.as_ref() == Some(&adoption) {
+                    return Ok(state.adopted_sequence);
+                }
+            }
+            return self.adopt_returning_sequence(&self.prompt, cancel).await;
+        }
+        self.registry.wait_providers_settled(cancel).await;
+        if cancel.is_cancelled() {
+            return Ok(None);
+        }
+        if self.registry.has_unsettled_providers() {
+            self.state.lock().unwrap().warmup_waited = true;
+        }
+        self.adopt_returning_sequence(&self.prompt, cancel).await
     }
 }
 
@@ -350,8 +424,10 @@ impl DynPlugin for ToolBindingPlugin {
             let opening = ctx.require_at(&self.opening)?;
             let binding = Arc::new(ToolBinding {
                 registry: registry.clone(),
+                prompt: prompt.clone(),
                 state: Mutex::default(),
                 changed: tokio::sync::Notify::new(),
+                adopting: tokio::sync::Mutex::new(()),
             });
             let lifecycle = ctx.cancellation_token();
             let tasks = TaskTracker::new();
@@ -418,6 +494,19 @@ impl DynPlugin for ToolBindingPlugin {
                 tokio::select! {
                     _ = cancel.cancelled() => return,
                     active = phase.activated() => if !active { return },
+                }
+                if watcher.state.lock().unwrap().deferred_reconcile {
+                    tokio::select! {
+                        _ = cancel.cancelled() => return,
+                        _ = phase.closing() => return,
+                        _ = watcher.registry.wait_providers_settled(&cancel) => {}
+                    }
+                    if let Err(error) = watcher.adopt(&prompt, &cancel).await {
+                        if matches!(error, AgentError::Closed(_)) {
+                            return;
+                        }
+                        tracing::warn!(%error, "tool set adoption failed");
+                    }
                 }
                 loop {
                     tokio::select! {

@@ -2,7 +2,7 @@
 
 Status: Implemented as a built-in Rust plugin in `lacus-app-server`. Overall design: [overview](../overview.md) (Web). Phase: P2. Language: Rust. Scope: [ADR 002](../../adr/002-plugin-scope.md) (Session).
 
-Web is a Session plugin that gives the model `web_search` and `web_fetch`, two tools it registers with the Session's `toolRegistry` ([tool contributions](../../architecture/rust-agent/tool-contributions.md); [session-boundary A.5](../contracts/session-boundary.md#a5-tool-contribution), [ADR 002 D5](../../adr/002-plugin-scope.md#d5-contracts-are-language-neutral)). Search goes to a configured built-in search adapter; fetch downloads one public page and returns bounded text. Web holds no state shared across Sessions, writes no Timeline event (every call and result is already a tool call fact) and reads its business configuration from its Settings source `web` at use time, so editing it never reloads anything ([ADR 002 D4](../../adr/002-plugin-scope.md#d4-structural-configuration-and-business-configuration-are-separate)).
+Web is a Session plugin that gives the model `web_search` and `web_fetch`, two tools it registers with the Session's `toolRegistry` ([tool contributions](../../architecture/rust-agent/tool-contributions.md); [session-boundary A.5](../contracts/session-boundary.md#a5-tool-contribution), [ADR 002 D5](../../adr/002-plugin-scope.md#d5-contracts-are-language-neutral)). Search goes to a configured built-in search adapter, falling back to the built-in zero-key DuckDuckGo adapter when no managed search backend is available; fetch downloads one public page and returns bounded text. Web holds no state shared across Sessions, writes no Timeline event (every call and result is already a tool call fact) and reads its business configuration from its Settings source `web` at use time, so editing it never reloads anything ([ADR 002 D4](../../adr/002-plugin-scope.md#d4-structural-configuration-and-business-configuration-are-separate)).
 
 ## 1. Structure
 
@@ -34,7 +34,7 @@ flowchart LR
 
 **Contracts depended on:** the implemented [C4 tool binding](../session-typescript.md), [named Settings/source declarations](../appserver/settings-service.md), [managed provider contract](../../../crates/lacus-app-server/README.md#managed-provider-contract), and Permission's existing `network` risk. #150 supplies tools, #166/#175 supply Settings, and #177 supplies Settings events. Web consumes no Session broadcast and does not wait for #168. **Contracts defined here:** the two tools, result formats and the `web` document.
 
-Web is a built-in process row in the App Server. That row registers the `web` Settings source and the Session part; it adds no Web-specific registry or host port. When `searchService` is absent (default) or `{"kind": "account"}`, `web_search` delegates the authenticated relay query to `managedProviders` so OAuth tokens stay inside the Rust managed provider; when `searchService` names an explicit adapter such as `brave`, Web queries that adapter directly. Calls read Settings at use time, so the existing events require no additional subscription or cache-invalidation protocol. Non-fatal configuration diagnostics use existing `ToolResult.structuredContent`.
+Web is a built-in process row in the App Server. That row registers the `web` Settings source, the Session part and the `web.test` management method; it adds no Web-specific registry or host port. When `searchService` is absent (default) or `{"kind": "account"}`, `web_search` delegates the authenticated relay query to `managedProviders` so OAuth tokens stay inside the Rust managed provider; when the provider has no search backend (`ConfigError`) or none is bound, Web falls back to the built-in zero-key DuckDuckGo adapter. When `searchService` names an explicit adapter (`duckduckgo`/`builtin`, `brave`, `deepseek`, `tavily`, `exa`, `serper`, `bocha`), Web queries that adapter directly. Calls read Settings at use time, so the existing events require no additional subscription or cache-invalidation protocol. Non-fatal configuration diagnostics use existing `ToolResult.structuredContent`.
 
 The search API key is `searchService.apiKey`, a user-only field in Web's Settings source ([settings-service §1.2](../appserver/settings-service.md#12-decision-secrets-belong-to-their-owner)). On Unix, the file-backed profile writes the user document with mode 0600. The native profile stores it as `user/web` in SQLite; its boundary is the product home, created with mode 0700 for a new directory on Unix (Windows inherits the parent DACL). Existing home permissions are preserved, and the database has no separate 0600 guarantee. `userOnly` restricts writes, not local reads: the field is written through the client method `settings.update`, never by Web, and local clients can read it through `settings.read`; remote and paired clients cannot. Web reads it with the document at each call, never keeps it, and never places it in definitions, results, `structuredContent`, diagnostics, errors or logs.
 
@@ -83,7 +83,7 @@ sequenceDiagram
   A-->>X: allow (or ask, deny)
   X->>W: execute(ToolCall)
   W->>W: validate URL, resolve host, check every address
-  W->>N: GET pinned to the validated IP (direct, or CONNECT IP:port through proxy)
+  W->>N: GET pinned to the validated IP (direct, or CONNECT IP:port / host:port through proxy)
   N-->>W: body up to 5 MiB
   W-->>X: ToolResult header plus text slice
   X->>TL: step/tool-completed, then one step/tool-result for the batch
@@ -109,11 +109,15 @@ sequenceDiagram
       Q-->>M: hits
       M-->>W: hits
       W-->>X: numbered result list, domain filters applied by Web
-    else not signed in or no managed provider
+    else provider has no search backend or is not bound
+      W->>Q: built-in DuckDuckGo POST /html/ form; Bing RSS GET fallback
+      Q-->>W: HTML or RSS hits
+      W-->>X: numbered result list, domain filters applied by Web
+    else not signed in or unavailable
       M-->>W: unavailable
       W-->>X: error search_unavailable
     end
-  else configured adapter (brave, deepseek, tavily)
+  else configured adapter (duckduckgo/builtin, brave, deepseek, tavily, exa, serper, bocha)
     W->>Q: query over HTTPS
     Q-->>W: hits
     W-->>X: numbered result list, domain filters applied by Web
@@ -122,7 +126,7 @@ sequenceDiagram
   end
 ```
 
-While a Session's Web part is Active, `web_search` is always declared; by default (when `searchService` is absent or `{"kind": "account"}`) it asks the managed provider for account-backed search via `managedProviders`, and fails with `search_unavailable` until a usable account or configured service is available (A3). The Lacus account does not provide a search backend. Configure a supported search adapter in Settings. Changes take effect at the next call.
+While a Session's Web part is Active, `web_search` is always declared; by default (when `searchService` is absent or `{"kind": "account"}`) it asks the managed provider for account-backed search via `managedProviders`; a provider that reports no search backend (or no provider binding) falls back to the built-in zero-key DuckDuckGo adapter, while a bound provider that is signed out or otherwise unavailable returns `search_unavailable` (A3). The built-in DuckDuckGo adapter submits a form POST to its HTML endpoint and falls back to Bing RSS on a failed response or zero hits when no custom `endpoint` is set. The Lacus account does not provide a search backend. Configure a supported search adapter in Settings. Changes take effect at the next call.
 
 ## 4. Timing and conflicts
 
@@ -182,9 +186,10 @@ Web writes no marker and contributes no guide entry; its declarations have no po
 | --- | --- | --- |
 | `web_search` | Tool registered with `toolRegistry` (Session), risk `network` | Query the configured service; numbered result list |
 | `web_fetch` | Tool registered with `toolRegistry` (Session), risk `network` | Fetch one public `http(s)` URL; bounded text slice with pagination |
+| `web.test` | Management method (`web` namespace), non-mutating | Test the saved search configuration with a short query; returns hits or the search error |
 | `web` source | Business configuration in Web's Settings source, read at use | Search service, private-host exceptions, proxy |
 
-No Session methods, `managementMethods` or CLI subcommand: protected client configuration uses the implemented `settings.read`/`settings.update`. No `/settings` UI is assumed. Details in Appendix A.
+No Session methods or CLI subcommand: protected client configuration uses the implemented `settings.read`/`settings.update`, and `web.test` backs the Settings Test Search action. No `/settings` UI is assumed. Details in Appendix A.
 
 ### 6.1 Registration and source
 
@@ -217,20 +222,21 @@ The source schema the row registers, with `userOnly` paths `/searchService` and 
 }
 ```
 
-Execution follows the tool handler with the call's cancellation token. Every call reads the user-scoped `web` source. A read failure, or a stored document that does not deserialize into the web document, fails the call with `settings_unavailable` and opens no connection. Web does not substitute defaults for that document. When an API-key adapter is configured, the key is `searchService.apiKey`. When `searchService` is absent or `{"kind":"account"}`, `web_search` calls `managedProviders` and does not read OAuth tokens.
+Execution follows the tool handler with the call's cancellation token. Every call reads the user-scoped `web` source. A read failure, or a stored document that does not deserialize into the web document, fails the call with `settings_unavailable` and opens no connection. Web does not substitute defaults for that document. When an API-key adapter is configured, the key is `searchService.apiKey`; DuckDuckGo requires no key. When `searchService` is absent or `{"kind":"account"}`, `web_search` calls `managedProviders` and does not read OAuth tokens, falling back to DuckDuckGo when the provider reports no search backend or none is bound.
 
-Settings treats `format: "uri"` as an annotation. Web parses `searchService.endpoint` and `proxy` when constructing an HTTP request, rather than revalidating the Settings document. An unparsable endpoint fails `web_search` with `search_unavailable`. An unparsable proxy fails `web_search` with `search_unavailable` or `web_fetch` with `connect_failed`. No connection is attempted, no direct-connection fallback is used, and diagnostics omit configuration values.
+Settings treats `format: "uri"` as an annotation. Web parses `searchService.endpoint` and `proxy` when constructing an HTTP request, rather than revalidating the Settings document. An unparsable endpoint fails `web_search` with `search_unavailable`. An unparsable explicit `proxy` fails `web_search` with `search_unavailable` or `web_fetch` with `connect_failed`. When `proxy` is absent, Web inherits the process environment proxy (A.4). No connection is attempted for unusable configuration, no direct-connection fallback is used, and diagnostics omit configuration values.
 
 The initial source is the user file `web.json`, read at user scope, with no projectFile or implicit user/project merge (A16). Clients write private-host exceptions; Web has no configuration-writing tool. The App Server registers the built-in Web row whenever a product home exists; Web requires no package installation. [PluginManager acceptance item 5](PluginManager.md#appendix-c-acceptance-m1) governs its on/off state: `plugin.disable {"name":"web"}` withdraws its tools from the next turn of an open Session; `plugin.enable {"name":"web"}` restores them there and in new Sessions. The state survives a restart. Explicit `plugin.reload` returns `not_reloadable`.
 
 ## 7. Security
 
 - Admission: both tools declare `network`; every call passes Approval and Permission (read-only denies, workspace-write asks, FullAccess allows).
-- SSRF: Web resolves names itself, checks every address against the blocked ranges and connects only to the checked address, with or without `proxy`; cross-host redirects need a new call and a new admission (A.4, A10).
+- SSRF: Web resolves names itself and checks every address against the blocked ranges before connecting to a checked address; `proxy` remote resolution is limited to configured search endpoints and Fake-IP/`dns_failed` hosts (A.4); cross-host redirects need a new call and a new admission (A.4, A10).
 - No ambient authority: `GET` only; no cookies, stored site credentials or client certificates; nothing from the Session except the URL the model wrote (A8).
 - API key: read with the document per call; never in definitions, results, `structuredContent`, diagnostics or errors.
 - Exfiltration through URLs is the inherent risk of the `network` category and is controlled by admission.
-- With `proxy`, Web asks the proxy for an HTTP `CONNECT` to the validated IP and port, never to the hostname, so the proxy does not resolve the target name; TLS SNI and the `Host` header carry the original hostname. Pinning and private-address protection are the same as for a direct connection (A.4).
+- With `proxy`, Web asks the proxy for an HTTP `CONNECT` to the validated IP and port, so the proxy does not resolve the target name; when the proxy resolves remote by configuration (search endpoints) or local DNS yields a Fake-IP benchmark answer or `dns_failed`, Web sends `CONNECT <host>:<port>` instead (A.4). TLS SNI and the `Host` header always carry the original hostname.
+- Proxy inheritance: an explicit `proxy` setting wins and is strictly validated; otherwise HTTP(S)_PROXY / ALL_PROXY from the environment apply only to public hosts, respect `NO_PROXY`, and never apply to literal loopback/private addresses, `.test`/`.local`/`.invalid`/`.localhost` names, or hosts in `allowPrivateHosts`. Invalid or unsupported environment schemes are ignored.
 
 ## 8. Rule check
 
@@ -242,7 +248,7 @@ The initial source is the user file `web.json`, read at user scope, with no proj
 | Principles §4 rule 4 (no business meaning in core) | No core change; the tools use the generic tool registration contract. |
 | Principles §4 rule 5 (batch) | Not applicable: Web decides from call arguments and configuration, not from events. |
 | Principles §4 rule 6 (context from handed-over events) | Results reach the model only as `step/tool-result` facts written by ToolExecutor. |
-| Principles §4 rule 7 (public events and services only) | Web uses only `toolRegistry`, `managedProviders` and the Settings business source. |
+| Principles §4 rule 7 (public events and services only) | Web uses only `toolRegistry`, `managedProviders`, the Settings business source and the process `managementMethods` table for `web.test`. |
 | Principles §4 rule 8 (requirements to mechanism owners) | Reuse implemented C4, `managedProviders` and Settings bindings; adapter API keys live in Web's own user-only field and account OAuth tokens stay in the Rust managed provider. |
 | Principles §4 rule 9 (only facts later decisions use) | Web writes no event; its fetch cache is memory only. |
 | Principles §1 (Capability and App Server boundary) | Web is a built-in Session capability. Its code is the App Server process row `web` and the Session part `Web`. It adds no Web-specific host port. |
@@ -292,6 +298,8 @@ Search results for "<query>" (<n> results)
 
 Titles and snippets are plain text, one line each, each at most 500 Unicode scalar values. Zero results yield `No results for "<query>".` (not an error). The service name is not shown. `structuredContent` carries `{ results: [{ title, url, snippet, published_at? }], diagnostics?: [{code, message}] }` for clients. Total time limit 20 s (A5).
 
+The `web.test` management method takes an optional `query` (default `Lacus`, 1 to 500 characters), reads the saved `web` document and runs one search with up to 3 results and no domain filters. It replies `{ results }` with the hit shape above; failures use the same error codes as `web_search`, with the API key redacted.
+
 ### A.3 `web_fetch`
 
 | Parameter | Type | Rule |
@@ -333,19 +341,21 @@ The title is independently limited to 500 Unicode scalar values in both result f
 | Rule | Content |
 | --- | --- |
 | Resolution | Web resolves the hostname, validates every resolved address and tries only validated addresses in DNS order until connected or the shared connect deadline expires (pinned), directly or through `proxy`, so DNS rebinding between check and connect is impossible |
+| Remote resolution | With an active `proxy` and a valid domain target (not an IP literal or `localhost`/`*.localhost`), Web connects by name (`CONNECT <host>:<port>`) when `proxy_resolve_remote` is enabled for configured search endpoints, or when local DNS returns a synthetic benchmark answer (`198.18.0.0/15`) or `dns_failed`; TLS SNI and certificate validation remain bound to the hostname. Literal benchmark IP targets remain blocked |
 | Blocked by default | Loopback (`127.0.0.0/8`, `::1`), unspecified, RFC 1918, link-local (`169.254.0.0/16`, `fe80::/10`, including cloud metadata), CGNAT `100.64.0.0/10`, unique local `fc00::/7`, multicast, broadcast, reserved ranges, IPv4-mapped and IPv4-compatible IPv6 forms of these; hostnames `localhost` and `*.localhost` |
 | Literal IPs | Allowed only when public by the same rules |
 | Ports | Any port on a public address (A12) |
 | Exceptions | `allowPrivateHosts`: exact hostnames or CIDRs; empty by default. A user-only field: written through the client method `settings.update`, never by a Web write (S8b). Settings checks only that it is an array of strings; Web parses each entry at use, ignores one that is neither a hostname nor a CIDR and reports it as a diagnostic |
-| Proxy | With `proxy`, Web resolves and validates as above, then sends an HTTP `CONNECT <validated IP>:<port>` to the proxy for both `http` and `https`; TLS SNI and the `Host` header use the original hostname; the proxy never receives the hostname as the connect target. A proxy that refuses the `CONNECT` fails the call with `connect_failed` (A15) |
+| Proxy | With `proxy`, Web resolves and validates as above, then sends an HTTP `CONNECT <validated IP>:<port>` to the proxy for both `http` and `https` (or `CONNECT <host>:<port>` under Remote resolution); TLS SNI and the `Host` header use the original hostname. A proxy that refuses the `CONNECT` fails the call with `connect_failed` (A15) |
+| Proxy inheritance | When `proxy` is absent, Web uses HTTPS_PROXY/`https_proxy` for https targets and HTTP_PROXY/`http_proxy` for http targets, falling back to ALL_PROXY/`all_proxy` only for `http`/`https` URLs. Invalid or unsupported environment values are ignored. `NO_PROXY`/`no_proxy` entries (comma-separated suffixes and `*`) bypass it; literal loopback/private IPs, `localhost`/`*.localhost`, `.test`/`.local`/`.invalid`/`.localhost` names, hosts in `allowPrivateHosts`, and processes with `LACUS_WEB_IGNORE_ENV_PROXY=1` never use an ambient proxy |
 
-Fake-IP DNS answers remain subject to this policy. Synthetic benchmark addresses (`198.18.0.0/15`) are blocked by default; use real-address DNS answers or an explicit trusted-host exception in `allowPrivateHosts`. Neither the search endpoint nor a configured proxy implicitly bypasses address checks.
+Fake-IP DNS answers remain subject to this policy for literal targets. For a hostname behind an active proxy, a synthetic benchmark answer is resolved remotely by the proxy as described under Remote resolution; configured search endpoints use remote resolution so domain-based proxy routing works. Neither an arbitrary target nor a configured proxy bypasses address checks.
 
 ### A.5 Business configuration (Settings source `web`)
 
 | Field | Type | Default |
 | --- | --- | --- |
-| `searchService` | `{ kind: "brave" \| "deepseek" \| "tavily" \| "account", endpoint?: string, apiKey?: string }` or absent; user-only. Each adapter but `account` requires `apiKey`; `endpoint` replaces its default URL | absent (uses `account` via `managedProviders` when signed in; otherwise `web_search` returns `search_unavailable`) |
+| `searchService` | `{ kind: "duckduckgo" \| "builtin" \| "brave" \| "deepseek" \| "tavily" \| "exa" \| "serper" \| "bocha" \| "account", endpoint?: string, apiKey?: string }` or absent; user-only. Each API adapter but `account` and DuckDuckGo requires `apiKey`; `endpoint` replaces its default URL | absent (uses `account` via `managedProviders` when signed in; falls back to built-in DuckDuckGo when no search backend is available; otherwise `search_unavailable`) |
 | `allowPrivateHosts` | string[] | `[]` |
 | `proxy` | string (URL) | absent |
 
@@ -400,7 +410,7 @@ Every error is an error `ToolResult` (`isError: true`) with content `web_fetch f
 | `too_many_redirects` | More than 5 same-host hops |
 | `unsupported_content_type` | Type not in A.3 |
 | `search_unavailable` | No usable service or signed-in account, endpoint/proxy unparsable, adapter unusable, or a required API key missing |
-| `search_failed` | Service error or invalid data; message shortened and stripped of secrets |
+| `search_failed` | Service error or invalid data; a non-2xx reply includes the HTTP status and a sanitized, redacted detail of up to 200 characters from the body (or error JSON field / first 200 characters of plain text) |
 | `settings_unavailable` | The `web` source could not be read, or the stored document does not match the web document |
 | `cancelled` | Call cancelled |
 
@@ -410,8 +420,8 @@ Recovery: Web holds no durable work; reload and restart lose only the cache.
 
 Flow tests through public interfaces: tool calls in a test Session, a local HTTP server reachable only through a test `allowPrivateHosts` entry, a fake search adapter.
 
-1. Without a service `web_search` returns `search_unavailable`; configuring one makes the next call succeed with no reload; removing it fails the next call. Schema-valid but unparsable endpoint/proxy values produce the errors in §6.1 without opening a connection or falling back to a direct connection.
-2. `web_search` format, domain filters, zero results, service error.
+1. A signed-out bound managed provider yields `search_unavailable`; no managed provider or a provider without search backend falls back to DuckDuckGo; configuring an adapter makes the next call succeed with no reload and removing it returns to the default behavior. Schema-valid but unparsable endpoint/proxy values produce the errors in §6.1 without opening a connection or falling back to a direct connection. Environment proxy inheritance, `NO_PROXY` and local bypasses, Fake-IP / `dns_failed` / remote-resolution host tunnels, header overrides, and non-2xx error details follow A.4.
+2. `web_search` format, domain filters, zero results, service error with redacted HTTP detail; each built-in adapter (DuckDuckGo, Exa, Serper, Bocha) sends its documented request and parses hits, and the default DuckDuckGo endpoint falls back to Bing RSS on failure or zero hits; `web.test` returns hits or the search error.
 3. `web_fetch` HTML header and Markdown; `start_char` pagination to the end; `max_chars`; download limit notice.
 4. Plain text, JSON, unsupported type, 404, empty page.
 5. Same-host redirects up to 5; sixth fails; cross-host redirect returns the notice.
@@ -440,7 +450,7 @@ Flow tests through public interfaces: tool calls in a test Session, a local HTTP
 | A12 | Any port on public addresses | Judgment | Restrict to 80/443 |
 | A13 | Built-in adapter list is an implementation choice | Overview names no service | A service is fixed by the overview |
 | A14 | No framing text around fetched content | Judgment | Model-visible framing to define |
-| A15 | A configured proxy supports HTTP `CONNECT` to an IP address for both `http` and `https` targets | Maintainer decision: one pinning guarantee with and without a proxy | Proxies that only accept hostnames cannot be used; private-address protection would depend on the proxy |
+| A15 | A configured proxy supports HTTP `CONNECT` to an IP address for pinned targets, and to a hostname for remote-resolution search endpoints and Fake-IP/`dns_failed` hosts | Maintainer decision: pinning stays for arbitrary targets while Clash/Mihomo domain rules work for search providers | Public search through domain-routed proxies breaks; Fake-IP networks stay blocked |
 | A16 | Initial source is user file `web.json`, read at user scope; no implicit project merge | Maintainer decision | Define project source/merge semantics before using existing projectFile |
 
 ## Appendix F. Implementation boundaries
@@ -450,8 +460,8 @@ Flow tests through public interfaces: tool calls in a test Session, a local HTTP
 | Initial scope | Tool parameters, network/content policy and A1–A16 are maintainer-confirmed. Web is the built-in process row `web` and its Session part. Product installation of optional packages remains PluginManager work. |
 | Configuration diagnostics | Non-fatal configuration diagnostics for UI/persistence use ToolResult.structuredContent; model-actionable information still belongs in content, with no new channel |
 | HTML to text | A scanner, not a browser. A `<` followed later by `>` starts a tag, including a bare `<` in prose. Script, style and navigation are removed by regular expressions before that scan. |
-| Content encoding | `gzip`, `deflate` and `identity` are decoded. `br` and any other encoding fail as `connect_failed`. An incomplete gzip, zlib-wrapped deflate or raw deflate stream fails with `connect_failed`, unless the download limit was already reached, in which case the capped body is returned with `download_limited`. Raw deflate is the fallback for servers that omit the zlib wrapper. |
-| User-Agent | `lacus-web/` plus the `lacus-app-server` package version |
+| Content encoding | `gzip`, `deflate` and `identity` are decoded. `br` and any other encoding fail as `connect_failed` on success replies. A non-2xx reply body is read up to 4 KiB decoded (falling back to the raw bytes on decode error) for diagnostics. An incomplete gzip, zlib-wrapped deflate or raw deflate stream fails with `connect_failed` on success, unless the download limit was already reached, in which case the capped body is returned with `download_limited`. Raw deflate is the fallback for servers that omit the zlib wrapper. |
+| User-Agent | `lacus-web/` plus the `lacus-app-server` package version; caller headers may replace `Accept`, `Accept-Encoding` and `User-Agent` (Brave requires `Accept-Encoding: gzip`; DuckDuckGo sends a browser-like user agent) |
 
 ## Appendix G. Rust binding
 

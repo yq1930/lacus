@@ -22,7 +22,7 @@ use std::{
         unix::{ffi::OsStrExt, fs::MetadataExt},
     },
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
     sync::atomic::{AtomicU64, Ordering},
     thread::sleep,
     time::{Duration, Instant},
@@ -146,8 +146,28 @@ pub(super) fn accessibility() -> bool {
     AXIsProcessTrusted()
 }
 
-pub(super) fn screen_recording() -> bool {
+pub fn probe_screen_recording_in_process() -> bool {
     CGPreflightScreenCaptureAccess()
+}
+
+pub(super) fn screen_recording_cached() -> bool {
+    CGPreflightScreenCaptureAccess()
+}
+
+pub(super) fn screen_recording() -> bool {
+    if screen_recording_cached() {
+        return true;
+    }
+    let Ok(executable) = std::env::current_exe() else {
+        return false;
+    };
+    Command::new(executable)
+        .arg("--probe-screen-recording")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
 }
 
 /// Asks macOS for `permission`, which adds this app to the list in System
@@ -263,8 +283,9 @@ pub(super) fn installed_app(query: &str) -> Option<AppInfo> {
 
 /// The bundle ids of the apps that run Lacus: the apps of this process and
 /// its parent processes, and each running app whose bundle holds this
-/// process's executable. The desktop app's daemon runs a hard link to the
-/// copy in the app's bundle, and its parents may have exited.
+/// process's executable. The desktop app's daemon runs the bundled copy
+/// directly and may outlive its parent; a CLI daemon may run a hard link to
+/// that copy.
 pub(super) fn lacus_bundles() -> Vec<String> {
     let mut bundles = Vec::new();
     let mut add = |bundle: &Path| {
@@ -1099,7 +1120,11 @@ fn all_pids() -> Vec<i32> {
 }
 
 fn bundle_of(pid: i32) -> Option<PathBuf> {
-    executable(pid)?
+    bundle_of_executable(&executable(pid)?)
+}
+
+fn bundle_of_executable(executable: &Path) -> Option<PathBuf> {
+    executable
         .ancestors()
         .find(|path| path.extension().is_some_and(|extension| extension == "app"))
         .map(Path::to_path_buf)

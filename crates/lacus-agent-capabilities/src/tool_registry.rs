@@ -75,6 +75,15 @@ pub struct ToolContribution {
 pub trait ToolProvider: Send + Sync + 'static {
     /// Every complete set this provider currently offers, one per key.
     fn sets(&self) -> Vec<Arc<ToolSourceSet>>;
+    /// Whether this provider has finished its initial discovery pass.
+    fn settled(&self) -> bool {
+        true
+    }
+    /// Waits until initial discovery settles, its own bounded timeout passes,
+    /// or `cancel` fires.
+    fn wait_settled(&self, _cancel: CancellationToken) -> HostFuture<'_, ()> {
+        Box::pin(async { Ok(()) })
+    }
 }
 
 /// One complete version of a source's tools. The handlers are bound to this
@@ -292,6 +301,24 @@ impl ToolRegistry {
     }
     pub fn sources_state(&self) -> watch::Receiver<ToolSourcesState> {
         self.state.subscribe()
+    }
+    pub fn has_unsettled_providers(&self) -> bool {
+        self.providers
+            .all()
+            .iter()
+            .any(|provider| !provider.value.settled())
+    }
+    pub async fn wait_providers_settled(&self, cancel: &CancellationToken) {
+        let providers = self.providers.all();
+        if providers.iter().all(|provider| provider.value.settled()) {
+            return;
+        }
+        let cancel = cancel.child_token();
+        let waits = providers
+            .iter()
+            .filter(|provider| !provider.value.settled())
+            .map(|provider| provider.value.wait_settled(cancel.clone()));
+        futures_util::future::join_all(waits).await;
     }
 
     /// The registered tool sets offered now: one per mounted registration.

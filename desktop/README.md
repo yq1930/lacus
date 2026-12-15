@@ -65,7 +65,7 @@ LACUS_ACCOUNT_URL=https://account.example.com node scripts/build-macos-app.mjs
 - 环境变量中没有 `HTTPS_PROXY` 等代理变量时，读取 macOS 网络设置中的 HTTP/HTTPS 代理并传给本地服务，使模型请求能走系统代理（如 Clash 的“系统代理”）。切换系统代理或修改 shell 配置后，用“帮助 > 重启本地服务”即可生效，不必退出应用。
 - 切换工作区、会话或进入设置时，未发送的文字和附件分别保留在原草稿中；这些草稿只保留到本次应用退出或页面重新加载。
 - 模型菜单可直达模型服务设置，也可将当前模型设为全局默认；工作区已有的专属默认值仍优先使用。
-- 会话和模型配置保存在 `~/Library/Application Support/com.yetang.lacus`，与命令行版本的 home 分开。本地服务的进程名是 `lacus-server`，持久 Shell 的输出在 `~/.lacus/exec`。`webview-id` 保存一个 UUID，对应 macOS 管理的独立 WebKit 存储空间，隔离不同 home 的 Cookie、界面偏好和最近工作区。
+- 会话和模型配置保存在 `~/Library/Application Support/com.yetang.lacus`，与命令行版本的 home 分开。本地服务由应用包内的 `Lacus.app/Contents/MacOS/lacus-cli` 直接启动（命令行版本才使用 `lacus-server` 链接），持久 Shell 的输出在 `~/.lacus/exec`。`webview-id` 保存一个 UUID，对应 macOS 管理的独立 WebKit 存储空间，隔离不同 home 的 Cookie、界面偏好和最近工作区。
 - 关闭窗口（含 `Cmd+W`）会隐藏应用；再次点击 Dock 图标或启动应用会显示原窗口。`Cmd+Q` 退出应用并停止这个独立 home 下的本地服务。
 - 窗口大小和是否最大化在关闭窗口或退出时保存，下次打开时恢复；最大化时保留的是还原后的大小。
 - 菜单栏为中文。“Lacus > 设置…”（`Cmd+,`）和“文件 > 新建会话”（`Cmd+N`）总在主窗口里打开，在会话窗口里按也一样；“文件 > 关闭窗口”（`Cmd+W`）关闭当前窗口。“显示”菜单可重新加载页面（`Cmd+R`）、缩放（`Cmd+=`、`Cmd+-`、`Cmd+0`，共 9 档，跨启动保留）、进入全屏和打开开发者工具（`Option+Cmd+I`，打包版同样可用）；“帮助”菜单可打开数据目录、在 Finder 中显示本地服务日志、重启本地服务；“关于 Lacus”显示版本号以及构建所用的提交和日期。
@@ -137,13 +137,14 @@ node scripts/publish-macos-app.mjs
 | `window.rs` | 主窗口：导航规则、窗口大小与缩放的保存和恢复、关闭即隐藏 |
 | `menu.rs` | 中文应用菜单及其命令 |
 | `commands.rs` | 工作区页面可调用的原生命令：选择文件夹、提醒与 Dock 计数、打开文件或在 Finder 中定位 |
+| `computer_permissions.rs` | 电脑操作权限：从 `Lacus.app` 进程检查并请求 macOS 辅助功能与屏幕录制权限、判断本地 ad-hoc 签名、重启本地服务、在访达中显示应用包 |
 | `apps.rs` | 在其他应用中打开：按 bundle id 查找已安装的编辑器、终端和访达并取图标，用 `open -b` 打开会话目录 |
 | `awake.rs` | 运行时防止休眠：有会话运行时持有 `caffeinate -i -w` |
 | `preview.rs` | 预览面板：记下页面要内嵌的本机开发服务器来源，导航规则据此放行 iframe |
 | `ssh.rs` | SSH 主机：保存主机列表、探测远程系统并复制后端、在远程持有工作区并转发端口、打开和关闭主机窗口 |
 | `update.rs` | 应用内更新：定时与菜单检查、提示、下载与签名校验、停止本地服务后替换应用并重启 |
 
-`src-tauri/Info.plist` 声明应用的本地化为简体中文，macOS 自动加入的菜单项（如“表情与符号”）和系统对话框按钮也显示中文。
+`src-tauri/Info.plist` 声明应用的本地化为简体中文，macOS 自动加入的菜单项（如“表情与符号”）和系统对话框按钮也显示中文，并声明屏幕录制与自动化权限的使用说明。
 
 只改界面时不必打包：在仓库根目录运行 `node scripts/web-preview.mjs`，它用独立数据目录（默认 `~/.lacus-preview`）起好后端和前端，在浏览器里打开预览，保存前端代码后页面自动更新，按 Ctrl+C 停止。浏览器里没有选择文件夹、菜单栏等桌面原生功能，这类改动仍用下面的开发包验证。
 

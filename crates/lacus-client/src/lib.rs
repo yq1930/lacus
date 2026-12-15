@@ -22,6 +22,10 @@ struct Hello {
     protocol_version: u32,
     features: Vec<String>,
     daemon_profile: DaemonProfile,
+    #[serde(default)]
+    executable: Option<String>,
+    #[serde(default)]
+    executable_identity: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
@@ -110,6 +114,8 @@ pub struct Client {
     _bridge: tokio::process::Child,
     instance_id: String,
     server_version: String,
+    executable: Option<String>,
+    executable_identity: Option<String>,
 }
 impl Client {
     /// Opens the protected transport. Only a host that just started its daemon
@@ -201,6 +207,8 @@ impl Client {
             features: Vec::new(),
             instance_id: String::new(),
             server_version: String::new(),
+            executable: None,
+            executable_identity: None,
             #[cfg(windows)]
             _bridge: bridge,
         })
@@ -353,6 +361,8 @@ impl Client {
         self.features = hello.features;
         self.instance_id = hello.instance_id;
         self.server_version = hello.server_version;
+        self.executable = hello.executable;
+        self.executable_identity = hello.executable_identity;
         Ok(self.server_version.clone())
     }
 
@@ -371,6 +381,14 @@ impl Client {
     /// The version the daemon's hello reported, empty before the hello.
     pub fn server_version(&self) -> &str {
         &self.server_version
+    }
+    /// The executable path the daemon's hello reported, if it sent one.
+    pub fn executable(&self) -> Option<&str> {
+        self.executable.as_deref()
+    }
+    /// The file identity of the daemon's executable, if it reported one.
+    pub fn executable_identity(&self) -> Option<&str> {
+        self.executable_identity.as_deref()
     }
     /// Reconnects without starting or replacing a daemon.
     pub async fn connect(config: &ConnectionConfig) -> Result<Self> {

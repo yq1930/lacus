@@ -11,6 +11,21 @@ pub fn install_process_umask() {
     lacus_agent_capabilities::workspace_tools::files::install_process_umask();
 }
 
+/// Whether this process has the macOS Screen Recording permission now;
+/// `false` on other platforms. The hidden `--probe-screen-recording` flag
+/// exits with this answer from a fresh process, defeating macOS's per-process
+/// preflight cache.
+pub fn computer_probe_screen_recording() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        computer::probe_screen_recording()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
 pub mod cli;
 pub mod codex_oauth;
 pub mod collaboration;
