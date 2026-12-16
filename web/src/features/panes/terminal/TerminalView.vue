@@ -3,23 +3,30 @@ import { onBeforeUnmount, onMounted, ref, watch } from "vue"
 import { useI18n } from "vue-i18n"
 import { Terminal, type ITheme } from "@xterm/xterm"
 import { FitAddon } from "@xterm/addon-fit"
+import { MessageSquarePlus } from "lucide-vue-next"
 import "@xterm/xterm/css/xterm.css"
+import { matchShortcut, shortcutContext, type ShortcutCommand } from "../../../app/shortcuts"
 import { ConnectionLost, RpcError } from "../../../rpc/client"
 import { readAck } from "../../../rpc/read"
 import { readTerminalChunk } from "../../../rpc/terminal"
+import { useAppearanceStore } from "../../../stores/appearance"
 import { useConnectionStore } from "../../../stores/connection"
 import { usePanesStore } from "../../../stores/panes"
+import { useUiStore } from "../../../stores/ui"
 
 /**
  * One server terminal drawn by xterm.js: it replays the output the server
  * kept, then long-polls `terminal.read`, and sends keystrokes and its size.
  */
-const props = defineProps<{ terminalId: string }>()
+const props = defineProps<{ terminalId: string; sessionId: string }>()
 const emit = defineEmits<{ exited: [terminalId: string]; gone: [terminalId: string] }>()
 const { t } = useI18n()
 const connection = useConnectionStore()
 const panes = usePanesStore()
+const ui = useUiStore()
+const appearance = useAppearanceStore()
 const host = ref<HTMLDivElement>()
+const selection = ref("")
 let terminal: Terminal | undefined
 let fit: FitAddon | undefined
 let resizeObserver: ResizeObserver | undefined
@@ -29,6 +36,38 @@ let cursor = 0
 let writes = Promise.resolve()
 let sentSize = ""
 let frame = 0
+
+/** The app shortcuts the shell runs; keystrokes matching them pass through xterm untouched. */
+const SHELL_SHORTCUTS: ReadonlySet<ShortcutCommand> = new Set([
+  "searchSessions", "toggleSidebar", "toggleTerminal", "goToFile", "toggleDiff", "toggleFiles",
+  "closePane", "toggleExpandPane", "switchPane", "nextTerminal", "prevTerminal", "newTerminal",
+  "nextAttentionSession", "openSettings",
+])
+const shortcutKeys = shortcutContext()
+const selectionKeys = shortcutKeys.mac ? "⌘⇧L" : "Ctrl+Shift+L"
+
+function terminalFontSize(): number {
+  return Math.max(11, appearance.fontSize - 2)
+}
+
+function updateSelection(): void {
+  const text = terminal?.getSelection() ?? ""
+  selection.value = text.trim() === "" ? "" : text
+}
+
+function isSelectionShortcut(event: KeyboardEvent): boolean {
+  return (event.metaKey || event.ctrlKey) && event.shiftKey && !event.altKey && (event.code === "KeyL" || event.key.toLowerCase() === "l")
+}
+
+function addSelectionToMessage(): void {
+  const text = selection.value.replace(/\n+$/, "")
+  if (text.trim() === "") return
+  const longest = Math.max(2, ...[...text.matchAll(/`+/g)].map((run) => run[0].length))
+  const fence = "`".repeat(longest + 1)
+  ui.requestComposerInsert(props.sessionId, `${fence}text\n${text}\n${fence}`)
+  terminal?.clearSelection()
+  selection.value = ""
+}
 
 /** ANSI colors in the lake palette: blues from the app icon (deep lake, lake, bright lake, shallow water, ice white), the rest the status tones of styles/global.css, readable on its --background. */
 const LIGHT: ITheme = { black: "#0c213a", red: "#c32831", green: "#087961", yellow: "#9e5a03", blue: "#0668bf", magenta: "#9c3b96", cyan: "#197d99", white: "#53677b", brightBlack: "#697d8e", brightRed: "#d73e41", brightGreen: "#0d8f73", brightYellow: "#b56d13", brightBlue: "#0b80d6", brightMagenta: "#b357ad", brightCyan: "#0e93e9", brightWhite: "#94a8b6" }
@@ -123,15 +162,24 @@ onMounted(async () => {
   if (element === undefined) return
   const fontFamily = getComputedStyle(element).getPropertyValue("--font-mono").trim()
   // xterm measures its cell once; the web font has to be there first.
-  await document.fonts.load(`12px ${fontFamily}`).catch(() => [])
+  await document.fonts.load(`${terminalFontSize()}px ${fontFamily}`).catch(() => [])
   if (disposed) return
-  terminal = new Terminal({ fontFamily, fontSize: 12, lineHeight: 1.2, cursorBlink: true, scrollback: 5000, theme: theme(element) })
+  const fontSize = terminalFontSize()
+  terminal = new Terminal({ fontFamily, fontSize, lineHeight: 1.2, cursorBlink: true, scrollback: 5000, theme: theme(element) })
   fit = new FitAddon()
   terminal.loadAddon(fit)
-  // Ctrl+` is the app's shortcut that toggles this panel.
-  terminal.attachCustomKeyEventHandler((event) => !(event.ctrlKey && event.code === "Backquote"))
+  terminal.attachCustomKeyEventHandler((event) => {
+    if (event.type === "keydown" && isSelectionShortcut(event) && selection.value !== "") {
+      event.preventDefault()
+      addSelectionToMessage()
+      return false
+    }
+    const command = matchShortcut(event, shortcutKeys)
+    return !(command !== undefined && SHELL_SHORTCUTS.has(command))
+  })
   terminal.open(element)
   terminal.onData(send)
+  terminal.onSelectionChange(updateSelection)
   fitSize()
   resizeObserver = new ResizeObserver(() => {
     cancelAnimationFrame(frame)
@@ -152,15 +200,25 @@ onBeforeUnmount(() => {
   themeObserver?.disconnect()
   terminal?.dispose()
 })
+
+watch(() => appearance.fontSize, (size) => {
+  if (terminal === undefined) return
+  terminal.options.fontSize = Math.max(11, size - 2)
+  fitSize()
+})
 </script>
 
 <template>
   <div class="terminal-frame">
     <div ref="host" class="terminal-host" />
+    <button v-if="selection" type="button" class="ui-button terminal-selection-action" data-variant="secondary" data-size="xs" :aria-label="t('terminal.addToMessage')" v-tooltip="{ text: t('terminal.addToMessage'), keys: selectionKeys }" @mousedown.prevent @click="addSelectionToMessage">
+      <MessageSquarePlus :size="12" aria-hidden="true" />{{ t("terminal.addToMessage") }}
+    </button>
   </div>
 </template>
 
 <style scoped>
-.terminal-frame { display: flex; min-width: 0; min-height: 0; flex: 1; padding: var(--space-2) var(--space-1) var(--space-1) var(--space-3); background: var(--background); }
+.terminal-frame { position: relative; display: flex; min-width: 0; min-height: 0; flex: 1; padding: var(--space-2) var(--space-1) var(--space-1) var(--space-3); background: var(--background); }
+.terminal-selection-action { position: absolute; top: var(--space-3); right: var(--space-3); z-index: 2; border-radius: var(--radius-pill); box-shadow: var(--shadow-sm); }
 .terminal-host { min-width: 0; min-height: 0; flex: 1; }
 </style>

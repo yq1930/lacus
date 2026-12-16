@@ -169,7 +169,6 @@ watch(() => connection.phase, (phase) => {
 
 <style scoped>
 .stats-page { display: grid; min-width: 0; min-height: 0; grid-template-rows: auto minmax(0, 1fr); overflow: hidden; }
-.stats-page > .session-header > h1 { grid-area: 1 / 2 / 3 / 4; }
 .stats-body { display: grid; min-height: 0; grid-template-columns: minmax(0, 1fr); align-content: start; gap: var(--space-6); overflow-y: auto; padding: var(--space-6) clamp(var(--space-4), 4vw, var(--space-8)); }
 .stats-body > * { width: 100%; max-width: 880px; margin: 0 auto; }
 .stats-profile { display: flex; align-items: center; gap: var(--space-4); }

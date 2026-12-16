@@ -79,6 +79,11 @@ const liveItems = computed<WorkItem[]>(() => {
   if (props.expanded) return []
   return props.items.filter(isRunning)
 })
+/** Folded, up to two failed steps surface below the summary so a failure needs no extra click. */
+const failedItems = computed<WorkItem[]>(() => {
+  if (props.expanded) return []
+  return props.items.filter((item) => item.kind === "tool" && item.status === "error").slice(0, 2)
+})
 
 function toggleLive(item: WorkItem): void {
   emit("toggle")
@@ -102,6 +107,11 @@ function toggleLive(item: WorkItem): void {
       <template v-for="item in liveItems" :key="`live-${item.id}`">
         <div class="timeline-work-live">
           <TimelineWorkItemView :item="item" :expanded="false" live @toggle="toggleLive(item)" @open-image="emit('openImage', $event)" />
+        </div>
+      </template>
+      <template v-for="item in failedItems" :key="`failed-${item.id}`">
+        <div class="timeline-work-live">
+          <TimelineWorkItemView :item="item" :expanded="itemExpanded(item)" @toggle="emit('toggleItem', item)" @open-image="emit('openImage', $event)" />
         </div>
       </template>
       <div v-if="expanded" class="timeline-work-group-content">

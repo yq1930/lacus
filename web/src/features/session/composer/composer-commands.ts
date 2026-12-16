@@ -78,14 +78,16 @@ export function skillMessage(message: string, skills: readonly { name: string }[
   return `$skill: ${skill.name}${words ? ` ${words}` : ""}`
 }
 
-/** Whether `name` starts with `typed`, or a part after one of its `:` starts with it. */
-function nameMatches(name: string, typed: string): boolean {
+/** 0: name starts with the query, 1: name includes it, 2: description includes it. */
+function matchRank(name: string, description: string, query: string): number | undefined {
   const lower = name.toLowerCase()
-  if (lower.startsWith(typed)) return true
+  if (lower.startsWith(query)) return 0
   for (let at = lower.indexOf(":"); at !== -1; at = lower.indexOf(":", at + 1)) {
-    if (lower.slice(at + 1).startsWith(typed)) return true
+    if (lower.slice(at + 1).startsWith(query)) return 0
   }
-  return false
+  if (lower.includes(query)) return 1
+  if (description.toLowerCase().includes(query)) return 2
+  return undefined
 }
 
 /**
@@ -101,6 +103,8 @@ export function useCommandMenu(options: {
   composing: Ref<boolean>
   dismissed: Ref<boolean>
   commands: () => readonly CommandEntry[]
+  /** The description a built-in command matches by, already translated. */
+  describe?: (entry: MenuEntry) => string
   listSkills: () => (() => Promise<Array<{ name: string; description: string; argumentHint?: string }>>) | undefined
 }) {
   const { text, focused, composing, dismissed } = options
@@ -119,7 +123,14 @@ export function useCommandMenu(options: {
     const categories = [...new Set(commands.map((command) => command.category))]
     commands.sort((left, right) => categories.indexOf(left.category) - categories.indexOf(right.category))
     const skillEntries = skills.value.filter((skill) => !COMMAND_SKILLS.has(skill.name)).map((skill) => ({ category: "skill", name: skill.name, description: skill.description, argument: skill.argumentHint }))
-    return [...commands, ...skillEntries].filter((entry) => nameMatches(entry.name, typed))
+    const entries: MenuEntry[] = [...commands, ...skillEntries]
+    const ranked: Array<{ entry: MenuEntry; rank: number; order: number }> = []
+    entries.forEach((entry, order) => {
+      const description = entry.category === "skill" ? entry.description ?? "" : options.describe?.(entry) ?? entry.description ?? ""
+      const rank = matchRank(entry.name, description, typed)
+      if (rank !== undefined) ranked.push({ entry: { ...entry, description }, rank, order })
+    })
+    return ranked.sort((left, right) => left.rank - right.rank || left.order - right.order).map((match) => match.entry)
   })
   const commandMode = computed(() => !composing.value && !dismissed.value && matches.value.length > 0)
   const open = computed(() => focused.value && commandMode.value)

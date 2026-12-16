@@ -24,12 +24,13 @@ export function useMentionPicker(options: {
   const mention = ref<MentionTrigger>()
   const dismissedKey = ref<string>()
   const candidates = ref<FileCandidate[]>([])
+  const searching = ref(false)
   const active = ref(0)
   let searchSeq = 0
   let searchTimer: ReturnType<typeof setTimeout> | undefined
   const key = computed(() => mention.value === undefined ? undefined : `${mention.value.start}:${mention.value.query}`)
   const open = computed(() => focused.value && search() !== undefined && mention.value !== undefined && key.value !== dismissedKey.value)
-  const shown = computed(() => open.value && candidates.value.length > 0)
+  const shown = computed(() => open.value)
 
   function update(): void {
     const element = field.value
@@ -42,15 +43,20 @@ export function useMentionPicker(options: {
     active.value = 0
     const find = search()
     if (query === undefined || find === undefined) {
+      searching.value = false
       candidates.value = []
       return
     }
+    searching.value = true
     const target = draft.value
     searchTimer = setTimeout(() => {
       find(query).then((found) => {
-        if (seq === searchSeq) candidates.value = found
+        if (seq !== searchSeq) return
+        searching.value = false
+        candidates.value = found
       }, (cause: unknown) => {
         if (seq !== searchSeq) return
+        searching.value = false
         candidates.value = []
         target.error = cause instanceof Error ? cause.message : String(cause)
       })
@@ -94,10 +100,10 @@ export function useMentionPicker(options: {
   onBeforeUnmount(() => { ++searchSeq; clearTimeout(searchTimer) })
 
   return {
-    candidates, active, open, shown, update, accept, insert,
-    move: (step: 1 | -1) => { active.value = (active.value + step + candidates.value.length) % candidates.value.length },
+    candidates, active, open, shown, searching, update, accept, insert,
+    move: (step: 1 | -1) => { if (candidates.value.length > 0) active.value = (active.value + step + candidates.value.length) % candidates.value.length },
     /** Escape closes the picker for this mention until the caret moves to another. */
     dismiss: () => { dismissedKey.value = key.value },
-    reset: () => { mention.value = undefined; candidates.value = [] },
+    reset: () => { ++searchSeq; clearTimeout(searchTimer); searching.value = false; mention.value = undefined; candidates.value = [] },
   }
 }

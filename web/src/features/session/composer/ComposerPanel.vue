@@ -182,7 +182,7 @@ function showImage(id: number): void {
   const image = images.value.find((candidate) => candidate.id === id)
   if (image !== undefined) imagePreview.value?.open(image.url)
 }
-const { candidates, active: candidateActive, open: mentionOpen, shown: mentionShown, update: updateMention, accept: acceptCandidate, insert: insertFile, move: moveCandidate, dismiss: dismissMention, reset: resetMention } = useMentionPicker({ field, draft, focused, search: () => shellCommand.value === undefined ? props.searchFiles : undefined, resize })
+const { candidates, active: candidateActive, open: mentionOpen, shown: mentionShown, searching: mentionSearching, update: updateMention, accept: acceptCandidate, insert: insertFile, move: moveCandidate, dismiss: dismissMention, reset: resetMention } = useMentionPicker({ field, draft, focused, search: () => shellCommand.value === undefined ? props.searchFiles : undefined, resize })
 const { recall, forget: forgetRecall } = useHistoryRecall({ field, draft, history: () => props.history ?? [], resize })
 const mentionMenuId = useId()
 watch(() => props.draftKey, () => {
@@ -239,6 +239,7 @@ const { matches, commandMode, open: menuOpen, active: activeIndex, move: moveCom
   composing,
   dismissed,
   commands: builtInCommands,
+  describe: (entry) => entry.category === "skill" ? entry.description ?? "" : t(`composer.command.${entry.name}`),
   listSkills: () => props.listSkills,
 })
 watch([activeIndex, menuOpen], () => {
@@ -249,7 +250,7 @@ watch([activeIndex, menuOpen], () => {
   })
 })
 watch([candidateActive, mentionShown], () => {
-  if (!mentionShown.value) return
+  if (!mentionShown.value || candidates.value.length === 0) return
   void nextTick(() => {
     if (typeof document === "undefined" || typeof document.getElementById !== "function") return
     document.getElementById(`${mentionMenuId}-${candidateActive.value}`)?.scrollIntoView?.({ block: "nearest" })
@@ -607,6 +608,12 @@ function onKeydown(event: KeyboardEvent): void {
     dismissMention()
     return
   }
+  if (menuOpen.value && event.key === "Tab" && !event.shiftKey && !event.metaKey && !event.ctrlKey && !event.altKey) {
+    event.preventDefault()
+    const entry = matches.value[activeIndex.value]
+    if (entry !== undefined) void runMenuEntry(entry)
+    return
+  }
   if (event.key === "Escape" && text.value.startsWith("/") && !dismissed.value) {
     event.preventDefault()
     event.stopPropagation()
@@ -794,7 +801,8 @@ defineExpose({
         >
           <span class="mention-name">{{ candidate.relativePath }}<template v-if="candidate.dir">/</template></span>
         </button>
-        <p class="command-keys">{{ t("composer.mentionKeys") }}</p>
+        <p v-if="candidates.length === 0" class="mention-status" role="status">{{ t(mentionSearching ? "composer.searchingFiles" : "composer.noFiles") }}</p>
+        <p v-if="candidates.length > 0" class="command-keys">{{ t("composer.mentionKeys") }}</p>
       </div>
       <p v-if="shellCommand" class="composer-shell-hint"><span class="ui-badge" data-tone="info"><SquareTerminal :size="13" aria-hidden="true" />{{ t(shellCommand.mode === "private" ? "composer.shellPrivate" : "composer.shellRecord") }}</span></p>
       <p v-else-if="tokenTarget !== undefined" class="composer-shell-hint"><span class="ui-badge" data-tone="info" :title="t('budget.hint')"><Gauge :size="13" aria-hidden="true" />{{ t("budget.composerHint", { target: formatTokens(tokenTarget) }) }}</span></p>
@@ -810,7 +818,7 @@ defineExpose({
             :aria-label="placeholder ?? t('composer.sendMessage')"
             :aria-controls="menuOpen ? menuId : mentionShown ? mentionMenuId : undefined"
             :aria-expanded="menuOpen || mentionShown"
-            :aria-activedescendant="menuOpen ? `${menuId}-${activeIndex}` : mentionShown ? `${mentionMenuId}-${candidateActive}` : undefined"
+            :aria-activedescendant="menuOpen ? `${menuId}-${activeIndex}` : mentionShown && candidates.length > 0 ? `${mentionMenuId}-${candidateActive}` : undefined"
             @input="resize(); updateMention()"
             @keydown="onKeydown"
             @keyup="updateMention"
@@ -893,6 +901,7 @@ defineExpose({
 .usage-popover { display: grid; max-height: min(520px, 70dvh); overflow-y: auto; padding: var(--space-3) var(--space-4) var(--space-4); }
 .mention-item { display: flex; min-width: 0; align-items: center; }
 .mention-name { min-width: 0; flex: 1; overflow: hidden; font-family: var(--font-mono); text-overflow: ellipsis; white-space: nowrap; }
+.mention-status { margin: 0; padding: var(--space-2) var(--space-3); color: var(--muted-foreground); font-size: var(--text-xs); }
 .draft-attachments { display: flex; flex-wrap: wrap; gap: var(--space-2); padding: var(--space-2) var(--space-3) 0; }
 .draft-chip { display: inline-flex; min-width: 0; align-items: center; gap: var(--space-1); padding: 2px var(--space-1) 2px var(--space-2); border: 1px solid var(--border); border-radius: var(--control-sm-radius); background: var(--muted); font-size: var(--text-xs); }
 .draft-thumb { width: 36px; height: 36px; border-radius: var(--control-xs-radius); object-fit: cover; }

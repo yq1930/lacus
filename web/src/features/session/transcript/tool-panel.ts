@@ -1,12 +1,12 @@
 import type { Translate } from "../composer/usage-format"
 import { localizeBackendText } from "../backend-text"
 import { diffLines, resolveToolDisplay, type DiffLine } from "./tool-display"
-import type { WorkItem } from "./work"
+import { readPaths, type WorkItem } from "./work"
 
 export type ToolItem = Extract<WorkItem, { kind: "tool" }>
 
 /** A section of an opened tool call's code panel, under a label bar with its own copy action. */
-export type PanelSection = { id: string; label: string; copy: string; body: "command" | "search" | "diff" | "lines" | "qa" | "pre" }
+export type PanelSection = { id: string; label: string; copy: string; body: "command" | "search" | "diff" | "lines" | "qa" | "pre"; path?: string }
 /** An `ask_user` question beside what the user chose. */
 export type QaPair = { question: string; answer: string }
 /** What an opened tool call shows: its sections, and the diff, written file and answers they draw. */
@@ -19,6 +19,26 @@ const TAIL_PANEL_CHARS = MAX_PANEL_CHARS - HEAD_PANEL_CHARS
 
 function clip(text: string): string {
   return text.length <= MAX_PANEL_CHARS ? text : `${text.slice(0, MAX_PANEL_CHARS)}…`
+}
+
+/** A batched `read` output split at its `==> path <==` headers, one section per file. */
+function readSections(output: string): PanelSection[] {
+  const sections: PanelSection[] = []
+  let path: string | undefined
+  let lines: string[] = []
+  const flush = (): void => {
+    if (path !== undefined) sections.push({ id: `read-${sections.length}`, label: path, copy: lines.join("\n").replace(/\n+$/, ""), body: "pre", path })
+  }
+  for (const line of output.split("\n")) {
+    const header = /^==> (.+) <==$/.exec(line)
+    if (header !== null) {
+      flush()
+      path = header[1]!
+      lines = []
+    } else if (path !== undefined) lines.push(line)
+  }
+  flush()
+  return sections
 }
 
 /** A long command output keeps its beginning and its end, so a failing build's summary stays visible. */
@@ -75,6 +95,10 @@ export function toolPanel(item: ToolItem, t: Translate): ToolPanel {
         const path = inputString(item, "path") ?? item.name
         if (diff.length > 0) return [{ id: "file", label: path, copy: diff.map((line) => `${line.sign}${line.text}`).join("\n"), body: "diff" }, ...(isError ? outputSection : [])]
         if (written !== "") return [{ id: "file", label: path, copy: written, body: "lines" }, ...(isError ? outputSection : [])]
+        if (display.labelKey === "tool.read" && readPaths(item.input).length > 1) {
+          const sections = readSections(output)
+          if (sections.length > 0) return sections
+        }
         if (display.labelKey === "tool.read" && output !== "") return [{ id: "output", label: path, copy: output, body: "pre" }]
         return isError ? outputSection : []
       }

@@ -1,7 +1,7 @@
 import { computed, type Component, type ComputedRef } from "vue"
 import { useI18n } from "vue-i18n"
 import { useRoute, type RouteLocationRaw } from "vue-router"
-import { AppWindow, ArrowLeftRight, Brain, Eye, FileDiff, FileSearch, Files, FolderOpen, Keyboard, Maximize2, PanelLeft, PanelRightClose, Paperclip, Plus, Settings, ShieldCheck, SlidersHorizontal, SquareSlash, SquareTerminal, TextSearch } from "lucide-vue-next"
+import { AppWindow, ArrowLeftRight, Bell, Brain, Eye, FileDiff, FileSearch, Files, FolderOpen, Keyboard, Maximize2, PanelLeft, PanelRightClose, Paperclip, Plus, Settings, ShieldCheck, SlidersHorizontal, SquareSlash, SquareTerminal, TextSearch } from "lucide-vue-next"
 import { canChooseWorkspace, openSessionWindow, openWorkspacePath } from "../desktop"
 import en, { type TranslationKey } from "../i18n/en"
 import { settingsMessages } from "../i18n/settings"
@@ -44,6 +44,7 @@ export type ActionGroup = { id: "shell" | "commands" | "preferences" | "pages"; 
 /** The shell commands the palette lists, in this order, each only where it does something. */
 const SHELL_COMMANDS: readonly { command: ShortcutCommand; icon: Component }[] = [
   { command: "findInSession", icon: TextSearch },
+  { command: "nextAttentionSession", icon: Bell },
   { command: "toggleDiff", icon: FileDiff },
   { command: "toggleFiles", icon: Files },
   { command: "togglePreview", icon: AppWindow },

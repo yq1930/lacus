@@ -173,6 +173,15 @@
 .timeline-work-stat[data-tone="danger"] { color: var(--danger); }
 .timeline-work-failed { flex: none; color: var(--danger); font-size: var(--text-sm); }
 .timeline-work-concurrent { flex: none; color: var(--primary-ink); font-size: var(--text-xs); font-variant-numeric: tabular-nums; white-space: nowrap; }
+/* ANSI SGR tones in command output, mapped to the palette's status and ink tokens. */
+.ansi-tone[data-tone="danger"] { color: var(--danger); }
+.ansi-tone[data-tone="success"] { color: var(--success); }
+.ansi-tone[data-tone="warning"] { color: var(--warning); }
+.ansi-tone[data-tone="info"] { color: var(--info); }
+.ansi-tone[data-tone="primary"] { color: var(--primary-ink); }
+.ansi-tone[data-tone="muted"] { color: var(--muted-foreground); }
+.ansi-tone.is-bold { font-weight: var(--weight-semibold); }
+.ansi-tone.is-dim { opacity: .7; }
 /* An open group's steps hang on one line that joins their icons: it leaves each icon 3px
    clear and runs past an open step's details to the next one. */
 .timeline-work-group-content { display: flex; flex-direction: column; gap: 2px; padding-top: 2px; }

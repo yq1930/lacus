@@ -22,6 +22,7 @@ import { sessionName, useSessionsStore, workspaceName } from "../stores/sessions
 import { useTerminalsStore } from "../stores/terminals"
 import { useToastStore } from "../stores/toast"
 import { useUiStore, type Pane } from "../stores/ui"
+import { useSessionState } from "../features/sidebar/session-state"
 import { useKeepAwake } from "./keep-awake"
 import { useBackgroundRuns } from "./background-runs"
 import { useInterruptedRuns } from "./interrupted-runs"
@@ -43,6 +44,8 @@ const ui = useUiStore()
 const terminals = useTerminalsStore()
 const files = useFilesStore()
 const panes = usePanesStore()
+const toast = useToastStore()
+const stateOf = useSessionState()
 const root = ref<HTMLElement>()
 const drawer = ref<HTMLDialogElement>()
 const resizing = ref(false)
@@ -131,7 +134,6 @@ function cycleTranscript(dry = false): boolean {
   if (target === undefined) return false
   if (dry) return true
   const view = panes.cycleTranscript(target)
-  const toast = useToastStore()
   if (viewToast !== undefined) toast.dismiss(viewToast)
   viewToast = toast.push({ tone: "info", title: t("transcript.switched", { view: t(`transcript.${view}`) }) })
   return true
@@ -176,6 +178,25 @@ function openComposerMenu(menu: "mode" | "model" | "attach", dry = false): boole
   return true
 }
 
+/** Cycles to the next Session waiting on the operator or unread, waiting first and most recent first. */
+function nextAttentionSession(dry = false): boolean {
+  const byRecency = (left: { updatedAt: number }, right: { updatedAt: number }): number => right.updatedAt - left.updatedAt
+  const waiting = sessions.listed.filter((session) => stateOf(session) === "waiting").sort(byRecency)
+  const unread = sessions.listed.filter((session) => stateOf(session) === "unread").sort(byRecency)
+  const ordered = [...waiting, ...unread]
+  if (ordered.length === 0) {
+    if (!dry) toast.push({ tone: "info", title: t("attention.none") })
+    return false
+  }
+  if (dry) return true
+  const index = ordered.findIndex((session) => session.sessionId === sessionId.value)
+  const next = ordered[(index + 1) % ordered.length]!
+  if (route.name !== "chat-session" || sessionId.value !== next.sessionId) {
+    void router.push({ name: "chat-session", params: { sessionId: next.sessionId } })
+  }
+  return true
+}
+
 /**
  * What each command of the shortcut table does here; false when it does nothing on this page. With
  * `dry` it only says so, for the command palette, which lists the ones that would do something.
@@ -205,6 +226,7 @@ const commands: Record<ShortcutCommand, (dry?: boolean) => boolean> = {
     if (!dry) ui.switcherOpen = !ui.switcherOpen
     return true
   },
+  nextAttentionSession,
   openSettings: (dry) => {
     if (soloWindow) return false
     if (!dry && !settingsRoute.value) void router.push("/settings")

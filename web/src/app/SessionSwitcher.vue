@@ -6,7 +6,9 @@ import { CalendarClock, Check, CodeXml, CornerDownLeft, Folder, LoaderCircle, Me
 import { useSessionState, type SessionState } from "../features/sidebar/session-state"
 import { sessionName, useSessionsStore } from "../stores/sessions"
 import { useConnectionStore } from "../stores/connection"
+import { useToastStore } from "../stores/toast"
 import { useUiStore, type Pane } from "../stores/ui"
+import { canChooseWorkspace, openSessionWindow } from "../desktop"
 import type { SessionSearchHit, SessionSummary } from "../rpc/protocol"
 import { readSessionSearch } from "../rpc/read"
 import { readScheduleJobs, type ScheduleJob } from "../rpc/schedule"
@@ -35,6 +37,7 @@ type Row = {
   run?: () => void
   secondary?: string
   snippet?: string
+  sessionId?: string
   state?: SessionState
   keys?: string
   meta?: string
@@ -51,7 +54,9 @@ const route = useRoute()
 const router = useRouter()
 const sessions = useSessionsStore()
 const connection = useConnectionStore()
+const toast = useToastStore()
 const ui = useUiStore()
+const desktop = canChooseWorkspace
 const stateOf = useSessionState()
 const id = useId()
 const dialog = ref<HTMLDialogElement>()
@@ -96,6 +101,27 @@ function matched(...fields: (string | undefined)[]): boolean {
   return words.value.every((word) => text.includes(word))
 }
 
+type SnippetSegment = { text: string; hit: boolean }
+
+/** Splits a message snippet into plain runs and the query words it matched, without rendering HTML. */
+function snippetSegments(snippet: string, terms: readonly string[]): SnippetSegment[] {
+  const escaped = [...new Set(terms.filter((term) => term !== ""))]
+    .sort((left, right) => right.length - left.length)
+    .map((term) => term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
+  if (escaped.length === 0) return snippet === "" ? [] : [{ text: snippet, hit: false }]
+  const pattern = new RegExp(`(${escaped.join("|")})`, "gi")
+  const segments: SnippetSegment[] = []
+  let last = 0
+  for (const match of snippet.matchAll(pattern)) {
+    const index = match.index ?? 0
+    if (index > last) segments.push({ text: snippet.slice(last, index), hit: false })
+    segments.push({ text: match[0], hit: true })
+    last = index + match[0].length
+  }
+  if (last < snippet.length) segments.push({ text: snippet.slice(last), hit: false })
+  return segments.length === 0 ? [{ text: snippet, hit: false }] : segments
+}
+
 /**
  * The actions that match: those whose label begins with the words first, then those a name of theirs
  * holds, then those only their keywords hint at; each in its own order.
@@ -126,6 +152,7 @@ function sessionRow({ session, workspace }: { session: SessionSummary; workspace
     label: sessionName(session),
     secondary: workspace,
     snippet: hit?.snippet,
+    sessionId: session.sessionId,
     state: stateOf(session),
     to: { name: "chat-session", params: { sessionId: session.sessionId }, query: hit && { message: String(hit.sequence) } },
   }
@@ -162,10 +189,16 @@ const groups = computed(() => {
     ])
   }
   if (searchesMessages.value) {
-    // One row per Session: hits come best first, so its first hit is the one it opens at.
-    const best = new Map<string, SessionSearchHit>()
-    for (const hit of matches.value) if (!best.has(hit.sessionId)) best.set(hit.sessionId, hit)
-    add("messages", t("switcher.messages"), [...best.values()].flatMap((hit) => {
+    // In "All", one row per Session: hits come best first, so its first hit is the one it opens at.
+    // The Messages scope keeps every hit, so a Session can list each message that matched.
+    let hits: SessionSearchHit[]
+    if (scope.value === "messages") hits = matches.value.slice(0, LIMIT)
+    else {
+      const best = new Map<string, SessionSearchHit>()
+      for (const hit of matches.value) if (!best.has(hit.sessionId)) best.set(hit.sessionId, hit)
+      hits = [...best.values()]
+    }
+    add("messages", t("switcher.messages"), hits.flatMap((hit) => {
       const known = sessionsById.value.get(hit.sessionId)
       return known === undefined ? [] : [sessionRow(known, hit)]
     }))
@@ -296,8 +329,46 @@ function go(row: Row): void {
   else if (row.to !== undefined) void router.push(row.to)
 }
 
+/** Opens a Session beside the routed one in split view, where the shell has room and a chat is routed. */
+function openSplit(row: Row): void {
+  const sessionId = row.sessionId
+  if (sessionId === undefined || !ui.splitAvailable) return
+  dialog.value?.close()
+  if (!row.keepsDrawer) ui.drawerOpen = false
+  const currentId = typeof route.params.sessionId === "string" ? route.params.sessionId : undefined
+  if (route.name === "chat-session" && currentId !== undefined && currentId !== sessionId) ui.openSplit(sessionId)
+  else if (route.name !== "chat-session") void router.push({ name: "chat-session", params: { sessionId } })
+}
+
+/** Opens a Session in a desktop window of its own. */
+function openWindow(row: Row): void {
+  const sessionId = row.sessionId
+  if (sessionId === undefined || !desktop) return
+  dialog.value?.close()
+  if (!row.keepsDrawer) ui.drawerOpen = false
+  void openSessionWindow(sessionId).catch((cause: unknown) => {
+    toast.push({ tone: "danger", title: t("sidebar.actionFailed"), description: cause instanceof Error ? cause.message : String(cause) })
+  })
+}
+
 function onKeydown(event: KeyboardEvent): void {
-  if (event.isComposing || event.keyCode === 229 || event.ctrlKey || event.metaKey || event.altKey) return
+  if (event.isComposing || event.keyCode === 229 || event.ctrlKey || event.metaKey) return
+  const target = picked.value
+  if (event.key === "Enter" && event.altKey && !event.shiftKey) {
+    if (ui.splitAvailable && target?.sessionId !== undefined) {
+      event.preventDefault()
+      openSplit(target)
+    }
+    return
+  }
+  if (event.key === "Enter" && event.shiftKey && !event.altKey) {
+    if (desktop && target?.sessionId !== undefined) {
+      event.preventDefault()
+      openWindow(target)
+    }
+    return
+  }
+  if (event.altKey) return
   if (event.key === "Escape") {
     event.preventDefault()
     dialog.value?.close()
@@ -375,7 +446,12 @@ function onClick(event: MouseEvent): void {
           </span>
           <span class="switcher-label">
             <span class="switcher-title">{{ row.label }}<small v-if="row.secondary" class="switcher-secondary"> · {{ row.secondary }}</small></span>
-            <small v-if="row.snippet !== undefined" class="switcher-snippet">{{ row.snippet }}</small>
+            <small v-if="row.snippet !== undefined" class="switcher-snippet">
+              <template v-for="(part, index) in snippetSegments(row.snippet, words)" :key="index">
+                <mark v-if="part.hit" class="switcher-hit">{{ part.text }}</mark>
+                <template v-else>{{ part.text }}</template>
+              </template>
+            </small>
           </span>
           <span v-if="row.meta !== undefined" :class="row.meta.startsWith('/') ? 'ui-menu-meta' : 'switcher-state'">{{ row.meta }}</span>
           <kbd v-if="row.keys !== undefined" class="ui-menu-meta switcher-keycap">{{ row.keys }}</kbd>
@@ -393,6 +469,8 @@ function onClick(event: MouseEvent): void {
       <span v-if="query === ''">{{ t("switcher.actionsOnly") }} <kbd>&gt;</kbd></span>
       <span>{{ t("switcher.move") }} <kbd>↑</kbd><kbd>↓</kbd></span>
       <span>{{ t(picked?.run !== undefined ? "switcher.run" : "switcher.open") }} <kbd>↵</kbd></span>
+      <span v-if="ui.splitAvailable && picked?.sessionId !== undefined">{{ t("switcher.split") }} <kbd>⌥</kbd><kbd>↵</kbd></span>
+      <span v-if="desktop && picked?.sessionId !== undefined">{{ t("switcher.window") }} <kbd>⇧</kbd><kbd>↵</kbd></span>
     </footer>
   </dialog>
 </template>
@@ -421,6 +499,7 @@ function onClick(event: MouseEvent): void {
 .switcher-label { display: grid; min-width: 0; flex: 1; }
 .switcher-title, .switcher-snippet { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .switcher-secondary, .switcher-snippet { color: var(--muted-foreground); font-size: var(--text-sm); }
+.switcher-hit { padding: 0; border-radius: 2px; background: color-mix(in oklab, var(--primary) 24%, transparent); color: var(--foreground); }
 .switcher-list .message-match { height: auto; min-height: var(--space-12); padding-block: var(--space-2); }
 .switcher-state { flex: none; color: var(--muted-foreground); font-size: var(--text-sm); }
 .switcher-keycap { padding: 1px 5px; border: 1px solid var(--border); border-radius: var(--control-xs-radius); }

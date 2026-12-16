@@ -93,7 +93,7 @@ watch(() => [props.sessionId, connection.phase === "connected"] as const, async 
       </button>
     </header>
     <p v-if="error" class="ui-banner terminal-error" data-tone="danger" role="alert">{{ error }}</p>
-    <TerminalView v-if="active" :key="active" :terminal-id="active" @exited="terminals.markExited(sessionId, $event)" @gone="terminals.forget(sessionId, $event)" />
+    <TerminalView v-if="active" :key="active" :terminal-id="active" :session-id="sessionId" @exited="terminals.markExited(sessionId, $event)" @gone="terminals.forget(sessionId, $event)" />
     <div v-else-if="!opening" class="terminal-empty">
       <button type="button" class="ui-button" data-variant="secondary" data-size="sm" :disabled="cwd === undefined || connection.phase !== 'connected'" @click="openTerminal"><Plus aria-hidden="true" />{{ t("terminal.new") }}</button>
     </div>

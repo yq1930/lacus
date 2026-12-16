@@ -8,7 +8,7 @@ import type { TranslationKey } from "../i18n"
  * the keys components handle themselves.
  */
 export type ShortcutCommand =
-  | "showShortcuts" | "toggleSidebar" | "newSession" | "searchSessions" | "openSettings" | "cycleTranscriptMode"
+  | "showShortcuts" | "toggleSidebar" | "newSession" | "searchSessions" | "nextAttentionSession" | "openSettings" | "cycleTranscriptMode"
   | "toggleDiff" | "toggleFiles" | "togglePreview" | "toggleTerminal" | "closePane" | "toggleExpandPane"
   | "newTerminal" | "nextTerminal" | "prevTerminal" | "toggleFileList" | "goToFile"
   | "openModeMenu" | "openModelMenu" | "attachFiles" | "switchPane" | "findInSession" | "moveToBackground"
@@ -33,6 +33,7 @@ export const SHORTCUTS: readonly Binding[] = [
   { command: "newSession", key: "cmd+n", code: "KeyN", matchBy: "char", when: "desktop" },
   { command: "newSession", key: "cmd+shift+o", code: "KeyO", matchBy: "char", when: "browser" },
   { command: "searchSessions", key: "cmd+k", code: "KeyK", matchBy: "char" },
+  { command: "nextAttentionSession", key: "cmd+shift+a", code: "KeyA", matchBy: "char" },
   { command: "findInSession", key: "cmd+f", code: "KeyF", matchBy: "char" },
   { command: "openSettings", key: "cmd+,", code: "Comma", matchBy: "char", when: "desktop" },
   { command: "cycleTranscriptMode", key: "ctrl+o", code: "KeyO", matchBy: "char" },
@@ -142,6 +143,7 @@ export type ShortcutHelp = { group: ShortcutGroup; label: TranslationKey } & ({ 
 export const SHORTCUT_HELP: readonly ShortcutHelp[] = [
   { group: "general", label: "shortcuts.newSession", command: "newSession" },
   { group: "general", label: "shortcuts.searchSessions", command: "searchSessions" },
+  { group: "general", label: "shortcuts.nextAttentionSession", command: "nextAttentionSession" },
   { group: "general", label: "shortcuts.toggleSidebar", command: "toggleSidebar" },
   { group: "general", label: "shortcuts.openSettings", command: "openSettings" },
   { group: "general", label: "shortcuts.findInSession", command: "findInSession" },

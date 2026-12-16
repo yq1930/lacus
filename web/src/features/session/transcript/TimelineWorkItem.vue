@@ -9,9 +9,9 @@ import { useSecretMask } from "../../../secret-mask"
 import { toolImage } from "../../../tool-images"
 import { resolveToolDisplay, type DiffLine } from "./tool-display"
 import { inputString as toolInput, MAX_PANEL_CHARS, toolPanel, type PanelSection } from "./tool-panel"
-import { editStats, type ToolCategory, type WorkItem } from "./work"
+import { editStats, readPaths, type ToolCategory, type WorkItem } from "./work"
 import { COMMAND_PLACE, moveCommand, outputTail, useLiveOutput, type CommandSource } from "./live-output"
-import { formatToolDuration } from "./timeline-time"
+import { formatElapsedSeconds, formatToolDuration, TIMELINE_NOW } from "./timeline-time"
 import { shortcutText } from "../../../app/shortcuts"
 import { useChatStore } from "../../../stores/chat"
 import { useFilesStore } from "../../../stores/files"
@@ -19,6 +19,7 @@ import { usePanesStore } from "../../../stores/panes"
 import { localizeBackendText } from "../backend-text"
 import { useToastStore } from "../../../stores/toast"
 import TimelineThinkingCard from "./TimelineThinkingCard.vue"
+import { parseAnsi, type AnsiSpan } from "./ansi"
 
 /**
  * One step of a turn's work: an icon for its kind, then what it did. A tool call names
@@ -57,25 +58,40 @@ function inputString(key: string): string | undefined {
 const link = inject(LINK_CONTEXT, undefined)
 const files = useFilesStore()
 const panes = usePanesStore()
-/** The file a file tool touched, when this transcript has a file panel to open it in. */
+const now = inject(TIMELINE_NOW, undefined)
+/** The Session whose file panel opens a file this call touched; absent in a transcript without one. */
+const fileSession = computed(() => {
+  const context = link?.value
+  return context?.filePane === true && typeof context.sessionId === "string" && context.sessionId !== "" ? context.sessionId : undefined
+})
+/** The single file a file tool touched, when this transcript has a file panel to open it in. */
 const fileTarget = computed<{ sessionId: string; path: string; line?: number } | undefined>(() => {
   const call = tool.value
-  const context = link?.value
-  if (call === undefined || display.value?.renderer !== "file" || context?.filePane !== true || typeof context.sessionId !== "string" || context.sessionId === "") return undefined
-  const path = inputString("path")
-  if (path === undefined) return undefined
+  const sessionId = fileSession.value
+  if (call === undefined || display.value?.renderer !== "file" || sessionId === undefined) return undefined
+  const paths = readPaths(call.input)
   const offset = typeof call.input.offset === "number" && Number.isFinite(call.input.offset) && call.input.offset >= 1 ? Math.floor(call.input.offset) : undefined
-  return { sessionId: context.sessionId, path, ...(offset === undefined ? {} : { line: offset }) }
+  if (paths.length > 1) return undefined
+  const path = paths.length === 1 ? paths[0] : inputString("path")
+  if (path === undefined) return undefined
+  return { sessionId, path, ...(offset === undefined ? {} : { line: offset }) }
 })
-async function openFile(): Promise<void> {
-  const target = fileTarget.value
-  if (target === undefined) return
+async function openFileAt(sessionId: string, path: string, line?: number): Promise<void> {
   try {
-    await files.open(target.sessionId, target.path, target.line === undefined ? undefined : { line: target.line })
-    panes.show(target.sessionId, "files")
+    await files.open(sessionId, path, line === undefined ? undefined : { line })
+    panes.show(sessionId, "files")
   } catch (cause) {
     useToastStore().push({ tone: "danger", title: t("chat.openFailed"), description: cause instanceof Error ? cause.message : String(cause) })
   }
+}
+async function openFile(): Promise<void> {
+  const target = fileTarget.value
+  if (target !== undefined) await openFileAt(target.sessionId, target.path, target.line)
+}
+function openSectionFile(path: string | undefined): void {
+  const sessionId = fileSession.value
+  if (sessionId === undefined || path === undefined) return
+  void openFileAt(sessionId, path)
 }
 
 /**
@@ -148,10 +164,18 @@ const shownDiff = computed<DiffLine[]>(() => {
 
 /** An edit's `+N −N` line counts; an edit that failed changed nothing. */
 const stats = computed(() => isError.value ? undefined : editStats(props.item))
-/** A finished call's duration, once it is long enough to read at a glance. */
+/** A finished call's duration, or a running call's elapsed time once it reaches a second. */
 const durationLabel = computed(() => {
-  const duration = tool.value?.durationMs
-  if (duration === undefined || duration < 100 || running.value) return ""
+  const call = tool.value
+  if (call === undefined) return ""
+  if (running.value) {
+    if (call.startedAt === undefined || now === undefined) return ""
+    const elapsed = now.value - call.startedAt
+    if (elapsed < 1000) return ""
+    return formatElapsedSeconds(Math.floor(elapsed / 1000) * 1000, locale?.value ?? "en")
+  }
+  const duration = call.durationMs
+  if (duration === undefined || duration < 100) return ""
   return formatToolDuration(duration, locale?.value ?? "en")
 })
 
@@ -166,6 +190,16 @@ watch(() => props.item.id, () => { fullHeight.value = false })
 const copiedId = ref<string>()
 let copiedTimer: ReturnType<typeof setTimeout> | undefined
 onBeforeUnmount(() => clearTimeout(copiedTimer))
+
+/** Styled spans for command output carrying ANSI SGR codes; plain text keeps the plain path. */
+function preSpans(section: PanelSection): AnsiSpan[] | undefined {
+  if (section.body !== "pre" || (section.id !== "output" && section.id !== "live")) return undefined
+  const text = shown.value(section.copy)
+  return text.includes("\x1b") ? parseAnsi(text) : undefined
+}
+function lineSpans(line: string): AnsiSpan[] | undefined {
+  return line.includes("\x1b") ? parseAnsi(line) : undefined
+}
 
 async function copy(section: PanelSection): Promise<void> {
   try {
@@ -209,7 +243,7 @@ async function copy(section: PanelSection): Promise<void> {
           <ExternalLink :size="12" aria-hidden="true" />
         </button>
       </div>
-      <div v-if="commandTail.length" class="timeline-command-tail" aria-hidden="true"><span v-for="(line, index) in commandTail" :key="index">{{ line || " " }}</span></div>
+      <div v-if="commandTail.length" class="timeline-command-tail" aria-hidden="true"><span v-for="(line, index) in commandTail" :key="index"><template v-for="(spans, spansIndex) in [lineSpans(line)]" :key="spansIndex"><template v-if="spans !== undefined"><span v-for="(span, piece) in spans" :key="piece" class="ansi-tone" :data-tone="span.tone" :class="{ 'is-bold': span.bold, 'is-dim': span.dim }">{{ span.text }}</span></template><template v-else>{{ line || " " }}</template></template></span></div>
       <button v-if="movable" type="button" class="timeline-command-move" :disabled="moving" v-tooltip="t('work.moveToBackgroundHint')" @click="moveToBackground">{{ t("work.moveToBackground") }}<kbd v-if="moveKeys" class="ui-kbd">{{ moveKeys }}</kbd></button>
       <p v-if="tool?.review && !live" class="timeline-work-review" :title="reviewReason">{{ t(tool.review.blocked ? "work.autoBlocked" : "work.autoApproved", { reason: reviewReason }) }}</p>
       <div v-if="images.length" class="timeline-work-images">
@@ -227,6 +261,9 @@ async function copy(section: PanelSection): Promise<void> {
             <div class="tool-panel-label">
               <span :title="section.label">{{ section.label }}</span>
               <span class="tool-panel-label-actions">
+                <button v-if="section.path !== undefined && fileSession !== undefined" type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-label="t('work.openFile')" v-tooltip="t('work.openFile')" @click="openSectionFile(section.path)">
+                  <ExternalLink :size="12" aria-hidden="true" />
+                </button>
                 <button v-if="index === 0" type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-label="t(panelFullHeight ? 'work.toolCompactHeight' : 'work.toolFullHeight')" v-tooltip="t(panelFullHeight ? 'work.toolCompactHeight' : 'work.toolFullHeight')" @click="toggleFullHeight">
                   <Minimize2 v-if="panelFullHeight" aria-hidden="true" />
                   <Maximize2 v-else aria-hidden="true" />
@@ -253,7 +290,7 @@ async function copy(section: PanelSection): Promise<void> {
             <dl v-else-if="section.body === 'qa'" class="tool-panel-qa" data-find>
               <template v-for="(pair, index) in qa" :key="index"><dt>{{ shown(pair.question) }}</dt><dd v-if="pair.answer">{{ shown(pair.answer) }}</dd></template>
             </dl>
-            <pre v-else class="tool-panel-pre" :class="{ 'is-error': isError && section.id === 'output' }" data-find>{{ shown(section.copy) }}</pre>
+            <pre v-else class="tool-panel-pre" :class="{ 'is-error': isError && section.id === 'output' }" data-find><template v-for="(spans, spansIndex) in [preSpans(section)]" :key="spansIndex"><template v-if="spans !== undefined"><span v-for="(span, piece) in spans" :key="piece" class="ansi-tone" :data-tone="span.tone" :class="{ 'is-bold': span.bold, 'is-dim': span.dim }">{{ span.text }}</span></template><template v-else>{{ shown(section.copy) }}</template></template></pre>
           </template>
         </div>
       </div>

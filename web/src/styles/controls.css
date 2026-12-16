@@ -118,6 +118,7 @@ input[type="number"].ui-field::-webkit-inner-spin-button, input[type="number"].u
 .ui-field-wrap > svg:last-child:not(:first-child) { right: 10px; }
 .ui-field-wrap > .ui-kbd { right: var(--space-2); }
 .ui-field-wrap > svg:first-child ~ .ui-field { padding-left: 34px; }
+.ui-field-wrap > svg:first-child ~ .ui-select > .ui-field { padding-left: 34px; }
 .ui-field-wrap > .ui-field:has(~ svg) { padding-right: 34px; }
 .ui-field-wrap > .ui-kbd ~ .ui-field, .ui-field-wrap > .ui-field:has(~ .ui-kbd) { padding-right: 44px; }
 .ui-field-hint { margin: 6px 0 0; color: var(--muted-foreground); font-size: var(--text-xs); }

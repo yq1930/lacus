@@ -119,13 +119,13 @@ export function useComposerAttachments(draft: ComputedRef<ComposerDraft>, option
     target.pastes = [...target.pastes, { id: ++target.nextId, text: value }]
   }
 
-  /** Images on the clipboard become attachments; a long text paste is kept aside where the Session stores it. */
+  /** Files on the clipboard become attachments; a long text paste is kept aside where the Session stores it. */
   function onPaste(event: ClipboardEvent): void {
     if (!options.enabled()) return
-    const pictures = [...(event.clipboardData?.files ?? [])].filter((file) => file.type.startsWith("image/"))
-    if (pictures.length > 0) {
+    const attached = [...(event.clipboardData?.files ?? [])]
+    if (attached.length > 0) {
       event.preventDefault()
-      void addFiles(pictures)
+      void addFiles(attached)
       return
     }
     const value = event.clipboardData?.getData("text/plain") ?? ""

@@ -53,10 +53,13 @@ const treeCount = computed(() => tree.value === undefined ? 0 : tree.value.stage
 type DiffState = { status: "loading" | "loaded" | "failed"; diff?: GitDiff; lines?: DiffLine[]; error?: string }
 type TreeRow = { file: GitChangedFile; key: string; open: boolean; diff?: DiffState }
 type TreeGroup = { key: "staged" | "unstaged" | "untracked"; title: string; staged: boolean; action: "stage" | "unstage"; files: TreeRow[] }
+type ChangeEntry = { staged: boolean; path: string; signature: string }
 const expanded = ref<Record<string, boolean>>({})
 const diffs = ref<Record<string, DiffState>>({})
 const pending = ref<string>()
 let treeGeneration = 0
+let diffGeneration = 0
+let treeDirectory: string | undefined
 const treeGroups = computed<TreeGroup[]>(() => {
   const current = tree.value
   if (current === undefined) return []
@@ -75,7 +78,7 @@ const treeGroups = computed<TreeGroup[]>(() => {
   ]
 })
 /** The line being commented on, and the comment so far. */
-const drafting = ref<{ key: string; file: string; edit: FileEdit; index: number }>()
+const drafting = ref<{ key: string; file: string; lines: readonly DiffLine[]; index: number }>()
 const draftText = ref("")
 const draftField = ref<HTMLTextAreaElement[]>()
 const fileMenu = ref<InstanceType<typeof FileContextMenu>>()
@@ -90,7 +93,9 @@ watch(() => props.sessionId, () => {
   expanded.value = {}
   diffs.value = {}
   pending.value = undefined
+  treeDirectory = undefined
   ++treeGeneration
+  ++diffGeneration
 })
 watch(() => [props.sessionId, view.value?.status] as const, ([sessionId, status]) => {
   if (status === "ready" && view.value?.hasOlder) void chat.loadOlder(sessionId, 1)
@@ -149,13 +154,53 @@ function absolutePath(path: string, base?: string): string {
   return root === "" ? relative : `${root}/${relative}`
 }
 
-async function openInFiles(path: string, base?: string): Promise<void> {
+async function openInFiles(path: string, base?: string, line?: number): Promise<void> {
   try {
-    await filesStore.open(props.sessionId, absolutePath(path, base), undefined, true)
+    await filesStore.open(props.sessionId, absolutePath(path, base), line === undefined ? undefined : { line }, true)
     panes.show(props.sessionId, "files")
   } catch (cause) {
     toast.push({ tone: "danger", title: t("chat.openFailed"), description: errorMessage(cause) })
   }
+}
+
+function changeEntries(changes: GitChanges): Map<string, ChangeEntry> {
+  const entries = new Map<string, ChangeEntry>()
+  const add = (staged: boolean, files: readonly GitChangedFile[]): void => {
+    for (const file of files) {
+      entries.set(diffKey(staged, file.path), {
+        staged,
+        path: file.path,
+        signature: JSON.stringify([file.oldPath ?? "", file.status, file.added ?? null, file.removed ?? null, file.binary]),
+      })
+    }
+  }
+  add(true, changes.staged)
+  add(false, changes.unstaged)
+  add(false, changes.untracked)
+  return entries
+}
+
+function applyTree(found: GitChanges): void {
+  const oldEntries = tree.value === undefined ? new Map<string, ChangeEntry>() : changeEntries(tree.value)
+  const entries = changeEntries(found)
+  tree.value = found
+  treeError.value = ""
+  ++diffGeneration
+  const nextExpanded: Record<string, boolean> = {}
+  const nextDiffs: Record<string, DiffState> = {}
+  const reload: ChangeEntry[] = []
+  for (const [key, open] of Object.entries(expanded.value)) {
+    if (open !== true) continue
+    const entry = entries.get(key)
+    if (entry === undefined) continue
+    nextExpanded[key] = true
+    const cached = diffs.value[key]
+    if (oldEntries.get(key)?.signature === entry.signature && cached !== undefined && cached.status === "loaded") nextDiffs[key] = cached
+    else reload.push(entry)
+  }
+  expanded.value = nextExpanded
+  diffs.value = nextDiffs
+  for (const entry of reload) void loadDiff(diffKey(entry.staged, entry.path), entry.staged, entry.path)
 }
 
 async function loadTree(): Promise<void> {
@@ -164,12 +209,11 @@ async function loadTree(): Promise<void> {
   const request = ++treeGeneration
   treeLoading.value = true
   treeError.value = ""
-  expanded.value = {}
-  diffs.value = {}
   try {
     const found = await git.changes(directory)
     if (request !== treeGeneration) return
-    tree.value = found
+    treeDirectory = directory
+    applyTree(found)
   } catch (cause) {
     if (request !== treeGeneration) return
     treeError.value = errorMessage(cause)
@@ -181,14 +225,14 @@ async function loadTree(): Promise<void> {
 async function loadDiff(key: string, staged: boolean, path: string): Promise<void> {
   const directory = cwd.value
   if (directory === undefined) return
-  const request = treeGeneration
+  const request = diffGeneration
   diffs.value = { ...diffs.value, [key]: { status: "loading" } }
   try {
     const diff = await git.diff(directory, path, staged)
-    if (request !== treeGeneration) return
+    if (request !== diffGeneration) return
     diffs.value = { ...diffs.value, [key]: { status: "loaded", diff, lines: parseGitDiff(diff.diff) } }
   } catch (cause) {
-    if (request !== treeGeneration) return
+    if (request !== diffGeneration) return
     diffs.value = { ...diffs.value, [key]: { status: "failed", error: errorMessage(cause) } }
   }
 }
@@ -230,29 +274,47 @@ function groupAction(group: TreeGroup): void {
 
 watch(treeModeAvailable, (available) => { if (!available && mode.value === "tree") mode.value = "turn" })
 watch([mode, treeModeAvailable, cwd, () => connection.phase] as const, ([current, available, directory, phase]) => {
-  if (current === "tree" && available && directory !== undefined && phase === "connected") void loadTree()
-})
+  if (!available || directory === undefined || phase !== "connected") return
+  if (current === "tree" || tree.value === undefined || treeDirectory !== directory) void loadTree()
+}, { immediate: true })
 watch(running, (now, before) => {
-  if (before && !now && mode.value === "tree" && treeModeAvailable.value) void loadTree()
+  if (before && !now && treeModeAvailable.value && connection.phase === "connected") void loadTree()
 })
 
 function noteKey(edit: FileEdit, index: number): string {
   return `${edit.key}:${index}`
 }
 
-function noteAt(edit: FileEdit, index: number): ReviewNote | undefined {
-  return notes.value.find((note) => note.key === noteKey(edit, index))
+function treeNoteKey(rowKey: string, index: number): string {
+  return `${rowKey}:${index}`
+}
+
+function noteByKey(key: string): ReviewNote | undefined {
+  return notes.value.find((note) => note.key === key)
 }
 
 function marked(edit: FileEdit): Set<number> {
-  return new Set(edit.lines.flatMap((_, index) => noteAt(edit, index) ? [index] : []))
+  return new Set(edit.lines.flatMap((_, index) => noteByKey(noteKey(edit, index)) ? [index] : []))
 }
 
-function pick(path: string, edit: FileEdit, index: number): void {
-  const key = noteKey(edit, index)
-  drafting.value = { key, file: workspacePath(path, cwd.value), edit, index }
-  draftText.value = noteAt(edit, index)?.note ?? ""
+function treeMarked(rowKey: string, lines: readonly DiffLine[]): Set<number> {
+  return new Set(lines.flatMap((_, index) => noteByKey(treeNoteKey(rowKey, index)) ? [index] : []))
+}
+
+function pick(file: string, key: string, lines: readonly DiffLine[], index: number): void {
+  drafting.value = { key, file, lines, index }
+  draftText.value = noteByKey(key)?.note ?? ""
   void nextTick(() => draftField.value?.[0]?.focus())
+}
+
+function pickEdit(path: string, edit: FileEdit, index: number): void {
+  pick(workspacePath(path, cwd.value), noteKey(edit, index), edit.lines, index)
+}
+
+function pickTree(row: TreeRow, index: number): void {
+  const lines = row.diff?.lines ?? []
+  if (index < 0 || index >= lines.length) return
+  pick(row.file.path, treeNoteKey(row.key, index), lines, index)
 }
 
 function saveNote(): void {
@@ -261,7 +323,7 @@ function saveNote(): void {
   if (draft === undefined) return
   if (note === "") ui.removeReviewNote(props.sessionId, draft.key)
   else {
-    const line = draft.edit.lines[draft.index]!
+    const line = draft.lines[draft.index]!
     ui.addReviewNote(props.sessionId, { key: draft.key, file: draft.file, ...(line.line === undefined ? {} : { line: line.line }), removed: line.sign === "-", code: line.text, note })
   }
   drafting.value = undefined
@@ -330,7 +392,7 @@ function putIntoComposer(): void {
           <div v-if="!folded[file.path]" class="changes-file-body">
             <template v-for="(edit, index) in file.edits" :key="edit.key">
               <hr v-if="index > 0" class="changes-separator">
-              <DiffLines :lines="edit.lines" numbered pickable :marked="marked(edit)" @pick="pick(file.path, edit, $event)">
+              <DiffLines :lines="edit.lines" numbered pickable jumpable :marked="marked(edit)" @pick="pickEdit(file.path, edit, $event)" @jump="openInFiles(file.path, undefined, $event)">
                 <template #after="{ index: line }">
                   <form v-if="drafting?.key === noteKey(edit, line)" class="review-draft" @submit.prevent="saveNote">
                     <textarea ref="draftField" v-model="draftText" class="ui-field" rows="2" :placeholder="t('review.placeholder')" :aria-label="t('review.placeholder')" @keydown.enter.exact.prevent="saveNote" @keydown.esc.stop.prevent="drafting = undefined" />
@@ -339,9 +401,9 @@ function putIntoComposer(): void {
                       <button type="submit" class="ui-button" data-variant="secondary" data-size="sm">{{ t("review.save") }}</button>
                     </div>
                   </form>
-                  <p v-else-if="noteAt(edit, line)" class="review-note">
+                  <p v-else-if="noteByKey(noteKey(edit, line))" class="review-note">
                     <MessageSquare :size="12" aria-hidden="true" />
-                    <span>{{ noteAt(edit, line)!.note }}</span>
+                    <span>{{ noteByKey(noteKey(edit, line))!.note }}</span>
                     <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-label="t('review.remove')" v-tooltip="t('review.remove')" @click="ui.removeReviewNote(sessionId, noteKey(edit, line))"><Trash2 aria-hidden="true" /></button>
                   </p>
                 </template>
@@ -393,7 +455,31 @@ function putIntoComposer(): void {
                     <p class="changes-tree-note">{{ t("git.binaryFile") }}</p>
                   </template>
                   <template v-else>
-                    <DiffLines v-if="(row.diff?.lines?.length ?? 0) > 0" :lines="row.diff?.lines ?? []" numbered />
+                    <DiffLines
+                      v-if="(row.diff?.lines?.length ?? 0) > 0"
+                      :lines="row.diff?.lines ?? []"
+                      numbered
+                      pickable
+                      jumpable
+                      :marked="treeMarked(row.key, row.diff?.lines ?? [])"
+                      @pick="pickTree(row, $event)"
+                      @jump="openInFiles(row.file.path, tree?.root, $event)"
+                    >
+                      <template #after="{ index: line }">
+                        <form v-if="drafting?.key === treeNoteKey(row.key, line)" class="review-draft" @submit.prevent="saveNote">
+                          <textarea ref="draftField" v-model="draftText" class="ui-field" rows="2" :placeholder="t('review.placeholder')" :aria-label="t('review.placeholder')" @keydown.enter.exact.prevent="saveNote" @keydown.esc.stop.prevent="drafting = undefined" />
+                          <div class="review-draft-actions">
+                            <button type="button" class="ui-button" data-variant="ghost" data-size="sm" @click="drafting = undefined">{{ t("common.cancel") }}</button>
+                            <button type="submit" class="ui-button" data-variant="secondary" data-size="sm">{{ t("review.save") }}</button>
+                          </div>
+                        </form>
+                        <p v-else-if="noteByKey(treeNoteKey(row.key, line))" class="review-note">
+                          <MessageSquare :size="12" aria-hidden="true" />
+                          <span>{{ noteByKey(treeNoteKey(row.key, line))!.note }}</span>
+                          <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-label="t('review.remove')" v-tooltip="t('review.remove')" @click="ui.removeReviewNote(sessionId, treeNoteKey(row.key, line))"><Trash2 aria-hidden="true" /></button>
+                        </p>
+                      </template>
+                    </DiffLines>
                     <p v-else class="changes-tree-note">{{ t("git.noDiff") }}</p>
                   </template>
                   <p v-if="row.diff?.diff?.truncated" class="changes-tree-note">{{ t("git.diffTruncated") }}</p>

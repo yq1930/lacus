@@ -67,6 +67,7 @@ import { type AlertKind, githubAlerts } from "./markdown-alerts"
 import { MARKDOWN_COMPONENTS, loadMarkdownRenderer } from "./markdown-renderer"
 import { computed, inject, onBeforeUnmount, onMounted, shallowRef } from "vue"
 import { useI18n } from "vue-i18n"
+import { useAppearanceStore } from "../stores/appearance"
 import { useFilesStore } from "../stores/files"
 import { usePanesStore } from "../stores/panes"
 import { localUrl, usePreviewsStore } from "../stores/previews"
@@ -83,14 +84,18 @@ const props = defineProps<{
 }>()
 
 const { t, locale } = useI18n()
+const appearance = useAppearanceStore()
 const toast = useToastStore()
 const files = useFilesStore()
 const previews = usePreviewsStore()
 const panes = usePanesStore()
 const terminals = useTerminalsStore()
 const link = inject(LINK_CONTEXT, undefined)
-/** markstream sizes code from a number, not CSS: 13px on 20px lines, the 14px type scale's code size. */
-const codeBlockOptions = { fontSize: 13, lineHeight: 20 }
+/** markstream sizes code from a number, not CSS: the 14px type scale's 13/20 code size, scaled with the appearance font size. */
+const codeBlockOptions = computed(() => ({
+  fontSize: Math.round(appearance.fontSize * 13 / 14),
+  lineHeight: Math.round(appearance.fontSize * 20 / 14),
+}))
 const MarkdownRender = shallowRef(renderer)
 const mask = useSecretMask()
 const masked = computed(() => mask.value(props.content, HIDDEN))
@@ -117,7 +122,9 @@ onMounted(async () => {
 onBeforeUnmount(unwatchTheme)
 
 /** An HTML or SVG code block previews in the detail panel, where the Session has one. */
-const codeBlockProps = computed(() => link?.value?.filePane === true ? { isShowPreview: true, onPreviewCode: previewCode } : { isShowPreview: false })
+const codeBlockProps = computed(() => link?.value?.filePane === true
+  ? { clipboardWriter: copyText, isShowPreview: true, onPreviewCode: previewCode }
+  : { clipboardWriter: copyText, isShowPreview: false })
 
 /** markstream's preview button: the block's code runs in the Session's preview pane. */
 function previewCode(payload: { node?: { code?: unknown }; artifactType?: unknown }): void {

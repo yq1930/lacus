@@ -310,6 +310,7 @@ const find = useTimelineFind({
     return bar === undefined || top === undefined ? 0 : Math.max(0, bar.bottom - top)
   },
 })
+const findOpen = computed(() => find.open.value)
 
 /** Opens the find bar on its query, or on the words selected in the transcript. */
 async function openFind(): Promise<void> {
@@ -917,7 +918,7 @@ onBeforeUnmount(() => {
       </div>
       <div v-if="running" class="processing-row" role="status"><LoaderCircle :size="14" class="is-spinning" aria-hidden="true" /><span v-if="retryNote" class="processing-retry" v-tooltip="retryNote.message || undefined">{{ retryNote.reason }}</span><span v-else>{{ t("work.processing") }}</span><span class="processing-meta" aria-hidden="true"><template v-if="retryNote">{{ retryNote.wait }} · </template>{{ elapsed }}<template v-if="interruptible"> · {{ t("work.interruptHint") }}</template></span></div>
     </div>
-    <nav v-if="showRail" class="timeline-rail" :style="{ height: `${railHeight}px` }" :aria-label="t('timeline.rail')">
+    <nav v-if="showRail" class="timeline-rail" :data-find="findOpen || undefined" :style="{ height: `${railHeight}px` }" :aria-label="t('timeline.rail')">
       <TimelineContents v-if="contents.length > 0" :entries="contents" :current="currentContent" @jump="jumpToMarker" />
       <button
         v-for="(marker, position) in displayedMarkers"
@@ -965,6 +966,8 @@ onBeforeUnmount(() => {
    hover cards open leftward inside the transcript. A narrow transcript widens its right padding. */
 .timeline-shell[data-rail] > .timeline { padding-right: max(clamp(var(--space-3), 4vw, var(--space-12)), 48px); }
 .timeline-rail { position: absolute; top: 50%; right: var(--space-3); z-index: 2; width: 26px; max-height: calc(100% - 128px); transform: translateY(-50%); }
+/* The find bar holds the top right corner: move the rail down and shorten it so its contents button and top ticks clear the bar. */
+.timeline-rail[data-find] { top: calc(50% + 28px); max-height: calc(100% - 176px); }
 .timeline-marker { position: absolute; right: 0; left: auto; width: 12px; height: 2px; padding: 0; border: 0; border-radius: 1px; background: var(--muted-foreground); opacity: 0.4; cursor: pointer; }
 .timeline-marker::before { position: absolute; inset: -5px -4px; content: ""; }
 .timeline-marker[data-current] { width: 16px; opacity: 0.9; }

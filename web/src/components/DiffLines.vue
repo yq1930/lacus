@@ -8,9 +8,37 @@ import type { DiffLine } from "../features/session/transcript/tool-display"
  * line's number in its file; `pickable` lets a line be picked (a review comment), `marked`
  * flags the picked ones, and the `after` slot renders under a line.
  */
-const props = defineProps<{ lines: readonly DiffLine[]; numbered?: boolean; pickable?: boolean; marked?: ReadonlySet<number> }>()
-const emit = defineEmits<{ pick: [index: number] }>()
+const props = defineProps<{ lines: readonly DiffLine[]; numbered?: boolean; pickable?: boolean; marked?: ReadonlySet<number>; jumpable?: boolean }>()
+const emit = defineEmits<{ pick: [index: number]; jump: [line: number] }>()
 const { t } = useI18n()
+
+type JumpableDiffLine = DiffLine & { newLine?: number; oldLine?: number }
+
+/** The line this row opens at in the new file, when the diff names one. */
+function targetLine(line: DiffLine): number | undefined {
+  const extended = line as JumpableDiffLine
+  return extended.newLine ?? extended.oldLine ?? line.line
+}
+
+function canJump(line: DiffLine): boolean {
+  return props.jumpable === true && targetLine(line) !== undefined
+}
+
+function jumpLabel(line: DiffLine): string | undefined {
+  if (!canJump(line)) return undefined
+  return t("diff.openAtLine", { line: targetLine(line) ?? "" })
+}
+
+function jump(line: DiffLine): void {
+  const target = targetLine(line)
+  if (canJump(line) && target !== undefined) emit("jump", target)
+}
+
+function clickNumber(event: MouseEvent, line: DiffLine): void {
+  if (!canJump(line)) return
+  event.stopPropagation()
+  jump(line)
+}
 
 type InlineSegment = { text: string; changed: boolean }
 type InlineDiff = { removed: InlineSegment[]; added: InlineSegment[] }
@@ -112,7 +140,19 @@ function parts(index: number): readonly InlineSegment[] | undefined {
           <span class="diff-omitted">{{ t("diff.omitted", { count: line.omitted }, line.omitted) }}</span>
         </template>
         <template v-else>
-          <span v-if="numbered" class="diff-number" aria-hidden="true">{{ line.line ?? "" }}</span>
+          <span
+            v-if="numbered"
+            class="diff-number"
+            :data-jumpable="canJump(line) ? '' : undefined"
+            :role="canJump(line) ? 'button' : undefined"
+            :tabindex="canJump(line) ? 0 : undefined"
+            :title="jumpLabel(line)"
+            :aria-label="jumpLabel(line)"
+            :aria-hidden="canJump(line) ? undefined : true"
+            @click="clickNumber($event, line)"
+            @keydown.enter.stop.prevent="jump(line)"
+            @keydown.space.stop.prevent="jump(line)"
+          >{{ line.line ?? "" }}</span>
           <span class="diff-sign" aria-hidden="true">{{ line.sign }}</span>
           <span class="diff-text">
             <template v-if="parts(index)">
@@ -133,13 +173,16 @@ function parts(index: number): readonly InlineSegment[] | undefined {
 <style scoped>
 .diff-lines { padding: var(--space-2) 0; font: var(--text-sm)/var(--leading-mono) var(--font-mono); }
 .diff-line { display: grid; grid-template-columns: 1.8ch minmax(0, 1fr); padding: 0 var(--space-3); white-space: pre-wrap; overflow-wrap: anywhere; }
-.diff-lines[data-numbered] .diff-line { grid-template-columns: 4.2ch 1.8ch minmax(0, 1fr); }
+.diff-lines[data-numbered] .diff-line { grid-template-columns: minmax(4.2ch, max-content) 1.8ch minmax(0, 1fr); }
 .diff-line[data-sign="-"] { background: color-mix(in oklab, var(--danger) 8%, transparent); color: color-mix(in oklab, var(--danger) 72%, var(--foreground)); }
 .diff-line[data-sign="+"] { background: color-mix(in oklab, var(--success) 10%, transparent); color: color-mix(in oklab, var(--success) 66%, var(--foreground)); }
 .diff-line[role="button"] { cursor: pointer; }
 .diff-line[role="button"]:hover, .diff-line[role="button"]:focus-visible { box-shadow: inset 2px 0 0 var(--primary); outline: none; }
 .diff-line[data-marked] { box-shadow: inset 3px 0 0 var(--warning); }
 .diff-number { border-right: 1px solid color-mix(in oklab, var(--border) 60%, transparent); margin-right: 0; padding-right: var(--space-2); color: color-mix(in oklab, var(--muted-foreground) 70%, transparent); text-align: right; user-select: none; }
+.diff-number[data-jumpable] { cursor: pointer; border-radius: 2px 0 0 2px; transition: background-color var(--duration-hover) ease, color var(--duration-hover) ease; }
+.diff-number[data-jumpable]:is(:hover, :focus-visible) { background: color-mix(in oklab, var(--primary) 12%, transparent); color: var(--primary-ink); outline: none; }
+.diff-number[data-jumpable]:focus-visible { box-shadow: inset 0 0 0 1px var(--primary); }
 .diff-sign { user-select: none; }
 .diff-text { min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 .diff-inline { border-radius: 2px; padding: 0; background: color-mix(in oklab, var(--danger) 24%, transparent); color: inherit; }

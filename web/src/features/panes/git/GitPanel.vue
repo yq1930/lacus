@@ -1,8 +1,8 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from "vue"
+import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from "vue"
 import { useRouter } from "vue-router"
 import { useI18n } from "vue-i18n"
-import { ChevronRight, CircleCheck, CircleDashed, CircleMinus, CircleX, Copy, ExternalLink, FileCode, FileDiff, GitCommit, GitFork, GitPullRequest, LoaderCircle, Minus, Plus, RefreshCw, Wrench } from "lucide-vue-next"
+import { ChevronRight, CircleCheck, CircleDashed, CircleMinus, CircleX, Copy, ExternalLink, FileCode, FileDiff, GitCommit, GitFork, GitPullRequest, LoaderCircle, MessageSquare, Minus, Plus, RefreshCw, Trash2, Wrench } from "lucide-vue-next"
 import ConfirmDialog from "../../../components/ConfirmDialog.vue"
 import DiffLines from "../../../components/DiffLines.vue"
 import { copyText } from "../../../clipboard"
@@ -16,7 +16,7 @@ import { useGitStore } from "../../../stores/git"
 import { useSessionsStore } from "../../../stores/sessions"
 import { useToastStore } from "../../../stores/toast"
 import { usePanesStore } from "../../../stores/panes"
-import { useUiStore } from "../../../stores/ui"
+import { useUiStore, type ReviewNote } from "../../../stores/ui"
 import { notePullRequest } from "../../../app/auto-archive"
 import { autoFixOn, failedChecks, setAutoFix, useCiFix } from "../../../app/auto-fix"
 
@@ -45,6 +45,7 @@ const removing = ref(false)
 type DiffState = { status: "loading" | "loaded" | "failed"; diff?: GitDiff; lines?: DiffLine[]; error?: string }
 type TreeRow = { file: GitChangedFile; key: string; open: boolean; diff?: DiffState }
 type TreeGroup = { key: "staged" | "unstaged" | "untracked"; title: string; staged: boolean; action: "stage" | "unstage"; files: TreeRow[] }
+type ChangeEntry = { staged: boolean; path: string; signature: string }
 const workingTree = ref<GitChanges>()
 const workingTreeError = ref("")
 const commitMessage = ref("")
@@ -64,6 +65,11 @@ const failed = computed(() => pullRequest.value?.available === true && pullReque
 const treeMode = computed(() => git.changesAvailable && cwd.value !== undefined && git.places[cwd.value]?.root !== undefined)
 const treeCount = computed(() => workingTree.value === undefined ? 0 : workingTree.value.staged.length + workingTree.value.unstaged.length + workingTree.value.untracked.length)
 const busy = computed(() => pending.value !== undefined || committing.value)
+const needsStageAll = computed(() => workingTree.value !== undefined && workingTree.value.staged.length === 0 && (workingTree.value.unstaged.length > 0 || workingTree.value.untracked.length > 0))
+const notes = computed(() => ui.reviewNotes[props.sessionId] ?? [])
+const drafting = ref<{ key: string; file: string; line: DiffLine }>()
+const draftText = ref("")
+const draftField = ref<HTMLTextAreaElement[]>()
 const treeGroups = computed<TreeGroup[]>(() => {
   const current = workingTree.value
   if (current === undefined) return []
@@ -113,12 +119,44 @@ function fileLabel(file: GitChangedFile): string {
   return file.oldPath === undefined ? file.path : `${file.oldPath} → ${file.path}`
 }
 
+function changeEntries(changes: GitChanges): Map<string, ChangeEntry> {
+  const entries = new Map<string, ChangeEntry>()
+  const add = (staged: boolean, files: readonly GitChangedFile[]): void => {
+    for (const file of files) {
+      entries.set(diffKey(staged, file.path), {
+        staged,
+        path: file.path,
+        signature: JSON.stringify([file.oldPath ?? "", file.status, file.added ?? null, file.removed ?? null, file.binary]),
+      })
+    }
+  }
+  add(true, changes.staged)
+  add(false, changes.unstaged)
+  add(false, changes.untracked)
+  return entries
+}
+
 function applyChanges(found: GitChanges): void {
+  const oldEntries = workingTree.value === undefined ? new Map<string, ChangeEntry>() : changeEntries(workingTree.value)
+  const entries = changeEntries(found)
   workingTree.value = found
   workingTreeError.value = ""
-  expanded.value = {}
-  diffs.value = {}
   ++diffGeneration
+  const nextExpanded: Record<string, boolean> = {}
+  const nextDiffs: Record<string, DiffState> = {}
+  const reload: ChangeEntry[] = []
+  for (const [key, open] of Object.entries(expanded.value)) {
+    if (open !== true) continue
+    const entry = entries.get(key)
+    if (entry === undefined) continue
+    nextExpanded[key] = true
+    const cached = diffs.value[key]
+    if (oldEntries.get(key)?.signature === entry.signature && cached !== undefined && cached.status === "loaded") nextDiffs[key] = cached
+    else reload.push(entry)
+  }
+  expanded.value = nextExpanded
+  diffs.value = nextDiffs
+  for (const entry of reload) void loadDiff(diffKey(entry.staged, entry.path), entry.staged, entry.path)
 }
 
 async function refresh(): Promise<void> {
@@ -159,16 +197,21 @@ async function reloadAfterChange(): Promise<void> {
   }
 }
 
-async function openInFiles(path: string): Promise<void> {
+async function openFileAt(path: string, line?: number): Promise<void> {
   const root = workingTree.value?.root ?? cwd.value
   if (root === undefined) return
   const absolute = path.startsWith("/") ? path : `${root.replace(/\/+$/, "")}/${path.replace(/^(\.\/)+/, "")}`
   try {
-    await files.open(props.sessionId, absolute, undefined, true)
+    await files.open(props.sessionId, absolute, line === undefined ? undefined : { line }, true)
     panes.show(props.sessionId, "files")
   } catch (cause) {
     toast.push({ tone: "danger", title: t("chat.openFailed"), description: message(cause) })
   }
+}
+
+function submitCommit(): void {
+  if (needsStageAll.value) void stageAllAndCommit()
+  else void commit()
 }
 
 async function commit(): Promise<void> {
@@ -188,6 +231,37 @@ async function commit(): Promise<void> {
     toast.push({ tone: "danger", title: t("git.commitFailed"), description: message(cause) })
   } finally {
     committing.value = false
+  }
+}
+
+async function stageAllAndCommit(): Promise<void> {
+  const directory = cwd.value
+  const text = commitMessage.value.trim()
+  if (directory === undefined || busy.value || text === "" || connection.phase !== "connected") return
+  if ((workingTree.value?.staged.length ?? 0) > 0) {
+    await commit()
+    return
+  }
+  committing.value = true
+  try {
+    await git.stage(directory, { all: true })
+  } catch (cause) {
+    committing.value = false
+    toast.push({ tone: "danger", title: t("git.stageFailed"), description: message(cause) })
+    return
+  }
+  try {
+    const result = await git.commit(directory, text)
+    commitMessage.value = ""
+    expanded.value = {}
+    diffs.value = {}
+    ++diffGeneration
+    toast.push({ tone: "success", title: `${t("git.committed")} ${result.commit}`, description: result.summary || result.commit })
+  } catch (cause) {
+    toast.push({ tone: "danger", title: t("git.commitFailed"), description: message(cause) })
+  } finally {
+    committing.value = false
+    await reloadAfterChange()
   }
 }
 
@@ -241,6 +315,61 @@ function toggleDiff(staged: boolean, file: GitChangedFile): void {
   void loadDiff(key, staged, file.path)
 }
 
+function noteKey(rowKey: string, index: number): string {
+  return `${rowKey}:${index}`
+}
+
+function noteAt(rowKey: string, index: number): ReviewNote | undefined {
+  return notes.value.find((note) => note.key === noteKey(rowKey, index))
+}
+
+function marked(rowKey: string, lines: readonly DiffLine[]): Set<number> {
+  return new Set(lines.flatMap((_, index) => noteAt(rowKey, index) ? [index] : []))
+}
+
+function pick(rowKey: string, path: string, lines: readonly DiffLine[], index: number): void {
+  const line = lines[index]
+  if (line === undefined) return
+  const key = noteKey(rowKey, index)
+  drafting.value = { key, file: path, line }
+  draftText.value = notes.value.find((note) => note.key === key)?.note ?? ""
+  void nextTick(() => draftField.value?.[0]?.focus())
+}
+
+function saveNote(): void {
+  const draft = drafting.value
+  const note = draftText.value.trim()
+  if (draft === undefined) return
+  if (note === "") ui.removeReviewNote(props.sessionId, draft.key)
+  else {
+    ui.addReviewNote(props.sessionId, {
+      key: draft.key,
+      file: draft.file,
+      ...(draft.line.line === undefined ? {} : { line: draft.line.line }),
+      removed: draft.line.sign === "-",
+      code: draft.line.text,
+      note,
+    })
+  }
+  drafting.value = undefined
+}
+
+/** One message for the composer: each comment with where it is and the line it is on. */
+function reviewMessage(): string {
+  const items = notes.value.map((note, index) => {
+    const place = `${note.file}${note.line === undefined ? "" : `:${note.line}`}${note.removed ? t("review.removedLine") : ""}`
+    const code = note.code.trim() === "" ? "" : `\n   > ${note.code.trim()}`
+    return `${index + 1}. ${place} —— ${note.note}${code}`
+  })
+  return `${t("review.intro")}\n\n${items.join("\n")}`
+}
+
+function putIntoComposer(): void {
+  if (notes.value.length === 0) return
+  ui.requestComposerInsert(props.sessionId, reviewMessage())
+  ui.clearReviewNotes(props.sessionId)
+}
+
 watch([cwd, () => connection.phase], () => {
   status.value = undefined
   pullRequest.value = undefined
@@ -263,9 +392,23 @@ watch(treeMode, (available) => {
 })
 // A run may commit, push or open the pull request; read again once it ends.
 watch(running, (now, before) => { if (before && !now) void refresh() })
-timer = setInterval(() => { void refresh() }, REFRESH_MS)
-onBeforeUnmount(() => {
+function startTimer(): void {
+  if (timer !== undefined) return
+  timer = setInterval(() => {
+    if (typeof document !== "undefined" && document.visibilityState !== "visible") return
+    void refresh()
+  }, REFRESH_MS)
+}
+function stopTimer(): void {
+  if (timer === undefined) return
   clearInterval(timer)
+  timer = undefined
+}
+onMounted(startTimer)
+onActivated(startTimer)
+onDeactivated(stopTimer)
+onBeforeUnmount(() => {
+  stopTimer()
   ++generation
   ++diffGeneration
 })
@@ -369,7 +512,7 @@ async function removeWorktree(): Promise<void> {
       <p v-if="workingTreeError" class="ui-banner" data-tone="danger" role="alert">{{ workingTreeError }}</p>
       <p v-if="!workingTree && loading && !workingTreeError" class="git-note" role="status">{{ t("common.loading") }}</p>
       <template v-else-if="workingTree">
-        <form v-if="treeCount > 0" class="git-commit" @submit.prevent="commit">
+        <form v-if="treeCount > 0" class="git-commit" @submit.prevent="submitCommit">
           <textarea
             v-model="commitMessage"
             class="ui-field git-commit-input"
@@ -378,12 +521,17 @@ async function removeWorktree(): Promise<void> {
             :placeholder="t('git.commitPlaceholder')"
             :aria-label="t('git.commitMessage')"
             :disabled="committing"
-            @keydown.meta.enter.prevent="commit"
-            @keydown.ctrl.enter.prevent="commit"
+            @keydown.meta.enter.prevent="submitCommit"
+            @keydown.ctrl.enter.prevent="submitCommit"
           />
-          <button type="submit" class="ui-button" data-variant="primary" data-size="sm" :disabled="busy || commitMessage.trim() === '' || workingTree.staged.length === 0">
-            <GitCommit aria-hidden="true" />{{ t("git.commit") }}<template v-if="workingTree.staged.length > 0"> ({{ workingTree.staged.length }})</template>
-          </button>
+          <div class="git-commit-actions">
+            <button type="submit" class="ui-button" data-variant="primary" data-size="sm" :disabled="busy || commitMessage.trim() === '' || workingTree.staged.length === 0">
+              <GitCommit aria-hidden="true" />{{ t("git.commit") }}<template v-if="workingTree.staged.length > 0"> ({{ workingTree.staged.length }})</template>
+            </button>
+            <button v-if="needsStageAll" type="button" class="ui-button" data-variant="secondary" data-size="sm" :disabled="busy || commitMessage.trim() === '' || connection.phase !== 'connected'" @click="stageAllAndCommit">
+              {{ t("git.stageAllAndCommit") }}
+            </button>
+          </div>
         </form>
         <p v-if="workingTree.truncated" class="git-note">{{ t("git.truncated") }}</p>
         <p v-if="treeCount === 0" class="git-note">{{ t("git.clean") }}</p>
@@ -405,7 +553,7 @@ async function removeWorktree(): Promise<void> {
                 </template>
               </button>
               <div class="git-file-actions">
-                <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-label="t('git.openInFiles')" v-tooltip="t('git.openInFiles')" @click="openInFiles(row.file.path)">
+                <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-label="t('git.openInFiles')" v-tooltip="t('git.openInFiles')" @click="openFileAt(row.file.path)">
                   <FileCode aria-hidden="true" />
                 </button>
                 <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :disabled="busy || connection.phase !== 'connected'" :aria-label="group.action === 'stage' ? t('git.stage') : t('git.unstage')" v-tooltip="group.action === 'stage' ? t('git.stage') : t('git.unstage')" @click="group.action === 'stage' ? stageFile(row.file) : unstageFile(row.file)">
@@ -422,7 +570,31 @@ async function removeWorktree(): Promise<void> {
                   <p class="git-diff-note">{{ t("git.binaryFile") }}</p>
                 </template>
                 <template v-else>
-                  <DiffLines v-if="(row.diff?.lines?.length ?? 0) > 0" :lines="row.diff?.lines ?? []" numbered />
+                  <DiffLines
+                    v-if="(row.diff?.lines?.length ?? 0) > 0"
+                    :lines="row.diff?.lines ?? []"
+                    numbered
+                    pickable
+                    jumpable
+                    :marked="marked(row.key, row.diff?.lines ?? [])"
+                    @pick="pick(row.key, row.file.path, row.diff?.lines ?? [], $event)"
+                    @jump="openFileAt(row.file.path, $event)"
+                  >
+                    <template #after="{ index: line }">
+                      <form v-if="drafting?.key === noteKey(row.key, line)" class="review-draft" @submit.prevent="saveNote">
+                        <textarea ref="draftField" v-model="draftText" class="ui-field" rows="2" :placeholder="t('review.placeholder')" :aria-label="t('review.placeholder')" @keydown.enter.exact.prevent="saveNote" @keydown.esc.stop.prevent="drafting = undefined" />
+                        <div class="review-draft-actions">
+                          <button type="button" class="ui-button" data-variant="ghost" data-size="sm" @click="drafting = undefined">{{ t("common.cancel") }}</button>
+                          <button type="submit" class="ui-button" data-variant="secondary" data-size="sm">{{ t("review.save") }}</button>
+                        </div>
+                      </form>
+                      <p v-else-if="noteAt(row.key, line)" class="review-note">
+                        <MessageSquare :size="12" aria-hidden="true" />
+                        <span>{{ noteAt(row.key, line)!.note }}</span>
+                        <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-label="t('review.remove')" v-tooltip="t('review.remove')" @click="ui.removeReviewNote(sessionId, noteKey(row.key, line))"><Trash2 aria-hidden="true" /></button>
+                      </p>
+                    </template>
+                  </DiffLines>
                   <p v-else class="git-diff-note">{{ t("git.noDiff") }}</p>
                 </template>
                 <p v-if="row.diff?.diff?.truncated" class="git-diff-note">{{ t("git.diffTruncated") }}</p>
@@ -474,6 +646,11 @@ async function removeWorktree(): Promise<void> {
     <section v-if="status?.managed" class="git-card">
       <button type="button" class="ui-button git-action" data-variant="danger" data-size="sm" :disabled="removing || running || connection.phase !== 'connected'" @click="removeWorktree">{{ t("git.removeWorktree") }}</button>
     </section>
+    <footer v-if="notes.length" class="review-bar">
+      <span>{{ t("review.count", { count: notes.length }, notes.length) }}</span>
+      <button type="button" class="ui-button" data-variant="ghost" data-size="sm" @click="ui.clearReviewNotes(sessionId)">{{ t("review.clear") }}</button>
+      <button type="button" class="ui-button" data-variant="primary" data-size="sm" @click="putIntoComposer">{{ t("review.insert") }}</button>
+    </footer>
     <ConfirmDialog ref="confirm" />
   </div>
 </template>
@@ -512,7 +689,7 @@ async function removeWorktree(): Promise<void> {
 .git-tree { gap: var(--space-3); }
 .git-commit { display: grid; min-width: 0; gap: var(--space-2); }
 .git-commit-input { width: 100%; min-height: 56px; resize: vertical; }
-.git-commit > .ui-button { justify-self: start; }
+.git-commit-actions { display: flex; flex-wrap: wrap; gap: var(--space-2); }
 .git-group { display: grid; min-width: 0; gap: var(--space-1); }
 .git-group + .git-group { padding-top: var(--space-2); border-top: 1px solid var(--border); }
 .git-group-header { display: flex; min-width: 0; align-items: center; gap: var(--space-2); }
@@ -531,4 +708,12 @@ async function removeWorktree(): Promise<void> {
 .git-file-actions { display: flex; flex: none; align-items: center; gap: 1px; padding-right: var(--space-1); }
 .git-diff { border-top: 1px solid var(--border); overflow-x: auto; }
 .git-diff-note { margin: 0; padding: var(--space-2) var(--space-3); color: var(--muted-foreground); font-size: var(--text-xs); overflow-wrap: anywhere; }
+.review-draft { display: grid; gap: var(--space-2); margin: var(--space-1) var(--space-3) var(--space-2); font-family: var(--font-sans); }
+.review-draft > .ui-field { width: 100%; resize: vertical; }
+.review-draft-actions { display: flex; justify-content: flex-end; gap: var(--space-1); }
+.review-note { display: flex; align-items: flex-start; gap: var(--space-2); margin: var(--space-1) var(--space-3) var(--space-2); padding: var(--space-1) var(--space-2); border-radius: var(--control-sm-radius); background: color-mix(in oklab, var(--warning) 12%, transparent); font: var(--text-sm)/var(--leading-relaxed) var(--font-sans); white-space: pre-wrap; }
+.review-note > svg { flex: none; margin-top: 4px; color: var(--warning); }
+.review-note > span { min-width: 0; flex: 1; overflow-wrap: anywhere; }
+.review-bar { position: sticky; bottom: 0; z-index: 2; display: flex; flex: none; align-items: center; gap: var(--space-2); margin: 0 calc(-1 * var(--space-3)) calc(-1 * var(--space-3)); padding: var(--space-2) var(--space-3); border-top: 1px solid var(--border); background: var(--background); font-size: var(--text-sm); }
+.review-bar > span { margin-right: auto; color: var(--muted-foreground); }
 </style>
