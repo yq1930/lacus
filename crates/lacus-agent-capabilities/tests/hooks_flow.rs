@@ -3444,7 +3444,7 @@ async fn bash_selects_a_registered_tool_with_risk_execute_process() {
 /// MCP tool still matches `mcp__<server>__<tool>`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn matchers_keep_selecting_tools_with_an_adopted_tool_part() {
-    let env = Env::with_tools(Extra::Served, &["read", "exec"]).await;
+    let env = Env::with_tools(Extra::Served, &["read", "exec", "lookup"]).await;
     let (bash, mcp) = (env.path("bash-ran"), env.path("mcp-ran"));
     env.sources.set(document(serde_json::json!({
         "PostToolUse": [
@@ -3465,7 +3465,7 @@ async fn matchers_keep_selecting_tools_with_an_adopted_tool_part() {
 /// alias.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_adopted_tool_part_alias_selects_at_pre_tool_use() {
-    let env = Env::with_tools(Extra::Served, &["read", "exec"]).await;
+    let env = Env::with_tools(Extra::Served, &["read", "exec", "lookup"]).await;
     let pre = env.path("pre-ran");
     env.sources.set(document(serde_json::json!({
         "PreToolUse": [{
@@ -3487,7 +3487,7 @@ async fn an_adopted_tool_part_alias_selects_at_pre_tool_use() {
 /// by its alias.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_adopted_tool_part_alias_selects_at_permission_request() {
-    let env = Env::with_tools(Extra::Served, &["read", "exec"]).await;
+    let env = Env::with_tools(Extra::Served, &["read", "exec", "lookup"]).await;
     let permission = env.path("permission-ran");
     env.sources.set(document(serde_json::json!({
         "PermissionRequest": [{
@@ -3520,7 +3520,7 @@ async fn an_adopted_tool_part_alias_selects_at_permission_request() {
 /// so a reconfiguration consumed while the queue drains does not change it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_tool_batch_keeps_the_alias_of_the_declaration_it_folded_under() {
-    let env = Env::with_tools(Extra::Served, &["read", "exec"]).await;
+    let env = Env::with_tools(Extra::Served, &["read", "exec", "lookup"]).await;
     let (holding, release, mcp) = (
         env.path("holding"),
         env.path("release"),

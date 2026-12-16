@@ -1169,7 +1169,7 @@ async fn background_completion_is_recorded_once_and_wakes_with_a_bounded_notice(
     let [InputBlock::Raw { text: notice, .. }] = input.blocks.as_slice() else {
         panic!("{input:?}");
     };
-    assert!(notice.contains("[Preview truncated at 16 KiB.]"));
+    assert!(notice.contains("tail-marker"));
     assert!(notice.len() < 16 * 1024 + 1024);
     assert!(text(&end.result).contains(&format!("Output saved to: {}", data.output_path)));
     let full = std::fs::read_to_string(&data.output_path).unwrap();

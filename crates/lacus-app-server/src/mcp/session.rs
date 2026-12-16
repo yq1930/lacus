@@ -12,8 +12,8 @@ use lacus_agent_capabilities::{
     },
 };
 use lacus_agent_runtime::{
-    AgentBuilder, Names, PublicService, SESSION_GROUP, SessionConfig, SessionLifecycle,
-    SessionLoader, StateCell,
+    AgentBuilder, CollaborationRole, Names, PublicService, SESSION_GROUP, SessionConfig,
+    SessionLifecycle, SessionLoader, StateCell,
 };
 use lacus_agent_types::{
     ToolCall, ToolContent, ToolDefinition, ToolMetadata, ToolResult, ToolSource,
@@ -455,6 +455,19 @@ impl ToolProvider for Sources {
     }
 }
 
+fn member_allows_mcp(tools: Option<&[String]>) -> bool {
+    tools.is_some_and(|tools| {
+        tools.iter().any(|tool| {
+            let tool = tool.trim();
+            tool == "*"
+                || tool.starts_with("mcp*")
+                || tool == "mcp"
+                || tool.starts_with("mcp:")
+                || tool.starts_with("mcp_")
+        })
+    })
+}
+
 fn mcp_warmup_timeout() -> Duration {
     const DEFAULT: Duration = Duration::from_millis(3_000);
     const MAX: Duration = Duration::from_millis(15_000);
@@ -501,8 +514,40 @@ impl DynPlugin for McpSessionPlugin {
     }
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
-            let directory = ctx.require_at(&self.directory)?;
             let config = ctx.require_at(&self.config)?;
+            if config.collaboration_role == CollaborationRole::Member
+                && !member_allows_mcp(config.tools.as_deref())
+            {
+                let loader = ctx.require_at(&self.loader)?;
+                let session = ctx.require_at(&self.lifecycle)?;
+                let owner = Arc::new(McpSession {
+                    connections: super::McpOwner::in_session(
+                        ctx.clone(),
+                        loader,
+                        self.session,
+                        (*session).clone(),
+                    ),
+                    entries: Mutex::default(),
+                    names: Mutex::default(),
+                    state: StateCell::new(McpSessionState::default()),
+                    ctx: ctx.clone(),
+                    session: self.session,
+                    refresh: watch::Sender::new(()),
+                    initial_settled: watch::Sender::new(true),
+                    stopped: ctx.cancellation_token(),
+                });
+                let cleanup = owner.clone();
+                ctx.effect(move || async move {
+                    cleanup.state.set(McpSessionState {
+                        closed: true,
+                        ..Default::default()
+                    });
+                    Ok(())
+                })?;
+                ctx.provide_at(self.mcp.clone(), owner)?;
+                return Ok(Effect::Done);
+            }
+            let directory = ctx.require_at(&self.directory)?;
             let loader = ctx.require_at(&self.loader)?;
             let session = ctx.require_at(&self.lifecycle)?;
             let tools = ctx.require_at(&self.tools)?;

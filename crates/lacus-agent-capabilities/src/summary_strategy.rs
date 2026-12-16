@@ -263,14 +263,36 @@ impl SummaryStrategy {
             }
             lines.push(line);
         }
+        let limit = input.model.context_window() - input.model.output_tokens();
+        let empty = input
+            .model
+            .count_tokens(&summary_request(&input, &system, None, ""));
+        let separator = input
+            .model
+            .count_tokens(&summary_request(&input, &system, None, "\n\n"))
+            - empty;
+        let line_cost = |line: &str| {
+            input
+                .model
+                .count_tokens(&summary_request(&input, &system, None, line))
+                - empty
+        };
+        let mut base =
+            input
+                .model
+                .count_tokens(&summary_request(&input, &system, summary.as_deref(), ""));
+        let mut chunk_cost = 0.;
         for line in lines {
-            let joined = if chunk.is_empty() {
-                line.clone()
-            } else {
-                format!("{chunk}\n\n{line}")
-            };
-            if fits(&input, &system, summary.as_deref(), &joined) {
-                chunk = joined;
+            let cost = line_cost(&line);
+            let joined_cost =
+                base + chunk_cost + cost + if chunk.is_empty() { 0. } else { separator };
+            if joined_cost <= limit {
+                if !chunk.is_empty() {
+                    chunk.push_str("\n\n");
+                    chunk_cost += separator;
+                }
+                chunk.push_str(&line);
+                chunk_cost += cost;
                 continue;
             }
             if !chunk.is_empty() {
@@ -279,13 +301,21 @@ impl SummaryStrategy {
                     self.fold(&input, summary.take(), piece, stats, cancel, &system)
                         .await?,
                 );
+                base = input.model.count_tokens(&summary_request(
+                    &input,
+                    &system,
+                    summary.as_deref(),
+                    "",
+                ));
             }
-            chunk = if fits(&input, &system, summary.as_deref(), &line) {
-                line
+            if base + cost <= limit {
+                chunk = line;
+                chunk_cost = cost;
             } else {
                 stats.truncated += 1;
-                truncate_to_fit(&input, &system, summary.as_deref(), &line)?
-            };
+                chunk = truncate_to_fit(&input, &system, summary.as_deref(), &line)?;
+                chunk_cost = line_cost(&chunk);
+            }
         }
         if !chunk.is_empty() {
             summary = Some(

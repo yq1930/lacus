@@ -312,7 +312,7 @@ fn definitions_match_the_ts_tool_contracts() {
     assert!(!FileTools::handles("exec"));
     assert_eq!(
         definitions[0].description,
-        "Read a file from the filesystem. Text comes back with line numbers; use offset and limit for large files. A PNG, JPEG, WebP or GIF image comes back as an image block with one line giving its path and pixel size. A PDF comes back as its extracted text, with a line marking each page; offset and limit count those lines. To read several files, pass them all in paths in one call instead of reading them one by one."
+        "Read a file from the filesystem. Text comes back with line numbers; use offset and limit for large files. Provide either path or paths (not both). A PNG, JPEG, WebP or GIF image comes back as an image block with one line giving its path and pixel size. A PDF comes back as its extracted text, with a line marking each page; offset and limit count those lines. To read several files, pass them all in paths in one call instead of reading them one by one."
     );
 }
 
@@ -593,9 +593,7 @@ async fn read_offloads_large_results_to_the_output_directory() {
     let full = fs::read_to_string(output).unwrap();
     assert_eq!(full.lines().count(), 400);
     assert!(full.starts_with(&format!("1\t{line}\n2\t")));
-    let (head, preview) = content
-        .split_once("\n\nPreview (first 2000 chars):\n")
-        .unwrap();
+    let (head, preview) = content.split_once("\n\nPreview:\n").unwrap();
     assert_eq!(
         head,
         format!(
@@ -603,7 +601,10 @@ async fn read_offloads_large_results_to_the_output_directory() {
             full.len()
         )
     );
-    assert_eq!(preview, &full[..2000]);
+    assert!(preview.contains("chars omitted; full output saved to"));
+    assert!(preview.starts_with("1\t"));
+    assert_eq!(preview.lines().last(), full.lines().last());
+    assert!(preview.len() < 4_000);
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

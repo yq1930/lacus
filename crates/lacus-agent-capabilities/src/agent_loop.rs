@@ -13,7 +13,7 @@ use lacus_agent_runtime::{
 use lacus_agent_types::*;
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, ErrorKind, Key, TypeKey};
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::panic::AssertUnwindSafe;
 use std::sync::{
     Arc, Mutex,
@@ -1178,6 +1178,176 @@ impl AgentLoop {
         Ok(())
     }
 }
+const LOOP_GUARD_WINDOW: usize = 12;
+const LOOP_GUARD_HINT_FAILURES: usize = 2;
+const LOOP_GUARD_STOP_FAILURES: usize = 4;
+const LOOP_GUARD_REPEATS: usize = 3;
+const LOOP_ERROR_HEAD_CHARS: usize = 160;
+
+/// The recent tool calls of one branch's running loop, used to append a
+/// correction hint to a tool result when the model repeats the same failing
+/// or unchanged call instead of changing approach.
+#[derive(Default)]
+pub(crate) struct LoopGuard {
+    recent: VecDeque<LoopRecord>,
+}
+
+struct LoopRecord {
+    tool: String,
+    args: String,
+    is_error: bool,
+    error_head: String,
+    output: String,
+}
+
+impl LoopGuard {
+    pub(crate) fn clear(&mut self) {
+        self.recent.clear();
+    }
+
+    pub(crate) fn apply_batch(&mut self, calls: &[ToolCall], results: &mut [ToolCallResult]) {
+        for (index, item) in results.iter_mut().enumerate() {
+            let Some(call) = calls.get(index) else {
+                continue;
+            };
+            let args = hash_text(&canonical_args(&call.input));
+            let is_error = item.result.is_error == Some(true);
+            let error_head = if is_error {
+                normalized_error_head(&result_text(&item.result.content))
+            } else {
+                String::new()
+            };
+            let output =
+                hash_text(&serde_json::to_string(&item.result.content).unwrap_or_default());
+            let failures = if is_error {
+                1 + self
+                    .recent
+                    .iter()
+                    .rev()
+                    .take_while(|record| {
+                        record.tool == call.name
+                            && record.args == args
+                            && record.is_error
+                            && record.error_head == error_head
+                    })
+                    .count()
+            } else {
+                0
+            };
+            let repeats = 1 + self
+                .recent
+                .iter()
+                .rev()
+                .take_while(|record| {
+                    record.tool == call.name && record.args == args && record.output == output
+                })
+                .count();
+            let note = if failures >= LOOP_GUARD_STOP_FAILURES {
+                Some(format!(
+                    "[LOOP_GUARD] The same tool call has failed {failures} times consecutively with no progress. Stop repeating it immediately; change your approach or explain the blocker to the user."
+                ))
+            } else if !is_error && repeats >= LOOP_GUARD_REPEATS {
+                Some(format!(
+                    "[LOOP_GUARD] The same tool call returned identical output {repeats} times. Stop repeating it immediately; change your approach or explain the blocker to the user."
+                ))
+            } else if failures >= LOOP_GUARD_HINT_FAILURES {
+                Some(format!(
+                    "[Hint] The same tool call has failed {failures} times with the same error. Check the arguments or try a different approach instead of repeating it."
+                ))
+            } else {
+                None
+            };
+            if let Some(note) = note {
+                append_hint(&mut item.result, &note);
+            }
+            self.recent.push_back(LoopRecord {
+                tool: call.name.clone(),
+                args,
+                is_error,
+                error_head,
+                output,
+            });
+            if self.recent.len() > LOOP_GUARD_WINDOW {
+                self.recent.pop_front();
+            }
+        }
+    }
+}
+
+fn canonical_args(input: &JsonObject) -> String {
+    canonical_value(&serde_json::Value::Object(input.clone()))
+}
+
+fn canonical_value(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            let mut output = String::from("{");
+            for (index, key) in keys.into_iter().enumerate() {
+                if index > 0 {
+                    output.push(',');
+                }
+                output.push_str(&serde_json::to_string(key).unwrap_or_default());
+                output.push(':');
+                output.push_str(&canonical_value(&map[key]));
+            }
+            output.push('}');
+            output
+        }
+        serde_json::Value::Array(items) => {
+            let items: Vec<String> = items.iter().map(canonical_value).collect();
+            format!("[{}]", items.join(","))
+        }
+        other => serde_json::to_string(other).unwrap_or_default(),
+    }
+}
+
+fn hash_text(text: &str) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(text.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn result_text(content: &ToolContent) -> String {
+    match content {
+        ToolContent::Text(text) => text.clone(),
+        ToolContent::Blocks(blocks) => blocks
+            .iter()
+            .filter_map(|block| match block {
+                ContentBlock::Text { text } => Some(text.as_str()),
+                ContentBlock::Image { .. } => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+    }
+}
+
+fn normalized_error_head(text: &str) -> String {
+    text.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(LOOP_ERROR_HEAD_CHARS)
+        .collect()
+}
+
+fn append_hint(result: &mut ToolResult, note: &str) {
+    match &mut result.content {
+        ToolContent::Text(text) => {
+            if !text.is_empty() {
+                text.push_str("\n\n");
+            }
+            text.push_str(note);
+        }
+        ToolContent::Blocks(blocks) => blocks.push(ContentBlock::Text {
+            text: note.to_owned(),
+        }),
+    }
+}
+
 impl LoopState for AgentLoop {
     fn state(&self) -> LoopSnapshot {
         self.observable.get()

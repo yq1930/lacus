@@ -1,15 +1,16 @@
 //! `read` (TS `read.ts`), and its image results.
 
-use super::super::file_reads::{FileReads, TextEncoding, TextFileBinding};
+use super::super::file_reads::{FileReads, ReadWindow, TextEncoding, TextFileBinding};
 use super::codec::{self, CodecError};
 use super::office::{self, OFFICE_MAX_BYTES, Office, ZIP_MAGIC};
 use super::{
     Cancelled, FileTools, NotRegular, blocking, cancelled, failed, field, hex, invalid_input,
-    js_len, not_regular, object, open_regular, resolve_path, succeeded,
+    js_len, not_regular, object, open_regular, resolve_path, succeeded, write_output,
 };
 use crate::host::HostError;
 use crate::images::{self, ImageKind, ImageRefusal, ImageSize, ScaledImage, Sniffed};
 use base64::{Engine, engine::general_purpose::STANDARD};
+use futures_util::StreamExt;
 use lacus_agent_types::{
     ContentBlock, ImageSource, ImageSourceType, JsonObject, ToolContent, ToolResult,
 };
@@ -30,8 +31,11 @@ const READ_PATHS_MAX: usize = 20;
 const READ_RESULT_MAX_CHARS: usize = 256 * 1024;
 /// Maximum UTF-16 units kept inline before the result is written to a file.
 const READ_INLINE_MAX_CHARS: usize = 30_000;
-/// UTF-16 units of preview returned after the result is written to a file.
-const READ_OFFLOAD_PREVIEW_CHARS: usize = 2_000;
+/// Maximum UTF-16 units of a multi-file read kept inline.
+const READ_BATCH_INLINE_MAX_CHARS: usize = 40_000;
+/// UTF-16 units of the head and tail returned after a result is written to a file.
+const READ_OFFLOAD_HEAD_CHARS: usize = 1_500;
+const READ_OFFLOAD_TAIL_CHARS: usize = 1_500;
 /// Bytes inspected for binary detection.
 const DETECT_BYTES: usize = 4096;
 const CHUNK_BYTES: usize = 64 * 1024;
@@ -54,7 +58,7 @@ pub(super) const BINARY_EXTENSIONS: &[&str] = &[
 pub(super) fn definition() -> Value {
     json!({
         "name": "read",
-        "description": "Read a file from the filesystem. Text comes back with line numbers; use offset and limit for large files. A PNG, JPEG, WebP or GIF image comes back as an image block with one line giving its path and pixel size. A PDF comes back as its extracted text, with a line marking each page; offset and limit count those lines. To read several files, pass them all in paths in one call instead of reading them one by one.",
+        "description": "Read a file from the filesystem. Text comes back with line numbers; use offset and limit for large files. Provide either path or paths (not both). A PNG, JPEG, WebP or GIF image comes back as an image block with one line giving its path and pixel size. A PDF comes back as its extracted text, with a line marking each page; offset and limit count those lines. To read several files, pass them all in paths in one call instead of reading them one by one.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -68,8 +72,8 @@ pub(super) fn definition() -> Value {
                 "offset": { "type": "number", "description": "Starting line number (1-indexed). Default: 1." },
                 "limit": { "type": "number", "description": "Maximum number of lines to return. Default: 2000." },
                 "encoding": { "type": "string" },
+                "force": { "type": "boolean", "description": "Set true to return full content even if this exact unchanged range is already in context." },
             },
-            "required": ["path"],
         },
         "source": "builtin",
         "risk": "read_filesystem",
@@ -81,6 +85,7 @@ struct Input {
     offset: u64,
     limit: u64,
     encoding: Option<String>,
+    force: bool,
     /// Whether the caller gave `offset` or `limit`, which images ignore.
     window_given: bool,
 }
@@ -114,11 +119,17 @@ fn parse(input: &JsonObject) -> Result<Input, ToolResult> {
             ));
         }
     };
+    let force = match field(input, "force") {
+        None => false,
+        Some(Value::Bool(force)) => *force,
+        Some(_) => return Err(invalid_input("read force must be a boolean.")),
+    };
     Ok(Input {
         path: path.clone(),
         offset,
         limit,
         encoding,
+        force,
         window_given: field(input, "offset").is_some() || field(input, "limit").is_some(),
     })
 }
@@ -166,7 +177,13 @@ pub(super) async fn run(
 ) -> Result<ToolResult, HostError> {
     let Some(paths) = field(input, "paths") else {
         return match parse(input) {
-            Ok(input) => run_one(tools, call_id, input, reads, cancel).await,
+            Ok(input) => {
+                let (result, pending) = run_one(tools, call_id, input, reads, cancel).await?;
+                if let Some((path, revision, window)) = pending {
+                    reads.record_window(&path, &revision, window);
+                }
+                Ok(result)
+            }
             Err(result) => Ok(result),
         };
     };
@@ -174,13 +191,28 @@ pub(super) async fn run(
         Ok(inputs) => inputs,
         Err(result) => return Ok(result),
     };
+    let settled =
+        futures_util::stream::iter(inputs.into_iter().enumerate().map(|(index, input)| {
+            let part = format!("{call_id}-{}", index + 1);
+            let cancel = cancel.clone();
+            async move {
+                let path = input.path.clone();
+                let (result, pending) = run_one(tools, &part, input, reads, cancel).await?;
+                Ok((path, result, pending))
+            }
+        }))
+        .buffered(8)
+        .collect::<Vec<_>>()
+        .await;
     let mut blocks = Vec::new();
     let mut files = Vec::new();
+    let mut pending_windows: Vec<(PathBuf, [u8; 32], ReadWindow)> = Vec::new();
     let mut failed = 0;
-    for (index, input) in inputs.into_iter().enumerate() {
-        let path = input.path.clone();
-        let part = format!("{call_id}-{}", index + 1);
-        let result = run_one(tools, &part, input, reads, cancel.clone()).await?;
+    for result in settled {
+        let (path, result, pending) = result?;
+        if let Some(window) = pending {
+            pending_windows.push(window);
+        }
         let error = result.is_error == Some(true);
         failed += usize::from(error);
         let mut file = result.structured_content.unwrap_or_default();
@@ -198,29 +230,113 @@ pub(super) async fn run(
             }
         }
     }
-    let content = if blocks
+    let all_text = blocks
         .iter()
-        .all(|block| matches!(block, ContentBlock::Text { .. }))
-    {
-        ToolContent::Text(
+        .all(|block| matches!(block, ContentBlock::Text { .. }));
+    let text = all_text.then(|| {
+        blocks
+            .iter()
+            .filter_map(|block| match block {
+                ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    });
+    let total_chars = text.as_ref().map_or_else(
+        || {
             blocks
-                .into_iter()
-                .filter_map(|block| match block {
-                    ContentBlock::Text { text } => Some(text),
-                    _ => None,
+                .iter()
+                .map(|block| match block {
+                    ContentBlock::Text { text } => js_len(text),
+                    ContentBlock::Image { .. } => 0,
                 })
-                .collect::<Vec<_>>()
-                .join("\n\n"),
-        )
+                .sum()
+        },
+        |text| js_len(text),
+    );
+    let all_failed = failed == files.len();
+    let mut output_path = None;
+    let content = if total_chars > READ_BATCH_INLINE_MAX_CHARS {
+        let full = text.unwrap_or_else(|| blocks_text(&blocks));
+        let path = write_offload(tools, call_id, &full).await?;
+        let path = path.to_string_lossy().into_owned();
+        let summary = batch_offload_summary(&files, &full, total_chars, &path);
+        output_path = Some(path);
+        ToolContent::Text(summary)
+    } else if let Some(text) = text {
+        ToolContent::Text(text)
     } else {
         ToolContent::Blocks(blocks)
     };
+    if total_chars <= READ_BATCH_INLINE_MAX_CHARS {
+        for (path, revision, window) in pending_windows {
+            reads.record_window(&path, &revision, window);
+        }
+    }
+    let mut structured = object(json!({ "files": files }));
+    if let Some(path) = output_path {
+        structured.insert("offloaded".into(), Value::Bool(true));
+        structured.insert("outputPath".into(), Value::String(path));
+    }
     Ok(ToolResult {
         content,
-        structured_content: Some(object(json!({ "files": files }))),
-        is_error: (failed == files.len()).then_some(true),
+        structured_content: Some(structured),
+        is_error: all_failed.then_some(true),
         ..ToolResult::text(String::new())
     })
+}
+
+fn blocks_text(blocks: &[ContentBlock]) -> String {
+    blocks
+        .iter()
+        .map(|block| match block {
+            ContentBlock::Text { text } => text.clone(),
+            ContentBlock::Image { .. } => "[image]".to_owned(),
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+fn batch_offload_summary(
+    files: &[Value],
+    full: &str,
+    total_chars: usize,
+    output_path: &str,
+) -> String {
+    let mut summary = format!(
+        "Read output too large ({} bytes, {total_chars} chars across {} files). Full output: {output_path}\n\nFiles:",
+        full.len(),
+        files.len()
+    );
+    for file in files {
+        let path = file.get("path").and_then(Value::as_str).unwrap_or_default();
+        let mut details = Vec::new();
+        if let Some(lines) = file.get("lines").and_then(Value::as_u64) {
+            details.push(format!("{lines} lines"));
+        }
+        if let Some(size) = file.get("size").and_then(Value::as_u64) {
+            details.push(format!("{size} bytes"));
+        }
+        if file.get("isError") == Some(&Value::Bool(true)) {
+            details.push("error".into());
+        }
+        if details.is_empty() {
+            summary.push_str(&format!("\n- {path}"));
+        } else {
+            summary.push_str(&format!("\n- {path}: {}", details.join(", ")));
+        }
+    }
+    summary
+}
+
+async fn write_offload(tools: &FileTools, call_id: &str, text: &str) -> Result<PathBuf, HostError> {
+    let dir = tools.output_dir.clone();
+    let call_id = call_id.to_owned();
+    let text = text.to_owned();
+    blocking(move || write_output(&dir, "read", &call_id, &text))
+        .await?
+        .map_err(|error| HostError::failed(format!("Failed to write read output: {error}")))
 }
 
 async fn run_one(
@@ -229,8 +345,10 @@ async fn run_one(
     input: Input,
     reads: &FileReads,
     cancel: CancellationToken,
-) -> Result<ToolResult, HostError> {
+) -> Result<(ToolResult, Option<(PathBuf, [u8; 32], ReadWindow)>), HostError> {
     let established = reads.established();
+    let requested_path = input.path.clone();
+    let (offset, limit, force) = (input.offset, input.limit, input.force);
     let (cwd, home) = (tools.cwd.clone(), tools.home.clone());
     let outcome = blocking(move || {
         let path = match resolve_path(&cwd, &home, &input.path) {
@@ -242,11 +360,69 @@ async fn run_one(
     .await?
     .map_err(|Cancelled| cancelled())?;
     let (result, binding) = outcome;
-    let result = offload(tools, call_id, result).await?;
-    if let Some((path, binding)) = binding {
-        reads.set(path, binding, established);
+    let Some((path, binding, shown_lines)) = binding else {
+        return Ok((offload(tools, call_id, result).await?, None));
+    };
+    let revision = binding.raw_revision;
+    let encoding = binding.encoding.clone();
+    if !force && result.is_error != Some(true) {
+        let lines = result
+            .structured_content
+            .as_ref()
+            .and_then(|structured| structured.get("lines"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        if reads
+            .covered(
+                &path,
+                &binding.raw_revision,
+                &binding.encoding,
+                offset,
+                limit,
+            )
+            .await?
+        {
+            let stub = if lines == 0 {
+                format!(
+                    "[Unchanged since previous read in this context: {requested_path} (empty file, 0 lines total). Pass force: true to re-read full content.]"
+                )
+            } else {
+                let end = offset.saturating_add(limit - 1).min(lines);
+                format!(
+                    "[Unchanged since previous read in this context: {requested_path} (lines {offset}-{end}, {lines} lines total). Pass force: true to re-read full content.]"
+                )
+            };
+            reads.set(path, binding, established);
+            return Ok((
+                ToolResult {
+                    content: ToolContent::Text(stub),
+                    ..result
+                },
+                None,
+            ));
+        }
     }
-    Ok(result)
+    let result = offload(tools, call_id, result).await?;
+    let offloaded = result
+        .structured_content
+        .as_ref()
+        .and_then(|structured| structured.get("offloaded"))
+        .and_then(Value::as_bool)
+        == Some(true);
+    let pending = (result.is_error != Some(true) && !offloaded && shown_lines > 0).then(|| {
+        (
+            path.clone(),
+            revision,
+            ReadWindow {
+                offset,
+                limit: shown_lines,
+                encoding,
+                established,
+            },
+        )
+    });
+    reads.set(path, binding, established);
+    Ok((result, pending))
 }
 
 /// TS `offloadReadResultIfNeeded`: a successful text result longer than
@@ -264,40 +440,85 @@ async fn offload(
     if result.is_error == Some(true) || js_len(content) <= READ_INLINE_MAX_CHARS {
         return Ok(result);
     }
-    let dir = tools.output_dir.clone();
-    let path = dir.join(format!(
-        "read-{}-{}.txt",
-        file_safe(call_id),
-        uuid::Uuid::new_v4()
-    ));
-    let (text, target) = (content.clone(), path.clone());
-    blocking(move || {
-        let mut directory = std::fs::DirBuilder::new();
-        directory.recursive(true);
-        #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut directory, 0o700);
-        directory.create(&dir)?;
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        std::io::Write::write_all(&mut options.open(&target)?, text.as_bytes())
-    })
-    .await?
-    .map_err(|error| HostError::failed(format!("Failed to write read output: {error}")))?;
+    let path = write_offload(tools, call_id, content).await?;
     let output_path = path.to_string_lossy().into_owned();
-    let preview = js_prefix(content, READ_OFFLOAD_PREVIEW_CHARS);
+    let preview = offload_preview(content, &output_path);
     let mut structured = result.structured_content.clone().unwrap_or_default();
     structured.insert("offloaded".into(), Value::Bool(true));
     structured.insert("outputPath".into(), Value::String(output_path.clone()));
     Ok(ToolResult {
         content: ToolContent::Text(format!(
-            "Read output too large ({} bytes). Full output: {output_path}\n\nPreview (first {READ_OFFLOAD_PREVIEW_CHARS} chars):\n{preview}",
+            "Read output too large ({} bytes). Full output: {output_path}\n\nPreview:\n{preview}",
             content.len()
         )),
         structured_content: Some(structured),
         ..result
     })
+}
+
+fn offload_preview(content: &str, output_path: &str) -> String {
+    let head = head_lines_chars(content, READ_OFFLOAD_HEAD_CHARS).trim_end_matches('\n');
+    let tail = tail_lines_chars(content, READ_OFFLOAD_TAIL_CHARS);
+    let tail = tail.strip_prefix('\n').unwrap_or(tail);
+    let omitted = js_len(content).saturating_sub(js_len(head) + js_len(tail));
+    let mut preview = String::new();
+    if !head.is_empty() {
+        preview.push_str(head);
+        preview.push('\n');
+    }
+    preview.push_str(&format!(
+        "... ({omitted} chars omitted; full output saved to {output_path}) ..."
+    ));
+    if !tail.is_empty() {
+        preview.push('\n');
+        preview.push_str(tail);
+    }
+    preview
+}
+
+/// The head of `text` within `max` UTF-16 units, keeping whole lines when one
+/// fits; a single oversized line is cut on a character boundary.
+fn head_lines_chars(text: &str, max: usize) -> &str {
+    if js_len(text) <= max {
+        return text;
+    }
+    let mut units = 0;
+    let mut end = 0;
+    let mut newline = None;
+    for (index, ch) in text.char_indices() {
+        let width = ch.len_utf16();
+        if units + width > max {
+            break;
+        }
+        units += width;
+        end = index + ch.len_utf8();
+        if ch == '\n' {
+            newline = Some(end);
+        }
+    }
+    newline.map_or(&text[..end], |newline| &text[..newline])
+}
+
+/// The tail of `text` within `max` UTF-16 units, keeping whole lines when one
+/// fits; a single oversized line is cut on a character boundary.
+fn tail_lines_chars(text: &str, max: usize) -> &str {
+    if js_len(text) <= max {
+        return text;
+    }
+    let mut units = 0;
+    let mut start = text.len();
+    for (index, ch) in text.char_indices().rev() {
+        let width = ch.len_utf16();
+        if units + width > max {
+            break;
+        }
+        units += width;
+        start = index;
+    }
+    match text[start..].find('\n') {
+        Some(index) => &text[start + index + 1..],
+        None => &text[start..],
+    }
 }
 
 /// The longest prefix of at most `units` UTF-16 units (JS `slice(0, n)`
@@ -313,20 +534,7 @@ fn js_prefix(text: &str, units: usize) -> &str {
     text
 }
 
-fn file_safe(id: &str) -> String {
-    id.chars()
-        .map(|ch| {
-            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
-                ch
-            } else {
-                '_'
-            }
-        })
-        .take(64)
-        .collect()
-}
-
-type Outcome = (ToolResult, Option<(PathBuf, TextFileBinding)>);
+type Outcome = (ToolResult, Option<(PathBuf, TextFileBinding, u64)>);
 
 fn read_text(
     input: &Input,
@@ -438,14 +646,19 @@ fn read_text(
         "eol": codec::eol_str(binding.eol),
     });
     if !text.has_content {
-        return Ok((succeeded("", structured), Some((path, binding))));
+        structured["lines"] = json!(0);
+        return Ok((succeeded("", structured), Some((path, binding, 0))));
     }
     if input.offset > text.total_lines {
         return done(offset_out_of_range(input.offset));
     }
     structured["kind"] = json!("text");
-    let content = render_window(&text.window, input, text.total_lines);
-    Ok((succeeded(content, structured), Some((path, binding))))
+    structured["lines"] = json!(text.total_lines);
+    let (content, shown_lines) = render_window(&text.window, input, text.total_lines);
+    Ok((
+        succeeded(content, structured),
+        Some((path, binding, shown_lines)),
+    ))
 }
 
 struct StreamedText {
@@ -603,8 +816,9 @@ fn invalid_bytes(encoding: &TextEncoding) -> CodecError {
     }
 }
 
-/// Numbered lines of the requested window, cut to the safe budget.
-fn render_window(window: &[String], input: &Input, total_lines: u64) -> String {
+/// Numbered lines of the requested window, cut to the safe budget, and how
+/// many lines were actually shown to the model.
+fn render_window(window: &[String], input: &Input, total_lines: u64) -> (String, u64) {
     let start = input.offset;
     let end = start.saturating_add(input.limit - 1).min(total_lines);
     let records: Vec<String> = window
@@ -618,9 +832,12 @@ fn render_window(window: &[String], input: &Input, total_lines: u64) -> String {
         budget += js_len(record) + usize::from(index > 0);
         if budget > READ_RESULT_MAX_CHARS {
             if index == 0 {
-                return format!(
-                    "Line {start} exceeds the safe read budget and is truncated. The rest of this line is not included; a line-based offset cannot retrieve it. Use exec to inspect it in smaller chunks.\n\n{}",
-                    js_prefix(record, READ_RESULT_MAX_CHARS)
+                return (
+                    format!(
+                        "Line {start} exceeds the safe read budget and is truncated. The rest of this line is not included; a line-based offset cannot retrieve it. Use exec to inspect it in smaller chunks.\n\n{}",
+                        js_prefix(record, READ_RESULT_MAX_CHARS)
+                    ),
+                    0,
                 );
             }
             shown = index;
@@ -628,6 +845,11 @@ fn render_window(window: &[String], input: &Input, total_lines: u64) -> String {
         }
     }
     let truncated = (shown as u64) < end - start + 1;
+    let shown_lines = if truncated {
+        shown as u64
+    } else {
+        end - start + 1
+    };
     let mut content = records[..shown].join("\n");
     if end < total_lines || truncated {
         let actual_end = if truncated {
@@ -641,7 +863,7 @@ fn render_window(window: &[String], input: &Input, total_lines: u64) -> String {
             actual_end + 1
         ));
     }
-    content
+    (content, shown_lines)
 }
 
 const PDF_MAGIC: &[u8] = b"%PDF-";
@@ -712,9 +934,10 @@ fn read_pdf(
         .skip(input.offset as usize - 1)
         .take(input.limit as usize)
         .collect();
+    let (content, _) = render_window(&window, input, total);
     Ok(succeeded(
-        render_window(&window, input, total),
-        json!({ "kind": "pdf", "path": display, "size": size, "pages": count }),
+        content,
+        json!({ "kind": "pdf", "path": display, "size": size, "pages": count, "lines": total }),
     ))
 }
 
@@ -854,9 +1077,10 @@ fn read_office(
         .skip(input.offset as usize - 1)
         .take(input.limit as usize)
         .collect();
+    let (content, _) = render_window(&window, input, total);
     Ok(succeeded(
-        render_window(&window, input, total),
-        json!({ "kind": office.kind(), "path": display, "size": size, office.unit(): text.units }),
+        content,
+        json!({ "kind": office.kind(), "path": display, "size": size, office.unit(): text.units, "lines": total }),
     ))
 }
 

@@ -4,24 +4,32 @@
 //! traversal (`--hidden`, ignore files, the default exclusions), the same
 //! per-file and preview limits, and the same output.
 
-use super::{FileTools, blocking, cancelled, failed, field, js_len, lexical, succeeded};
+use super::{
+    FileTools, blocking, cancelled, failed, field, js_len, lexical, succeeded, write_output,
+};
 use crate::host::HostError;
 use grep_matcher::Matcher;
 use grep_regex::{RegexMatcher, RegexMatcherBuilder};
 use grep_searcher::{BinaryDetection, Searcher, SearcherBuilder, Sink, SinkContext, SinkMatch};
-use ignore::{WalkBuilder, overrides::OverrideBuilder};
+use ignore::{WalkBuilder, WalkState, overrides::OverrideBuilder};
 use lacus_agent_types::{JsonObject, ToolResult};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
     path::{Path, PathBuf},
-    sync::LazyLock,
+    sync::{
+        LazyLock, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 use tokio_util::sync::CancellationToken;
 
 const SEARCH_RESULT_BYTE_LIMIT: usize = 2 * 1024 * 1024;
+const GREP_INLINE_MAX_CHARS: usize = 30_000;
+const GREP_OFFLOAD_PREVIEW_MAX_BYTES: usize = 6 * 1024;
+const GREP_PREVIEW_HEAD_BYTES: usize = 2 * 1024;
 const SEARCH_MAX_FILE_SIZE_BYTES: u64 = 10 * 1024 * 1024;
 const SEARCH_MAX_RESULTS: u64 = 100;
 const GREP_MAX_MATCHES_PER_FILE: usize = 5;
@@ -29,7 +37,7 @@ const GREP_MAX_CONTEXT_LINES: u64 = 10;
 const GLOB_QUERY_MAX_LENGTH: usize = 256;
 const GLOB_DEADLINE: Duration = Duration::from_millis(5_000);
 const GREP_HARD_DEADLINE_MS: u64 = 30_000;
-const GREP_DEFAULT_TIMEOUT_MS: u64 = 3_000;
+const GREP_DEFAULT_TIMEOUT_MS: u64 = 8_000;
 const GREP_MAX_LINE_LENGTH: usize = 500;
 const GREP_MAX_REGEX_LENGTH: usize = 512;
 const GREP_MAX_NESTING_DEPTH: usize = 32;
@@ -107,7 +115,7 @@ pub(super) fn grep_definition() -> Value {
                 "-C": context("Alias for context."),
                 "lineNumbers": {
                     "type": "boolean",
-                    "description": "When true, include line numbers in content output.",
+                    "description": "When true, include line numbers in content output. Defaults to true.",
                 },
                 "-n": { "type": "boolean", "description": "Alias for lineNumbers." },
                 "limit": {
@@ -128,7 +136,7 @@ pub(super) fn grep_definition() -> Value {
                     "type": "number",
                     "minimum": 1,
                     "maximum": 30000,
-                    "description": "Optional regex search timeout in milliseconds. Defaults to 3000.",
+                    "description": "Optional regex search timeout in milliseconds. Defaults to 8000.",
                 },
             },
             "required": ["pattern"],
@@ -277,11 +285,11 @@ fn excluded_file(path: &Path) -> bool {
 
 /// A ripgrep-like walk: hidden files included, ignore files honored,
 /// `first` as the leading override glob, then the default exclusions.
-fn walk(
+fn walk_builder(
     root: &Path,
     first: Option<(&str, bool)>,
     max_filesize: Option<u64>,
-) -> Result<ignore::Walk, SearchError> {
+) -> Result<WalkBuilder, SearchError> {
     let backend = |error: ignore::Error| SearchError::Search("search_backend", error.to_string());
     let mut overrides = OverrideBuilder::new(root);
     if let Some((glob, case_insensitive)) = first {
@@ -298,11 +306,21 @@ fn walk(
         overrides.add(&format!("!{dir}/**")).map_err(backend)?;
     }
     overrides.add("!*.min.js").map_err(backend)?;
-    Ok(WalkBuilder::new(root)
+    let mut builder = WalkBuilder::new(root);
+    builder
         .hidden(false)
         .overrides(overrides.build().map_err(backend)?)
         .add_custom_ignore_filename(".rgignore")
-        .max_filesize(max_filesize)
+        .max_filesize(max_filesize);
+    Ok(builder)
+}
+
+fn walk(
+    root: &Path,
+    first: Option<(&str, bool)>,
+    max_filesize: Option<u64>,
+) -> Result<ignore::Walk, SearchError> {
+    Ok(walk_builder(root, first, max_filesize)?
         .sort_by_file_name(|left, right| left.cmp(right))
         .build())
 }
@@ -523,11 +541,18 @@ fn has_literal_anchor(chars: &[char]) -> bool {
 
 pub(super) async fn grep(
     tools: &FileTools,
+    call_id: &str,
     input: &JsonObject,
     cancel: CancellationToken,
 ) -> Result<ToolResult, HostError> {
-    let (cwd, home, input) = (tools.cwd.clone(), tools.home.clone(), input.clone());
-    run(move || run_grep(&cwd, &home, &input, cancel)).await
+    let (cwd, home, input, output_dir, call_id) = (
+        tools.cwd.clone(),
+        tools.home.clone(),
+        input.clone(),
+        tools.output_dir.clone(),
+        call_id.to_owned(),
+    );
+    run(move || run_grep(&cwd, &home, &input, &output_dir, &call_id, cancel)).await
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -603,7 +628,10 @@ fn normalize_grep_input(input: &JsonObject) -> Result<GrepRequest, SearchError> 
         Some(Value::Bool(flag)) => Ok(*flag),
         Some(_) => Err(input_error(format!("{name} must be a boolean"))),
     };
-    let line_numbers = flag(first(&["lineNumbers", "-n"]), "lineNumbers")?;
+    let line_numbers = match first(&["lineNumbers", "-n"]) {
+        None => true,
+        Some(value) => flag(Some(value), "lineNumbers")?,
+    };
     let multiline = flag(field(input, "multiline"), "multiline")?;
     let literal = flag(field(input, "literal"), "literal")?;
     let limit = preview_limit(field(input, "limit"))?;
@@ -834,6 +862,8 @@ fn run_grep(
     cwd: &Path,
     home: &Path,
     input: &JsonObject,
+    output_dir: &Path,
+    call_id: &str,
     cancel: CancellationToken,
 ) -> Result<ToolResult, SearchError> {
     let request = normalize_grep_input(input)?;
@@ -900,23 +930,132 @@ fn run_grep(
         }
         Scope::Directory(path) => {
             let include = request.include.as_deref().map(|include| (include, false));
-            for entry in walk(path, include, Some(SEARCH_MAX_FILE_SIZE_BYTES))? {
-                active.check()?;
-                let Ok(entry) = entry else { continue };
-                if !is_file(&entry) {
-                    continue;
+            let threads = std::thread::available_parallelism()
+                .map(|count| count.get().min(8))
+                .unwrap_or(4);
+            let mut builder = walk_builder(path, include, Some(SEARCH_MAX_FILE_SIZE_BYTES))?;
+            builder.threads(threads);
+            let outcomes = Mutex::new(Vec::<FileOutcome>::new());
+            let failure = Mutex::new(None);
+            let stopped = AtomicBool::new(false);
+            let collected_bytes = AtomicUsize::new(0);
+            let budget_truncated = AtomicBool::new(false);
+            builder.build_parallel().run(|| {
+                let mut worker = FileSearch {
+                    request: &request,
+                    matcher: &matcher,
+                    active: &active,
+                    searcher: SearcherBuilder::new()
+                        .line_number(true)
+                        .before_context(request.before)
+                        .after_context(request.after)
+                        .binary_detection(BinaryDetection::quit(b'\x00'))
+                        .build(),
+                };
+                let outcomes = &outcomes;
+                let failure = &failure;
+                let stopped = &stopped;
+                let collected_bytes = &collected_bytes;
+                let budget_truncated = &budget_truncated;
+                let active = &active;
+                let root = &root;
+                let request = &request;
+                Box::new(move |entry| {
+                    if stopped.load(Ordering::Relaxed) {
+                        return WalkState::Quit;
+                    }
+                    if let Err(error) = active.check() {
+                        record_failure(failure, stopped, error);
+                        return WalkState::Quit;
+                    }
+                    let Ok(entry) = entry else {
+                        return WalkState::Continue;
+                    };
+                    if !is_file(&entry) {
+                        return WalkState::Continue;
+                    }
+                    let file = relative(root, entry.path());
+                    let mut local = Results::new(request.mode, request.limit);
+                    let outcome = worker.file(entry.path(), file.clone(), &mut local);
+                    match outcome {
+                        Ok(()) => {
+                            let outcome = FileOutcome {
+                                file,
+                                matches: local.matches,
+                                files: local.files,
+                                skipped: local.skipped,
+                                truncated: local.truncated,
+                            };
+                            if outcome.matches.is_empty()
+                                && outcome.files.is_empty()
+                                && outcome.skipped.is_empty()
+                                && !outcome.truncated
+                            {
+                                return WalkState::Continue;
+                            }
+                            let bytes = outcome.bytes();
+                            let collected = collected_bytes.fetch_add(bytes, Ordering::Relaxed);
+                            if collected.saturating_add(bytes) > SEARCH_RESULT_BYTE_LIMIT * 2 {
+                                budget_truncated.store(true, Ordering::Relaxed);
+                                stopped.store(true, Ordering::Relaxed);
+                                return WalkState::Quit;
+                            }
+                            outcomes.lock().unwrap().push(outcome);
+                            WalkState::Continue
+                        }
+                        Err(error) => {
+                            record_failure(failure, stopped, error);
+                            WalkState::Quit
+                        }
+                    }
+                })
+            });
+            if let Some(error) = failure.into_inner().unwrap() {
+                return Err(error);
+            }
+            let mut outcomes = outcomes.into_inner().unwrap();
+            outcomes.sort_by(|left, right| left.file.cmp(&right.file));
+            for mut outcome in outcomes {
+                outcome
+                    .matches
+                    .sort_by_key(|record| (record.line, record.column));
+                for record in outcome.matches {
+                    if results.add_match(record)? {
+                        break;
+                    }
                 }
-                search.file(entry.path(), relative(&root, entry.path()), &mut results)?;
                 if results.frozen {
                     break;
                 }
+                for record in outcome.files {
+                    if results.add_file(record)? {
+                        break;
+                    }
+                }
+                if results.frozen {
+                    break;
+                }
+                for record in outcome.skipped {
+                    if results.add_skipped(record.file, record.reason)? {
+                        break;
+                    }
+                }
+                if outcome.truncated {
+                    results.truncated = true;
+                }
+                if results.frozen {
+                    break;
+                }
+            }
+            if budget_truncated.load(Ordering::Relaxed) {
+                results.truncated = true;
             }
         }
     }
     active.check()?;
     let duration = started.elapsed().as_millis() as u64;
-    Ok(match request.mode {
-        OutputMode::Content => succeeded(
+    let (content, structured) = match request.mode {
+        OutputMode::Content => (
             format_content(&results.matches, request.line_numbers, results.truncated),
             json!({
                 "matches": results.matches,
@@ -925,7 +1064,7 @@ fn run_grep(
                 "durationMs": duration,
             }),
         ),
-        OutputMode::Files => succeeded(
+        OutputMode::Files => (
             format_files(&results.files, results.truncated),
             json!({
                 "files": results.files,
@@ -934,7 +1073,60 @@ fn run_grep(
                 "durationMs": duration,
             }),
         ),
-    })
+    };
+    let mut fields = match structured {
+        Value::Object(fields) => fields,
+        _ => unreachable!("grep structured content is an object"),
+    };
+    let content = if js_len(&content) > GREP_INLINE_MAX_CHARS
+        || content.len() > GREP_INLINE_MAX_CHARS
+    {
+        match write_output(output_dir, "grep", call_id, &content) {
+            Ok(path) => {
+                let path = path.to_string_lossy().into_owned();
+                let heading = content
+                    .split_once("\n\n")
+                    .map_or(content.as_str(), |(heading, _)| heading);
+                let preview = grep_preview(&content, &path);
+                fields.insert("offloaded".into(), Value::Bool(true));
+                fields.insert("outputPath".into(), Value::String(path.clone()));
+                format!(
+                    "{heading}\n\nGrep output too large ({} bytes). Full output: {path}\n\nPreview:\n{preview}",
+                    content.len()
+                )
+            }
+            Err(_) => clip_grep_output(&content),
+        }
+    } else {
+        content
+    };
+    Ok(succeeded(content, Value::Object(fields)))
+}
+
+struct FileOutcome {
+    file: String,
+    matches: Vec<ContentMatch>,
+    files: Vec<FileCount>,
+    skipped: Vec<SkippedFile>,
+    truncated: bool,
+}
+impl FileOutcome {
+    fn bytes(&self) -> usize {
+        self.matches
+            .iter()
+            .map(|record| record.file.len() + record.content.len())
+            .chain(self.files.iter().map(|record| record.file.len()))
+            .chain(self.skipped.iter().map(|record| record.file.len()))
+            .sum()
+    }
+}
+
+fn record_failure(failure: &Mutex<Option<SearchError>>, stopped: &AtomicBool, error: SearchError) {
+    stopped.store(true, Ordering::Relaxed);
+    let mut slot = failure.lock().unwrap();
+    if slot.is_none() {
+        *slot = Some(error);
+    }
 }
 
 struct FileSearch<'a> {
@@ -1285,6 +1477,75 @@ impl Sink for FileSink<'_> {
         self.binary = true;
         Ok(false)
     }
+}
+
+fn clip_grep_output(text: &str) -> String {
+    let mut units = 0;
+    let mut end = 0;
+    for (index, ch) in text.char_indices() {
+        let width = ch.len_utf16();
+        let next_end = index + ch.len_utf8();
+        if units + width > GREP_INLINE_MAX_CHARS || next_end > GREP_INLINE_MAX_CHARS {
+            break;
+        }
+        units += width;
+        end = next_end;
+    }
+    format!(
+        "{}\n\n[Output truncated at {GREP_INLINE_MAX_CHARS} chars; narrow path or pattern to see more.]",
+        &text[..end]
+    )
+}
+
+fn grep_head_lines(text: &str, max: usize) -> &str {
+    if text.len() <= max {
+        return text;
+    }
+    let mut end = max;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    match text[..end].rfind('\n') {
+        Some(index) => &text[..=index],
+        None => &text[..end],
+    }
+}
+
+fn grep_tail_lines(text: &str, max: usize) -> &str {
+    if text.len() <= max {
+        return text;
+    }
+    let mut start = text.len() - max;
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    match text[start..].find('\n') {
+        Some(index) => &text[start + index + 1..],
+        None => &text[start..],
+    }
+}
+
+fn grep_preview(content: &str, output_path: &str) -> String {
+    let head = grep_head_lines(content, GREP_PREVIEW_HEAD_BYTES).trim_end_matches('\n');
+    let marker = |omitted: usize| {
+        format!("... ({omitted} bytes omitted; full output saved to {output_path}) ...")
+    };
+    let reserve = marker(content.len()).len() + 2;
+    let tail_budget = GREP_OFFLOAD_PREVIEW_MAX_BYTES.saturating_sub(head.len() + reserve);
+    let tail = grep_tail_lines(content, tail_budget);
+    let tail = tail.strip_prefix('\n').unwrap_or(tail);
+    let omitted = content.len().saturating_sub(head.len() + tail.len());
+    let mut preview = String::new();
+    if !head.is_empty() {
+        preview.push_str(head);
+        preview.push('\n');
+    }
+    preview.push_str(&marker(omitted));
+    if !tail.is_empty() {
+        preview.push('\n');
+        preview.push_str(tail);
+    }
+    preview
 }
 
 fn format_content(matches: &[ContentMatch], line_numbers: bool, truncated: bool) -> String {

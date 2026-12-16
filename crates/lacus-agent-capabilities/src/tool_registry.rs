@@ -238,7 +238,16 @@ impl ToolRegistry {
             .current
             .values()
             .filter(|set| !is_contributed(&set.key))
-            .flat_map(|set| set.tools.iter().cloned());
+            .flat_map(|set| {
+                set.tools.iter().filter_map(move |tool| {
+                    let allowed = self.configured.as_ref().is_none_or(|allowlist| {
+                        allowlist
+                            .iter()
+                            .any(|pattern| allowlist_matches(pattern, &set.key, &tool.definition))
+                    });
+                    allowed.then(|| tool.clone())
+                })
+            });
         mounted
             .into_iter()
             .chain(other)
@@ -333,6 +342,9 @@ impl ToolRegistry {
             .collect();
         let mut missing = self.missing.lock().unwrap();
         for name in self.configured.iter().flatten() {
+            if name.contains('*') {
+                continue;
+            }
             let absent = !self.is_host(name)
                 && !registered
                     .iter()
@@ -507,13 +519,7 @@ impl ToolRegistry {
             if !names.insert(tool_name.as_str()) {
                 return Err(format!("duplicate tool {tool_name}"));
             }
-            let reserved = self
-                .configured
-                .iter()
-                .flatten()
-                .any(|name| name == tool_name)
-                || self.is_host(tool_name)
-                || registered.contains(tool_name);
+            let reserved = self.is_host(tool_name) || registered.contains(tool_name);
             if reserved && set.key != format!("{CONTRIBUTED}:{tool_name}") {
                 return Err(format!("tool {tool_name} is a fixed tool"));
             }
@@ -576,6 +582,58 @@ fn foreign_definition(declaration: serde_json::Value) -> Result<ToolDefinition, 
         )));
     }
     Ok(definition)
+}
+
+/// Whether a Session mount entry admits `tool` from `set_key`: an exact
+/// tool name or a prefix wildcard such as `mcp:*` or `mcp:<server>/*`.
+fn allowlist_matches(pattern: &str, set_key: &str, tool: &ToolDefinition) -> bool {
+    let pattern = pattern.trim();
+    if pattern.is_empty() {
+        return false;
+    }
+    if pattern == tool.name {
+        return true;
+    }
+    let Some(prefix) = pattern.strip_suffix('*') else {
+        return false;
+    };
+    if tool.name.starts_with(prefix) || set_key.starts_with(prefix) {
+        return true;
+    }
+    if let Some(base) = prefix.strip_suffix('/')
+        && (set_key == base || set_key.starts_with(&format!("{base}:")))
+    {
+        return true;
+    }
+    if let Some(server) = pattern
+        .strip_prefix("mcp:")
+        .and_then(|rest| rest.strip_suffix("/*").or_else(|| rest.strip_suffix('*')))
+    {
+        let server = server.trim();
+        let metadata_server = tool
+            .metadata
+            .as_ref()
+            .and_then(|metadata| metadata.mcp_server_id.as_deref());
+        if server.is_empty() {
+            return set_key.starts_with("mcp:") || metadata_server.is_some();
+        }
+        if metadata_server == Some(server) {
+            return true;
+        }
+        let key = format!("mcp:{server}");
+        if set_key == key || set_key.starts_with(&format!("{key}:")) {
+            return true;
+        }
+        let label: String = format!("{server}_")
+            .chars()
+            .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '_' })
+            .take(15)
+            .collect();
+        if tool.name.starts_with(&format!("mcp_{label}")) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Whether a source key is a registered tool's. Like a host tool, it is

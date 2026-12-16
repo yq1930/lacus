@@ -534,7 +534,7 @@ async fn a_summary_cut_off_at_max_tokens_is_retried_in_halves() {
     let [whole, first, rest @ ..] = transcripts.as_slice() else {
         panic!("{transcripts:?}")
     };
-    assert!(*whole > 3_000 && *first > 3_000, "{transcripts:?}");
+    assert!(*whole > 3_000 && *first <= 3_000, "{transcripts:?}");
     assert!(
         rest.len() >= 2 && rest.iter().all(|length| *length <= 3_000),
         "{transcripts:?}"
@@ -595,7 +595,7 @@ async fn a_completed_compaction_reports_its_usage_and_cost() {
     let recorder = Arc::new(Recorder::default());
     let (agent, session) = product_session(recorder.clone(), OUTPUT).await;
     session
-        .submit(cjk(1_500), InputMode::Queue, "main")
+        .submit(cjk(600), InputMode::Queue, "main")
         .await
         .unwrap();
     session.idle("main").await.unwrap();
@@ -670,7 +670,7 @@ impl ModelDriver for CutOffThenLong {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_retried_piece_carrying_a_long_summary_still_fits_the_input_budget() {
-    let output = 2_400;
+    let output = 1_200;
     let driver = Arc::new(CutOffThenLong {
         cut_off: 2,
         summary: "s".repeat(4_800),
@@ -1175,7 +1175,7 @@ async fn startup_summaries_keep_selection_and_strategy_reasoning_without_narrowi
             if startup { 1_920. } else { 3_324. }
         );
 
-        for text in [cjk(2_000), cjk(1_400)] {
+        for text in [cjk(1_000), cjk(1_000)] {
             session
                 .submit(text, InputMode::Queue, "main")
                 .await

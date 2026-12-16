@@ -189,7 +189,8 @@ async fn bedrock_native_auth_stream_and_continuation_are_first_party() {
             first["messages"][0]["content"],
             json!([
                 {"text":"question-A"},
-                {"image":{"format":"png","source":{"bytes":IMAGE}}}
+                {"image":{"format":"png","source":{"bytes":IMAGE}}},
+                {"cachePoint":{"type":"default"}}
             ])
         );
         assert_eq!(
@@ -2316,11 +2317,16 @@ async fn anthropic_requests_mark_the_system_and_the_conversation_tail_for_cache(
             assert_eq!(system.last().unwrap()["cache_control"], breakpoint);
             assert_eq!(
                 request.to_string().matches("\"cache_control\"").count(),
-                if index == 0 { 2 } else { 3 },
+                if index == 0 { 3 } else { 4 },
                 "{request}"
             );
-            for tool in request["tools"].as_array().unwrap() {
-                assert!(tool.get("cache_control").is_none(), "{tool}");
+            let tools = request["tools"].as_array().unwrap();
+            for (tool_index, tool) in tools.iter().enumerate() {
+                if tool_index + 1 == tools.len() {
+                    assert_eq!(tool["cache_control"], breakpoint, "{tool}");
+                } else {
+                    assert!(tool.get("cache_control").is_none(), "{tool}");
+                }
             }
             let last = request["messages"].as_array().unwrap().last().unwrap();
             assert_eq!(
@@ -2471,11 +2477,9 @@ async fn explicit_system_breakpoints_stay_within_the_four_breakpoint_limit() {
                 );
                 let expected_marks = match breaks {
                     2 => {
-                        if cacheable >= 2 {
-                            2
-                        } else {
-                            1
-                        }
+                        let tool_mark = usize::from(breaks < 4);
+                        let message_mark = usize::from(breaks < 4 && cacheable >= 1);
+                        tool_mark + message_mark
                     }
                     4 | 5 => 0,
                     _ => unreachable!(),

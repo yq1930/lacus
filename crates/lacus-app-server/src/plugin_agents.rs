@@ -17,7 +17,7 @@ use lacus_agent_capabilities::{
     methods::{Interruption, MethodDecl, RpcError, params, reply},
 };
 use lacus_agent_runtime::Names;
-use lacus_agent_types::AgentProfile;
+use lacus_agent_types::{AgentProfile, ModelId};
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use serde::{Deserialize, Serialize};
@@ -62,6 +62,9 @@ pub struct PluginAgent {
     /// The Lacus tools it is limited to; absent for every tool.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tools: Option<Vec<String>>,
+    /// The model its file names as `providerId/modelId`; absent for inherit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<ModelId>,
     pub file: PathBuf,
 }
 
@@ -107,6 +110,9 @@ impl BusinessDocument for AgentsPluginsDocument {
                             .tools
                             .as_ref()
                             .is_some_and(|tools| tools.iter().any(|tool| tool.trim().is_empty()))
+                        || agent.model.as_ref().is_some_and(|model| {
+                            model.provider_id.trim().is_empty() || model.model_id.trim().is_empty()
+                        })
                         || !names.insert(agent.name.as_str())
                 })
             });
@@ -362,6 +368,7 @@ impl Reader<'_> {
             return;
         }
         let tools = agent_tools(&fields);
+        let model = agent_model(&fields, path);
         if !self.names.insert(full_name.clone()) {
             self.issue(path, format!("duplicate agent name {full_name}"));
             return;
@@ -376,6 +383,7 @@ impl Reader<'_> {
             description,
             instructions,
             tools,
+            model,
             file: path.to_owned(),
         });
     }
@@ -403,6 +411,29 @@ fn truncate_description(text: &str) -> String {
     let mut truncated: String = text.chars().take(MAX_DESCRIPTION_CHARS).collect();
     truncated.push('…');
     truncated
+}
+
+fn agent_model(fields: &BTreeMap<String, Yaml>, path: &Path) -> Option<ModelId> {
+    let raw = fields.get("model").and_then(Yaml::text)?.trim();
+    if raw.is_empty() || raw.eq_ignore_ascii_case("inherit") || raw.eq_ignore_ascii_case("default")
+    {
+        return None;
+    }
+    let parsed = raw.split_once('/').and_then(|(provider_id, model_id)| {
+        let (provider_id, model_id) = (provider_id.trim(), model_id.trim());
+        (!provider_id.is_empty() && !model_id.is_empty()).then(|| ModelId {
+            provider_id: provider_id.to_owned(),
+            model_id: model_id.to_owned(),
+        })
+    });
+    if parsed.is_none() {
+        tracing::warn!(
+            path = %path.display(),
+            model = raw,
+            "agent model is not a providerId/modelId pair; ignoring it"
+        );
+    }
+    parsed
 }
 
 fn tool_list(value: Option<&Yaml>) -> Option<Vec<String>> {
@@ -594,7 +625,7 @@ pub(crate) async fn profiles(
                 description: agent.description,
                 system_prompt: agent.instructions,
                 tools: agent.tools,
-                model: None,
+                model: agent.model,
             })
         })
         .collect()

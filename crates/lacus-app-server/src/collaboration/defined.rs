@@ -184,7 +184,7 @@ fn file_profile(agent: PluginAgent) -> AgentProfile {
         description: agent.description,
         system_prompt: agent.instructions,
         tools: agent.tools,
-        model: None,
+        model: agent.model,
     }
 }
 

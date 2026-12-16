@@ -209,6 +209,23 @@ struct CutWindow {
     tool_results: Vec<(TimelinePosition, Arc<AgentEvent>)>,
 }
 
+/// The running turn's input events before any cut, fetched once per step so
+/// the retention rule can count pinned inputs at every candidate cut.
+struct PinWindow {
+    branches: Vec<String>,
+    positions: Vec<TimelinePosition>,
+    events: Vec<Arc<AgentEvent>>,
+}
+
+impl PinWindow {
+    fn cut_index(&self, cut: &TimelinePosition) -> usize {
+        self.positions
+            .iter()
+            .take_while(|position| earlier(&self.branches, position, cut))
+            .count()
+    }
+}
+
 pub(crate) struct View {
     /// The request as built from the Timeline, with the history prefix.
     request: Arc<ModelRequest>,
@@ -734,6 +751,74 @@ impl ContextPolicy {
         })
     }
 
+    /// The running turn's input events through the view's bound, with the
+    /// consumed inputs supplied, in chain order.
+    async fn pin_window(&self, view: &View, turn_id: &str) -> Result<PinWindow, HostError> {
+        let branches = view.context.branches.clone();
+        let empty = || PinWindow {
+            branches: branches.clone(),
+            positions: Vec::new(),
+            events: Vec::new(),
+        };
+        if turn_id.is_empty() {
+            return Ok(empty());
+        }
+        let reply = self
+            .timeline
+            .query(newest_chain(
+                Some("turn/start"),
+                Some(view.through),
+                Some(TimelineQueryPredicate {
+                    path: "turn_id".into(),
+                    value: json!(turn_id),
+                }),
+                1,
+            ))
+            .await
+            .map_err(|error| HostError::failed(error.to_string()))?;
+        let Some(turn) = reply.events.into_iter().next() else {
+            return Ok(empty());
+        };
+        let mut events: Vec<(TimelinePosition, Arc<AgentEvent>)> = Vec::new();
+        let mut offset = 0;
+        loop {
+            let page = self
+                .timeline
+                .query(rising_chain(
+                    Some(turn.id.as_str()),
+                    vec![
+                        "turn/start".to_owned(),
+                        "input/message".to_owned(),
+                        "input/consumed".to_owned(),
+                    ],
+                    offset,
+                    WINDOW_PAGE,
+                ))
+                .await
+                .map_err(|error| HostError::failed(error.to_string()))?;
+            let short = (page.events.len() as u64) < WINDOW_PAGE;
+            events.extend(page.positions.into_iter().zip(page.events));
+            if short {
+                break;
+            }
+            offset += WINDOW_PAGE;
+        }
+        self.supply_inputs(&mut events).await?;
+        events.sort_by_key(|(position, _)| {
+            let rank = branches
+                .iter()
+                .position(|branch| branch == &position.branch_id);
+            (rank, position.sequence)
+        });
+        events.dedup_by(|(_, left), (_, right)| left.id == right.id);
+        let (positions, events): (Vec<_>, Vec<_>) = events.into_iter().unzip();
+        Ok(PinWindow {
+            branches,
+            positions,
+            events,
+        })
+    }
+
     /// Adds the `input/message` of every input the window consumed that was
     /// written before the window started, so a pin names what the model saw.
     async fn supply_inputs(
@@ -1072,7 +1157,12 @@ impl ContextPolicy {
         let carried = turn_id.and_then(|turn| carried_pins(view, turn));
         let turn = turn_id.map(|turn| (turn, carried.as_ref()));
         let manual = step.trigger == CompactionTrigger::Manual;
-        let rule = Retention::new(view, model.as_ref(), turn, manual, &order);
+        let pin_window = match turn_id {
+            Some(turn_id) => Some(self.pin_window(view, turn_id).await?),
+            None => None,
+        };
+        let pins = pin_window.as_ref();
+        let rule = Retention::new(view, model.as_ref(), turn, manual, &order, pins);
         let mut cuts = legal_cuts(&order, &view.history);
         let limit = rule.limit(
             &view.history,
@@ -1184,7 +1274,7 @@ impl ContextPolicy {
         if step.trigger == CompactionTrigger::Threshold
             && first_input
                 .cut()
-                .is_some_and(|cut| !self.shrinks(view, model.as_ref(), turn, cut))
+                .is_some_and(|cut| !self.shrinks(view, model.as_ref(), turn, cut, &order, pins))
         {
             let outcome = ContextCompactionResult::Skipped {
                 reason: "nothing_to_compact".into(),
@@ -1233,7 +1323,7 @@ impl ContextPolicy {
                 // replacement's actual size, and a later cut re-runs the
                 // strategy once as a rolling continuation of this one.
                 let redo = (composed.tokens > BOUND_SHARE * input_budget(model.as_ref()))
-                    .then(|| replanned(view, model.as_ref(), turn, manual, &composed, &order))
+                    .then(|| replanned(view, model.as_ref(), turn, manual, &composed, &order, pins))
                     .flatten();
                 match redo {
                     None => completed(composed, diagnostics, limit_from),
@@ -1343,6 +1433,8 @@ impl ContextPolicy {
         model: &dyn ContextModel,
         turn: Option<(&str, Option<&CarriedPins>)>,
         cut: &CompactionCut,
+        order: &CutOrder,
+        pins: Option<&PinWindow>,
     ) -> bool {
         let count =
             |messages: Vec<Message>| model.count_tokens(&ModelRequest::new("", "", messages));
@@ -1353,8 +1445,8 @@ impl ContextPolicy {
                 .map(|entry| entry.message.as_ref().clone())
                 .collect(),
         ) - empty;
-        let pinned =
-            count(pinned_inputs(view, None, turn, &cut.retain_from, model).messages) - empty;
+        let position = cut_position(view, order, &cut.retain_from);
+        let pinned = count(pinned_at(view, pins, position.as_ref(), turn, model).messages) - empty;
         let previous = view.checkpoint.as_ref().map_or(0., |checkpoint| {
             let len = checkpoint.replacement.len();
             let strategy = checkpoint
@@ -1959,6 +2051,20 @@ fn carried_pins(view: &View, turn_id: &str) -> Option<CarriedPins> {
     ))
 }
 
+fn cut_position(view: &View, order: &CutOrder, retain_from: &str) -> Option<TimelinePosition> {
+    order
+        .events
+        .iter()
+        .find(|event| event.id == retain_from)
+        .map(|event| event.position.clone())
+        .or_else(|| {
+            view.history
+                .iter()
+                .find(|entry| entry.event_id == retain_from)
+                .map(|entry| entry.position.clone())
+        })
+}
+
 /// The running turn's inputs the cut replaces, as the model saw them
 /// (ContextCompaction §5.9): the pins the compaction in effect already
 /// carries, then the inputs the turn consumed at or after that compaction's
@@ -1975,14 +2081,38 @@ fn pinned_inputs(
     retain_from: &str,
     model: &dyn ContextModel,
 ) -> Pinned {
-    let Some((turn_id, carried)) = turn else {
-        return Pinned::default();
-    };
     let Some(window) = window else {
         return Pinned::default();
     };
     let events = &window.events;
     let Some(cut) = events.iter().position(|event| event.id == retain_from) else {
+        return Pinned::default();
+    };
+    pinned_from(view, events, cut, turn, model)
+}
+
+fn pinned_at(
+    view: &View,
+    window: Option<&PinWindow>,
+    cut: Option<&TimelinePosition>,
+    turn: Option<(&str, Option<&CarriedPins>)>,
+    model: &dyn ContextModel,
+) -> Pinned {
+    let (Some(window), Some(cut)) = (window, cut) else {
+        return Pinned::default();
+    };
+    let cut = window.cut_index(cut);
+    pinned_from(view, &window.events, cut, turn, model)
+}
+
+fn pinned_from(
+    view: &View,
+    events: &[Arc<AgentEvent>],
+    cut: usize,
+    turn: Option<(&str, Option<&CarriedPins>)>,
+    model: &dyn ContextModel,
+) -> Pinned {
+    let Some((turn_id, carried)) = turn else {
         return Pinned::default();
     };
     let start = events[..cut].iter().rposition(
@@ -2240,6 +2370,7 @@ struct Retention<'a> {
     /// The order the step's cuts come from: its turn starts are the manual
     /// limit's candidate.
     order: &'a CutOrder,
+    pins: Option<&'a PinWindow>,
     empty: f64,
     frame: f64,
 }
@@ -2251,6 +2382,7 @@ impl<'a> Retention<'a> {
         turn: Option<(&'a str, Option<&'a CarriedPins>)>,
         manual: bool,
         order: &'a CutOrder,
+        pins: Option<&'a PinWindow>,
     ) -> Self {
         let empty = model.count_tokens(&ModelRequest::new("", "", Vec::new()));
         // The frame is the same at every cut: the system prompt, the tool
@@ -2268,6 +2400,7 @@ impl<'a> Retention<'a> {
             turn,
             manual,
             order,
+            pins,
             empty,
             frame: model.count_tokens(&frame),
         }
@@ -2294,9 +2427,17 @@ impl<'a> Retention<'a> {
                 .map(|entry| entry.message.as_ref().clone())
                 .collect(),
         ) - self.empty;
-        let pins =
-            count(pinned_inputs(self.view, None, self.turn, &cut.retain_from, self.model).messages)
-                - self.empty;
+        let position = cut_position(self.view, self.order, &cut.retain_from);
+        let pins = count(
+            pinned_at(
+                self.view,
+                self.pins,
+                position.as_ref(),
+                self.turn,
+                self.model,
+            )
+            .messages,
+        ) - self.empty;
         self.frame + baseline + pins + DIGEST_SHARE * input_budget(self.model) + replacement_size
     }
 
@@ -2357,6 +2498,7 @@ fn replanned(
     manual: bool,
     first: &Composed,
     order: &CutOrder,
+    pins: Option<&PinWindow>,
 ) -> Option<Replan> {
     let carried = CarriedPins::new(
         &first.retain_from,
@@ -2370,6 +2512,7 @@ fn replanned(
         turn.map(|(turn, _)| (turn, Some(&carried))),
         manual,
         order,
+        pins,
     );
     let history = &view.history[first.kept..];
     let mut cuts = legal_cuts(order, history);

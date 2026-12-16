@@ -39,6 +39,10 @@ const INLINE_OUTPUT_CHAR_LIMIT: usize = 30_000;
 const OUTPUT_PREVIEW_MAX_LINES: usize = 2_000;
 const OUTPUT_PREVIEW_MAX_BYTES: usize = 50 * 1024;
 const PREVIEW_BUFFER_HEADROOM_BYTES: usize = OUTPUT_PREVIEW_MAX_BYTES * 2;
+/// Raw output kept from the beginning for the offload preview.
+const OFFLOAD_HEAD_BYTES: usize = 3 * 1024;
+/// Maximum UTF-8 bytes of the head-and-tail preview after output is offloaded.
+const OFFLOAD_PREVIEW_MAX_BYTES: usize = 8 * 1024;
 /// Maximum bytes written to one exec output file.
 const OUTPUT_FILE_BYTE_LIMIT: u64 = 64 * 1024 * 1024;
 /// Pipe reading continues this long after the root process exits.
@@ -1878,6 +1882,94 @@ pub(crate) fn truncate_preview_uncollapsed(text: &str) -> String {
     truncate_preview_lines(&sanitize(text))
 }
 
+/// The head of `text` within `max` UTF-8 bytes, keeping whole lines when one
+/// fits; a single oversized line is cut on a character boundary.
+fn head_lines(text: &str, max: usize) -> &str {
+    if text.len() <= max {
+        return text;
+    }
+    let mut end = max;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    match text[..end].rfind('\n') {
+        Some(index) => &text[..=index],
+        None => &text[..end],
+    }
+}
+
+/// The tail of `text` within `max` UTF-8 bytes, keeping whole lines when one
+/// fits; a single oversized line is cut on a character boundary.
+fn tail_lines(text: &str, max: usize) -> &str {
+    if text.len() <= max {
+        return text;
+    }
+    let mut start = text.len() - max;
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    match text[start..].find('\n') {
+        Some(index) => &text[start + index + 1..],
+        None => &text[start..],
+    }
+}
+
+/// The preview shown after a command's output is written to `output_path`:
+/// the first lines and last lines within [`OFFLOAD_PREVIEW_MAX_BYTES`], with
+/// a marker naming the omitted bytes and the full file between them.
+pub fn format_offload_preview(
+    head: &str,
+    tail: &str,
+    total_bytes: u64,
+    output_path: &str,
+) -> String {
+    let max = OFFLOAD_PREVIEW_MAX_BYTES;
+    let marker = |omitted: u64| {
+        format!("... ({omitted} bytes omitted; full output saved to {output_path}) ...")
+    };
+    if total_bytes <= tail.len() as u64 {
+        let full = sanitize(tail);
+        if full.len() <= max {
+            return full;
+        }
+        let head_part = head_lines(&full, OFFLOAD_HEAD_BYTES).trim_end_matches('\n');
+        let reserve = marker(full.len() as u64).len() + 2;
+        let tail_budget = max.saturating_sub(head_part.len() + reserve);
+        let tail_part = tail_lines(&full, tail_budget);
+        let tail_part = tail_part.strip_prefix('\n').unwrap_or(tail_part);
+        let shown = head_part.len() + tail_part.len();
+        if shown >= full.len() {
+            return full;
+        }
+        let omitted = total_bytes.saturating_sub(shown as u64);
+        return assemble_offload_preview(head_part, tail_part, &marker(omitted));
+    }
+    let head_sanitized = sanitize(head);
+    let tail_sanitized = sanitize(tail);
+    let head_part = head_lines(&head_sanitized, OFFLOAD_HEAD_BYTES).trim_end_matches('\n');
+    let reserve = marker(total_bytes).len() + 2;
+    let tail_budget = max.saturating_sub(head_part.len() + reserve);
+    let tail_part = tail_lines(&tail_sanitized, tail_budget);
+    let tail_part = tail_part.strip_prefix('\n').unwrap_or(tail_part);
+    let shown = head_part.len() as u64 + tail_part.len() as u64;
+    let omitted = total_bytes.saturating_sub(shown);
+    assemble_offload_preview(head_part, tail_part, &marker(omitted))
+}
+
+fn assemble_offload_preview(head_part: &str, tail_part: &str, marker: &str) -> String {
+    let mut preview = String::new();
+    if !head_part.is_empty() {
+        preview.push_str(head_part);
+        preview.push('\n');
+    }
+    preview.push_str(marker);
+    if !tail_part.is_empty() {
+        preview.push('\n');
+        preview.push_str(tail_part);
+    }
+    preview
+}
+
 fn truncate_preview_lines(sanitized: &str) -> String {
     if sanitized.is_empty() {
         return String::new();
@@ -1915,6 +2007,7 @@ struct Capture {
     inline: String,
     inline_units: usize,
     preview: String,
+    head: String,
     file: Option<tokio::fs::File>,
     file_bytes: u64,
     output_bytes: u64,
@@ -1924,6 +2017,10 @@ struct Capture {
 impl Capture {
     async fn process(&mut self, text: &str) -> io::Result<()> {
         self.output_bytes += text.len() as u64;
+        if self.head.len() < OFFLOAD_HEAD_BYTES {
+            let remaining = OFFLOAD_HEAD_BYTES - self.head.len();
+            self.head.push_str(head_bytes(text, remaining));
+        }
         if self.file.is_none() {
             self.inline.push_str(text);
             self.inline_units += text.encode_utf16().count();
@@ -2015,6 +2112,15 @@ pub(super) struct Output {
 impl Output {
     pub(super) async fn preview(&self) -> String {
         truncate_preview(&self.capture.lock().await.preview)
+    }
+    async fn offload_preview(&self) -> String {
+        let capture = self.capture.lock().await;
+        format_offload_preview(
+            &capture.head,
+            &capture.preview,
+            capture.output_bytes,
+            &capture.path.to_string_lossy(),
+        )
     }
 }
 impl OutputSink for Output {
@@ -2154,11 +2260,18 @@ impl ExecProcess {
         {
             capture.failure = Some(error.to_string());
         }
+        let output_path = capture.output_path();
+        let preview = match &output_path {
+            Some(path) => {
+                format_offload_preview(&capture.head, &capture.preview, capture.output_bytes, path)
+            }
+            None => truncate_preview(&capture.preview),
+        };
         Settled {
-            output_path: capture.output_path(),
+            output_path,
             output_bytes: capture.output_bytes,
             truncated: capture.truncated,
-            preview: truncate_preview(&capture.preview),
+            preview,
             inline: capture.inline.clone(),
             failure: capture.failure.clone(),
         }
@@ -2549,6 +2662,7 @@ async fn run_process(
             inline: String::new(),
             inline_units: 0,
             preview: String::new(),
+            head: String::new(),
             file: None,
             file_bytes: 0,
             output_bytes: 0,
@@ -2796,7 +2910,7 @@ async fn hand_off(
             return Ok((start_failed(&error.to_string()), None));
         }
     };
-    let preview = process.output.preview().await;
+    let preview = process.output.offload_preview().await;
     let wall = match why {
         HandOff::Requested => 0,
         HandOff::Waited | HandOff::Moved => process.wall_time_ms(),

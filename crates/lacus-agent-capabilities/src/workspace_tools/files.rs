@@ -221,7 +221,7 @@ impl FileTools {
         input.insert("pattern".into(), json!(query));
         input.insert("literal".into(), json!(true));
         input.insert("limit".into(), json!(100));
-        let result = search::grep(self, &input, cancel)
+        let result = search::grep(self, "find", &input, cancel)
             .await
             .map_err(|error| failed(error.to_string()))?;
         let fields = result.structured_content.unwrap_or_default();
@@ -268,7 +268,7 @@ impl FileTools {
             "write" => write::run(self, input, reads, cancel).await,
             "edit" => edit::run(self, input, reads, cancel).await,
             "glob" => search::glob(self, input, cancel).await,
-            "grep" => search::grep(self, input, cancel).await,
+            "grep" => search::grep(self, &call.id, input, cancel).await,
             name => Err(HostError::failed(format!("unknown file tool: {name}"))),
         }
     }
@@ -385,6 +385,45 @@ fn js_len(text: &str) -> usize {
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn file_safe(id: &str) -> String {
+    id.chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .take(64)
+        .collect()
+}
+
+/// Writes one tool's full output into the Session output directory and
+/// returns the file's path.
+pub(super) fn write_output(
+    dir: &Path,
+    prefix: &str,
+    call_id: &str,
+    text: &str,
+) -> std::io::Result<PathBuf> {
+    let path = dir.join(format!(
+        "{prefix}-{}-{}.txt",
+        file_safe(call_id),
+        uuid::Uuid::new_v4()
+    ));
+    let mut directory = std::fs::DirBuilder::new();
+    directory.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut directory, 0o700);
+    directory.create(dir)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    std::io::Write::write_all(&mut options.open(&path)?, text.as_bytes())?;
+    Ok(path)
 }
 
 /// TS `correctWindowsPath`, plus the ADR agent-020 rejection of

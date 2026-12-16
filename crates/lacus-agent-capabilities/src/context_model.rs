@@ -13,8 +13,10 @@ const HEADROOM_TOKENS: f64 = 16_000.;
 /// The reserve never cuts the output allowance below this; a window too small
 /// for it reserves more.
 const OUTPUT_FLOOR_TOKENS: f64 = 8_192.;
-/// Serialized UTF-8 bytes per estimated token.
+/// Serialized ASCII bytes per estimated token.
 const BYTES_PER_TOKEN: f64 = 4.;
+/// Serialized non-ASCII UTF-8 bytes per estimated token.
+const NON_ASCII_BYTES_PER_TOKEN: f64 = 1.8;
 /// Estimated tokens of one image part.
 const IMAGE_TOKENS: f64 = 1_600.;
 
@@ -98,11 +100,13 @@ impl ContextModel for WindowFacts {
         self.auto_compact_window
     }
     fn count_tokens(&self, request: &ModelRequest) -> f64 {
-        let mut bytes = size(&request.system) + size(&request.tools);
+        let mut tally = Tally::default();
+        tally.add(&request.system);
+        tally.add(&request.tools);
         let mut images = 0.;
         for message in &request.messages {
             match &message.content {
-                MessageContent::Text(_) => bytes += size(message.as_ref()),
+                MessageContent::Text(_) => tally.add(message.as_ref()),
                 MessageContent::Parts(parts) => {
                     for part in parts {
                         match part {
@@ -114,21 +118,35 @@ impl ContextModel for WindowFacts {
                                 for block in blocks {
                                     match block {
                                         ContentBlock::Image { .. } => images += 1.,
-                                        block => bytes += size(block),
+                                        block => tally.add(block),
                                     }
                                 }
                             }
-                            part => bytes += size(part),
+                            part => tally.add(part),
                         }
                     }
                 }
             }
         }
-        bytes / BYTES_PER_TOKEN + images * IMAGE_TOKENS
+        tally.ascii as f64 / BYTES_PER_TOKEN
+            + tally.non_ascii as f64 / NON_ASCII_BYTES_PER_TOKEN
+            + images * IMAGE_TOKENS
     }
 }
 
-/// Serialized JSON size; request parts serialize by construction.
-fn size(value: &impl serde::Serialize) -> f64 {
-    serde_json::to_vec(value).map_or(0, |bytes| bytes.len()) as f64
+#[derive(Default)]
+struct Tally {
+    ascii: usize,
+    non_ascii: usize,
+}
+
+impl Tally {
+    fn add(&mut self, value: &impl serde::Serialize) {
+        let Ok(bytes) = serde_json::to_vec(value) else {
+            return;
+        };
+        let non_ascii = bytes.iter().filter(|byte| !byte.is_ascii()).count();
+        self.ascii += bytes.len() - non_ascii;
+        self.non_ascii += non_ascii;
+    }
 }

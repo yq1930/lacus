@@ -47,7 +47,38 @@ fn cache_breakpoint() -> SharedProviderOptions {
         .expect("a cache breakpoint is an object")
 }
 
-fn mark_message_cache_breakpoint(message: &mut LanguageModelMessage) {
+/// Bedrock's cache point, read from `amazonBedrock.cachePoint` by the provider.
+fn bedrock_cache_point() -> SharedProviderOptions {
+    provider_namespace("amazonBedrock", json!({"cachePoint": {"type": "default"}}))
+        .expect("a Bedrock cache point is an object")
+}
+
+fn is_cacheable_message(message: &LanguageModelMessage) -> bool {
+    matches!(
+        message,
+        LanguageModelMessage::User { .. } | LanguageModelMessage::Tool { .. }
+    )
+}
+
+/// Logical turn blocks: consecutive `User | Tool` messages fold into one
+/// block, and each block is represented by its last message's index.
+fn logical_blocks(prompt: &[LanguageModelMessage]) -> Vec<usize> {
+    let mut blocks = Vec::new();
+    let mut current = None;
+    for (index, message) in prompt.iter().enumerate() {
+        if is_cacheable_message(message) {
+            current = Some(index);
+        } else if let Some(tail) = current.take() {
+            blocks.push(tail);
+        }
+    }
+    if let Some(tail) = current {
+        blocks.push(tail);
+    }
+    blocks
+}
+
+fn mark_message_cache_breakpoint(message: &mut LanguageModelMessage, point: SharedProviderOptions) {
     if let LanguageModelMessage::User {
         provider_options, ..
     }
@@ -55,7 +86,7 @@ fn mark_message_cache_breakpoint(message: &mut LanguageModelMessage) {
         provider_options, ..
     } = message
     {
-        *provider_options = Some(cache_breakpoint());
+        *provider_options = Some(point);
     }
 }
 
@@ -83,8 +114,13 @@ pub(crate) fn convert(
     let mut cache_breakpoints = 0;
     match request.system.as_deref() {
         Some(SystemPrompt::Text(text)) => {
-            let provider_options = (*kind == ProviderKind::Anthropic).then(cache_breakpoint);
-            cache_breakpoints = usize::from(provider_options.is_some());
+            let provider_options = match kind {
+                ProviderKind::Anthropic => Some(cache_breakpoint()),
+                ProviderKind::Bedrock => Some(bedrock_cache_point()),
+                _ => None,
+            };
+            cache_breakpoints =
+                usize::from(*kind == ProviderKind::Anthropic && provider_options.is_some());
             prompt.push(LanguageModelMessage::System {
                 content: text.clone(),
                 provider_options,
@@ -103,8 +139,11 @@ pub(crate) fn convert(
                     )
                 })
                 .count();
-            let implicit = *kind == ProviderKind::Anthropic && explicit == 0 && !parts.is_empty();
-            cache_breakpoints = explicit + usize::from(implicit);
+            let implicit = matches!(kind, ProviderKind::Anthropic | ProviderKind::Bedrock)
+                && explicit == 0
+                && !parts.is_empty();
+            cache_breakpoints =
+                explicit + usize::from(*kind == ProviderKind::Anthropic && implicit);
             for (
                 index,
                 SystemPromptPart::Text {
@@ -126,7 +165,11 @@ pub(crate) fn convert(
                             .expect("a cache control value is an object"),
                     )
                 } else if implicit && index + 1 == parts.len() {
-                    Some(cache_breakpoint())
+                    match kind {
+                        ProviderKind::Anthropic => Some(cache_breakpoint()),
+                        ProviderKind::Bedrock => Some(bedrock_cache_point()),
+                        _ => None,
+                    }
                 } else {
                     None
                 };
@@ -138,7 +181,7 @@ pub(crate) fn convert(
         }
         None => {}
     }
-    let tools = request
+    let mut tools = request
         .tools
         .as_ref()
         .filter(|tools| !tools.is_empty())
@@ -164,6 +207,14 @@ pub(crate) fn convert(
                 .collect::<Result<Vec<_>, HostError>>()
         })
         .transpose()?;
+    if *kind == ProviderKind::Anthropic
+        && cache_breakpoints < ANTHROPIC_CACHE_BREAKPOINTS
+        && let Some(tools) = tools.as_mut()
+        && let Some(Tool::Function(tool)) = tools.last_mut()
+    {
+        tool.provider_options = Some(cache_breakpoint());
+        cache_breakpoints += 1;
+    }
 
     let mut calls = HashMap::new();
     // Images a tool message cannot carry, in tool-call order; they become one
@@ -204,35 +255,32 @@ pub(crate) fn convert(
             provider_options: None,
         });
     }
-    if *kind == ProviderKind::Anthropic {
-        let cacheable: Vec<usize> = prompt
-            .iter()
-            .enumerate()
-            .filter_map(|(index, message)| {
-                matches!(
-                    message,
-                    LanguageModelMessage::User { .. } | LanguageModelMessage::Tool { .. }
-                )
-                .then_some(index)
-            })
-            .collect();
-        let tail_is_cacheable = prompt.last().is_some_and(|message| {
-            matches!(
-                message,
-                LanguageModelMessage::User { .. } | LanguageModelMessage::Tool { .. }
-            )
-        });
-        if tail_is_cacheable {
-            if cacheable.len() >= 2 && cache_breakpoints + 2 <= ANTHROPIC_CACHE_BREAKPOINTS {
-                for index in cacheable[cacheable.len() - 2..].iter().copied() {
-                    mark_message_cache_breakpoint(&mut prompt[index]);
+    match kind {
+        ProviderKind::Anthropic => {
+            let blocks = logical_blocks(&prompt);
+            let tail_is_cacheable = prompt.last().is_some_and(is_cacheable_message);
+            if tail_is_cacheable && !blocks.is_empty() {
+                if blocks.len() >= 2 && cache_breakpoints + 2 <= ANTHROPIC_CACHE_BREAKPOINTS {
+                    for index in blocks[blocks.len() - 2..].iter().copied() {
+                        mark_message_cache_breakpoint(&mut prompt[index], cache_breakpoint());
+                    }
+                } else if cache_breakpoints < ANTHROPIC_CACHE_BREAKPOINTS
+                    && let Some(&index) = blocks.last()
+                {
+                    mark_message_cache_breakpoint(&mut prompt[index], cache_breakpoint());
                 }
-            } else if cache_breakpoints < ANTHROPIC_CACHE_BREAKPOINTS
-                && let Some(&index) = cacheable.last()
-            {
-                mark_message_cache_breakpoint(&mut prompt[index]);
             }
         }
+        ProviderKind::Bedrock => {
+            let blocks = logical_blocks(&prompt);
+            if !blocks.is_empty() {
+                let start = blocks.len().saturating_sub(2);
+                for index in blocks[start..].iter().copied() {
+                    mark_message_cache_breakpoint(&mut prompt[index], bedrock_cache_point());
+                }
+            }
+        }
+        _ => {}
     }
 
     let mut options = CallOptions {

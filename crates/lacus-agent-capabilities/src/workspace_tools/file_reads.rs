@@ -69,12 +69,23 @@ pub struct TextFileBinding {
     pub eol: Eol,
 }
 
+/// One text window read while the file's raw revision held, with the
+/// sequence the branch had reached when the read ran.
+#[derive(Debug, Clone)]
+pub(crate) struct ReadWindow {
+    pub offset: u64,
+    pub limit: u64,
+    pub encoding: TextEncoding,
+    pub established: u64,
+}
+
 /// A binding and the sequence the branch had reached when the operation that
 /// established it ran.
 #[derive(Debug, Clone)]
 struct Binding {
     text: TextFileBinding,
     established: u64,
+    windows: Vec<ReadWindow>,
 }
 
 /// What `write` may replace an existing file with.
@@ -128,10 +139,85 @@ impl FileReads {
         })
     }
     pub(crate) fn set(&self, path: PathBuf, text: TextFileBinding, established: u64) {
-        self.bindings
-            .lock()
-            .unwrap()
-            .insert(path, Binding { text, established });
+        let mut bindings = self.bindings.lock().unwrap();
+        let windows = match bindings.remove(&path) {
+            Some(binding) if binding.text.raw_revision == text.raw_revision => binding.windows,
+            _ => Vec::new(),
+        };
+        bindings.insert(
+            path,
+            Binding {
+                text,
+                established,
+                windows,
+            },
+        );
+    }
+    /// Records a text read window when the binding still has the same raw
+    /// revision.
+    pub(crate) fn record_window(&self, path: &Path, raw_revision: &[u8; 32], window: ReadWindow) {
+        let mut bindings = self.bindings.lock().unwrap();
+        let Some(binding) = bindings.get_mut(path) else {
+            return;
+        };
+        if binding.text.raw_revision != *raw_revision {
+            return;
+        }
+        binding.windows.push(window);
+        if binding.windows.len() > 64 {
+            binding.windows.remove(0);
+        }
+    }
+    /// Whether `[offset, offset + limit)` of the text file at `raw_revision`
+    /// in `encoding` was already read within the uncompacted context.
+    pub(crate) async fn covered(
+        &self,
+        path: &Path,
+        raw_revision: &[u8; 32],
+        encoding: &TextEncoding,
+        offset: u64,
+        limit: u64,
+    ) -> Result<bool, HostError> {
+        let windows: Vec<ReadWindow> = {
+            let bindings = self.bindings.lock().unwrap();
+            let Some(binding) = bindings.get(path) else {
+                return Ok(false);
+            };
+            if binding.text.raw_revision != *raw_revision {
+                return Ok(false);
+            }
+            binding
+                .windows
+                .iter()
+                .filter(|window| same_encoding(&window.encoding, encoding))
+                .cloned()
+                .collect()
+        };
+        if windows.is_empty() {
+            return Ok(false);
+        }
+        let mut intervals = Vec::with_capacity(windows.len());
+        for window in windows {
+            if self.in_context(window.established).await? {
+                intervals.push((window.offset, window.offset.saturating_add(window.limit)));
+            }
+        }
+        intervals.sort_unstable();
+        let end = offset.saturating_add(limit);
+        let mut cursor = offset;
+        for (start, stop) in intervals {
+            if stop <= cursor {
+                continue;
+            }
+            if start > cursor {
+                return Ok(false);
+            }
+            cursor = cursor.max(stop);
+            if cursor >= end {
+                return Ok(true);
+            }
+        }
+        Ok(cursor >= end)
     }
     /// Whether no completed `context/compaction` on this branch cut at or after
     /// the operation that ran when the branch reached `established`.
@@ -208,6 +294,18 @@ impl FileReads {
             }
             offset += reply.events.len() as u64;
         }
+    }
+}
+
+fn same_encoding(left: &TextEncoding, right: &TextEncoding) -> bool {
+    match (left, right) {
+        (
+            TextEncoding::Legacy { encoding: left, .. },
+            TextEncoding::Legacy {
+                encoding: right, ..
+            },
+        ) => std::ptr::eq(*left, *right),
+        _ => left == right,
     }
 }
 
