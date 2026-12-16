@@ -5,10 +5,13 @@ use lacus_agent_runtime::{
     TimelineQueryScope, TimelineStore,
 };
 use lacus_agent_types::{AgentEvent, ContentBlock, EventKind, ModelOutputOutcome};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, params, params_from_iter};
+use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
     num::NonZeroU64,
+    path::Path,
+    time::Duration,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -32,20 +35,20 @@ pub(super) struct SessionSearchIndex {
     scanned: HashMap<String, Scan>,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 struct Scan {
     through: u64,
     inputs: HashMap<String, Document>,
     replies: HashMap<String, ReplyDraft>,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 struct ReplyDraft {
     complete: Vec<Document>,
     current: Option<Document>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Document {
     sequence: u64,
     time: u64,
@@ -179,41 +182,195 @@ impl Scan {
     }
 }
 
-impl SessionSearchIndex {
-    fn new() -> Result<Self> {
-        let db = Connection::open_in_memory().map_err(error)?;
-        db.execute_batch(
-            "CREATE VIRTUAL TABLE transcript USING fts5(
-                body, session_id UNINDEXED, sequence UNINDEXED, time UNINDEXED,
-                from_user UNINDEXED, tokenize = 'trigram'
-            )",
-        )
+fn remove_sidecar_files(path: &Path) {
+    let _ = std::fs::remove_file(path);
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut sidecar = path.as_os_str().to_os_string();
+        sidecar.push(suffix);
+        let _ = std::fs::remove_file(sidecar);
+    }
+}
+
+fn create_schema(db: &Connection) -> Result<()> {
+    db.execute_batch(
+        "CREATE VIRTUAL TABLE transcript USING fts5(
+            body, session_id UNINDEXED, sequence UNINDEXED, time UNINDEXED,
+            from_user UNINDEXED, tokenize = 'trigram'
+        );
+        CREATE TABLE watermarks (
+            session_id TEXT PRIMARY KEY,
+            through INTEGER NOT NULL,
+            scan_state TEXT NOT NULL
+        );
+        PRAGMA user_version = 1;",
+    )
+    .map_err(error)
+}
+
+fn configure_sidecar(db: &Connection) -> Result<()> {
+    db.busy_timeout(Duration::from_secs(5)).map_err(error)?;
+    db.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")
+        .map_err(error)
+}
+
+fn memory_database() -> Result<Connection> {
+    let db = Connection::open_in_memory().map_err(error)?;
+    create_schema(&db)?;
+    Ok(db)
+}
+
+fn load_watermarks(db: &Connection) -> Result<HashMap<String, Scan>> {
+    let rows = {
+        let mut statement = db
+            .prepare("SELECT session_id, through, scan_state FROM watermarks")
+            .map_err(error)?;
+        statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(error)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(error)?
+    };
+    let mut scanned = HashMap::new();
+    for (id, through, state) in rows {
+        let restored = u64::try_from(through).map_err(error).and_then(|through| {
+            let mut scan: Scan = serde_json::from_str(&state).map_err(error)?;
+            scan.through = through;
+            Ok(scan)
+        });
+        match restored {
+            Ok(scan) => {
+                scanned.insert(id, scan);
+            }
+            Err(_) => {
+                db.execute("DELETE FROM transcript WHERE session_id = ?1", [&id])
+                    .map_err(error)?;
+                db.execute("DELETE FROM watermarks WHERE session_id = ?1", [&id])
+                    .map_err(error)?;
+            }
+        }
+    }
+    Ok(scanned)
+}
+
+fn open_sidecar_once(path: &Path) -> Result<(Connection, HashMap<String, Scan>)> {
+    let db = Connection::open(path).map_err(error)?;
+    configure_sidecar(&db)?;
+    let version: i64 = db
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
         .map_err(error)?;
-        Ok(Self {
-            db,
-            scanned: HashMap::new(),
-        })
+    if version == 0 {
+        let objects: i64 = db
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(error)?;
+        if objects != 0 {
+            return Err(error("search index schema version mismatch"));
+        }
+        create_schema(&db)?;
+        return Ok((db, HashMap::new()));
+    }
+    if version != 1 {
+        return Err(error("search index schema version mismatch"));
+    }
+    db.prepare("SELECT session_id, through, scan_state FROM watermarks LIMIT 0")
+        .map_err(error)?;
+    db.prepare("SELECT body, session_id, sequence, time, from_user FROM transcript LIMIT 0")
+        .map_err(error)?;
+    let scanned = load_watermarks(&db)?;
+    Ok((db, scanned))
+}
+
+fn open_sidecar(path: &Path) -> Result<(Connection, HashMap<String, Scan>)> {
+    for attempt in 0..2 {
+        match open_sidecar_once(path) {
+            Ok(opened) => return Ok(opened),
+            Err(_) if attempt == 0 => remove_sidecar_files(path),
+            Err(_) => break,
+        }
+    }
+    remove_sidecar_files(path);
+    Ok((memory_database()?, HashMap::new()))
+}
+
+impl SessionSearchIndex {
+    fn new(path: Option<&Path>) -> Result<Self> {
+        let (db, scanned) = match path {
+            Some(path) => open_sidecar(path)?,
+            None => (memory_database()?, HashMap::new()),
+        };
+        Ok(Self { db, scanned })
+    }
+
+    fn forget_session(&mut self, id: &str) -> Result<()> {
+        let tx = self.db.transaction().map_err(error)?;
+        tx.execute("DELETE FROM transcript WHERE session_id = ?1", [id])
+            .map_err(error)?;
+        tx.execute("DELETE FROM watermarks WHERE session_id = ?1", [id])
+            .map_err(error)?;
+        tx.commit().map_err(error)?;
+        self.scanned.remove(id);
+        Ok(())
     }
 
     fn document_matches(&self, query: &str, limit: usize) -> Result<Vec<TranscriptHit>> {
-        let short = query.chars().count() < 3;
-        let (sql, needle) = if short {
-            ("SELECT session_id, sequence, body, from_user FROM transcript
-              WHERE instr(lower(body), lower(?1)) > 0 ORDER BY time DESC, session_id, sequence DESC LIMIT ?2", query.to_owned())
+        let tokens = parse_query(query);
+        if tokens.is_empty() {
+            return Ok(Vec::new());
+        }
+        let fts_tokens: Vec<&str> = tokens
+            .iter()
+            .filter(|token| token.chars().count() >= 3)
+            .map(String::as_str)
+            .collect();
+        let short_tokens: Vec<&str> = tokens
+            .iter()
+            .filter(|token| token.chars().count() < 3)
+            .map(String::as_str)
+            .collect();
+        let mut sql = String::from("SELECT session_id, sequence, body, from_user FROM transcript");
+        let mut conditions = Vec::new();
+        let mut values = Vec::new();
+        if !fts_tokens.is_empty() {
+            let expression = fts_tokens
+                .iter()
+                .map(|token| format!("\"{}\"", token.replace('"', "\"\"")))
+                .collect::<Vec<_>>()
+                .join(" AND ");
+            conditions.push("transcript MATCH ?");
+            values.push(rusqlite::types::Value::Text(expression));
+        }
+        for token in &short_tokens {
+            conditions.push("instr(lower(body), lower(?)) > 0");
+            values.push(rusqlite::types::Value::Text((*token).to_owned()));
+        }
+        sql.push_str(" WHERE ");
+        sql.push_str(&conditions.join(" AND "));
+        sql.push_str(if fts_tokens.is_empty() {
+            " ORDER BY time DESC, session_id, sequence DESC LIMIT ?"
         } else {
-            ("SELECT session_id, sequence, body, from_user FROM transcript
-              WHERE transcript MATCH ?1 ORDER BY rank, time DESC, session_id, sequence DESC LIMIT ?2",
-             format!("\"{}\"", query.replace('"', "\"\"")))
-        };
-        let mut statement = self.db.prepare_cached(sql).map_err(error)?;
+            " ORDER BY rank, time DESC, session_id, sequence DESC LIMIT ?"
+        });
+        values.push(rusqlite::types::Value::Integer(
+            i64::try_from(limit).unwrap_or(i64::MAX),
+        ));
+        let mut statement = self.db.prepare_cached(&sql).map_err(error)?;
         let hits = statement
-            .query_map(params![needle, limit as i64], |row| {
+            .query_map(params_from_iter(values), |row| {
                 let body: String = row.get(2)?;
                 Ok(TranscriptHit {
                     session_id: row.get(0)?,
                     sequence: row.get::<_, i64>(1)? as u64,
                     from_user: row.get(3)?,
-                    snippet: snippet(&body, query),
+                    snippet: snippet(&body, query, &tokens),
                 })
             })
             .map_err(error)?
@@ -223,16 +380,66 @@ impl SessionSearchIndex {
     }
 }
 
-fn snippet(text: &str, query: &str) -> String {
-    let at = text
-        .to_ascii_lowercase()
-        .find(&query.to_ascii_lowercase())
+fn parse_query(query: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut quoted = false;
+    for character in query.chars() {
+        if character == '"' {
+            if !current.is_empty() {
+                tokens.push(std::mem::take(&mut current));
+            }
+            quoted = !quoted;
+        } else if character.is_whitespace() && !quoted {
+            if !current.is_empty() {
+                tokens.push(std::mem::take(&mut current));
+            }
+        } else {
+            current.push(character);
+        }
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    tokens
+}
+
+fn find_ascii_case_insensitive(text: &str, needle: &str) -> Option<usize> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    let needle: Vec<char> = needle
+        .chars()
+        .map(|character| character.to_ascii_lowercase())
+        .collect();
+    let characters: Vec<(usize, char)> = text.char_indices().collect();
+    let last_start = characters.len().checked_sub(needle.len())?;
+    (0..=last_start).find_map(|start| {
+        characters[start..start + needle.len()]
+            .iter()
+            .zip(&needle)
+            .all(|(&(_, character), expected)| character.to_ascii_lowercase() == *expected)
+            .then_some(characters[start].0)
+    })
+}
+
+fn snippet(text: &str, query: &str, tokens: &[String]) -> String {
+    let at = find_ascii_case_insensitive(text, query)
+        .or_else(|| {
+            tokens
+                .iter()
+                .find_map(|token| find_ascii_case_insensitive(text, token))
+        })
         .unwrap_or(0);
-    let start = text[..at]
+    let start = text
         .char_indices()
+        .take_while(|&(index, _)| index < at)
+        .map(|(index, _)| index)
+        .collect::<Vec<_>>()
+        .into_iter()
         .rev()
         .nth(34)
-        .map_or(0, |(index, _)| index);
+        .unwrap_or(0);
     let end = text[start..]
         .char_indices()
         .nth(170)
@@ -252,7 +459,169 @@ fn check(cancel: &CancellationToken) -> Result<()> {
     Ok(())
 }
 
+async fn sync_sessions(
+    timeline: &super::timeline::SqliteTimelineStore,
+    index: &mut SessionSearchIndex,
+    sessions: &[(String, u64)],
+    prune: bool,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    if prune {
+        let visible: HashSet<&str> = sessions.iter().map(|(id, _)| id.as_str()).collect();
+        let obsolete: Vec<_> = index
+            .scanned
+            .keys()
+            .filter(|id| !visible.contains(id.as_str()))
+            .cloned()
+            .collect();
+        for id in obsolete {
+            index.forget_session(&id)?;
+        }
+    }
+    let selection = selection(PAGE);
+    for (id, through) in sessions {
+        check(cancel)?;
+        let id = id.clone();
+        let through = *through;
+        let key = main_branch(&id);
+        if index
+            .scanned
+            .get(&id)
+            .is_some_and(|item| item.through > through)
+        {
+            index.forget_session(&id)?;
+        }
+        let scan = index.scanned.entry(id.clone()).or_default();
+        while scan.through < through {
+            let batch = tokio::select! {
+                result = timeline.query(&key, &selection, scan.through + 1, through) => result?,
+                _ = cancel.cancelled() => return Err(AgentError::Cancelled("Session search cancelled".into())),
+            };
+            let mut next = scan.clone();
+            let mut documents = Vec::new();
+            for event in &batch.events {
+                check(cancel)?;
+                next.apply(event, &mut documents);
+            }
+            next.through = if batch.events.len() < PAGE as usize {
+                through
+            } else {
+                batch.events.last().expect("full history page").sequence
+            };
+            let tx = index.db.transaction().map_err(error)?;
+            for document in documents {
+                let text = document
+                    .text
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                tx.execute(
+                    "INSERT INTO transcript VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![
+                        text,
+                        id,
+                        i64::try_from(document.sequence).map_err(error)?,
+                        i64::try_from(document.time).map_err(error)?,
+                        document.from_user
+                    ],
+                )
+                .map_err(error)?;
+            }
+            let scan_state = serde_json::to_string(&next).map_err(error)?;
+            tx.execute(
+                "INSERT OR REPLACE INTO watermarks (session_id, through, scan_state) VALUES (?1, ?2, ?3)",
+                params![
+                    id,
+                    i64::try_from(next.through).map_err(error)?,
+                    scan_state
+                ],
+            )
+            .map_err(error)?;
+            tx.commit().map_err(error)?;
+            *scan = next;
+        }
+    }
+    Ok(())
+}
+
 impl SessionStore {
+    async fn search_index(
+        &self,
+        cancel: &CancellationToken,
+    ) -> Result<tokio::sync::MutexGuard<'_, Option<SessionSearchIndex>>> {
+        let mut slot = tokio::select! {
+            slot = self.search.lock() => slot,
+            _ = cancel.cancelled() => return Err(AgentError::Cancelled("Session search cancelled".into())),
+        };
+        if slot.is_none() {
+            *slot = Some(SessionSearchIndex::new(self.search_path.as_deref())?);
+        }
+        Ok(slot)
+    }
+
+    pub(crate) async fn forget_search_session(&self, session_id: &str) -> Result<()> {
+        let mut slot = self.search.lock().await;
+        if slot.is_none() {
+            if self
+                .search_path
+                .as_deref()
+                .is_some_and(|path| path.exists())
+            {
+                *slot = Some(SessionSearchIndex::new(self.search_path.as_deref())?);
+            } else {
+                return Ok(());
+            }
+        }
+        if let Some(index) = slot.as_mut() {
+            index.forget_session(session_id)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn close_search(&self) {
+        let mut slot = self.search.lock().await;
+        slot.take();
+    }
+
+    pub(crate) async fn warm_search_index(&self, cancel: CancellationToken) -> Result<()> {
+        check(&cancel)?;
+        let sessions = self.warmup_sessions(cancel.clone()).await?;
+        check(&cancel)?;
+        let mut slot = self.search_index(&cancel).await?;
+        let index = slot.as_mut().expect("search index initialized");
+        sync_sessions(&self.timeline, index, &sessions, true, &cancel).await
+    }
+
+    async fn warmup_sessions(&self, cancel: CancellationToken) -> Result<Vec<(String, u64)>> {
+        self.timeline
+            .db
+            .run_read_cancellable(cancel, |connection| {
+                let mut query = connection
+                    .prepare(
+                        "SELECT s.session_id, b.sequence \
+                         FROM session_catalog c \
+                         JOIN agent_sessions s ON s.session_id = c.session_id \
+                         JOIN timeline_branches b ON b.session_id = s.session_id AND b.branch_id = 'main' \
+                         LEFT JOIN session_archives a ON a.session_id = s.session_id \
+                         WHERE a.session_id IS NULL AND s.leader_session_id IS NULL \
+                         ORDER BY c.updated_at_ms DESC, s.session_id",
+                    )
+                    .map_err(error)?;
+                let rows = query
+                    .query_map([], |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+                    })
+                    .map_err(error)?;
+                let mut sessions = Vec::new();
+                for row in rows {
+                    let (id, sequence) = row.map_err(error)?;
+                    sessions.push((id, u64::try_from(sequence).map_err(error)?));
+                }
+                Ok(sessions)
+            })
+            .await
+    }
+
     pub(crate) async fn search_transcripts(
         &self,
         sessions: Vec<SessionSummary>,
@@ -282,88 +651,13 @@ impl SessionStore {
         limit: usize,
         cancel: CancellationToken,
     ) -> Result<Vec<TranscriptHit>> {
-        let mut slot = tokio::select! {
-            slot = self.search.lock() => slot,
-            _ = cancel.cancelled() => return Err(AgentError::Cancelled("Session search cancelled".into())),
-        };
-        if slot.is_none() {
-            *slot = Some(SessionSearchIndex::new()?);
-        }
-        let index = slot.as_mut().expect("search index initialized");
-        let visible: HashSet<_> = sessions
+        let entries: Vec<(String, u64)> = sessions
             .iter()
-            .map(|item| item.session.session_id.as_str())
+            .map(|item| (item.session.session_id.clone(), item.session.sequence))
             .collect();
-        let obsolete: Vec<_> = index
-            .scanned
-            .keys()
-            .filter(|id| !visible.contains(id.as_str()))
-            .cloned()
-            .collect();
-        for id in obsolete {
-            index
-                .db
-                .execute("DELETE FROM transcript WHERE session_id = ?1", [&id])
-                .map_err(error)?;
-            index.scanned.remove(&id);
-        }
-        let selection = selection(PAGE);
-        for item in sessions {
-            check(&cancel)?;
-            let id = item.session.session_id.clone();
-            let through = item.session.sequence;
-            let key = main_branch(&id);
-            if index
-                .scanned
-                .get(&id)
-                .is_some_and(|item| item.through > through)
-            {
-                index
-                    .db
-                    .execute("DELETE FROM transcript WHERE session_id = ?1", [&id])
-                    .map_err(error)?;
-                index.scanned.remove(&id);
-            }
-            let scan = index.scanned.entry(id.clone()).or_default();
-            while scan.through < through {
-                let batch = tokio::select! {
-                    result = self.timeline.query(&key, &selection, scan.through + 1, through) => result?,
-                    _ = cancel.cancelled() => return Err(AgentError::Cancelled("Session search cancelled".into())),
-                };
-                let mut next = scan.clone();
-                let mut documents = Vec::new();
-                for event in &batch.events {
-                    check(&cancel)?;
-                    next.apply(event, &mut documents);
-                }
-                next.through = if batch.events.len() < PAGE as usize {
-                    through
-                } else {
-                    batch.events.last().expect("full history page").sequence
-                };
-                let tx = index.db.transaction().map_err(error)?;
-                for document in documents {
-                    let text = document
-                        .text
-                        .split_whitespace()
-                        .collect::<Vec<_>>()
-                        .join(" ");
-                    tx.execute(
-                        "INSERT INTO transcript VALUES (?1, ?2, ?3, ?4, ?5)",
-                        params![
-                            text,
-                            id,
-                            i64::try_from(document.sequence).map_err(error)?,
-                            i64::try_from(document.time).map_err(error)?,
-                            document.from_user
-                        ],
-                    )
-                    .map_err(error)?;
-                }
-                tx.commit().map_err(error)?;
-                *scan = next;
-            }
-        }
+        let mut slot = self.search_index(&cancel).await?;
+        let index = slot.as_mut().expect("search index initialized");
+        sync_sessions(&self.timeline, index, &entries, true, &cancel).await?;
         check(&cancel)?;
         index.document_matches(query, limit)
     }

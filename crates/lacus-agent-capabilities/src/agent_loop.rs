@@ -122,6 +122,8 @@ pub struct AgentLoop {
     history: Arc<HistoryRenderer>,
     /// The Session's guide entries, for the host-prepared path.
     guide: Arc<crate::prompt_guide::GuideEntries>,
+    /// This Session's timeline identity.
+    session: String,
     /// This branch's timeline id, which selects the entries in force.
     branch: String,
     /// Compaction is bound: budget recovery and manual steps run.
@@ -835,10 +837,10 @@ impl AgentLoop {
                     },
                 };
                 if let Some(streamed) = streamed {
-                    owner.history.store_stream(&owner.branch, through, streamed);
+                    owner.history.store_stream(&owner.session, &owner.branch, through, streamed);
                 }
                 if let Err(error) = owner.timeline.append(kind.into()) {
-                    owner.history.take_stream(&owner.branch, through);
+                    owner.history.take_stream(&owner.session, &owner.branch, through);
                     return Err(error);
                 }
                 Ok(())
@@ -1444,6 +1446,7 @@ impl DynPlugin for LoopPlugin {
                 binding,
                 history,
                 guide,
+                session: identity.session_id.clone(),
                 branch: identity.branch_id.clone(),
                 policy,
                 tasks: TaskTracker::new(),

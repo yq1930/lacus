@@ -38,6 +38,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 /// Rounds of output deltas alone wait until this long after the previous
 /// round started (timeline storage §3).
@@ -1080,6 +1081,7 @@ pub struct TurnWindow {
 pub struct SessionStore {
     pub(super) timeline: Arc<SqliteTimelineStore>,
     pub(super) search: Arc<tokio::sync::Mutex<Option<super::search::SessionSearchIndex>>>,
+    pub(super) search_path: Option<PathBuf>,
     /// The file steps on the Session's resource node: Session files and the
     /// command output a delete removes.
     files: SessionFiles,
@@ -1106,10 +1108,19 @@ impl SessionStore {
     pub fn new(db: Arc<SqliteStorage>, ctx: Ctx, files_root: usize) -> Self {
         let timeline = SqliteTimelineStore::new(db.clone());
         let titles = Titles::new(db.clone(), ctx.clone());
+        let search_path = (db.path != Path::new(":memory:"))
+            .then(|| {
+                db.path
+                    .parent()
+                    .filter(|dir| !dir.as_os_str().is_empty())
+                    .map(|dir| dir.join("search-index.sqlite"))
+            })
+            .flatten();
         let files = SessionFiles::new(db, ctx, files_root, timeline.sweep_files.clone());
         Self {
             timeline,
             search: Arc::default(),
+            search_path,
             files,
             titles,
             ownership: Arc::new(tokio::sync::Mutex::new(())),
@@ -1287,6 +1298,9 @@ impl SessionStore {
             self.files.remove_output(id).await?;
         }
         self.timeline.rollback_session(id).await?;
+        if let Err(error) = self.forget_search_session(id).await {
+            tracing::warn!(session_id = id, %error, "Session search cleanup failed");
+        }
         self.timeline.sweep_files.notify_one();
         Ok(stored)
     }
@@ -1491,11 +1505,38 @@ impl DynPlugin for SessionStorePlugin {
             let files = store.files.clone();
             let (timeline, owned_files, titles) =
                 (store.timeline.clone(), files.clone(), store.titles.clone());
-            ctx.effect(move || async move {
+            let tasks = TaskTracker::new();
+            let cancel = CancellationToken::new();
+            {
+                let warm = store.clone();
+                let warm_cancel = cancel.clone();
+                tasks.spawn(async move {
+                    tokio::select! {
+                        () = warm_cancel.cancelled() => return,
+                        () = tokio::time::sleep(Duration::from_millis(100)) => {}
+                    }
+                    let _ = warm.warm_search_index(warm_cancel).await;
+                });
+            }
+            let cleanup_cancel = cancel.clone();
+            let cleanup_tasks = tasks.clone();
+            let cleanup_store = store.clone();
+            let effect = ctx.effect(move || async move {
+                cleanup_cancel.cancel();
+                cleanup_tasks.close();
+                cleanup_tasks.wait().await;
+                cleanup_store.close_search().await;
                 titles.close().await;
                 owned_files.close().await;
                 timeline.close().await.map_err(Into::into)
-            })?;
+            });
+            if let Err(error) = effect {
+                cancel.cancel();
+                tasks.close();
+                tasks.wait().await;
+                store.close_search().await;
+                return Err(error);
+            }
             files.start();
             ctx.provide_as::<SessionStore>(store.clone())?;
             ctx.provide_as::<WorktreeAssociations>(Arc::new(WorktreeAssociations(store.clone())))?;

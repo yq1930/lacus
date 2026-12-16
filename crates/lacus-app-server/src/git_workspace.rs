@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     ffi::OsString,
     path::{Component, Path, PathBuf},
     process::Stdio,
@@ -37,6 +37,9 @@ const DIFF: &str = "git.diff";
 const STAGE: &str = "git.stage";
 const UNSTAGE: &str = "git.unstage";
 const COMMIT: &str = "git.commit";
+const DISCARD: &str = "git.discard";
+const LOG: &str = "git.log";
+const SHOW: &str = "git.show";
 const PULL_REQUEST: &str = "git.pr";
 const PULL_REQUEST_LOGS: &str = "git.pr.logs";
 const WORKTREE_CREATE: &str = "git.worktree.create";
@@ -89,6 +92,43 @@ struct PathsRequest {
 struct CommitRequest {
     cwd: String,
     message: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct DiscardRequest {
+    cwd: String,
+    #[serde(default)]
+    paths: Vec<String>,
+    #[serde(default)]
+    all: bool,
+    #[serde(default)]
+    include_untracked: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct LogRequest {
+    cwd: String,
+    #[serde(default)]
+    limit: Option<u32>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ShowRequest {
+    cwd: String,
+    commit: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct GitCommitEntry {
+    hash: String,
+    short_hash: String,
+    subject: String,
+    author: String,
+    date: String,
 }
 
 #[derive(Deserialize)]
@@ -341,6 +381,9 @@ fn validate_repo_path(root: &str, path: &str) -> Result<PathBuf, RpcError> {
     if relative
         .components()
         .any(|component| !matches!(component, Component::Normal(_)))
+        || relative
+            .components()
+            .any(|component| matches!(component, Component::Normal(name) if name == ".git"))
     {
         return Err(invalid_path(path));
     }
@@ -351,6 +394,9 @@ fn validate_repo_path(root: &str, path: &str) -> Result<PathBuf, RpcError> {
         return Err(RpcError::invalid(format!(
             "{path:?} escapes the repository"
         )));
+    }
+    if resolved.starts_with(canonical_root.join(".git")) {
+        return Err(invalid_path(path));
     }
     Ok(relative.to_path_buf())
 }
@@ -609,11 +655,11 @@ impl GitWorkspace {
             "-z",
             "-uall",
         ]);
-        let status = run(command, GIT_TIMEOUT).await.map_err(git_failed)?;
+        let status_command = command;
 
         let mut command = git(dir);
         command.args(["-c", "core.quotepath=false", "diff", "--numstat", "-z"]);
-        let unstaged_stats = parse_numstat(&run(command, GIT_TIMEOUT).await.map_err(git_failed)?);
+        let unstaged_command = command;
 
         let mut command = git(dir);
         command.args([
@@ -624,7 +670,15 @@ impl GitWorkspace {
             "--numstat",
             "-z",
         ]);
-        let staged_stats = match run(command, GIT_TIMEOUT).await {
+        let staged_command = command;
+        let (status, unstaged_stats, staged_stats) = tokio::join!(
+            run(status_command, GIT_TIMEOUT),
+            run(unstaged_command, GIT_TIMEOUT),
+            run(staged_command, GIT_TIMEOUT),
+        );
+        let status = status.map_err(git_failed)?;
+        let unstaged_stats = parse_numstat(&unstaged_stats.map_err(git_failed)?);
+        let staged_stats = match staged_stats {
             Ok(output) => parse_numstat(&output),
             Err(Failure::Missing) => return Err(git_failed(Failure::Missing)),
             Err(Failure::Failed(_)) => HashMap::new(),
@@ -909,6 +963,203 @@ impl GitWorkspace {
             .to_owned();
         let summary = message.lines().next().unwrap_or_default().trim().to_owned();
         reply(json!({ "commit": commit, "summary": summary }))
+    }
+
+    async fn discard(&self, request: DiscardRequest) -> Result<Value, RpcError> {
+        let found = place(&request.cwd).await;
+        let Some(root) = found.root else {
+            return Err(not_repository());
+        };
+        if request.all && !request.paths.is_empty() {
+            return Err(RpcError::invalid(
+                "`all` and `paths` are mutually exclusive",
+            ));
+        }
+        if !request.all && request.paths.is_empty() {
+            return Err(RpcError::invalid("At least one path is required"));
+        }
+        if request.paths.len() > MAX_PATHS {
+            return Err(RpcError::invalid(format!(
+                "at most {MAX_PATHS} paths at a time"
+            )));
+        }
+        let dir = Path::new(&root);
+        if request.all {
+            let mut head = git(dir);
+            head.args(["rev-parse", "--verify", "HEAD"]);
+            let has_head = match run(head, GIT_TIMEOUT).await {
+                Ok(_) => true,
+                Err(Failure::Missing) => return Err(git_failed(Failure::Missing)),
+                Err(Failure::Failed(_)) => false,
+            };
+            let has_index = if has_head {
+                true
+            } else {
+                let mut listed = git(dir);
+                listed.args(["ls-files", "-z"]);
+                !run(listed, GIT_TIMEOUT)
+                    .await
+                    .map_err(git_failed)?
+                    .is_empty()
+            };
+            if has_index {
+                let mut command = git(dir);
+                command.args(["checkout", "--", "."]);
+                run(command, GIT_TIMEOUT).await.map_err(git_failed)?;
+            }
+            if request.include_untracked {
+                let mut command = git(dir);
+                command.args(["clean", "-fd"]);
+                run(command, GIT_TIMEOUT).await.map_err(git_failed)?;
+            }
+            return reply(json!({}));
+        }
+        let paths = validate_paths(&root, &request.paths)?;
+        let mut listed = git(dir);
+        listed
+            .args([
+                "-c",
+                "core.quotepath=false",
+                "ls-files",
+                "--others",
+                "--exclude-standard",
+                "-z",
+                "--",
+            ])
+            .args(&paths);
+        let untracked_output = run(listed, GIT_TIMEOUT).await.map_err(git_failed)?;
+        let untracked: HashSet<PathBuf> = untracked_output
+            .split('\0')
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from)
+            .collect();
+        let (untracked_paths, tracked_paths): (Vec<PathBuf>, Vec<PathBuf>) =
+            paths.into_iter().partition(|path| untracked.contains(path));
+        if !untracked_paths.is_empty() && !request.include_untracked {
+            return Err(RpcError::invalid(
+                "includeUntracked must be true to remove untracked files",
+            ));
+        }
+        if !tracked_paths.is_empty() {
+            let mut command = git(dir);
+            command.arg("checkout").arg("--").args(&tracked_paths);
+            run(command, GIT_TIMEOUT).await.map_err(git_failed)?;
+        }
+        if !untracked_paths.is_empty() {
+            let mut command = git(dir);
+            command
+                .arg("clean")
+                .arg("-fd")
+                .arg("--")
+                .args(&untracked_paths);
+            run(command, GIT_TIMEOUT).await.map_err(git_failed)?;
+        }
+        reply(json!({}))
+    }
+
+    async fn log(&self, request: LogRequest) -> Result<Value, RpcError> {
+        let limit = request.limit.unwrap_or(15);
+        if !(1..=50).contains(&limit) {
+            return Err(RpcError::invalid("limit must be between 1 and 50"));
+        }
+        let found = place(&request.cwd).await;
+        let Some(root) = found.root else {
+            return Err(not_repository());
+        };
+        let limit = limit.to_string();
+        let mut command = git(Path::new(&root));
+        command.args([
+            "-c",
+            "core.quotepath=false",
+            "log",
+            "-n",
+            &limit,
+            "--date=iso-strict",
+            "--format=%H%x1f%h%x1f%s%x1f%an%x1f%aI%x1e",
+        ]);
+        let output = match run(command, GIT_TIMEOUT).await {
+            Ok(output) => output,
+            Err(Failure::Missing) => return Err(git_failed(Failure::Missing)),
+            Err(Failure::Failed(message))
+                if message.contains("does not have any commits yet")
+                    || message.contains("bad default revision 'HEAD'") =>
+            {
+                return reply(json!({ "commits": [] }));
+            }
+            Err(Failure::Failed(message)) => return Err(git_failed(Failure::Failed(message))),
+        };
+        let mut commits = Vec::new();
+        for record in output.split('\x1e') {
+            let record = record.trim_matches('\n');
+            if record.is_empty() {
+                continue;
+            }
+            let mut fields = record.split('\x1f');
+            let (Some(hash), Some(short_hash), Some(subject), Some(author), Some(date), None) = (
+                fields.next(),
+                fields.next(),
+                fields.next(),
+                fields.next(),
+                fields.next(),
+                fields.next(),
+            ) else {
+                continue;
+            };
+            commits.push(GitCommitEntry {
+                hash: hash.to_owned(),
+                short_hash: short_hash.to_owned(),
+                subject: subject.to_owned(),
+                author: author.to_owned(),
+                date: date.to_owned(),
+            });
+        }
+        reply(json!({ "commits": commits }))
+    }
+
+    async fn show(&self, request: ShowRequest) -> Result<Value, RpcError> {
+        let commit = request.commit;
+        if !(4..=64).contains(&commit.len())
+            || !commit
+                .chars()
+                .all(|character| character.is_ascii_hexdigit())
+        {
+            return Err(RpcError::invalid(
+                "commit must be 4 to 64 hexadecimal characters",
+            ));
+        }
+        let found = place(&request.cwd).await;
+        let Some(root) = found.root else {
+            return Err(not_repository());
+        };
+        let mut command = git(Path::new(&root));
+        command.args([
+            "-c",
+            "core.quotepath=false",
+            "show",
+            "--patch",
+            "--stat",
+            "--no-color",
+            &commit,
+            "--",
+        ]);
+        let bounded = run_bounded(command, GIT_TIMEOUT, MAX_DIFF_BYTES)
+            .await
+            .map_err(git_failed)?;
+        if !bounded.truncated && bounded.code != Some(0) {
+            let detail = String::from_utf8_lossy(&bounded.stderr).trim().to_owned();
+            let detail = if detail.is_empty() {
+                "git show failed".to_owned()
+            } else {
+                detail
+            };
+            return Err(git_failed(Failure::Failed(detail)));
+        }
+        let diff = String::from_utf8_lossy(&bounded.stdout).into_owned();
+        reply(json!({
+            "commit": commit,
+            "diff": diff,
+            "truncated": bounded.truncated,
+        }))
     }
 
     /// The GitLab instance in Settings when it hosts `cwd`'s `origin`, and
@@ -1204,6 +1455,9 @@ impl DynPlugin for GitWorkspacePlugin {
                     MethodDecl::new(STAGE, true, Interruption::Drain),
                     MethodDecl::new(UNSTAGE, true, Interruption::Drain),
                     MethodDecl::new(COMMIT, true, Interruption::Drain),
+                    MethodDecl::new(DISCARD, true, Interruption::Drain),
+                    MethodDecl::new(LOG, false, Interruption::Report),
+                    MethodDecl::new(SHOW, false, Interruption::Report),
                 ],
                 Arc::new(move |method, value, cancel, _| {
                     let workspace = workspace.clone();
@@ -1222,6 +1476,9 @@ impl DynPlugin for GitWorkspacePlugin {
                             STAGE => workspace.stage(params(value)?).await,
                             UNSTAGE => workspace.unstage(params(value)?).await,
                             COMMIT => workspace.commit(params(value)?).await,
+                            DISCARD => workspace.discard(params(value)?).await,
+                            LOG => workspace.log(params(value)?).await,
+                            SHOW => workspace.show(params(value)?).await,
                             _ => unreachable!("registered git method"),
                         }
                     })

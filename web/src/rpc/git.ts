@@ -23,6 +23,9 @@ export type GitChangedFile = { path: string; oldPath?: string; status: string; a
 export type GitChanges = { root: string; branch?: string; staged: GitChangedFile[]; unstaged: GitChangedFile[]; untracked: GitChangedFile[]; truncated: boolean }
 export type GitDiff = { path: string; diff: string; truncated: boolean; binary: boolean }
 export type GitCommitResult = { commit: string; summary: string }
+export type GitCommitEntry = { hash: string; shortHash: string; subject: string; author: string; date: string }
+export type GitCommitShow = { commit: string; diff: string; truncated: boolean }
+export type GitCommitFileDiff = { path: string; binary: boolean; added: number; removed: number; lines: DiffLine[] }
 
 const CHECK_STATES: readonly GitCheckState[] = ["success", "failure", "pending", "skipped", "neutral"]
 
@@ -148,6 +151,27 @@ export function readGitCommit(value: unknown): GitCommitResult {
   return { commit: str(source, "commit", at), summary: str(source, "summary", at) }
 }
 
+export function readGitLog(value: unknown): GitCommitEntry[] {
+  const at = "git.log"
+  return arr(obj(value, at).commits, `${at}.commits`).map((item, index) => {
+    const where = `${at}.commits[${index}]`
+    const source = obj(item, where)
+    return {
+      hash: str(source, "hash", where),
+      shortHash: str(source, "shortHash", where),
+      subject: str(source, "subject", where),
+      author: str(source, "author", where),
+      date: str(source, "date", where),
+    }
+  })
+}
+
+export function readGitShow(value: unknown): GitCommitShow {
+  const at = "git.show"
+  const source = obj(value, at)
+  return { commit: str(source, "commit", at), diff: str(source, "diff", at), truncated: bool(source, "truncated", at) }
+}
+
 export function readGitEmpty(value: unknown): void {
   obj(value, "reply")
 }
@@ -196,4 +220,69 @@ export function parseGitDiff(unified: string): DiffLine[] {
     }
   }
   return lines
+}
+
+function diffPath(raw: string, prefix: string): string | undefined {
+  const value = raw.split("\t")[0] ?? ""
+  return value !== "/dev/null" && value.startsWith(prefix) ? value.slice(prefix.length) : undefined
+}
+
+function headerDiffPath(line: string): string {
+  const rest = line.startsWith("diff --git ") ? line.slice("diff --git ".length) : ""
+  for (let at = 2; at < rest.length; at++) {
+    if (!rest.startsWith(" b/", at)) continue
+    const path = rest.slice(2, at)
+    if (path === rest.slice(at + 3)) return path
+  }
+  const split = rest.lastIndexOf(" b/")
+  return rest.startsWith("a/") && split > 2 ? rest.slice(split + 3) : rest
+}
+
+function commitFilePath(section: string): string {
+  let oldPath: string | undefined
+  let newPath: string | undefined
+  let header = ""
+  for (const line of section.split("\n")) {
+    if (line.startsWith("diff --git ")) {
+      header = line
+      continue
+    }
+    if (line.startsWith("@@") || line.startsWith("Binary files ") || line.startsWith("GIT binary patch")) break
+    if (line.startsWith("+++ ")) newPath ??= diffPath(line.slice(4), "b/")
+    else if (line.startsWith("--- ")) oldPath ??= diffPath(line.slice(4), "a/")
+  }
+  return newPath ?? oldPath ?? headerDiffPath(header)
+}
+
+export function parseMultiFileGitDiff(unified: string): GitCommitFileDiff[] {
+  const files: GitCommitFileDiff[] = []
+  let current: string[] | undefined
+  const flush = (): void => {
+    if (current === undefined) return
+    const section = current.join("\n")
+    const lines = parseGitDiff(section)
+    let added = 0
+    let removed = 0
+    for (const line of lines) {
+      if (line.sign === "+") added++
+      else if (line.sign === "-") removed++
+    }
+    files.push({
+      path: commitFilePath(section),
+      binary: section.includes("Binary files ") || section.includes("GIT binary patch"),
+      added,
+      removed,
+      lines,
+    })
+  }
+  for (const line of unified.split("\n")) {
+    if (line.startsWith("diff --git ")) {
+      flush()
+      current = [line]
+    } else if (current !== undefined) {
+      current.push(line)
+    }
+  }
+  flush()
+  return files
 }

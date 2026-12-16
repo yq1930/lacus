@@ -886,10 +886,11 @@ impl ContextPreparation {
         validate_capability_snapshot(&request)?;
         *self.prepared.lock().unwrap() =
             Some((source.turn_id.clone(), source.through, request.clone()));
-        let streamed = match self
-            .history
-            .take_stream(&self.identity.branch_id, source.through)
-        {
+        let streamed = match self.history.take_stream(
+            &self.identity.session_id,
+            &self.identity.branch_id,
+            source.through,
+        ) {
             Some(streamed) => streamed,
             None => self
                 .history
@@ -1058,7 +1059,9 @@ impl DynPlugin for ContextPreparationPlugin {
                 }
                 owner.tasks.close();
                 owner.tasks.wait().await;
-                owner.history.clear_streams(&owner.identity.branch_id);
+                owner
+                    .history
+                    .clear_streams(&owner.identity.session_id, &owner.identity.branch_id);
                 AgentError::aggregate(owner.errors.lock().unwrap().clone()).map_err(Into::into)
             })?;
             let owner = service.clone();

@@ -340,7 +340,7 @@ pub struct HistoryRenderer {
     /// Streamed contexts already rendered for a pending preparation, handed
     /// from the Loop to ContextPreparation without folding the timeline twice.
     #[doc(hidden)]
-    pub streams: Mutex<HashMap<(String, u64), StreamedContext>>,
+    pub streams: Mutex<HashMap<(String, String, u64), StreamedContext>>,
 }
 pub type DecodeProjectionCheckpoint =
     fn(&RecoverySnapshot, &AgentEvent) -> Option<ProjectionCheckpoint>;
@@ -412,26 +412,37 @@ impl Default for HistoryRenderer {
 
 impl HistoryRenderer {
     #[doc(hidden)]
-    pub fn store_stream(&self, branch: &str, through: u64, streamed: StreamedContext) {
+    pub fn store_stream(
+        &self,
+        session: &str,
+        branch: &str,
+        through: u64,
+        streamed: StreamedContext,
+    ) {
         let mut streams = self.streams.lock().unwrap();
-        streams.retain(|(name, _), _| name != branch);
-        streams.insert((branch.to_owned(), through), streamed);
+        streams.retain(|(owner, name, _), _| owner != session || name != branch);
+        streams.insert((session.to_owned(), branch.to_owned(), through), streamed);
     }
 
     #[doc(hidden)]
-    pub fn take_stream(&self, branch: &str, through: u64) -> Option<StreamedContext> {
+    pub fn take_stream(
+        &self,
+        session: &str,
+        branch: &str,
+        through: u64,
+    ) -> Option<StreamedContext> {
         self.streams
             .lock()
             .unwrap()
-            .remove(&(branch.to_owned(), through))
+            .remove(&(session.to_owned(), branch.to_owned(), through))
     }
 
     #[doc(hidden)]
-    pub fn clear_streams(&self, branch: &str) {
+    pub fn clear_streams(&self, session: &str, branch: &str) {
         self.streams
             .lock()
             .unwrap()
-            .retain(|(name, _), _| name != branch);
+            .retain(|(owner, name, _), _| owner != session || name != branch);
     }
 
     /// Encode optional state only after the final compaction fact is adopted.
