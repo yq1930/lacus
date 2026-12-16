@@ -16,28 +16,42 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    path::{Path, PathBuf},
+    collections::HashMap,
+    ffi::OsString,
+    path::{Component, Path, PathBuf},
     process::Stdio,
     sync::Arc,
     time::Duration,
 };
-use tokio::process::Command;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    process::Command,
+};
 use tokio_util::sync::CancellationToken;
 
 const NAMESPACE: &str = "git";
 const INSPECT: &str = "git.inspect";
 const STATUS: &str = "git.status";
+const CHANGES: &str = "git.changes";
+const DIFF: &str = "git.diff";
+const STAGE: &str = "git.stage";
+const UNSTAGE: &str = "git.unstage";
+const COMMIT: &str = "git.commit";
 const PULL_REQUEST: &str = "git.pr";
 const PULL_REQUEST_LOGS: &str = "git.pr.logs";
 const WORKTREE_CREATE: &str = "git.worktree.create";
 const WORKTREE_REMOVE: &str = "git.worktree.remove";
 pub(crate) const GIT_TIMEOUT: Duration = Duration::from_secs(10);
+const COMMIT_TIMEOUT: Duration = Duration::from_secs(30);
 const GH_TIMEOUT: Duration = Duration::from_secs(20);
 /// Adding a worktree checks out every file and removing one deletes them,
 /// ignored builds included, which takes far longer than a query in a large
 /// repository; a git killed half-way leaves a half-written worktree behind.
 const WORKTREE_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_PATHS: usize = 200;
+const MAX_CHANGED_FILES: usize = 500;
+const MAX_DIFF_BYTES: usize = 256 * 1024;
+const MAX_COMMIT_MESSAGE_BYTES: usize = 64 * 1024;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -49,6 +63,32 @@ struct InspectRequest {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct CwdRequest {
     cwd: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct DiffRequest {
+    cwd: String,
+    path: String,
+    #[serde(default)]
+    staged: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PathsRequest {
+    cwd: String,
+    #[serde(default)]
+    paths: Vec<String>,
+    #[serde(default)]
+    all: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CommitRequest {
+    cwd: String,
+    message: String,
 }
 
 #[derive(Deserialize)]
@@ -87,6 +127,20 @@ struct Check {
     url: Option<String>,
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct GitChangedFile {
+    path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    old_path: Option<String>,
+    status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    added: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    removed: Option<u64>,
+    binary: bool,
+}
+
 pub(crate) fn git(cwd: &Path) -> Command {
     let mut command = Command::new("git");
     command
@@ -95,6 +149,7 @@ pub(crate) fn git(cwd: &Path) -> Command {
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env_remove("GIT_DIR")
+        .env_remove("GIT_COMMON_DIR")
         .env_remove("GIT_WORK_TREE")
         .stdin(Stdio::null())
         .kill_on_drop(true);
@@ -127,6 +182,272 @@ impl std::fmt::Display for Failure {
             Self::Missing => f.write_str("Git is not installed"),
             Self::Failed(message) => f.write_str(message),
         }
+    }
+}
+
+struct Bounded {
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    code: Option<i32>,
+    truncated: bool,
+}
+
+async fn run_bounded(
+    command: Command,
+    limit: Duration,
+    max_bytes: usize,
+) -> Result<Bounded, Failure> {
+    run_bounded_input(command, limit, max_bytes, None).await
+}
+
+async fn run_bounded_input(
+    mut command: Command,
+    limit: Duration,
+    max_bytes: usize,
+    input: Option<&[u8]>,
+) -> Result<Bounded, Failure> {
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    if input.is_some() {
+        command.stdin(Stdio::piped());
+    } else {
+        command.stdin(Stdio::null());
+    }
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(Failure::Missing);
+        }
+        Err(error) => return Err(Failure::Failed(error.to_string())),
+    };
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let stdin = child.stdin.take();
+    let operation = async {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let write = async {
+            if let (Some(mut stdin), Some(input)) = (stdin, input) {
+                stdin
+                    .write_all(input)
+                    .await
+                    .map_err(|error| Failure::Failed(error.to_string()))?;
+            }
+            Ok::<(), Failure>(())
+        };
+        let read_stdout = async {
+            if let Some(stdout) = stdout {
+                stdout
+                    .take(max_bytes as u64 + 1)
+                    .read_to_end(&mut out)
+                    .await
+                    .map_err(|error| Failure::Failed(error.to_string()))?;
+            }
+            Ok::<(), Failure>(())
+        };
+        let read_stderr = async {
+            if let Some(stderr) = stderr {
+                stderr
+                    .take(max_bytes as u64 + 1)
+                    .read_to_end(&mut err)
+                    .await
+                    .map_err(|error| Failure::Failed(error.to_string()))?;
+            }
+            Ok::<(), Failure>(())
+        };
+        let (written, out_read, err_read) = tokio::join!(write, read_stdout, read_stderr);
+        written?;
+        out_read?;
+        err_read?;
+        let truncated = out.len() > max_bytes;
+        let stderr_truncated = err.len() > max_bytes;
+        out.truncate(max_bytes);
+        err.truncate(max_bytes);
+        let code = if truncated || stderr_truncated {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            None
+        } else {
+            child
+                .wait()
+                .await
+                .map_err(|error| Failure::Failed(error.to_string()))?
+                .code()
+        };
+        Ok(Bounded {
+            stdout: out,
+            stderr: err,
+            code,
+            truncated,
+        })
+    };
+    match tokio::time::timeout(limit, operation).await {
+        Ok(result) => result,
+        Err(_) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            Err(Failure::Failed("timed out".into()))
+        }
+    }
+}
+
+fn invalid_path(path: &str) -> RpcError {
+    RpcError::invalid(format!("{path:?} is not a valid repository path"))
+}
+
+fn canonical_target(target: &Path) -> Result<PathBuf, RpcError> {
+    let mut current = target.to_path_buf();
+    let mut suffix: Vec<OsString> = Vec::new();
+    loop {
+        if let Ok(canonical) = std::fs::canonicalize(&current) {
+            let mut resolved = canonical;
+            for component in suffix.iter().rev() {
+                resolved.push(component);
+            }
+            return Ok(resolved);
+        }
+        let name = current.file_name().map(|name| name.to_os_string());
+        let Some(parent) = current.parent() else {
+            return Err(RpcError::app(
+                -32000,
+                "git_failed",
+                format!("Cannot resolve {}", target.display()),
+            ));
+        };
+        let Some(name) = name else {
+            return Err(RpcError::app(
+                -32000,
+                "git_failed",
+                format!("Cannot resolve {}", target.display()),
+            ));
+        };
+        suffix.push(name);
+        current = parent.to_path_buf();
+    }
+}
+
+/// A repository-relative path whose components stay inside `root`, including
+/// through symlinks: only `Normal` components are allowed and the resolved
+/// target (or nearest existing ancestor for a deleted file) must remain under
+/// the canonical repository root.
+fn validate_repo_path(root: &str, path: &str) -> Result<PathBuf, RpcError> {
+    if path.is_empty()
+        || path.contains('\0')
+        || path.starts_with('-')
+        || Path::new(path).is_absolute()
+    {
+        return Err(invalid_path(path));
+    }
+    let relative = Path::new(path);
+    if relative
+        .components()
+        .any(|component| !matches!(component, Component::Normal(_)))
+    {
+        return Err(invalid_path(path));
+    }
+    let canonical_root = std::fs::canonicalize(root)
+        .map_err(|error| RpcError::app(-32000, "git_failed", error.to_string()))?;
+    let resolved = canonical_target(&Path::new(root).join(relative))?;
+    if !resolved.starts_with(&canonical_root) {
+        return Err(RpcError::invalid(format!(
+            "{path:?} escapes the repository"
+        )));
+    }
+    Ok(relative.to_path_buf())
+}
+
+fn validate_paths(root: &str, paths: &[String]) -> Result<Vec<PathBuf>, RpcError> {
+    if paths.is_empty() {
+        return Err(RpcError::invalid("At least one path is required"));
+    }
+    if paths.len() > MAX_PATHS {
+        return Err(RpcError::invalid(format!(
+            "at most {MAX_PATHS} paths at a time"
+        )));
+    }
+    paths
+        .iter()
+        .map(|path| validate_repo_path(root, path))
+        .collect()
+}
+
+type Numstat = HashMap<String, (Option<u64>, Option<u64>, bool)>;
+
+fn parse_numstat(output: &str) -> Numstat {
+    let mut stats = HashMap::new();
+    let mut fields = output.split('\0');
+    while let Some(entry) = fields.next() {
+        if entry.is_empty() {
+            continue;
+        }
+        let mut parts = entry.splitn(3, '\t');
+        let added = parts.next().unwrap_or_default();
+        let removed = parts.next().unwrap_or_default();
+        let path = parts.next().unwrap_or_default();
+        let path = if path.is_empty() {
+            let _old = fields.next();
+            fields.next().unwrap_or_default().to_owned()
+        } else {
+            path.to_owned()
+        };
+        if path.is_empty() {
+            continue;
+        }
+        let binary = added == "-" || removed == "-";
+        let added = if binary { None } else { added.parse().ok() };
+        let removed = if binary { None } else { removed.parse().ok() };
+        stats.insert(path, (added, removed, binary));
+    }
+    stats
+}
+
+fn is_conflict(x: char, y: char) -> bool {
+    matches!(
+        (x, y),
+        ('D', 'D') | ('A', 'U') | ('U', 'D') | ('U', 'A') | ('D', 'U') | ('A', 'A') | ('U', 'U')
+    )
+}
+
+fn status_code(code: char, conflict: bool) -> &'static str {
+    if conflict {
+        return "U";
+    }
+    match code {
+        'M' | 'T' => "M",
+        'A' => "A",
+        'D' => "D",
+        'R' => "R",
+        'C' => "C",
+        'U' => "U",
+        '?' => "?",
+        _ => "M",
+    }
+}
+
+fn changed_file(
+    path: String,
+    old_path: Option<String>,
+    status: &str,
+    stats: Option<&(Option<u64>, Option<u64>, bool)>,
+) -> GitChangedFile {
+    let (added, removed, binary) = match stats {
+        Some((added, removed, binary)) => (*added, *removed, *binary),
+        None => (None, None, false),
+    };
+    GitChangedFile {
+        path,
+        old_path,
+        status: status.to_owned(),
+        added,
+        removed,
+        binary,
+    }
+}
+
+fn push_capped(files: &mut Vec<GitChangedFile>, file: GitChangedFile, truncated: &mut bool) {
+    if files.len() < MAX_CHANGED_FILES {
+        files.push(file);
+    } else {
+        *truncated = true;
     }
 }
 
@@ -270,6 +591,324 @@ impl GitWorkspace {
             "changed": changed,
             "managed": managed,
         }))
+    }
+
+    async fn changes(&self, request: CwdRequest) -> Result<Value, RpcError> {
+        let found = place(&request.cwd).await;
+        let Some(root) = found.root else {
+            return Err(not_repository());
+        };
+        let dir = Path::new(&root);
+
+        let mut command = git(dir);
+        command.args([
+            "-c",
+            "core.quotepath=false",
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "-uall",
+        ]);
+        let status = run(command, GIT_TIMEOUT).await.map_err(git_failed)?;
+
+        let mut command = git(dir);
+        command.args(["-c", "core.quotepath=false", "diff", "--numstat", "-z"]);
+        let unstaged_stats = parse_numstat(&run(command, GIT_TIMEOUT).await.map_err(git_failed)?);
+
+        let mut command = git(dir);
+        command.args([
+            "-c",
+            "core.quotepath=false",
+            "diff",
+            "--cached",
+            "--numstat",
+            "-z",
+        ]);
+        let staged_stats = match run(command, GIT_TIMEOUT).await {
+            Ok(output) => parse_numstat(&output),
+            Err(Failure::Missing) => return Err(git_failed(Failure::Missing)),
+            Err(Failure::Failed(_)) => HashMap::new(),
+        };
+
+        let (mut staged, mut unstaged, mut untracked) = (Vec::new(), Vec::new(), Vec::new());
+        let mut truncated = false;
+        let mut fields = status.split('\0');
+        while let Some(entry) = fields.next() {
+            if entry.is_empty() {
+                continue;
+            }
+            let raw = entry.as_bytes();
+            if raw.len() < 3 || raw[2] != b' ' {
+                continue;
+            }
+            let x = raw[0] as char;
+            let y = raw[1] as char;
+            let path = entry[3..].to_owned();
+            let renamed = matches!(x, 'R' | 'C') || matches!(y, 'R' | 'C');
+            let old_path = if renamed {
+                fields
+                    .next()
+                    .filter(|old| !old.is_empty())
+                    .map(str::to_owned)
+            } else {
+                None
+            };
+            if x == '?' || y == '?' {
+                if x == '?' && y == '?' {
+                    push_capped(
+                        &mut untracked,
+                        changed_file(path, None, "?", None),
+                        &mut truncated,
+                    );
+                }
+                continue;
+            }
+            if x == '!' || y == '!' {
+                continue;
+            }
+            let conflict = is_conflict(x, y);
+            if x != ' ' {
+                let status = status_code(x, conflict);
+                let old = matches!(x, 'R' | 'C').then(|| old_path.clone()).flatten();
+                push_capped(
+                    &mut staged,
+                    changed_file(path.clone(), old, status, staged_stats.get(&path)),
+                    &mut truncated,
+                );
+            }
+            if y != ' ' {
+                let status = status_code(y, conflict);
+                let old = matches!(y, 'R' | 'C').then(|| old_path.clone()).flatten();
+                push_capped(
+                    &mut unstaged,
+                    changed_file(path.clone(), old, status, unstaged_stats.get(&path)),
+                    &mut truncated,
+                );
+            }
+        }
+        reply(json!({
+            "root": root,
+            "branch": found.branch,
+            "staged": staged,
+            "unstaged": unstaged,
+            "untracked": untracked,
+            "truncated": truncated,
+        }))
+    }
+
+    async fn diff(&self, request: DiffRequest) -> Result<Value, RpcError> {
+        let found = place(&request.cwd).await;
+        let Some(root) = found.root else {
+            return Err(not_repository());
+        };
+        let relative = validate_repo_path(&root, &request.path)?;
+        let dir = Path::new(&root);
+        let result = if request.staged {
+            let mut command = git(dir);
+            command
+                .args([
+                    "-c",
+                    "core.quotepath=false",
+                    "diff",
+                    "--cached",
+                    "--no-color",
+                    "--",
+                ])
+                .arg(&relative);
+            run_bounded(command, GIT_TIMEOUT, MAX_DIFF_BYTES)
+                .await
+                .map_err(git_failed)?
+        } else {
+            let mut command = git(dir);
+            command
+                .args(["ls-files", "--others", "--exclude-standard", "-z", "--"])
+                .arg(&relative);
+            let untracked = run(command, GIT_TIMEOUT).await.map_err(git_failed)?;
+            let mut command = git(dir);
+            command.args(["-c", "core.quotepath=false", "diff"]);
+            if untracked.is_empty() {
+                command.args(["--no-color", "--"]).arg(&relative);
+            } else {
+                command
+                    .args(["--no-index", "--no-color", "--", "/dev/null"])
+                    .arg(&relative);
+            }
+            run_bounded(command, GIT_TIMEOUT, MAX_DIFF_BYTES)
+                .await
+                .map_err(git_failed)?
+        };
+        let permitted = result.code == Some(0) || (!request.staged && result.code == Some(1));
+        if !result.truncated && !permitted {
+            let detail = String::from_utf8_lossy(&result.stderr).trim().to_owned();
+            let detail = if detail.is_empty() {
+                "git diff failed".to_owned()
+            } else {
+                detail
+            };
+            return Err(git_failed(Failure::Failed(detail)));
+        }
+        let mut text = String::from_utf8_lossy(&result.stdout).into_owned();
+        let binary = result.stdout.contains(&0)
+            || text
+                .lines()
+                .any(|line| line.starts_with("Binary files ") && line.ends_with(" differ"));
+        if binary {
+            return reply(json!({
+                "path": request.path,
+                "diff": "",
+                "truncated": false,
+                "binary": true,
+            }));
+        }
+        if result.truncated {
+            let mut end = text.len().min(MAX_DIFF_BYTES);
+            while end > 0 && !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            text.truncate(end);
+        }
+        reply(json!({
+            "path": request.path,
+            "diff": text,
+            "truncated": result.truncated,
+            "binary": false,
+        }))
+    }
+
+    async fn stage(&self, request: PathsRequest) -> Result<Value, RpcError> {
+        let found = place(&request.cwd).await;
+        let Some(root) = found.root else {
+            return Err(not_repository());
+        };
+        let dir = Path::new(&root);
+        if request.all {
+            let mut command = git(dir);
+            command.args(["add", "-A"]);
+            run(command, GIT_TIMEOUT).await.map_err(git_failed)?;
+        } else {
+            let paths = validate_paths(&root, &request.paths)?;
+            let mut command = git(dir);
+            command.arg("add").arg("--").args(&paths);
+            run(command, GIT_TIMEOUT).await.map_err(git_failed)?;
+        }
+        reply(json!({}))
+    }
+
+    async fn unstage(&self, request: PathsRequest) -> Result<Value, RpcError> {
+        let found = place(&request.cwd).await;
+        let Some(root) = found.root else {
+            return Err(not_repository());
+        };
+        let dir = Path::new(&root);
+        let mut head = git(dir);
+        head.args(["rev-parse", "--verify", "HEAD"]);
+        let has_head = match run(head, GIT_TIMEOUT).await {
+            Ok(_) => true,
+            Err(Failure::Missing) => return Err(git_failed(Failure::Missing)),
+            Err(Failure::Failed(_)) => false,
+        };
+        if has_head {
+            if request.all {
+                let mut command = git(dir);
+                command.args(["reset", "-q", "HEAD"]);
+                run(command, GIT_TIMEOUT).await.map_err(git_failed)?;
+            } else {
+                let paths = validate_paths(&root, &request.paths)?;
+                let mut command = git(dir);
+                command.args(["restore", "--staged", "--"]).args(&paths);
+                match run(command, GIT_TIMEOUT).await {
+                    Ok(_) => {}
+                    Err(Failure::Missing) => return Err(git_failed(Failure::Missing)),
+                    Err(Failure::Failed(_)) => {
+                        let mut fallback = git(dir);
+                        fallback.args(["reset", "-q", "HEAD", "--"]).args(&paths);
+                        run(fallback, GIT_TIMEOUT).await.map_err(git_failed)?;
+                    }
+                }
+            }
+        } else if request.all {
+            let mut command = git(dir);
+            command.args(["rm", "-rf", "--cached", "--ignore-unmatch", "."]);
+            run(command, GIT_TIMEOUT).await.map_err(git_failed)?;
+        } else {
+            let paths = validate_paths(&root, &request.paths)?;
+            let mut command = git(dir);
+            command
+                .args(["rm", "-f", "--cached", "--ignore-unmatch", "--"])
+                .args(&paths);
+            run(command, GIT_TIMEOUT).await.map_err(git_failed)?;
+        }
+        reply(json!({}))
+    }
+
+    async fn commit(&self, request: CommitRequest) -> Result<Value, RpcError> {
+        let message = request.message;
+        if message.trim().is_empty() {
+            return Err(RpcError::invalid("Commit message must not be empty"));
+        }
+        if message.contains('\0') {
+            return Err(RpcError::invalid("Commit message must not contain NUL"));
+        }
+        if message.len() > MAX_COMMIT_MESSAGE_BYTES {
+            return Err(RpcError::invalid("Commit message is too long"));
+        }
+        let found = place(&request.cwd).await;
+        let Some(root) = found.root else {
+            return Err(not_repository());
+        };
+        let dir = Path::new(&root);
+        let mut check = git(dir);
+        check.args(["diff", "--cached", "--quiet"]);
+        let checked = run_bounded(check, GIT_TIMEOUT, 1024)
+            .await
+            .map_err(git_failed)?;
+        match checked.code {
+            Some(0) => {
+                return Err(RpcError::app(
+                    -32000,
+                    "git_failed",
+                    "No staged changes to commit",
+                ));
+            }
+            Some(1) => {}
+            _ => {
+                let detail = String::from_utf8_lossy(&checked.stderr).trim().to_owned();
+                let detail = if detail.is_empty() {
+                    "git diff failed".to_owned()
+                } else {
+                    detail
+                };
+                return Err(git_failed(Failure::Failed(detail)));
+            }
+        }
+        let mut command = git(dir);
+        command.args(["commit", "-F", "-"]);
+        let result = run_bounded_input(
+            command,
+            COMMIT_TIMEOUT,
+            MAX_DIFF_BYTES,
+            Some(message.as_bytes()),
+        )
+        .await
+        .map_err(git_failed)?;
+        if result.code != Some(0) {
+            let detail = String::from_utf8_lossy(&result.stderr).trim().to_owned();
+            let detail = if detail.is_empty() {
+                "git commit failed".to_owned()
+            } else {
+                detail
+            };
+            return Err(git_failed(Failure::Failed(detail)));
+        }
+        let mut command = git(dir);
+        command.args(["rev-parse", "--short", "HEAD"]);
+        let commit = run(command, GIT_TIMEOUT)
+            .await
+            .map_err(git_failed)?
+            .trim()
+            .to_owned();
+        let summary = message.lines().next().unwrap_or_default().trim().to_owned();
+        reply(json!({ "commit": commit, "summary": summary }))
     }
 
     /// The GitLab instance in Settings when it hosts `cwd`'s `origin`, and
@@ -556,10 +1195,15 @@ impl DynPlugin for GitWorkspacePlugin {
                 vec![
                     MethodDecl::new(INSPECT, false, Interruption::Report),
                     MethodDecl::new(STATUS, false, Interruption::Report),
+                    MethodDecl::new(CHANGES, false, Interruption::Report),
+                    MethodDecl::new(DIFF, false, Interruption::Report),
                     MethodDecl::new(PULL_REQUEST, false, Interruption::Report),
                     MethodDecl::new(PULL_REQUEST_LOGS, false, Interruption::Report),
                     MethodDecl::new(WORKTREE_CREATE, true, Interruption::Drain),
                     MethodDecl::new(WORKTREE_REMOVE, true, Interruption::Drain),
+                    MethodDecl::new(STAGE, true, Interruption::Drain),
+                    MethodDecl::new(UNSTAGE, true, Interruption::Drain),
+                    MethodDecl::new(COMMIT, true, Interruption::Drain),
                 ],
                 Arc::new(move |method, value, cancel, _| {
                     let workspace = workspace.clone();
@@ -567,12 +1211,17 @@ impl DynPlugin for GitWorkspacePlugin {
                         match method.as_str() {
                             INSPECT => workspace.inspect(params(value)?).await,
                             STATUS => workspace.status(params(value)?).await,
+                            CHANGES => workspace.changes(params(value)?).await,
+                            DIFF => workspace.diff(params(value)?).await,
                             PULL_REQUEST => workspace.pull_request(params(value)?, cancel).await,
                             PULL_REQUEST_LOGS => {
                                 workspace.pull_request_logs(params(value)?, cancel).await
                             }
                             WORKTREE_CREATE => workspace.create_worktree(params(value)?).await,
                             WORKTREE_REMOVE => workspace.remove_worktree(params(value)?).await,
+                            STAGE => workspace.stage(params(value)?).await,
+                            UNSTAGE => workspace.unstage(params(value)?).await,
+                            COMMIT => workspace.commit(params(value)?).await,
                             _ => unreachable!("registered git method"),
                         }
                     })

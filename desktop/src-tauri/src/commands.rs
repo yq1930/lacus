@@ -92,6 +92,7 @@ pub fn notify_attention(
     body: String,
     session_id: Option<String>,
     active_session: Option<bool>,
+    sound: Option<bool>,
 ) -> Result<(), String> {
     if !in_local_workspace(&app, &window)? {
         return Err("Notifications are only available in the local workspace".into());
@@ -116,7 +117,24 @@ pub fn notify_attention(
             + 1;
         let _ = window.set_badge_count(Some(unread));
     }
-    crate::notifications::send(&app, title, body, session_id)
+    crate::notifications::send(&app, title, body, session_id, sound.unwrap_or(true))
+}
+
+/// Removes delivered macOS notifications for one Session.
+#[tauri::command]
+pub fn clear_session_notifications(
+    app: AppHandle,
+    window: WebviewWindow,
+    session_id: String,
+) -> Result<(), String> {
+    if !in_local_workspace(&app, &window)? {
+        return Err("Notifications are only available in the local workspace".into());
+    }
+    if !is_session_id(&session_id) {
+        return Err("Not a Session id".into());
+    }
+    crate::notifications::clear_session(session_id);
+    Ok(())
 }
 
 /// Clears the Dock badge once the window is in front.

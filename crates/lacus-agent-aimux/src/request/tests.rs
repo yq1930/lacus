@@ -711,6 +711,10 @@ async fn the_bedrock_body_carries_the_canonical_tool_schema() {
         body["toolConfig"]["tools"][0]["toolSpec"]["inputSchema"]["json"],
         canonical_shaped_schema()
     );
+    assert_eq!(
+        body["toolConfig"]["tools"][1],
+        json!({"cachePoint": {"type": "default"}})
+    );
 }
 
 #[tokio::test]

@@ -10,15 +10,18 @@ use objc2::{
     rc::Retained,
     runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject},
 };
-use objc2_foundation::{NSDictionary, NSError, NSString};
+use objc2_foundation::{NSArray, NSDictionary, NSError, NSString};
 use objc2_user_notifications::{
     UNAuthorizationOptions, UNMutableNotificationContent, UNNotification,
     UNNotificationPresentationOptions, UNNotificationRequest, UNNotificationResponse,
     UNNotificationSound, UNUserNotificationCenter, UNUserNotificationCenterDelegate,
 };
-use std::sync::{
-    OnceLock,
-    atomic::{AtomicBool, Ordering},
+use std::{
+    ptr::NonNull,
+    sync::{
+        OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 use tauri::AppHandle;
 use tauri_plugin_notification::NotificationExt;
@@ -38,12 +41,15 @@ define_class!(
         fn will_present(
             &self,
             _center: &UNUserNotificationCenter,
-            _notification: &UNNotification,
+            notification: &UNNotification,
             completion_handler: &block2::DynBlock<dyn Fn(UNNotificationPresentationOptions)>,
         ) {
-            completion_handler.call((UNNotificationPresentationOptions::Banner
-                | UNNotificationPresentationOptions::List
-                | UNNotificationPresentationOptions::Sound,));
+            let mut options =
+                UNNotificationPresentationOptions::Banner | UNNotificationPresentationOptions::List;
+            if notification.request().content().sound().is_some() {
+                options |= UNNotificationPresentationOptions::Sound;
+            }
+            completion_handler.call((options,));
         }
 
         #[unsafe(method(userNotificationCenter:didReceiveNotificationResponse:withCompletionHandler:))]
@@ -114,9 +120,10 @@ pub fn send(
     title: String,
     body: String,
     session_id: Option<String>,
+    sound: bool,
 ) -> Result<(), String> {
     if computer_permissions::bundle_path().is_some() {
-        send_bundled(title, body, session_id)
+        send_bundled(title, body, session_id, sound)
     } else {
         let mut builder = app.notification().builder().title(title).body(body);
         if let Some(session_id) = session_id {
@@ -126,13 +133,20 @@ pub fn send(
     }
 }
 
-fn send_bundled(title: String, body: String, session_id: Option<String>) -> Result<(), String> {
+fn send_bundled(
+    title: String,
+    body: String,
+    session_id: Option<String>,
+    sound: bool,
+) -> Result<(), String> {
     let center = UNUserNotificationCenter::currentNotificationCenter();
     authorize_once(&center);
     let content = UNMutableNotificationContent::new();
     content.setTitle(&NSString::from_str(&title));
     content.setBody(&NSString::from_str(&body));
-    content.setSound(Some(&UNNotificationSound::defaultSound()));
+    if sound {
+        content.setSound(Some(&UNNotificationSound::defaultSound()));
+    }
     if let Some(session_id) = session_id {
         content.setThreadIdentifier(&NSString::from_str(&session_id));
         let key = NSString::from_str("sessionId");
@@ -164,6 +178,35 @@ fn send_bundled(title: String, body: String, session_id: Option<String>) -> Resu
     Ok(())
 }
 
+/// Removes the delivered notifications tagged with `session_id` on its thread
+/// identifier, leaving other Sessions' banners in place.
+pub fn clear_session(session_id: String) {
+    if computer_permissions::bundle_path().is_none() {
+        return;
+    }
+    let center = UNUserNotificationCenter::currentNotificationCenter();
+    let callback_center = center.clone();
+    let handler = block2::RcBlock::new(move |delivered: NonNull<NSArray<UNNotification>>| {
+        // SAFETY: the system delivers a valid array for the duration of the callback.
+        let delivered = unsafe { delivered.as_ref() };
+        let identifiers: Vec<Retained<NSString>> = delivered
+            .to_vec()
+            .into_iter()
+            .filter_map(|notification| {
+                let request = notification.request();
+                (request.content().threadIdentifier().to_string() == session_id)
+                    .then(|| request.identifier())
+            })
+            .collect();
+        if !identifiers.is_empty() {
+            callback_center.removeDeliveredNotificationsWithIdentifiers(
+                &NSArray::from_retained_slice(&identifiers),
+            );
+        }
+    });
+    center.getDeliveredNotificationsWithCompletionHandler(&handler);
+}
+
 fn authorize_once(center: &UNUserNotificationCenter) {
     if AUTHORIZED.swap(true, Ordering::AcqRel) {
         return;
@@ -191,7 +234,10 @@ fn open_notification(app: AppHandle, session: Option<String>) {
         commands::clear_attention(&handle);
         window::activate_app();
         match session.as_deref() {
-            Some(id) if commands::is_session_id(id) => menu_bar::open_session(&handle, id),
+            Some(id) if commands::is_session_id(id) => {
+                clear_session(id.to_owned());
+                menu_bar::open_session(&handle, id);
+            }
             _ => window::show(&handle),
         }
     });

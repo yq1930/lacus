@@ -163,7 +163,7 @@ impl DynPlugin for ShowPaneSessionPlugin {
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let config = ctx.require_at(&self.config)?;
-            if config.collaboration_role == CollaborationRole::Member {
+            if config.collaboration_role == CollaborationRole::Member || !config.workspace_ui {
                 return Ok(Effect::Done);
             }
             let identity = ctx.require_at(&self.identity)?;

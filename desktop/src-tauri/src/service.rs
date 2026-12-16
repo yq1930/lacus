@@ -317,6 +317,7 @@ impl Service {
                 .local(false)
                 .remote(format!("{origin}/*"))
                 .permission("allow-choose-workspace")
+                .permission("allow-clear-session-notifications")
                 .permission("allow-close-window")
                 .permission("allow-computer-permission-info")
                 .permission("allow-installed-apps")

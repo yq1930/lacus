@@ -361,6 +361,7 @@ impl AgentIndex {
                 config.cwd = cwd;
                 config.permission_policy = policy.clone();
                 config.interactive = false;
+                config.workspace_ui = false;
                 if self.selects_models {
                     let selection = self
                         .model_selection()

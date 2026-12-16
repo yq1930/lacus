@@ -40,6 +40,10 @@ const TOOL_IMAGE_LABEL: &str = "Tool output from tool call";
 /// Anthropic's limit on cache breakpoints in one request.
 const ANTHROPIC_CACHE_BREAKPOINTS: usize = 4;
 
+/// Bedrock's limit on cache points in one request: system, toolConfig and
+/// up to two trailing message blocks.
+const BEDROCK_CACHE_BREAKPOINTS: usize = 4;
+
 /// The breakpoint this port marks on the System and the conversation tail: the
 /// API's five-minute lifetime, refreshed on each use.
 fn cache_breakpoint() -> SharedProviderOptions {
@@ -136,8 +140,10 @@ pub(crate) fn convert(
                 ProviderKind::Bedrock => Some(bedrock_cache_point()),
                 _ => None,
             };
-            cache_breakpoints =
-                usize::from(*kind == ProviderKind::Anthropic && provider_options.is_some());
+            cache_breakpoints = usize::from(
+                matches!(*kind, ProviderKind::Anthropic | ProviderKind::Bedrock)
+                    && provider_options.is_some(),
+            );
             prompt.push(LanguageModelMessage::System {
                 content: text.clone(),
                 provider_options,
@@ -159,8 +165,7 @@ pub(crate) fn convert(
             let implicit = matches!(kind, ProviderKind::Anthropic | ProviderKind::Bedrock)
                 && explicit == 0
                 && !parts.is_empty();
-            cache_breakpoints =
-                explicit + usize::from(*kind == ProviderKind::Anthropic && implicit);
+            cache_breakpoints = explicit + usize::from(implicit);
             for (
                 index,
                 SystemPromptPart::Text {
@@ -225,13 +230,20 @@ pub(crate) fn convert(
                 .collect::<Result<Vec<_>, HostError>>()
         })
         .transpose()?;
-    if *kind == ProviderKind::Anthropic
-        && cache_breakpoints < ANTHROPIC_CACHE_BREAKPOINTS
-        && let Some(tools) = tools.as_mut()
+    if let Some(tools) = tools.as_mut()
         && let Some(Tool::Function(tool)) = tools.last_mut()
     {
-        tool.provider_options = Some(cache_breakpoint());
-        cache_breakpoints += 1;
+        match kind {
+            ProviderKind::Anthropic if cache_breakpoints < ANTHROPIC_CACHE_BREAKPOINTS => {
+                tool.provider_options = Some(cache_breakpoint());
+                cache_breakpoints += 1;
+            }
+            ProviderKind::Bedrock if cache_breakpoints < BEDROCK_CACHE_BREAKPOINTS => {
+                tool.provider_options = Some(bedrock_cache_point());
+                cache_breakpoints += 1;
+            }
+            _ => {}
+        }
     }
 
     let mut calls = HashMap::new();
@@ -294,7 +306,11 @@ pub(crate) fn convert(
             if !blocks.is_empty() {
                 let start = blocks.len().saturating_sub(2);
                 for index in blocks[start..].iter().copied() {
+                    if cache_breakpoints >= BEDROCK_CACHE_BREAKPOINTS {
+                        break;
+                    }
                     mark_message_cache_breakpoint(&mut prompt[index], bedrock_cache_point());
+                    cache_breakpoints += 1;
                 }
             }
         }

@@ -2,6 +2,7 @@
 //! provider-defined tool input schemas of the pinned upstream factories.
 
 use super::anthropic_model_support::supports_strict_tools;
+use super::options;
 use crate::anthropic::internal::{AnthropicTool, prepare_tools_with_provider};
 use aimux_core::AiMuxError;
 use aimux_core::options::LanguageModelV4ToolChoice;
@@ -269,26 +270,27 @@ pub fn prepare_tools(
     };
 
     let supports_strict = supports_strict_tools(model_id);
-    let tool_specs: Vec<Value> = filtered
-        .iter()
-        .map(|t| {
-            let mut spec = serde_json::Map::new();
-            spec.insert("name".to_string(), json!(t.name));
-            if let Some(ref desc) = t.description
-                && !desc.trim().is_empty()
-            {
-                spec.insert("description".to_string(), json!(desc));
-            }
-            if let Some(strict) = t.strict
-                && supports_strict
-                && (!strict || is_strict_schema_compatible(&t.input_schema))
-            {
-                spec.insert("strict".to_string(), json!(strict));
-            }
-            spec.insert("inputSchema".to_string(), json!({ "json": t.input_schema }));
-            json!({ "toolSpec": Value::Object(spec) })
-        })
-        .collect();
+    let mut tool_specs: Vec<Value> = Vec::new();
+    for t in filtered {
+        let mut spec = serde_json::Map::new();
+        spec.insert("name".to_string(), json!(t.name));
+        if let Some(ref desc) = t.description
+            && !desc.trim().is_empty()
+        {
+            spec.insert("description".to_string(), json!(desc));
+        }
+        if let Some(strict) = t.strict
+            && supports_strict
+            && (!strict || is_strict_schema_compatible(&t.input_schema))
+        {
+            spec.insert("strict".to_string(), json!(strict));
+        }
+        spec.insert("inputSchema".to_string(), json!({ "json": t.input_schema }));
+        tool_specs.push(json!({ "toolSpec": Value::Object(spec) }));
+        if let Some(cp) = options::cache_point(t.provider_options.as_ref()) {
+            tool_specs.push(cp);
+        }
+    }
 
     if tool_specs.is_empty() {
         return json!({});

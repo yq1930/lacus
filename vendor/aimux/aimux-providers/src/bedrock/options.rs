@@ -2,7 +2,7 @@
 
 use aimux_core::shared::{JsonObject, SharedProviderOptions, provider_namespace};
 use aimux_core::types::ProviderMetadata;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 /// The namespace: read and written.
 pub(crate) const AMAZON_BEDROCK: &str = "amazonBedrock";
@@ -17,6 +17,12 @@ pub(crate) fn read(provider_options: Option<&SharedProviderOptions>) -> Option<&
     options
         .get(AMAZON_BEDROCK)
         .or_else(|| options.get("bedrock"))
+}
+
+/// A `{ cachePoint: {...} }` content block read from `amazonBedrock.cachePoint`,
+/// when present.
+pub(crate) fn cache_point(provider_options: Option<&SharedProviderOptions>) -> Option<Value> {
+    Some(json!({"cachePoint": read(provider_options)?.get("cachePoint")?}))
 }
 
 /// Wrap `payload` as response metadata under the namespace key.

@@ -79,6 +79,7 @@ fn main() {
             apps::open_in_app,
             awake::keep_awake,
             commands::choose_workspace,
+            commands::clear_session_notifications,
             computer_permissions::computer_permission_info,
             computer_permissions::request_computer_permission,
             computer_permissions::restart_local_service,
@@ -164,7 +165,12 @@ fn main() {
             label,
             event: WindowEvent::Focused(true),
             ..
-        } if window::shows_workspace(&label) => commands::clear_attention(app),
+        } if window::shows_workspace(&label) => {
+            commands::clear_attention(app);
+            if let Some(session) = label.strip_prefix(window::SESSION_PREFIX) {
+                notifications::clear_session(session.to_owned());
+            }
+        }
         RunEvent::WindowEvent {
             label,
             event: WindowEvent::DragDrop(event),

@@ -7,6 +7,7 @@ use crate::{
     skills_management::skills_error,
 };
 use lacus_agent_capabilities::{
+    environment_clients::ClientChannel,
     methods::{Accepted, RpcError},
     permission::{Permission, PermissionState, PermissionUpdateError},
     skills::SkillsBranch,
@@ -1631,6 +1632,8 @@ impl Connection {
         if let Some(interactive) = params.interactive {
             config.interactive = interactive;
         }
+        config.workspace_ui = config.interactive
+            && matches!(self.channel(), ClientChannel::Web | ClientChannel::Desktop);
         if let Some(env) = env {
             config.env = env;
         }

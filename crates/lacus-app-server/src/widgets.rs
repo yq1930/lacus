@@ -170,7 +170,7 @@ impl DynPlugin for WidgetSessionPlugin {
             let prompts = ctx.require_at(&self.prompts)?;
             let config = ctx.require_at(&self.config)?;
             let tools = ctx.require_at(&self.tools)?;
-            if config.collaboration_role != CollaborationRole::Member {
+            if config.collaboration_role != CollaborationRole::Member && config.workspace_ui {
                 prompts.register(ctx, SOURCE, Arc::new(Guide(GUIDE, ORDER)))?;
                 prompts.register(ctx, TASKS_SOURCE, Arc::new(Guide(TASKS_GUIDE, TASKS_ORDER)))?;
                 prompts.register(

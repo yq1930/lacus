@@ -59,6 +59,14 @@ pub struct SessionConfig {
         skip_serializing_if = "is_interactive"
     )]
     pub interactive: bool,
+    /// Fixed at creation: whether the Session's client draws the Web
+    /// workspace's reply widgets and `show_pane`. Background Sessions skip
+    /// those UI-only prompts. Absence means `true`, so only `false` is written.
+    #[serde(
+        default = "default_workspace_ui",
+        skip_serializing_if = "is_workspace_ui"
+    )]
+    pub workspace_ui: bool,
     /// Fixed at creation from the Session's environment: variables every
     /// process the Session runs for it gets over the service's environment.
     /// Only a non-empty map is written, so other records keep their form.
@@ -75,6 +83,12 @@ fn default_interactive() -> bool {
 }
 fn is_interactive(interactive: &bool) -> bool {
     *interactive
+}
+fn default_workspace_ui() -> bool {
+    true
+}
+fn is_workspace_ui(workspace_ui: &bool) -> bool {
+    *workspace_ui
 }
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -108,6 +122,7 @@ impl Default for SessionConfig {
             tools: Some(vec!["echo".into(), "wait".into(), "branch".into()]),
             collaboration_role: CollaborationRole::Leader,
             interactive: default_interactive(),
+            workspace_ui: true,
             env: BTreeMap::new(),
             additional_directories: Vec::new(),
         }

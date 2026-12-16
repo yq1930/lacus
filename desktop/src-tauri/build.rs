@@ -2,6 +2,7 @@ fn main() {
     tauri_build::try_build(tauri_build::Attributes::new().app_manifest(
         tauri_build::AppManifest::new().commands(&[
             "choose_workspace",
+            "clear_session_notifications",
             "close_window",
             "computer_permission_info",
             "installed_apps",

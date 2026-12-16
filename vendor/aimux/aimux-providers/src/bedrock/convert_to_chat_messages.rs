@@ -89,7 +89,7 @@ pub(super) fn convert_prompt(
                         unreachable!()
                     };
                     system.push(json!({ "text": content }));
-                    if let Some(cp) = cache_point(provider_options.as_ref()) {
+                    if let Some(cp) = options::cache_point(provider_options.as_ref()) {
                         system.push(cp);
                     }
                 }
@@ -116,7 +116,7 @@ pub(super) fn convert_prompt(
                                         &file.provider_options
                                     }
                                 };
-                                if let Some(cp) = cache_point(po.as_ref()) {
+                                if let Some(cp) = options::cache_point(po.as_ref()) {
                                     content.push(cp);
                                 }
                             }
@@ -136,7 +136,9 @@ pub(super) fn convert_prompt(
                                     &mut document_counter,
                                     is_mistral,
                                 );
-                                if let Some(cp) = cache_point(part.provider_options.as_ref()) {
+                                if let Some(cp) =
+                                    options::cache_point(part.provider_options.as_ref())
+                                {
                                     content.push(cp);
                                 }
                             }
@@ -144,7 +146,7 @@ pub(super) fn convert_prompt(
                         }
                         _ => unreachable!(),
                     };
-                    if let Some(cp) = cache_point(provider_options.as_ref()) {
+                    if let Some(cp) = options::cache_point(provider_options.as_ref()) {
                         content.push(cp);
                     }
                 }
@@ -246,7 +248,7 @@ pub(super) fn convert_prompt(
                             }
                         }
                     }
-                    if let Some(cp) = cache_point(provider_options.as_ref()) {
+                    if let Some(cp) = options::cache_point(provider_options.as_ref()) {
                         if matches!(parts.last(), Some(AssistantPart::ToolResult(_))) {
                             results.push(cp);
                         } else {
@@ -422,7 +424,7 @@ fn assistant_cache_point(part: &AssistantPart) -> Option<Value> {
         AssistantPart::ToolResult(part) => &part.provider_options,
         _ => return None,
     };
-    cache_point(po.as_ref())
+    options::cache_point(po.as_ref())
 }
 
 /// Whether `citations.enabled` is set on a part's `amazonBedrock` provider
@@ -517,10 +519,6 @@ fn mime_to_document_format(media_type: &str) -> &'static str {
         "text/markdown" => "md",
         _ => "txt",
     }
-}
-
-fn cache_point(provider_options: Option<&SharedProviderOptions>) -> Option<Value> {
-    Some(json!({"cachePoint": options::read(provider_options)?.get("cachePoint")?}))
 }
 
 fn append_user_message(messages: &mut Vec<Value>, content: Vec<Value>) {
