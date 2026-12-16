@@ -9,16 +9,21 @@ use super::{
     wrote,
 };
 use crate::host::HostError;
-use lacus_agent_types::{JsonObject, ToolResult};
+use lacus_agent_types::{JsonObject, ToolContent, ToolResult};
 use serde_json::{Value, json};
 use std::{
+    collections::HashSet,
     io::{ErrorKind, Read},
     path::Path,
 };
 use tokio_util::sync::CancellationToken;
 
 /// Max combined UTF-16 length of oldText + newText.
-const EDIT_INPUT_MAX_CHARS: usize = 10_000;
+const EDIT_INPUT_MAX_CHARS: usize = 20_000;
+/// Max combined UTF-16 length across all `edits` in one call.
+const EDIT_BATCH_MAX_CHARS: usize = 60_000;
+/// Max number of edits in one atomic batch.
+const EDIT_BATCH_MAX_EDITS: usize = 50;
 /// TS limit: min(1 GiB, V8 `MAX_STRING_LENGTH`).
 const EDIT_TARGET_MAX_BYTES: u64 = 536_870_888;
 /// Read size per cancellation check.
@@ -28,14 +33,22 @@ const EDIT_DIFF_CONTEXT: usize = 3;
 /// A longer file gets no closest-text hint on a refused edit.
 const CLOSEST_MAX_FILE_LINES: usize = 100_000;
 /// Lines the closest-text hint shows.
-const CLOSEST_MAX_LINES: usize = 12;
+const CLOSEST_MAX_LINES: usize = 16;
+/// Context lines shown before and after the closest block.
+const CLOSEST_CONTEXT_LINES: usize = 2;
+/// Candidate window starts scored before choosing the best multi-line window.
+const CLOSEST_CANDIDATE_LIMIT: usize = 12;
 /// Chars of one line the closest-text hint shows.
 const CLOSEST_MAX_LINE_CHARS: usize = 200;
+/// Number of match locations shown by a multiple-match error.
+const MULTIPLE_MATCH_MAX_LOCATIONS: usize = 8;
+/// Chars of one source line previewed by a multiple-match error.
+const MULTIPLE_MATCH_PREVIEW_CHARS: usize = 100;
 
 pub(super) fn definition() -> Value {
     json!({
         "name": "edit",
-        "description": "Edit an existing file by replacing exact text matches. Read the file first, then derive oldText and newText from the latest read result. Use this tool for ordinary incremental text edits instead of shell commands or Python. Supports single replacement (default) or replacing all matches with replaceAll.",
+        "description": "Edit an existing file by replacing exact text matches. Read the file first, then derive oldText and newText from the latest read result. Use this tool for ordinary incremental text edits instead of shell commands or Python. For one change pass oldText + newText (optional replaceAll); to change several places in the same file atomically in one round trip, pass edits as an array instead of top-level oldText/newText.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -43,8 +56,23 @@ pub(super) fn definition() -> Value {
                 "oldText": { "type": "string", "description": "Text to find and replace (exact match)." },
                 "newText": { "type": "string", "description": "Replacement text." },
                 "replaceAll": { "type": "boolean", "description": "Replace all occurrences (default: false)." },
+                "edits": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 50,
+                    "description": "Sequential replacements applied atomically in a single write. Mutually exclusive with top-level oldText/newText.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "oldText": { "type": "string", "description": "Text to find and replace (exact match)." },
+                            "newText": { "type": "string", "description": "Replacement text." },
+                            "replaceAll": { "type": "boolean", "description": "Replace all occurrences (default: false)." }
+                        },
+                        "required": ["oldText", "newText"]
+                    }
+                },
             },
-            "required": ["path", "oldText", "newText"],
+            "required": ["path"],
         },
         "source": "builtin",
         "risk": "write_filesystem",
@@ -55,11 +83,16 @@ pub(super) fn definition() -> Value {
     })
 }
 
-struct Input {
-    path: String,
+struct EditOp {
     old_text: String,
     new_text: String,
     replace_all: bool,
+}
+
+struct Input {
+    path: String,
+    ops: Vec<EditOp>,
+    batch: bool,
 }
 
 fn parse(input: &JsonObject) -> Result<Input, ToolResult> {
@@ -67,6 +100,70 @@ fn parse(input: &JsonObject) -> Result<Input, ToolResult> {
     else {
         return Err(invalid_input("edit requires a non-empty string path."));
     };
+    let has_edits = field(input, "edits").is_some();
+    let has_legacy = field(input, "oldText").is_some()
+        || field(input, "newText").is_some()
+        || field(input, "replaceAll").is_some();
+    if has_edits && has_legacy {
+        return Err(invalid_input(
+            "edits is mutually exclusive with top-level oldText, newText, and replaceAll; use one form.",
+        ));
+    }
+    if has_edits {
+        let Some(items) = field(input, "edits").and_then(Value::as_array) else {
+            return Err(invalid_input(format!(
+                "edits must be a non-empty array of 1 to {EDIT_BATCH_MAX_EDITS} edits."
+            )));
+        };
+        if items.is_empty() || items.len() > EDIT_BATCH_MAX_EDITS {
+            return Err(invalid_input(format!(
+                "edits must contain 1 to {EDIT_BATCH_MAX_EDITS} edits."
+            )));
+        }
+        let mut ops = Vec::with_capacity(items.len());
+        for (index, item) in items.iter().enumerate() {
+            let Some(object) = item.as_object() else {
+                return Err(invalid_input(format!(
+                    "edit[{index}] must be an object with oldText and newText."
+                )));
+            };
+            let old_text = match object.get("oldText") {
+                Some(Value::String(text)) if !text.is_empty() => text.clone(),
+                _ => {
+                    return Err(invalid_input(format!(
+                        "edit[{index}] requires a non-empty string oldText."
+                    )));
+                }
+            };
+            let Some(Value::String(new_text)) = object.get("newText") else {
+                return Err(invalid_input(format!(
+                    "edit[{index}] requires a string newText."
+                )));
+            };
+            let replace_all = match object.get("replaceAll") {
+                None | Some(Value::Null) => false,
+                Some(Value::Bool(value)) => *value,
+                _ => {
+                    return Err(invalid_input(format!(
+                        "edit[{index}] replaceAll must be a boolean."
+                    )));
+                }
+            };
+            if old_text == *new_text {
+                return Err(with_batch_index(no_change_error(), index));
+            }
+            ops.push(EditOp {
+                old_text,
+                new_text: new_text.clone(),
+                replace_all,
+            });
+        }
+        return Ok(Input {
+            path: path.clone(),
+            ops,
+            batch: true,
+        });
+    }
     let Some(Value::String(old_text)) = field(input, "oldText") else {
         return Err(invalid_input("edit requires a string oldText."));
     };
@@ -78,9 +175,12 @@ fn parse(input: &JsonObject) -> Result<Input, ToolResult> {
     };
     Ok(Input {
         path: path.clone(),
-        old_text: old_text.clone(),
-        new_text: new_text.clone(),
-        replace_all: field(input, "replaceAll") == Some(&Value::Bool(true)),
+        ops: vec![EditOp {
+            old_text: old_text.clone(),
+            new_text: new_text.clone(),
+            replace_all: field(input, "replaceAll") == Some(&Value::Bool(true)),
+        }],
+        batch: false,
     })
 }
 
@@ -95,20 +195,45 @@ pub(super) async fn run(
         Err(result) => return Ok(result),
     };
     let established = reads.established();
-    let chars = js_len(&input.old_text) + js_len(&input.new_text);
-    if chars > EDIT_INPUT_MAX_CHARS {
-        return Ok(failed(
-            format!(
-                "edit input too large: oldText + newText is {chars} chars, limit is {EDIT_INPUT_MAX_CHARS} chars."
-            ),
-            json!({ "code": "input_too_large", "chars": chars, "limit": EDIT_INPUT_MAX_CHARS }),
-        ));
-    }
-    if input.old_text == input.new_text {
-        return Ok(failed(
-            "oldText and newText are identical; no change needed.",
-            json!({ "code": "no_change" }),
-        ));
+    let total_chars: usize = input
+        .ops
+        .iter()
+        .map(|op| js_len(&op.old_text) + js_len(&op.new_text))
+        .sum();
+    if input.batch {
+        if total_chars > EDIT_BATCH_MAX_CHARS {
+            return Ok(failed(
+                format!(
+                    "edit input too large: total oldText + newText across all edits is {total_chars} chars, limit is {EDIT_BATCH_MAX_CHARS} chars."
+                ),
+                json!({ "code": "input_too_large", "chars": total_chars, "limit": EDIT_BATCH_MAX_CHARS }),
+            ));
+        }
+        for (index, op) in input.ops.iter().enumerate() {
+            let chars = js_len(&op.old_text) + js_len(&op.new_text);
+            if chars > EDIT_INPUT_MAX_CHARS {
+                let result = failed(
+                    format!(
+                        "edit input too large: oldText + newText is {chars} chars, limit is {EDIT_INPUT_MAX_CHARS} chars."
+                    ),
+                    json!({ "code": "input_too_large", "chars": chars, "limit": EDIT_INPUT_MAX_CHARS }),
+                );
+                return Ok(with_batch_index(result, index));
+            }
+        }
+    } else {
+        if total_chars > EDIT_INPUT_MAX_CHARS {
+            return Ok(failed(
+                format!(
+                    "edit input too large: oldText + newText is {total_chars} chars, limit is {EDIT_INPUT_MAX_CHARS} chars."
+                ),
+                json!({ "code": "input_too_large", "chars": total_chars, "limit": EDIT_INPUT_MAX_CHARS }),
+            ));
+        }
+        let op = &input.ops[0];
+        if op.old_text == op.new_text {
+            return Ok(no_change_error());
+        }
     }
     let (cwd, home, requested) = (tools.cwd.clone(), tools.home.clone(), input.path.clone());
     let path = match blocking(move || resolve_path(&cwd, &home, &requested)).await? {
@@ -167,6 +292,7 @@ struct Prepared {
     after: String,
     written: Vec<u8>,
     count: usize,
+    edits_applied: Option<usize>,
     recovery: Option<Recovery>,
     diff: String,
 }
@@ -262,14 +388,29 @@ fn prepare(
         Eol::None => Eol::Lf,
         eol => eol,
     };
-    let Replaced {
-        content: after,
-        count,
-        recovery,
-    } = match replace(&before, input, eol) {
-        Ok(replaced) => replaced,
-        Err(result) => return done(result),
-    };
+    let mut current = before.clone();
+    let mut count = 0usize;
+    let mut recovery = None;
+    for (index, op) in input.ops.iter().enumerate() {
+        match replace(&current, op, eol) {
+            Ok(replaced) => {
+                count += replaced.count;
+                if recovery.is_none() {
+                    recovery = replaced.recovery;
+                }
+                current = replaced.content;
+            }
+            Err(result) => {
+                let result = if input.batch {
+                    with_batch_index(result, index)
+                } else {
+                    result
+                };
+                return done(result);
+            }
+        }
+    }
+    let after = current;
     Cancelled::check(cancel)?;
     let diff = unified_diff(&to_lf(&before), &to_lf(&after));
     let written = match codec::encode_text(&after, &binding) {
@@ -284,6 +425,7 @@ fn prepare(
         after,
         written,
         count,
+        edits_applied: input.batch.then_some(input.ops.len()),
         recovery,
         diff,
     }))
@@ -303,6 +445,7 @@ fn publish(
         after,
         written,
         count,
+        edits_applied,
         recovery,
         diff,
         ..
@@ -328,6 +471,9 @@ fn publish(
         "revision": hex(&raw_revision),
         "diff": diff,
     });
+    if let Some(edits_applied) = edits_applied {
+        structured["editsApplied"] = json!(edits_applied);
+    }
     if let Some(recovery) = recovery {
         structured["recovery"] = json!(recovery.code());
     }
@@ -366,10 +512,86 @@ fn to_crlf(text: &str) -> String {
     text.replace('\n', "\r\n")
 }
 
-fn multiple_matches(matches: usize) -> ToolResult {
+fn no_change_error() -> ToolResult {
     failed(
-        "oldText matched more than once; set replaceAll to true to replace all matches.",
-        json!({ "code": "multiple_matches", "matches": matches }),
+        "oldText and newText are identical; no change needed.",
+        json!({ "code": "no_change" }),
+    )
+}
+
+fn with_batch_index(mut result: ToolResult, index: usize) -> ToolResult {
+    if let ToolContent::Text(text) = &mut result.content {
+        *text = format!("edit[{index}]: {text}");
+    }
+    if let Some(structured) = result.structured_content.as_mut() {
+        structured.insert("failedEditIndex".into(), json!(index));
+    }
+    result
+}
+
+fn line_number_at(text: &str, byte_offset: usize) -> usize {
+    text.as_bytes()[..byte_offset.min(text.len())]
+        .iter()
+        .filter(|byte| **byte == b'\n')
+        .count()
+        + 1
+}
+
+fn match_locations(
+    matched_in: &str,
+    source_lines: &str,
+    positions: impl IntoIterator<Item = usize>,
+) -> Vec<(usize, String)> {
+    let lines: Vec<&str> = source_lines.split('\n').collect();
+    positions
+        .into_iter()
+        .take(MULTIPLE_MATCH_MAX_LOCATIONS)
+        .map(|position| {
+            let line = line_number_at(matched_in, position);
+            let preview = lines
+                .get(line.saturating_sub(1))
+                .map(|text| {
+                    text.chars()
+                        .take(MULTIPLE_MATCH_PREVIEW_CHARS)
+                        .collect::<String>()
+                })
+                .unwrap_or_default();
+            (line, preview)
+        })
+        .collect()
+}
+
+fn multiple_matches(matches: usize, locations: &[(usize, String)]) -> ToolResult {
+    let listed = locations
+        .iter()
+        .take(MULTIPLE_MATCH_MAX_LOCATIONS)
+        .map(|(line, _)| line.to_string())
+        .collect::<Vec<_>>();
+    let mut message = if listed.is_empty() {
+        format!("oldText matched {matches} times")
+    } else {
+        format!(
+            "oldText matched {matches} times (at lines {}).",
+            listed.join(", ")
+        )
+    };
+    if listed.is_empty() {
+        message.push('.');
+    }
+    message.push_str(
+        " Provide more surrounding context to make oldText unique, or set replaceAll to true:",
+    );
+    for (line, preview) in locations.iter().take(MULTIPLE_MATCH_MAX_LOCATIONS) {
+        message.push_str(&format!("\n  {line}: {preview}"));
+    }
+    let lines = locations
+        .iter()
+        .take(MULTIPLE_MATCH_MAX_LOCATIONS)
+        .map(|(line, _)| *line)
+        .collect::<Vec<_>>();
+    failed(
+        message,
+        json!({ "code": "multiple_matches", "matches": matches, "lines": lines }),
     )
 }
 
@@ -429,11 +651,11 @@ struct Replaced {
 /// makes copying text: `read`'s line numbers, one level of escaping, and each
 /// line's surrounding whitespace. A recovered match must be as unique as an
 /// exact one, and the result says which recovery located it.
-fn replace(file: &str, input: &Input, eol: Eol) -> Result<Replaced, ToolResult> {
+fn replace(file: &str, op: &EditOp, eol: Eol) -> Result<Replaced, ToolResult> {
     let lf_file = to_lf(file);
-    let lf_old = to_lf(&input.old_text);
-    let lf_new = to_lf(&input.new_text);
-    let replace_all = input.replace_all;
+    let lf_old = to_lf(&op.old_text);
+    let lf_new = to_lf(&op.new_text);
+    let replace_all = op.replace_all;
     let replaced = |found: Option<(String, usize)>, recovery| {
         found.map(|(content, count)| Replaced {
             content,
@@ -499,7 +721,12 @@ fn replace_text(
     let exact = lf_file.matches(lf_old).count();
     if exact > 0 {
         if !replace_all && exact > 1 {
-            return Err(multiple_matches(exact));
+            let locations = match_locations(
+                lf_file,
+                lf_file,
+                lf_file.match_indices(lf_old).map(|(position, _)| position),
+            );
+            return Err(multiple_matches(exact, &locations));
         }
         let limit = if replace_all { usize::MAX } else { 1 };
         let content = match eol {
@@ -519,7 +746,14 @@ fn replace_text(
     };
     if matches > 0 {
         if !replace_all && matches > 1 {
-            return Err(multiple_matches(matches));
+            let locations = match_locations(
+                &normalized_file,
+                lf_file,
+                normalized_file
+                    .match_indices(normalized_old.as_str())
+                    .map(|(position, _)| position),
+            );
+            return Err(multiple_matches(matches, &locations));
         }
         let content = replace_by_normalized_positions(
             file,
@@ -621,7 +855,24 @@ fn replace_line_block(
     let start = match starts.as_slice() {
         [] => return Ok(None),
         [start] => *start,
-        _ => return Err(multiple_matches(starts.len())),
+        _ => {
+            let locations = starts
+                .iter()
+                .take(MULTIPLE_MATCH_MAX_LOCATIONS)
+                .map(|start| {
+                    let preview = lines
+                        .get(*start)
+                        .map(|text| {
+                            text.chars()
+                                .take(MULTIPLE_MATCH_PREVIEW_CHARS)
+                                .collect::<String>()
+                        })
+                        .unwrap_or_default();
+                    (start + 1, preview)
+                })
+                .collect::<Vec<_>>();
+            return Err(multiple_matches(starts.len(), &locations));
+        }
     };
     let block = &lines[start..start + wanted.len()];
     let lf_start: usize = lines[..start].iter().map(|line| line.len() + 1).sum();
@@ -724,8 +975,7 @@ fn words(line: &str) -> impl Iterator<Item = &str> {
         .filter(|word| !word.is_empty())
 }
 
-/// The lines around the file line sharing the most words with `oldText`'s
-/// wordiest line, when it shares at least half of them.
+/// The lines around the file block sharing the most words with `oldText`.
 fn closest_lines(lf_file: &str, lf_old: &str) -> Option<String> {
     let lines: Vec<&str> = lf_file.split('\n').collect();
     if lines.len() > CLOSEST_MAX_FILE_LINES {
@@ -736,32 +986,34 @@ fn closest_lines(lf_file: &str, lf_old: &str) -> Option<String> {
         .iter()
         .enumerate()
         .max_by_key(|(index, line)| (words(line).count(), std::cmp::Reverse(*index)))?;
-    let anchor_words: std::collections::HashSet<&str> = words(anchor).collect();
+    let anchor_words: HashSet<&str> = words(anchor).collect();
     if anchor_words.is_empty() {
         return None;
     }
-    let shared = |line: &str| {
-        words(line)
-            .collect::<std::collections::HashSet<_>>()
-            .intersection(&anchor_words)
-            .count()
+    let start = if old_lines.len() >= 2 {
+        closest_window_start(&lines, &old_lines, anchor_index, &anchor_words)?
+    } else {
+        let (best, score) = lines
+            .iter()
+            .enumerate()
+            .map(|(index, line)| (index, shared_words(line, &anchor_words)))
+            .max_by_key(|(index, score)| (*score, std::cmp::Reverse(*index)))?;
+        if score * 2 < anchor_words.len() {
+            return None;
+        }
+        best.saturating_sub(anchor_index)
     };
-    let (best, score) = lines
-        .iter()
-        .enumerate()
-        .map(|(index, line)| (index, shared(line)))
-        .max_by_key(|(index, score)| (*score, std::cmp::Reverse(*index)))?;
-    if score * 2 < anchor_words.len() {
-        return None;
-    }
-    let start = best.saturating_sub(anchor_index);
-    let end = (start + old_lines.len().min(CLOSEST_MAX_LINES)).min(lines.len());
-    let shown = lines[start..end]
+    let block_end = (start + old_lines.len()).min(lines.len());
+    let context_start = start.saturating_sub(CLOSEST_CONTEXT_LINES);
+    let context_end = (block_end + CLOSEST_CONTEXT_LINES).min(lines.len());
+    let show_start = context_start;
+    let show_end = (context_start + CLOSEST_MAX_LINES).min(context_end);
+    let shown = lines[show_start..show_end]
         .iter()
         .enumerate()
         .map(|(index, line)| {
             let line: String = line.chars().take(CLOSEST_MAX_LINE_CHARS).collect();
-            format!("{}\t{line}", start + index + 1)
+            format!("{}\t{line}", show_start + index + 1)
         })
         .collect::<Vec<_>>()
         .join("\n");
@@ -769,6 +1021,58 @@ fn closest_lines(lf_file: &str, lf_old: &str) -> Option<String> {
         "The closest text is at line {}; derive oldText from it:\n{shown}",
         start + 1
     ))
+}
+
+fn shared_words(line: &str, wanted: &HashSet<&str>) -> usize {
+    words(line)
+        .collect::<HashSet<_>>()
+        .intersection(wanted)
+        .count()
+}
+
+fn closest_window_start(
+    lines: &[&str],
+    old_lines: &[&str],
+    anchor_index: usize,
+    anchor_words: &HashSet<&str>,
+) -> Option<usize> {
+    let mut candidates: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+    for (line_index, line) in lines.iter().enumerate() {
+        let score = shared_words(line, anchor_words);
+        if score == 0 {
+            continue;
+        }
+        let start = line_index.saturating_sub(anchor_index);
+        let entry = candidates.entry(start).or_default();
+        *entry = (*entry).max(score);
+    }
+    let mut starts: Vec<(usize, usize)> = candidates.into_iter().collect();
+    starts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    starts.truncate(CLOSEST_CANDIDATE_LIMIT);
+    let mut best: Option<(usize, usize)> = None;
+    for (start, _) in starts {
+        let mut score = 0usize;
+        for (offset, old_line) in old_lines.iter().enumerate() {
+            let old_words: HashSet<&str> = words(old_line).collect();
+            if old_words.is_empty() {
+                continue;
+            }
+            if let Some(file_line) = lines.get(start + offset) {
+                let file_words: HashSet<&str> = words(file_line).collect();
+                score += old_words.intersection(&file_words).count();
+            }
+        }
+        match best {
+            Some((best_score, best_start))
+                if score < best_score || (score == best_score && start >= best_start) => {}
+            _ => best = Some((score, start)),
+        }
+    }
+    let (score, start) = best?;
+    if score * 2 < anchor_words.len() {
+        return None;
+    }
+    Some(start)
 }
 
 /// Smart quotes, Unicode dashes and special spaces map to ASCII one char to

@@ -60,6 +60,7 @@ pub fn convert(
             media.as_str(),
             "text/plain"
                 | "text/markdown"
+                | "text/x-markdown"
                 | "text/csv"
                 | "application/json"
                 | "application/xml"
@@ -311,12 +312,138 @@ fn convert_html(html: &str, url: &Url) -> Converted {
     }
 }
 
+struct ParsedTag<'a> {
+    name: String,
+    closing: bool,
+    self_closing: bool,
+    attrs: &'a str,
+}
+
+fn find_tag_end(html: &str, start: usize) -> Option<usize> {
+    if start >= html.len() || html.as_bytes()[start] != b'<' {
+        return None;
+    }
+    if html[start..].starts_with("<!--") {
+        return html[start + 4..]
+            .find("-->")
+            .map(|offset| start + 4 + offset + 3);
+    }
+    let bytes = html.as_bytes();
+    let mut index = start + 1;
+    let mut quote = None;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        match quote {
+            Some(active) => {
+                if byte == active {
+                    quote = None;
+                }
+            }
+            None => match byte {
+                b'"' | b'\'' => quote = Some(byte),
+                b'>' => return Some(index + 1),
+                _ => {}
+            },
+        }
+        index += 1;
+    }
+    None
+}
+
+fn parse_tag_content(raw: &str) -> Option<ParsedTag<'_>> {
+    let trimmed = raw.trim_end();
+    if trimmed.is_empty()
+        || trimmed.starts_with(char::is_whitespace)
+        || trimmed.starts_with('!')
+        || trimmed.starts_with('?')
+    {
+        return None;
+    }
+    let (closing, rest) = match trimmed.strip_prefix('/') {
+        Some(rest) => (true, rest),
+        None => (false, trimmed),
+    };
+    if !rest.starts_with(|c: char| c.is_ascii_alphabetic()) {
+        return None;
+    }
+    let name_end = rest
+        .find(|c: char| c.is_ascii_whitespace() || c == '/')
+        .unwrap_or(rest.len());
+    let name = &rest[..name_end];
+    if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+        return None;
+    }
+    let after = &rest[name_end..];
+    let self_closing = !closing && after.trim_end().ends_with('/');
+    let attrs = if closing {
+        ""
+    } else {
+        after.trim().trim_end_matches('/').trim()
+    };
+    Some(ParsedTag {
+        name: name.to_ascii_lowercase(),
+        closing,
+        self_closing,
+        attrs,
+    })
+}
+
+fn is_void_tag(name: &str) -> bool {
+    matches!(
+        name,
+        "area"
+            | "base"
+            | "br"
+            | "col"
+            | "embed"
+            | "hr"
+            | "img"
+            | "input"
+            | "link"
+            | "meta"
+            | "param"
+            | "source"
+            | "track"
+            | "wbr"
+    )
+}
+
 fn extract_tag_inner(html: &str, tag: &str) -> Option<String> {
-    let pattern = format!(r"(?is)<{tag}\b[^>]*>(.*?)</{tag}\s*>");
-    let re = Regex::new(&pattern).ok()?;
-    re.captures(html)
-        .and_then(|c| c.get(1))
-        .map(|m| m.as_str().to_owned())
+    let mut index = 0;
+    let mut depth = 0usize;
+    let mut content_start = 0usize;
+    while index < html.len() {
+        let relative = html[index..].find('<')?;
+        let start = index + relative;
+        let end = find_tag_end(html, start)?;
+        let raw = &html[start + 1..end - 1];
+        let trimmed = raw.trim();
+        if trimmed.starts_with('!') || trimmed.starts_with('?') {
+            index = end;
+            continue;
+        }
+        let Some(parsed) = parse_tag_content(raw) else {
+            index = start + 1;
+            continue;
+        };
+        if parsed.name == tag {
+            if parsed.closing {
+                if depth > 0 {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(html[content_start..start].to_owned());
+                    }
+                }
+            } else if !parsed.self_closing {
+                if depth == 0 {
+                    content_start = end;
+                }
+                depth += 1;
+            }
+        }
+        index = end;
+    }
+    None
 }
 
 fn extract_base_href(html: &str) -> Option<String> {
@@ -335,29 +462,174 @@ fn extract_base_href(html: &str) -> Option<String> {
 }
 
 fn strip_noise_elements(html: &str) -> String {
-    let mut current = comment_regex().replace_all(html, "").into_owned();
-    for tag in [
-        "script", "style", "noscript", "template", "svg", "iframe", "nav", "button", "select",
-        "textarea",
-    ] {
-        let pattern = format!(r"(?is)<{tag}\b[^>]*>.*?</{tag}\s*>");
-        if let Ok(re) = Regex::new(&pattern) {
-            current = re.replace_all(&current, "").into_owned();
-        }
+    let without_comments = comment_regex().replace_all(html, "");
+    let has_main = has_tag(&without_comments, "main") || has_tag(&without_comments, "article");
+    let stripped = strip_noise_pass(&without_comments, true);
+    if has_main || plain_text(&stripped).chars().count() >= 80 {
+        return stripped;
     }
-    static ROLE_NAV_RE: OnceLock<Regex> = OnceLock::new();
-    let role_nav = ROLE_NAV_RE.get_or_init(|| {
-        Regex::new(
-            r#"(?is)<([a-z0-9]+)\b[^>]*\brole\s*=\s*(?:"navigation"|'navigation'|navigation)\b[^>]*>.*?</[a-z0-9]+\s*>"#,
-        )
-        .unwrap()
-    });
-    current = role_nav.replace_all(&current, "").into_owned();
-    static VOID_NOISE_RE: OnceLock<Regex> = OnceLock::new();
-    let void_noise = VOID_NOISE_RE.get_or_init(|| {
-        Regex::new(r"(?is)<(?:input|img)\b[^>]*>(?:</(?:input|img)\s*>)?").unwrap()
-    });
-    void_noise.replace_all(&current, "").into_owned()
+    strip_noise_pass(&without_comments, false)
+}
+
+fn has_tag(html: &str, wanted: &str) -> bool {
+    let mut index = 0;
+    while index < html.len() {
+        let Some(relative) = html[index..].find('<') else {
+            return false;
+        };
+        let start = index + relative;
+        let Some(end) = find_tag_end(html, start) else {
+            return false;
+        };
+        let raw = &html[start + 1..end - 1];
+        let trimmed = raw.trim();
+        if trimmed.starts_with('!') || trimmed.starts_with('?') {
+            index = end;
+            continue;
+        }
+        let Some(tag) = parse_tag_content(raw) else {
+            index = start + 1;
+            continue;
+        };
+        if tag.name == wanted && !tag.closing && !tag.self_closing {
+            return true;
+        }
+        index = end;
+    }
+    false
+}
+
+fn strip_noise_pass(html: &str, skip_optional: bool) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut index = 0;
+    while index < html.len() {
+        let Some(relative) = html[index..].find('<') else {
+            out.push_str(&html[index..]);
+            break;
+        };
+        let start = index + relative;
+        if start > index {
+            out.push_str(&html[index..start]);
+        }
+        let Some(end) = find_tag_end(html, start) else {
+            out.push('<');
+            index = start + 1;
+            continue;
+        };
+        let raw = &html[start + 1..end - 1];
+        let trimmed = raw.trim();
+        if trimmed.starts_with('!') || trimmed.starts_with('?') {
+            index = end;
+            continue;
+        }
+        let Some(tag) = parse_tag_content(raw) else {
+            out.push('<');
+            index = start + 1;
+            continue;
+        };
+        if tag.closing {
+            out.push_str(&html[start..end]);
+            index = end;
+            continue;
+        }
+        let is_void_noise = matches!(tag.name.as_str(), "input" | "img");
+        let role_nav = extract_attr(tag.attrs, "role").is_some_and(|value| {
+            value
+                .split_whitespace()
+                .any(|token| token.eq_ignore_ascii_case("navigation"))
+        });
+        let aria_hidden = extract_attr(tag.attrs, "aria-hidden")
+            .is_some_and(|value| value.trim().eq_ignore_ascii_case("true"));
+        let skip_tag = matches!(
+            tag.name.as_str(),
+            "script"
+                | "style"
+                | "noscript"
+                | "template"
+                | "svg"
+                | "iframe"
+                | "nav"
+                | "button"
+                | "select"
+                | "textarea"
+        ) || (skip_optional
+            && matches!(tag.name.as_str(), "header" | "footer" | "aside" | "form"))
+            || role_nav
+            || aria_hidden
+            || is_void_noise;
+        if skip_tag {
+            if !is_void_noise && !tag.self_closing && !is_void_tag(&tag.name) {
+                index = skip_noise_element(html, end, &tag.name);
+            } else {
+                index = end;
+            }
+            continue;
+        }
+        out.push_str(&html[start..end]);
+        index = end;
+    }
+    out
+}
+
+fn skip_noise_element(html: &str, index: usize, name: &str) -> usize {
+    if matches!(name, "script" | "style" | "textarea") {
+        return find_raw_text_close(html, index, name).unwrap_or(html.len());
+    }
+    let mut depth = 1usize;
+    let mut position = index;
+    while position < html.len() {
+        let Some(relative) = html[position..].find('<') else {
+            return html.len();
+        };
+        let start = position + relative;
+        let Some(end) = find_tag_end(html, start) else {
+            return html.len();
+        };
+        let raw = &html[start + 1..end - 1];
+        let trimmed = raw.trim();
+        if trimmed.starts_with('!') || trimmed.starts_with('?') {
+            position = end;
+            continue;
+        }
+        let Some(tag) = parse_tag_content(raw) else {
+            position = start + 1;
+            continue;
+        };
+        if tag.name == name && !tag.self_closing {
+            if tag.closing {
+                depth -= 1;
+                if depth == 0 {
+                    return end;
+                }
+            } else if !is_void_tag(&tag.name) {
+                depth += 1;
+            }
+        }
+        position = end;
+    }
+    html.len()
+}
+
+fn find_raw_text_close(html: &str, from: usize, name: &str) -> Option<usize> {
+    let mut index = from;
+    while index < html.len() {
+        let relative = html[index..].find('<')?;
+        let start = index + relative;
+        if html.as_bytes().get(start + 1) == Some(&b'/') {
+            let after = &html[start + 2..];
+            let bytes = after.as_bytes();
+            if bytes.len() >= name.len()
+                && bytes[..name.len()].eq_ignore_ascii_case(name.as_bytes())
+                && bytes
+                    .get(name.len())
+                    .is_none_or(|byte| *byte == b'>' || byte.is_ascii_whitespace() || *byte == b'/')
+            {
+                return find_tag_end(html, start);
+            }
+        }
+        index = start + 1;
+    }
+    None
 }
 
 fn html_fragment_to_markdown(html: &str, base: &Url) -> String {
@@ -372,32 +644,32 @@ fn html_fragment_to_markdown(html: &str, base: &Url) -> String {
 
     while i < len {
         if bytes[i] == b'<'
-            && let Some(end_rel) = html[i..].find('>')
+            && let Some(tag_end) = find_tag_end(html, i)
         {
-            let tag_end = i + end_rel;
-            let raw_tag = &html[i + 1..tag_end];
+            let raw_tag = &html[i + 1..tag_end - 1];
             let trimmed = raw_tag.trim();
             if trimmed.starts_with('!') || trimmed.starts_with('?') {
-                i = tag_end + 1;
+                i = tag_end;
                 continue;
             }
-            let is_closing = trimmed.starts_with('/');
-            let tag_body = if is_closing {
-                trimmed[1..].trim()
-            } else {
-                trimmed.trim_end_matches('/').trim()
-            };
-            let tag_name = tag_body
-                .split(|c: char| c.is_ascii_whitespace() || c == '/')
-                .next()
-                .unwrap_or_default()
-                .to_ascii_lowercase();
-            if !tag_name.is_empty()
-                && tag_name
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-            {
-                match (is_closing, tag_name.as_str()) {
+            if let Some(tag) = parse_tag_content(raw_tag) {
+                let tag_name = tag.name.as_str();
+                if tag_name == "table"
+                    && !tag.closing
+                    && !tag.self_closing
+                    && let Some((inner_start, inner_end, close_end)) =
+                        element_range(html, tag_end, "table")
+                {
+                    ensure_blank_line(&mut out);
+                    let table = table_to_markdown(&html[inner_start..inner_end]);
+                    if !table.is_empty() {
+                        out.push_str(&table);
+                        ensure_blank_line(&mut out);
+                    }
+                    i = close_end;
+                    continue;
+                }
+                match (tag.closing, tag_name) {
                     (false, "h1" | "h2" | "h3" | "h4" | "h5" | "h6") => {
                         ensure_blank_line(&mut out);
                         let level = (tag_name.as_bytes()[1] - b'0') as usize;
@@ -500,7 +772,7 @@ fn html_fragment_to_markdown(html: &str, base: &Url) -> String {
                         ensure_newline(&mut out);
                     }
                     (false, "a") => {
-                        let resolved = extract_attr(tag_body, "href").and_then(|href| {
+                        let resolved = extract_attr(tag.attrs, "href").and_then(|href| {
                             let target = base.join(&href).ok()?;
                             if matches!(target.scheme(), "http" | "https")
                                 && target.username().is_empty()
@@ -511,19 +783,26 @@ fn html_fragment_to_markdown(html: &str, base: &Url) -> String {
                                 None
                             }
                         });
+                        let marker = out.len();
                         if resolved.is_some() {
                             out.push('[');
                         }
-                        link_stack.push((resolved, out.len()));
+                        link_stack.push((resolved, marker));
                     }
                     (true, "a") => {
-                        if let Some((Some(href), _)) = link_stack.pop() {
-                            out.push_str(&format!("]({href})"));
+                        if let Some((Some(href), marker)) = link_stack.pop() {
+                            if out.len() <= marker || out[marker + 1..].trim().is_empty() {
+                                if out.len() > marker {
+                                    out.truncate(marker);
+                                }
+                            } else {
+                                out.push_str(&format!("]({href})"));
+                            }
                         }
                     }
                     _ => {}
                 }
-                i = tag_end + 1;
+                i = tag_end;
                 continue;
             }
         }
@@ -544,16 +823,279 @@ fn html_fragment_to_markdown(html: &str, base: &Url) -> String {
     normalize_markdown(&out)
 }
 
+fn element_range(html: &str, from: usize, name: &str) -> Option<(usize, usize, usize)> {
+    let mut depth = 1usize;
+    let mut index = from;
+    while index < html.len() {
+        let relative = html[index..].find('<')?;
+        let start = index + relative;
+        let end = find_tag_end(html, start)?;
+        let raw = &html[start + 1..end - 1];
+        let trimmed = raw.trim();
+        if trimmed.starts_with('!') || trimmed.starts_with('?') {
+            index = end;
+            continue;
+        }
+        let Some(tag) = parse_tag_content(raw) else {
+            index = start + 1;
+            continue;
+        };
+        if tag.name == name && !tag.self_closing {
+            if tag.closing {
+                depth -= 1;
+                if depth == 0 {
+                    return Some((from, start, end));
+                }
+            } else if !is_void_tag(&tag.name) {
+                depth += 1;
+            }
+        }
+        index = end;
+    }
+    None
+}
+
+fn cell_range(html: &str, from: usize) -> (usize, usize, usize) {
+    let mut table_depth = 0usize;
+    let mut index = from;
+    while index < html.len() {
+        let Some(relative) = html[index..].find('<') else {
+            return (from, html.len(), html.len());
+        };
+        let start = index + relative;
+        let Some(end) = find_tag_end(html, start) else {
+            return (from, html.len(), html.len());
+        };
+        let raw = &html[start + 1..end - 1];
+        let trimmed = raw.trim();
+        if trimmed.starts_with('!') || trimmed.starts_with('?') {
+            index = end;
+            continue;
+        }
+        let Some(tag) = parse_tag_content(raw) else {
+            index = start + 1;
+            continue;
+        };
+        if tag.name == "table" && !tag.self_closing {
+            if tag.closing {
+                table_depth = table_depth.saturating_sub(1);
+            } else if !is_void_tag(&tag.name) {
+                table_depth += 1;
+            }
+        } else if table_depth == 0 {
+            match (tag.closing, tag.name.as_str()) {
+                (true, "td" | "th") => return (from, start, end),
+                (false, "td" | "th" | "tr") | (true, "tr" | "thead" | "tbody" | "tfoot") => {
+                    return (from, start, start);
+                }
+                _ => {}
+            }
+        }
+        index = end;
+    }
+    (from, html.len(), html.len())
+}
+
+fn table_to_markdown(html: &str) -> String {
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    let mut current: Vec<String> = Vec::new();
+    let mut index = 0;
+    while index < html.len() {
+        let Some(relative) = html[index..].find('<') else {
+            break;
+        };
+        let start = index + relative;
+        let Some(end) = find_tag_end(html, start) else {
+            break;
+        };
+        let raw = &html[start + 1..end - 1];
+        let trimmed = raw.trim();
+        if trimmed.starts_with('!') || trimmed.starts_with('?') {
+            index = end;
+            continue;
+        }
+        let Some(tag) = parse_tag_content(raw) else {
+            index = start + 1;
+            continue;
+        };
+        match (tag.closing, tag.name.as_str()) {
+            (false, "tr") | (true, "tr") => {
+                if !current.is_empty() {
+                    rows.push(std::mem::take(&mut current));
+                }
+                index = end;
+            }
+            (false, "td" | "th") => {
+                if tag.self_closing {
+                    current.push(String::new());
+                    index = end;
+                    continue;
+                }
+                let (inner_start, inner_end, next) = cell_range(html, end);
+                current.push(table_cell_text(&html[inner_start..inner_end]));
+                index = next;
+            }
+            _ => {
+                index = end;
+            }
+        }
+    }
+    if !current.is_empty() {
+        rows.push(current);
+    }
+    let columns = rows.iter().map(Vec::len).max().unwrap_or(0);
+    if columns == 0 {
+        return String::new();
+    }
+    let render = |cells: &[String]| {
+        let mut line = String::from("|");
+        for column in 0..columns {
+            line.push(' ');
+            if let Some(cell) = cells.get(column) {
+                line.push_str(cell);
+            }
+            line.push_str(" |");
+        }
+        line
+    };
+    let mut lines = Vec::with_capacity(rows.len() + 1);
+    lines.push(render(&rows[0]));
+    let mut separator = String::from("|");
+    for _ in 0..columns {
+        separator.push_str(" --- |");
+    }
+    lines.push(separator);
+    for row in rows.iter().skip(1) {
+        lines.push(render(row));
+    }
+    lines.join("\n")
+}
+
+fn table_cell_text(html: &str) -> String {
+    let mut text = String::new();
+    let mut index = 0;
+    while index < html.len() {
+        if html.as_bytes()[index] == b'<' {
+            let Some(end) = find_tag_end(html, index) else {
+                text.push('<');
+                index += 1;
+                continue;
+            };
+            let raw = &html[index + 1..end - 1];
+            if let Some(tag) = parse_tag_content(raw) {
+                if !tag.closing
+                    && matches!(
+                        tag.name.as_str(),
+                        "br" | "p" | "div" | "li" | "tr" | "td" | "th"
+                    )
+                {
+                    text.push(' ');
+                }
+                index = end;
+                continue;
+            }
+            let trimmed = raw.trim();
+            if trimmed.starts_with('!') || trimmed.starts_with('?') {
+                index = end;
+                continue;
+            }
+            text.push('<');
+            index += 1;
+            continue;
+        }
+        let next = html[index..]
+            .find('<')
+            .map(|relative| index + relative)
+            .unwrap_or(html.len());
+        let decoded = html_escape::decode_html_entities(&html[index..next]);
+        text.push_str(&decoded);
+        index = next;
+    }
+    let mut collapsed = String::with_capacity(text.len());
+    let mut prev_space = false;
+    for character in text.chars() {
+        if character.is_whitespace() {
+            if !prev_space && !collapsed.is_empty() {
+                collapsed.push(' ');
+                prev_space = true;
+            }
+        } else {
+            collapsed.push(character);
+            prev_space = false;
+        }
+    }
+    collapsed.trim().replace('|', "\\|")
+}
+
 fn extract_attr(tag_body: &str, attr_name: &str) -> Option<String> {
-    let pattern = format!(r#"(?is)\b{attr_name}\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>"']+))"#);
-    let re = Regex::new(&pattern).ok()?;
-    let caps = re.captures(tag_body)?;
-    let val = caps
-        .get(1)
-        .or_else(|| caps.get(2))
-        .or_else(|| caps.get(3))?
-        .as_str();
-    Some(html_escape::decode_html_entities(val).into_owned())
+    let bytes = tag_body.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        while index < bytes.len() && bytes[index].is_ascii_whitespace() {
+            index += 1;
+        }
+        if index >= bytes.len() {
+            break;
+        }
+        if bytes[index] == b'/' {
+            index += 1;
+            continue;
+        }
+        let name_start = index;
+        while index < bytes.len()
+            && !bytes[index].is_ascii_whitespace()
+            && !matches!(bytes[index], b'=' | b'/' | b'>')
+        {
+            index += 1;
+        }
+        if index == name_start {
+            index += 1;
+            continue;
+        }
+        let name = &tag_body[name_start..index];
+        while index < bytes.len() && bytes[index].is_ascii_whitespace() {
+            index += 1;
+        }
+        if index >= bytes.len() || bytes[index] != b'=' {
+            continue;
+        }
+        index += 1;
+        while index < bytes.len() && bytes[index].is_ascii_whitespace() {
+            index += 1;
+        }
+        if index >= bytes.len() {
+            break;
+        }
+        let value = match bytes[index] {
+            b'"' | b'\'' => {
+                let quote = bytes[index];
+                index += 1;
+                let value_start = index;
+                while index < bytes.len() && bytes[index] != quote {
+                    index += 1;
+                }
+                let value = &tag_body[value_start..index];
+                if index < bytes.len() {
+                    index += 1;
+                }
+                value
+            }
+            _ => {
+                let value_start = index;
+                while index < bytes.len()
+                    && !bytes[index].is_ascii_whitespace()
+                    && bytes[index] != b'>'
+                {
+                    index += 1;
+                }
+                &tag_body[value_start..index]
+            }
+        };
+        if name.eq_ignore_ascii_case(attr_name) {
+            return Some(html_escape::decode_html_entities(value).into_owned());
+        }
+    }
+    None
 }
 
 fn ensure_newline(out: &mut String) {

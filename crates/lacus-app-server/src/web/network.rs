@@ -1046,7 +1046,7 @@ async fn send(
                 .map(|(_, value)| value.as_str())
         };
         let accept = header("accept").unwrap_or(
-            "text/html, text/plain, application/json, application/xml;q=0.9, */*;q=0.1",
+            "text/markdown, text/html;q=0.9, text/plain;q=0.8, application/json;q=0.8, application/xml;q=0.7, */*;q=0.1",
         );
         let user_agent = header("user-agent")
             .map(str::to_owned)
@@ -1459,7 +1459,10 @@ mod tests {
         assert_eq!(default.status, 200);
         let head = seen.lock().unwrap().to_ascii_lowercase();
         assert_eq!(head.matches("accept:").count(), 1, "{head}");
-        assert!(head.contains("text/html, text/plain"), "{head}");
+        assert!(
+            head.contains("text/markdown, text/html;q=0.9, text/plain;q=0.8"),
+            "{head}"
+        );
 
         let custom = get(
             &url,

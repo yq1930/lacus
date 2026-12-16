@@ -33,6 +33,8 @@ use url::Url;
 
 const CACHE_LIMIT: usize = 50 * 1024 * 1024;
 const CACHE_TTL_MS: u64 = 15 * 60_000;
+const SEARCH_CACHE_TTL_MS: u64 = 5 * 60_000;
+const SEARCH_CACHE_LIMIT: usize = 64;
 const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 /// An adapter with no domain filter of its own is asked for this many times
 /// the results, since Web drops the filtered ones afterwards.
@@ -338,6 +340,7 @@ impl DynPlugin for WebSessionPlugin {
                 settings,
                 managed,
                 cache: Mutex::new(PageCache::default()),
+                search_cache: Mutex::new(SearchCache::default()),
                 closing: CancellationToken::new(),
                 inflight: TaskTracker::new(),
             });
@@ -347,6 +350,7 @@ impl DynPlugin for WebSessionPlugin {
                 cleanup_state.inflight.close();
                 cleanup_state.inflight.wait().await;
                 cleanup_state.cache.lock().unwrap().clear();
+                cleanup_state.search_cache.lock().unwrap().clear();
                 Ok(())
             })?;
             for (name, description, schema) in [
@@ -422,6 +426,7 @@ struct Page {
 struct PageCache {
     entries: HashMap<String, Page>,
     order: VecDeque<String>,
+    aliases: HashMap<String, String>,
     bytes: usize,
 }
 
@@ -429,20 +434,42 @@ impl PageCache {
     fn clear(&mut self) {
         self.entries.clear();
         self.order.clear();
+        self.aliases.clear();
         self.bytes = 0;
     }
 
+    fn remove_entry(&mut self, url: &str) {
+        if let Some(removed) = self.entries.remove(url) {
+            self.bytes = self.bytes.saturating_sub(removed.bytes);
+        }
+        self.order.retain(|key| key != url);
+        self.aliases.retain(|_, final_url| final_url != url);
+    }
+
     fn get(&mut self, url: &str, now: u64) -> Option<Page> {
-        if let Some(page) = self.entries.get(url) {
+        let lookup = if self.entries.contains_key(url) {
+            url.to_owned()
+        } else {
+            self.aliases.get(url)?.clone()
+        };
+        if let Some(page) = self.entries.get(&lookup) {
             if page.expires <= now {
-                let removed = self.entries.remove(url).unwrap();
-                self.bytes = self.bytes.saturating_sub(removed.bytes);
-                self.order.retain(|k| k != url);
+                self.remove_entry(&lookup);
                 return None;
             }
             return Some(page.clone());
         }
+        if lookup != url {
+            self.aliases.remove(url);
+        }
         None
+    }
+
+    fn add_alias(&mut self, initial_url: &str, final_url: &str) {
+        if initial_url != final_url && self.entries.contains_key(final_url) {
+            self.aliases
+                .insert(initial_url.to_owned(), final_url.to_owned());
+        }
     }
 
     fn insert_if_absent(&mut self, page: Page, now: u64) -> Page {
@@ -454,8 +481,8 @@ impl PageCache {
                 let Some(oldest) = self.order.pop_front() else {
                     break;
                 };
-                if let Some(removed) = self.entries.remove(&oldest) {
-                    self.bytes = self.bytes.saturating_sub(removed.bytes);
+                if self.entries.contains_key(&oldest) {
+                    self.remove_entry(&oldest);
                 }
             }
             self.bytes += page.bytes;
@@ -463,6 +490,54 @@ impl PageCache {
             self.entries.insert(page.url.clone(), page.clone());
         }
         page
+    }
+}
+
+#[derive(Clone)]
+struct SearchCacheEntry {
+    results: Vec<Hit>,
+    expires: u64,
+}
+
+#[derive(Default)]
+struct SearchCache {
+    entries: HashMap<String, SearchCacheEntry>,
+    order: VecDeque<String>,
+}
+
+impl SearchCache {
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+    }
+
+    fn get(&mut self, key: &str, now: u64) -> Option<Vec<Hit>> {
+        let entry = self.entries.get(key)?;
+        if entry.expires <= now {
+            self.entries.remove(key);
+            self.order.retain(|value| value != key);
+            return None;
+        }
+        Some(entry.results.clone())
+    }
+
+    fn insert(&mut self, key: String, results: Vec<Hit>, now: u64) {
+        if !self.entries.contains_key(&key) {
+            while self.entries.len() >= SEARCH_CACHE_LIMIT {
+                let Some(oldest) = self.order.pop_front() else {
+                    break;
+                };
+                self.entries.remove(&oldest);
+            }
+            self.order.push_back(key.clone());
+        }
+        self.entries.insert(
+            key,
+            SearchCacheEntry {
+                results,
+                expires: now + SEARCH_CACHE_TTL_MS,
+            },
+        );
     }
 }
 
@@ -479,6 +554,7 @@ struct SessionState {
     settings: Arc<SettingsService>,
     managed: Arc<ManagedProviders>,
     cache: Mutex<PageCache>,
+    search_cache: Mutex<SearchCache>,
     closing: CancellationToken,
     inflight: TaskTracker,
 }
@@ -581,7 +657,23 @@ impl SessionState {
         cancel: &CancellationToken,
         diagnostics: &mut Vec<Diagnostic>,
     ) -> Result<ToolResult, WebError> {
-        check_fields(args, &["url", "start_char", "max_chars"])?;
+        check_fields(args, &["url", "start_char", "max_chars", "query"])?;
+        let query = match args.get("query") {
+            None => None,
+            Some(Value::String(text)) => {
+                let trimmed = text.trim();
+                if trimmed.is_empty() || trimmed.chars().count() > 300 {
+                    return Err(WebError::new(
+                        "invalid_input",
+                        "query must contain 1 to 300 characters.",
+                    ));
+                }
+                Some(trimmed.to_owned())
+            }
+            Some(_) => {
+                return Err(WebError::new("invalid_input", "query must be a string."));
+            }
+        };
         let raw_url = args
             .get("url")
             .and_then(Value::as_str)
@@ -594,6 +686,7 @@ impl SessionState {
             })?;
         let mut url = parse_url(raw_url)?;
         url.set_fragment(None);
+        let initial_url = url.as_str().to_owned();
         let start = parse_integer(args.get("start_char"), 0, 0, MAX_SAFE_INTEGER)? as usize;
         let count = parse_integer(args.get("max_chars"), 20_000, 1_000, 50_000)? as usize;
         let config = NetworkConfig {
@@ -606,7 +699,7 @@ impl SessionState {
             .as_ref()
             .and_then(|s| s.api_key.as_deref());
         let now = now_ms();
-        let mut page = self.cache.lock().unwrap().get(url.as_str(), now);
+        let mut page = self.cache.lock().unwrap().get(&initial_url, now);
         if page.is_none() {
             let empty_headers = HashMap::new();
             for hop in 0.. {
@@ -692,11 +785,87 @@ impl SessionState {
                     expires: now + CACHE_TTL_MS,
                     bytes,
                 };
-                page = Some(self.cache.lock().unwrap().insert_if_absent(candidate, now));
+                let mut cache = self.cache.lock().unwrap();
+                let inserted = cache.insert_if_absent(candidate, now);
+                if initial_url != inserted.url {
+                    cache.add_alias(&initial_url, &inserted.url);
+                }
+                page = Some(inserted);
                 break;
             }
         }
         let page = page.expect("page resolved");
+        let title = page
+            .title
+            .as_deref()
+            .map(|t| truncate_chars(&redact(t, key), 500));
+        if let Some(query) = query {
+            let focused = query_focus(&page.text, &query, count);
+            let returned = focused.text.chars().count();
+            let truncated = returned < page.total;
+            let mut header = vec![format!("URL: {}", redact(&page.url, key))];
+            if let Some(t) = &title {
+                header.push(format!("Title: {t}"));
+            }
+            header.push(format!("Content-Type: {}", redact(&page.media, key)));
+            header.push(format!("Characters: 0-{returned} of {}", page.total));
+            header.push(format!(
+                "Query-Focus: {} matched sections (full page: {} chars)",
+                focused.matched_chunks, page.total
+            ));
+            if focused.fallback {
+                header.push("[No sections matched query; showing page start.]".to_owned());
+            }
+            if truncated {
+                if focused.fallback {
+                    header.push(format!(
+                        "[Truncated: call web_fetch again with start_char={returned} to continue.]"
+                    ));
+                } else {
+                    header.push(
+                        "[Query-focused excerpt; omit query to read full page sequentially with start_char.]"
+                            .to_owned(),
+                    );
+                }
+            }
+            if page.limited {
+                header.push(format!(
+                    "[Download limit reached: the page exceeds {DOWNLOAD_LIMIT} bytes and later content is missing.]"
+                ));
+            }
+            let body_text = if page.total == 0 {
+                "(no text content)".to_owned()
+            } else {
+                redact(&focused.text, key)
+            };
+            let mut structured = serde_json::Map::new();
+            structured.insert("url".into(), Value::String(redact(raw_url, key)));
+            structured.insert("final_url".into(), Value::String(redact(&page.url, key)));
+            structured.insert("status".into(), Value::from(page.status));
+            structured.insert(
+                "content_type".into(),
+                Value::String(redact(&page.media, key)),
+            );
+            if let Some(t) = title {
+                structured.insert("title".into(), Value::String(t));
+            }
+            structured.insert("start".into(), Value::from(0));
+            structured.insert("end".into(), Value::from(returned));
+            structured.insert("total".into(), Value::from(page.total));
+            structured.insert("truncated".into(), Value::Bool(truncated));
+            structured.insert("query_focused".into(), Value::Bool(!focused.fallback));
+            structured.insert("download_limited".into(), Value::Bool(page.limited));
+            if !diagnostics.is_empty() {
+                structured.insert(
+                    "diagnostics".into(),
+                    serde_json::to_value(&*diagnostics).unwrap(),
+                );
+            }
+            return Ok(ok_result(
+                format!("{}\n\n{body_text}", header.join("\n")),
+                Some(structured),
+            ));
+        }
         let end = (start + count).min(page.total);
         let slice: String = if start < end {
             page.text.chars().skip(start).take(end - start).collect()
@@ -704,10 +873,6 @@ impl SessionState {
             String::new()
         };
         let truncated = end < page.total;
-        let title = page
-            .title
-            .as_deref()
-            .map(|t| truncate_chars(&redact(t, key), 500));
         let display_end = start.max(end);
         let mut header = vec![format!("URL: {}", redact(&page.url, key))];
         if let Some(t) = &title {
@@ -818,30 +983,48 @@ impl SessionState {
             query.to_owned()
         };
         let service = document.search_service.as_ref();
-        let raw = search_hits(
-            &self.managed,
-            document,
-            query,
+        let fingerprint = self.search_config_fingerprint(document, cancel).await;
+        let cache_key = search_cache_key(
             &effective_query,
             count,
             allowed.as_deref(),
             blocked.as_deref(),
-            cancel,
-            diagnostics,
-        )
-        .await?;
-        let results: Vec<Hit> = raw
-            .into_iter()
-            .filter(|hit| {
-                let Ok(parsed) = Url::parse(&hit.url) else {
-                    return false;
-                };
-                let host = hostname(&parsed);
-                allowed.as_ref().is_none_or(|a| within_domains(&host, a))
-                    && blocked.as_ref().is_none_or(|b| !within_domains(&host, b))
-            })
-            .take(count)
-            .collect();
+            &fingerprint,
+        );
+        let now = now_ms();
+        let results = if let Some(cached) = self.search_cache.lock().unwrap().get(&cache_key, now) {
+            cached
+        } else {
+            let raw = search_hits(
+                &self.managed,
+                document,
+                query,
+                &effective_query,
+                count,
+                allowed.as_deref(),
+                blocked.as_deref(),
+                cancel,
+                diagnostics,
+            )
+            .await?;
+            let results: Vec<Hit> = raw
+                .into_iter()
+                .filter(|hit| {
+                    let Ok(parsed) = Url::parse(&hit.url) else {
+                        return false;
+                    };
+                    let host = hostname(&parsed);
+                    allowed.as_ref().is_none_or(|a| within_domains(&host, a))
+                        && blocked.as_ref().is_none_or(|b| !within_domains(&host, b))
+                })
+                .take(count)
+                .collect();
+            self.search_cache
+                .lock()
+                .unwrap()
+                .insert(cache_key, results.clone(), now_ms());
+            results
+        };
         let safe_query = redact(query, service.and_then(|s| s.api_key.as_deref()));
         let content = if results.is_empty() {
             format!("No results for \"{safe_query}\".")
@@ -866,6 +1049,324 @@ impl SessionState {
             );
         }
         Ok(ok_result(content, Some(structured)))
+    }
+
+    async fn search_config_fingerprint(
+        &self,
+        document: &WebDocument,
+        cancel: &CancellationToken,
+    ) -> String {
+        let uses_managed = document
+            .search_service
+            .as_ref()
+            .is_none_or(|service| service.kind == "account");
+        let managed = match self.managed.providers(cancel).await {
+            Ok(providers) => {
+                let mut value = String::from("providers");
+                for provider in &providers {
+                    value.push('|');
+                    value.push_str(&provider.provider_id);
+                    value.push('\u{1f}');
+                    value.push_str(&provider.display_name);
+                }
+                if uses_managed {
+                    for provider in &providers {
+                        match self.managed.status(&provider.provider_id, cancel).await {
+                            Ok(snapshot) => {
+                                value.push_str("|status:ok:");
+                                value.push_str(&snapshot.credential_epoch);
+                                value.push(':');
+                                value.push_str(&snapshot.generation.to_string());
+                                if let Some(account) = snapshot.account {
+                                    value.push(':');
+                                    value.push_str(&account.issuer);
+                                    value.push(':');
+                                    value.push_str(&account.subject);
+                                }
+                            }
+                            Err(error) => {
+                                value.push_str("|status:err:");
+                                value.push_str(error.code);
+                            }
+                        }
+                    }
+                }
+                value
+            }
+            Err(error) => format!("unavailable:{}", error.code),
+        };
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        {
+            use std::hash::{Hash, Hasher};
+            match &document.search_service {
+                Some(service) => {
+                    true.hash(&mut hasher);
+                    service.kind.hash(&mut hasher);
+                    service.endpoint.hash(&mut hasher);
+                    service.api_key.hash(&mut hasher);
+                }
+                None => false.hash(&mut hasher),
+            }
+            document.proxy.hash(&mut hasher);
+            document.allow_private_hosts.hash(&mut hasher);
+            managed.hash(&mut hasher);
+            format!("{:016x}", hasher.finish())
+        }
+    }
+}
+
+fn normalized_search_query(effective_query: &str) -> String {
+    effective_query
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+fn search_cache_key(
+    effective_query: &str,
+    count: usize,
+    allowed: Option<&[String]>,
+    blocked: Option<&[String]>,
+    fingerprint: &str,
+) -> String {
+    let allowed = allowed.map(|values| values.join(",")).unwrap_or_default();
+    let blocked = blocked.map(|values| values.join(",")).unwrap_or_default();
+    format!(
+        "{fingerprint}\n{}\n{count}\n{allowed}\n{blocked}",
+        normalized_search_query(effective_query)
+    )
+}
+
+struct FocusedPage {
+    text: String,
+    matched_chunks: usize,
+    fallback: bool,
+}
+
+struct PageChunk {
+    heading: Option<String>,
+    body: String,
+}
+
+fn query_focus(text: &str, query: &str, max_chars: usize) -> FocusedPage {
+    let terms = query_terms(query);
+    let chunks = page_chunks(text);
+    let mut scored: Vec<(usize, usize)> = chunks
+        .iter()
+        .enumerate()
+        .filter_map(|(index, chunk)| {
+            let score = chunk_score(chunk, &terms);
+            (score > 0).then_some((index, score))
+        })
+        .collect();
+    if scored.is_empty() {
+        return FocusedPage {
+            text: text.chars().take(max_chars).collect(),
+            matched_chunks: 0,
+            fallback: true,
+        };
+    }
+    scored.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let mut selected = Vec::new();
+    let mut remaining = max_chars;
+    for (index, _) in &scored {
+        let standalone = render_chunk(&chunks[*index], None);
+        let len = standalone.chars().count();
+        if len == 0 {
+            continue;
+        }
+        if len <= remaining {
+            selected.push(*index);
+            remaining = remaining.saturating_sub(len + 2);
+        } else if (selected.is_empty() && remaining > 0) || remaining > 80 {
+            selected.push(*index);
+            break;
+        }
+    }
+    if selected.is_empty() {
+        return FocusedPage {
+            text: text.chars().take(max_chars).collect(),
+            matched_chunks: 0,
+            fallback: true,
+        };
+    }
+    selected.sort_unstable();
+    let mut body = String::new();
+    let mut body_chars = 0usize;
+    let mut last_heading: Option<&str> = None;
+    let mut matched_chunks = 0usize;
+    for index in selected {
+        let chunk = &chunks[index];
+        let rendered = render_chunk(chunk, last_heading);
+        if rendered.is_empty() {
+            continue;
+        }
+        let separator = if body.is_empty() { 0 } else { 2 };
+        let available = max_chars.saturating_sub(body_chars + separator);
+        if available == 0 {
+            break;
+        }
+        if !body.is_empty() {
+            body.push_str("\n\n");
+            body_chars += 2;
+        }
+        let rendered_chars = rendered.chars().count();
+        if rendered_chars <= available {
+            body.push_str(&rendered);
+            body_chars += rendered_chars;
+        } else {
+            body.extend(rendered.chars().take(available));
+            matched_chunks += 1;
+            break;
+        }
+        matched_chunks += 1;
+        if let Some(heading) = &chunk.heading {
+            last_heading = Some(heading.as_str());
+        }
+    }
+    if body.is_empty() {
+        return FocusedPage {
+            text: text.chars().take(max_chars).collect(),
+            matched_chunks: 0,
+            fallback: true,
+        };
+    }
+    FocusedPage {
+        text: body,
+        matched_chunks,
+        fallback: false,
+    }
+}
+
+fn render_chunk(chunk: &PageChunk, last_heading: Option<&str>) -> String {
+    let duplicate = chunk.heading.as_deref() == last_heading && chunk.heading.is_some();
+    let mut rendered = String::new();
+    if let Some(heading) = &chunk.heading
+        && !duplicate
+    {
+        rendered.push_str(heading);
+        rendered.push_str("\n\n");
+    }
+    rendered.push_str(&chunk.body);
+    rendered
+}
+
+fn page_chunks(text: &str) -> Vec<PageChunk> {
+    fn flush(heading: &Option<String>, paragraph: &mut Vec<&str>, chunks: &mut Vec<PageChunk>) {
+        if paragraph.is_empty() {
+            return;
+        }
+        let body = paragraph.join("\n").trim().to_owned();
+        paragraph.clear();
+        if !body.is_empty() {
+            chunks.push(PageChunk {
+                heading: heading.clone(),
+                body,
+            });
+        }
+    }
+    let mut chunks = Vec::new();
+    let mut heading: Option<String> = None;
+    let mut paragraph: Vec<&str> = Vec::new();
+    for line in text.lines() {
+        if is_markdown_heading(line) {
+            flush(&heading, &mut paragraph, &mut chunks);
+            heading = Some(line.trim_end().to_owned());
+        } else if line.trim().is_empty() {
+            flush(&heading, &mut paragraph, &mut chunks);
+        } else {
+            paragraph.push(line);
+        }
+    }
+    flush(&heading, &mut paragraph, &mut chunks);
+    chunks
+}
+
+fn is_markdown_heading(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    let hashes = bytes.iter().take_while(|byte| **byte == b'#').count();
+    (1..=6).contains(&hashes) && matches!(bytes.get(hashes), Some(b' ' | b'\t'))
+}
+
+fn query_terms(query: &str) -> Vec<String> {
+    let lowered = query.to_lowercase();
+    let chars: Vec<char> = lowered.chars().collect();
+    let mut terms = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut push = |term: String| {
+        if !term.is_empty() && seen.insert(term.clone()) {
+            terms.push(term);
+        }
+    };
+    let mut index = 0;
+    while index < chars.len() {
+        let character = chars[index];
+        if character.is_ascii_alphanumeric() {
+            let start = index;
+            while index < chars.len() && chars[index].is_ascii_alphanumeric() {
+                index += 1;
+            }
+            push(chars[start..index].iter().collect());
+        } else if is_cjk(character) {
+            let start = index;
+            while index < chars.len() && is_cjk(chars[index]) {
+                index += 1;
+            }
+            let segment: Vec<char> = chars[start..index].to_vec();
+            push(segment.iter().collect());
+            if segment.len() >= 2 {
+                for pair in segment.windows(2) {
+                    push(pair.iter().collect());
+                }
+            }
+        } else if character.is_alphanumeric() {
+            let start = index;
+            while index < chars.len()
+                && chars[index].is_alphanumeric()
+                && !chars[index].is_ascii_alphanumeric()
+                && !is_cjk(chars[index])
+            {
+                index += 1;
+            }
+            push(chars[start..index].iter().collect());
+        } else {
+            index += 1;
+        }
+    }
+    terms
+}
+
+fn is_cjk(character: char) -> bool {
+    let code = character as u32;
+    matches!(
+        code,
+        0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x2EBEF
+    )
+}
+
+fn chunk_score(chunk: &PageChunk, terms: &[String]) -> usize {
+    if terms.is_empty() {
+        return 0;
+    }
+    let heading = chunk.heading.as_deref().unwrap_or_default().to_lowercase();
+    let body = chunk.body.to_lowercase();
+    let mut unique = 0usize;
+    let mut total = 0usize;
+    let mut heading_hits = 0usize;
+    for term in terms {
+        let heading_count = heading.matches(term.as_str()).count();
+        let body_count = body.matches(term.as_str()).count();
+        if heading_count + body_count > 0 {
+            unique += 1;
+        }
+        total += heading_count + body_count;
+        heading_hits += heading_count;
+    }
+    if unique == 0 {
+        0
+    } else {
+        unique * 100 + total.min(50) + heading_hits * 20
     }
 }
 
@@ -1878,7 +2379,8 @@ fn fetch_schema() -> Value {
         "properties": {
             "url": { "type": "string", "maxLength": 2048 },
             "start_char": { "type": "integer", "minimum": 0 },
-            "max_chars": { "type": "integer", "minimum": 1000, "maximum": 50000 }
+            "max_chars": { "type": "integer", "minimum": 1000, "maximum": 50000 },
+            "query": { "type": "string", "minLength": 1, "maxLength": 300, "description": "Optional keywords or question to extract only the most relevant sections locally without consuming full page tokens." }
         }
     })
 }
