@@ -162,7 +162,19 @@ onMounted(load)
         <div v-if="usage?.plan" class="settings-identity"><div class="settings-identity-text"><strong>{{ usage.plan.name }}</strong><p><template v-if="usage.plan.status">{{ planStatus(usage.plan.status, text) }}</template><span v-if="usage.plan.expiresAt"> · {{ text("until", "到期") }} {{ new Date(usage.plan.expiresAt).toLocaleDateString(locale) }}</span></p><p v-if="usage.plan.priceAmount !== undefined">{{ planPrice(usage.plan, locale, text) }}</p><p v-if="usage.plan.cancelAtPeriodEnd">{{ text("Cancels at the end of this term", "将在本期结束后取消") }}</p><p v-if="usage.plan.lastTermStatus">{{ text("Previous term", "上一周期") }}: {{ usage.plan.lastTermStatus }} · {{ usage.plan.lastTermStart }} — {{ usage.plan.lastTermEnd }}</p></div></div>
         <div v-for="meter in meters" :key="meter.id" class="settings-meter">
           <div class="settings-meter-label"><span>{{ meter.label }}</span><span v-if="meter.unlimited">{{ t("unlimited") }}</span><span v-else><template v-if="meter.used !== undefined">{{ meter.used.toLocaleString() }}</template><template v-if="meter.total !== undefined"> / {{ meter.total.toLocaleString() }}</template><template v-if="meter.unit">&nbsp;{{ meter.unit }}</template><template v-if="meter.remaining !== undefined"> · {{ t("remaining") }} {{ meter.remaining.toLocaleString() }}</template></span></div>
-          <progress v-if="!meter.unlimited && meter.total !== undefined && meter.total > 0 && meter.used !== undefined" :value="meter.used" :max="meter.total" :aria-label="meter.label" />
+          <div
+            v-if="!meter.unlimited && meter.total !== undefined && meter.total > 0 && meter.used !== undefined"
+            class="ui-progress"
+            data-size="md"
+            role="progressbar"
+            :aria-valuenow="meter.used"
+            :aria-valuemin="0"
+            :aria-valuemax="meter.total"
+            :aria-label="meter.label"
+            :data-tone="meter.used / meter.total >= 0.98 ? 'danger' : meter.used / meter.total >= 0.85 ? 'warning' : undefined"
+          >
+            <span :style="{ '--value': `${Math.min(100, Math.max(0, (meter.used / meter.total) * 100))}%` }" />
+          </div>
           <small v-if="meter.expires" class="settings-meta">{{ t("expires") }}: {{ new Date(meter.expires).toLocaleString() }}</small>
         </div>
         <div class="settings-inline-actions"><a v-if="usage?.subscriptionUrl" class="ui-button" data-variant="secondary" :href="usage.subscriptionUrl" target="_blank" rel="noopener noreferrer">{{ t("viewPlan") }}<ExternalLink aria-hidden="true" /></a><a v-if="usage?.pricingUrl" class="ui-button" data-variant="ghost" :href="usage.pricingUrl" target="_blank" rel="noopener noreferrer">{{ t("choosePlan") }}<ExternalLink aria-hidden="true" /></a></div>
@@ -174,7 +186,7 @@ onMounted(load)
           <div class="settings-row-main"><strong>{{ kind === 'window' ? text('Window reset', '窗口重置') : text('Monthly full reset', '每月全量重置') }} · {{ usage.resets[kind].availableCount }}</strong><small v-if="usage.resets[kind].nearestExpiresAt">{{ t("expires") }}: {{ new Date(usage.resets[kind].nearestExpiresAt!).toLocaleString() }}</small></div>
           <button class="ui-button" data-variant="secondary" :disabled="saving || loading || connection.phase !== 'connected' || (pendingReset ? pendingReset.resetType !== (kind === 'window' ? 'window' : 'monthly_full') : !usage.resets[kind].availableCount) || usage.subscriptionId === undefined" @click="applyReset(kind === 'window' ? 'window' : 'monthly_full')">{{ t("reset") }}</button>
         </div>
-        <details @toggle="batchesOpen = ($event.target as HTMLDetailsElement).open; batchesOpen && loadBatches()"><summary>{{ text("Credit batches and expiry", "重置额度批次与有效期") }}</summary><template v-if="batches"><div v-for="kind in (['window', 'monthlyFull'] as const)" :key="kind"><h4>{{ kind === 'window' ? text('Window', '窗口') : text('Monthly', '每月') }}</h4><p v-for="batch in batches[kind]" :key="batch.grantId" class="settings-help">{{ batch.sourceType }} · {{ batch.remaining }} · {{ batch.scopeType }} {{ batch.subscriptionId }} · {{ new Date(batch.expiresAt).toLocaleString() }}</p><p v-if="!batches[kind].length" class="settings-help">{{ text("No credits", "暂无额度") }}</p></div></template></details>
+        <details class="ui-disclosure" @toggle="batchesOpen = ($event.target as HTMLDetailsElement).open; batchesOpen && loadBatches()"><summary><ChevronRight class="ui-disclosure-icon" aria-hidden="true" />{{ text("Credit batches and expiry", "重置额度批次与有效期") }}</summary><template v-if="batches"><div v-for="kind in (['window', 'monthlyFull'] as const)" :key="kind"><h4>{{ kind === 'window' ? text('Window', '窗口') : text('Monthly', '每月') }}</h4><p v-for="batch in batches[kind]" :key="batch.grantId" class="settings-help">{{ batch.sourceType }} · {{ batch.remaining }} · {{ batch.scopeType }} {{ batch.subscriptionId }} · {{ new Date(batch.expiresAt).toLocaleString() }}</p><p v-if="!batches[kind].length" class="settings-help">{{ text("No credits", "暂无额度") }}</p></div></template></details>
       </section>
       <section v-if="signedIn && (referral?.enabled || referralError)" class="settings-card settings-form">
         <h3>{{ t("referral") }}</h3><p v-if="referralError" class="ui-banner" data-tone="danger" role="alert">{{ referralError }}</p>

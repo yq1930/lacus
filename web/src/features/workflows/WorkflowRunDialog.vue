@@ -2,7 +2,7 @@
 import { computed, onBeforeUnmount, ref, useId } from "vue"
 import { RouterLink } from "vue-router"
 import { useI18n } from "vue-i18n"
-import { X } from "lucide-vue-next"
+import { ChevronRight, X } from "lucide-vue-next"
 import ChatMarkdown from "../../components/ChatMarkdown.vue"
 import { readStoppedRun, runActive, type WorkflowRun } from "../../rpc/workflow"
 import { useConnectionStore } from "../../stores/connection"
@@ -87,8 +87,8 @@ defineExpose({ open })
           <div v-if="stage.result" class="run-result"><ChatMarkdown :content="stage.result" :final="true" :message-id="`workflow-${run.runId}-${stage.id}`" /></div>
         </li>
       </ol>
-      <details v-if="run.log.length > 0" class="run-log">
-        <summary>{{ t("workflows.log") }}</summary>
+      <details v-if="run.log.length > 0" class="run-log ui-disclosure">
+        <summary><ChevronRight class="ui-disclosure-icon" aria-hidden="true" />{{ t("workflows.log") }}</summary>
         <ol>
           <li v-for="(entry, index) in run.log" :key="index"><time :datetime="entry.at">{{ new Date(entry.at).toLocaleTimeString(locale, { hour12: false }) }}</time>{{ entry.message }}</li>
         </ol>
@@ -118,7 +118,6 @@ defineExpose({ open })
 .run-reason { margin: 0; color: var(--muted-foreground); font-size: var(--text-xs); overflow-wrap: anywhere; }
 .run-reason[data-tone="danger"] { color: var(--danger); }
 .run-result { max-height: 260px; overflow-y: auto; font-size: var(--text-sm); }
-.run-log summary { color: var(--muted-foreground); font-size: var(--text-sm); cursor: pointer; }
 .run-log ol { display: grid; gap: 2px; margin: var(--space-2) 0 0; padding: 0; list-style: none; font-size: var(--text-xs); }
 .run-log li { display: flex; gap: var(--space-3); overflow-wrap: anywhere; }
 .run-log time { flex: none; color: var(--muted-foreground); font-variant-numeric: tabular-nums; }

@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from "vue"
 import ConfirmDialog from "../../components/ConfirmDialog.vue"
+import UiSelect, { type UiSelectOption } from "../../components/UiSelect.vue"
 import { useSettingsText } from "../../i18n/settings-general"
 import { readWebSearchSettings, readWebTest, type WebSearchSettings } from "../../rpc/general-settings"
 import { useConnectionStore } from "../../stores/connection"
@@ -42,6 +43,13 @@ const requiresKey = computed(() => usesService.value && !isBuiltin(kind.value))
 const keepsKey = computed(() => requiresKey.value && kind.value === storedKind.value && snapshot.value?.keySet === true)
 const defaultEndpoint = computed(() => services.find((service) => service.kind === kind.value || (isBuiltin(kind.value) && service.kind === BUILTIN))?.endpoint ?? "")
 const storedKindLabel = computed(() => isBuiltin(storedKind.value) ? s("Built-in Free Search (DuckDuckGo, no API key)", "内置免费搜索（DuckDuckGo，无需 API Key）") : storedKind.value)
+const kindOptions = computed<UiSelectOption[]>(() => [
+  ...services.map((service) => ({ value: service.kind, label: s(...service.label) })),
+  { value: ACCOUNT, label: s("Lacus account", "Lacus 账号") },
+  ...(storedKind.value !== ACCOUNT && !services.some((service) => service.kind === storedKind.value)
+    ? [{ value: storedKind.value, label: storedKindLabel.value }]
+    : []),
+])
 const dirty = computed(() => snapshot.value !== undefined && (
   kind.value !== storedKind.value || apiKey.value !== "" || endpoint.value.trim() !== snapshot.value.endpoint || proxy.value.trim() !== "" || clearProxy.value
 ))
@@ -145,11 +153,7 @@ onMounted(load)
         <div class="settings-panel">
           <section class="settings-control-line" aria-labelledby="web-search-service">
             <div class="settings-control-label"><h3 id="web-search-service">{{ s('Search service', '搜索服务') }}</h3></div>
-            <select v-model="kind" class="ui-field" data-size="md" aria-labelledby="web-search-service">
-              <option v-for="service in services" :key="service.kind" :value="service.kind">{{ s(...service.label) }}</option>
-              <option :value="ACCOUNT">{{ s('Lacus account', 'Lacus 账号') }}</option>
-              <option v-if="storedKind !== ACCOUNT && !services.some((service) => service.kind === storedKind)" :value="storedKind">{{ storedKindLabel }}</option>
-            </select>
+            <UiSelect v-model="kind" :options="kindOptions" size="md" aria-labelledby="web-search-service" />
           </section>
           <section v-if="requiresKey" class="settings-control-line" aria-labelledby="web-search-key">
             <div class="settings-control-label">

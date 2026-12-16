@@ -2,7 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, provide, ref, watch, type ComponentPublicInstance } from "vue"
 import { useI18n } from "vue-i18n"
 import { useVirtualizer } from "@tanstack/vue-virtual"
-import { ArrowDown, Check, ChevronDown, Copy, FileDiff, GitBranch, GitFork, LoaderCircle, Pin, Play, RotateCcw, Square, Users, Volume2 } from "lucide-vue-next"
+import { ArrowDown, Check, ChevronDown, ChevronRight, Copy, FileDiff, GitBranch, GitFork, LoaderCircle, Pin, Play, RotateCcw, Square, Users, Volume2 } from "lucide-vue-next"
 import type { TimelineRow, TranscriptRows } from "../../../projection"
 import { MAIN_BRANCH, type ModelRetry, type RetryCause, type SessionChapter, type SessionPrompt } from "../../../rpc/protocol"
 import { copyText } from "../../../clipboard"
@@ -853,8 +853,8 @@ onBeforeUnmount(() => {
                 <span v-else role="alert" data-find>{{ shown(entry.row.text) }}</span>
                 <button v-if="!running && quotable && entry.row.turnEnd !== undefined && entry.row.turnEnd === continuableTurn" type="button" class="ui-button" data-variant="secondary" data-size="sm" @click="emit('retry')"><RotateCcw aria-hidden="true" />{{ t("timeline.retry") }}</button>
               </div>
-              <details v-if="failureHeading(entry.row.text) !== undefined" class="stream-failure-detail">
-                <summary>{{ t("timeline.errorDetails") }}</summary>
+              <details v-if="failureHeading(entry.row.text) !== undefined" class="stream-failure-detail ui-disclosure">
+                <summary><ChevronRight class="ui-disclosure-icon" aria-hidden="true" />{{ t("timeline.errorDetails") }}</summary>
                 <p>{{ shown(entry.row.text) }}</p>
               </details>
             </div>
@@ -1010,6 +1010,5 @@ onBeforeUnmount(() => {
 .interrupted-row > span { flex: 1 1 16rem; min-width: 0; }
 .interrupted-row > .ui-button { margin-inline-start: auto; }
 .stream-failure-detail { margin-top: var(--space-2); color: var(--muted-foreground); }
-.stream-failure-detail summary { width: fit-content; cursor: pointer; }
 .stream-failure-detail p { margin: var(--space-1) 0 0; overflow-wrap: anywhere; }
 </style>

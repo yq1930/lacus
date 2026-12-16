@@ -2,6 +2,7 @@
 import { computed, onMounted, ref } from "vue"
 import { Plus, X } from "lucide-vue-next"
 import ConfirmDialog from "../../components/ConfirmDialog.vue"
+import UiSelect, { type UiSelectOption } from "../../components/UiSelect.vue"
 import { useSettingsText } from "../../i18n/settings-general"
 import { definedAgentsDocument, readAgentFiles, readDefinedAgentsSettings, readPluginAgents, type AgentFiles, type DefinedAgent, type DefinedAgentsSettings, type PluginAgent } from "../../rpc/general-settings"
 import type { ModelId } from "../../rpc/protocol"
@@ -39,6 +40,18 @@ bindSettingsDirty(dirty)
 const writable = computed(() => connection.supports("settings.edit"))
 
 const modelOptions = computed(() => models.providers?.flatMap((provider) => provider.models.map((model) => ({ key: modelKey({ providerId: provider.providerId, modelId: model.id }), label: `${provider.name} / ${model.name}` }))) ?? [])
+const toolOptions = computed<UiSelectOption[]>(() => [
+  { value: "all", label: s('All tools, as the session has', '全部工具，和会话一样') },
+  { value: "read", label: s('Read-only: read, glob, grep', '只读：read、glob、grep') },
+  { value: "named", label: s('Only the tools I name', '只用我指定的工具') },
+])
+const modelSelectOptions = computed<UiSelectOption[]>(() => [
+  { value: "", label: s('As the subagent models setting decides', '按“子代理模型”设置') },
+  ...(draft.value?.model && !modelOptions.value.some((option) => option.key === draft.value?.model)
+    ? [{ value: draft.value.model, label: s('Configured model unavailable', '已配置模型不可用'), disabled: true }]
+    : []),
+  ...modelOptions.value.map((option) => ({ value: option.key, label: option.label })),
+])
 
 function modelKey(model: ModelId | undefined): string {
   return model ? JSON.stringify([model.providerId, model.modelId]) : ""
@@ -282,11 +295,7 @@ onMounted(() => void load())
             </label>
             <label>
               <span>{{ s('Tools', '工具') }}</span>
-              <select v-model="draft.tools" class="ui-field" data-size="md">
-                <option value="all">{{ s('All tools, as the session has', '全部工具，和会话一样') }}</option>
-                <option value="read">{{ s('Read-only: read, glob, grep', '只读：read、glob、grep') }}</option>
-                <option value="named">{{ s('Only the tools I name', '只用我指定的工具') }}</option>
-              </select>
+              <UiSelect :model-value="draft.tools" :options="toolOptions" size="md" @update:model-value="draft.tools = $event as ToolChoice" />
             </label>
             <label v-if="draft.tools === 'named'">
               <span>{{ s('Tool names', '工具名') }}</span>
@@ -295,11 +304,7 @@ onMounted(() => void load())
             </label>
             <label>
               <span>{{ s('Model', '模型') }}</span>
-              <select v-model="draft.model" class="ui-field" data-size="md" aria-describedby="subagent-model-hint">
-                <option value="">{{ s('As the subagent models setting decides', '按“子代理模型”设置') }}</option>
-                <option v-if="draft.model && !modelOptions.some((option) => option.key === draft?.model)" :value="draft.model" disabled>{{ s('Configured model unavailable', '已配置模型不可用') }}</option>
-                <option v-for="option in modelOptions" :key="option.key" :value="option.key">{{ option.label }}</option>
-              </select>
+              <UiSelect v-model="draft.model" :options="modelSelectOptions" size="md" searchable aria-describedby="subagent-model-hint" />
               <small id="subagent-model-hint" class="ui-field-hint">{{ s('A model chosen here applies while Agent defaults › Subagent models is “Agent decides”.', '选了模型时，“Agent 默认设置 › 子代理模型”为“由代理决定”才会用它。') }}</small>
             </label>
           </fieldset>

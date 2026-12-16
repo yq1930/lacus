@@ -7,9 +7,10 @@ import { useSettingsText } from "../../i18n/settings-general"
 import { useAppearanceStore } from "../../stores/appearance"
 import { useConnectionStore } from "../../stores/connection"
 import { usePromptSuggestionStore } from "../../stores/prompt-suggestion"
+import UiSelect, { type UiSelectOption } from "../../components/UiSelect.vue"
 import { reloadSettingsOnReconnect } from "./context"
 import ShortcutField from "./ShortcutField.vue"
-import { SETTINGS, type Bilingual, type SettingOption } from "./registry"
+import { SETTINGS, type Bilingual, type Setting, type SettingOption } from "./registry"
 
 /** A page of the browser's preferences, its rows drawn from the settings registry. */
 const props = defineProps<{ page: "appearance" | "general" }>()
@@ -33,6 +34,17 @@ function text(value: Bilingual): string {
 
 function optionLabel(option: SettingOption): string {
   return typeof option.label === "string" ? t(option.label) : text(option.label)
+}
+
+type SelectSetting = Extract<Setting, { control: "buttons" | "select" }>
+
+function selectOptions(row: SelectSetting): UiSelectOption[] {
+  return row.options.map((option) => ({ value: String(option.value), label: optionLabel(option) }))
+}
+
+function setSelect(row: SelectSetting, value: string): void {
+  const option = row.options.find((item) => String(item.value) === value)
+  if (option) row.set(option.value)
 }
 
 /** A row the settings search opened scrolls into view and flashes. */
@@ -64,9 +76,7 @@ watch(() => route.hash, async (hash) => {
         </div>
         <button v-if="row.control === 'switch'" type="button" role="switch" class="ui-switch" :aria-checked="row.get()" :aria-labelledby="`setting-${row.id}-label`" :aria-describedby="row.description ? `setting-${row.id}-description` : undefined" @click="row.set(!row.get())" />
         <ShortcutField v-else-if="row.control === 'shortcut'" :value="row.get()" :fallback="row.fallback" :failed="row.failed()" :labelledby="`setting-${row.id}-label`" :describedby="row.description ? `setting-${row.id}-description` : undefined" @change="row.set" />
-        <select v-else-if="row.control === 'select'" class="ui-field" data-size="md" :value="row.get()" :aria-labelledby="`setting-${row.id}-label`" @change="row.set(($event.target as HTMLSelectElement).value)">
-          <option v-for="option in row.options" :key="option.value" :value="option.value">{{ optionLabel(option) }}</option>
-        </select>
+        <UiSelect v-else-if="row.control === 'select'" :model-value="String(row.get())" :options="selectOptions(row)" size="md" :aria-labelledby="`setting-${row.id}-label`" :aria-describedby="row.description ? `setting-${row.id}-description` : undefined" @change="setSelect(row, $event)" />
         <div v-else class="ui-segmented setting-options" role="group" :aria-labelledby="`setting-${row.id}-label`" :aria-describedby="row.description ? `setting-${row.id}-description` : undefined">
           <button v-for="option in row.options" :key="option.value" type="button" :aria-pressed="row.get() === option.value" @click="row.set(option.value)">
             <component :is="option.icon" v-if="option.icon" :size="14" aria-hidden="true" />

@@ -15,6 +15,7 @@ import { useI18n } from "vue-i18n"
 import { RefreshCw } from "lucide-vue-next"
 import type { ContextPartKind, ContextUsage } from "../../../rpc/protocol"
 import { clampPopoverX } from "../../../components/popover-clamp"
+import UiSelect, { type UiSelectOption } from "../../../components/UiSelect.vue"
 import { formatTokens } from "./usage-format"
 
 /**
@@ -74,6 +75,10 @@ const windowChoices = computed(() => {
   return offered.sort((left, right) => right - left)
 })
 const windowValue = computed(() => props.usage.autoCompactWindow === undefined ? "auto" : String(props.usage.autoCompactWindow))
+const windowOptions = computed<UiSelectOption[]>(() => [
+  { value: "auto", label: t("context.windowModel", { size: formatTokens(size.value) }) },
+  ...windowChoices.value.map((tokens) => ({ value: String(tokens), label: formatTokens(tokens) })),
+])
 /** Within a tenth of where auto-compaction starts. */
 const near = computed(() => props.usage.thresholdTokens > 0 && used.value >= props.usage.thresholdTokens * 0.9)
 /** A dial filling with the window, a wedge in a thin circle so it never reads as a spinner; its numbers in the tooltip. */
@@ -121,10 +126,8 @@ async function compact(): Promise<void> {
 }
 
 /** Moves the threshold; the select shows the Session's window again once the reading that follows arrives, or at once on failure. */
-async function chooseWindow(event: Event): Promise<void> {
-  const select = event.target as HTMLSelectElement
+async function chooseWindow(value: string): Promise<void> {
   const run = props.actions?.setWindow
-  const value = select.value
   if (run !== undefined && !saving.value && value !== windowValue.value) {
     saving.value = true
     error.value = ""
@@ -136,8 +139,6 @@ async function chooseWindow(event: Event): Promise<void> {
       saving.value = false
     }
   }
-  await nextTick()
-  select.value = windowValue.value
 }
 
 /** Opening reads the window again; during a run the reading waits for its end. */
@@ -201,10 +202,7 @@ function dismiss(event: KeyboardEvent): void {
       <template v-if="actions?.setWindow">
         <div class="context-window">
           <label :for="windowId">{{ t("context.window") }}</label>
-          <select :id="windowId" class="ui-field" data-size="sm" :value="windowValue" :aria-busy="saving" :aria-describedby="`${windowId}-note`" @change="chooseWindow">
-            <option value="auto">{{ t("context.windowModel", { size: formatTokens(size) }) }}</option>
-            <option v-for="tokens in windowChoices" :key="tokens" :value="String(tokens)">{{ formatTokens(tokens) }}</option>
-          </select>
+          <UiSelect :id="windowId" :model-value="windowValue" :options="windowOptions" size="sm" placement="end" :aria-busy="saving" :aria-describedby="`${windowId}-note`" @change="chooseWindow" />
         </div>
         <p :id="`${windowId}-note`" class="context-window-note">{{ t("context.windowNote") }}</p>
       </template>
@@ -243,7 +241,7 @@ function dismiss(event: KeyboardEvent): void {
 .context-compact > span[data-near] { color: var(--danger); }
 .context-compact > .ui-button { flex: none; }
 .context-window { display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); margin-top: var(--space-2); color: var(--fg-2); font-size: var(--text-sm); }
-.context-window select { width: auto; max-width: 62%; flex: none; }
+.context-window :deep(.ui-select) { width: auto; max-width: 62%; flex: none; }
 .context-window-note { margin: var(--space-1) 0 0; color: var(--muted-foreground); font-size: var(--text-xs); }
 .context-note { margin: var(--space-2) 0 0; color: var(--muted-foreground); font-size: var(--text-xs); }
 </style>

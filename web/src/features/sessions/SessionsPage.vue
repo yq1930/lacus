@@ -4,6 +4,7 @@ import { RouterLink } from "vue-router"
 import { useI18n } from "vue-i18n"
 import { Archive, ArchiveRestore, Folder, ListChecks, LoaderCircle, Menu, MessagesSquare, Plus, Search, Trash2 } from "lucide-vue-next"
 import ConfirmDialog from "../../components/ConfirmDialog.vue"
+import UiSelect, { type UiSelectOption } from "../../components/UiSelect.vue"
 import { readSavedSessions, type SavedSessions } from "../../rpc/general-settings"
 import type { SessionSummary } from "../../rpc/protocol"
 import { useConnectionStore } from "../../stores/connection"
@@ -140,6 +141,11 @@ const folders = computed(() => {
   if (folder.value !== ALL) paths.add(folder.value)
   return [...paths].sort((left, right) => left === "" ? 1 : right === "" ? -1 : workspaceName(left).localeCompare(workspaceName(right)))
 })
+const folderOptions = computed<UiSelectOption[]>(() => [
+  { value: ALL, label: t("sessions.allFolders") },
+  ...folders.value.map((path) => ({ value: path, label: workspaceName(path) })),
+])
+const sortOptions = computed<UiSelectOption[]>(() => SORTS.map((value) => ({ value, label: t(`sidebar.sort.${value}`) })))
 const membersExist = computed(() => sessions.members.length > 0 || ui.sidebarShowMembers)
 
 // Selection: running Sessions are never picked; picks the list no longer shows are dropped.
@@ -279,14 +285,9 @@ onBeforeUnmount(() => {
           </div>
           <div v-if="folders.length > 1" class="ui-field-wrap sessions-select">
             <Folder aria-hidden="true" />
-            <select v-model="folder" class="ui-field" data-size="md" :aria-label="t('sessions.folder')">
-              <option :value="ALL">{{ t("sessions.allFolders") }}</option>
-              <option v-for="path in folders" :key="path" :value="path">{{ workspaceName(path) }}</option>
-            </select>
+            <UiSelect v-model="folder" :options="folderOptions" size="md" :aria-label="t('sessions.folder')" />
           </div>
-          <select v-model="sort" class="ui-field sessions-sort" data-size="md" :aria-label="t('sidebar.sortBy')">
-            <option v-for="value in SORTS" :key="value" :value="value">{{ t(`sidebar.sort.${value}`) }}</option>
-          </select>
+          <UiSelect v-model="sort" :options="sortOptions" size="md" class="sessions-sort" :aria-label="t('sidebar.sortBy')" />
           <label v-if="membersExist" class="ui-choice sessions-members"><input v-model="ui.sidebarShowMembers" type="checkbox" class="ui-check">{{ t("sessions.showMembers") }}</label>
           <button v-if="connection.supports('session.archive') || connection.supports('session.delete')" type="button" class="ui-button sessions-select-toggle" data-variant="secondary" data-size="md" :aria-pressed="selecting" @click="setSelecting(!selecting)"><ListChecks aria-hidden="true" />{{ t("sessions.select") }}</button>
         </div>
@@ -358,7 +359,8 @@ onBeforeUnmount(() => {
 .sessions-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2) var(--space-3); }
 .sessions-search { flex: 1 1 16rem; max-width: 28rem; }
 .sessions-select { flex: none; }
-.sessions-select select { width: auto; min-width: 9rem; max-width: 14rem; }
+.sessions-select :deep(.ui-select) { width: auto; min-width: 9rem; max-width: 14rem; }
+.sessions-select :deep(.ui-field) { padding-left: 34px; }
 .sessions-sort { width: auto; flex: none; }
 .sessions-members { flex: none; font-size: var(--text-sm); white-space: nowrap; }
 .sessions-select-toggle { margin-left: auto; }

@@ -3,6 +3,7 @@ import { computed, onBeforeUnmount, ref, watch } from "vue"
 import { RouterLink, useRoute } from "vue-router"
 import { useI18n } from "vue-i18n"
 import { LoaderCircle, Menu, Play, Workflow } from "lucide-vue-next"
+import UiSelect, { type UiSelectOption } from "../../components/UiSelect.vue"
 import { RpcError } from "../../rpc/client"
 import { readPlugins } from "../../rpc/general-settings"
 import { readAck } from "../../rpc/read"
@@ -35,6 +36,7 @@ const runs = ref<WorkflowRun[]>([])
 const error = ref("")
 const busy = ref<string>()
 const workspaces = computed(() => sessions.folders.flatMap((workspace) => workspace.cwd || []))
+const workspaceOptions = computed<UiSelectOption[]>(() => workspaces.value.map((path) => ({ value: path, label: workspaceName(path) })))
 const cwd = ref(initialWorkspace())
 const reportSession = computed(() => typeof route.query.session === "string" ? sessions.byId.get(route.query.session) : undefined)
 const ordered = computed(() => [...runs.value].sort((a, b) => b.createdAt.localeCompare(a.createdAt)))
@@ -173,9 +175,7 @@ onBeforeUnmount(() => {
     <header class="session-header" data-tauri-drag-region="deep">
       <button v-if="ui.shellMode === 'compact'" class="ui-icon-button session-nav" data-variant="ghost" data-size="md" type="button" :aria-label="t('sidebar.openMenu')" @click="ui.drawerOpen = true"><Menu aria-hidden="true" /></button>
       <h1>{{ t("workflows.title") }}</h1>
-      <select v-if="phase === 'ready' && workspaces.length > 0" v-model="cwd" class="ui-field workflows-workspace" data-size="sm" :aria-label="t('workflows.workspace')">
-        <option v-for="path in workspaces" :key="path" :value="path">{{ workspaceName(path) }}</option>
-      </select>
+      <UiSelect v-if="phase === 'ready' && workspaces.length > 0" v-model="cwd" :options="workspaceOptions" size="sm" class="workflows-workspace" :aria-label="t('workflows.workspace')" />
     </header>
     <div class="workflows-body app-scroll-viewport">
       <p v-if="error" class="ui-banner" data-tone="danger" role="alert">{{ error }}</p>

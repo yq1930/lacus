@@ -1566,6 +1566,8 @@ const en = {
   "newThread.starter.bugPrompt": "Help me diagnose a bug: list the likely causes and a minimal way to verify each.",
   "newThread.starter.architecture": "Explain architecture",
   "newThread.starter.architecturePrompt": "Explain this codebase's architecture and the main modules I should know.",
+  "ui.searchOptions": "Search options",
+  "ui.noOptions": "No options",
 } as const
 
 export type TranslationKey = keyof typeof en

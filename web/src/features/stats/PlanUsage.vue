@@ -79,7 +79,19 @@ watch([() => connection.phase, () => account.providerId, () => account.name], ()
             <span v-if="meter.unlimited">{{ settingsText("unlimited") }}</span>
             <span v-else><template v-if="meter.used !== undefined">{{ meter.used.toLocaleString(locale) }}</template><template v-if="meter.total !== undefined"> / {{ meter.total.toLocaleString(locale) }}</template><template v-if="meter.unit">&nbsp;{{ meter.unit }}</template><template v-if="meter.remaining !== undefined"> · {{ settingsText("remaining") }} {{ meter.remaining.toLocaleString(locale) }}</template></span>
           </div>
-          <progress v-if="!meter.unlimited && meter.total !== undefined && meter.total > 0 && meter.used !== undefined" :value="meter.used" :max="meter.total" :aria-label="meter.label" />
+          <div
+            v-if="!meter.unlimited && meter.total !== undefined && meter.total > 0 && meter.used !== undefined"
+            class="ui-progress"
+            data-size="md"
+            role="progressbar"
+            :aria-valuenow="meter.used"
+            :aria-valuemin="0"
+            :aria-valuemax="meter.total"
+            :aria-label="meter.label"
+            :data-tone="meter.used / meter.total >= 0.98 ? 'danger' : meter.used / meter.total >= 0.85 ? 'warning' : undefined"
+          >
+            <span :style="{ '--value': `${Math.min(100, Math.max(0, (meter.used / meter.total) * 100))}%` }" />
+          </div>
           <small v-if="meter.expires" class="settings-meta">{{ settingsText("expires") }}: {{ new Date(meter.expires).toLocaleString(locale) }}</small>
         </div>
       </div>

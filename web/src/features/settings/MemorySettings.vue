@@ -3,6 +3,7 @@ import { computed, onMounted, ref, watch } from "vue"
 import { useRoute } from "vue-router"
 import { X } from "lucide-vue-next"
 import ConfirmDialog from "../../components/ConfirmDialog.vue"
+import UiSelect, { type UiSelectOption } from "../../components/UiSelect.vue"
 import { useSettingsText } from "../../i18n/settings-general"
 import { MEMORY_TYPES, readMemory, readMemoryList, readMemorySettings, type Memory, type MemoryEntry, type MemoryList, type MemorySettings, type MemoryType } from "../../rpc/general-settings"
 import { readAck } from "../../rpc/read"
@@ -39,6 +40,7 @@ const projects = computed(() => {
   const known = sessions.folders.filter((workspace) => workspace.cwd !== "").map(({ cwd, name }) => ({ cwd, name }))
   return requested === undefined || known.some((project) => project.cwd === requested) ? known : [{ cwd: requested, name: workspaceName(requested) }, ...known]
 })
+const projectOptions = computed<UiSelectOption[]>(() => projects.value.map((project) => ({ value: project.cwd, label: project.name })))
 const dirty = computed(() => draft.value !== undefined && JSON.stringify(draft.value) !== original.value)
 bindSettingsDirty(dirty)
 
@@ -48,6 +50,7 @@ const typeLabels: Record<MemoryType, [string, string]> = {
   project: ["Project", "项目"],
   reference: ["Reference", "参考"],
 }
+const typeOptions = computed<UiSelectOption[]>(() => MEMORY_TYPES.map((type) => ({ value: type, label: s(...typeLabels[type]) })))
 
 /** The project of the Session last open, else the most recent one. */
 function currentProject(): string {
@@ -187,9 +190,7 @@ onMounted(() => void load())
 
       <h3 class="settings-section-title memory-project-title">
         <span>{{ s('Project', '项目') }}</span>
-        <select v-if="projects.length" v-model="cwd" class="ui-field" data-size="sm" :disabled="busy" :aria-label="s('Project', '项目')" :title="list.project?.root ?? cwd">
-          <option v-for="project in projects" :key="project.cwd" :value="project.cwd">{{ project.name }}</option>
-        </select>
+        <UiSelect v-if="projects.length" v-model="cwd" :options="projectOptions" size="sm" :disabled="busy" :aria-label="s('Project', '项目')" :title="list.project?.root ?? cwd" />
       </h3>
       <div class="settings-panel">
         <p v-if="!list.project" class="settings-empty" role="status">{{ s('No project', '没有项目') }}</p>
@@ -222,9 +223,7 @@ onMounted(() => void load())
             <label><span>{{ s('Description', '描述') }}</span><input v-model="draft.description" class="ui-field" data-size="md" maxlength="200" required></label>
             <label>
               <span>{{ s('Type', '类型') }}</span>
-              <select v-model="draft.type" class="ui-field" data-size="md">
-                <option v-for="type in MEMORY_TYPES" :key="type" :value="type">{{ s(...typeLabels[type]) }}</option>
-              </select>
+              <UiSelect :model-value="draft.type" :options="typeOptions" size="md" :aria-label="s('Type', '类型')" @update:model-value="draft.type = $event as MemoryType" />
             </label>
             <label><span>{{ s('Content', '内容') }}</span><textarea v-model="draft.content" class="ui-field memory-content" rows="12" spellcheck="false" required /></label>
           </fieldset>
@@ -244,7 +243,7 @@ onMounted(() => void load())
 .memory-open { padding: 0; border: 0; background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; }
 .memory-open:disabled { cursor: default; }
 .memory-open:focus-visible { border-radius: var(--control-md-radius); box-shadow: var(--focus-ring); outline: none; }
-.memory-project-title select { width: auto; max-width: 60%; margin-left: auto; }
+.memory-project-title :deep(.ui-select) { width: auto; max-width: 60%; margin-left: auto; }
 .memory-content { min-height: 240px; font-family: var(--font-mono); font-size: var(--text-sm); resize: vertical; }
 .memory-delete { margin-right: auto; }
 </style>

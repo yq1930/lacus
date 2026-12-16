@@ -3,6 +3,7 @@ import { computed, ref, watch } from "vue"
 import { useI18n } from "vue-i18n"
 import { Plus, Search, X } from "lucide-vue-next"
 import ConfirmDialog from "../../components/ConfirmDialog.vue"
+import UiSelect, { type UiSelectOption } from "../../components/UiSelect.vue"
 import { settingsMessages } from "../../i18n/settings"
 import { readManagement, type ManagementModel, type ManagementProvider } from "../../rpc/management"
 import { readAck } from "../../rpc/read"
@@ -37,6 +38,18 @@ const confirm = ref<InstanceType<typeof ConfirmDialog>>()
 const models = computed(() => (props.provider.models ?? []).filter((m) => `${m.model.modelId} ${m.model.displayName}`.toLowerCase().includes(query.value.toLowerCase())))
 const allowedEfforts = computed(() => original.value?.model.metadata?.reasoning?.effortOptions ?? [])
 const tiers = computed(() => original.value?.model.metadata?.serviceTier?.options ?? [])
+const endpointOptions = computed<UiSelectOption[]>(() => [
+  { value: "", label: t("inherit") },
+  ...["openai", "openai-response", "openai-response-compact", "anthropic", "gemini"].map((kind) => ({ value: kind, label: kind })),
+])
+const effortOptions = computed<UiSelectOption[]>(() => [
+  { value: "", label: t("inherit") },
+  ...allowedEfforts.value.map((value) => ({ value, label: value })),
+])
+const tierOptions = computed<UiSelectOption[]>(() => [
+  { value: "", label: t("inherit") },
+  ...tiers.value.map((value) => ({ value, label: value })),
+])
 /** The model lacks a limit, so saving the suggested ones is a change on its own. */
 const completing = computed(() => (original.value?.missingLimits.length ?? 0) > 0)
 function snapshot(): string { return JSON.stringify([modelId.value, name.value, context.value, output.value, tools.value, vision.value, reasoning.value, efforts.value, effort.value, tier.value, endpoint.value]) }
@@ -157,12 +170,12 @@ async function save(): Promise<void> {
         <label><span>{{ t("modelId") }}</span><input v-model="modelId" class="ui-field" required :readonly="!!original" /></label>
         <label><span>{{ t("name") }}</span><input v-model="name" class="ui-field" required /></label>
         <div class="settings-grid"><label><span>{{ t("context") }}</span><input v-model="context" class="ui-field" type="number" min="1" step="1" required :placeholder="t('unknownLimits')" /></label><label><span>{{ t("output") }}</span><input v-model="output" class="ui-field" type="number" min="1" step="1" required :placeholder="t('unknownLimits')" /></label></div>
-        <div class="settings-inline-actions"><label class="settings-check"><input v-model="tools" type="checkbox" />{{ t("tools") }}</label><label class="settings-check"><input v-model="vision" type="checkbox" />{{ t("vision") }}</label><label class="settings-check"><input v-model="reasoning" type="checkbox" />{{ t("reasoning") }}</label></div>
+        <div class="settings-inline-actions"><label class="ui-choice"><input v-model="tools" class="ui-check" type="checkbox" /><span>{{ t("tools") }}</span></label><label class="ui-choice"><input v-model="vision" class="ui-check" type="checkbox" /><span>{{ t("vision") }}</span></label><label class="ui-choice"><input v-model="reasoning" class="ui-check" type="checkbox" /><span>{{ t("reasoning") }}</span></label></div>
         <label v-if="reasoning"><span>{{ t("effort") }}</span><input v-model="efforts" class="ui-field" placeholder="low, medium, high" /></label>
-        <label v-if="original && provider.connection?.driverKind === 'new-api-router'"><span>{{ t("endpoint") }}</span><select v-model="endpoint" class="ui-field"><option value="">{{ t("inherit") }}</option><option v-for="kind in ['openai', 'openai-response', 'openai-response-compact', 'anthropic', 'gemini']" :key="kind" :value="kind">{{ kind }}</option></select></label>
+        <label v-if="original && provider.connection?.driverKind === 'new-api-router'"><span>{{ t("endpoint") }}</span><UiSelect v-model="endpoint" :options="endpointOptions" size="md" :aria-label="t('endpoint')" /></label>
       </fieldset>
       <template v-if="original && provider.actions.includes('preferences.update') && (allowedEfforts.length || tiers.length)">
-        <h3>{{ t("preferences") }}</h3><div class="settings-grid"><label v-if="allowedEfforts.length"><span>{{ t("effort") }}</span><select v-model="effort" class="ui-field" :disabled="busy || connection.phase !== 'connected'"><option value="">{{ t("inherit") }}</option><option v-for="value in allowedEfforts" :key="value">{{ value }}</option></select></label><label v-if="tiers.length"><span>{{ t("tier") }}</span><select v-model="tier" class="ui-field" :disabled="busy || connection.phase !== 'connected'"><option value="">{{ t("inherit") }}</option><option v-for="value in tiers" :key="value">{{ value }}</option></select></label></div>
+        <h3>{{ t("preferences") }}</h3><div class="settings-grid"><label v-if="allowedEfforts.length"><span>{{ t("effort") }}</span><UiSelect v-model="effort" :options="effortOptions" size="md" :aria-label="t('effort')" :disabled="busy || connection.phase !== 'connected'" /></label><label v-if="tiers.length"><span>{{ t("tier") }}</span><UiSelect v-model="tier" :options="tierOptions" size="md" :aria-label="t('tier')" :disabled="busy || connection.phase !== 'connected'" /></label></div>
       </template>
       <div class="settings-actions"><button class="ui-button" data-variant="secondary" type="button" :disabled="busy" @click="close">{{ t("cancel") }}</button><button class="ui-button" data-variant="primary" type="submit" :disabled="busy || !(dirty || completing) || connection.phase !== 'connected'">{{ busy ? t("saving") : t("save") }}</button></div>
     </form>
@@ -173,7 +186,7 @@ async function save(): Promise<void> {
       </div>
       <div class="provider-models">
         <div v-for="entry in models" :key="entry.model.modelId" class="settings-row">
-          <input v-if="entry.actions.includes('set_enabled')" type="checkbox" :checked="entry.enabled" :aria-label="`${t('enabled')} ${entry.model.displayName}`" :disabled="busy || connection.phase !== 'connected'" @change="toggle(entry)" />
+          <button v-if="entry.actions.includes('set_enabled')" type="button" role="switch" class="ui-switch" :aria-checked="entry.enabled" :aria-label="`${t('enabled')} ${entry.model.displayName}`" :disabled="busy || connection.phase !== 'connected'" @click="toggle(entry)" />
           <div class="settings-row-main"><strong>{{ entry.model.displayName }}</strong><small>{{ entry.model.modelId }}</small><small v-if="entry.unavailableReason">{{ reason(entry.unavailableReason) }}</small><small v-else>{{ entry.model.capabilities.contextWindow?.toLocaleString() ?? t('unknownLimits') }} · {{ entry.source }}</small></div>
           <div class="settings-inline-actions"><button v-if="entry.actions.includes('edit')" class="ui-button" data-variant="ghost" data-size="sm" :disabled="busy" @click="open(entry)">{{ t("edit") }}</button><button v-if="entry.actions.includes('reset')" class="ui-button" data-variant="ghost" data-size="sm" :disabled="busy || connection.phase !== 'connected'" @click="remove(entry, true)">{{ t("reset") }}</button><button v-if="entry.actions.includes('delete')" class="ui-button" data-variant="danger-ghost" data-size="sm" :disabled="busy || connection.phase !== 'connected'" @click="remove(entry, false)">{{ t("remove") }}</button></div>
         </div>

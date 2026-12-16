@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from "vue"
 import { useI18n } from "vue-i18n"
+import UiSelect, { type UiSelectOption } from "../../components/UiSelect.vue"
 import { useSettingsText } from "../../i18n/settings-general"
 import { readModalitySnapshot, type ModalityOperation, type ModalitySnapshot } from "../../rpc/general-settings"
 import type { ModelId } from "../../rpc/protocol"
@@ -58,6 +59,16 @@ function modelFrom(draft: string): ModelId | null {
   const [providerId, modelId] = JSON.parse(draft) as [string, string]
   return { providerId, modelId }
 }
+function optionsFor(row: ModalityOperation): UiSelectOption[] {
+  return [
+    { value: "", label: s("Automatic", "自动") },
+    ...row.options.map((option) => ({
+      value: keyOf(option),
+      label: `${label(option)}${option.available ? "" : ` (${s("unavailable", "不可用")})`}`,
+      disabled: !option.available,
+    })),
+  ]
+}
 function fill(next: ModalitySnapshot): void {
   const operations = next.categories.find((category) => category.category === "image")?.operations ?? []
   drafts.value = Object.fromEntries(operations.filter((operation) => operation.key !== undefined).map((operation) => [operation.key!, operation.default ? keyOf(operation.default) : ""]))
@@ -77,8 +88,7 @@ async function load(): Promise<void> {
   finally { loading.value = false }
 }
 /** Writes an operation's default when it is chosen; a failure shows why and puts the choice back, and a change made elsewhere reloads the page. */
-async function choose(row: ModalityOperation, event: Event): Promise<void> {
-  const value = (event.target as HTMLSelectElement).value
+async function choose(row: ModalityOperation, value: string): Promise<void> {
   drafts.value[row.key!] = value
   if (!snapshot.value || busy.value || value === baseline(row)) return
   writing.value = true
@@ -118,10 +128,7 @@ onMounted(load)
           <p v-if="row.default && !row.default.available" class="ui-field-hint" data-tone="danger">{{ row.default.reason && localizeBackendText(t, row.default.reason.detail) }}</p>
           <p v-if="row.operation === 'understand'">{{ s('Selection only for now: the Session image-understanding path does not read this default yet, so it does not change the model a Session uses.', '此设置仅保存默认值。会话目前独立选择图像理解模型。') }}</p>
         </div>
-        <select :value="drafts[row.key!] ?? ''" class="ui-field" data-size="md" :aria-labelledby="`modality-${row.operation}`" :aria-describedby="`modality-${row.operation}-effective`" :disabled="busy || !connection.supports('modality.configure')" @change="choose(row, $event)">
-          <option value="">{{ s('Automatic', '自动') }}</option>
-          <option v-for="option in row.options" :key="keyOf(option)" :value="keyOf(option)" :disabled="!option.available">{{ label(option) }}{{ option.available ? '' : ` (${s('unavailable', '不可用')})` }}</option>
-        </select>
+        <UiSelect :model-value="drafts[row.key!] ?? ''" :options="optionsFor(row)" size="md" :aria-labelledby="`modality-${row.operation}`" :aria-describedby="`modality-${row.operation}-effective`" :disabled="busy || !connection.supports('modality.configure')" @change="choose(row, $event)" />
       </section>
     </div>
   </article>

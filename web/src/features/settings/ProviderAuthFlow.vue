@@ -4,6 +4,7 @@ import { useI18n } from "vue-i18n"
 import { Copy, ExternalLink } from "lucide-vue-next"
 import { copyText } from "../../clipboard"
 import QrCode from "../../components/QrCode.vue"
+import UiSelect, { type UiSelectOption } from "../../components/UiSelect.vue"
 import { settingsMessages } from "../../i18n/settings"
 import { useSettingsText } from "../../i18n/settings-general"
 import { readLoginAttempt, readLoginStatus, type LoginAttempt, type ManagementProvider } from "../../rpc/management"
@@ -30,6 +31,7 @@ const namespace = props.provider.account?.namespace ?? "account"
 const target = namespace === "account" ? { providerId: props.provider.providerId } : {}
 const url = computed(() => attempt.value?.authorizationUrl ?? attempt.value?.verificationUriComplete ?? attempt.value?.verificationUri)
 const methods = props.provider.account?.loginMethods ?? []
+const methodOptions = computed<UiSelectOption[]>(() => methods.map((method) => ({ value: method, label: t(method) })))
 /** A device login's complete verification URI, drawn as a QR code to scan with a phone. */
 const qr = computed(() => mode.value === "device" ? attempt.value?.verificationUriComplete : undefined)
 /** A WeChat QR code is only for WeChat to scan: there is no page to open or copy. */
@@ -133,7 +135,7 @@ onBeforeUnmount(() => {
 <template>
   <form class="settings-auth settings-form" @submit.prevent="attempt ? finish() : start()">
     <template v-if="!attempt">
-      <label v-if="namespace === 'account' && methods.length > 1"><span>{{ t("authType") }}</span><select v-model="mode" class="ui-field" :disabled="busy"><option v-for="method in methods" :key="method" :value="method">{{ t(method) }}</option></select></label>
+      <label v-if="namespace === 'account' && methods.length > 1"><span>{{ t("authType") }}</span><UiSelect v-model="mode" :options="methodOptions" size="md" :disabled="busy" :aria-label="t('authType')" /></label>
       <div class="settings-inline-actions">
         <button class="ui-button" data-variant="primary" type="submit" :disabled="busy || connection.phase !== 'connected'">{{ busy ? t("working") : t("login") }}</button>
       </div>

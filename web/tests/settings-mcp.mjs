@@ -11,7 +11,7 @@ registerHooks({
       if (specifier === "../../stores/connection") return { url: "data:text/javascript,export const useConnectionStore=()=>globalThis.settingsConnection", shortCircuit: true }
     }
     if (specifier === "vue-i18n") return { url: "data:text/javascript,export const useI18n=()=>({locale:{value:'en'}})", shortCircuit: true }
-    if (specifier.endsWith(".vue") && !specifier.endsWith("McpSettings.vue")) return { url: "data:text/javascript,export default { props:['busy','error','saved'], emits:['reload'], setup(props){return ()=>props.error||null} }", shortCircuit: true }
+    if (specifier.endsWith(".vue") && !specifier.endsWith("McpSettings.vue") && !specifier.endsWith("UiSelect.vue")) return { url: "data:text/javascript,export default { props:['busy','error','saved'], emits:['reload'], setup(props){return ()=>props.error||null} }", shortCircuit: true }
     try { return next(specifier, context) } catch (error) {
       if ((specifier.startsWith("./") || specifier.startsWith("../")) && !/\.(ts|vue)$/.test(specifier)) return next(`${specifier}.ts`, context)
       throw error
@@ -19,9 +19,12 @@ registerHooks({
   },
   load(url, context, next) {
     if (url.endsWith(".ts")) return { format: "module", source: stripTypeScriptTypes(readFileSync(new URL(url), "utf8"), { mode: "transform" }), shortCircuit: true }
-    if (!url.endsWith("McpSettings.vue")) return next(url, context)
-    const { descriptor } = parse(readFileSync(new URL(url), "utf8"))
-    return { format: "module", source: stripTypeScriptTypes(compileScript(descriptor, { id: "settings-mcp-test", inlineTemplate: true }).content, { mode: "transform" }), shortCircuit: true }
+    if (url.endsWith("McpSettings.vue") || url.endsWith("UiSelect.vue")) {
+      const { descriptor } = parse(readFileSync(new URL(url), "utf8"))
+      const id = url.endsWith("UiSelect.vue") ? "ui-select-test" : "settings-mcp-test"
+      return { format: "module", source: stripTypeScriptTypes(compileScript(descriptor, { id, inlineTemplate: true }).content, { mode: "transform" }), shortCircuit: true }
+    }
+    return next(url, context)
   },
 })
 
@@ -56,8 +59,15 @@ const text = (element) => (element.type === "comment" ? "" : element.text) + ele
 const all = (element) => [element, ...element.children.flatMap(all)]
 const flush = async () => { for (let i = 0; i < 12; i++) { await Promise.resolve(); await nextTick() } }
 const button = (root, label) => all(root).find((element) => element.type === "button" && text(element) === label)
-const field = (root, label) => all(root).find((element) => element.type === "label" && text(element).startsWith(label)).children.find((element) => element.type === "input" || element.type === "select")
+const field = (root, label) => {
+  const labelElement = all(root).find((element) => element.type === "label" && text(element).startsWith(label))
+  return all(labelElement).find((element) => element.type === "input" || element.props.role === "combobox")
+}
 const enter = (element, value) => {
+  if (element.props.role === "combobox") {
+    const option = all(element.parent).find((element) => element.props.role === "option" && element.props["data-value"] === value)
+    return option?.props.onClick?.()
+  }
   if (element.props["onUpdate:modelValue"]) element.props["onUpdate:modelValue"](value)
   else element.props.onChange({ target: { value } })
 }

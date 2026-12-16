@@ -239,6 +239,13 @@
 }
 
 * { box-sizing: border-box; }
+/* Thin scrollbars tinted with the Lake Blue border and ice palette in both themes. */
+* { scrollbar-color: color-mix(in oklab, var(--border-strong) 85%, transparent) transparent; }
+*::-webkit-scrollbar { width: 8px; height: 8px; }
+*::-webkit-scrollbar-track { background: transparent; }
+*::-webkit-scrollbar-thumb { border: 2px solid transparent; border-radius: var(--radius-pill); background: color-mix(in oklab, var(--border-strong) 85%, transparent); background-clip: content-box; }
+*::-webkit-scrollbar-thumb:hover { background: var(--muted-foreground); background-clip: content-box; }
+*::-webkit-scrollbar-corner { background: transparent; }
 html, body, #app { width: 100%; min-width: 320px; min-height: 100%; margin: 0; }
 html, body { overflow: hidden; }
 /* iOS inflates text after a rotation unless told not to; the size setting is the only thing that scales it. */

@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from "vue"
 import { useI18n } from "vue-i18n"
-import { Plus, X } from "lucide-vue-next"
+import { ChevronRight, Plus, X } from "lucide-vue-next"
+import UiSelect, { type UiSelectOption } from "../../components/UiSelect.vue"
 import { settingsMessages } from "../../i18n/settings"
 import { readManagementProvider, readProbe, type ManagementProvider, type ManagementView, type ModelEntry } from "../../rpc/management"
 import { RpcError } from "../../rpc/client"
@@ -43,6 +44,8 @@ const baseline = ref("")
 const version = ref<number | null>(null)
 const accountOwned = computed(() => !!props.provider && props.provider.credentialAuthority !== "static")
 const authTypes = computed(() => props.drivers.find((d) => d.driverKind === driver.value)?.authTypes ?? [])
+const driverOptions = computed<UiSelectOption[]>(() => props.drivers.map((d) => ({ value: d.driverKind, label: d.driverKind })))
+const authOptions = computed<UiSelectOption[]>(() => authTypes.value.map((kind) => ({ value: kind, label: kind })))
 function snapshot(): string { return JSON.stringify([id.value, name.value, driver.value, auth.value, authHeader.value, prefix.value, baseUrl.value, key.value, clearKey.value, accessKey.value, sessionToken.value, proxy.value, timeout.value, enabled.value, models.value, contextLimit.value, outputLimit.value, headers.value]) }
 function adopt(): void {
   const p = props.provider, c = p?.connection
@@ -156,8 +159,8 @@ onBeforeUnmount(() => { key.value = ""; accessKey.value = ""; sessionToken.value
     <fieldset class="settings-form" :disabled="saving || connection.phase !== 'connected'" style="border: 0; padding: 0; margin: 0; min-width: 0">
       <label><span>{{ t("name") }}</span><input v-model="name" class="ui-field" required :readonly="provider && provider.source !== 'custom'" /></label>
       <template v-if="!provider">
-        <label><span>{{ t("driver") }}</span><select v-model="driver" class="ui-field"><option v-for="d in drivers" :key="d.driverKind" :value="d.driverKind">{{ d.driverKind }}</option></select></label>
-        <label><span>{{ t("authType") }}</span><select v-model="auth" class="ui-field"><option v-for="kind in authTypes" :key="kind" :value="kind">{{ kind }}</option></select></label>
+        <label><span>{{ t("driver") }}</span><UiSelect v-model="driver" :options="driverOptions" size="md" :aria-label="t('driver')" /></label>
+        <label><span>{{ t("authType") }}</span><UiSelect v-model="auth" :options="authOptions" size="md" :aria-label="t('authType')" /></label>
         <div v-if="['api_key', 'custom_header'].includes(auth)" class="settings-grid"><label><span>{{ t("headerName") }}</span><input v-model="authHeader" class="ui-field" required /></label><label v-if="auth === 'api_key'"><span>{{ t("headerPrefix") }}</span><input v-model="prefix" class="ui-field" /></label></div>
       </template>
       <template v-if="!accountOwned">
@@ -165,8 +168,8 @@ onBeforeUnmount(() => { key.value = ""; accessKey.value = ""; sessionToken.value
         <label v-if="auth === 'aws_bedrock'"><span>AWS Access Key ID</span><input v-model="accessKey" class="ui-field" type="password" autocomplete="new-password" :placeholder="provider?.connection?.credentialConfigured ? t('keepSecret') : ''" :disabled="clearKey" /></label>
         <label v-if="auth !== 'anonymous'"><span>{{ auth === 'aws_bedrock' ? 'AWS Secret Access Key' : t("apiKey") }}</span><input v-model="key" class="ui-field" type="password" autocomplete="new-password" :placeholder="provider?.connection?.credentialConfigured ? t('keepSecret') : ''" :disabled="clearKey" /></label>
         <label v-if="auth === 'aws_bedrock'"><span>AWS Session Token</span><input v-model="sessionToken" class="ui-field" type="password" autocomplete="new-password" :disabled="clearKey" /></label>
-        <label v-if="provider?.connection?.credentialConfigured" class="settings-check"><input v-model="clearKey" type="checkbox" />{{ t("clearSecret") }}</label>
-        <details><summary>{{ t("headers") }}</summary><div class="settings-form" style="margin-top: 12px">
+        <label v-if="provider?.connection?.credentialConfigured" class="ui-choice"><input v-model="clearKey" class="ui-check" type="checkbox" /><span>{{ t("clearSecret") }}</span></label>
+        <details class="ui-disclosure"><summary><ChevronRight class="ui-disclosure-icon" aria-hidden="true" />{{ t("headers") }}</summary><div class="settings-form">
           <div v-for="(header, index) in headers" :key="index" class="settings-header-field">
             <input v-model="header.name" class="ui-field" :readonly="header.existing" :aria-label="t('headerName')" :placeholder="t('headerName')" :disabled="header.remove" />
             <input v-model="header.value" class="ui-field" type="password" autocomplete="new-password" :aria-label="t('headerValue')" :placeholder="header.existing ? t('keepSecret') : t('headerValue')" :disabled="header.remove" />
@@ -175,10 +178,10 @@ onBeforeUnmount(() => { key.value = ""; accessKey.value = ""; sessionToken.value
           <button class="ui-button" data-variant="secondary" type="button" @click="headers.push({ name: '', value: '', existing: false, remove: false })"><Plus aria-hidden="true" />{{ t("addHeader") }}</button>
         </div></details>
       </template>
-      <details><summary>{{ t("advanced") }}</summary><div class="settings-grid" style="margin-top: 12px"><label><span>{{ t("proxy") }}</span><input v-model="proxy" class="ui-field" autocomplete="off" type="url" /></label><label><span>{{ t("timeout") }}</span><input v-model="timeout" class="ui-field" type="number" min="1" step="1" :placeholder="t('default')" /></label></div></details>
+      <details class="ui-disclosure"><summary><ChevronRight class="ui-disclosure-icon" aria-hidden="true" />{{ t("advanced") }}</summary><div class="settings-grid"><label><span>{{ t("proxy") }}</span><input v-model="proxy" class="ui-field" autocomplete="off" type="url" /></label><label><span>{{ t("timeout") }}</span><input v-model="timeout" class="ui-field" type="number" min="1" step="1" :placeholder="t('default')" /></label></div></details>
       <label v-if="!provider"><span>{{ t("modelIds") }}</span><textarea v-model="models" class="ui-field" rows="4" /></label>
       <div v-if="!provider" class="settings-grid"><label><span>{{ t("context") }}</span><input v-model="contextLimit" class="ui-field" type="number" min="1" step="1" required /></label><label><span>{{ t("output") }}</span><input v-model="outputLimit" class="ui-field" type="number" min="1" step="1" required /></label></div>
-      <label class="settings-check"><input v-model="enabled" type="checkbox" />{{ t("enabled") }}</label>
+      <label class="ui-choice"><input v-model="enabled" class="ui-check" type="checkbox" /><span>{{ t("enabled") }}</span></label>
     </fieldset>
     <p v-if="error" class="ui-banner" data-tone="danger" role="alert">{{ error }} <button v-if="conflict" class="ui-button" data-variant="ghost" type="button" @click="$emit('reload')">{{ t("reload") }}</button></p>
     <p v-if="probed" class="settings-help">{{ t("probeResult") }} {{ probed.map((m) => m.modelId).join(', ') }}</p>

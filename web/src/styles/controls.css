@@ -108,6 +108,8 @@ textarea.ui-field { height: auto; min-height: calc(3em * var(--leading-normal) +
    no wrapper element is needed. */
 select.ui-field { appearance: none; padding-right: 34px; background: var(--control-bg) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23888888' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E") no-repeat right 10px center / 16px 16px; cursor: pointer; }
 select.ui-field:disabled { background-color: var(--muted); }
+input[type="number"].ui-field { appearance: textfield; }
+input[type="number"].ui-field::-webkit-inner-spin-button, input[type="number"].ui-field::-webkit-outer-spin-button { -webkit-appearance: none; margin: 0; }
 /* Icons inside a field: wrap it; a leading svg pads the left, a trailing slot (svg, kbd, select chevron) the right. */
 .ui-field-wrap { position: relative; display: flex; min-width: 0; align-items: center; }
 .ui-field-wrap > svg, .ui-field-wrap > .ui-kbd { position: absolute; pointer-events: none; color: var(--muted-foreground); }
@@ -121,6 +123,15 @@ select.ui-field:disabled { background-color: var(--muted); }
 .ui-field-hint { margin: 6px 0 0; color: var(--muted-foreground); font-size: var(--text-xs); }
 .ui-field-hint[data-tone="danger"] { color: var(--danger); }
 .ui-label { display: block; margin-bottom: 6px; color: var(--muted-foreground); font-size: var(--text-xs); font-weight: var(--weight-medium); }
+
+/* ---------- Select (top-layer popover) ---------- */
+.ui-select { display: inline-flex; width: 100%; min-width: 0; }
+.ui-select-trigger { display: inline-flex; align-items: center; justify-content: space-between; gap: var(--space-2); padding-right: 10px; text-align: left; cursor: pointer; }
+.ui-select-value { min-width: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ui-select-value.is-placeholder { color: var(--muted-foreground); }
+.ui-select-chevron { width: 14px; height: 14px; flex: none; color: var(--muted-foreground); transition: transform var(--duration-press) var(--ease-out); }
+.ui-select-trigger[aria-expanded="true"] { border-color: var(--primary); box-shadow: var(--focus-ring); }
+.ui-select-trigger[aria-expanded="true"] > .ui-select-chevron { color: var(--primary); transform: rotate(180deg); }
 
 /* ---------- Switch (button role="switch") ---------- */
 .ui-switch {
@@ -284,6 +295,22 @@ select.ui-field:disabled { background-color: var(--muted); }
 .ui-menu-search { display: flex; height: var(--control-md); align-items: center; gap: var(--space-2); margin-bottom: var(--space-1); padding: 0 var(--space-2); border-bottom: 1px solid var(--border); color: var(--muted-foreground); }
 .ui-menu-search > svg { width: 14px; height: 14px; flex: none; }
 .ui-menu-search > input { min-width: 0; flex: 1; padding: 0; border: 0; background: transparent; color: var(--foreground); font: inherit; font-size: var(--text-md); outline: none; }
+.ui-select-menu { position: fixed; max-width: calc(100vw - 16px); max-height: min(360px, calc(100dvh - 16px)); margin: 0; overflow: hidden; overscroll-behavior: contain; }
+.ui-select-menu[open] { display: flex; flex-direction: column; }
+.ui-select-menu > .ui-menu-search { flex: none; }
+.ui-select-menu::backdrop { background: transparent; }
+.ui-select-menu[data-placement="top"] { transform-origin: bottom; --popover-enter-y: 4px; }
+.ui-select-list { display: grid; gap: 1px; min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
+.ui-select-empty { margin: 0; padding: var(--space-4) var(--space-3); color: var(--muted-foreground); font-size: var(--text-sm); text-align: center; }
+
+/* ---------- Disclosure (details with a unified chevron) ---------- */
+.ui-disclosure { display: grid; gap: var(--space-3); }
+.ui-disclosure > summary { display: inline-flex; width: fit-content; max-width: 100%; min-height: var(--control-sm); align-items: center; gap: 6px; padding: 0 var(--space-2); margin-left: calc(-1 * var(--space-2)); border-radius: var(--control-sm-radius); color: var(--fg-2); font-size: var(--text-md); font-weight: var(--weight-medium); list-style: none; cursor: pointer; outline: none; transition: background-color var(--duration-hover) ease, color var(--duration-hover) ease; }
+.ui-disclosure > summary::-webkit-details-marker { display: none; }
+.ui-disclosure > summary:hover { background: var(--hover); color: var(--foreground); }
+.ui-disclosure > summary:focus-visible { box-shadow: var(--focus-ring); }
+.ui-disclosure-icon { width: 14px; height: 14px; flex: none; color: var(--muted-foreground); transition: transform var(--duration-press) var(--ease-out); }
+.ui-disclosure[open] > summary > .ui-disclosure-icon { transform: rotate(90deg); color: var(--primary-ink); }
 
 /* ---------- Tooltip ---------- */
 /* The icon's eyes and face: deep blue #093768 under ice-white text; a lighter navy in the dark theme. */
@@ -376,9 +403,10 @@ select.ui-field:disabled { background-color: var(--muted); }
 .ui-card { padding: var(--space-4); border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--card); color: var(--card-foreground); }
 
 .ui-progress { display: flex; height: 4px; min-width: 0; overflow: hidden; border-radius: var(--radius-pill); background: var(--muted); }
+.ui-progress[data-size="md"] { height: 6px; }
 /* The fill spans the track and is revealed by clip-path from --value (set on the span): paint-only,
    no layout per frame, and the rounded end keeps its shape (a scaleX would squash it). */
-.ui-progress > span { width: 100%; background: var(--primary); clip-path: inset(0 calc(100% - var(--value, 0%)) 0 0 round var(--radius-pill)); transition: clip-path var(--duration-slow) var(--ease-out); }
+.ui-progress > span { width: 100%; background: linear-gradient(90deg, #0e93e9 0%, #0b80d6 55%, #0668bf 100%); clip-path: inset(0 calc(100% - var(--value, 0%)) 0 0 round var(--radius-pill)); transition: clip-path var(--duration-slow) var(--ease-out); }
 .ui-progress[data-tone="warning"] > span { background: var(--warning); }
 .ui-progress[data-tone="danger"] > span { background: var(--danger); }
 
@@ -430,7 +458,7 @@ select.ui-field:disabled { background-color: var(--muted); }
 
 @media (prefers-reduced-motion: reduce) {
   :is(.ui-button, .ui-icon-button):active:not(:disabled) { transform: none; }
-  .ui-switch::before, .ui-progress > span { transition: none; }
+  .ui-switch::before, .ui-progress > span, .ui-select-chevron, .ui-disclosure-icon { transition: none; }
   .ui-popover, .ui-dialog { transition: opacity var(--duration-popover) ease, overlay var(--duration-popover) allow-discrete, display var(--duration-popover) allow-discrete; }
   .ui-dialog:not([open]), .ui-toast-leave-to { transform: none; }
   .ui-toast, .ui-toast-leave-active { transition: opacity var(--duration-popover) ease; }

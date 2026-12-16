@@ -1568,6 +1568,8 @@ const zhCN: Messages = {
   "newThread.starter.bugPrompt": "帮我排查一个缺陷：列出可能原因以及每种原因的最小验证方式。",
   "newThread.starter.architecture": "讲解架构",
   "newThread.starter.architecturePrompt": "讲解这个代码库的架构以及我应该了解的主要模块。",
+  "ui.searchOptions": "搜索选项",
+  "ui.noOptions": "没有可选项",
 }
 
 export default zhCN

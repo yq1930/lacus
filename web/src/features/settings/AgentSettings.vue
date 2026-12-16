@@ -5,6 +5,7 @@ import { useSettingsText } from "../../i18n/settings-general"
 import { OWN_STYLE_PREFIX, readAuxiliaryModelSettings, readDefaultSelection, readExecShell, readModelPolicy, readOutputStyleSettings, readOwnOutputStylesSettings, readReplyLanguageSettings, readRevision, readSelectedModel, type AuxiliaryModelSettings, type DefaultSelection, type ExecShellView, type ModelPolicyView, type OutputStyleSettings, type OwnOutputStyle, type ReplyLanguageSettings } from "../../rpc/general-settings"
 import { useConnectionStore } from "../../stores/connection"
 import { useModelsStore } from "../../stores/models"
+import UiSelect, { type UiSelectEntry, type UiSelectGroup, type UiSelectOption } from "../../components/UiSelect.vue"
 import GeneralSettingsStatus from "./GeneralSettingsStatus.vue"
 import { messageFrom, reloadSettingsOnReconnect } from "./context"
 import { builtInStyles } from "./output-styles"
@@ -51,9 +52,55 @@ const writing = ref(false)
 const busy = computed(() => loading.value || writing.value)
 const error = ref("")
 const options = computed(() => models.providers?.flatMap((provider) => provider.models.map((model) => ({ key: JSON.stringify([provider.providerId, model.id]), providerId: provider.providerId, modelId: model.id, label: `${provider.name} / ${model.name}` }))) ?? [])
+const modelGroups = computed<UiSelectGroup[]>(() => (models.providers ?? []).flatMap((provider) => {
+  const models = provider.models.map((model) => ({ value: JSON.stringify([provider.providerId, model.id]), label: model.name }))
+  return models.length === 0 ? [] : [{ label: provider.name, options: models }]
+}))
 const current = computed(() => snapshot.value ? JSON.stringify([snapshot.value.providerId, snapshot.value.modelId]) : "")
 const currentAuxiliary = computed(() => auxiliary.value?.model ? JSON.stringify([auxiliary.value.model.providerId, auxiliary.value.model.modelId]) : "")
 const currentPolicy = computed(() => policy.value?.policy.mode === "fixed" ? JSON.stringify([policy.value.policy.model.providerId, policy.value.policy.model.modelId]) : policy.value?.policy.mode ?? "agent")
+const defaultModelOptions = computed<UiSelectEntry[]>(() => [
+  { value: "", label: s('Automatic fallback', '自动回退'), disabled: true },
+  ...(current.value && !options.value.some((option) => option.key === current.value)
+    ? [{ value: current.value, label: `${snapshot.value?.providerId} / ${snapshot.value?.modelId} (${s('unavailable', '不可用')})`, disabled: true }]
+    : []),
+  ...modelGroups.value,
+])
+const replyLanguageOptions = computed<UiSelectOption[]>(() => [
+  { value: "", label: s('Same as my messages', '跟随我的消息') },
+  ...REPLY_LANGUAGES.map(([code, name]) => ({ value: code, label: name })),
+])
+const outputStyleOptions = computed<UiSelectEntry[]>(() => {
+  const entries: UiSelectEntry[] = OUTPUT_STYLES.value.map((option) => ({ value: option.value, label: option.name }))
+  if (ownStyleOptions.value.length > 0) entries.push({ label: s('Your styles', '你的风格'), options: ownStyleOptions.value.map((option) => ({ value: option.value, label: option.name })) })
+  if (unlistedStyle.value !== undefined) entries.push({ value: outputStyle.value, label: missingStyle.value === undefined ? unlistedStyle.value : s('Style no longer there', '风格已不在'), disabled: true })
+  return entries
+})
+const memberModelOptions = computed<UiSelectEntry[]>(() => [
+  { value: "agent", label: s('Agent decides (profile / folder defaults)', '由代理决定（配置 / 文件夹默认值）') },
+  { value: "inherit", label: s('Inherit requesting branch model', '继承请求分支的模型') },
+  ...(currentPolicy.value !== 'agent' && currentPolicy.value !== 'inherit' && !options.value.some((option) => option.key === currentPolicy.value)
+    ? [{ value: currentPolicy.value, label: s('Configured model unavailable', '已配置模型不可用'), disabled: true }]
+    : []),
+  ...modelGroups.value,
+])
+const auxiliaryModelOptions = computed<UiSelectEntry[]>(() => [
+  { value: "", label: s('Same as the session', '跟随会话模型') },
+  ...(currentAuxiliary.value && !options.value.some((option) => option.key === currentAuxiliary.value)
+    ? [{ value: currentAuxiliary.value, label: `${auxiliary.value?.model?.providerId} / ${auxiliary.value?.model?.modelId} (${s('unavailable', '不可用')})`, disabled: true }]
+    : []),
+  ...modelGroups.value,
+])
+const shellPathOptions = computed<UiSelectOption[]>(() => {
+  const choices = shell.value?.shells ?? []
+  return [
+    { value: "", label: s('Automatic detection', '自动检测') },
+    ...(shellPath.value && !choices.some((choice) => choice.executablePath === shellPath.value)
+      ? [{ value: shellPath.value, label: `${shellPath.value} (${s('unavailable', '不可用')})`, disabled: true }]
+      : []),
+    ...choices.map((choice) => ({ value: choice.executablePath, label: `${choice.name} — ${choice.executablePath}` })),
+  ]
+})
 /** Shows what the server holds in every choice. */
 function reset(): void {
   selected.value = current.value
@@ -154,57 +201,35 @@ onMounted(load)
           <p id="agent-model-scope">{{ loadedCwd ? s('Folder', '文件夹') : s('Global', '全局') }}<span v-if="loadedCwd"> · {{ loadedCwd }}</span></p>
           <p v-if="!options.length">{{ s('No selectable models. Configure a provider and its model limits first.', '没有可选模型。请先配置提供商和模型限制。') }}</p>
         </div>
-        <select v-model="selected" class="ui-field" data-size="md" aria-labelledby="agent-default-model" aria-describedby="agent-model-scope" :disabled="busy || !connection.supports('provider.select')" @change="apply">
-          <option value="" disabled>{{ s('Automatic fallback', '自动回退') }}</option>
-          <option v-if="current && !options.some((option) => option.key === current)" :value="current" disabled>{{ snapshot?.providerId }} / {{ snapshot?.modelId }} ({{ s('unavailable', '不可用') }})</option>
-          <option v-for="option in options" :key="option.key" :value="option.key">{{ option.label }}</option>
-        </select>
+        <UiSelect v-model="selected" :options="defaultModelOptions" size="md" searchable aria-labelledby="agent-default-model" aria-describedby="agent-model-scope" :disabled="busy || !connection.supports('provider.select')" @change="apply" />
       </section>
       <section v-if="reply" class="settings-control-line" aria-labelledby="agent-reply-language">
         <div class="settings-control-label">
           <h3 id="agent-reply-language">{{ s('Reply language', '回复语言') }}</h3>
           <p id="agent-reply-note">{{ s('Applies globally to sessions started afterwards, whatever language your messages, files or command output are in.', '全局应用于之后新开的会话，不管消息、文件或命令输出是什么语言。') }}</p>
         </div>
-        <select v-model="replyLanguage" class="ui-field" data-size="md" aria-labelledby="agent-reply-language" aria-describedby="agent-reply-note" :disabled="busy || !connection.supports('settings.edit')" @change="apply">
-          <option value="">{{ s('Same as my messages', '跟随我的消息') }}</option>
-          <option v-for="[code, name] in REPLY_LANGUAGES" :key="code" :value="code">{{ name }}</option>
-        </select>
+        <UiSelect v-model="replyLanguage" :options="replyLanguageOptions" size="md" aria-labelledby="agent-reply-language" aria-describedby="agent-reply-note" :disabled="busy || !connection.supports('settings.edit')" @change="apply" />
       </section>
       <section v-if="style" class="settings-control-line" aria-labelledby="agent-output-style">
         <div class="settings-control-label">
           <h3 id="agent-output-style">{{ s('Output style', '回复风格') }}</h3>
           <p id="agent-output-style-note">{{ styleNote }}{{ s(' ', '') }}<RouterLink class="ui-button" data-variant="link" to="/settings/styles">{{ s('Write your own', '自己写一种') }}</RouterLink></p>
         </div>
-        <select v-model="outputStyle" class="ui-field" data-size="md" aria-labelledby="agent-output-style" aria-describedby="agent-output-style-note" :disabled="busy || !connection.supports('settings.edit')" @change="apply">
-          <option v-for="option in OUTPUT_STYLES" :key="option.value" :value="option.value">{{ option.name }}</option>
-          <optgroup v-if="ownStyleOptions.length" :label="s('Your styles', '你的风格')">
-            <option v-for="option in ownStyleOptions" :key="option.value" :value="option.value">{{ option.name }}</option>
-          </optgroup>
-          <option v-if="unlistedStyle !== undefined" :value="outputStyle" disabled>{{ missingStyle === undefined ? unlistedStyle : s('Style no longer there', '风格已不在') }}</option>
-        </select>
+        <UiSelect v-model="outputStyle" :options="outputStyleOptions" size="md" aria-labelledby="agent-output-style" aria-describedby="agent-output-style-note" :disabled="busy || !connection.supports('settings.edit')" @change="apply" />
       </section>
       <section v-if="policy" class="settings-control-line" aria-labelledby="agent-subagent-policy">
         <div class="settings-control-label">
           <h3 id="agent-subagent-policy">{{ s('Subagent models', '子代理模型') }}</h3>
           <p id="agent-subagent-note">{{ s('Applies globally to new native Collaboration members, including named agents.', '全局应用于新建的原生协作成员，包括命名代理。') }}</p>
         </div>
-        <select v-model="memberModel" class="ui-field" data-size="md" aria-labelledby="agent-subagent-policy" aria-describedby="agent-subagent-note" :disabled="busy || !connection.supports('collaboration.set_model_policy')" @change="apply">
-          <option value="agent">{{ s('Agent decides (profile / folder defaults)', '由代理决定（配置 / 文件夹默认值）') }}</option>
-          <option value="inherit">{{ s('Inherit requesting branch model', '继承请求分支的模型') }}</option>
-          <option v-if="currentPolicy !== 'agent' && currentPolicy !== 'inherit' && !options.some((option) => option.key === currentPolicy)" :value="currentPolicy" disabled>{{ s('Configured model unavailable', '已配置模型不可用') }}</option>
-          <option v-for="option in options" :key="option.key" :value="option.key">{{ option.label }}</option>
-        </select>
+        <UiSelect v-model="memberModel" :options="memberModelOptions" size="md" searchable aria-labelledby="agent-subagent-policy" aria-describedby="agent-subagent-note" :disabled="busy || !connection.supports('collaboration.set_model_policy')" @change="apply" />
       </section>
       <section v-if="auxiliary" class="settings-control-line" aria-labelledby="agent-auxiliary-model">
         <div class="settings-control-label">
           <h3 id="agent-auxiliary-model">{{ s('Auxiliary model', '辅助模型') }}</h3>
           <p id="agent-auxiliary-note">{{ s('Session titles and auto review.', '用于会话标题和自动审批。') }}</p>
         </div>
-        <select v-model="auxiliaryModel" class="ui-field" data-size="md" aria-labelledby="agent-auxiliary-model" aria-describedby="agent-auxiliary-note" :disabled="busy || !connection.supports('settings.edit')" @change="apply">
-          <option value="">{{ s('Same as the session', '跟随会话模型') }}</option>
-          <option v-if="currentAuxiliary && !options.some((option) => option.key === currentAuxiliary)" :value="currentAuxiliary" disabled>{{ auxiliary.model?.providerId }} / {{ auxiliary.model?.modelId }} ({{ s('unavailable', '不可用') }})</option>
-          <option v-for="option in options" :key="option.key" :value="option.key">{{ option.label }}</option>
-        </select>
+        <UiSelect v-model="auxiliaryModel" :options="auxiliaryModelOptions" size="md" searchable aria-labelledby="agent-auxiliary-model" aria-describedby="agent-auxiliary-note" :disabled="busy || !connection.supports('settings.edit')" @change="apply" />
       </section>
       <section v-if="shell" class="settings-control-line" aria-labelledby="agent-command-shell">
         <div class="settings-control-label">
@@ -212,11 +237,7 @@ onMounted(load)
           <p id="agent-shell-note">{{ s('Applies globally to newly launched commands.', '全局应用于此后启动的命令。') }}</p>
           <p v-if="shell.configError" class="ui-field-hint" data-tone="danger" role="alert">{{ shell.configError }}</p>
         </div>
-        <select v-model="shellPath" class="ui-field" data-size="md" aria-labelledby="agent-command-shell" aria-describedby="agent-shell-note" :disabled="busy || !connection.supports('host.exec_shell.update')" @change="apply">
-          <option value="">{{ s('Automatic detection', '自动检测') }}</option>
-          <option v-if="shellPath && !shell.shells.some((choice) => choice.executablePath === shellPath)" :value="shellPath" disabled>{{ shellPath }} ({{ s('unavailable', '不可用') }})</option>
-          <option v-for="choice in shell.shells" :key="choice.executablePath" :value="choice.executablePath">{{ choice.name }} — {{ choice.executablePath }}</option>
-        </select>
+        <UiSelect v-model="shellPath" :options="shellPathOptions" size="md" aria-labelledby="agent-command-shell" aria-describedby="agent-shell-note" :disabled="busy || !connection.supports('host.exec_shell.update')" @change="apply" />
       </section>
     </div>
   </article>

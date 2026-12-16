@@ -2,6 +2,7 @@
 import { computed, onMounted, ref, watch } from "vue"
 import { Braces, Plus, X } from "lucide-vue-next"
 import ConfirmDialog from "../../components/ConfirmDialog.vue"
+import UiSelect, { type UiSelectOption } from "../../components/UiSelect.vue"
 import { useSettingsText } from "../../i18n/settings-general"
 import { RpcError } from "../../rpc/client"
 import { HOOK_EVENTS, readHooksCatalog, readHooksRevision, type HookEntry, type HookEvent, type HooksCatalog } from "../../rpc/general-settings"
@@ -52,9 +53,15 @@ function eventLabel(event: string): string {
   const known = EVENT_TEXT[event as HookEvent]
   return known ? s(...known.label) : event
 }
+const eventOptions = computed<UiSelectOption[]>(() => HOOK_EVENTS.map((event) => ({ value: event, label: `${eventLabel(event)} · ${event}` })))
+const failureOptions = computed<UiSelectOption[]>(() => [
+  { value: "continue", label: s('Carry on', '继续') },
+  { value: "block", label: s('Block', '拦下') },
+])
 
 /** The folders the sidebar knows, the most recent first. */
 const projects = computed(() => sessions.folders.filter((workspace) => workspace.cwd !== "").map(({ cwd, name }) => ({ cwd, name })))
+const projectOptions = computed<UiSelectOption[]>(() => projects.value.map((item) => ({ value: item.cwd, label: item.name })))
 /** The project of the Session last open, else the most recent one. */
 function currentProject(): string {
   const last = ui.lastSessionId === undefined ? undefined : sessions.byId.get(ui.lastSessionId)
@@ -295,9 +302,7 @@ onMounted(() => void load())
 
       <h3 class="settings-section-title hook-project-title">
         <span>{{ s('Project', '项目') }}</span>
-        <select v-if="projects.length" v-model="cwd" class="ui-field" data-size="sm" :disabled="busy" :aria-label="s('Project', '项目')" :title="project?.path ?? cwd">
-          <option v-for="item in projects" :key="item.cwd" :value="item.cwd">{{ item.name }}</option>
-        </select>
+        <UiSelect v-if="projects.length" v-model="cwd" :options="projectOptions" size="sm" :disabled="busy" :aria-label="s('Project', '项目')" :title="project?.path ?? cwd" />
       </h3>
       <div class="settings-panel" :data-off="catalog.disableAllHooks || undefined">
         <p v-if="projectError" class="ui-banner settings-banner" data-tone="warning">{{ projectError }}</p>
@@ -365,9 +370,7 @@ onMounted(() => void load())
           <fieldset class="settings-fieldset" :disabled="busy">
             <label>
               <span>{{ s('When', '时机') }}</span>
-              <select v-model="draft.event" class="ui-field" data-size="md" aria-describedby="hook-event-hint">
-                <option v-for="event in HOOK_EVENTS" :key="event" :value="event">{{ eventLabel(event) }} · {{ event }}</option>
-              </select>
+              <UiSelect :model-value="draft.event" :options="eventOptions" size="md" aria-describedby="hook-event-hint" @update:model-value="draft.event = $event as HookEvent" />
               <small v-if="EVENT_TEXT[draft.event as HookEvent]" id="hook-event-hint" class="ui-field-hint">{{ s(...EVENT_TEXT[draft.event as HookEvent].hint) }}</small>
             </label>
             <label v-if="toolEvent(draft.event)">
@@ -387,14 +390,11 @@ onMounted(() => void load())
               </label>
               <label>
                 <span>{{ s('If it fails', '失败时') }}</span>
-                <select v-model="draft.onFailure" class="ui-field" data-size="md" aria-describedby="hook-failure-hint">
-                  <option value="continue">{{ s('Carry on', '继续') }}</option>
-                  <option value="block">{{ s('Block', '拦下') }}</option>
-                </select>
+                <UiSelect :model-value="draft.onFailure" :options="failureOptions" size="md" aria-describedby="hook-failure-hint" @update:model-value="draft.onFailure = $event as HookDraft['onFailure']" />
               </label>
             </div>
             <small id="hook-failure-hint" class="ui-field-hint hook-failure-hint">{{ s('When the command errs, times out or is cancelled: Carry on treats it as having no opinion; Block stops the tool call or the message.', '命令出错、超时或被取消时：“继续”当它没表态，“拦下”会拦下这次工具调用或这条消息。') }}</small>
-            <label class="checkbox-label"><input v-model="draft.async" type="checkbox">{{ s('Run in the background without waiting; its output is ignored', '后台运行，不等它结束（输出会被忽略）') }}</label>
+            <label class="ui-choice"><input v-model="draft.async" class="ui-check" type="checkbox"><span>{{ s('Run in the background without waiting; its output is ignored', '后台运行，不等它结束（输出会被忽略）') }}</span></label>
           </fieldset>
           <p v-if="dialogError" class="ui-banner" data-tone="danger" role="alert">{{ dialogError }}</p>
           <footer class="ui-dialog-footer">
@@ -432,7 +432,7 @@ onMounted(() => void load())
 .hook-matcher { padding: .1em .4em; border-radius: var(--control-xs-radius); background-color: color-mix(in oklab, currentcolor 7%, transparent); font-family: var(--font-mono); font-size: var(--text-xs); font-weight: 400; }
 .hook-command { overflow: hidden; font-family: var(--font-mono); font-size: var(--text-sm); text-overflow: ellipsis; white-space: nowrap; }
 .hook-meta { display: flex; flex-wrap: wrap; column-gap: var(--space-3); }
-.hook-project-title select { width: auto; max-width: 60%; margin-left: auto; }
+.hook-project-title :deep(.ui-select) { width: auto; max-width: 60%; margin-left: auto; }
 .hook-mono { font-family: var(--font-mono); font-size: var(--text-sm); }
 .hook-command-field { min-height: 72px; resize: vertical; }
 .hook-source { min-height: 360px; resize: vertical; }

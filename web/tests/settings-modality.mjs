@@ -12,7 +12,7 @@ registerHooks({
       if (specifier === "../../stores/models") return { url: "data:text/javascript,export const useModelsStore=()=>globalThis.settingsModels", shortCircuit: true }
     }
     if (specifier === "vue-i18n") return { url: "data:text/javascript,export const useI18n=()=>({t:key=>key,locale:{value:'en'}})", shortCircuit: true }
-    if (specifier.endsWith(".vue") && !specifier.endsWith("ModalitySettings.vue")) return { url: "data:text/javascript,export default { props: ['busy', 'error', 'saved'], setup() { return () => null } }", shortCircuit: true }
+    if (specifier.endsWith(".vue") && !specifier.endsWith("ModalitySettings.vue") && !specifier.endsWith("UiSelect.vue")) return { url: "data:text/javascript,export default { props: ['busy', 'error', 'saved'], setup() { return () => null } }", shortCircuit: true }
     try { return next(specifier, context) } catch (error) {
       if ((specifier.startsWith("./") || specifier.startsWith("../")) && !/\.(ts|vue)$/.test(specifier)) return next(`${specifier}.ts`, context)
       throw error
@@ -20,9 +20,12 @@ registerHooks({
   },
   load(url, context, next) {
     if (url.endsWith(".ts")) return { format: "module", source: stripTypeScriptTypes(readFileSync(new URL(url), "utf8"), { mode: "transform" }), shortCircuit: true }
-    if (!url.endsWith("ModalitySettings.vue")) return next(url, context)
-    const { descriptor } = parse(readFileSync(new URL(url), "utf8"))
-    return { format: "module", source: stripTypeScriptTypes(compileScript(descriptor, { id: "settings-modality-test", inlineTemplate: true }).content, { mode: "transform" }), shortCircuit: true }
+    if (url.endsWith("ModalitySettings.vue") || url.endsWith("UiSelect.vue")) {
+      const { descriptor } = parse(readFileSync(new URL(url), "utf8"))
+      const id = url.endsWith("UiSelect.vue") ? "ui-select-test" : "settings-modality-test"
+      return { format: "module", source: stripTypeScriptTypes(compileScript(descriptor, { id, inlineTemplate: true }).content, { mode: "transform" }), shortCircuit: true }
+    }
+    return next(url, context)
   },
 })
 
@@ -77,7 +80,22 @@ function mount(call) {
   app.mount(root)
   return { root, app }
 }
-const selects = (root) => all(root).filter((element) => element.type === "select")
+const selects = (root) => all(root).filter((element) => element.props.role === "combobox").map((trigger) => {
+  const current = () => all(trigger.parent)
+  return {
+    ...trigger,
+    props: {
+      ...trigger.props,
+      get value() {
+        return current().find((element) => element.props.role === "option" && element.props["aria-selected"] === true)?.props["data-value"] ?? ""
+      },
+      onChange: (event) => {
+        const option = current().find((element) => element.props.role === "option" && element.props["data-value"] === event.target.value)
+        option?.props.onClick?.()
+      },
+    },
+  }
+})
 const save = (root) => all(root).find((element) => element.type === "button" && text(element) === "Save defaults")
 
 test("modality rows show the automatic effective model and an unavailable default's reason", async () => {

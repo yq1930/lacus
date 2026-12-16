@@ -20,7 +20,7 @@ registerHooks({
     }
     if (specifier === "vue-i18n") return { url: "data:text/javascript,export const useI18n=()=>({t:key=>key,locale:{value:'en'}})", shortCircuit: true }
     if (specifier === "vue-router") return { url: "data:text/javascript,export const RouterLink={render:()=>null}", shortCircuit: true }
-    if (specifier.endsWith(".vue") && !specifier.endsWith("ArchivedSettings.vue")) return { url: "data:text/javascript,export default {render:()=>null}", shortCircuit: true }
+    if (specifier.endsWith(".vue") && !specifier.endsWith("ArchivedSettings.vue") && !specifier.endsWith("UiSelect.vue")) return { url: "data:text/javascript,export default {render:()=>null}", shortCircuit: true }
     try { return next(specifier, context) } catch (error) {
       if (specifier.startsWith(".") && !/\.(ts|vue)$/.test(specifier)) return next(`${specifier}.ts`, context)
       throw error
@@ -28,9 +28,12 @@ registerHooks({
   },
   load(url, context, next) {
     if (url.endsWith(".ts")) return { format: "module", source: stripTypeScriptTypes(readFileSync(new URL(url), "utf8"), { mode: "transform" }), shortCircuit: true }
-    if (!url.endsWith("ArchivedSettings.vue")) return next(url, context)
-    const { descriptor } = parse(readFileSync(new URL(url), "utf8"))
-    return { format: "module", source: stripTypeScriptTypes(compileScript(descriptor, { id: "settings-archived-test", inlineTemplate: true }).content, { mode: "transform" }), shortCircuit: true }
+    if (url.endsWith("ArchivedSettings.vue") || url.endsWith("UiSelect.vue")) {
+      const { descriptor } = parse(readFileSync(new URL(url), "utf8"))
+      const id = url.endsWith("UiSelect.vue") ? "ui-select-test" : "settings-archived-test"
+      return { format: "module", source: stripTypeScriptTypes(compileScript(descriptor, { id, inlineTemplate: true }).content, { mode: "transform" }), shortCircuit: true }
+    }
+    return next(url, context)
   },
 })
 
@@ -59,7 +62,22 @@ const renderer = createRenderer({
 })
 const all = (element) => [element, ...element.children.flatMap(all)]
 const text = (element) => (element.type === "comment" ? "" : element.text) + element.children.map(text).join("")
-const of = (root, type) => all(root).filter((element) => element.type === type)
+const of = (root, type) => {
+  if (type === "select") {
+    return all(root).filter((element) => element.props.role === "combobox").map((trigger) => ({
+      ...trigger,
+      props: {
+        ...trigger.props,
+        "onUpdate:modelValue": (value) => {
+          const option = all(root).find((element) => element.props.role === "option" && element.props["data-value"] === value)
+          option?.props.onClick?.()
+        },
+      },
+    }))
+  }
+  if (type === "option") return all(root).filter((element) => element.type === "option" || element.props.role === "option")
+  return all(root).filter((element) => element.type === type)
+}
 const flush = async () => { for (let index = 0; index < 12; index++) { await Promise.resolve(); await nextTick() } }
 const session = (sessionId, cwd, updatedAt) => ({ sessionId, cwd, updatedAt, title: sessionId, running: false, model: { providerId: "p", modelId: "m" }, createdAt: updatedAt, sequence: 1 })
 const catalog = [

@@ -2,6 +2,7 @@
 import { computed, onMounted, ref } from "vue"
 import { Plus, Trash2 } from "lucide-vue-next"
 import ConfirmDialog from "../../components/ConfirmDialog.vue"
+import UiSelect, { type UiSelectOption } from "../../components/UiSelect.vue"
 import { useSettingsText } from "../../i18n/settings-general"
 import { readExecutionSettings, readRevision, readRules, readSandboxBackend, type CommandRule, type ExecutionSettings, type RulesView, type SandboxBackend } from "../../rpc/general-settings"
 import { useConnectionStore } from "../../stores/connection"
@@ -46,6 +47,15 @@ function isolationNote(choice: Isolation): string {
     case "network": return s('The same files as the sandbox, plus the host network.', '文件范围与沙盒相同，另外可以使用主机网络。')
   }
 }
+const isolationOptions = computed<UiSelectOption[]>(() => ISOLATIONS.map((choice) => ({ value: choice, label: isolationLabel(choice) })))
+const matchOptions = computed<UiSelectOption[]>(() => [
+  { value: "prefix", label: s('Prefix', '前缀') },
+  { value: "exact", label: s('Exact', '精确') },
+])
+const decisionOptions = computed<UiSelectOption[]>(() => [
+  { value: "allow", label: s('Allow', '允许') },
+  { value: "deny", label: s('Deny', '拒绝') },
+])
 
 async function load(): Promise<void> {
   if (busy.value) return
@@ -132,9 +142,7 @@ onMounted(load)
           <p id="permissions-isolation-note">{{ isolationNote(isolation) }}{{ s(' Applies to new processes and shells; running ones keep their boundary.', '对新进程和 Shell 生效，已运行的保留原边界。') }}</p>
           <p v-if="sandboxBackend && sandboxBackend.available === false" class="ui-field-hint" data-tone="warning">{{ s('This host has no sandbox backend, so sandboxed commands fail instead of running unsandboxed: ', '此主机没有沙盒后端，开启沙盒时命令会失败，而不是不加隔离地运行：') }}{{ sandboxBackend.reason }}</p>
         </div>
-        <select v-model="isolation" class="ui-field" data-size="md" aria-labelledby="permissions-isolation" aria-describedby="permissions-isolation-note" :disabled="busy || !connection.supports('settings.update')" @change="applyIsolation(($event.target as HTMLSelectElement).value as Isolation)">
-          <option v-for="choice in ISOLATIONS" :key="choice" :value="choice">{{ isolationLabel(choice) }}</option>
-        </select>
+        <UiSelect :model-value="isolation" :options="isolationOptions" size="md" aria-labelledby="permissions-isolation" aria-describedby="permissions-isolation-note" :disabled="busy || !connection.supports('settings.update')" @update:model-value="isolation = $event as Isolation" @change="applyIsolation($event as Isolation)" />
       </section>
     </div>
 
@@ -147,8 +155,8 @@ onMounted(load)
         <div v-if="rules.length" class="settings-panel">
           <div v-for="(rule, index) in rules" :key="index" class="permissions-rule">
             <input v-model="rule.command" class="ui-field" data-size="md" data-mono spellcheck="false" :aria-label="s('Command', '命令')" placeholder="git status" required>
-            <select v-model="rule.match" class="ui-field" data-size="md" :aria-label="s('Match', '匹配方式')"><option value="prefix">{{ s('Prefix', '前缀') }}</option><option value="exact">{{ s('Exact', '精确') }}</option></select>
-            <select v-model="rule.decision" class="ui-field" data-size="md" :aria-label="s('Decision', '决策')"><option value="allow">{{ s('Allow', '允许') }}</option><option value="deny">{{ s('Deny', '拒绝') }}</option></select>
+            <UiSelect :model-value="rule.match" :options="matchOptions" size="md" :aria-label="s('Match', '匹配方式')" @update:model-value="rule.match = $event as CommandRule['match']" />
+            <UiSelect :model-value="rule.decision" :options="decisionOptions" size="md" :aria-label="s('Decision', '决策')" @update:model-value="rule.decision = $event as CommandRule['decision']" />
             <button class="ui-icon-button" type="button" data-size="md" data-variant="danger-ghost" :aria-label="s('Remove rule', '移除规则')" v-tooltip="s('Remove', '移除')" @click="rules.splice(index, 1)"><Trash2 aria-hidden="true" /></button>
           </div>
         </div>

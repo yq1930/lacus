@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from "vue"
 import { useI18n } from "vue-i18n"
+import UiSelect, { type UiSelectEntry } from "../../components/UiSelect.vue"
 import type { RequestUsage, SessionStats, UsagePrice } from "../../rpc/protocol"
 import { RANGES, columns, compactNumber, dayNumber, groups, hitRate, modelKey, names, rangeStart, slots, speed, successRate, totals, type BreakdownRow, type Dimension, type Range, type Totals } from "./stats"
 import UsageBreakdown from "./UsageBreakdown.vue"
@@ -60,6 +61,16 @@ const options = computed(() => {
   }))
 })
 const modelCount = computed(() => options.value.reduce((count, provider) => count + provider.models.length, 0))
+const filterOptions = computed<UiSelectEntry[]>(() => [
+  { value: "", label: t("stats.allModels") },
+  ...options.value.map((provider) => ({
+    label: provider.name,
+    options: [
+      ...(provider.models.length > 1 ? [{ value: `p:${provider.id}`, label: t("stats.providerAll", { name: provider.name }) }] : []),
+      ...provider.models.map((model) => ({ value: `m:${model.key}`, label: model.name })),
+    ],
+  })),
+])
 const integer = computed(() => new Intl.NumberFormat(locale.value))
 const percentFormat = computed(() => new Intl.NumberFormat(locale.value, { style: "percent", maximumFractionDigits: 1 }))
 const moneyFormat = computed(() => new Intl.NumberFormat(locale.value, { style: "currency", currency: "USD" }))
@@ -152,13 +163,7 @@ function figures(value: Totals, share: number): Record<string, string> {
       <div class="ui-segmented" role="group" :aria-label="t('stats.range')">
         <button v-for="option in RANGES" :key="option" type="button" :aria-pressed="range === option" @click="range = option">{{ t(`stats.${option}`) }}</button>
       </div>
-      <select v-if="modelCount > 1" v-model="filter" class="ui-field" data-size="md" :aria-label="t('stats.filter')">
-        <option value="">{{ t("stats.allModels") }}</option>
-        <optgroup v-for="provider in options" :key="provider.id" :label="provider.name">
-          <option v-if="provider.models.length > 1" :value="`p:${provider.id}`">{{ t("stats.providerAll", { name: provider.name }) }}</option>
-          <option v-for="model in provider.models" :key="model.key" :value="`m:${model.key}`">{{ model.name }}</option>
-        </optgroup>
-      </select>
+      <UiSelect v-if="modelCount > 1" v-model="filter" :options="filterOptions" size="md" :aria-label="t('stats.filter')" />
       <div class="ui-segmented details-by" role="group" :aria-label="t('stats.groupBy')">
         <button v-for="option in dimensions" :key="option" type="button" :aria-pressed="by === option" @click="by = option">{{ t(`stats.${option}`) }}</button>
       </div>
@@ -180,7 +185,7 @@ function figures(value: Totals, share: number): Record<string, string> {
 /* Series colors are the global --series-* tokens (styles/global.css). */
 .usage-details { display: grid; gap: var(--space-6); }
 .details-filters { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-3); }
-.details-filters > select { width: auto; max-width: 260px; }
+.details-filters > :deep(.ui-select) { width: auto; max-width: 260px; }
 .details-by { margin-left: auto; }
 .details-empty { margin: 0; padding: var(--space-8) 0; color: var(--muted-foreground); font-size: var(--text-sm); text-align: center; }
 </style>

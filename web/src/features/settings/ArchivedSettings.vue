@@ -4,6 +4,7 @@ import { RouterLink } from "vue-router"
 import { useI18n } from "vue-i18n"
 import { Folder, Search } from "lucide-vue-next"
 import ConfirmDialog from "../../components/ConfirmDialog.vue"
+import UiSelect, { type UiSelectOption } from "../../components/UiSelect.vue"
 import { useSettingsText } from "../../i18n/settings-general"
 import { readSavedSessions, type SavedSessions } from "../../rpc/general-settings"
 import type { SessionSummary } from "../../rpc/protocol"
@@ -38,6 +39,10 @@ function settle(): void {
   if (queued) { queued = false; void load() }
 }
 const error = ref("")
+const projectOptions = computed<UiSelectOption[]>(() => [
+  { value: "", label: s("All folders", "所有文件夹") },
+  ...projects.value.map((path) => ({ value: path, label: workspaceName(path) })),
+])
 
 async function load(more = false): Promise<void> {
   if (busy.value) { if (!more) queued = true; return }
@@ -129,10 +134,7 @@ onMounted(() => load())
       </div>
       <div v-if="projects.length" class="ui-field-wrap archived-project">
         <Folder aria-hidden="true" />
-        <select v-model="project" class="ui-field" data-size="md" :aria-label="s('Folder', '文件夹')">
-          <option value="">{{ s('All folders', '所有文件夹') }}</option>
-          <option v-for="path in projects" :key="path" :value="path">{{ workspaceName(path) }}</option>
-        </select>
+        <UiSelect v-model="project" :options="projectOptions" size="md" :aria-label="s('Folder', '文件夹')" />
       </div>
     </div>
     <GeneralSettingsStatus :busy="busy" :error="error" @reload="load()" />
@@ -164,7 +166,8 @@ onMounted(() => load())
 .archived-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-3); margin-bottom: var(--space-6); }
 .archived-search { flex: 1 1 16rem; max-width: 26rem; }
 .archived-project { flex: none; }
-.archived-project select { width: auto; min-width: 10rem; padding-left: 36px; }
+.archived-project :deep(.ui-select) { width: auto; min-width: 10rem; }
+.archived-project :deep(.ui-field) { padding-left: 36px; }
 .archived-group { margin-bottom: var(--space-6); }
 .archived-group-head { display: flex; align-items: center; justify-content: space-between; padding-bottom: var(--space-2); border-bottom: 1px solid var(--border); }
 .archived-group-head h3 { display: flex; min-width: 0; align-items: center; gap: var(--space-2); margin: 0; font-size: var(--text-md); font-weight: var(--weight-medium); }

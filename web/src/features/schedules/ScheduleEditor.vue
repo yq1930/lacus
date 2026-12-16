@@ -2,13 +2,14 @@
 import { computed, nextTick, onBeforeUnmount, ref, useId } from "vue"
 import { useI18n } from "vue-i18n"
 import { FolderOpen } from "lucide-vue-next"
+import UiSelect, { type UiSelectEntry, type UiSelectOption } from "../../components/UiSelect.vue"
 import { canChooseWorkspace, chooseWorkspace } from "../../desktop"
 import type { PermissionPreset } from "../../rpc/protocol"
 import { readSavedJob, type ScheduleJob, type ScheduleMode } from "../../rpc/schedule"
 import { useConnectionStore } from "../../stores/connection"
 import { useModelsStore } from "../../stores/models"
-import { useSessionsStore } from "../../stores/sessions"
-import { formFrom, specFrom, weekdayName, zoned, type ScheduleForm } from "./schedule-form"
+import { useSessionsStore, workspaceName } from "../../stores/sessions"
+import { formFrom, specFrom, weekdayName, zoned, type Frequency, type ScheduleForm } from "./schedule-form"
 
 /** Creates or edits a scheduled task; saving replaces its authority with the host's (Scheduler §3.3). */
 const emit = defineEmits<{ saved: [job: ScheduleJob] }>()
@@ -52,6 +53,30 @@ const spec = computed(() => specFrom(form.value))
 const workspaces = computed(() => sessions.folders.flatMap((workspace) => workspace.cwd || []))
 const weekdays = computed(() => [1, 2, 3, 4, 5, 6, 0].map((day) => ({ day, label: weekdayName(day, locale.value) })))
 const modelChoices = computed(() => (models.providers ?? []).map((provider) => ({ name: provider.name, models: provider.models.map((entry) => ({ key: `${provider.providerId}\n${entry.id}`, name: entry.name })) })))
+const workspaceOptions = computed<UiSelectOption[]>(() => workspaces.value.map((path) => ({ value: path, label: workspaceName(path), description: path })))
+const frequencyOptions = computed<UiSelectOption[]>(() => (['daily', 'weekdays', 'weekly', 'interval', 'once', 'cron'] as const).map((frequency) => ({ value: frequency, label: t(`schedules.frequencies.${frequency}`) })))
+const weekdayOptions = computed<UiSelectOption[]>(() => weekdays.value.map((weekday) => ({ value: String(weekday.day), label: weekday.label })))
+const intervalUnitOptions = computed<UiSelectOption[]>(() => [
+  { value: "minutes", label: t("schedules.minutes") },
+  { value: "hours", label: t("schedules.hours") },
+])
+const policyOptions = computed<UiSelectOption[]>(() => policies.value.map((preset) => ({ value: preset, label: t(POLICY_LABELS[preset]) })))
+const modelOptions = computed<UiSelectEntry[]>(() => {
+  const entries: UiSelectEntry[] = []
+  if (editing.value?.model === undefined) entries.push({ value: "", label: t("schedules.defaultModel") })
+  if (model.value !== "" && !modelChoices.value.some((group) => group.models.some((entry) => entry.key === model.value))) {
+    entries.push({ value: model.value, label: model.value.split("\n")[1] ?? model.value })
+  }
+  entries.push(...modelChoices.value.map((group) => ({
+    label: group.name,
+    options: group.models.map((entry) => ({ value: entry.key, label: entry.name })),
+  })))
+  return entries
+})
+const modeOptions = computed<UiSelectOption[]>(() => [
+  { value: "create", label: t("schedules.modes.create") },
+  { value: "reuse", label: t("schedules.modes.reuse") },
+])
 const valid = computed(() => name.value.trim() !== "" && prompt.value.trim() !== "" && cwd.value.trim() !== "" && spec.value !== undefined && maxRunMinutes.value >= 1)
 
 async function open(job?: ScheduleJob, folder = ""): Promise<void> {
@@ -130,30 +155,23 @@ defineExpose({ open })
       <div class="schedule-fields">
         <label><span class="ui-label">{{ t("schedules.name") }}</span><input ref="nameField" v-model="name" class="ui-field" maxlength="256" required /></label>
         <label><span class="ui-label">{{ t("schedules.prompt") }}</span><textarea v-model="prompt" class="ui-field" rows="4" required /></label>
-        <label>
+        <div>
           <span class="ui-label">{{ t("schedules.workspace") }}</span>
           <span class="schedule-row">
-            <input v-model="cwd" class="ui-field" list="schedule-workspaces" spellcheck="false" required />
+            <input v-model="cwd" class="ui-field" spellcheck="false" required :aria-label="t('schedules.workspace')" />
+            <UiSelect v-if="workspaces.length" class="schedule-workspace-picker" size="md" :model-value="workspaces.includes(cwd) ? cwd : ''" :options="workspaceOptions" :placeholder="t('schedules.chooseFolder')" :aria-label="t('schedules.workspace')" @change="cwd = $event" />
             <button v-if="canChooseWorkspace" type="button" class="ui-icon-button" data-variant="secondary" data-size="md" :aria-label="t('schedules.chooseFolder')" v-tooltip="t('schedules.chooseFolder')" @click="pickFolder"><FolderOpen aria-hidden="true" /></button>
           </span>
-          <datalist id="schedule-workspaces"><option v-for="path in workspaces" :key="path" :value="path" /></datalist>
-        </label>
+        </div>
         <div>
           <span class="ui-label">{{ t("schedules.frequency") }}</span>
           <span class="schedule-row">
-            <select v-model="form.frequency" class="ui-field" :aria-label="t('schedules.frequency')">
-              <option v-for="frequency in ['daily', 'weekdays', 'weekly', 'interval', 'once', 'cron'] as const" :key="frequency" :value="frequency">{{ t(`schedules.frequencies.${frequency}`) }}</option>
-            </select>
-            <select v-if="form.frequency === 'weekly'" v-model="form.weekday" class="ui-field" :aria-label="t('schedules.weekday')">
-              <option v-for="weekday in weekdays" :key="weekday.day" :value="weekday.day">{{ weekday.label }}</option>
-            </select>
+            <UiSelect :model-value="form.frequency" :options="frequencyOptions" size="md" :aria-label="t('schedules.frequency')" @update:model-value="form.frequency = $event as Frequency" />
+            <UiSelect v-if="form.frequency === 'weekly'" :model-value="String(form.weekday)" :options="weekdayOptions" size="md" :aria-label="t('schedules.weekday')" @update:model-value="form.weekday = Number($event)" />
             <input v-if="['daily', 'weekdays', 'weekly'].includes(form.frequency)" v-model="form.time" class="ui-field" type="time" :aria-label="t('schedules.time')" required />
             <template v-else-if="form.frequency === 'interval'">
               <input v-model.number="form.interval" class="ui-field" type="number" min="1" :aria-label="t('schedules.interval')" required />
-              <select v-model="form.intervalUnit" class="ui-field" :aria-label="t('schedules.interval')">
-                <option value="minutes">{{ t("schedules.minutes") }}</option>
-                <option value="hours">{{ t("schedules.hours") }}</option>
-              </select>
+              <UiSelect :model-value="form.intervalUnit" :options="intervalUnitOptions" size="md" :aria-label="t('schedules.interval')" @update:model-value="form.intervalUnit = $event as ScheduleForm['intervalUnit']" />
             </template>
             <input v-else-if="form.frequency === 'once'" v-model="form.at" class="ui-field" type="datetime-local" :aria-label="t('schedules.at')" required />
             <input v-else-if="form.frequency === 'cron'" v-model="form.cron" class="ui-field" spellcheck="false" placeholder="0 9 * * 1-5" :aria-label="t('schedules.cron')" required />
@@ -163,26 +181,15 @@ defineExpose({ open })
         <div class="schedule-grid">
           <label>
             <span class="ui-label">{{ t("schedules.permission") }}</span>
-            <select v-model="policy" class="ui-field" :aria-describedby="`${id}-policy`">
-              <option v-for="preset in policies" :key="preset" :value="preset">{{ t(POLICY_LABELS[preset]) }}</option>
-            </select>
+            <UiSelect :model-value="policy" :options="policyOptions" size="md" :aria-label="t('schedules.permission')" :aria-describedby="`${id}-policy`" @update:model-value="policy = $event as PermissionPreset" />
           </label>
           <label>
             <span class="ui-label">{{ t("schedules.model") }}</span>
-            <select v-model="model" class="ui-field">
-              <option v-if="editing?.model === undefined" value="">{{ t("schedules.defaultModel") }}</option>
-              <option v-if="model !== '' && !modelChoices.some((group) => group.models.some((entry) => entry.key === model))" :value="model">{{ model.split("\n")[1] }}</option>
-              <optgroup v-for="group in modelChoices" :key="group.name" :label="group.name">
-                <option v-for="entry in group.models" :key="entry.key" :value="entry.key">{{ entry.name }}</option>
-              </optgroup>
-            </select>
+            <UiSelect v-model="model" :options="modelOptions" size="md" searchable :aria-label="t('schedules.model')" />
           </label>
           <label>
             <span class="ui-label">{{ t("schedules.session") }}</span>
-            <select v-model="mode" class="ui-field">
-              <option value="create">{{ t("schedules.modes.create") }}</option>
-              <option value="reuse">{{ t("schedules.modes.reuse") }}</option>
-            </select>
+            <UiSelect :model-value="mode" :options="modeOptions" size="md" :aria-label="t('schedules.session')" @update:model-value="mode = $event as ScheduleMode" />
           </label>
           <label>
             <span class="ui-label">{{ t("schedules.maxRun") }}</span>
@@ -210,6 +217,8 @@ defineExpose({ open })
 .schedule-fields label { display: block; }
 .schedule-row { display: flex; gap: var(--space-2); }
 .schedule-row > .ui-field { min-width: 0; flex: 1; }
+.schedule-row > .ui-select { min-width: 0; flex: 1; }
+.schedule-row > .schedule-workspace-picker { flex: 0 1 11rem; }
 .schedule-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-3); }
 .schedule-check { display: flex !important; align-items: center; gap: var(--space-2); font-size: var(--text-sm); }
 .schedule-check-hint { margin: var(--space-1) 0 0 calc(16px + var(--space-2)); }

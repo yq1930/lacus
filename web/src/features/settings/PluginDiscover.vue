@@ -2,6 +2,7 @@
 import { computed, ref, watch } from "vue"
 import { useI18n } from "vue-i18n"
 import { Search } from "lucide-vue-next"
+import UiSelect, { type UiSelectOption } from "../../components/UiSelect.vue"
 import { useSettingsText } from "../../i18n/settings-general"
 import type { Market, MarketPlugin } from "../../rpc/general-settings"
 import { categoryLabel } from "./market-source"
@@ -35,6 +36,10 @@ const categories = computed(() => {
 })
 const shown = computed(() => category.value === "" ? matching.value : matching.value.filter(({ plugin }) => plugin.category === category.value))
 const multiple = computed(() => (props.markets?.length ?? 0) > 1)
+const marketOptions = computed<UiSelectOption[]>(() => [
+  { value: "", label: s("All marketplaces", "全部市场") },
+  ...(props.markets ?? []).map((item) => ({ value: item.name, label: item.name })),
+])
 const failed = computed(() => props.markets?.filter((item) => item.error !== undefined) ?? [])
 watch(() => props.markets, (next) => {
   if (market.value !== "" && !next?.some((item) => item.name === market.value)) market.value = ""
@@ -85,10 +90,7 @@ function reasonTitle(plugin: MarketPlugin): string | undefined {
             <Search aria-hidden="true" />
             <input v-model="search" class="ui-field" type="search" data-size="md" :placeholder="s('Search plugins', '搜索插件')" :aria-label="s('Search plugins', '搜索插件')">
           </label>
-          <select v-if="multiple" v-model="market" class="ui-field plugin-market-filter" data-size="md" :aria-label="s('Marketplace', '市场')">
-            <option value="">{{ s('All marketplaces', '全部市场') }}</option>
-            <option v-for="item in markets" :key="item.name" :value="item.name">{{ item.name }}</option>
-          </select>
+          <UiSelect v-if="multiple" v-model="market" :options="marketOptions" size="md" class="plugin-market-filter" :aria-label="s('Marketplace', '市场')" />
         </div>
         <p v-for="item in failed" :key="`error:${item.name}`" class="ui-banner settings-banner" data-tone="danger" role="alert">
           {{ s(`${item.name} could not be read: ${item.error}`, `无法读取「${item.name}」：${item.error}`) }}

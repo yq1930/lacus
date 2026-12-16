@@ -3,6 +3,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue"
 import { useI18n } from "vue-i18n"
 import { Check, LoaderCircle } from "lucide-vue-next"
 import BrandMark from "../../components/BrandMark.vue"
+import UiSelect, { type UiSelectOption } from "../../components/UiSelect.vue"
 import { closeQuickEntry, quickEntryReady } from "../../desktop"
 import type { ModelId } from "../../rpc/protocol"
 import { useModelsStore } from "../../stores/models"
@@ -84,6 +85,12 @@ async function resolveModel(): Promise<void> {
 }
 watch(cwd, () => { model.value = undefined; void resolveModel() }, { immediate: true })
 const modelName = computed(() => model.value === undefined ? "" : models.nameOf(model.value))
+const folderOptions = computed<UiSelectOption[]>(() => [
+  ...(cwd.value === undefined ? [{ value: "", label: t("quick.noFolders"), disabled: true }] : []),
+  ...folders.value.map((folder) => ({ value: folder.cwd, label: labels.value.get(folder.cwd) ?? folder.name })),
+  ...(hasScratch.value ? [{ value: "", label: t("workspace.none") }] : []),
+])
+const modeOptions = computed<UiSelectOption[]>(() => modes.value.map((option) => ({ value: option, label: t(`composer.mode.${option}`) })))
 
 async function send(open: boolean): Promise<void> {
   const text = draft.value.trim()
@@ -192,29 +199,26 @@ onBeforeUnmount(() => {
       />
     </div>
     <footer class="quick-entry-tray">
-      <select
-        class="ui-field quick-entry-select"
-        data-size="sm"
-        :value="cwd ?? ''"
+      <UiSelect
+        class="quick-entry-select"
+        size="sm"
+        :model-value="cwd ?? ''"
+        :options="folderOptions"
         :disabled="phase === 'sending' || cwd === undefined"
         :aria-label="t('quick.folder')"
         :title="cwd || undefined"
-        @change="pickFolder(($event.target as HTMLSelectElement).value)"
-      >
-        <option v-if="cwd === undefined" value="" disabled>{{ t("quick.noFolders") }}</option>
-        <option v-for="folder in folders" :key="folder.cwd" :value="folder.cwd">{{ labels.get(folder.cwd) }}</option>
-        <option v-if="hasScratch" value="">{{ t("workspace.none") }}</option>
-      </select>
-      <select
-        class="ui-field quick-entry-select"
-        data-size="sm"
-        :value="mode"
+        :placeholder="t('quick.folder')"
+        @change="pickFolder"
+      />
+      <UiSelect
+        class="quick-entry-select"
+        size="sm"
+        :model-value="mode"
+        :options="modeOptions"
         :disabled="phase === 'sending'"
         :aria-label="t('composer.mode.label')"
-        @change="chooseMode(($event.target as HTMLSelectElement).value as WorkMode)"
-      >
-        <option v-for="option in modes" :key="option" :value="option">{{ t(`composer.mode.${option}`) }}</option>
-      </select>
+        @change="chooseMode($event as WorkMode)"
+      />
       <span v-if="failure" class="quick-entry-failure" role="alert" :title="failure">{{ failure }}</span>
       <span v-else-if="modelName" class="quick-entry-model" :title="modelName">{{ modelName }}</span>
       <span class="quick-entry-keys" aria-hidden="true">
