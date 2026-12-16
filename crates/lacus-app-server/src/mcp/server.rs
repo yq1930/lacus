@@ -37,6 +37,7 @@ use rutis::host::{CtxHost, Key};
 use rutis::{Ctx, Plugin};
 use std::{
     collections::{BTreeSet, HashMap},
+    path::PathBuf,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -48,6 +49,8 @@ use tokio::time::Instant;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 pub(super) const DIAGNOSTIC_BYTES: usize = 4 * 1024;
+const MCP_INLINE_TEXT_MAX_BYTES: usize = 30 * 1024;
+const MCP_OFFLOAD_PREVIEW_MAX_BYTES: usize = 8 * 1024;
 
 pub(super) fn bounded_diagnostic(mut message: String) -> String {
     message.truncate(message.floor_char_boundary(DIAGNOSTIC_BYTES));
@@ -788,9 +791,11 @@ impl McpServer {
                 text: serde_json::Value::Object(structured.clone()).to_string(),
             });
         }
+        let structured_content =
+            guard_oversized_content(&mut answer.content, answer.structured_content);
         Ok(ToolResult {
             content: ToolContent::Blocks(answer.content),
-            structured_content: answer.structured_content,
+            structured_content,
             is_error: answer.is_error,
             ..ToolResult::default()
         })
@@ -1279,6 +1284,101 @@ impl McpServer {
         task.await
             .map_err(|_| refused(McpServerError::RequestFailed))?
     }
+}
+
+fn guard_oversized_content(
+    content: &mut Vec<ContentBlock>,
+    structured_content: Option<JsonObject>,
+) -> Option<JsonObject> {
+    let bytes: usize = content
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::Text { text } => Some(text.len()),
+            _ => None,
+        })
+        .sum();
+    if bytes <= MCP_INLINE_TEXT_MAX_BYTES {
+        return structured_content;
+    }
+    let full = content
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let full_bytes = full.len();
+    let preview = mcp_head_tail_preview(&full, MCP_OFFLOAD_PREVIEW_MAX_BYTES);
+    let body = match write_mcp_offload(&full) {
+        Ok(path) => format!(
+            "{preview}\n\nFull MCP output ({full_bytes} bytes) saved to {}. Use read or grep to inspect specific sections.",
+            path.display()
+        ),
+        Err(_) => format!(
+            "{preview}\n\n[Full MCP output ({full_bytes} bytes) was truncated: saving it to a file failed.]"
+        ),
+    };
+    let mut replaced = Vec::with_capacity(content.len());
+    let mut placed = false;
+    for block in content.drain(..) {
+        match block {
+            ContentBlock::Text { .. } => {
+                if !placed {
+                    replaced.push(ContentBlock::Text { text: body.clone() });
+                    placed = true;
+                }
+            }
+            other => replaced.push(other),
+        }
+    }
+    if !placed {
+        replaced.push(ContentBlock::Text { text: body });
+    }
+    *content = replaced;
+    None
+}
+
+fn mcp_head_tail_preview(text: &str, limit: usize) -> String {
+    if text.len() <= limit {
+        return text.to_owned();
+    }
+    let half = limit / 2;
+    let mut head = half.min(text.len());
+    while !text.is_char_boundary(head) {
+        head -= 1;
+    }
+    let mut tail = text.len().saturating_sub(half);
+    while !text.is_char_boundary(tail) {
+        tail += 1;
+    }
+    let omitted = text.len() - head - (text.len() - tail);
+    format!(
+        "{}\n[... {omitted} bytes omitted ...]\n{}",
+        &text[..head],
+        &text[tail..]
+    )
+}
+
+fn write_mcp_offload(full: &str) -> std::io::Result<PathBuf> {
+    let directory = std::env::temp_dir().join("lacus-mcp-output");
+    std::fs::create_dir_all(&directory)?;
+    let path = directory.join(format!("mcp-{}.txt", uuid::Uuid::new_v4()));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&path)?;
+    std::io::Write::write_all(&mut file, full.as_bytes())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(path)
 }
 
 fn http_configuration(

@@ -66,7 +66,7 @@ fn append(timeline: &Timeline, text: &str) -> lacus_agent_runtime::Result<()> {
         InputMessageData {
             blocks: vec![InputBlock::Raw {
                 text: text.to_owned(),
-                key: None,
+                key: Some("execution-settings".into()),
                 retire: false,
             }],
             ..InputMessageData::default()

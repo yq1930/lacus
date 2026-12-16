@@ -110,6 +110,7 @@ pub async fn run() -> Result<()> {
                 target: arm.target,
                 system_prompt: arm.prompt.clone(),
                 length_sentence: arm.length_sentence.clone(),
+                ..ProductSummaryStrategyConfig::default()
             },
         );
         let mut metrics = Metrics::default();

@@ -545,7 +545,7 @@ impl Env {
                     .join(if project { "project" } else { "other" })
                     .to_string_lossy()
                     .into(),
-                tools: Some(vec![]),
+                tools: Some(vec!["mcp:*".into()]),
                 permission_policy: PermissionPolicy {
                     preset,
                     ..Default::default()
@@ -2325,7 +2325,7 @@ async fn mcp_image_tool_results_reach_the_model_and_the_session_keeps_working() 
         let session = agent
             .create_session(SessionConfig {
                 cwd: home.join("project").to_string_lossy().into(),
-                tools: Some(vec![]),
+                tools: Some(vec!["mcp:*".into()]),
                 model: ModelSelection {
                     provider_id: "local".into(),
                     model_id: "test-model".into(),

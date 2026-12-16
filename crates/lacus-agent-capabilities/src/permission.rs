@@ -928,7 +928,7 @@ enum Risk {
 impl Risk {
     fn of(risk: Option<&str>) -> Self {
         match risk {
-            Some("read_filesystem") => Self::Read,
+            Some("read_filesystem" | "read_workspace") => Self::Read,
             Some("write_filesystem") => Self::Write,
             Some("execute_process") => Self::Execute,
             Some("network") => Self::Network,

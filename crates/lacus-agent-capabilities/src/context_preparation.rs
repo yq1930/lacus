@@ -682,6 +682,7 @@ impl ContextPreparation {
             auto_compact_window: model.auto_compact_window(),
         })
     }
+
     /// The measured call's request under the configuration adopted since it.
     /// One that keeps what the provider measured (the same model, its
     /// capabilities, system and tools) moves only the window: its output
@@ -885,11 +886,17 @@ impl ContextPreparation {
         validate_capability_snapshot(&request)?;
         *self.prepared.lock().unwrap() =
             Some((source.turn_id.clone(), source.through, request.clone()));
-        let streamed = self
+        let streamed = match self
             .history
-            .rendered_stream(&self.timeline, source.through, 256)
-            .await
-            .map_err(|error| HostError::failed(error.to_string()))?;
+            .take_stream(&self.identity.branch_id, source.through)
+        {
+            Some(streamed) => streamed,
+            None => self
+                .history
+                .rendered_stream(&self.timeline, source.through, 256)
+                .await
+                .map_err(|error| HostError::failed(error.to_string()))?,
+        };
         let context = PolicyContext::from_stream(&streamed);
         let history = streamed.history;
         crate::context_policy::check_cancel(&cancel)?;
@@ -1051,6 +1058,7 @@ impl DynPlugin for ContextPreparationPlugin {
                 }
                 owner.tasks.close();
                 owner.tasks.wait().await;
+                owner.history.clear_streams(&owner.identity.branch_id);
                 AgentError::aggregate(owner.errors.lock().unwrap().clone()).map_err(Into::into)
             })?;
             let owner = service.clone();

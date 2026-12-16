@@ -676,19 +676,16 @@ impl AgentLoop {
                         .map_err(AgentError::InvalidInput)?;
                     source.turn_id = turn_id.clone();
                     source.request_id = request_id.clone();
-                    return Ok(source);
+                    return Ok((source, None));
                 }
                 let adopted_seq = owner.binding.wait_initial_providers(&cancel).await?;
                 let streamed = owner
                     .history
                     .rendered_stream(&owner.timeline, through, 256)
                     .await?;
-                let (prefix, entries, mut configuration, prompt) = (
-                    crate::context_policy::PolicyContext::from_stream(&streamed),
-                    streamed.history,
-                    streamed.configuration,
-                    streamed.prompt,
-                );
+                let prefix = crate::context_policy::PolicyContext::from_stream(&streamed);
+                let mut configuration = streamed.configuration.clone();
+                let prompt = streamed.prompt.clone();
                 let mut bind_through = through;
                 if let Some(sequence) = adopted_seq.filter(|sequence| *sequence > through) {
                     let page = owner
@@ -708,7 +705,7 @@ impl AgentLoop {
                         bind_through = through.max(sequence);
                     }
                 }
-                let history = prefix.messages(&entries);
+                let history = prefix.messages(&streamed.history);
                 let settings = match &configuration {
                     Some(data) => crate::host::ModelSettings {
                         provider_id: data.settings.provider_id.clone(),
@@ -751,7 +748,7 @@ impl AgentLoop {
                         settings
                     }
                 };
-                Ok(ContextPrepareData {
+                let source = ContextPrepareData {
                     turn_id: turn_id.clone(),
                     request_id: request_id.clone(),
                     through,
@@ -762,14 +759,18 @@ impl AgentLoop {
                     }),
                     prompt,
                     recovery: None,
-                })
+                };
+                Ok((source, Some(streamed)))
             }).catch_unwind();
             let result = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => Ok(Err(AgentError::Cancelled("Context read cancelled".into()))),
                 result = work => result,
             };
-            let result: Result<ContextPrepareData> = match result {
+            let result: Result<(
+                ContextPrepareData,
+                Option<crate::history::StreamedContext>,
+            )> = match result {
                 Ok(result) => result,
                 Err(panic) => {
                     owner.dispatcher.fail(AgentError::fault(
@@ -805,29 +806,41 @@ impl AgentLoop {
                     })
                     .or_else(|| request.replaced.then(|| REPLACED_BY_STEER.to_owned()));
                 request.preparation = None;
-                let kind = match reason {
-                    Some(reason) => EventKind::ModelOutputEnd(ModelOutputEndData {
-                        turn_id,
-                        request_id,
-                        outcome: ModelOutputOutcome::Cancelled { reason },
-                    }),
-                    None => match result {
-                        Ok(source) => {
-                            request.source = Some(source.clone());
-                            EventKind::ContextPrepare(source)
-                        }
-                        Err(error) => EventKind::ModelOutputEnd(ModelOutputEndData {
+                let (kind, streamed) = match reason {
+                    Some(reason) => (
+                        EventKind::ModelOutputEnd(ModelOutputEndData {
                             turn_id,
                             request_id,
-                            outcome: ModelOutputOutcome::Failed {
-                                error: error.to_string(),
-                                budget: None,
-                                presentation: None,
-                            },
+                            outcome: ModelOutputOutcome::Cancelled { reason },
                         }),
+                        None,
+                    ),
+                    None => match result {
+                        Ok((source, streamed)) => {
+                            request.source = Some(source.clone());
+                            (EventKind::ContextPrepare(source), streamed)
+                        }
+                        Err(error) => (
+                            EventKind::ModelOutputEnd(ModelOutputEndData {
+                                turn_id,
+                                request_id,
+                                outcome: ModelOutputOutcome::Failed {
+                                    error: error.to_string(),
+                                    budget: None,
+                                    presentation: None,
+                                },
+                            }),
+                            None,
+                        ),
                     },
                 };
-                owner.timeline.append(kind.into())?;
+                if let Some(streamed) = streamed {
+                    owner.history.store_stream(&owner.branch, through, streamed);
+                }
+                if let Err(error) = owner.timeline.append(kind.into()) {
+                    owner.history.take_stream(&owner.branch, through);
+                    return Err(error);
+                }
                 Ok(())
             })();
             if let Err(error) = submitted {

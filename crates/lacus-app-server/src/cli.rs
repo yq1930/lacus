@@ -493,14 +493,20 @@ pub fn run_with(
                 defaults::install_compaction(
                     &mut builder,
                     models.clone(),
-                    ProductSummaryStrategyConfig::default(),
+                    ProductSummaryStrategyConfig {
+                        cache_safe_fork: true,
+                        ..ProductSummaryStrategyConfig::default()
+                    },
                 );
                 lacus_agent_aimux::install(&mut builder);
             } else {
                 defaults::install_compaction(
                     &mut builder,
                     Arc::new(ProductContextModel),
-                    ProductSummaryStrategyConfig::default(),
+                    ProductSummaryStrategyConfig {
+                        cache_safe_fork: true,
+                        ..ProductSummaryStrategyConfig::default()
+                    },
                 );
                 builder.require_feature(
                     lacus_agent_runtime::Feature::new("PrepareModelHost")

@@ -586,10 +586,21 @@ fn foreign_definition(declaration: serde_json::Value) -> Result<ToolDefinition, 
 
 /// Whether a Session mount entry admits `tool` from `set_key`: an exact
 /// tool name or a prefix wildcard such as `mcp:*` or `mcp:<server>/*`.
-fn allowlist_matches(pattern: &str, set_key: &str, tool: &ToolDefinition) -> bool {
+pub fn allowlist_matches(pattern: &str, set_key: &str, tool: &ToolDefinition) -> bool {
     let pattern = pattern.trim();
     if pattern.is_empty() {
         return false;
+    }
+    if set_key == "mcp:search"
+        && tool.name == "tool_search"
+        && (pattern == "*"
+            || pattern == "tool_search"
+            || pattern == "mcp"
+            || pattern.starts_with("mcp*")
+            || pattern.starts_with("mcp:")
+            || pattern.starts_with("mcp_"))
+    {
+        return true;
     }
     if pattern == tool.name {
         return true;

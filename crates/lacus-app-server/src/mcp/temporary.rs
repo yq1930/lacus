@@ -315,10 +315,14 @@ impl DynPlugin for BindingPlugin {
                         for (state, tools) in &mut watches { state.borrow_and_update(); tools.borrow_and_update(); }
                         let lists = try_join_all(connections.iter().map(|(_,connection)| connection.tools(&stop))).await.map_err(|error| failed_because(&error))?;
                         if previous.as_ref() != Some(&lists) {
-                        let next = connections.iter().zip(&lists).map(|((id,connection),tools)| Arc::new(ToolSourceSet {
-                            key: format!("{prefix}:{id}"), version: uuid::Uuid::new_v4().to_string(),
-                            tools: tools.iter().map(|tool| contribution(id,tool,connection.clone(),stop.clone())).collect(),
-                        })).collect();
+                        let next = connections.iter().zip(&lists).map(|((id,connection),tools)| {
+                            let mut contributions: Vec<_> = tools.iter().map(|tool| contribution(id,tool,connection.clone(),stop.clone())).collect();
+                            contributions.sort_by(|left, right| left.definition.name.cmp(&right.definition.name));
+                            Arc::new(ToolSourceSet {
+                                key: format!("{prefix}:{id}"), version: uuid::Uuid::new_v4().to_string(),
+                                tools: contributions,
+                            })
+                        }).collect();
                         *sets.lock().unwrap() = next;
                         ctx.emit(ToolProviderChanged { name: tool_provider_changes(session) }).map_err(|_| failed())?;
                         previous = Some(lists);

@@ -7,7 +7,11 @@ use lacus_agent_runtime::{
 use lacus_agent_types::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{collections::HashMap, num::NonZeroU64, sync::Arc};
+use std::{
+    collections::HashMap,
+    num::NonZeroU64,
+    sync::{Arc, Mutex},
+};
 
 /// The read that selects one event and returns its chain position.
 pub(crate) fn chain_by_id(id: &str) -> TimelineQuery {
@@ -333,6 +337,10 @@ pub struct HistoryRenderer {
     /// structurally; the interpreter decides whether the anchor carries the
     /// state. `None` is a cache miss.
     pub decode_checkpoint: DecodeProjectionCheckpoint,
+    /// Streamed contexts already rendered for a pending preparation, handed
+    /// from the Loop to ContextPreparation without folding the timeline twice.
+    #[doc(hidden)]
+    pub streams: Mutex<HashMap<(String, u64), StreamedContext>>,
 }
 pub type DecodeProjectionCheckpoint =
     fn(&RecoverySnapshot, &AgentEvent) -> Option<ProjectionCheckpoint>;
@@ -397,11 +405,35 @@ impl Default for HistoryRenderer {
             checkpoint_interpreter: "lacus/context-projection/v4",
             encode_checkpoint,
             decode_checkpoint,
+            streams: Mutex::new(HashMap::new()),
         }
     }
 }
 
 impl HistoryRenderer {
+    #[doc(hidden)]
+    pub fn store_stream(&self, branch: &str, through: u64, streamed: StreamedContext) {
+        let mut streams = self.streams.lock().unwrap();
+        streams.retain(|(name, _), _| name != branch);
+        streams.insert((branch.to_owned(), through), streamed);
+    }
+
+    #[doc(hidden)]
+    pub fn take_stream(&self, branch: &str, through: u64) -> Option<StreamedContext> {
+        self.streams
+            .lock()
+            .unwrap()
+            .remove(&(branch.to_owned(), through))
+    }
+
+    #[doc(hidden)]
+    pub fn clear_streams(&self, branch: &str) {
+        self.streams
+            .lock()
+            .unwrap()
+            .retain(|(name, _), _| name != branch);
+    }
+
     /// Encode optional state only after the final compaction fact is adopted.
     pub fn snapshot(
         &self,

@@ -116,6 +116,10 @@ pub struct ProductSummaryStrategyConfig {
     pub target: Option<TargetRule>,
     pub system_prompt: Option<Arc<str>>,
     pub length_sentence: Option<LengthSentence>,
+    /// Keep the conversation request's model, system prompt, tools, config
+    /// and messages verbatim for the summary call, appending one instruction
+    /// message so the provider can read the cached prefix.
+    pub cache_safe_fork: bool,
 }
 
 /// `<lacus-summary>`: the summary of a range of history.
@@ -191,6 +195,7 @@ pub struct SummaryStrategy {
     target: Option<TargetRule>,
     system_prompt: Option<Arc<str>>,
     length_sentence: Option<LengthSentence>,
+    cache_safe_fork: bool,
 }
 impl SummaryStrategy {
     /// The system prompt in use for a target: the factory's candidate or
@@ -224,6 +229,24 @@ impl SummaryStrategy {
                 diagnostics: diagnostics(stats),
             });
         };
+        if self.cache_safe_fork
+            && self.system_prompt.is_none()
+            && !input.request.messages.is_empty()
+            && let Some(summary) = self.fork_summary(&input, target, stats, cancel).await?
+        {
+            let replacement = summary_message(&summary);
+            stats.summary_chars = summary.chars().count();
+            stats.summary_tokens = input.model.count_tokens(&ModelRequest::new(
+                &input.request.provider_id,
+                &input.request.model_id,
+                vec![replacement.clone()],
+            ));
+            return Ok(StrategyOutcome::Completed {
+                retain_from: cut.retain_from,
+                replacement: vec![replacement],
+                diagnostics: diagnostics(stats),
+            });
+        }
         // The previous replacement holds the summary, the digest and the
         // pinned inputs; only the summary is carried and only the pins
         // join the transcript, so the digest rolls forward separately
@@ -352,6 +375,7 @@ impl SummaryStrategy {
             target: config.target,
             system_prompt: config.system_prompt,
             length_sentence: config.length_sentence,
+            cache_safe_fork: config.cache_safe_fork,
         }
     }
     /// The strategy of one Session: its summarizer requests carry the
@@ -398,6 +422,118 @@ impl CompactionStrategy for SummaryStrategy {
 }
 
 impl SummaryStrategy {
+    /// The instruction appended to a cache-safe fork request.
+    fn fork_instruction(&self, target: Option<f64>) -> String {
+        let mut instruction = String::from(
+            "Produce a concise, factual summary of this conversation up to this point so the session can continue without its earlier messages. Cover the user's goals and constraints, decisions made, files, paths, symbols, commands and error text verbatim, results of tool calls, and what remains to be done. Write the summary in the conversation's language. If the conversation already contains a <lacus-summary> block, merge it with the newer conversation into one summary.",
+        );
+        if let Some(target) = target {
+            let template = self
+                .length_sentence
+                .as_ref()
+                .map_or(LENGTH_SENTENCE, LengthSentence::as_str);
+            instruction.push(' ');
+            instruction.push_str(&LengthSentence::render(template, target));
+        }
+        instruction.push_str(
+            "\n\nDo not call any tools, do not address the user, and output only the summary text.",
+        );
+        instruction
+    }
+
+    /// The cache-safe fork request: the line's own request verbatim, with one
+    /// trailing instruction message and a fresh recording identity.
+    fn fork_request(&self, input: &CompactionInput, target: Option<f64>) -> Arc<ModelRequest> {
+        let mut request = (*input.request).clone();
+        request.messages.push(Arc::new(Message::text(
+            Role::User,
+            self.fork_instruction(target),
+        )));
+        let mut metadata = request.metadata.clone().unwrap_or_default();
+        metadata.turn_id = metadata.turn_id.map(|turn| format!("{turn}/compact"));
+        metadata.extensions.insert(
+            "requestId".into(),
+            format!("compact-fork-{}", uuid::Uuid::new_v4()).into(),
+        );
+        request.metadata = Some(metadata);
+        let request = Arc::new(request);
+        match &self.session_id {
+            Some(session_id) => session_request(&request, session_id),
+            None => request,
+        }
+    }
+
+    /// Attempts the cache-safe fork summary. Every failure except cancellation
+    /// returns `None` so the caller falls back to the standalone transcript
+    /// fold.
+    async fn fork_summary(
+        &self,
+        input: &CompactionInput,
+        target: Option<f64>,
+        stats: &mut Stats,
+        cancel: &CancellationToken,
+    ) -> Result<Option<String>, HostError> {
+        let request = self.fork_request(input, target);
+        if input.model.count_tokens(&request)
+            > input.model.context_window() - input.model.output_tokens()
+        {
+            return Ok(None);
+        }
+        let resolved = match self
+            .resolver
+            .0
+            .resolve(request.clone(), cancel.clone())
+            .await
+        {
+            Ok(resolved) => resolved,
+            Err(_) => {
+                crate::context_policy::check_cancel(cancel)?;
+                return Ok(None);
+            }
+        };
+        let sent_before = stats.budget.sent.load(Ordering::SeqCst);
+        let max_allowed = (stats.calls + 1 + SUMMARY_RETRY_LIMIT).saturating_sub(stats.carried);
+        if sent_before >= max_allowed {
+            return Ok(None);
+        }
+        stats
+            .budget
+            .limit
+            .store((sent_before + 1).min(max_allowed), Ordering::SeqCst);
+        let host = ModelHost(Arc::new(BudgetedDriver {
+            inner: self.host.0.clone(),
+            budget: stats.budget.clone(),
+        }));
+        let collected = invoke_with_recovery(
+            &host,
+            &request,
+            resolved,
+            cancel,
+            stats,
+            |stream, stats, _, _| Box::pin(collect_fork(stream, stats)),
+            crate::model_provider::RetryScope::Side,
+        )
+        .await;
+        if stats.budget.sent.load(Ordering::SeqCst) > sent_before {
+            stats.calls += 1;
+        }
+        let (text, complete) = match collected {
+            Ok(value) => value,
+            Err(_) => {
+                crate::context_policy::check_cancel(cancel)?;
+                return Ok(None);
+            }
+        };
+        if !complete {
+            stats.cut_offs += 1;
+            return Ok(None);
+        }
+        if text.trim().is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(text))
+    }
+
     /// Summarizes `chunk` on top of `summary`. A reply the model stopped at
     /// `max_tokens` (thinking can use most of the allowance) is not a
     /// summary: the chunk is halved and folded piece by piece, and below
@@ -713,6 +849,29 @@ async fn collect(mut stream: ModelStream, stats: &mut Stats) -> Result<(String, 
             "The summarizer stopped for a tool it was not offered",
         )),
         Some(ModelStopReason::MaxTokens) => Ok((text, false)),
+        Some(_) => Ok((text, true)),
+    }
+}
+
+/// The cache-safe fork reply's text and whether it completed; a tool stop is
+/// an incomplete reply so the caller falls back to the transcript fold.
+async fn collect_fork(
+    mut stream: ModelStream,
+    stats: &mut Stats,
+) -> Result<(String, bool), HostError> {
+    let mut text = String::new();
+    let mut stop = None;
+    while let Some(chunk) = stream.next().await {
+        match chunk? {
+            ModelChunk::Text(delta) => text.push_str(&delta),
+            ModelChunk::MessageStop { reason, .. } => stop = Some(reason),
+            ModelChunk::Usage(usage) => add_usage(&mut stats.usage, usage),
+            _ => {}
+        }
+    }
+    match stop {
+        None => Err(HostError::failed("Model stream ended without a stop")),
+        Some(ModelStopReason::ToolUse | ModelStopReason::MaxTokens) => Ok((text, false)),
         Some(_) => Ok((text, true)),
     }
 }

@@ -8,7 +8,7 @@ use lacus_agent_capabilities::{
     host::{HostError, HostFuture, ToolExecutionContext},
     tool_registry::{
         ToolContribution, ToolHandler, ToolProvider, ToolProviderChanged, ToolRegistry,
-        ToolSourceSet, tool_provider_changes,
+        ToolSourceSet, allowlist_matches, tool_provider_changes,
     },
 };
 use lacus_agent_runtime::{
@@ -22,7 +22,7 @@ use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, InstanceId, Key, TypeKe
 use rutis::{Ctx, Error};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     path::Path,
     sync::{Arc, Mutex},
     time::Duration,
@@ -194,6 +194,30 @@ pub struct McpSession {
     refresh: watch::Sender<()>,
     initial_settled: watch::Sender<bool>,
     stopped: CancellationToken,
+    allowed_tools: Option<Vec<String>>,
+    defer_threshold: usize,
+    deferred: Mutex<DeferredCatalog>,
+}
+
+struct DeferredCatalog {
+    inline_servers: BTreeSet<String>,
+    deferred_active: bool,
+    activated: Vec<String>,
+    search_version: uuid::Uuid,
+    activated_version: uuid::Uuid,
+    activated_fingerprint: Vec<(String, uuid::Uuid)>,
+}
+impl DeferredCatalog {
+    fn new() -> Self {
+        Self {
+            inline_servers: BTreeSet::new(),
+            deferred_active: false,
+            activated: Vec::new(),
+            search_version: uuid::Uuid::new_v4(),
+            activated_version: uuid::Uuid::new_v4(),
+            activated_fingerprint: Vec::new(),
+        }
+    }
 }
 
 /// What the Session holds for one entry of its selection: the tools it
@@ -410,16 +434,376 @@ impl McpSession {
         })
     }
 }
-struct Sources(Arc<McpSession>);
-impl ToolProvider for Sources {
-    fn sets(&self) -> Vec<Arc<ToolSourceSet>> {
-        self.0
+impl McpSession {
+    fn tool_search(&self, call: ToolCall) -> ToolResult {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Arguments {
+            query: Option<String>,
+            server: Option<String>,
+            names: Option<Vec<String>>,
+            limit: Option<i64>,
+        }
+        let arguments: Arguments =
+            match serde_json::from_value(serde_json::Value::Object(call.input.clone())) {
+                Ok(arguments) => arguments,
+                Err(error) => {
+                    return ToolResult::error(format!("invalid tool_search arguments: {error}"));
+                }
+            };
+        let limit = arguments.limit.unwrap_or(6).clamp(1, 12) as usize;
+        let query = arguments.query.as_deref().map(str::trim).unwrap_or("");
+        let server_filter = arguments
+            .server
+            .as_deref()
+            .map(str::trim)
+            .filter(|server| !server.is_empty());
+        let mut requested: Vec<String> = arguments
+            .names
+            .unwrap_or_default()
+            .into_iter()
+            .map(|name| name.trim().to_owned())
+            .filter(|name| !name.is_empty())
+            .collect();
+        let mut search_query = query;
+        let select = query
+            .get(..7)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("select:"));
+        if select {
+            requested.extend(
+                query[7..]
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
+                    .map(str::to_owned),
+            );
+            search_query = "";
+        }
+        let entries: Vec<(String, Arc<ToolSourceSet>)> = self
             .entries
             .lock()
             .unwrap()
-            .values()
-            .map(|entry| entry.set.clone())
-            .collect()
+            .iter()
+            .map(|(id, entry)| (id.clone(), entry.set.clone()))
+            .collect();
+        let inline_servers = self.deferred.lock().unwrap().inline_servers.clone();
+        let mut eligible = Vec::new();
+        for (server, set) in &entries {
+            if inline_servers.contains(server) {
+                continue;
+            }
+            for tool in &set.tools {
+                if !allowed_tool(self.allowed_tools.as_deref(), &set.key, &tool.definition) {
+                    continue;
+                }
+                let original = tool
+                    .definition
+                    .metadata
+                    .as_ref()
+                    .and_then(|metadata| metadata.mcp_original_tool_name.clone())
+                    .unwrap_or_else(|| tool.definition.name.clone());
+                eligible.push(DeferredTool {
+                    server: server.clone(),
+                    set_version: source_version(set),
+                    contribution: tool.clone(),
+                    original,
+                    name: tool.definition.name.clone(),
+                });
+            }
+        }
+        let candidates: Vec<&DeferredTool> = eligible
+            .iter()
+            .filter(|tool| {
+                server_filter.is_none_or(|server| tool.server.eq_ignore_ascii_case(server))
+            })
+            .collect();
+        let mut matched: Vec<&DeferredTool> = Vec::new();
+        let mut seen: HashSet<&str> = HashSet::new();
+        for wanted in &requested {
+            let normalized = normalize_tool_name(wanted);
+            for tool in &candidates {
+                if (tool.name == *wanted
+                    || tool.original == *wanted
+                    || tool.name.eq_ignore_ascii_case(wanted)
+                    || tool.original.eq_ignore_ascii_case(wanted)
+                    || normalize_tool_name(&tool.name) == normalized
+                    || normalize_tool_name(&tool.original) == normalized)
+                    && seen.insert(tool.name.as_str())
+                {
+                    matched.push(tool);
+                }
+            }
+        }
+        if !search_query.is_empty() {
+            let query_lower = search_query.to_ascii_lowercase();
+            let tokens: Vec<&str> = query_lower.split_whitespace().collect();
+            let normalized_query = normalize_tool_name(search_query);
+            let mut scored: Vec<(i32, &DeferredTool)> = Vec::new();
+            for tool in &candidates {
+                if seen.contains(tool.name.as_str()) {
+                    continue;
+                }
+                let definition = &tool.contribution.definition;
+                let name_lower = tool.name.to_ascii_lowercase();
+                let orig_lower = tool.original.to_ascii_lowercase();
+                let server_lower = tool.server.to_ascii_lowercase();
+                let desc_lower = definition.description.to_ascii_lowercase();
+                let normalized_name = normalize_tool_name(&tool.name);
+                let normalized_orig = normalize_tool_name(&tool.original);
+                let mut score = 0i32;
+                if orig_lower == query_lower
+                    || name_lower == query_lower
+                    || normalized_orig == normalized_query
+                    || normalized_name == normalized_query
+                {
+                    score += 10_000;
+                }
+                let mut matched_tokens = 0usize;
+                for token in &tokens {
+                    let normalized_token = normalize_tool_name(token);
+                    let found = server_lower.contains(token)
+                        || orig_lower.contains(token)
+                        || name_lower.contains(token)
+                        || desc_lower.contains(token)
+                        || normalized_orig.contains(&normalized_token)
+                        || normalized_name.contains(&normalized_token);
+                    if !found {
+                        continue;
+                    }
+                    matched_tokens += 1;
+                    if orig_lower == *token
+                        || name_lower == *token
+                        || normalized_orig == normalized_token
+                        || normalized_name == normalized_token
+                    {
+                        score += 1_000;
+                    } else if orig_lower.contains(token)
+                        || name_lower.contains(token)
+                        || normalized_orig.contains(&normalized_token)
+                        || normalized_name.contains(&normalized_token)
+                    {
+                        score += 200;
+                    }
+                    if server_lower == *token {
+                        score += 500;
+                    } else if server_lower.contains(token) {
+                        score += 100;
+                    }
+                    if desc_lower.contains(token) {
+                        score += 50;
+                    }
+                }
+                if matched_tokens == 0 {
+                    continue;
+                }
+                if matched_tokens == tokens.len() {
+                    score += 100;
+                }
+                score += matched_tokens as i32 * 10;
+                scored.push((score, tool));
+            }
+            scored.sort_by(|left, right| {
+                right
+                    .0
+                    .cmp(&left.0)
+                    .then_with(|| left.1.server.cmp(&right.1.server))
+                    .then_with(|| left.1.original.cmp(&right.1.original))
+                    .then_with(|| left.1.name.cmp(&right.1.name))
+            });
+            for (_, tool) in scored {
+                if seen.insert(tool.name.as_str()) {
+                    matched.push(tool);
+                }
+            }
+        }
+        matched.truncate(limit);
+        if query.is_empty() && requested.is_empty() {
+            let Some(server) = server_filter else {
+                let mut output = String::from("Connected MCP servers (deferred tools):\n");
+                let mut servers: BTreeMap<&str, usize> = BTreeMap::new();
+                for tool in &eligible {
+                    *servers.entry(tool.server.as_str()).or_insert(0) += 1;
+                }
+                if servers.is_empty() {
+                    output.push_str("No deferred MCP tools are available.\n");
+                } else {
+                    for (server, count) in &servers {
+                        output.push_str(&format!(
+                            "- {server}: {count} deferred tool{}\n",
+                            if *count == 1 { "" } else { "s" }
+                        ));
+                    }
+                    let mut top: Vec<&DeferredTool> = eligible.iter().collect();
+                    top.sort_by(|left, right| {
+                        left.server
+                            .cmp(&right.server)
+                            .then_with(|| left.original.cmp(&right.original))
+                            .then_with(|| left.name.cmp(&right.name))
+                    });
+                    output.push_str("\nTop deferred tools:\n");
+                    for tool in top.into_iter().take(limit) {
+                        output.push_str(&format!(
+                            "- {} (server: {}, original: {})\n",
+                            tool.name, tool.server, tool.original
+                        ));
+                    }
+                    output.push_str(
+                        "\nCall tool_search with names, a query, or select:name1,name2 to load tools for the next turn.",
+                    );
+                }
+                return ToolResult::text(output.trim_end().to_owned());
+            };
+            if candidates.is_empty() {
+                return ToolResult::text(format!(
+                    "No deferred MCP tools found for server \"{server}\"."
+                ));
+            }
+            let mut sorted = candidates;
+            sorted.sort_by(|left, right| {
+                left.original
+                    .cmp(&right.original)
+                    .then_with(|| left.name.cmp(&right.name))
+            });
+            for tool in sorted {
+                if seen.insert(tool.name.as_str()) {
+                    matched.push(tool);
+                }
+            }
+            matched.truncate(limit);
+        }
+        if matched.is_empty() {
+            return ToolResult::text(format!(
+                "No deferred MCP tools matched {}.",
+                if query.is_empty() {
+                    "the requested names"
+                } else {
+                    query
+                }
+            ));
+        }
+        let mut added = false;
+        {
+            let mut deferred = self.deferred.lock().unwrap();
+            for tool in &matched {
+                if !deferred.activated.iter().any(|name| name == &tool.name) {
+                    deferred.activated.push(tool.name.clone());
+                    added = true;
+                }
+            }
+            if added {
+                deferred.activated_version = uuid::Uuid::new_v4();
+                deferred.activated_fingerprint = deferred
+                    .activated
+                    .iter()
+                    .filter_map(|name| {
+                        eligible
+                            .iter()
+                            .find(|tool| tool.name == *name)
+                            .map(|tool| (name.clone(), tool.set_version))
+                    })
+                    .collect();
+            }
+        }
+        let mut output = String::new();
+        for tool in &matched {
+            let definition = &tool.contribution.definition;
+            let description = truncated_description(&definition.description);
+            let required = definition
+                .input_schema
+                .required
+                .as_deref()
+                .unwrap_or(&[])
+                .join(", ");
+            output.push_str(&format!(
+                "- {} (server: {}, original: {})\n  description: {}\n  required: {}\n",
+                tool.name,
+                tool.server,
+                tool.original,
+                if description.is_empty() {
+                    "(none)"
+                } else {
+                    &description
+                },
+                if required.is_empty() {
+                    "(none)"
+                } else {
+                    &required
+                }
+            ));
+        }
+        output.push_str(
+            "\nThese tools are loaded into this session and are immediately callable on the next turn.",
+        );
+        if added {
+            self.tools_changed();
+        }
+        ToolResult::text(output)
+    }
+}
+
+struct Sources(Arc<McpSession>);
+impl ToolProvider for Sources {
+    fn sets(&self) -> Vec<Arc<ToolSourceSet>> {
+        let entries: Vec<(String, Arc<ToolSourceSet>)> = self
+            .0
+            .entries
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(id, entry)| (id.clone(), entry.set.clone()))
+            .collect();
+        if self.0.defer_threshold == 0 {
+            return entries.into_iter().map(|(_, set)| set).collect();
+        }
+        let settled = self.settled();
+        let mut deferred = self.0.deferred.lock().unwrap();
+        if !deferred.deferred_active {
+            let total_eligible: usize = entries
+                .iter()
+                .map(|(_, set)| eligible_tool_count(self.0.allowed_tools.as_deref(), set))
+                .sum();
+            if total_eligible <= self.0.defer_threshold {
+                if settled {
+                    for (id, _) in &entries {
+                        deferred.inline_servers.insert(id.clone());
+                    }
+                }
+                return entries.into_iter().map(|(_, set)| set).collect();
+            }
+            deferred.deferred_active = true;
+        }
+        let mut sets = Vec::new();
+        for (id, set) in &entries {
+            if deferred.inline_servers.contains(id) {
+                sets.push(set.clone());
+            }
+        }
+        sets.push(Arc::new(ToolSourceSet {
+            key: "mcp:search".into(),
+            version: deferred.search_version.to_string(),
+            tools: vec![tool_search_contribution(self.0.clone())],
+        }));
+        let activated = resolve_activated(
+            &entries,
+            &deferred.activated,
+            self.0.allowed_tools.as_deref(),
+        );
+        let fingerprint: Vec<(String, uuid::Uuid)> = activated
+            .iter()
+            .map(|(tool, version)| (tool.definition.name.clone(), *version))
+            .collect();
+        if fingerprint != deferred.activated_fingerprint {
+            deferred.activated_fingerprint = fingerprint;
+            deferred.activated_version = uuid::Uuid::new_v4();
+        }
+        if !activated.is_empty() {
+            sets.push(Arc::new(ToolSourceSet {
+                key: "mcp:~activated".into(),
+                version: deferred.activated_version.to_string(),
+                tools: activated.into_iter().map(|(tool, _)| tool).collect(),
+            }));
+        }
+        sets
     }
     fn settled(&self) -> bool {
         *self.0.initial_settled.borrow() || self.0.stopped.is_cancelled()
@@ -453,6 +837,141 @@ impl ToolProvider for Sources {
             Ok(())
         })
     }
+}
+
+fn allowed_tool(
+    allowed_tools: Option<&[String]>,
+    set_key: &str,
+    definition: &ToolDefinition,
+) -> bool {
+    allowed_tools.is_none_or(|patterns| {
+        patterns
+            .iter()
+            .any(|pattern| allowlist_matches(pattern, set_key, definition))
+    })
+}
+
+fn eligible_tool_count(allowed_tools: Option<&[String]>, set: &ToolSourceSet) -> usize {
+    set.tools
+        .iter()
+        .filter(|tool| allowed_tool(allowed_tools, &set.key, &tool.definition))
+        .count()
+}
+
+fn source_version(set: &ToolSourceSet) -> uuid::Uuid {
+    uuid::Uuid::parse_str(&set.version).unwrap_or_else(|_| uuid::Uuid::nil())
+}
+
+fn resolve_activated(
+    entries: &[(String, Arc<ToolSourceSet>)],
+    activated: &[String],
+    allowed_tools: Option<&[String]>,
+) -> Vec<(Arc<ToolContribution>, uuid::Uuid)> {
+    activated
+        .iter()
+        .filter_map(|name| {
+            entries.iter().find_map(|(_, set)| {
+                set.tools
+                    .iter()
+                    .find(|tool| tool.definition.name == *name)
+                    .filter(|tool| allowed_tool(allowed_tools, &set.key, &tool.definition))
+                    .map(|tool| (tool.clone(), source_version(set)))
+            })
+        })
+        .collect()
+}
+
+fn mcp_defer_threshold() -> usize {
+    const DEFAULT: usize = 12;
+    std::env::var("LACUS_MCP_DEFER_THRESHOLD")
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .unwrap_or(DEFAULT)
+}
+
+fn tool_search_contribution(owner: Arc<McpSession>) -> Arc<ToolContribution> {
+    let definition = ToolDefinition {
+        name: "tool_search".into(),
+        description: "Search and load tools from connected MCP servers. Pass query keywords, a server name, a tool name, or \"select:name1,name2\" to load specific tools; pass server to restrict to one server or names for exact tool names. Loaded tools are appended to the available tools and are callable on the next turn. With no query, lists connected MCP servers and their top deferred tools.".into(),
+        input_schema: serde_json::from_value(serde_json::json!({
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "Keywords, server name, tool name, or \"select:name1,name2\" to load specific tools; empty or omitted lists connected MCP servers and top deferred tools."
+                },
+                "server": {
+                    "type": "string",
+                    "description": "Restrict the search to a specific MCP server ID."
+                },
+                "names": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Exact tool names (normalized or original) to activate immediately."
+                },
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 12,
+                    "default": 6,
+                    "description": "Maximum number of tools to activate or return (default 6, clamped to 1..12)."
+                }
+            },
+            "additionalProperties": false
+        }))
+        .expect("valid tool_search schema"),
+        source: ToolSource::Dynamic,
+        risk: Some("read_workspace".into()),
+        metadata: None,
+        file_changes: None,
+    };
+    Arc::new(ToolContribution {
+        definition,
+        handler: Arc::new(ToolSearchHandler { owner }),
+    })
+}
+
+struct ToolSearchHandler {
+    owner: Arc<McpSession>,
+}
+impl ToolHandler for ToolSearchHandler {
+    fn execute(
+        &self,
+        call: ToolCall,
+        _: ToolExecutionContext,
+        _: CancellationToken,
+    ) -> HostFuture<'_, ToolResult> {
+        Box::pin(async move { Ok(self.owner.tool_search(call)) })
+    }
+}
+
+struct DeferredTool {
+    server: String,
+    set_version: uuid::Uuid,
+    contribution: Arc<ToolContribution>,
+    original: String,
+    name: String,
+}
+
+fn normalize_tool_name(name: &str) -> String {
+    name.chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() {
+                character.to_ascii_lowercase()
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+fn truncated_description(description: &str) -> String {
+    let mut chars: Vec<char> = description.chars().collect();
+    if chars.len() > 160 {
+        chars.truncate(159);
+        chars.push('…');
+    }
+    chars.into_iter().collect()
 }
 
 fn member_allows_mcp(tools: Option<&[String]>) -> bool {
@@ -535,6 +1054,9 @@ impl DynPlugin for McpSessionPlugin {
                     refresh: watch::Sender::new(()),
                     initial_settled: watch::Sender::new(true),
                     stopped: ctx.cancellation_token(),
+                    allowed_tools: config.tools.clone(),
+                    defer_threshold: mcp_defer_threshold(),
+                    deferred: Mutex::new(DeferredCatalog::new()),
                 });
                 let cleanup = owner.clone();
                 ctx.effect(move || async move {
@@ -570,6 +1092,9 @@ impl DynPlugin for McpSessionPlugin {
                 refresh: watch::Sender::new(()),
                 initial_settled: watch::Sender::new(false),
                 stopped: stopped.clone(),
+                allowed_tools: config.tools.clone(),
+                defer_threshold: mcp_defer_threshold(),
+                deferred: Mutex::new(DeferredCatalog::new()),
             });
             let refresh = owner.refresh.subscribe();
             let tasks = TaskTracker::new();

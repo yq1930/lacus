@@ -12,7 +12,7 @@ use lacus_agent_runtime::{
 use lacus_agent_types::*;
 use serde_json::json;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     num::NonZeroU64,
     sync::{Arc, Mutex},
     time::Instant,
@@ -47,8 +47,15 @@ const CUT_PAGE: u64 = 64;
 /// Events one page of a cut window keeps.
 const WINDOW_PAGE: u64 = 256;
 const TOOL_RESULT_PRUNE_ABOVE: usize = 12 * 1024;
-const TOOL_RESULT_KEEP: usize = 4 * 1024;
+const TOOL_RESULT_KEEP: usize = 1536;
 const TOOL_RESULT_PRUNE_LIMIT: usize = 16;
+
+#[derive(Default)]
+struct PruneState {
+    checkpoint_seq: Option<u64>,
+    pruned_calls: HashSet<String>,
+    call_event_ids: HashMap<String, String>,
+}
 
 pub(crate) struct ContextPolicy {
     pub timeline: Arc<Timeline>,
@@ -58,6 +65,9 @@ pub(crate) struct ContextPolicy {
     /// The latest prepared request and its estimate, so `validate` checks
     /// it without reading the context again; derived, a miss reads it.
     prepared: Mutex<Option<(Arc<ModelRequest>, f64)>>,
+    /// Monotonic pre-compaction pruning state for the current checkpoint
+    /// epoch.
+    prune: Mutex<PruneState>,
 }
 pub(crate) struct Estimate {
     pub input: f64,
@@ -89,12 +99,27 @@ pub(crate) struct PolicyContext {
     branches: Vec<String>,
     /// The position of the in-effect cut, when the stream resolved it.
     compaction_cut: Option<TimelinePosition>,
+    /// The sequence of the active completed compaction event, when one
+    /// exists.
+    compaction_seq: Option<u64>,
 }
 
 impl PolicyContext {
     pub fn from_context(context: ContextHistory) -> Self {
         let configuration = context_configuration(&context);
         let compaction = context_compaction(&context).cloned();
+        let compaction_seq = context
+            .events
+            .iter()
+            .rev()
+            .find_map(|event| match &event.kind {
+                EventKind::ContextCompaction(data)
+                    if matches!(data.outcome, ContextCompactionResult::Completed { .. }) =>
+                {
+                    Some(event.sequence)
+                }
+                _ => None,
+            });
         let mut branches: Vec<String> = Vec::new();
         for position in &context.positions {
             if !branches.contains(&position.branch_id) {
@@ -107,6 +132,7 @@ impl PolicyContext {
             full: Some(context),
             branches,
             compaction_cut: None,
+            compaction_seq,
         }
     }
 
@@ -118,12 +144,21 @@ impl PolicyContext {
                 EventKind::ContextCompaction(data) => Some(data.clone()),
                 _ => None,
             });
+        let compaction_seq = match streamed.compaction.as_ref().map(|event| &event.kind) {
+            Some(EventKind::ContextCompaction(data))
+                if matches!(data.outcome, ContextCompactionResult::Completed { .. }) =>
+            {
+                streamed.compaction.as_ref().map(|event| event.sequence)
+            }
+            _ => None,
+        };
         Self {
             configuration: streamed.configuration.clone(),
             compaction,
             full: None,
             branches: streamed.branches.clone(),
             compaction_cut: streamed.compaction_cut.clone(),
+            compaction_seq,
         }
     }
 
@@ -239,6 +274,8 @@ pub(crate) struct View {
     /// retry may reuse.
     events: Vec<Arc<AgentEvent>>,
     checkpoint: Option<CompactionCheckpoint>,
+    /// The active completed compaction event's sequence, when one exists.
+    checkpoint_seq: Option<u64>,
     /// `request` projected under `checkpoint`.
     pub prepared: Arc<ModelRequest>,
 }
@@ -413,6 +450,7 @@ impl ContextPolicy {
                 strategy: strategy.clone(),
                 history: history.clone(),
                 prepared: Mutex::new(None),
+                prune: Mutex::new(PruneState::default()),
             })),
             (None, None) => Ok(None),
             _ => Err("ContextModelHost and CompactionStrategyHost must be bound together".into()),
@@ -450,11 +488,11 @@ impl ContextPolicy {
                     context.position_entry(&history, &position)
                 }
             };
-            reused = Some((checkpoint, kept));
+            reused = Some((checkpoint, kept, event.sequence));
             break;
         }
-        let (history, checkpoint, prepared) = match reused {
-            Some((checkpoint, kept)) => {
+        let (history, checkpoint, prepared, checkpoint_seq) = match reused {
+            Some((checkpoint, kept, sequence)) => {
                 let history = history[kept..].to_vec();
                 let prepared = project(
                     &request,
@@ -463,12 +501,13 @@ impl ContextPolicy {
                     &checkpoint.context_baseline,
                     &history,
                 );
-                (history, Some(checkpoint), prepared)
+                (history, Some(checkpoint), prepared, Some(sequence))
             }
             None => (
                 history,
                 context.compaction().and_then(checkpoint),
                 request.clone(),
+                context.compaction_seq,
             ),
         };
         let mut events = events;
@@ -481,6 +520,7 @@ impl ContextPolicy {
             through,
             events,
             checkpoint,
+            checkpoint_seq,
             prepared,
         })
     }
@@ -920,7 +960,7 @@ impl ContextPolicy {
                 _ => break,
             }
         }
-        let view = self
+        let mut view = self
             .view(request, context, history, source.through, events, reusable)
             .await?;
         let model = self
@@ -928,14 +968,44 @@ impl ContextPolicy {
             .resolve(view.prepared.clone(), cancel.clone())
             .await?;
         check_cancel(&cancel)?;
+        let recall = recall_mounted(&view.prepared);
+        {
+            let mut prune = self.prune.lock().unwrap();
+            if prune.checkpoint_seq != view.checkpoint_sequence() {
+                prune.checkpoint_seq = view.checkpoint_sequence();
+                prune.pruned_calls.clear();
+                prune.call_event_ids.clear();
+            }
+            if source.recovery.is_none()
+                && recall
+                && !prune.pruned_calls.is_empty()
+                && let Some(pruned) =
+                    apply_pruned_calls(&view, &prune.pruned_calls, &prune.call_event_ids)
+            {
+                view.prepared = pruned;
+            }
+        }
         let mut estimate = self.estimate(&view.prepared, model.as_ref(), &view.events)?;
         let mut ready = view.prepared.clone();
         if source.recovery.is_none()
+            && recall
             && estimate.input >= model.threshold_tokens()
-            && let Some(pruned) = self.pruned_request(&view, &source.turn_id, &cancel).await?
+            && let Some((pruned, newly_pruned)) = self
+                .pruned_request(
+                    &view,
+                    &source.turn_id,
+                    model.as_ref(),
+                    estimate.input,
+                    &cancel,
+                )
+                .await?
         {
             let pruned_estimate = self.estimate(&pruned, model.as_ref(), &view.events)?;
             if pruned_estimate.input < model.threshold_tokens() {
+                let mut prune = self.prune.lock().unwrap();
+                if prune.checkpoint_seq == view.checkpoint_sequence() {
+                    prune.pruned_calls.extend(newly_pruned);
+                }
                 ready = pruned;
                 estimate = pruned_estimate;
             }
@@ -1024,49 +1094,56 @@ impl ContextPolicy {
         &self,
         view: &View,
         turn_id: &str,
+        model: &dyn ContextModel,
+        initial_input: f64,
         cancel: &CancellationToken,
-    ) -> Result<Option<Arc<ModelRequest>>, HostError> {
-        if !view.prepared.tools.as_ref().is_some_and(|tools| {
-            tools
-                .iter()
-                .any(|tool| tool.name == crate::recall::RECALL_TOOL)
-        }) {
+    ) -> Result<Option<(Arc<ModelRequest>, Vec<String>)>, HostError> {
+        if !recall_mounted(&view.prepared) {
             return Ok(None);
         }
-        let appended = view.request.messages.len() - view.prefix_len;
-        let first = view.prepared.messages.len() - appended - view.history.len();
-        let mut large: Vec<_> = view
-            .history
-            .iter()
-            .enumerate()
-            .filter_map(|(index, entry)| {
-                if entry.tool_context || entry.message.role != Role::ToolResult {
-                    return None;
-                }
-                let MessageContent::Parts(parts) = &entry.message.content else {
-                    return None;
-                };
-                let [
-                    MessagePart::ToolResult {
-                        tool_use_id,
-                        content: ToolContent::Text(text),
-                        structured_content,
-                        is_error,
-                    },
-                ] = parts.as_slice()
-                else {
-                    return None;
-                };
-                (text.len() > TOOL_RESULT_PRUNE_ABOVE).then_some((
-                    first + index,
-                    &entry.position,
-                    tool_use_id,
-                    text,
-                    structured_content,
-                    is_error,
-                ))
-            })
-            .collect();
+        let appended = view.request.messages.len().saturating_sub(view.prefix_len);
+        let Some(first) = view
+            .prepared
+            .messages
+            .len()
+            .checked_sub(appended + view.history.len())
+        else {
+            return Ok(None);
+        };
+        let mut large: Vec<_> =
+            view.history
+                .iter()
+                .enumerate()
+                .filter_map(|(index, entry)| {
+                    if entry.tool_context || entry.message.role != Role::ToolResult {
+                        return None;
+                    }
+                    let MessageContent::Parts(parts) = &entry.message.content else {
+                        return None;
+                    };
+                    let [
+                        MessagePart::ToolResult {
+                            tool_use_id,
+                            content,
+                            structured_content,
+                            is_error,
+                        },
+                    ] = parts.as_slice()
+                    else {
+                        return None;
+                    };
+                    (tool_result_size(content, structured_content) > TOOL_RESULT_PRUNE_ABOVE)
+                        .then_some((
+                            index,
+                            first + index,
+                            &entry.position,
+                            tool_use_id,
+                            content,
+                            structured_content,
+                            *is_error,
+                        ))
+                })
+                .collect();
         if large.is_empty() {
             return Ok(None);
         }
@@ -1088,53 +1165,92 @@ impl ContextPolicy {
         let Some(start) = turn.positions.first() else {
             return Ok(None);
         };
-        large.retain(|(_, position, ..)| {
-            position.branch_id == start.branch_id && position.sequence < start.sequence
+        large.retain(|(_, _, position, ..)| {
+            position.branch_id != start.branch_id || position.sequence < start.sequence
         });
-        large.sort_unstable_by_key(|(index, _, _, text, _, _)| {
-            (std::cmp::Reverse(text.len()), *index)
-        });
-        let mut pruned = None;
-        for (index, position, tool_use_id, text, structured_content, is_error) in
-            large.into_iter().take(TOOL_RESULT_PRUNE_LIMIT)
-        {
+        large.sort_unstable_by_key(|(index, ..)| *index);
+        let (already_pruned, mut event_ids) = {
+            let prune = self.prune.lock().unwrap();
+            (prune.pruned_calls.clone(), prune.call_event_ids.clone())
+        };
+        large.retain(|(_, _, _, tool_use_id, ..)| !already_pruned.contains(*tool_use_id));
+        let stop_at = model.threshold_tokens() * 0.85;
+        let mut projected = initial_input;
+        let mut working: Option<ModelRequest> = None;
+        let mut newly_pruned = Vec::new();
+        for (index, _, position, tool_use_id, content, structured_content, is_error) in large {
+            if newly_pruned.len() >= TOOL_RESULT_PRUNE_LIMIT || projected <= stop_at {
+                break;
+            }
             check_cancel(cancel)?;
-            let mut query = newest_chain(
-                Some("step/tool-use-start"),
-                Some(position.sequence),
-                Some(TimelineQueryPredicate {
-                    path: "call_id".into(),
-                    value: json!(tool_use_id),
-                }),
-                1,
-            );
-            query.scope = TimelineQueryScope::Branch;
-            let calls = self
-                .timeline
-                .query(query)
-                .await
-                .map_err(|error| HostError::failed(error.to_string()))?;
-            let Some(call) = calls.events.first() else {
+            let event_id = match event_ids.get(tool_use_id) {
+                Some(event_id) => event_id.clone(),
+                None => {
+                    let query = newest_chain(
+                        Some("step/tool-use-start"),
+                        Some(view.through),
+                        Some(TimelineQueryPredicate {
+                            path: "call_id".into(),
+                            value: json!(tool_use_id),
+                        }),
+                        16,
+                    );
+                    let calls = self
+                        .timeline
+                        .query(query)
+                        .await
+                        .map_err(|error| HostError::failed(error.to_string()))?;
+                    let Some(event_id) = calls
+                        .events
+                        .iter()
+                        .zip(&calls.positions)
+                        .find(|(_, event_position)| {
+                            event_position.branch_id == position.branch_id
+                                && event_position.sequence < position.sequence
+                        })
+                        .map(|(event, _)| event.id.clone())
+                    else {
+                        continue;
+                    };
+                    event_ids.insert(tool_use_id.clone(), event_id.clone());
+                    self.prune
+                        .lock()
+                        .unwrap()
+                        .call_event_ids
+                        .insert(tool_use_id.clone(), event_id.clone());
+                    event_id
+                }
+            };
+            let Some(part) = pruned_part(
+                tool_use_id,
+                content,
+                structured_content,
+                is_error,
+                &event_id,
+            ) else {
                 continue;
             };
-            let head_and_tail = truncate_middle(text, TOOL_RESULT_KEEP);
-            let content = format!(
-                "{head_and_tail}\nUse recall with open=\"{}\" to read the complete tool result.",
-                call.id
-            );
-            let request = pruned.get_or_insert_with(|| view.prepared.as_ref().clone());
-            request.messages[index] = Arc::new(Message {
+            let message_index = first + index;
+            let original =
+                ModelRequest::new("", "", vec![view.history[index].message.as_ref().clone()]);
+            let replacement = Message {
                 role: Role::ToolResult,
-                content: MessageContent::Parts(vec![MessagePart::ToolResult {
-                    tool_use_id: tool_use_id.clone(),
-                    content: ToolContent::Text(content),
-                    structured_content: structured_content.clone(),
-                    is_error: *is_error,
-                }]),
-            });
+                content: MessageContent::Parts(vec![part]),
+            };
+            let pruned = ModelRequest::new("", "", vec![replacement.clone()]);
+            let saved = (model.count_tokens(&original) - model.count_tokens(&pruned)).max(0.0);
+            let request = working.get_or_insert_with(|| view.prepared.as_ref().clone());
+            if message_index >= request.messages.len() {
+                continue;
+            }
+            request.messages[message_index] = Arc::new(replacement);
+            newly_pruned.push(tool_use_id.clone());
+            projected = (projected - saved).max(0.0);
         }
         check_cancel(cancel)?;
-        Ok(pruned.map(Arc::new))
+        Ok(working
+            .filter(|_| !newly_pruned.is_empty())
+            .map(|request| (Arc::new(request), newly_pruned)))
     }
 
     /// The one compaction path, for the automatic trigger in preparation and
@@ -1753,6 +1869,9 @@ impl ContextPolicy {
 impl View {
     pub fn events(&self) -> &[Arc<AgentEvent>] {
         &self.events
+    }
+    fn checkpoint_sequence(&self) -> Option<u64> {
+        self.checkpoint_seq
     }
     /// The request with `history[..kept]` replaced and its token estimate.
     fn compacted(
@@ -2739,6 +2858,149 @@ fn separates_nothing(history: &[HistoryEntry], kept: usize) -> bool {
             MessageContent::Text(_) => false,
         })
         && !history.get(kept).is_some_and(|entry| entry.tool_context)
+}
+
+fn recall_mounted(request: &ModelRequest) -> bool {
+    request.tools.as_ref().is_some_and(|tools| {
+        tools
+            .iter()
+            .any(|tool| tool.name == crate::recall::RECALL_TOOL)
+    })
+}
+
+fn structured_size(structured_content: &Option<JsonObject>) -> usize {
+    structured_content.as_ref().map_or(0, |value| {
+        serde_json::to_string(value).map_or(0, |text| text.len())
+    })
+}
+
+fn tool_result_size(content: &ToolContent, structured_content: &Option<JsonObject>) -> usize {
+    let text = match content {
+        ToolContent::Text(text) => text.len(),
+        ToolContent::Blocks(blocks) => blocks
+            .iter()
+            .map(|block| match block {
+                ContentBlock::Text { text } => text.len(),
+                ContentBlock::Image { .. } => 0,
+            })
+            .sum(),
+    };
+    text + structured_size(structured_content)
+}
+
+fn pruned_part(
+    tool_use_id: &str,
+    content: &ToolContent,
+    structured_content: &Option<JsonObject>,
+    is_error: Option<bool>,
+    event_id: &str,
+) -> Option<MessagePart> {
+    let hint = format!("Use recall with open=\"{event_id}\" to read the complete tool result.");
+    let content = match content {
+        ToolContent::Text(text) => {
+            let head_and_tail = truncate_middle(text, TOOL_RESULT_KEEP);
+            ToolContent::Text(format!("{head_and_tail}\n{hint}"))
+        }
+        ToolContent::Blocks(blocks) => {
+            let mut combined = String::new();
+            for block in blocks {
+                if let ContentBlock::Text { text } = block {
+                    if !combined.is_empty() {
+                        combined.push_str("\n\n");
+                    }
+                    combined.push_str(text);
+                }
+            }
+            let text = if combined.is_empty() {
+                hint
+            } else {
+                format!("{}\n{hint}", truncate_middle(&combined, TOOL_RESULT_KEEP))
+            };
+            let mut pruned = Vec::with_capacity(blocks.len());
+            let mut text_placed = false;
+            for block in blocks {
+                match block {
+                    ContentBlock::Text { .. } => {
+                        if !text_placed {
+                            pruned.push(ContentBlock::Text { text: text.clone() });
+                            text_placed = true;
+                        }
+                    }
+                    other => pruned.push(other.clone()),
+                }
+            }
+            if !text_placed {
+                pruned.push(ContentBlock::Text { text });
+            }
+            ToolContent::Blocks(pruned)
+        }
+    };
+    let structured_content = (structured_size(structured_content) <= TOOL_RESULT_KEEP)
+        .then(|| structured_content.clone())
+        .flatten();
+    Some(MessagePart::ToolResult {
+        tool_use_id: tool_use_id.to_owned(),
+        content,
+        structured_content,
+        is_error,
+    })
+}
+
+fn apply_pruned_calls(
+    view: &View,
+    pruned_calls: &HashSet<String>,
+    call_event_ids: &HashMap<String, String>,
+) -> Option<Arc<ModelRequest>> {
+    let appended = view.request.messages.len().saturating_sub(view.prefix_len);
+    let first = view
+        .prepared
+        .messages
+        .len()
+        .checked_sub(appended + view.history.len())?;
+    let mut request: Option<ModelRequest> = None;
+    for (index, entry) in view.history.iter().enumerate() {
+        if entry.tool_context || entry.message.role != Role::ToolResult {
+            continue;
+        }
+        let MessageContent::Parts(parts) = &entry.message.content else {
+            continue;
+        };
+        let [
+            MessagePart::ToolResult {
+                tool_use_id,
+                content,
+                structured_content,
+                is_error,
+            },
+        ] = parts.as_slice()
+        else {
+            continue;
+        };
+        if !pruned_calls.contains(tool_use_id) {
+            continue;
+        }
+        let Some(event_id) = call_event_ids.get(tool_use_id) else {
+            continue;
+        };
+        let Some(part) = pruned_part(
+            tool_use_id,
+            content,
+            structured_content,
+            *is_error,
+            event_id,
+        ) else {
+            continue;
+        };
+        let message_index = first + index;
+        let request = request.get_or_insert_with(|| view.prepared.as_ref().clone());
+        if message_index < request.messages.len() {
+            request.messages[message_index] = Arc::new(Message {
+                role: Role::ToolResult,
+                content: MessageContent::Parts(vec![part]),
+            });
+        }
+    }
+    request.map(Arc::new)
 }
 
 pub(crate) fn check_cancel(cancel: &CancellationToken) -> Result<(), HostError> {

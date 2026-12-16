@@ -104,6 +104,23 @@ fn stable_prompt_cache_key(session_id: &str) -> String {
     format!("lacus:{hash}")
 }
 
+fn canonicalize_json(value: Value) -> Value {
+    match value {
+        Value::Object(object) => {
+            let mut entries: Vec<(String, Value)> = object.into_iter().collect();
+            entries.sort_by(|left, right| left.0.cmp(&right.0));
+            Value::Object(
+                entries
+                    .into_iter()
+                    .map(|(key, value)| (key, canonicalize_json(value)))
+                    .collect(),
+            )
+        }
+        Value::Array(items) => Value::Array(items.into_iter().map(canonicalize_json).collect()),
+        other => other,
+    }
+}
+
 pub(crate) fn convert(
     request: &ModelRequest,
     kind: &ProviderKind,
@@ -200,6 +217,7 @@ pub(crate) fn convert(
                             &reason.to_string(),
                         )
                     })?;
+                    let schema = canonicalize_json(schema);
                     Ok(Tool::Function(
                         FunctionTool::new(name, schema).with_description(&tool.description),
                     ))

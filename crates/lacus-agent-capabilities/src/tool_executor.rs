@@ -380,7 +380,7 @@ fn is_concurrent_read(binding: &ToolBinding, request_id: &str, call: &ToolCall) 
         if let Some(risk) = risk {
             return matches!(
                 risk,
-                "read_filesystem" | "read_network" | "read_state" | "read_only"
+                "read_filesystem" | "read_workspace" | "read_network" | "read_state" | "read_only"
             );
         }
     }
