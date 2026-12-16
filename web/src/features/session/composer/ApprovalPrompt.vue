@@ -1,5 +1,13 @@
+<script lang="ts">
+/** When the operator last finished an approval in this page, and whether it was one of a waiting batch. */
+let lastApprovedAt = Number.NEGATIVE_INFINITY
+let lastApprovalHadQueue = false
+const CONTINUOUS_APPROVAL_MS = 2_000
+const CONTINUOUS_KEY_GRACE_MS = 80
+</script>
+
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, useId, watch } from "vue"
+import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref, useId, watch } from "vue"
 import { useI18n } from "vue-i18n"
 import { Users } from "lucide-vue-next"
 import type { ApprovalDecision, ApprovalRequest, MemberApprovalDescriptor } from "../../../rpc/protocol"
@@ -7,7 +15,7 @@ import { RpcError } from "../../../rpc/client"
 import { getActivePinia } from "pinia"
 import { useChatStore } from "../../../stores/chat"
 import type { TerminalSummary } from "../../../rpc/terminal"
-import { alwaysRules, fileGrant, namesRules } from "../../../approvals"
+import { alwaysRules, dirGrant, dirGrantLabel, fileGrant, namesRules } from "../../../approvals"
 import { approvalKeyDecision } from "../../panes/lines/line-state"
 import { memberTask } from "../../panes/members/member-state"
 import { diffLines, resolveToolDisplay } from "../transcript/tool-display"
@@ -15,9 +23,11 @@ import { useComposerDrafts } from "./composer-drafts"
 import { takeFocus } from "./prompt-focus"
 import { approvalReason } from "../backend-text"
 
+const DiffLines = defineAsyncComponent(() => import("../../../components/DiffLines.vue"))
+
 /**
- * The tool approval prompt: it takes the composer's place, names the action,
- * shows the call's input, and answers Deny or Allow (Enter/y, Escape/n); keys
+ * The tool approval prompt: it sits above the composer, names the action,
+ * shows the call's input, and answers Deny or Allow (1/Enter/y, Escape/n); keys
  * pressed while it comes up, or in a run of typing, answer nothing. A
  * simple command also offers "Always allow" and a file tool offers "Allow for
  * this session"; each saves its rule or grant before it allows. "Reject and
@@ -50,6 +60,11 @@ const feedbackField = ref<HTMLInputElement>()
 
 const isMember = computed(() => props.request.call.name === "member_approval_allow")
 const sessionGrant = computed(() => !isMember.value && fileGrant(props.request) !== undefined)
+const directoryGrant = computed(() => !isMember.value ? dirGrant(props.request) : undefined)
+const directoryLabel = computed(() => directoryGrant.value === undefined ? "" : dirGrantLabel(directoryGrant.value))
+/** Whether this card was shown as one of several waiting approvals; a three-card batch still counts after the first. */
+const queuedAtOpen = ref((props.waiting ?? 1) > 1)
+watch(() => props.waiting, (waiting) => { if ((waiting ?? 1) > 1) queuedAtOpen.value = true })
 const savedRules = computed(() => (isMember.value || props.rulesAvailable !== true ? undefined : alwaysRules(props.request)))
 const alwaysAllowed = computed(() => savedRules.value !== undefined)
 /** The rules the "always" option saves, named when they are not the command as written. */
@@ -122,7 +137,12 @@ const extra = computed(() => Object.entries(input.value)
   .filter(([key]) => name.value !== "terminal_run" || !["action", "waitMs"].includes(key))
   .map(([key, value]) => ({ key, value: typeof value === "string" ? value : JSON.stringify(value) })))
 
-type Choice = ApprovalDecision | "always" | "session"
+type Choice = ApprovalDecision | "always" | "session" | "dir"
+
+function markApproved(): void {
+  lastApprovedAt = performance.now()
+  lastApprovalHadQueue = queuedAtOpen.value
+}
 
 async function respond(choice: Choice): Promise<void> {
   if (pending.value || (choice === "allow" && isMember.value && (loading.value || member.value === undefined))) return
@@ -132,7 +152,9 @@ async function respond(choice: Choice): Promise<void> {
     if (choice === "allow" && isMember.value && !await loadMember()) { pending.value = false; return }
     if (choice === "always") await chat.allowAlways(props.sessionId, props.request)
     else if (choice === "session") await chat.allowForSession(props.sessionId, props.request)
+    else if (choice === "dir") await chat.allowForSession(props.sessionId, props.request, "dir")
     else await chat.respond(props.sessionId, props.request, choice)
+    markApproved()
     drafts.forget(draftKey.value)
   } catch (cause) {
     error.value = cause instanceof Error && cause.message ? cause.message : t("prompt.permissionSubmitFailed")
@@ -154,6 +176,7 @@ async function denyWithFeedback(): Promise<void> {
   try {
     await chat.submit(props.sessionId, props.request.branchId, words, undefined, "steer")
     await chat.respond(props.sessionId, props.request, "deny")
+    markApproved()
     drafts.forget(draftKey.value)
   } catch (cause) {
     error.value = cause instanceof Error && cause.message ? cause.message : t("prompt.permissionSubmitFailed")
@@ -170,6 +193,11 @@ let keysFrom = 0
 let lastKeyAt = Number.NEGATIVE_INFINITY
 
 function onKeydown(event: KeyboardEvent): void {
+  const target = event.target as { tagName?: unknown; isContentEditable?: unknown } | null | undefined
+  if (target !== null && typeof target === "object") {
+    const tag = target.tagName
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target.isContentEditable === true) return
+  }
   const now = performance.now()
   const typing = now - lastKeyAt < TYPING_GAP_MS
   if (!MODIFIERS.has(event.key)) lastKeyAt = now
@@ -177,17 +205,27 @@ function onKeydown(event: KeyboardEvent): void {
   const decision = approvalKeyDecision(event, {
     keyboard: props.keyboard,
     pending: pending.value,
-    dialogOpen: document.querySelector("dialog[open]") !== null,
+    dialogOpen: typeof document !== "undefined" && document.querySelector("dialog[open]") !== null,
+    session: sessionGrant.value,
+    dir: directoryGrant.value !== undefined,
+    always: alwaysAllowed.value,
+    feedback: !isMember.value,
   })
   if (decision === undefined) return
   event.preventDefault()
+  if (decision === "feedback") {
+    openFeedback()
+    return
+  }
   void respond(decision)
 }
 
 let listening = false
 function attach(): void {
-  if (listening || props.keyboard === false) return
-  keysFrom = performance.now() + KEY_GRACE_MS
+  if (listening || props.keyboard === false || typeof window === "undefined" || typeof window.addEventListener !== "function") return
+  const now = performance.now()
+  const continuous = lastApprovalHadQueue && now - lastApprovedAt < CONTINUOUS_APPROVAL_MS
+  keysFrom = now + (continuous ? CONTINUOUS_KEY_GRACE_MS : KEY_GRACE_MS)
   lastKeyAt = Number.NEGATIVE_INFINITY
   window.addEventListener("keydown", onKeydown)
   listening = true
@@ -195,7 +233,7 @@ function attach(): void {
 
 function detach(): void {
   if (!listening) return
-  window.removeEventListener("keydown", onKeydown)
+  if (typeof window !== "undefined") window.removeEventListener?.("keydown", onKeydown)
   listening = false
 }
 
@@ -235,9 +273,7 @@ watch(() => props.keyboard, () => props.keyboard === false ? detach() : attach()
     </div>
     <div v-else-if="display.renderer === 'file'" class="approval-panel">
       <div class="approval-panel-header">{{ text("path") ?? action.name }}</div>
-      <div v-if="edit.length" class="approval-panel-body">
-        <div v-for="(line, index) in edit" :key="index" :class="line.sign === '-' ? 'approval-diff-del' : 'approval-diff-add'">{{ line.sign }} {{ line.text }}</div>
-      </div>
+      <DiffLines v-if="edit.length" :lines="edit" numbered />
       <div v-else-if="content !== undefined" class="approval-panel-body">
         <div v-for="(line, index) in content.split('\n')" :key="index" class="approval-code-line"><span class="approval-line-number">{{ index + 1 }}</span>{{ line }}</div>
       </div>
@@ -271,11 +307,12 @@ watch(() => props.keyboard, () => props.keyboard === false ? detach() : attach()
       <button type="submit" class="ui-button" data-size="md" data-variant="secondary" :disabled="pending">{{ t("prompt.rejectWithFeedback") }}</button>
     </form>
     <div v-else class="approval-options" role="group" :aria-label="t('prompt.approvalOptions')">
-      <button type="button" class="ui-button approval-option" data-size="md" data-variant="primary" :aria-label="t('prompt.allowOnce')" :aria-keyshortcuts="keyboard !== false ? 'Enter Y' : undefined" :data-key="keyboard !== false ? 'Enter' : undefined" :disabled="pending || (isMember && (loading || !member))" @click="respond('allow')">{{ t("prompt.allowOnce") }}</button>
-      <button v-if="sessionGrant" type="button" class="ui-button approval-option" data-size="md" data-variant="ghost" :disabled="pending" @click="respond('session')">{{ t("prompt.allowSession") }}</button>
-      <button v-if="alwaysAllowed" type="button" class="ui-button approval-option" data-size="md" data-variant="ghost" :disabled="pending" @click="respond('always')">{{ alwaysLabel }}</button>
-      <button type="button" class="ui-button approval-option" data-size="md" data-variant="ghost" :aria-label="t('prompt.reject')" :aria-keyshortcuts="keyboard !== false ? 'Escape N' : undefined" :data-key="keyboard !== false ? 'Esc' : undefined" :disabled="pending" @click="respond('deny')">{{ t("prompt.reject") }}</button>
-      <button v-if="!isMember" type="button" class="ui-button approval-option" data-size="md" data-variant="ghost" :disabled="pending" @click="openFeedback">{{ t("prompt.rejectAndSay") }}</button>
+      <button type="button" class="ui-button approval-option" data-size="md" data-variant="primary" :aria-label="t('prompt.allowOnce')" :aria-keyshortcuts="keyboard !== false ? '1 Enter Y' : undefined" :data-key="keyboard !== false ? '1 / Enter' : undefined" :disabled="pending || (isMember && (loading || !member))" @click="respond('allow')">{{ t("prompt.allowOnce") }}</button>
+      <button v-if="sessionGrant" type="button" class="ui-button approval-option" data-size="md" data-variant="ghost" :aria-keyshortcuts="keyboard !== false ? 'S' : undefined" :data-key="keyboard !== false ? 'S' : undefined" :disabled="pending" @click="respond('session')">{{ t("prompt.allowSession") }}</button>
+      <button v-if="directoryGrant" type="button" class="ui-button approval-option" data-size="md" data-variant="ghost" :aria-keyshortcuts="keyboard !== false ? 'D' : undefined" :data-key="keyboard !== false ? 'D' : undefined" :disabled="pending" @click="respond('dir')">{{ t("prompt.allowSessionDir", { dir: directoryLabel }) }}</button>
+      <button v-if="alwaysAllowed" type="button" class="ui-button approval-option" data-size="md" data-variant="ghost" :aria-keyshortcuts="keyboard !== false ? 'A' : undefined" :data-key="keyboard !== false ? 'A' : undefined" :disabled="pending" @click="respond('always')">{{ alwaysLabel }}</button>
+      <button type="button" class="ui-button approval-option" data-size="md" data-variant="ghost" :aria-label="t('prompt.reject')" :aria-keyshortcuts="keyboard !== false ? 'Escape N' : undefined" :data-key="keyboard !== false ? 'Esc / N' : undefined" :disabled="pending" @click="respond('deny')">{{ t("prompt.reject") }}</button>
+      <button v-if="!isMember" type="button" class="ui-button approval-option" data-size="md" data-variant="ghost" :aria-keyshortcuts="keyboard !== false ? 'F' : undefined" :data-key="keyboard !== false ? 'F' : undefined" :disabled="pending" @click="openFeedback">{{ t("prompt.rejectAndSay") }}</button>
       <button v-if="isMember && member" type="button" class="ui-button approval-option" data-size="md" data-variant="ghost" @click="emit('openMember', member.delegationId)">{{ t("prompt.viewMember") }}</button>
       <button v-if="isMember && error && retryable" type="button" class="ui-button approval-option" data-size="md" data-variant="ghost" :disabled="loading" @click="loadMember()">{{ t("prompt.retry") }}</button>
     </div>

@@ -1,11 +1,39 @@
 <script lang="ts">
-import type { Component } from "vue"
+import { ref, type Component } from "vue"
 import type { NodeRendererProps, ParseOptions } from "markstream-vue"
 
 // Module scope, not per instance: a per-row cache made every row render its plain
 // text first and swap in the renderer a tick later, so each session switch kept
 // re-measuring the timeline and held the restore cover open.
 let renderer: Component | undefined
+
+/** The document theme, shared by every markdown instance, and one observer for all of them. */
+const isDark = ref(false)
+let themeObserver: MutationObserver | undefined
+let themeUsers = 0
+
+function readTheme(): void {
+  if (typeof document === "undefined" || document.documentElement == null) return
+  const root = document.documentElement
+  isDark.value = root.dataset?.theme === "dark"
+    || (typeof root.classList?.contains === "function" && root.classList.contains("dark"))
+}
+
+function watchTheme(): void {
+  themeUsers += 1
+  if (themeUsers > 1) return
+  readTheme()
+  if (typeof document === "undefined" || typeof MutationObserver === "undefined" || document.documentElement == null) return
+  themeObserver = new MutationObserver(readTheme)
+  themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ["class", "data-theme"] })
+}
+
+function unwatchTheme(): void {
+  themeUsers = Math.max(0, themeUsers - 1)
+  if (themeUsers > 0) return
+  themeObserver?.disconnect()
+  themeObserver = undefined
+}
 
 /**
  * Text reads as written, as GitHub shows it: the parser's typographer would turn a
@@ -37,7 +65,7 @@ import { copyText } from "../clipboard"
 import { canChooseWorkspace, openWorkspacePath } from "../desktop"
 import { type AlertKind, githubAlerts } from "./markdown-alerts"
 import { MARKDOWN_COMPONENTS, loadMarkdownRenderer } from "./markdown-renderer"
-import { computed, inject, onBeforeUnmount, onMounted, ref, shallowRef } from "vue"
+import { computed, inject, onBeforeUnmount, onMounted, shallowRef } from "vue"
 import { useI18n } from "vue-i18n"
 import { useFilesStore } from "../stores/files"
 import { usePanesStore } from "../stores/panes"
@@ -64,8 +92,6 @@ const link = inject(LINK_CONTEXT, undefined)
 /** markstream sizes code from a number, not CSS: 13px on 20px lines, the 14px type scale's code size. */
 const codeBlockOptions = { fontSize: 13, lineHeight: 20 }
 const MarkdownRender = shallowRef(renderer)
-const isDark = ref(false)
-let observer: MutationObserver | undefined
 const mask = useSecretMask()
 const masked = computed(() => mask.value(props.content, HIDDEN))
 const hiding = computed(() => masked.value !== props.content)
@@ -82,20 +108,13 @@ const parseOptions = computed<ParseOptions>(() => {
   }
 })
 
-function readTheme(): void {
-  isDark.value = document.documentElement.dataset.theme === "dark"
-    || document.documentElement.classList.contains("dark")
-}
-
 onMounted(async () => {
-  readTheme()
-  observer = new MutationObserver(readTheme)
-  observer.observe(document.documentElement, { attributes: true, attributeFilter: ["class", "data-theme"] })
+  watchTheme()
   renderer ??= await loadMarkdownRenderer()
   MarkdownRender.value = renderer
 })
 
-onBeforeUnmount(() => observer?.disconnect())
+onBeforeUnmount(unwatchTheme)
 
 /** An HTML or SVG code block previews in the detail panel, where the Session has one. */
 const codeBlockProps = computed(() => link?.value?.filePane === true ? { isShowPreview: true, onPreviewCode: previewCode } : { isShowPreview: false })

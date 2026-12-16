@@ -33,6 +33,9 @@ export type WorkItem =
     input: Record<string, unknown>
     result?: ToolResult
     review?: ReviewMark
+    /** When the call opened, and how long it took once its result came. */
+    startedAt?: number
+    durationMs?: number
   }
 
 /** A chapter a `mark_chapter` call marked, drawn as a divider; `sequence` is the call's `step/tool-use`. */
@@ -100,6 +103,8 @@ export function groupRows(rows: readonly TimelineRow[], view: TranscriptView = "
         input: row.input,
         ...(row.result === undefined ? {} : { result: row.result }),
         ...(row.review === undefined ? {} : { review: row.review }),
+        ...(row.startedAt === undefined ? {} : { startedAt: row.startedAt }),
+        ...(row.durationMs === undefined ? {} : { durationMs: row.durationMs }),
       })
     } else {
       flush()
@@ -212,7 +217,10 @@ const TERMINAL_LABELS: readonly string[] = ["tool.terminalRead", "tool.terminalL
 
 function toolPrimary(category: ToolCategory, input: Record<string, unknown>, result?: ToolResult): string | undefined {
   const paths = readPaths(input)
-  if (category === "read" && paths.length > 0) return clip(paths.map(fileName).join(", "))
+  if (category === "read" && paths.length > 0) {
+    const range = readRange(input)
+    return clip(paths.map((path) => `${compactPath(path)}${range}`).join(", "))
+  }
   if (category === "question") {
     const first = Array.isArray(input.questions) ? input.questions[0] as Record<string, unknown> | undefined : undefined
     return typeof first?.question === "string" && first.question.trim() !== "" ? clip(first.question.trim()) : undefined
@@ -246,7 +254,8 @@ function toolPrimary(category: ToolCategory, input: Record<string, unknown>, res
             : ["path"]
   const value = keys.map((key) => input[key]).find((candidate): candidate is string => typeof candidate === "string" && candidate.trim() !== "")
   if (value === undefined) return undefined
-  const shown = category === "read" || category === "edit" ? fileName(value)
+  const shown = category === "read" ? `${compactPath(value)}${readRange(input)}`
+    : category === "edit" ? compactPath(value)
     : category === "delegate" ? value.split("\n")[0]!.trim()
       : value
   return clip(shown)
@@ -259,6 +268,22 @@ export function readPaths(input: Record<string, unknown>): string[] {
 
 function fileName(path: string): string {
   return path.replaceAll("\\", "/").split("/").at(-1) ?? path
+}
+
+/** A file's compact display path: its last two path parts when it lies in a directory. */
+export function compactPath(path: string): string {
+  const parts = path.replaceAll("\\", "/").split("/").filter((part) => part !== "" && part !== ".")
+  if (parts.length <= 1) return parts[0] ?? path
+  return `${parts[parts.length - 2]}/${parts[parts.length - 1]}`
+}
+
+/** A read call's line range suffix, when it asked for an offset or limit. */
+function readRange(input: Record<string, unknown>): string {
+  const offset = typeof input.offset === "number" && Number.isFinite(input.offset) && input.offset >= 1 ? Math.floor(input.offset) : undefined
+  const limit = typeof input.limit === "number" && Number.isFinite(input.limit) && input.limit >= 1 ? Math.floor(input.limit) : undefined
+  if (offset === undefined && limit === undefined) return ""
+  const start = offset ?? 1
+  return limit === undefined ? `:${start}` : `:${start}-${start + limit - 1}`
 }
 
 function clip(text: string): string {

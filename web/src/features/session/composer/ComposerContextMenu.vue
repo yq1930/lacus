@@ -62,6 +62,7 @@ const COLORS: Record<ContextPartKind, string> = {
 const size = computed(() => props.usage.contextWindow)
 const used = computed(() => props.usage.estimatedInputTokens)
 const ratio = computed(() => Math.min(1, Math.max(0, used.value / size.value)))
+const percentText = computed(() => `${Math.round(ratio.value * 100)}%`)
 const reserve = computed(() => Math.max(0, size.value - props.usage.thresholdTokens))
 const free = computed(() => Math.max(0, props.usage.thresholdTokens - used.value))
 const parts = computed(() => [...props.usage.parts].sort((left, right) => right.tokens - left.tokens))
@@ -174,6 +175,7 @@ function dismiss(event: KeyboardEvent): void {
   <details ref="details" class="composer-popover context-menu" @toggle="onToggle" @keydown.esc="dismiss">
     <summary class="ui-icon-button context-dial" data-variant="ghost" data-size="sm" :data-near="near ? '' : undefined" aria-haspopup="dialog" :aria-label="label" v-tooltip="label">
       <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="7" class="context-track" /><circle v-if="ratio > 0" cx="8" cy="8" r="2.75" class="context-fill" :stroke-dasharray="`${ratio * 17.28} 17.28`" transform="rotate(-90 8 8)" /></svg>
+      <span class="context-dial-percent" aria-hidden="true">{{ percentText }}</span>
     </summary>
     <div ref="content" class="composer-popover-content is-end ui-popover context-popover" :style="contentStyle" data-width="lg" role="dialog" :aria-label="t('context.title')">
       <header class="context-heading">
@@ -213,11 +215,13 @@ function dismiss(event: KeyboardEvent): void {
 </template>
 
 <style scoped>
-.context-dial { color: var(--muted-foreground); }
+.context-dial { width: auto; gap: 4px; padding: 0 var(--space-1); color: var(--muted-foreground); }
 .context-dial svg { width: 16px; height: 16px; fill: none; }
 .context-dial .context-track { stroke: var(--border-strong); stroke-width: 1; }
 .context-dial .context-fill { stroke: currentColor; stroke-width: 5.5; }
 .context-dial[data-near] .context-fill { stroke: var(--danger); }
+.context-dial-percent { font-family: var(--font-mono); font-size: var(--text-xs); font-variant-numeric: tabular-nums; }
+.context-dial[data-near] .context-dial-percent { color: var(--danger); }
 .context-popover { display: grid; max-height: min(520px, 70dvh); overflow-y: auto; padding: var(--space-3) var(--space-4) var(--space-4); }
 .context-heading { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); margin-bottom: var(--space-2); }
 .context-heading h3 { margin: 0; font-size: var(--text-md); font-weight: var(--weight-medium); }

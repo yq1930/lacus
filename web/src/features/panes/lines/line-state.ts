@@ -82,10 +82,23 @@ export function approvalKeyboardBranch(
   return undefined
 }
 
+export type ApprovalKeyAction = ApprovalDecision | "session" | "dir" | "always" | "feedback"
+
+export type ApprovalKeyOptions = {
+  keyboard?: boolean
+  pending?: boolean
+  dialogOpen?: boolean
+  /** The extra choices the card shows; each answers its key only while visible. */
+  session?: boolean
+  dir?: boolean
+  always?: boolean
+  feedback?: boolean
+}
+
 export function approvalKeyDecision(
   event: ApprovalKeyEvent,
-  options: { keyboard?: boolean; pending?: boolean; dialogOpen?: boolean } = {},
-): ApprovalDecision | undefined {
+  options: ApprovalKeyOptions = {},
+): ApprovalKeyAction | undefined {
   if (options.keyboard === false || options.pending || event.defaultPrevented || options.dialogOpen) return undefined
   if (event.altKey || event.ctrlKey || event.metaKey || event.isComposing || event.keyCode === 229 || event.repeat) return undefined
   const target = event.target as { tagName?: unknown; isContentEditable?: unknown } | null | undefined
@@ -94,7 +107,11 @@ export function approvalKeyDecision(
     if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target.isContentEditable === true) return undefined
     if (event.key === "Enter" && (tag === "BUTTON" || tag === "A" || tag === "SUMMARY")) return undefined
   }
-  if (event.key === "Enter" || event.key === "y" || event.key === "Y") return "allow"
+  if (event.key === "1" || event.key === "Enter" || event.key === "y" || event.key === "Y") return "allow"
   if (event.key === "Escape" || event.key === "n" || event.key === "N") return "deny"
+  if (options.session === true && (event.key === "s" || event.key === "S")) return "session"
+  if (options.dir === true && (event.key === "d" || event.key === "D")) return "dir"
+  if (options.always === true && (event.key === "a" || event.key === "A")) return "always"
+  if (options.feedback === true && (event.key === "f" || event.key === "F")) return "feedback"
   return undefined
 }

@@ -171,6 +171,7 @@
 .timeline-work-stat[data-tone="success"] { color: var(--success); }
 .timeline-work-stat[data-tone="danger"] { color: var(--danger); }
 .timeline-work-failed { flex: none; color: var(--danger); font-size: var(--text-sm); }
+.timeline-work-concurrent { flex: none; color: var(--primary-ink); font-size: var(--text-xs); font-variant-numeric: tabular-nums; white-space: nowrap; }
 /* An open group's steps hang on one line that joins their icons: it leaves each icon 3px
    clear and runs past an open step's details to the next one. */
 .timeline-work-group-content { display: flex; flex-direction: column; gap: 2px; padding-top: 2px; }

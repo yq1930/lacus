@@ -14,9 +14,19 @@ export type ToolPanel = { sections: PanelSection[]; diff: DiffLine[]; written: s
 
 // Panels scroll at 240px; the cap only keeps a huge result from flooding the DOM.
 export const MAX_PANEL_CHARS = 20_000
+const HEAD_PANEL_CHARS = 4_000
+const TAIL_PANEL_CHARS = MAX_PANEL_CHARS - HEAD_PANEL_CHARS
 
 function clip(text: string): string {
   return text.length <= MAX_PANEL_CHARS ? text : `${text.slice(0, MAX_PANEL_CHARS)}…`
+}
+
+/** A long command output keeps its beginning and its end, so a failing build's summary stays visible. */
+export function clipHeadTail(text: string, t?: Translate): string {
+  if (text.length <= MAX_PANEL_CHARS) return text
+  const omitted = text.length - HEAD_PANEL_CHARS - TAIL_PANEL_CHARS
+  const marker = t === undefined ? `… ${omitted} …` : t("work.outputOmitted", { count: omitted })
+  return `${text.slice(0, HEAD_PANEL_CHARS)}\n${marker}\n${text.slice(-TAIL_PANEL_CHARS)}`
 }
 
 /** A string input of the call, when it is set. */
@@ -33,7 +43,8 @@ export function toolPanel(item: ToolItem, t: Translate): ToolPanel {
   const display = resolveToolDisplay(item.name, item.input)
   const isError = item.status === "error"
   const raw = (item.result?.text ?? "").replace(/\s+$/u, "")
-  const output = clip(isError ? localizeBackendText(t, raw) : raw)
+  const outputText = isError ? localizeBackendText(t, raw) : raw
+  const output = display.renderer === "command" ? clipHeadTail(outputText, t) : clip(outputText)
   const name = item.name.trim().toLowerCase()
   // An edit's diff, or a write's when it replaced a file and reported one.
   const diff = name === "edit" || (name === "write" && item.result?.diff !== undefined) ? diffLines(item.input, item.result?.diff) : []
@@ -61,10 +72,10 @@ export function toolPanel(item: ToolItem, t: Translate): ToolPanel {
         return [...(qa.length === 0 ? [] : [{ id: "answers", label: t("work.answers"), copy, body: "qa" as const }]), ...(isError ? outputSection : [])]
       }
       case "file": {
-        // A read opens nothing inline but its error.
         const path = inputString(item, "path") ?? item.name
         if (diff.length > 0) return [{ id: "file", label: path, copy: diff.map((line) => `${line.sign}${line.text}`).join("\n"), body: "diff" }, ...(isError ? outputSection : [])]
         if (written !== "") return [{ id: "file", label: path, copy: written, body: "lines" }, ...(isError ? outputSection : [])]
+        if (display.labelKey === "tool.read" && output !== "") return [{ id: "output", label: path, copy: output, body: "pre" }]
         return isError ? outputSection : []
       }
       default: {

@@ -91,9 +91,66 @@ export function resolveToolDisplay(toolName: string, input: Record<string, unkno
  * One line of a display diff: removed, added or unchanged context. `line` is its number in
  * the file — the old file for a removed line, the new one otherwise — when the diff says.
  */
-export type DiffLine = { sign: "-" | "+" | " "; text: string; line?: number }
+export type DiffLine = { sign: "-" | "+" | " "; text: string; line?: number; omitted?: number }
 
-/** Display lines of an edit or a write: the tool's unified diff when it reported one, else old then new text. */
+const DIFF_LCS_MAX_CELLS = 40_000
+const DIFF_CONTEXT_LINES = 3
+
+/** An exact line-level LCS diff with three lines of context around each change and folded runs between. */
+function lcsDiff(oldLines: readonly string[], newLines: readonly string[]): DiffLine[] {
+  const oldCount = oldLines.length
+  const newCount = newLines.length
+  const stride = newCount + 1
+  const lengths = new Uint32Array((oldCount + 1) * stride)
+  for (let i = oldCount - 1; i >= 0; i--) {
+    for (let j = newCount - 1; j >= 0; j--) {
+      lengths[i * stride + j] = oldLines[i] === newLines[j]
+        ? lengths[(i + 1) * stride + j + 1]! + 1
+        : Math.max(lengths[(i + 1) * stride + j]!, lengths[i * stride + j + 1]!)
+    }
+  }
+  const ops: DiffLine[] = []
+  let i = 0
+  let j = 0
+  let oldLine = 1
+  let newLine = 1
+  while (i < oldCount && j < newCount) {
+    if (oldLines[i] === newLines[j]) {
+      ops.push({ sign: " ", text: oldLines[i]!, line: newLine })
+      i++; j++; oldLine++; newLine++
+    } else if (lengths[(i + 1) * stride + j]! >= lengths[i * stride + j + 1]!) {
+      ops.push({ sign: "-", text: oldLines[i]!, line: oldLine })
+      i++; oldLine++
+    } else {
+      ops.push({ sign: "+", text: newLines[j]!, line: newLine })
+      j++; newLine++
+    }
+  }
+  while (i < oldCount) { ops.push({ sign: "-", text: oldLines[i]!, line: oldLine }); i++; oldLine++ }
+  while (j < newCount) { ops.push({ sign: "+", text: newLines[j]!, line: newLine }); j++; newLine++ }
+  const keep = new Array<boolean>(ops.length).fill(false)
+  for (let index = 0; index < ops.length; index++) {
+    if (ops[index]!.sign === " ") continue
+    const from = Math.max(0, index - DIFF_CONTEXT_LINES)
+    const to = Math.min(ops.length - 1, index + DIFF_CONTEXT_LINES)
+    for (let around = from; around <= to; around++) keep[around] = true
+  }
+  const lines: DiffLine[] = []
+  for (let index = 0; index < ops.length;) {
+    if (keep[index] === true) {
+      lines.push(ops[index]!)
+      index++
+      continue
+    }
+    let end = index
+    while (end < ops.length && keep[end] !== true) end++
+    lines.push({ sign: " ", text: "…", omitted: end - index })
+    index = end
+  }
+  return lines
+}
+
+/** Display lines of an edit or a write: the tool's unified diff when it reported one, else a line-level LCS diff. */
 export function diffLines(input: Record<string, unknown>, diff: string | undefined): DiffLine[] {
   if (diff !== undefined) {
     const lines: DiffLine[] = []
@@ -118,8 +175,11 @@ export function diffLines(input: Record<string, unknown>, diff: string | undefin
   const oldText = typeof input.oldText === "string" ? input.oldText : undefined
   const newText = typeof input.newText === "string" ? input.newText : undefined
   if (oldText === undefined || newText === undefined) return []
+  const oldLines = oldText.split("\n")
+  const newLines = newText.split("\n")
+  if (oldLines.length * newLines.length <= DIFF_LCS_MAX_CELLS) return lcsDiff(oldLines, newLines)
   return [
-    ...oldText.split("\n").map((text) => ({ sign: "-" as const, text })),
-    ...newText.split("\n").map((text) => ({ sign: "+" as const, text })),
+    ...oldLines.map((text) => ({ sign: "-" as const, text })),
+    ...newLines.map((text) => ({ sign: "+" as const, text })),
   ]
 }

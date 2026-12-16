@@ -47,11 +47,37 @@ export function namesRules(request: ApprovalRequest, rules: CommandRule[]): bool
   return rules.length !== 1 || rules[0]!.command !== written
 }
 
+export type FileGrantRule = { path: string; kind: "file"; mode: "read" | "write" }
+export type DirGrantRule = { path: string; kind: "dir"; mode: "read" | "write" }
+
 /** The session grant a file tool's approval may add: its path, read or write. */
-export function fileGrant(request: ApprovalRequest): { path: string; kind: "file"; mode: "read" | "write" } | undefined {
+export function fileGrant(request: ApprovalRequest): FileGrantRule | undefined {
   const tool = request.call.name
   if (tool !== "read" && tool !== "write" && tool !== "edit") return undefined
   const path = request.call.input.path
   if (typeof path !== "string") return undefined
   return { path, kind: "file", mode: tool === "read" ? "read" : "write" }
+}
+
+/**
+ * The directory grant a file tool's approval may add: the file's parent directory, when the
+ * path names one (a bare file name or a path directly under a root has none). `/` and `\` both
+ * separate components.
+ */
+export function dirGrant(request: ApprovalRequest): DirGrantRule | undefined {
+  const grant = fileGrant(request)
+  if (grant === undefined) return undefined
+  const filePath = grant.path.replace(/[\\/]+$/u, "")
+  const index = Math.max(filePath.lastIndexOf("/"), filePath.lastIndexOf("\\"))
+  if (index <= 0) return undefined
+  const parent = filePath.slice(0, index)
+  if (parent === "" || parent === "/" || parent === "." || /^[A-Za-z]:[\\/]?$/.test(parent)) return undefined
+  return { path: parent, kind: "dir", mode: grant.mode }
+}
+
+/** A compact display name for a directory grant: its last one or two directory names and a trailing slash. */
+export function dirGrantLabel(grant: { path: string }): string {
+  const parts = grant.path.replaceAll("\\", "/").split("/").filter((part) => part !== "" && !/^[A-Za-z]:$/.test(part))
+  const tail = parts.slice(-2).join("/")
+  return tail === "" ? `${grant.path.replaceAll("\\", "/")}/` : `${tail}/`
 }

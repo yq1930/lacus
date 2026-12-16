@@ -371,14 +371,23 @@ const currentContent = computed(() => {
 })
 const jumpTarget = ref<number>()
 let jumpTimer: ReturnType<typeof setTimeout> | undefined
+let jumpFrame: number | undefined
 
 /** Scrolls the message at `index` into the middle of the view and marks it for a moment. */
-function jumpTo(index: number, behavior: "smooth" | "auto" = "smooth"): void {
+function jumpTo(index: number, behavior: "smooth" | "auto" = "auto"): void {
   following.value = false
   virtualizer.value.scrollToIndex(index, { align: "center", behavior })
   jumpTarget.value = index
   clearTimeout(jumpTimer)
   jumpTimer = setTimeout(() => { jumpTarget.value = undefined }, 1600)
+  if (jumpFrame !== undefined && typeof cancelAnimationFrame === "function") cancelAnimationFrame(jumpFrame)
+  jumpFrame = undefined
+  if (typeof requestAnimationFrame === "function") {
+    jumpFrame = requestAnimationFrame(() => {
+      jumpFrame = undefined
+      if (jumpTarget.value === index) virtualizer.value.scrollToIndex(index, { align: "center", behavior: "auto" })
+    })
+  }
 }
 
 /** Scrolls to the message, or the chapter, whose event is at `sequence`; false when it is not loaded. */
@@ -717,6 +726,8 @@ onMounted(() => {
   void toEnd().then(loadOlderNearTop)
 })
 onBeforeUnmount(() => {
+  clearTimeout(jumpTimer)
+  if (jumpFrame !== undefined && typeof cancelAnimationFrame === "function") cancelAnimationFrame(jumpFrame)
   const element = viewport.value
   if (place === undefined || element === undefined) return
   const offset = element.scrollTop - (list.value?.offsetTop ?? 0)

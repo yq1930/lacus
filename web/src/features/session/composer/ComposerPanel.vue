@@ -1,17 +1,19 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, ref, useId, watch } from "vue"
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, useId, watch } from "vue"
 import { useRoute, useRouter } from "vue-router"
 import { useI18n } from "vue-i18n"
-import { ArrowUp, FileSearch, FileText, Gauge, Paperclip, Plus, Square, SquareTerminal, X } from "lucide-vue-next"
-import type { ContextUsage, DraftAttachments, FileCandidate, ModelId, PermissionPreset, PermissionPolicy } from "../../../rpc/protocol"
+import { ArrowUp, CornerDownRight, FileSearch, FileText, Gauge, Paperclip, Plus, Square, SquareTerminal, X } from "lucide-vue-next"
+import type { ContextUsage, DraftAttachments, FileCandidate, ModelId, PermissionPreset, PermissionPolicy, UsageReport } from "../../../rpc/protocol"
 import type { ShellMode } from "../../../rpc/shell"
 import { linkMentions } from "../../../mentions"
 import { parseTokenTarget } from "../../../budget"
-import { formatTokens } from "./usage-format"
+import { cacheHitRatio, formatShare, formatTokens } from "./usage-format"
 import { useModelsStore } from "../../../stores/models"
 import { useConnectionStore } from "../../../stores/connection"
 import { useSessionsStore } from "../../../stores/sessions"
 import { useUiStore } from "../../../stores/ui"
+import SessionUsageReport from "../../sidebar/SessionUsageReport.vue"
+import { clampPopoverX } from "../../../components/popover-clamp"
 import ComposerContextMenu, { type ContextActions } from "./ComposerContextMenu.vue"
 import ComposerModeMenu, { CYCLE_MODES, type WorkMode } from "./ComposerModeMenu.vue"
 import ComposerModelMenu from "./ComposerModelMenu.vue"
@@ -77,6 +79,12 @@ const props = withDefaults(defineProps<{
   modelSelectable: boolean
   /** Sends the text and the draft's attachments; resolves once the server accepted it. */
   send: (text: string, attachments: DraftAttachments) => Promise<void>
+  /** Sends the text as a steer into the running turn instead of queueing it. */
+  steer?: (text: string, attachments: DraftAttachments) => Promise<void>
+  /** The Session whose usage report the status bar pill opens. */
+  sessionId?: string
+  /** The Session's lightweight usage summary for the status bar pill. */
+  usageReport?: UsageReport
   /** False where a draft cannot carry attachments. */
   attachments?: boolean
   /** The Skills a `/` command can reference; the menu lists only built-in commands without it. */
@@ -273,6 +281,50 @@ async function acceptSuggestion(): Promise<void> {
   element?.setSelectionRange(text.value.length, text.value.length)
 }
 const canSend = computed(() => (shellCommand.value === undefined ? text.value.trim() !== "" || !noAttachments.value : shellCommand.value.command.trim() !== "" && props.shell?.busy !== true) && !sending.value && !draft.value.reading && !changingModel.value && !changingEffort.value && !changingMode.value)
+/** A running turn can take a steer when the draft is a normal message and the caller offers `steer`. */
+const steered = computed(() => props.running && props.steer !== undefined && shellCommand.value === undefined && !commandMode.value)
+const showSteer = computed(() => steered.value && showSend.value)
+const usageSummary = computed(() => {
+  const report = props.usageReport
+  if (report === undefined || report.calls <= 0) return undefined
+  const hit = cacheHitRatio(report)
+  const tokens = formatTokens(report.totalTokens)
+  return { text: hit === undefined ? t("composer.usageChipTokens", { tokens }) : t("composer.usageChip", { share: formatShare(hit), tokens }) }
+})
+
+const usageDetails = ref<HTMLDetailsElement>()
+const usageContent = ref<HTMLElement>()
+const usageShiftX = ref(0)
+const usageOpen = ref(false)
+const usageContentStyle = computed(() => usageShiftX.value === 0 ? undefined : { translate: `${usageShiftX.value}px 0` })
+function onUsageResize(): void {
+  if (usageDetails.value?.open === true) usageShiftX.value = clampPopoverX(usageContent.value)
+}
+onMounted(() => { if (typeof window !== "undefined") window.addEventListener?.("resize", onUsageResize) })
+onBeforeUnmount(() => { if (typeof window !== "undefined") window.removeEventListener?.("resize", onUsageResize) })
+async function onUsageToggle(): Promise<void> {
+  usageOpen.value = usageDetails.value?.open === true
+  if (!usageOpen.value) {
+    usageShiftX.value = 0
+    return
+  }
+  await nextTick()
+  if (usageDetails.value?.open === true) usageShiftX.value = clampPopoverX(usageContent.value)
+}
+function dismissUsage(event: KeyboardEvent): void {
+  if (usageDetails.value?.open !== true) return
+  event.preventDefault()
+  event.stopPropagation()
+  usageOpen.value = false
+  usageShiftX.value = 0
+  usageDetails.value.open = false
+  usageDetails.value.querySelector("summary")?.focus()
+}
+watch(() => props.sessionId, () => {
+  usageOpen.value = false
+  usageShiftX.value = 0
+  if (usageDetails.value) usageDetails.value.open = false
+})
 
 function resize(): void {
   const element = field.value
@@ -281,7 +333,7 @@ function resize(): void {
   element.style.height = `${Math.min(element.scrollHeight, 300)}px`
 }
 
-async function submit(): Promise<void> {
+async function submit(mode: "queue" | "steer" = "queue"): Promise<void> {
   if (!canSend.value || composing.value) return
   const target = draft.value
   const shell = shellCommand.value
@@ -353,7 +405,8 @@ async function submit(): Promise<void> {
       const sentPastes = target.pastes
       const sentFiles = target.files
       if (new TextEncoder().encode(JSON.stringify({ text: linkMentions(outgoing, sentMentions), images: sentImages.map((image) => image.block) })).length > 14 * 1024 * 1024) throw new Error(t("composer.messageTooLarge"))
-      await props.send(linkMentions(outgoing, sentMentions), { images: sentImages.map((image) => image.block), pastes: sentPastes.map((paste) => paste.text), ...(sentFiles.length ? { files: sentFiles.map(({ id: _id, ...file }) => file) } : {}) })
+      const sender = mode === "steer" && props.running && props.steer !== undefined ? props.steer : props.send
+      await sender(linkMentions(outgoing, sentMentions), { images: sentImages.map((image) => image.block), pastes: sentPastes.map((paste) => paste.text), ...(sentFiles.length ? { files: sentFiles.map(({ id: _id, ...file }) => file) } : {}) })
       target.mentions = target.mentions.filter((mention) => !sentMentions.includes(mention))
       target.images = target.images.filter((image) => !sentImages.includes(image))
       target.pastes = target.pastes.filter((paste) => !sentPastes.includes(paste))
@@ -530,6 +583,9 @@ function paletteCommands(): { category: string; name: string }[] {
 /** How soon a second Escape must follow the first to count as Esc Esc, and when the last one came. */
 const DOUBLE_ESCAPE_MS = 500
 let lastEscape = Number.NEGATIVE_INFINITY
+function popoverOpen(): boolean {
+  return typeof document !== "undefined" && typeof document.querySelector === "function" && document.querySelector("details.composer-popover[open]") !== null
+}
 
 function onKeydown(event: KeyboardEvent): void {
   if (event.isComposing || composing.value || event.keyCode === 229) return
@@ -564,7 +620,7 @@ function onKeydown(event: KeyboardEvent): void {
   }
   const plain = !event.altKey && !event.ctrlKey && !event.metaKey
   // As Claude Code's Esc Esc: a second Escape soon after the first, in an empty draft at rest, goes back to an earlier message.
-  if (event.key === "Escape" && plain && !event.shiftKey && !event.repeat && !props.running && draftEmpty.value && props.sessionCommands?.rewind !== undefined && document.querySelector("details.composer-popover[open]") === null) {
+  if (event.key === "Escape" && plain && !event.shiftKey && !event.repeat && !props.running && draftEmpty.value && props.sessionCommands?.rewind !== undefined && !popoverOpen()) {
     const previous = lastEscape
     lastEscape = event.timeStamp
     if (event.timeStamp - previous < DOUBLE_ESCAPE_MS) {
@@ -579,7 +635,7 @@ function onKeydown(event: KeyboardEvent): void {
     void acceptSuggestion()
     return
   }
-  if (offer.value !== undefined && plain && event.key === "Escape" && !props.running && document.querySelector("details.composer-popover[open]") === null) {
+  if (offer.value !== undefined && plain && event.key === "Escape" && !props.running && !popoverOpen()) {
     event.preventDefault()
     offer.value.dismiss()
     return
@@ -590,13 +646,20 @@ function onKeydown(event: KeyboardEvent): void {
     return
   }
   // Escape closes an open menu first (AppShell); otherwise it stops the run, as the CLI's Esc interrupts.
-  if (event.key === "Escape" && plain && props.running && props.stop !== undefined && !props.stopping && document.querySelector("details.composer-popover[open]") === null) {
+  if (event.key === "Escape" && plain && props.running && props.stop !== undefined && !props.stopping && !popoverOpen()) {
     event.preventDefault()
     void stop()
     return
   }
   if ((event.key === "ArrowUp" || event.key === "ArrowDown") && plain && !event.shiftKey && recall(event.key === "ArrowUp" ? -1 : 1)) {
     event.preventDefault()
+    return
+  }
+  if (event.key === "Enter" && event.altKey && !event.metaKey && !event.ctrlKey && !event.shiftKey) {
+    if (steered.value && canSend.value) {
+      event.preventDefault()
+      void submit("steer")
+    }
     return
   }
   if (event.key === "Enter" && !event.shiftKey && !event.altKey) {
@@ -744,7 +807,10 @@ defineExpose({
         <button v-if="showStop" class="ui-icon-button" data-variant="contrast" data-size="sm" type="button" :aria-label="t('composer.stopResponse')" v-tooltip="t('composer.stopResponse')" :disabled="stopping" @click.stop="stop()">
           <Square fill="currentColor" aria-hidden="true" />
         </button>
-        <button v-if="showSend" class="ui-icon-button" data-variant="primary" data-size="sm" type="button" :aria-label="t('composer.send')" v-tooltip="t('composer.send')" :disabled="!canSend" @click.stop="submit()">
+        <button v-if="showSteer" class="ui-icon-button composer-steer" data-variant="secondary" data-size="sm" type="button" :aria-label="t('composer.steerNow')" v-tooltip="t('composer.steerNow')" :disabled="!canSend" @click.stop="submit('steer')">
+          <CornerDownRight aria-hidden="true" />
+        </button>
+        <button v-if="showSend" class="ui-icon-button" data-variant="primary" data-size="sm" type="button" :aria-label="t(steered ? 'composer.queue' : 'composer.send')" v-tooltip="t(steered ? 'composer.queueHint' : 'composer.send')" :disabled="!canSend" @click.stop="submit()">
           <ArrowUp :stroke-width="2.25" aria-hidden="true" />
         </button>
       </div>
@@ -755,6 +821,12 @@ defineExpose({
       <div v-if="variant !== 'panel' || contextShown" class="composer-status-end">
         <ComposerModelMenu v-if="variant !== 'panel'" ref="modelMenu" :model="model" :selectable="modelSelectable" :disabled="changingModel || changingEffort" :effort="reasoningEffort" :effort-selectable="selectEffort !== undefined" @select="onModel" @effort="onEffort" />
         <ComposerModeMenu v-if="workModes.length && variant !== 'panel'" ref="modeMenu" :modes="workModes" :current="workMode" :policy="permission?.policy" :disabled="changingMode" @select="onMode" />
+        <details v-if="usageSummary && sessionId" ref="usageDetails" class="composer-popover usage-menu" @toggle="onUsageToggle" @keydown.esc="dismissUsage">
+          <summary class="ui-button usage-chip" data-variant="ghost" data-size="xs" aria-haspopup="dialog" :aria-label="usageSummary.text" v-tooltip="t('usage.session')">{{ usageSummary.text }}</summary>
+          <div ref="usageContent" class="composer-popover-content is-end ui-popover usage-popover" :style="usageContentStyle" data-width="lg" role="dialog" :aria-label="t('usage.session')">
+            <SessionUsageReport v-if="usageOpen" :session-id="sessionId" />
+          </div>
+        </details>
         <ComposerContextMenu v-if="contextShown && contextUsage" ref="contextMenu" :usage="contextUsage" :running="running" :actions="contextActions" />
       </div>
     </div>
@@ -784,6 +856,9 @@ defineExpose({
 .command-name { font-family: var(--font-mono); }
 .command-category, .command-name, .command-description { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .command-argument { color: var(--muted-foreground); font-size: var(--text-xs); }
+.usage-menu { flex: none; }
+.usage-chip { min-width: 0; max-width: 220px; overflow: hidden; color: var(--muted-foreground); font-family: var(--font-mono); font-size: var(--text-xs); font-variant-numeric: tabular-nums; text-overflow: ellipsis; white-space: nowrap; }
+.usage-popover { display: grid; max-height: min(520px, 70dvh); overflow-y: auto; padding: var(--space-3) var(--space-4) var(--space-4); }
 .mention-item { display: flex; min-width: 0; align-items: center; }
 .mention-name { min-width: 0; flex: 1; overflow: hidden; font-family: var(--font-mono); text-overflow: ellipsis; white-space: nowrap; }
 .draft-attachments { display: flex; flex-wrap: wrap; gap: var(--space-2); padding: var(--space-2) var(--space-3) 0; }

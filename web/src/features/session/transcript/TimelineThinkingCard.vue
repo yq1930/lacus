@@ -25,7 +25,48 @@ const FOLLOW_THRESHOLD = 24
 
 /** Plain words for analysis and the streaming preview; secrets masked as the view masks them. */
 const maskedContent = computed(() => shown.value(props.item.content))
-const analysis = computed(() => analyzeThinking(maskedContent.value))
+/** Analysis of a running thought runs at most four times a second; a finished or first thought analyzes at once. */
+const THINKING_ANALYSIS_INTERVAL_MS = 250
+const throttledContent = ref("")
+let analysisTimer: ReturnType<typeof setTimeout> | undefined
+let analysisSyncedAt = 0
+function clearAnalysisTimer(): void {
+  if (analysisTimer === undefined) return
+  clearTimeout(analysisTimer)
+  analysisTimer = undefined
+}
+function syncAnalysis(): void {
+  const content = maskedContent.value
+  if (props.item.running !== true) {
+    clearAnalysisTimer()
+    throttledContent.value = content
+    analysisSyncedAt = Date.now()
+    return
+  }
+  if (throttledContent.value === "" && content !== "") {
+    clearAnalysisTimer()
+    throttledContent.value = content
+    analysisSyncedAt = Date.now()
+    return
+  }
+  if (throttledContent.value === content) return
+  const elapsed = Date.now() - analysisSyncedAt
+  if (elapsed >= THINKING_ANALYSIS_INTERVAL_MS) {
+    clearAnalysisTimer()
+    throttledContent.value = content
+    analysisSyncedAt = Date.now()
+    return
+  }
+  if (analysisTimer === undefined) {
+    analysisTimer = setTimeout(() => {
+      analysisTimer = undefined
+      analysisSyncedAt = Date.now()
+      throttledContent.value = maskedContent.value
+    }, THINKING_ANALYSIS_INTERVAL_MS - elapsed)
+  }
+}
+watch([maskedContent, () => props.item.running], syncAnalysis, { immediate: true })
+const analysis = computed(() => analyzeThinking(throttledContent.value))
 /** ChatMarkdown masks its own content (with a stand-in that keeps masks out of emphasis), so it gets the raw text. */
 const thinkingText = computed(() => props.item.content.trim())
 const hasContent = computed(() => thinkingText.value !== "")
@@ -131,6 +172,7 @@ function clearOutlineTarget(): void {
 onBeforeUnmount(() => {
   clearTimeout(copiedTimer)
   clearTimeout(outlineTimer)
+  clearAnalysisTimer()
   clearOutlineTarget()
 })
 
@@ -216,6 +258,10 @@ function jumpToSection(section: ThinkingSection): void {
 }
 
 watch(() => props.item.id, () => {
+  clearAnalysisTimer()
+  analysisSyncedAt = 0
+  throttledContent.value = ""
+  syncAnalysis()
   liveExpanded.value = false
   fullHeight.value = false
   copied.value = false

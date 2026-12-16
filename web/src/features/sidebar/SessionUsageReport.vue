@@ -2,12 +2,15 @@
 import { computed, ref, watch } from "vue"
 import { useI18n } from "vue-i18n"
 import { RefreshCw } from "lucide-vue-next"
-import { MAIN_BRANCH, type UsageReport, type UsageTotals } from "../../rpc/protocol"
+import { MAIN_BRANCH, type UsagePrice, type UsageReport, type UsageTotals } from "../../rpc/protocol"
 import { useChatStore, type SessionMember } from "../../stores/chat"
+import { useConnectionStore } from "../../stores/connection"
+import { readSessionStats } from "../../rpc/read"
 import { addUsage, cacheHitRatio, formatShare, formatTokens, usageSummary } from "../session/composer/usage-format"
 import { formatTimelineTimestamp } from "../session/transcript/timeline-time"
 import { purposeText } from "../panes/lines/line-state"
 import { memberTask } from "../panes/members/member-state"
+import { cacheSavings, costOf, modelKey } from "../stats/stats"
 
 /**
  * The model calls a Session recorded (`session.usage.report`), with those of the team members it
@@ -19,11 +22,31 @@ import { memberTask } from "../panes/members/member-state"
 const props = defineProps<{ sessionId: string }>()
 const { t, locale } = useI18n()
 const chat = useChatStore()
+const connection = useConnectionStore()
 
 const view = computed(() => chat.views[props.sessionId])
 const report = ref<UsageReport>()
 const error = ref("")
 const loading = ref(false)
+const prices = ref<Map<string, UsagePrice>>(new Map())
+let priceReading = 0
+
+/** Reads the catalog's list prices when the server publishes them; no priced rows are shown without one. */
+async function loadPrices(): Promise<void> {
+  if (typeof connection.supports !== "function" || !connection.supports("session.stats")) return
+  const client = connection.client
+  if (client === undefined || typeof client.call !== "function") return
+  const reading = ++priceReading
+  try {
+    const stats = await client.call("session.stats", {}, readSessionStats)
+    if (reading !== priceReading) return
+    const next = new Map<string, UsagePrice>()
+    for (const model of stats.models) if (model.price !== undefined) next.set(modelKey(model), model.price)
+    prices.value = next
+  } catch { /* public pricing unavailable: cost rows stay hidden */ }
+}
+watch(() => props.sessionId, () => { void loadPrices() }, { immediate: true })
+watch(() => connection.phase, (phase) => { if (phase === "connected") void loadPrices() })
 
 function message(cause: unknown): string {
   return cause instanceof Error && cause.message ? cause.message : String(cause)
@@ -93,6 +116,29 @@ const lines = computed(() => (report.value?.branches ?? []).map((branch) => {
 }))
 
 const hit = computed(() => totals.value === undefined ? undefined : cacheHitRatio(totals.value))
+const price = computed<UsagePrice | undefined>(() => {
+  const model = view.value?.model
+  if (model === undefined) return undefined
+  return prices.value.get(modelKey(model))
+})
+const moneyFormat = computed(() => new Intl.NumberFormat(locale.value, { style: "currency", currency: "USD" }))
+
+/** A positive cost under a cent shows as less than one; zero and NaN hide rather than show `$0.00`. */
+function money(value: number): string | undefined {
+  if (!Number.isFinite(value) || value <= 0) return undefined
+  const format = moneyFormat.value
+  return value < 0.01 ? `<${format.format(0.01)}` : format.format(value)
+}
+const cost = computed(() => {
+  const current = price.value
+  const sum = totals.value
+  return current === undefined || sum === undefined ? undefined : money(costOf(sum, current))
+})
+const savings = computed(() => {
+  const current = price.value
+  const sum = totals.value
+  return current === undefined || sum === undefined ? undefined : money(cacheSavings(sum, current))
+})
 
 /** The prompt tokens of the calls that reported cache reads, less what they read from cache. */
 function missed(totals: UsageTotals): number {
@@ -165,6 +211,8 @@ function moveTurn(event: KeyboardEvent, index: number): void {
         <li v-if="totals.cacheWriteTokens !== undefined"><span>{{ t("usage.cacheWrite") }}</span><small>{{ formatTokens(totals.cacheWriteTokens) }}</small></li>
         <li><span>{{ t("usage.completion") }}</span><small>{{ formatTokens(totals.completionTokens) }}</small></li>
         <li v-if="totals.reasoningTokens !== undefined" class="is-part"><span>{{ t("usage.thinking") }}</span><small>{{ formatTokens(totals.reasoningTokens) }}</small></li>
+        <li v-if="cost !== undefined"><span>{{ t("usage.estimatedCost") }}</span><small>{{ cost }}</small></li>
+        <li v-if="savings !== undefined" class="is-part"><span>{{ t("usage.cacheSavings") }}</span><small>{{ savings }}</small></li>
       </ul>
       <ul v-if="lines.length > 1 || members.length > 0" class="usage-rows usage-lines">
         <li v-for="line in lines" :key="line.branchId" :title="line.branchId"><span>{{ line.label }}</span><small>{{ formatTokens(line.totalTokens) }}</small></li>

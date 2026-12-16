@@ -1,8 +1,9 @@
 <script setup lang="ts">
 import { computed, inject, nextTick, onBeforeUnmount, ref, watch, type Component } from "vue"
-import { Check, ChevronRight, Copy, FilePen, FileText, Globe, History, Link2, LoaderCircle, MessageCircleQuestion, PanelRightOpen, Repeat, Search, SquareTerminal, Terminal, Users, Wrench } from "lucide-vue-next"
+import { Check, ChevronRight, Copy, ExternalLink, FilePen, FileText, Globe, History, Link2, LoaderCircle, Maximize2, MessageCircleQuestion, Minimize2, PanelRightOpen, Repeat, Search, SquareTerminal, Terminal, Users, Wrench } from "lucide-vue-next"
 import { useI18n } from "vue-i18n"
 import { copyText } from "../../../clipboard"
+import { LINK_CONTEXT } from "../../../components/link-context"
 import DiffLines from "../../../components/DiffLines.vue"
 import { useSecretMask } from "../../../secret-mask"
 import { toolImage } from "../../../tool-images"
@@ -10,8 +11,11 @@ import { resolveToolDisplay, type DiffLine } from "./tool-display"
 import { inputString as toolInput, MAX_PANEL_CHARS, toolPanel, type PanelSection } from "./tool-panel"
 import { editStats, type ToolCategory, type WorkItem } from "./work"
 import { COMMAND_PLACE, moveCommand, outputTail, useLiveOutput, type CommandSource } from "./live-output"
+import { formatToolDuration } from "./timeline-time"
 import { shortcutText } from "../../../app/shortcuts"
 import { useChatStore } from "../../../stores/chat"
+import { useFilesStore } from "../../../stores/files"
+import { usePanesStore } from "../../../stores/panes"
 import { localizeBackendText } from "../backend-text"
 import { useToastStore } from "../../../stores/toast"
 import TimelineThinkingCard from "./TimelineThinkingCard.vue"
@@ -27,7 +31,7 @@ const props = withDefaults(defineProps<{ item: WorkItem; expanded: boolean; live
 /** The lines of its output a command under way shows under its row. */
 const COMMAND_TAIL_LINES = 3
 const emit = defineEmits<{ toggle: []; openImage: [src: string] }>()
-const { t } = useI18n()
+const { t, locale } = useI18n()
 const shown = useSecretMask()
 
 const thinking = computed(() => props.item.kind === "thinking" ? props.item : undefined)
@@ -48,6 +52,30 @@ const running = computed(() => tool.value?.status === "running")
 
 function inputString(key: string): string | undefined {
   return tool.value === undefined ? undefined : toolInput(tool.value, key)
+}
+
+const link = inject(LINK_CONTEXT, undefined)
+const files = useFilesStore()
+const panes = usePanesStore()
+/** The file a file tool touched, when this transcript has a file panel to open it in. */
+const fileTarget = computed<{ sessionId: string; path: string; line?: number } | undefined>(() => {
+  const call = tool.value
+  const context = link?.value
+  if (call === undefined || display.value?.renderer !== "file" || context?.filePane !== true || typeof context.sessionId !== "string" || context.sessionId === "") return undefined
+  const path = inputString("path")
+  if (path === undefined) return undefined
+  const offset = typeof call.input.offset === "number" && Number.isFinite(call.input.offset) && call.input.offset >= 1 ? Math.floor(call.input.offset) : undefined
+  return { sessionId: context.sessionId, path, ...(offset === undefined ? {} : { line: offset }) }
+})
+async function openFile(): Promise<void> {
+  const target = fileTarget.value
+  if (target === undefined) return
+  try {
+    await files.open(target.sessionId, target.path, target.line === undefined ? undefined : { line: target.line })
+    panes.show(target.sessionId, "files")
+  } catch (cause) {
+    useToastStore().push({ tone: "danger", title: t("chat.openFailed"), description: cause instanceof Error ? cause.message : String(cause) })
+  }
 }
 
 /**
@@ -120,8 +148,20 @@ const shownDiff = computed<DiffLine[]>(() => {
 
 /** An edit's `+N −N` line counts; an edit that failed changed nothing. */
 const stats = computed(() => isError.value ? undefined : editStats(props.item))
+/** A finished call's duration, once it is long enough to read at a glance. */
+const durationLabel = computed(() => {
+  const duration = tool.value?.durationMs
+  if (duration === undefined || duration < 100 || running.value) return ""
+  return formatToolDuration(duration, locale?.value ?? "en")
+})
 
 const hasDetails = computed(() => sections.value.length > 0)
+/** A live running row can be clicked to unfold the group; a finished row only when it has details. */
+const interactive = computed(() => props.live ? running.value || hasDetails.value : hasDetails.value)
+const fullHeight = ref(false)
+const panelFullHeight = computed(() => fullHeight.value)
+function toggleFullHeight(): void { fullHeight.value = !fullHeight.value }
+watch(() => props.item.id, () => { fullHeight.value = false })
 
 const copiedId = ref<string>()
 let copiedTimer: ReturnType<typeof setTimeout> | undefined
@@ -144,25 +184,31 @@ async function copy(section: PanelSection): Promise<void> {
   <div class="timeline-work-item" :data-kind="item.kind === 'thinking' ? 'thinking' : item.category" :data-find-item="live ? undefined : item.id">
     <TimelineThinkingCard v-if="thinking" :item="thinking" :expanded="expanded" :live="live" @toggle="emit('toggle')" />
     <template v-else>
-      <button
-        type="button"
-        class="timeline-work-item-toggle"
-        :class="{ 'is-running': running, 'is-error': isError, 'is-static': live || !hasDetails }"
-        :aria-expanded="!live && hasDetails ? expanded : undefined"
-        :tabindex="live ? -1 : undefined"
-        @click="!live && hasDetails && emit('toggle')"
-      >
-        <LoaderCircle v-if="running" :size="14" class="timeline-work-icon is-spinning" aria-hidden="true" />
-        <component :is="icon" v-else :size="14" class="timeline-work-icon" aria-hidden="true" />
-        <span v-if="tool" class="timeline-work-item-summary" :title="[label, tool.primary && shown(tool.primary)].filter(Boolean).join(' ')">
-          <span>{{ label }}</span><small v-if="tool.primary" data-find>{{ shown(tool.primary) }}</small>
-        </span>
-        <template v-if="stats">
-          <span class="timeline-work-stat" data-tone="success">+{{ stats.added }}</span>
-          <span v-if="stats.removed" class="timeline-work-stat" data-tone="danger">−{{ stats.removed }}</span>
-        </template>
-        <ChevronRight v-if="!live && hasDetails" :size="14" class="timeline-work-chevron" :class="{ 'is-expanded': expanded }" aria-hidden="true" />
-      </button>
+      <div class="timeline-work-item-row">
+        <button
+          type="button"
+          class="timeline-work-item-toggle"
+          :class="{ 'is-running': running, 'is-error': isError, 'is-static': !interactive }"
+          :aria-expanded="interactive ? (!live && hasDetails ? expanded : false) : undefined"
+          :tabindex="interactive ? undefined : -1"
+          @click="interactive && emit('toggle')"
+        >
+          <LoaderCircle v-if="running" :size="14" class="timeline-work-icon is-spinning" aria-hidden="true" />
+          <component :is="icon" v-else :size="14" class="timeline-work-icon" aria-hidden="true" />
+          <span v-if="tool" class="timeline-work-item-summary" :title="[label, tool.primary && shown(tool.primary)].filter(Boolean).join(' ')">
+            <span>{{ label }}</span><small v-if="tool.primary" data-find>{{ shown(tool.primary) }}</small>
+          </span>
+          <template v-if="stats">
+            <span class="timeline-work-stat" data-tone="success">+{{ stats.added }}</span>
+            <span v-if="stats.removed" class="timeline-work-stat" data-tone="danger">−{{ stats.removed }}</span>
+          </template>
+          <span v-if="durationLabel" class="timeline-work-duration">{{ durationLabel }}</span>
+          <ChevronRight v-if="interactive" :size="14" class="timeline-work-chevron" :class="{ 'is-expanded': !live && expanded }" aria-hidden="true" />
+        </button>
+        <button v-if="fileTarget && !live" type="button" class="ui-icon-button timeline-work-open" data-variant="ghost" data-size="xs" :aria-label="t('work.openFile')" v-tooltip="t('work.openFile')" @click.stop="openFile">
+          <ExternalLink :size="12" aria-hidden="true" />
+        </button>
+      </div>
       <div v-if="commandTail.length" class="timeline-command-tail" aria-hidden="true"><span v-for="(line, index) in commandTail" :key="index">{{ line || " " }}</span></div>
       <button v-if="movable" type="button" class="timeline-command-move" :disabled="moving" v-tooltip="t('work.moveToBackgroundHint')" @click="moveToBackground">{{ t("work.moveToBackground") }}<kbd v-if="moveKeys" class="ui-kbd">{{ moveKeys }}</kbd></button>
       <p v-if="tool?.review && !live" class="timeline-work-review" :title="reviewReason">{{ t(tool.review.blocked ? "work.autoBlocked" : "work.autoApproved", { reason: reviewReason }) }}</p>
@@ -176,7 +222,13 @@ async function copy(section: PanelSection): Promise<void> {
       </div>
 
       <div v-if="!live && expanded && hasDetails" class="timeline-work-item-details">
-        <div ref="panelBox" class="tool-panel" @scroll.passive="panelScrolled">
+        <div class="tool-panel-actions">
+          <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-label="t(panelFullHeight ? 'work.toolCompactHeight' : 'work.toolFullHeight')" v-tooltip="t(panelFullHeight ? 'work.toolCompactHeight' : 'work.toolFullHeight')" @click="toggleFullHeight">
+            <Minimize2 v-if="panelFullHeight" aria-hidden="true" />
+            <Maximize2 v-else aria-hidden="true" />
+          </button>
+        </div>
+        <div ref="panelBox" class="tool-panel" :class="{ 'is-full-height': panelFullHeight }" @scroll.passive="panelScrolled">
           <template v-for="section in sections" :key="section.id">
             <div class="tool-panel-label">
               <span :title="section.label">{{ section.label }}</span>
@@ -192,7 +244,7 @@ async function copy(section: PanelSection): Promise<void> {
               <div class="is-strong" data-find>{{ shown(section.copy) }}</div>
               <div v-if="inputString('pattern') && inputString('path')" class="is-faint">  path: {{ inputString("path") }}</div>
             </div>
-            <DiffLines v-else-if="section.body === 'diff'" :lines="shownDiff" data-find />
+            <DiffLines v-else-if="section.body === 'diff'" :lines="shownDiff" numbered data-find />
             <div v-else-if="section.body === 'lines'" class="tool-panel-lines" data-find>
               <template v-for="(line, index) in shown(written).split('\n')" :key="index">
                 <span class="tool-panel-line-number" aria-hidden="true">{{ index + 1 }}</span><span class="tool-panel-line">{{ line }}</span>
@@ -210,6 +262,10 @@ async function copy(section: PanelSection): Promise<void> {
 </template>
 
 <style scoped>
+.timeline-work-item-row { display: flex; min-width: 0; align-items: center; gap: var(--space-1); }
+.timeline-work-item-row > .timeline-work-item-toggle { flex: 1 1 auto; width: auto; }
+.timeline-work-open { flex: none; width: 22px; height: 22px; color: var(--muted-foreground); }
+.timeline-work-duration { flex: none; color: color-mix(in oklab, var(--muted-foreground) 70%, transparent); font-family: var(--font-mono); font-size: var(--text-xs); font-variant-numeric: tabular-nums; }
 .timeline-work-images { display: flex; flex-wrap: wrap; gap: var(--space-1); margin: var(--space-1) 0; padding-left: calc(14px + var(--space-2)); }
 .timeline-work-image { display: block; height: 72px; padding: 0; overflow: hidden; border: 1px solid var(--border); border-radius: var(--control-sm-radius); background: var(--muted); cursor: zoom-in; }
 .timeline-work-image:focus-visible { box-shadow: var(--focus-ring); }
@@ -219,6 +275,9 @@ async function copy(section: PanelSection): Promise<void> {
 /* Code panel: a bordered card that scrolls at 240px; each section opens with a
    sticky muted label bar (mono label, ghost Copy). */
 .tool-panel { max-height: 240px; margin-top: var(--space-1); overflow: auto; isolation: isolate; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--card); }
+.tool-panel.is-full-height { max-height: min(65vh, 680px); }
+.tool-panel-actions { display: flex; justify-content: flex-end; margin-top: var(--space-1); }
+.tool-panel-actions + .tool-panel { margin-top: 0; }
 .tool-panel-label { position: sticky; z-index: var(--z-sticky); top: 0; display: flex; height: var(--control-md); align-items: center; justify-content: space-between; gap: var(--space-2); padding: 0 var(--space-1) 0 var(--space-3); border-bottom: 1px solid var(--border); background: var(--muted); color: var(--muted-foreground); }
 .tool-panel-label:not(:first-child) { border-top: 1px solid var(--border); }
 .tool-panel-label > span { min-width: 0; overflow: hidden; font-family: var(--font-mono); font-size: var(--text-xs); text-overflow: ellipsis; white-space: nowrap; }

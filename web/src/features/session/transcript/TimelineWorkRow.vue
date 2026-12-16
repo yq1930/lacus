@@ -73,14 +73,17 @@ const totals = computed(() => editTotals(props.items))
 const failed = computed(() => props.items.filter((item) => item.kind === "tool" && item.status === "error").length)
 const isRunning = (item: WorkItem): boolean => item.kind === "thinking" ? item.running : item.status === "running"
 const running = computed(() => props.items.some(isRunning))
-/** Folded, a working group shows the step under way. */
-const live = computed(() => {
-  if (props.expanded) return undefined
-  for (let index = props.items.length - 1; index >= 0; index--) {
-    if (isRunning(props.items[index]!)) return props.items[index]
-  }
-  return undefined
+const runningTools = computed(() => props.items.filter((item) => item.kind === "tool" && item.status === "running").length)
+/** Folded, a working group shows every step under way, so parallel calls stay visible. */
+const liveItems = computed<WorkItem[]>(() => {
+  if (props.expanded) return []
+  return props.items.filter(isRunning)
 })
+
+function toggleLive(item: WorkItem): void {
+  emit("toggle")
+  if (item.kind === "tool" && !props.itemExpanded(item)) emit("toggleItem", item)
+}
 </script>
 
 <template>
@@ -88,6 +91,7 @@ const live = computed(() => {
     <template v-if="items.length > 1">
       <button type="button" class="timeline-work-group-toggle" :class="{ 'is-running': running }" :aria-expanded="expanded" @click="emit('toggle')">
         <span class="timeline-work-group-summary">{{ summary }}</span>
+        <span v-if="runningTools > 1" class="timeline-work-concurrent">{{ t("work.parallelRunning", { count: runningTools }, runningTools) }}</span>
         <template v-if="totals">
           <span class="timeline-work-stat" data-tone="success">+{{ totals.added }}</span>
           <span v-if="totals.removed" class="timeline-work-stat" data-tone="danger">−{{ totals.removed }}</span>
@@ -95,9 +99,11 @@ const live = computed(() => {
         <span v-if="failed" class="timeline-work-failed">{{ t("work.failed", { count: failed }, failed) }}</span>
         <ChevronRight :size="14" class="timeline-work-chevron" :class="{ 'is-expanded': expanded }" aria-hidden="true" />
       </button>
-      <div v-if="live" class="timeline-work-live">
-        <TimelineWorkItemView :item="live" :expanded="false" live />
-      </div>
+      <template v-for="item in liveItems" :key="`live-${item.id}`">
+        <div class="timeline-work-live">
+          <TimelineWorkItemView :item="item" :expanded="false" live @toggle="toggleLive(item)" @open-image="emit('openImage', $event)" />
+        </div>
+      </template>
       <div v-if="expanded" class="timeline-work-group-content">
         <TimelineWorkItemView
           v-for="item in items"

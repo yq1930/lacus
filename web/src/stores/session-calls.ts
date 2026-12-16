@@ -1,4 +1,4 @@
-import { alwaysRules, fileGrant, sameRule } from "../approvals"
+import { alwaysRules, dirGrant, fileGrant, sameRule } from "../approvals"
 import { ConnectionLost, RpcError } from "../rpc/client"
 import { obj } from "../rpc/read-core"
 import type { GoalCall, GoalJudge } from "../goal"
@@ -175,10 +175,10 @@ export function sessionCalls(deps: {
     await respond(sessionId, approval, "allow")
   }
 
-  /** Saves a session grant for the approval's file, then allows it. */
-  async function allowForSession(sessionId: string, approval: ApprovalRequest): Promise<void> {
-    const grant = fileGrant(approval)
-    if (grant === undefined) throw new Error("This approval names no file to allow")
+  /** Saves a session grant for the approval's file or its directory, then allows it. */
+  async function allowForSession(sessionId: string, approval: ApprovalRequest, scope: "file" | "dir" = "file"): Promise<void> {
+    const grant = scope === "dir" ? dirGrant(approval) : fileGrant(approval)
+    if (grant === undefined) throw new Error(scope === "dir" ? "This approval names no directory to allow" : "This approval names no file to allow")
     await client().call("session.grants.add", { sessionId, ...grant }, readAck)
     await respond(sessionId, approval, "allow")
   }

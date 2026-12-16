@@ -78,6 +78,19 @@ const tabs = computed<Tab[]>(() => {
 const layout = computed(() => panes.of(props.sessionId))
 const current = computed<DetailView>(() => tabs.value.some((tab) => tab.view === layout.value.view) ? layout.value.view : "changes")
 const shown = computed(() => tabs.value.find((tab) => tab.view === current.value) ?? tabs.value[0]!)
+const panels: Record<DetailView, Component> = {
+  details: SessionDetailsPanel,
+  changes: SessionChangesPanel,
+  files: FilesPanel,
+  preview: PreviewPanel,
+  plan: PlanPanel,
+  tasks: TasksPanel,
+  members: MembersPanel,
+  terminal: TerminalPanel,
+  git: GitPanel,
+  lines: LinesPanel,
+}
+const panel = computed(() => panels[current.value])
 </script>
 
 <template>
@@ -110,16 +123,9 @@ const shown = computed(() => tabs.value.find((tab) => tab.view === current.value
       </div>
     </header>
     <div class="detail-panel-body" role="region" :aria-labelledby="`${id}-title`">
-      <SessionDetailsPanel v-if="current === 'details'" :session-id="sessionId" />
-      <SessionChangesPanel v-else-if="current === 'changes'" :session-id="sessionId" />
-      <FilesPanel v-else-if="current === 'files'" :session-id="sessionId" />
-      <PreviewPanel v-else-if="current === 'preview'" :session-id="sessionId" />
-      <PlanPanel v-else-if="current === 'plan'" :session-id="sessionId" />
-      <TasksPanel v-else-if="current === 'tasks'" :session-id="sessionId" />
-      <MembersPanel v-else-if="current === 'members'" :session-id="sessionId" />
-      <TerminalPanel v-else-if="current === 'terminal'" :session-id="sessionId" />
-      <GitPanel v-else-if="current === 'git'" :session-id="sessionId" />
-      <LinesPanel v-else :session-id="sessionId" />
+      <KeepAlive :max="6">
+        <component :is="panel" :key="`${sessionId}:${current}`" :session-id="sessionId" />
+      </KeepAlive>
     </div>
   </div>
 </template>

@@ -38,7 +38,7 @@ import { unlinkMentions } from "../../mentions"
 import { useSessionCommands } from "./session-commands"
 import { useModelFallback } from "./model-fallback"
 import { useShellRuns } from "./shell-runs"
-import { MAIN_BRANCH, type ContextUsage, type DraftAttachments, type ModelId, type PermissionPreset, type SessionChapter, type SessionPrompt } from "../../rpc/protocol"
+import { MAIN_BRANCH, type ContextUsage, type DraftAttachments, type ModelId, type PermissionPreset, type SessionChapter, type SessionPrompt, type UsageReport } from "../../rpc/protocol"
 import { readSkills } from "../../rpc/general-settings"
 import type { ShellMode } from "../../rpc/shell"
 import { useChatStore } from "../../stores/chat"
@@ -249,6 +249,14 @@ const approvalKeyboard = computed(() => split.value === (ui.activePane === "spli
 /** Whether main's question and plan cards may take focus: the pane is active and main shows, by the approvals' rule. */
 const promptKeyboard = computed(() => split.value === (ui.activePane === "split") && ui.approvalKeyboard(props.sessionId, MAIN_BRANCH, [{ branchId: MAIN_BRANCH }]))
 const composer = ref<InstanceType<typeof ComposerPanel>>()
+watch(prompted, (active, wasActive) => {
+  if (!wasActive || active || split.value !== (ui.activePane === "split")) return
+  void nextTick(() => {
+    if (typeof document === "undefined" || document.querySelector?.("dialog[open]") !== null) return
+    const current = document.activeElement
+    if (current === null || current === document.body) composer.value?.focus()
+  })
+})
 /** A widget's `sendPrompt`: its text goes into the message box, for the user to send. */
 provide(WIDGET_PROMPT, (text: string) => { void composer.value?.insert(text) })
 /** Files dragged in from outside over any part of the pane, while the composer is there to take them. */
@@ -346,6 +354,25 @@ watch(() => [props.sessionId, view.value?.status, view.value?.running] as const,
   } catch { /* the meter keeps its last reading; /usage reports the failure */ }
 }, { immediate: true })
 
+/** The current Session's lightweight usage summary for the composer's status bar pill. */
+const usageReport = ref<UsageReport>()
+const usageReportAvailable = computed(() => view.value?.methods?.includes("session.usage.report") === true && typeof chat.usageReport === "function")
+async function readUsageReport(): Promise<void> {
+  if (!usageReportAvailable.value) return
+  const sessionId = props.sessionId
+  try {
+    const reading = await chat.usageReport(sessionId)
+    if (sessionId === props.sessionId) usageReport.value = reading
+  } catch { /* the report popover shows its own read failures */ }
+}
+watch(() => props.sessionId, () => { usageReport.value = undefined })
+watch(() => [props.sessionId, view.value?.status, usageReportAvailable.value] as const, ([, status, available]) => {
+  if (status === "ready" && available) void readUsageReport()
+}, { immediate: true })
+watch(() => view.value?.running, (running, before) => {
+  if (before === true && running === false && usageReportAvailable.value) void readUsageReport()
+})
+
 /** Reads the main line's context window again, for the Session still shown. */
 async function readContext(): Promise<void> {
   const sessionId = props.sessionId
@@ -409,6 +436,12 @@ function send(text: string, attachments: DraftAttachments): Promise<void> {
   transcript.value?.jumpToLatest()
   return chat.submit(props.sessionId, MAIN_BRANCH, text, attachments)
 }
+/** Sends the draft into the running turn at its next boundary instead of queueing it. */
+function steer(text: string, attachments: DraftAttachments): Promise<void> {
+  transcript.value?.jumpToLatest()
+  return chat.submit(props.sessionId, MAIN_BRANCH, text, attachments, "steer")
+}
+const steerAvailable = computed(() => connection.phase === "connected")
 /** A quick reply under the latest reply (§4.16) sends its words as the composer would, while the composer is there. */
 const quickReply = computed(() => prompted.value || view.value?.status !== "ready" ? undefined : (text: string) => send(text, { images: [], pastes: [] }))
 
@@ -643,23 +676,25 @@ async function setPermission(preset: PermissionPreset): Promise<void> {
     <div v-if="membersWorking" class="composer-panel">
       <MembersBar :session-id="sessionId" @open="panes.openMember(sessionId, undefined)" />
     </div>
-    <div v-if="approval" class="composer-panel">
+    <div v-if="approval" class="composer-panel prompt-dock">
       <ApprovalPrompt :key="JSON.stringify([approval.branchId, approval.requestId])" :session-id="sessionId" :request="approval" :keyboard="approvalKeyboard" :rules-available="rulesAvailable" :waiting="approvals.length" @open-member="(requestId) => panes.openMember(sessionId, requestId)" />
     </div>
-    <div v-else-if="questions.length" class="composer-panel question-prompts">
+    <div v-else-if="questions.length" class="composer-panel question-prompts prompt-dock">
       <QuestionPrompt v-for="(question, index) in questions" :key="JSON.stringify([question.branchId, question.requestId, question.callId])" :session-id="sessionId" :question="question" :keyboard="promptKeyboard && index === 0" />
     </div>
-    <div v-else-if="reviews.length" class="composer-panel question-prompts">
+    <div v-else-if="reviews.length" class="composer-panel question-prompts prompt-dock">
       <PlanReview v-for="(review, index) in reviews" :key="JSON.stringify([review.branchId, review.requestId, review.callId])" :session-id="sessionId" :review="review" :keyboard="promptKeyboard && index === 0" />
     </div>
     <ComposerPanel
-      v-else
       ref="composer"
       :draft-key="`session:${sessionId}:main`"
       :running="view.running"
       :stopping="view.stopping"
       :model="view.model"
       :send="send"
+      :steer="steerAvailable ? steer : undefined"
+      :session-id="sessionId"
+      :usage-report="usageReport"
       :stores-pastes="storesPastes"
       :search-files="searchFiles"
       :permission="permissionControl"

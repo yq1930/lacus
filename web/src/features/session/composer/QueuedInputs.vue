@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, ref } from "vue"
 import { useI18n } from "vue-i18n"
+import { Paperclip } from "lucide-vue-next"
 import type { QueuedInput } from "../../../rpc/protocol"
 import { useChatStore } from "../../../stores/chat"
 import { useToastStore } from "../../../stores/toast"
@@ -21,11 +22,19 @@ const notHeld = ref(false)
 let editButton: HTMLElement | undefined
 const hasAttachments = computed(() => draft.value?.item.user.content.some((block) => block.type !== "text") === true)
 const unavailable = computed(() => notHeld.value || (draft.value !== undefined && !props.items.some((item) => item.id === draft.value?.item.id)))
+function textOf(item: QueuedInput): string {
+  return item.user.content
+    .filter((block): block is { type: "text"; text: string } => block.type === "text" && typeof block.text === "string")
+    .map((block) => block.text)
+    .join("\n")
+}
+function attachmentCount(item: QueuedInput): number {
+  return item.user.content.filter((block) => block.type !== "text").length
+}
 
 async function edit(item: QueuedInput, event: MouseEvent): Promise<void> {
-  editButton = event.currentTarget instanceof HTMLElement ? event.currentTarget : undefined
-  const first = item.user.content[0]
-  draft.value = { item, text: first?.type === "text" && typeof first.text === "string" ? first.text : "" }
+  editButton = typeof HTMLElement !== "undefined" && event.currentTarget instanceof HTMLElement ? event.currentTarget : undefined
+  draft.value = { item, text: textOf(item) }
   notHeld.value = false
   await nextTick()
   editor.value?.focus()
@@ -94,9 +103,10 @@ async function withdraw(item: QueuedInput, steer: boolean): Promise<void> {
         <li v-for="(item, index) in items" :key="item.id" class="queued-item">
           <span class="queued-index">{{ index + 1 }}</span>
           <span class="queued-text">{{ item.text.trim() === "" ? t("message.image") : item.text }}</span>
+          <span v-if="attachmentCount(item) > 0" class="ui-badge queue-attachments" data-size="sm" :title="t('queue.attachments', { count: attachmentCount(item) }, attachmentCount(item))"><Paperclip :size="11" aria-hidden="true" />{{ attachmentCount(item) }}</span>
           <span v-for="skill in item.skills" :key="skill" class="queued-skill">{{ t("message.skillLoaded", { name: skill }) }}</span>
           <button v-if="editable" type="button" class="ui-button" data-size="sm" data-variant="ghost" :disabled="busy || draft !== undefined" @click="edit(item, $event)">{{ t("queue.edit") }}</button>
-          <button v-if="index === 0 && running" type="button" class="ui-button" data-size="sm" data-variant="secondary" :disabled="busy" @click="withdraw(item, true)">{{ t("queue.steer") }}</button>
+          <button v-if="running" type="button" class="ui-button" data-size="sm" data-variant="secondary" :disabled="busy" @click="withdraw(item, true)">{{ t("queue.steer") }}</button>
           <button type="button" class="ui-button" data-size="sm" data-variant="ghost" :disabled="busy" @click="withdraw(item, false)">{{ t("queue.remove") }}</button>
         </li>
       </ol>
@@ -120,6 +130,7 @@ async function withdraw(item: QueuedInput, steer: boolean): Promise<void> {
 .queued-index { color: var(--muted-foreground); font-variant-numeric: tabular-nums; }
 .queued-text { min-width: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .queued-skill { color: var(--muted-foreground); font-size: var(--text-xs); white-space: nowrap; }
+.queue-attachments { gap: 2px; padding: 0 5px; font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
 .queue-editor { display: grid; gap: var(--space-2); margin-top: var(--space-1); }
 .queue-editor .ui-field { max-height: 180px; resize: vertical; }
 .queue-edit-actions { display: flex; justify-content: flex-end; gap: var(--space-2); }

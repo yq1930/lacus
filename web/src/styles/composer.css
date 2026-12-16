@@ -37,6 +37,8 @@
 /* container-type makes this a stacking context at z 0; lift it to the sticky layer (later in
    DOM, so it wins the tie) or the timeline's .jump-latest paints over composer popovers. */
 .composer-panel { position: relative; z-index: var(--z-sticky); container: composer / inline-size; padding: var(--space-2) clamp(var(--space-3), 3vw, var(--space-7)) calc(var(--space-1) + env(safe-area-inset-bottom)); background: var(--background); }
+/* Prompt card docked above the persistent composer: bounded height so the composer never clips out of .chat-page, without duplicating the bottom safe-area inset. */
+.prompt-dock { max-height: min(46dvh, 460px); overflow-y: auto; padding-bottom: var(--space-1); }
 /* :not(.sr-only): the composer's live region is absolutely positioned, and at full width it ran past the page's right edge. */
 .composer-panel > :not(.sr-only) { width: min(100%, var(--content-chat)); margin-inline: auto; }
 .composer-surface { position: relative; display: flex; min-width: 0; flex-direction: column; gap: var(--space-2); padding: var(--space-1) var(--space-2); border: 1px solid var(--border); border-radius: var(--radius-xl); background: var(--card); box-shadow: var(--shadow-sm); cursor: text; transition: border-color var(--duration-press) ease, box-shadow var(--duration-press) ease, background-color var(--duration-press) ease; }

@@ -67,7 +67,7 @@ export type TimelineRow =
   /** `startedAt` is when the request began, which a thought under way counts from; `elapsedMs` is the time from it to the written thought. */
   | { kind: "thinking"; key: string; text: string; streaming: boolean; startedAt?: number; elapsedMs?: number }
   /** `review`: why the auto preset's review admitted or blocked the call; `sequence`: the call's `step/tool-use`. */
-  | { kind: "tool"; key: string; callId: string; name: string; input: Record<string, unknown>; pending: boolean; result?: ToolResult; review?: ReviewMark; sequence?: number }
+  | { kind: "tool"; key: string; callId: string; name: string; input: Record<string, unknown>; pending: boolean; result?: ToolResult; review?: ReviewMark; sequence?: number; startedAt?: number; durationMs?: number }
   | { kind: "line"; key: string; branchId: string; purpose: string; before?: string; failed?: boolean }
   | { kind: "line-ended"; key: string; issuer: "itself" | "operation" | "ancestor"; ancestor?: string }
   | { kind: "source-message"; key: string; from: string; steer: boolean; final: boolean; body: string }
@@ -362,7 +362,7 @@ export class Projection {
         this.requestStarts.delete(content.requestId)
         {
           const review = this.autoReviews.get(content.callId)
-          this.tools.set(content.callId, this.push({ kind: "tool", key: `tool-${content.callId}`, callId: content.callId, name: content.name, input: content.input, pending: true, sequence: event.sequence, ...(review === undefined ? {} : { review }) }))
+          this.tools.set(content.callId, this.push({ kind: "tool", key: `tool-${content.callId}`, callId: content.callId, name: content.name, input: content.input, pending: true, sequence: event.sequence, startedAt: event.createAt, ...(review === undefined ? {} : { review }) }))
         }
         if (content.name === "present") this.presentCalls.add(content.callId)
         break
@@ -371,11 +371,11 @@ export class Projection {
         for (const plan of content.plans) this.plans.push({ requestId: content.requestId, callId: plan.callId, plan: plan.plan })
         break
       case "tool-completed":
-        this.completeTool(content.callId, content.result)
+        this.completeTool(content.callId, content.result, event.createAt)
         break
       case "tool-result":
         for (const result of content.results) {
-          this.completeTool(result.callId, result.result)
+          this.completeTool(result.callId, result.result, event.createAt)
           if (this.presentCalls.delete(result.callId) && !result.result.isError) {
             for (const file of result.result.deliveredFiles ?? []) this.turnDeliveries.set(file.path, file)
           }
@@ -553,7 +553,7 @@ export class Projection {
     this.update(answer.index, { text: answer.written, streaming: false })
   }
 
-  private completeTool(callId: string, result: ToolResult): void {
+  private completeTool(callId: string, result: ToolResult, completedAt: number): void {
     const index = this.tools.get(callId)
     if (index === undefined) return
     this.tools.delete(callId)
@@ -561,7 +561,7 @@ export class Projection {
     if (row.kind === "tool" && (row.name === "write" || row.name === "edit")) {
       for (const path of result.filesWritten ?? []) this.turnWrites.add(path)
     }
-    this.update(index, { pending: false, result })
+    this.update(index, { pending: false, result, ...(row.kind === "tool" && row.startedAt !== undefined ? { durationMs: Math.max(0, completedAt - row.startedAt) } : {}) })
   }
 }
 

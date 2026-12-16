@@ -124,6 +124,8 @@ type Channel = {
   branches: Map<string, BranchStream>
   lines: Lines
   states: Map<string, { running: boolean; stopping: boolean }>
+  /** Which parts of the view changed since the last publish; streaming output only refreshes the transcript. */
+  dirty: { transcript: boolean; meta: boolean; branches: boolean }
   /** Set once history has applied: what arrives after this happens now and may alert the user. */
   live: boolean
   /** The questions, plan reviews and approvals already seen waiting, so each alerts once: a reconnect sends the waiting approvals again. */
@@ -200,7 +202,7 @@ export const useChatStore = defineStore("chat", () => {
       const channel = channels.get(sessionId)
       if (channel === undefined) return
       channel.main.projection.model = model
-      publish(channel)
+      flush(channel)
     },
     unconfirmed: () => translate("composer.submitUnknown"),
   })
@@ -256,6 +258,7 @@ export const useChatStore = defineStore("chat", () => {
       branches: new Map(),
       lines: new Lines(),
       states: new Map(),
+      dirty: { transcript: true, meta: true, branches: true },
       syncing: false,
       live: false,
       asked: new Set(),
@@ -332,7 +335,7 @@ export const useChatStore = defineStore("chat", () => {
         view.status = "ready"
         view.error = ""
       }
-      publish(channel)
+      flush(channel)
       if (view.status !== "closed") void pumpHistory(channel)
     } catch (error) {
       if (error instanceof RpcError && error.appError === "session_closed") view.status = "closed"
@@ -344,7 +347,7 @@ export const useChatStore = defineStore("chat", () => {
       channel.syncing = false
       channel.main.syncing = false
       channel.queued = []
-      publish(channel)
+      flush(channel)
       channel.live = true
     }
   }
@@ -396,7 +399,7 @@ export const useChatStore = defineStore("chat", () => {
         stream.progress = notification.progress
         if (stream.syncing) break
         stream.projection.progress(notification.progress)
-        changed(channel)
+        changed(channel, branchId === MAIN_BRANCH ? "transcript" : "branches")
         break
       }
       case "session.state": {
@@ -496,7 +499,9 @@ export const useChatStore = defineStore("chat", () => {
     const stream = ensureBranch(channel, branchId)
     if (!applyFact(channel, branchId, stream, event)) return
     if (branchId === MAIN_BRANCH && event.content.kind === "permission-changed") channel.view.permission = event.content.policy
-    changed(channel)
+    const content = event.content
+    const streaming = content.kind === "text" || content.kind === "thinking"
+    changed(channel, streaming ? (branchId === MAIN_BRANCH ? "transcript" : "branches") : "all")
   }
 
   function applyFact(channel: Channel, branchId: string, branch: BranchStream, event: SessionEvent, visible = true): boolean {
@@ -627,7 +632,7 @@ export const useChatStore = defineStore("chat", () => {
       main.projection = projection
       channel.history = { before, through: history.through, state, events }
       view.hasOlder = before > 1
-      publish(channel)
+      flush(channel)
       return true
     } catch (cause) {
       view.olderError = cause instanceof Error ? cause.message : String(cause)
@@ -746,7 +751,7 @@ export const useChatStore = defineStore("chat", () => {
       }
     } finally {
       channel.historyRunning = false
-      publish(channel)
+      flush(channel)
     }
   }
 
@@ -759,7 +764,7 @@ export const useChatStore = defineStore("chat", () => {
     branch.done = false
     branch.syncing = true
     if (!channel.historyQueue.includes(branchId)) channel.historyQueue.push(branchId)
-    publish(channel)
+    flush(channel)
     void pumpHistory(channel)
   }
 
@@ -775,72 +780,104 @@ export const useChatStore = defineStore("chat", () => {
     return false
   }
 
-  function changed(channel: Channel): void {
+  type DirtyScope = "all" | "transcript" | "branches"
+
+  function markDirty(channel: Channel, scope: DirtyScope): void {
+    if (scope === "all") {
+      channel.dirty.transcript = true
+      channel.dirty.meta = true
+      channel.dirty.branches = true
+    } else if (scope === "transcript") {
+      channel.dirty.transcript = true
+    } else {
+      channel.dirty.branches = true
+    }
+  }
+
+  function changed(channel: Channel, scope: DirtyScope = "all"): void {
+    markDirty(channel, scope)
     channel.publishTimer ??= setTimeout(() => publish(channel), PUBLISH_INTERVAL_MS)
+  }
+
+  function flush(channel: Channel, scope: DirtyScope = "all"): void {
+    markDirty(channel, scope)
+    publish(channel)
   }
 
   function publish(channel: Channel): void {
     clearTimeout(channel.publishTimer)
     channel.publishTimer = undefined
+    const dirty = channel.dirty
+    if (!dirty.transcript && !dirty.meta && !dirty.branches) return
     const view = channel.view
     const main = stateOf(channel, MAIN_BRANCH)
-    view.transcript = channel.main.projection.transcript()
-    const messages = channel.main.projection.messageHistory
-    if (view.messageHistory.length !== messages.length) view.messageHistory = messages.slice()
-    view.lastTurnEnd = channel.main.projection.lastTurnEnd
-    view.turnStartedAt = channel.main.projection.turnStartedAt
-    view.retry = channel.main.progress?.retry
-    view.completedTurn = channel.completedTurn
-    view.failedTurn = channel.failedTurn
-    view.running = main.running
-    view.stopping = main.stopping
-    view.sessionRunning = anyRunning(channel)
-    view.model = channel.main.projection.model ?? useSessionsStore().byId.get(view.sessionId)?.model
-    view.reasoningEffort = channel.main.projection.reasoningEffort
-    view.lines = channel.lines.views()
-    view.goal = channel.main.projection.goal
-    view.loop = channel.main.projection.loop
-    view.budget = channel.main.projection.budget
-    view.queued = channel.main.projection.queued()
-    view.questions = [
-      ...channel.main.projection.waiting().map((ask) => ({ branchId: MAIN_BRANCH, ...ask })),
-      ...[...channel.branches].flatMap(([id, branch]) => branch.projection.waiting().map((ask) => ({ branchId: id, ...ask }))),
-    ]
-    const asked = view.questions.filter((ask) => !channel.asked.has(ask.requestId))
-    for (const ask of asked) channel.asked.add(ask.requestId)
-    if (asked.length > 0) alertUser(channel, "desktop.needsAnswer")
-    view.reviews = [
-      ...channel.main.projection.reviews().map((review) => ({ branchId: MAIN_BRANCH, ...review })),
-      ...[...channel.branches].flatMap(([id, branch]) => branch.projection.reviews().map((review) => ({ branchId: id, ...review }))),
-    ]
-    const reviewed = view.reviews.filter((review) => !channel.asked.has(`plan:${review.requestId}:${review.callId}`))
-    for (const review of reviewed) channel.asked.add(`plan:${review.requestId}:${review.callId}`)
-    if (reviewed.length > 0) alertUser(channel, "desktop.needsPlanReview")
-    view.planning = channel.main.projection.planningFold.planning
-    view.todos = channel.main.projection.planningFold.todos()
-    view.backgroundTasks = [
-      ...[...channel.main.projection.backgroundTasks.values()].map((task) => ({ ...task, branchId: MAIN_BRANCH })),
-      ...[...channel.branches].flatMap(([branchId, branch]) => [...branch.projection.backgroundTasks.values()].map((task) => ({ ...task, branchId }))),
-    ].sort((left, right) => Number(!!left.finish) - Number(!!right.finish) || right.startedAt - left.startedAt || left.branchId.localeCompare(right.branchId) || left.taskId.localeCompare(right.taskId))
-    view.members = [
-      ...[...channel.main.projection.members.values()].map((member) => ({ ...member, branchId: MAIN_BRANCH })),
-      ...[...channel.branches].flatMap(([branchId, branch]) => [...branch.projection.members.values()].map((member) => ({ ...member, branchId }))),
-    ].sort((left, right) => Number(!!left.finish) - Number(!!right.finish) || right.startedAt - left.startedAt)
-    const branches: Record<string, BranchView> = {}
-    for (const [id, branch] of channel.branches) {
-      const state = stateOf(channel, id)
-      branches[id] = {
-        rows: branch.projection.rows.slice(),
-        running: state.running,
-        stopping: state.stopping,
-        status: branch.error !== "" ? "failed" : branch.done ? "ready" : "loading",
-        error: branch.error,
-        lastTurnEnd: branch.projection.lastTurnEnd,
-        turnStartedAt: branch.projection.turnStartedAt,
-        retry: branch.progress?.retry,
-      }
+    if (dirty.transcript) {
+      view.transcript = channel.main.projection.transcript()
+      const messages = channel.main.projection.messageHistory
+      if (view.messageHistory.length !== messages.length) view.messageHistory = messages.slice()
+      view.retry = channel.main.progress?.retry
     }
-    view.branches = branches
+    if (dirty.meta) {
+      view.lastTurnEnd = channel.main.projection.lastTurnEnd
+      view.turnStartedAt = channel.main.projection.turnStartedAt
+      view.retry = channel.main.progress?.retry
+      view.completedTurn = channel.completedTurn
+      view.failedTurn = channel.failedTurn
+      view.running = main.running
+      view.stopping = main.stopping
+      view.sessionRunning = anyRunning(channel)
+      view.model = channel.main.projection.model ?? useSessionsStore().byId.get(view.sessionId)?.model
+      view.reasoningEffort = channel.main.projection.reasoningEffort
+      view.lines = channel.lines.views()
+      view.goal = channel.main.projection.goal
+      view.loop = channel.main.projection.loop
+      view.budget = channel.main.projection.budget
+      view.queued = channel.main.projection.queued()
+      view.questions = [
+        ...channel.main.projection.waiting().map((ask) => ({ branchId: MAIN_BRANCH, ...ask })),
+        ...[...channel.branches].flatMap(([id, branch]) => branch.projection.waiting().map((ask) => ({ branchId: id, ...ask }))),
+      ]
+      const asked = view.questions.filter((ask) => !channel.asked.has(ask.requestId))
+      for (const ask of asked) channel.asked.add(ask.requestId)
+      if (asked.length > 0) alertUser(channel, "desktop.needsAnswer")
+      view.reviews = [
+        ...channel.main.projection.reviews().map((review) => ({ branchId: MAIN_BRANCH, ...review })),
+        ...[...channel.branches].flatMap(([id, branch]) => branch.projection.reviews().map((review) => ({ branchId: id, ...review }))),
+      ]
+      const reviewed = view.reviews.filter((review) => !channel.asked.has(`plan:${review.requestId}:${review.callId}`))
+      for (const review of reviewed) channel.asked.add(`plan:${review.requestId}:${review.callId}`)
+      if (reviewed.length > 0) alertUser(channel, "desktop.needsPlanReview")
+      view.planning = channel.main.projection.planningFold.planning
+      view.todos = channel.main.projection.planningFold.todos()
+      view.backgroundTasks = [
+        ...[...channel.main.projection.backgroundTasks.values()].map((task) => ({ ...task, branchId: MAIN_BRANCH })),
+        ...[...channel.branches].flatMap(([branchId, branch]) => [...branch.projection.backgroundTasks.values()].map((task) => ({ ...task, branchId }))),
+      ].sort((left, right) => Number(!!left.finish) - Number(!!right.finish) || right.startedAt - left.startedAt || left.branchId.localeCompare(right.branchId) || left.taskId.localeCompare(right.taskId))
+      view.members = [
+        ...[...channel.main.projection.members.values()].map((member) => ({ ...member, branchId: MAIN_BRANCH })),
+        ...[...channel.branches].flatMap(([branchId, branch]) => [...branch.projection.members.values()].map((member) => ({ ...member, branchId }))),
+      ].sort((left, right) => Number(!!left.finish) - Number(!!right.finish) || right.startedAt - left.startedAt)
+    }
+    if (dirty.branches) {
+      const branches: Record<string, BranchView> = {}
+      for (const [id, branch] of channel.branches) {
+        const state = stateOf(channel, id)
+        branches[id] = {
+          rows: branch.projection.rows.slice(),
+          running: state.running,
+          stopping: state.stopping,
+          status: branch.error !== "" ? "failed" : branch.done ? "ready" : "loading",
+          error: branch.error,
+          lastTurnEnd: branch.projection.lastTurnEnd,
+          turnStartedAt: branch.projection.turnStartedAt,
+          retry: branch.progress?.retry,
+        }
+      }
+      view.branches = branches
+    }
+    dirty.transcript = false
+    dirty.meta = false
+    dirty.branches = false
   }
 
   /** A finished turn changes the directory's preview and activity time. */
@@ -882,7 +919,7 @@ export const useChatStore = defineStore("chat", () => {
     if (channel === undefined) return
     if (branchId !== MAIN_BRANCH && !channel.lines.has(branchId)) return
     ensureBranch(channel, branchId)
-    publish(channel)
+    flush(channel)
   }
 
 

@@ -73,3 +73,17 @@ export function formatElapsedSeconds(durationMs: number, locale = "en"): string 
   const minutes = Math.floor(totalSeconds % 3600 / 60)
   return minutes > 0 ? `${hours}${unit.h} ${minutes}${unit.m}` : `${hours}${unit.h}`
 }
+
+/** A tool call's duration in one compact figure: `0.4s`, `2.3s`, `1m 12s`. */
+export function formatToolDuration(durationMs: number, locale = "en"): string {
+  const unit = locale.toLowerCase().startsWith("zh") ? { s: " 秒", m: " 分", h: " 小时" } : { s: "s", m: "m", h: "h" }
+  const safeDurationMs = Math.max(durationMs, 0)
+  if (safeDurationMs < 60_000) return `${Math.round(safeDurationMs / 100) / 10}${unit.s}`
+  const totalSeconds = Math.floor(safeDurationMs / 1000)
+  const minutes = Math.floor(totalSeconds / 60)
+  const seconds = totalSeconds % 60
+  if (minutes < 60) return seconds > 0 ? `${minutes}${unit.m} ${seconds}${unit.s}` : `${minutes}${unit.m}`
+  const hours = Math.floor(minutes / 60)
+  const rest = minutes % 60
+  return rest > 0 ? `${hours}${unit.h} ${rest}${unit.m}` : `${hours}${unit.h}`
+}

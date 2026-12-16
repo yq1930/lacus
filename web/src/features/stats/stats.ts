@@ -144,11 +144,31 @@ export type Sums = Record<(typeof SUMS)[number], number>
 /** `cost` sums the rows with a list price, and is absent when none has one. */
 export type Totals = Sums & { cost?: number }
 
-/** List price of a row's tokens; cache reads and writes without their own price count as prompt. */
+/** Tokens a price applies to; absent cache counts are zero. */
+export type PricedTokens = {
+  promptTokens: number
+  completionTokens: number
+  cacheReadTokens?: number
+  cacheWriteTokens?: number
+}
+
+/** List price of a call's tokens; cache reads and writes without their own price count as prompt. */
+export function costOf(usage: PricedTokens, price: UsagePrice): number {
+  const cacheRead = usage.cacheReadTokens ?? 0
+  const cacheWrite = usage.cacheWriteTokens ?? 0
+  const uncached = Math.max(0, usage.promptTokens - cacheRead - cacheWrite)
+  return (uncached * price.input + cacheRead * (price.cacheRead ?? price.input)
+    + cacheWrite * (price.cacheWrite ?? price.input) + usage.completionTokens * price.output) / 1e6
+}
+
+/** What cache reads saved against paying the full input price. */
+export function cacheSavings(usage: { cacheReadTokens?: number }, price: UsagePrice): number {
+  const read = usage.cacheReadTokens ?? 0
+  return read * Math.max(0, price.input - (price.cacheRead ?? price.input)) / 1e6
+}
+
 function cost(row: Sums, price: UsagePrice): number {
-  const uncached = Math.max(0, row.promptTokens - row.cacheReadTokens - row.cacheWriteTokens)
-  return (uncached * price.input + row.cacheReadTokens * (price.cacheRead ?? price.input)
-    + row.cacheWriteTokens * (price.cacheWrite ?? price.input) + row.completionTokens * price.output) / 1e6
+  return costOf(row, price)
 }
 
 export function totals(rows: RequestUsage[], prices: Map<string, UsagePrice>): Totals {
