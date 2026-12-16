@@ -12,6 +12,7 @@ import { MAIN_BRANCH, type ApprovalRequest, type AutoReview, type ModelId, type 
 import { ProtocolError, readAck, readHistory } from "../rpc/read"
 import { removeApproval, sessionCalls } from "./session-calls"
 import { useConnectionStore } from "./connection"
+import { usePreferencesStore } from "./preferences"
 import { useSessionsStore } from "./sessions"
 import { useToastStore } from "./toast"
 import { useUiStore } from "./ui"
@@ -355,13 +356,18 @@ export const useChatStore = defineStore("chat", () => {
   function alertUser(channel: Channel, key: TranslationKey): void {
     // The main window alerts for every Session; a Session window would alert twice.
     if (!channel.live || !inDesktopShell || soloWindow) return
+    const prefs = usePreferencesStore()
+    if (!prefs.desktopNotify) return
+    if (key === "desktop.runFinished" && !prefs.desktopNotifyFinished) return
+    if (key === "desktop.needsApproval" && !prefs.desktopNotifyApproval) return
+    if ((key === "desktop.needsAnswer" || key === "desktop.needsPlanReview") && !prefs.desktopNotifyQuestion) return
     const session = useSessionsStore().byId.get(channel.view.sessionId)
     const sessionId = channel.view.sessionId
     const activeSession = typeof window !== "undefined" && (
       window.location.pathname === `/chat/${sessionId}` ||
       useUiStore().splitSessionId === sessionId
     )
-    notifyDesktop(translate(key), session?.title ?? session?.preview ?? translate("sidebar.untitled"), { sessionId, activeSession })
+    notifyDesktop(translate(key), session?.title ?? session?.preview ?? translate("sidebar.untitled"), { sessionId, activeSession, sound: prefs.desktopNotifySound })
   }
 
   function receive(notification: Notification): void {

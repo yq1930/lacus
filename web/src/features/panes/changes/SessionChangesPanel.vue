@@ -1,12 +1,18 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from "vue"
 import { useI18n } from "vue-i18n"
-import { ChevronRight, MessageSquare, Trash2 } from "lucide-vue-next"
+import { ChevronRight, FileCode, MessageSquare, Minus, Plus, RefreshCw, Trash2 } from "lucide-vue-next"
 import { useChatStore } from "../../../stores/chat"
+import { useConnectionStore } from "../../../stores/connection"
+import { useFilesStore } from "../../../stores/files"
+import { useGitStore } from "../../../stores/git"
 import { usePanesStore } from "../../../stores/panes"
 import { useSessionsStore } from "../../../stores/sessions"
+import { useToastStore } from "../../../stores/toast"
 import { useUiStore, type ReviewNote } from "../../../stores/ui"
 import DiffLines from "../../../components/DiffLines.vue"
+import { parseGitDiff, type GitChangedFile, type GitChanges, type GitDiff } from "../../../rpc/git"
+import type { DiffLine } from "../../session/transcript/tool-display"
 import FileContextMenu from "../files/FileContextMenu.vue"
 import { sessionChanges, workspacePath, type FileEdit } from "./session-changes"
 
@@ -21,24 +27,71 @@ import { sessionChanges, workspacePath, type FileEdit } from "./session-changes"
 const props = defineProps<{ sessionId: string }>()
 const { t } = useI18n()
 const chat = useChatStore()
+const connection = useConnectionStore()
+const filesStore = useFilesStore()
+const git = useGitStore()
 const panes = usePanesStore()
 const sessions = useSessionsStore()
+const toast = useToastStore()
 const ui = useUiStore()
 
 const view = computed(() => chat.views[props.sessionId])
 const cwd = computed(() => sessions.byId.get(props.sessionId)?.cwd)
 const files = computed(() => sessionChanges(view.value?.rows ?? [], cwd.value))
+const running = computed(() => view.value?.sessionRunning === true || view.value?.running === true)
 const totals = computed(() => files.value.reduce((sum, file) => ({ added: sum.added + file.added, removed: sum.removed + file.removed }), { added: 0, removed: 0 }))
 /** Files the reader folded; every file starts open. */
 const folded = ref<Record<string, boolean>>({})
+const allFolded = computed(() => files.value.length > 0 && files.value.every((file) => folded.value[file.path] === true))
 const notes = computed(() => ui.reviewNotes[props.sessionId] ?? [])
+const mode = ref<"turn" | "tree">("turn")
+const treeModeAvailable = computed(() => git.changesAvailable && cwd.value !== undefined && git.places[cwd.value]?.root !== undefined)
+const tree = ref<GitChanges>()
+const treeLoading = ref(false)
+const treeError = ref("")
+const treeCount = computed(() => tree.value === undefined ? 0 : tree.value.staged.length + tree.value.unstaged.length + tree.value.untracked.length)
+type DiffState = { status: "loading" | "loaded" | "failed"; diff?: GitDiff; lines?: DiffLine[]; error?: string }
+type TreeRow = { file: GitChangedFile; key: string; open: boolean; diff?: DiffState }
+type TreeGroup = { key: "staged" | "unstaged" | "untracked"; title: string; staged: boolean; action: "stage" | "unstage"; files: TreeRow[] }
+const expanded = ref<Record<string, boolean>>({})
+const diffs = ref<Record<string, DiffState>>({})
+const pending = ref<string>()
+let treeGeneration = 0
+const treeGroups = computed<TreeGroup[]>(() => {
+  const current = tree.value
+  if (current === undefined) return []
+  const build = (key: TreeGroup["key"], title: string, staged: boolean, action: "stage" | "unstage", list: GitChangedFile[]): TreeGroup => ({
+    key, title, staged, action,
+    files: list.map((file) => {
+      const rowKey = diffKey(staged, file.path)
+      const open = expanded.value[rowKey] === true
+      return { file, key: rowKey, open, diff: open ? diffs.value[rowKey] ?? { status: "loading" } : undefined }
+    }),
+  })
+  return [
+    ...(current.staged.length > 0 ? [build("staged", t("git.staged"), true, "unstage", current.staged)] : []),
+    ...(current.unstaged.length > 0 ? [build("unstaged", t("git.unstaged"), false, "stage", current.unstaged)] : []),
+    ...(current.untracked.length > 0 ? [build("untracked", t("git.untracked"), false, "stage", current.untracked)] : []),
+  ]
+})
 /** The line being commented on, and the comment so far. */
 const drafting = ref<{ key: string; file: string; edit: FileEdit; index: number }>()
 const draftText = ref("")
 const draftField = ref<HTMLTextAreaElement[]>()
 const fileMenu = ref<InstanceType<typeof FileContextMenu>>()
 const body = ref<HTMLElement>()
-watch(() => props.sessionId, () => { folded.value = {}; drafting.value = undefined })
+watch(() => props.sessionId, () => {
+  folded.value = {}
+  drafting.value = undefined
+  mode.value = "turn"
+  tree.value = undefined
+  treeError.value = ""
+  treeLoading.value = false
+  expanded.value = {}
+  diffs.value = {}
+  pending.value = undefined
+  ++treeGeneration
+})
 watch(() => [props.sessionId, view.value?.status] as const, ([sessionId, status]) => {
   if (status === "ready" && view.value?.hasOlder) void chat.loadOlder(sessionId, 1)
 }, { immediate: true })
@@ -46,6 +99,7 @@ watch(() => [props.sessionId, view.value?.status] as const, ([sessionId, status]
 watch(() => [panes.changesTarget, files.value, view.value?.status, view.value?.loadingOlder] as const, ([target]) => {
   if (target?.sessionId !== props.sessionId || view.value?.status === "loading" || view.value?.loadingOlder) return
   panes.changesTarget = undefined
+  mode.value = "turn"
   const wanted = workspacePath(target.path, cwd.value).replace(/^(\.\/)+/, "")
   // A path written another way, such as through a linked folder, still finds the one changed file of its name.
   const name = wanted.split("/").at(-1)
@@ -55,6 +109,132 @@ watch(() => [panes.changesTarget, files.value, view.value?.status, view.value?.l
   folded.value = { ...folded.value, [file.path]: false }
   void nextTick(() => body.value?.querySelector(`[data-path="${CSS.escape(file.path)}"]`)?.scrollIntoView({ block: "start" }))
 }, { immediate: true })
+
+function errorMessage(cause: unknown): string {
+  return cause instanceof Error && cause.message ? cause.message : String(cause)
+}
+
+function diffKey(staged: boolean, path: string): string {
+  return `${staged ? "staged" : "unstaged"}:${path}`
+}
+
+function statusLabel(status: string): string {
+  return status === "?" ? "U" : status
+}
+
+function statusTone(status: string): string | undefined {
+  if (status === "A") return "success"
+  if (status === "D") return "danger"
+  if (status === "M" || status === "?" || status === "U") return "warning"
+  return "primary"
+}
+
+function fileLabel(file: GitChangedFile): string {
+  return file.oldPath === undefined ? file.path : `${file.oldPath} → ${file.path}`
+}
+
+function toggleAllFold(): void {
+  if (allFolded.value) folded.value = {}
+  else folded.value = Object.fromEntries(files.value.map((file) => [file.path, true]))
+}
+
+function showMode(next: "turn" | "tree"): void {
+  mode.value = next
+}
+
+function absolutePath(path: string, base?: string): string {
+  if (path.startsWith("/") || /^[A-Za-z]:[\\/]/.test(path)) return path
+  const root = (base ?? cwd.value ?? "").replace(/\/+$/, "")
+  const relative = path.replace(/^(\.\/)+/, "")
+  return root === "" ? relative : `${root}/${relative}`
+}
+
+async function openInFiles(path: string, base?: string): Promise<void> {
+  try {
+    await filesStore.open(props.sessionId, absolutePath(path, base), undefined, true)
+    panes.show(props.sessionId, "files")
+  } catch (cause) {
+    toast.push({ tone: "danger", title: t("chat.openFailed"), description: errorMessage(cause) })
+  }
+}
+
+async function loadTree(): Promise<void> {
+  const directory = cwd.value
+  if (directory === undefined || !git.changesAvailable) return
+  const request = ++treeGeneration
+  treeLoading.value = true
+  treeError.value = ""
+  expanded.value = {}
+  diffs.value = {}
+  try {
+    const found = await git.changes(directory)
+    if (request !== treeGeneration) return
+    tree.value = found
+  } catch (cause) {
+    if (request !== treeGeneration) return
+    treeError.value = errorMessage(cause)
+  } finally {
+    if (request === treeGeneration) treeLoading.value = false
+  }
+}
+
+async function loadDiff(key: string, staged: boolean, path: string): Promise<void> {
+  const directory = cwd.value
+  if (directory === undefined) return
+  const request = treeGeneration
+  diffs.value = { ...diffs.value, [key]: { status: "loading" } }
+  try {
+    const diff = await git.diff(directory, path, staged)
+    if (request !== treeGeneration) return
+    diffs.value = { ...diffs.value, [key]: { status: "loaded", diff, lines: parseGitDiff(diff.diff) } }
+  } catch (cause) {
+    if (request !== treeGeneration) return
+    diffs.value = { ...diffs.value, [key]: { status: "failed", error: errorMessage(cause) } }
+  }
+}
+
+function toggleDiff(staged: boolean, file: GitChangedFile): void {
+  const key = diffKey(staged, file.path)
+  const open = expanded.value[key] !== true
+  expanded.value = { ...expanded.value, [key]: open }
+  if (!open || diffs.value[key] !== undefined) return
+  void loadDiff(key, staged, file.path)
+}
+
+async function runAction(action: "stage" | "unstage", options: { paths?: string[]; all?: boolean }, key: string): Promise<void> {
+  const directory = cwd.value
+  if (directory === undefined || pending.value !== undefined || connection.phase !== "connected") return
+  pending.value = key
+  try {
+    if (action === "stage") await git.stage(directory, options)
+    else await git.unstage(directory, options)
+    await loadTree()
+  } catch (cause) {
+    toast.push({ tone: "danger", title: t(action === "stage" ? "git.stageFailed" : "git.unstageFailed"), description: errorMessage(cause) })
+  } finally {
+    pending.value = undefined
+  }
+}
+
+function stageFile(file: GitChangedFile): void {
+  void runAction("stage", { paths: [file.path] }, `stage:${file.path}`)
+}
+
+function unstageFile(file: GitChangedFile): void {
+  void runAction("unstage", { paths: [file.path] }, `unstage:${file.path}`)
+}
+
+function groupAction(group: TreeGroup): void {
+  void runAction(group.action, { all: true }, `${group.action}:all`)
+}
+
+watch(treeModeAvailable, (available) => { if (!available && mode.value === "tree") mode.value = "turn" })
+watch([mode, treeModeAvailable, cwd, () => connection.phase] as const, ([current, available, directory, phase]) => {
+  if (current === "tree" && available && directory !== undefined && phase === "connected") void loadTree()
+})
+watch(running, (now, before) => {
+  if (before && !now && mode.value === "tree" && treeModeAvailable.value) void loadTree()
+})
 
 function noteKey(edit: FileEdit, index: number): string {
   return `${edit.key}:${index}`
@@ -106,50 +286,124 @@ function putIntoComposer(): void {
 
 <template>
   <div class="changes-panel" role="region" :aria-label="t('sessionChanges.title')">
-    <header v-if="files.length" class="changes-header">
-      <span class="changes-summary">
-        {{ t("sessionChanges.files", { count: files.length }, files.length) }}
-        <span class="changes-stat" data-tone="success">+{{ totals.added }}</span>
-        <span class="changes-stat" data-tone="danger">−{{ totals.removed }}</span>
+    <header v-if="files.length || treeModeAvailable" class="changes-header">
+      <template v-if="mode === 'turn'">
+        <span v-if="files.length" class="changes-summary">
+          {{ t("sessionChanges.files", { count: files.length }, files.length) }}
+          <span class="changes-stat" data-tone="success">+{{ totals.added }}</span>
+          <span class="changes-stat" data-tone="danger">−{{ totals.removed }}</span>
+        </span>
+        <button v-if="files.length" type="button" class="ui-button" data-variant="ghost" data-size="xs" @click="toggleAllFold">{{ allFolded ? t("sessionChanges.expandAll") : t("sessionChanges.collapseAll") }}</button>
+      </template>
+      <span v-else class="changes-summary">
+        {{ t("sessionChanges.workingTree") }}
+        <span v-if="treeCount > 0" class="ui-badge" data-size="sm">{{ treeCount }}</span>
       </span>
+      <div v-if="treeModeAvailable" class="ui-segmented changes-mode" role="group" :aria-label="t('sessionChanges.mode')">
+        <button type="button" :aria-pressed="mode === 'turn'" @click="showMode('turn')">{{ t("sessionChanges.turnEdits") }} ({{ files.length }})</button>
+        <button type="button" :aria-pressed="mode === 'tree'" @click="showMode('tree')">{{ t("sessionChanges.workingTree") }} ({{ treeCount }})</button>
+      </div>
+      <button v-if="mode === 'tree'" type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :disabled="treeLoading" :aria-label="t('git.refresh')" v-tooltip="t('git.refresh')" @click="loadTree()">
+        <RefreshCw :class="{ 'is-spinning': treeLoading }" aria-hidden="true" />
+      </button>
     </header>
 
     <div ref="body" class="changes-body app-scroll-viewport">
-      <div v-if="!view || view.status === 'loading' || view.loadingOlder" class="changes-empty" role="status">{{ t("common.loading") }}</div>
-      <div v-else-if="view.hasOlder && view.olderError" class="changes-empty" role="alert">
-        <button type="button" class="ui-button" data-variant="secondary" data-size="sm" @click="chat.loadOlder(sessionId, 1)">{{ t("timeline.olderFailed") }}</button>
-      </div>
-      <p v-else-if="files.length === 0" class="changes-empty">{{ t("sessionChanges.empty") }}</p>
-      <section v-for="file in files" :key="file.path" class="changes-file" :data-path="file.path">
-        <button type="button" class="changes-file-toggle" :aria-expanded="!folded[file.path]" :title="file.path" @click="folded[file.path] = !folded[file.path]" @contextmenu.prevent="fileMenu?.open($event, { path: file.path, label: workspacePath(file.path, cwd), dir: false })">
-          <ChevronRight :size="14" :class="{ 'is-expanded': !folded[file.path] }" aria-hidden="true" />
-          <span class="changes-file-path">{{ workspacePath(file.path, cwd) }}</span>
-          <span class="changes-stat" data-tone="success">+{{ file.added }}</span>
-          <span v-if="file.removed" class="changes-stat" data-tone="danger">−{{ file.removed }}</span>
-        </button>
-        <div v-if="!folded[file.path]" class="changes-file-body">
-          <template v-for="(edit, index) in file.edits" :key="edit.key">
-            <hr v-if="index > 0" class="changes-separator">
-            <DiffLines :lines="edit.lines" numbered pickable :marked="marked(edit)" @pick="pick(file.path, edit, $event)">
-              <template #after="{ index: line }">
-                <form v-if="drafting?.key === noteKey(edit, line)" class="review-draft" @submit.prevent="saveNote">
-                  <textarea ref="draftField" v-model="draftText" class="ui-field" rows="2" :placeholder="t('review.placeholder')" :aria-label="t('review.placeholder')" @keydown.enter.exact.prevent="saveNote" @keydown.esc.stop.prevent="drafting = undefined" />
-                  <div class="review-draft-actions">
-                    <button type="button" class="ui-button" data-variant="ghost" data-size="sm" @click="drafting = undefined">{{ t("common.cancel") }}</button>
-                    <button type="submit" class="ui-button" data-variant="secondary" data-size="sm">{{ t("review.save") }}</button>
-                  </div>
-                </form>
-                <p v-else-if="noteAt(edit, line)" class="review-note">
-                  <MessageSquare :size="12" aria-hidden="true" />
-                  <span>{{ noteAt(edit, line)!.note }}</span>
-                  <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-label="t('review.remove')" v-tooltip="t('review.remove')" @click="ui.removeReviewNote(sessionId, noteKey(edit, line))"><Trash2 aria-hidden="true" /></button>
-                </p>
-              </template>
-            </DiffLines>
-            <p v-if="edit.hidden" class="changes-hidden">{{ t("sessionChanges.hiddenLines", { count: edit.hidden }, edit.hidden) }}</p>
-          </template>
+      <template v-if="mode === 'turn'">
+        <div v-if="!view || view.status === 'loading' || view.loadingOlder" class="changes-empty" role="status">{{ t("common.loading") }}</div>
+        <div v-else-if="view.hasOlder && view.olderError" class="changes-empty" role="alert">
+          <button type="button" class="ui-button" data-variant="secondary" data-size="sm" @click="chat.loadOlder(sessionId, 1)">{{ t("timeline.olderFailed") }}</button>
         </div>
-      </section>
+        <p v-else-if="files.length === 0" class="changes-empty">{{ t("sessionChanges.empty") }}</p>
+        <section v-for="file in files" :key="file.path" class="changes-file" :data-path="file.path">
+          <div class="changes-file-head">
+            <button type="button" class="changes-file-toggle" :aria-expanded="!folded[file.path]" :title="file.path" @click="folded[file.path] = !folded[file.path]" @contextmenu.prevent="fileMenu?.open($event, { path: file.path, label: workspacePath(file.path, cwd), dir: false })">
+              <ChevronRight :size="14" :class="{ 'is-expanded': !folded[file.path] }" aria-hidden="true" />
+              <span class="changes-file-path">{{ workspacePath(file.path, cwd) }}</span>
+              <span class="changes-stat" data-tone="success">+{{ file.added }}</span>
+              <span v-if="file.removed" class="changes-stat" data-tone="danger">−{{ file.removed }}</span>
+            </button>
+            <button type="button" class="ui-icon-button changes-file-open" data-variant="ghost" data-size="sm" :aria-label="t('sessionChanges.openInFiles')" v-tooltip="t('sessionChanges.openInFiles')" @click="openInFiles(file.path)">
+              <FileCode aria-hidden="true" />
+            </button>
+          </div>
+          <div v-if="!folded[file.path]" class="changes-file-body">
+            <template v-for="(edit, index) in file.edits" :key="edit.key">
+              <hr v-if="index > 0" class="changes-separator">
+              <DiffLines :lines="edit.lines" numbered pickable :marked="marked(edit)" @pick="pick(file.path, edit, $event)">
+                <template #after="{ index: line }">
+                  <form v-if="drafting?.key === noteKey(edit, line)" class="review-draft" @submit.prevent="saveNote">
+                    <textarea ref="draftField" v-model="draftText" class="ui-field" rows="2" :placeholder="t('review.placeholder')" :aria-label="t('review.placeholder')" @keydown.enter.exact.prevent="saveNote" @keydown.esc.stop.prevent="drafting = undefined" />
+                    <div class="review-draft-actions">
+                      <button type="button" class="ui-button" data-variant="ghost" data-size="sm" @click="drafting = undefined">{{ t("common.cancel") }}</button>
+                      <button type="submit" class="ui-button" data-variant="secondary" data-size="sm">{{ t("review.save") }}</button>
+                    </div>
+                  </form>
+                  <p v-else-if="noteAt(edit, line)" class="review-note">
+                    <MessageSquare :size="12" aria-hidden="true" />
+                    <span>{{ noteAt(edit, line)!.note }}</span>
+                    <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-label="t('review.remove')" v-tooltip="t('review.remove')" @click="ui.removeReviewNote(sessionId, noteKey(edit, line))"><Trash2 aria-hidden="true" /></button>
+                  </p>
+                </template>
+              </DiffLines>
+              <p v-if="edit.hidden" class="changes-hidden">{{ t("sessionChanges.hiddenLines", { count: edit.hidden }, edit.hidden) }}</p>
+            </template>
+          </div>
+        </section>
+      </template>
+      <template v-else>
+        <p v-if="treeError" class="ui-banner" data-tone="danger" role="alert">{{ treeError }}</p>
+        <div v-if="!tree && treeLoading" class="changes-empty" role="status">{{ t("common.loading") }}</div>
+        <div v-else-if="!tree && !treeError" class="changes-empty" role="status">{{ t("common.loading") }}</div>
+        <template v-else-if="tree">
+          <p v-if="tree.truncated" class="ui-banner" data-tone="warning">{{ t("git.truncated") }}</p>
+          <p v-if="treeGroups.length === 0" class="changes-empty">{{ t("git.clean") }}</p>
+          <section v-for="group in treeGroups" :key="group.key" class="changes-group">
+            <header class="changes-group-header">
+              <span class="changes-group-title">{{ group.title }}<span class="ui-badge" data-size="sm">{{ group.files.length }}</span></span>
+              <button type="button" class="ui-button" data-variant="ghost" data-size="xs" :disabled="pending !== undefined || connection.phase !== 'connected'" @click="groupAction(group)">{{ group.action === "stage" ? t("git.stageAll") : t("git.unstageAll") }}</button>
+            </header>
+            <div v-for="row in group.files" :key="row.key" class="changes-tree-file">
+              <div class="changes-tree-row">
+                <button type="button" class="changes-tree-toggle" :aria-expanded="row.open" :title="row.file.path" @click="toggleDiff(group.staged, row.file)">
+                  <ChevronRight :size="14" :class="{ 'is-expanded': row.open }" aria-hidden="true" />
+                  <span class="ui-badge changes-status" data-size="sm" :data-tone="statusTone(row.file.status)">{{ statusLabel(row.file.status) }}</span>
+                  <span class="changes-file-path">{{ fileLabel(row.file) }}</span>
+                  <span v-if="row.file.binary" class="changes-stat">{{ t("git.binary") }}</span>
+                  <template v-else>
+                    <span v-if="row.file.added !== undefined" class="changes-stat" data-tone="success">+{{ row.file.added }}</span>
+                    <span v-if="row.file.removed !== undefined" class="changes-stat" data-tone="danger">−{{ row.file.removed }}</span>
+                  </template>
+                </button>
+                <div class="changes-tree-actions">
+                  <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-label="t('sessionChanges.openInFiles')" v-tooltip="t('sessionChanges.openInFiles')" @click="openInFiles(row.file.path, tree?.root)">
+                    <FileCode aria-hidden="true" />
+                  </button>
+                  <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :disabled="pending !== undefined || connection.phase !== 'connected'" :aria-label="group.action === 'stage' ? t('git.stage') : t('git.unstage')" v-tooltip="group.action === 'stage' ? t('git.stage') : t('git.unstage')" @click="group.action === 'stage' ? stageFile(row.file) : unstageFile(row.file)">
+                    <Plus v-if="group.action === 'stage'" aria-hidden="true" /><Minus v-else aria-hidden="true" />
+                  </button>
+                </div>
+              </div>
+              <div v-if="row.open" class="changes-tree-diff">
+                <template v-if="row.diff?.status === 'failed'">
+                  <p class="changes-tree-note" role="alert">{{ row.diff?.error }}</p>
+                </template>
+                <template v-else-if="row.diff?.status === 'loaded'">
+                  <template v-if="row.diff?.diff?.binary">
+                    <p class="changes-tree-note">{{ t("git.binaryFile") }}</p>
+                  </template>
+                  <template v-else>
+                    <DiffLines v-if="(row.diff?.lines?.length ?? 0) > 0" :lines="row.diff?.lines ?? []" numbered />
+                    <p v-else class="changes-tree-note">{{ t("git.noDiff") }}</p>
+                  </template>
+                  <p v-if="row.diff?.diff?.truncated" class="changes-tree-note">{{ t("git.diffTruncated") }}</p>
+                </template>
+                <p v-else class="changes-tree-note" role="status">{{ t("common.loading") }}</p>
+              </div>
+            </div>
+          </section>
+        </template>
+      </template>
     </div>
     <FileContextMenu ref="fileMenu" :session-id="sessionId" />
     <footer v-if="notes.length" class="review-bar">
@@ -162,15 +416,18 @@ function putIntoComposer(): void {
 
 <style scoped>
 .changes-panel { display: flex; min-width: 0; min-height: 0; flex-direction: column; background: var(--background); }
-.changes-header { display: flex; min-width: 0; height: 36px; flex: none; align-items: center; padding: 0 var(--space-3); border-bottom: 1px solid var(--border); font-size: var(--text-sm); }
-.changes-summary { display: flex; min-width: 0; align-items: center; gap: var(--space-1); overflow: hidden; color: var(--muted-foreground); white-space: nowrap; }
+.changes-header { display: flex; min-width: 0; min-height: 36px; flex: none; flex-wrap: wrap; align-items: center; gap: var(--space-1) var(--space-2); padding: var(--space-1) var(--space-3); border-bottom: 1px solid var(--border); font-size: var(--text-sm); }
+.changes-summary { display: flex; min-width: 0; flex: 1 1 auto; align-items: center; gap: var(--space-1); overflow: hidden; color: var(--muted-foreground); white-space: nowrap; }
+.changes-mode { margin-left: auto; }
 .changes-body { display: flex; min-height: 0; flex: 1; flex-direction: column; gap: var(--space-2); padding: var(--space-3); overflow-y: auto; }
 .changes-empty { margin: auto; color: var(--muted-foreground); font-size: var(--text-sm); }
 .changes-file { flex: none; overflow: hidden; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--card); }
-.changes-file-toggle { display: flex; width: 100%; min-width: 0; height: var(--control-md); align-items: center; gap: var(--space-2); padding: 0 var(--space-3) 0 var(--space-2); border: 0; background: var(--muted); color: var(--foreground); font: inherit; font-size: var(--text-sm); text-align: left; cursor: pointer; }
+.changes-file-head { display: flex; min-width: 0; align-items: center; background: var(--muted); }
+.changes-file-toggle { display: flex; min-width: 0; height: var(--control-md); flex: 1; align-items: center; gap: var(--space-2); padding: 0 var(--space-2); border: 0; background: transparent; color: var(--foreground); font: inherit; font-size: var(--text-sm); text-align: left; cursor: pointer; }
 .changes-file-toggle:focus-visible { outline: none; box-shadow: inset 0 0 0 2px var(--ring); }
 .changes-file-toggle > svg { flex: none; color: var(--muted-foreground); transition: transform var(--duration-press) var(--ease-out); }
 .changes-file-toggle > svg.is-expanded { transform: rotate(90deg); }
+.changes-file-open { margin-right: var(--space-1); }
 .changes-file-path { min-width: 0; flex: 1; overflow: hidden; font-family: var(--font-mono); font-size: var(--text-xs); text-overflow: ellipsis; white-space: nowrap; }
 .changes-stat { flex: none; font-family: var(--font-mono); font-size: var(--text-xs); font-variant-numeric: tabular-nums; }
 .changes-stat[data-tone="success"] { color: var(--success); }
@@ -186,4 +443,17 @@ function putIntoComposer(): void {
 .review-note > span { min-width: 0; flex: 1; overflow-wrap: anywhere; }
 .review-bar { display: flex; flex: none; align-items: center; gap: var(--space-2); padding: var(--space-2) var(--space-3); border-top: 1px solid var(--border); font-size: var(--text-sm); }
 .review-bar > span { margin-right: auto; color: var(--muted-foreground); }
+.changes-group { display: grid; min-width: 0; flex: none; gap: var(--space-1); }
+.changes-group-header { display: flex; min-width: 0; align-items: center; gap: var(--space-2); }
+.changes-group-title { display: inline-flex; min-width: 0; flex: 1; align-items: center; gap: var(--space-1); color: var(--muted-foreground); font-size: var(--text-xs); font-weight: var(--weight-medium); }
+.changes-tree-file { min-width: 0; overflow: hidden; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--card); }
+.changes-tree-row { display: flex; min-width: 0; align-items: center; }
+.changes-tree-toggle { display: flex; min-width: 0; min-height: var(--control-md); flex: 1; align-items: center; gap: var(--space-1); padding: var(--space-1) var(--space-2); border: 0; background: transparent; color: var(--foreground); font: inherit; font-size: var(--text-sm); text-align: left; cursor: pointer; }
+.changes-tree-toggle:focus-visible { outline: none; box-shadow: inset 0 0 0 2px var(--ring); }
+.changes-tree-toggle > svg { flex: none; color: var(--muted-foreground); transition: transform var(--duration-press) var(--ease-out); }
+.changes-tree-toggle > svg.is-expanded { transform: rotate(90deg); }
+.changes-status { min-width: 18px; padding: 0 4px; font-family: var(--font-mono); }
+.changes-tree-actions { display: flex; flex: none; align-items: center; gap: 1px; padding-right: var(--space-1); }
+.changes-tree-diff { border-top: 1px solid var(--border); overflow-x: auto; }
+.changes-tree-note { margin: 0; padding: var(--space-2) var(--space-3); color: var(--muted-foreground); font-size: var(--text-xs); overflow-wrap: anywhere; }
 </style>

@@ -26,6 +26,12 @@ type Persisted = {
   menuBar: boolean
   /** The desktop app's global shortcut for the quick entry box, an accelerator; empty for none. */
   quickEntry: string
+  /** The desktop app shows system notifications. */
+  desktopNotify: boolean
+  desktopNotifyFinished: boolean
+  desktopNotifyApproval: boolean
+  desktopNotifyQuestion: boolean
+  desktopNotifySound: boolean
   openWith?: string
 }
 
@@ -35,7 +41,7 @@ function isView(value: unknown): value is TranscriptView {
 
 /** localStorage is outside the app: read it once, keeping only well-formed fields. */
 function readPersisted(): Persisted {
-  const fallback: Persisted = { transcriptView: "normal", keepAwake: true, autoArchive: false, autoCompactWindow: 0, maskSecrets: true, menuBar: true, quickEntry: QUICK_ENTRY_DEFAULT }
+  const fallback: Persisted = { transcriptView: "normal", keepAwake: true, autoArchive: false, autoCompactWindow: 0, maskSecrets: true, menuBar: true, quickEntry: QUICK_ENTRY_DEFAULT, desktopNotify: true, desktopNotifyFinished: true, desktopNotifyApproval: true, desktopNotifyQuestion: true, desktopNotifySound: true }
   try {
     const value: unknown = JSON.parse(localStorage.getItem(STORAGE_KEY) ?? "null")
     if (value === null || typeof value !== "object" || Array.isArray(value)) return fallback
@@ -48,6 +54,11 @@ function readPersisted(): Persisted {
       maskSecrets: typeof stored.maskSecrets === "boolean" ? stored.maskSecrets : fallback.maskSecrets,
       menuBar: typeof stored.menuBar === "boolean" ? stored.menuBar : fallback.menuBar,
       quickEntry: typeof stored.quickEntry === "string" && /^[A-Za-z0-9+]{0,64}$/.test(stored.quickEntry) ? stored.quickEntry : fallback.quickEntry,
+      desktopNotify: typeof stored.desktopNotify === "boolean" ? stored.desktopNotify : fallback.desktopNotify,
+      desktopNotifyFinished: typeof stored.desktopNotifyFinished === "boolean" ? stored.desktopNotifyFinished : fallback.desktopNotifyFinished,
+      desktopNotifyApproval: typeof stored.desktopNotifyApproval === "boolean" ? stored.desktopNotifyApproval : fallback.desktopNotifyApproval,
+      desktopNotifyQuestion: typeof stored.desktopNotifyQuestion === "boolean" ? stored.desktopNotifyQuestion : fallback.desktopNotifyQuestion,
+      desktopNotifySound: typeof stored.desktopNotifySound === "boolean" ? stored.desktopNotifySound : fallback.desktopNotifySound,
       ...(typeof stored.openWith === "string" ? { openWith: stored.openWith } : {}),
     }
   } catch { return fallback }
@@ -69,8 +80,13 @@ export const usePreferencesStore = defineStore("preferences", () => {
   const maskSecrets = ref(persisted.maskSecrets)
   const menuBar = ref(persisted.menuBar)
   const quickEntry = ref(persisted.quickEntry)
+  const desktopNotify = ref(persisted.desktopNotify)
+  const desktopNotifyFinished = ref(persisted.desktopNotifyFinished)
+  const desktopNotifyApproval = ref(persisted.desktopNotifyApproval)
+  const desktopNotifyQuestion = ref(persisted.desktopNotifyQuestion)
+  const desktopNotifySound = ref(persisted.desktopNotifySound)
   const openWith = ref(persisted.openWith)
-  watch([transcriptView, keepAwake, autoArchive, autoCompactWindow, maskSecrets, menuBar, quickEntry, openWith], () => {
+  watch([transcriptView, keepAwake, autoArchive, autoCompactWindow, maskSecrets, menuBar, quickEntry, desktopNotify, desktopNotifyFinished, desktopNotifyApproval, desktopNotifyQuestion, desktopNotifySound, openWith], () => {
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify({
         transcriptView: transcriptView.value,
@@ -80,6 +96,11 @@ export const usePreferencesStore = defineStore("preferences", () => {
         maskSecrets: maskSecrets.value,
         menuBar: menuBar.value,
         quickEntry: quickEntry.value,
+        desktopNotify: desktopNotify.value,
+        desktopNotifyFinished: desktopNotifyFinished.value,
+        desktopNotifyApproval: desktopNotifyApproval.value,
+        desktopNotifyQuestion: desktopNotifyQuestion.value,
+        desktopNotifySound: desktopNotifySound.value,
         openWith: openWith.value,
       }))
     } catch { /* best effort: full or disabled storage keeps the choice for this page load */ }
@@ -93,8 +114,13 @@ export const usePreferencesStore = defineStore("preferences", () => {
     adopt(maskSecrets, stored.maskSecrets)
     adopt(menuBar, stored.menuBar)
     adopt(quickEntry, stored.quickEntry)
+    adopt(desktopNotify, stored.desktopNotify)
+    adopt(desktopNotifyFinished, stored.desktopNotifyFinished)
+    adopt(desktopNotifyApproval, stored.desktopNotifyApproval)
+    adopt(desktopNotifyQuestion, stored.desktopNotifyQuestion)
+    adopt(desktopNotifySound, stored.desktopNotifySound)
     adopt(openWith, stored.openWith)
   })
 
-  return { transcriptView, keepAwake, autoArchive, autoCompactWindow, maskSecrets, menuBar, quickEntry, openWith }
+  return { transcriptView, keepAwake, autoArchive, autoCompactWindow, maskSecrets, menuBar, quickEntry, desktopNotify, desktopNotifyFinished, desktopNotifyApproval, desktopNotifyQuestion, desktopNotifySound, openWith }
 })

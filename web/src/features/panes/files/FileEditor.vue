@@ -9,7 +9,7 @@ import { codeToTokens } from "../../../vendor/shiki-web"
  * highlighted again once typing pauses.
  */
 const props = defineProps<{ text: string; lang?: string; wrap: boolean }>()
-const emit = defineEmits<{ "update:text": [text: string]; save: []; select: [] }>()
+const emit = defineEmits<{ "update:text": [text: string]; save: []; select: []; cancel: [] }>()
 const field = ref<HTMLTextAreaElement>()
 /** Each line's highlighted HTML from the last highlighting, by the line's text. */
 const highlighted = shallowRef(new Map<string, string>())
@@ -69,7 +69,7 @@ onBeforeUnmount(() => clearTimeout(timer))
 
 /** Types `text` at the caret as the browser would, so undo still works. */
 function insert(text: string): void {
-  if (document.execCommand("insertText", false, text)) return
+  if (typeof document !== "undefined" && typeof document.execCommand === "function" && document.execCommand("insertText", false, text)) return
   const element = field.value
   if (element === undefined) return
   element.setRangeText(text, element.selectionStart, element.selectionEnd, "end")
@@ -80,6 +80,12 @@ function onKey(event: KeyboardEvent): void {
   // WebKit sends the Enter that commits an input method's text after
   // compositionend, with keyCode 229.
   if (event.isComposing || event.keyCode === 229) return
+  if (event.key === "Escape" && !event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey) {
+    event.preventDefault()
+    event.stopPropagation()
+    emit("cancel")
+    return
+  }
   const mod = event.metaKey || event.ctrlKey
   if (mod && !event.altKey && event.key.toLowerCase() === "s") {
     event.preventDefault()
@@ -88,9 +94,10 @@ function onKey(event: KeyboardEvent): void {
   }
   const element = field.value
   if (element === undefined || mod || event.altKey) return
-  if (event.key === "Tab" && !event.shiftKey) {
+  if (event.key === "Tab") {
     event.preventDefault()
-    insert(indent.value)
+    if (event.shiftKey) outdent()
+    else insert(indent.value)
   } else if (event.key === "Enter" && !event.shiftKey) {
     // A new line keeps the indent of the one it breaks.
     const start = element.value.lastIndexOf("\n", element.selectionStart - 1) + 1
@@ -99,6 +106,60 @@ function onKey(event: KeyboardEvent): void {
     event.preventDefault()
     insert(`\n${leading}`)
   }
+}
+
+/** Removes one indent from each covered line, keeping the browser's undo stack and the selection. */
+function outdent(): void {
+  const element = field.value
+  if (element === undefined) return
+  const value = element.value
+  const start = element.selectionStart
+  const end = element.selectionEnd
+  const lineStart = value.lastIndexOf("\n", start - 1) + 1
+  let lineEnd = value.indexOf("\n", end)
+  if (lineEnd === -1) lineEnd = value.length
+  if (end > start && value[end - 1] === "\n") lineEnd = end - 1
+  if (lineEnd < lineStart) return
+  const lines = value.slice(lineStart, lineEnd).split("\n")
+  const width = indent.value === "\t" ? 2 : indent.value.length
+  const removed: number[] = []
+  let changed = false
+  const stripped = lines.map((line) => {
+    let next = line
+    if (next.startsWith("\t")) next = next.slice(1)
+    else {
+      let count = 0
+      while (count < width && next[count] === " ") count++
+      next = next.slice(count)
+    }
+    removed.push(line.length - next.length)
+    if (next !== line) changed = true
+    return next
+  })
+  if (!changed) return
+  const starts: number[] = []
+  let offset = lineStart
+  for (const line of lines) {
+    starts.push(offset)
+    offset += line.length + 1
+  }
+  const mapPosition = (at: number): number => {
+    let before = 0
+    for (let index = 0; index < lines.length; index++) {
+      const lineStartAt = starts[index]!
+      const count = removed[index]!
+      if (at <= lineStartAt) return at - before
+      if (at <= lineStartAt + count) return lineStartAt - before
+      if (at <= lineStartAt + lines[index]!.length) return at - before - count
+      before += count
+    }
+    return at - before
+  }
+  const replaced = stripped.join("\n")
+  element.setSelectionRange(lineStart, lineEnd)
+  insert(replaced)
+  element.setSelectionRange(mapPosition(start), mapPosition(end))
+  emit("select")
 }
 
 /** The lines the selection covers and its text; none for an empty selection. */

@@ -112,13 +112,19 @@ export async function openWorkspacePath(path: string, reveal: boolean): Promise<
  * Alerts the user through the system. The desktop shell drops it while the window is in front
  * showing that Session, and routes a click back to the Session.
  */
-export function notifyDesktop(title: string, body: string, options?: { sessionId?: string; activeSession?: boolean }): void {
+export function notifyDesktop(title: string, body: string, options?: { sessionId?: string; activeSession?: boolean; sound?: boolean }): void {
   void shell?.core.invoke("notify_attention", {
     title,
     body,
     sessionId: options?.sessionId ?? null,
     activeSession: options?.activeSession ?? null,
+    sound: options?.sound ?? true,
   }).catch(() => undefined)
+}
+
+/** Removes delivered system notifications for one Session. */
+export function clearSessionNotifications(sessionId: string): void {
+  void shell?.core.invoke("clear_session_notifications", { sessionId }).catch(() => undefined)
 }
 
 /** One file or folder the user dropped from Finder onto a workspace window. */

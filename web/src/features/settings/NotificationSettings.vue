@@ -5,7 +5,9 @@ import ConfirmDialog from "../../components/ConfirmDialog.vue"
 import { useSettingsText } from "../../i18n/settings-general"
 import { RpcError } from "../../rpc/client"
 import { NOTIFICATION_CHANNELS, NOTIFICATION_EVENTS, readNotificationSettings, type NotificationChannel, type NotificationEvent, type NotificationSettings } from "../../rpc/general-settings"
+import { canChooseWorkspace } from "../../desktop"
 import { useConnectionStore } from "../../stores/connection"
+import { usePreferencesStore } from "../../stores/preferences"
 import GeneralSettingsStatus from "./GeneralSettingsStatus.vue"
 import { bindSettingsDirty, messageFrom, reloadSettingsOnReconnect } from "./context"
 
@@ -27,6 +29,7 @@ type ChannelForm = { enabled: boolean; webhook: string; secret: string; forget: 
 const s = useSettingsText()
 const { locale } = useI18n()
 const connection = useConnectionStore()
+const prefs = usePreferencesStore()
 const confirm = ref<InstanceType<typeof ConfirmDialog>>()
 const snapshot = ref<NotificationSettings>()
 const form = reactive(Object.fromEntries(NOTIFICATION_CHANNELS.map((id) => [id, { enabled: false, webhook: "", secret: "", forget: false }])) as Record<NotificationChannel, ChannelForm>)
@@ -132,8 +135,33 @@ onMounted(load)
       <p>{{ s('Pushes to your group bots when a task ends or the agent needs you.', '任务结束或需要你处理时，推送到群机器人。') }}</p>
     </header>
     <GeneralSettingsStatus :busy="busy" :error="error" :saved="saved && !dirty" @reload="load" />
+    <section v-if="canChooseWorkspace" class="notify-desktop">
+      <h3 class="settings-section-title">{{ s('Desktop Notifications', '桌面通知') }}</h3>
+      <div class="settings-panel">
+        <section class="settings-control-line" data-control="switch" aria-labelledby="notify-desktop-master">
+          <div class="settings-control-label"><h4 id="notify-desktop-master">{{ s('Desktop notifications', '桌面通知') }}</h4></div>
+          <button type="button" role="switch" class="ui-switch" :aria-checked="prefs.desktopNotify" aria-labelledby="notify-desktop-master" @click="prefs.desktopNotify = !prefs.desktopNotify" />
+        </section>
+        <section class="settings-control-line" data-control="switch" aria-labelledby="notify-desktop-finished">
+          <div class="settings-control-label"><h4 id="notify-desktop-finished">{{ s('Task finished', '任务完成') }}</h4></div>
+          <button type="button" role="switch" class="ui-switch" :aria-checked="prefs.desktopNotifyFinished" aria-labelledby="notify-desktop-finished" :disabled="!prefs.desktopNotify" @click="prefs.desktopNotifyFinished = !prefs.desktopNotifyFinished" />
+        </section>
+        <section class="settings-control-line" data-control="switch" aria-labelledby="notify-desktop-approval">
+          <div class="settings-control-label"><h4 id="notify-desktop-approval">{{ s('Approval requested', '请求审批') }}</h4></div>
+          <button type="button" role="switch" class="ui-switch" :aria-checked="prefs.desktopNotifyApproval" aria-labelledby="notify-desktop-approval" :disabled="!prefs.desktopNotify" @click="prefs.desktopNotifyApproval = !prefs.desktopNotifyApproval" />
+        </section>
+        <section class="settings-control-line" data-control="switch" aria-labelledby="notify-desktop-question">
+          <div class="settings-control-label"><h4 id="notify-desktop-question">{{ s('Questions & plan reviews', '提问与计划审阅') }}</h4></div>
+          <button type="button" role="switch" class="ui-switch" :aria-checked="prefs.desktopNotifyQuestion" aria-labelledby="notify-desktop-question" :disabled="!prefs.desktopNotify" @click="prefs.desktopNotifyQuestion = !prefs.desktopNotifyQuestion" />
+        </section>
+        <section class="settings-control-line" data-control="switch" aria-labelledby="notify-desktop-sound">
+          <div class="settings-control-label"><h4 id="notify-desktop-sound">{{ s('Notification sound', '通知提示音') }}</h4></div>
+          <button type="button" role="switch" class="ui-switch" :aria-checked="prefs.desktopNotifySound" aria-labelledby="notify-desktop-sound" :disabled="!prefs.desktopNotify" @click="prefs.desktopNotifySound = !prefs.desktopNotifySound" />
+        </section>
+      </div>
+    </section>
     <form v-if="snapshot" class="settings-form" @submit.prevent="save">
-      <fieldset class="settings-fieldset" :disabled="busy || !editable">
+      <fieldset class="settings-fieldset" :disabled="busy || !editable || connection.phase !== 'connected'">
         <div v-for="channel in CHANNELS" :key="channel.id" class="settings-panel">
           <section class="settings-control-line" data-control="switch" :aria-labelledby="`notify-${channel.id}`">
             <div class="settings-control-label"><h3 :id="`notify-${channel.id}`">{{ s(...channel.name) }}</h3></div>

@@ -12,7 +12,7 @@ import { useAutoFix } from "./auto-fix"
 import EndLineDialog from "../features/panes/lines/EndLineDialog.vue"
 import NewLineDialog from "../features/panes/lines/NewLineDialog.vue"
 import { DETAIL_COVER_WIDTH } from "../features/panes/lines/line-state"
-import { closeDesktopWindow, overlayTitleBar, soloWindow } from "../desktop"
+import { clearSessionNotifications, closeDesktopWindow, overlayTitleBar, soloWindow } from "../desktop"
 import { settingsMessages } from "../i18n/settings"
 import { useConnectionStore } from "../stores/connection"
 import { useEnvironmentsStore } from "../stores/environments"
@@ -63,6 +63,8 @@ const splitId = computed(() => {
   return route.name === "chat-session" && id !== undefined && id !== sessionId.value && ui.splitAvailable && sessions.byId.has(id) ? id : undefined
 })
 watch(splitId, (id) => { if (id === undefined) ui.activePane = "main" })
+watch(sessionId, (id) => { if (id) clearSessionNotifications(id) }, { immediate: true })
+watch(() => ui.splitSessionId, (id) => { if (id) clearSessionNotifications(id) })
 // Every window opens the panes the model shows in the Sessions it has open.
 useToolPanes()
 // Background work runs once, in the main window.
@@ -347,6 +349,8 @@ function onKey(event: KeyboardEvent): void {
 
 /** The directory has no change notification; coming back to the tab refreshes it. */
 function onFocus(): void {
+  if (sessionId.value !== undefined) clearSessionNotifications(sessionId.value)
+  if (ui.splitSessionId !== undefined) clearSessionNotifications(ui.splitSessionId)
   if (connection.phase !== "connected") return
   void sessions.refresh()
   void useEnvironmentsStore().refresh()

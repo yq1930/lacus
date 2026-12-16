@@ -1,5 +1,6 @@
 /** Readers of the `git.*` management replies (docs/design/web-workspace.md §4.5). */
 import { arr, bool, fail, num, obj, optStr, str, type Json } from "./read-core"
+import type { DiffLine } from "../features/session/transcript/tool-display"
 
 /** Where a directory lies in Git; `root` is absent outside a repository. */
 export type GitPlace = { path: string; root?: string; main?: string; branch?: string }
@@ -17,6 +18,11 @@ export type GitPullRequestView = { provider: GitProvider } & ({ available: true;
 export type GitJobLog = { name: string; url?: string; log: string; error?: string }
 
 export type CreatedWorktree = { path: string; branch: string }
+
+export type GitChangedFile = { path: string; oldPath?: string; status: string; added?: number; removed?: number; binary: boolean }
+export type GitChanges = { root: string; branch?: string; staged: GitChangedFile[]; unstaged: GitChangedFile[]; untracked: GitChangedFile[]; truncated: boolean }
+export type GitDiff = { path: string; diff: string; truncated: boolean; binary: boolean }
+export type GitCommitResult = { commit: string; summary: string }
 
 const CHECK_STATES: readonly GitCheckState[] = ["success", "failure", "pending", "skipped", "neutral"]
 
@@ -99,4 +105,95 @@ export function readJobLogs(value: unknown): GitJobLog[] {
 export function readCreatedWorktree(value: unknown): CreatedWorktree {
   const source = obj(value, "git.worktree.create")
   return { path: str(source, "path", "git.worktree.create"), branch: str(source, "branch", "git.worktree.create") }
+}
+
+function changedFile(value: unknown, at: string): GitChangedFile {
+  const source = obj(value, at)
+  const found: GitChangedFile = { path: str(source, "path", at), status: str(source, "status", at), binary: bool(source, "binary", at) }
+  const oldPath = optStr(source, "oldPath", at)
+  if (oldPath !== undefined) found.oldPath = oldPath
+  if (source.added !== undefined && source.added !== null) found.added = num(source, "added", at)
+  if (source.removed !== undefined && source.removed !== null) found.removed = num(source, "removed", at)
+  return found
+}
+
+function changedFiles(value: unknown, at: string): GitChangedFile[] {
+  return arr(value, at).map((item, index) => changedFile(item, `${at}[${index}]`))
+}
+
+export function readGitChanges(value: unknown): GitChanges {
+  const at = "git.changes"
+  const source = obj(value, at)
+  const changes: GitChanges = {
+    root: str(source, "root", at),
+    staged: changedFiles(source.staged, `${at}.staged`),
+    unstaged: changedFiles(source.unstaged, `${at}.unstaged`),
+    untracked: changedFiles(source.untracked, `${at}.untracked`),
+    truncated: bool(source, "truncated", at),
+  }
+  const branch = optStr(source, "branch", at)
+  if (branch !== undefined) changes.branch = branch
+  return changes
+}
+
+export function readGitDiff(value: unknown): GitDiff {
+  const at = "git.diff"
+  const source = obj(value, at)
+  return { path: str(source, "path", at), diff: str(source, "diff", at), truncated: bool(source, "truncated", at), binary: bool(source, "binary", at) }
+}
+
+export function readGitCommit(value: unknown): GitCommitResult {
+  const at = "git.commit"
+  const source = obj(value, at)
+  return { commit: str(source, "commit", at), summary: str(source, "summary", at) }
+}
+
+export function readGitEmpty(value: unknown): void {
+  obj(value, "reply")
+}
+
+/**
+ * Display lines of a `git diff` unified diff: file headers and hunk metadata
+ * are skipped, hunk ranges become line numbers, and a gap between hunks is an
+ * omitted row counting the unchanged lines between them.
+ */
+export function parseGitDiff(unified: string): DiffLine[] {
+  const lines: DiffLine[] = []
+  const raw = unified.split("\n")
+  if (raw.length > 0 && raw[raw.length - 1] === "") raw.pop()
+  let oldLine = 0
+  let newLine = 0
+  let inHunk = false
+  let hunkSeen = false
+  for (const text of raw) {
+    if (text.startsWith("\\") || text.startsWith("Binary files ")) continue
+    if (text.startsWith("diff --git ")) {
+      inHunk = false
+      continue
+    }
+    const hunk = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(text)
+    if (hunk !== null) {
+      const nextOld = Number(hunk[1])
+      const nextNew = Number(hunk[2])
+      if (hunkSeen && nextNew > newLine) lines.push({ sign: " ", text: "", omitted: nextNew - newLine })
+      oldLine = nextOld
+      newLine = nextNew
+      inHunk = true
+      hunkSeen = true
+      continue
+    }
+    if (!inHunk) continue
+    if (text.startsWith("+")) {
+      lines.push({ sign: "+", text: text.slice(1), line: newLine })
+      newLine++
+    } else if (text.startsWith("-")) {
+      lines.push({ sign: "-", text: text.slice(1), line: oldLine })
+      oldLine++
+    } else if (text.startsWith(" ")) {
+      lines.push({ sign: " ", text: text.slice(1), line: newLine })
+      oldLine++
+      newLine++
+    }
+  }
+  return lines
 }

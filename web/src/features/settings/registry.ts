@@ -28,7 +28,7 @@ export const SETTINGS_PAGES: readonly SettingsPage[] = [
   { id: "account", group: "groupApp", icon: UserCircle, offline: true, keywords: ["sign in sign out plan usage credits", "登录 退出 套餐 用量 额度"] },
   { id: "appearance", group: "groupApp", icon: Palette, offline: true, keywords: ["theme dark light font size language transcript", "主题 深色 浅色 字号 语言 对话视图"] },
   { id: "general", group: "groupApp", icon: Cog, offline: true, keywords: ["keep awake sleep archive pull request suggestion shortcut", "休眠 归档 PR 建议 快捷键"] },
-  { id: "notifications", group: "groupApp", icon: Bell, keywords: ["notifications push WeCom Feishu Lark DingTalk webhook bot", "通知 推送 企业微信 飞书 钉钉 群机器人 Webhook"] },
+  { id: "notifications", group: "groupApp", icon: Bell, offline: true, keywords: ["notifications push WeCom Feishu Lark DingTalk webhook bot", "通知 推送 企业微信 飞书 钉钉 群机器人 Webhook"] },
   { id: "agent", group: "groupAgent", icon: Settings2, keywords: ["default model reply language output style explanatory learning subagent member auxiliary title", "默认模型 回复语言 中文 英文 回复风格 讲解 学习 子代理 成员 辅助模型 标题"] },
   { id: "agents", group: "groupAgent", icon: Bot, keywords: ["subagents custom agents members delegate reviewer instructions tools model plugin claude agent files", "子代理 自定义 智能体 成员 派活 审查 说明 工具 模型 插件 Claude Code 代理文件"] },
   { id: "styles", group: "groupAgent", icon: PenLine, keywords: ["output styles reply tone format custom explanatory learning claude code", "回复风格 输出风格 语气 格式 自定义 讲解 学习 结论"] },

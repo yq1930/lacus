@@ -2,13 +2,16 @@
 import { computed, onBeforeUnmount, ref, watch } from "vue"
 import { useRouter } from "vue-router"
 import { useI18n } from "vue-i18n"
-import { CircleCheck, CircleDashed, CircleMinus, CircleX, Copy, ExternalLink, GitFork, GitPullRequest, LoaderCircle, RefreshCw, Wrench } from "lucide-vue-next"
+import { ChevronRight, CircleCheck, CircleDashed, CircleMinus, CircleX, Copy, ExternalLink, FileCode, FileDiff, GitCommit, GitFork, GitPullRequest, LoaderCircle, Minus, Plus, RefreshCw, Wrench } from "lucide-vue-next"
 import ConfirmDialog from "../../../components/ConfirmDialog.vue"
+import DiffLines from "../../../components/DiffLines.vue"
 import { copyText } from "../../../clipboard"
 import { MAIN_BRANCH } from "../../../rpc/protocol"
-import type { GitCheckState, GitPullRequestView, GitStatus } from "../../../rpc/git"
+import { parseGitDiff, type GitChangedFile, type GitChanges, type GitCheckState, type GitDiff, type GitPullRequestView, type GitStatus } from "../../../rpc/git"
+import type { DiffLine } from "../../session/transcript/tool-display"
 import { useChatStore } from "../../../stores/chat"
 import { useConnectionStore } from "../../../stores/connection"
+import { useFilesStore } from "../../../stores/files"
 import { useGitStore } from "../../../stores/git"
 import { useSessionsStore } from "../../../stores/sessions"
 import { useToastStore } from "../../../stores/toast"
@@ -27,16 +30,29 @@ const { t } = useI18n()
 const router = useRouter()
 const chat = useChatStore()
 const connection = useConnectionStore()
+const files = useFilesStore()
 const git = useGitStore()
 const sessions = useSessionsStore()
 const toast = useToastStore()
 const ui = useUiStore()
+const panes = usePanesStore()
 const confirm = ref<InstanceType<typeof ConfirmDialog>>()
 const status = ref<GitStatus>()
 const pullRequest = ref<GitPullRequestView>()
 const error = ref("")
 const loading = ref(false)
 const removing = ref(false)
+type DiffState = { status: "loading" | "loaded" | "failed"; diff?: GitDiff; lines?: DiffLine[]; error?: string }
+type TreeRow = { file: GitChangedFile; key: string; open: boolean; diff?: DiffState }
+type TreeGroup = { key: "staged" | "unstaged" | "untracked"; title: string; staged: boolean; action: "stage" | "unstage"; files: TreeRow[] }
+const workingTree = ref<GitChanges>()
+const workingTreeError = ref("")
+const commitMessage = ref("")
+const committing = ref(false)
+const pending = ref<string>()
+const expanded = ref<Record<string, boolean>>({})
+const diffs = ref<Record<string, DiffState>>({})
+let diffGeneration = 0
 const cwd = computed(() => sessions.byId.get(props.sessionId)?.cwd)
 const view = computed(() => chat.views[props.sessionId])
 const running = computed(() => view.value?.sessionRunning === true || view.value?.running === true)
@@ -45,6 +61,26 @@ const gitlab = computed(() => pullRequest.value?.provider === "gitlab")
 const checks = computed(() => pullRequest.value?.available === true ? pullRequest.value.pullRequest?.checks ?? [] : [])
 /** The checks that failed once all of them finished. */
 const failed = computed(() => pullRequest.value?.available === true && pullRequest.value.pullRequest ? failedChecks(pullRequest.value.pullRequest) : undefined)
+const treeMode = computed(() => git.changesAvailable && cwd.value !== undefined && git.places[cwd.value]?.root !== undefined)
+const treeCount = computed(() => workingTree.value === undefined ? 0 : workingTree.value.staged.length + workingTree.value.unstaged.length + workingTree.value.untracked.length)
+const busy = computed(() => pending.value !== undefined || committing.value)
+const treeGroups = computed<TreeGroup[]>(() => {
+  const current = workingTree.value
+  if (current === undefined) return []
+  const build = (key: TreeGroup["key"], title: string, staged: boolean, action: "stage" | "unstage", list: GitChangedFile[]): TreeGroup => ({
+    key, title, staged, action,
+    files: list.map((file) => {
+      const rowKey = diffKey(staged, file.path)
+      const open = expanded.value[rowKey] === true
+      return { file, key: rowKey, open, diff: open ? diffs.value[rowKey] ?? { status: "loading" } : undefined }
+    }),
+  })
+  return [
+    ...(current.staged.length > 0 ? [build("staged", t("git.staged"), true, "unstage", current.staged)] : []),
+    ...(current.unstaged.length > 0 ? [build("unstaged", t("git.unstaged"), false, "stage", current.unstaged)] : []),
+    ...(current.untracked.length > 0 ? [build("untracked", t("git.untracked"), false, "stage", current.untracked)] : []),
+  ]
+})
 const { requestFix } = useCiFix()
 const tally = computed(() => (["failure", "pending", "success", "skipped"] as const).flatMap((state) => {
   const count = checks.value.filter((check) => check.state === state || (state === "skipped" && check.state === "neutral")).length
@@ -58,12 +94,41 @@ function message(cause: unknown): string {
   return cause instanceof Error && cause.message ? cause.message : String(cause)
 }
 
+function diffKey(staged: boolean, path: string): string {
+  return `${staged ? "staged" : "unstaged"}:${path}`
+}
+
+function statusLabel(status: string): string {
+  return status === "?" ? "U" : status
+}
+
+function statusTone(status: string): string | undefined {
+  if (status === "A") return "success"
+  if (status === "D") return "danger"
+  if (status === "M" || status === "?" || status === "U") return "warning"
+  return "primary"
+}
+
+function fileLabel(file: GitChangedFile): string {
+  return file.oldPath === undefined ? file.path : `${file.oldPath} → ${file.path}`
+}
+
+function applyChanges(found: GitChanges): void {
+  workingTree.value = found
+  workingTreeError.value = ""
+  expanded.value = {}
+  diffs.value = {}
+  ++diffGeneration
+}
+
 async function refresh(): Promise<void> {
   const directory = cwd.value
   if (directory === undefined || connection.phase !== "connected") return
   const request = ++generation
   loading.value = true
-  const [found, pr] = await Promise.allSettled([git.status(directory), git.pullRequest(directory)])
+  const wantChanges = treeMode.value
+  const changesPromise: Promise<GitChanges | undefined> = wantChanges ? git.changes(directory) : Promise.resolve(undefined)
+  const [found, pr, changed] = await Promise.allSettled([git.status(directory), git.pullRequest(directory), changesPromise])
   if (request !== generation) return
   loading.value = false
   if (found.status === "fulfilled") { status.value = found.value; error.value = "" } else error.value = message(found.reason)
@@ -71,19 +136,138 @@ async function refresh(): Promise<void> {
     pullRequest.value = pr.value
     if (pr.value.available) notePullRequest(directory, pr.value.pullRequest)
   }
+  if (wantChanges) {
+    if (changed.status === "fulfilled" && changed.value !== undefined) applyChanges(changed.value)
+    else if (changed.status === "rejected") workingTreeError.value = message(changed.reason)
+  }
+}
+
+async function reloadAfterChange(): Promise<void> {
+  const directory = cwd.value
+  if (directory === undefined || connection.phase !== "connected") return
+  const request = ++generation
+  loading.value = true
+  const wantChanges = treeMode.value
+  const changesPromise: Promise<GitChanges | undefined> = wantChanges ? git.changes(directory) : Promise.resolve(undefined)
+  const [found, changed] = await Promise.allSettled([git.status(directory), changesPromise])
+  if (request !== generation) return
+  loading.value = false
+  if (found.status === "fulfilled") { status.value = found.value; error.value = "" } else error.value = message(found.reason)
+  if (wantChanges) {
+    if (changed.status === "fulfilled" && changed.value !== undefined) applyChanges(changed.value)
+    else if (changed.status === "rejected") workingTreeError.value = message(changed.reason)
+  }
+}
+
+async function openInFiles(path: string): Promise<void> {
+  const root = workingTree.value?.root ?? cwd.value
+  if (root === undefined) return
+  const absolute = path.startsWith("/") ? path : `${root.replace(/\/+$/, "")}/${path.replace(/^(\.\/)+/, "")}`
+  try {
+    await files.open(props.sessionId, absolute, undefined, true)
+    panes.show(props.sessionId, "files")
+  } catch (cause) {
+    toast.push({ tone: "danger", title: t("chat.openFailed"), description: message(cause) })
+  }
+}
+
+async function commit(): Promise<void> {
+  const directory = cwd.value
+  const text = commitMessage.value.trim()
+  if (directory === undefined || busy.value || text === "" || (workingTree.value?.staged.length ?? 0) === 0) return
+  committing.value = true
+  try {
+    const result = await git.commit(directory, text)
+    commitMessage.value = ""
+    expanded.value = {}
+    diffs.value = {}
+    ++diffGeneration
+    toast.push({ tone: "success", title: `${t("git.committed")} ${result.commit}`, description: result.summary || result.commit })
+    await reloadAfterChange()
+  } catch (cause) {
+    toast.push({ tone: "danger", title: t("git.commitFailed"), description: message(cause) })
+  } finally {
+    committing.value = false
+  }
+}
+
+async function runStage(action: "stage" | "unstage", options: { paths?: string[]; all?: boolean }, key: string): Promise<void> {
+  const directory = cwd.value
+  if (directory === undefined || busy.value) return
+  pending.value = key
+  try {
+    if (action === "stage") await git.stage(directory, options)
+    else await git.unstage(directory, options)
+    await reloadAfterChange()
+  } catch (cause) {
+    toast.push({ tone: "danger", title: t(action === "stage" ? "git.stageFailed" : "git.unstageFailed"), description: message(cause) })
+  } finally {
+    pending.value = undefined
+  }
+}
+
+function stageFile(file: GitChangedFile): void {
+  void runStage("stage", { paths: [file.path] }, `stage:${file.path}`)
+}
+
+function unstageFile(file: GitChangedFile): void {
+  void runStage("unstage", { paths: [file.path] }, `unstage:${file.path}`)
+}
+
+function groupAction(group: TreeGroup): void {
+  void runStage(group.action, { all: true }, `${group.action}:all`)
+}
+
+async function loadDiff(key: string, staged: boolean, path: string): Promise<void> {
+  const directory = cwd.value
+  if (directory === undefined) return
+  const request = diffGeneration
+  diffs.value = { ...diffs.value, [key]: { status: "loading" } }
+  try {
+    const diff = await git.diff(directory, path, staged)
+    if (request !== diffGeneration) return
+    diffs.value = { ...diffs.value, [key]: { status: "loaded", diff, lines: parseGitDiff(diff.diff) } }
+  } catch (cause) {
+    if (request !== diffGeneration) return
+    diffs.value = { ...diffs.value, [key]: { status: "failed", error: message(cause) } }
+  }
+}
+
+function toggleDiff(staged: boolean, file: GitChangedFile): void {
+  const key = diffKey(staged, file.path)
+  const open = expanded.value[key] !== true
+  expanded.value = { ...expanded.value, [key]: open }
+  if (!open || diffs.value[key] !== undefined) return
+  void loadDiff(key, staged, file.path)
 }
 
 watch([cwd, () => connection.phase], () => {
   status.value = undefined
   pullRequest.value = undefined
+  workingTree.value = undefined
+  workingTreeError.value = ""
+  commitMessage.value = ""
+  expanded.value = {}
+  diffs.value = {}
+  ++diffGeneration
   void refresh()
 }, { immediate: true })
+watch(treeMode, (available) => {
+  if (!available) {
+    workingTree.value = undefined
+    workingTreeError.value = ""
+    expanded.value = {}
+    diffs.value = {}
+    ++diffGeneration
+  } else if (connection.phase === "connected" && status.value !== undefined) void refresh()
+})
 // A run may commit, push or open the pull request; read again once it ends.
 watch(running, (now, before) => { if (before && !now) void refresh() })
 timer = setInterval(() => { void refresh() }, REFRESH_MS)
 onBeforeUnmount(() => {
   clearInterval(timer)
   ++generation
+  ++diffGeneration
 })
 
 const STATE_ICON: Record<GitCheckState, typeof CircleCheck> = { success: CircleCheck, failure: CircleX, pending: CircleDashed, skipped: CircleMinus, neutral: CircleMinus }
@@ -131,7 +315,7 @@ async function removeWorktree(): Promise<void> {
     sessions.forgetWorkspace(found.root)
     if (connection.supports("session.archive")) await sessions.setArchived(props.sessionId, true)
     if (ui.lastSessionId === props.sessionId) ui.lastSessionId = undefined
-    usePanesStore().close(props.sessionId)
+    panes.close(props.sessionId)
     await router.replace({ name: "chat-new", query: { cwd: found.main } })
   } catch (cause) {
     error.value = message(cause)
@@ -174,6 +358,81 @@ async function removeWorktree(): Promise<void> {
           <dd class="git-path"><code :title="status.main">{{ status.main }}</code></dd>
         </div>
       </dl>
+    </section>
+
+    <section v-if="treeMode" class="git-card git-tree">
+      <header class="git-card-header">
+        <FileDiff :size="14" aria-hidden="true" />
+        <strong>{{ t("git.workingTree") }}</strong>
+        <span v-if="treeCount > 0" class="ui-badge" data-size="sm">{{ treeCount }}</span>
+      </header>
+      <p v-if="workingTreeError" class="ui-banner" data-tone="danger" role="alert">{{ workingTreeError }}</p>
+      <p v-if="!workingTree && loading && !workingTreeError" class="git-note" role="status">{{ t("common.loading") }}</p>
+      <template v-else-if="workingTree">
+        <form v-if="treeCount > 0" class="git-commit" @submit.prevent="commit">
+          <textarea
+            v-model="commitMessage"
+            class="ui-field git-commit-input"
+            data-size="sm"
+            rows="2"
+            :placeholder="t('git.commitPlaceholder')"
+            :aria-label="t('git.commitMessage')"
+            :disabled="committing"
+            @keydown.meta.enter.prevent="commit"
+            @keydown.ctrl.enter.prevent="commit"
+          />
+          <button type="submit" class="ui-button" data-variant="primary" data-size="sm" :disabled="busy || commitMessage.trim() === '' || workingTree.staged.length === 0">
+            <GitCommit aria-hidden="true" />{{ t("git.commit") }}<template v-if="workingTree.staged.length > 0"> ({{ workingTree.staged.length }})</template>
+          </button>
+        </form>
+        <p v-if="workingTree.truncated" class="git-note">{{ t("git.truncated") }}</p>
+        <p v-if="treeCount === 0" class="git-note">{{ t("git.clean") }}</p>
+        <section v-for="group in treeGroups" :key="group.key" class="git-group">
+          <header class="git-group-header">
+            <h4>{{ group.title }}<span class="ui-badge" data-size="sm">{{ group.files.length }}</span></h4>
+            <button type="button" class="ui-button" data-variant="ghost" data-size="xs" :disabled="busy || connection.phase !== 'connected'" @click="groupAction(group)">{{ group.action === "stage" ? t("git.stageAll") : t("git.unstageAll") }}</button>
+          </header>
+          <div v-for="row in group.files" :key="row.key" class="git-file">
+            <div class="git-file-row">
+              <button type="button" class="git-file-toggle" :aria-expanded="row.open" :title="row.file.path" @click="toggleDiff(group.staged, row.file)">
+                <ChevronRight :size="14" :class="{ 'is-expanded': row.open }" aria-hidden="true" />
+                <span class="ui-badge git-status" data-size="sm" :data-tone="statusTone(row.file.status)">{{ statusLabel(row.file.status) }}</span>
+                <span class="git-file-path">{{ fileLabel(row.file) }}</span>
+                <span v-if="row.file.binary" class="git-stat">{{ t("git.binary") }}</span>
+                <template v-else>
+                  <span v-if="row.file.added !== undefined" class="git-stat" data-tone="success">+{{ row.file.added }}</span>
+                  <span v-if="row.file.removed !== undefined" class="git-stat" data-tone="danger">−{{ row.file.removed }}</span>
+                </template>
+              </button>
+              <div class="git-file-actions">
+                <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-label="t('git.openInFiles')" v-tooltip="t('git.openInFiles')" @click="openInFiles(row.file.path)">
+                  <FileCode aria-hidden="true" />
+                </button>
+                <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :disabled="busy || connection.phase !== 'connected'" :aria-label="group.action === 'stage' ? t('git.stage') : t('git.unstage')" v-tooltip="group.action === 'stage' ? t('git.stage') : t('git.unstage')" @click="group.action === 'stage' ? stageFile(row.file) : unstageFile(row.file)">
+                  <Plus v-if="group.action === 'stage'" aria-hidden="true" /><Minus v-else aria-hidden="true" />
+                </button>
+              </div>
+            </div>
+            <div v-if="row.open" class="git-diff">
+              <template v-if="row.diff?.status === 'failed'">
+                <p class="git-diff-note" role="alert">{{ row.diff?.error }}</p>
+              </template>
+              <template v-else-if="row.diff?.status === 'loaded'">
+                <template v-if="row.diff?.diff?.binary">
+                  <p class="git-diff-note">{{ t("git.binaryFile") }}</p>
+                </template>
+                <template v-else>
+                  <DiffLines v-if="(row.diff?.lines?.length ?? 0) > 0" :lines="row.diff?.lines ?? []" numbered />
+                  <p v-else class="git-diff-note">{{ t("git.noDiff") }}</p>
+                </template>
+                <p v-if="row.diff?.diff?.truncated" class="git-diff-note">{{ t("git.diffTruncated") }}</p>
+              </template>
+              <p v-else class="git-diff-note" role="status">{{ t("common.loading") }}</p>
+            </div>
+          </div>
+        </section>
+      </template>
+      <p v-else-if="!workingTreeError" class="git-note">{{ t("git.clean") }}</p>
     </section>
 
     <section v-if="status" class="git-card">
@@ -250,4 +509,26 @@ async function removeWorktree(): Promise<void> {
 .git-checks a, .git-checks span { min-width: 0; overflow: hidden; color: var(--foreground); text-overflow: ellipsis; white-space: nowrap; }
 .git-checks a:hover { text-decoration: underline; }
 .git-action { align-self: flex-start; }
+.git-tree { gap: var(--space-3); }
+.git-commit { display: grid; min-width: 0; gap: var(--space-2); }
+.git-commit-input { width: 100%; min-height: 56px; resize: vertical; }
+.git-commit > .ui-button { justify-self: start; }
+.git-group { display: grid; min-width: 0; gap: var(--space-1); }
+.git-group + .git-group { padding-top: var(--space-2); border-top: 1px solid var(--border); }
+.git-group-header { display: flex; min-width: 0; align-items: center; gap: var(--space-2); }
+.git-group-header h4 { display: flex; min-width: 0; flex: 1; align-items: center; gap: var(--space-1); margin: 0; color: var(--muted-foreground); font-size: var(--text-xs); font-weight: var(--weight-medium); }
+.git-file { min-width: 0; overflow: hidden; border: 1px solid var(--border); border-radius: var(--control-sm-radius); background: var(--background); }
+.git-file-row { display: flex; min-width: 0; align-items: center; }
+.git-file-toggle { display: flex; min-width: 0; min-height: var(--control-md); flex: 1; align-items: center; gap: var(--space-1); padding: var(--space-1) var(--space-2); border: 0; background: transparent; color: var(--foreground); font: inherit; font-size: var(--text-sm); text-align: left; cursor: pointer; }
+.git-file-toggle:focus-visible { outline: none; box-shadow: inset 0 0 0 2px var(--ring); }
+.git-file-toggle > svg { flex: none; color: var(--muted-foreground); transition: transform var(--duration-press) var(--ease-out); }
+.git-file-toggle > svg.is-expanded { transform: rotate(90deg); }
+.git-status { min-width: 18px; padding: 0 4px; font-family: var(--font-mono); }
+.git-file-path { min-width: 0; flex: 1; overflow: hidden; font-family: var(--font-mono); font-size: var(--text-xs); text-overflow: ellipsis; white-space: nowrap; }
+.git-stat { flex: none; font-family: var(--font-mono); font-size: var(--text-xs); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.git-stat[data-tone="success"] { color: var(--success); }
+.git-stat[data-tone="danger"] { color: var(--danger); }
+.git-file-actions { display: flex; flex: none; align-items: center; gap: 1px; padding-right: var(--space-1); }
+.git-diff { border-top: 1px solid var(--border); overflow-x: auto; }
+.git-diff-note { margin: 0; padding: var(--space-2) var(--space-3); color: var(--muted-foreground); font-size: var(--text-xs); overflow-wrap: anywhere; }
 </style>

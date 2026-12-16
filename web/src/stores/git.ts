@@ -1,7 +1,7 @@
 import { computed, ref } from "vue"
 import { defineStore } from "pinia"
 import { readAck } from "../rpc/read"
-import { readCreatedWorktree, readGitStatus, readJobLogs, readPlaces, readPullRequest, type CreatedWorktree, type GitJobLog, type GitPlace, type GitPullRequestView, type GitStatus } from "../rpc/git"
+import { readCreatedWorktree, readGitChanges, readGitCommit, readGitDiff, readGitEmpty, readGitStatus, readJobLogs, readPlaces, readPullRequest, type CreatedWorktree, type GitChanges, type GitCommitResult, type GitDiff, type GitJobLog, type GitPlace, type GitPullRequestView, type GitStatus } from "../rpc/git"
 import { useConnectionStore } from "./connection"
 
 /** What Git says about the directories Sessions run in, and the worktrees new Sessions start in. */
@@ -10,6 +10,7 @@ export const useGitStore = defineStore("git", () => {
   /** Each directory looked up this page load, by path. */
   const places = ref<Record<string, GitPlace>>({})
   const available = computed(() => connection.supports("git.inspect"))
+  const changesAvailable = computed(() => connection.supports("git.changes"))
   const asking = new Set<string>()
 
   /** Looks up the directories not known yet; one request for all of them. */
@@ -47,6 +48,26 @@ export const useGitStore = defineStore("git", () => {
     return connection.client.call("git.pr", { cwd }, readPullRequest, 45_000)
   }
 
+  function changes(cwd: string): Promise<GitChanges> {
+    return connection.client.call("git.changes", { cwd }, readGitChanges)
+  }
+
+  function diff(cwd: string, path: string, staged = false): Promise<GitDiff> {
+    return connection.client.call("git.diff", { cwd, path, staged }, readGitDiff)
+  }
+
+  async function stage(cwd: string, options: { paths?: string[]; all?: boolean }): Promise<void> {
+    await connection.client.call("git.stage", { cwd, paths: options.paths ?? [], all: options.all === true }, readGitEmpty)
+  }
+
+  async function unstage(cwd: string, options: { paths?: string[]; all?: boolean }): Promise<void> {
+    await connection.client.call("git.unstage", { cwd, paths: options.paths ?? [], all: options.all === true }, readGitEmpty)
+  }
+
+  function commit(cwd: string, message: string): Promise<GitCommitResult> {
+    return connection.client.call("git.commit", { cwd, message }, readGitCommit, 45_000)
+  }
+
   /** The end of each failed job's log of the branch's GitLab merge request. */
   function jobLogs(cwd: string): Promise<GitJobLog[]> {
     return connection.client.call("git.pr.logs", { cwd }, readJobLogs, 90_000)
@@ -64,5 +85,5 @@ export const useGitStore = defineStore("git", () => {
     places.value = rest
   }
 
-  return { places, available, inspect, linkedMain, status, pullRequest, jobLogs, createWorktree, removeWorktree }
+  return { places, available, changesAvailable, inspect, linkedMain, status, pullRequest, jobLogs, createWorktree, removeWorktree, changes, diff, stage, unstage, commit }
 })
