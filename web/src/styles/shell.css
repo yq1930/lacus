@@ -80,10 +80,10 @@
 .session-list .session-open { display: flex; width: 100%; min-height: var(--control-sm); align-items: center; gap: var(--space-1); padding: 0 var(--space-2) 0 14px; border: 0; border-radius: var(--control-sm-radius); background: transparent; color: inherit; font: inherit; text-align: left; text-decoration: none; }
 .session-list strong { min-width: 0; flex: 1; overflow: hidden; font-size: var(--text-base); font-weight: var(--weight-regular); text-overflow: ellipsis; white-space: nowrap; }
 .session-list .session-open:hover, .session-list .session-row:is(:hover, :focus-within) .session-open:not([data-open="true"]) { background: var(--hover); }
-.session-list .session-open[data-open="true"] { background: var(--card); box-shadow: var(--shadow-xs), inset 2px 0 0 var(--primary); }
-.dark .session-list .session-open[data-open="true"] { background: rgb(227 247 255 / 10%); box-shadow: inset 2px 0 0 var(--primary); }
+.session-list .session-open[data-open="true"] { background: var(--card); box-shadow: var(--shadow-xs); }
+.dark .session-list .session-open[data-open="true"] { background: rgb(227 247 255 / 10%); box-shadow: none; }
 .session-list .session-open[data-open="true"] strong { font-weight: var(--weight-medium); }
-.session-list .session-row[data-waiting="true"] .session-open { background: color-mix(in oklab, var(--warning) 10%, transparent); box-shadow: inset 2px 0 0 var(--warning); }
+.session-list .session-row[data-waiting="true"] .session-open { background: color-mix(in oklab, var(--warning) 10%, transparent); }
 .session-list .session-open .session-state > .is-spinning { color: var(--primary); }
 .status-dot { width: 6px; height: 6px; flex: 0 0 6px; border: 1px solid var(--muted-foreground); border-radius: 50%; }
 .status-dot[data-state="running"], .status-dot[data-state="stopping"] { border-color: var(--primary); background: var(--primary); animation: status-pulse 1.8s ease-in-out infinite; }
