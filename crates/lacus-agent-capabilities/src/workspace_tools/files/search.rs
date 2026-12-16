@@ -22,7 +22,7 @@ use std::{
         LazyLock, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -36,6 +36,7 @@ const GREP_MAX_MATCHES_PER_FILE: usize = 5;
 const GREP_MAX_CONTEXT_LINES: u64 = 10;
 const GLOB_QUERY_MAX_LENGTH: usize = 256;
 const GLOB_DEADLINE: Duration = Duration::from_millis(5_000);
+const GLOB_COLLECT_CAP: usize = 20_000;
 const GREP_HARD_DEADLINE_MS: u64 = 30_000;
 const GREP_DEFAULT_TIMEOUT_MS: u64 = 8_000;
 const GREP_MAX_LINE_LENGTH: usize = 500;
@@ -315,16 +316,6 @@ fn walk_builder(
     Ok(builder)
 }
 
-fn walk(
-    root: &Path,
-    first: Option<(&str, bool)>,
-    max_filesize: Option<u64>,
-) -> Result<ignore::Walk, SearchError> {
-    Ok(walk_builder(root, first, max_filesize)?
-        .sort_by_file_name(|left, right| left.cmp(right))
-        .build())
-}
-
 fn is_file(entry: &ignore::DirEntry) -> bool {
     entry.file_type().is_some_and(|kind| kind.is_file())
 }
@@ -398,18 +389,71 @@ fn run_glob(
             } else {
                 format!("**/{pattern}")
             };
-            for entry in walk(path, Some((&glob, true)), None)? {
-                active.check()?;
-                let Ok(entry) = entry else { continue };
-                if !is_file(&entry) {
-                    continue;
-                }
-                if files.len() >= limit {
-                    truncated = true;
-                    break;
-                }
-                files.push(record(entry.path()));
+            let threads = std::thread::available_parallelism()
+                .map(|count| count.get().min(8))
+                .unwrap_or(4);
+            let mut builder = walk_builder(path, Some((&glob, true)), None)?;
+            builder.threads(threads);
+            let collect_cap = limit.saturating_mul(40).max(GLOB_COLLECT_CAP);
+            let entries = Mutex::new(Vec::<(Option<SystemTime>, PathBuf)>::new());
+            let failure = Mutex::new(None);
+            let stopped = AtomicBool::new(false);
+            let collected = AtomicUsize::new(0);
+            let cap_truncated = AtomicBool::new(false);
+            builder.build_parallel().run(|| {
+                let entries = &entries;
+                let failure = &failure;
+                let stopped = &stopped;
+                let collected = &collected;
+                let cap_truncated = &cap_truncated;
+                let active = &active;
+                Box::new(move |entry| {
+                    if stopped.load(Ordering::Relaxed) {
+                        return WalkState::Quit;
+                    }
+                    if let Err(error) = active.check() {
+                        record_failure(failure, stopped, error);
+                        return WalkState::Quit;
+                    }
+                    let Ok(entry) = entry else {
+                        return WalkState::Continue;
+                    };
+                    if !is_file(&entry) {
+                        return WalkState::Continue;
+                    }
+                    if collected.fetch_add(1, Ordering::Relaxed) >= collect_cap {
+                        cap_truncated.store(true, Ordering::Relaxed);
+                        stopped.store(true, Ordering::Relaxed);
+                        return WalkState::Quit;
+                    }
+                    let modified = entry.metadata().ok().and_then(|m| m.modified().ok());
+                    entries
+                        .lock()
+                        .unwrap()
+                        .push((modified, entry.path().to_path_buf()));
+                    WalkState::Continue
+                })
+            });
+            if let Some(error) = failure.into_inner().unwrap() {
+                return Err(error);
             }
+            let mut collected: Vec<(Option<SystemTime>, GlobFile)> = entries
+                .into_inner()
+                .unwrap()
+                .into_iter()
+                .map(|(modified, path)| (modified, record(&path)))
+                .collect();
+            collected.sort_by(|(left_time, left), (right_time, right)| {
+                right_time
+                    .cmp(left_time)
+                    .then_with(|| left.path.cmp(&right.path))
+            });
+            truncated = cap_truncated.load(Ordering::Relaxed) || collected.len() > limit;
+            files = collected
+                .into_iter()
+                .take(limit)
+                .map(|(_, file)| file)
+                .collect();
         }
     }
     active.check()?;

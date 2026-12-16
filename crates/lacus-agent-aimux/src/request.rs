@@ -449,19 +449,17 @@ pub(crate) fn convert(
             .and_then(Value::as_str)
             .is_some_and(|kind| matches!(kind, "enabled" | "adaptive"))
     {
-        let mut dropped = 0;
-        for message in &mut options.prompt {
-            if let LanguageModelMessage::Assistant { content, .. } = message {
-                content.retain(|part| {
-                    let keep = !matches!(part, AssistantPart::Reasoning(_));
-                    dropped += usize::from(!keep);
-                    keep
-                });
-            }
-        }
-        for _ in 0..dropped {
-            warn_dropped(kind);
-        }
+        strip_reasoning(&mut options.prompt, kind);
+    }
+    if matches!(
+        kind,
+        ProviderKind::OpenaiCompatible
+            | ProviderKind::OpenaiChat
+            | ProviderKind::Xai
+            | ProviderKind::Gemini
+    ) && reasoning_explicitly_disabled(kind, preset, &options)
+    {
+        strip_reasoning(&mut options.prompt, kind);
     }
     let call_id = request
         .metadata
@@ -649,7 +647,7 @@ fn assistant_message<'a>(
                         content.push(AssistantPart::ToolCall(ToolCallPart {
                             tool_call_id: id.clone(),
                             tool_name: name,
-                            input: Value::Object(input.clone()),
+                            input: canonicalize_json(Value::Object(input.clone())),
                             provider_executed: None,
                             provider_options,
                         }));
@@ -1098,6 +1096,65 @@ fn later_encrypted(rest: &[MessagePart], part: &MessagePart) -> bool {
             } if later == item_id && !encrypted.is_empty()
         )
     })
+}
+
+/// `ProviderReasoningConfig.enabled` only carries `true`; an explicit off
+/// reaches provider options as a disabled thinking switch or a `none` effort.
+fn reasoning_explicitly_disabled(
+    kind: &ProviderKind,
+    preset: Option<&str>,
+    options: &CallOptions,
+) -> bool {
+    let namespace = match kind {
+        ProviderKind::OpenaiChat => "openai",
+        ProviderKind::OpenaiCompatible => preset.unwrap_or("openai"),
+        ProviderKind::Xai => "xai",
+        ProviderKind::Gemini => "google",
+        _ => return false,
+    };
+    let Some(values) = options
+        .provider_options
+        .as_ref()
+        .and_then(|options| options.get(namespace))
+    else {
+        return false;
+    };
+    match kind {
+        ProviderKind::OpenaiChat | ProviderKind::OpenaiCompatible => {
+            values.get("reasoningEffort").and_then(Value::as_str) == Some("none")
+                || values
+                    .get("thinking")
+                    .and_then(|thinking| thinking.get("type"))
+                    .and_then(Value::as_str)
+                    == Some("disabled")
+                || values.get("enable_thinking").and_then(Value::as_bool) == Some(false)
+        }
+        ProviderKind::Xai => values.get("reasoningEffort").and_then(Value::as_str) == Some("none"),
+        ProviderKind::Gemini => {
+            values
+                .get("thinkingConfig")
+                .and_then(|config| config.get("thinkingBudget"))
+                .and_then(Value::as_f64)
+                == Some(0.0)
+        }
+        _ => false,
+    }
+}
+
+fn strip_reasoning(prompt: &mut [LanguageModelMessage], kind: &ProviderKind) {
+    let mut dropped = 0;
+    for message in prompt {
+        if let LanguageModelMessage::Assistant { content, .. } = message {
+            content.retain(|part| {
+                let keep = !matches!(part, AssistantPart::Reasoning(_));
+                dropped += usize::from(!keep);
+                keep
+            });
+        }
+    }
+    for _ in 0..dropped {
+        warn_dropped(kind);
+    }
 }
 
 fn warn_dropped(kind: &ProviderKind) {

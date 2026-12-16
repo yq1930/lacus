@@ -13,6 +13,7 @@ use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use rutis::{Ctx, Error};
 use std::{
     panic::AssertUnwindSafe,
+    path::PathBuf,
     sync::{Arc, Mutex},
 };
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
@@ -40,6 +41,7 @@ pub struct ToolExecutorPlugin {
     binding: Key<ToolBinding>,
     approval: Key<Approval>,
     identity: Key<TimelineIdentity>,
+    session_config: Key<lacus_agent_runtime::SessionConfig>,
 }
 impl ToolExecutorPlugin {
     pub fn new(names: &Names<'_>) -> Result<Self, Error> {
@@ -51,6 +53,7 @@ impl ToolExecutorPlugin {
             binding: names.key()?,
             approval: names.key()?,
             identity: names.key()?,
+            session_config: names.key()?,
         })
     }
 }
@@ -75,6 +78,12 @@ impl DynPlugin for ToolExecutorPlugin {
             let approval = ctx.require_at(&self.approval)?;
             let identity = ctx.require_at(&self.identity)?;
             let emit_progress = self.emit_progress;
+            let workspace = ctx
+                .get_at(&self.session_config)
+                .map(|config| PathBuf::from(&config.cwd));
+            let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+                .filter(|home| !home.is_empty())
+                .map(PathBuf::from);
             let service = Arc::new(ToolExecutor {
                 state: Mutex::new(ToolState::default()),
                 tasks: TaskTracker::new(),
@@ -133,6 +142,8 @@ impl DynPlugin for ToolExecutorPlugin {
                         let binding = binding.clone();
                         let approval = approval.clone();
                         let identity = identity.clone();
+                        let workspace = workspace.clone();
+                        let home = home.clone();
                         Box::pin(async move {
                             (|| {
                                 let mut state = owner.state.lock().unwrap();
@@ -199,6 +210,8 @@ impl DynPlugin for ToolExecutorPlugin {
                                 let binding = binding.clone();
                                 let approval = approval.clone();
                                 let identity = identity.clone();
+                                let workspace = workspace.clone();
+                                let home = home.clone();
                                 owner.tasks.spawn(async move {
                                     let outcome = AssertUnwindSafe(async {
                                         if cancel.is_cancelled() {
@@ -227,7 +240,7 @@ impl DynPlugin for ToolExecutorPlugin {
                                             request_id: batch.request_id.clone(),
                                             emit_progress,
                                         });
-                                        let read_only: Vec<bool> = batch
+                                        let mut read_only: Vec<bool> = batch
                                             .calls
                                             .iter()
                                             .map(|call| {
@@ -238,6 +251,73 @@ impl DynPlugin for ToolExecutorPlugin {
                                                 ) || call.name == "wait"
                                             })
                                             .collect();
+                                        if let Some(workspace) = workspace.as_ref()
+                                            && !read_only.iter().all(|read| *read)
+                                        {
+                                            let mut candidates = Vec::new();
+                                            for (index, call) in
+                                                batch.calls.iter().enumerate()
+                                            {
+                                                if read_only[index]
+                                                    || call.name != "exec"
+                                                    || call
+                                                        .input
+                                                        .get("runInBackground")
+                                                        .and_then(serde_json::Value::as_bool)
+                                                        == Some(true)
+                                                {
+                                                    continue;
+                                                }
+                                                let approval_call = ApprovalCallData {
+                                                    name: call.name.clone(),
+                                                    input: call.input.clone(),
+                                                };
+                                                let risk = runtime
+                                                    .binding
+                                                    .handler(&batch.request_id, &call.name)
+                                                    .ok()
+                                                    .and_then(|tool| {
+                                                        tool.handler
+                                                            .risk(call)
+                                                            .or(tool
+                                                                .definition
+                                                                .risk
+                                                                .as_deref())
+                                                            .map(str::to_owned)
+                                                    });
+                                                candidates.push((index, approval_call, risk));
+                                            }
+                                            if !candidates.is_empty() {
+                                                let workspace = workspace.clone();
+                                                let home = home.clone();
+                                                let admitted = tokio::task::spawn_blocking(
+                                                    move || {
+                                                        candidates
+                                                            .into_iter()
+                                                            .map(|(index, call, risk)| {
+                                                                (
+                                                                    index,
+                                                                    crate::read_only_command::admits(
+                                                                        &call,
+                                                                        risk.as_deref(),
+                                                                        &workspace,
+                                                                        home.as_deref(),
+                                                                    ),
+                                                                )
+                                                            })
+                                                            .collect::<Vec<_>>()
+                                                    },
+                                                )
+                                                .await;
+                                                if let Ok(admitted) = admitted {
+                                                    for (index, admitted) in admitted {
+                                                        if admitted {
+                                                            read_only[index] = true;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
                                         let mut ordered: Vec<Option<ToolCallResult>> =
                                             vec![None; count];
                                         let mut errors = Vec::new();
@@ -375,6 +455,12 @@ struct CallRuntime {
 }
 
 fn is_concurrent_read(binding: &ToolBinding, request_id: &str, call: &ToolCall) -> bool {
+    if matches!(
+        call.name.as_str(),
+        "web_search" | "web_fetch" | "tool_search"
+    ) {
+        return true;
+    }
     if let Ok(tool) = binding.handler(request_id, &call.name) {
         let risk = tool.handler.risk(call).or(tool.definition.risk.as_deref());
         if let Some(risk) = risk {

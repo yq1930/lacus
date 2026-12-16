@@ -48,7 +48,8 @@ const CUT_PAGE: u64 = 64;
 const WINDOW_PAGE: u64 = 256;
 const TOOL_RESULT_PRUNE_ABOVE: usize = 12 * 1024;
 const TOOL_RESULT_KEEP: usize = 1536;
-const TOOL_RESULT_PRUNE_LIMIT: usize = 16;
+const TOOL_RESULT_PRUNE_LIMIT: usize = 64;
+const TOOL_RESULT_PRUNE_TARGET_SHARE: f64 = 0.65;
 
 #[derive(Default)]
 struct PruneState {
@@ -1174,52 +1175,71 @@ impl ContextPolicy {
             (prune.pruned_calls.clone(), prune.call_event_ids.clone())
         };
         large.retain(|(_, _, _, tool_use_id, ..)| !already_pruned.contains(*tool_use_id));
-        let stop_at = model.threshold_tokens() * 0.85;
+        let mut missing = HashMap::new();
+        for (_, _, position, tool_use_id, ..) in &large {
+            if !event_ids.contains_key(*tool_use_id) {
+                missing
+                    .entry((*tool_use_id).clone())
+                    .or_insert_with(|| (**position).clone());
+            }
+        }
+        if !missing.is_empty() {
+            let mut fetched = HashMap::new();
+            let mut offset = 0;
+            let cursor_seq = view.through;
+            while !missing.is_empty() {
+                check_cancel(cancel)?;
+                let mut query = newest_chain(
+                    Some("step/tool-use-start"),
+                    Some(cursor_seq),
+                    None,
+                    WINDOW_PAGE,
+                );
+                query.offset = offset;
+                let page = self
+                    .timeline
+                    .query(query)
+                    .await
+                    .map_err(|error| HostError::failed(error.to_string()))?;
+                let short = (page.events.len() as u64) < WINDOW_PAGE;
+                for (event, event_position) in page.events.iter().zip(&page.positions) {
+                    let EventKind::ToolUseStart(data) = &event.kind else {
+                        continue;
+                    };
+                    let Some(target) = missing.get(&data.call_id) else {
+                        continue;
+                    };
+                    if event_position.branch_id == target.branch_id
+                        && event_position.sequence < target.sequence
+                    {
+                        event_ids.insert(data.call_id.clone(), event.id.clone());
+                        fetched.insert(data.call_id.clone(), event.id.clone());
+                        missing.remove(&data.call_id);
+                        if missing.is_empty() {
+                            break;
+                        }
+                    }
+                }
+                if short || missing.is_empty() {
+                    break;
+                }
+                offset += WINDOW_PAGE;
+            }
+            if !fetched.is_empty() {
+                self.prune.lock().unwrap().call_event_ids.extend(fetched);
+            }
+        }
+        let stop_at = model.threshold_tokens() * TOOL_RESULT_PRUNE_TARGET_SHARE;
         let mut projected = initial_input;
         let mut working: Option<ModelRequest> = None;
         let mut newly_pruned = Vec::new();
-        for (index, _, position, tool_use_id, content, structured_content, is_error) in large {
+        for (index, _, _, tool_use_id, content, structured_content, is_error) in large {
             if newly_pruned.len() >= TOOL_RESULT_PRUNE_LIMIT || projected <= stop_at {
                 break;
             }
             check_cancel(cancel)?;
-            let event_id = match event_ids.get(tool_use_id) {
-                Some(event_id) => event_id.clone(),
-                None => {
-                    let query = newest_chain(
-                        Some("step/tool-use-start"),
-                        Some(view.through),
-                        Some(TimelineQueryPredicate {
-                            path: "call_id".into(),
-                            value: json!(tool_use_id),
-                        }),
-                        16,
-                    );
-                    let calls = self
-                        .timeline
-                        .query(query)
-                        .await
-                        .map_err(|error| HostError::failed(error.to_string()))?;
-                    let Some(event_id) = calls
-                        .events
-                        .iter()
-                        .zip(&calls.positions)
-                        .find(|(_, event_position)| {
-                            event_position.branch_id == position.branch_id
-                                && event_position.sequence < position.sequence
-                        })
-                        .map(|(event, _)| event.id.clone())
-                    else {
-                        continue;
-                    };
-                    event_ids.insert(tool_use_id.clone(), event_id.clone());
-                    self.prune
-                        .lock()
-                        .unwrap()
-                        .call_event_ids
-                        .insert(tool_use_id.clone(), event_id.clone());
-                    event_id
-                }
+            let Some(event_id) = event_ids.get(tool_use_id).cloned() else {
+                continue;
             };
             let Some(part) = pruned_part(
                 tool_use_id,

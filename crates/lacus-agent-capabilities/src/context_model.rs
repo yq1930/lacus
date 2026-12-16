@@ -101,28 +101,53 @@ impl ContextModel for WindowFacts {
     }
     fn count_tokens(&self, request: &ModelRequest) -> f64 {
         let mut tally = Tally::default();
-        tally.add(&request.system);
+        if let Some(system) = request.system.as_deref() {
+            match system {
+                SystemPrompt::Text(text) => tally.add_str(text),
+                SystemPrompt::Parts(parts) => {
+                    for part in parts {
+                        let SystemPromptPart::Text { text, .. } = part;
+                        tally.add_str(text);
+                    }
+                }
+            }
+        }
         tally.add(&request.tools);
         let mut images = 0.;
         for message in &request.messages {
             match &message.content {
-                MessageContent::Text(_) => tally.add(message.as_ref()),
+                MessageContent::Text(text) => tally.add_str(text),
                 MessageContent::Parts(parts) => {
                     for part in parts {
                         match part {
-                            MessagePart::Image { .. } => images += 1.,
+                            MessagePart::Text { text, .. } => tally.add_str(text),
+                            MessagePart::Thinking { thinking, .. } => tally.add_str(thinking),
+                            MessagePart::ToolUse {
+                                id, name, input, ..
+                            } => {
+                                tally.add_str(id);
+                                tally.add_str(name);
+                                tally.add(input);
+                            }
                             MessagePart::ToolResult {
-                                content: ToolContent::Blocks(blocks),
+                                tool_use_id,
+                                content,
                                 ..
                             } => {
-                                for block in blocks {
-                                    match block {
-                                        ContentBlock::Image { .. } => images += 1.,
-                                        block => tally.add(block),
+                                tally.add_str(tool_use_id);
+                                match content {
+                                    ToolContent::Text(text) => tally.add_str(text),
+                                    ToolContent::Blocks(blocks) => {
+                                        for block in blocks {
+                                            match block {
+                                                ContentBlock::Image { .. } => images += 1.,
+                                                ContentBlock::Text { text } => tally.add_str(text),
+                                            }
+                                        }
                                     }
                                 }
                             }
-                            part => tally.add(part),
+                            MessagePart::Image { .. } => images += 1.,
                         }
                     }
                 }
@@ -141,6 +166,12 @@ struct Tally {
 }
 
 impl Tally {
+    fn add_str(&mut self, text: &str) {
+        let bytes = text.as_bytes();
+        let non_ascii = bytes.iter().filter(|byte| !byte.is_ascii()).count();
+        self.ascii += bytes.len() - non_ascii;
+        self.non_ascii += non_ascii;
+    }
     fn add(&mut self, value: &impl serde::Serialize) {
         let Ok(bytes) = serde_json::to_vec(value) else {
             return;
