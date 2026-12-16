@@ -81,7 +81,7 @@ fn bundle_of_executable(executable: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
-fn bundle_path() -> Option<PathBuf> {
+pub(crate) fn bundle_path() -> Option<PathBuf> {
     let executable = std::env::current_exe().ok()?;
     let executable = std::fs::canonicalize(&executable).unwrap_or(executable);
     bundle_of_executable(&executable)
@@ -234,4 +234,3 @@ pub fn reveal_app_bundle(app: AppHandle, window: WebviewWindow) -> Result<(), St
         .reveal_item_in_dir(&bundle)
         .map_err(|error| error.to_string())
 }
-

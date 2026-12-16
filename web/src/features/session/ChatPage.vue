@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, provide, ref, watch } from "vue"
+import { computed, nextTick, onBeforeUnmount, onMounted, provide, ref, watch } from "vue"
 import { RouterLink, useRoute, useRouter } from "vue-router"
 import { useI18n } from "vue-i18n"
 import { ArrowLeftRight, Menu, PanelRight, Paperclip, RotateCcw, Square, TextSearch, X } from "lucide-vue-next"
@@ -48,6 +48,7 @@ import { useSessionsStore } from "../../stores/sessions"
 import { useToastStore } from "../../stores/toast"
 import { usePanesStore } from "../../stores/panes"
 import { useUiStore, type Pane } from "../../stores/ui"
+import { classifyDroppedItems, readDroppedFile, type DesktopDropEvent } from "../../desktop"
 
 /** A Session's transcript and composer; `pane` is "split" for the one shown beside the routed Session. */
 const props = defineProps<{ sessionId: string; pane?: Pane; message?: unknown }>()
@@ -261,6 +262,7 @@ watch(prompted, (active, wasActive) => {
 provide(WIDGET_PROMPT, (text: string) => { void composer.value?.insert(text) })
 /** Files dragged in from outside over any part of the pane, while the composer is there to take them. */
 const dropping = ref(false)
+const pageEl = ref<HTMLElement>()
 
 function onDragEnter(event: DragEvent): void {
   if (composer.value === undefined || !carriesFiles(event)) return
@@ -278,6 +280,49 @@ function dropFiles(event: DragEvent): void {
   if (dropped.length > 0) composer.value?.attach(dropped)
   composer.value?.focus()
 }
+
+/** Whether a native drag event's page position lies over this Session's pane. */
+function inPane(x: number, y: number): boolean {
+  const box = pageEl.value?.getBoundingClientRect()
+  return box !== undefined && x >= box.left && x <= box.right && y >= box.top && y <= box.bottom
+}
+
+async function attachDroppedPaths(paths: string[]): Promise<void> {
+  const outcomes = await Promise.allSettled(paths.map((path) => readDroppedFile(path)))
+  const loaded = outcomes.flatMap((outcome) => outcome.status === "fulfilled" ? [outcome.value] : [])
+  if (loaded.length > 0) composer.value?.attach(loaded)
+  const failure = outcomes.find((outcome): outcome is PromiseRejectedResult => outcome.status === "rejected")
+  if (failure !== undefined) {
+    const reason: unknown = failure.reason
+    const description = reason instanceof Error ? reason.message : typeof reason === "string" ? reason : undefined
+    toast.push({ tone: "danger", title: t("composer.dropReadFailed"), ...(description === undefined || description === "" ? {} : { description }) })
+  }
+}
+
+/** Finder drops arrive as native events with real paths and CSS-pixel positions. */
+function onNativeDragDrop(event: Event): void {
+  const detail = (event as CustomEvent<DesktopDropEvent>).detail
+  if (detail === undefined || typeof detail !== "object") return
+  if (detail.type === "leave") {
+    dropping.value = false
+    return
+  }
+  if (detail.type === "enter" || detail.type === "over") {
+    dropping.value = composer.value !== undefined && inPane(detail.x, detail.y)
+    return
+  }
+  if (detail.type !== "drop") return
+  const inside = inPane(detail.x, detail.y)
+  dropping.value = false
+  if (!inside || composer.value === undefined) return
+  const { mentions, attachPaths } = classifyDroppedItems(detail.items, summary.value?.cwd)
+  if (mentions.length > 0) void composer.value.insertMentions(mentions)
+  if (attachPaths.length > 0) void attachDroppedPaths(attachPaths)
+  composer.value.focus()
+}
+
+onMounted(() => { if (typeof window !== "undefined") window.addEventListener?.("lacus:drag-drop", onNativeDragDrop) })
+onBeforeUnmount(() => { if (typeof window !== "undefined") window.removeEventListener?.("lacus:drag-drop", onNativeDragDrop) })
 const contextUsage = ref<ContextUsage>()
 const branchable = computed(() => connection.supports("session.branch_end") && view.value?.status === "ready")
 const canNewLine = computed(() => connection.supports("session.branch_create") && view.value?.status === "ready")
@@ -571,7 +616,7 @@ async function setPermission(preset: PermissionPreset): Promise<void> {
     <p>{{ t("common.loading") }}</p>
   </section>
 
-  <section v-else class="chat-page" @dragenter="onDragEnter">
+  <section v-else ref="pageEl" class="chat-page" @dragenter="onDragEnter">
     <ConfirmDialog ref="forkConfirm" />
     <SessionRenameDialog ref="renameDialog" />
     <ExportDialog ref="exportDialog" />

@@ -2,6 +2,7 @@ fn main() {
     tauri_build::try_build(tauri_build::Attributes::new().app_manifest(
         tauri_build::AppManifest::new().commands(&[
             "choose_workspace",
+            "close_window",
             "computer_permission_info",
             "installed_apps",
             "keep_awake",
@@ -15,6 +16,7 @@ fn main() {
             "quick_entry_ready",
             "quick_entry_shortcut",
             "quit_guard",
+            "read_dropped_file",
             "remove_ssh_host",
             "request_computer_permission",
             "restart_local_service",

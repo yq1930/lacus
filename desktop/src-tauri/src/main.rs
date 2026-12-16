@@ -8,6 +8,7 @@ mod computer_permissions;
 mod environment;
 mod menu;
 mod menu_bar;
+mod notifications;
 mod preview;
 mod quick;
 mod quit;
@@ -28,6 +29,11 @@ use tauri::{Manager, RunEvent, WindowEvent};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
+/// How long a dropped path stays readable by the page.
+pub(crate) const DROPPED_TTL: std::time::Duration = std::time::Duration::from_secs(300);
+/// How many dropped paths are remembered at once.
+const DROPPED_CAP: usize = 128;
+
 /// What the parts of Desktop share.
 pub struct Desktop {
     service: Arc<service::Service>,
@@ -39,6 +45,8 @@ pub struct Desktop {
     updating: AtomicBool,
     /// Application icons as data URLs, by bundle path; `None` when one has none.
     icons: Mutex<HashMap<PathBuf, Option<String>>>,
+    /// Paths dropped onto workspace windows recently, the only files the page may read.
+    dropped_files: Mutex<HashMap<PathBuf, std::time::Instant>>,
     awake: awake::KeepAwake,
     /// How many Sessions run, so quitting and closing an SSH host's window
     /// ask first.
@@ -75,9 +83,11 @@ fn main() {
             computer_permissions::request_computer_permission,
             computer_permissions::restart_local_service,
             computer_permissions::reveal_app_bundle,
+            commands::close_window,
             commands::notify_attention,
             commands::open_session_window,
             commands::open_workspace_path,
+            commands::read_dropped_file,
             commands::save_file,
             preview::show_preview,
             quick::quick_entry_close,
@@ -112,6 +122,7 @@ fn main() {
                 unread: AtomicI64::new(0),
                 updating: AtomicBool::new(false),
                 icons: Mutex::default(),
+                dropped_files: Mutex::default(),
                 awake: awake::KeepAwake::default(),
                 quit: quit::QuitGuard::default(),
                 menu_bar: menu_bar::MenuBar::default(),
@@ -123,6 +134,7 @@ fn main() {
             app.manage(desktop.clone());
             app.set_menu(menu::build(app.handle())?)?;
             window::build(app.handle(), &desktop).map_err(|error| error.to_string())?;
+            notifications::install(app.handle());
             desktop.service.start(app.handle());
             update::watch(app.handle());
             Ok(())
@@ -155,6 +167,65 @@ fn main() {
         } if window::shows_workspace(&label) => commands::clear_attention(app),
         RunEvent::WindowEvent {
             label,
+            event: WindowEvent::DragDrop(event),
+            ..
+        } if window::shows_workspace(&label) => {
+            let Some(win) = app.get_webview_window(&label) else {
+                return;
+            };
+            if !commands::in_local_workspace(app, &win).unwrap_or(false) {
+                return;
+            }
+            let factor = 1.0 / win.scale_factor().unwrap_or(1.0);
+            let detail = match event {
+                tauri::DragDropEvent::Enter { paths, position } => Some(serde_json::json!({
+                    "type": "enter",
+                    "x": position.x * factor,
+                    "y": position.y * factor,
+                    "count": paths.len(),
+                })),
+                tauri::DragDropEvent::Over { position } => Some(serde_json::json!({
+                    "type": "over",
+                    "x": position.x * factor,
+                    "y": position.y * factor,
+                })),
+                tauri::DragDropEvent::Leave => Some(serde_json::json!({ "type": "leave" })),
+                tauri::DragDropEvent::Drop { paths, position } => {
+                    record_dropped(app, &paths);
+                    let items: Vec<serde_json::Value> = paths
+                        .iter()
+                        .map(|path| {
+                            let is_dir = std::fs::metadata(path).is_ok_and(|meta| meta.is_dir());
+                            let name = path
+                                .file_name()
+                                .map(|name| name.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| path.to_string_lossy().into_owned());
+                            serde_json::json!({
+                                "path": path.to_string_lossy(),
+                                "name": name,
+                                "isDir": is_dir,
+                            })
+                        })
+                        .collect();
+                    Some(serde_json::json!({
+                        "type": "drop",
+                        "x": position.x * factor,
+                        "y": position.y * factor,
+                        "items": items,
+                    }))
+                }
+                _ => None,
+            };
+            if let Some(detail) = detail
+                && let Ok(detail) = serde_json::to_string(&detail)
+            {
+                let _ = win.eval(format!(
+                    "window.dispatchEvent(new CustomEvent(\"lacus:drag-drop\", {{ detail: {detail} }}))"
+                ));
+            }
+        }
+        RunEvent::WindowEvent {
+            label,
             event: WindowEvent::Destroyed,
             ..
         } if label.starts_with(ssh::PREFIX) => ssh::closed(app, &label),
@@ -170,4 +241,25 @@ fn main() {
         }
         _ => {}
     });
+}
+
+/// Remembers `paths` as just dropped, pruning entries past `DROPPED_TTL`.
+fn record_dropped(app: &tauri::AppHandle, paths: &[PathBuf]) {
+    let desktop = app.state::<Arc<Desktop>>();
+    let mut dropped = desktop.dropped_files.lock().unwrap();
+    let now = std::time::Instant::now();
+    dropped.retain(|_, at| now.saturating_duration_since(*at) <= DROPPED_TTL);
+    for path in paths {
+        dropped.insert(path.clone(), now);
+    }
+    while dropped.len() > DROPPED_CAP {
+        let Some(oldest) = dropped
+            .iter()
+            .min_by_key(|(_, at)| **at)
+            .map(|(path, _)| path.clone())
+        else {
+            break;
+        };
+        dropped.remove(&oldest);
+    }
 }

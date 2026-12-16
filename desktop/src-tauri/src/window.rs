@@ -157,7 +157,6 @@ fn workspace_window<'a>(
             TRAFFIC_LIGHTS.1,
         ))
         .data_store_identifier(store)
-        .disable_drag_drop_handler()
         .on_navigation(move |url| {
             if url.scheme() == "tauri" && url.host_str() == Some("localhost") {
                 return true;
@@ -285,6 +284,14 @@ fn open_external(app: &AppHandle, url: &Url) {
     }
 }
 
+/// Brings Lacus above other apps, as clicking its notification or menu bar
+/// item does; only meaningful on the main thread.
+pub fn activate_app() {
+    if let Some(mtm) = objc2::MainThreadMarker::new() {
+        objc2_app_kit::NSApplication::sharedApplication(mtm).activate();
+    }
+}
+
 /// Counts the times the main window was shown, so a hide that waits for it
 /// to leave full screen does not hide it once it was shown again.
 static SHOWN: AtomicU64 = AtomicU64::new(0);
@@ -293,6 +300,7 @@ const FULL_SCREEN_EXIT: Duration = Duration::from_millis(900);
 
 pub fn show(app: &AppHandle) {
     SHOWN.fetch_add(1, Ordering::AcqRel);
+    activate_app();
     if let Some(window) = app.get_webview_window(MAIN) {
         let _ = window.show();
         let _ = window.unminimize();

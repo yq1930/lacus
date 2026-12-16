@@ -326,6 +326,7 @@ pub(crate) fn open_session(app: &AppHandle, session: &str) {
         let _ = own.unminimize();
         let _ = own.show();
         let _ = own.set_focus();
+        window::activate_app();
         return;
     }
     navigate(app, &format!("/chat/{session}"));

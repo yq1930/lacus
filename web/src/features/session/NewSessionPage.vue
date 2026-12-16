@@ -1,8 +1,8 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from "vue"
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue"
 import { useRoute, useRouter } from "vue-router"
 import { useI18n } from "vue-i18n"
-import { Check, Laptop } from "lucide-vue-next"
+import { Check, Laptop, Paperclip } from "lucide-vue-next"
 import BrandMark from "../../components/BrandMark.vue"
 import ComposerPanel from "./composer/ComposerPanel.vue"
 import EnvironmentDialog from "./EnvironmentDialog.vue"
@@ -10,7 +10,7 @@ import EnvironmentMenu from "./EnvironmentMenu.vue"
 import SshHostDialog from "./SshHostDialog.vue"
 import { newSessionPreset, rememberNewSessionPreset } from "./new-session-preset"
 import { useSessionState } from "../sidebar/session-state"
-import { canChooseWorkspace } from "../../desktop"
+import { canChooseWorkspace, classifyDroppedItems, readDroppedFile, type DesktopDropEvent } from "../../desktop"
 import { readSkills } from "../../rpc/general-settings"
 import { RpcError } from "../../rpc/client"
 import { MAIN_BRANCH, type DraftAttachments, type ModelId, type PermissionPreset } from "../../rpc/protocol"
@@ -70,6 +70,51 @@ watch([() => ui.newSessionText, composer], ([request, panel]) => {
 }, { flush: "post" })
 let active = true
 onBeforeUnmount(() => { active = false })
+
+/** Files dragged in from Finder over this page, while the composer can take them. */
+const pageEl = ref<HTMLElement>()
+const dropping = ref(false)
+
+function inPane(x: number, y: number): boolean {
+  const box = pageEl.value?.getBoundingClientRect()
+  return box !== undefined && x >= box.left && x <= box.right && y >= box.top && y <= box.bottom
+}
+
+async function attachDroppedPaths(paths: string[]): Promise<void> {
+  const outcomes = await Promise.allSettled(paths.map((path) => readDroppedFile(path)))
+  const loaded = outcomes.flatMap((outcome) => outcome.status === "fulfilled" ? [outcome.value] : [])
+  if (loaded.length > 0) composer.value?.attach(loaded)
+  const failure = outcomes.find((outcome): outcome is PromiseRejectedResult => outcome.status === "rejected")
+  if (failure !== undefined) {
+    const reason: unknown = failure.reason
+    const description = reason instanceof Error ? reason.message : typeof reason === "string" ? reason : undefined
+    toast.push({ tone: "danger", title: t("composer.dropReadFailed"), ...(description === undefined || description === "" ? {} : { description }) })
+  }
+}
+
+function onNativeDragDrop(event: Event): void {
+  const detail = (event as CustomEvent<DesktopDropEvent>).detail
+  if (detail === undefined || typeof detail !== "object") return
+  if (detail.type === "leave") {
+    dropping.value = false
+    return
+  }
+  if (detail.type === "enter" || detail.type === "over") {
+    dropping.value = composer.value !== undefined && inPane(detail.x, detail.y)
+    return
+  }
+  if (detail.type !== "drop") return
+  const inside = inPane(detail.x, detail.y)
+  dropping.value = false
+  if (!inside || composer.value === undefined) return
+  const { mentions, attachPaths } = classifyDroppedItems(detail.items, cwd.value)
+  if (mentions.length > 0) void composer.value.insertMentions(mentions)
+  if (attachPaths.length > 0) void attachDroppedPaths(attachPaths)
+  composer.value.focus()
+}
+
+onMounted(() => { if (typeof window !== "undefined") window.addEventListener?.("lacus:drag-drop", onNativeDragDrop) })
+onBeforeUnmount(() => { if (typeof window !== "undefined") window.removeEventListener?.("lacus:drag-drop", onNativeDragDrop) })
 
 /** The directory the session will run in, seeded from `?cwd=` or the latest workspace; empty for no folder. */
 const cwd = ref(typeof route.query.cwd === "string" ? route.query.cwd : "")
@@ -220,7 +265,7 @@ function modelFailure(cause: unknown): unknown {
 </script>
 
 <template>
-  <section class="new-session-page">
+  <section ref="pageEl" class="new-session-page">
     <header class="session-header new-session-header" data-tauri-drag-region="deep">
       <h1 data-route-heading tabindex="-1">{{ t("route.newSession") }}</h1>
     </header>
@@ -265,10 +310,18 @@ function modelFailure(cause: unknown): unknown {
     </ComposerPanel>
     <EnvironmentDialog ref="environmentDialog" @created="choose" />
     <SshHostDialog v-if="canChooseWorkspace" ref="sshDialog" />
+    <div v-if="dropping" class="chat-drop-zone">
+      <span class="chat-drop-label"><Paperclip aria-hidden="true" />{{ t("composer.dropFiles") }}</span>
+    </div>
   </section>
 </template>
 
 <style scoped>
+.new-session-page { position: relative; }
+.chat-drop-zone { position: absolute; z-index: var(--z-popover); inset: 0; display: grid; place-items: center; background: color-mix(in oklab, var(--background) 70%, transparent); }
+.chat-drop-zone::before { position: absolute; inset: var(--space-3); border: 1.5px dashed var(--primary); border-radius: var(--radius-xl); background: var(--primary-soft); content: ""; pointer-events: none; }
+.chat-drop-label { position: relative; display: inline-flex; align-items: center; gap: var(--space-2); font-size: var(--text-md); font-weight: var(--weight-medium); pointer-events: none; }
+.chat-drop-label svg { width: 18px; height: 18px; color: var(--primary); }
 .environment-choose-row { padding: var(--space-1); }
 .new-session-no-model { flex-wrap: wrap; }
 .new-session-list + .environment-choose-row { border-top: 1px solid var(--border); }

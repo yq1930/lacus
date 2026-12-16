@@ -1,12 +1,14 @@
 import { computed, type Component, type ComputedRef } from "vue"
 import { useI18n } from "vue-i18n"
-import type { RouteLocationRaw } from "vue-router"
-import { AppWindow, ArrowLeftRight, Brain, Eye, FileDiff, FileSearch, Files, Keyboard, Maximize2, PanelLeft, PanelRightClose, Paperclip, Plus, Settings, ShieldCheck, SlidersHorizontal, SquareSlash, SquareTerminal, TextSearch } from "lucide-vue-next"
+import { useRoute, type RouteLocationRaw } from "vue-router"
+import { AppWindow, ArrowLeftRight, Brain, Eye, FileDiff, FileSearch, Files, FolderOpen, Keyboard, Maximize2, PanelLeft, PanelRightClose, Paperclip, Plus, Settings, ShieldCheck, SlidersHorizontal, SquareSlash, SquareTerminal, TextSearch } from "lucide-vue-next"
+import { canChooseWorkspace, openSessionWindow, openWorkspacePath } from "../desktop"
 import en, { type TranslationKey } from "../i18n/en"
 import { settingsMessages } from "../i18n/settings"
 import { useSettingsText } from "../i18n/settings-general"
 import { SETTINGS, SETTINGS_PAGES, type Bilingual, type SettingOption } from "../features/settings/registry"
 import { useToastStore } from "../stores/toast"
+import { useSessionsStore } from "../stores/sessions"
 import { useUiStore, type Pane } from "../stores/ui"
 import { SHORTCUT_HELP, keyText, shortcutContext, shortcutKeys, type ShortcutCommand } from "./shortcuts"
 
@@ -71,14 +73,19 @@ export function usePaletteActions(options: { pane: () => Pane; command: (command
   const { t: settingsText } = useI18n({ messages: settingsMessages })
   const s = useSettingsText()
   const ui = useUiStore()
+  const route = useRoute()
+  const sessions = useSessionsStore()
   const keys = shortcutContext()
   const both = (text: Bilingual | undefined): string => text === undefined ? "" : `${text[0]} ${text[1]}`
   const optionLabel = (option: SettingOption): string => typeof option.label === "string" ? t(option.label) : s(option.label[0], option.label[1])
   const optionWords = (option: SettingOption): string => typeof option.label === "string" ? `${en[option.label]} ${t(option.label)}` : both(option.label)
   const announce = (title: string): void => { useToastStore().push({ tone: "info", title }) }
+  const failed = (cause: unknown): void => {
+    useToastStore().push({ tone: "danger", title: t("sidebar.actionFailed"), description: cause instanceof Error ? cause.message : String(cause) })
+  }
 
   return computed(() => {
-    const shell = SHELL_COMMANDS.filter(({ command }) => options.command(command, true)).map(({ command, icon }): PaletteAction => {
+    const shellCommands = SHELL_COMMANDS.filter(({ command }) => options.command(command, true)).map(({ command, icon }): PaletteAction => {
       const label = SHORTCUT_LABELS.get(command)
       const key = shortcutKeys(command, keys)[0]
       return {
@@ -89,6 +96,21 @@ export function usePaletteActions(options: { pane: () => Pane; command: (command
         ...(command === "toggleSidebar" ? { keepsDrawer: true } : {}),
       }
     })
+    const routeSessionId = typeof route.params.sessionId === "string" ? route.params.sessionId : undefined
+    const sessionCwd = routeSessionId === undefined ? undefined : sessions.byId.get(routeSessionId)?.cwd
+    const desktop: PaletteAction[] = canChooseWorkspace && routeSessionId !== undefined && sessionCwd !== undefined ? [
+      {
+        key: "desktop:open-session-window", icon: AppWindow, label: t("switcher.openSessionWindow"),
+        aliases: "open session in new window desktop window",
+        run: () => { void openSessionWindow(routeSessionId).catch(failed) },
+      },
+      {
+        key: "desktop:reveal-workspace", icon: FolderOpen, label: t("switcher.revealWorkspace"),
+        aliases: "reveal workspace folder in finder show",
+        run: () => { void openWorkspacePath(sessionCwd, true).catch(failed) },
+      },
+    ] : []
+    const shell = [...shellCommands, ...desktop]
 
     const pane = options.pane()
     const commands = (ui.composers[pane]?.commands() ?? []).map(({ name }): PaletteAction => {

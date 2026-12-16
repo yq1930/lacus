@@ -5,7 +5,7 @@ import { useI18n } from "vue-i18n"
 import { ArrowUp, CornerDownRight, FileSearch, FileText, Gauge, Paperclip, Plus, Square, SquareTerminal, X } from "lucide-vue-next"
 import type { ContextUsage, DraftAttachments, FileCandidate, ModelId, PermissionPreset, PermissionPolicy, UsageReport } from "../../../rpc/protocol"
 import type { ShellMode } from "../../../rpc/shell"
-import { linkMentions } from "../../../mentions"
+import { linkMentions, type FileMention } from "../../../mentions"
 import { parseTokenTarget } from "../../../budget"
 import { cacheHitRatio, formatShare, formatTokens } from "./usage-format"
 import { useModelsStore } from "../../../stores/models"
@@ -680,6 +680,34 @@ async function insert(block: string): Promise<void> {
   element?.setSelectionRange(text.value.length, text.value.length)
 }
 
+/** Inserts dropped or linked files inline as `@path` mentions at the caret, or at the end when unfocused. */
+async function insertMentions(items: readonly FileMention[]): Promise<void> {
+  if (items.length === 0) return
+  const target = draft.value
+  const fresh = items.filter((item, index) => !target.mentions.some((known) => known.label === item.label && known.path === item.path)
+    && items.findIndex((other) => other.label === item.label && other.path === item.path) === index)
+  if (fresh.length > 0) target.mentions = [...target.mentions, ...fresh]
+  const element = field.value
+  let start = target.text.length
+  let end = target.text.length
+  if (focused.value && element !== undefined) {
+    start = element.selectionStart
+    end = element.selectionEnd
+  }
+  const labels = items.map((item) => item.label).join(" ")
+  const before = target.text.slice(0, start)
+  const after = target.text.slice(end)
+  const prefix = before !== "" && !/\s$/.test(before) ? " " : ""
+  const suffix = after === "" || !/^\s/.test(after) ? " " : ""
+  target.text = `${before}${prefix}${labels}${suffix}${after}`
+  forgetRecall()
+  await nextTick()
+  resize()
+  const caret = before.length + prefix.length + labels.length + suffix.length
+  element?.focus()
+  element?.setSelectionRange(caret, caret)
+}
+
 /** Quotes `message` at the end of the draft (see quote.ts). */
 async function quote(message: string): Promise<void> {
   text.value = quoteInto(text.value, message)
@@ -704,7 +732,7 @@ function onDragOver(event: DragEvent): void {
 }
 
 defineExpose({
-  focus: () => field.value?.focus(), quote, insert, openMenu, paletteCommands,
+  focus: () => field.value?.focus(), quote, insert, insertMentions, openMenu, paletteCommands,
   /** Runs a command the command palette chose, leaving the draft as it is. */
   runFromPalette: (name: string) => { void runCommand(name, true) },
   /** Files dropped elsewhere on the pane attach here, as a drop on the composer would. */

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from "vue"
+import { computed, nextTick, ref, watch } from "vue"
 import { useI18n } from "vue-i18n"
 import { ChevronRight, ChevronsDownUp, FileText, Folder, FolderOpen, LoaderCircle, RefreshCw } from "lucide-vue-next"
 import { useFilesStore } from "../../../stores/files"
@@ -18,6 +18,7 @@ const { t } = useI18n()
 const files = useFilesStore()
 const toast = useToastStore()
 const menu = ref<InstanceType<typeof FileContextMenu>>()
+const list = ref<HTMLElement>()
 
 type Row = { key: string; path: string; name: string; depth: number } & ({ kind: "file" } | { kind: "folder"; open: boolean } | { kind: "loading" } | { kind: "error"; message: string } | { kind: "more" })
 
@@ -56,6 +57,33 @@ watch(() => props.sessionId, (sessionId) => {
   if (files.folders[sessionId]?.[""] === undefined) void files.readFolder(sessionId, "")
 }, { immediate: true })
 
+/** Opens the folders above `activePath` and scrolls its row into view. */
+async function revealActive(path: string | undefined): Promise<void> {
+  const sessionId = props.sessionId
+  if (path !== undefined && path !== "") {
+    const parts = path.split("/")
+    parts.pop()
+    const ancestors: string[] = []
+    let folder = ""
+    for (const part of parts) {
+      folder = folder === "" ? part : `${folder}/${part}`
+      ancestors.push(folder)
+    }
+    if (ancestors.length > 0) {
+      const open = files.expanded[sessionId] ?? []
+      const missing = ancestors.filter((ancestor) => !open.includes(ancestor))
+      if (missing.length > 0) files.expanded = { ...files.expanded, [sessionId]: [...open, ...missing] }
+      for (const ancestor of ancestors) {
+        if (files.folders[sessionId]?.[ancestor] === undefined) await files.readFolder(sessionId, ancestor)
+      }
+    }
+  }
+  await nextTick()
+  if (props.sessionId !== sessionId || props.activePath !== path) return
+  list.value?.querySelector?.<HTMLElement>('.file-tree-row[aria-current="true"]')?.scrollIntoView?.({ block: "nearest" })
+}
+watch(() => props.activePath, (path) => { void revealActive(path) }, { immediate: true })
+
 function openMenu(event: MouseEvent, row: Row): void {
   menu.value?.open(event, { path: `${props.root.replace(/\/+$/, "")}/${row.path}`, label: row.path, dir: row.kind === "folder" })
 }
@@ -76,7 +104,7 @@ async function openFile(path: string, keep: boolean): Promise<void> {
       <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-label="t('files.collapseTree')" v-tooltip="t('files.collapseTree')" @click="files.collapseTree(sessionId)"><ChevronsDownUp aria-hidden="true" /></button>
       <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-label="t('files.refreshTree')" v-tooltip="t('files.refreshTree')" :disabled="loading" @click="files.refreshTree(sessionId)"><RefreshCw aria-hidden="true" /></button>
     </div>
-    <ul class="file-tree-list" role="tree">
+    <ul ref="list" class="file-tree-list" role="tree">
       <li v-for="row in rows" :key="row.key" role="none">
         <button
           v-if="row.kind === 'folder'"

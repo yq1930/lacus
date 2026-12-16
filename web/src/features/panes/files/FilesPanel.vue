@@ -1,8 +1,11 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue"
 import { useI18n } from "vue-i18n"
-import { FileText, PanelLeft, Search, X } from "lucide-vue-next"
+import { Copy, FileText, MessageSquarePlus, PanelLeft, Search, X } from "lucide-vue-next"
+import { copyText } from "../../../clipboard"
 import ConfirmDialog from "../../../components/ConfirmDialog.vue"
+import RowActionMenu from "../../../components/RowActionMenu.vue"
+import { fileLink } from "../../../mentions"
 import type { TextMatch } from "../../../rpc/files"
 import type { FileCandidate } from "../../../rpc/protocol"
 import { useChatStore } from "../../../stores/chat"
@@ -10,6 +13,7 @@ import { useFilesStore, type OpenFile } from "../../../stores/files"
 import { usePanesStore } from "../../../stores/panes"
 import { useSessionsStore } from "../../../stores/sessions"
 import { useToastStore } from "../../../stores/toast"
+import { useUiStore } from "../../../stores/ui"
 import WorkspaceFileDialog from "../../../components/WorkspaceFileDialog.vue"
 import FileTree from "./FileTree.vue"
 import FileViewer from "./FileViewer.vue"
@@ -26,8 +30,12 @@ const files = useFilesStore()
 const panes = usePanesStore()
 const sessions = useSessionsStore()
 const toast = useToastStore()
+const ui = useUiStore()
 const finder = ref<InstanceType<typeof WorkspaceFileDialog>>()
 const confirm = ref<InstanceType<typeof ConfirmDialog>>()
+const viewer = ref<InstanceType<typeof FileViewer>>()
+const tabMenu = ref<InstanceType<typeof RowActionMenu>>()
+const menuTarget = ref<OpenFile>()
 const panel = ref<HTMLElement>()
 const strip = ref<HTMLElement>()
 const list = computed(() => files.bySession[props.sessionId] ?? [])
@@ -89,12 +97,63 @@ async function close(file: OpenFile): Promise<void> {
   files.close(props.sessionId, file.path)
 }
 
+async function confirmClose(targets: readonly OpenFile[]): Promise<boolean> {
+  for (const file of targets) {
+    if (file.draft === undefined) continue
+    if (!await confirm.value?.open(t("files.discardConfirm", { name: name(file.path) }), { confirmLabel: t("files.discard") })) return false
+  }
+  return true
+}
+
+async function closeMany(targets: readonly OpenFile[]): Promise<void> {
+  if (targets.length === 0 || !await confirmClose(targets)) return
+  for (const file of targets) files.close(props.sessionId, file.path)
+}
+
+async function closeOtherTabs(keep: OpenFile): Promise<void> {
+  await closeMany(list.value.filter((file) => file.path !== keep.path))
+  if (list.value.some((file) => file.path === keep.path)) files.activate(props.sessionId, keep.path)
+}
+
+function openTabMenu(event: MouseEvent, file: OpenFile): void {
+  menuTarget.value = file
+  void tabMenu.value?.open(event)
+}
+
+async function copyRelative(file: OpenFile): Promise<void> {
+  const relative = file.view?.relativePath ?? file.path
+  try {
+    await copyText(relative)
+    toast.push({ tone: "success", title: t("chat.pathCopied"), description: relative })
+  } catch {
+    toast.push({ tone: "danger", title: t("chat.copyFailed") })
+  }
+}
+
+function mentionFile(file: OpenFile): void {
+  const relative = file.view?.relativePath ?? file.path
+  ui.requestComposerInsert(props.sessionId, fileLink(`@${relative}`, file.path))
+}
+
+function cycleFile(step: 1 | -1): void {
+  const tabs = list.value
+  if (tabs.length === 0) return
+  const index = tabs.findIndex((file) => file.path === files.active[props.sessionId])
+  const nextIndex = index === -1 ? (step === 1 ? 0 : tabs.length - 1) : (index + step + tabs.length) % tabs.length
+  const next = tabs[nextIndex]
+  if (next !== undefined) files.activate(props.sessionId, next.path)
+}
+
 watch(() => props.sessionId, (sessionId) => { void files.restore(sessionId) }, { immediate: true })
 /** The file view's shortcuts: show or hide the file tree, or go to a file; one sent before the view showed runs once it is mounted. */
 function takeCommand(): void {
   const command = panes.take(props.sessionId, "files")
   if (command === "toggleFileList" && listable.value) toggleTree()
   else if (command === "goToFile" && searchable.value) void finder.value?.open()
+  else if (command === "findInFile") viewer.value?.openFind()
+  else if (command === "nextFile") cycleFile(1)
+  else if (command === "prevFile") cycleFile(-1)
+  else if (command === "closeActiveTab" && current.value !== undefined) void close(current.value)
 }
 watch(() => panes.request, takeCommand)
 watch(() => current.value?.path, async (path) => {
@@ -120,12 +179,23 @@ onBeforeUnmount(() => observer?.disconnect())
 <template>
   <div ref="panel" class="files-panel">
     <ConfirmDialog ref="confirm" />
+    <RowActionMenu ref="tabMenu" :label="t('files.tabActions', { name: menuTarget === undefined ? '' : name(menuTarget.path) })">
+      <template #trigger />
+      <template v-if="menuTarget">
+        <button type="button" class="ui-menu-item" @click="close(menuTarget)"><X aria-hidden="true" />{{ t("files.closeTab") }}</button>
+        <button type="button" class="ui-menu-item" @click="closeOtherTabs(menuTarget)"><X aria-hidden="true" />{{ t("files.closeOtherTabs") }}</button>
+        <button type="button" class="ui-menu-item" @click="closeMany(list)"><X aria-hidden="true" />{{ t("files.closeAllTabs") }}</button>
+        <hr class="ui-menu-separator">
+        <button type="button" class="ui-menu-item" @click="copyRelative(menuTarget)"><Copy aria-hidden="true" />{{ t("files.copyRelativePath") }}</button>
+        <button type="button" class="ui-menu-item" @click="mentionFile(menuTarget)"><MessageSquarePlus aria-hidden="true" />{{ t("files.addToMessage") }}</button>
+      </template>
+    </RowActionMenu>
     <header class="panel-subtabs">
       <button v-if="listable && current" type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :aria-pressed="showTree" :aria-label="showTree ? t('files.hideTree') : t('files.showTree')" v-tooltip="showTree ? t('files.hideTree') : t('files.showTree')" @click="toggleTree">
         <PanelLeft aria-hidden="true" />
       </button>
       <div ref="strip" class="panel-tablist" role="tablist" :aria-label="t('files.tabs')">
-        <div v-for="file in list" :key="file.path" class="panel-tab-wrap" :class="{ 'is-active': file.path === current?.path }">
+        <div v-for="file in list" :key="file.path" class="panel-tab-wrap" :class="{ 'is-active': file.path === current?.path }" @contextmenu.prevent="openTabMenu($event, file)">
           <button
             type="button"
             role="tab"
@@ -151,7 +221,7 @@ onBeforeUnmount(() => observer?.disconnect())
     </header>
     <div class="files-body" :data-tree="showTree" :data-layout="wide || !current ? 'side' : 'over'">
       <FileTree v-if="showTree" class="files-tree" :session-id="sessionId" :root="root" :active-path="current?.view?.relativePath" @opened="drawer = false" />
-      <FileViewer v-if="current" :key="current.path" :session-id="sessionId" :file="current" />
+      <FileViewer v-if="current" ref="viewer" :key="current.path" :session-id="sessionId" :file="current" />
       <p v-else-if="!listable" class="panel-empty">{{ t("files.empty") }}</p>
     </div>
     <WorkspaceFileDialog v-if="searchable" ref="finder" :search="search" :grep="files.supports(sessionId, 'session.files.grep') ? (query) => files.grep(sessionId, query) : undefined" :title="t('files.find')" @select="pick" @match="match" />

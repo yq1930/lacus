@@ -24,6 +24,7 @@ const RESTART_SERVICE: &str = "restart-service";
 const CHECK_UPDATES: &str = "check-updates";
 const NEW_SESSION: &str = "new-session";
 const SETTINGS: &str = "settings";
+const CLOSE_WINDOW: &str = "close-window";
 const QUIT: &str = "quit";
 
 pub fn build(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
@@ -58,7 +59,7 @@ pub fn build(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
         &[
             &item(NEW_SESSION, "新建会话", Some("CmdOrCtrl+N"))?,
             &separator()?,
-            &PredefinedMenuItem::close_window(app, Some("关闭窗口"))?,
+            &item(CLOSE_WINDOW, "关闭窗口", Some("CmdOrCtrl+W"))?,
         ],
     )?;
     let edit = Submenu::with_items(
@@ -185,6 +186,24 @@ pub fn handle(app: &AppHandle, event: MenuEvent) {
         }
         RESTART_SERVICE => quit::request(app, quit::Stop::Restart),
         QUIT => quit::request(app, quit::Stop::Quit),
+        CLOSE_WINDOW => {
+            let Some(window) = front() else {
+                return;
+            };
+            if window::shows_workspace(window.label())
+                && crate::commands::in_local_workspace(app, &window).unwrap_or(false)
+            {
+                if let Ok(detail) = serde_json::to_string("closeTabOrWindow") {
+                    let _ = window.eval(format!(
+                        "window.dispatchEvent(new CustomEvent(\"lacus:command\", {{ detail: {detail} }}))"
+                    ));
+                }
+            } else if window.label() == window::MAIN {
+                window::hide(app);
+            } else {
+                let _ = window.close();
+            }
+        }
         CHECK_UPDATES => {
             let app = app.clone();
             tauri::async_runtime::spawn(async move { update::check(&app, Trigger::Menu).await });

@@ -108,9 +108,80 @@ export async function openWorkspacePath(path: string, reveal: boolean): Promise<
   await shell.core.invoke("open_workspace_path", { path, reveal })
 }
 
-/** Alerts the user through the system. The desktop shell drops it while its window is in front. */
-export function notifyDesktop(title: string, body: string): void {
-  void shell?.core.invoke("notify_attention", { title, body }).catch(() => undefined)
+/**
+ * Alerts the user through the system. The desktop shell drops it while the window is in front
+ * showing that Session, and routes a click back to the Session.
+ */
+export function notifyDesktop(title: string, body: string, options?: { sessionId?: string; activeSession?: boolean }): void {
+  void shell?.core.invoke("notify_attention", {
+    title,
+    body,
+    sessionId: options?.sessionId ?? null,
+    activeSession: options?.activeSession ?? null,
+  }).catch(() => undefined)
+}
+
+/** One file or folder the user dropped from Finder onto a workspace window. */
+export type DesktopDropItem = { path: string; name: string; isDir: boolean }
+
+/** A native drag over a workspace window, positioned in CSS pixels relative to the page. */
+export type DesktopDropEvent =
+  | { type: "enter"; x: number; y: number; count: number }
+  | { type: "over"; x: number; y: number }
+  | { type: "leave" }
+  | { type: "drop"; x: number; y: number; items: DesktopDropItem[] }
+
+const IMAGE_EXTENSIONS: readonly string[] = [".png", ".jpg", ".jpeg", ".webp", ".gif"]
+const DOCUMENT_EXTENSIONS: readonly string[] = [".pdf", ".docx", ".xlsx", ".pptx", ".csv", ".rtf", ".odt", ".ods", ".odp", ".epub"]
+
+function dropExtension(item: DesktopDropItem): string {
+  const name = (item.name || item.path).toLowerCase()
+  const dot = name.lastIndexOf(".")
+  return dot === -1 ? "" : name.slice(dot)
+}
+
+/**
+ * Splits dropped paths into `@` mentions and visual attachments: images always attach,
+ * documents outside the workspace attach, and other files or folders outside it mention
+ * their absolute path while files and folders inside it mention their path under `cwd`.
+ */
+export function classifyDroppedItems(items: readonly DesktopDropItem[], cwd?: string): { mentions: Array<{ label: string; path: string }>; attachPaths: string[] } {
+  const mentions: Array<{ label: string; path: string }> = []
+  const attachPaths: string[] = []
+  const base = cwd === undefined || cwd === "" ? undefined : cwd.replace(/\/+$/, "")
+  for (const item of items) {
+    const extension = dropExtension(item)
+    if (!item.isDir && IMAGE_EXTENSIONS.includes(extension)) {
+      attachPaths.push(item.path)
+      continue
+    }
+    if (base !== undefined && (item.path === base || item.path.startsWith(`${base}/`))) {
+      const relative = item.path === base ? item.name : item.path.slice(base.length + 1)
+      mentions.push({ label: `@${relative}${item.isDir ? "/" : ""}`, path: item.path })
+      continue
+    }
+    if (!item.isDir && DOCUMENT_EXTENSIONS.includes(extension)) {
+      attachPaths.push(item.path)
+      continue
+    }
+    mentions.push({ label: `@${item.path}${item.isDir ? "/" : ""}`, path: item.path })
+  }
+  return { mentions, attachPaths }
+}
+
+/** Reads a file dropped onto a workspace window as a `File`, for attachments that need bytes. */
+export async function readDroppedFile(path: string): Promise<File> {
+  if (!shell) throw new Error("Reading dropped files needs the desktop app")
+  const payload = await shell.core.invoke<{ name: string; mime: string; base64: string }>("read_dropped_file", { path })
+  const binary = atob(payload.base64)
+  const bytes = new Uint8Array(binary.length)
+  for (let index = 0; index < binary.length; index++) bytes[index] = binary.charCodeAt(index)
+  return new File([bytes], payload.name, { type: payload.mime })
+}
+
+/** Closes the desktop app window that asked, hiding the main window. */
+export async function closeDesktopWindow(): Promise<void> {
+  await shell?.core.invoke("close_window")
 }
 
 /** An application the desktop app opens a folder in: an editor, a terminal or Finder. */

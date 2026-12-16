@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, provide, ref, shallowRef, watch } from "vue"
 import { useI18n } from "vue-i18n"
-import { Check, Code, Copy, ExternalLink, Eye, FolderOpen, MessageSquarePlus, Pencil, RefreshCw, WrapText, X } from "lucide-vue-next"
+import { AtSign, Check, ChevronDown, ChevronUp, Code, Copy, ExternalLink, Eye, FolderOpen, MessageSquarePlus, Pencil, RefreshCw, WrapText, X } from "lucide-vue-next"
 import { codeToTokens } from "../../../vendor/shiki-web"
 import { copyText } from "../../../clipboard"
 import ConfirmDialog from "../../../components/ConfirmDialog.vue"
@@ -13,6 +13,7 @@ import { useUiStore } from "../../../stores/ui"
 import ChatMarkdown from "../../../components/ChatMarkdown.vue"
 import ImageContextMenu from "../../../components/ImageContextMenu.vue"
 import { LINK_CONTEXT } from "../../../components/link-context"
+import { fileLink } from "../../../mentions"
 import FileEditor from "./FileEditor.vue"
 import { fileLanguage } from "./file-language"
 import { selectionQuote } from "./selection-quote"
@@ -62,6 +63,32 @@ const lines = computed(() => {
   if (split.length > 1 && split.at(-1) === "") split.pop()
   return split
 })
+
+const findOpen = ref(false)
+const findQuery = ref("")
+const findIndex = ref(0)
+const findInput = ref<HTMLInputElement>()
+const canFind = computed(() => text.value !== undefined && mode.value === "source" && !editing.value)
+const findMatches = computed<number[]>(() => {
+  const query = findQuery.value
+  if (query === "") return []
+  const caseless = query === query.toLowerCase()
+  const needle = caseless ? query.toLowerCase() : query
+  return lines.value.flatMap((line, index) => {
+    const haystack = caseless ? line.toLowerCase() : line
+    return haystack.includes(needle) ? [index + 1] : []
+  })
+})
+const findMatchPosition = computed(() => ({
+  current: findMatches.value.length === 0 ? 0 : Math.min(findIndex.value + 1, findMatches.value.length),
+  total: findMatches.value.length,
+}))
+watch(findQuery, () => { findIndex.value = 0 })
+watch(findMatches, (matches) => {
+  if (matches.length === 0) findIndex.value = 0
+  else if (findIndex.value >= matches.length) findIndex.value = 0
+})
+watch(canFind, (available) => { if (!available) findOpen.value = false })
 
 function escapeHtml(value: string): string {
   return value.replace(/[&<>"]/g, (ch) => ch === "&" ? "&amp;" : ch === "<" ? "&lt;" : ch === ">" ? "&gt;" : "&quot;")
@@ -113,6 +140,22 @@ watch([html, () => props.file.target?.seq, mode], async () => {
   scroller.value.scrollTop = Math.max(0, row.offsetTop - (scroller.value.clientHeight - row.offsetHeight) / 2)
 }, { immediate: true, flush: "post" })
 
+watch([html, findOpen, findMatches, findIndex], (now, before) => {
+  const container = code.value
+  if (container === undefined) return
+  for (const row of container.querySelectorAll(".is-find-match, .is-find-current")) row.classList.remove("is-find-match", "is-find-current")
+  if (!findOpen.value) return
+  const rows = container.children
+  for (const line of findMatches.value) rows[line - 1]?.classList.add("is-find-match")
+  const currentLine = findMatches.value[findIndex.value]
+  const row = currentLine === undefined ? undefined : rows[currentLine - 1]
+  if (row === undefined) return
+  row.classList.add("is-find-current")
+  const moved = now[1] !== before[1] || now[2] !== before[2] || now[3] !== before[3]
+  if (!moved || !(row instanceof HTMLElement) || scroller.value === undefined) return
+  scroller.value.scrollTop = Math.max(0, row.offsetTop - (scroller.value.clientHeight - row.offsetHeight) / 2)
+}, { flush: "post" })
+
 function failure(cause: unknown): string {
   return cause instanceof Error && cause.message ? cause.message : String(cause)
 }
@@ -131,6 +174,42 @@ async function copyPath(): Promise<void> {
     toast.push({ tone: "success", title: t("chat.pathCopied"), description: props.file.path })
   } catch {
     toast.push({ tone: "danger", title: t("chat.copyFailed") })
+  }
+}
+
+function mentionFile(): void {
+  ui.requestComposerInsert(props.sessionId, fileLink(`@${label.value}`, props.file.path))
+}
+
+async function openFind(): Promise<void> {
+  if (!canFind.value) return
+  findOpen.value = true
+  await nextTick()
+  findInput.value?.focus()
+  findInput.value?.select?.()
+}
+
+function closeFind(): void {
+  findOpen.value = false
+  findQuery.value = ""
+  findIndex.value = 0
+}
+
+function stepFind(step: 1 | -1): void {
+  const total = findMatches.value.length
+  if (total === 0) return
+  findIndex.value = (findIndex.value + step + total) % total
+}
+
+function onFindKeydown(event: KeyboardEvent): void {
+  if (event.isComposing || event.keyCode === 229) return
+  if (event.key === "Enter") {
+    event.preventDefault()
+    stepFind(event.shiftKey ? -1 : 1)
+  } else if (event.key === "Escape") {
+    event.preventDefault()
+    event.stopPropagation()
+    closeFind()
   }
 }
 
@@ -217,6 +296,7 @@ function onSelectionChange(): void {
 
 onMounted(() => document.addEventListener("selectionchange", onSelectionChange))
 onBeforeUnmount(() => document.removeEventListener("selectionchange", onSelectionChange))
+defineExpose({ openFind })
 </script>
 
 <template>
@@ -263,7 +343,23 @@ onBeforeUnmount(() => document.removeEventListener("selectionchange", onSelectio
         <button type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :aria-label="t('files.copyPath')" v-tooltip="t('files.copyPath')" @click="copyPath">
           <Copy aria-hidden="true" />
         </button>
+        <button type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :aria-label="t('files.addToMessage')" v-tooltip="t('files.addToMessage')" @click="mentionFile">
+          <AtSign aria-hidden="true" />
+        </button>
       </div>
+    </div>
+    <div v-if="findOpen" class="file-find" role="search" :aria-label="t('files.findInFile')">
+      <input ref="findInput" v-model="findQuery" class="ui-field file-find-input" data-size="xs" type="text" :placeholder="t('files.findInFile')" :aria-label="t('files.findInFile')" autocomplete="off" autocapitalize="off" spellcheck="false" @keydown="onFindKeydown">
+      <span class="file-find-count" aria-live="polite">{{ t("files.findCount", findMatchPosition) }}</span>
+      <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :disabled="findMatches.length === 0" :aria-label="t('find.previous')" v-tooltip="t('find.previous')" @click="stepFind(-1)">
+        <ChevronUp aria-hidden="true" />
+      </button>
+      <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :disabled="findMatches.length === 0" :aria-label="t('find.next')" v-tooltip="t('find.next')" @click="stepFind(1)">
+        <ChevronDown aria-hidden="true" />
+      </button>
+      <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-label="t('find.close')" v-tooltip="t('find.close')" @click="closeFind">
+        <X aria-hidden="true" />
+      </button>
     </div>
     <p v-if="file.error" class="ui-banner file-banner" data-tone="danger" role="alert">{{ file.error }}</p>
     <div v-if="file.stale && dirty" class="ui-banner file-banner file-conflict" data-tone="warning" role="alert">
@@ -304,4 +400,9 @@ onBeforeUnmount(() => document.removeEventListener("selectionchange", onSelectio
 .file-empty { display: grid; min-height: 100%; place-items: center; margin: 0; color: var(--muted-foreground); font-size: var(--text-sm); }
 .file-preview { padding: var(--space-3) var(--space-4); }
 .file-add-selection { position: absolute; z-index: 2; right: var(--space-3); box-shadow: var(--shadow-sm); }
+.file-find { display: flex; min-width: 0; height: 34px; flex: none; align-items: center; gap: var(--space-1); padding: 0 var(--space-2); border-bottom: 1px solid var(--border); }
+.file-find-input { min-width: 0; flex: 1; }
+.file-find-count { flex: none; color: var(--muted-foreground); font-size: var(--text-xs); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.file-body :deep(.file-line.is-find-match) { --line-bg: color-mix(in oklab, var(--highlight) 30%, var(--background)); }
+.file-body :deep(.file-line.is-find-current) { --line-bg: color-mix(in oklab, var(--highlight-current) 45%, var(--background)); }
 </style>

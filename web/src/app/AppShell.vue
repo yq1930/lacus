@@ -12,7 +12,7 @@ import { useAutoFix } from "./auto-fix"
 import EndLineDialog from "../features/panes/lines/EndLineDialog.vue"
 import NewLineDialog from "../features/panes/lines/NewLineDialog.vue"
 import { DETAIL_COVER_WIDTH } from "../features/panes/lines/line-state"
-import { overlayTitleBar, soloWindow } from "../desktop"
+import { closeDesktopWindow, overlayTitleBar, soloWindow } from "../desktop"
 import { settingsMessages } from "../i18n/settings"
 import { useConnectionStore } from "../stores/connection"
 import { useEnvironmentsStore } from "../stores/environments"
@@ -161,6 +161,12 @@ function paneCommand(view: DetailView, command: PaneCommand, whereShown = false,
   return true
 }
 
+/** Whether the right panel's file view holds the keyboard for the routed Session. */
+function filesPaneFocused(): boolean {
+  const id = sessionId.value
+  return panes.focused && id !== undefined && panes.of(id).open && panes.of(id).view === "files"
+}
+
 function openComposerMenu(menu: "mode" | "model" | "attach", dry = false): boolean {
   if (route.name !== "chat-new" && route.name !== "chat-session") return false
   if (!dry) ui.requestComposerMenu(activePane.value, menu)
@@ -213,8 +219,20 @@ const commands: Record<ShortcutCommand, (dry?: boolean) => boolean> = {
     return true
   },
   newTerminal: (dry) => paneCommand("terminal", "newTerminal", false, dry),
-  nextTerminal: (dry) => paneCommand("terminal", "nextTerminal", true, dry),
-  prevTerminal: (dry) => paneCommand("terminal", "prevTerminal", true, dry),
+  nextTerminal: (dry) => {
+    if (filesPaneFocused()) {
+      if (!dry) panes.requestCommand(sessionId.value!, "files", "nextFile")
+      return true
+    }
+    return paneCommand("terminal", "nextTerminal", true, dry)
+  },
+  prevTerminal: (dry) => {
+    if (filesPaneFocused()) {
+      if (!dry) panes.requestCommand(sessionId.value!, "files", "prevFile")
+      return true
+    }
+    return paneCommand("terminal", "prevTerminal", true, dry)
+  },
   toggleFileList: (dry) => paneCommand("files", "toggleFileList", true, dry),
   goToFile: (dry) => paneCommand("files", "goToFile", false, dry),
   openModeMenu: (dry) => openComposerMenu("mode", dry),
@@ -223,6 +241,11 @@ const commands: Record<ShortcutCommand, (dry?: boolean) => boolean> = {
   switchPane,
   findInSession: (dry) => {
     if (route.name !== "chat-session") return false
+    const id = sessionId.value
+    if (filesPaneFocused() && id !== undefined && files.active[id] !== undefined) {
+      if (!dry) panes.requestCommand(id, "files", "findInFile")
+      return true
+    }
     if (!dry) ui.requestFind(activePane.value)
     return true
   },
@@ -251,8 +274,22 @@ function switchPane(dry = false): boolean {
 /** The commands of the desktop app's menu, which it hands to the main window's page. */
 const MENU_COMMANDS: readonly ShortcutCommand[] = ["newSession", "openSettings"]
 
+/** ⌘W: closes the focused file tab when the files panel holds the keyboard, else the window. */
+function closeTabOrWindow(): void {
+  const id = sessionId.value
+  if (filesPaneFocused() && id !== undefined && files.active[id] !== undefined) {
+    panes.requestCommand(id, "files", "closeActiveTab")
+    return
+  }
+  void closeDesktopWindow().catch(() => undefined)
+}
+
 function onMenuCommand(event: Event): void {
   const command = (event as CustomEvent<unknown>).detail
+  if (command === "closeTabOrWindow") {
+    closeTabOrWindow()
+    return
+  }
   if (typeof command === "string" && (MENU_COMMANDS as readonly string[]).includes(command)) commands[command as ShortcutCommand]()
 }
 /** The pages the desktop app's menu bar item opens: a Session, or every Session. */

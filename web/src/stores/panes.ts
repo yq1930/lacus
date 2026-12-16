@@ -22,8 +22,8 @@ export type SessionPanes = {
   preview?: { url: string; serverId: string }
 }
 
-/** What the keyboard asks of a view itself: the terminal's tabs, the file view's list and finder. */
-export type PaneCommand = "newTerminal" | "nextTerminal" | "prevTerminal" | "toggleFileList" | "goToFile"
+/** What the keyboard asks of a view itself: the terminal's tabs, the file view's tabs, list and finder. */
+export type PaneCommand = "newTerminal" | "nextTerminal" | "prevTerminal" | "toggleFileList" | "goToFile" | "findInFile" | "nextFile" | "prevFile" | "closeActiveTab"
 type PaneRequest = { sessionId: string; view: DetailView; command: PaneCommand }
 
 const STORAGE_KEY = "lacus-web.panes.v1"
@@ -150,6 +150,11 @@ export const usePanesStore = defineStore("panes", () => {
   /** Shows `view` and hands it `command`. */
   function send(sessionId: string, view: DetailView, command: PaneCommand): void {
     show(sessionId, view)
+    requestCommand(sessionId, view, command)
+  }
+
+  /** Hands `command` to `view` of the Session without changing what the panel shows. */
+  function requestCommand(sessionId: string, view: DetailView, command: PaneCommand): void {
     request.value = { sessionId, view, command }
   }
 
@@ -259,7 +264,7 @@ export const usePanesStore = defineStore("panes", () => {
 
   return {
     layouts, transcripts, chapters, lineTabs, activeLine, activeMember, focused, request, changesTarget,
-    of, show, reveal, revealChange, send, take, toggle, close, toggleExpanded, openLines, toggleLines, openLine, openMember, closeLineTab, reset, setFiles, setPreview,
+    of, show, reveal, revealChange, send, requestCommand, take, toggle, close, toggleExpanded, openLines, toggleLines, openLine, openMember, closeLineTab, reset, setFiles, setPreview,
     transcriptOf, setTranscript, cycleTranscript, makeTranscriptDefault, chaptersOf, toggleChapter,
   }
 })

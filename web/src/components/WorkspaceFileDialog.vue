@@ -18,6 +18,7 @@ const field = ref<HTMLInputElement>()
 const query = ref("")
 const candidates = ref<FileCandidate[]>([])
 const found = ref<TextSearch>()
+const activeIndex = ref(0)
 const loading = ref(false)
 const error = ref("")
 let sequence = 0
@@ -27,10 +28,23 @@ let timer: ReturnType<typeof setTimeout> | undefined
 const contents = computed(() => props.grep !== undefined && query.value.startsWith("?") ? query.value.slice(1).trim() : undefined)
 /** The content matches by file, in the order found, each line split around its match. */
 const groups = computed(() => {
-  const byFile = new Map<string, Array<TextMatch & { parts: ReturnType<typeof parts> }>>()
-  for (const match of found.value?.matches ?? []) byFile.set(match.path, [...(byFile.get(match.path) ?? []), { ...match, parts: parts(match.text) }])
+  const byFile = new Map<string, Array<TextMatch & { parts: ReturnType<typeof parts>; index: number }>>()
+  let index = 0
+  for (const match of found.value?.matches ?? []) {
+    const entry = { ...match, parts: parts(match.text), index: index++ }
+    byFile.set(match.path, [...(byFile.get(match.path) ?? []), entry])
+  }
   return [...byFile].map(([path, matches]) => ({ path, matches }))
 })
+const flatMatches = computed(() => groups.value.flatMap((group) => group.matches))
+const activeCount = computed(() => contents.value !== undefined ? flatMatches.value.length : candidates.value.length)
+const activeDescendant = computed(() => activeIndex.value >= 0 && activeIndex.value < activeCount.value ? optionId(activeIndex.value) : undefined)
+
+function optionId(index: number): string {
+  return `${id}-result-${index}`
+}
+
+watch([candidates, found], () => { activeIndex.value = 0 })
 
 async function load(): Promise<void> {
   const request = ++sequence
@@ -51,6 +65,33 @@ async function load(): Promise<void> {
     if (request === sequence) loading.value = false
   }
 }
+function scrollActive(): void {
+  void nextTick(() => {
+    if (typeof document === "undefined" || typeof document.getElementById !== "function") return
+    document.getElementById(optionId(activeIndex.value))?.scrollIntoView?.({ block: "nearest" })
+  })
+}
+function onKeydown(event: KeyboardEvent): void {
+  if (event.isComposing || event.keyCode === 229) return
+  const count = activeCount.value
+  if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+    if (count === 0) return
+    event.preventDefault()
+    activeIndex.value = (activeIndex.value + (event.key === "ArrowDown" ? 1 : -1) + count) % count
+    scrollActive()
+    return
+  }
+  if (event.key === "Enter") {
+    event.preventDefault()
+    if (contents.value !== undefined) {
+      const match = flatMatches.value[activeIndex.value]
+      if (match !== undefined) choose(match)
+    } else {
+      const candidate = candidates.value[activeIndex.value]
+      if (candidate !== undefined) select(candidate)
+    }
+  }
+}
 watch(query, () => {
   ++sequence
   clearTimeout(timer)
@@ -63,6 +104,7 @@ async function open(): Promise<void> {
   query.value = ""
   candidates.value = []
   found.value = undefined
+  activeIndex.value = 0
   dialog.value?.showModal()
   await nextTick()
   clearTimeout(timer)
@@ -97,7 +139,7 @@ defineExpose({ open, close })
 <template>
   <dialog ref="dialog" class="ui-dialog file-dialog" data-size="lg" :aria-labelledby="id" @cancel.prevent="close" @close="close">
     <header class="ui-dialog-header"><h2 :id="id" class="ui-dialog-title">{{ title ?? t("composer.workspaceFiles") }}</h2></header>
-    <div class="file-search ui-field-wrap"><Search aria-hidden="true" /><input ref="field" v-model="query" class="ui-field" :placeholder="grep ? t('files.findPlaceholder') : t('composer.searchFiles')" :aria-label="t('composer.searchFiles')" /></div>
+    <div class="file-search ui-field-wrap"><Search aria-hidden="true" /><input ref="field" v-model="query" class="ui-field" :placeholder="grep ? t('files.findPlaceholder') : t('composer.searchFiles')" :aria-label="t('composer.searchFiles')" :aria-activedescendant="activeDescendant" @keydown="onKeydown" /></div>
     <div class="file-results">
       <p v-if="loading" role="status">{{ t("common.loading") }}</p>
       <p v-else-if="error" class="ui-banner" data-tone="danger" role="alert">{{ error }}</p>
@@ -106,7 +148,7 @@ defineExpose({ open, close })
         <p v-else-if="!groups.length" role="status">{{ t("files.noMatches") }}</p>
         <section v-for="group in groups" :key="group.path" class="match-group">
           <h3 class="match-file" :title="group.path">{{ group.path }}</h3>
-          <button v-for="match in group.matches" :key="`${match.line}:${match.column}`" type="button" class="ui-menu-item match-row" @click="choose(match)">
+          <button v-for="match in group.matches" :id="optionId(match.index)" :key="`${match.line}:${match.column}`" type="button" class="ui-menu-item match-row" :aria-selected="match.index === activeIndex" :data-highlighted="match.index === activeIndex ? '' : undefined" @mouseenter="activeIndex = match.index" @click="choose(match)">
             <span class="match-line">{{ match.line }}</span>
             <span class="match-text">{{ match.parts.before }}<mark>{{ match.parts.hit }}</mark>{{ match.parts.after }}</span>
           </button>
@@ -115,7 +157,7 @@ defineExpose({ open, close })
       </template>
       <template v-else>
         <p v-if="!candidates.length" role="status">{{ t("composer.noFiles") }}</p>
-        <button v-for="candidate in candidates" :key="candidate.absolutePath" type="button" class="ui-menu-item" @click="select(candidate)"><Folder v-if="candidate.dir" aria-hidden="true" /><FileText v-else aria-hidden="true" /><span>{{ candidate.relativePath }}</span></button>
+        <button v-for="(candidate, index) in candidates" :id="optionId(index)" :key="candidate.absolutePath" type="button" class="ui-menu-item" :aria-selected="index === activeIndex" :data-highlighted="index === activeIndex ? '' : undefined" @mouseenter="activeIndex = index" @click="select(candidate)"><Folder v-if="candidate.dir" aria-hidden="true" /><FileText v-else aria-hidden="true" /><span>{{ candidate.relativePath }}</span></button>
       </template>
     </div>
     <footer class="ui-dialog-footer"><button type="button" class="ui-button" data-variant="secondary" @click="close">{{ t("common.close") }}</button></footer>

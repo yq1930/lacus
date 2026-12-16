@@ -9,7 +9,6 @@ use std::{
 };
 use tauri::{AppHandle, Manager, WebviewWindow};
 use tauri_plugin_dialog::DialogExt;
-use tauri_plugin_notification::NotificationExt;
 use tauri_plugin_opener::OpenerExt;
 
 /// Kinds macOS runs, installs or follows when opened; these are only shown in Finder.
@@ -82,34 +81,42 @@ pub fn open_session_window(
     window::open_session(&app, &session_id, url).map_err(|error| error.to_string())
 }
 
-/// Notifies the user when the window is not in front, and counts the
-/// request on the Dock badge until the window is in front again.
+/// Notifies the user about `session_id` unless its own window is focused or
+/// the operator is already looking at it; a background Session alerts while
+/// another one is shown, and an unfocused window also gains a Dock badge.
 #[tauri::command]
 pub fn notify_attention(
     app: AppHandle,
     window: WebviewWindow,
     title: String,
     body: String,
+    session_id: Option<String>,
+    active_session: Option<bool>,
 ) -> Result<(), String> {
     if !in_local_workspace(&app, &window)? {
         return Err("Notifications are only available in the local workspace".into());
     }
-    if window.is_focused().unwrap_or(false) {
+    let session_id = session_id.filter(|id| is_session_id(id));
+    if let Some(id) = session_id.as_deref()
+        && let Some(own) = app.get_webview_window(&format!("{}{id}", window::SESSION_PREFIX))
+        && own.is_focused().unwrap_or(false)
+    {
         return Ok(());
     }
-    let _ = window.request_user_attention(Some(tauri::UserAttentionType::Informational));
-    let unread = app
-        .state::<Arc<Desktop>>()
-        .unread
-        .fetch_add(1, Ordering::AcqRel)
-        + 1;
-    let _ = window.set_badge_count(Some(unread));
-    app.notification()
-        .builder()
-        .title(title)
-        .body(body)
-        .show()
-        .map_err(|error| error.to_string())
+    let focused = window.is_focused().unwrap_or(false);
+    if focused && active_session != Some(false) {
+        return Ok(());
+    }
+    if !focused {
+        let _ = window.request_user_attention(Some(tauri::UserAttentionType::Informational));
+        let unread = app
+            .state::<Arc<Desktop>>()
+            .unread
+            .fetch_add(1, Ordering::AcqRel)
+            + 1;
+        let _ = window.set_badge_count(Some(unread));
+    }
+    crate::notifications::send(&app, title, body, session_id)
 }
 
 /// Clears the Dock badge once the window is in front.
@@ -118,6 +125,116 @@ pub fn clear_attention(app: &AppHandle) {
         && let Some(window) = app.get_webview_window(window::MAIN)
     {
         let _ = window.set_badge_count(None);
+    }
+}
+
+/// Closes the window (a Session's, or another) or hides the main window.
+#[tauri::command]
+pub fn close_window(app: AppHandle, window: WebviewWindow) -> Result<(), String> {
+    if !in_local_workspace(&app, &window)? {
+        return Err("Closing windows is only available in the local workspace".into());
+    }
+    if window.label() == window::MAIN {
+        window::hide(&app);
+        Ok(())
+    } else {
+        window.close().map_err(|error| error.to_string())
+    }
+}
+
+/// The most a dropped file may weigh when the page reads it.
+const DROPPED_READ_MAX_BYTES: u64 = 12 * 1024 * 1024;
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DroppedFilePayload {
+    name: String,
+    mime: String,
+    base64: String,
+}
+
+/// Reads one file the user just dropped onto a workspace window, for a page
+/// that cannot reach its path (an image attachment). Only paths recorded by
+/// the drop handler within the last five minutes may be read.
+#[tauri::command]
+pub fn read_dropped_file(
+    app: AppHandle,
+    window: WebviewWindow,
+    path: String,
+) -> Result<DroppedFilePayload, String> {
+    use base64::Engine;
+    if !in_local_workspace(&app, &window)? {
+        return Err("Reading dropped files is only available in the local workspace".into());
+    }
+    let source = PathBuf::from(&path);
+    {
+        let desktop = app.state::<Arc<Desktop>>();
+        let dropped = desktop.dropped_files.lock().unwrap();
+        let Some(at) = dropped.get(&source) else {
+            return Err("This file was not dropped into Lacus".into());
+        };
+        if at.elapsed() > crate::DROPPED_TTL {
+            return Err("This dropped file has expired; drop it again".into());
+        }
+    }
+    let meta = std::fs::metadata(&source)
+        .map_err(|error| format!("Cannot read the dropped file: {error}"))?;
+    if meta.is_dir() {
+        return Err("Dropped folders cannot be attached as files".into());
+    }
+    if !meta.is_file() {
+        return Err("Only regular files can be attached".into());
+    }
+    if meta.len() > DROPPED_READ_MAX_BYTES {
+        return Err("The dropped file is larger than 12 MiB".into());
+    }
+    let bytes =
+        std::fs::read(&source).map_err(|error| format!("Cannot read the dropped file: {error}"))?;
+    if bytes.len() as u64 > DROPPED_READ_MAX_BYTES {
+        return Err("The dropped file is larger than 12 MiB".into());
+    }
+    let name = source
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.clone());
+    let mime = mime_for(&source).to_owned();
+    Ok(DroppedFilePayload {
+        name,
+        mime,
+        base64: base64::engine::general_purpose::STANDARD.encode(bytes),
+    })
+}
+
+fn mime_for(path: &Path) -> &'static str {
+    let extension = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(str::to_ascii_lowercase);
+    match extension.as_deref() {
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("webp") => "image/webp",
+        Some("gif") => "image/gif",
+        Some("svg") => "image/svg+xml",
+        Some("pdf") => "application/pdf",
+        Some("docx") => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        Some("xlsx") => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        Some("pptx") => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        Some("docm") => "application/vnd.ms-word.document.macroEnabled.12",
+        Some("xlsm") => "application/vnd.ms-excel.sheet.macroEnabled.12",
+        Some("pptm") => "application/vnd.ms-powerpoint.presentation.macroEnabled.12",
+        Some("csv") => "text/csv",
+        Some("txt") => "text/plain",
+        Some("md" | "markdown") => "text/markdown",
+        Some("json") => "application/json",
+        Some("html" | "htm") => "text/html",
+        Some("css") => "text/css",
+        Some("js" | "mjs") => "text/javascript",
+        Some("ts" | "tsx") => "text/plain",
+        Some("xml") => "application/xml",
+        Some("yaml" | "yml") => "application/yaml",
+        Some("zip") => "application/zip",
+        _ => "application/octet-stream",
     }
 }
 

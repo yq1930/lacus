@@ -356,7 +356,12 @@ export const useChatStore = defineStore("chat", () => {
     // The main window alerts for every Session; a Session window would alert twice.
     if (!channel.live || !inDesktopShell || soloWindow) return
     const session = useSessionsStore().byId.get(channel.view.sessionId)
-    notifyDesktop(translate(key), session?.title ?? session?.preview ?? translate("sidebar.untitled"))
+    const sessionId = channel.view.sessionId
+    const activeSession = typeof window !== "undefined" && (
+      window.location.pathname === `/chat/${sessionId}` ||
+      useUiStore().splitSessionId === sessionId
+    )
+    notifyDesktop(translate(key), session?.title ?? session?.preview ?? translate("sidebar.untitled"), { sessionId, activeSession })
   }
 
   function receive(notification: Notification): void {
