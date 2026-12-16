@@ -222,19 +222,19 @@ async function copy(section: PanelSection): Promise<void> {
       </div>
 
       <div v-if="!live && expanded && hasDetails" class="timeline-work-item-details">
-        <div class="tool-panel-actions">
-          <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-label="t(panelFullHeight ? 'work.toolCompactHeight' : 'work.toolFullHeight')" v-tooltip="t(panelFullHeight ? 'work.toolCompactHeight' : 'work.toolFullHeight')" @click="toggleFullHeight">
-            <Minimize2 v-if="panelFullHeight" aria-hidden="true" />
-            <Maximize2 v-else aria-hidden="true" />
-          </button>
-        </div>
         <div ref="panelBox" class="tool-panel" :class="{ 'is-full-height': panelFullHeight }" @scroll.passive="panelScrolled">
-          <template v-for="section in sections" :key="section.id">
+          <template v-for="(section, index) in sections" :key="section.id">
             <div class="tool-panel-label">
               <span :title="section.label">{{ section.label }}</span>
-              <button type="button" class="ui-button" data-variant="ghost" data-size="xs" @click="copy(section)">
-                <Check v-if="copiedId === section.id" aria-hidden="true" /><Copy v-else aria-hidden="true" />{{ t(copiedId === section.id ? "timeline.copied" : "timeline.copy") }}
-              </button>
+              <span class="tool-panel-label-actions">
+                <button v-if="index === 0" type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-label="t(panelFullHeight ? 'work.toolCompactHeight' : 'work.toolFullHeight')" v-tooltip="t(panelFullHeight ? 'work.toolCompactHeight' : 'work.toolFullHeight')" @click="toggleFullHeight">
+                  <Minimize2 v-if="panelFullHeight" aria-hidden="true" />
+                  <Maximize2 v-else aria-hidden="true" />
+                </button>
+                <button type="button" class="ui-button" data-variant="ghost" data-size="xs" @click="copy(section)">
+                  <Check v-if="copiedId === section.id" aria-hidden="true" /><Copy v-else aria-hidden="true" />{{ t(copiedId === section.id ? "timeline.copied" : "timeline.copy") }}
+                </button>
+              </span>
             </div>
             <div v-if="section.body === 'command'" class="tool-panel-code">
               <div class="is-strong" data-find><span class="is-muted" aria-hidden="true">$</span> {{ shown(section.copy) }}</div>
@@ -264,7 +264,11 @@ async function copy(section: PanelSection): Promise<void> {
 <style scoped>
 .timeline-work-item-row { display: flex; min-width: 0; align-items: center; gap: var(--space-1); }
 .timeline-work-item-row > .timeline-work-item-toggle { flex: 1 1 auto; width: auto; }
-.timeline-work-open { flex: none; width: 22px; height: 22px; color: var(--muted-foreground); }
+.timeline-work-open { flex: none; width: 22px; height: 22px; color: var(--muted-foreground); opacity: 0; transition: opacity var(--duration-hover) ease; }
+.timeline-work-item-row:is(:hover, :focus-within) .timeline-work-open { opacity: 1; }
+@media (hover: none) {
+  .timeline-work-open { opacity: 1; }
+}
 .timeline-work-duration { flex: none; color: color-mix(in oklab, var(--muted-foreground) 70%, transparent); font-family: var(--font-mono); font-size: var(--text-xs); font-variant-numeric: tabular-nums; }
 .timeline-work-images { display: flex; flex-wrap: wrap; gap: var(--space-1); margin: var(--space-1) 0; padding-left: calc(14px + var(--space-2)); }
 .timeline-work-image { display: block; height: 72px; padding: 0; overflow: hidden; border: 1px solid var(--border); border-radius: var(--control-sm-radius); background: var(--muted); cursor: zoom-in; }
@@ -276,9 +280,8 @@ async function copy(section: PanelSection): Promise<void> {
    sticky muted label bar (mono label, ghost Copy). */
 .tool-panel { max-height: 240px; margin-top: var(--space-1); overflow: auto; isolation: isolate; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--card); }
 .tool-panel.is-full-height { max-height: min(65vh, 680px); }
-.tool-panel-actions { display: flex; justify-content: flex-end; margin-top: var(--space-1); }
-.tool-panel-actions + .tool-panel { margin-top: 0; }
 .tool-panel-label { position: sticky; z-index: var(--z-sticky); top: 0; display: flex; height: var(--control-md); align-items: center; justify-content: space-between; gap: var(--space-2); padding: 0 var(--space-1) 0 var(--space-3); border-bottom: 1px solid var(--border); background: var(--muted); color: var(--muted-foreground); }
+.tool-panel-label-actions { display: flex; flex: none; align-items: center; gap: var(--space-1); }
 .tool-panel-label:not(:first-child) { border-top: 1px solid var(--border); }
 .tool-panel-label > span { min-width: 0; overflow: hidden; font-family: var(--font-mono); font-size: var(--text-xs); text-overflow: ellipsis; white-space: nowrap; }
 .tool-panel-code, .tool-panel-pre { margin: 0; padding: var(--space-2) var(--space-3); font: var(--text-sm)/var(--leading-mono) var(--font-mono); white-space: pre-wrap; overflow-wrap: anywhere; }

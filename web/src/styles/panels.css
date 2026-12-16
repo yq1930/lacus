@@ -3,6 +3,15 @@
 .detail-panel-body { display: flex; min-width: 0; min-height: 0; flex: 1; flex-direction: column; }
 .detail-panel-body > * { min-height: 0; flex: 1; }
 .panel-tabs { display: flex; min-width: 0; height: 48px; flex: none; align-items: center; gap: var(--space-1); padding: 0 var(--space-2) 0 var(--space-3); border-bottom: 1px solid var(--border); }
+.panel-tab-strip { display: flex; min-width: 0; flex: 1 1 auto; align-items: center; gap: 2px; }
+.detail-tab { display: inline-flex; max-width: 150px; height: var(--control-sm); min-width: 0; flex: 0 1 auto; align-items: center; gap: 6px; padding: 0 var(--space-2); border: 0; border-radius: var(--control-sm-radius); background: transparent; color: var(--muted-foreground); font: inherit; font-size: var(--text-sm); font-weight: var(--weight-medium); white-space: nowrap; cursor: pointer; outline: none; transition: background-color var(--duration-hover) ease, color var(--duration-hover) ease, box-shadow var(--duration-hover) ease; }
+.detail-tab:hover { background: var(--hover); color: var(--foreground); }
+.detail-tab[data-active] { background: var(--hover); color: var(--foreground); }
+.detail-tab:focus-visible { box-shadow: var(--focus-ring); }
+.detail-tab > svg { width: 14px; height: 14px; flex: none; }
+.detail-tab-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.detail-tab > .ui-badge { min-width: 18px; flex: none; padding-inline: 4px; }
+.detail-overflow { flex: none; width: var(--control-sm); }
 .panel-subtabs { display: flex; min-width: 0; height: 40px; flex: none; align-items: center; gap: var(--space-1); padding: 0 var(--space-2); border-bottom: 1px solid var(--border); }
 .panel-tablist { display: flex; min-width: 0; flex: 1; align-items: center; gap: 2px; padding: 4px 2px; overflow-x: auto; scrollbar-width: none; }
 .panel-tablist::-webkit-scrollbar { display: none; }
@@ -39,7 +48,7 @@
 
 /* Split view: a second Session beside the routed one, before the detail panel. */
 .content-region[data-split="true"] { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
-.content-region[data-split="true"][data-has-detail="true"] { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) 8px minmax(320px, var(--detail-width)); }
+.content-region[data-split="true"][data-has-detail="true"] { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) 0 minmax(320px, var(--detail-width)); }
 .content-region[data-split="true"][data-has-detail="true"][data-detail-expanded="true"] { grid-template-columns: 0 0 0 minmax(0, 1fr); }
 .content-region[data-split="true"][data-has-detail="true"][data-detail-expanded="true"] > .split-region { display: none; }
 .content-region[data-split="true"] > .detail-resizer { grid-column: 3; }

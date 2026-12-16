@@ -2,7 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, provide, ref, watch, type ComponentPublicInstance } from "vue"
 import { useI18n } from "vue-i18n"
 import { useVirtualizer } from "@tanstack/vue-virtual"
-import { Check, ChevronDown, Copy, FileDiff, GitBranch, GitFork, LoaderCircle, Pin, Play, RotateCcw, Square, Users, Volume2 } from "lucide-vue-next"
+import { ArrowDown, Check, ChevronDown, Copy, FileDiff, GitBranch, GitFork, LoaderCircle, Pin, Play, RotateCcw, Square, Users, Volume2 } from "lucide-vue-next"
 import type { TimelineRow, TranscriptRows } from "../../../projection"
 import { MAIN_BRANCH, type ModelRetry, type RetryCause, type SessionChapter, type SessionPrompt } from "../../../rpc/protocol"
 import { copyText } from "../../../clipboard"
@@ -347,7 +347,7 @@ const showRail = computed(() => props.variant !== "panel" && markers.value.lengt
 /** Markers sit this far apart until the rail reaches its height; a long history packs them closer. */
 const RAIL_PITCH_PX = 12
 const RAIL_MAX_HEIGHT_PX = 420
-const railHeight = computed(() => Math.min(RAIL_MAX_HEIGHT_PX, (markers.value.length - 1) * RAIL_PITCH_PX))
+const RAIL_MAX_TICKS = 32
 /** A third of the way down the view, in the list's coordinates: the rail marks the message the row there belongs to. */
 const readingOffset = ref(0)
 const currentMarker = computed(() => {
@@ -356,6 +356,27 @@ const currentMarker = computed(() => {
   for (const marker of markers.value) if (marker.index !== undefined && marker.index <= index) current = marker.key
   return current
 })
+/** Long histories downsample their rail ticks so hit targets never overlap; chapters, ends and the current marker stay. */
+const displayedMarkers = computed<RailMarker[]>(() => {
+  const all = markers.value
+  if ((props.prompts?.length ?? 0) <= RAIL_MAX_TICKS && all.length <= RAIL_MAX_TICKS) return all
+  const current = currentMarker.value
+  const keep = new Set<string>()
+  const chapters = all.filter((marker) => marker.chapter === true)
+  if (chapters.length <= RAIL_MAX_TICKS / 2) for (const marker of chapters) keep.add(marker.key)
+  const first = all[0]
+  const last = all.at(-1)
+  if (first !== undefined) keep.add(first.key)
+  if (last !== undefined) keep.add(last.key)
+  const active = all.find((marker) => marker.key === current)
+  if (active !== undefined) keep.add(active.key)
+  const optional = all.filter((marker) => marker.chapter !== true)
+  const room = Math.max(1, RAIL_MAX_TICKS - keep.size)
+  const stride = Math.max(1, Math.ceil(optional.length / room))
+  for (let index = 0; index < optional.length; index += stride) keep.add(optional[index]!.key)
+  return all.filter((marker) => keep.has(marker.key))
+})
+const railHeight = computed(() => Math.min(RAIL_MAX_HEIGHT_PX, (displayedMarkers.value.length - 1) * RAIL_PITCH_PX))
 /** The messages whose turns are pinned as chapters; the rail marks them. */
 const pinnable = computed(() => props.sessionId !== undefined && props.variant !== "panel")
 const chapters = computed(() => new Set(props.sessionId === undefined ? [] : panes.chaptersOf(props.sessionId)))
@@ -862,7 +883,7 @@ onBeforeUnmount(() => {
                 <time class="turn-footer-time" :datetime="new Date(entry.row.at).toISOString()" v-tooltip="turnTimeDetail(entry.row)">{{ turnTime(entry.row.at) }}</time>
                 <span v-if="entry.row.durationMs !== undefined" class="turn-footer-duration">{{ workedFor(entry.row.durationMs) }}</span>
               </span>
-              <button v-if="fileChanges && entry.row.files > 0" type="button" class="timeline-work-group-toggle timeline-turn-files" @click="emit('changes', entry.row.turnId)">
+              <button v-if="fileChanges && entry.row.files > 0" type="button" class="timeline-turn-files" @click="emit('changes', entry.row.turnId)">
                 <FileDiff :size="14" aria-hidden="true" />
                 <span>{{ t("timeline.turnFiles", { count: entry.row.files }, entry.row.files) }}</span>
               </button>
@@ -899,15 +920,15 @@ onBeforeUnmount(() => {
     <nav v-if="showRail" class="timeline-rail" :style="{ height: `${railHeight}px` }" :aria-label="t('timeline.rail')">
       <TimelineContents v-if="contents.length > 0" :entries="contents" :current="currentContent" @jump="jumpToMarker" />
       <button
-        v-for="(marker, position) in markers"
+        v-for="(marker, position) in displayedMarkers"
         :key="marker.key"
         type="button"
         class="timeline-marker"
         :data-current="marker.key === currentMarker || undefined"
         :data-chapter="chapters.has(marker.sequence) || undefined"
         :data-kind="marker.chapter ? 'chapter' : undefined"
-        :data-align="markers.length > 1 && position / (markers.length - 1) > 0.65 ? 'bottom' : undefined"
-        :style="{ top: `${position / (markers.length - 1) * 100}%` }"
+        :data-align="displayedMarkers.length > 1 && position / (displayedMarkers.length - 1) > 0.65 ? 'bottom' : undefined"
+        :style="{ top: `${displayedMarkers.length > 1 ? (position / (displayedMarkers.length - 1)) * 100 : 0}%` }"
         :aria-label="marker.chapter ? t('timeline.chapterMarker', { title: shown(marker.prompt) }) : shown(marker.prompt)"
         @click="jumpToMarker(marker)"
       >
@@ -921,7 +942,12 @@ onBeforeUnmount(() => {
     <MessageContextMenu ref="messageMenu" :quotable="quotable" :branchable="branchable === true" :rewindable="rewindable === true" :editable="edit !== undefined && editBlocked === undefined" @quote="emit('quote', $event)" @branch="(text, cut) => emit('branch', text, cut)" @rewind="emit('rewind', $event)" @edit="userRows.get($event.key)?.startEdit()" />
     <ImagePreviewDialog ref="imagePreview" :label="t('message.viewImage')" :alt="t('message.image')" />
     <Transition name="jump-latest">
-      <button v-if="!following" class="ui-icon-button jump-latest" data-variant="secondary" data-size="md" type="button" :aria-label="t('timeline.scrollToBottom')" v-tooltip="t('timeline.scrollToBottom')" @click="jumpToLatest">
+      <button v-if="!following && running" class="ui-button jump-latest jump-latest-pill" data-variant="secondary" data-size="sm" type="button" :aria-label="t('timeline.scrollToBottom')" v-tooltip="t('timeline.scrollToBottom')" @click="jumpToLatest">
+        <span class="status-dot" data-state="running" aria-hidden="true" />
+        <span>{{ t("timeline.streamingJump") }}</span>
+        <ArrowDown aria-hidden="true" />
+      </button>
+      <button v-else-if="!following" class="ui-icon-button jump-latest" data-variant="secondary" data-size="md" type="button" :aria-label="t('timeline.scrollToBottom')" v-tooltip="t('timeline.scrollToBottom')" @click="jumpToLatest">
         <ChevronDown aria-hidden="true" />
       </button>
     </Transition>
@@ -935,11 +961,11 @@ onBeforeUnmount(() => {
 .timeline-older > svg { width: 14px; height: 14px; flex: none; }
 /* The find bar holds the top right corner: the note goes below it. */
 .timeline-older[data-find] { top: calc(var(--space-2) + 48px); }
-/* The rail sits at the transcript's left edge, centered; its markers stretch to the right on hover.
-   A narrow transcript widens its left padding so the messages clear the rail. */
-.timeline-shell[data-rail] > .timeline { padding-left: max(clamp(var(--space-3), 4vw, var(--space-12)), 44px); }
-.timeline-rail { position: absolute; top: 50%; left: var(--space-3); z-index: 2; width: 26px; max-height: calc(100% - 128px); transform: translateY(-50%); }
-.timeline-marker { position: absolute; left: 0; width: 12px; height: 2px; padding: 0; border: 0; border-radius: 1px; background: var(--muted-foreground); opacity: 0.4; cursor: pointer; }
+/* The rail sits at the transcript's right edge, centered; its markers stretch leftward on hover and
+   hover cards open leftward inside the transcript. A narrow transcript widens its right padding. */
+.timeline-shell[data-rail] > .timeline { padding-right: max(clamp(var(--space-3), 4vw, var(--space-12)), 48px); }
+.timeline-rail { position: absolute; top: 50%; right: var(--space-3); z-index: 2; width: 26px; max-height: calc(100% - 128px); transform: translateY(-50%); }
+.timeline-marker { position: absolute; right: 0; left: auto; width: 12px; height: 2px; padding: 0; border: 0; border-radius: 1px; background: var(--muted-foreground); opacity: 0.4; cursor: pointer; }
 .timeline-marker::before { position: absolute; inset: -5px -4px; content: ""; }
 .timeline-marker[data-current] { width: 16px; opacity: 0.9; }
 .timeline-marker[data-chapter] { background: var(--primary); opacity: 0.9; }
@@ -948,14 +974,18 @@ onBeforeUnmount(() => {
 .timeline-marker[data-kind="chapter"][data-current] { width: 20px; opacity: 0.9; }
 .timeline-marker:hover, .timeline-marker:focus-visible { width: 20px; background: var(--foreground); opacity: 1; }
 .timeline-marker[data-kind="chapter"]:is(:hover, :focus-visible) { width: 24px; }
-.timeline-marker-card { position: absolute; top: -10px; left: 28px; display: none; width: 280px; max-width: min(280px, calc(100vw - 80px)); max-height: 160px; overflow: hidden; padding: var(--space-2) var(--space-3); border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--card); box-shadow: var(--shadow-sm); font-size: var(--text-xs); text-align: left; pointer-events: none; }
+.timeline-marker-card { position: absolute; top: -10px; right: 20px; left: auto; display: none; width: 280px; max-width: min(280px, calc(100vw - 80px)); max-height: 160px; overflow: hidden; padding: var(--space-2) var(--space-3); border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--card); box-shadow: var(--shadow-sm); font-size: var(--text-xs); text-align: left; pointer-events: none; }
 .timeline-marker[data-align="bottom"] .timeline-marker-card { top: auto; bottom: -10px; }
 .timeline-marker:hover .timeline-marker-card, .timeline-marker:focus-visible .timeline-marker-card { display: grid; gap: var(--space-1); }
 .timeline-marker-prompt { display: -webkit-box; overflow: hidden; -webkit-line-clamp: 3; -webkit-box-orient: vertical; color: var(--foreground); }
 .timeline-marker-reply { display: -webkit-box; overflow: hidden; -webkit-line-clamp: 2; -webkit-box-orient: vertical; color: var(--muted-foreground); }
 .timeline-marker-eyebrow { color: var(--muted-foreground); font-size: var(--text-2xs); font-weight: var(--weight-medium); letter-spacing: 0.04em; text-transform: uppercase; }
 .timeline-marker[data-kind="chapter"] .timeline-marker-prompt { font-weight: var(--weight-medium); }
-.timeline-turn-files { width: auto; }
+.timeline-turn-files { display: inline-flex; width: auto; max-width: 100%; height: var(--control-sm); flex: none; align-items: center; gap: 6px; padding: 0 var(--space-2); border: 1px solid color-mix(in oklab, var(--border) 80%, transparent); border-radius: var(--radius-pill); background: color-mix(in oklab, var(--muted) 55%, transparent); color: var(--muted-foreground); font: inherit; font-size: var(--text-sm); cursor: pointer; transition: background-color var(--duration-hover) ease, border-color var(--duration-hover) ease, color var(--duration-hover) ease; }
+.timeline-turn-files:hover { border-color: var(--border-strong); background: var(--hover); color: var(--foreground); }
+.timeline-turn-files:focus-visible { outline: none; box-shadow: var(--focus-ring); }
+.timeline-turn-files > svg { flex: none; }
+.timeline-turn-files > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .timeline-find-anchor { position: relative; z-index: 3; height: 0; }
 .turn-summary { display: flex; min-width: 0; flex-wrap: wrap; align-items: center; gap: var(--space-1) var(--space-3); color: var(--muted-foreground); font-size: var(--text-sm); }
 .turn-footer { display: inline-flex; align-items: center; gap: var(--space-1); }

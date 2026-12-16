@@ -9,6 +9,8 @@ import type { SessionSummary } from "../../rpc/protocol"
 import SessionRowMenu from "./SessionRowMenu.vue"
 import { useSessionState } from "./session-state"
 import type { SessionAction } from "./session-actions"
+import { useMinuteClock } from "../session/transcript/minute-clock"
+import { formatRelativeTimeShort } from "../session/transcript/timeline-time"
 
 /**
  * A Session in the sidebar: as in Claude Code desktop, its title (and `workspace` where the list
@@ -32,10 +34,12 @@ const leader = computed(() => {
   const parent = props.session.parentSessionId === undefined ? undefined : sessions.byId.get(props.session.parentSessionId)
   return parent === undefined ? undefined : sessionName(parent)
 })
+const now = useMinuteClock()
+const when = computed(() => formatRelativeTimeShort(new Date(props.session.updatedAt), now.value))
 </script>
 
 <template>
-  <li class="session-row" @contextmenu.prevent="menu?.open($event)">
+  <li class="session-row" :data-waiting="state === 'waiting' ? 'true' : undefined" @contextmenu.prevent="menu?.open($event)">
     <RouterLink
       class="session-open"
       :to="{ name: 'chat-session', params: { sessionId: session.sessionId } }"
@@ -44,29 +48,41 @@ const leader = computed(() => {
       :title="session.title ?? session.preview"
       @click="emit('navigate')"
     >
-      <strong>{{ name }}<span v-if="session.parentSessionId && (session.title ?? session.preview) !== undefined" class="session-member" :title="leader ? t('sidebar.memberOf', { name: leader }) : undefined">{{ t("sidebar.member") }}</span><span v-if="branch" class="session-branch">{{ branch }}</span><span v-if="workspace" class="session-workspace">{{ workspace }}</span><span v-if="state !== 'idle'" class="sr-only">, {{ t(`sidebar.state.${state}`) }}</span></strong>
+      <strong>{{ name }}</strong>
+      <span v-if="session.parentSessionId && (session.title ?? session.preview) !== undefined" class="session-member" :title="leader ? t('sidebar.memberOf', { name: leader }) : undefined">{{ t("sidebar.member") }}</span>
+      <span v-if="branch" class="session-branch" :title="branch">{{ branch }}</span>
+      <span v-if="workspace" class="session-workspace">{{ workspace }}</span>
+      <span v-if="state !== 'idle'" class="sr-only">, {{ t(`sidebar.state.${state}`) }}</span>
       <span class="session-state" aria-hidden="true">
-        <LoaderCircle v-if="state === 'running'" class="is-spinning" :size="13" />
+        <LoaderCircle v-if="state === 'running'" class="is-spinning session-spinner" :size="13" />
         <TriangleAlert v-else-if="state === 'waiting'" class="session-warn" :size="13" />
         <span v-else-if="state === 'unread'" class="status-dot" data-state="unread" />
       </span>
+      <time class="session-time" :datetime="new Date(session.updatedAt).toISOString()">{{ when }}</time>
     </RouterLink>
     <span class="session-actions"><SessionRowMenu ref="menu" :session="session" :active-session-id="activeSessionId" :busy="busy" @action="(kind, row) => emit('action', kind, row)" @copy="(path) => emit('copy', path)" /></span>
   </li>
 </template>
 
 <style scoped>
-.session-row { display: flex; align-items: center; gap: 2px; }
+.session-row { position: relative; display: flex; min-width: 0; align-items: center; gap: 2px; --_action-bg: color-mix(in oklab, var(--sidebar-foreground) 5%, var(--sidebar)); }
+.session-row:has(.session-open[data-open="true"]):not([data-waiting="true"]) { --_action-bg: var(--card); }
+:global(.dark .session-row:has(.session-open[data-open="true"]):not([data-waiting="true"])) { --_action-bg: color-mix(in oklab, rgb(227 247 255) 10%, var(--sidebar)); }
+.session-row[data-waiting="true"] { --_action-bg: color-mix(in oklab, var(--warning) 10%, var(--sidebar)); }
+:global(.dark .session-row[data-waiting="true"]) { --_action-bg: color-mix(in oklab, var(--warning) 10%, var(--sidebar)); }
 .session-row .session-open { flex: 1; min-width: 0; }
-.session-branch { margin-left: 6px; color: var(--muted-foreground); font-family: var(--font-mono); font-size: var(--text-2xs); font-weight: var(--weight-regular); }
-.session-member { margin-left: 6px; padding: 0 5px; border: 1px solid var(--border); border-radius: var(--radius-pill); color: var(--muted-foreground); font-size: var(--text-2xs); font-weight: var(--weight-regular); }
-.session-workspace { margin-left: 6px; color: var(--muted-foreground); font-size: var(--text-xs); font-weight: var(--weight-regular); }
+.session-branch, .session-member { display: inline-block; max-width: 96px; flex: none; overflow: hidden; padding: 1px 6px; border: 1px solid color-mix(in oklab, var(--border) 85%, transparent); border-radius: var(--radius-pill); background: color-mix(in oklab, var(--sidebar-foreground) 5%, transparent); color: var(--muted-foreground); font-size: var(--text-2xs); font-weight: var(--weight-regular); line-height: 16px; text-overflow: ellipsis; white-space: nowrap; }
+.session-branch { font-family: var(--font-mono); }
+.session-workspace { min-width: 0; max-width: 112px; flex: none; overflow: hidden; color: var(--muted-foreground); font-size: var(--text-xs); font-weight: var(--weight-regular); text-overflow: ellipsis; white-space: nowrap; }
 .session-state { display: grid; width: 14px; height: 14px; flex: none; place-items: center; color: var(--muted-foreground); }
+.session-spinner { color: var(--primary); }
 .session-warn { color: var(--warning); }
-.session-actions { flex: none; opacity: 0; transition: opacity var(--duration-hover) ease; }
-.session-row:is(:hover, :focus-within) .session-actions,
-.session-row:has(.session-open[data-open="true"]) .session-actions { opacity: 1; }
+.session-time { flex: none; color: var(--muted-foreground); font-family: var(--font-mono); font-size: var(--text-2xs); font-variant-numeric: tabular-nums; line-height: 1; transition: opacity var(--duration-hover) ease; }
+.session-actions { position: absolute; top: 0; right: var(--space-1); bottom: 0; z-index: 1; display: flex; align-items: center; gap: 1px; padding-left: var(--space-4); border-radius: 0 var(--control-sm-radius) var(--control-sm-radius) 0; background: linear-gradient(to right, transparent, var(--_action-bg) 16px, var(--_action-bg)); opacity: 0; pointer-events: none; transition: opacity var(--duration-hover) ease; }
+.session-row:is(:hover, :focus-within) .session-actions, .session-actions:has([aria-expanded="true"]) { opacity: 1; pointer-events: auto; }
+.session-row:is(:hover, :focus-within) .session-time, .session-row:has(.session-actions [aria-expanded="true"]) .session-time { opacity: 0; }
 @media (hover: none) {
-  .session-actions { opacity: 1; }
+  .session-actions { position: static; padding-left: 0; border-radius: 0; background: none; opacity: 1; pointer-events: auto; }
+  .session-time { display: none; }
 }
 </style>

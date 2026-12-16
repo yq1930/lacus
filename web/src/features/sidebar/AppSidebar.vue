@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue"
+import { computed, nextTick, onBeforeUnmount, ref, watch } from "vue"
 import { RouterLink, useRoute, useRouter, type RouteLocationRaw } from "vue-router"
 import { useI18n } from "vue-i18n"
 import { CalendarClock, Ellipsis, PanelLeftClose, Plus, Puzzle, Search, SlidersHorizontal } from "lucide-vue-next"
@@ -26,6 +26,7 @@ import { offeredSidebarItems, SIDEBAR_ITEM_META } from "./sidebar-items"
 import { useSessionActions, type SessionAction } from "./session-actions"
 import { useSessionState } from "./session-state"
 import { groupByDate, groupByState, sortSessions } from "./sidebar-list"
+import { useMinuteClock } from "../session/transcript/minute-clock"
 
 const emit = defineEmits<{ navigate: [] }>()
 const { t } = useI18n()
@@ -57,6 +58,17 @@ const confirm = ref<InstanceType<typeof ConfirmDialog>>()
 const actions = useSessionActions()
 const busy = actions.busy
 const stateOf = useSessionState()
+const focusFilter = ref<"all" | "running" | "waiting">("all")
+const runningCount = computed(() => sessions.listed.filter((session) => stateOf(session) === "running").length)
+const waitingCount = computed(() => sessions.listed.filter((session) => stateOf(session) === "waiting").length)
+const showFocusBar = computed(() => runningCount.value > 0 || waitingCount.value > 0)
+watch([runningCount, waitingCount], ([running, waiting]) => {
+  if (focusFilter.value === "running" && running === 0) focusFilter.value = "all"
+  else if (focusFilter.value === "waiting" && waiting === 0) focusFilter.value = "all"
+})
+function focusMatches(session: SessionSummary): boolean {
+  return focusFilter.value === "all" || stateOf(session) === focusFilter.value
+}
 
 async function go(to: RouteLocationRaw): Promise<void> {
   await router.push(to)
@@ -89,10 +101,7 @@ async function action(kind: SessionAction, session: SessionSummary): Promise<voi
   await actions.dispose(kind, session)
 }
 // Day groups re-render each minute without a reload.
-const nowMs = ref(Date.now())
-let clock: ReturnType<typeof setInterval> | undefined
-onMounted(() => { clock = setInterval(() => { nowMs.value = Date.now() }, 60_000) })
-onBeforeUnmount(() => clearInterval(clock))
+const nowMs = useMinuteClock()
 
 const activeSessionId = computed(() => typeof route.params.sessionId === "string" ? route.params.sessionId : undefined)
 const activeCwd = computed(() => {
@@ -107,16 +116,16 @@ const titled = (session: SessionSummary) => [session.title, session.preview].som
 /** Pinned Sessions head the sidebar instead of sitting in their workspace. */
 const pinned = computed(() => ui.pinnedSessions
   .map((sessionId) => sessions.byId.get(sessionId))
-  .filter((session): session is SessionSummary => session !== undefined && (query.value === "" || titled(session) || session.cwd.toLocaleLowerCase().includes(query.value))))
+  .filter((session): session is SessionSummary => session !== undefined && focusMatches(session) && (query.value === "" || titled(session) || session.cwd.toLocaleLowerCase().includes(query.value))))
 /** The operator's own groups follow the pinned Sessions; a pinned Session stays pinned. */
 const groupedIds = computed(() => new Set(ui.sessionGroups.flatMap((group) => group.sessionIds).filter((sessionId) => !ui.pinnedSessions.includes(sessionId))))
 const custom = computed(() => ui.sessionGroups.flatMap((group) => {
   const members = group.sessionIds
     .filter((sessionId) => groupedIds.value.has(sessionId))
     .map((sessionId) => sessions.byId.get(sessionId))
-    .filter((session): session is SessionSummary => session !== undefined)
+    .filter((session): session is SessionSummary => session !== undefined && focusMatches(session))
   const sorted = sortSessions(members, ui.sidebarSortBy)
-  if (sorted.length === 0 && !ui.sidebarShowEmpty) return []
+  if (sorted.length === 0 && (!ui.sidebarShowEmpty || focusFilter.value !== "all")) return []
   if (query.value === "" || group.name.toLocaleLowerCase().includes(query.value)) return [{ ...group, sessions: sorted }]
   const matching = sorted.filter((session) => titled(session) || session.cwd.toLocaleLowerCase().includes(query.value))
   return matching.length === 0 ? [] : [{ ...group, sessions: matching }]
@@ -128,8 +137,8 @@ const liftedCwds = computed(() => new Set(sessions.workspaces
 /** The filter matches the workspace name or path, or the session preview. A folder left with no Session to list shows where the view keeps empty groups. */
 const visible = computed(() => {
   const groups = sessions.workspaces.flatMap((workspace) => {
-    const unpinned = sortSessions(workspace.sessions.filter((session) => !ui.pinnedSessions.includes(session.sessionId) && !groupedIds.value.has(session.sessionId)), ui.sidebarSortBy)
-    if (unpinned.length === 0 && !ui.sidebarShowEmpty) return []
+    const unpinned = sortSessions(workspace.sessions.filter((session) => !ui.pinnedSessions.includes(session.sessionId) && !groupedIds.value.has(session.sessionId) && focusMatches(session)), ui.sidebarSortBy)
+    if (unpinned.length === 0 && (!ui.sidebarShowEmpty || focusFilter.value !== "all")) return []
     if (query.value === "") return [{ ...workspace, sessions: unpinned }]
     const matched = workspace.name.toLocaleLowerCase().includes(query.value) || workspace.cwd.toLocaleLowerCase().includes(query.value)
     const matching = matched ? unpinned : unpinned.filter(titled)
@@ -331,6 +340,11 @@ onBeforeUnmount(clearDrag)
       <Search aria-hidden="true" />
       <input ref="filterInput" v-model="search" class="ui-field" data-size="md" type="search" :placeholder="t('sidebar.searchPlaceholder')" :aria-label="t('sidebar.searchPlaceholder')">
     </div>
+    <div v-if="showFocusBar" class="sidebar-focus-bar" role="group" :aria-label="t('sidebar.focusFilter')">
+      <button type="button" class="ui-chip sidebar-focus-pill" :aria-pressed="focusFilter === 'all'" @click="focusFilter = 'all'">{{ t("sidebar.focusAll") }}</button>
+      <button v-if="runningCount > 0" type="button" class="ui-chip sidebar-focus-pill" :aria-pressed="focusFilter === 'running'" @click="focusFilter = 'running'">{{ t("sidebar.focusRunning", { count: runningCount }) }}</button>
+      <button v-if="waitingCount > 0" type="button" class="ui-chip sidebar-focus-pill" :aria-pressed="focusFilter === 'waiting'" @click="focusFilter = 'waiting'">{{ t("sidebar.focusWaiting", { count: waitingCount }) }}</button>
+    </div>
 
     <div ref="workspaceScroll" class="workspace-scroll app-scroll-viewport" :data-reordering="dragging === undefined ? undefined : ''">
       <template v-if="pinned.length">
@@ -353,7 +367,7 @@ onBeforeUnmount(clearDrag)
         :key="group.id"
         :name="group.name"
         :sessions="group.sessions"
-        :expanded="query !== '' || ui.isWorkspaceExpanded(groupKey(group.id))"
+        :expanded="query !== '' || focusFilter !== 'all' || ui.isWorkspaceExpanded(groupKey(group.id))"
         :active-session-id="activeSessionId"
         :busy="busy"
         @toggle="ui.toggleWorkspace(groupKey(group.id))"
@@ -364,7 +378,7 @@ onBeforeUnmount(clearDrag)
         @copy="copyPath"
       />
       <p v-if="sessions.error && !sessions.loaded" class="sidebar-empty" role="alert">{{ sessions.error }}</p>
-      <p v-else-if="sessions.loaded && visible.length === 0 && custom.length === 0" class="sidebar-empty">{{ t(query ? "sidebar.noMatches" : "sidebar.noWorkspaces") }}</p>
+      <p v-else-if="sessions.loaded && pinned.length === 0 && visible.length === 0 && custom.length === 0" class="sidebar-empty">{{ t(query || focusFilter !== "all" ? "sidebar.noMatches" : "sidebar.noWorkspaces") }}</p>
       <template v-if="ui.sidebarGroupBy !== 'project'">
         <SidebarSessionGroup
           v-for="group in flat"
@@ -382,7 +396,7 @@ onBeforeUnmount(clearDrag)
         v-for="workspace in ui.sidebarGroupBy === 'project' ? visible : []"
         :key="workspace.cwd"
         :workspace="workspace"
-        :expanded="query !== '' || ui.isWorkspaceExpanded(workspace.cwd)"
+        :expanded="query !== '' || focusFilter !== 'all' || ui.isWorkspaceExpanded(workspace.cwd)"
         :active-session-id="activeSessionId"
         :busy="busy"
         :has-pinned="liftedCwds.has(workspace.cwd)"

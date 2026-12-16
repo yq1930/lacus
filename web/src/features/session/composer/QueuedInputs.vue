@@ -96,7 +96,7 @@ async function withdraw(item: QueuedInput, steer: boolean): Promise<void> {
 </script>
 
 <template>
-  <div v-if="items.length || draft" class="composer-panel">
+  <div v-if="items.length || draft" class="queued-dock">
     <section class="queued-inputs" :aria-label="t('queue.title')">
       <h2 class="queued-title">{{ t("queue.title") }}</h2>
       <ol class="queued-list">

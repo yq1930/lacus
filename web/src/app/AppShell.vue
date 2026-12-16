@@ -45,6 +45,7 @@ const files = useFilesStore()
 const panes = usePanesStore()
 const root = ref<HTMLElement>()
 const drawer = ref<HTMLDialogElement>()
+const resizing = ref(false)
 let observer: ResizeObserver | undefined
 
 const settingsRoute = computed(() => route.path === "/settings" || route.path.startsWith("/settings/"))
@@ -398,15 +399,19 @@ function startResize(event: PointerEvent): void {
   if (ui.shellMode === "compact") return
   const startX = event.clientX
   const startWidth = ui.detailWidth
+  resizing.value = true
   const move = (next: PointerEvent): void => {
     ui.setDetailWidth(startWidth + startX - next.clientX)
   }
   const stop = (): void => {
+    resizing.value = false
     window.removeEventListener("pointermove", move)
     window.removeEventListener("pointerup", stop)
+    window.removeEventListener("pointercancel", stop)
   }
   window.addEventListener("pointermove", move)
   window.addEventListener("pointerup", stop, { once: true })
+  window.addEventListener("pointercancel", stop, { once: true })
 }
 
 function resizeBy(delta: number): void {
@@ -498,8 +503,10 @@ function pressMain(event: PointerEvent): void {
         :aria-valuenow="ui.detailWidth"
         :aria-valuemin="320"
         :aria-valuemax="720"
+        :data-resizing="resizing ? 'true' : undefined"
         tabindex="0"
         @pointerdown.prevent="startResize"
+        @dblclick="ui.setDetailWidth(420)"
         @keydown.left.prevent="resizeBy(-16)"
         @keydown.right.prevent="resizeBy(16)"
       />

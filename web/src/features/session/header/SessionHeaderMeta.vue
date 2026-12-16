@@ -1,0 +1,96 @@
+<script setup lang="ts">
+import { computed } from "vue"
+import { useI18n } from "vue-i18n"
+import { FileDiff, Folder, GitBranch, SquareTerminal } from "lucide-vue-next"
+import { withKeys } from "../../../app/shortcuts"
+import { sessionChanges } from "../../panes/changes/session-changes"
+import { useChatStore } from "../../../stores/chat"
+import { useGitStore } from "../../../stores/git"
+import { usePanesStore } from "../../../stores/panes"
+import { useSessionsStore, workspaceName } from "../../../stores/sessions"
+import { useTerminalsStore } from "../../../stores/terminals"
+
+/**
+ * Compact context and quick actions for a Session header. Mounted only inside the
+ * gated `!split && summary` branch so tests without a Session summary never read
+ * the git, panes or terminal stores.
+ */
+const props = withDefaults(defineProps<{ sessionId: string; part?: "heading" | "tools" }>(), { part: "heading" })
+const { t } = useI18n()
+const chat = useChatStore()
+const git = useGitStore()
+const panes = usePanesStore()
+const sessions = useSessionsStore()
+const terminals = useTerminalsStore()
+
+const session = computed(() => sessions.byId.get(props.sessionId))
+const cwd = computed(() => session.value?.cwd ?? "")
+const workspace = computed(() => cwd.value === "" ? "" : workspaceName(cwd.value))
+const branch = computed(() => cwd.value === "" ? undefined : git.places[cwd.value]?.branch)
+const view = computed(() => chat.views[props.sessionId])
+const layout = computed(() => panes.of(props.sessionId))
+const transcriptView = computed(() => panes.transcriptOf(props.sessionId))
+const customTranscript = computed(() => transcriptView.value === "thinking" || transcriptView.value === "verbose")
+const changes = computed(() => sessionChanges(view.value?.rows ?? [], cwd.value === "" ? undefined : cwd.value))
+const added = computed(() => changes.value.reduce((sum, file) => sum + file.added, 0))
+const removed = computed(() => changes.value.reduce((sum, file) => sum + file.removed, 0))
+
+function openChanges(): void { panes.toggle(props.sessionId, "changes") }
+function openTerminal(): void { panes.toggle(props.sessionId, "terminal") }
+function openGit(): void { panes.show(props.sessionId, "git") }
+function cycleTranscript(): void { panes.cycleTranscript(props.sessionId) }
+</script>
+
+<template>
+  <span v-if="part === 'heading'" class="session-heading-meta">
+    <span v-if="workspace" class="session-workspace-label" v-tooltip="cwd">
+      <Folder :size="12" aria-hidden="true" />
+      <span>{{ workspace }}</span>
+    </span>
+    <button v-if="branch" type="button" class="session-meta-pill session-branch-pill" :aria-label="t('session.openGitPanel')" v-tooltip="t('session.openGitPanel')" @click="openGit">
+      <GitBranch :size="12" aria-hidden="true" />
+      <span>{{ branch }}</span>
+    </button>
+    <button v-if="customTranscript" type="button" class="session-meta-pill session-transcript-pill" :aria-label="t('transcript.title')" v-tooltip="withKeys(t('transcript.title'), 'cycleTranscriptMode')" @click="cycleTranscript">
+      <span>{{ t(`transcript.${transcriptView}`) }}</span>
+    </button>
+  </span>
+  <span v-else class="session-tools-meta">
+    <button v-if="changes.length > 0" type="button" class="session-meta-pill session-change-pill" :aria-pressed="layout.open && layout.view === 'changes'" v-tooltip="withKeys(t('sessionChanges.title'), 'toggleDiff')" @click="openChanges">
+      <FileDiff :size="12" aria-hidden="true" />
+      <span class="session-change-label">{{ t("sessionChanges.title") }}</span>
+      <span class="session-change-counts"><span class="session-change-add">+{{ added }}</span><span class="session-change-remove">−{{ removed }}</span></span>
+    </button>
+    <button v-if="terminals.available" type="button" class="ui-icon-button session-terminal-button" data-variant="ghost" data-size="sm" :aria-pressed="layout.open && layout.view === 'terminal'" :aria-label="t('terminal.title')" v-tooltip="withKeys(t('terminal.title'), 'toggleTerminal')" @click="openTerminal">
+      <SquareTerminal aria-hidden="true" />
+    </button>
+  </span>
+</template>
+
+<style scoped>
+.session-heading-meta, .session-tools-meta { display: flex; min-width: 0; align-items: center; gap: var(--space-1); }
+.session-heading-meta { flex: 0 1 auto; overflow: hidden; }
+.session-tools-meta { flex: none; }
+.session-workspace-label { display: inline-flex; min-width: 0; max-width: 150px; align-items: center; gap: 5px; overflow: hidden; color: var(--muted-foreground); font-size: var(--text-xs); white-space: nowrap; }
+.session-workspace-label > svg { width: 12px; height: 12px; flex: none; }
+.session-workspace-label > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.session-meta-pill { display: inline-flex; height: 22px; min-width: 0; flex: none; align-items: center; gap: 5px; padding: 0 var(--space-2); border: 1px solid color-mix(in oklab, var(--border) 85%, transparent); border-radius: var(--radius-pill); background: color-mix(in oklab, var(--muted) 55%, transparent); color: var(--muted-foreground); font: inherit; font-size: var(--text-2xs); font-weight: var(--weight-medium); line-height: 1; white-space: nowrap; cursor: pointer; outline: none; transition: border-color var(--duration-hover) ease, background-color var(--duration-hover) ease, color var(--duration-hover) ease; }
+.session-meta-pill:hover { border-color: color-mix(in oklab, var(--primary) 40%, var(--border)); background: color-mix(in oklab, var(--primary) 8%, var(--card)); color: var(--foreground); }
+.session-meta-pill:focus-visible { outline: none; box-shadow: var(--focus-ring); }
+.session-meta-pill > svg { width: 12px; height: 12px; flex: none; }
+.session-meta-pill > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.session-branch-pill > svg { color: var(--primary); }
+.session-branch-pill > span { max-width: 120px; font-family: var(--font-mono); }
+.session-transcript-pill { border-color: color-mix(in oklab, var(--primary) 25%, var(--border)); background: color-mix(in oklab, var(--primary) 9%, transparent); color: var(--primary-ink); }
+.session-meta-pill[aria-pressed="true"] { border-color: color-mix(in oklab, var(--primary) 45%, var(--border)); background: var(--primary-soft); color: var(--primary-ink); }
+.session-change-counts { display: inline-flex; align-items: center; gap: 4px; font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+.session-change-add { color: var(--success); }
+.session-change-remove { color: var(--danger); }
+.session-terminal-button { flex: none; }
+@container session-header (max-width: 620px) {
+  .session-workspace-label, .session-change-label { display: none; }
+}
+@container session-header (max-width: 460px) {
+  .session-heading-meta { display: none; }
+}
+</style>

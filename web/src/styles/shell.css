@@ -15,22 +15,6 @@
 .skip-link:focus { transform: none; }
 
 .app-shell { --sidebar-width: clamp(248px, 18.6vw, 313px); --detail-width: 320px; display: grid; width: 100%; height: 100dvh; grid-template-columns: var(--sidebar-width) minmax(0, 1fr); overflow: hidden; background: var(--background); }
-.app-shell[data-detail-width="280"] { --detail-width: 280px; }
-.app-shell[data-detail-width="296"] { --detail-width: 296px; }
-.app-shell[data-detail-width="312"] { --detail-width: 312px; }
-.app-shell[data-detail-width="328"] { --detail-width: 328px; }
-.app-shell[data-detail-width="344"] { --detail-width: 344px; }
-.app-shell[data-detail-width="360"] { --detail-width: 360px; }
-.app-shell[data-detail-width="376"] { --detail-width: 376px; }
-.app-shell[data-detail-width="392"] { --detail-width: 392px; }
-.app-shell[data-detail-width="408"] { --detail-width: 408px; }
-.app-shell[data-detail-width="424"] { --detail-width: 424px; }
-.app-shell[data-detail-width="440"] { --detail-width: 440px; }
-.app-shell[data-detail-width="456"] { --detail-width: 456px; }
-.app-shell[data-detail-width="472"] { --detail-width: 472px; }
-.app-shell[data-detail-width="488"] { --detail-width: 488px; }
-.app-shell[data-detail-width="504"] { --detail-width: 504px; }
-.app-shell[data-detail-width="520"] { --detail-width: 520px; }
 /* A collapsed sidebar only gives its column back: the page keeps its own single header row. */
 .app-shell[data-sidebar-collapsed="true"] { grid-template-columns: minmax(0, 1fr); }
 .app-shell[data-sidebar-collapsed="true"] .content-region { grid-column: 1; }
@@ -50,7 +34,7 @@
 .compact-header { display: none; min-width: 0; align-items: center; gap: var(--space-3); padding: var(--space-1) var(--space-3); border-bottom: 1px solid var(--border); background: var(--background); }
 .compact-title { min-width: 0; overflow: hidden; font-weight: var(--weight-medium); text-overflow: ellipsis; white-space: nowrap; }
 
-.app-sidebar { position: relative; display: flex; min-width: 0; height: 100%; flex-direction: column; overflow: hidden; background: var(--sidebar); color: var(--sidebar-foreground); }
+.app-sidebar { position: relative; display: flex; min-width: 0; height: 100%; flex-direction: column; overflow: hidden; border-right: 1px solid color-mix(in oklab, var(--border) 70%, transparent); background: var(--sidebar); color: var(--sidebar-foreground); }
 :root:not(.dark) .app-sidebar { background: var(--sidebar-glow), var(--sidebar); }
 .app-shell > .app-sidebar { grid-column: 1; min-height: 0; }
 /* Title row: the window controls' 52px band, holding the collapse button and the open-in chooser. */
@@ -71,11 +55,14 @@
 /* The Sessions heading over the list, as Claude Code's: its buttons show while the pointer or focus is on it, or while one is in use. */
 .sidebar-list-head { display: flex; flex: none; align-items: center; gap: 2px; padding: 0 var(--space-2); }
 .sidebar-list-head > .section-label { min-width: 0; flex: 1; margin: 0 var(--space-2); }
-.sidebar-list-actions { display: flex; flex: none; align-items: center; gap: 2px; opacity: 0; transition: opacity var(--duration-hover) ease; }
+.sidebar-list-actions { display: flex; flex: none; align-items: center; gap: 2px; opacity: 0.72; transition: opacity var(--duration-hover) ease; }
 .sidebar-list-head:is(:hover, :focus-within) .sidebar-list-actions, .sidebar-list-actions:has([aria-expanded="true"], [data-active]) { opacity: 1; }
 .sidebar-list-add { color: var(--muted-foreground); }
 .sidebar-list-add:hover { color: var(--foreground); }
 @media (hover: none) { .sidebar-list-actions { opacity: 1; } }
+/* Quick isolation of running or waiting Sessions across every workspace. */
+.sidebar-focus-bar { display: flex; flex: none; flex-wrap: wrap; align-items: center; gap: var(--space-1); padding: 0 var(--space-2) var(--space-2); }
+.sidebar-focus-pill { font-variant-numeric: tabular-nums; }
 /* Desktop ProjectItem: a rule under the builtin workspace, above the project groups. */
 .builtin-workspace-separator { height: 1px; margin: var(--space-1) var(--space-2); border: 0; background: color-mix(in oklab, var(--muted-foreground) 30%, transparent); }
 .sidebar-empty, .session-empty { margin: var(--space-3) var(--space-2); color: var(--muted-foreground); font-size: var(--text-sm); line-height: var(--leading-snug); }
@@ -92,9 +79,12 @@
 /* Sidebar session rows (sm 28 · r8): the title gives its room first, then the state mark and the row's actions. */
 .session-list .session-open { display: flex; width: 100%; min-height: var(--control-sm); align-items: center; gap: var(--space-1); padding: 0 var(--space-2) 0 14px; border: 0; border-radius: var(--control-sm-radius); background: transparent; color: inherit; font: inherit; text-align: left; text-decoration: none; }
 .session-list strong { min-width: 0; flex: 1; overflow: hidden; font-size: var(--text-base); font-weight: var(--weight-regular); text-overflow: ellipsis; white-space: nowrap; }
-.session-list .session-open[data-open="true"] { background: color-mix(in oklab, var(--sidebar-foreground) 8%, transparent); }
+.session-list .session-open:hover, .session-list .session-row:is(:hover, :focus-within) .session-open:not([data-open="true"]) { background: var(--hover); }
+.session-list .session-open[data-open="true"] { background: var(--card); box-shadow: var(--shadow-xs), inset 2px 0 0 var(--primary); }
+.dark .session-list .session-open[data-open="true"] { background: rgb(227 247 255 / 10%); box-shadow: inset 2px 0 0 var(--primary); }
 .session-list .session-open[data-open="true"] strong { font-weight: var(--weight-medium); }
-.session-list .session-open:hover { background: var(--hover); }
+.session-list .session-row[data-waiting="true"] .session-open { background: color-mix(in oklab, var(--warning) 10%, transparent); box-shadow: inset 2px 0 0 var(--warning); }
+.session-list .session-open .session-state > .is-spinning { color: var(--primary); }
 .status-dot { width: 6px; height: 6px; flex: 0 0 6px; border: 1px solid var(--muted-foreground); border-radius: 50%; }
 .status-dot[data-state="running"], .status-dot[data-state="stopping"] { border-color: var(--primary); background: var(--primary); animation: status-pulse 1.8s ease-in-out infinite; }
 .status-dot[data-state="waiting"], .status-dot[data-state="waiting_permission"], .status-dot[data-state="waiting_user"] { border-color: var(--warning); background: var(--warning); }
@@ -138,11 +128,15 @@
 .empty-line { color: var(--muted-foreground); }
 /* Terminal-density layer: scan surfaces (sidebar) opt in via --font-mono. */
 
-.content-region[data-has-detail="true"] { grid-template-columns: minmax(0, 1fr) 8px minmax(320px, var(--detail-width)); }
+.content-region[data-has-detail="true"] { grid-template-columns: minmax(0, 1fr) 0 minmax(320px, var(--detail-width)); }
 .content-region[data-has-detail="true"][data-detail-expanded="true"] { grid-template-columns: 0 0 minmax(0, 1fr); }
 .content-region[data-has-detail="true"][data-detail-expanded="true"] > .main-region { display: none; }
-.detail-resizer { grid-column: 2; grid-row: 1; cursor: col-resize; background: transparent; touch-action: none; }
-.detail-resizer:hover, .detail-resizer:focus { background: color-mix(in oklab, var(--primary) 25%, transparent); outline: none; }
+.detail-resizer { position: relative; z-index: 3; grid-column: 2; grid-row: 1; justify-self: center; width: 12px; cursor: col-resize; background: transparent; touch-action: none; outline: none; }
+.detail-resizer::after { position: absolute; top: 50%; left: 50%; width: 2px; height: 36px; border-radius: var(--radius-pill); background: transparent; content: ""; transform: translate(-50%, -50%); transition: background-color var(--duration-hover) ease, height var(--duration-hover) ease; pointer-events: none; }
+.detail-resizer:hover::after, .detail-resizer:focus-visible::after, .detail-resizer[data-resizing="true"]::after { height: 56px; background: var(--primary); }
+.detail-resizer:focus-visible { outline: none; }
+.content-region[data-detail-expanded="true"] > .detail-resizer { display: none; }
+.app-shell:has(.detail-resizer[data-resizing="true"]) { cursor: col-resize; user-select: none; }
 .detail-region { display: none; min-width: 0; min-height: 0; grid-column: 3; grid-row: 1; overflow: hidden; border-left: 1px solid var(--border); background: var(--background); }
 .detail-region[data-active="true"] { display: block; }
 .base-placeholder { overflow: hidden; }
@@ -221,8 +215,8 @@
   /* Grow, meter and progress fills are movement: they snap to their end state
      (colors may still fade). !important so the global rules also override the
      scoped component styles that declare these transitions. */
-  .mode-trigger, .grow-trigger { transition: background-color var(--duration-press) ease !important; }
   .workflow-progress-fill { transition: none !important; }
+  .detail-resizer::after { transition: none; }
   /* Switch thumbs and disclosure chevrons are movement too: the thumb snaps,
      chevrons rotate instantly (background/color fades stay). !important so the
      rule also overrides the scoped component styles that declare them. */

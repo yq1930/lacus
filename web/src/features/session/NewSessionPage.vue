@@ -2,7 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue"
 import { useRoute, useRouter } from "vue-router"
 import { useI18n } from "vue-i18n"
-import { Check, Laptop, Paperclip } from "lucide-vue-next"
+import { Check, GitBranch, Laptop, Paperclip } from "lucide-vue-next"
 import BrandMark from "../../components/BrandMark.vue"
 import ComposerPanel from "./composer/ComposerPanel.vue"
 import EnvironmentDialog from "./EnvironmentDialog.vue"
@@ -21,8 +21,10 @@ import { useConnectionStore } from "../../stores/connection"
 import { useGitStore } from "../../stores/git"
 import { useModelsStore } from "../../stores/models"
 import { usePreferencesStore } from "../../stores/preferences"
-import { datedName, sessionName, useSessionsStore } from "../../stores/sessions"
+import { datedName, sessionName, useSessionsStore, workspaceName } from "../../stores/sessions"
 import { useUiStore } from "../../stores/ui"
+import { formatRelativeTimeShort } from "./transcript/timeline-time"
+import { useMinuteClock } from "./transcript/minute-clock"
 
 /**
  * A new session: pick an environment (a folder, named or not) or no folder, or
@@ -138,11 +140,28 @@ watch(() => sessions.workspaces, (workspaces) => {
   seeded = true
   cwd.value = workspaces[0].cwd
 }, { immediate: true })
-const recentWorkspaces = computed(() => sessions.workspaces.slice(0, 3))
+const recentWorkspaces = computed(() => sessions.workspaces.slice(0, 4))
 const recentSessions = computed(() => sessions.workspaces
   .flatMap((workspace) => workspace.sessions)
   .sort((left, right) => right.updatedAt - left.updatedAt)
-  .slice(0, 2))
+  .slice(0, 4))
+watch(recentWorkspaces, (workspaces) => {
+  const paths = workspaces.map((workspace) => workspace.cwd)
+  if (paths.length > 0) void git.inspect(paths)
+}, { immediate: true })
+function workspaceBranch(dir: string): string | undefined {
+  return git.places[dir]?.branch
+}
+const nowMs = useMinuteClock()
+const starters = computed(() => [
+  { key: "review", label: t("newThread.starter.review"), prompt: t("newThread.starter.reviewPrompt") },
+  { key: "plan", label: t("newThread.starter.plan"), prompt: t("newThread.starter.planPrompt") },
+  { key: "bug", label: t("newThread.starter.bug"), prompt: t("newThread.starter.bugPrompt") },
+  { key: "architecture", label: t("newThread.starter.architecture"), prompt: t("newThread.starter.architecturePrompt") },
+])
+function startWith(prompt: string): void {
+  void composer.value?.insert(prompt)
+}
 
 /** The model picked here; until then, the directory's default, or a usable one in place of a default that cannot be used. */
 const picked = ref<ModelId>()
@@ -276,23 +295,36 @@ function modelFailure(cause: unknown): unknown {
           <span>{{ t("newThread.noModel") }}</span>
           <RouterLink class="ui-button" data-variant="secondary" data-size="sm" :to="{ name: 'settings-providers' }">{{ t("newThread.setUpModels") }}</RouterLink>
         </div>
-        <div class="new-session-card">
-          <div v-if="recentWorkspaces.length" class="new-session-list" role="group" :aria-label="t('sidebar.workspaces')">
-            <button v-for="workspace in recentWorkspaces" :key="workspace.cwd" type="button" class="ui-menu-item" :aria-pressed="workspace.cwd === cwd" :title="workspace.cwd" @click="choose(workspace.cwd)">
+        <div v-if="recentWorkspaces.length" class="new-session-card new-session-workspaces" role="group" :aria-label="t('sidebar.workspaces')">
+          <div class="new-session-workspace-pills">
+            <button v-for="workspace in recentWorkspaces" :key="workspace.cwd" type="button" class="ui-chip new-session-workspace-pill" :aria-pressed="workspace.cwd === cwd" :title="workspace.cwd" @click="choose(workspace.cwd)">
               <Laptop aria-hidden="true" />
-              <span>{{ workspace.name }}</span>
-              <Check v-if="workspace.cwd === cwd" class="ui-menu-check" aria-hidden="true" />
+              <span class="new-session-workspace-name">{{ workspace.name }}</span>
+              <span v-if="workspaceBranch(workspace.cwd)" class="new-session-workspace-branch">
+                <GitBranch aria-hidden="true" /><span>{{ workspaceBranch(workspace.cwd) }}</span>
+              </span>
+              <Check v-if="workspace.cwd === cwd" aria-hidden="true" />
             </button>
           </div>
-          <div class="environment-choose-row">
-            <EnvironmentMenu variant="card" :cwd="cwd" @select="choose" @create="environmentDialog?.open()" @edit="(folder) => environmentDialog?.open(folder)" @add-host="sshDialog?.open()" @edit-host="(host) => sshDialog?.open(host)" />
+        </div>
+        <div v-if="recentSessions.length" class="new-session-recent" role="group" :aria-label="t('newThread.recentSessions')">
+          <p class="new-session-section-label">{{ t("newThread.recentSessions") }}</p>
+          <div class="new-session-recent-grid">
+            <RouterLink v-for="session in recentSessions" :key="session.sessionId" class="new-session-recent-card" :to="{ name: 'chat-session', params: { sessionId: session.sessionId } }">
+              <span class="new-session-recent-head">
+                <i v-if="stateOf(session) !== 'idle'" class="status-dot" :data-state="stateOf(session)" aria-hidden="true" />
+                <strong class="new-session-recent-title">{{ sessionName(session) }}</strong>
+                <time class="new-session-recent-time" :datetime="new Date(session.updatedAt).toISOString()">{{ formatRelativeTimeShort(new Date(session.updatedAt), nowMs) }}</time>
+              </span>
+              <span class="new-session-recent-workspace">{{ workspaceName(session.cwd) }}</span>
+            </RouterLink>
           </div>
         </div>
-        <div v-if="recentSessions.length" class="new-session-card new-session-list" role="group" :aria-label="t('newThread.recentSessions')">
-          <RouterLink v-for="session in recentSessions" :key="session.sessionId" class="ui-menu-item" :to="{ name: 'chat-session', params: { sessionId: session.sessionId } }">
-            <i v-if="stateOf(session) !== 'idle'" class="status-dot" :data-state="stateOf(session)" aria-hidden="true" />
-            <span>{{ sessionName(session) }}</span>
-          </RouterLink>
+        <div class="new-session-starters" role="group" :aria-label="t('newThread.quickStart')">
+          <p class="new-session-section-label">{{ t("newThread.quickStart") }}</p>
+          <div class="new-session-starter-pills">
+            <button v-for="starter in starters" :key="starter.key" type="button" class="ui-chip new-session-starter" @click="startWith(starter.prompt)">{{ starter.label }}</button>
+          </div>
         </div>
       </div>
     </div>
@@ -300,11 +332,13 @@ function modelFailure(cause: unknown): unknown {
       <template #status>
         <EnvironmentMenu :cwd="cwd" @select="choose" @create="environmentDialog?.open()" @edit="(folder) => environmentDialog?.open(folder)" @add-host="sshDialog?.open()" @edit-host="(host) => sshDialog?.open(host)" />
         <template v-if="inRepository">
-          <label class="worktree-toggle" v-tooltip="t('git.newWorktreeHint')">
-            <input v-model="worktree" type="checkbox">
-            <span>{{ t("newThread.worktree") }}</span>
-          </label>
-          <input v-if="worktree" v-model="branch" class="ui-field worktree-branch" data-size="xs" type="text" spellcheck="false" autocapitalize="off" :placeholder="suggestedBranch" :aria-label="t('git.branchName')">
+          <div class="ui-segmented worktree-mode" role="radiogroup" :aria-label="t('newThread.worktreeMode')" v-tooltip="t('git.newWorktreeHint')">
+            <button type="button" role="radio" :aria-checked="!worktree" @click="worktree = false">{{ t("newThread.local") }}</button>
+            <button type="button" role="radio" :aria-checked="worktree" @click="worktree = true">{{ t("newThread.worktree") }}</button>
+          </div>
+          <Transition name="worktree-reveal">
+            <input v-if="worktree" v-model="branch" class="ui-field worktree-branch" data-size="xs" type="text" spellcheck="false" autocapitalize="off" :placeholder="suggestedBranch" :aria-label="t('git.branchName')">
+          </Transition>
         </template>
       </template>
     </ComposerPanel>
@@ -322,11 +356,5 @@ function modelFailure(cause: unknown): unknown {
 .chat-drop-zone::before { position: absolute; inset: var(--space-3); border: 1.5px dashed var(--primary); border-radius: var(--radius-xl); background: var(--primary-soft); content: ""; pointer-events: none; }
 .chat-drop-label { position: relative; display: inline-flex; align-items: center; gap: var(--space-2); font-size: var(--text-md); font-weight: var(--weight-medium); pointer-events: none; }
 .chat-drop-label svg { width: 18px; height: 18px; color: var(--primary); }
-.environment-choose-row { padding: var(--space-1); }
 .new-session-no-model { flex-wrap: wrap; }
-.new-session-list + .environment-choose-row { border-top: 1px solid var(--border); }
-.ui-button[aria-pressed="true"] { background: var(--hover); color: var(--foreground); }
-.worktree-toggle { display: inline-flex; min-height: var(--control-sm); align-items: center; gap: var(--space-1); padding-inline: var(--space-1); white-space: nowrap; cursor: pointer; }
-.worktree-toggle input { width: 15px; height: 15px; margin: 0; accent-color: var(--primary); cursor: pointer; }
-.worktree-branch { width: 170px; max-width: 100%; font-family: var(--font-mono); }
 </style>

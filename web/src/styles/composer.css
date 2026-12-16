@@ -37,19 +37,30 @@
 /* container-type makes this a stacking context at z 0; lift it to the sticky layer (later in
    DOM, so it wins the tie) or the timeline's .jump-latest paints over composer popovers. */
 .composer-panel { position: relative; z-index: var(--z-sticky); container: composer / inline-size; padding: var(--space-2) clamp(var(--space-3), 3vw, var(--space-7)) calc(var(--space-1) + env(safe-area-inset-bottom)); background: var(--background); }
+/* Stacked status, prompt and queue cards sit in one grid row above the composer. */
+.composer-dock { position: relative; z-index: var(--z-sticky); display: flex; min-width: 0; flex-direction: column; gap: var(--space-1); padding: var(--space-2) clamp(var(--space-3), 3vw, var(--space-7)) 0; background: var(--background); }
+.composer-dock:empty, .composer-dock:not(:has(> *)) { display: none; }
+.composer-dock > * { width: min(100%, var(--content-chat)); margin-inline: auto; }
+.composer-dock .composer-panel { position: static; z-index: auto; padding: 0; background: transparent; }
+.composer-dock-strip { display: flex; min-width: 0; flex-wrap: wrap; align-items: center; gap: var(--space-1); padding-bottom: var(--space-1); }
+.dock-pill[data-tone="primary"] { border-color: color-mix(in oklab, var(--primary) 35%, var(--border)); color: var(--primary-ink); }
+.dock-pill[data-tone="warning"] { border-color: color-mix(in oklab, var(--warning) 40%, var(--border)); color: var(--warning); }
+.dock-pill-count { color: var(--muted-foreground); font-family: var(--font-mono); font-size: var(--text-2xs); font-variant-numeric: tabular-nums; }
+.dock-pill[aria-pressed="true"] .dock-pill-count { color: inherit; }
 /* Prompt card docked above the persistent composer: bounded height so the composer never clips out of .chat-page, without duplicating the bottom safe-area inset. */
 .prompt-dock { max-height: min(46dvh, 460px); overflow-y: auto; padding-bottom: var(--space-1); }
 /* :not(.sr-only): the composer's live region is absolutely positioned, and at full width it ran past the page's right edge. */
 .composer-panel > :not(.sr-only) { width: min(100%, var(--content-chat)); margin-inline: auto; }
-.composer-surface { position: relative; display: flex; min-width: 0; flex-direction: column; gap: var(--space-2); padding: var(--space-1) var(--space-2); border: 1px solid var(--border); border-radius: var(--radius-xl); background: var(--card); box-shadow: var(--shadow-sm); cursor: text; transition: border-color var(--duration-press) ease, box-shadow var(--duration-press) ease, background-color var(--duration-press) ease; }
-/* Claude Code's composer: a solid card whose border firms up while it has focus. */
-.composer-surface:focus-within { border-color: var(--border-strong); }
+.composer-surface { position: relative; display: flex; min-width: 0; flex-direction: column; gap: var(--space-1); padding: var(--space-2) var(--space-2) var(--space-1); border: 1px solid var(--border); border-radius: var(--radius-xl); background: var(--card); box-shadow: var(--shadow-sm); cursor: text; transition: border-color var(--duration-press) ease, box-shadow var(--duration-press) ease, background-color var(--duration-press) ease; }
+.composer-surface:focus-within { border-color: color-mix(in oklab, var(--primary) 50%, var(--border-strong)); box-shadow: 0 0 0 3px color-mix(in oklab, var(--primary) 10%, transparent), var(--shadow-sm); }
 .composer-surface.is-drag-active { border-style: dashed; border-color: var(--primary); background: var(--primary-soft); box-shadow: var(--focus-ring); }
 .composer-input-row { display: flex; min-width: 0; min-height: var(--control-lg); align-items: center; gap: var(--space-2); }
 .composer-input-row > button { flex: none; }
+.composer-controls { display: flex; min-width: 0; align-items: center; gap: var(--space-1); padding-top: var(--space-1); border-top: 1px solid color-mix(in oklab, var(--border) 65%, transparent); }
+.composer-controls-start { display: flex; min-width: 0; flex: 1 1 auto; flex-wrap: wrap; align-items: center; gap: var(--space-1); }
+.composer-controls-end { display: flex; min-width: 0; flex: none; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: var(--space-1); margin-left: auto; }
+.composer-action { flex: none; }
 .send-slot { position: relative; display: inline-flex; flex: none; }
-/* Follows the send button in DOM order, so it paints over it without a z-index. */
-.stop-keycap { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; border: 1px solid var(--border); border-radius: var(--radius-pill); background: color-mix(in oklab, var(--background) 75%, transparent); box-shadow: var(--shadow-xs); backdrop-filter: blur(4px); font-size: var(--text-sm); font-weight: var(--weight-medium); pointer-events: none; }
 .composer-statusbar { position: relative; display: flex; min-height: 34px; align-items: center; gap: var(--space-1); margin-top: var(--space-1); padding: 0 var(--space-2); font-size: var(--text-sm); }
 .composer-status-start, .composer-status-end { display: flex; min-width: 0; align-items: center; gap: var(--space-1); }
 .composer-status-start { flex-wrap: wrap; }
@@ -76,13 +87,10 @@
 @container composer (max-width: 480px) {
   .composer-popover { position: static; }
   .composer-statusbar { flex-wrap: wrap; }
+  .composer-controls { flex-wrap: wrap; }
+  .composer-controls-end { flex: 1 1 auto; }
+  .composer-action { width: var(--control-sm); padding: 0; }
+  .composer-action-label { display: none; }
   /* Three classes: must outrank .ui-popover[data-width] and scoped per-menu widths. */
   .composer-panel .composer-popover > .composer-popover-content { right: 0; left: 0; width: auto; max-width: none; transform-origin: bottom center; }
 }
-/* Grow triggers (mode/skills menus): a ghost .ui-button collapsed to its icon and
-   widened to the label while open. */
-:is(.mode-trigger, .grow-trigger).ui-button { max-width: var(--control-sm); justify-content: flex-start; gap: 0; padding: 0; overflow: hidden; transition: max-width var(--duration-popover) var(--ease-out), background-color var(--duration-hover) ease, color var(--duration-hover) ease, transform var(--duration-press) var(--ease-out); }
-.mode-menu[open] .mode-trigger, .grow-menu[open] .grow-trigger { max-width: 140px; }
-.mode-icon, .grow-icon { display: flex; width: var(--control-sm); height: var(--control-sm); flex: none; align-items: center; justify-content: center; }
-.mode-label, .grow-label { flex: none; padding-right: var(--space-3); white-space: nowrap; opacity: 0; transition: opacity var(--duration-popover) ease; }
-.mode-menu[open] .mode-label, .grow-menu[open] .grow-label { opacity: 1; }

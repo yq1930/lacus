@@ -13,7 +13,7 @@ const MARGIN = 8
 /**
  * The transcript's contents (§4.17), over the message rail: the chapters the model marked and
  * the messages whose turns were pinned as chapters, oldest first, the one being read marked.
- * Choosing one jumps there, as its rail marker does. It opens beside the rail, where the
+ * Choosing one jumps there, as its rail marker does. It opens to the left of the rail, where the
  * markers' cards open.
  */
 const props = defineProps<{ entries: readonly RailMarker[]; current?: string }>()
@@ -34,7 +34,10 @@ async function open(): Promise<void> {
   if (!element || !anchor) return
   const viewportWidth = typeof window !== "undefined" && typeof window.innerWidth === "number" && window.innerWidth > 0 ? window.innerWidth : WIDTH + 2 * MARGIN
   width.value = Math.max(0, Math.min(WIDTH, viewportWidth - 2 * MARGIN))
-  frame.value = { left: Math.max(MARGIN, Math.min(anchor.right + GAP, Math.max(MARGIN, viewportWidth - width.value - MARGIN))), top: anchor.top }
+  const maxLeft = Math.max(MARGIN, viewportWidth - width.value - MARGIN)
+  const preferredLeft = anchor.left - GAP - width.value
+  const left = preferredLeft >= MARGIN ? preferredLeft : Math.min(anchor.right + GAP, maxLeft)
+  frame.value = { left: Math.max(MARGIN, Math.min(left, maxLeft)), top: anchor.top }
   element.showModal()
   expanded.value = true
   if (typeof window !== "undefined") window.addEventListener?.("resize", close)
@@ -130,7 +133,7 @@ onBeforeUnmount(close)
 </template>
 
 <style scoped>
-.timeline-contents-trigger { position: absolute; bottom: calc(100% + var(--space-3)); left: -6px; }
+.timeline-contents-trigger { position: absolute; right: -2px; bottom: calc(100% + var(--space-3)); left: auto; }
 .timeline-contents-trigger[aria-expanded="true"] { background: var(--hover); color: var(--foreground); }
 .timeline-contents { position: fixed; max-width: calc(100vw - 16px); max-height: min(60vh, 480px); margin: 0; padding: var(--space-1); overflow-y: auto; }
 .timeline-contents::backdrop { background: transparent; }

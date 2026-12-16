@@ -7,7 +7,7 @@
 /* Explicit minmax(0, 1fr) column: the implicit auto track grows to the nowrap title's max-content and clips the page on narrow shells. */
 .chat-page { position: relative; display: grid; min-width: 0; min-height: 0; grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr) auto auto; overflow: hidden; }
 /* Session header, as Claude Code desktop's: a 52px band with no rule under it, the title 16px in. */
-.session-header { display: flex; min-width: 0; min-height: 52px; align-items: center; justify-content: space-between; gap: var(--space-3); padding: 0 var(--space-3) 0 var(--space-4); background: var(--background); }
+.session-header { display: flex; min-width: 0; min-height: 52px; align-items: center; justify-content: space-between; gap: var(--space-3); padding: 0 var(--space-3) 0 var(--space-4); border-bottom: 1px solid color-mix(in oklab, var(--border) 65%, transparent); background: var(--background); container: session-header / inline-size; }
 .session-heading { display: flex; min-width: 0; flex: 1; align-items: center; gap: var(--space-2); }
 .session-header h1 { min-width: 0; overflow: hidden; margin: 0; color: var(--foreground); font-size: var(--text-base); font-weight: var(--weight-regular); text-overflow: ellipsis; white-space: nowrap; outline: none; }
 /* Compact session page: one bar, not two. This header carries the drawer button, so the shell's
@@ -28,6 +28,7 @@
 .app-shell[data-mode="compact"] .session-nav { grid-area: nav; margin-right: var(--space-2); }
 .app-shell[data-mode="compact"] .session-running { grid-area: badge; margin-left: var(--space-2); }
 .app-shell[data-mode="compact"] .session-tools { grid-area: panel; gap: var(--space-1); margin-left: var(--space-2); }
+.app-shell[data-mode="compact"] :is(.session-heading-meta, .session-tools-meta) { display: none; }
 /* Flipped above the trigger when the list below would clip it (menu-placement.ts). */
 .session-menu[data-placement="top"] > .ui-popover { top: auto; bottom: calc(100% + var(--space-1)); transform-origin: bottom right; --popover-enter-y: 4px; }
 /* No smooth scrolling: rows are measured while an animated scroll is still
@@ -295,7 +296,9 @@ button.event-row { width: 100%; border: 0; background: transparent; font: inheri
 /* Floating secondary md icon button (control kit), made a pill that floats above the timeline;
    [data-variant] outranks the variant's shadow-xs so it keeps shadow-sm. */
 .jump-latest { position: absolute; right: 0; bottom: var(--space-4); left: 0; z-index: var(--z-sticky); }
-.ui-icon-button.jump-latest[data-variant] { display: flex; margin: 0 auto; /* absolute with both insets, so auto margins centre its fixed width */ border-radius: var(--radius-pill); box-shadow: var(--shadow-sm); }
+:is(.ui-button, .ui-icon-button).jump-latest[data-variant] { display: flex; margin: 0 auto; border-radius: var(--radius-pill); box-shadow: var(--shadow-sm); }
+.ui-button.jump-latest.jump-latest-pill[data-variant] { width: fit-content; max-width: calc(100% - var(--space-8)); gap: var(--space-2); padding-inline: var(--space-3) var(--space-2); }
+.jump-latest-pill .status-dot { border: 0; }
 .timeline-empty { padding-block: 16vh; color: var(--muted-foreground); text-align: center; }
 /* A danger .ui-banner pinned to the top of the timeline; opaque so rows scroll under it. */
 .protocol-error { position: sticky; top: 0; z-index: var(--z-sticky); margin-bottom: var(--space-3); }

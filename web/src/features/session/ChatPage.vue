@@ -1,8 +1,8 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, provide, ref, watch } from "vue"
+import { computed, nextTick, onBeforeUnmount, onMounted, provide, ref, watch, type Component } from "vue"
 import { RouterLink, useRoute, useRouter } from "vue-router"
 import { useI18n } from "vue-i18n"
-import { ArrowLeftRight, Menu, PanelRight, Paperclip, RotateCcw, Square, TextSearch, X } from "lucide-vue-next"
+import { ArrowLeftRight, Gauge, ListChecks, Menu, PanelRight, Paperclip, Repeat, RotateCcw, Square, Target, TextSearch, Users, X } from "lucide-vue-next"
 import { shortcutText } from "../../app/shortcuts"
 import BrandMark from "../../components/BrandMark.vue"
 import ConfirmDialog from "../../components/ConfirmDialog.vue"
@@ -13,6 +13,7 @@ import type { ContextActions } from "./composer/ComposerContextMenu.vue"
 import QueuedInputs from "./composer/QueuedInputs.vue"
 import PlanReview from "./composer/PlanReview.vue"
 import QuestionPrompt from "./composer/QuestionPrompt.vue"
+import SessionHeaderMeta from "./header/SessionHeaderMeta.vue"
 import SessionPaneMenu from "./header/SessionPaneMenu.vue"
 import SessionRenameDialog from "../sidebar/SessionRenameDialog.vue"
 import ExportDialog from "./ExportDialog.vue"
@@ -29,6 +30,8 @@ import TurnChangesDialog from "./transcript/TurnChangesDialog.vue"
 import RewindDialog from "./RewindDialog.vue"
 import { modelChoices, modelsNamed, sameModel, turnsSince, type MessageEditing, type ModelChoice, type RewindMessage, type RewindTurn, type TurnRetry } from "./rewind"
 import { useRewind } from "./use-rewind"
+import { budgetPercent } from "./budget-words"
+import { goalStatusWords } from "./goal-words"
 import { useComposerDrafts } from "./composer/composer-drafts"
 import { restoreQueued } from "./composer/queued-draft"
 import { carriesFiles } from "./composer/file-drop"
@@ -476,6 +479,39 @@ const suggestion = computed(() => {
   return { text: offer.text, accept: () => chat.takeSuggestion(sessionId, "accept"), dismiss: () => chat.takeSuggestion(sessionId, "dismiss") }
 })
 
+type DockPanel = "goal" | "loop" | "budget" | "todos" | "members"
+type DockPill = { id: DockPanel; label: string; meta: string; icon: Component; tone?: "primary" | "warning" }
+const expandedDock = ref<DockPanel>()
+const todoDone = computed(() => (view.value?.todos ?? []).filter((todo) => todo.status === "completed").length)
+const workingMembers = computed(() => (view.value?.members ?? []).filter((member) => member.finish === undefined).length)
+/** The passive status panels as a compact single-row strip above the composer. */
+const statusPills = computed<DockPill[]>(() => {
+  const pills: DockPill[] = []
+  const goal = shownGoal.value
+  if (goal !== undefined) pills.push({ id: "goal", label: t("goal.bar"), meta: goalStatusWords(goal.status, t), icon: Target, ...(goal.status.kind === "blocked" ? { tone: "warning" as const } : { tone: "primary" as const }) })
+  const loop = view.value?.loop
+  if (loop !== undefined) pills.push({ id: "loop", label: t("loop.bar"), meta: t("loop.runs", { count: loop.runs }), icon: Repeat, tone: "primary" })
+  const budget = view.value?.budget
+  if (budget !== undefined) pills.push({ id: "budget", label: t("budget.bar"), meta: `${budgetPercent(budget.spent, budget.target)}%`, icon: Gauge })
+  const todos = view.value?.todos ?? []
+  if (todos.length > 0) pills.push({ id: "todos", label: t("todo.title"), meta: `${todoDone.value}/${todos.length}`, icon: ListChecks })
+  if (membersWorking.value) pills.push({ id: "members", label: t("members.title"), meta: t("members.runningCount", { count: workingMembers.value }), icon: Users, tone: "primary" })
+  return pills
+})
+function toggleDock(id: DockPanel): void {
+  expandedDock.value = expandedDock.value === id ? undefined : id
+}
+const expandedStillActive = computed(() => {
+  const id = expandedDock.value
+  if (id === "goal") return shownGoal.value !== undefined
+  if (id === "loop") return view.value?.loop !== undefined
+  if (id === "budget") return view.value?.budget !== undefined
+  if (id === "todos") return (view.value?.todos.length ?? 0) > 0
+  if (id === "members") return membersWorking.value
+  return true
+})
+watch(expandedStillActive, (available) => { if (!available) expandedDock.value = undefined }, { flush: "sync" })
+
 /** Sends from the composer; the transcript goes to its end, as a sent message is read from there. */
 function send(text: string, attachments: DraftAttachments): Promise<void> {
   transcript.value?.jumpToLatest()
@@ -645,8 +681,11 @@ async function setPermission(preset: PermissionPreset): Promise<void> {
         <div class="session-heading">
           <SessionTitleMenu v-if="!split && summary" :session-id="sessionId" :title="title" />
           <h1 v-else data-route-heading tabindex="-1" :title="title">{{ title }}</h1>
+          <SessionHeaderMeta v-if="!split && summary" part="heading" :session-id="sessionId" />
         </div>
+        <span v-if="view.sessionRunning" class="ui-badge session-running" data-tone="primary"><span class="status-dot" data-state="running" aria-hidden="true" />{{ t(view.stopping ? "status.stopping" : "status.running") }}<button v-if="prompted && view.running" type="button" class="session-stop" :aria-label="t('composer.stopResponse')" v-tooltip="t('composer.stopResponse')" :disabled="view.stopping" @click="stopRun"><Square fill="currentColor" aria-hidden="true" /></button></span>
         <div class="session-tools">
+          <SessionHeaderMeta v-if="!split && summary" part="tools" :session-id="sessionId" />
           <RowActionMenu v-if="!split && summary" :label="t('session.menu')">
             <button type="button" class="ui-menu-item" @click="findFromMenu"><TextSearch aria-hidden="true" /><span>{{ t("find.inSession") }}</span><kbd v-if="findKeys" class="ui-menu-meta">{{ findKeys }}</kbd></button>
             <hr class="ui-menu-separator">
@@ -660,7 +699,6 @@ async function setPermission(preset: PermissionPreset): Promise<void> {
             <button type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :aria-label="t('split.close')" v-tooltip="t('split.close')" @click="ui.closeSplit"><X aria-hidden="true" /></button>
           </template>
         </div>
-        <span v-if="view.sessionRunning" class="ui-badge session-running" data-tone="primary"><span class="status-dot" data-state="running" aria-hidden="true" />{{ t(view.stopping ? "status.stopping" : "status.running") }}<button v-if="prompted && view.running" type="button" class="session-stop" :aria-label="t('composer.stopResponse')" v-tooltip="t('composer.stopResponse')" :disabled="view.stopping" @click="stopRun"><Square fill="currentColor" aria-hidden="true" /></button></span>
       </header>
     </div>
     <TimelineView
@@ -702,33 +740,34 @@ async function setPermission(preset: PermissionPreset): Promise<void> {
       @stop-shell="stopShell"
       @dismiss-shell="(runId) => shellRuns.dismiss(sessionId, runId)"
     />
-    <QueuedInputs :session-id="sessionId" :items="view.queued" :running="view.running" :editable="view.methods.includes('session.input.edit')" />
-    <div v-if="shownGoal" class="composer-panel">
-      <GoalBar :session-id="sessionId" :goal="shownGoal" :writable="view.methods.includes('session.goal.set') && connection.phase === 'connected'" />
-    </div>
-    <div v-if="view.loop" class="composer-panel">
-      <LoopBar :session-id="sessionId" :loop="view.loop" :running="view.running" :writable="view.methods.includes('session.repeat.set') && connection.phase === 'connected'" />
-    </div>
-    <div v-if="view.budget" class="composer-panel">
-      <BudgetBar :budget="view.budget" :running="view.running" :stopping="view.stopping" @stop="stopRun" />
-    </div>
-    <div v-if="view.todos.length" class="composer-panel">
-      <TodoPanel :todos="view.todos" />
-    </div>
-    <div v-if="aside" class="composer-panel">
-      <SideQuestionCard v-bind="aside" @close="aside = undefined" />
-    </div>
-    <div v-if="membersWorking" class="composer-panel">
-      <MembersBar :session-id="sessionId" @open="panes.openMember(sessionId, undefined)" />
-    </div>
-    <div v-if="approval" class="composer-panel prompt-dock">
-      <ApprovalPrompt :key="JSON.stringify([approval.branchId, approval.requestId])" :session-id="sessionId" :request="approval" :keyboard="approvalKeyboard" :rules-available="rulesAvailable" :waiting="approvals.length" @open-member="(requestId) => panes.openMember(sessionId, requestId)" />
-    </div>
-    <div v-else-if="questions.length" class="composer-panel question-prompts prompt-dock">
-      <QuestionPrompt v-for="(question, index) in questions" :key="JSON.stringify([question.branchId, question.requestId, question.callId])" :session-id="sessionId" :question="question" :keyboard="promptKeyboard && index === 0" />
-    </div>
-    <div v-else-if="reviews.length" class="composer-panel question-prompts prompt-dock">
-      <PlanReview v-for="(review, index) in reviews" :key="JSON.stringify([review.branchId, review.requestId, review.callId])" :session-id="sessionId" :review="review" :keyboard="promptKeyboard && index === 0" />
+    <div class="composer-dock">
+      <QueuedInputs :session-id="sessionId" :items="view.queued" :running="view.running" :editable="view.methods.includes('session.input.edit')" />
+      <div v-if="aside" class="composer-panel">
+        <SideQuestionCard v-bind="aside" @close="aside = undefined" />
+      </div>
+      <div v-if="approval" class="composer-panel prompt-dock">
+        <ApprovalPrompt :key="JSON.stringify([approval.branchId, approval.requestId])" :session-id="sessionId" :request="approval" :keyboard="approvalKeyboard" :rules-available="rulesAvailable" :waiting="approvals.length" @open-member="(requestId) => panes.openMember(sessionId, requestId)" />
+      </div>
+      <div v-else-if="questions.length" class="composer-panel question-prompts prompt-dock">
+        <QuestionPrompt v-for="(question, index) in questions" :key="JSON.stringify([question.branchId, question.requestId, question.callId])" :session-id="sessionId" :question="question" :keyboard="promptKeyboard && index === 0" />
+      </div>
+      <div v-else-if="reviews.length" class="composer-panel question-prompts prompt-dock">
+        <PlanReview v-for="(review, index) in reviews" :key="JSON.stringify([review.branchId, review.requestId, review.callId])" :session-id="sessionId" :review="review" :keyboard="promptKeyboard && index === 0" />
+      </div>
+      <div v-if="expandedDock" class="composer-panel dock-expanded">
+        <GoalBar v-if="expandedDock === 'goal' && shownGoal" :session-id="sessionId" :goal="shownGoal" :writable="view.methods.includes('session.goal.set') && connection.phase === 'connected'" />
+        <LoopBar v-else-if="expandedDock === 'loop' && view.loop" :session-id="sessionId" :loop="view.loop" :running="view.running" :writable="view.methods.includes('session.repeat.set') && connection.phase === 'connected'" />
+        <BudgetBar v-else-if="expandedDock === 'budget' && view.budget" :budget="view.budget" :running="view.running" :stopping="view.stopping" @stop="stopRun" />
+        <TodoPanel v-else-if="expandedDock === 'todos' && view.todos.length" :todos="view.todos" />
+        <MembersBar v-else-if="expandedDock === 'members' && membersWorking" :session-id="sessionId" @open="panes.openMember(sessionId, undefined)" />
+      </div>
+      <div v-if="statusPills.length > 0" class="composer-dock-strip" role="group" :aria-label="t('composer.statusStrip')">
+        <button v-for="pill in statusPills" :key="pill.id" type="button" class="ui-chip dock-pill" :aria-pressed="expandedDock === pill.id" :data-tone="pill.tone" v-tooltip="pill.label" @click="toggleDock(pill.id)">
+          <component :is="pill.icon" aria-hidden="true" />
+          <span>{{ pill.label }}</span>
+          <span class="dock-pill-count">{{ pill.meta }}</span>
+        </button>
+      </div>
     </div>
     <ComposerPanel
       ref="composer"

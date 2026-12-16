@@ -107,7 +107,7 @@ defineExpose({ open: () => {
       <span>{{ current === undefined ? t("composer.mode.label") : t(`composer.mode.${current}`) }}</span>
       <ChevronDown class="work-mode-chevron" aria-hidden="true" />
     </summary>
-    <div ref="content" class="composer-popover-content is-end ui-popover work-mode-content" :style="contentStyle" data-width="lg" role="menu" :aria-label="t('composer.mode.label')" @keydown="onKey">
+    <div ref="content" class="composer-popover-content ui-popover work-mode-content" :style="contentStyle" data-width="lg" role="menu" :aria-label="t('composer.mode.label')" @keydown="onKey">
       <button
         v-for="(mode, index) in modes"
         :key="mode"
@@ -140,9 +140,12 @@ defineExpose({ open: () => {
 </template>
 
 <style scoped>
-.work-mode-trigger { gap: var(--space-1); color: var(--muted-foreground); }
-.work-mode-trigger > svg { width: 14px; height: 14px; }
-.work-mode-trigger[data-mode="plan"] { background: var(--accent); color: var(--accent-foreground); }
+.work-mode-menu .work-mode-trigger { gap: var(--space-1); color: var(--muted-foreground); }
+.work-mode-menu .work-mode-trigger > svg { width: 14px; height: 14px; }
+.work-mode-menu .work-mode-trigger[data-mode="plan"] { border-color: color-mix(in oklab, var(--primary) 25%, transparent); background: var(--primary-soft); color: var(--primary-ink); }
+.work-mode-menu .work-mode-trigger[data-mode="full-access"] { border-color: color-mix(in oklab, var(--warning) 40%, transparent); background: color-mix(in oklab, var(--warning) 16%, transparent); color: var(--warning); }
+.work-mode-menu .work-mode-trigger[data-mode="full-access"] > svg:first-child { color: var(--warning); }
+.work-mode-menu .work-mode-trigger[data-mode="workspace-write"] > svg:first-child { color: var(--success); }
 .work-mode-chevron { transition: transform var(--duration-press) var(--ease-out); }
 .work-mode-menu[open] .work-mode-chevron { transform: rotate(180deg); }
 .work-mode-content { display: grid; gap: 2px; max-height: min(460px, calc(100dvh - 100px)); overflow-y: auto; overscroll-behavior: contain; }

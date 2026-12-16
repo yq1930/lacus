@@ -116,13 +116,14 @@ function toggleReveal(): void {
 .workspace-row { position: relative; cursor: pointer; user-select: none; }
 .workspace-chevron { width: 14px; height: 14px; flex: none; color: var(--muted-foreground); transition: transform var(--duration-press) var(--ease-out); }
 .workspace-chevron[data-open="true"] { transform: rotate(90deg); }
-.workspace-row-actions { display: flex; align-items: center; gap: 1px; opacity: 0; transition: opacity var(--duration-hover) ease; }
-.workspace-row:is(:hover, :focus-within) .workspace-row-actions { opacity: 1; }
+.workspace-row:is(:hover, :focus-within) .workspace-toggle { background: var(--hover); }
+.workspace-row-actions { position: absolute; top: 0; right: var(--space-1); bottom: 0; z-index: 1; display: flex; align-items: center; gap: 1px; padding-left: var(--space-4); border-radius: 0 var(--control-sm-radius) var(--control-sm-radius) 0; background: linear-gradient(to right, transparent, color-mix(in oklab, var(--sidebar-foreground) 5%, var(--sidebar)) 16px, color-mix(in oklab, var(--sidebar-foreground) 5%, var(--sidebar))); opacity: 0; pointer-events: none; transition: opacity var(--duration-hover) ease; }
+.workspace-row:is(:hover, :focus-within) .workspace-row-actions, .workspace-row-actions:has([aria-expanded="true"]) { opacity: 1; pointer-events: auto; }
 .workspace-running { position: absolute; top: 0; right: 0; bottom: 0; display: grid; width: var(--control-sm); place-items: center; color: var(--muted-foreground); pointer-events: none; }
 .workspace-running[data-state="waiting"] { color: var(--warning); }
 .workspace-row:is(:hover, :focus-within) .workspace-running { opacity: 0; }
 @media (hover: none) {
-  .workspace-row-actions { opacity: 1; }
+  .workspace-row-actions { position: static; padding-left: 0; border-radius: 0; background: none; opacity: 1; pointer-events: auto; }
   .workspace-running { display: none; }
 }
 </style>
