@@ -1,7 +1,7 @@
 import { computed, ref } from "vue"
 import { defineStore } from "pinia"
 import { readAck } from "../rpc/read"
-import { readCreatedWorktree, readGitChanges, readGitCommit, readGitDiff, readGitEmpty, readGitLog, readGitShow, readGitStatus, readJobLogs, readPlaces, readPullRequest, type CreatedWorktree, type GitChanges, type GitCommitEntry, type GitCommitResult, type GitCommitShow, type GitDiff, type GitJobLog, type GitPlace, type GitPullRequestView, type GitStatus } from "../rpc/git"
+import { readCreatedWorktree, readGitChanges, readGitCommit, readGitDiff, readGitEmpty, readGitLog, readGitShow, readGitStatus, readJobLogs, readPlaces, readPullRequest, type CreatedWorktree, type GitChangedFile, type GitChanges, type GitCommitEntry, type GitCommitResult, type GitCommitShow, type GitDiff, type GitJobLog, type GitPlace, type GitPullRequestView, type GitStatus } from "../rpc/git"
 import { useConnectionStore } from "./connection"
 
 /** What Git says about the directories Sessions run in, and the worktrees new Sessions start in. */
@@ -14,6 +14,39 @@ export const useGitStore = defineStore("git", () => {
   const discardAvailable = computed(() => connection.supports("git.discard"))
   const logAvailable = computed(() => connection.supports("git.log") && connection.supports("git.show"))
   const asking = new Set<string>()
+  /** Each directory's changed files by workspace-relative path, refreshed whenever `changes(cwd)` succeeds. */
+  const changedByRoot = ref<Record<string, Readonly<Record<string, string>>>>({})
+
+  const STATUS_PRIORITY: Record<string, number> = { D: 5, R: 4, C: 4, U: 3, A: 2, "?": 2, M: 1 }
+
+  function normalizeDir(path: string): string {
+    return path.replace(/\\/g, "/").replace(/\/+$/, "")
+  }
+
+  function relativeToCwd(root: string, cwd: string, path: string): string | undefined {
+    const normalizedRoot = normalizeDir(root)
+    const normalizedCwd = normalizeDir(cwd)
+    const normalizedPath = path.replace(/\\/g, "/").replace(/^(\.\/)+/, "")
+    if (normalizedCwd === normalizedRoot) return normalizedPath
+    if (!normalizedCwd.startsWith(`${normalizedRoot}/`)) return undefined
+    const prefix = normalizedCwd.slice(normalizedRoot.length + 1)
+    if (normalizedPath === prefix) return ""
+    return normalizedPath.startsWith(`${prefix}/`) ? normalizedPath.slice(prefix.length + 1) : undefined
+  }
+
+  function rememberChanges(cwd: string, found: GitChanges): void {
+    const map: Record<string, string> = {}
+    const add = (file: GitChangedFile): void => {
+      const path = relativeToCwd(found.root, cwd, file.path)
+      if (path === undefined || path === "") return
+      const existing = map[path]
+      if (existing === undefined || (STATUS_PRIORITY[file.status] ?? 0) > (STATUS_PRIORITY[existing] ?? 0)) map[path] = file.status
+    }
+    for (const file of found.staged) add(file)
+    for (const file of found.unstaged) add(file)
+    for (const file of found.untracked) add(file)
+    changedByRoot.value = { ...changedByRoot.value, [cwd]: map }
+  }
 
   /** Looks up the directories not known yet; one request for all of them. */
   async function inspect(paths: readonly string[]): Promise<void> {
@@ -50,8 +83,10 @@ export const useGitStore = defineStore("git", () => {
     return connection.client.call("git.pr", { cwd }, readPullRequest, 45_000)
   }
 
-  function changes(cwd: string): Promise<GitChanges> {
-    return connection.client.call("git.changes", { cwd }, readGitChanges)
+  async function changes(cwd: string): Promise<GitChanges> {
+    const found = await connection.client.call("git.changes", { cwd }, readGitChanges)
+    rememberChanges(cwd, found)
+    return found
   }
 
   function diff(cwd: string, path: string, staged = false): Promise<GitDiff> {
@@ -99,5 +134,5 @@ export const useGitStore = defineStore("git", () => {
     places.value = rest
   }
 
-  return { places, available, changesAvailable, discardAvailable, logAvailable, inspect, linkedMain, status, pullRequest, jobLogs, createWorktree, removeWorktree, changes, diff, stage, unstage, discard, commit, log, show }
+  return { places, changedByRoot, available, changesAvailable, discardAvailable, logAvailable, inspect, linkedMain, status, pullRequest, jobLogs, createWorktree, removeWorktree, changes, diff, stage, unstage, discard, commit, log, show }
 })

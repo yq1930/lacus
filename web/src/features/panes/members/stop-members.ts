@@ -20,8 +20,15 @@ export function useMemberStop(sessionId: () => string) {
   const chat = useChatStore()
   const toast = useToastStore()
   const stopping = ref(false)
+  const stoppingIds = ref<ReadonlySet<string>>(new Set())
   const working = computed(() => (chat.views[sessionId()]?.members ?? []).filter((member) => member.finish === undefined))
   const stoppable = computed(() => [...new Set(working.value.flatMap((member) => member.sessionId === undefined ? [] : [member.sessionId]))])
+
+  function reportStoppedFailed(failed: readonly unknown[]): void {
+    if (failed.length === 0) return
+    const cause = failed[0]
+    toast.push({ tone: "danger", title: t("members.stopFailed", { count: failed.length }, failed.length), description: cause instanceof Error ? cause.message : String(cause) })
+  }
 
   async function stopAll(): Promise<void> {
     const targets = stoppable.value
@@ -30,14 +37,26 @@ export function useMemberStop(sessionId: () => string) {
     try {
       const settled = await Promise.allSettled(targets.map((target) => chat.stop(target, MAIN_BRANCH, MEMBER_STOP_REASON)))
       const failed = settled.flatMap((result) => result.status === "rejected" ? [result.reason] : [])
-      if (failed.length > 0) {
-        const cause = failed[0]
-        toast.push({ tone: "danger", title: t("members.stopFailed", { count: failed.length }, failed.length), description: cause instanceof Error ? cause.message : String(cause) })
-      }
+      reportStoppedFailed(failed)
     } finally {
       stopping.value = false
     }
   }
 
-  return { working, stoppable, stopping, stopAll }
+  /** Stops one member's Session; a second click while the request is in flight is ignored. */
+  async function stopOne(memberSessionId: string): Promise<void> {
+    if (memberSessionId === "" || stoppingIds.value.has(memberSessionId)) return
+    stoppingIds.value = new Set([...stoppingIds.value, memberSessionId])
+    try {
+      await chat.stop(memberSessionId, MAIN_BRANCH, MEMBER_STOP_REASON)
+    } catch (cause) {
+      reportStoppedFailed([cause])
+    } finally {
+      const next = new Set(stoppingIds.value)
+      next.delete(memberSessionId)
+      stoppingIds.value = next
+    }
+  }
+
+  return { working, stoppable, stopping, stoppingIds, stopAll, stopOne }
 }

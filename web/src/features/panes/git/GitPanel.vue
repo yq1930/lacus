@@ -714,6 +714,7 @@ async function removeWorktree(): Promise<void> {
                     numbered
                     pickable
                     jumpable
+                    view-switch
                     :marked="marked(row.key, row.diff?.lines ?? [])"
                     @pick="pick(row.key, row.file.path, row.diff?.lines ?? [], $event)"
                     @jump="openFileAt(row.file.path, $event)"
@@ -789,7 +790,7 @@ async function removeWorktree(): Promise<void> {
                     </template>
                   </button>
                   <p v-if="file.binary" class="git-diff-note">{{ t("git.binaryFile") }}</p>
-                  <DiffLines v-else-if="file.lines.length > 0" :lines="file.lines" numbered jumpable @jump="openFileAt(file.path, $event)" />
+                  <DiffLines v-else-if="file.lines.length > 0" :lines="file.lines" numbered jumpable view-switch @jump="openFileAt(file.path, $event)" />
                   <p v-else class="git-diff-note">{{ t("git.noDiff") }}</p>
                 </div>
                 <p v-if="(commitDiffs[entry.hash]?.files?.length ?? 0) === 0" class="git-diff-note">{{ t("git.noDiff") }}</p>

@@ -86,8 +86,8 @@ export type TimelineRow =
   | { kind: "loop-ended"; key: string; reason: LoopEnd; note?: string }
   /** A token target (`+500k`) started, continued the line, or ended (budget.ts). */
   | ({ kind: "budget"; key: string } & BudgetNotice)
-  /** A member's result came back: the request it answers, by the task's first line. */
-  | { kind: "member-result"; key: string; requestId: string; task: string; status: MemberOutcome }
+  /** A member's result came back: the request it answers, by the task's first line, with its result summary, duration and worktree mark. */
+  | { kind: "member-result"; key: string; requestId: string; task: string; status: MemberOutcome; summary?: string; durationMs?: number; worktree?: true }
 
 type UserRow = Extract<TimelineRow, { kind: "user" }>
 
@@ -251,7 +251,20 @@ export class Projection {
         const task = this.members.get(content.requestEventId)
         const text = content.reason === undefined ? content.text : `${content.reason}\n${content.text}`.trim()
         if (task !== undefined) this.members.set(content.requestEventId, { ...task, sessionId: content.sessionId, finish: { at: event.createAt, status: content.status, text } })
-        if (visible) this.push({ kind: "member-result", key: `member-result-${event.sequence}`, requestId: content.requestEventId, task: firstLine(task?.prompt ?? ""), status: content.status })
+        if (visible) {
+          const summary = resultSummary(text)
+          const durationMs = task === undefined ? undefined : Math.max(0, event.createAt - task.startedAt)
+          this.push({
+            kind: "member-result",
+            key: `member-result-${event.sequence}`,
+            requestId: content.requestEventId,
+            task: firstLine(task?.prompt ?? ""),
+            status: content.status,
+            ...(summary === undefined ? {} : { summary }),
+            ...(durationMs === undefined ? {} : { durationMs }),
+            ...(task?.worktree === true ? { worktree: true as const } : {}),
+          })
+        }
         break
       }
       case "input":
@@ -603,6 +616,15 @@ function branchNotice(text: string, mode: string | undefined): BranchNotice | un
 
 function firstLine(text: string): string {
   return text.split("\n")[0]?.trim() ?? ""
+}
+
+const MEMBER_SUMMARY_CHARS = 180
+
+function resultSummary(text: string): string | undefined {
+  const line = oneLine(text)
+  if (line === "") return undefined
+  const characters = [...line]
+  return (characters.length <= MEMBER_SUMMARY_CHARS ? line : characters.slice(0, MEMBER_SUMMARY_CHARS).join("")).trimEnd()
 }
 
 function clipFirstLine(text: string): string {

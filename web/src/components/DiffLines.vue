@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed } from "vue"
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue"
 import { useI18n } from "vue-i18n"
 import type { DiffLine } from "../features/session/transcript/tool-display"
 
@@ -7,8 +7,21 @@ import type { DiffLine } from "../features/session/transcript/tool-display"
  * A display diff: removed lines on red, added on green, context plain. `numbered` shows each
  * line's number in its file; `pickable` lets a line be picked (a review comment), `marked`
  * flags the picked ones, and the `after` slot renders under a line.
+ *
+ * `viewSwitch` adds a compact Unified / Split switch; Split pairs removed and added lines
+ * side by side, and falls back to Unified when the container is too narrow.
  */
-const props = defineProps<{ lines: readonly DiffLine[]; numbered?: boolean; pickable?: boolean; marked?: ReadonlySet<number>; jumpable?: boolean }>()
+type DiffMode = "unified" | "split"
+
+const props = defineProps<{
+  lines: readonly DiffLine[]
+  numbered?: boolean
+  pickable?: boolean
+  marked?: ReadonlySet<number>
+  jumpable?: boolean
+  mode?: DiffMode
+  viewSwitch?: boolean
+}>()
 const emit = defineEmits<{ pick: [index: number]; jump: [line: number] }>()
 const { t } = useI18n()
 
@@ -43,16 +56,121 @@ function clickNumber(event: MouseEvent, line: DiffLine): void {
 type InlineSegment = { text: string; changed: boolean }
 type InlineDiff = { removed: InlineSegment[]; added: InlineSegment[] }
 
-const INLINE_MAX_LINES = 20
-const INLINE_MAX_CHARS = 600
+const INLINE_MAX_LINES = 24
+const INLINE_MAX_CHARS = 800
+const INLINE_MAX_CELLS = 24_000
+const PAIR_MIN_SIMILARITY = 0.35
 
 function isWordChar(code: number): boolean {
   return (code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code === 95
 }
 
-/** Splits a paired removed/added line into unchanged and changed pieces, snapping to word boundaries when clean. */
-function inlineDiff(oldText: string, newText: string): InlineDiff | undefined {
-  if (oldText.length > INLINE_MAX_CHARS || newText.length > INLINE_MAX_CHARS) return undefined
+function isSpaceChar(char: string): boolean {
+  return /\s/u.test(char)
+}
+
+/** Splits a line by word boundaries: identifiers and numbers stay whole, whitespace runs stay whole, other code points stand alone. */
+function tokenize(text: string): string[] {
+  const tokens: string[] = []
+  let index = 0
+  while (index < text.length) {
+    const code = text.charCodeAt(index)
+    if (isWordChar(code)) {
+      let end = index + 1
+      while (end < text.length && isWordChar(text.charCodeAt(end))) end++
+      tokens.push(text.slice(index, end))
+      index = end
+      continue
+    }
+    const char = text[index]!
+    if (isSpaceChar(char)) {
+      let end = index + 1
+      while (end < text.length && isSpaceChar(text[end]!)) end++
+      tokens.push(text.slice(index, end))
+      index = end
+      continue
+    }
+    const point = text.codePointAt(index) ?? 0
+    const codePoint = String.fromCodePoint(point)
+    tokens.push(codePoint)
+    index += codePoint.length
+  }
+  return tokens
+}
+
+function wordTokens(text: string): string[] {
+  return tokenize(text).filter((token) => token.trim() !== "")
+}
+
+/** Word-level overlap of two lines, with a little length-ratio weight so unrelated lines stay below the pairing threshold. */
+function lineSimilarity(oldText: string, newText: string): number {
+  if (oldText === newText) return 1
+  const oldTokens = wordTokens(oldText)
+  const newTokens = wordTokens(newText)
+  if (oldTokens.length === 0 && newTokens.length === 0) return 1
+  if (oldTokens.length === 0 || newTokens.length === 0) return 0
+  const counts = new Map<string, number>()
+  for (const token of oldTokens) counts.set(token, (counts.get(token) ?? 0) + 1)
+  let common = 0
+  for (const token of newTokens) {
+    const left = counts.get(token) ?? 0
+    if (left <= 0) continue
+    counts.set(token, left - 1)
+    common++
+  }
+  const dice = (2 * common) / (oldTokens.length + newTokens.length)
+  const lengthRatio = Math.min(oldTokens.length, newTokens.length) / Math.max(oldTokens.length, newTokens.length)
+  return dice * 0.75 + lengthRatio * 0.25
+}
+
+/** Order-preserving pairing of removed and added lines that maximizes total word-level similarity. */
+function pairLines(removed: readonly string[], added: readonly string[]): Array<{ old: number; new: number }> {
+  const rows = removed.length
+  const cols = added.length
+  if (rows === 0 || cols === 0) return []
+  const similarity: number[][] = []
+  for (let row = 0; row < rows; row++) {
+    const scores: number[] = []
+    for (let column = 0; column < cols; column++) scores.push(lineSimilarity(removed[row]!, added[column]!))
+    similarity.push(scores)
+  }
+  const stride = cols + 1
+  const scores = new Float64Array((rows + 1) * stride)
+  for (let row = 1; row <= rows; row++) {
+    for (let column = 1; column <= cols; column++) {
+      const value = similarity[row - 1]![column - 1]!
+      let best = Math.max(scores[(row - 1) * stride + column]!, scores[row * stride + column - 1]!)
+      if (value >= PAIR_MIN_SIMILARITY) best = Math.max(best, scores[(row - 1) * stride + column - 1]! + value)
+      scores[row * stride + column] = best
+    }
+  }
+  const pairs: Array<{ old: number; new: number }> = []
+  let row = rows
+  let column = cols
+  while (row > 0 && column > 0) {
+    const value = similarity[row - 1]![column - 1]!
+    if (value >= PAIR_MIN_SIMILARITY && Math.abs(scores[row * stride + column]! - (scores[(row - 1) * stride + column - 1]! + value)) < 1e-9) {
+      pairs.push({ old: row - 1, new: column - 1 })
+      row--
+      column--
+    } else if (scores[(row - 1) * stride + column]! > scores[row * stride + column - 1]!) {
+      row--
+    } else {
+      column--
+    }
+  }
+  return pairs.reverse()
+}
+
+function pushSegment(segments: InlineSegment[], text: string, changed: boolean): void {
+  if (text === "") return
+  const last = segments[segments.length - 1]
+  if (last !== undefined && last.changed === changed) last.text += text
+  else segments.push({ text, changed })
+}
+
+/** Prefix/suffix highlight fallback for paired lines whose token matrix would be too large. */
+function prefixSuffixDiff(oldText: string, newText: string): InlineDiff | undefined {
   const oldLength = oldText.length
   const newLength = newText.length
   const minLength = Math.min(oldLength, newLength)
@@ -83,94 +201,445 @@ function inlineDiff(oldText: string, newText: string): InlineDiff | undefined {
   return { removed: split(oldText, oldMiddleEnd), added: split(newText, newMiddleEnd) }
 }
 
-const inlines = computed(() => {
-  const source = props.lines
-  const found = new Map<number, InlineSegment[]>()
-  for (let index = 0; index < source.length;) {
+/** Token-level LCS highlight for one paired removed/added line, falling back to its common prefix and suffix. */
+function inlineDiff(oldText: string, newText: string): InlineDiff | undefined {
+  if (oldText === newText) return undefined
+  if (oldText.length > INLINE_MAX_CHARS || newText.length > INLINE_MAX_CHARS) return undefined
+  const oldTokens = tokenize(oldText)
+  const newTokens = tokenize(newText)
+  if (oldTokens.length * newTokens.length > INLINE_MAX_CELLS) return prefixSuffixDiff(oldText, newText)
+  const oldCount = oldTokens.length
+  const newCount = newTokens.length
+  const stride = newCount + 1
+  const lengths = new Uint32Array((oldCount + 1) * stride)
+  for (let row = oldCount - 1; row >= 0; row--) {
+    for (let column = newCount - 1; column >= 0; column--) {
+      lengths[row * stride + column] = oldTokens[row] === newTokens[column]
+        ? lengths[(row + 1) * stride + column + 1]! + 1
+        : Math.max(lengths[(row + 1) * stride + column]!, lengths[row * stride + column + 1]!)
+    }
+  }
+  const removed: InlineSegment[] = []
+  const added: InlineSegment[] = []
+  let row = 0
+  let column = 0
+  while (row < oldCount && column < newCount) {
+    if (oldTokens[row] === newTokens[column]) {
+      pushSegment(removed, oldTokens[row]!, false)
+      pushSegment(added, newTokens[column]!, false)
+      row++
+      column++
+    } else if (lengths[(row + 1) * stride + column]! >= lengths[row * stride + column + 1]!) {
+      pushSegment(removed, oldTokens[row]!, true)
+      row++
+    } else {
+      pushSegment(added, newTokens[column]!, true)
+      column++
+    }
+  }
+  while (row < oldCount) {
+    pushSegment(removed, oldTokens[row]!, true)
+    row++
+  }
+  while (column < newCount) {
+    pushSegment(added, newTokens[column]!, true)
+    column++
+  }
+  return { removed, added }
+}
+
+type SplitSide = { line: DiffLine; index: number; side: "old" | "new"; number?: number }
+type SplitRow =
+  | { kind: "omitted"; key: string; index: number; line: DiffLine }
+  | { kind: "context"; key: string; index: number; left: SplitSide; right: SplitSide }
+  | { kind: "change"; key: string; left?: SplitSide; right?: SplitSide }
+
+function isChangedLine(line: DiffLine, sign: "-" | "+"): boolean {
+  return line.omitted === undefined && line.sign === sign
+}
+
+/**
+ * Old line numbers of context lines, derived from the surrounding change blocks'
+ * old/new line numbers, so Split shows old numbers on the left and new ones on the right.
+ */
+function computeOldNumbers(source: readonly DiffLine[]): Array<number | undefined> {
+  const result = new Array<number | undefined>(source.length)
+  let segmentStart = 0
+  for (let index = 0; index <= source.length; index++) {
+    const boundary = index === source.length || source[index]!.omitted !== undefined
+    if (!boundary) continue
+    fillSegmentOldNumbers(source, segmentStart, index, result)
+    segmentStart = index + 1
+  }
+  return result
+}
+
+function fillSegmentOldNumbers(source: readonly DiffLine[], start: number, end: number, result: Array<number | undefined>): void {
+  if (end <= start) return
+  const blocks: Array<{ start: number; end: number; deltaBefore?: number; deltaAfter?: number }> = []
+  let index = start
+  while (index < end) {
     const line = source[index]!
-    if (line.sign !== "-" || line.omitted !== undefined) {
+    if (line.sign === " " || line.omitted !== undefined) {
       index++
       continue
     }
+    const blockStart = index
     let removed = 0
-    while (index + removed < source.length) {
-      const candidate = source[index + removed]!
-      if (candidate.sign !== "-" || candidate.omitted !== undefined) break
-      removed++
-    }
-    const addedStart = index + removed
     let added = 0
-    while (addedStart + added < source.length) {
-      const candidate = source[addedStart + added]!
-      if (candidate.sign !== "+" || candidate.omitted !== undefined) break
-      added++
+    let firstOld: number | undefined
+    let firstNew: number | undefined
+    while (index < end) {
+      const current = source[index]!
+      if (current.sign === " " || current.omitted !== undefined) break
+      if (current.sign === "-") {
+        removed++
+        if (firstOld === undefined && current.line !== undefined) firstOld = current.line
+      } else if (current.sign === "+") {
+        added++
+        if (firstNew === undefined && current.line !== undefined) firstNew = current.line
+      }
+      index++
     }
-    if (removed <= INLINE_MAX_LINES && added === removed) {
-      for (let offset = 0; offset < removed; offset++) {
-        const pair = inlineDiff(source[index + offset]!.text, source[addedStart + offset]!.text)
-        if (pair === undefined) continue
-        found.set(index + offset, pair.removed)
-        found.set(addedStart + offset, pair.added)
+    if (removed > 0 && added > 0 && firstOld !== undefined && firstNew !== undefined) {
+      blocks.push({ start: blockStart, end: index, deltaBefore: firstOld - firstNew, deltaAfter: firstOld + removed - (firstNew + added) })
+    } else {
+      blocks.push({ start: blockStart, end: index })
+    }
+  }
+  const first = blocks[0]
+  if (first?.deltaBefore !== undefined) {
+    for (let at = start; at < first.start; at++) {
+      const line = source[at]!
+      if (line.sign === " " && line.line !== undefined) result[at] = line.line + first.deltaBefore
+    }
+  }
+  for (let blockIndex = 0; blockIndex < blocks.length; blockIndex++) {
+    const block = blocks[blockIndex]!
+    const next = blocks[blockIndex + 1]
+    const delta = block.deltaAfter ?? next?.deltaBefore
+    if (delta === undefined) continue
+    const gapEnd = next?.start ?? end
+    for (let at = block.end; at < gapEnd; at++) {
+      const line = source[at]!
+      if (line.sign === " " && line.line !== undefined) result[at] = line.line + delta
+    }
+  }
+}
+
+function buildModel(source: readonly DiffLine[]): { inlines: Map<number, InlineSegment[]>; splitRows: SplitRow[] } {
+  const inlines = new Map<number, InlineSegment[]>()
+  const splitRows: SplitRow[] = []
+  const pushChangeRow = (leftIndex: number | undefined, rightIndex: number | undefined): void => {
+    const row: { kind: "change"; key: string; left?: SplitSide; right?: SplitSide } = {
+      kind: "change",
+      key: `change-${leftIndex ?? "x"}-${rightIndex ?? "x"}`,
+    }
+    if (leftIndex !== undefined) {
+      const leftLine = source[leftIndex]!
+      row.left = {
+        line: leftLine,
+        index: leftIndex,
+        side: "old",
+        ...(leftLine.line === undefined ? {} : { number: leftLine.line }),
       }
     }
-    index += removed + added
+    if (rightIndex !== undefined) {
+      const rightLine = source[rightIndex]!
+      row.right = {
+        line: rightLine,
+        index: rightIndex,
+        side: "new",
+        ...(rightLine.line === undefined ? {} : { number: rightLine.line }),
+      }
+    }
+    splitRows.push(row)
   }
-  return found
-})
+  const oldNumbers = computeOldNumbers(source)
+  let index = 0
+  while (index < source.length) {
+    const line = source[index]!
+    if (line.omitted !== undefined) {
+      splitRows.push({ kind: "omitted", key: `omitted-${index}`, index, line })
+      index++
+      continue
+    }
+    if (line.sign === " ") {
+      const oldNumber = oldNumbers[index] ?? line.line
+      splitRows.push({
+        kind: "context",
+        key: `context-${index}`,
+        index,
+        left: { line, index, side: "old", ...(oldNumber === undefined ? {} : { number: oldNumber }) },
+        right: { line, index, side: "new", ...(line.line === undefined ? {} : { number: line.line }) },
+      })
+      index++
+      continue
+    }
+    if (line.sign === "-") {
+      const removedStart = index
+      let removed = 0
+      while (removedStart + removed < source.length && isChangedLine(source[removedStart + removed]!, "-")) removed++
+      const addedStart = removedStart + removed
+      let added = 0
+      while (addedStart + added < source.length && isChangedLine(source[addedStart + added]!, "+")) added++
+      let pairs: Array<{ old: number; new: number }> = []
+      if (removed > 0 && added > 0 && removed <= INLINE_MAX_LINES && added <= INLINE_MAX_LINES) {
+        pairs = pairLines(
+          source.slice(removedStart, removedStart + removed).map((item) => item.text),
+          source.slice(addedStart, addedStart + added).map((item) => item.text),
+        )
+        for (const pair of pairs) {
+          const diff = inlineDiff(source[removedStart + pair.old]!.text, source[addedStart + pair.new]!.text)
+          if (diff === undefined) continue
+          inlines.set(removedStart + pair.old, diff.removed)
+          inlines.set(addedStart + pair.new, diff.added)
+        }
+      }
+      if (pairs.length > 0) {
+        let oldOffset = 0
+        let newOffset = 0
+        for (const pair of pairs) {
+          while (oldOffset < pair.old) {
+            pushChangeRow(removedStart + oldOffset, undefined)
+            oldOffset++
+          }
+          while (newOffset < pair.new) {
+            pushChangeRow(undefined, addedStart + newOffset)
+            newOffset++
+          }
+          pushChangeRow(removedStart + pair.old, addedStart + pair.new)
+          oldOffset = pair.old + 1
+          newOffset = pair.new + 1
+        }
+        while (oldOffset < removed) {
+          pushChangeRow(removedStart + oldOffset, undefined)
+          oldOffset++
+        }
+        while (newOffset < added) {
+          pushChangeRow(undefined, addedStart + newOffset)
+          newOffset++
+        }
+      } else {
+        const count = Math.max(removed, added)
+        for (let offset = 0; offset < count; offset++) {
+          pushChangeRow(offset < removed ? removedStart + offset : undefined, offset < added ? addedStart + offset : undefined)
+        }
+      }
+      index = addedStart + added
+      continue
+    }
+    const addedStart = index
+    let added = 0
+    while (addedStart + added < source.length && isChangedLine(source[addedStart + added]!, "+")) added++
+    for (let offset = 0; offset < added; offset++) {
+      const rightLine = source[addedStart + offset]!
+      splitRows.push({
+        kind: "change",
+        key: `change-add-${addedStart + offset}`,
+        right: {
+          line: rightLine,
+          index: addedStart + offset,
+          side: "new",
+          ...(rightLine.line === undefined ? {} : { number: rightLine.line }),
+        },
+      })
+    }
+    index = addedStart + added
+  }
+  return { inlines, splitRows }
+}
+
+const model = computed(() => buildModel(props.lines))
+const splitRows = computed(() => model.value.splitRows)
 
 function parts(index: number): readonly InlineSegment[] | undefined {
-  return inlines.value.get(index)
+  return model.value.inlines.get(index)
 }
+
+const MODE_STORAGE_KEY = "lacus.diff.mode"
+const SPLIT_MIN_WIDTH = 560
+
+function readStoredMode(): DiffMode | undefined {
+  try {
+    if (typeof localStorage === "undefined") return undefined
+    const stored = localStorage.getItem(MODE_STORAGE_KEY)
+    return stored === "unified" || stored === "split" ? stored : undefined
+  } catch {
+    return undefined
+  }
+}
+
+const selectedMode = ref<DiffMode>(props.mode ?? (props.viewSwitch === true ? readStoredMode() : undefined) ?? "unified")
+watch(() => props.mode, (mode) => {
+  if (mode !== undefined) selectedMode.value = mode
+})
+watch(() => props.viewSwitch, (enabled) => {
+  if (enabled && props.mode === undefined) selectedMode.value = readStoredMode() ?? selectedMode.value
+})
+
+function setMode(mode: DiffMode): void {
+  selectedMode.value = mode
+  try {
+    if (typeof localStorage !== "undefined") localStorage.setItem(MODE_STORAGE_KEY, mode)
+  } catch {
+    // The choice stays for this page load.
+  }
+}
+
+const root = ref<HTMLElement>()
+const width = ref<number>()
+let observer: ResizeObserver | undefined
+let measuringWindow = false
+
+function measureWidth(): void {
+  const element = root.value
+  if (element !== undefined) width.value = element.clientWidth
+}
+
+onMounted(() => {
+  measureWidth()
+  if (typeof ResizeObserver !== "undefined" && root.value !== undefined) {
+    observer = new ResizeObserver(measureWidth)
+    observer.observe(root.value)
+  } else if (typeof window !== "undefined") {
+    measuringWindow = true
+    window.addEventListener("resize", measureWidth)
+  }
+})
+onBeforeUnmount(() => {
+  observer?.disconnect()
+  observer = undefined
+  if (measuringWindow && typeof window !== "undefined") window.removeEventListener("resize", measureWidth)
+  measuringWindow = false
+})
+
+const narrow = computed(() => width.value !== undefined && width.value < SPLIT_MIN_WIDTH)
+const hasChanges = computed(() => props.lines.some((line) => line.omitted === undefined && (line.sign === "-" || line.sign === "+")))
+const layout = computed<DiffMode>(() => (
+  selectedMode.value === "split" && !narrow.value && (props.viewSwitch !== true || hasChanges.value) ? "split" : "unified"
+))
 </script>
 
 <template>
-  <div class="diff-lines" :data-numbered="numbered ? '' : undefined">
-    <template v-for="(line, index) in lines" :key="index">
-      <div
-        class="diff-line"
-        :data-sign="line.sign"
-        :data-omitted="line.omitted !== undefined ? '' : undefined"
-        :data-marked="marked?.has(index) ? '' : undefined"
-        :role="pickable && line.omitted === undefined ? 'button' : undefined"
-        :tabindex="pickable && line.omitted === undefined ? 0 : undefined"
-        @click="pickable && line.omitted === undefined && emit('pick', index)"
-        @keydown.enter.prevent="pickable && line.omitted === undefined && emit('pick', index)"
-      >
-        <template v-if="line.omitted !== undefined">
-          <span class="diff-omitted">{{ t("diff.omitted", { count: line.omitted }, line.omitted) }}</span>
-        </template>
-        <template v-else>
-          <span
-            v-if="numbered"
-            class="diff-number"
-            :data-jumpable="canJump(line) ? '' : undefined"
-            :role="canJump(line) ? 'button' : undefined"
-            :tabindex="canJump(line) ? 0 : undefined"
-            :title="jumpLabel(line)"
-            :aria-label="jumpLabel(line)"
-            :aria-hidden="canJump(line) ? undefined : true"
-            @click="clickNumber($event, line)"
-            @keydown.enter.stop.prevent="jump(line)"
-            @keydown.space.stop.prevent="jump(line)"
-          >{{ line.line ?? "" }}</span>
-          <span class="diff-sign" aria-hidden="true">{{ line.sign }}</span>
-          <span class="diff-text">
-            <template v-if="parts(index)">
-              <template v-for="(part, partIndex) in parts(index) ?? []" :key="partIndex">
-                <mark v-if="part.changed" class="diff-inline">{{ part.text }}</mark>
-                <template v-else>{{ part.text }}</template>
+  <div ref="root" class="diff-shell" :data-layout="layout">
+    <div v-if="viewSwitch && hasChanges && !narrow" class="diff-toolbar">
+      <div class="ui-segmented diff-view-switch" role="tablist" :aria-label="t('diff.view')">
+        <button type="button" role="tab" :aria-selected="selectedMode === 'unified'" @click="setMode('unified')">{{ t("diff.unified") }}</button>
+        <button type="button" role="tab" :aria-selected="selectedMode === 'split'" @click="setMode('split')">{{ t("diff.split") }}</button>
+      </div>
+    </div>
+    <div v-if="layout === 'unified'" class="diff-lines" :data-numbered="numbered ? '' : undefined">
+      <template v-for="(line, index) in lines" :key="index">
+        <div
+          class="diff-line"
+          :data-sign="line.sign"
+          :data-omitted="line.omitted !== undefined ? '' : undefined"
+          :data-marked="marked?.has(index) ? '' : undefined"
+          :role="pickable && line.omitted === undefined ? 'button' : undefined"
+          :tabindex="pickable && line.omitted === undefined ? 0 : undefined"
+          @click="pickable && line.omitted === undefined && emit('pick', index)"
+          @keydown.enter.prevent="pickable && line.omitted === undefined && emit('pick', index)"
+        >
+          <template v-if="line.omitted !== undefined">
+            <span class="diff-omitted">{{ t("diff.omitted", { count: line.omitted }, line.omitted) }}</span>
+          </template>
+          <template v-else>
+            <span
+              v-if="numbered"
+              class="diff-number"
+              :data-jumpable="canJump(line) ? '' : undefined"
+              :role="canJump(line) ? 'button' : undefined"
+              :tabindex="canJump(line) ? 0 : undefined"
+              :title="jumpLabel(line)"
+              :aria-label="jumpLabel(line)"
+              :aria-hidden="canJump(line) ? undefined : true"
+              @click="clickNumber($event, line)"
+              @keydown.enter.stop.prevent="jump(line)"
+              @keydown.space.stop.prevent="jump(line)"
+            >{{ line.line ?? "" }}</span>
+            <span class="diff-sign" aria-hidden="true">{{ line.sign }}</span>
+            <span class="diff-text">
+              <template v-if="parts(index)">
+                <template v-for="(part, partIndex) in parts(index) ?? []" :key="partIndex">
+                  <mark v-if="part.changed" class="diff-inline">{{ part.text }}</mark>
+                  <template v-else>{{ part.text }}</template>
+                </template>
               </template>
+              <template v-else>{{ line.text }}</template>
+            </span>
+          </template>
+        </div>
+        <slot name="after" :index="index" />
+      </template>
+    </div>
+    <div v-else class="diff-lines diff-split" :data-numbered="numbered ? '' : undefined">
+      <div v-for="row in splitRows" :key="row.key" class="diff-split-row" :data-kind="row.kind">
+        <div v-if="row.kind === 'omitted'" class="diff-line diff-split-omitted" data-omitted>
+          <span class="diff-omitted">{{ t("diff.omitted", { count: row.line.omitted ?? 0 }, row.line.omitted ?? 0) }}</span>
+        </div>
+        <template v-else>
+          <div class="diff-split-grid">
+            <template v-for="(cell, sideIndex) in [row.left, row.right]" :key="`${row.key}-${sideIndex}`">
+              <div
+                v-if="cell"
+                class="diff-line diff-split-cell"
+                :data-side="cell.side"
+                :data-sign="cell.line.sign"
+                :data-marked="marked?.has(cell.index) ? '' : undefined"
+                :role="pickable && cell.line.omitted === undefined ? 'button' : undefined"
+                :tabindex="pickable && cell.line.omitted === undefined ? 0 : undefined"
+                @click="pickable && cell.line.omitted === undefined && emit('pick', cell.index)"
+                @keydown.enter.prevent="pickable && cell.line.omitted === undefined && emit('pick', cell.index)"
+              >
+                <span
+                  v-if="numbered"
+                  class="diff-number"
+                  :data-jumpable="canJump(cell.line) ? '' : undefined"
+                  :role="canJump(cell.line) ? 'button' : undefined"
+                  :tabindex="canJump(cell.line) ? 0 : undefined"
+                  :title="jumpLabel(cell.line)"
+                  :aria-label="jumpLabel(cell.line)"
+                  :aria-hidden="canJump(cell.line) ? undefined : true"
+                  @click="clickNumber($event, cell.line)"
+                  @keydown.enter.stop.prevent="jump(cell.line)"
+                  @keydown.space.stop.prevent="jump(cell.line)"
+                >{{ cell.number ?? "" }}</span>
+                <span class="diff-sign" aria-hidden="true">{{ cell.line.sign }}</span>
+                <span class="diff-text">
+                  <template v-if="parts(cell.index)">
+                    <template v-for="(part, partIndex) in parts(cell.index) ?? []" :key="partIndex">
+                      <mark v-if="part.changed" class="diff-inline">{{ part.text }}</mark>
+                      <template v-else>{{ part.text }}</template>
+                    </template>
+                  </template>
+                  <template v-else>{{ cell.line.text }}</template>
+                </span>
+              </div>
+              <div v-else class="diff-line diff-split-cell diff-placeholder" aria-hidden="true"></div>
             </template>
-            <template v-else>{{ line.text }}</template>
-          </span>
+          </div>
+          <div v-if="$slots.after" class="diff-split-after">
+            <template v-if="row.kind === 'context'">
+              <slot name="after" :index="row.index" />
+            </template>
+            <template v-else>
+              <slot v-if="row.left" name="after" :index="row.left.index" />
+              <slot v-if="row.right" name="after" :index="row.right.index" />
+            </template>
+          </div>
         </template>
       </div>
-      <slot name="after" :index="index" />
-    </template>
+    </div>
   </div>
 </template>
 
 <style scoped>
+.diff-shell { min-width: 0; container-type: inline-size; }
+.diff-toolbar { display: flex; justify-content: flex-end; padding: var(--space-1) var(--space-2) 0; }
+.diff-toolbar .ui-segmented { height: var(--control-sm); padding: 2px; border-radius: var(--control-sm-radius); }
+.diff-toolbar .ui-segmented > button { height: 22px; padding: 0 var(--space-2); border-radius: var(--control-xs-radius); font-size: var(--text-xs); }
+.diff-toolbar .ui-segmented > button[aria-selected="true"] { color: var(--primary-ink); }
 .diff-lines { padding: var(--space-2) 0; font: var(--text-sm)/var(--leading-mono) var(--font-mono); }
 .diff-line { display: grid; grid-template-columns: 1.8ch minmax(0, 1fr); padding: 0 var(--space-3); white-space: pre-wrap; overflow-wrap: anywhere; }
 .diff-lines[data-numbered] .diff-line { grid-template-columns: minmax(4.2ch, max-content) 1.8ch minmax(0, 1fr); }
@@ -191,4 +660,19 @@ function parts(index: number): readonly InlineSegment[] | undefined {
 .diff-line[data-sign=" "] { color: var(--muted-foreground); }
 .diff-line[data-omitted] { padding-block: 2px; background: color-mix(in oklab, var(--muted) 55%, transparent); color: var(--muted-foreground); font-size: var(--text-xs); }
 .diff-omitted { grid-column: 1 / -1; }
+.diff-split .diff-line { padding: 0 var(--space-2); }
+.diff-lines.diff-split[data-numbered] .diff-line { grid-template-columns: minmax(3.4ch, max-content) 1.4ch minmax(0, 1fr); }
+.diff-split .diff-number { padding-right: var(--space-1); }
+.diff-split-row { min-width: 0; }
+.diff-split-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); min-width: 0; }
+.diff-split-cell { min-width: 0; }
+.diff-split-cell[data-side="old"] { border-right: 1px solid color-mix(in oklab, var(--border) 55%, transparent); }
+.diff-placeholder { background: color-mix(in oklab, var(--muted) 42%, transparent); }
+.diff-split-after { min-width: 0; }
+.diff-split-omitted { display: grid; }
+@container (max-width: 559px) {
+  .diff-split-grid { grid-template-columns: minmax(0, 1fr); }
+  .diff-split-cell[data-side="old"] { border-right: 0; }
+  .diff-placeholder { display: none; }
+}
 </style>

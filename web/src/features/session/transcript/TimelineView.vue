@@ -2,7 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, provide, ref, watch, type ComponentPublicInstance } from "vue"
 import { useI18n } from "vue-i18n"
 import { useVirtualizer } from "@tanstack/vue-virtual"
-import { ArrowDown, Check, ChevronDown, ChevronRight, Copy, FileDiff, GitBranch, GitFork, LoaderCircle, Pin, Play, RotateCcw, Square, Users, Volume2 } from "lucide-vue-next"
+import { ArrowDown, Ban, Check, ChevronDown, ChevronRight, CircleCheck, CircleX, Copy, FileDiff, GitBranch, GitFork, LoaderCircle, Pin, Play, RotateCcw, Square, Volume2 } from "lucide-vue-next"
 import type { TimelineRow, TranscriptRows } from "../../../projection"
 import { MAIN_BRANCH, type ModelRetry, type RetryCause, type SessionChapter, type SessionPrompt } from "../../../rpc/protocol"
 import { copyText } from "../../../clipboard"
@@ -313,6 +313,12 @@ const retryNote = computed(() => {
 
 function shortId(id: string): string {
   return id.slice(0, 8)
+}
+
+function memberStatusTone(status: Extract<TimelineRow, { kind: "member-result" }>["status"]): "success" | "danger" | "warning" {
+  if (status === "completed") return "success"
+  if (status === "failed") return "danger"
+  return "warning"
 }
 
 function onBranch(row: TimelineRow, text: string): void {
@@ -950,9 +956,21 @@ onBeforeUnmount(() => {
               <span v-else-if="entry.row.before" class="timeline-line-cut">{{ t("timeline.beforeMessage", { message: entry.row.before }) }}</span>
             </button>
             <button v-else-if="entry.row.kind === 'member-result'" type="button" class="timeline-member-result" :data-status="entry.row.status" @click="emit('openMember', entry.row.requestId)">
-              <Users :size="14" aria-hidden="true" />
-              <span class="timeline-member-status">{{ t(`members.status.${entry.row.status}`) }}</span>
-              <span class="timeline-member-task" data-find>{{ entry.row.task || t("members.member") }}</span>
+              <span class="timeline-member-head">
+                <span class="timeline-member-state" :data-status="entry.row.status" aria-hidden="true">
+                  <CircleCheck v-if="entry.row.status === 'completed'" :size="14" />
+                  <CircleX v-else-if="entry.row.status === 'failed'" :size="14" />
+                  <Ban v-else :size="14" />
+                </span>
+                <span class="ui-badge timeline-member-status" data-size="sm" :data-tone="memberStatusTone(entry.row.status)">{{ t(`members.status.${entry.row.status}`) }}</span>
+                <span class="timeline-member-task" data-find>{{ entry.row.task || t("members.member") }}</span>
+                <span v-if="entry.row.worktree" class="timeline-member-worktree" role="img" :aria-label="t('members.worktree')" v-tooltip="t('members.worktreeHint')">
+                  <GitBranch :size="12" aria-hidden="true" />
+                </span>
+                <span v-if="entry.row.durationMs !== undefined" class="timeline-member-duration">{{ formatElapsedSeconds(entry.row.durationMs, locale) }}</span>
+                <span class="timeline-member-open" aria-hidden="true">{{ t("members.openDetails") }}<ChevronRight :size="12" /></span>
+              </span>
+              <span v-if="entry.row.summary" class="timeline-member-summary" data-find>{{ shown(entry.row.summary) }}</span>
             </button>
             <p v-else-if="entry.row.kind === 'line-ended'" class="timeline-notice">
               {{ entry.row.issuer === "itself" ? t("timeline.lineEndedItself") : entry.row.issuer === "operation" ? t("timeline.lineEndedByOperation") : t("timeline.lineEndedWith", { id: entry.row.ancestor ?? "" }) }}

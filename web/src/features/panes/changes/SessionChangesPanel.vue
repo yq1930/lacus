@@ -392,7 +392,7 @@ function putIntoComposer(): void {
           <div v-if="!folded[file.path]" class="changes-file-body">
             <template v-for="(edit, index) in file.edits" :key="edit.key">
               <hr v-if="index > 0" class="changes-separator">
-              <DiffLines :lines="edit.lines" numbered pickable jumpable :marked="marked(edit)" @pick="pickEdit(file.path, edit, $event)" @jump="openInFiles(file.path, undefined, $event)">
+              <DiffLines :lines="edit.lines" numbered pickable jumpable view-switch :marked="marked(edit)" @pick="pickEdit(file.path, edit, $event)" @jump="openInFiles(file.path, undefined, $event)">
                 <template #after="{ index: line }">
                   <form v-if="drafting?.key === noteKey(edit, line)" class="review-draft" @submit.prevent="saveNote">
                     <textarea ref="draftField" v-model="draftText" class="ui-field" rows="2" :placeholder="t('review.placeholder')" :aria-label="t('review.placeholder')" @keydown.enter.exact.prevent="saveNote" @keydown.esc.stop.prevent="drafting = undefined" />
@@ -461,6 +461,7 @@ function putIntoComposer(): void {
                       numbered
                       pickable
                       jumpable
+                      view-switch
                       :marked="treeMarked(row.key, row.diff?.lines ?? [])"
                       @pick="pickTree(row, $event)"
                       @jump="openInFiles(row.file.path, tree?.root, $event)"
