@@ -75,6 +75,53 @@ struct Walked {
     building: HashSet<PathBuf>,
 }
 
+/// Clears a root's `building` marker when its walk finishes or unwinds, so a
+/// panic in one walk cannot leave waiters blocked forever.
+struct BuildGuard {
+    state: Arc<(Mutex<Walked>, Condvar)>,
+    root: PathBuf,
+    done: bool,
+}
+
+impl BuildGuard {
+    fn new(state: Arc<(Mutex<Walked>, Condvar)>, root: &Path) -> Self {
+        Self {
+            state,
+            root: root.to_path_buf(),
+            done: false,
+        }
+    }
+
+    fn finish(mut self, entries: Arc<Vec<Entry>>) {
+        let (lock, ready) = &*self.state;
+        let mut walked = lock.lock().unwrap_or_else(|error| error.into_inner());
+        walked.entries.insert(
+            self.root.clone(),
+            Cached {
+                at: Instant::now(),
+                entries,
+            },
+        );
+        self.done = true;
+        walked.building.remove(&self.root);
+        drop(walked);
+        ready.notify_all();
+    }
+}
+
+impl Drop for BuildGuard {
+    fn drop(&mut self) {
+        if self.done {
+            return;
+        }
+        let (lock, ready) = &*self.state;
+        let mut walked = lock.lock().unwrap_or_else(|error| error.into_inner());
+        walked.building.remove(&self.root);
+        drop(walked);
+        ready.notify_all();
+    }
+}
+
 /// The walked indexes of the workspace roots, each reused for [`INDEX_TTL`].
 pub struct MentionIndex {
     state: Arc<(Mutex<Walked>, Condvar)>,
@@ -91,53 +138,40 @@ impl Default for MentionIndex {
 impl MentionIndex {
     fn entries(&self, root: &Path) -> Arc<Vec<Entry>> {
         let (lock, ready) = &*self.state;
-        let mut walked = lock.lock().unwrap();
-        if let Some(cached) = walked.entries.get(root) {
-            let entries = cached.entries.clone();
-            if cached.at.elapsed() < INDEX_TTL {
+        loop {
+            let mut walked = lock.lock().unwrap();
+            if let Some(cached) = walked.entries.get(root) {
+                let entries = cached.entries.clone();
+                if cached.at.elapsed() < INDEX_TTL {
+                    return entries;
+                }
+                if walked.building.insert(root.to_path_buf()) {
+                    let state = self.state.clone();
+                    let root = root.to_path_buf();
+                    std::thread::spawn(move || {
+                        let guard = BuildGuard::new(state, &root);
+                        let entries = Arc::new(walk(&guard.root));
+                        guard.finish(entries);
+                    });
+                }
                 return entries;
             }
             if walked.building.insert(root.to_path_buf()) {
-                let state = self.state.clone();
-                let root = root.to_path_buf();
-                std::thread::spawn(move || {
-                    let entries = Arc::new(walk(&root));
-                    let (lock, ready) = &*state;
-                    let mut walked = lock.lock().unwrap();
-                    walked.entries.insert(
-                        root.clone(),
-                        Cached {
-                            at: Instant::now(),
-                            entries,
-                        },
-                    );
-                    walked.building.remove(&root);
-                    drop(walked);
-                    ready.notify_all();
-                });
+                drop(walked);
+                let guard = BuildGuard::new(self.state.clone(), root);
+                let entries = Arc::new(walk(root));
+                guard.finish(entries.clone());
+                return entries;
             }
-            return entries;
+            while walked.building.contains(root) && !walked.entries.contains_key(root) {
+                walked = ready
+                    .wait(walked)
+                    .unwrap_or_else(|error| error.into_inner());
+            }
+            if let Some(cached) = walked.entries.get(root) {
+                return cached.entries.clone();
+            }
         }
-        if walked.building.insert(root.to_path_buf()) {
-            drop(walked);
-            let entries = Arc::new(walk(root));
-            let mut walked = lock.lock().unwrap();
-            walked.entries.insert(
-                root.to_path_buf(),
-                Cached {
-                    at: Instant::now(),
-                    entries: entries.clone(),
-                },
-            );
-            walked.building.remove(root);
-            drop(walked);
-            ready.notify_all();
-            return entries;
-        }
-        while !walked.entries.contains_key(root) {
-            walked = ready.wait(walked).unwrap();
-        }
-        walked.entries[root].entries.clone()
     }
 
     /// The best `limit` matches of `query` under `root`, best first.

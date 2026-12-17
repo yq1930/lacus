@@ -248,12 +248,11 @@ async function discardChanges(): Promise<void> {
 }
 
 /** The selected lines of the file, and where to offer adding them to the message. */
-const selected = ref<{ line: number; endLine: number; text: string; top: number }>()
+const selected = ref<{ line: number; endLine: number; text: string; top: number; fromGutter?: boolean }>()
 /** Visible scroll metrics used to keep the selection bar inside the viewport. */
 const selectionViewport = ref({ top: 0, left: 0, width: 0, height: 0 })
 const SELECTION_BAR_HEIGHT = 34
 const SELECTION_MARGIN = 12
-let gutterSelecting = false
 const gutterAnchor = ref<number>()
 
 function updateSelectionViewport(): void {
@@ -294,6 +293,7 @@ function rowOf(node: Node | null): number | undefined {
 
 /** Reads the selection: the editor's, or the page's within the shown lines. */
 function readSelection(): void {
+  const previous = selected.value
   let found: { line: number; endLine: number; text: string } | undefined
   if (editing.value) {
     found = editor.value?.selection()
@@ -308,6 +308,9 @@ function readSelection(): void {
         const value = selection.toString()
         if (value.trim() !== "") found = { line, endLine: Math.max(line, range.endOffset === 0 && range.endContainer !== range.startContainer ? endLine - 1 : endLine), text: value }
       }
+    } else if (previous?.fromGutter === true && selection?.isCollapsed === true) {
+      updateSelectionViewport()
+      return
     }
   }
   const top = found === undefined ? undefined : rowBottom(found.endLine)
@@ -351,8 +354,6 @@ function selectLineRange(start: number, end: number): void {
   const first = Math.min(start, end)
   const last = Math.max(start, end)
   const rows = code.value?.children
-  gutterSelecting = true
-  setTimeout(() => { gutterSelecting = false }, 0)
   if (rows !== undefined && typeof document.createRange === "function") {
     const firstRow = rows[first - 1]
     const lastRow = rows[last - 1]
@@ -374,8 +375,37 @@ function selectLineRange(start: number, end: number): void {
     }
   }
   const top = rowBottom(last)
-  if (top !== undefined) selected.value = { line: first, endLine: last, text: lines.value.slice(first - 1, last).join("\n"), top }
+  if (top !== undefined) selected.value = { line: first, endLine: last, text: lines.value.slice(first - 1, last).join("\n"), top, fromGutter: true }
   updateSelectionViewport()
+}
+
+function inGutter(event: MouseEvent, target: Element, row: HTMLElement): boolean {
+  const bounds = scroller.value?.getBoundingClientRect()
+  if (bounds === undefined) return false
+  const width = gutterWidth(row)
+  return width > 0
+    ? event.clientX >= bounds.left - 1 && event.clientX <= bounds.left + width + 1
+    : target.closest(".file-text") === null
+}
+
+function onBodyMousedown(event: MouseEvent): void {
+  if (event.button !== 0 || editing.value || mode.value !== "source" || text.value === undefined) return
+  const target = event.target
+  if (!(target instanceof Element)) return
+  if (target.closest(".file-toolbar, .file-find, .file-add-selection") !== null) return
+  const row = target.closest<HTMLElement>(".file-line")
+  if (row !== null && code.value?.contains(row) === true && inGutter(event, target, row)) {
+    event.preventDefault()
+    return
+  }
+  if (selected.value?.fromGutter === true) selected.value = undefined
+}
+
+function onDocumentPointerDown(event: PointerEvent): void {
+  if (selected.value?.fromGutter !== true) return
+  const target = event.target
+  if (target instanceof Element && target.closest(".file-body") !== null) return
+  selected.value = undefined
 }
 
 function onBodyClick(event: MouseEvent): void {
@@ -385,13 +415,7 @@ function onBodyClick(event: MouseEvent): void {
   if (target.closest(".file-toolbar, .file-find, .file-add-selection") !== null) return
   const row = target.closest<HTMLElement>(".file-line")
   if (row === null || code.value === undefined || !code.value.contains(row)) return
-  const bounds = scroller.value?.getBoundingClientRect()
-  if (bounds === undefined) return
-  const width = gutterWidth(row)
-  const inGutter = width > 0
-    ? event.clientX >= bounds.left - 1 && event.clientX <= bounds.left + width + 1
-    : target.closest(".file-text") === null
-  if (!inGutter) return
+  if (!inGutter(event, target, row)) return
   const line = Number(row.dataset.n)
   if (!Number.isFinite(line) || line < 1) return
   event.preventDefault()
@@ -405,13 +429,23 @@ function onBodyClick(event: MouseEvent): void {
 }
 
 function onSelectionChange(): void {
-  if (gutterSelecting) return
   if (!editing.value) readSelection()
 }
+
+watch(() => files.wrap, () => {
+  void nextTick(() => {
+    if (selected.value !== undefined) {
+      const top = rowBottom(selected.value.endLine)
+      if (top !== undefined) selected.value = { ...selected.value, top }
+    }
+    updateSelectionViewport()
+  })
+})
 
 let viewportObserver: ResizeObserver | undefined
 onMounted(() => {
   document.addEventListener("selectionchange", onSelectionChange)
+  document.addEventListener("pointerdown", onDocumentPointerDown, true)
   window.addEventListener?.("resize", updateSelectionViewport)
   if (typeof ResizeObserver === "function" && scroller.value !== undefined) {
     viewportObserver = new ResizeObserver(() => updateSelectionViewport())
@@ -421,6 +455,7 @@ onMounted(() => {
 })
 onBeforeUnmount(() => {
   document.removeEventListener("selectionchange", onSelectionChange)
+  document.removeEventListener("pointerdown", onDocumentPointerDown, true)
   window.removeEventListener?.("resize", updateSelectionViewport)
   viewportObserver?.disconnect()
 })
@@ -500,7 +535,7 @@ defineExpose({ openFind })
     <p v-if="view?.kind === 'text' && view.truncated" class="ui-banner file-banner" data-tone="warning">{{ t("files.truncated") }}</p>
     <p v-if="view?.kind === 'text' && view.lossy" class="ui-banner file-banner" data-tone="warning">{{ t("files.lossy") }}</p>
     <p v-if="converted" class="ui-banner file-banner" data-tone="info">{{ t(converted === "xlsx" ? "files.convertedXlsx" : converted === "pptx" ? "files.convertedPptx" : "files.convertedDocx") }}</p>
-    <div ref="scroller" class="file-body" @scroll.passive="onBodyScroll" @mouseup="!editing && readSelection()" @click="onBodyClick">
+    <div ref="scroller" class="file-body" @scroll.passive="onBodyScroll" @mousedown="onBodyMousedown" @mouseup="!editing && readSelection()" @click="onBodyClick">
       <div v-if="view?.kind === 'image'" class="file-image" @contextmenu="imageMenu?.open($event, fileName)"><img :src="`data:${view.mime};base64,${view.data}`" :alt="label" /></div>
       <p v-else-if="view?.kind === 'binary'" class="file-empty">{{ t("files.binary") }}</p>
       <FileEditor v-else-if="editing" ref="editor" :text="editorText" :lang="fileLanguage(file.path)" :wrap="files.wrap" @update:text="files.setDraft(sessionId, file.path, $event)" @save="save()" @select="readSelection" @cancel="!dirty && files.finish(sessionId, file.path)" />

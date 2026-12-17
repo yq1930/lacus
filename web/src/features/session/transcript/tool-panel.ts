@@ -1,9 +1,13 @@
+import type { InjectionKey, Ref } from "vue"
 import type { Translate } from "../composer/usage-format"
 import { localizeBackendText } from "../backend-text"
 import { diffLines, resolveToolDisplay, type DiffLine } from "./tool-display"
 import { readPaths, type WorkItem } from "./work"
 
 export type ToolItem = Extract<WorkItem, { kind: "tool" }>
+
+/** One line of a truncated `lines` section; an omitted marker keeps its place without a line number. */
+export type PanelLine = { number?: number; text: string; omitted?: boolean }
 
 /** A section of an opened tool call's code panel, under a label bar with its own copy action. */
 export type PanelSection = {
@@ -16,6 +20,13 @@ export type PanelSection = {
   rawCopy?: string
   omittedChars?: number
   omittedLines?: number
+  /** Numbered head and tail rows of a clipped `lines` section. */
+  displayLines?: PanelLine[]
+}
+/** Expanded sections, keyed by `sectionStateKey(itemId, sectionId)`, shared by view and find. */
+export const EXPANDED_SECTIONS: InjectionKey<Ref<Record<string, boolean>>> = Symbol("timeline-expanded-sections")
+export function sectionStateKey(itemId: string, sectionId: string): string {
+  return `${itemId}:${sectionId}`
 }
 /** An `ask_user` question beside what the user chose. */
 export type QaPair = { question: string; answer: string }
@@ -27,9 +38,38 @@ export const MAX_PANEL_CHARS = 20_000
 const HEAD_PANEL_CHARS = 4_000
 const TAIL_PANEL_CHARS = MAX_PANEL_CHARS - HEAD_PANEL_CHARS
 
-type ClippedText = Pick<PanelSection, "copy" | "rawCopy" | "omittedChars" | "omittedLines">
+type ClippedText = Pick<PanelSection, "copy" | "rawCopy" | "omittedChars" | "omittedLines" | "displayLines">
 
-function clipDetails(text: string, t?: Translate): ClippedText {
+function lineDisplay(text: string, marker: string): PanelLine[] {
+  const lines: PanelLine[] = []
+  const headBoundary = text.charAt(HEAD_PANEL_CHARS) === "\n"
+    ? HEAD_PANEL_CHARS + 1
+    : text.lastIndexOf("\n", HEAD_PANEL_CHARS - 1) + 1
+  if (headBoundary > 0) {
+    for (const [index, line] of text.slice(0, headBoundary - 1).split("\n").entries()) {
+      lines.push({ number: index + 1, text: line })
+    }
+  }
+  lines.push({ text: marker, omitted: true })
+  const tailLimit = text.length - TAIL_PANEL_CHARS
+  let tailStart = tailLimit
+  if (tailStart > 0 && text.charAt(tailStart - 1) !== "\n") {
+    const newline = text.indexOf("\n", tailStart)
+    tailStart = newline === -1 ? text.length : newline + 1
+  }
+  if (tailStart < text.length) {
+    let lineNumber = 1
+    for (let index = 0; index < tailStart; index++) {
+      if (text.charAt(index) === "\n") lineNumber++
+    }
+    for (const [index, line] of text.slice(tailStart).split("\n").entries()) {
+      lines.push({ number: lineNumber + index, text: line })
+    }
+  }
+  return lines
+}
+
+function clipDetails(text: string, t?: Translate, lines = false): ClippedText {
   if (text.length <= MAX_PANEL_CHARS) return { copy: text }
   const head = text.slice(0, HEAD_PANEL_CHARS)
   const tail = text.slice(text.length - TAIL_PANEL_CHARS)
@@ -42,6 +82,7 @@ function clipDetails(text: string, t?: Translate): ClippedText {
     rawCopy: text,
     omittedChars,
     omittedLines,
+    ...(lines ? { displayLines: lineDisplay(text, marker) } : {}),
   }
 }
 
@@ -94,7 +135,7 @@ export function toolPanel(item: ToolItem, t: Translate): ToolPanel {
   // An edit's diff, or a write's when it replaced a file and reported one.
   const diff = name === "edit" || (name === "write" && item.result?.diff !== undefined) ? diffLines(item.input, item.result?.diff) : []
   const writtenRaw = name === "write" && diff.length === 0 ? inputString(item, "content") ?? "" : ""
-  const writtenClip = clipDetails(writtenRaw, t)
+  const writtenClip = clipDetails(writtenRaw, t, true)
   const written = writtenClip.copy
   const qa = display.renderer !== "question" || !Array.isArray(item.input.questions) ? [] : item.input.questions.flatMap((entry, index) => {
     const question = typeof entry === "object" && entry !== null ? (entry as Record<string, unknown>).question : undefined
@@ -140,8 +181,10 @@ export function toolPanel(item: ToolItem, t: Translate): ToolPanel {
 }
 
 /** The words a panel section shows, as the transcript's find reads them: a diff's lines without their signs. */
-export function sectionText(section: PanelSection, panel: ToolPanel): string {
+export function sectionText(section: PanelSection, panel: ToolPanel, expanded = false): string {
   if (section.body === "diff") return panel.diff.map((line) => line.text).join("\n")
   if (section.body === "qa") return panel.qa.map((pair) => pair.answer === "" ? pair.question : `${pair.question}\n${pair.answer}`).join("\n")
+  if (expanded && section.rawCopy !== undefined) return section.rawCopy
+  if (section.body === "lines" && section.displayLines !== undefined) return section.displayLines.map((line) => line.text).join("\n")
   return section.copy
 }

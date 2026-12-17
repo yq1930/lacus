@@ -8,7 +8,7 @@ import DiffLines from "../../../components/DiffLines.vue"
 import { useSecretMask } from "../../../secret-mask"
 import { toolImage } from "../../../tool-images"
 import { resolveToolDisplay, type DiffLine } from "./tool-display"
-import { inputString as toolInput, MAX_PANEL_CHARS, toolPanel, type PanelSection } from "./tool-panel"
+import { EXPANDED_SECTIONS, inputString as toolInput, MAX_PANEL_CHARS, sectionStateKey, toolPanel, type PanelSection } from "./tool-panel"
 import { editStats, readPaths, type ToolCategory, type WorkItem } from "./work"
 import { COMMAND_PLACE, moveCommand, outputTail, useLiveOutput, type CommandSource } from "./live-output"
 import { formatElapsedSeconds, formatToolDuration, TIMELINE_NOW } from "./timeline-time"
@@ -147,12 +147,16 @@ const sections = computed<PanelSection[]>(() => {
   }
   return [...own, live]
 })
-const expandedSections = ref<Record<string, boolean>>({})
+const sharedSections = inject(EXPANDED_SECTIONS, undefined)
+const localSections = ref<Record<string, boolean>>({})
 function sectionExpanded(section: PanelSection): boolean {
-  return expandedSections.value[section.id] === true
+  const map = sharedSections ?? localSections
+  return map.value[sectionStateKey(props.item.id, section.id)] === true
 }
 function toggleSection(section: PanelSection): void {
-  expandedSections.value[section.id] = !sectionExpanded(section)
+  const map = sharedSections ?? localSections
+  const key = sectionStateKey(props.item.id, section.id)
+  map.value[key] = map.value[key] !== true
 }
 /** The section's full text once opened, otherwise its compact display summary. */
 function displaySection(section: PanelSection): string {
@@ -206,7 +210,7 @@ const interactive = computed(() => props.live ? running.value || hasDetails.valu
 const fullHeight = ref(false)
 const panelFullHeight = computed(() => fullHeight.value)
 function toggleFullHeight(): void { fullHeight.value = !fullHeight.value }
-watch(() => props.item.id, () => { fullHeight.value = false; expandedSections.value = {} })
+watch(() => props.item.id, () => { fullHeight.value = false; localSections.value = {} })
 
 const copiedId = ref<string>()
 let copiedTimer: ReturnType<typeof setTimeout> | undefined
@@ -310,8 +314,20 @@ async function copy(section: PanelSection): Promise<void> {
             </div>
             <DiffLines v-else-if="section.body === 'diff'" :lines="shownDiff" numbered data-find />
             <div v-else-if="section.body === 'lines'" class="tool-panel-lines" data-find>
-              <template v-for="(line, index) in shown(displaySection(section)).split('\n')" :key="index">
-                <span class="tool-panel-line-number" aria-hidden="true">{{ index + 1 }}</span><span class="tool-panel-line">{{ line }}</span>
+              <template v-if="sectionExpanded(section) && section.rawCopy !== undefined">
+                <template v-for="(line, index) in shown(section.rawCopy).split('\n')" :key="index">
+                  <span class="tool-panel-line-number" aria-hidden="true">{{ index + 1 }}</span><span class="tool-panel-line">{{ line }}</span>
+                </template>
+              </template>
+              <template v-else-if="section.displayLines !== undefined">
+                <template v-for="(line, index) in section.displayLines" :key="index">
+                  <span class="tool-panel-line-number" aria-hidden="true">{{ line.omitted ? '' : line.number ?? index + 1 }}</span><span class="tool-panel-line" :class="{ 'is-omitted': line.omitted }">{{ shown(line.text) }}</span>
+                </template>
+              </template>
+              <template v-else>
+                <template v-for="(line, index) in shown(displaySection(section)).split('\n')" :key="index">
+                  <span class="tool-panel-line-number" aria-hidden="true">{{ index + 1 }}</span><span class="tool-panel-line">{{ line }}</span>
+                </template>
               </template>
             </div>
             <dl v-else-if="section.body === 'qa'" class="tool-panel-qa" data-find>
@@ -364,4 +380,5 @@ async function copy(section: PanelSection): Promise<void> {
 .tool-panel-lines { display: grid; grid-template-columns: max-content minmax(0, 1fr); column-gap: var(--space-3); padding: var(--space-2) var(--space-3); font: var(--text-sm)/var(--leading-mono) var(--font-mono); }
 .tool-panel-line-number { color: var(--muted-foreground); text-align: right; user-select: none; }
 .tool-panel-line { color: color-mix(in oklab, var(--foreground) 80%, transparent); white-space: pre-wrap; overflow-wrap: anywhere; }
+.tool-panel-line.is-omitted { color: var(--muted-foreground); font-style: italic; }
 </style>

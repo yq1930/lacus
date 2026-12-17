@@ -1574,6 +1574,7 @@ const en = {
   "sidebar.focusAll": "All",
   "sidebar.focusRunning": "Running {count}",
   "sidebar.focusWaiting": "Needs attention {count}",
+  "sidebar.focusFailed": "Failed {count}",
   "newThread.local": "Local",
   "newThread.worktreeMode": "Workspace mode",
   "newThread.quickStart": "Quick start",

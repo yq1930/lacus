@@ -1576,6 +1576,7 @@ const zhCN: Messages = {
   "sidebar.focusAll": "全部",
   "sidebar.focusRunning": "运行中 {count}",
   "sidebar.focusWaiting": "待处理 {count}",
+  "sidebar.focusFailed": "失败 {count}",
   "newThread.local": "本地",
   "newThread.worktreeMode": "工作区模式",
   "newThread.quickStart": "快捷开始",

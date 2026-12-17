@@ -5,7 +5,8 @@ export function selectionRef(selection: { path: string; label: string; line: num
   const line = Math.max(1, Math.floor(selection.line))
   const endLine = Math.max(line, Math.floor(selection.endLine))
   const name = selection.label === "" ? selection.path : selection.label
-  return `@${name}:${endLine === line ? `L${line}` : `L${line}-L${endLine}`}`
+  const range = endLine === line ? `L${line}` : `L${line}-L${endLine}`
+  return fileLink(`@${name}:${range}`, `${selection.path}#${range}`)
 }
 
 /**

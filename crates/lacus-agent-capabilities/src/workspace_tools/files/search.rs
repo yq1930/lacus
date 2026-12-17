@@ -1582,12 +1582,14 @@ fn truncate_match_line(text: String, match_start: usize, max: usize) -> String {
     let after_units = total - match_units;
     let (left, left_units) = js_suffix(before, max / 2);
     let mut left_cut = left.len() < before.len();
-    let remaining = max - left_units - usize::from(left_cut);
+    let remaining = max
+        .saturating_sub(left_units)
+        .saturating_sub(usize::from(left_cut));
     let mut output = String::with_capacity(max * 4);
     if after_units <= remaining {
         let extra = remaining - after_units;
         let left = if extra > 0 && left_cut {
-            let (expanded, _) = js_suffix(before, max / 2 + extra);
+            let (expanded, _) = js_suffix(before, left_units + extra);
             left_cut = expanded.len() < before.len();
             expanded
         } else {
@@ -1598,9 +1600,9 @@ fn truncate_match_line(text: String, match_start: usize, max: usize) -> String {
         }
         output.push_str(left);
         output.push_str(after);
-        return output;
+        return clip_js_len(output, max);
     }
-    let right_units = remaining - 1;
+    let right_units = remaining.saturating_sub(1);
     let (right, _) = js_prefix(after, right_units);
     if left_cut {
         output.push('…');
@@ -1608,7 +1610,16 @@ fn truncate_match_line(text: String, match_start: usize, max: usize) -> String {
     output.push_str(left);
     output.push_str(right);
     output.push('…');
-    output
+    clip_js_len(output, max)
+}
+
+/// Keeps the output within `max` UTF-16 code units when a tiny budget cannot fit both ellipses.
+fn clip_js_len(output: String, max: usize) -> String {
+    if js_len(&output) <= max {
+        return output;
+    }
+    let (prefix, _) = js_prefix(&output, max);
+    prefix.to_owned()
 }
 
 fn clip_grep_output(text: &str) -> String {

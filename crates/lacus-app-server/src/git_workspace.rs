@@ -1154,7 +1154,22 @@ impl GitWorkspace {
             };
             return Err(git_failed(Failure::Failed(detail)));
         }
-        let diff = String::from_utf8_lossy(&bounded.stdout).into_owned();
+        let stdout = if bounded.truncated {
+            let mut end = bounded.stdout.len();
+            for _ in 0..3 {
+                match std::str::from_utf8(&bounded.stdout[..end]) {
+                    Ok(_) => break,
+                    Err(error) if error.error_len().is_none() => {
+                        end = error.valid_up_to();
+                    }
+                    Err(_) => break,
+                }
+            }
+            &bounded.stdout[..end]
+        } else {
+            &bounded.stdout[..]
+        };
+        let diff = String::from_utf8_lossy(stdout).into_owned();
         reply(json!({
             "commit": commit,
             "diff": diff,

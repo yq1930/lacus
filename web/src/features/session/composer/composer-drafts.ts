@@ -32,6 +32,7 @@ const applications = new WeakMap<App, Store>()
 const STORAGE_KEY = "lacus.composer-drafts.v1"
 const PERSIST_DEBOUNCE_MS = 300
 const MAX_STORED_DRAFTS = 80
+const MAX_STORED_PASTE_BYTES = 128 * 1024
 
 export function createComposerDraft(): ComposerDraft {
   return reactive({ text: "", mentions: [], images: [], pastes: [], files: [], nextId: 0, reading: 0, sending: false, error: "" })
@@ -73,6 +74,28 @@ function storedDraft(value: unknown): StoredDraft | undefined {
     pastes: record.pastes.map((paste) => ({ id: paste.id, text: paste.text })),
     updatedAt: record.updatedAt,
   }
+}
+
+function utf8ByteLength(text: string): number {
+  return new TextEncoder().encode(text).length
+}
+
+function isQuotaExceeded(cause: unknown): boolean {
+  if (typeof cause !== "object" || cause === null) return false
+  const error = cause as { name?: unknown; code?: unknown }
+  return error.name === "QuotaExceededError" || error.name === "NS_ERROR_DOM_QUOTA_REACHED" || error.code === 22 || error.code === 1014
+}
+
+function storablePastes(pastes: ReadonlyArray<{ id: number; text: string }>): Array<{ id: number; text: string }> {
+  const stored: Array<{ id: number; text: string }> = []
+  let bytes = 0
+  for (const paste of pastes) {
+    const size = utf8ByteLength(paste.text)
+    if (bytes + size > MAX_STORED_PASTE_BYTES) continue
+    stored.push({ id: paste.id, text: paste.text })
+    bytes += size
+  }
+  return stored
 }
 
 function pruneStored(record: Record<string, StoredDraft>, present?: Record<string, boolean>): void {
@@ -119,16 +142,25 @@ function writeStored(store: Store): void {
       return
     }
     storage.setItem(STORAGE_KEY, JSON.stringify(store.persisted))
-  } catch {
+    return
+  } catch (cause) {
+    if (!isQuotaExceeded(cause)) return
+  }
+  const entries = Object.entries(store.persisted)
+    .map(([key, draft]) => ({ key, bytes: utf8ByteLength(JSON.stringify({ [key]: draft })) }))
+    .sort((left, right) => right.bytes - left.bytes)
+  for (const entry of entries) {
+    delete store.persisted[entry.key]
+    delete store.present[entry.key]
     try {
-      const entries = Object.entries(store.persisted).sort((left, right) => right[1].updatedAt - left[1].updatedAt)
-      for (const [key] of entries.slice(Math.floor(MAX_STORED_DRAFTS / 2))) {
-        delete store.persisted[key]
-        delete store.present[key]
+      if (Object.keys(store.persisted).length === 0 && typeof storage.removeItem === "function") {
+        storage.removeItem(STORAGE_KEY)
+        return
       }
       storage.setItem(STORAGE_KEY, JSON.stringify(store.persisted))
-    } catch {
-      // Storage may be full or blocked; the in-memory drafts stay usable.
+      return
+    } catch (cause) {
+      if (!isQuotaExceeded(cause)) return
     }
   }
 }
@@ -141,6 +173,7 @@ function scheduleWrite(store: Store): void {
 function persistDraft(store: Store, key: string, draft: ComposerDraft): void {
   const empty = draft.text.trim() === "" && draft.mentions.length === 0 && draft.pastes.length === 0
   if (empty) {
+    if (!(key in store.persisted) && !store.present[key]) return
     delete store.persisted[key]
     delete store.present[key]
     // Clearing a draft removes its stored item at once, so a reload cannot bring it back.
@@ -150,7 +183,7 @@ function persistDraft(store: Store, key: string, draft: ComposerDraft): void {
   store.persisted[key] = {
     text: draft.text,
     mentions: draft.mentions.map((mention) => ({ label: mention.label, path: mention.path })),
-    pastes: draft.pastes.map((paste) => ({ id: paste.id, text: paste.text })),
+    pastes: storablePastes(draft.pastes),
     updatedAt: Date.now(),
   }
   pruneStored(store.persisted, store.present)

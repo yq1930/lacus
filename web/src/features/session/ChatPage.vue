@@ -370,7 +370,8 @@ watch(() => ui.composerInsert, (request) => {
   const { text, mentions } = unlinkMentions(request.text)
   draft.mentions = [...draft.mentions, ...mentions.filter((mention) => !draft.mentions.some((known) => known.label === mention.label && known.path === mention.path))]
   if (composer.value !== undefined) {
-    void composer.value.insert(text)
+    if (mentions.length === 1 && text.trim() === mentions[0]!.label) void composer.value.insertMentions(mentions)
+    else void composer.value.insert(text)
     return
   }
   draft.text = draft.text === "" ? text : `${draft.text}\n\n${text}`

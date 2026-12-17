@@ -29,6 +29,7 @@ import { useComposerDrafts } from "../composer/composer-drafts"
 import { readAloudSupported, speak, speakableText, stopSpeaking } from "./read-aloud"
 import { formatElapsedSeconds, formatTimelineTimestamp, formatTurnTime, TIMELINE_NOW } from "./timeline-time"
 import { COMMAND_PLACE } from "./live-output"
+import { EXPANDED_SECTIONS, sectionStateKey } from "./tool-panel"
 import { usageSummary } from "../composer/usage-format"
 import { purposeText } from "../../panes/lines/line-state"
 import { loopEndedWords } from "../loop-words"
@@ -142,6 +143,8 @@ let returning: { row: string; offset: number } | undefined
 const expandedGroups = ref<Record<string, boolean>>({ ...place?.groups })
 /** Items the reader opened or closed; the others follow the view. */
 const expandedItems = ref<Record<string, boolean>>({ ...place?.items })
+const expandedSections = ref<Record<string, boolean>>({})
+provide(EXPANDED_SECTIONS, expandedSections)
 const panes = usePanesStore()
 const view = computed(() => props.sessionId === undefined ? "normal" : panes.transcriptOf(props.sessionId))
 provide(TRANSCRIPT_VIEW, view)
@@ -263,7 +266,10 @@ const replyKey = computed(() => {
 function rowAt(index: number) {
   return index < settled.value.length ? settled.value[index]! : active.value[index - settled.value.length]!
 }
-watch(view, () => { expandedItems.value = {} })
+watch(view, () => {
+  expandedItems.value = {}
+  expandedSections.value = {}
+})
 
 function itemExpanded(item: WorkItem): boolean {
   return expandedItems.value[item.id] ?? (view.value === "verbose" || (view.value === "thinking" && item.kind === "thinking"))
@@ -371,7 +377,10 @@ function firstShown(): number {
 const find = useTimelineFind({
   settled,
   active,
-  context: () => ({ shown, t, failureHeading }),
+  context: () => ({
+    shown, t, failureHeading,
+    sectionExpanded: (itemId, sectionId) => expandedSections.value[sectionStateKey(itemId, sectionId)] === true,
+  }),
   viewport,
   list,
   scrollToRow: (index) => virtualizer.value.scrollToIndex(index, { align: "center" }),

@@ -29,7 +29,7 @@ let resetting = false
 /** Whether the dialog searches file names or file contents. */
 const searchMode = computed<"name" | "content">(() => props.grep !== undefined && mode.value === "content" ? "content" : "name")
 /** The text to search the contents for, when the contents tab is active. */
-const contents = computed(() => searchMode.value === "content" ? query.value.replace(/^\?/, "").trim() : undefined)
+const contents = computed(() => searchMode.value === "content" ? query.value.trim() : undefined)
 /** The content matches by file, in the order found, each line split around its match. */
 const groups = computed(() => {
   const byFile = new Map<string, Array<TextMatch & { parts: ReturnType<typeof parts>; index: number }>>()
@@ -114,18 +114,23 @@ watch(query, () => {
 function scheduleLoad(delay = contents.value === undefined ? 150 : 300): void {
   ++sequence
   clearTimeout(timer)
+  if (contents.value === "") {
+    loading.value = false
+    error.value = ""
+    resetResults()
+    return
+  }
   loading.value = true
   resetResults()
   timer = setTimeout(() => void load(), delay)
 }
 function setMode(next: "name" | "content"): void {
-  if (props.grep === undefined || mode.value === next) return
-  mode.value = next
-  if (next === "content" && query.value.startsWith("?")) {
-    query.value = query.value.slice(1)
-    return
+  if (props.grep === undefined) return
+  if (mode.value !== next) {
+    mode.value = next
+    scheduleLoad(0)
   }
-  scheduleLoad(0)
+  void nextTick(() => field.value?.focus())
 }
 async function open(): Promise<void> {
   resetting = true

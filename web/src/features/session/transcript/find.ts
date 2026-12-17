@@ -26,6 +26,8 @@ export type FindContext = {
   t: Translate
   /** The plain heading a failure shows instead of its text. */
   failureHeading: (text: string) => string | undefined
+  /** Whether a tool panel section is expanded to show its complete text. */
+  sectionExpanded?: (itemId: string, sectionId: string) => boolean
 }
 
 /** More matches than this are not counted: the bar reads "5000+". */
@@ -89,7 +91,11 @@ export function rowParts(entry: DisplayRow, context: FindContext): FindPart[] {
       const panel = toolPanel(item, context.t)
       return [
         ...(item.primary === undefined ? [] : [{ scope: item.id, opens: false, text: shown(item.primary) }]),
-        ...panel.sections.map((section) => ({ scope: item.id, opens: true, text: shown(sectionText(section, panel)) })),
+        ...panel.sections.map((section) => ({
+          scope: item.id,
+          opens: true,
+          text: shown(sectionText(section, panel, context.sectionExpanded?.(item.id, section.id) === true)),
+        })),
       ]
     })
   }
