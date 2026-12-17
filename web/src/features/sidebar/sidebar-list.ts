@@ -35,11 +35,12 @@ export function groupByDate(sessions: readonly SessionSummary[], sortBy: Sidebar
   })
 }
 
-/** Waiting on the operator first, then running, unread and the rest. */
+/** Waiting on the operator first, then running, failed, unread and the rest. */
 export function groupByState(sessions: readonly SessionSummary[], sortBy: SidebarSortBy, stateOf: (session: SessionSummary) => SessionState): SessionGroup[] {
   const states = [
     { key: "waiting", label: "sidebar.state.waiting" },
     { key: "running", label: "sidebar.state.running" },
+    { key: "failed", label: "sidebar.state.failed" },
     { key: "unread", label: "sidebar.state.unread" },
     { key: "idle", label: "sidebar.state.idle" },
   ] as const

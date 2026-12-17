@@ -204,7 +204,7 @@ function noModel(): void {
         variant="panel"
       >
         <template #status>
-          <span class="line-status">⑂ {{ lineStateLabel(t, state) }}</span>
+          <span class="line-status" :data-tone="lineStateTone(state)">⑂ {{ lineStateLabel(t, state) }}</span>
         </template>
       </ComposerPanel>
       <div v-else class="line-readonly">
@@ -226,10 +226,11 @@ function noModel(): void {
 .line-crumb-main code { flex: none; color: var(--muted-foreground); font-family: var(--font-mono); font-size: var(--text-xs); }
 .line-crumb-meta { color: var(--muted-foreground); font-size: var(--text-xs); }
 .line-crumb-meta > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.line-crumb-meta > button { margin-left: auto; flex: none; }
-.line-state[data-tone="primary"], .line-status { color: var(--primary-ink); }
-.line-state[data-tone="warning"] { color: var(--warning); }
-.line-state[data-tone="danger"] { color: var(--danger); }
+.line-crumb-meta > button { flex: none; }
+.line-crumb-meta > button:first-of-type { margin-left: auto; }
+.line-state[data-tone="primary"], .line-status[data-tone="primary"] { color: var(--primary-ink); }
+.line-state[data-tone="warning"], .line-status[data-tone="warning"] { color: var(--warning); }
+.line-state[data-tone="danger"], .line-status[data-tone="danger"] { color: var(--danger); }
 .line-state { flex: none; }
 .line-loading { display: flex; min-height: 0; flex: 1; align-items: center; justify-content: center; gap: var(--space-2); color: var(--muted-foreground); font-size: var(--text-sm); }
 .line-error { flex-direction: column; padding: var(--space-4); text-align: center; }

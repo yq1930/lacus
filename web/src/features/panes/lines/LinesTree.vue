@@ -65,6 +65,7 @@ function parent(line: LineView): string {
         :key="line.id"
         class="lines-row"
         :data-depth="line.depth"
+        :style="{ '--depth': String(line.depth) }"
         :data-active="line.id !== 'main' && panes.activeLine[sessionId] === line.id"
       >
         <template v-if="line.id === 'main'">
@@ -95,12 +96,7 @@ function parent(line: LineView): string {
 <style scoped>
 .lines-tree { min-height: 0; flex: 1; overflow-y: auto; padding: var(--space-2); }
 .lines-list { display: flex; min-width: 0; flex-direction: column; gap: 1px; margin: 0; padding: 0; list-style: none; }
-.lines-row { display: flex; min-width: 0; align-items: center; gap: var(--space-1); padding-left: var(--space-2); border-radius: var(--control-sm-radius); }
-.lines-row[data-depth="1"] { padding-left: calc(var(--space-2) + 16px); }
-.lines-row[data-depth="2"] { padding-left: calc(var(--space-2) + 32px); }
-.lines-row[data-depth="3"] { padding-left: calc(var(--space-2) + 48px); }
-.lines-row[data-depth="4"] { padding-left: calc(var(--space-2) + 64px); }
-.lines-row[data-depth="5"] { padding-left: calc(var(--space-2) + 80px); }
+.lines-row { display: flex; min-width: 0; align-items: center; gap: var(--space-1); padding-left: calc(var(--space-2) + var(--depth, 0) * 16px); border-radius: var(--control-sm-radius); }
 .lines-row[data-active="true"] { background: var(--hover); }
 .lines-state { width: 7px; height: 7px; flex: none; margin-inline: var(--space-1); border-radius: 50%; background: var(--muted-foreground); }
 .lines-state[data-tone="primary"] { background: var(--primary); }

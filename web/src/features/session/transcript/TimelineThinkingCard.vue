@@ -97,13 +97,13 @@ const showTokens = computed(() => !props.item.running && !isOpen.value && analys
 function toggleOpen(): void {
   if (!hasContent.value) return
   if (props.live) liveExpanded.value = !liveExpanded.value
-  else emit("toggle")
+  emit("toggle")
 }
 
 /** The latest lines of a thought under way, as readable prose with its paragraph breaks. */
 const previewText = computed(() => {
   if (!props.item.running || isOpen.value) return ""
-  const plain = thoughtPlain(maskedContent.value).replace(/\n{3,}/g, "\n\n").trim()
+  const plain = thoughtPlain(throttledContent.value).replace(/\n{3,}/g, "\n\n").trim()
   if (plain.length <= PREVIEW_CHARS) return plain
   const tail = plain.slice(-PREVIEW_CHARS)
   const start = tail.search(/\s/)

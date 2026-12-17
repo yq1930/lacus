@@ -99,7 +99,7 @@
 .markstream-vue .code-block-container {
   --markstream-code-fallback-bg: var(--card) !important; --markstream-code-theme-bg: var(--card) !important;
   --markstream-pre-resolved-theme-bg: var(--card) !important;
-  --markstream-code-theme-line-number: color-mix(in oklab, var(--muted-foreground) 60%, transparent) !important;
+  --markstream-code-theme-line-number: var(--muted-foreground) !important;
   --markstream-diff-shell-bg: var(--card) !important; --markstream-diff-editor-bg: var(--card) !important;
   --markstream-diff-added-line-fill: color-mix(in oklab, var(--success) 14%, var(--card)) !important;
   --markstream-diff-added-number-fill: color-mix(in oklab, var(--success) 10%, var(--card)) !important;
@@ -108,7 +108,7 @@
 }
 .markstream-vue diffs-container {
   --diffs-bg: var(--card); --diffs-addition-color: var(--success); --diffs-deletion-color: var(--danger); --diffs-modified-color: var(--info);
-  --diffs-fg-number-override: color-mix(in oklab, var(--muted-foreground) 60%, transparent); /* the tool panel's line numbers */
+  --diffs-fg-number-override: var(--muted-foreground); /* the tool panel's line numbers */
   background-color: var(--card);
 }
 .chat-markdown { min-width: 0; color: var(--foreground); font-size: var(--text-base); line-height: var(--leading-relaxed); --markstream-code-font-family: var(--font-mono); }
@@ -161,11 +161,12 @@
 .timeline-work-group-toggle svg, .timeline-work-item-toggle svg { flex: 0 0 auto; transition: transform var(--duration-press) var(--ease-out), color var(--duration-press) ease; }
 .timeline-work-group-toggle svg.is-expanded, .timeline-work-item-toggle svg.is-expanded { transform: rotate(90deg); }
 /* Each step leads with what it is: a thought, a read, an edit, a command…; a step under way spins instead. */
-.timeline-work-icon { color: color-mix(in oklab, var(--muted-foreground) 80%, transparent); }
+.timeline-work-icon { color: var(--muted-foreground); }
 .timeline-work-item-toggle:is(:hover, [aria-expanded="true"]):not(.is-static) .timeline-work-icon { color: currentcolor; }
 .timeline-work-item-toggle.is-error :is(.timeline-work-icon, .timeline-work-item-summary) { color: var(--danger); }
 /* The chevron follows the words, faint until the row is pointed at or open; a step with nothing to open has none. */
-.timeline-work-chevron { color: color-mix(in oklab, var(--muted-foreground) 50%, transparent); }
+.timeline-work-duration { flex: none; color: var(--muted-foreground); font-family: var(--font-mono); font-size: var(--text-xs); font-variant-numeric: tabular-nums; }
+.timeline-work-chevron { color: var(--muted-foreground); }
 :is(.timeline-work-group-toggle, .timeline-work-item-toggle):is(:hover, [aria-expanded="true"]) .timeline-work-chevron { color: currentcolor; }
 .timeline-work-item-toggle.is-static { cursor: default; }
 .timeline-work-stat { flex: none; font-family: var(--font-mono); font-size: var(--text-xs); font-variant-numeric: tabular-nums; }
@@ -195,7 +196,7 @@
 .thinking-card-header:is(:hover, [aria-expanded="true"]):not(:disabled) { background: var(--hover); color: var(--foreground); }
 .thinking-card-header:disabled { cursor: default; }
 .thinking-card-header:focus-visible { outline: none; box-shadow: var(--focus-ring); }
-.thinking-card-icon { flex: 0 0 auto; color: color-mix(in oklab, var(--muted-foreground) 80%, transparent); }
+.thinking-card-icon { flex: 0 0 auto; color: var(--muted-foreground); }
 .thinking-card.is-running .thinking-card-icon { color: var(--primary); }
 .thinking-card-header:is(:hover, [aria-expanded="true"]):not(:disabled) .thinking-card-icon { color: currentcolor; }
 .thinking-card-title { min-width: 0; flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -203,16 +204,16 @@
 .thinking-card-header.is-running .thinking-card-title { background: linear-gradient(90deg, currentcolor 0%, currentcolor 40%, var(--foreground) 50%, currentcolor 60%, currentcolor 100%); background-size: 200% 100%; background-clip: text; -webkit-background-clip: text; -webkit-text-fill-color: transparent; animation: timeline-work-shimmer 2s linear infinite; }
 .thinking-card-phase { flex: 0 1 auto; min-width: 0; max-width: min(40%, 180px); overflow: hidden; padding: 1px 8px; border: 1px solid color-mix(in oklab, var(--primary) 28%, var(--border)); border-radius: var(--radius-pill); background: color-mix(in oklab, var(--primary) 8%, transparent); color: color-mix(in oklab, var(--primary) 80%, var(--foreground)); font-size: var(--text-xs); line-height: 1.5; text-overflow: ellipsis; white-space: nowrap; }
 .thinking-card-highlights { display: inline-flex; min-width: 0; flex: 0 1 auto; align-items: center; gap: var(--space-1); overflow: hidden; }
-.thinking-card-chip { min-width: 0; max-width: 140px; overflow: hidden; padding: 0 7px; border-radius: var(--radius-pill); background: color-mix(in oklab, var(--muted) 70%, transparent); color: color-mix(in oklab, var(--muted-foreground) 85%, transparent); font-size: var(--text-2xs); line-height: 1.6; text-overflow: ellipsis; white-space: nowrap; }
-.thinking-card-meta { flex: none; color: color-mix(in oklab, var(--muted-foreground) 70%, transparent); font-size: var(--text-sm); font-variant-numeric: tabular-nums; }
-.thinking-card-token-badge { flex: none; padding: 0 6px; border: 1px solid color-mix(in oklab, var(--border) 80%, transparent); border-radius: var(--radius-pill); color: color-mix(in oklab, var(--muted-foreground) 75%, transparent); font-family: var(--font-mono); font-size: var(--text-xs); font-variant-numeric: tabular-nums; line-height: 1.5; }
-.thinking-card-chevron { flex: none; color: color-mix(in oklab, var(--muted-foreground) 50%, transparent); transition: transform var(--duration-press) var(--ease-out), color var(--duration-press) ease; }
+.thinking-card-chip { min-width: 0; max-width: 140px; overflow: hidden; padding: 0 7px; border-radius: var(--radius-pill); background: color-mix(in oklab, var(--muted) 70%, transparent); color: var(--muted-foreground); font-size: var(--text-2xs); line-height: 1.6; text-overflow: ellipsis; white-space: nowrap; }
+.thinking-card-meta { flex: none; color: var(--muted-foreground); font-size: var(--text-sm); font-variant-numeric: tabular-nums; }
+.thinking-card-token-badge { flex: none; padding: 0 6px; border: 1px solid color-mix(in oklab, var(--border) 80%, transparent); border-radius: var(--radius-pill); color: var(--muted-foreground); font-family: var(--font-mono); font-size: var(--text-xs); font-variant-numeric: tabular-nums; line-height: 1.5; }
+.thinking-card-chevron { flex: none; color: var(--muted-foreground); transition: transform var(--duration-press) var(--ease-out), color var(--duration-press) ease; }
 .thinking-card-header:is(:hover, [aria-expanded="true"]):not(:disabled) .thinking-card-chevron { color: currentcolor; }
 .thinking-card-chevron.is-expanded { transform: rotate(90deg); }
 .thinking-card-live-toggle { flex: none; }
 /* The live viewport under the header: newest lines at the bottom, five and a half lines tall,
    its top fading once earlier lines are cut off; scrolling up pauses the follow. */
-.thinking-preview { max-height: calc(5.5 * 1.6em); margin: 0 0 var(--space-1) 22px; padding: var(--space-2) var(--space-3); overflow-y: auto; overscroll-behavior: contain; border: 1px solid color-mix(in oklab, var(--border) 75%, transparent); border-left: 2px solid color-mix(in oklab, var(--primary) 55%, var(--border)); border-radius: var(--radius-lg); background: color-mix(in oklab, var(--muted) 38%, var(--card)); box-shadow: var(--shadow-xs); color: color-mix(in oklab, var(--muted-foreground) 92%, transparent); font-size: var(--text-sm); line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; scrollbar-width: thin; }
+.thinking-preview { max-height: calc(5.5 * 1.6em); margin: 0 0 var(--space-1) 22px; padding: var(--space-2) var(--space-3); overflow-y: auto; overscroll-behavior: contain; border: 1px solid color-mix(in oklab, var(--border) 75%, transparent); border-left: 2px solid color-mix(in oklab, var(--primary) 55%, var(--border)); border-radius: var(--radius-lg); background: color-mix(in oklab, var(--muted) 38%, var(--card)); box-shadow: var(--shadow-xs); color: var(--muted-foreground); font-size: var(--text-sm); line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; scrollbar-width: thin; }
 .thinking-preview.is-clipped { mask-image: linear-gradient(transparent, #000 1.6em); }
 /* The opened reading card: header bar with metadata and actions, outline pills and the Markdown body. */
 .thinking-card-panel { margin: var(--space-1) 0 var(--space-1) 22px; border: 1px solid var(--border); border-left: 2px solid color-mix(in oklab, var(--primary) 45%, var(--border)); border-radius: var(--radius-lg); background: color-mix(in oklab, var(--muted) 45%, var(--card)); }
@@ -239,7 +240,7 @@
   100% { background-color: transparent; box-shadow: 0 0 0 4px transparent; }
 }
 /* A command under way shows the last lines of its output under its row, each on one line as a terminal leaves it. */
-.timeline-command-tail { display: grid; margin: 0; padding: 0 0 var(--space-1) 22px; color: color-mix(in oklab, var(--muted-foreground) 85%, transparent); font: var(--text-xs)/1.6 var(--font-mono); }
+.timeline-command-tail { display: grid; margin: 0; padding: 0 0 var(--space-1) 22px; color: var(--muted-foreground); font: var(--text-xs)/1.6 var(--font-mono); }
 .timeline-command-tail > span { overflow: hidden; text-overflow: ellipsis; white-space: pre; }
 /* Moves the command its call waits on to the background, as ⌃B does. */
 .timeline-command-move { display: inline-flex; align-items: center; gap: var(--space-1); margin: 0 0 var(--space-1) 22px; padding: 0; border: 0; background: none; color: var(--muted-foreground); font: inherit; font-size: var(--text-xs); line-height: 1.6; cursor: pointer; }
@@ -274,7 +275,7 @@ button.compaction-divider-label:hover { color: var(--foreground); }
 /* In-progress row (spec v1): primary 14px spinner, 13px label, mono 11 elapsed seconds. */
 .processing-row { display: flex; align-items: center; gap: var(--space-2); color: var(--muted-foreground); font-size: var(--text-md); }
 .processing-row > svg { flex: none; color: var(--primary); }
-.processing-meta { color: color-mix(in oklab, var(--muted-foreground) 75%, transparent); font-size: var(--text-sm); font-variant-numeric: tabular-nums; }
+.processing-meta { color: var(--muted-foreground); font-size: var(--text-sm); font-variant-numeric: tabular-nums; }
 .processing-retry { color: var(--warning); }
 .processing-row:has(.processing-retry) > svg { color: var(--warning); }
 .processing-elapsed { font-family: var(--font-mono); font-size: var(--text-xs); font-variant-numeric: tabular-nums; }

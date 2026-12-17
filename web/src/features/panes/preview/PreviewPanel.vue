@@ -245,7 +245,7 @@ watch(() => shown.value?.logs, async () => {
 .preview-browser { flex: none; }
 .preview-browser-url { min-width: 0; flex: 1; overflow: hidden; color: var(--muted-foreground); font-family: var(--font-mono); font-size: var(--text-xs); text-overflow: ellipsis; white-space: nowrap; }
 .preview-body { position: relative; display: flex; min-height: 0; flex: 1; flex-direction: column; }
-.preview-frame { width: 100%; min-height: 0; flex: 1; border: 0; background: #fff; }
+.preview-frame { width: 100%; min-height: 0; flex: 1; border: 0; background: var(--background); }
 .preview-cover { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: var(--space-3); padding: var(--space-4); background: var(--background); color: var(--muted-foreground); font-size: var(--text-sm); text-align: center; }
 .preview-cover > p { margin: 0; }
 .preview-cover > svg { width: 18px; height: 18px; }

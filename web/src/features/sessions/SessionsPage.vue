@@ -63,9 +63,9 @@ function folderOf(session: SessionSummary): string {
   return sessions.isScratch(session.cwd) ? "" : git.linkedMain(session.cwd) ?? session.cwd
 }
 
-const filters = computed<Filter[]>(() => ["all", "waiting", "running", "unread", ...(archiveSupported.value ? ["archived" as const] : [])])
+const filters = computed<Filter[]>(() => ["all", "waiting", "running", "failed", "unread", ...(archiveSupported.value ? ["archived" as const] : [])])
 const counts = computed(() => {
-  const counted = { all: sessions.listed.length, waiting: 0, running: 0, unread: 0 }
+  const counted = { all: sessions.listed.length, waiting: 0, running: 0, failed: 0, unread: 0 }
   for (const session of sessions.listed) {
     const state = stateOf(session)
     if (state !== "idle") counted[state] += 1

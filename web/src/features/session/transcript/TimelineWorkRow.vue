@@ -3,7 +3,7 @@ import { computed, inject } from "vue"
 import { ChevronRight } from "lucide-vue-next"
 import { useI18n } from "vue-i18n"
 import type { TranslationKey } from "../../../i18n"
-import { formatElapsedSeconds, TIMELINE_NOW } from "./timeline-time"
+import { formatElapsedSeconds, formatToolDuration, TIMELINE_NOW } from "./timeline-time"
 import { editTotals, readPaths, thinkingTime, type ToolCategory, type WorkItem } from "./work"
 import TimelineWorkItemView from "./TimelineWorkItem.vue"
 
@@ -44,14 +44,15 @@ function opening(text: string): string {
   return text.charAt(0).toLocaleUpperCase(locale.value) + text.slice(1)
 }
 
+const thinking = computed(() => thinkingTime(props.items, now?.value ?? 0))
 const summary = computed(() => {
   let text = ""
   let previous: "thinking" | ToolCategory | undefined
-  const thinking = thinkingTime(props.items, now?.value ?? 0)
-  if (thinking.count > 0) {
-    const duration = formatElapsedSeconds(thinking.running ? Math.floor(thinking.ms / 1000) * 1000 : thinking.ms, locale.value)
-    text = !thinking.timed ? (thinking.running ? t("work.thinking") : t("work.thinkingSteps", { count: thinking.count }, thinking.count))
-      : t(thinking.running ? "work.thinkingFor" : "work.thoughtFor", { duration })
+  const current = thinking.value
+  if (current.count > 0) {
+    const duration = formatElapsedSeconds(current.running ? Math.floor(current.ms / 1000) * 1000 : current.ms, locale.value)
+    text = !current.timed ? (current.running ? t("work.thinking") : t("work.thinkingSteps", { count: current.count }, current.count))
+      : t(current.running ? "work.thinkingFor" : "work.thoughtFor", { duration })
     previous = "thinking"
   }
   const counts = new Map<ToolCategory, number>()
@@ -67,6 +68,23 @@ const summary = computed(() => {
     previous = category
   }
   return text
+})
+/** Folded tool-only groups show the steps' total time, so a command or search reports what it cost. */
+const toolDuration = computed(() => {
+  if (thinking.value.count > 0 && thinking.value.timed) return ""
+  let total = 0
+  let found = false
+  for (const item of props.items) {
+    if (item.kind !== "tool") continue
+    let duration = item.durationMs
+    if (duration === undefined && item.status === "running" && item.startedAt !== undefined && now !== undefined) {
+      duration = Math.max(0, now.value - item.startedAt)
+    }
+    if (duration === undefined) continue
+    found = true
+    total += Math.max(0, duration)
+  }
+  return found && total > 0 ? formatToolDuration(total, locale.value) : ""
 })
 /** The lines the group's edits and writes added and removed. */
 const totals = computed(() => editTotals(props.items))
@@ -87,7 +105,7 @@ const failedItems = computed<WorkItem[]>(() => {
 
 function toggleLive(item: WorkItem): void {
   emit("toggle")
-  if (item.kind === "tool" && !props.itemExpanded(item)) emit("toggleItem", item)
+  if ((item.kind === "tool" || item.kind === "thinking") && !props.itemExpanded(item)) emit("toggleItem", item)
 }
 </script>
 
@@ -96,6 +114,7 @@ function toggleLive(item: WorkItem): void {
     <template v-if="items.length > 1">
       <button type="button" class="timeline-work-group-toggle" :class="{ 'is-running': running }" :aria-expanded="expanded" @click="emit('toggle')">
         <span class="timeline-work-group-summary">{{ summary }}</span>
+        <span v-if="toolDuration" class="timeline-work-duration">{{ toolDuration }}</span>
         <span v-if="runningTools > 1" class="timeline-work-concurrent">{{ t("work.parallelRunning", { count: runningTools }, runningTools) }}</span>
         <template v-if="totals">
           <span class="timeline-work-stat" data-tone="success">+{{ totals.added }}</span>

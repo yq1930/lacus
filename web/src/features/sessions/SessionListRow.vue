@@ -52,6 +52,7 @@ function context(event: MouseEvent): void {
       <span class="sessions-state" aria-hidden="true">
         <LoaderCircle v-if="state === 'running'" class="is-spinning" :size="14" />
         <TriangleAlert v-else-if="state === 'waiting'" class="sessions-warn" :size="14" />
+        <span v-else-if="state === 'failed'" class="status-dot" data-state="failed" :title="t('sidebar.state.failed')" />
         <span v-else-if="state === 'unread'" class="status-dot" data-state="unread" />
       </span>
       <span class="sessions-main">

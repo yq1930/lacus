@@ -102,11 +102,13 @@ summary:is(.ui-button, .ui-icon-button)::-webkit-details-marker { display: none;
 .ui-field[aria-invalid="true"]:focus { box-shadow: var(--focus-ring-danger); }
 .ui-field:disabled { background: var(--muted); box-shadow: none; color: var(--muted-foreground); cursor: not-allowed; }
 .ui-field[data-mono] { font-family: var(--font-mono); font-size: var(--text-sm); }
+/* Search fields use the kit's own clear action, so WebKit's native cancel button stays hidden app-wide. */
+input[type="search"]::-webkit-search-cancel-button { display: none; }
 /* At least 3 rows; consumers auto-grow the height. */
 textarea.ui-field { height: auto; min-height: calc(3em * var(--leading-normal) + 22px); padding: 10px var(--space-3); line-height: var(--leading-normal); resize: none; }
-/* Native select with a drawn chevron: a mid-grey stroke reads on both themes, so
+/* Native select with a drawn chevron: Lake Blue's muted ink stroke reads on both themes, so
    no wrapper element is needed. */
-select.ui-field { appearance: none; padding-right: 34px; background: var(--control-bg) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23888888' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E") no-repeat right 10px center / 16px 16px; cursor: pointer; }
+select.ui-field { appearance: none; padding-right: 34px; background: var(--control-bg) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%2353677b' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E") no-repeat right 10px center / 16px 16px; cursor: pointer; }
 select.ui-field:disabled { background-color: var(--muted); }
 input[type="number"].ui-field { appearance: textfield; }
 input[type="number"].ui-field::-webkit-inner-spin-button, input[type="number"].ui-field::-webkit-outer-spin-button { -webkit-appearance: none; margin: 0; }

@@ -6,7 +6,17 @@ import { readPaths, type WorkItem } from "./work"
 export type ToolItem = Extract<WorkItem, { kind: "tool" }>
 
 /** A section of an opened tool call's code panel, under a label bar with its own copy action. */
-export type PanelSection = { id: string; label: string; copy: string; body: "command" | "search" | "diff" | "lines" | "qa" | "pre"; path?: string }
+export type PanelSection = {
+  id: string
+  label: string
+  copy: string
+  body: "command" | "search" | "diff" | "lines" | "qa" | "pre"
+  path?: string
+  /** The complete untruncated text when `copy` holds a summary. */
+  rawCopy?: string
+  omittedChars?: number
+  omittedLines?: number
+}
 /** An `ask_user` question beside what the user chose. */
 export type QaPair = { question: string; answer: string }
 /** What an opened tool call shows: its sections, and the diff, written file and answers they draw. */
@@ -17,17 +27,34 @@ export const MAX_PANEL_CHARS = 20_000
 const HEAD_PANEL_CHARS = 4_000
 const TAIL_PANEL_CHARS = MAX_PANEL_CHARS - HEAD_PANEL_CHARS
 
-function clip(text: string): string {
-  return text.length <= MAX_PANEL_CHARS ? text : `${text.slice(0, MAX_PANEL_CHARS)}…`
+type ClippedText = Pick<PanelSection, "copy" | "rawCopy" | "omittedChars" | "omittedLines">
+
+function clipDetails(text: string, t?: Translate): ClippedText {
+  if (text.length <= MAX_PANEL_CHARS) return { copy: text }
+  const head = text.slice(0, HEAD_PANEL_CHARS)
+  const tail = text.slice(text.length - TAIL_PANEL_CHARS)
+  const omitted = text.slice(HEAD_PANEL_CHARS, text.length - TAIL_PANEL_CHARS)
+  const omittedChars = omitted.length
+  const omittedLines = omitted.length === 0 ? 0 : omitted.split("\n").length
+  const marker = t === undefined ? `… ${omittedChars} …` : t("work.outputOmitted", { count: omittedChars })
+  return {
+    copy: `${head}\n${marker}\n${tail}`,
+    rawCopy: text,
+    omittedChars,
+    omittedLines,
+  }
 }
 
 /** A batched `read` output split at its `==> path <==` headers, one section per file. */
-function readSections(output: string): PanelSection[] {
+function readSections(output: string, t?: Translate): PanelSection[] {
   const sections: PanelSection[] = []
   let path: string | undefined
   let lines: string[] = []
   const flush = (): void => {
-    if (path !== undefined) sections.push({ id: `read-${sections.length}`, label: path, copy: lines.join("\n").replace(/\n+$/, ""), body: "pre", path })
+    if (path !== undefined) {
+      const text = lines.join("\n").replace(/\n+$/, "")
+      sections.push({ id: `read-${sections.length}`, label: path, ...clipDetails(text, t), body: "pre", path })
+    }
   }
   for (const line of output.split("\n")) {
     const header = /^==> (.+) <==$/.exec(line)
@@ -43,10 +70,7 @@ function readSections(output: string): PanelSection[] {
 
 /** A long command output keeps its beginning and its end, so a failing build's summary stays visible. */
 export function clipHeadTail(text: string, t?: Translate): string {
-  if (text.length <= MAX_PANEL_CHARS) return text
-  const omitted = text.length - HEAD_PANEL_CHARS - TAIL_PANEL_CHARS
-  const marker = t === undefined ? `… ${omitted} …` : t("work.outputOmitted", { count: omitted })
-  return `${text.slice(0, HEAD_PANEL_CHARS)}\n${marker}\n${text.slice(-TAIL_PANEL_CHARS)}`
+  return clipDetails(text, t).copy
 }
 
 /** A string input of the call, when it is set. */
@@ -64,11 +88,14 @@ export function toolPanel(item: ToolItem, t: Translate): ToolPanel {
   const isError = item.status === "error"
   const raw = (item.result?.text ?? "").replace(/\s+$/u, "")
   const outputText = isError ? localizeBackendText(t, raw) : raw
-  const output = display.renderer === "command" ? clipHeadTail(outputText, t) : clip(outputText)
+  const outputClip = clipDetails(outputText, t)
+  const output = outputClip.copy
   const name = item.name.trim().toLowerCase()
   // An edit's diff, or a write's when it replaced a file and reported one.
   const diff = name === "edit" || (name === "write" && item.result?.diff !== undefined) ? diffLines(item.input, item.result?.diff) : []
-  const written = name === "write" && diff.length === 0 ? clip(inputString(item, "content") ?? "") : ""
+  const writtenRaw = name === "write" && diff.length === 0 ? inputString(item, "content") ?? "" : ""
+  const writtenClip = clipDetails(writtenRaw, t)
+  const written = writtenClip.copy
   const qa = display.renderer !== "question" || !Array.isArray(item.input.questions) ? [] : item.input.questions.flatMap((entry, index) => {
     const question = typeof entry === "object" && entry !== null ? (entry as Record<string, unknown>).question : undefined
     if (typeof question !== "string") return []
@@ -76,7 +103,7 @@ export function toolPanel(item: ToolItem, t: Translate): ToolPanel {
     const chosen = answer === undefined ? [] : [...answer.selected, ...(answer.custom === undefined ? [] : [answer.custom])]
     return [{ question, answer: item.result?.declined === true ? t("work.declined") : chosen.join(t("work.answerSeparator")) }]
   })
-  const outputSection: PanelSection[] = output ? [{ id: "output", label: t("detail.output"), copy: output, body: "pre" }] : []
+  const outputSection: PanelSection[] = outputText ? [{ id: "output", label: t("detail.output"), ...outputClip, body: "pre" }] : []
   const sections = ((): PanelSection[] => {
     switch (display.renderer) {
       case "command": {
@@ -94,17 +121,18 @@ export function toolPanel(item: ToolItem, t: Translate): ToolPanel {
       case "file": {
         const path = inputString(item, "path") ?? item.name
         if (diff.length > 0) return [{ id: "file", label: path, copy: diff.map((line) => `${line.sign}${line.text}`).join("\n"), body: "diff" }, ...(isError ? outputSection : [])]
-        if (written !== "") return [{ id: "file", label: path, copy: written, body: "lines" }, ...(isError ? outputSection : [])]
+        if (written !== "") return [{ id: "file", label: path, ...writtenClip, body: "lines" }, ...(isError ? outputSection : [])]
         if (display.labelKey === "tool.read" && readPaths(item.input).length > 1) {
-          const sections = readSections(output)
+          const sections = readSections(outputText, t)
           if (sections.length > 0) return sections
         }
-        if (display.labelKey === "tool.read" && output !== "") return [{ id: "output", label: path, copy: output, body: "pre" }]
+        if (display.labelKey === "tool.read" && output !== "") return [{ id: "output", label: path, ...outputClip, body: "pre" }]
         return isError ? outputSection : []
       }
       default: {
-        const input = Object.keys(item.input).length === 0 ? "" : clip(JSON.stringify(item.input, null, 2))
-        return [...(input ? [{ id: "input", label: t("prompt.input"), copy: input, body: "pre" as const }] : []), ...outputSection]
+        const inputRaw = Object.keys(item.input).length === 0 ? "" : JSON.stringify(item.input, null, 2)
+        const inputClip = clipDetails(inputRaw, t)
+        return [...(inputRaw ? [{ id: "input", label: t("prompt.input"), ...inputClip, body: "pre" as const }] : []), ...outputSection]
       }
     }
   })()

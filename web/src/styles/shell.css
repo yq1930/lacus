@@ -175,9 +175,9 @@
 .drawer-content .open-in { display: none; }
 
 .app-scroll-viewport { scrollbar-width: thin; scrollbar-color: transparent transparent; }
-.app-scroll-viewport:hover, .app-scroll-viewport:focus-within { scrollbar-color: var(--border) transparent; }
+.app-scroll-viewport:hover, .app-scroll-viewport:focus-within { scrollbar-color: color-mix(in oklab, var(--muted-foreground) 45%, transparent) transparent; }
 .app-scroll-viewport::-webkit-scrollbar-thumb { background: transparent; background-clip: content-box; }
-.app-scroll-viewport:hover::-webkit-scrollbar-thumb, .app-scroll-viewport:focus-within::-webkit-scrollbar-thumb { background: var(--border); background-clip: content-box; }
+.app-scroll-viewport:hover::-webkit-scrollbar-thumb, .app-scroll-viewport:focus-within::-webkit-scrollbar-thumb { background: color-mix(in oklab, var(--muted-foreground) 45%, transparent); background-clip: content-box; }
 
 .app-shell[data-mode="compact"] { grid-template-columns: minmax(0, 1fr); grid-template-rows: 52px minmax(0, 1fr); }
 .app-shell[data-mode="compact"] .compact-header { display: flex; grid-column: 1; grid-row: 1; }

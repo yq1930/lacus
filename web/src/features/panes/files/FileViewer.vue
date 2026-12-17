@@ -16,7 +16,7 @@ import { LINK_CONTEXT } from "../../../components/link-context"
 import { fileLink } from "../../../mentions"
 import FileEditor from "./FileEditor.vue"
 import { fileLanguage } from "./file-language"
-import { selectionQuote } from "./selection-quote"
+import { selectionQuote, selectionRef } from "./selection-quote"
 
 /**
  * One open file of the detail panel's file view: its numbered lines, a Markdown
@@ -168,10 +168,12 @@ async function openExternally(reveal: boolean): Promise<void> {
   }
 }
 
-async function copyPath(): Promise<void> {
+async function copyPath(event?: MouseEvent): Promise<void> {
+  const relative = view.value?.relativePath ?? props.file.path
+  const value = event?.altKey === true ? props.file.path : relative
   try {
-    await copyText(props.file.path)
-    toast.push({ tone: "success", title: t("chat.pathCopied"), description: props.file.path })
+    await copyText(value)
+    toast.push({ tone: "success", title: t("chat.pathCopied"), description: value })
   } catch {
     toast.push({ tone: "danger", title: t("chat.copyFailed") })
   }
@@ -247,6 +249,37 @@ async function discardChanges(): Promise<void> {
 
 /** The selected lines of the file, and where to offer adding them to the message. */
 const selected = ref<{ line: number; endLine: number; text: string; top: number }>()
+/** Visible scroll metrics used to keep the selection bar inside the viewport. */
+const selectionViewport = ref({ top: 0, left: 0, width: 0, height: 0 })
+const SELECTION_BAR_HEIGHT = 34
+const SELECTION_MARGIN = 12
+let gutterSelecting = false
+const gutterAnchor = ref<number>()
+
+function updateSelectionViewport(): void {
+  const element = scroller.value
+  if (element === undefined) return
+  selectionViewport.value = {
+    top: element.scrollTop,
+    left: element.scrollLeft,
+    width: element.clientWidth,
+    height: element.clientHeight,
+  }
+}
+
+const selectionStyle = computed(() => {
+  const found = selected.value
+  if (found === undefined) return undefined
+  const viewport = selectionViewport.value
+  const minTop = viewport.top + 4
+  const maxTop = Math.max(minTop, viewport.top + viewport.height - SELECTION_BAR_HEIGHT - 4)
+  const top = Math.min(Math.max(found.top + 4, minTop), maxTop)
+  return { top: `${top}px`, right: `${SELECTION_MARGIN - viewport.left}px` }
+})
+
+function onBodyScroll(): void {
+  updateSelectionViewport()
+}
 
 function rowBottom(line: number): number | undefined {
   const row = scroller.value?.querySelector<HTMLElement>(`.file-line[data-n="${line}"]`)
@@ -279,23 +312,118 @@ function readSelection(): void {
   }
   const top = found === undefined ? undefined : rowBottom(found.endLine)
   selected.value = found === undefined || top === undefined ? undefined : { ...found, top }
+  updateSelectionViewport()
+}
+
+function clearSelectionUI(): void {
+  selected.value = undefined
+  if (editing.value) editor.value?.collapse()
+  else document.getSelection()?.removeAllRanges()
+}
+
+function referenceLines(): void {
+  const found = selected.value
+  if (found === undefined) return
+  ui.requestComposerInsert(props.sessionId, selectionRef({ path: props.file.path, label: label.value, line: found.line, endLine: found.endLine }))
+  clearSelectionUI()
 }
 
 function addToMessage(): void {
   const found = selected.value
   if (found === undefined) return
   ui.requestComposerInsert(props.sessionId, selectionQuote({ path: props.file.path, label: label.value, line: found.line, endLine: found.endLine, text: found.text, lang: fileLanguage(props.file.path) }))
-  selected.value = undefined
-  if (editing.value) editor.value?.collapse()
-  else document.getSelection()?.removeAllRanges()
+  clearSelectionUI()
+}
+
+/** The gutter's width, including its padding, measured from the row's text column. */
+function gutterWidth(row: HTMLElement): number {
+  const text = row.querySelector<HTMLElement>(".file-text")
+  if (text !== null) {
+    const width = text.getBoundingClientRect().left - row.getBoundingClientRect().left
+    if (Number.isFinite(width) && width > 0) return width
+  }
+  if (typeof getComputedStyle !== "function") return 0
+  const style = getComputedStyle(row, "::before")
+  return (Number.parseFloat(style.width) || 0) + (Number.parseFloat(style.paddingLeft) || 0) + (Number.parseFloat(style.paddingRight) || 0)
+}
+
+function selectLineRange(start: number, end: number): void {
+  const first = Math.min(start, end)
+  const last = Math.max(start, end)
+  const rows = code.value?.children
+  gutterSelecting = true
+  setTimeout(() => { gutterSelecting = false }, 0)
+  if (rows !== undefined && typeof document.createRange === "function") {
+    const firstRow = rows[first - 1]
+    const lastRow = rows[last - 1]
+    const selection = document.getSelection()
+    if (selection !== null && firstRow instanceof Element && lastRow instanceof Element) {
+      const firstText = firstRow.querySelector(".file-text") ?? firstRow
+      const lastText = lastRow.querySelector(".file-text") ?? lastRow
+      try {
+        const range = document.createRange()
+        range.setStart(firstText, 0)
+        const lastNode = lastText.lastChild
+        if (lastNode !== null && lastNode.nodeType === 3) range.setEnd(lastNode, (lastNode.textContent ?? "").length)
+        else range.setEnd(lastText, lastText.childNodes.length)
+        selection.removeAllRanges()
+        selection.addRange(range)
+      } catch {
+        // Rows hidden by virtualization can leave the DOM range unset; the action bar still names the lines.
+      }
+    }
+  }
+  const top = rowBottom(last)
+  if (top !== undefined) selected.value = { line: first, endLine: last, text: lines.value.slice(first - 1, last).join("\n"), top }
+  updateSelectionViewport()
+}
+
+function onBodyClick(event: MouseEvent): void {
+  if (editing.value || mode.value !== "source" || text.value === undefined) return
+  const target = event.target
+  if (!(target instanceof Element)) return
+  if (target.closest(".file-toolbar, .file-find, .file-add-selection") !== null) return
+  const row = target.closest<HTMLElement>(".file-line")
+  if (row === null || code.value === undefined || !code.value.contains(row)) return
+  const bounds = scroller.value?.getBoundingClientRect()
+  if (bounds === undefined) return
+  const width = gutterWidth(row)
+  const inGutter = width > 0
+    ? event.clientX >= bounds.left - 1 && event.clientX <= bounds.left + width + 1
+    : target.closest(".file-text") === null
+  if (!inGutter) return
+  const line = Number(row.dataset.n)
+  if (!Number.isFinite(line) || line < 1) return
+  event.preventDefault()
+  const anchor = gutterAnchor.value
+  if (event.shiftKey && anchor !== undefined) {
+    selectLineRange(anchor, line)
+  } else {
+    gutterAnchor.value = line
+    selectLineRange(line, line)
+  }
 }
 
 function onSelectionChange(): void {
+  if (gutterSelecting) return
   if (!editing.value) readSelection()
 }
 
-onMounted(() => document.addEventListener("selectionchange", onSelectionChange))
-onBeforeUnmount(() => document.removeEventListener("selectionchange", onSelectionChange))
+let viewportObserver: ResizeObserver | undefined
+onMounted(() => {
+  document.addEventListener("selectionchange", onSelectionChange)
+  window.addEventListener?.("resize", updateSelectionViewport)
+  if (typeof ResizeObserver === "function" && scroller.value !== undefined) {
+    viewportObserver = new ResizeObserver(() => updateSelectionViewport())
+    viewportObserver.observe(scroller.value)
+  }
+  updateSelectionViewport()
+})
+onBeforeUnmount(() => {
+  document.removeEventListener("selectionchange", onSelectionChange)
+  window.removeEventListener?.("resize", updateSelectionViewport)
+  viewportObserver?.disconnect()
+})
 defineExpose({ openFind })
 </script>
 
@@ -340,7 +468,7 @@ defineExpose({ openFind })
             </button>
           </template>
         </template>
-        <button type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :aria-label="t('files.copyPath')" v-tooltip="t('files.copyPath')" @click="copyPath">
+        <button type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :aria-label="t('files.copyPath')" v-tooltip="t('files.copyPathHint')" @click="copyPath">
           <Copy aria-hidden="true" />
         </button>
         <button type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :aria-label="t('files.addToMessage')" v-tooltip="t('files.addToMessage')" @click="mentionFile">
@@ -372,16 +500,21 @@ defineExpose({ openFind })
     <p v-if="view?.kind === 'text' && view.truncated" class="ui-banner file-banner" data-tone="warning">{{ t("files.truncated") }}</p>
     <p v-if="view?.kind === 'text' && view.lossy" class="ui-banner file-banner" data-tone="warning">{{ t("files.lossy") }}</p>
     <p v-if="converted" class="ui-banner file-banner" data-tone="info">{{ t(converted === "xlsx" ? "files.convertedXlsx" : converted === "pptx" ? "files.convertedPptx" : "files.convertedDocx") }}</p>
-    <div ref="scroller" class="file-body" @mouseup="!editing && readSelection()">
+    <div ref="scroller" class="file-body" @scroll.passive="onBodyScroll" @mouseup="!editing && readSelection()" @click="onBodyClick">
       <div v-if="view?.kind === 'image'" class="file-image" @contextmenu="imageMenu?.open($event, fileName)"><img :src="`data:${view.mime};base64,${view.data}`" :alt="label" /></div>
       <p v-else-if="view?.kind === 'binary'" class="file-empty">{{ t("files.binary") }}</p>
       <FileEditor v-else-if="editing" ref="editor" :text="editorText" :lang="fileLanguage(file.path)" :wrap="files.wrap" @update:text="files.setDraft(sessionId, file.path, $event)" @save="save()" @select="readSelection" @cancel="!dirty && files.finish(sessionId, file.path)" />
       <div v-else-if="mode === 'preview' && markdown && text !== undefined" class="file-preview"><ChatMarkdown :content="text" :final="true" :message-id="`file:${file.path}`" /></div>
       <div v-else-if="mode === 'preview' && text !== undefined" class="file-image" @contextmenu="imageMenu?.open($event, fileName)"><img :src="svgSource" :alt="label" /></div>
       <div v-else-if="text !== undefined" ref="code" class="file-code" :data-wrap="files.wrap" :data-long="lines.length > 2000 || undefined" :style="{ '--gutter': `${String(lines.length).length}ch` }" v-html="html" />
-      <button v-if="selected && files.supports(sessionId, 'session.files.read')" type="button" class="ui-button file-add-selection" data-variant="secondary" data-size="sm" :style="{ top: `${selected.top + 4}px` }" @mousedown.prevent @click="addToMessage">
-        <MessageSquarePlus aria-hidden="true" />{{ t("files.addToMessage") }}
-      </button>
+      <div v-if="selected && files.supports(sessionId, 'session.files.read')" class="file-add-selection" :style="selectionStyle" @mousedown.prevent>
+        <button type="button" class="ui-button" data-variant="primary" data-size="sm" :aria-label="t('files.referenceLines')" v-tooltip="t('files.referenceLines')" @click="referenceLines">
+          <AtSign aria-hidden="true" />{{ t("files.referenceLines") }}
+        </button>
+        <button type="button" class="ui-button" data-variant="secondary" data-size="sm" :aria-label="t('files.pasteCode')" v-tooltip="t('files.pasteCode')" @click="addToMessage">
+          <MessageSquarePlus aria-hidden="true" />{{ t("files.pasteCode") }}
+        </button>
+      </div>
     </div>
   </div>
 </template>
@@ -399,7 +532,7 @@ defineExpose({ openFind })
 .file-image > img { max-width: 100%; height: auto; }
 .file-empty { display: grid; min-height: 100%; place-items: center; margin: 0; color: var(--muted-foreground); font-size: var(--text-sm); }
 .file-preview { padding: var(--space-3) var(--space-4); }
-.file-add-selection { position: absolute; z-index: 2; right: var(--space-3); box-shadow: var(--shadow-sm); }
+.file-add-selection { position: absolute; z-index: 2; display: inline-flex; align-items: center; gap: var(--space-1); padding: var(--space-1); border: 1px solid var(--border); border-radius: var(--control-md-radius); background: var(--card); box-shadow: var(--shadow-sm); }
 .file-find { display: flex; min-width: 0; height: 34px; flex: none; align-items: center; gap: var(--space-1); padding: 0 var(--space-2); border-bottom: 1px solid var(--border); }
 .file-find-input { min-width: 0; flex: 1; }
 .file-find-count { flex: none; color: var(--muted-foreground); font-size: var(--text-xs); font-variant-numeric: tabular-nums; white-space: nowrap; }

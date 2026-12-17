@@ -11,6 +11,7 @@ import { useSessionState } from "./session-state"
 import type { SessionAction } from "./session-actions"
 import { useMinuteClock } from "../session/transcript/minute-clock"
 import { formatRelativeTimeShort } from "../session/transcript/timeline-time"
+import { useComposerDrafts } from "../session/composer/composer-drafts"
 
 /**
  * A Session in the sidebar: as in Claude Code desktop, its title (and `workspace` where the list
@@ -22,8 +23,10 @@ const props = defineProps<{ session: SessionSummary; workspace?: string; activeS
 const emit = defineEmits<{ navigate: []; action: [kind: SessionAction, session: SessionSummary]; copy: [path: string] }>()
 const { t } = useI18n()
 const stateOf = useSessionState()
+const drafts = useComposerDrafts()
 const menu = ref<InstanceType<typeof SessionRowMenu>>()
 const state = computed(() => stateOf(props.session))
+const hasDraft = computed(() => drafts.hasDraft(`session:${props.session.sessionId}:main`))
 const name = computed(() => sessionName(props.session))
 const git = useGitStore()
 /** A Session in a linked worktree sits under its main repository, marked with the worktree's branch. */
@@ -39,7 +42,7 @@ const when = computed(() => formatRelativeTimeShort(new Date(props.session.updat
 </script>
 
 <template>
-  <li class="session-row" :data-waiting="state === 'waiting' ? 'true' : undefined" @contextmenu.prevent="menu?.open($event)">
+  <li class="session-row" :data-waiting="state === 'waiting' ? 'true' : undefined" :data-failed="state === 'failed' ? 'true' : undefined" @contextmenu.prevent="menu?.open($event)">
     <RouterLink
       class="session-open"
       :to="{ name: 'chat-session', params: { sessionId: session.sessionId } }"
@@ -49,6 +52,7 @@ const when = computed(() => formatRelativeTimeShort(new Date(props.session.updat
       @click="emit('navigate')"
     >
       <strong>{{ name }}</strong>
+      <span v-if="hasDraft && session.sessionId !== activeSessionId" class="session-draft" :title="t('sidebar.draft')">{{ t("sidebar.draft") }}</span>
       <span v-if="session.parentSessionId && (session.title ?? session.preview) !== undefined" class="session-member" :title="leader ? t('sidebar.memberOf', { name: leader }) : undefined">{{ t("sidebar.member") }}</span>
       <span v-if="branch" class="session-branch" :title="branch">{{ branch }}</span>
       <span v-if="workspace" class="session-workspace">{{ workspace }}</span>
@@ -56,6 +60,7 @@ const when = computed(() => formatRelativeTimeShort(new Date(props.session.updat
       <span class="session-state" aria-hidden="true">
         <LoaderCircle v-if="state === 'running'" class="is-spinning session-spinner" :size="13" />
         <TriangleAlert v-else-if="state === 'waiting'" class="session-warn" :size="13" />
+        <span v-else-if="state === 'failed'" class="status-dot" data-state="failed" :title="t('sidebar.state.failed')" />
         <span v-else-if="state === 'unread'" class="status-dot" data-state="unread" />
       </span>
       <time class="session-time" :datetime="new Date(session.updatedAt).toISOString()">{{ when }}</time>
@@ -69,10 +74,12 @@ const when = computed(() => formatRelativeTimeShort(new Date(props.session.updat
 .session-row:has(.session-open[data-open="true"]):not([data-waiting="true"]) { --_action-bg: var(--card); }
 :global(.dark .session-row:has(.session-open[data-open="true"]):not([data-waiting="true"])) { --_action-bg: color-mix(in oklab, rgb(227 247 255) 10%, var(--sidebar)); }
 .session-row[data-waiting="true"] { --_action-bg: color-mix(in oklab, var(--warning) 10%, var(--sidebar)); }
+.session-row[data-failed="true"] { --_action-bg: color-mix(in oklab, var(--danger) 8%, var(--sidebar)); }
 :global(.dark .session-row[data-waiting="true"]) { --_action-bg: color-mix(in oklab, var(--warning) 10%, var(--sidebar)); }
 .session-row .session-open { flex: 1; min-width: 0; }
 .session-branch, .session-member { display: inline-block; max-width: 96px; flex: none; overflow: hidden; padding: 1px 6px; border: 1px solid color-mix(in oklab, var(--border) 85%, transparent); border-radius: var(--radius-pill); background: color-mix(in oklab, var(--sidebar-foreground) 5%, transparent); color: var(--muted-foreground); font-size: var(--text-2xs); font-weight: var(--weight-regular); line-height: 16px; text-overflow: ellipsis; white-space: nowrap; }
 .session-branch { font-family: var(--font-mono); }
+.session-draft { flex: none; padding: 1px 6px; border: 1px solid color-mix(in oklab, var(--primary) 35%, var(--border)); border-radius: var(--radius-pill); background: var(--primary-soft); color: var(--primary-ink); font-size: var(--text-2xs); font-weight: var(--weight-medium); line-height: 16px; white-space: nowrap; }
 .session-workspace { min-width: 0; max-width: 112px; flex: none; overflow: hidden; color: var(--muted-foreground); font-size: var(--text-xs); font-weight: var(--weight-regular); text-overflow: ellipsis; white-space: nowrap; }
 .session-state { display: grid; width: 14px; height: 14px; flex: none; place-items: center; color: var(--muted-foreground); }
 .session-spinner { color: var(--primary); }
@@ -83,6 +90,6 @@ const when = computed(() => formatRelativeTimeShort(new Date(props.session.updat
 .session-row:is(:hover, :focus-within) .session-time, .session-row:has(.session-actions [aria-expanded="true"]) .session-time { opacity: 0; }
 @media (hover: none) {
   .session-actions { position: static; padding-left: 0; border-radius: 0; background: none; opacity: 1; pointer-events: auto; }
-  .session-time { display: none; }
+  .session-row:is(:hover, :focus-within) .session-time { opacity: 1; }
 }
 </style>

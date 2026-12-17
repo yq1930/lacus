@@ -58,13 +58,15 @@ const confirm = ref<InstanceType<typeof ConfirmDialog>>()
 const actions = useSessionActions()
 const busy = actions.busy
 const stateOf = useSessionState()
-const focusFilter = ref<"all" | "running" | "waiting">("all")
+const focusFilter = ref<"all" | "running" | "waiting" | "unread">("all")
 const runningCount = computed(() => sessions.listed.filter((session) => stateOf(session) === "running").length)
 const waitingCount = computed(() => sessions.listed.filter((session) => stateOf(session) === "waiting").length)
-const showFocusBar = computed(() => runningCount.value > 0 || waitingCount.value > 0)
-watch([runningCount, waitingCount], ([running, waiting]) => {
+const unreadCount = computed(() => sessions.listed.filter((session) => stateOf(session) === "unread").length)
+const showFocusBar = computed(() => runningCount.value > 0 || waitingCount.value > 0 || unreadCount.value > 0)
+watch([runningCount, waitingCount, unreadCount], ([running, waiting, unread]) => {
   if (focusFilter.value === "running" && running === 0) focusFilter.value = "all"
   else if (focusFilter.value === "waiting" && waiting === 0) focusFilter.value = "all"
+  else if (focusFilter.value === "unread" && unread === 0) focusFilter.value = "all"
 })
 function focusMatches(session: SessionSummary): boolean {
   return focusFilter.value === "all" || stateOf(session) === focusFilter.value
@@ -344,6 +346,7 @@ onBeforeUnmount(clearDrag)
       <button type="button" class="ui-chip sidebar-focus-pill" :aria-pressed="focusFilter === 'all'" @click="focusFilter = 'all'">{{ t("sidebar.focusAll") }}</button>
       <button v-if="runningCount > 0" type="button" class="ui-chip sidebar-focus-pill" :aria-pressed="focusFilter === 'running'" @click="focusFilter = 'running'">{{ t("sidebar.focusRunning", { count: runningCount }) }}</button>
       <button v-if="waitingCount > 0" type="button" class="ui-chip sidebar-focus-pill" :aria-pressed="focusFilter === 'waiting'" @click="focusFilter = 'waiting'">{{ t("sidebar.focusWaiting", { count: waitingCount }) }}</button>
+      <button v-if="unreadCount > 0" type="button" class="ui-chip sidebar-focus-pill" :aria-pressed="focusFilter === 'unread'" @click="focusFilter = 'unread'">{{ t("sidebar.focusUnread", { count: unreadCount }) }}</button>
     </div>
 
     <div ref="workspaceScroll" class="workspace-scroll app-scroll-viewport" :data-reordering="dragging === undefined ? undefined : ''">

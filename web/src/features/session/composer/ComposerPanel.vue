@@ -285,6 +285,12 @@ const canSend = computed(() => (shellCommand.value === undefined ? text.value.tr
 /** A running turn can take a steer when the draft is a normal message and the caller offers `steer`. */
 const steered = computed(() => props.running && props.steer !== undefined && shellCommand.value === undefined && !commandMode.value)
 const showSteer = computed(() => steered.value && showSend.value)
+/** In a run, tell the reader Enter queues and ⌥Enter steers before they type. */
+const runningHint = computed(() => {
+  if (!props.running || shellCommand.value !== undefined || commandMode.value) return undefined
+  return t(steered.value ? "composer.runningSteerHint" : "composer.runningQueueHint")
+})
+const inputPlaceholder = computed(() => offer.value?.text ?? runningHint.value ?? props.placeholder ?? t("composer.sendMessage"))
 const usageSummary = computed(() => {
   const report = props.usageReport
   if (report === undefined || report.calls <= 0) return undefined
@@ -813,7 +819,7 @@ defineExpose({
             v-model="text"
             class="composer-input"
             rows="1"
-            :placeholder="offer?.text ?? placeholder ?? t('composer.sendMessage')"
+            :placeholder="inputPlaceholder"
             :data-offer="offer ? '' : undefined"
             :aria-label="placeholder ?? t('composer.sendMessage')"
             :aria-controls="menuOpen ? menuId : mentionShown ? mentionMenuId : undefined"
@@ -833,6 +839,7 @@ defineExpose({
         </div>
         <button v-if="offer" type="button" class="composer-suggestion-key" :aria-label="t('composer.useSuggestion')" v-tooltip="t('composer.useSuggestion')" @mousedown.prevent @click="acceptSuggestion"><kbd class="ui-kbd">Tab</kbd></button>
       </div>
+      <p v-if="runningHint && (!draftEmpty || offer !== undefined)" class="composer-running-hint" aria-hidden="true">{{ runningHint }}</p>
       <div class="composer-controls">
         <div class="composer-controls-start">
           <input v-if="attachments" ref="upload" type="file" class="sr-only" tabindex="-1" :aria-label="t('composer.attachFiles')" :accept="FILE_ACCEPT" multiple @change="chooseFiles" />

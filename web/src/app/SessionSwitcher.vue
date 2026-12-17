@@ -442,7 +442,7 @@ function onClick(event: MouseEvent): void {
           <span class="switcher-icon">
             <LoaderCircle v-if="row.state === 'running'" class="is-spinning" aria-hidden="true" />
             <component :is="row.icon" v-else aria-hidden="true" />
-            <span v-if="row.state === 'waiting' || row.state === 'unread'" class="status-dot" :data-state="row.state" :title="t(`sidebar.state.${row.state}`)" />
+            <span v-if="row.state === 'waiting' || row.state === 'unread' || row.state === 'failed'" class="status-dot" :data-state="row.state" :title="t(`sidebar.state.${row.state}`)" />
           </span>
           <span class="switcher-label">
             <span class="switcher-title">{{ row.label }}<small v-if="row.secondary" class="switcher-secondary"> · {{ row.secondary }}</small></span>

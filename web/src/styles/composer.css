@@ -60,6 +60,11 @@
 .composer-controls-start { display: flex; min-width: 0; flex: 1 1 auto; flex-wrap: wrap; align-items: center; gap: var(--space-1); }
 .composer-controls-end { display: flex; min-width: 0; flex: none; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: var(--space-1); margin-left: auto; }
 .composer-action { flex: none; }
+.composer-running-hint { margin: 0; padding: 0 var(--space-1); color: var(--muted-foreground); font-size: var(--text-xs); line-height: var(--leading-snug); }
+/* Steer and Queue sit side by side while a turn runs: Steer stays lake-tinted outline, Queue keeps the primary fill. */
+.ui-button.composer-steer[data-variant="secondary"] { border-color: color-mix(in oklab, var(--primary) 45%, var(--border)); background: var(--primary-soft); color: var(--primary-ink); }
+.ui-button.composer-steer[data-variant="secondary"]:hover:not(:disabled) { border-color: var(--primary); background: color-mix(in oklab, var(--primary) 16%, var(--card)); color: var(--primary-ink); }
+.ui-button.composer-steer[data-variant="secondary"]:active:not(:disabled) { border-color: var(--primary); background: color-mix(in oklab, var(--primary) 20%, var(--card)); box-shadow: none; }
 .send-slot { position: relative; display: inline-flex; flex: none; }
 .composer-statusbar { position: relative; display: flex; min-height: 34px; align-items: center; gap: var(--space-1); margin-top: var(--space-1); padding: 0 var(--space-2); font-size: var(--text-sm); }
 .composer-status-start, .composer-status-end { display: flex; min-width: 0; align-items: center; gap: var(--space-1); }
@@ -91,6 +96,8 @@
   .composer-controls-end { flex: 1 1 auto; }
   .composer-action { width: var(--control-sm); padding: 0; }
   .composer-action-label { display: none; }
+  .ui-button.composer-steer[data-variant="secondary"] { padding: 0; }
+  .composer-running-hint { font-size: var(--text-2xs); }
   /* Three classes: must outrank .ui-popover[data-width] and scoped per-menu widths. */
   .composer-panel .composer-popover > .composer-popover-content { right: 0; left: 0; width: auto; max-width: none; transform-origin: bottom center; }
 }

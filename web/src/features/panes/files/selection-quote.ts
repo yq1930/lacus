@@ -1,5 +1,13 @@
 import { fileLink } from "../../../mentions"
 
+/** A compact line reference for the composer: `@relative/path:L10-L25` or `@relative/path:L10`. */
+export function selectionRef(selection: { path: string; label: string; line: number; endLine: number }): string {
+  const line = Math.max(1, Math.floor(selection.line))
+  const endLine = Math.max(line, Math.floor(selection.endLine))
+  const name = selection.label === "" ? selection.path : selection.label
+  return `@${name}:${endLine === line ? `L${line}` : `L${line}-L${endLine}`}`
+}
+
 /**
  * What adding selected lines of a file to the message inserts: a link to the
  * lines, then their text in a fence longer than any backtick run inside it.

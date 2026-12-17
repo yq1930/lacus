@@ -19,7 +19,7 @@ import TimelineWorkRow from "./TimelineWorkRow.vue"
 import TimelineFindBar from "./TimelineFindBar.vue"
 import { useTimelineFind } from "./timeline-find"
 import TurnDeliverables from "./TurnDeliverables.vue"
-import { groupRows, TRANSCRIPT_VIEW, type WorkItem } from "./work"
+import { groupRows, TRANSCRIPT_VIEW, type DisplayRow, type WorkItem } from "./work"
 import { SECRET_MASK, maskSecrets } from "../../../secret-mask"
 import { usePanesStore } from "../../../stores/panes"
 import { usePreferencesStore } from "../../../stores/preferences"
@@ -169,6 +169,85 @@ const settled = computed(() => groupRows(settledRows.value, view.value))
 const activeRows = computed(() => props.transcript?.active ?? props.rows ?? emptyRows)
 const active = computed(() => groupRows(activeRows.value, view.value))
 const count = computed(() => settled.value.length + active.value.length)
+/** The latest running step under way, so the processing row says what is happening after long output scrolls past. */
+const activeStatus = computed(() => {
+  for (let groupIndex = active.value.length - 1; groupIndex >= 0; groupIndex--) {
+    const entry = active.value[groupIndex]!
+    if (entry.kind !== "work") continue
+    for (let itemIndex = entry.items.length - 1; itemIndex >= 0; itemIndex--) {
+      const item = entry.items[itemIndex]!
+      if (item.kind === "thinking" && item.running) return t("work.thinking")
+      if (item.kind === "tool" && item.status === "running") {
+        const target = item.primary === undefined ? "" : ` · ${shown(item.primary)}`
+        return t("work.runningTool", { tool: `${item.name}${target}` })
+      }
+    }
+  }
+  return t("work.processing")
+})
+/** New rows that arrived while the reader was scrolled away from the end. */
+const unseenCount = ref(0)
+const seenRowKeys = new Set<string>()
+let settledArrivalsInitialized = false
+let activeArrivalsInitialized = false
+let previousSettledKeys: string[] = []
+function noteSettledArrivals(): void {
+  const keys = settledRows.value.map((row) => row.key)
+  if (!settledArrivalsInitialized) {
+    settledArrivalsInitialized = true
+    for (const key of keys) seenRowKeys.add(key)
+    previousSettledKeys = keys
+    return
+  }
+  const previous = new Set(previousSettledKeys)
+  let anchor = -1
+  for (let index = 0; index < keys.length; index++) {
+    if (previous.has(keys[index]!)) {
+      anchor = index
+      break
+    }
+  }
+  let added = 0
+  if (anchor !== -1) {
+    for (let index = anchor; index < keys.length; index++) {
+      const key = keys[index]!
+      if (seenRowKeys.has(key)) continue
+      seenRowKeys.add(key)
+      added++
+    }
+  }
+  for (const key of keys) seenRowKeys.add(key)
+  previousSettledKeys = keys
+  if (!following.value && added > 0) unseenCount.value += added
+}
+/** Active rows change on every streamed delta, so only their small list is compared each time. */
+function noteActiveArrivals(): void {
+  const keys = activeRows.value.map((row) => row.key)
+  if (!activeArrivalsInitialized) {
+    activeArrivalsInitialized = true
+    for (const key of keys) seenRowKeys.add(key)
+    return
+  }
+  let added = 0
+  for (const key of keys) {
+    if (seenRowKeys.has(key)) continue
+    seenRowKeys.add(key)
+    added++
+  }
+  if (!following.value && added > 0) unseenCount.value += added
+}
+watch(settledRows, noteSettledArrivals, { immediate: true })
+watch(activeRows, noteActiveArrivals, { immediate: true })
+watch(following, (nowFollowing) => { if (nowFollowing) unseenCount.value = 0 })
+watch(() => props.sessionId, () => {
+  settledArrivalsInitialized = false
+  activeArrivalsInitialized = false
+  previousSettledKeys = []
+  seenRowKeys.clear()
+  unseenCount.value = 0
+  noteSettledArrivals()
+  noteActiveArrivals()
+})
 /** The reply quick replies answer: the latest message, when it is the model's and complete, while no turn runs. */
 const replyKey = computed(() => {
   if (props.running || props.reply === undefined) return undefined
@@ -394,6 +473,25 @@ const currentContent = computed(() => {
 const jumpTarget = ref<number>()
 let jumpTimer: ReturnType<typeof setTimeout> | undefined
 let jumpFrame: number | undefined
+let endFrame: number | undefined
+
+function cancelEndFrame(): void {
+  if (endFrame !== undefined && typeof cancelAnimationFrame === "function") cancelAnimationFrame(endFrame)
+  endFrame = undefined
+}
+
+/** Batches streaming scroll-to-end work into one frame, so a burst of deltas scrolls once. */
+function scheduleToEnd(): void {
+  if (typeof requestAnimationFrame !== "function") {
+    void toEnd()
+    return
+  }
+  if (endFrame !== undefined) return
+  endFrame = requestAnimationFrame(() => {
+    endFrame = undefined
+    void toEnd()
+  })
+}
 
 /** Scrolls the message at `index` into the middle of the view and marks it for a moment. */
 function jumpTo(index: number, behavior: "smooth" | "auto" = "auto"): void {
@@ -442,15 +540,16 @@ async function jumpToMarker(marker: RailMarker): Promise<void> {
  * row key where a retry can send it again.
  */
 type TurnFooter = { reply?: string; prompt?: number; promptKey?: string }
-const turns = computed(() => {
+type TurnTail = { reply?: { key: string; text: string }; prompt?: number; promptKey?: string }
+type TurnScan = { footers: Map<string, TurnFooter>; replies: Set<string>; tail: TurnTail }
+function scanTurns(entries: readonly DisplayRow[], initial?: TurnTail): TurnScan {
   const footers = new Map<string, TurnFooter>()
   /** The replies a footer copies and reads, which then show no actions of their own. */
   const replies = new Set<string>()
-  let reply: { key: string; text: string } | undefined
-  let prompt: number | undefined
-  let promptKey: string | undefined
-  for (let index = 0; index < count.value; index++) {
-    const entry = rowAt(index)
+  let reply = initial?.reply
+  let prompt = initial?.prompt
+  let promptKey = initial?.promptKey
+  for (const entry of entries) {
     if (entry.kind !== "row") continue
     const row = entry.row
     if (row.kind === "user") {
@@ -469,11 +568,16 @@ const turns = computed(() => {
       promptKey = undefined
     }
   }
-  return { footers, replies }
-})
+  return { footers, replies, tail: { ...(reply === undefined ? {} : { reply }), ...(prompt === undefined ? {} : { prompt }), ...(promptKey === undefined ? {} : { promptKey }) } }
+}
+const settledTurns = computed(() => scanTurns(settled.value))
+const activeTurns = computed(() => scanTurns(active.value, settledTurns.value.tail))
 const noFooter: TurnFooter = {}
 function footerOf(key: string): TurnFooter {
-  return turns.value.footers.get(key) ?? noFooter
+  return settledTurns.value.footers.get(key) ?? activeTurns.value.footers.get(key) ?? noFooter
+}
+function hasReplyActions(key: string): boolean {
+  return settledTurns.value.replies.has(key) || activeTurns.value.replies.has(key)
 }
 
 /** The footers' clock: their times read now, then minutes and hours ago. */
@@ -688,13 +792,14 @@ async function toEnd(): Promise<void> {
 
 function jumpToLatest(): void {
   following.value = true
+  cancelEndFrame()
   void toEnd()
 }
 
 // New rows and rows that grow as they stream keep the end in view while following.
 watch([count, totalSize, () => active.value.at(-1) ?? settled.value.at(-1), () => props.running, () => props.shellRuns?.length, () => props.shellRuns?.at(-1)?.output.length], () => {
   if (returning !== undefined) returnToPlace()
-  else if (following.value) void toEnd()
+  else if (following.value) scheduleToEnd()
   void nextTick(loadOlderNearTop)
 })
 
@@ -726,7 +831,7 @@ function settle(): void {
 
 // The cards and the queue below the view change its height without a scroll: keep the end in view.
 const resized = new ResizeObserver(() => {
-  if (returning === undefined && following.value) void toEnd()
+  if (returning === undefined && following.value) scheduleToEnd()
   void nextTick(loadOlderNearTop)
 })
 window.addEventListener("pointerup", released)
@@ -750,6 +855,7 @@ onMounted(() => {
 onBeforeUnmount(() => {
   clearTimeout(jumpTimer)
   if (jumpFrame !== undefined && typeof cancelAnimationFrame === "function") cancelAnimationFrame(jumpFrame)
+  cancelEndFrame()
   const element = viewport.value
   if (place === undefined || element === undefined) return
   const offset = element.scrollTop - (list.value?.offsetTop ?? 0)
@@ -819,7 +925,7 @@ onBeforeUnmount(() => {
               <p v-if="entry.summary" class="timeline-chapter-summary" data-find>{{ shown(entry.summary) }}</p>
             </div>
             <TimelineUserMessage v-else-if="entry.row.kind === 'user'" :reveal="find.revealedUser.value === entry.row.key" :loop-run="entry.row.loopRun" :text="entry.row.text" :skills="entry.row.skills" :images="entry.row.images" :at="entry.row.at" :quotable="quotable" :branchable="branchable === true" :rewindable="rewindable === true && entry.row.midTurn !== true" :edit="entry.row.midTurn === true ? undefined : edit" :edit-blocked="editBlocked" :row-key="entry.row.key" :ref="(row) => trackUserRow(entry.row.key, row)" @branch="onBranch(entry.row, $event)" @rewind="emit('rewind', entry.row)" @quote="emit('quote', $event)" @open-image="imagePreview?.open($event)" @contextmenu.prevent="messageMenu?.open($event, entry.row)" />
-            <TimelineAssistantMessage v-else-if="entry.row.kind === 'assistant'" :text="entry.row.text" :final="!entry.row.streaming" :message-id="entry.row.key" :actions="!turns.replies.has(entry.row.key)" :reply="entry.row.key === replyKey ? reply : undefined" @contextmenu.prevent="messageMenu?.open($event, entry.row)" />
+            <TimelineAssistantMessage v-else-if="entry.row.kind === 'assistant'" :text="entry.row.text" :final="!entry.row.streaming" :message-id="entry.row.key" :actions="!hasReplyActions(entry.row.key)" :reply="entry.row.key === replyKey ? reply : undefined" @contextmenu.prevent="messageMenu?.open($event, entry.row)" />
             <button
               v-else-if="entry.row.kind === 'line'"
               type="button"
@@ -916,7 +1022,7 @@ onBeforeUnmount(() => {
           @dismiss="emit('dismissShell', run.runId)"
         />
       </div>
-      <div v-if="running" class="processing-row" role="status"><LoaderCircle :size="14" class="is-spinning" aria-hidden="true" /><span v-if="retryNote" class="processing-retry" v-tooltip="retryNote.message || undefined">{{ retryNote.reason }}</span><span v-else>{{ t("work.processing") }}</span><span class="processing-meta" aria-hidden="true"><template v-if="retryNote">{{ retryNote.wait }} · </template>{{ elapsed }}<template v-if="interruptible"> · {{ t("work.interruptHint") }}</template></span></div>
+      <div v-if="running" class="processing-row" role="status"><LoaderCircle :size="14" class="is-spinning" aria-hidden="true" /><span v-if="retryNote" class="processing-retry" v-tooltip="retryNote.message || undefined">{{ retryNote.reason }}</span><span v-else>{{ activeStatus }}</span><span class="processing-meta" aria-hidden="true"><template v-if="retryNote">{{ retryNote.wait }} · </template>{{ elapsed }}<template v-if="interruptible"> · {{ t("work.interruptHint") }}</template></span></div>
     </div>
     <nav v-if="showRail" class="timeline-rail" :data-find="findOpen || undefined" :style="{ height: `${railHeight}px` }" :aria-label="t('timeline.rail')">
       <TimelineContents v-if="contents.length > 0" :entries="contents" :current="currentContent" @jump="jumpToMarker" />
@@ -943,9 +1049,10 @@ onBeforeUnmount(() => {
     <MessageContextMenu ref="messageMenu" :quotable="quotable" :branchable="branchable === true" :rewindable="rewindable === true" :editable="edit !== undefined && editBlocked === undefined" @quote="emit('quote', $event)" @branch="(text, cut) => emit('branch', text, cut)" @rewind="emit('rewind', $event)" @edit="userRows.get($event.key)?.startEdit()" />
     <ImagePreviewDialog ref="imagePreview" :label="t('message.viewImage')" :alt="t('message.image')" />
     <Transition name="jump-latest">
-      <button v-if="!following && running" class="ui-button jump-latest jump-latest-pill" data-variant="secondary" data-size="sm" type="button" :aria-label="t('timeline.scrollToBottom')" v-tooltip="t('timeline.scrollToBottom')" @click="jumpToLatest">
-        <span class="status-dot" data-state="running" aria-hidden="true" />
-        <span>{{ t("timeline.streamingJump") }}</span>
+      <button v-if="!following && (running || unseenCount > 0)" class="ui-button jump-latest jump-latest-pill" :class="{ 'is-unread': unseenCount > 0 }" data-variant="secondary" data-size="sm" type="button" :aria-label="unseenCount > 0 ? t('timeline.newArrivals', { count: unseenCount }, unseenCount) : t('timeline.scrollToBottom')" v-tooltip="t('timeline.scrollToBottom')" @click="jumpToLatest">
+        <span v-if="running" class="status-dot" data-state="running" aria-hidden="true" />
+        <span v-if="unseenCount > 0" class="jump-latest-count">{{ t("timeline.newArrivals", { count: unseenCount }, unseenCount) }}</span>
+        <span v-else>{{ t("timeline.streamingJump") }}</span>
         <ArrowDown aria-hidden="true" />
       </button>
       <button v-else-if="!following" class="ui-icon-button jump-latest" data-variant="secondary" data-size="md" type="button" :aria-label="t('timeline.scrollToBottom')" v-tooltip="t('timeline.scrollToBottom')" @click="jumpToLatest">
@@ -1001,9 +1108,13 @@ onBeforeUnmount(() => {
 .virtual-timeline-row.is-jump-target :deep(.user-bubble) { box-shadow: var(--focus-ring); transition: box-shadow var(--duration-popover) var(--ease-out); }
 .virtual-timeline-row.is-jump-target :deep(.timeline-row[data-role="assistant"]) { box-shadow: var(--focus-ring); border-radius: var(--radius-lg); }
 
-.jump-latest-enter-from { opacity: 0; transform: translateY(4px); }
+.jump-latest-enter-active, .jump-latest-leave-active { transition: opacity var(--duration-hover) var(--ease-out), transform var(--duration-hover) var(--ease-out); }
+.jump-latest-enter-from, .jump-latest-leave-to { opacity: 0; transform: translateY(4px); }
+.jump-latest-count { font-variant-numeric: tabular-nums; }
+.jump-latest-pill.is-unread[data-variant] { border-color: color-mix(in oklab, var(--primary) 45%, var(--border)); background: var(--primary-soft); color: var(--primary-ink); }
+.jump-latest-pill.is-unread[data-variant]:hover:not(:disabled) { border-color: var(--primary); background: color-mix(in oklab, var(--primary) 16%, var(--card)); }
 @media (prefers-reduced-motion: reduce) {
-  .jump-latest-enter-active { transition: none; }
+  .jump-latest-enter-active, .jump-latest-leave-active { transition: none; }
 }
 .error-heading { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
 .error-heading > span { flex: 1 1 16rem; min-width: 0; }

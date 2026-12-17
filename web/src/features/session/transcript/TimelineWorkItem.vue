@@ -109,7 +109,8 @@ const commandSource = computed<CommandSource | undefined>(() => {
   return task === undefined ? undefined : { taskId: task.taskId }
 })
 const liveOutput = useLiveOutput(place, commandSource)
-const liveText = computed(() => commandSource.value === undefined ? "" : liveOutput.text.value.replace(/\s+$/, "").slice(-MAX_PANEL_CHARS))
+const liveRaw = computed(() => commandSource.value === undefined ? "" : liveOutput.text.value.replace(/\s+$/, ""))
+const liveText = computed(() => liveRaw.value.slice(-MAX_PANEL_CHARS))
 const commandTail = computed(() => liveText.value !== "" && (props.live || !props.expanded) ? outputTail(shown.value(liveText.value), COMMAND_TAIL_LINES) : [])
 /** A command its call waits on can move to the background, where it runs on as the call returns. */
 const movable = computed(() => commandSource.value !== undefined && "callId" in commandSource.value && liveOutput.movable.value)
@@ -134,8 +135,29 @@ const reviewReason = computed(() => tool.value?.review === undefined ? "" : loca
 const panel = computed(() => tool.value === undefined ? undefined : toolPanel(tool.value, t))
 const sections = computed<PanelSection[]>(() => {
   const own = panel.value?.sections ?? []
-  return liveText.value === "" ? own : [...own, { id: "live", label: t("work.liveOutput"), copy: liveText.value, body: "pre" }]
+  const raw = liveRaw.value
+  if (raw === "") return own
+  const omitted = Math.max(0, raw.length - MAX_PANEL_CHARS)
+  const live: PanelSection = {
+    id: "live",
+    label: t("work.liveOutput"),
+    copy: liveText.value,
+    body: "pre",
+    ...(omitted > 0 ? { rawCopy: raw, omittedChars: omitted, omittedLines: raw.slice(0, omitted).split("\n").length } : {}),
+  }
+  return [...own, live]
 })
+const expandedSections = ref<Record<string, boolean>>({})
+function sectionExpanded(section: PanelSection): boolean {
+  return expandedSections.value[section.id] === true
+}
+function toggleSection(section: PanelSection): void {
+  expandedSections.value[section.id] = !sectionExpanded(section)
+}
+/** The section's full text once opened, otherwise its compact display summary. */
+function displaySection(section: PanelSection): string {
+  return sectionExpanded(section) && section.rawCopy !== undefined ? section.rawCopy : section.copy
+}
 const panelBox = ref<HTMLElement | null>(null)
 /** An opened panel shows the end of the live output and follows it, until the reader scrolls up from the end. */
 let following = true
@@ -154,7 +176,6 @@ watch(panelBox, () => {
 })
 watch(liveText, () => void follow())
 const qa = computed(() => panel.value?.qa ?? [])
-const written = computed(() => panel.value?.written ?? "")
 /** The diff as shown: masking keeps the line breaks, so each line keeps its sign and number. */
 const shownDiff = computed<DiffLine[]>(() => {
   const diff = panel.value?.diff ?? []
@@ -185,7 +206,7 @@ const interactive = computed(() => props.live ? running.value || hasDetails.valu
 const fullHeight = ref(false)
 const panelFullHeight = computed(() => fullHeight.value)
 function toggleFullHeight(): void { fullHeight.value = !fullHeight.value }
-watch(() => props.item.id, () => { fullHeight.value = false })
+watch(() => props.item.id, () => { fullHeight.value = false; expandedSections.value = {} })
 
 const copiedId = ref<string>()
 let copiedTimer: ReturnType<typeof setTimeout> | undefined
@@ -194,7 +215,7 @@ onBeforeUnmount(() => clearTimeout(copiedTimer))
 /** Styled spans for command output carrying ANSI SGR codes; plain text keeps the plain path. */
 function preSpans(section: PanelSection): AnsiSpan[] | undefined {
   if (section.body !== "pre" || (section.id !== "output" && section.id !== "live")) return undefined
-  const text = shown.value(section.copy)
+  const text = shown.value(displaySection(section))
   return text.includes("\x1b") ? parseAnsi(text) : undefined
 }
 function lineSpans(line: string): AnsiSpan[] | undefined {
@@ -203,7 +224,7 @@ function lineSpans(line: string): AnsiSpan[] | undefined {
 
 async function copy(section: PanelSection): Promise<void> {
   try {
-    await copyText(section.copy)
+    await copyText(section.rawCopy ?? section.copy)
   } catch {
     useToastStore().push({ tone: "danger", title: t("chat.copyFailed") })
     return
@@ -273,24 +294,30 @@ async function copy(section: PanelSection): Promise<void> {
                 </button>
               </span>
             </div>
+            <div v-if="(section.omittedChars ?? 0) > 0" class="tool-panel-omitted">
+              <span class="tool-panel-omitted-text">{{ t("work.outputOmittedBar", { chars: section.omittedChars, lines: section.omittedLines ?? 0 }) }}</span>
+              <button type="button" class="ui-button" data-variant="ghost" data-size="xs" :aria-expanded="sectionExpanded(section)" @click="toggleSection(section)">
+                {{ t(sectionExpanded(section) ? "work.outputShowLess" : "work.outputShowAll") }}
+              </button>
+            </div>
             <div v-if="section.body === 'command'" class="tool-panel-code">
               <div class="is-strong" data-find><span class="is-muted" aria-hidden="true">$</span> {{ shown(section.copy) }}</div>
               <div v-if="inputString('cwd')" class="is-faint">  cwd: {{ inputString("cwd") }}</div>
             </div>
             <div v-else-if="section.body === 'search'" class="tool-panel-code">
-              <div class="is-strong" data-find>{{ shown(section.copy) }}</div>
+              <div class="is-strong" data-find>{{ shown(displaySection(section)) }}</div>
               <div v-if="inputString('pattern') && inputString('path')" class="is-faint">  path: {{ inputString("path") }}</div>
             </div>
             <DiffLines v-else-if="section.body === 'diff'" :lines="shownDiff" numbered data-find />
             <div v-else-if="section.body === 'lines'" class="tool-panel-lines" data-find>
-              <template v-for="(line, index) in shown(written).split('\n')" :key="index">
+              <template v-for="(line, index) in shown(displaySection(section)).split('\n')" :key="index">
                 <span class="tool-panel-line-number" aria-hidden="true">{{ index + 1 }}</span><span class="tool-panel-line">{{ line }}</span>
               </template>
             </div>
             <dl v-else-if="section.body === 'qa'" class="tool-panel-qa" data-find>
               <template v-for="(pair, index) in qa" :key="index"><dt>{{ shown(pair.question) }}</dt><dd v-if="pair.answer">{{ shown(pair.answer) }}</dd></template>
             </dl>
-            <pre v-else class="tool-panel-pre" :class="{ 'is-error': isError && section.id === 'output' }" data-find><template v-for="(spans, spansIndex) in [preSpans(section)]" :key="spansIndex"><template v-if="spans !== undefined"><span v-for="(span, piece) in spans" :key="piece" class="ansi-tone" :data-tone="span.tone" :class="{ 'is-bold': span.bold, 'is-dim': span.dim }">{{ span.text }}</span></template><template v-else>{{ shown(section.copy) }}</template></template></pre>
+            <pre v-else class="tool-panel-pre" :class="{ 'is-error': isError && section.id === 'output' }" data-find><template v-for="(spans, spansIndex) in [preSpans(section)]" :key="spansIndex"><template v-if="spans !== undefined"><span v-for="(span, piece) in spans" :key="piece" class="ansi-tone" :data-tone="span.tone" :class="{ 'is-bold': span.bold, 'is-dim': span.dim }">{{ span.text }}</span></template><template v-else>{{ shown(displaySection(section)) }}</template></template></pre>
           </template>
         </div>
       </div>
@@ -306,7 +333,7 @@ async function copy(section: PanelSection): Promise<void> {
 @media (hover: none) {
   .timeline-work-open { opacity: 1; }
 }
-.timeline-work-duration { flex: none; color: color-mix(in oklab, var(--muted-foreground) 70%, transparent); font-family: var(--font-mono); font-size: var(--text-xs); font-variant-numeric: tabular-nums; }
+.timeline-work-duration { flex: none; color: var(--muted-foreground); font-family: var(--font-mono); font-size: var(--text-xs); font-variant-numeric: tabular-nums; }
 .timeline-work-images { display: flex; flex-wrap: wrap; gap: var(--space-1); margin: var(--space-1) 0; padding-left: calc(14px + var(--space-2)); }
 .timeline-work-image { display: block; height: 72px; padding: 0; overflow: hidden; border: 1px solid var(--border); border-radius: var(--control-sm-radius); background: var(--muted); cursor: zoom-in; }
 .timeline-work-image:focus-visible { box-shadow: var(--focus-ring); }
@@ -321,6 +348,9 @@ async function copy(section: PanelSection): Promise<void> {
 .tool-panel-label-actions { display: flex; flex: none; align-items: center; gap: var(--space-1); }
 .tool-panel-label:not(:first-child) { border-top: 1px solid var(--border); }
 .tool-panel-label > span { min-width: 0; overflow: hidden; font-family: var(--font-mono); font-size: var(--text-xs); text-overflow: ellipsis; white-space: nowrap; }
+.tool-panel-omitted { display: flex; min-width: 0; align-items: center; justify-content: space-between; gap: var(--space-2); padding: var(--space-1) var(--space-2) var(--space-1) var(--space-3); border-bottom: 1px solid color-mix(in oklab, var(--primary) 18%, var(--border)); background: color-mix(in oklab, var(--primary) 7%, var(--card)); color: var(--primary-ink); font-size: var(--text-xs); }
+.tool-panel-omitted-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.tool-panel-omitted .ui-button { flex: none; color: var(--primary-ink); }
 .tool-panel-code, .tool-panel-pre { margin: 0; padding: var(--space-2) var(--space-3); font: var(--text-sm)/var(--leading-mono) var(--font-mono); white-space: pre-wrap; overflow-wrap: anywhere; }
 .tool-panel-code .is-strong { color: color-mix(in oklab, var(--foreground) 90%, transparent); }
 .tool-panel-code .is-muted { color: var(--muted-foreground); }
@@ -328,10 +358,10 @@ async function copy(section: PanelSection): Promise<void> {
 .tool-panel-qa dt { color: var(--muted-foreground); }
 .tool-panel-qa dd { margin: 0 0 var(--space-1); color: var(--foreground); }
 .tool-panel-qa dd:last-child { margin-bottom: 0; }
-.tool-panel-code .is-faint { color: color-mix(in oklab, var(--muted-foreground) 70%, transparent); }
+.tool-panel-code .is-faint { color: var(--muted-foreground); }
 .tool-panel-pre { color: color-mix(in oklab, var(--foreground) 80%, transparent); }
 .tool-panel-pre.is-error { color: var(--danger); }
 .tool-panel-lines { display: grid; grid-template-columns: max-content minmax(0, 1fr); column-gap: var(--space-3); padding: var(--space-2) var(--space-3); font: var(--text-sm)/var(--leading-mono) var(--font-mono); }
-.tool-panel-line-number { color: color-mix(in oklab, var(--muted-foreground) 60%, transparent); text-align: right; user-select: none; }
+.tool-panel-line-number { color: var(--muted-foreground); text-align: right; user-select: none; }
 .tool-panel-line { color: color-mix(in oklab, var(--foreground) 80%, transparent); white-space: pre-wrap; overflow-wrap: anywhere; }
 </style>

@@ -2,7 +2,7 @@ import { useChatStore } from "../../stores/chat"
 import { useUiStore } from "../../stores/ui"
 import type { SessionSummary } from "../../rpc/protocol"
 
-export type SessionState = "waiting" | "running" | "unread" | "idle"
+export type SessionState = "waiting" | "running" | "failed" | "unread" | "idle"
 
 /**
  * How a Session reads in the sidebar. It waits on the operator while a line
@@ -19,6 +19,7 @@ export function useSessionState(): (session: SessionSummary) => SessionState {
     const waiting = view === undefined ? (session.pendingApprovals ?? 0) > 0 : view.approvals.length > 0 || view.questions.length > 0 || view.reviews.length > 0
     if (waiting) return "waiting"
     if (session.running) return "running"
+    if (view?.failedTurn !== undefined) return "failed"
     return ui.unread.includes(session.sessionId) ? "unread" : "idle"
   }
 }

@@ -16,6 +16,7 @@ const id = useId()
 const dialog = ref<HTMLDialogElement>()
 const field = ref<HTMLInputElement>()
 const query = ref("")
+const mode = ref<"name" | "content">("name")
 const candidates = ref<FileCandidate[]>([])
 const found = ref<TextSearch>()
 const activeIndex = ref(0)
@@ -23,9 +24,12 @@ const loading = ref(false)
 const error = ref("")
 let sequence = 0
 let timer: ReturnType<typeof setTimeout> | undefined
+let resetting = false
 
-/** The text to search the contents for, when the query asks for that. */
-const contents = computed(() => props.grep !== undefined && query.value.startsWith("?") ? query.value.slice(1).trim() : undefined)
+/** Whether the dialog searches file names or file contents. */
+const searchMode = computed<"name" | "content">(() => props.grep !== undefined && mode.value === "content" ? "content" : "name")
+/** The text to search the contents for, when the contents tab is active. */
+const contents = computed(() => searchMode.value === "content" ? query.value.replace(/^\?/, "").trim() : undefined)
 /** The content matches by file, in the order found, each line split around its match. */
 const groups = computed(() => {
   const byFile = new Map<string, Array<TextMatch & { parts: ReturnType<typeof parts>; index: number }>>()
@@ -45,6 +49,12 @@ function optionId(index: number): string {
 }
 
 watch([candidates, found], () => { activeIndex.value = 0 })
+
+function resetResults(): void {
+  candidates.value = []
+  found.value = undefined
+  activeIndex.value = 0
+}
 
 async function load(): Promise<void> {
   const request = ++sequence
@@ -93,20 +103,38 @@ function onKeydown(event: KeyboardEvent): void {
   }
 }
 watch(query, () => {
+  if (resetting) return
+  if (props.grep !== undefined && mode.value === "name" && query.value.startsWith("?")) {
+    mode.value = "content"
+    query.value = query.value.slice(1)
+    return
+  }
+  scheduleLoad()
+})
+function scheduleLoad(delay = contents.value === undefined ? 150 : 300): void {
   ++sequence
   clearTimeout(timer)
   loading.value = true
-  candidates.value = []
-  found.value = undefined
-  timer = setTimeout(() => void load(), contents.value === undefined ? 150 : 300)
-})
+  resetResults()
+  timer = setTimeout(() => void load(), delay)
+}
+function setMode(next: "name" | "content"): void {
+  if (props.grep === undefined || mode.value === next) return
+  mode.value = next
+  if (next === "content" && query.value.startsWith("?")) {
+    query.value = query.value.slice(1)
+    return
+  }
+  scheduleLoad(0)
+}
 async function open(): Promise<void> {
+  resetting = true
+  mode.value = "name"
   query.value = ""
-  candidates.value = []
-  found.value = undefined
-  activeIndex.value = 0
+  resetResults()
   dialog.value?.showModal()
   await nextTick()
+  resetting = false
   clearTimeout(timer)
   field.value?.focus()
   void load()
@@ -139,12 +167,16 @@ defineExpose({ open, close })
 <template>
   <dialog ref="dialog" class="ui-dialog file-dialog" data-size="lg" :aria-labelledby="id" @cancel.prevent="close" @close="close">
     <header class="ui-dialog-header"><h2 :id="id" class="ui-dialog-title">{{ title ?? t("composer.workspaceFiles") }}</h2></header>
-    <div class="file-search ui-field-wrap"><Search aria-hidden="true" /><input ref="field" v-model="query" class="ui-field" :placeholder="grep ? t('files.findPlaceholder') : t('composer.searchFiles')" :aria-label="t('composer.searchFiles')" :aria-activedescendant="activeDescendant" @keydown="onKeydown" /></div>
-    <div class="file-results">
+    <div v-if="grep" class="ui-segmented file-search-tabs" role="tablist" :aria-label="t('files.searchMode')">
+      <button type="button" role="tab" :aria-selected="searchMode === 'name'" :aria-controls="`${id}-results`" @click="setMode('name')">{{ t("files.tabNames") }}</button>
+      <button type="button" role="tab" :aria-selected="searchMode === 'content'" :aria-controls="`${id}-results`" @click="setMode('content')">{{ t("files.tabContents") }}</button>
+    </div>
+    <div class="file-search ui-field-wrap"><Search aria-hidden="true" /><input ref="field" v-model="query" class="ui-field" :placeholder="searchMode === 'content' ? t('files.searchContentsPlaceholder') : grep ? t('files.findPlaceholder') : t('composer.searchFiles')" :aria-label="searchMode === 'content' ? t('files.searchContentsPlaceholder') : t('composer.searchFiles')" :aria-activedescendant="activeDescendant" @keydown="onKeydown" /></div>
+    <div :id="`${id}-results`" class="file-results" role="tabpanel">
       <p v-if="loading" role="status">{{ t("common.loading") }}</p>
       <p v-else-if="error" class="ui-banner" data-tone="danger" role="alert">{{ error }}</p>
       <template v-else-if="contents !== undefined">
-        <p v-if="contents === ''" role="status">{{ t("files.grepHint") }}</p>
+        <p v-if="contents === ''" role="status">{{ t("files.grepHintTyped") }}</p>
         <p v-else-if="!groups.length" role="status">{{ t("files.noMatches") }}</p>
         <section v-for="group in groups" :key="group.path" class="match-group">
           <h3 class="match-file" :title="group.path">{{ group.path }}</h3>
@@ -166,6 +198,8 @@ defineExpose({ open, close })
 
 <style scoped>
 .file-search { margin: var(--space-3) var(--space-4); }
+.file-search-tabs { margin: var(--space-3) var(--space-4) 0; }
+.file-search-tabs > button[aria-selected="true"] { background: var(--primary-soft); color: var(--primary-ink); box-shadow: none; }
 .file-results { min-height: 120px; max-height: 50dvh; overflow: auto; padding: 0 var(--space-4); }
 .file-results p { padding: var(--space-2); color: var(--muted-foreground); }
 .file-results .ui-menu-item span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--font-mono); }

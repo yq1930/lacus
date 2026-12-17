@@ -171,7 +171,7 @@ onBeforeUnmount(() => {
 .browser-view { position: relative; display: flex; min-height: 0; flex: 1; flex-direction: column; background: var(--muted); }
 .browser-stage { position: relative; display: grid; min-height: 0; flex: 1; place-items: center; overflow: hidden; padding: var(--space-2); }
 .browser-stage:has(.browser-keys:focus) .browser-screen { outline: 2px solid var(--ring); outline-offset: 2px; }
-.browser-screen { display: block; max-width: 100%; max-height: 100%; border-radius: var(--control-xs-radius); box-shadow: 0 0 0 1px var(--border); background: #fff; cursor: default; user-select: none; }
+.browser-screen { display: block; max-width: 100%; max-height: 100%; border-radius: var(--control-xs-radius); box-shadow: 0 0 0 1px var(--border); background: var(--background); cursor: default; user-select: none; }
 .browser-keys { position: absolute; top: 0; left: 0; width: 1px; height: 1px; padding: 0; border: 0; opacity: 0; resize: none; pointer-events: none; }
 .browser-cover { display: flex; flex: 1; flex-direction: column; align-items: center; justify-content: center; gap: var(--space-2); padding: var(--space-4); color: var(--muted-foreground); font-size: var(--text-sm); text-align: center; }
 .browser-cover > p { margin: 0; color: var(--foreground); }
