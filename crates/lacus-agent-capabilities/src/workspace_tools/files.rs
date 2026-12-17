@@ -21,6 +21,7 @@ mod write;
 
 use super::file_reads::FileReads;
 use crate::host::{HostError, SessionFileErrorCode, SessionFilesHost};
+pub(crate) use codec::requested_encoding_matches;
 use lacus_agent_types::{JsonObject, ToolCall, ToolDefinition, ToolEffect, ToolResult};
 use serde_json::{Value, json};
 use sha2::Digest;

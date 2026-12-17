@@ -147,6 +147,27 @@ fn detect_bom(head: &[u8]) -> Option<(TextEncoding, Bom)> {
     }
 }
 
+/// Whether an explicit `read.encoding` request resolves to the encoding a
+/// binding already holds; an unknown name, BOM conflict or different encoding
+/// leaves the read to the normal path.
+pub(crate) fn requested_encoding_matches(binding: &TextFileBinding, requested: &str) -> bool {
+    let bom_encoding = match binding.bom {
+        Bom::None => None,
+        Bom::Utf8 => Some(TextEncoding::Utf8),
+        Bom::Utf16Le => Some(TextEncoding::Utf16Le),
+        Bom::Utf16Be => Some(TextEncoding::Utf16Be),
+    };
+    let Ok(explicit) = resolve_explicit(requested, bom_encoding.as_ref()) else {
+        return false;
+    };
+    match bom_encoding {
+        Some(bom_encoding) => {
+            kind(&explicit) == kind(&bom_encoding) && binding.encoding == bom_encoding
+        }
+        None => binding.encoding == explicit,
+    }
+}
+
 pub(super) fn bom_bytes(bom: Bom) -> &'static [u8] {
     match bom {
         Bom::None => &[],

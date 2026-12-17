@@ -1,6 +1,8 @@
 //! `read` (TS `read.ts`), and its image results.
 
-use super::super::file_reads::{FileReads, ReadWindow, TextEncoding, TextFileBinding};
+use super::super::file_reads::{
+    FileReads, FileStat, ReadWindow, TextEncoding, TextFileBinding, clamped_limit,
+};
 use super::codec::{self, CodecError};
 use super::office::{self, OFFICE_MAX_BYTES, Office, ZIP_MAGIC};
 use super::{
@@ -30,7 +32,7 @@ const READ_PATHS_MAX: usize = 20;
 /// Maximum UTF-16 units in a single read result content.
 const READ_RESULT_MAX_CHARS: usize = 256 * 1024;
 /// Maximum UTF-16 units kept inline before the result is written to a file.
-const READ_INLINE_MAX_CHARS: usize = 30_000;
+pub(super) const READ_INLINE_MAX_CHARS: usize = 30_000;
 /// Maximum UTF-16 units of a multi-file read kept inline.
 const READ_BATCH_INLINE_MAX_CHARS: usize = 40_000;
 /// UTF-16 units of the head and tail returned after a result is written to a file.
@@ -178,7 +180,7 @@ pub(super) async fn run(
     let Some(paths) = field(input, "paths") else {
         return match parse(input) {
             Ok(input) => {
-                let (result, pending) = run_one(tools, call_id, input, reads, cancel).await?;
+                let (result, pending) = run_one(tools, call_id, input, reads, cancel, None).await?;
                 if let Some((path, revision, window)) = pending {
                     reads.record_window(&path, &revision, window);
                 }
@@ -191,19 +193,72 @@ pub(super) async fn run(
         Ok(inputs) => inputs,
         Err(result) => return Ok(result),
     };
-    let settled =
-        futures_util::stream::iter(inputs.into_iter().enumerate().map(|(index, input)| {
+    let (cwd, home) = (tools.cwd.clone(), tools.home.clone());
+    let (inputs, resolved_paths, regular_files) = blocking(move || {
+        let resolved = inputs
+            .iter()
+            .map(|input| resolve_path(&cwd, &home, &input.path))
+            .collect::<Vec<_>>();
+        let regular = resolved
+            .iter()
+            .map(|path| {
+                path.as_ref()
+                    .is_ok_and(|path| std::fs::metadata(path).is_ok_and(|m| m.is_file()))
+            })
+            .collect::<Vec<_>>();
+        (inputs, resolved, regular)
+    })
+    .await?;
+    let mut duplicates: Vec<Option<String>> = vec![None; inputs.len()];
+    for index in 0..inputs.len() {
+        if !regular_files[index] {
+            continue;
+        }
+        let Ok(path) = &resolved_paths[index] else {
+            continue;
+        };
+        let input = &inputs[index];
+        if let Some(earlier) = (0..index).find(|&earlier| {
+            if !regular_files[earlier] {
+                return false;
+            }
+            let Ok(earlier_path) = &resolved_paths[earlier] else {
+                return false;
+            };
+            let other = &inputs[earlier];
+            earlier_path == path
+                && other.offset == input.offset
+                && other.limit == input.limit
+                && other.encoding == input.encoding
+                && other.force == input.force
+        }) {
+            duplicates[index] = Some(inputs[earlier].path.clone());
+        }
+    }
+    let prepared: Vec<(Input, Option<PathBuf>, Option<String>)> = inputs
+        .into_iter()
+        .zip(resolved_paths)
+        .zip(duplicates)
+        .map(|((input, resolved), duplicate)| (input, resolved.ok(), duplicate))
+        .collect();
+    let settled = futures_util::stream::iter(prepared.into_iter().enumerate().map(
+        |(index, (input, resolved, duplicate_of))| {
             let part = format!("{call_id}-{}", index + 1);
             let cancel = cancel.clone();
             async move {
                 let path = input.path.clone();
-                let (result, pending) = run_one(tools, &part, input, reads, cancel).await?;
+                if let Some(first) = duplicate_of {
+                    return Ok((path, duplicate_result(&first), None));
+                }
+                let (result, pending) =
+                    run_one(tools, &part, input, reads, cancel, resolved).await?;
                 Ok((path, result, pending))
             }
-        }))
-        .buffered(8)
-        .collect::<Vec<_>>()
-        .await;
+        },
+    ))
+    .buffered(8)
+    .collect::<Vec<_>>()
+    .await;
     let mut blocks = Vec::new();
     let mut files = Vec::new();
     let mut pending_windows: Vec<(PathBuf, [u8; 32], ReadWindow)> = Vec::new();
@@ -287,6 +342,13 @@ pub(super) async fn run(
     })
 }
 
+fn duplicate_result(first: &str) -> ToolResult {
+    succeeded(
+        format!("[Duplicate of earlier entry in this read call: {first}]"),
+        json!({ "duplicateOf": first }),
+    )
+}
+
 fn blocks_text(blocks: &[ContentBlock]) -> String {
     blocks
         .iter()
@@ -345,33 +407,94 @@ async fn run_one(
     input: Input,
     reads: &FileReads,
     cancel: CancellationToken,
+    resolved: Option<PathBuf>,
 ) -> Result<(ToolResult, Option<(PathBuf, [u8; 32], ReadWindow)>), HostError> {
     let established = reads.established();
     let requested_path = input.path.clone();
     let (offset, limit, force) = (input.offset, input.limit, input.force);
-    let (cwd, home) = (tools.cwd.clone(), tools.home.clone());
-    let outcome = blocking(move || {
-        let path = match resolve_path(&cwd, &home, &input.path) {
-            Ok(path) => path,
-            Err(message) => return Ok((invalid_input(message), None)),
+    let (path, stat) = if let Some(path) = resolved {
+        let stat = if force {
+            None
+        } else {
+            let stat_path = path.clone();
+            blocking(move || {
+                std::fs::metadata(&stat_path)
+                    .ok()
+                    .and_then(|metadata| FileStat::from_metadata(&metadata))
+            })
+            .await?
         };
-        read_text(&input, path, &cancel)
-    })
-    .await?
-    .map_err(|Cancelled| cancelled())?;
+        (path, stat)
+    } else {
+        let (cwd, home) = (tools.cwd.clone(), tools.home.clone());
+        let input_path = input.path.clone();
+        match blocking(move || {
+            let path = resolve_path(&cwd, &home, &input_path).map_err(invalid_input)?;
+            let stat = if force {
+                None
+            } else {
+                std::fs::metadata(&path)
+                    .ok()
+                    .and_then(|metadata| FileStat::from_metadata(&metadata))
+            };
+            Ok::<_, ToolResult>((path, stat))
+        })
+        .await?
+        {
+            Ok(resolved) => resolved,
+            Err(result) => return Ok((offload(tools, call_id, result).await?, None)),
+        }
+    };
+    if !force
+        && let Some(stat) = stat
+        && let Some((binding, total_lines)) = reads
+            .fast_covered_hit(&path, &stat, input.encoding.as_deref(), offset, limit)
+            .await?
+    {
+        let lines = total_lines;
+        let stub = if lines == 0 {
+            format!(
+                "[Unchanged since previous read in this context: {requested_path} (empty file, 0 lines total). Pass force: true to re-read full content.]"
+            )
+        } else {
+            let end = offset.saturating_add(limit - 1).min(lines);
+            format!(
+                "[Unchanged since previous read in this context: {requested_path} (lines {offset}-{end}, {lines} lines total). Pass force: true to re-read full content.]"
+            )
+        };
+        let structured = json!({
+            "path": requested_path,
+            "size": stat.len,
+            "revision": hex(&binding.raw_revision),
+            "encoding": codec::encoding_json(&binding.encoding),
+            "encodingSource": codec::source_str(binding.encoding_source),
+            "bom": codec::bom_str(binding.bom),
+            "eol": codec::eol_str(binding.eol),
+            "kind": "text",
+            "lines": total_lines,
+        });
+        reads.set(path, binding, established);
+        return Ok((succeeded(stub, structured), None));
+    }
+    let outcome = blocking(move || read_text(&input, path, &cancel))
+        .await?
+        .map_err(|Cancelled| cancelled())?;
     let (result, binding) = outcome;
-    let Some((path, binding, shown_lines)) = binding else {
+    let Some(ReadOutcome {
+        path,
+        binding,
+        shown_lines,
+        total_lines,
+        stat,
+    }) = binding
+    else {
         return Ok((offload(tools, call_id, result).await?, None));
     };
     let revision = binding.raw_revision;
     let encoding = binding.encoding.clone();
     if !force && result.is_error != Some(true) {
-        let lines = result
-            .structured_content
-            .as_ref()
-            .and_then(|structured| structured.get("lines"))
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
+        let lines = total_lines;
+        let limit = clamped_limit(offset, limit, lines);
         if reads
             .covered(
                 &path,
@@ -392,7 +515,10 @@ async fn run_one(
                     "[Unchanged since previous read in this context: {requested_path} (lines {offset}-{end}, {lines} lines total). Pass force: true to re-read full content.]"
                 )
             };
-            reads.set(path, binding, established);
+            reads.set(path.clone(), binding, established);
+            if let Some(stat) = stat {
+                reads.record_stat(&path, &revision, stat, total_lines);
+            }
             return Ok((
                 ToolResult {
                     content: ToolContent::Text(stub),
@@ -421,7 +547,10 @@ async fn run_one(
             },
         )
     });
-    reads.set(path, binding, established);
+    reads.set(path.clone(), binding, established);
+    if let Some(stat) = stat {
+        reads.record_stat(&path, &revision, stat, total_lines);
+    }
     Ok((result, pending))
 }
 
@@ -534,7 +663,15 @@ fn js_prefix(text: &str, units: usize) -> &str {
     text
 }
 
-type Outcome = (ToolResult, Option<(PathBuf, TextFileBinding, u64)>);
+struct ReadOutcome {
+    path: PathBuf,
+    binding: TextFileBinding,
+    shown_lines: u64,
+    total_lines: u64,
+    stat: Option<FileStat>,
+}
+
+type Outcome = (ToolResult, Option<ReadOutcome>);
 
 fn read_text(
     input: &Input,
@@ -636,6 +773,8 @@ fn read_text(
         bom: resolved.bom,
         eol: text.eol,
     };
+    let total_lines = text.total_lines;
+    let stat = FileStat::from_metadata(&metadata);
     let mut structured = json!({
         "path": display,
         "size": metadata.len(),
@@ -647,17 +786,32 @@ fn read_text(
     });
     if !text.has_content {
         structured["lines"] = json!(0);
-        return Ok((succeeded("", structured), Some((path, binding, 0))));
+        return Ok((
+            succeeded("", structured),
+            Some(ReadOutcome {
+                path,
+                binding,
+                shown_lines: 0,
+                total_lines: 0,
+                stat,
+            }),
+        ));
     }
-    if input.offset > text.total_lines {
+    if input.offset > total_lines {
         return done(offset_out_of_range(input.offset));
     }
     structured["kind"] = json!("text");
-    structured["lines"] = json!(text.total_lines);
-    let (content, shown_lines) = render_window(&text.window, input, text.total_lines);
+    structured["lines"] = json!(total_lines);
+    let (content, shown_lines) = render_window(&text.window, input, total_lines);
     Ok((
         succeeded(content, structured),
-        Some((path, binding, shown_lines)),
+        Some(ReadOutcome {
+            path,
+            binding,
+            shown_lines,
+            total_lines,
+            stat,
+        }),
     ))
 }
 

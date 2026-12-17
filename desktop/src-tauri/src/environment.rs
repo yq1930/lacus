@@ -3,15 +3,21 @@
 //! user's login shell sets, keeps a few fixed directories on `PATH`, and names
 //! the macOS system proxy when no variable names one.
 
+use base64::{Engine, engine::general_purpose::STANDARD};
+use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     ffi::{CStr, OsStr, OsString},
-    io::Read,
-    os::unix::{ffi::OsStrExt, process::CommandExt},
+    io::{Read, Write},
+    os::unix::{
+        ffi::OsStrExt,
+        fs::{MetadataExt, OpenOptionsExt},
+        process::CommandExt,
+    },
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::mpsc,
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 /// Brackets the variables in the probe's output, so whatever rc files print
@@ -42,18 +48,144 @@ const PROXY_NAMES: [&str; 6] = [
     "all_proxy",
 ];
 
+const CACHE_VERSION: u32 = 1;
+const CACHE_TTL_SECS: u64 = 24 * 60 * 60;
+const CACHE_FILE: &str = "shell-env-cache.json";
+const USER_RC_FILES: [&str; 8] = [
+    ".zshenv",
+    ".zprofile",
+    ".zshrc",
+    ".zlogin",
+    ".bash_profile",
+    ".bash_login",
+    ".profile",
+    ".bashrc",
+];
+const SYSTEM_RC_FILES: [&str; 4] = ["/etc/zshenv", "/etc/zprofile", "/etc/zshrc", "/etc/paths"];
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct RcFileState {
+    exists: bool,
+    size: u64,
+    mtime_secs: i64,
+    mtime_nanos: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct EnvironmentFingerprint {
+    version: u32,
+    account_shell: Option<String>,
+    rc_files: Vec<Option<RcFileState>>,
+    cached_at_secs: u64,
+}
+impl EnvironmentFingerprint {
+    fn current(user_home: &Path, cached_at_secs: u64) -> Self {
+        let mut rc_files = Vec::with_capacity(USER_RC_FILES.len() + SYSTEM_RC_FILES.len());
+        for name in USER_RC_FILES {
+            rc_files.push(stat_file(&user_home.join(name)));
+        }
+        for path in SYSTEM_RC_FILES {
+            rc_files.push(stat_file(Path::new(path)));
+        }
+        Self {
+            version: CACHE_VERSION,
+            account_shell: account_shell().map(|shell| shell.to_string_lossy().into_owned()),
+            rc_files,
+            cached_at_secs,
+        }
+    }
+    fn matches(&self, current: &Self, now_secs: u64) -> bool {
+        self.version == current.version
+            && self.account_shell == current.account_shell
+            && self.rc_files == current.rc_files
+            && now_secs >= self.cached_at_secs
+            && now_secs - self.cached_at_secs <= CACHE_TTL_SECS
+    }
+}
+
+fn stat_file(path: &Path) -> Option<RcFileState> {
+    let metadata = std::fs::metadata(path).ok()?;
+    Some(RcFileState {
+        exists: true,
+        size: metadata.len(),
+        mtime_secs: metadata.mtime(),
+        mtime_nanos: u32::try_from(metadata.mtime_nsec()).ok()?,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct EncodedVariable {
+    key: String,
+    value: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct EnvironmentCache {
+    #[serde(flatten)]
+    fingerprint: EnvironmentFingerprint,
+    login_shell_variables: Vec<EncodedVariable>,
+}
+
 /// The variables to start the service with: the inherited environment with
 /// the login shell's variables over it, the fixed directories appended to
 /// `PATH`, and the system proxy when no variable names one.
+#[allow(dead_code)]
 pub fn service_environment(user_home: &Path) -> BTreeMap<OsString, OsString> {
+    service_environment_with_cache(user_home, None)
+}
+
+/// `service_environment`, caching the login shell's variables in `cache_dir`.
+pub fn service_environment_cached(
+    user_home: &Path,
+    cache_dir: &Path,
+) -> BTreeMap<OsString, OsString> {
+    service_environment_with_cache(user_home, Some(cache_dir))
+}
+
+fn service_environment_with_cache(
+    user_home: &Path,
+    cache_dir: Option<&Path>,
+) -> BTreeMap<OsString, OsString> {
     let mut variables: BTreeMap<OsString, OsString> = std::env::vars_os().collect();
-    match login_shell_variables(user_home) {
-        Ok(shell) => merge(&mut variables, shell),
-        Err(failures) => eprintln!(
-            "Lacus: the login shell environment is unavailable ({})",
-            failures.join("; ")
-        ),
-    }
+    let now_secs = now_unix_secs();
+    let fingerprint = cache_dir.map(|_| EnvironmentFingerprint::current(user_home, now_secs));
+    let cached = match (cache_dir, &fingerprint) {
+        (Some(dir), Some(fingerprint)) => read_cache(&dir.join(CACHE_FILE), fingerprint, now_secs),
+        _ => None,
+    };
+    let proxy = if let Some(shell) = cached {
+        merge(&mut variables, shell);
+        if PROXY_NAMES
+            .iter()
+            .any(|name| variables.contains_key(OsStr::new(name)))
+        {
+            Vec::new()
+        } else {
+            system_proxy()
+        }
+    } else {
+        let (shell, proxy) = std::thread::scope(|scope| {
+            let proxy = scope.spawn(system_proxy);
+            let shell = login_shell_variables(user_home);
+            let proxy = proxy.join().unwrap_or_default();
+            (shell, proxy)
+        });
+        match shell {
+            Ok(shell) => {
+                if let (Some(dir), Some(fingerprint)) = (cache_dir, &fingerprint)
+                    && let Err(error) = write_cache(dir, fingerprint, &shell)
+                {
+                    eprintln!("Lacus: could not cache the login shell environment: {error}");
+                }
+                merge(&mut variables, shell);
+            }
+            Err(failures) => eprintln!(
+                "Lacus: the login shell environment is unavailable ({})",
+                failures.join("; ")
+            ),
+        }
+        proxy
+    };
     let path = with_fallback_paths(variables.get(OsStr::new("PATH")), user_home);
     variables.insert("PATH".into(), path);
     if !PROXY_NAMES
@@ -61,12 +193,91 @@ pub fn service_environment(user_home: &Path) -> BTreeMap<OsString, OsString> {
         .any(|name| variables.contains_key(OsStr::new(name)))
     {
         variables.extend(
-            system_proxy()
+            proxy
                 .into_iter()
                 .map(|(name, value)| (name.into(), value.into())),
         );
     }
     variables
+}
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0)
+}
+
+fn encode_variables(variables: &[(OsString, OsString)]) -> Vec<EncodedVariable> {
+    variables
+        .iter()
+        .map(|(key, value)| EncodedVariable {
+            key: STANDARD.encode(key.as_bytes()),
+            value: STANDARD.encode(value.as_bytes()),
+        })
+        .collect()
+}
+
+fn decode_variables(encoded: &[EncodedVariable]) -> Option<Vec<(OsString, OsString)>> {
+    encoded
+        .iter()
+        .map(|variable| {
+            let key = STANDARD.decode(&variable.key).ok()?;
+            let value = STANDARD.decode(&variable.value).ok()?;
+            Some((
+                OsStr::from_bytes(&key).to_os_string(),
+                OsStr::from_bytes(&value).to_os_string(),
+            ))
+        })
+        .collect()
+}
+
+fn read_cache(
+    path: &Path,
+    fingerprint: &EnvironmentFingerprint,
+    now_secs: u64,
+) -> Option<Vec<(OsString, OsString)>> {
+    let bytes = std::fs::read(path).ok()?;
+    let cache: EnvironmentCache = serde_json::from_slice(&bytes).ok()?;
+    if !cache.fingerprint.matches(fingerprint, now_secs) {
+        return None;
+    }
+    decode_variables(&cache.login_shell_variables)
+}
+
+fn write_cache(
+    cache_dir: &Path,
+    fingerprint: &EnvironmentFingerprint,
+    variables: &[(OsString, OsString)],
+) -> std::io::Result<()> {
+    std::fs::create_dir_all(cache_dir)?;
+    let cache = EnvironmentCache {
+        fingerprint: fingerprint.clone(),
+        login_shell_variables: encode_variables(variables),
+    };
+    let bytes = serde_json::to_vec(&cache).map_err(std::io::Error::other)?;
+    let path = cache_dir.join(CACHE_FILE);
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or(0);
+    let temporary = cache_dir.join(format!(".{CACHE_FILE}.{}.{nonce}.tmp", std::process::id()));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&temporary)?;
+    if let Err(error) = file.write_all(&bytes) {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(error);
+    }
+    drop(file);
+    if let Err(error) = std::fs::rename(&temporary, &path) {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(error);
+    }
+    Ok(())
 }
 
 /// The first candidate shell's variables, or why each candidate failed.

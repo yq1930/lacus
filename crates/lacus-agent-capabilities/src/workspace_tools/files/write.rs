@@ -1,13 +1,15 @@
 //! `write` (TS `write.ts`) and staged replacement shared with `edit`.
 
 use super::super::file_reads::{
-    Bom, EncodingSource, FileReads, TextEncoding, TextFileBinding, WriteBinding,
+    Bom, EncodingSource, FileReads, FileStat, ReadWindow, TextEncoding, TextFileBinding,
+    WriteBinding,
 };
 use super::codec;
 use super::edit::{to_lf, unified_diff};
+use super::read::READ_INLINE_MAX_CHARS;
 use super::{
     Before, Cancelled, FileTools, NotRegular, blocking, cancelled, failed, field, hex,
-    invalid_input, not_regular, open_options, open_regular, record_published, resolve_path,
+    invalid_input, js_len, not_regular, open_options, open_regular, record_published, resolve_path,
     revision, wrote,
 };
 use crate::host::HostError;
@@ -101,8 +103,31 @@ pub(super) async fn run(
     })
     .await?;
     let (result, binding) = written.map_err(|Cancelled| cancelled())?;
-    if let Some(binding) = binding {
-        reads.set(path, binding, established);
+    if let Some(Published {
+        binding,
+        total_lines,
+        text_chars,
+        stat,
+    }) = binding
+    {
+        let raw_revision = binding.raw_revision;
+        let encoding = binding.encoding.clone();
+        reads.set(path.clone(), binding, established);
+        if total_lines > 0 && text_chars <= READ_INLINE_MAX_CHARS {
+            reads.record_window(
+                &path,
+                &raw_revision,
+                ReadWindow {
+                    offset: 1,
+                    limit: total_lines,
+                    encoding,
+                    established,
+                },
+            );
+            if let Some(stat) = stat {
+                reads.record_stat(&path, &raw_revision, stat, total_lines);
+            }
+        }
     }
     Ok(result)
 }
@@ -120,6 +145,13 @@ struct Prepared {
     binding: TextFileBinding,
     text: String,
     bytes: Vec<u8>,
+}
+
+struct Published {
+    binding: TextFileBinding,
+    total_lines: u64,
+    text_chars: usize,
+    stat: Option<FileStat>,
 }
 
 fn prepare(
@@ -217,7 +249,7 @@ fn publish(
     before: &Before,
     cancel: &CancellationToken,
     #[cfg(test)] hook: Option<super::CommitHook>,
-) -> Result<(ToolResult, Option<TextFileBinding>), Cancelled> {
+) -> Result<(ToolResult, Option<Published>), Cancelled> {
     let Prepared {
         display,
         original,
@@ -259,12 +291,38 @@ fn publish(
         structured["diff"] = json!(diff);
     }
     let result = wrote(format!("Wrote {display}"), structured, &display, before);
+    let total_lines = written_lines(&text);
+    let text_chars = js_len(&text);
+    let stat = std::fs::metadata(path)
+        .ok()
+        .and_then(|metadata| FileStat::from_metadata(&metadata));
     let binding = TextFileBinding {
         raw_revision,
         eol: codec::detect_eol(&text),
         ..binding
     };
-    Ok((result, Some(binding)))
+    Ok((
+        result,
+        Some(Published {
+            binding,
+            total_lines,
+            text_chars,
+            stat,
+        }),
+    ))
+}
+
+/// The line count `read` reports for the written text.
+fn written_lines(text: &str) -> u64 {
+    if text.is_empty() {
+        return 0;
+    }
+    let newlines = text.matches('\n').count() as u64;
+    if text.ends_with('\n') {
+        newlines
+    } else {
+        newlines + 1
+    }
 }
 
 /// Fails closed: anything but the recorded bytes is a conflict.

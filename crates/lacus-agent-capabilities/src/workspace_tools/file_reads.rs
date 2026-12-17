@@ -5,6 +5,7 @@
 //! Overwriting an existing file requires a binding from this branch whose
 //! operation is still in the model's context (#524).
 
+use super::files::requested_encoding_matches;
 use crate::{history::chain_by_id, host::HostError};
 use lacus_agent_runtime::{
     Names, Timeline, TimelineQuery, TimelineQueryDirection, TimelineQueryOrderBy,
@@ -69,6 +70,66 @@ pub struct TextFileBinding {
     pub eol: Eol,
 }
 
+/// A file's metadata when a read established its binding, compared with the
+/// metadata stat before a fast hit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FileStat {
+    pub(crate) len: u64,
+    modified_secs: i64,
+    modified_nanos: u32,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+impl FileStat {
+    pub(crate) fn from_metadata(metadata: &std::fs::Metadata) -> Option<Self> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Some(Self {
+                len: metadata.len(),
+                modified_secs: metadata.mtime(),
+                modified_nanos: u32::try_from(metadata.mtime_nsec()).ok()?,
+                dev: metadata.dev(),
+                ino: metadata.ino(),
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            let modified = metadata.modified().ok()?;
+            let elapsed = modified.duration_since(std::time::UNIX_EPOCH).ok()?;
+            Some(Self {
+                len: metadata.len(),
+                modified_secs: i64::try_from(elapsed.as_secs()).ok()?,
+                modified_nanos: elapsed.subsec_nanos(),
+            })
+        }
+    }
+
+    /// A large file whose modification time is at least two seconds old can
+    /// be trusted to match its cached binding (the racy-git rule).
+    pub(crate) fn is_safe_for_fast_hit(&self) -> bool {
+        const FAST_HIT_MIN_BYTES: u64 = 64 * 1024;
+        const RACY_GIT_SECS: i64 = 2;
+        if self.len < FAST_HIT_MIN_BYTES {
+            return false;
+        }
+        let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) else {
+            return false;
+        };
+        let Ok(now_secs) = i64::try_from(now.as_secs()) else {
+            return false;
+        };
+        let Some(delta) = now_secs.checked_sub(self.modified_secs) else {
+            return false;
+        };
+        delta > RACY_GIT_SECS
+            || (delta == RACY_GIT_SECS && now.subsec_nanos() >= self.modified_nanos)
+    }
+}
+
 /// One text window read while the file's raw revision held, with the
 /// sequence the branch had reached when the read ran.
 #[derive(Debug, Clone)]
@@ -86,6 +147,8 @@ struct Binding {
     text: TextFileBinding,
     established: u64,
     windows: Vec<ReadWindow>,
+    stat: Option<FileStat>,
+    total_lines: Option<u64>,
 }
 
 /// What `write` may replace an existing file with.
@@ -140,9 +203,11 @@ impl FileReads {
     }
     pub(crate) fn set(&self, path: PathBuf, text: TextFileBinding, established: u64) {
         let mut bindings = self.bindings.lock().unwrap();
-        let windows = match bindings.remove(&path) {
-            Some(binding) if binding.text.raw_revision == text.raw_revision => binding.windows,
-            _ => Vec::new(),
+        let (windows, stat, total_lines) = match bindings.remove(&path) {
+            Some(binding) if binding.text.raw_revision == text.raw_revision => {
+                (binding.windows, binding.stat, binding.total_lines)
+            }
+            _ => (Vec::new(), None, None),
         };
         bindings.insert(
             path,
@@ -150,6 +215,8 @@ impl FileReads {
                 text,
                 established,
                 windows,
+                stat,
+                total_lines,
             },
         );
     }
@@ -166,6 +233,74 @@ impl FileReads {
         binding.windows.push(window);
         if binding.windows.len() > 64 {
             binding.windows.remove(0);
+        }
+    }
+    /// Records the metadata and line count of a successful text read while the
+    /// binding still has the same raw revision.
+    pub(crate) fn record_stat(
+        &self,
+        path: &Path,
+        raw_revision: &[u8; 32],
+        stat: FileStat,
+        total_lines: u64,
+    ) {
+        let mut bindings = self.bindings.lock().unwrap();
+        let Some(binding) = bindings.get_mut(path) else {
+            return;
+        };
+        if binding.text.raw_revision != *raw_revision {
+            return;
+        }
+        binding.stat = Some(stat);
+        binding.total_lines = Some(total_lines);
+    }
+    /// Whether the unchanged large file at `stat` already has the requested
+    /// window in context and may return its unchanged stub without opening it.
+    pub(crate) async fn fast_covered_hit(
+        &self,
+        path: &Path,
+        stat: &FileStat,
+        requested_encoding: Option<&str>,
+        offset: u64,
+        limit: u64,
+    ) -> Result<Option<(TextFileBinding, u64)>, HostError> {
+        if !stat.is_safe_for_fast_hit() {
+            return Ok(None);
+        }
+        let Some((binding, total_lines)) = ({
+            let bindings = self.bindings.lock().unwrap();
+            match bindings.get(path) {
+                Some(binding)
+                    if binding.stat.as_ref() == Some(stat) && binding.total_lines.is_some() =>
+                {
+                    Some((binding.text.clone(), binding.total_lines.unwrap()))
+                }
+                _ => None,
+            }
+        }) else {
+            return Ok(None);
+        };
+        let encoding_matches = match requested_encoding {
+            None => binding.encoding_source != EncodingSource::User,
+            Some(name) => requested_encoding_matches(&binding, name),
+        };
+        if !encoding_matches || (total_lines != 0 && offset > total_lines) {
+            return Ok(None);
+        }
+        let limit = clamped_limit(offset, limit, total_lines);
+        if self
+            .covered(
+                path,
+                &binding.raw_revision,
+                &binding.encoding,
+                offset,
+                limit,
+            )
+            .await?
+        {
+            Ok(Some((binding, total_lines)))
+        } else {
+            Ok(None)
         }
     }
     /// Whether `[offset, offset + limit)` of the text file at `raw_revision`
@@ -196,9 +331,22 @@ impl FileReads {
         if windows.is_empty() {
             return Ok(false);
         }
+        let min_established = windows
+            .iter()
+            .map(|window| window.established)
+            .min()
+            .expect("a window exists");
+        let latest = self.latest_compaction_cut(min_established).await?;
         let mut intervals = Vec::with_capacity(windows.len());
         for window in windows {
-            if self.in_context(window.established).await? {
+            let in_context = match latest {
+                None => true,
+                Some((compaction, cut)) => {
+                    compaction <= window.established
+                        || cut.is_none_or(|cut| cut <= window.established)
+                }
+            };
+            if in_context {
                 intervals.push((window.offset, window.offset.saturating_add(window.limit)));
             }
         }
@@ -220,22 +368,25 @@ impl FileReads {
         Ok(cursor >= end)
     }
     /// Whether no completed `context/compaction` on this branch cut at or after
-    /// the operation that ran when the branch reached `established`.
-    ///
-    /// `established` is the branch's last sequence when the operation started,
-    /// after its tool call committed, and no legal cut separates a tool call
-    /// from its result. So a `retain_from` in this range lies after the
-    /// operation's result, and one before it keeps the result (#524). The
-    /// compactions this check folds are published before it runs: the model
-    /// call that led to the write tool was written after them, and a batch is
-    /// published only after every batch committed before it.
+    /// the operation that ran when the branch reached `established` (#524).
     async fn in_context(&self, established: u64) -> Result<bool, HostError> {
+        let Some((compaction, cut)) = self.latest_compaction_cut(established).await? else {
+            return Ok(true);
+        };
+        Ok(compaction <= established || cut.is_none_or(|cut| cut <= established))
+    }
+    /// The newest completed `context/compaction` above `min_established`, with
+    /// the sequence of its event and the branch-local cut it names.
+    async fn latest_compaction_cut(
+        &self,
+        min_established: u64,
+    ) -> Result<Option<(u64, Option<u64>)>, HostError> {
         let now = self.timeline.sequence();
-        if now <= established {
-            return Ok(true);
+        if now <= min_established {
+            return Ok(None);
         }
-        let Some(retain_from) = self.latest_completed(established).await? else {
-            return Ok(true);
+        let Some((compaction, retain_from)) = self.latest_completed(min_established).await? else {
+            return Ok(None);
         };
         let cut = self
             .timeline
@@ -247,15 +398,16 @@ impl FileReads {
             .positions
             .into_iter()
             .next();
-        Ok(cut.is_none_or(|cut| {
-            cut.branch_id != self.timeline.branch_id() || cut.sequence <= established
-        }))
+        let cut = cut
+            .filter(|cut| cut.branch_id == self.timeline.branch_id())
+            .map(|cut| cut.sequence);
+        Ok(Some((compaction, cut)))
     }
     /// The newest completed compaction on this branch above `established`,
     /// read newest first: a compaction that completed earlier always cuts
     /// before a later one, so the newest completed one decides whether the
     /// operation survived.
-    async fn latest_completed(&self, established: u64) -> Result<Option<String>, HostError> {
+    async fn latest_completed(&self, established: u64) -> Result<Option<(u64, String)>, HostError> {
         let mut offset = 0;
         loop {
             let reply = self
@@ -286,7 +438,7 @@ impl FileReads {
                 if let EventKind::ContextCompaction(data) = &event.kind
                     && let ContextCompactionResult::Completed { retain_from, .. } = &data.outcome
                 {
-                    return Ok(Some(retain_from.clone()));
+                    return Ok(Some((event.sequence, retain_from.clone())));
                 }
             }
             if (reply.events.len() as u64) < COMPACTION_PAGE {
@@ -294,6 +446,15 @@ impl FileReads {
             }
             offset += reply.events.len() as u64;
         }
+    }
+}
+
+/// The requested window clamped to the lines the file actually has.
+pub(crate) fn clamped_limit(offset: u64, limit: u64, total_lines: u64) -> u64 {
+    if total_lines > 0 && offset <= total_lines {
+        limit.min(total_lines - offset + 1)
+    } else {
+        limit
     }
 }
 

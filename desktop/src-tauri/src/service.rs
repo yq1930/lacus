@@ -206,8 +206,9 @@ impl Service {
             .path()
             .home_dir()
             .map_err(|error| Failure::new(Stage::Environment, error.to_string()))?;
+        let cache_dir = self.home.clone();
         let environment = tauri::async_runtime::spawn_blocking(move || {
-            environment::service_environment(&user_home)
+            environment::service_environment_cached(&user_home, &cache_dir)
         })
         .await
         .map_err(|error| Failure::new(Stage::Environment, error.to_string()))?;

@@ -3,7 +3,10 @@
 use crate::{
     methods::ManagementMethods,
     protocol::Empty,
-    settings::{BusinessDocument, SettingsError, SettingsScope, SettingsService},
+    settings::{
+        BusinessDocument, SettingsChanged, SettingsError, SettingsScope, SettingsService,
+        settings_changes,
+    },
 };
 use lacus_agent_capabilities::{
     host::{HostError, HostFuture},
@@ -15,7 +18,10 @@ use lacus_agent_types::{COMMAND_SEPARATORS, CommandRule};
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use rutis::{Ctx, Error};
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicU64, Ordering},
+};
 use tokio_util::sync::CancellationToken;
 
 /// User scope only: no project file can grant itself a rule.
@@ -54,17 +60,49 @@ pub fn install(builder: &mut AgentBuilder) {
     );
 }
 
-/// Reads the user source on each call; nothing is cached.
-struct SettingsRules(Arc<SettingsService>);
+/// Reads the user source once and keeps the rules until Settings announces a
+/// commit on the permission source.
+struct SettingsRules {
+    settings: Arc<SettingsService>,
+    cache: Mutex<Option<Vec<CommandRule>>>,
+    generation: AtomicU64,
+}
+impl SettingsRules {
+    fn new(settings: Arc<SettingsService>) -> Self {
+        Self {
+            settings,
+            cache: Mutex::new(None),
+            generation: AtomicU64::new(0),
+        }
+    }
+    fn invalidate(&self) {
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        *self.cache.lock().unwrap() = None;
+    }
+}
 impl ReadCommandRules for SettingsRules {
     fn rules(&self, cancel: CancellationToken) -> HostFuture<'_, Vec<CommandRule>> {
         Box::pin(async move {
+            {
+                let cache = self.cache.lock().unwrap();
+                if let Some(cached) = cache.as_ref() {
+                    return Ok(cached.clone());
+                }
+            }
+            let generation = self.generation.load(Ordering::Acquire);
             match self
-                .0
+                .settings
                 .read::<PermissionSettings>(SettingsScope::User, &cancel)
                 .await
             {
-                Ok(snapshot) => Ok(snapshot.document.command_rules),
+                Ok(snapshot) => {
+                    let rules = snapshot.document.command_rules;
+                    let mut cache = self.cache.lock().unwrap();
+                    if self.generation.load(Ordering::Acquire) == generation {
+                        *cache = Some(rules.clone());
+                    }
+                    Ok(rules)
+                }
                 Err(SettingsError::Cancelled) => {
                     Err(HostError::Cancelled("command rules read cancelled".into()))
                 }
@@ -96,10 +134,24 @@ impl DynPlugin for CommandRulesPlugin {
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let settings = ctx.require_at(&self.settings)?;
-            ctx.provide_at(
-                self.host.clone(),
-                Arc::new(CommandRulesHost(Arc::new(SettingsRules(settings)))),
-            )?;
+            let rules = Arc::new(SettingsRules::new(settings));
+            ctx.provide_at(self.host.clone(), Arc::new(CommandRulesHost(rules.clone())))?;
+            let changes = {
+                let rules = rules.clone();
+                ctx.listen::<SettingsChanged>()
+                    .name(settings_changes(PermissionSettings::NAMESPACE))
+                    .on(move |_, _| {
+                        let rules = rules.clone();
+                        async move {
+                            rules.invalidate();
+                            Ok(None)
+                        }
+                    })?
+            };
+            ctx.effect(move || async move {
+                drop(changes);
+                Ok(())
+            })?;
             Ok(Effect::Done)
         })
     }
