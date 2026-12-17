@@ -221,7 +221,7 @@ impl FileTools {
         input.insert("pattern".into(), json!(query));
         input.insert("literal".into(), json!(true));
         input.insert("limit".into(), json!(100));
-        let result = search::grep(self, "find", &input, cancel)
+        let result = search::grep(self, "find", &input, cancel, false)
             .await
             .map_err(|error| failed(error.to_string()))?;
         let fields = result.structured_content.unwrap_or_default();
@@ -268,7 +268,7 @@ impl FileTools {
             "write" => write::run(self, input, reads, cancel).await,
             "edit" => edit::run(self, input, reads, cancel).await,
             "glob" => search::glob(self, input, cancel).await,
-            "grep" => search::grep(self, &call.id, input, cancel).await,
+            "grep" => search::grep(self, &call.id, input, cancel, true).await,
             name => Err(HostError::failed(format!("unknown file tool: {name}"))),
         }
     }

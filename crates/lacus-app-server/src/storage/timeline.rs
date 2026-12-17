@@ -2429,8 +2429,7 @@ fn copy_fork_rows(
     content: &[String],
 ) -> Result<()> {
     let cut = sql_sequence(at)?;
-    // Intermediate chunks need no sync of their own: the final transaction
-    // runs with `synchronous=FULL` and its fsync covers every earlier frame.
+    // Chunks commit under `synchronous=NORMAL`, as the writer connection does.
     connection
         .pragma_update(None, "synchronous", "NORMAL")
         .map_err(error)?;
@@ -2519,7 +2518,7 @@ fn copy_fork_rows(
     }
     let config = config.expect("the source config was read");
     connection
-        .pragma_update(None, "synchronous", "FULL")
+        .pragma_update(None, "synchronous", "NORMAL")
         .map_err(error)?;
     chunk(connection, |tx| {
         // A fork is a new Session of the client that forked it, never its
@@ -2608,7 +2607,7 @@ fn copy_fork_rows(
 /// Timeline tables in bounded transactions.
 fn drop_session(connection: &mut Connection, session: &str) -> Result<usize> {
     connection
-        .pragma_update(None, "synchronous", "FULL")
+        .pragma_update(None, "synchronous", "NORMAL")
         .map_err(error)?;
     let released = chunk(connection, |tx| {
         let released = files::release(tx, session).map_err(error)?;

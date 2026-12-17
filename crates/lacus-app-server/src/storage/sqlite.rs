@@ -730,7 +730,7 @@ impl SqliteStorage {
             .pragma_update(None, "journal_mode", "WAL")
             .map_err(storage)?;
         connection
-            .pragma_update(None, "synchronous", "FULL")
+            .pragma_update(None, "synchronous", "NORMAL")
             .map_err(storage)?;
         connection
             .pragma_update(None, "wal_autocheckpoint", 0)
@@ -743,10 +743,6 @@ impl SqliteStorage {
             .map_err(storage)?;
         connection
             .pragma_update(None, "foreign_keys", true)
-            .map_err(storage)?;
-        #[cfg(target_os = "macos")]
-        connection
-            .pragma_update(None, "fullfsync", true)
             .map_err(storage)?;
         let _ = std::fs::remove_file(startup_note_path(&path));
         let readers = Readers::open(&path)?;
@@ -907,10 +903,6 @@ impl SqliteStorage {
                 .map_err(storage)?;
             connection
                 .pragma_update(None, "foreign_keys", false)
-                .map_err(storage)?;
-            #[cfg(target_os = "macos")]
-            connection
-                .pragma_update(None, "fullfsync", true)
                 .map_err(storage)?;
             let result = catch_unwind(AssertUnwindSafe(|| operation(&mut connection)));
             outcome(&connection, result)

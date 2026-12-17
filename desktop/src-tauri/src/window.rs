@@ -42,6 +42,10 @@ pub struct WindowState {
     pub height: f64,
     pub maximized: bool,
     pub zoom: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub x: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub y: Option<f64>,
 }
 
 impl Default for WindowState {
@@ -51,6 +55,8 @@ impl Default for WindowState {
             height: DEFAULT_SIZE.1,
             maximized: false,
             zoom: 0,
+            x: None,
+            y: None,
         }
     }
 }
@@ -87,6 +93,8 @@ impl WindowState {
             height: length(self.height, DEFAULT_SIZE.1, MIN_SIZE.1),
             maximized: self.maximized,
             zoom: self.zoom.clamp(*ZOOM_LEVELS.start(), *ZOOM_LEVELS.end()),
+            x: self.x.filter(|value| value.is_finite()),
+            y: self.y.filter(|value| value.is_finite()),
         }
     }
 
@@ -177,7 +185,7 @@ fn workspace_window<'a>(
 /// Opens the main window on the boot page.
 pub fn build(app: &AppHandle, desktop: &Arc<Desktop>) -> Result<WebviewWindow> {
     let state = *desktop.window_state.lock().unwrap();
-    let window = workspace_window(
+    let builder = workspace_window(
         app,
         MAIN,
         WebviewUrl::App("index.html".into()),
@@ -185,11 +193,36 @@ pub fn build(app: &AppHandle, desktop: &Arc<Desktop>) -> Result<WebviewWindow> {
     )
     .inner_size(state.width, state.height)
     .min_inner_size(MIN_SIZE.0, MIN_SIZE.1)
-    .center()
-    .maximized(state.maximized)
-    .build()?;
+    .maximized(state.maximized);
+    let builder = match (state.x, state.y) {
+        (Some(x), Some(y)) if position_is_visible(app, x, y, state.width, state.height) => {
+            builder.position(x, y)
+        }
+        _ => builder.center(),
+    };
+    let window = builder.build()?;
     let _ = window.set_zoom(state.zoom_factor());
     Ok(window)
+}
+
+fn position_is_visible(app: &AppHandle, x: f64, y: f64, width: f64, height: f64) -> bool {
+    let Ok(monitors) = app.available_monitors() else {
+        return false;
+    };
+    monitors.iter().any(|monitor| {
+        let scale = monitor.scale_factor();
+        if !scale.is_finite() || scale <= 0.0 {
+            return false;
+        }
+        let area = monitor.work_area();
+        let left = area.position.x as f64 / scale;
+        let top = area.position.y as f64 / scale;
+        let right = left + area.size.width as f64 / scale;
+        let bottom = top + area.size.height as f64 / scale;
+        let visible_width = (x + width).min(right) - x.max(left);
+        let visible_height = (y + height).min(bottom) - y.max(top);
+        visible_width >= 100.0 && visible_height >= 60.0
+    })
 }
 
 /// Opens `url`, a Session's page, in that Session's window, or brings the
@@ -379,13 +412,22 @@ pub fn remember(app: &AppHandle) {
     let normal = !maximized
         && !window.is_fullscreen().unwrap_or(false)
         && !window.is_minimized().unwrap_or(false);
-    if normal && let (Ok(size), Ok(scale)) = (window.inner_size(), window.scale_factor()) {
-        // macOS can report a point more than the size the window opened
-        // with; keeping such a difference would grow the window each launch.
-        let size = size.to_logical::<f64>(scale);
-        if (size.width - state.width).abs() > 1.0 || (size.height - state.height).abs() > 1.0 {
-            state.width = size.width;
-            state.height = size.height;
+    if normal {
+        if let (Ok(size), Ok(scale)) = (window.inner_size(), window.scale_factor()) {
+            // macOS can report a point more than the size the window opened
+            // with; keeping such a difference would grow the window each launch.
+            let size = size.to_logical::<f64>(scale);
+            if (size.width - state.width).abs() > 1.0 || (size.height - state.height).abs() > 1.0 {
+                state.width = size.width;
+                state.height = size.height;
+            }
+        }
+        if let (Ok(position), Ok(scale)) = (window.outer_position(), window.scale_factor()) {
+            let position = position.to_logical::<f64>(scale);
+            if position.x.is_finite() && position.y.is_finite() {
+                state.x = Some(position.x);
+                state.y = Some(position.y);
+            }
         }
     }
     state.maximized = maximized;
@@ -393,6 +435,22 @@ pub fn remember(app: &AppHandle) {
     if let Err(error) = state.save(desktop.service.home()) {
         eprintln!("Lacus: cannot save the window state: {error}");
     }
+}
+
+const SAVE_DEBOUNCE: Duration = Duration::from_millis(400);
+static SAVE_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// Saves the window state once move and resize events have been quiet for
+/// [`SAVE_DEBOUNCE`].
+pub fn schedule_remember(app: &AppHandle) {
+    let generation = SAVE_GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(SAVE_DEBOUNCE).await;
+        if SAVE_GENERATION.load(Ordering::Acquire) == generation {
+            remember(&app);
+        }
+    });
 }
 
 /// Applies a zoom command to the page and keeps the level for later launches.

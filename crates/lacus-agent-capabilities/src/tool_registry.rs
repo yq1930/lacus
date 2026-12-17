@@ -204,7 +204,8 @@ impl ToolRegistry {
     /// Every declaration, after taking in what is registered now (a
     /// request's read, as `snapshot`): the mounted host and registered tools
     /// (in mount list order, or the host's tools then the registered ones by
-    /// name), then other source tools by key, in set order.
+    /// name), then other source tools by key, in set order, with dynamic
+    /// `~activated` sources after all fixed sources.
     pub fn definitions(&self) -> Vec<ToolDefinition> {
         self.snapshot().0
     }
@@ -234,9 +235,7 @@ impl ToolRegistry {
                 )
                 .collect(),
         };
-        let other = sources
-            .current
-            .values()
+        let other = ordered_sets(sources)
             .filter(|set| !is_contributed(&set.key))
             .flat_map(|set| {
                 set.tools.iter().filter_map(move |tool| {
@@ -268,7 +267,7 @@ impl ToolRegistry {
     pub fn snapshot(&self) -> (Vec<ToolDefinition>, Vec<Arc<ToolSourceSet>>) {
         self.refresh();
         let sources = self.sources.lock().unwrap();
-        let sets: Vec<_> = sources.current.values().cloned().collect();
+        let sets: Vec<_> = ordered_sets(&sources).cloned().collect();
         (self.declared(&sources), sets)
     }
     /// The mounted host tool of this name.
@@ -287,15 +286,10 @@ impl ToolRegistry {
         let set = sources.current.get(&format!("{CONTRIBUTED}:{name}"))?;
         set.tools.first().cloned()
     }
-    /// The current sets, by key.
+    /// The current sets, fixed sources by key then dynamic activated sources.
     pub fn sources(&self) -> Vec<Arc<ToolSourceSet>> {
-        self.sources
-            .lock()
-            .unwrap()
-            .current
-            .values()
-            .cloned()
-            .collect()
+        let sources = self.sources.lock().unwrap();
+        ordered_sets(&sources).cloned().collect()
     }
     /// The current or a still-held replaced version of a key.
     pub fn source(&self, key: &str, version: &str) -> Option<Arc<ToolSourceSet>> {
@@ -651,6 +645,20 @@ pub fn allowlist_matches(pattern: &str, set_key: &str, tool: &ToolDefinition) ->
 /// declared by a configuration without a tool part through `bind_current`.
 pub fn is_contributed(key: &str) -> bool {
     owns(CONTRIBUTED, key)
+}
+
+/// Fixed source sets first, then dynamic `~activated` sets, each in key order.
+fn ordered_sets(sources: &Sources) -> impl Iterator<Item = &Arc<ToolSourceSet>> {
+    sources
+        .current
+        .values()
+        .filter(|set| !set.key.contains("~activated"))
+        .chain(
+            sources
+                .current
+                .values()
+                .filter(|set| set.key.contains("~activated")),
+        )
 }
 
 fn owns(name: &str, key: &str) -> bool {

@@ -232,6 +232,11 @@ fn main() {
         }
         RunEvent::WindowEvent {
             label,
+            event: WindowEvent::Moved(_) | WindowEvent::Resized(_),
+            ..
+        } if label == window::MAIN => window::schedule_remember(app),
+        RunEvent::WindowEvent {
+            label,
             event: WindowEvent::Destroyed,
             ..
         } if label.starts_with(ssh::PREFIX) => ssh::closed(app, &label),

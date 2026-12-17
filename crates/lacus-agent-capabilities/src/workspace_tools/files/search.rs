@@ -40,6 +40,7 @@ const GLOB_COLLECT_CAP: usize = 20_000;
 const GREP_HARD_DEADLINE_MS: u64 = 30_000;
 const GREP_DEFAULT_TIMEOUT_MS: u64 = 8_000;
 const GREP_MAX_LINE_LENGTH: usize = 500;
+const GREP_MAX_CONTEXT_LINE_LENGTH: usize = 300;
 const GREP_MAX_REGEX_LENGTH: usize = 512;
 const GREP_MAX_NESTING_DEPTH: usize = 32;
 const EXCLUDED_DIRS: [&str; 7] = [".git", ".svn", ".hg", ".bzr", ".jj", ".sl", "node_modules"];
@@ -97,28 +98,18 @@ pub(super) fn grep_definition() -> Value {
                     "type": "string",
                     "description": "Optional glob pattern to limit searched files, for example \"*.{ts,tsx}\".",
                 },
-                "glob": { "type": "string", "description": "Alias for include." },
                 "outputMode": {
                     "type": "string",
                     "enum": ["content", "files"],
                     "description": "Output style. Defaults to \"content\".",
                 },
-                "output_mode": {
-                    "type": "string",
-                    "enum": ["content", "files"],
-                    "description": "Alias for outputMode.",
-                },
                 "beforeContext": context("Number of context lines to show before each match."),
                 "afterContext": context("Number of context lines to show after each match."),
                 "context": context("Shared context line count used for both beforeContext and afterContext."),
-                "-B": context("Alias for beforeContext."),
-                "-A": context("Alias for afterContext."),
-                "-C": context("Alias for context."),
                 "lineNumbers": {
                     "type": "boolean",
                     "description": "When true, include line numbers in content output. Defaults to true.",
                 },
-                "-n": { "type": "boolean", "description": "Alias for lineNumbers." },
                 "limit": {
                     "type": "number",
                     "minimum": 1,
@@ -307,6 +298,18 @@ fn walk_builder(
         overrides.add(&format!("!{dir}/**")).map_err(backend)?;
     }
     overrides.add("!*.min.js").map_err(backend)?;
+    if first.is_none() {
+        for pattern in [
+            "!package-lock.json",
+            "!pnpm-lock.yaml",
+            "!yarn.lock",
+            "!Cargo.lock",
+            "!*.min.css",
+            "!*.map",
+        ] {
+            overrides.add(pattern).map_err(backend)?;
+        }
+    }
     let mut builder = WalkBuilder::new(root);
     builder
         .hidden(false)
@@ -588,6 +591,7 @@ pub(super) async fn grep(
     call_id: &str,
     input: &JsonObject,
     cancel: CancellationToken,
+    offload: bool,
 ) -> Result<ToolResult, HostError> {
     let (cwd, home, input, output_dir, call_id) = (
         tools.cwd.clone(),
@@ -596,7 +600,7 @@ pub(super) async fn grep(
         tools.output_dir.clone(),
         call_id.to_owned(),
     );
-    run(move || run_grep(&cwd, &home, &input, &output_dir, &call_id, cancel)).await
+    run(move || run_grep(&cwd, &home, &input, &output_dir, &call_id, offload, cancel)).await
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -908,6 +912,7 @@ fn run_grep(
     input: &JsonObject,
     output_dir: &Path,
     call_id: &str,
+    offload: bool,
     cancel: CancellationToken,
 ) -> Result<ToolResult, SearchError> {
     let request = normalize_grep_input(input)?;
@@ -1125,21 +1130,25 @@ fn run_grep(
     let content = if js_len(&content) > GREP_INLINE_MAX_CHARS
         || content.len() > GREP_INLINE_MAX_CHARS
     {
-        match write_output(output_dir, "grep", call_id, &content) {
-            Ok(path) => {
-                let path = path.to_string_lossy().into_owned();
-                let heading = content
-                    .split_once("\n\n")
-                    .map_or(content.as_str(), |(heading, _)| heading);
-                let preview = grep_preview(&content, &path);
-                fields.insert("offloaded".into(), Value::Bool(true));
-                fields.insert("outputPath".into(), Value::String(path.clone()));
-                format!(
-                    "{heading}\n\nGrep output too large ({} bytes). Full output: {path}\n\nPreview:\n{preview}",
-                    content.len()
-                )
+        if !offload {
+            clip_grep_output(&content)
+        } else {
+            match write_output(output_dir, "grep", call_id, &content) {
+                Ok(path) => {
+                    let path = path.to_string_lossy().into_owned();
+                    let heading = content
+                        .split_once("\n\n")
+                        .map_or(content.as_str(), |(heading, _)| heading);
+                    let preview = grep_preview(&content, &path);
+                    fields.insert("offloaded".into(), Value::Bool(true));
+                    fields.insert("outputPath".into(), Value::String(path.clone()));
+                    format!(
+                        "{heading}\n\nGrep output too large ({} bytes). Full output: {path}\n\nPreview:\n{preview}",
+                        content.len()
+                    )
+                }
+                Err(_) => clip_grep_output(&content),
             }
-            Err(_) => clip_grep_output(&content),
         }
     } else {
         content
@@ -1305,7 +1314,7 @@ impl FileSearch<'_> {
                 let range = |from: u64, to: u64| -> Vec<String> {
                     (from..=to)
                         .filter(|line| *line >= 1)
-                        .map(|line| lines[line as usize - 1].to_owned())
+                        .map(|line| truncate_context_line(lines[line as usize - 1].to_owned()))
                         .collect()
                 };
                 let before_lines = if start < record.line {
@@ -1424,51 +1433,51 @@ impl FileSink<'_> {
     }
     fn on_match(&mut self, line: u64, bytes: &[u8]) -> Result<bool, SearchError> {
         self.raw += 1;
+        self.eligible += 1;
         let text = Self::line_text(bytes);
-        if js_len(&text) <= GREP_MAX_LINE_LENGTH {
-            self.eligible += 1;
-            if self.request.mode == OutputMode::Content {
-                if let Some(index) = self.after_of_last(line) {
-                    let last = &mut self.current[index];
-                    last.context
-                        .get_or_insert_with(MatchContext::default)
-                        .after
-                        .push(text.clone());
-                }
-                let owned: Vec<(u64, String)> = self
-                    .before
-                    .drain(..)
-                    .filter(|(number, _)| {
-                        *number + self.request.before as u64 >= line && *number < line
-                    })
-                    .collect();
-                let start = self
-                    .matcher
-                    .find(text.as_bytes())
-                    .ok()
-                    .flatten()
-                    .map_or(0, |found| found.start());
-                let start = text.floor_char_boundary(start);
-                let mut record = ContentMatch {
-                    file: self.file.clone(),
-                    line,
-                    column: js_len(&text[..start]) + 1,
-                    content: text,
-                    before_start_line: None,
-                    context: None,
-                };
-                if let Some((first, _)) = owned.first() {
-                    record.before_start_line = Some(*first);
-                    record.context = Some(MatchContext {
-                        before: owned.into_iter().map(|(_, text)| text).collect(),
-                        after: Vec::new(),
-                    });
-                }
-                self.current.push(record);
-                self.last = Some(self.current.len() - 1);
-                if self.results.matches.len() + self.current.len() > self.request.limit {
-                    return self.commit_current();
-                }
+        if self.request.mode == OutputMode::Content {
+            let start = self
+                .matcher
+                .find(text.as_bytes())
+                .ok()
+                .flatten()
+                .map_or(0, |found| found.start());
+            let start = text.floor_char_boundary(start);
+            let column = js_len(&text[..start]) + 1;
+            let content = truncate_match_line(text, start, GREP_MAX_LINE_LENGTH);
+            if let Some(index) = self.after_of_last(line) {
+                let last = &mut self.current[index];
+                last.context
+                    .get_or_insert_with(MatchContext::default)
+                    .after
+                    .push(content.clone());
+            }
+            let owned: Vec<(u64, String)> = self
+                .before
+                .drain(..)
+                .filter(|(number, _)| {
+                    *number + self.request.before as u64 >= line && *number < line
+                })
+                .collect();
+            let mut record = ContentMatch {
+                file: self.file.clone(),
+                line,
+                column,
+                content,
+                before_start_line: None,
+                context: None,
+            };
+            if let Some((first, _)) = owned.first() {
+                record.before_start_line = Some(*first);
+                record.context = Some(MatchContext {
+                    before: owned.into_iter().map(|(_, text)| text).collect(),
+                    after: Vec::new(),
+                });
+            }
+            self.current.push(record);
+            self.last = Some(self.current.len() - 1);
+            if self.results.matches.len() + self.current.len() > self.request.limit {
+                return self.commit_current();
             }
         }
         if self.raw >= GREP_MAX_MATCHES_PER_FILE {
@@ -1481,7 +1490,7 @@ impl FileSink<'_> {
         if self.request.mode != OutputMode::Content || self.prefix_committed {
             return;
         }
-        let text = Self::line_text(bytes);
+        let text = truncate_context_line(Self::line_text(bytes));
         if let Some(index) = self.after_of_last(line) {
             self.current[index]
                 .context
@@ -1521,6 +1530,85 @@ impl Sink for FileSink<'_> {
         self.binary = true;
         Ok(false)
     }
+}
+
+/// The prefix of `text` within `max` UTF-16 code units, on a char boundary.
+fn js_prefix(text: &str, max: usize) -> (&str, usize) {
+    let mut units = 0;
+    let mut end = 0;
+    for (index, ch) in text.char_indices() {
+        let width = ch.len_utf16();
+        if units + width > max {
+            break;
+        }
+        units += width;
+        end = index + ch.len_utf8();
+    }
+    (&text[..end], units)
+}
+
+/// The suffix of `text` within `max` UTF-16 code units, on a char boundary.
+fn js_suffix(text: &str, max: usize) -> (&str, usize) {
+    let mut units = 0;
+    let mut start = text.len();
+    for (index, ch) in text.char_indices().rev() {
+        let width = ch.len_utf16();
+        if units + width > max {
+            break;
+        }
+        units += width;
+        start = index;
+    }
+    (&text[start..], units)
+}
+
+fn truncate_context_line(text: String) -> String {
+    if js_len(&text) <= GREP_MAX_CONTEXT_LINE_LENGTH {
+        return text;
+    }
+    let (prefix, _) = js_prefix(&text, GREP_MAX_CONTEXT_LINE_LENGTH - 1);
+    format!("{prefix}…")
+}
+
+fn truncate_match_line(text: String, match_start: usize, max: usize) -> String {
+    let total = js_len(&text);
+    if total <= max {
+        return text;
+    }
+    let match_start = text.floor_char_boundary(match_start.min(text.len()));
+    let before = &text[..match_start];
+    let after = &text[match_start..];
+    let match_units = js_len(before);
+    let after_units = total - match_units;
+    let (left, left_units) = js_suffix(before, max / 2);
+    let mut left_cut = left.len() < before.len();
+    let remaining = max - left_units - usize::from(left_cut);
+    let mut output = String::with_capacity(max * 4);
+    if after_units <= remaining {
+        let extra = remaining - after_units;
+        let left = if extra > 0 && left_cut {
+            let (expanded, _) = js_suffix(before, max / 2 + extra);
+            left_cut = expanded.len() < before.len();
+            expanded
+        } else {
+            left
+        };
+        if left_cut {
+            output.push('…');
+        }
+        output.push_str(left);
+        output.push_str(after);
+        return output;
+    }
+    let right_units = remaining - 1;
+    let (right, _) = js_prefix(after, right_units);
+    if left_cut {
+        output.push('…');
+    }
+    output.push_str(left);
+    output.push_str(right);
+    output.push('…');
+    output
 }
 
 fn clip_grep_output(text: &str) -> String {

@@ -1725,6 +1725,9 @@ fn escape_byte(byte: u8) -> String {
 /// Removes ANSI escapes, collapses bare carriage-return rewrites, and removes
 /// control characters except `\t\n\r` and U+FFF9–U+FFFB.
 pub fn sanitize(text: &str) -> String {
+    if !needs_sanitizing(text) {
+        return text.to_owned();
+    }
     let chars: Vec<char> = text.chars().collect();
     let mut stripped = String::with_capacity(text.len());
     let mut index = 0;
@@ -1743,6 +1746,21 @@ pub fn sanitize(text: &str) -> String {
                 || matches!(ch, '\u{7f}'..='\u{9f}' | '\u{fff9}'..='\u{fffb}'))
         })
         .collect()
+}
+
+fn needs_sanitizing(text: &str) -> bool {
+    if text.as_bytes().iter().any(|&byte| {
+        matches!(
+            byte,
+            0x1b | b'\r' | 0x00..=0x08 | 0x0b | 0x0c | 0x0e..=0x1f | 0x7f
+        )
+    }) {
+        return true;
+    }
+    !text.is_ascii()
+        && text
+            .chars()
+            .any(|ch| matches!(ch, '\u{80}'..='\u{9f}' | '\u{fff9}'..='\u{fffb}'))
 }
 
 fn skip_escape(chars: &[char], start: usize) -> usize {
@@ -1928,7 +1946,7 @@ pub fn format_offload_preview(
         format!("... ({omitted} bytes omitted; full output saved to {output_path}) ...")
     };
     if total_bytes <= tail.len() as u64 {
-        let full = sanitize(tail);
+        let full = collapse_repeated_lines(&sanitize(tail));
         if full.len() <= max {
             return full;
         }
@@ -1944,8 +1962,8 @@ pub fn format_offload_preview(
         let omitted = total_bytes.saturating_sub(shown as u64);
         return assemble_offload_preview(head_part, tail_part, &marker(omitted));
     }
-    let head_sanitized = sanitize(head);
-    let tail_sanitized = sanitize(tail);
+    let head_sanitized = collapse_repeated_lines(&sanitize(head));
+    let tail_sanitized = collapse_repeated_lines(&sanitize(tail));
     let head_part = head_lines(&head_sanitized, OFFLOAD_HEAD_BYTES).trim_end_matches('\n');
     let reserve = marker(total_bytes).len() + 2;
     let tail_budget = max.saturating_sub(head_part.len() + reserve);

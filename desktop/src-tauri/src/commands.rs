@@ -175,7 +175,7 @@ pub struct DroppedFilePayload {
 /// that cannot reach its path (an image attachment). Only paths recorded by
 /// the drop handler within the last five minutes may be read.
 #[tauri::command]
-pub fn read_dropped_file(
+pub async fn read_dropped_file(
     app: AppHandle,
     window: WebviewWindow,
     path: String,
@@ -195,32 +195,36 @@ pub fn read_dropped_file(
             return Err("This dropped file has expired; drop it again".into());
         }
     }
-    let meta = std::fs::metadata(&source)
-        .map_err(|error| format!("Cannot read the dropped file: {error}"))?;
-    if meta.is_dir() {
-        return Err("Dropped folders cannot be attached as files".into());
-    }
-    if !meta.is_file() {
-        return Err("Only regular files can be attached".into());
-    }
-    if meta.len() > DROPPED_READ_MAX_BYTES {
-        return Err("The dropped file is larger than 12 MiB".into());
-    }
-    let bytes =
-        std::fs::read(&source).map_err(|error| format!("Cannot read the dropped file: {error}"))?;
-    if bytes.len() as u64 > DROPPED_READ_MAX_BYTES {
-        return Err("The dropped file is larger than 12 MiB".into());
-    }
-    let name = source
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| path.clone());
-    let mime = mime_for(&source).to_owned();
-    Ok(DroppedFilePayload {
-        name,
-        mime,
-        base64: base64::engine::general_purpose::STANDARD.encode(bytes),
+    tauri::async_runtime::spawn_blocking(move || {
+        let meta = std::fs::metadata(&source)
+            .map_err(|error| format!("Cannot read the dropped file: {error}"))?;
+        if meta.is_dir() {
+            return Err("Dropped folders cannot be attached as files".into());
+        }
+        if !meta.is_file() {
+            return Err("Only regular files can be attached".into());
+        }
+        if meta.len() > DROPPED_READ_MAX_BYTES {
+            return Err("The dropped file is larger than 12 MiB".into());
+        }
+        let bytes = std::fs::read(&source)
+            .map_err(|error| format!("Cannot read the dropped file: {error}"))?;
+        if bytes.len() as u64 > DROPPED_READ_MAX_BYTES {
+            return Err("The dropped file is larger than 12 MiB".into());
+        }
+        let name = source
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.clone());
+        let mime = mime_for(&source).to_owned();
+        Ok(DroppedFilePayload {
+            name,
+            mime,
+            base64: base64::engine::general_purpose::STANDARD.encode(bytes),
+        })
     })
+    .await
+    .map_err(|error| format!("Cannot read the dropped file: {error}"))?
 }
 
 fn mime_for(path: &Path) -> &'static str {

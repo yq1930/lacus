@@ -216,6 +216,7 @@ impl DynPlugin for SessionTitle {
                             let state = observed.state.lock().unwrap();
                             if !observed.stop.is_cancelled()
                                 && !state.generating
+                                && !state.titled
                                 && !state.no_text
                                 && state.failures < 3
                             {
@@ -263,6 +264,7 @@ impl DynPlugin for SessionTitle {
 struct State {
     epoch: u64,
     generating: bool,
+    titled: bool,
     failures: usize,
     no_text: bool,
 }
@@ -296,7 +298,11 @@ impl Owner {
             let document = self.document().await;
             if !self.current(epoch) || document.as_ref().is_ok_and(|d| !d.enabled) { return Ok("skipped"); }
             let stored = self.store.metadata(&self.id).await;
-            if !self.current(epoch) || stored.as_ref().is_ok_and(|m| m.title.is_some()) { return Ok("skipped"); }
+            if !self.current(epoch) { return Ok("skipped"); }
+            if stored.as_ref().is_ok_and(|metadata| metadata.title.is_some()) {
+                self.state.lock().unwrap().titled = true;
+                return Ok("skipped");
+            }
             let mut first = None;
             let mut model = None;
             let mut operator = false;
@@ -370,7 +376,10 @@ impl Owner {
             let text = completed?;
             if text.is_empty() { return Err(()); }
             match self.store.set_title(&self.id, stored.revision, Some(Title { text, source: TitleSource::Auto })).await {
-                Ok(_) => Ok("completed"),
+                Ok(_) => {
+                    self.state.lock().unwrap().titled = true;
+                    Ok("completed")
+                }
                 Err(MetadataError::Storage(_)) => Err(()),
                 Err(_) => Ok("discarded"),
             }
@@ -449,7 +458,7 @@ impl Owner {
                     AuxiliaryRequest {
                         system: Some(SYSTEM.into()),
                         messages: vec![Message::text(Role::User, text)],
-                        max_output_tokens: None,
+                        max_output_tokens: Some(64),
                         session_id: Some(self.id.clone()),
                     },
                     cancel.clone(),
@@ -510,6 +519,7 @@ impl Owner {
             });
             match self.store.set_title(&self.id, stored.revision, title).await {
                 Ok(revision) => {
+                    self.state.lock().unwrap().titled = text.is_some();
                     return reply(
                         json!({"title":text, "titleSource":text.as_ref().map(|_| "manual"), "revision":revision}),
                     );

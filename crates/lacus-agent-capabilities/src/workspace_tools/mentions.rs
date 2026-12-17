@@ -4,10 +4,13 @@
 //! the same files in the same order. Only paths under the workspace root are
 //! offered; a query that names a path outside it finds nothing.
 
-use ignore::WalkBuilder;
-use std::collections::HashMap;
+use ignore::{WalkBuilder, WalkState};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Condvar, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::{Duration, Instant};
 
 pub const DEFAULT_LIMIT: usize = 20;
@@ -16,7 +19,7 @@ const MAX_DEPTH: usize = 8;
 const MAX_ENTRIES: usize = 50_000;
 const WALK_BUDGET: Duration = Duration::from_secs(2);
 /// A walked index is reused this long before the workspace is walked again.
-const INDEX_TTL: Duration = Duration::from_secs(10);
+const INDEX_TTL: Duration = Duration::from_secs(30);
 
 /// Directories never walked, wherever they are.
 const SKIPPED: &[&str] = &[
@@ -61,27 +64,80 @@ pub struct Candidate {
     pub dir: bool,
 }
 
-type Walked = HashMap<PathBuf, (Instant, Arc<Vec<Entry>>)>;
+struct Cached {
+    at: Instant,
+    entries: Arc<Vec<Entry>>,
+}
+
+#[derive(Default)]
+struct Walked {
+    entries: HashMap<PathBuf, Cached>,
+    building: HashSet<PathBuf>,
+}
 
 /// The walked indexes of the workspace roots, each reused for [`INDEX_TTL`].
-#[derive(Default)]
 pub struct MentionIndex {
-    walked: Mutex<Walked>,
+    state: Arc<(Mutex<Walked>, Condvar)>,
+}
+
+impl Default for MentionIndex {
+    fn default() -> Self {
+        Self {
+            state: Arc::new((Mutex::new(Walked::default()), Condvar::new())),
+        }
+    }
 }
 
 impl MentionIndex {
     fn entries(&self, root: &Path) -> Arc<Vec<Entry>> {
-        if let Ok(walked) = self.walked.lock()
-            && let Some((at, entries)) = walked.get(root)
-            && at.elapsed() < INDEX_TTL
-        {
-            return entries.clone();
+        let (lock, ready) = &*self.state;
+        let mut walked = lock.lock().unwrap();
+        if let Some(cached) = walked.entries.get(root) {
+            let entries = cached.entries.clone();
+            if cached.at.elapsed() < INDEX_TTL {
+                return entries;
+            }
+            if walked.building.insert(root.to_path_buf()) {
+                let state = self.state.clone();
+                let root = root.to_path_buf();
+                std::thread::spawn(move || {
+                    let entries = Arc::new(walk(&root));
+                    let (lock, ready) = &*state;
+                    let mut walked = lock.lock().unwrap();
+                    walked.entries.insert(
+                        root.clone(),
+                        Cached {
+                            at: Instant::now(),
+                            entries,
+                        },
+                    );
+                    walked.building.remove(&root);
+                    drop(walked);
+                    ready.notify_all();
+                });
+            }
+            return entries;
         }
-        let entries = Arc::new(walk(root));
-        if let Ok(mut walked) = self.walked.lock() {
-            walked.insert(root.to_path_buf(), (Instant::now(), entries.clone()));
+        if walked.building.insert(root.to_path_buf()) {
+            drop(walked);
+            let entries = Arc::new(walk(root));
+            let mut walked = lock.lock().unwrap();
+            walked.entries.insert(
+                root.to_path_buf(),
+                Cached {
+                    at: Instant::now(),
+                    entries: entries.clone(),
+                },
+            );
+            walked.building.remove(root);
+            drop(walked);
+            ready.notify_all();
+            return entries;
         }
-        entries
+        while !walked.entries.contains_key(root) {
+            walked = ready.wait(walked).unwrap();
+        }
+        walked.entries[root].entries.clone()
     }
 
     /// The best `limit` matches of `query` under `root`, best first.
@@ -138,7 +194,8 @@ impl MentionIndex {
 /// entry and time budget.
 fn walk(root: &Path) -> Vec<Entry> {
     let started = Instant::now();
-    let walker = WalkBuilder::new(root)
+    let mut builder = WalkBuilder::new(root);
+    builder
         .max_depth(Some(MAX_DEPTH))
         .hidden(false)
         .git_ignore(true)
@@ -153,29 +210,55 @@ fn walk(root: &Path) -> Vec<Entry> {
                     .file_name()
                     .to_str()
                     .is_some_and(|name| SKIPPED.contains(&name))
-        })
-        .build();
-    let mut entries = Vec::new();
-    for entry in walker {
-        if started.elapsed() > WALK_BUDGET || entries.len() >= MAX_ENTRIES {
-            break;
-        }
-        let Ok(entry) = entry else { continue };
-        if entry.depth() == 0 {
-            continue;
-        }
-        let Ok(rel) = entry.path().strip_prefix(root) else {
-            continue;
-        };
-        let Some(rel) = rel.to_str() else { continue };
-        let rel = rel.replace(std::path::MAIN_SEPARATOR, "/");
-        entries.push(Entry {
-            lower: rel.to_lowercase(),
-            rel,
-            dir: entry.file_type().is_some_and(|kind| kind.is_dir()),
-            depth: entry.depth(),
         });
-    }
+    let threads = std::thread::available_parallelism()
+        .map(|count| count.get().min(8))
+        .unwrap_or(4);
+    builder.threads(threads);
+    let entries = Mutex::new(Vec::new());
+    let stopped = AtomicBool::new(false);
+    builder.build_parallel().run(|| {
+        let entries = &entries;
+        let stopped = &stopped;
+        let started = &started;
+        Box::new(move |entry| {
+            if stopped.load(Ordering::Relaxed) {
+                return WalkState::Quit;
+            }
+            if started.elapsed() > WALK_BUDGET {
+                stopped.store(true, Ordering::Relaxed);
+                return WalkState::Quit;
+            }
+            let Ok(entry) = entry else {
+                return WalkState::Continue;
+            };
+            if entry.depth() == 0 {
+                return WalkState::Continue;
+            }
+            let Ok(rel) = entry.path().strip_prefix(root) else {
+                return WalkState::Continue;
+            };
+            let Some(rel) = rel.to_str() else {
+                return WalkState::Continue;
+            };
+            let rel = rel.replace(std::path::MAIN_SEPARATOR, "/");
+            let entry = Entry {
+                lower: rel.to_lowercase(),
+                rel,
+                dir: entry.file_type().is_some_and(|kind| kind.is_dir()),
+                depth: entry.depth(),
+            };
+            let mut entries = entries.lock().unwrap();
+            if entries.len() >= MAX_ENTRIES {
+                stopped.store(true, Ordering::Relaxed);
+                return WalkState::Quit;
+            }
+            entries.push(entry);
+            WalkState::Continue
+        })
+    });
+    let mut entries = entries.into_inner().unwrap();
+    entries.sort_by(|left, right| left.rel.cmp(&right.rel));
     entries
 }
 
