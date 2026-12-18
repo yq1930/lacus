@@ -81,10 +81,19 @@ pub(crate) struct FileStat {
     dev: u64,
     #[cfg(unix)]
     ino: u64,
+    #[cfg(unix)]
+    ctime_secs: i64,
+    #[cfg(unix)]
+    ctime_nanos: u32,
+    #[cfg(unix)]
+    mode: u32,
 }
 
 impl FileStat {
     pub(crate) fn from_metadata(metadata: &std::fs::Metadata) -> Option<Self> {
+        if !metadata.is_file() {
+            return None;
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
@@ -94,6 +103,9 @@ impl FileStat {
                 modified_nanos: u32::try_from(metadata.mtime_nsec()).ok()?,
                 dev: metadata.dev(),
                 ino: metadata.ino(),
+                ctime_secs: metadata.ctime(),
+                ctime_nanos: u32::try_from(metadata.ctime_nsec()).ok()?,
+                mode: metadata.mode(),
             })
         }
         #[cfg(not(unix))]
@@ -282,7 +294,10 @@ impl FileReads {
         };
         let encoding_matches = match requested_encoding {
             None => binding.encoding_source != EncodingSource::User,
-            Some(name) => requested_encoding_matches(&binding, name),
+            Some(name) => {
+                (binding.bom != Bom::None || binding.encoding_source == EncodingSource::User)
+                    && requested_encoding_matches(&binding, name)
+            }
         };
         if !encoding_matches || (total_lines != 0 && offset > total_lines) {
             return Ok(None);

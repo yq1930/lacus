@@ -473,7 +473,6 @@ async fn run_one(
             "kind": "text",
             "lines": total_lines,
         });
-        reads.set(path, binding, established);
         return Ok((succeeded(stub, structured), None));
     }
     let outcome = blocking(move || read_text(&input, path, &cancel))
@@ -515,7 +514,6 @@ async fn run_one(
                     "[Unchanged since previous read in this context: {requested_path} (lines {offset}-{end}, {lines} lines total). Pass force: true to re-read full content.]"
                 )
             };
-            reads.set(path.clone(), binding, established);
             if let Some(stat) = stat {
                 reads.record_stat(&path, &revision, stat, total_lines);
             }

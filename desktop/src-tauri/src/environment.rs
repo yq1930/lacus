@@ -48,7 +48,7 @@ const PROXY_NAMES: [&str; 6] = [
     "all_proxy",
 ];
 
-const CACHE_VERSION: u32 = 1;
+const CACHE_VERSION: u32 = 2;
 const CACHE_TTL_SECS: u64 = 24 * 60 * 60;
 const CACHE_FILE: &str = "shell-env-cache.json";
 const USER_RC_FILES: [&str; 8] = [
@@ -61,7 +61,15 @@ const USER_RC_FILES: [&str; 8] = [
     ".profile",
     ".bashrc",
 ];
-const SYSTEM_RC_FILES: [&str; 4] = ["/etc/zshenv", "/etc/zprofile", "/etc/zshrc", "/etc/paths"];
+const SYSTEM_RC_FILES: [&str; 7] = [
+    "/etc/zshenv",
+    "/etc/zprofile",
+    "/etc/zshrc",
+    "/etc/paths",
+    "/etc/profile",
+    "/etc/bashrc",
+    "/etc/paths.d",
+];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct RcFileState {

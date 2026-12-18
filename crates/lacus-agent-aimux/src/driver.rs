@@ -32,6 +32,7 @@ const OPENAI_CODEX_PRESET: &str = "openai-codex";
 /// has a registry row. Every other accepted name is a registry row.
 const COMPATIBLE_PACKAGES: [&str; 2] = ["deepseek", "xai"];
 const MAX_REDIRECTS: usize = 10;
+const PROXY_TRANSPORT_CAP: usize = 16;
 
 /// Whether `name` is a preset the compatible protocol builds: a registry row,
 /// or a package whose options Lacus maps by name. Any other package name, such
@@ -201,29 +202,33 @@ fn name_redirect_target(mut error: AiMuxError) -> AiMuxError {
     error
 }
 
-/// A transport carrying one connection's proxy, timeout and query.
-///
-/// Without a proxy it is a clone of the driver's own transport, which shares
-/// its connection pool; only a proxy needs a client of its own. Taking the
-/// shared transport here keeps a query or a timeout from costing a new pool
-/// per request.
+/// A transport carrying one connection's timeout and query.
 fn fetch(
-    shared: &ReqwestFetch,
+    transport: ReqwestFetch,
     network: &ModelNetwork,
     query: Vec<(String, String)>,
 ) -> FetchFunction {
-    let transport = match &network.proxy {
-        Some(proxy) => ReqwestFetch::new(ProxyConfig {
-            all_url: Some(proxy.clone()),
-            ..ProxyConfig::default()
-        }),
-        None => shared.clone(),
-    };
     Arc::new(LacusFetch {
         transport,
         timeout: network.timeout_ms.map(Duration::from_millis),
         query,
     })
+}
+
+/// Cache key for the proxy transport pool: every routing field that shapes
+/// the reqwest client, with proxy URLs normalized.
+fn proxy_transport_key(config: &ProxyConfig) -> String {
+    let normalize = |value: &Option<String>| {
+        let value = value.as_deref().unwrap_or_default().trim();
+        url::Url::parse(value).map_or_else(|_| value.to_owned(), |url| url.to_string())
+    };
+    format!(
+        "{}\u{1f}{}\u{1f}{}\u{1f}{}",
+        normalize(&config.http_url),
+        normalize(&config.https_url),
+        normalize(&config.all_url),
+        config.no_proxy.as_deref().unwrap_or_default().trim(),
+    )
 }
 
 /// The endpoint base the Anthropic model appends `/messages` to: the
@@ -439,6 +444,7 @@ pub(crate) struct AimuxDriver {
     generation: CancellationToken,
     tasks: TaskTracker,
     streams: Mutex<Vec<Weak<Mutex<Option<ModelStream>>>>>,
+    proxy_transports: Mutex<HashMap<String, ReqwestFetch>>,
 }
 impl AimuxDriver {
     pub fn new(generation: CancellationToken) -> Result<Arc<Self>, HostError> {
@@ -453,7 +459,28 @@ impl AimuxDriver {
             generation,
             tasks: TaskTracker::new(),
             streams: Mutex::new(Vec::new()),
+            proxy_transports: Mutex::new(HashMap::new()),
         }))
+    }
+    fn transport_for(&self, network: &ModelNetwork) -> ReqwestFetch {
+        let Some(proxy) = &network.proxy else {
+            return self.transport.clone();
+        };
+        let config = ProxyConfig {
+            all_url: Some(proxy.clone()),
+            ..ProxyConfig::default()
+        };
+        let key = proxy_transport_key(&config);
+        let mut transports = self.proxy_transports.lock().unwrap();
+        if let Some(transport) = transports.get(&key) {
+            return transport.clone();
+        }
+        let transport = ReqwestFetch::new(config);
+        if transports.len() >= PROXY_TRANSPORT_CAP {
+            transports.clear();
+        }
+        transports.insert(key, transport.clone());
+        transport
     }
     pub async fn close(&self) {
         {
@@ -470,6 +497,7 @@ impl AimuxDriver {
         }
         self.tasks.close();
         self.tasks.wait().await;
+        self.proxy_transports.lock().unwrap().clear();
     }
 }
 impl ModelDriver for AimuxDriver {
@@ -531,7 +559,7 @@ impl ModelDriver for AimuxDriver {
                 if network.proxy.is_none() && network.timeout_ms.is_none() && query.is_empty() {
                     self.fetch.clone()
                 } else {
-                    fetch(&self.transport, network, query)
+                    fetch(self.transport_for(network), network, query)
                 };
             if preset == Some(OPENAI_CODEX_PRESET) && protocol != ModelProtocol::OpenaiResponses {
                 return Err(HostError::classified(

@@ -16,6 +16,7 @@ use lacus_agent_types::{JsonObject, ToolResult};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
+    borrow::Cow,
     collections::VecDeque,
     path::{Path, PathBuf},
     sync::{
@@ -259,6 +260,61 @@ fn relative(root: &Path, path: &Path) -> String {
         .join("/")
 }
 
+/// Orders two paths by the relative string `record` labels them with, without
+/// allocating for UTF-8 components.
+fn relative_order(root: &Path, left: &Path, right: &Path) -> std::cmp::Ordering {
+    let left = left.strip_prefix(root).unwrap_or(left);
+    let right = right.strip_prefix(root).unwrap_or(right);
+    RelativeBytes::new(left).cmp(RelativeBytes::new(right))
+}
+
+struct RelativeBytes<'a> {
+    components: std::path::Components<'a>,
+    current: Option<Cow<'a, str>>,
+    offset: usize,
+    separator_pending: bool,
+}
+impl<'a> RelativeBytes<'a> {
+    fn new(path: &'a Path) -> Self {
+        let mut components = path.components();
+        let current = components
+            .next()
+            .map(|component| component.as_os_str().to_string_lossy());
+        Self {
+            components,
+            current,
+            offset: 0,
+            separator_pending: false,
+        }
+    }
+}
+impl Iterator for RelativeBytes<'_> {
+    type Item = u8;
+    fn next(&mut self) -> Option<u8> {
+        loop {
+            if self.separator_pending {
+                self.separator_pending = false;
+                return Some(b'/');
+            }
+            let text = self.current.as_ref()?;
+            let bytes = text.as_bytes();
+            if self.offset < bytes.len() {
+                let byte = bytes[self.offset];
+                self.offset += 1;
+                return Some(byte);
+            }
+            self.current = self
+                .components
+                .next()
+                .map(|component| component.as_os_str().to_string_lossy());
+            self.offset = 0;
+            if self.current.is_some() {
+                self.separator_pending = true;
+            }
+        }
+    }
+}
+
 fn file_name(path: &Path) -> String {
     path.file_name()
         .map(|name| name.to_string_lossy().into_owned())
@@ -410,6 +466,10 @@ fn run_glob(
                 let collected = &collected;
                 let cap_truncated = &cap_truncated;
                 let active = &active;
+                let mut local = ThreadEntries {
+                    shared: entries,
+                    entries: Vec::new(),
+                };
                 Box::new(move |entry| {
                     if stopped.load(Ordering::Relaxed) {
                         return WalkState::Quit;
@@ -430,32 +490,30 @@ fn run_glob(
                         return WalkState::Quit;
                     }
                     let modified = entry.metadata().ok().and_then(|m| m.modified().ok());
-                    entries
-                        .lock()
-                        .unwrap()
-                        .push((modified, entry.path().to_path_buf()));
+                    local.entries.push((modified, entry.path().to_path_buf()));
                     WalkState::Continue
                 })
             });
             if let Some(error) = failure.into_inner().unwrap() {
                 return Err(error);
             }
-            let mut collected: Vec<(Option<SystemTime>, GlobFile)> = entries
-                .into_inner()
-                .unwrap()
-                .into_iter()
-                .map(|(modified, path)| (modified, record(&path)))
-                .collect();
-            collected.sort_by(|(left_time, left), (right_time, right)| {
-                right_time
-                    .cmp(left_time)
-                    .then_with(|| left.path.cmp(&right.path))
-            });
+            let mut collected = entries.into_inner().unwrap();
             truncated = cap_truncated.load(Ordering::Relaxed) || collected.len() > limit;
+            let order = |left: &(Option<SystemTime>, PathBuf),
+                         right: &(Option<SystemTime>, PathBuf)| {
+                right
+                    .0
+                    .cmp(&left.0)
+                    .then_with(|| relative_order(&root, &left.1, &right.1))
+            };
+            if collected.len() > limit {
+                collected.select_nth_unstable_by(limit, order);
+                collected.truncate(limit);
+            }
+            collected.sort_by(order);
             files = collected
                 .into_iter()
-                .take(limit)
-                .map(|(_, file)| file)
+                .map(|(_, path)| record(&path))
                 .collect();
         }
     }
@@ -484,6 +542,19 @@ fn run_glob(
             "durationMs": started.elapsed().as_millis() as u64,
         }),
     ))
+}
+
+struct ThreadEntries<'a> {
+    shared: &'a Mutex<Vec<(Option<SystemTime>, PathBuf)>>,
+    entries: Vec<(Option<SystemTime>, PathBuf)>,
+}
+impl Drop for ThreadEntries<'_> {
+    fn drop(&mut self) {
+        if self.entries.is_empty() {
+            return;
+        }
+        self.shared.lock().unwrap().append(&mut self.entries);
+    }
 }
 
 /// TS `isValidGlobPattern`: a safe, anchored git-style glob.
@@ -824,21 +895,24 @@ struct Results {
     /// Stop the whole search.
     frozen: bool,
 }
+fn results_base_bytes(mode: OutputMode) -> usize {
+    let base = match mode {
+        OutputMode::Content => json!({
+            "outputMode": "content", "matches": [], "truncated": true,
+            "skippedFiles": [], "durationMs": 9_007_199_254_740_991u64,
+        }),
+        OutputMode::Files => json!({
+            "outputMode": "files", "files": [], "truncated": true,
+            "skippedFiles": [], "durationMs": 9_007_199_254_740_991u64,
+        }),
+    };
+    json_len(&base)
+}
 impl Results {
-    fn new(mode: OutputMode, limit: usize) -> Self {
-        let base = match mode {
-            OutputMode::Content => json!({
-                "outputMode": "content", "matches": [], "truncated": true,
-                "skippedFiles": [], "durationMs": 9_007_199_254_740_991u64,
-            }),
-            OutputMode::Files => json!({
-                "outputMode": "files", "files": [], "truncated": true,
-                "skippedFiles": [], "durationMs": 9_007_199_254_740_991u64,
-            }),
-        };
+    fn new(limit: usize, base_bytes: usize) -> Self {
         Self {
             limit,
-            base_bytes: json_len(&base),
+            base_bytes,
             matches: Vec::new(),
             files: Vec::new(),
             skipped: Vec::new(),
@@ -944,7 +1018,8 @@ fn run_grep(
     };
     active.check()?;
     let root = scope.output_root().to_owned();
-    let mut results = Results::new(request.mode, request.limit);
+    let base_bytes = results_base_bytes(request.mode);
+    let mut results = Results::new(request.limit, base_bytes);
     let mut search = FileSearch {
         request: &request,
         matcher: &matcher,
@@ -967,14 +1042,13 @@ fn run_grep(
                     .compile_matcher()
                     .is_match(file_name(path)),
             };
-            let file = relative(&root, path);
             if excluded_file(path) || !include_matches {
             } else if std::fs::metadata(path)
                 .is_ok_and(|metadata| metadata.len() > SEARCH_MAX_FILE_SIZE_BYTES)
             {
-                results.add_skipped(file, "too_large")?;
+                results.add_skipped(relative(&root, path), "too_large")?;
             } else {
-                search.file(path, file, &mut results)?;
+                search.file(path, &root, &mut results)?;
             }
         }
         Scope::Directory(path) => {
@@ -1023,13 +1097,11 @@ fn run_grep(
                     if !is_file(&entry) {
                         return WalkState::Continue;
                     }
-                    let file = relative(root, entry.path());
-                    let mut local = Results::new(request.mode, request.limit);
-                    let outcome = worker.file(entry.path(), file.clone(), &mut local);
+                    let mut local = Results::new(request.limit, base_bytes);
+                    let outcome = worker.file(entry.path(), root, &mut local);
                     match outcome {
                         Ok(()) => {
                             let outcome = FileOutcome {
-                                file,
                                 matches: local.matches,
                                 files: local.files,
                                 skipped: local.skipped,
@@ -1063,7 +1135,7 @@ fn run_grep(
                 return Err(error);
             }
             let mut outcomes = outcomes.into_inner().unwrap();
-            outcomes.sort_by(|left, right| left.file.cmp(&right.file));
+            outcomes.sort_by(|left, right| left.file().cmp(right.file()));
             for mut outcome in outcomes {
                 outcome
                     .matches
@@ -1157,13 +1229,20 @@ fn run_grep(
 }
 
 struct FileOutcome {
-    file: String,
     matches: Vec<ContentMatch>,
     files: Vec<FileCount>,
     skipped: Vec<SkippedFile>,
     truncated: bool,
 }
 impl FileOutcome {
+    fn file(&self) -> &str {
+        self.matches
+            .first()
+            .map(|record| record.file.as_str())
+            .or_else(|| self.files.first().map(|record| record.file.as_str()))
+            .or_else(|| self.skipped.first().map(|record| record.file.as_str()))
+            .unwrap_or_default()
+    }
     fn bytes(&self) -> usize {
         self.matches
             .iter()
@@ -1189,21 +1268,18 @@ struct FileSearch<'a> {
     searcher: Searcher,
 }
 impl FileSearch<'_> {
-    fn file(
-        &mut self,
-        path: &Path,
-        file: String,
-        results: &mut Results,
-    ) -> Result<(), SearchError> {
+    fn file(&mut self, path: &Path, root: &Path, results: &mut Results) -> Result<(), SearchError> {
         if self.request.multiline {
-            return self.multiline_file(path, file, results);
+            return self.multiline_file(path, root, results);
         }
         let mut sink = FileSink {
             request: self.request,
             matcher: self.matcher,
             active: self.active,
             results,
-            file,
+            root,
+            path,
+            file: None,
             active_file: false,
             raw: 0,
             eligible: 0,
@@ -1226,7 +1302,9 @@ impl FileSearch<'_> {
             } else {
                 "read_error"
             };
-            let file = std::mem::take(&mut sink.file);
+            let root = sink.root;
+            let path = sink.path;
+            let file = cached_relative(&mut sink.file, root, path);
             sink.results.add_skipped(file, reason)?;
             return Ok(());
         }
@@ -1237,9 +1315,10 @@ impl FileSearch<'_> {
     fn multiline_file(
         &mut self,
         path: &Path,
-        file: String,
+        root: &Path,
         results: &mut Results,
     ) -> Result<(), SearchError> {
+        let mut file = None::<String>;
         let bytes = match std::fs::read(path) {
             Ok(bytes) => bytes,
             Err(error) => {
@@ -1248,14 +1327,16 @@ impl FileSearch<'_> {
                 } else {
                     "read_error"
                 };
-                results.add_skipped(file, reason)?;
+                let name = cached_relative(&mut file, root, path);
+                results.add_skipped(name, reason)?;
                 return Ok(());
             }
         };
         self.active.check()?;
         let text = String::from_utf8_lossy(&bytes);
         if text.contains('\0') {
-            results.add_skipped(file, "binary")?;
+            let name = cached_relative(&mut file, root, path);
+            results.add_skipped(name, "binary")?;
             return Ok(());
         }
         let haystack = text.as_bytes();
@@ -1274,7 +1355,7 @@ impl FileSearch<'_> {
             };
             let line_start = text[..start].rfind('\n').map_or(0, |index| index + 1);
             found.push(ContentMatch {
-                file: file.clone(),
+                file: cached_relative(&mut file, root, path),
                 line: text[..start].matches('\n').count() as u64 + 1,
                 column: js_len(&text[line_start..start]) + 1,
                 content: text[start..end].to_owned(),
@@ -1293,7 +1374,7 @@ impl FileSearch<'_> {
         if self.request.mode == OutputMode::Files {
             if !found.is_empty() {
                 results.add_file(FileCount {
-                    file,
+                    file: cached_relative(&mut file, root, path),
                     match_count: found.len(),
                 })?;
             }
@@ -1347,12 +1428,14 @@ impl FileSearch<'_> {
 }
 
 /// Per-file consumer of line-oriented search events (TS ripgrep JSON consumer).
-struct FileSink<'a> {
+struct FileSink<'a, 'p> {
     request: &'a GrepRequest,
     matcher: &'a RegexMatcher,
     active: &'a Active,
     results: &'a mut Results,
-    file: String,
+    root: &'p Path,
+    path: &'p Path,
+    file: Option<String>,
     /// A match or context line was reported (ripgrep's `begin`).
     active_file: bool,
     raw: usize,
@@ -1364,7 +1447,7 @@ struct FileSink<'a> {
     binary: bool,
     failure: Option<SearchError>,
 }
-impl FileSink<'_> {
+impl FileSink<'_, '_> {
     fn fail(&mut self, error: SearchError) -> bool {
         self.failure = Some(error);
         false
@@ -1388,8 +1471,9 @@ impl FileSink<'_> {
         if self.eligible == 0 {
             return Ok(false);
         }
+        let (root, path) = (self.root, self.path);
         self.results.add_file(FileCount {
-            file: self.file.clone(),
+            file: cached_relative(&mut self.file, root, path),
             match_count: self.eligible,
         })
     }
@@ -1413,7 +1497,8 @@ impl FileSink<'_> {
             return Ok(());
         }
         if self.binary {
-            let file = std::mem::take(&mut self.file);
+            let (root, path) = (self.root, self.path);
+            let file = cached_relative(&mut self.file, root, path);
             self.results.add_skipped(file, "binary")?;
             return Ok(());
         }
@@ -1434,8 +1519,8 @@ impl FileSink<'_> {
     fn on_match(&mut self, line: u64, bytes: &[u8]) -> Result<bool, SearchError> {
         self.raw += 1;
         self.eligible += 1;
-        let text = Self::line_text(bytes);
         if self.request.mode == OutputMode::Content {
+            let text = Self::line_text(bytes);
             let start = self
                 .matcher
                 .find(text.as_bytes())
@@ -1459,8 +1544,9 @@ impl FileSink<'_> {
                     *number + self.request.before as u64 >= line && *number < line
                 })
                 .collect();
+            let file = cached_relative(&mut self.file, self.root, self.path);
             let mut record = ContentMatch {
-                file: self.file.clone(),
+                file,
                 line,
                 column,
                 content,
@@ -1505,7 +1591,7 @@ impl FileSink<'_> {
         }
     }
 }
-impl Sink for FileSink<'_> {
+impl Sink for FileSink<'_, '_> {
     type Error = std::io::Error;
 
     fn matched(&mut self, _: &Searcher, found: &SinkMatch<'_>) -> Result<bool, Self::Error> {
@@ -1530,6 +1616,10 @@ impl Sink for FileSink<'_> {
         self.binary = true;
         Ok(false)
     }
+}
+
+fn cached_relative(cache: &mut Option<String>, root: &Path, path: &Path) -> String {
+    cache.get_or_insert_with(|| relative(root, path)).clone()
 }
 
 /// The prefix of `text` within `max` UTF-16 code units, on a char boundary.

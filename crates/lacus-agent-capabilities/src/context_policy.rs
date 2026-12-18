@@ -47,6 +47,9 @@ const CUT_PAGE: u64 = 64;
 /// Events one page of a cut window keeps.
 const WINDOW_PAGE: u64 = 256;
 const TOOL_RESULT_PRUNE_ABOVE: usize = 12 * 1024;
+/// Equivalent bytes of one image for tool-result pruning, matching the
+/// model estimate of about 1,600 tokens per image.
+const TOOL_RESULT_IMAGE_BYTES: usize = 6_400;
 const TOOL_RESULT_KEEP: usize = 1536;
 const TOOL_RESULT_PRUNE_LIMIT: usize = 64;
 const TOOL_RESULT_PRUNE_TARGET_SHARE: f64 = 0.65;
@@ -2901,7 +2904,7 @@ fn tool_result_size(content: &ToolContent, structured_content: &Option<JsonObjec
             .iter()
             .map(|block| match block {
                 ContentBlock::Text { text } => text.len(),
-                ContentBlock::Image { .. } => 0,
+                ContentBlock::Image { .. } => TOOL_RESULT_IMAGE_BYTES,
             })
             .sum(),
     };
@@ -2938,6 +2941,9 @@ fn pruned_part(
             };
             let mut pruned = Vec::with_capacity(blocks.len());
             let mut text_placed = false;
+            let image_placeholder = format!(
+                "[Image omitted from earlier tool result; use recall with open=\"{event_id}\" to inspect if needed]"
+            );
             for block in blocks {
                 match block {
                     ContentBlock::Text { .. } => {
@@ -2946,7 +2952,9 @@ fn pruned_part(
                             text_placed = true;
                         }
                     }
-                    other => pruned.push(other.clone()),
+                    ContentBlock::Image { .. } => pruned.push(ContentBlock::Text {
+                        text: image_placeholder.clone(),
+                    }),
                 }
             }
             if !text_placed {

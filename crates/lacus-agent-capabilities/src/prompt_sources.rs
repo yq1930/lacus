@@ -21,8 +21,8 @@ use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use sha2::{Digest, Sha256};
 use std::{
     path::{Path, PathBuf},
-    sync::Arc,
-    time::Duration,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
@@ -44,6 +44,9 @@ pub type Today = Arc<dyn Fn() -> String + Send + Sync>;
 /// until midnight on the monotonic clock, follows system sleep and clock or
 /// zone changes; polling the files avoids watchers tied to branch lifetimes.
 const DATE_CHECK: Duration = Duration::from_secs(60);
+/// How long a load of the project instruction sources may lend its result to
+/// an immediately following user instruction load.
+const INSTRUCTIONS_REUSE_WINDOW: Duration = Duration::from_secs(1);
 
 /// The feature [`install`] adds, which provides the prompt registry.
 pub const FEATURE: &str = "PromptSources";
@@ -278,10 +281,18 @@ fn read_project_instructions(path: &Path) -> Result<String, HostError> {
 /// body the same way, unless it is a file already read or `~/AGENTS.md`.
 /// When an `AGENTS.md` is missing, reads Claude Code's instruction files
 /// instead; see `claude_instructions`.
-#[derive(PartialEq)]
+#[derive(PartialEq, Clone)]
 struct Instructions {
     project: Option<String>,
     user: Option<String>,
+}
+
+struct CachedInstructions {
+    cwd: String,
+    additional_directories: Vec<String>,
+    home: PathBuf,
+    loaded_at: Instant,
+    instructions: Instructions,
 }
 
 fn nearest_instructions(dir: &Path) -> Option<PathBuf> {
@@ -390,6 +401,24 @@ struct Sources {
     today: Today,
     stopped: CancellationToken,
     policy: PromptSourcesConfig,
+    instructions: Mutex<Option<CachedInstructions>>,
+}
+impl Sources {
+    fn cached_instructions(&self) -> Option<Instructions> {
+        let mut cache = self.instructions.lock().unwrap();
+        let reusable = cache.as_ref().is_some_and(|cached| {
+            cached.cwd == self.config.cwd
+                && cached.additional_directories == self.config.additional_directories
+                && cached.home == self.platform.home
+                && cached.loaded_at.elapsed() <= INSTRUCTIONS_REUSE_WINDOW
+        });
+        if reusable {
+            cache.take().map(|cached| cached.instructions)
+        } else {
+            *cache = None;
+            None
+        }
+    }
 }
 
 impl LoadPrompt for Sources {
@@ -415,12 +444,42 @@ impl LoadPrompt for Sources {
                     0,
                 ),
                 PROJECT_INSTRUCTIONS | USER_INSTRUCTIONS => {
-                    let instructions = load_instructions(
-                        &self.config.cwd,
-                        &self.config.additional_directories,
-                        &self.platform.home,
-                    )
-                    .await?;
+                    let instructions = if target.source == PROJECT_INSTRUCTIONS {
+                        match load_instructions(
+                            &self.config.cwd,
+                            &self.config.additional_directories,
+                            &self.platform.home,
+                        )
+                        .await
+                        {
+                            Ok(instructions) => {
+                                *self.instructions.lock().unwrap() = Some(CachedInstructions {
+                                    cwd: self.config.cwd.clone(),
+                                    additional_directories: self
+                                        .config
+                                        .additional_directories
+                                        .clone(),
+                                    home: self.platform.home.clone(),
+                                    loaded_at: Instant::now(),
+                                    instructions: instructions.clone(),
+                                });
+                                instructions
+                            }
+                            Err(error) => {
+                                *self.instructions.lock().unwrap() = None;
+                                return Err(error);
+                            }
+                        }
+                    } else if let Some(instructions) = self.cached_instructions() {
+                        instructions
+                    } else {
+                        load_instructions(
+                            &self.config.cwd,
+                            &self.config.additional_directories,
+                            &self.platform.home,
+                        )
+                        .await?
+                    };
                     let body = if target.source == PROJECT_INSTRUCTIONS {
                         instructions.project
                     } else {
@@ -521,6 +580,7 @@ impl DynPlugin for PromptSourcesPlugin {
                 today: self.today.clone(),
                 stopped: ctx.cancellation_token(),
                 policy: self.policy.clone(),
+                instructions: Mutex::new(None),
             });
             for name in SOURCES {
                 registry.register(ctx, name, sources.clone())?;
