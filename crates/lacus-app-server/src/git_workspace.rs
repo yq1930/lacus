@@ -668,13 +668,10 @@ impl GitWorkspace {
         let status = run(command, GIT_TIMEOUT).await.map_err(git_failed)?;
         let (mut upstream, mut ahead, mut behind, mut changed) = (None, 0u64, 0u64, 0u64);
         let mut branch_name = None;
-        let mut initial = false;
         for line in status.lines() {
             if let Some(name) = line.strip_prefix("# branch.head ") {
                 if name == "(detached)" {
                     branch_name = None;
-                } else if name == "(initial)" {
-                    initial = true;
                 } else {
                     branch_name = Some(name.to_owned());
                 }
@@ -694,9 +691,8 @@ impl GitWorkspace {
                 changed += 1;
             }
         }
-        if initial {
-            branch_name = branch(Path::new(&request.cwd)).await;
-        }
+        // An unborn repository reports `# branch.oid (initial)`; `branch.head`
+        // still names the checked-out branch.
         let managed = root != main && self.managed(Path::new(&root));
         reply(json!({
             "root": root,

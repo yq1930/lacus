@@ -404,12 +404,17 @@ impl SessionStore {
                 let mut statement = connection
                     .prepare(
                         "SELECT c.session_id, c.cwd, m.title, c.updated_at_ms, a.session_id IS NOT NULL, s.origin = 'internal', \
-                         COALESCE((SELECT SUM(LENGTH(CAST(body AS BLOB))) FROM timeline_events e WHERE e.session_id=c.session_id), 0) \
-                         + COALESCE((SELECT SUM(LENGTH(CAST(body AS BLOB))) FROM timeline_content t WHERE t.session_id=c.session_id), 0) \
-                         + COALESCE((SELECT SUM(LENGTH(CAST(state AS BLOB))) FROM timeline_snapshots p WHERE p.session_id=c.session_id), 0) \
+                         COALESCE(e.bytes, 0) + COALESCE(t.bytes, 0) + COALESCE(p.bytes, 0) \
                          FROM session_catalog c JOIN agent_sessions s ON s.session_id=c.session_id \
                          LEFT JOIN session_metadata m ON m.session_id=c.session_id \
-                         LEFT JOIN session_archives a ON a.session_id=c.session_id",
+                         LEFT JOIN session_archives a ON a.session_id=c.session_id \
+                         LEFT JOIN (SELECT session_id, SUM(LENGTH(CAST(body AS BLOB))) AS bytes \
+                                    FROM timeline_events GROUP BY session_id) e ON e.session_id=c.session_id \
+                         LEFT JOIN (SELECT session_id, SUM(LENGTH(CAST(body AS BLOB))) AS bytes \
+                                    FROM timeline_content GROUP BY session_id) t ON t.session_id=c.session_id \
+                         LEFT JOIN (SELECT session_id, SUM(LENGTH(CAST(state AS BLOB))) AS bytes \
+                                    FROM timeline_snapshots GROUP BY session_id) p ON p.session_id=c.session_id \
+                         ORDER BY c.rowid",
                     )
                     .map_err(error)?;
                 let rows = statement

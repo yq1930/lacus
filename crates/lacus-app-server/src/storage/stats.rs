@@ -5,38 +5,39 @@ use lacus_agent_types::Usage;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use tokio_util::sync::CancellationToken;
 
-/// The facts of every model request with the local date and hour each was
-/// written in: the call names the provider and model, each `model/usage`
-/// fact counts tokens and the output end carries the outcome.
-const REQUEST_FACTS: &str = "SELECT kind, event_id,
-        json_extract(body, '$.record.event.data.request_id'),
-        json_extract(body, '$.record.event.create_at'),
-        date(json_extract(body, '$.record.event.create_at') / 1000, 'unixepoch', 'localtime'),
-        CAST(strftime('%H', json_extract(body, '$.record.event.create_at') / 1000, 'unixepoch', 'localtime') AS INTEGER),
-        CASE kind WHEN 'model/call' THEN json_extract(body, '$.record.event.data.request.providerId')
-                  WHEN 'model/usage' THEN json_extract(body, '$.record.event.data.usage')
-                  ELSE json_extract(body, '$.record.event.data.status') END,
-        CASE kind WHEN 'model/call' THEN json_extract(body, '$.record.event.data.request.modelId') END
-    FROM timeline_events WHERE kind IN ('model/call', 'model/usage', 'step/model-output-end')";
-
-/// A turn's time runs from its start to its completed end; a cancelled or
-/// failed turn has none.
-const LONGEST_TURN: &str = "SELECT MAX(finish - start)
-    FROM (SELECT MIN(CASE WHEN kind = 'turn/start' THEN json_extract(body, '$.record.event.create_at') END) AS start,
-                 MAX(CASE WHEN kind = 'turn/end' AND json_extract(body, '$.record.event.data.status') = 'completed'
-                          THEN json_extract(body, '$.record.event.create_at') END) AS finish
-          FROM timeline_events WHERE kind IN ('turn/start', 'turn/end')
-          GROUP BY json_extract(body, '$.record.event.data.turn_id'))
-    WHERE finish > start";
+/// The facts of every model request and turn with what their outcome needs:
+/// the call names the provider and model, each `model/usage` fact counts
+/// tokens and the output end carries the outcome. The inner query reads each
+/// JSON field once; the outer computes local dates from its `at` column.
+const EVENT_FACTS: &str = "SELECT kind, event_id, at,
+        CASE WHEN kind IN ('turn/start', 'turn/end') THEN NULL
+             ELSE date(at / 1000, 'unixepoch', 'localtime') END,
+        CASE WHEN kind IN ('turn/start', 'turn/end') THEN NULL
+             ELSE CAST(strftime('%H', at / 1000, 'unixepoch', 'localtime') AS INTEGER) END,
+        id, val, model_id
+    FROM (SELECT kind, event_id,
+            json_extract(body, '$.record.event.create_at') AS at,
+            CASE kind WHEN 'turn/start' THEN json_extract(body, '$.record.event.data.turn_id')
+                      WHEN 'turn/end' THEN json_extract(body, '$.record.event.data.turn_id')
+                      ELSE json_extract(body, '$.record.event.data.request_id') END AS id,
+            CASE kind WHEN 'model/call' THEN json_extract(body, '$.record.event.data.request.providerId')
+                      WHEN 'model/usage' THEN json_extract(body, '$.record.event.data.usage')
+                      WHEN 'step/model-output-end' THEN json_extract(body, '$.record.event.data.status')
+                      WHEN 'turn/end' THEN json_extract(body, '$.record.event.data.status') END AS val,
+            CASE kind WHEN 'model/call' THEN json_extract(body, '$.record.event.data.request.modelId') END AS model_id
+        FROM timeline_events
+        WHERE kind IN ('model/call', 'model/usage', 'step/model-output-end', 'turn/start', 'turn/end')
+        LIMIT -1)
+    WHERE at IS NOT NULL";
 
 struct Fact {
     kind: String,
     event_id: Option<String>,
-    request_id: Option<String>,
     at: Option<i64>,
     date: Option<String>,
     hour: Option<u8>,
-    value: Option<String>,
+    id: Option<String>,
+    val: Option<String>,
     model_id: Option<String>,
 }
 
@@ -124,36 +125,57 @@ impl Request {
     }
 }
 
-/// Each model request once: a forked Session's copies of its facts keep the
+/// Each model request once and the longest completed turn, from one scan of
+/// `timeline_events`: a forked Session's copies of its facts keep the
 /// request's id and the facts' ids.
-fn model_requests(connection: &rusqlite::Connection) -> Result<HashMap<String, Request>> {
+fn stats_facts(
+    connection: &rusqlite::Connection,
+) -> Result<(HashMap<String, Request>, Option<u64>)> {
     let mut requests = HashMap::<String, Request>::new();
     let mut usages = HashSet::new();
-    let mut query = connection.prepare(REQUEST_FACTS).map_err(error)?;
+    let mut turns = HashMap::<String, (Option<i64>, Option<i64>)>::new();
+    let mut query = connection.prepare(EVENT_FACTS).map_err(error)?;
     let facts = query
         .query_map([], |row| {
             Ok(Fact {
                 kind: row.get(0)?,
                 event_id: row.get(1)?,
-                request_id: row.get(2)?,
-                at: row.get(3)?,
-                date: row.get(4)?,
-                hour: row.get(5)?,
-                value: row.get(6)?,
+                at: row.get(2)?,
+                date: row.get(3)?,
+                hour: row.get(4)?,
+                id: row.get(5)?,
+                val: row.get(6)?,
                 model_id: row.get(7)?,
             })
         })
         .map_err(error)?;
     for fact in facts {
         let fact = fact.map_err(error)?;
-        let (Some(request_id), Some(at), Some(date), Some(hour), Some(value)) =
-            (fact.request_id, fact.at, fact.date, fact.hour, fact.value)
-        else {
+        let Some(at) = fact.at else {
             continue;
         };
-        let written = Written { at, date, hour };
         match fact.kind.as_str() {
+            "turn/start" => {
+                if let Some(turn_id) = fact.id {
+                    let turn = turns.entry(turn_id).or_default();
+                    turn.0 = Some(turn.0.map_or(at, |start| start.min(at)));
+                }
+            }
+            "turn/end" => {
+                if fact.val.as_deref() == Some("completed")
+                    && let Some(turn_id) = fact.id
+                {
+                    let turn = turns.entry(turn_id).or_default();
+                    turn.1 = Some(turn.1.map_or(at, |finish| finish.max(at)));
+                }
+            }
             "model/call" => {
+                let (Some(request_id), Some(date), Some(hour), Some(provider_id)) =
+                    (fact.id, fact.date, fact.hour, fact.val)
+                else {
+                    continue;
+                };
+                let written = Written { at, date, hour };
                 let request = requests.entry(request_id).or_default();
                 if request
                     .call
@@ -162,12 +184,18 @@ fn model_requests(connection: &rusqlite::Connection) -> Result<HashMap<String, R
                 {
                     request.call = Some(Call {
                         written,
-                        provider_id: value,
+                        provider_id,
                         model_id: fact.model_id.unwrap_or_default(),
                     });
                 }
             }
             "model/usage" => {
+                let (Some(request_id), Some(date), Some(hour), Some(value)) =
+                    (fact.id, fact.date, fact.hour, fact.val)
+                else {
+                    continue;
+                };
+                let written = Written { at, date, hour };
                 if fact.event_id.is_some_and(|id| !usages.insert(id)) {
                     continue;
                 }
@@ -183,15 +211,28 @@ fn model_requests(connection: &rusqlite::Connection) -> Result<HashMap<String, R
                     request.first_usage = Some(written);
                 }
             }
-            _ => {
+            "step/model-output-end" => {
+                let (Some(request_id), Some(_), Some(_), Some(status)) =
+                    (fact.id, fact.date, fact.hour, fact.val)
+                else {
+                    continue;
+                };
                 let request = requests.entry(request_id).or_default();
                 if request.end.as_ref().is_none_or(|(end, _)| at > *end) {
-                    request.end = Some((at, value));
+                    request.end = Some((at, status));
                 }
             }
+            _ => {}
         }
     }
-    Ok(requests)
+    let longest_turn_ms = turns
+        .values()
+        .filter_map(|(start, finish)| match (start, finish) {
+            (Some(start), Some(finish)) if finish > start => Some((finish - start) as u64),
+            _ => None,
+        })
+        .max();
+    Ok((requests, longest_turn_ms))
 }
 
 fn bucket(written: &Written, hour: Option<u8>, provider_id: &str, model_id: &str) -> RequestUsage {
@@ -214,7 +255,7 @@ impl SessionStore {
                 let today: String = connection
                     .query_row("SELECT date('now', 'localtime')", [], |row| row.get(0))
                     .map_err(error)?;
-                let requests = model_requests(connection)?;
+                let (requests, longest_turn_ms) = stats_facts(connection)?;
                 let mut days = BTreeMap::<&str, u64>::new();
                 let mut daily = BTreeMap::<(&str, &str, &str), RequestUsage>::new();
                 let mut hourly = BTreeMap::<(u8, &str, &str), RequestUsage>::new();
@@ -239,10 +280,6 @@ impl SessionStore {
                         );
                     }
                 }
-                let longest_turn_ms = connection
-                    .query_row(LONGEST_TURN, [], |row| row.get::<_, Option<i64>>(0))
-                    .map_err(error)?
-                    .map(|ms| ms as u64);
                 Ok(SessionStats {
                     days: days
                         .into_iter()

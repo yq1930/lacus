@@ -533,13 +533,23 @@ fn strip_noise_pass(html: &str, skip_optional: bool) -> String {
             continue;
         }
         let is_void_noise = matches!(tag.name.as_str(), "input" | "img");
-        let role_nav = extract_attr(tag.attrs, "role").is_some_and(|value| {
+        let role = extract_attr(tag.attrs, "role");
+        let role_nav = role.as_deref().is_some_and(|value| {
             value
                 .split_whitespace()
                 .any(|token| token.eq_ignore_ascii_case("navigation"))
         });
+        let role_optional = skip_optional
+            && role.as_deref().is_some_and(|value| {
+                value.split_whitespace().any(|token| {
+                    ["banner", "contentinfo", "complementary", "search"]
+                        .iter()
+                        .any(|name| token.eq_ignore_ascii_case(name))
+                })
+            });
         let aria_hidden = extract_attr(tag.attrs, "aria-hidden")
             .is_some_and(|value| value.trim().eq_ignore_ascii_case("true"));
+        let hidden = has_attr(tag.attrs, "hidden");
         let skip_tag = matches!(
             tag.name.as_str(),
             "script"
@@ -555,7 +565,9 @@ fn strip_noise_pass(html: &str, skip_optional: bool) -> String {
         ) || (skip_optional
             && matches!(tag.name.as_str(), "header" | "footer" | "aside" | "form"))
             || role_nav
+            || role_optional
             || aria_hidden
+            || hidden
             || is_void_noise;
         if skip_tag {
             if !is_void_noise && !tag.self_closing && !is_void_tag(&tag.name) {
@@ -790,11 +802,16 @@ fn html_fragment_to_markdown(html: &str, base: &Url) -> String {
                         link_stack.push((resolved, marker));
                     }
                     (true, "a") => {
-                        if let Some((Some(href), marker)) = link_stack.pop() {
-                            if out.len() <= marker || out[marker + 1..].trim().is_empty() {
-                                if out.len() > marker {
-                                    out.truncate(marker);
-                                }
+                        if let Some((Some(href), marker)) = link_stack.pop()
+                            && out.len() > marker
+                        {
+                            let text = &out[marker + 1..];
+                            let trimmed = text.trim();
+                            if trimmed.is_empty() || is_anchor_decoration(trimmed) {
+                                out.truncate(marker);
+                            } else if same_link_text(trimmed, &href) {
+                                out.truncate(marker);
+                                out.push_str(&href);
                             } else {
                                 out.push_str(&format!("]({href})"));
                             }
@@ -1096,6 +1113,79 @@ fn extract_attr(tag_body: &str, attr_name: &str) -> Option<String> {
         }
     }
     None
+}
+
+fn has_attr(tag_body: &str, attr_name: &str) -> bool {
+    let bytes = tag_body.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        while index < bytes.len() && bytes[index].is_ascii_whitespace() {
+            index += 1;
+        }
+        if index >= bytes.len() {
+            break;
+        }
+        if bytes[index] == b'/' {
+            index += 1;
+            continue;
+        }
+        let name_start = index;
+        while index < bytes.len()
+            && !bytes[index].is_ascii_whitespace()
+            && !matches!(bytes[index], b'=' | b'/' | b'>')
+        {
+            index += 1;
+        }
+        if index == name_start {
+            index += 1;
+            continue;
+        }
+        let name = &tag_body[name_start..index];
+        let matched = name.eq_ignore_ascii_case(attr_name);
+        while index < bytes.len() && bytes[index].is_ascii_whitespace() {
+            index += 1;
+        }
+        if index < bytes.len() && bytes[index] == b'=' {
+            index += 1;
+            while index < bytes.len() && bytes[index].is_ascii_whitespace() {
+                index += 1;
+            }
+            if index < bytes.len() {
+                match bytes[index] {
+                    b'"' | b'\'' => {
+                        let quote = bytes[index];
+                        index += 1;
+                        while index < bytes.len() && bytes[index] != quote {
+                            index += 1;
+                        }
+                        if index < bytes.len() {
+                            index += 1;
+                        }
+                    }
+                    _ => {
+                        while index < bytes.len()
+                            && !bytes[index].is_ascii_whitespace()
+                            && bytes[index] != b'>'
+                        {
+                            index += 1;
+                        }
+                    }
+                }
+            }
+        }
+        if matched {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_anchor_decoration(text: &str) -> bool {
+    !text.is_empty() && text.chars().all(|ch| matches!(ch, '#' | '¶' | '§' | '🔗'))
+}
+
+fn same_link_text(text: &str, href: &str) -> bool {
+    text == href || text.trim_end_matches('/') == href.trim_end_matches('/')
 }
 
 fn ensure_newline(out: &mut String) {

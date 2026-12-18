@@ -748,10 +748,14 @@ impl Scope {
                     && self.files(dir, args)
             }
             "diff" | "cmp" | "comm" => self.files(dir, args),
-            "file" => !short(args, &['C']) && !long(args, &["compile"]) && self.files(dir, args),
+            "file" => {
+                !short(args, &['C', 'f'])
+                    && !long(args, &["compile", "files-from"])
+                    && self.files(dir, args)
+            }
             "du" => {
                 !short(args, &['L', 'H'])
-                    && !long(args, &["dereference", "dereference-args"])
+                    && !long(args, &["dereference", "dereference-args", "files0-from"])
                     && self.files(dir, args)
             }
             "cargo" | "rustc" | "node" | "pnpm" | "npm" | "python3" | "go" => {

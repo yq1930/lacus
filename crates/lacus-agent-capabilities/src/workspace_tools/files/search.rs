@@ -18,6 +18,7 @@ use serde_json::{Value, json};
 use std::{
     borrow::Cow,
     collections::VecDeque,
+    io::Read,
     path::{Path, PathBuf},
     sync::{
         LazyLock, Mutex,
@@ -35,6 +36,8 @@ const SEARCH_MAX_FILE_SIZE_BYTES: u64 = 10 * 1024 * 1024;
 const SEARCH_MAX_RESULTS: u64 = 100;
 const GREP_MAX_MATCHES_PER_FILE: usize = 5;
 const GREP_MAX_CONTEXT_LINES: u64 = 10;
+const GREP_MAX_MULTILINE_CHARS: usize = 2_000;
+const MULTILINE_HEAD_BYTES: usize = 4 * 1024;
 const GLOB_QUERY_MAX_LENGTH: usize = 256;
 const GLOB_DEADLINE: Duration = Duration::from_millis(5_000);
 const GLOB_COLLECT_CAP: usize = 20_000;
@@ -353,16 +356,28 @@ fn walk_builder(
         overrides.add(&format!("!{dir}")).map_err(backend)?;
         overrides.add(&format!("!{dir}/**")).map_err(backend)?;
     }
-    overrides.add("!*.min.js").map_err(backend)?;
-    if first.is_none() {
-        for pattern in [
-            "!package-lock.json",
-            "!pnpm-lock.yaml",
-            "!yarn.lock",
-            "!Cargo.lock",
-            "!*.min.css",
-            "!*.map",
-        ] {
+    let explicit = first.map(|(glob, _)| glob.to_ascii_lowercase());
+    let explicit_min = explicit
+        .as_deref()
+        .is_some_and(|glob| glob.contains(".min."));
+    let explicit_map = explicit
+        .as_deref()
+        .is_some_and(|glob| glob.contains(".map"));
+    let explicit_lock = explicit
+        .as_deref()
+        .is_some_and(|glob| glob.contains("lock"));
+    if !explicit_min {
+        overrides.add("!*.min.js").map_err(backend)?;
+    }
+    for (pattern, explicit) in [
+        ("!package-lock.json", explicit_lock),
+        ("!pnpm-lock.yaml", explicit_lock),
+        ("!yarn.lock", explicit_lock),
+        ("!Cargo.lock", explicit_lock),
+        ("!*.min.css", explicit_min),
+        ("!*.map", explicit_map),
+    ] {
+        if !explicit {
             overrides.add(pattern).map_err(backend)?;
         }
     }
@@ -1069,6 +1084,9 @@ fn run_grep(
             let stopped = AtomicBool::new(false);
             let collected_bytes = AtomicUsize::new(0);
             let budget_truncated = AtomicBool::new(false);
+            let files_cap = (request.mode == OutputMode::Files)
+                .then(|| request.limit.saturating_mul(200).max(4_000));
+            let matched_files = AtomicUsize::new(0);
             builder.build_parallel().run(|| {
                 let mut worker = FileSearch {
                     request: &request,
@@ -1081,11 +1099,15 @@ fn run_grep(
                         .binary_detection(BinaryDetection::quit(b'\x00'))
                         .build(),
                 };
-                let outcomes = &outcomes;
+                let mut thread_outcomes = ThreadFileOutcomes {
+                    shared: &outcomes,
+                    outcomes: Vec::new(),
+                };
                 let failure = &failure;
                 let stopped = &stopped;
                 let collected_bytes = &collected_bytes;
                 let budget_truncated = &budget_truncated;
+                let matched_files = &matched_files;
                 let active = &active;
                 let root = &root;
                 let request = &request;
@@ -1120,6 +1142,7 @@ fn run_grep(
                             {
                                 return WalkState::Continue;
                             }
+                            let matched = outcome.has_matches();
                             let bytes = outcome.bytes();
                             let collected = collected_bytes.fetch_add(bytes, Ordering::Relaxed);
                             if collected.saturating_add(bytes) > SEARCH_RESULT_BYTE_LIMIT * 2 {
@@ -1127,7 +1150,15 @@ fn run_grep(
                                 stopped.store(true, Ordering::Relaxed);
                                 return WalkState::Quit;
                             }
-                            outcomes.lock().unwrap().push(outcome);
+                            thread_outcomes.outcomes.push(outcome);
+                            if matched
+                                && let Some(cap) = files_cap
+                                && matched_files.fetch_add(1, Ordering::Relaxed) >= cap
+                            {
+                                budget_truncated.store(true, Ordering::Relaxed);
+                                stopped.store(true, Ordering::Relaxed);
+                                return WalkState::Quit;
+                            }
                             WalkState::Continue
                         }
                         Err(error) => {
@@ -1140,7 +1171,9 @@ fn run_grep(
             if let Some(error) = failure.into_inner().unwrap() {
                 return Err(error);
             }
-            let mut outcomes = outcomes.into_inner().unwrap();
+            let mut outcomes = outcomes
+                .into_inner()
+                .unwrap_or_else(|error| error.into_inner());
             outcomes.sort_by(|left, right| left.file().cmp(right.file()));
             for mut outcome in outcomes {
                 outcome
@@ -1240,7 +1273,27 @@ struct FileOutcome {
     skipped: Vec<SkippedFile>,
     truncated: bool,
 }
+
+struct ThreadFileOutcomes<'a> {
+    shared: &'a Mutex<Vec<FileOutcome>>,
+    outcomes: Vec<FileOutcome>,
+}
+impl Drop for ThreadFileOutcomes<'_> {
+    fn drop(&mut self) {
+        if self.outcomes.is_empty() {
+            return;
+        }
+        self.shared
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .append(&mut self.outcomes);
+    }
+}
+
 impl FileOutcome {
+    fn has_matches(&self) -> bool {
+        !self.matches.is_empty() || !self.files.is_empty()
+    }
     fn file(&self) -> &str {
         self.matches
             .first()
@@ -1325,8 +1378,8 @@ impl FileSearch<'_> {
         results: &mut Results,
     ) -> Result<(), SearchError> {
         let mut file = None::<String>;
-        let bytes = match std::fs::read(path) {
-            Ok(bytes) => bytes,
+        let mut handle = match std::fs::File::open(path) {
+            Ok(handle) => handle,
             Err(error) => {
                 let reason = if error.kind() == std::io::ErrorKind::PermissionDenied {
                     "permission_denied"
@@ -1338,13 +1391,53 @@ impl FileSearch<'_> {
                 return Ok(());
             }
         };
+        let mut head = [0u8; MULTILINE_HEAD_BYTES];
+        let mut filled = 0;
+        loop {
+            if filled == head.len() {
+                break;
+            }
+            match handle.read(&mut head[filled..]) {
+                Ok(0) => break,
+                Ok(read) => filled += read,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => {
+                    let reason = if error.kind() == std::io::ErrorKind::PermissionDenied {
+                        "permission_denied"
+                    } else {
+                        "read_error"
+                    };
+                    let name = cached_relative(&mut file, root, path);
+                    results.add_skipped(name, reason)?;
+                    return Ok(());
+                }
+            }
+        }
         self.active.check()?;
-        let text = String::from_utf8_lossy(&bytes);
-        if text.contains('\0') {
+        if head[..filled].contains(&0) {
             let name = cached_relative(&mut file, root, path);
             results.add_skipped(name, "binary")?;
             return Ok(());
         }
+        let mut bytes = Vec::with_capacity(filled);
+        bytes.extend_from_slice(&head[..filled]);
+        if let Err(error) = handle.read_to_end(&mut bytes) {
+            let reason = if error.kind() == std::io::ErrorKind::PermissionDenied {
+                "permission_denied"
+            } else {
+                "read_error"
+            };
+            let name = cached_relative(&mut file, root, path);
+            results.add_skipped(name, reason)?;
+            return Ok(());
+        }
+        self.active.check()?;
+        if bytes.contains(&0) {
+            let name = cached_relative(&mut file, root, path);
+            results.add_skipped(name, "binary")?;
+            return Ok(());
+        }
+        let text = String::from_utf8_lossy(&bytes);
         let haystack = text.as_bytes();
         let mut found = Vec::new();
         let mut at = 0;
@@ -1364,7 +1457,7 @@ impl FileSearch<'_> {
                 file: cached_relative(&mut file, root, path),
                 line: text[..start].matches('\n').count() as u64 + 1,
                 column: js_len(&text[line_start..start]) + 1,
-                content: text[start..end].to_owned(),
+                content: truncate_multiline_content(&text[start..end]),
                 before_start_line: None,
                 context: None,
             });
@@ -1664,6 +1757,15 @@ fn truncate_context_line(text: String) -> String {
     }
     let (prefix, _) = js_prefix(&text, GREP_MAX_CONTEXT_LINE_LENGTH - 1);
     format!("{prefix}…")
+}
+
+fn truncate_multiline_content(text: &str) -> String {
+    if text.char_indices().nth(GREP_MAX_MULTILINE_CHARS).is_none() {
+        return text.to_owned();
+    }
+    let mut truncated: String = text.chars().take(GREP_MAX_MULTILINE_CHARS - 1).collect();
+    truncated.push('…');
+    truncated
 }
 
 fn truncate_match_line(text: String, match_start: usize, max: usize) -> String {

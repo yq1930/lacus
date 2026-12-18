@@ -2,7 +2,7 @@
 //! with a local token estimate (ContextCompaction §5.1).
 use crate::host::*;
 use lacus_agent_types::*;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use tokio_util::sync::CancellationToken;
 
 /// The trigger leaves `RESERVE_RATIO` of the window: the next request's
@@ -19,6 +19,10 @@ const BYTES_PER_TOKEN: f64 = 4.;
 const NON_ASCII_BYTES_PER_TOKEN: f64 = 1.8;
 /// Estimated tokens of one image part.
 const IMAGE_TOKENS: f64 = 1_600.;
+/// Bounded cache of serialized tool-schema byte counts keyed by the request's
+/// tool-list identity; entries hold the list so an address cannot be reused.
+const TOOL_SCHEMA_CACHE_LIMIT: usize = 16;
+type ToolSchemaCache = Vec<(Arc<Vec<ToolDefinition>>, (usize, usize))>;
 
 /// Resolves window facts from the request alone; no service is needed.
 pub struct ProductContextModel;
@@ -112,7 +116,14 @@ impl ContextModel for WindowFacts {
                 }
             }
         }
-        tally.add(&request.tools);
+        match &request.tools {
+            Some(tools) => {
+                let (ascii, non_ascii) = cached_tool_schema_bytes(tools);
+                tally.ascii += ascii;
+                tally.non_ascii += non_ascii;
+            }
+            None => tally.add(&request.tools),
+        }
         let mut images = 0.;
         for message in &request.messages {
             match &message.content {
@@ -179,6 +190,41 @@ impl Tally {
             self.non_ascii = before.1;
         }
     }
+}
+
+fn cached_tool_schema_bytes(tools: &Arc<Vec<ToolDefinition>>) -> (usize, usize) {
+    static CACHE: OnceLock<Mutex<ToolSchemaCache>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(Vec::new()));
+    {
+        let mut entries = cache.lock().unwrap();
+        if let Some(index) = entries
+            .iter()
+            .position(|(cached, _)| Arc::ptr_eq(cached, tools))
+        {
+            let entry = entries.remove(index);
+            let bytes = entry.1;
+            entries.push(entry);
+            return bytes;
+        }
+    }
+    let mut tally = Tally::default();
+    tally.add(tools.as_ref());
+    let bytes = (tally.ascii, tally.non_ascii);
+    let mut entries = cache.lock().unwrap();
+    if let Some(index) = entries
+        .iter()
+        .position(|(cached, _)| Arc::ptr_eq(cached, tools))
+    {
+        let entry = entries.remove(index);
+        let cached = entry.1;
+        entries.push(entry);
+        return cached;
+    }
+    if entries.len() >= TOOL_SCHEMA_CACHE_LIMIT {
+        entries.remove(0);
+    }
+    entries.push((tools.clone(), bytes));
+    bytes
 }
 
 struct TallyWriter<'a> {

@@ -1740,6 +1740,7 @@ pub fn sanitize(text: &str) -> String {
                 EscapeEffect::None => {}
                 EscapeEffect::EraseLine => clear_current_line(&mut stripped),
                 EscapeEffect::CursorUp(lines) => {
+                    clear_current_line(&mut stripped);
                     for _ in 0..lines {
                         if stripped.is_empty() {
                             break;
@@ -1865,6 +1866,66 @@ fn skip_escape(chars: &[char], start: usize) -> (usize, EscapeEffect) {
         '\u{28}'..='\u{2f}' => ((start + 3).min(chars.len()), EscapeEffect::None),
         '\u{40}'..='\u{7e}' => (start + 2, EscapeEffect::None),
         _ => (start + 1, EscapeEffect::None),
+    }
+}
+
+/// Splits `text` before an escape sequence that has not ended yet, so cleaning
+/// a prefix of the output cannot tear an escape sequence split across chunks.
+fn split_incomplete_escape(text: &str) -> (&str, &str) {
+    let mut index = 0;
+    while let Some(relative) = text[index..].find('\u{1b}') {
+        let start = index + relative;
+        match escape_end(text, start) {
+            Some(end) => index = end,
+            None => return (&text[..start], &text[start..]),
+        }
+    }
+    (text, "")
+}
+
+/// The byte after the escape sequence starting at `start`, or `None` when the
+/// sequence is still open at the end of `text`.
+fn escape_end(text: &str, start: usize) -> Option<usize> {
+    let (_, next) = text[start + 1..].char_indices().next()?;
+    let base = start + 1 + next.len_utf8();
+    match next {
+        '[' => {
+            for (offset, ch) in text[base..].char_indices() {
+                match ch {
+                    '\u{30}'..='\u{3f}' | '\u{20}'..='\u{2f}' => {}
+                    '\u{40}'..='\u{7e}' => return Some(base + offset + ch.len_utf8()),
+                    _ => return Some(base + offset),
+                }
+            }
+            None
+        }
+        ']' => {
+            for (offset, ch) in text[base..].char_indices() {
+                match ch {
+                    '\u{07}' | '\u{9c}' => return Some(base + offset + ch.len_utf8()),
+                    '\u{1b}' if text[base + offset + 1..].starts_with('\\') => {
+                        return Some(base + offset + 2);
+                    }
+                    '\n' => return Some(base + offset),
+                    _ => {}
+                }
+            }
+            None
+        }
+        'P' | '_' | '^' | 'X' => {
+            for (offset, ch) in text[base..].char_indices() {
+                if ch == '\u{9c}' {
+                    return Some(base + offset + ch.len_utf8());
+                }
+                if ch == '\u{1b}' && text[base + offset + 1..].starts_with('\\') {
+                    return Some(base + offset + 2);
+                }
+            }
+            None
+        }
+        '\u{28}'..='\u{2f}' => text[base..].chars().next().map(|ch| base + ch.len_utf8()),
+        '\u{40}'..='\u{7e}' => Some(base),
+        _ => Some(start + 1),
     }
 }
 
@@ -2122,10 +2183,19 @@ struct Capture {
     failure: Option<String>,
 }
 impl Capture {
-    fn clean_inline(&mut self) {
-        self.inline = collapse_repeated_lines(&sanitize(&self.inline));
-        self.inline_units = self.inline.encode_utf16().count();
-        self.head = head_bytes(&self.inline, OFFLOAD_HEAD_BYTES).to_owned();
+    async fn clean_inline(&mut self) -> io::Result<()> {
+        let (prefix, trailing) = split_incomplete_escape(&self.inline);
+        let mut candidate = collapse_repeated_lines(&sanitize(prefix));
+        candidate.push_str(trailing);
+        let candidate_units = candidate.encode_utf16().count();
+        if candidate_units <= INLINE_OUTPUT_CHAR_LIMIT {
+            self.head = head_bytes(&candidate, OFFLOAD_HEAD_BYTES).to_owned();
+            self.inline = candidate;
+            self.inline_units = candidate_units;
+            Ok(())
+        } else {
+            self.create_file().await
+        }
     }
     async fn settle_inline(&mut self) -> io::Result<()> {
         if self.file.is_some() || self.inline_units <= INLINE_OUTPUT_CHAR_LIMIT {
@@ -2133,12 +2203,11 @@ impl Capture {
         }
         if needs_inline_cleanup(&self.inline) {
             self.inline_cleanup_at = Some(self.output_bytes);
-            self.clean_inline();
-        }
-        if self.inline_units > INLINE_OUTPUT_CHAR_LIMIT {
+            self.clean_inline().await
+        } else {
             self.create_file().await?;
+            Ok(())
         }
-        Ok(())
     }
     async fn process(&mut self, text: &str) -> io::Result<()> {
         self.output_bytes += text.len() as u64;
@@ -2150,22 +2219,17 @@ impl Capture {
             self.inline.push_str(text);
             self.inline_units += text.encode_utf16().count();
             if self.inline_units > INLINE_OUTPUT_CHAR_LIMIT {
-                let mut deferred = false;
                 if needs_inline_cleanup(&self.inline) {
                     let throttled = self.inline_cleanup_at.is_some_and(|at| {
                         self.output_bytes.saturating_sub(at) < INLINE_CLEANUP_INTERVAL
                     });
                     if throttled {
-                        deferred = true;
+                        return Ok(());
                     } else {
                         self.inline_cleanup_at = Some(self.output_bytes);
-                        self.clean_inline();
+                        self.clean_inline().await?;
                     }
-                }
-                if deferred {
-                    return Ok(());
-                }
-                if self.inline_units > INLINE_OUTPUT_CHAR_LIMIT {
+                } else {
                     self.create_file().await?;
                 }
             }

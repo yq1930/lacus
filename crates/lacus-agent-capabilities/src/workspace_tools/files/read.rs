@@ -38,6 +38,7 @@ const READ_BATCH_INLINE_MAX_CHARS: usize = 40_000;
 /// UTF-16 units of the head and tail returned after a result is written to a file.
 const READ_OFFLOAD_HEAD_CHARS: usize = 1_500;
 const READ_OFFLOAD_TAIL_CHARS: usize = 1_500;
+const READ_OFFLOAD_LONG_LINE_CHARS: usize = 4_000;
 /// Bytes inspected for binary detection.
 const DETECT_BYTES: usize = 4096;
 const CHUNK_BYTES: usize = 64 * 1024;
@@ -594,11 +595,32 @@ fn offload_preview(content: &str, output_path: &str) -> String {
     preview.push_str(&format!(
         "... ({omitted} chars omitted; full output saved to {output_path}) ..."
     ));
+    if let Some(hint) = longest_line_hint(content) {
+        preview.push('\n');
+        preview.push_str(&hint);
+    }
     if !tail.is_empty() {
         preview.push('\n');
         preview.push_str(tail);
     }
     preview
+}
+
+fn longest_line_hint(content: &str) -> Option<String> {
+    let mut longest: Option<(u64, usize)> = None;
+    for (index, line) in content.split('\n').enumerate() {
+        let (line_no, text) = line
+            .split_once('\t')
+            .and_then(|(prefix, text)| prefix.parse::<u64>().ok().map(|number| (number, text)))
+            .unwrap_or((index as u64 + 1, line));
+        let chars = js_len(text);
+        if chars > READ_OFFLOAD_LONG_LINE_CHARS
+            && longest.is_none_or(|(_, longest)| chars > longest)
+        {
+            longest = Some((line_no, chars));
+        }
+    }
+    longest.map(|(line, chars)| format!("Longest line: line {line} ({chars} chars)."))
 }
 
 /// The head of `text` within `max` UTF-16 units, keeping whole lines when one
@@ -832,6 +854,9 @@ fn stream_text(
     input: &Input,
     cancel: &CancellationToken,
 ) -> Result<Result<StreamedText, ToolResult>, Cancelled> {
+    if resolved.encoding == TextEncoding::Utf8 {
+        return stream_text_utf8(file, path, resolved, input, cancel);
+    }
     let first = input.offset;
     let last_line = input.offset.saturating_add(input.limit - 1);
     let read_error = |error: std::io::Error| {
@@ -914,6 +939,163 @@ fn stream_text(
                 current_units += ch.len_utf16();
             }
             previous_cr = ch == '\r';
+        }
+        if last {
+            break;
+        }
+    }
+    if collecting && has_content && !last_is_newline && line_no >= first && line_no <= last_line {
+        finish_line(
+            &mut current,
+            &mut current_units,
+            &mut kept_units,
+            &mut window,
+        );
+    }
+    let total_lines = match (has_content, last_is_newline) {
+        (false, _) => 0,
+        (true, true) => lines,
+        (true, false) => lines + 1,
+    };
+    let eol = match (crlf, lone_lf) {
+        (0, 0) => super::super::file_reads::Eol::None,
+        (_, 0) => super::super::file_reads::Eol::Crlf,
+        (0, _) => super::super::file_reads::Eol::Lf,
+        _ => super::super::file_reads::Eol::Mixed,
+    };
+    Ok(Ok(StreamedText {
+        window,
+        has_content,
+        revision: hash.finalize().into(),
+        total_lines,
+        eol,
+    }))
+}
+
+/// UTF-8 fast path of [`stream_text`]: validates and hashes bytes strictly,
+/// scanning newlines and carriage returns without decoding lines outside the
+/// requested window.
+fn stream_text_utf8(
+    file: &mut std::fs::File,
+    path: &Path,
+    resolved: &codec::ResolvedEncoding,
+    input: &Input,
+    cancel: &CancellationToken,
+) -> Result<Result<StreamedText, ToolResult>, Cancelled> {
+    let first = input.offset;
+    let last_line = input.offset.saturating_add(input.limit - 1);
+    let read_error = |error: std::io::Error| {
+        failed(
+            format!("Failed to read file: {error}"),
+            json!({ "code": "read_error" }),
+        )
+    };
+    if let Err(error) = file.seek(SeekFrom::Start(0)) {
+        return Ok(Err(read_error(error)));
+    }
+    let mut hash = Sha256::new();
+    let mut window: Vec<String> = Vec::new();
+    let (mut line_no, mut current, mut current_units, mut kept_units) =
+        (1u64, String::new(), 0usize, 0usize);
+    let mut carry: Vec<u8> = Vec::new();
+    let mut combined: Vec<u8> = Vec::new();
+    let mut buffer = vec![0; CHUNK_BYTES];
+    let mut skip = codec::bom_bytes(resolved.bom).len();
+    let (mut lines, mut crlf, mut lone_lf) = (0u64, 0u64, 0u64);
+    let (mut has_content, mut last_is_newline, mut previous_cr) = (false, false, false);
+    let mut collecting = true;
+    let finish_line =
+        |line: &mut String, units: &mut usize, kept: &mut usize, window: &mut Vec<String>| {
+            let text = std::mem::take(line);
+            let text = text.strip_suffix('\r').map(str::to_owned).unwrap_or(text);
+            *kept += *units + 1;
+            *units = 0;
+            window.push(text);
+            *kept > READ_RESULT_MAX_CHARS
+        };
+    loop {
+        Cancelled::check(cancel)?;
+        let read = match file.read(&mut buffer) {
+            Ok(read) => read,
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(error) => return Ok(Err(read_error(error))),
+        };
+        let last = read == 0;
+        let chunk = &buffer[..read];
+        hash.update(chunk);
+        let body = &chunk[skip.min(chunk.len())..];
+        skip = skip.saturating_sub(chunk.len());
+        combined.clear();
+        combined.extend_from_slice(&carry);
+        combined.extend_from_slice(body);
+        carry.clear();
+        let valid_end = match std::str::from_utf8(&combined) {
+            Ok(_) => combined.len(),
+            Err(error) => match error.error_len() {
+                Some(_) => return Ok(Err(invalid_bytes(&resolved.encoding).into_result())),
+                None if last => {
+                    return Ok(Err(invalid_bytes(&resolved.encoding).into_result()));
+                }
+                None => error.valid_up_to(),
+            },
+        };
+        if valid_end < combined.len() {
+            carry.extend_from_slice(&combined[valid_end..]);
+        }
+        let content = &combined[..valid_end];
+        if content.contains(&0) {
+            return Ok(Err(binary(&path.display().to_string())));
+        }
+        if !content.is_empty() {
+            has_content = true;
+            last_is_newline = content.ends_with(b"\n");
+        }
+        let mut position = 0;
+        while position < content.len() {
+            let remaining = &content[position..];
+            let newline = remaining.iter().position(|&byte| byte == b'\n');
+            let segment_end = newline.unwrap_or(remaining.len());
+            let segment = &remaining[..segment_end];
+            let in_window = collecting && line_no >= first && line_no <= last_line;
+            if in_window && current_units <= READ_RESULT_MAX_CHARS && !segment.is_empty() {
+                let text = std::str::from_utf8(segment).expect("validated UTF-8");
+                for ch in text.chars() {
+                    if current_units > READ_RESULT_MAX_CHARS {
+                        break;
+                    }
+                    current.push(ch);
+                    current_units += ch.len_utf16();
+                }
+            }
+            if !segment.is_empty() {
+                previous_cr = segment.last() == Some(&b'\r');
+            }
+            if let Some(offset) = newline {
+                if previous_cr {
+                    crlf += 1;
+                } else {
+                    lone_lf += 1;
+                }
+                lines += 1;
+                if in_window
+                    && finish_line(
+                        &mut current,
+                        &mut current_units,
+                        &mut kept_units,
+                        &mut window,
+                    )
+                {
+                    collecting = false;
+                }
+                line_no += 1;
+                if line_no > last_line {
+                    collecting = false;
+                }
+                previous_cr = false;
+                position += offset + 1;
+            } else {
+                position = content.len();
+            }
         }
         if last {
             break;
