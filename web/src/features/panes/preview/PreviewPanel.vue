@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue"
 import { useI18n } from "vue-i18n"
-import { Copy, ExternalLink, Globe, LayoutList, LoaderCircle, Play, RefreshCw, ScrollText, ShieldCheck, Sparkles, Square } from "lucide-vue-next"
+import { Copy, ExternalLink, Globe, LayoutList, LoaderCircle, Monitor, Play, RefreshCw, RotateCw, ScrollText, ShieldCheck, Smartphone, Sparkles, Square, Tablet } from "lucide-vue-next"
 import { copyText } from "../../../clipboard"
 import { MAIN_BRANCH } from "../../../rpc/protocol"
 import { useChatStore } from "../../../stores/chat"
@@ -44,6 +44,31 @@ const startable = computed(() => connection.supports("terminal.open") && cwd.val
 const browserAvailable = computed(() => connection.supports("browser.view"))
 /** The address of the page the model's browser shows, while it shows one. */
 const browserUrl = ref<string>()
+type ViewportMode = "full" | "tablet" | "mobile"
+const DEVICE_SIZES: Record<Exclude<ViewportMode, "full">, { portrait: { width: number; height: number }; landscape: { width: number; height: number } }> = {
+  tablet: { portrait: { width: 768, height: 1024 }, landscape: { width: 1024, height: 768 } },
+  mobile: { portrait: { width: 390, height: 844 }, landscape: { width: 844, height: 390 } },
+}
+const viewportMode = ref<ViewportMode>("full")
+const landscape = ref(false)
+const viewportAvailable = computed(() => preview.value.url !== undefined || (preview.value.artifact !== undefined && (preview.value.artifact.kind === "html" || preview.value.artifact.kind === "svg")))
+const deviceMode = computed<ViewportMode>(() => viewportAvailable.value ? viewportMode.value : "full")
+const deviceSize = computed(() => {
+  const mode = deviceMode.value
+  return mode === "full" ? undefined : DEVICE_SIZES[mode][landscape.value ? "landscape" : "portrait"]
+})
+const deviceStyle = computed(() => {
+  const size = deviceSize.value
+  return size === undefined ? undefined : { "--device-width": `${size.width}px`, "--device-ratio": `${size.width} / ${size.height}` }
+})
+
+function selectViewport(mode: ViewportMode): void {
+  viewportMode.value = mode
+}
+
+function rotateViewport(): void {
+  landscape.value = !landscape.value
+}
 
 function failure(cause: unknown): string {
   return cause instanceof Error && cause.message ? cause.message : String(cause)
@@ -147,6 +172,17 @@ async function copyCode(): Promise<void> {
   }
 }
 
+async function copyAddress(): Promise<void> {
+  const url = preview.value.url
+  if (url === undefined) return
+  try {
+    await copyText(url)
+    toast.push({ tone: "success", title: t("preview.addressCopied") })
+  } catch {
+    toast.push({ tone: "danger", title: t("chat.copyFailed") })
+  }
+}
+
 onMounted(() => window.addEventListener("message", onFrameMessage))
 onBeforeUnmount(() => window.removeEventListener("message", onFrameMessage))
 
@@ -182,6 +218,18 @@ watch(() => shown.value?.logs, async () => {
       <template v-if="preview.url">
         <button type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :aria-label="t('preview.reload')" v-tooltip="t('preview.reload')" @click="previews.reload(sessionId)"><RefreshCw aria-hidden="true" /></button>
         <button type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :aria-label="t('preview.openExternal')" v-tooltip="t('preview.openExternal')" @click="openExternal"><ExternalLink aria-hidden="true" /></button>
+        <button type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :aria-label="t('preview.copyAddress')" v-tooltip="t('preview.copyAddress')" @click="copyAddress"><Copy aria-hidden="true" /></button>
+      </template>
+      <template v-if="viewportAvailable">
+        <div class="ui-segmented preview-viewport-switch" role="group" :aria-label="t('preview.viewport')">
+          <button type="button" :aria-pressed="deviceMode === 'full'" :aria-label="t('preview.viewportFull')" v-tooltip="t('preview.viewportFull')" @click="selectViewport('full')"><Monitor aria-hidden="true" /></button>
+          <button type="button" :aria-pressed="deviceMode === 'tablet'" :aria-label="t('preview.viewportTablet')" v-tooltip="t('preview.viewportTablet')" @click="selectViewport('tablet')"><Tablet aria-hidden="true" /></button>
+          <button type="button" :aria-pressed="deviceMode === 'mobile'" :aria-label="t('preview.viewportMobile')" v-tooltip="t('preview.viewportMobile')" @click="selectViewport('mobile')"><Smartphone aria-hidden="true" /></button>
+        </div>
+        <template v-if="deviceSize">
+          <button type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :aria-label="t('preview.rotate')" v-tooltip="t('preview.rotate')" @click="rotateViewport"><RotateCw aria-hidden="true" /></button>
+          <span class="preview-device-size" :aria-label="t('preview.viewportSize', { width: deviceSize.width, height: deviceSize.height })" :title="t('preview.viewportSize', { width: deviceSize.width, height: deviceSize.height })">{{ deviceSize.width }}×{{ deviceSize.height }}</span>
+        </template>
       </template>
       <template v-if="shown">
         <button type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :aria-pressed="previews.logsOpen" :aria-label="previews.logsOpen ? t('preview.hideLogs') : t('preview.showLogs')" v-tooltip="previews.logsOpen ? t('preview.hideLogs') : t('preview.showLogs')" @click="previews.logsOpen = !previews.logsOpen"><ScrollText aria-hidden="true" /></button>
@@ -190,8 +238,12 @@ watch(() => shown.value?.logs, async () => {
     </form>
     <div class="preview-body">
       <BrowserView v-if="preview.browser" :key="sessionId" :session-id="sessionId" @page="browserUrl = $event" />
-      <iframe v-else-if="preview.artifact" ref="artifactFrame" :key="`artifact#${preview.reload}`" class="preview-frame" :src="ARTIFACT_PAGE" :title="t(`preview.${preview.artifact.kind}`)" sandbox="allow-scripts" />
-      <iframe v-else-if="preview.url" :key="`${preview.url}#${preview.reload}`" class="preview-frame" :src="preview.url" :title="t('preview.title')" sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-modals allow-downloads" />
+      <div v-else-if="preview.artifact || preview.url" class="preview-surface" :data-device="deviceMode === 'full' ? undefined : deviceMode">
+        <div class="preview-device" :style="deviceStyle">
+          <iframe v-if="preview.artifact" ref="artifactFrame" :key="`artifact#${preview.reload}`" class="preview-frame" :src="ARTIFACT_PAGE" :title="t(`preview.${preview.artifact.kind}`)" sandbox="allow-scripts" />
+          <iframe v-else-if="preview.url" :key="`${preview.url}#${preview.reload}`" class="preview-frame" :src="preview.url" :title="t('preview.title')" sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-modals allow-downloads" />
+        </div>
+      </div>
       <div v-if="shown && shown.exited" class="preview-cover">
         <p>{{ t("preview.stopped") }}<template v-if="shown.exitCode !== undefined"> {{ t("preview.exitCode", { code: shown.exitCode }) }}</template></p>
         <span class="preview-cover-actions">
@@ -245,7 +297,37 @@ watch(() => shown.value?.logs, async () => {
 .preview-browser { flex: none; }
 .preview-browser-url { min-width: 0; flex: 1; overflow: hidden; color: var(--muted-foreground); font-family: var(--font-mono); font-size: var(--text-xs); text-overflow: ellipsis; white-space: nowrap; }
 .preview-body { position: relative; display: flex; min-height: 0; flex: 1; flex-direction: column; }
+.preview-surface { display: flex; min-width: 0; min-height: 0; flex: 1; flex-direction: column; }
+.preview-device { display: flex; min-width: 0; min-height: 0; flex: 1; flex-direction: column; }
+.preview-surface[data-device] {
+  align-items: center;
+  justify-content: center;
+  align-items: safe center;
+  justify-content: safe center;
+  padding: var(--space-4);
+  overflow: auto;
+  background-color: color-mix(in oklab, var(--muted) 72%, var(--background));
+  background-image: radial-gradient(color-mix(in oklab, var(--border) 65%, transparent) 1px, transparent 1px);
+  background-size: 16px 16px;
+}
+.preview-surface[data-device] .preview-device {
+  width: min(var(--device-width), 100%);
+  max-width: 100%;
+  aspect-ratio: var(--device-ratio);
+  flex: none;
+  overflow: hidden;
+  border: 1px solid color-mix(in oklab, var(--primary) 40%, var(--border));
+  border-radius: var(--radius-xl);
+  background: var(--background);
+  box-shadow: var(--shadow-sm), 0 18px 40px -20px color-mix(in oklab, var(--primary) 38%, transparent);
+}
+.preview-surface[data-device] .preview-device > .preview-frame { width: 100%; height: 100%; flex: none; }
 .preview-frame { width: 100%; min-height: 0; flex: 1; border: 0; background: var(--background); }
+.preview-viewport-switch { height: var(--control-sm); padding: 2px; border-radius: var(--control-sm-radius); }
+.preview-viewport-switch > button { width: 24px; height: 22px; padding: 0; border-radius: var(--control-xs-radius); }
+.preview-viewport-switch > button > svg { width: 13px; height: 13px; }
+.preview-viewport-switch > button[aria-pressed="true"] { color: var(--primary-ink); }
+.preview-device-size { flex: none; padding: 0 var(--space-1); color: var(--muted-foreground); font-family: var(--font-mono); font-size: var(--text-2xs); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .preview-cover { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: var(--space-3); padding: var(--space-4); background: var(--background); color: var(--muted-foreground); font-size: var(--text-sm); text-align: center; }
 .preview-cover > p { margin: 0; }
 .preview-cover > svg { width: 18px; height: 18px; }
@@ -263,4 +345,7 @@ watch(() => shown.value?.logs, async () => {
 .preview-empty { display: grid; justify-items: start; gap: var(--space-3); color: var(--muted-foreground); font-size: var(--text-sm); }
 .preview-empty > p { margin: 0; }
 .preview-logs { height: 38%; min-height: 96px; flex: none; margin: 0; overflow: auto; padding: var(--space-2) var(--space-3); border-top: 1px solid var(--border); background: var(--muted); color: color-mix(in oklab, var(--foreground) 85%, transparent); font: var(--text-xs)/1.5 var(--font-mono); white-space: pre-wrap; overflow-wrap: anywhere; }
+@media (prefers-reduced-motion: reduce) {
+  .preview-viewport-switch > button { transition: none; }
+}
 </style>

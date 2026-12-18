@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { computed, ref, watch } from "vue"
+import { computed, nextTick, ref, watch } from "vue"
 import { useI18n } from "vue-i18n"
-import { Eraser, Plus, RotateCcw, SquareTerminal, X } from "lucide-vue-next"
+import { Eraser, Plus, RotateCcw, Search, SquareTerminal, X } from "lucide-vue-next"
+import { withKeys } from "../../../app/shortcuts"
 import { useConnectionStore } from "../../../stores/connection"
 import { usePanesStore } from "../../../stores/panes"
 import { useSessionsStore } from "../../../stores/sessions"
@@ -42,14 +43,22 @@ async function openTerminal(directory = cwd.value): Promise<void> {
   }
 }
 
-/** The terminal shortcuts: a new terminal, or the next or previous tab. */
-watch(() => panes.request, () => {
+/** The terminal shortcuts: a new terminal, the next or previous tab, find, focus and close. */
+watch(() => panes.request, async () => {
   const command = panes.take(props.sessionId, "terminal")
-  if (command === "newTerminal") void openTerminal()
-  else if (command === "nextTerminal" || command === "prevTerminal") {
+  if (command === "newTerminal") {
+    await openTerminal()
+  } else if (command === "nextTerminal" || command === "prevTerminal") {
     const index = list.value.findIndex((terminal) => terminal.terminalId === active.value)
     const next = list.value[(index + (command === "nextTerminal" ? 1 : -1) + list.value.length) % list.value.length]
     if (next !== undefined) terminals.activate(props.sessionId, next.terminalId)
+  } else if (command === "findInTerminal" || command === "focusTerminal") {
+    await nextTick()
+    if (command === "findInTerminal") view.value?.openFind()
+    else view.value?.focus()
+  } else if (command === "closeTerminal") {
+    const current = activeTerminal.value
+    if (current !== undefined) await closeTerminal(current.terminalId)
   }
 }, { immediate: true })
 
@@ -105,6 +114,9 @@ async function reopenTerminal(): Promise<void> {
       </div>
       <div class="panel-tab-actions">
         <button v-if="activeTerminal?.exited" type="button" class="ui-button terminal-reopen" data-variant="secondary" data-size="xs" :disabled="opening || cwd === undefined || connection.phase !== 'connected'" @click="reopenTerminal"><RotateCcw aria-hidden="true" />{{ t("terminal.reopen") }}</button>
+        <button type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :disabled="active === undefined" :aria-label="t('terminal.search')" v-tooltip="withKeys(t('terminal.search'), 'findInSession')" @click="view?.openFind()">
+          <Search aria-hidden="true" />
+        </button>
         <button type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :disabled="active === undefined" :aria-label="t('terminal.clear')" v-tooltip="t('terminal.clear')" @click="view?.clear()">
           <Eraser aria-hidden="true" />
         </button>

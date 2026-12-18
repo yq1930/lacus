@@ -51,6 +51,8 @@ const drawer = ref<HTMLDialogElement>()
 const resizing = ref(false)
 const splitResizing = ref(false)
 let observer: ResizeObserver | undefined
+let endResize: (() => void) | undefined
+let endSplitResize: (() => void) | undefined
 
 const settingsRoute = computed(() => route.path === "/settings" || route.path.startsWith("/settings/"))
 /** Pages that draw their own header in place of the generic one. */
@@ -173,6 +175,15 @@ function filesPaneFocused(): boolean {
   return panes.focused && id !== undefined && panes.of(id).open && panes.of(id).view === "files"
 }
 
+/** Whether the right panel's terminal view holds the keyboard for the routed Session. */
+function terminalPaneFocused(): boolean {
+  const id = sessionId.value
+  if (panes.focused && id !== undefined && panes.of(id).open && panes.of(id).view === "terminal") return true
+  if (typeof document === "undefined" || typeof Element === "undefined") return false
+  const active = document.activeElement
+  return active instanceof Element && active.closest(".terminal-panel, .terminal-frame") !== null
+}
+
 function openComposerMenu(menu: "mode" | "model" | "attach", dry = false): boolean {
   if (route.name !== "chat-new" && route.name !== "chat-session") return false
   if (!dry) ui.requestComposerMenu(activePane.value, menu)
@@ -268,6 +279,10 @@ const commands: Record<ShortcutCommand, (dry?: boolean) => boolean> = {
   findInSession: (dry) => {
     if (route.name !== "chat-session") return false
     const id = sessionId.value
+    if (terminalPaneFocused() && id !== undefined) {
+      if (!dry) panes.requestCommand(id, "terminal", "findInTerminal")
+      return true
+    }
     if (filesPaneFocused() && id !== undefined && files.active[id] !== undefined) {
       if (!dry) panes.requestCommand(id, "files", "findInFile")
       return true
@@ -300,9 +315,13 @@ function switchPane(dry = false): boolean {
 /** The commands of the desktop app's menu, which it hands to the main window's page. */
 const MENU_COMMANDS: readonly ShortcutCommand[] = ["newSession", "openSettings"]
 
-/** ⌘W: closes the focused file tab when the files panel holds the keyboard, else the window. */
+/** ⌘W: closes the focused terminal or file tab, else the window. */
 function closeTabOrWindow(): void {
   const id = sessionId.value
+  if (terminalPaneFocused() && id !== undefined) {
+    if (terminals.active[id] !== undefined) panes.requestCommand(id, "terminal", "closeTerminal")
+    return
+  }
   if (filesPaneFocused() && id !== undefined && files.active[id] !== undefined) {
     panes.requestCommand(id, "files", "closeActiveTab")
     return
@@ -312,7 +331,7 @@ function closeTabOrWindow(): void {
 
 function onMenuCommand(event: Event): void {
   const command = (event as CustomEvent<unknown>).detail
-  if (command === "closeTabOrWindow") {
+  if (command === "closeTabOrWindow" || command === "closeTab") {
     closeTabOrWindow()
     return
   }
@@ -397,6 +416,8 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  endResize?.()
+  endSplitResize?.()
   observer?.disconnect()
   window.removeEventListener("keydown", onKey)
   window.removeEventListener("lacus:command", onMenuCommand)
@@ -420,6 +441,7 @@ function closeDrawerFromBackdrop(event: MouseEvent): void {
 
 function startResize(event: PointerEvent): void {
   if (ui.shellMode === "compact") return
+  endResize?.()
   const startX = event.clientX
   const startWidth = ui.detailWidth
   resizing.value = true
@@ -431,7 +453,9 @@ function startResize(event: PointerEvent): void {
     window.removeEventListener("pointermove", move)
     window.removeEventListener("pointerup", stop)
     window.removeEventListener("pointercancel", stop)
+    if (endResize === stop) endResize = undefined
   }
+  endResize = stop
   window.addEventListener("pointermove", move)
   window.addEventListener("pointerup", stop, { once: true })
   window.addEventListener("pointercancel", stop, { once: true })
@@ -442,9 +466,10 @@ function resizeBy(delta: number): void {
 }
 
 function startSplitResize(event: PointerEvent): void {
+  endSplitResize?.()
   const region = event.currentTarget instanceof Element ? event.currentTarget.closest(".content-region") : null
   const contentWidth = region instanceof HTMLElement ? region.clientWidth : ui.shellWidth
-  const width = Math.max(1, contentWidth - (detailOpen.value ? ui.detailWidth : 0))
+  const width = Math.max(1, contentWidth - (detailOpen.value && !detailDrawer.value ? ui.detailWidth : 0))
   const startX = event.clientX
   const startRatio = ui.splitRatio
   splitResizing.value = true
@@ -456,7 +481,9 @@ function startSplitResize(event: PointerEvent): void {
     window.removeEventListener("pointermove", move)
     window.removeEventListener("pointerup", stop)
     window.removeEventListener("pointercancel", stop)
+    if (endSplitResize === stop) endSplitResize = undefined
   }
+  endSplitResize = stop
   window.addEventListener("pointermove", move)
   window.addEventListener("pointerup", stop, { once: true })
   window.addEventListener("pointercancel", stop, { once: true })

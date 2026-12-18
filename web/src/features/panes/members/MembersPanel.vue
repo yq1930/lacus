@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from "vue"
+import { computed, nextTick, onBeforeUnmount, ref, watch } from "vue"
 import { useI18n } from "vue-i18n"
 import { Ban, CircleCheck, CircleX, GitBranch, LoaderCircle, Square } from "lucide-vue-next"
 import { useChatStore, type SessionMember } from "../../../stores/chat"
@@ -18,14 +18,32 @@ const panes = usePanesStore()
 const members = computed(() => chat.views[props.sessionId]?.members ?? [])
 const { working, stoppable, stopping, stoppingIds, stopAll, stopOne } = useMemberStop(() => props.sessionId)
 const openedMembers = new Set<string>()
-watch(working, (running) => {
-  for (const member of running) {
-    const memberSessionId = member.sessionId
-    if (memberSessionId === undefined || chat.views[memberSessionId] !== undefined || openedMembers.has(memberSessionId)) continue
-    openedMembers.add(memberSessionId)
-    void chat.open(memberSessionId)
+function openMemberActivity(memberSessionId: string): void {
+  if (chat.views[memberSessionId] !== undefined || openedMembers.has(memberSessionId)) return
+  openedMembers.add(memberSessionId)
+  void (async () => {
+    try {
+      chat.open(memberSessionId)
+      await nextTick()
+      const view = chat.views[memberSessionId]
+      if (view === undefined || view.status !== "ready") openedMembers.delete(memberSessionId)
+    } catch {
+      openedMembers.delete(memberSessionId)
+    }
+  })()
+}
+
+function openWorkingMembers(): void {
+  for (const member of working.value) {
+    if (member.sessionId !== undefined) openMemberActivity(member.sessionId)
   }
-}, { immediate: true })
+}
+
+watch(working, openWorkingMembers, { immediate: true })
+watch(() => props.sessionId, () => {
+  openedMembers.clear()
+  openWorkingMembers()
+})
 const selected = computed(() => members.value.find((member) => member.requestId === panes.activeMember[props.sessionId]))
 const now = ref(Date.now())
 let ticker: ReturnType<typeof setInterval> | undefined

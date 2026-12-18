@@ -78,6 +78,12 @@ function clickNumber(event: MouseEvent, line: DiffLine): void {
   jump(line)
 }
 
+function pickByKey(event: KeyboardEvent, line: DiffLine, index: number): void {
+  if (!props.pickable || line.omitted !== undefined) return
+  event.preventDefault()
+  emit("pick", index)
+}
+
 type InlineSegment = { text: string; changed: boolean }
 type InlineDiff = { removed: InlineSegment[]; added: InlineSegment[] }
 
@@ -576,8 +582,8 @@ const layout = computed<DiffMode>(() => (
           :role="pickable && line.omitted === undefined ? 'button' : undefined"
           :tabindex="pickable && line.omitted === undefined ? 0 : undefined"
           @click="pickable && line.omitted === undefined && emit('pick', index)"
-          @keydown.enter.prevent="pickable && line.omitted === undefined && emit('pick', index)"
-          @keydown.space.prevent="pickable && line.omitted === undefined && emit('pick', index)"
+          @keydown.enter="pickByKey($event, line, index)"
+          @keydown.space="pickByKey($event, line, index)"
         >
           <template v-if="line.omitted !== undefined">
             <span class="diff-omitted">{{ t("diff.omitted", { count: line.omitted }, line.omitted) }}</span>
@@ -628,8 +634,8 @@ const layout = computed<DiffMode>(() => (
                 :role="pickable && cell.line.omitted === undefined ? 'button' : undefined"
                 :tabindex="pickable && cell.line.omitted === undefined ? 0 : undefined"
                 @click="pickable && cell.line.omitted === undefined && emit('pick', cell.index)"
-                @keydown.enter.prevent="pickable && cell.line.omitted === undefined && emit('pick', cell.index)"
-                @keydown.space.prevent="pickable && cell.line.omitted === undefined && emit('pick', cell.index)"
+                @keydown.enter="pickByKey($event, cell.line, cell.index)"
+                @keydown.space="pickByKey($event, cell.line, cell.index)"
               >
                 <span
                   v-if="numbered"

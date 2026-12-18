@@ -81,7 +81,7 @@ export function createMarkdownCodeBlock(nodeComponent: Component): Component {
       const language = computed(() => String(props.node.language ?? "").trim().toLowerCase().split(/\s+/)[0] ?? "")
       const languageLabel = computed(() => language.value || (props.node.diff === true ? "diff" : "text"))
       const shell = computed(() => isShellLanguage(language.value))
-      const canSend = computed(() => shell.value && props.node.diff !== true && link?.value?.filePane === true && terminals.available)
+      const canSend = computed(() => shell.value && props.node.diff !== true && link?.value?.filePane === true && terminals.available && shellCommandText(String(props.node.code ?? "")) !== "")
       const wrapLabel = computed(() => t("markdown.wrapCode"))
 
       async function sendToTerminal(): Promise<void> {
@@ -100,6 +100,8 @@ export function createMarkdownCodeBlock(nodeComponent: Component): Component {
           if (target === undefined) throw new Error(t("markdown.sendToTerminalFailed"))
           panes.show(context.sessionId, "terminal")
           await terminals.write(target, terminalInput(command))
+          panes.focused = true
+          panes.trigger(context.sessionId, "terminal", "focusTerminal")
           toast.push({ tone: "success", title: t("markdown.sentToTerminal"), description: t("markdown.sentToTerminalHint") })
         } catch (cause) {
           toast.push({ tone: "danger", title: t("markdown.sendToTerminalFailed"), description: cause instanceof Error ? cause.message : String(cause) })

@@ -1639,6 +1639,23 @@ const en = {
   "shortcuts.steer": "Steer the running turn",
   "shortcuts.acceptSuggestion": "Accept the suggested message",
   "shortcuts.shellMode": "Run a shell command (!)",
+  "terminal.fileNotInWorkspace": "That file isn't in the workspace",
+  "terminal.search": "Find in terminal",
+  "terminal.searchPlaceholder": "Find in terminal",
+  "terminal.searchCount": "{current} / {total}",
+  "terminal.searchInvalidRegex": "Invalid regular expression",
+  "terminal.searchRegex": "Regular expression",
+  "preview.viewport": "Viewport size",
+  "preview.viewportFull": "Full width",
+  "preview.viewportTablet": "Tablet",
+  "preview.viewportMobile": "Mobile",
+  "preview.viewportSize": "Viewport {width}×{height}",
+  "preview.rotate": "Rotate viewport",
+  "preview.copyAddress": "Copy address",
+  "preview.addressCopied": "Address copied",
+  "export.menu": "Export as Markdown…",
+  "export.includeTools": "Include tool calls and chapters",
+  "export.fileName": "File name",
 } as const
 
 export type TranslationKey = keyof typeof en

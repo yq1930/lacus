@@ -139,6 +139,12 @@ watch(
   },
   { immediate: true },
 )
+watch(
+  () => git.changesFor(props.root),
+  (changes) => {
+    if (changes === undefined && git.changesAvailable && props.root !== "") void loadGitChanges(props.root)
+  },
+)
 
 /** Opens the folders above `activePath` and scrolls its row into view. */
 async function revealActive(path: string | undefined): Promise<void> {

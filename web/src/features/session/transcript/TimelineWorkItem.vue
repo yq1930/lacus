@@ -88,6 +88,10 @@ async function openFile(): Promise<void> {
   const target = fileTarget.value
   if (target !== undefined) await openFileAt(target.sessionId, target.path, target.line)
 }
+function jumpToFileLine(line: number): void {
+  const target = fileTarget.value
+  if (target !== undefined) void openFileAt(target.sessionId, target.path, line)
+}
 function openSectionFile(path: string | undefined): void {
   const sessionId = fileSession.value
   if (sessionId === undefined || path === undefined) return
@@ -312,7 +316,7 @@ async function copy(section: PanelSection): Promise<void> {
               <div class="is-strong" data-find>{{ shown(displaySection(section)) }}</div>
               <div v-if="inputString('pattern') && inputString('path')" class="is-faint">  path: {{ inputString("path") }}</div>
             </div>
-            <DiffLines v-else-if="section.body === 'diff'" :lines="shownDiff" numbered data-find />
+            <DiffLines v-else-if="section.body === 'diff'" :lines="shownDiff" numbered data-find view-switch :jumpable="fileTarget !== undefined" @jump="jumpToFileLine" />
             <div v-else-if="section.body === 'lines'" class="tool-panel-lines" data-find>
               <template v-if="sectionExpanded(section) && section.rawCopy !== undefined">
                 <template v-for="(line, index) in shown(section.rawCopy).split('\n')" :key="index">

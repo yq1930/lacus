@@ -1092,7 +1092,7 @@ onBeforeUnmount(() => {
     </nav>
     <MessageContextMenu ref="messageMenu" :quotable="quotable" :branchable="branchable === true" :rewindable="rewindable === true" :editable="edit !== undefined && editBlocked === undefined" @quote="emit('quote', $event)" @branch="(text, cut) => emit('branch', text, cut)" @rewind="emit('rewind', $event)" @edit="userRows.get($event.key)?.startEdit()" />
     <ImagePreviewDialog ref="imagePreview" :label="t('message.viewImage')" :alt="t('message.image')" />
-    <Transition name="jump-latest">
+    <Transition name="jump-latest" mode="out-in">
       <button v-if="!following && (running || unseenCount > 0)" class="ui-button jump-latest jump-latest-pill" :class="{ 'is-unread': unseenCount > 0 }" data-variant="secondary" data-size="sm" type="button" :aria-label="unseenCount > 0 ? t('timeline.newArrivals', { count: unseenCount }, unseenCount) : t('timeline.scrollToBottom')" v-tooltip="t('timeline.scrollToBottom')" @click="jumpToLatest">
         <span v-if="running" class="status-dot" data-state="running" aria-hidden="true" />
         <span v-if="unseenCount > 0" class="jump-latest-count">{{ t("timeline.newArrivals", { count: unseenCount }, unseenCount) }}</span>

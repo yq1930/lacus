@@ -1,9 +1,9 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref, watch } from "vue"
+import { computed, nextTick, onActivated, onBeforeUnmount, onMounted, ref, watch } from "vue"
 import { useI18n } from "vue-i18n"
-import { Terminal, type ILink, type ILinkProvider, type ITheme } from "@xterm/xterm"
+import { Terminal, type IDecoration, type ILink, type ILinkProvider, type IMarker, type ITheme } from "@xterm/xterm"
 import { FitAddon } from "@xterm/addon-fit"
-import { ArrowDown, MessageSquarePlus } from "lucide-vue-next"
+import { ArrowDown, CaseSensitive, ChevronDown, ChevronUp, MessageSquarePlus, Regex, Search, X } from "lucide-vue-next"
 import "@xterm/xterm/css/xterm.css"
 import { matchShortcut, shortcutContext, type ShortcutCommand } from "../../../app/shortcuts"
 import { ConnectionLost, RpcError } from "../../../rpc/client"
@@ -17,6 +17,7 @@ import { localUrl, usePreviewsStore } from "../../../stores/previews"
 import { useSessionsStore } from "../../../stores/sessions"
 import { useToastStore } from "../../../stores/toast"
 import { useUiStore } from "../../../stores/ui"
+import { searchTerminalBuffer, type TerminalSearchMatch } from "./terminal-search"
 
 /**
  * One server terminal drawn by xterm.js: it replays the output the server
@@ -45,15 +46,41 @@ let cursor = 0
 let writes = Promise.resolve()
 let sentSize = ""
 let frame = 0
+let stopConnected: (() => void) | undefined
 
 /** The app shortcuts the shell runs; keystrokes matching them pass through xterm untouched. */
 const SHELL_SHORTCUTS: ReadonlySet<ShortcutCommand> = new Set([
   "searchSessions", "toggleSidebar", "toggleTerminal", "goToFile", "toggleDiff", "toggleFiles",
   "closePane", "toggleExpandPane", "switchPane", "nextTerminal", "prevTerminal", "newTerminal",
-  "nextAttentionSession", "openSettings",
+  "nextAttentionSession", "openSettings", "findInSession",
 ])
 const shortcutKeys = shortcutContext()
 const selectionKeys = shortcutKeys.mac ? "⌘⇧L" : "Ctrl+Shift+L"
+
+const findOpen = ref(false)
+const findQuery = ref("")
+const findTerm = ref("")
+const findMatchCase = ref(false)
+const findRegex = ref(false)
+const findIndex = ref(0)
+const findMatches = ref<TerminalSearchMatch[]>([])
+const findInvalid = ref(false)
+const findInput = ref<HTMLInputElement>()
+let findTimer: ReturnType<typeof setTimeout> | undefined
+const findError = computed(() => findInvalid.value ? t("terminal.searchInvalidRegex") : "")
+const findCount = computed(() => {
+  if (findInvalid.value || findTerm.value === "") return ""
+  if (findMatches.value.length === 0) return "0"
+  return t("terminal.searchCount", { current: findIndex.value + 1, total: findMatches.value.length })
+})
+
+const decorations: Array<{ index: number; decoration: IDecoration }> = []
+const markers: IMarker[] = []
+let decorationListeners: Array<{ dispose(): void }> = []
+let decorationsAvailable = true
+const MAX_SEARCH_DECORATIONS = 200
+let decoratedStart = 0
+let decoratedEnd = 0
 
 const TERMINAL_URL = /(?:(?:https?:\/\/)?(?:localhost|127\.0\.0\.1):\d+(?:[/?#][^\s"'<>]*)?|https?:\/\/[^\s"'<>]+)/gi
 const TERMINAL_PATH = /(?<![\w./-])((?:~\/|\.{1,2}\/|\/)?(?:[\w.@+-]+\/)*[\w.@+-]+\.[A-Za-z0-9][A-Za-z0-9-]*):(\d+)(?::(\d+))?/g
@@ -103,7 +130,9 @@ function openTerminalLink(target: TerminalLinkTarget): void {
     })
     return
   }
-  void files.open(props.sessionId, resolveWorkspacePath(target.path), { line: target.line, endLine: target.line }).catch((cause: unknown) => {
+  void files.open(props.sessionId, resolveWorkspacePath(target.path), { line: target.line, endLine: target.line }).then((opened) => {
+    if (!opened) toast.push({ tone: "danger", title: t("terminal.fileNotInWorkspace"), description: target.path })
+  }, (cause: unknown) => {
     toast.push({ tone: "danger", title: t("chat.openFailed"), description: cause instanceof Error ? cause.message : String(cause) })
   })
 }
@@ -160,9 +189,24 @@ function scrollToBottom(): void {
 
 function clear(): void {
   terminal?.clear()
+  atBottom.value = true
+  if (findOpen.value) runSearch()
+  else clearDecorations()
 }
 
-defineExpose({ clear })
+function focus(): void {
+  terminal?.focus()
+}
+
+async function openFind(): Promise<void> {
+  findOpen.value = true
+  await nextTick()
+  const input = findInput.value
+  input?.focus()
+  input?.select()
+}
+
+defineExpose({ clear, focus, openFind })
 
 function terminalFontSize(): number {
   return Math.max(11, appearance.fontSize - 2)
@@ -221,17 +265,26 @@ function delay(ms: number): Promise<void> {
 
 function connected(): Promise<void> {
   if (connection.phase === "connected") return Promise.resolve()
+  stopConnected?.()
   return new Promise((resolve) => {
-    const stop = watch(() => connection.phase, (phase) => {
-      if (phase !== "connected") return
-      stop()
+    let done = false
+    let stop: (() => void) | undefined
+    const finish = (): void => {
+      if (done) return
+      done = true
+      stop?.()
+      if (stopConnected === finish) stopConnected = undefined
       resolve()
+    }
+    stop = watch(() => connection.phase, (phase) => {
+      if (phase === "connected") finish()
     })
+    stopConnected = finish
   })
 }
 
 function fitSize(): void {
-  if (terminal === undefined || fit === undefined || host.value?.offsetParent === null) return
+  if (disposed || terminal === undefined || fit === undefined || host.value === undefined || host.value.offsetParent === null) return
   fit.fit()
   const size = `${terminal.cols}x${terminal.rows}`
   if (size === sentSize) return
@@ -248,6 +301,7 @@ async function pump(): Promise<void> {
   while (!disposed) {
     if (connection.phase !== "connected") {
       await connected()
+      if (disposed) return
       sentSize = ""
       fitSize()
       continue
@@ -275,6 +329,163 @@ async function pump(): Promise<void> {
   }
 }
 
+function paintDecoration(decoration: IDecoration, current: boolean): void {
+  const element = decoration.element
+  if (element === undefined) return
+  element.classList.toggle("terminal-search-hit", true)
+  element.classList.toggle("terminal-search-current", current)
+  element.style.backgroundColor = current ? "var(--highlight-current)" : "var(--highlight)"
+}
+
+function clearDecorations(): void {
+  for (const listener of decorationListeners) listener.dispose()
+  decorationListeners = []
+  for (const entry of decorations) if (!entry.decoration.isDisposed) entry.decoration.dispose()
+  decorations.length = 0
+  for (const marker of markers) if (!marker.isDisposed) marker.dispose()
+  markers.length = 0
+  decoratedStart = 0
+  decoratedEnd = 0
+}
+
+function updateDecorations(): void {
+  for (const entry of decorations) paintDecoration(entry.decoration, entry.index === findIndex.value)
+}
+
+function decorateMatches(): void {
+  clearDecorations()
+  const current = terminal
+  if (current === undefined || !decorationsAvailable || !findOpen.value || findMatches.value.length === 0) return
+  const total = findMatches.value.length
+  const start = total <= MAX_SEARCH_DECORATIONS
+    ? 0
+    : Math.min(Math.max(0, findIndex.value - Math.floor(MAX_SEARCH_DECORATIONS / 2)), total - MAX_SEARCH_DECORATIONS)
+  const end = total <= MAX_SEARCH_DECORATIONS ? total : start + MAX_SEARCH_DECORATIONS
+  decoratedStart = start
+  decoratedEnd = end
+  const buffer = current.buffer.active
+  for (let index = start; index < end; index++) {
+    const hit = findMatches.value[index]!
+    let marker: IMarker | undefined
+    try {
+      marker = current.registerMarker(hit.row - (buffer.baseY + buffer.cursorY))
+      if (marker === undefined) continue
+      const decoration = current.registerDecoration({ marker, x: hit.col, width: Math.max(1, hit.width), layer: "bottom" })
+      if (decoration === undefined) {
+        marker.dispose()
+        continue
+      }
+      markers.push(marker)
+      decorations.push({ index, decoration })
+      const paint = (): void => { paintDecoration(decoration, index === findIndex.value) }
+      paint()
+      decorationListeners.push(decoration.onRender(paint))
+    } catch {
+      marker?.dispose()
+      decorationsAvailable = false
+      clearDecorations()
+      return
+    }
+  }
+}
+
+function revealMatch(): void {
+  const current = terminal
+  const match = findMatches.value[findIndex.value]
+  if (current === undefined || match === undefined) return
+  const buffer = current.buffer.active
+  if (match.row < 0 || match.row >= buffer.length) return
+  current.scrollToLine(match.row)
+  current.select(match.col, match.row, match.width)
+  updateScroll()
+  if (decorationsAvailable && findMatches.value.length > MAX_SEARCH_DECORATIONS && (findIndex.value < decoratedStart || findIndex.value >= decoratedEnd)) {
+    decorateMatches()
+  }
+  updateDecorations()
+}
+
+function runSearch(): void {
+  clearDecorations()
+  const current = terminal
+  if (current === undefined) {
+    findMatches.value = []
+    findInvalid.value = false
+    findIndex.value = 0
+    return
+  }
+  const result = searchTerminalBuffer(current.buffer.active, findTerm.value, { matchCase: findMatchCase.value, regex: findRegex.value })
+  findMatches.value = result.matches
+  findInvalid.value = result.error === "invalid-regex"
+  findIndex.value = 0
+  if (result.matches.length === 0) return
+  decorateMatches()
+  revealMatch()
+}
+
+function stepMatch(step: 1 | -1): void {
+  const total = findMatches.value.length
+  if (total === 0) return
+  findIndex.value = (findIndex.value + step + total) % total
+  revealMatch()
+}
+
+function toggleMatchCase(): void {
+  clearTimeout(findTimer)
+  findTerm.value = findQuery.value
+  findMatchCase.value = !findMatchCase.value
+  findInput.value?.focus()
+}
+
+function toggleFindRegex(): void {
+  clearTimeout(findTimer)
+  findTerm.value = findQuery.value
+  findRegex.value = !findRegex.value
+  findInput.value?.focus()
+}
+
+/** ⌘G and ⇧⌘G (Ctrl elsewhere): the next and previous match. */
+function isFindStep(event: KeyboardEvent): boolean {
+  return (shortcutKeys.mac ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey) && !event.altKey && event.key.toLowerCase() === "g"
+}
+
+function onFindKeydown(event: KeyboardEvent): void {
+  if (event.isComposing || event.keyCode === 229) return
+  if (event.key === "Enter" || isFindStep(event)) {
+    event.preventDefault()
+    stepMatch(event.shiftKey ? -1 : 1)
+  } else if (event.key === "Escape") {
+    event.preventDefault()
+    event.stopPropagation()
+    closeFind()
+  }
+}
+
+function closeFind(): void {
+  findOpen.value = false
+  findQuery.value = ""
+  findTerm.value = ""
+  findMatches.value = []
+  findInvalid.value = false
+  findIndex.value = 0
+  clearTimeout(findTimer)
+  clearDecorations()
+  terminal?.clearSelection()
+  selection.value = ""
+  terminal?.focus()
+}
+
+watch(findQuery, (value) => {
+  clearTimeout(findTimer)
+  if (value === "") {
+    findTerm.value = ""
+    return
+  }
+  findTimer = setTimeout(() => { findTerm.value = value }, 120)
+})
+watch([findTerm, findMatchCase, findRegex], () => {
+  if (findOpen.value) runSearch()
+})
+
 onMounted(async () => {
   const element = host.value
   if (element === undefined) return
@@ -283,7 +494,7 @@ onMounted(async () => {
   await document.fonts.load(`${terminalFontSize()}px ${fontFamily}`).catch(() => [])
   if (disposed) return
   const fontSize = terminalFontSize()
-  terminal = new Terminal({ fontFamily, fontSize, lineHeight: 1.2, cursorBlink: true, scrollback: 5000, theme: theme(element) })
+  terminal = new Terminal({ fontFamily, fontSize, lineHeight: 1.2, cursorBlink: true, scrollback: 5000, theme: theme(element), allowProposedApi: true })
   fit = new FitAddon()
   terminal.loadAddon(fit)
   terminal.attachCustomKeyEventHandler((event) => {
@@ -309,18 +520,30 @@ onMounted(async () => {
   })
   resizeObserver.observe(element)
   themeObserver = new MutationObserver(() => { if (terminal !== undefined) terminal.options.theme = theme(element) })
-  themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ["class"] })
+  themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ["class", "data-theme"] })
   // The keys go to the terminal only where the operator moved to the panel, never to one the model showed.
   if (panes.focused) terminal.focus()
+  if (findOpen.value && findTerm.value !== "") runSearch()
   void pump()
+})
+
+onActivated(() => {
+  fitSize()
+  if (panes.focused) terminal?.focus()
 })
 
 onBeforeUnmount(() => {
   disposed = true
+  stopConnected?.()
+  stopConnected = undefined
+  clearTimeout(findTimer)
+  clearDecorations()
   cancelAnimationFrame(frame)
   resizeObserver?.disconnect()
   themeObserver?.disconnect()
   terminal?.dispose()
+  terminal = undefined
+  fit = undefined
 })
 
 watch(() => appearance.fontSize, (size) => {
@@ -333,7 +556,42 @@ watch(() => appearance.fontSize, (size) => {
 <template>
   <div class="terminal-frame">
     <div ref="host" class="terminal-host" />
-    <button v-if="selection" type="button" class="ui-button terminal-selection-action" data-variant="secondary" data-size="xs" :aria-label="t('terminal.addToMessage')" v-tooltip="{ text: t('terminal.addToMessage'), keys: selectionKeys }" @mousedown.prevent @click="addSelectionToMessage">
+    <div v-if="findOpen" class="terminal-search" role="search" :aria-label="t('terminal.search')" :data-empty="findTerm !== '' && findMatches.length === 0 && !findInvalid ? '' : undefined" @keydown.esc.stop.prevent="closeFind">
+      <div class="terminal-search-row">
+        <Search :size="14" class="terminal-search-icon" aria-hidden="true" />
+        <input
+          ref="findInput"
+          v-model="findQuery"
+          class="terminal-search-input"
+          type="text"
+          :placeholder="t('terminal.searchPlaceholder')"
+          :aria-label="t('terminal.search')"
+          :aria-invalid="findInvalid ? 'true' : undefined"
+          autocomplete="off"
+          autocapitalize="off"
+          spellcheck="false"
+          @keydown="onFindKeydown"
+        >
+        <span class="terminal-search-count" aria-live="polite">{{ findCount }}</span>
+        <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-pressed="findMatchCase" :aria-label="t('find.matchCase')" v-tooltip="t('find.matchCase')" @mousedown.prevent @click="toggleMatchCase">
+          <CaseSensitive aria-hidden="true" />
+        </button>
+        <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-pressed="findRegex" :aria-label="t('terminal.searchRegex')" v-tooltip="t('terminal.searchRegex')" @mousedown.prevent @click="toggleFindRegex">
+          <Regex aria-hidden="true" />
+        </button>
+        <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :disabled="findMatches.length === 0" :aria-label="t('find.previous')" v-tooltip="t('find.previous')" @mousedown.prevent @click="stepMatch(-1)">
+          <ChevronUp aria-hidden="true" />
+        </button>
+        <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :disabled="findMatches.length === 0" :aria-label="t('find.next')" v-tooltip="t('find.next')" @mousedown.prevent @click="stepMatch(1)">
+          <ChevronDown aria-hidden="true" />
+        </button>
+        <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-label="t('find.close')" v-tooltip="{ text: t('find.close'), keys: 'Esc' }" @mousedown.prevent @click="closeFind">
+          <X aria-hidden="true" />
+        </button>
+      </div>
+      <p v-if="findError" class="terminal-search-error" role="alert">{{ findError }}</p>
+    </div>
+    <button v-if="selection && !findOpen" type="button" class="ui-button terminal-selection-action" data-variant="secondary" data-size="xs" :aria-label="t('terminal.addToMessage')" v-tooltip="{ text: t('terminal.addToMessage'), keys: selectionKeys }" @mousedown.prevent @click="addSelectionToMessage">
       <MessageSquarePlus :size="12" aria-hidden="true" />{{ t("terminal.addToMessage") }}
     </button>
     <button v-if="!atBottom" type="button" class="ui-button terminal-jump-bottom" data-variant="secondary" data-size="xs" :aria-label="t('terminal.backToBottom')" v-tooltip="t('terminal.backToBottom')" @mousedown.prevent @click="scrollToBottom">
@@ -347,4 +605,16 @@ watch(() => appearance.fontSize, (size) => {
 .terminal-selection-action { position: absolute; top: var(--space-3); right: var(--space-3); z-index: 2; border-radius: var(--radius-pill); box-shadow: var(--shadow-sm); }
 .terminal-jump-bottom { position: absolute; right: var(--space-3); bottom: var(--space-3); z-index: 2; border-radius: var(--radius-pill); box-shadow: var(--shadow-sm); }
 .terminal-host { min-width: 0; min-height: 0; flex: 1; }
+.terminal-search { position: absolute; top: var(--space-2); right: calc(var(--space-3) + 2px); z-index: 4; display: grid; width: min(360px, calc(100% - var(--space-4))); border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--card); box-shadow: var(--shadow-pop); font-size: var(--text-sm); }
+.terminal-search:focus-within { border-color: color-mix(in oklab, var(--ring) 60%, var(--border)); }
+.terminal-search-row { display: flex; min-width: 0; align-items: center; gap: 2px; padding: 3px 4px 3px var(--space-3); }
+.terminal-search-icon { flex: none; margin-right: var(--space-1); color: var(--muted-foreground); }
+.terminal-search-input { min-width: 0; flex: 1; height: var(--control-sm); padding: 0; border: 0; background: transparent; color: var(--foreground); font: inherit; outline: none; }
+.terminal-search-input::placeholder { color: var(--muted-foreground); }
+.terminal-search-count { flex: none; margin-inline: var(--space-1) var(--space-1); color: var(--muted-foreground); font-size: var(--text-xs); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.terminal-search[data-empty] .terminal-search-count { color: var(--danger); }
+.terminal-search .ui-icon-button[aria-pressed="true"] { background: var(--primary-soft); color: var(--primary-ink); }
+.terminal-search-error { margin: 0; padding: var(--space-1) var(--space-3) var(--space-2); border-top: 1px solid var(--border); color: var(--danger); font-size: var(--text-xs); }
+.terminal-frame :deep(.xterm-decoration.terminal-search-hit) { border-radius: 2px; background-color: var(--highlight); }
+.terminal-frame :deep(.xterm-decoration.terminal-search-current) { background-color: var(--highlight-current); box-shadow: 0 0 0 1px var(--primary); }
 </style>

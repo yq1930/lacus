@@ -181,6 +181,15 @@ watch(previewImage, (image) => { if (image === undefined) imagePreview.value?.cl
 const pasteDialog = ref<HTMLDialogElement>()
 const previewPasteId = ref<number>()
 const previewPaste = computed(() => pastes.value.find((paste) => paste.id === previewPasteId.value))
+const previewPasteMeta = computed(() => {
+  const paste = previewPaste.value
+  if (paste === undefined) return undefined
+  let lines = 1
+  for (let index = 0; index < paste.text.length; index++) {
+    if (paste.text.charCodeAt(index) === 10) lines++
+  }
+  return { lines, chars: paste.text.length }
+})
 watch(pastes, (list) => {
   if (previewPasteId.value !== undefined && !list.some((paste) => paste.id === previewPasteId.value)) closePaste()
 })
@@ -200,6 +209,13 @@ function showPaste(id: number): void {
 function closePaste(): void {
   if (pasteDialog.value?.open === true) pasteDialog.value.close()
   previewPasteId.value = undefined
+}
+
+function onPasteBackdrop(event: MouseEvent): void {
+  const element = pasteDialog.value
+  if (element === undefined || event.target !== element) return
+  const box = element.getBoundingClientRect()
+  if (event.clientX < box.left || event.clientX > box.right || event.clientY < box.top || event.clientY > box.bottom) closePaste()
 }
 
 function pasteClosed(): void {
@@ -972,11 +988,11 @@ defineExpose({
     </div>
   </section>
   <ImagePreviewDialog ref="imagePreview" :label="t('composer.previewImage')" :alt="t('composer.imageAttachment')" @close="previewId = undefined" />
-  <dialog ref="pasteDialog" class="ui-dialog paste-preview" data-size="lg" :aria-labelledby="pasteDialogId" @cancel.prevent="closePaste" @close="pasteClosed" @click.self="closePaste" @keydown.esc.stop>
+  <dialog ref="pasteDialog" class="ui-dialog paste-preview" data-size="lg" :aria-labelledby="pasteDialogId" @cancel.prevent="closePaste" @close="pasteClosed" @click="onPasteBackdrop" @keydown.esc.stop>
     <header class="ui-dialog-header">
       <div>
         <h2 :id="pasteDialogId" class="ui-dialog-title">{{ t("composer.pastedTextPreview") }}</h2>
-        <p v-if="previewPaste" class="ui-dialog-description">{{ t("composer.pastePreviewMeta", { lines: previewPaste.text.split("\n").length, chars: [...previewPaste.text].length }) }}</p>
+        <p v-if="previewPasteMeta" class="ui-dialog-description">{{ t("composer.pastePreviewMeta", previewPasteMeta) }}</p>
       </div>
       <button type="button" class="ui-icon-button ui-dialog-close" data-variant="ghost" data-size="sm" :aria-label="t('common.close')" @click="closePaste"><X aria-hidden="true" /></button>
     </header>

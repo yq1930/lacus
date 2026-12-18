@@ -1641,6 +1641,23 @@ const zhCN: Messages = {
   "shortcuts.steer": "中途插话引导正在运行的回复",
   "shortcuts.acceptSuggestion": "接受输入建议",
   "shortcuts.shellMode": "运行 Shell 命令（!）",
+  "terminal.fileNotInWorkspace": "该文件不在工作区中",
+  "terminal.search": "在终端中查找",
+  "terminal.searchPlaceholder": "在终端中查找",
+  "terminal.searchCount": "{current} / {total}",
+  "terminal.searchInvalidRegex": "正则表达式无效",
+  "terminal.searchRegex": "正则表达式",
+  "preview.viewport": "视口尺寸",
+  "preview.viewportFull": "全宽",
+  "preview.viewportTablet": "平板",
+  "preview.viewportMobile": "手机",
+  "preview.viewportSize": "视口 {width}×{height}",
+  "preview.rotate": "旋转横竖屏",
+  "preview.copyAddress": "复制地址",
+  "preview.addressCopied": "已复制地址",
+  "export.menu": "导出 Markdown…",
+  "export.includeTools": "包含工具调用与章节摘要",
+  "export.fileName": "文件名",
 }
 
 export default zhCN

@@ -2,7 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, provide, ref, watch, type Component } from "vue"
 import { RouterLink, useRoute, useRouter } from "vue-router"
 import { useI18n } from "vue-i18n"
-import { ArrowLeftRight, Gauge, ListChecks, Menu, PanelRight, Paperclip, Repeat, RotateCcw, Square, Target, TextSearch, Users, X } from "lucide-vue-next"
+import { ArrowLeftRight, Download, Gauge, ListChecks, Menu, PanelRight, Paperclip, Repeat, RotateCcw, Square, Target, TextSearch, Users, X } from "lucide-vue-next"
 import { shortcutText } from "../../app/shortcuts"
 import BrandMark from "../../components/BrandMark.vue"
 import ConfirmDialog from "../../components/ConfirmDialog.vue"
@@ -583,6 +583,10 @@ function findFromMenu(): void {
   setTimeout(() => { void transcript.value?.openFind() })
 }
 
+function exportFromMenu(): void {
+  setTimeout(() => { void exportDialog.value?.open(props.sessionId, title.value) })
+}
+
 // Escape outside the composer's field, which AppShell hands to the pane it was pressed in: an open
 // find bar closes first, so the key does not also stop the run; an approval prompt keeps Escape for
 // its rejection.
@@ -689,6 +693,7 @@ async function setPermission(preset: PermissionPreset): Promise<void> {
           <SessionHeaderMeta v-if="!split && summary" part="tools" :session-id="sessionId" />
           <RowActionMenu v-if="!split && summary" :label="t('session.menu')">
             <button type="button" class="ui-menu-item" @click="findFromMenu"><TextSearch aria-hidden="true" /><span>{{ t("find.inSession") }}</span><kbd v-if="findKeys" class="ui-menu-meta">{{ findKeys }}</kbd></button>
+            <button type="button" class="ui-menu-item" @click="exportFromMenu"><Download aria-hidden="true" /><span>{{ t("export.menu") }}</span></button>
             <hr class="ui-menu-separator">
             <TranscriptViewMenu :session-id="sessionId" />
             <hr class="ui-menu-separator">

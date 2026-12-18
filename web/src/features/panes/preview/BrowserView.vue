@@ -35,6 +35,7 @@ let sends = Promise.resolve()
 let failing = false
 let wheel = { x: 0, y: 0, deltaX: 0, deltaY: 0 }
 let wheelFrame = 0
+let stopConnected: (() => void) | undefined
 
 function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms))
@@ -42,12 +43,21 @@ function delay(ms: number): Promise<void> {
 
 function connected(): Promise<void> {
   if (connection.phase === "connected") return Promise.resolve()
+  stopConnected?.()
   return new Promise((resolve) => {
-    const stop = watch(() => connection.phase, (phase) => {
-      if (phase !== "connected") return
-      stop()
+    let done = false
+    let stop: (() => void) | undefined
+    const finish = (): void => {
+      if (done) return
+      done = true
+      stop?.()
+      if (stopConnected === finish) stopConnected = undefined
       resolve()
+    }
+    stop = watch(() => connection.phase, (phase) => {
+      if (phase === "connected") finish()
     })
+    stopConnected = finish
   })
 }
 
@@ -55,6 +65,7 @@ async function pump(): Promise<void> {
   while (!disposed) {
     if (connection.phase !== "connected") {
       await connected()
+      if (disposed) return
       continue
     }
     if (connection.hello?.instanceId !== instance) {
@@ -146,6 +157,8 @@ function typed(event: Event): void {
 onMounted(() => { void pump() })
 onBeforeUnmount(() => {
   disposed = true
+  stopConnected?.()
+  stopConnected = undefined
   cancelAnimationFrame(wheelFrame)
   emit("page", undefined)
 })
