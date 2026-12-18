@@ -58,6 +58,13 @@ function escapeFilter(): void {
   filterOpen.value = false
 }
 
+function onFilterKeydown(event: KeyboardEvent): void {
+  if (event.key !== "Escape" || event.isComposing || event.keyCode === 229) return
+  event.preventDefault()
+  event.stopPropagation()
+  escapeFilter()
+}
+
 function openSearch(): void {
   emit("navigate")
   ui.switcherOpen = true
@@ -355,7 +362,7 @@ onBeforeUnmount(clearDrag)
 
     <div v-if="filterOpen" class="ui-field-wrap sidebar-search">
       <Search aria-hidden="true" />
-      <input ref="filterInput" v-model="search" class="ui-field" data-size="md" type="search" :placeholder="t('sidebar.searchPlaceholder')" :aria-label="t('sidebar.searchPlaceholder')" @keydown.esc.stop.prevent="escapeFilter">
+      <input ref="filterInput" v-model="search" class="ui-field" data-size="md" type="search" :placeholder="t('sidebar.searchPlaceholder')" :aria-label="t('sidebar.searchPlaceholder')" @keydown="onFilterKeydown">
       <button v-if="search !== ''" type="button" class="ui-icon-button sidebar-search-clear" data-variant="ghost" data-size="xs" :aria-label="t('sidebar.clearFilter')" v-tooltip="t('sidebar.clearFilter')" @mousedown.prevent @click="clearFilterSearch">
         <X aria-hidden="true" />
       </button>

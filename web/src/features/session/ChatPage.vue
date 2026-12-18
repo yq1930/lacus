@@ -577,6 +577,12 @@ watch(() => ui.findRequest, (request) => {
   void transcript.value?.openFind()
 }, { flush: "sync" })
 
+watch(() => ui.turnNavRequest, (request) => {
+  if (request === undefined || request.pane !== (props.pane ?? "main")) return
+  ui.turnNavRequest = undefined
+  transcript.value?.jumpAdjacentTurn(request.direction)
+}, { flush: "sync" })
+
 const findKeys = shortcutText("findInSession")
 /** The header menu's find: after the menu has closed and handed the focus back to its trigger. */
 function findFromMenu(): void {

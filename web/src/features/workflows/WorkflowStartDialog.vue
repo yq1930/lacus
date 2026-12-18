@@ -83,7 +83,7 @@ defineExpose({ open })
           <span class="ui-label">{{ parameter.name }}</span>
           <textarea v-model="values[parameter.name]" class="ui-field" rows="2" :placeholder="parameter.description" :required="parameter.required === true && parameter.default === undefined" />
         </label>
-        <label v-if="session" class="workflow-report"><input v-model="report" class="ui-check" type="checkbox" />{{ t("workflows.reportTo", { title: session.title ?? session.preview ?? session.sessionId.slice(0, 8) }) }}</label>
+        <label v-if="session" class="ui-choice workflow-report"><input v-model="report" class="ui-check" type="checkbox" />{{ t("workflows.reportTo", { title: session.title ?? session.preview ?? session.sessionId.slice(0, 8) }) }}</label>
         <p v-if="error" class="ui-banner" data-tone="danger" role="alert">{{ error }}</p>
       </div>
       <footer class="ui-dialog-footer">
@@ -96,7 +96,7 @@ defineExpose({ open })
 
 <style scoped>
 .workflow-fields { display: grid; gap: var(--space-3); margin-top: var(--space-4); }
-.workflow-fields label { display: block; }
+.workflow-fields label:not(.ui-choice) { display: block; }
 .workflow-fields textarea { resize: vertical; }
-.workflow-report { display: flex !important; align-items: center; gap: var(--space-2); font-size: var(--text-sm); }
+.workflow-report { font-size: var(--text-sm); }
 </style>

@@ -198,10 +198,10 @@ defineExpose({ open })
         </div>
         <p :id="`${id}-policy`" class="ui-field-hint">{{ t("schedules.approvalHint") }}</p>
         <div>
-          <label class="schedule-check"><input v-model="catchUp" class="ui-check" type="checkbox" :aria-describedby="`${id}-catch-up`" />{{ t("schedules.catchUp") }}</label>
+          <label class="ui-choice schedule-check"><input v-model="catchUp" class="ui-check" type="checkbox" :aria-describedby="`${id}-catch-up`" />{{ t("schedules.catchUp") }}</label>
           <p :id="`${id}-catch-up`" class="ui-field-hint schedule-check-hint">{{ t("schedules.catchUpHint") }}</p>
         </div>
-        <label class="schedule-check"><input v-model="enabled" class="ui-check" type="checkbox" />{{ t("schedules.enabled") }}</label>
+        <label class="ui-choice schedule-check"><input v-model="enabled" class="ui-check" type="checkbox" />{{ t("schedules.enabled") }}</label>
         <p v-if="error" class="ui-banner" data-tone="danger" role="alert">{{ error }}</p>
       </div>
       <footer class="ui-dialog-footer">
@@ -214,13 +214,13 @@ defineExpose({ open })
 
 <style scoped>
 .schedule-fields { display: grid; gap: var(--space-3); margin-top: var(--space-4); }
-.schedule-fields label { display: block; }
+.schedule-fields label:not(.ui-choice) { display: block; }
 .schedule-row { display: flex; gap: var(--space-2); }
 .schedule-row > .ui-field { min-width: 0; flex: 1; }
 .schedule-row > .ui-select { min-width: 0; flex: 1; }
 .schedule-row > .schedule-workspace-picker { flex: 0 1 11rem; }
 .schedule-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-3); }
-.schedule-check { display: flex !important; align-items: center; gap: var(--space-2); font-size: var(--text-sm); }
-.schedule-check-hint { margin: var(--space-1) 0 0 calc(16px + var(--space-2)); }
+.schedule-check { font-size: var(--text-sm); }
+.schedule-check-hint { margin: var(--space-1) 0 0 calc(16px + 10px); }
 @media (max-width: 560px) { .schedule-grid { grid-template-columns: minmax(0, 1fr); } }
 </style>

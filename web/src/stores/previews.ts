@@ -58,7 +58,13 @@ export function artifactTitle(artifact: Artifact): string | undefined {
 export function artifactDocument(artifact: Artifact): string {
   const code = artifact.code.trim()
   if (artifact.kind === "widget") return widgetDocument(code, widgetTheme(), "pane")
-  if (artifact.kind === "svg") return `<!doctype html><style>html,body{height:100%;margin:0}body{display:grid;place-items:center;background:#fff}body>svg{max-width:100%}</style>${code}`
+  if (artifact.kind === "svg") {
+    const dark = typeof document !== "undefined" && (document.documentElement.classList.contains("dark") || document.documentElement.dataset.theme === "dark")
+    const checkerA = dark ? "#2b333d" : "#f2f4f6"
+    const checkerB = dark ? "#343e4a" : "#e5e9ed"
+    const backdrop = `html,body{height:100%;margin:0}body{display:grid;place-items:center;background-color:${checkerA};background-image:conic-gradient(from 90deg at 50% 50%,${checkerB} 25%,${checkerA} 0 50%,${checkerB} 0 75%,${checkerA} 0);background-size:16px 16px}body>svg{max-width:100%}`
+    return `<!doctype html><style>${backdrop}</style>${code}`
+  }
   return /^<!doctype/i.test(code) ? code : `<!doctype html>${code}`
 }
 

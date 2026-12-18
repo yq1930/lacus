@@ -463,14 +463,16 @@ function advanceFind(step: 1 | -1): void {
   if (findQuery.value !== findTerm.value) {
     clearTimeout(findTimer)
     findTerm.value = findQuery.value
-    runSearch()
     return
   }
   stepMatch(step)
 }
 
 function onFindKeydown(event: KeyboardEvent): void {
-  if (event.isComposing || event.keyCode === 229) return
+  if (event.isComposing || event.keyCode === 229) {
+    if (event.key === "Escape") event.stopPropagation()
+    return
+  }
   if (event.key === "Enter" || isFindStep(event)) {
     event.preventDefault()
     advanceFind(event.shiftKey ? -1 : 1)
@@ -479,6 +481,13 @@ function onFindKeydown(event: KeyboardEvent): void {
     event.stopPropagation()
     closeFind()
   }
+}
+
+function onFindBarKeydown(event: KeyboardEvent): void {
+  if (event.key !== "Escape" || event.defaultPrevented || event.isComposing || event.keyCode === 229) return
+  event.preventDefault()
+  event.stopPropagation()
+  closeFind()
 }
 
 function closeFind(): void {
@@ -584,7 +593,7 @@ watch(() => appearance.fontSize, (size) => {
 <template>
   <div class="terminal-frame">
     <div ref="host" class="terminal-host" />
-    <div v-if="findOpen" class="terminal-search" role="search" :aria-label="t('terminal.search')" :data-empty="findTerm !== '' && findMatches.length === 0 && !findInvalid ? '' : undefined" @keydown.esc.stop.prevent="closeFind">
+    <div v-if="findOpen" class="terminal-search" role="search" :aria-label="t('terminal.search')" :data-empty="findTerm !== '' && findMatches.length === 0 && !findInvalid ? '' : undefined" @keydown="onFindBarKeydown">
       <div class="terminal-search-row">
         <Search :size="14" class="terminal-search-icon" aria-hidden="true" />
         <input

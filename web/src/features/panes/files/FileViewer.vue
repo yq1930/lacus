@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, provide, ref, shallowRef, watch } from "vue"
+import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, provide, ref, shallowRef, watch } from "vue"
 import { useI18n } from "vue-i18n"
 import { AtSign, CaseSensitive, Check, ChevronDown, ChevronUp, Code, Copy, ExternalLink, Eye, FolderOpen, MessageSquarePlus, Pencil, RefreshCw, Regex, Search, WrapText, X } from "lucide-vue-next"
 import { codeToTokens } from "../../../vendor/shiki-web"
@@ -8,6 +8,7 @@ import ConfirmDialog from "../../../components/ConfirmDialog.vue"
 import { canChooseWorkspace, openWorkspacePath } from "../../../desktop"
 import { keyText, shortcutContext, withKeys } from "../../../app/shortcuts"
 import { normalize, useFilesStore, type OpenFile } from "../../../stores/files"
+import { usePanesStore } from "../../../stores/panes"
 import { useToastStore } from "../../../stores/toast"
 import { useUiStore } from "../../../stores/ui"
 import ChatMarkdown from "../../../components/ChatMarkdown.vue"
@@ -26,6 +27,7 @@ import { selectionQuote, selectionRef } from "./selection-quote"
 const props = defineProps<{ sessionId: string; file: OpenFile }>()
 const { t } = useI18n()
 const files = useFilesStore()
+const panes = usePanesStore()
 const toast = useToastStore()
 const ui = useUiStore()
 const code = ref<HTMLElement>()
@@ -275,10 +277,13 @@ function onFindKeydown(event: KeyboardEvent): void {
 
 /** ⌘G and ⇧⌘G while the file or its find bar holds the keyboard. */
 function onWindowKey(event: KeyboardEvent): void {
+  if (root.value?.isConnected !== true) return
   if (!findOpen.value || event.defaultPrevented || event.isComposing || event.keyCode === 229 || !isFindStep(event)) return
   if (typeof document !== "undefined" && document.querySelector("dialog[open]") !== null) return
   const active = document.activeElement
-  if (active !== null && active !== undefined && active !== document.body && root.value?.contains(active) !== true) return
+  const inside = active !== null && active !== undefined && root.value.contains(active)
+  const bodyOwned = panes?.focused === true && active === document.body
+  if (!inside && !bodyOwned) return
   event.preventDefault()
   stepFind(event.shiftKey ? -1 : 1)
 }
@@ -511,7 +516,10 @@ watch(() => files.wrap, () => {
 })
 
 let viewportObserver: ResizeObserver | undefined
-onMounted(() => {
+let listening = false
+function attachListeners(): void {
+  if (listening) return
+  listening = true
   document.addEventListener("selectionchange", onSelectionChange)
   document.addEventListener("pointerdown", onDocumentPointerDown, true)
   window.addEventListener?.("resize", updateSelectionViewport)
@@ -521,14 +529,21 @@ onMounted(() => {
     viewportObserver.observe(scroller.value)
   }
   updateSelectionViewport()
-})
-onBeforeUnmount(() => {
+}
+function detachListeners(): void {
+  if (!listening) return
+  listening = false
   document.removeEventListener("selectionchange", onSelectionChange)
   document.removeEventListener("pointerdown", onDocumentPointerDown, true)
   window.removeEventListener?.("resize", updateSelectionViewport)
   window.removeEventListener?.("keydown", onWindowKey)
   viewportObserver?.disconnect()
-})
+  viewportObserver = undefined
+}
+onMounted(attachListeners)
+onActivated(attachListeners)
+onDeactivated(detachListeners)
+onBeforeUnmount(detachListeners)
 defineExpose({ openFind })
 </script>
 
@@ -623,7 +638,7 @@ defineExpose({ openFind })
       <p v-else-if="view?.kind === 'binary'" class="file-empty">{{ t("files.binary") }}</p>
       <FileEditor v-else-if="editing" ref="editor" :text="editorText" :lang="fileLanguage(file.path)" :wrap="files.wrap" @update:text="files.setDraft(sessionId, file.path, $event)" @save="save()" @select="readSelection" @cancel="!dirty && files.finish(sessionId, file.path)" />
       <div v-else-if="mode === 'preview' && markdown && text !== undefined" class="file-preview"><ChatMarkdown :content="text" :final="true" :message-id="`file:${file.path}`" /></div>
-      <div v-else-if="mode === 'preview' && text !== undefined" class="file-image" @contextmenu="imageMenu?.open($event, fileName)"><img :src="svgSource" :alt="label" /></div>
+      <div v-else-if="mode === 'preview' && text !== undefined" class="file-image is-svg" @contextmenu="imageMenu?.open($event, fileName)"><img :src="svgSource" :alt="label" /></div>
       <div v-else-if="text !== undefined" ref="code" class="file-code" :data-wrap="files.wrap" :data-long="lines.length > 2000 || undefined" :style="{ '--gutter': `${String(lines.length).length}ch` }" v-html="html" />
       <div v-if="selected && files.supports(sessionId, 'session.files.read')" class="file-add-selection" :style="selectionStyle" @mousedown.prevent>
         <button type="button" class="ui-button" data-variant="primary" data-size="sm" :aria-label="t('files.referenceLines')" v-tooltip="t('files.referenceLines')" @click="referenceLines">
@@ -664,6 +679,19 @@ defineExpose({ openFind })
 .file-body :deep(.file-line.is-find-match) { --line-bg: color-mix(in oklab, var(--highlight) 30%, var(--background)); }
 .file-body :deep(.file-line.is-find-current) { --line-bg: color-mix(in oklab, var(--warning) 13%, var(--background)); box-shadow: inset 2px 0 0 var(--warning); }
 .file-body :deep(.file-line.is-find-current)::before { box-shadow: inset 2px 0 0 var(--warning); }
+:global(.dark .file-body .file-line.is-find-match) { --line-bg: color-mix(in oklab, var(--highlight) 85%, var(--background)); }
 :global(.dark .file-body .file-line.is-find-current) { --line-bg: color-mix(in oklab, var(--warning) 20%, var(--background)); box-shadow: inset 2px 0 0 var(--warning); }
 :global(.dark .file-body .file-line.is-find-current::before) { box-shadow: inset 2px 0 0 var(--warning); }
+.file-image.is-svg {
+  --checker-a: color-mix(in oklab, var(--foreground) 4%, var(--background));
+  --checker-b: color-mix(in oklab, var(--foreground) 10%, var(--background));
+  background-color: var(--checker-a);
+  background-image: conic-gradient(from 90deg at 50% 50%, var(--checker-b) 25%, var(--checker-a) 0 50%, var(--checker-b) 0 75%, var(--checker-a) 0);
+  background-size: 16px 16px;
+}
+:global(.dark .file-image.is-svg) {
+  --checker-a: color-mix(in oklab, var(--foreground) 6%, var(--background));
+  --checker-b: color-mix(in oklab, var(--foreground) 13%, var(--background));
+}
+.file-image.is-svg > img { background: transparent; }
 </style>

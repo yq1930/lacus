@@ -19,6 +19,7 @@ import { usePanesStore } from "../../../stores/panes"
 import { useUiStore, type ReviewNote } from "../../../stores/ui"
 import { notePullRequest } from "../../../app/auto-archive"
 import { autoFixOn, failedChecks, setAutoFix, useCiFix } from "../../../app/auto-fix"
+import { fileLanguage } from "../files/file-language"
 
 /**
  * The detail panel's Git view of a Session's directory: its branch and how
@@ -333,6 +334,14 @@ function submitCommit(): void {
   else void commit()
 }
 
+function onCommitKeydown(event: KeyboardEvent): void {
+  if (event.isComposing || event.keyCode === 229) return
+  if (!(event.metaKey || event.ctrlKey) || event.altKey || event.shiftKey || event.key !== "Enter") return
+  event.preventDefault()
+  event.stopPropagation()
+  submitCommit()
+}
+
 async function commit(): Promise<void> {
   const directory = cwd.value
   const text = commitMessage.value.trim()
@@ -495,6 +504,13 @@ function onNoteKeydown(event: KeyboardEvent): void {
   if (event.key !== "Enter" || event.isComposing || event.keyCode === 229) return
   event.preventDefault()
   saveNote()
+}
+
+function onNoteEscape(event: KeyboardEvent): void {
+  if (event.key !== "Escape" || event.isComposing || event.keyCode === 229) return
+  event.preventDefault()
+  event.stopPropagation()
+  drafting.value = undefined
 }
 
 /** One message for the composer: each comment with where it is and the line it is on. */
@@ -674,8 +690,7 @@ async function removeWorktree(): Promise<void> {
             :placeholder="t('git.commitPlaceholder')"
             :aria-label="t('git.commitMessage')"
             :disabled="committing"
-            @keydown.meta.enter.prevent="submitCommit"
-            @keydown.ctrl.enter.prevent="submitCommit"
+            @keydown="onCommitKeydown"
           />
           <div class="git-commit-actions">
             <button type="submit" class="ui-button" data-variant="primary" data-size="sm" :disabled="busy || commitMessage.trim() === '' || workingTree.staged.length === 0">
@@ -734,12 +749,13 @@ async function removeWorktree(): Promise<void> {
                     jumpable
                     view-switch
                     :marked="marked(row.key, row.diff?.lines ?? [])"
+                    :lang="fileLanguage(row.file.path)"
                     @pick="pick(row.key, row.file.path, row.diff?.lines ?? [], $event)"
                     @jump="openFileAt(row.file.path, $event)"
                   >
                     <template #after="{ index: line }">
                       <form v-if="drafting?.key === noteKey(row.key, line)" class="review-draft" @submit.prevent="saveNote">
-                        <textarea ref="draftField" v-model="draftText" class="ui-field" rows="2" :placeholder="t('review.placeholder')" :aria-label="t('review.placeholder')" @keydown.enter.exact="onNoteKeydown" @keydown.esc.stop.prevent="drafting = undefined" />
+                        <textarea ref="draftField" v-model="draftText" class="ui-field" rows="2" :placeholder="t('review.placeholder')" :aria-label="t('review.placeholder')" @keydown.enter.exact="onNoteKeydown" @keydown="onNoteEscape" />
                         <div class="review-draft-actions">
                           <button type="button" class="ui-button" data-variant="ghost" data-size="sm" @click="drafting = undefined">{{ t("common.cancel") }}</button>
                           <button type="submit" class="ui-button" data-variant="secondary" data-size="sm">{{ t("review.save") }}</button>
@@ -808,7 +824,7 @@ async function removeWorktree(): Promise<void> {
                     </template>
                   </button>
                   <p v-if="file.binary" class="git-diff-note">{{ t("git.binaryFile") }}</p>
-                  <DiffLines v-else-if="file.lines.length > 0" :lines="file.lines" numbered jumpable view-switch @jump="openFileAt(file.path, $event)" />
+                  <DiffLines v-else-if="file.lines.length > 0" :lines="file.lines" numbered jumpable view-switch :lang="fileLanguage(file.path)" @jump="openFileAt(file.path, $event)" />
                   <p v-else class="git-diff-note">{{ t("git.noDiff") }}</p>
                 </div>
                 <p v-if="(commitDiffs[entry.hash]?.files?.length ?? 0) === 0" class="git-diff-note">{{ t("git.noDiff") }}</p>

@@ -42,6 +42,9 @@ export type ComposerMenuRequest = { pane: Pane; menu: "mode" | "model" | "attach
 /** Escape pressed in a pane outside its text fields, which stops that pane's run. */
 export type InterruptRequest = { pane: Pane; id: number }
 
+/** The transcript command for a pane: jump to the previous or next turn. */
+export type TurnNavRequest = { pane: Pane; direction: -1 | 1; id: number }
+
 /** A pane's composer as the command palette sees it: the built-in commands it offers now, and running one there. */
 export type PaneComposer = { commands: () => readonly { category: string; name: string }[]; run: (name: string) => void }
 
@@ -181,6 +184,8 @@ export const useUiStore = defineStore("ui", () => {
   const interruptRequest = ref<InterruptRequest>()
   /** ⌘F: the pane whose transcript opens its find bar. */
   const findRequest = ref<InterruptRequest>()
+  /** ⌥⌘↑/↓: the pane whose transcript jumps to the previous or next turn. */
+  const turnNavRequest = ref<TurnNavRequest>()
   /** The composers on the page by pane, whose commands the command palette lists and runs. */
   const composers = shallowRef<Partial<Record<Pane, PaneComposer>>>({})
   const newSessionText = ref<NewSessionText>()
@@ -364,6 +369,10 @@ export const useUiStore = defineStore("ui", () => {
     findRequest.value = { pane, id: ++insertSeq }
   }
 
+  function requestTurnNav(pane: Pane, direction: -1 | 1): void {
+    turnNavRequest.value = { pane, direction, id: ++insertSeq }
+  }
+
   /** Puts `composer` in `pane`'s place; the function returned takes it out again, unless another took its place since. */
   function registerComposer(pane: Pane, composer: PaneComposer): () => void {
     composers.value = { ...composers.value, [pane]: composer }
@@ -425,7 +434,7 @@ export const useUiStore = defineStore("ui", () => {
     sidebarGroupBy, sidebarSortBy, workspaceOrder, sidebarItems, setSidebarItem, sidebarShowEmpty, sidebarShowMembers,
     sessionGroups, sessionGroupOf, moveToSessionGroup, createSessionGroup, renameSessionGroup, deleteSessionGroup,
     viewingSessionId, unread, viewSession, markUnread, setUnread, splitSessionId, splitAvailable, activePane, openSplit, closeSplit,
-    reviewNotes, addReviewNote, removeReviewNote, clearReviewNotes, composerInsert, requestComposerInsert, composerMenu, requestComposerMenu, interruptRequest, requestInterrupt, findRequest, requestFind, shortcutsOpen, switcherOpen, statsTab,
+    reviewNotes, addReviewNote, removeReviewNote, clearReviewNotes, composerInsert, requestComposerInsert, composerMenu, requestComposerMenu, interruptRequest, requestInterrupt, findRequest, requestFind, turnNavRequest, requestTurnNav, shortcutsOpen, switcherOpen, statsTab,
     composers, registerComposer, newSessionText, requestNewSessionText,
     approvalKeyboard,
     requestNewLine, closeNewLine, requestEndLine, closeEndLine, resetSessionTabs,

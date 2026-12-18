@@ -25,9 +25,10 @@ if (typeof window !== "undefined") {
 </script>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue"
+import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from "vue"
 import { useI18n } from "vue-i18n"
 import type { DiffLine } from "../features/session/transcript/tool-display"
+import { codeToTokens } from "../vendor/shiki-web"
 
 /**
  * A display diff: removed lines on red, added on green, context plain. `numbered` shows each
@@ -46,6 +47,7 @@ const props = defineProps<{
   jumpable?: boolean
   mode?: DiffMode
   viewSwitch?: boolean
+  lang?: string
 }>()
 const emit = defineEmits<{ pick: [index: number]; jump: [line: number] }>()
 const { t } = useI18n()
@@ -503,9 +505,113 @@ function buildModel(source: readonly DiffLine[]): { inlines: Map<number, InlineS
 const model = computed(() => buildModel(props.lines))
 const splitRows = computed(() => model.value.splitRows)
 
-function parts(index: number): readonly InlineSegment[] | undefined {
-  return model.value.inlines.get(index)
+type HighlightRun = { text: string; style?: Record<string, string> }
+type RenderPart = { text: string; changed: boolean; style?: Record<string, string> }
+const HIGHLIGHT_MAX_CHARS = 64 * 1024
+const highlighted = shallowRef<Map<number, HighlightRun[]>>()
+let highlightJob = 0
+
+async function highlight(): Promise<void> {
+  const request = ++highlightJob
+  const lang = props.lang
+  const source = props.lines
+  if (lang === undefined || source.length === 0) {
+    highlighted.value = undefined
+    return
+  }
+  const entries: Array<{ index: number; text: string }> = []
+  let total = 0
+  for (let index = 0; index < source.length; index++) {
+    const line = source[index]!
+    if (line.omitted !== undefined) continue
+    total += line.text.length
+    if (total > HIGHLIGHT_MAX_CHARS) {
+      highlighted.value = undefined
+      return
+    }
+    entries.push({ index, text: line.text })
+  }
+  if (entries.length === 0) {
+    highlighted.value = undefined
+    return
+  }
+  try {
+    const { tokens } = await codeToTokens(entries.map((entry) => entry.text).join("\n"), {
+      lang,
+      themes: { light: "vitesse-light", dark: "vitesse-dark" },
+      defaultColor: false,
+    })
+    if (request !== highlightJob) return
+    if (tokens.length !== entries.length) {
+      highlighted.value = undefined
+      return
+    }
+    const next = new Map<number, HighlightRun[]>()
+    entries.forEach((entry, at) => {
+      const runs: HighlightRun[] = []
+      for (const token of tokens[at] ?? []) {
+        if (token.content === "") continue
+        const style = token.htmlStyle === undefined || Object.keys(token.htmlStyle).length === 0 ? undefined : token.htmlStyle as Record<string, string>
+        runs.push({ text: token.content, ...(style === undefined ? {} : { style }) })
+      }
+      if (runs.map((run) => run.text).join("") !== entry.text) return
+      next.set(entry.index, runs)
+    })
+    highlighted.value = next
+  } catch {
+    if (request === highlightJob) highlighted.value = undefined
+  }
 }
+
+watch(() => [props.lines, props.lang] as const, () => { void highlight() }, { immediate: true })
+onBeforeUnmount(() => { ++highlightJob })
+
+function segments(index: number): RenderPart[] | undefined {
+  const line = props.lines[index]
+  if (line === undefined || line.omitted !== undefined) return undefined
+  const inline = model.value.inlines.get(index)
+  const runs = highlighted.value?.get(index)
+  const tokens = runs !== undefined && runs.length > 0 && runs.map((run) => run.text).join("") === line.text ? runs : undefined
+  if (tokens === undefined && inline === undefined) return undefined
+  const sourceParts: InlineSegment[] = inline ?? [{ text: line.text, changed: false }]
+  const sourceRuns: Array<{ text: string; style?: Record<string, string> }> = tokens ?? [{ text: line.text }]
+  const merged: RenderPart[] = []
+  let runIndex = 0
+  let runOffset = 0
+  let partIndex = 0
+  let partOffset = 0
+  while (runIndex < sourceRuns.length && partIndex < sourceParts.length) {
+    const run = sourceRuns[runIndex]!
+    const part = sourceParts[partIndex]!
+    const restRun = run.text.slice(runOffset)
+    const restPart = part.text.slice(partOffset)
+    if (restRun.length === 0) { runIndex++; runOffset = 0; continue }
+    if (restPart.length === 0) { partIndex++; partOffset = 0; continue }
+    const length = Math.min(restRun.length, restPart.length)
+    const style = part.changed ? undefined : run.style
+    merged.push({ text: restPart.slice(0, length), changed: part.changed, ...(style === undefined ? {} : { style }) })
+    runOffset += length
+    partOffset += length
+    if (runOffset >= run.text.length) { runIndex++; runOffset = 0 }
+    if (partOffset >= part.text.length) { partIndex++; partOffset = 0 }
+  }
+  while (partIndex < sourceParts.length) {
+    const part = sourceParts[partIndex]!
+    const rest = part.text.slice(partOffset)
+    if (rest !== "") merged.push({ text: rest, changed: part.changed })
+    partIndex++
+    partOffset = 0
+  }
+  while (runIndex < sourceRuns.length) {
+    const run = sourceRuns[runIndex]!
+    const rest = run.text.slice(runOffset)
+    if (rest !== "") merged.push({ text: rest, changed: false, ...(run.style === undefined ? {} : { style: run.style }) })
+    runIndex++
+    runOffset = 0
+  }
+  return merged
+}
+const rendered = computed(() => props.lines.map((_, index) => segments(index)))
 
 const SPLIT_MIN_WIDTH = 560
 
@@ -604,9 +710,10 @@ const layout = computed<DiffMode>(() => (
             >{{ line.line ?? "" }}</span>
             <span class="diff-sign" aria-hidden="true">{{ line.sign }}</span>
             <span class="diff-text">
-              <template v-if="parts(index)">
-                <template v-for="(part, partIndex) in parts(index) ?? []" :key="partIndex">
+              <template v-if="rendered[index]">
+                <template v-for="(part, partIndex) in rendered[index] ?? []" :key="partIndex">
                   <mark v-if="part.changed" class="diff-inline">{{ part.text }}</mark>
+                  <span v-else-if="part.style" class="diff-token" :style="part.style">{{ part.text }}</span>
                   <template v-else>{{ part.text }}</template>
                 </template>
               </template>
@@ -652,9 +759,10 @@ const layout = computed<DiffMode>(() => (
                 >{{ cell.number ?? "" }}</span>
                 <span class="diff-sign" aria-hidden="true">{{ cell.line.sign }}</span>
                 <span class="diff-text">
-                  <template v-if="parts(cell.index)">
-                    <template v-for="(part, partIndex) in parts(cell.index) ?? []" :key="partIndex">
+                  <template v-if="rendered[cell.index]">
+                    <template v-for="(part, partIndex) in rendered[cell.index] ?? []" :key="partIndex">
                       <mark v-if="part.changed" class="diff-inline">{{ part.text }}</mark>
+                      <span v-else-if="part.style" class="diff-token" :style="part.style">{{ part.text }}</span>
                       <template v-else>{{ part.text }}</template>
                     </template>
                   </template>
@@ -699,6 +807,8 @@ const layout = computed<DiffMode>(() => (
 .diff-number[data-jumpable]:focus-visible { box-shadow: inset 0 0 0 1px var(--primary); }
 .diff-sign { user-select: none; }
 .diff-text { min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.diff-token { color: var(--shiki-light); font-style: var(--shiki-light-font-style); }
+:global(.dark .diff-token) { color: var(--shiki-dark); font-style: var(--shiki-dark-font-style); }
 .diff-inline { border-radius: 2px; padding: 0; background: color-mix(in oklab, var(--danger) 24%, transparent); color: inherit; }
 .diff-line[data-sign="-"] .diff-inline { color: color-mix(in oklab, var(--danger) 85%, var(--foreground)); }
 .diff-line[data-sign="+"] .diff-inline { background: color-mix(in oklab, var(--success) 26%, transparent); color: color-mix(in oklab, var(--success) 78%, var(--foreground)); }

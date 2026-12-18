@@ -64,20 +64,23 @@ watch(() => deviceMode.value === "full" ? undefined : surface.value, (element, p
   if (element === previous) return
   surfaceObserver?.disconnect()
   surfaceObserver = undefined
-  if (element === undefined || typeof ResizeObserver !== "function") return
+  if (element === undefined) return
+  stageSize.value = { width: element.clientWidth, height: element.clientHeight }
+  if (typeof ResizeObserver !== "function") return
   surfaceObserver = new ResizeObserver(([entry]) => {
     if (entry === undefined) return
     stageSize.value = { width: entry.contentRect.width, height: entry.contentRect.height }
   })
   surfaceObserver.observe(element)
 })
+const FIT_MARGIN_PX = 4
 const deviceZoom = computed(() => {
   const size = deviceSize.value
   if (size === undefined) return 1
   const { width, height } = stageSize.value
   if (width <= 0 || height <= 0) return 1
-  const fitWidth = Math.max(0, width - 2) / size.width
-  const fitHeight = Math.max(0, height - 2) / size.height
+  const fitWidth = Math.max(0, width - FIT_MARGIN_PX * 2) / size.width
+  const fitHeight = Math.max(0, height - FIT_MARGIN_PX * 2) / size.height
   return Math.max(0.05, Math.min(1, fitWidth, fitHeight))
 })
 const deviceZoomPercent = computed(() => Math.max(1, Math.floor(deviceZoom.value * 100 + 1e-6)))
@@ -399,7 +402,7 @@ watch(() => shown.value?.logs, async () => {
 @container (max-width: 460px) {
   .preview-bar { height: auto; flex-wrap: wrap; row-gap: 6px; padding-block: 6px; }
   .preview-bar > .preview-address,
-  .preview-bar > .preview-artifact { flex: 1 1 100%; order: -1; }
+  .preview-bar > .preview-artifact:first-child { flex: 1 1 100%; order: -1; }
   .preview-browser-url { flex: 1 1 100%; }
 }
 @media (prefers-reduced-motion: reduce) {

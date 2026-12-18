@@ -226,7 +226,7 @@ function dismiss(event: KeyboardEvent): void {
 .context-total { display: flex; align-items: baseline; justify-content: space-between; margin: 0 0 var(--space-2); font-size: var(--text-md); }
 .context-total strong { font-weight: var(--weight-medium); }
 .context-total span { color: var(--muted-foreground); font-size: var(--text-sm); font-variant-numeric: tabular-nums; }
-.context-bar { display: flex; height: 4px; overflow: hidden; border-radius: 3px; background: var(--muted); margin-bottom: var(--space-3); }
+.context-bar { display: flex; height: 4px; overflow: hidden; border-radius: var(--radius-pill); background: var(--muted); margin-bottom: var(--space-3); }
 .context-bar > span { height: 100%; flex: none; }
 .context-bar > span + span { border-left: 1px solid var(--card); }
 .context-parts { display: grid; gap: 6px; margin: 0; padding: 0; list-style: none; }

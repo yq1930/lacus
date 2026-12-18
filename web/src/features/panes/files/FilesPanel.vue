@@ -77,8 +77,8 @@ function search(query: string): Promise<FileCandidate[]> {
   return chat.searchFiles(props.sessionId, query)
 }
 
-async function pick(candidate: FileCandidate): Promise<void> {
-  await show(candidate.absolutePath)
+async function pick(candidate: FileCandidate, line?: number): Promise<void> {
+  await show(candidate.absolutePath, line === undefined ? undefined : { line })
 }
 
 async function show(path: string, lines?: { line: number }): Promise<void> {
@@ -91,6 +91,19 @@ async function show(path: string, lines?: { line: number }): Promise<void> {
 
 function match(found: TextMatch): Promise<void> {
   return show(found.path, { line: found.line })
+}
+
+function absolutePath(path: string): string {
+  if (path.startsWith("/") || /^[A-Za-z]:[\\/]/.test(path)) return path
+  const base = root.value.replace(/\/+$/, "")
+  return base === "" ? path : `${base}/${path.replace(/^(\.\/)+/, "")}`
+}
+
+function referenceFile(file: { relativePath: string; absolutePath?: string; line?: number }): void {
+  const path = file.absolutePath ?? absolutePath(file.relativePath)
+  const label = file.line === undefined ? `@${file.relativePath}` : `@${file.relativePath}:${file.line}`
+  const target = file.line === undefined ? path : `${path}#L${file.line}`
+  ui.requestComposerInsert(props.sessionId, fileLink(label, target))
 }
 
 /** Closes a tab, asking first when it has unsaved changes. */
@@ -229,7 +242,7 @@ onBeforeUnmount(() => observer?.disconnect())
       <FileViewer v-if="current" ref="viewer" :key="current.path" :session-id="sessionId" :file="current" />
       <p v-else-if="!listable" class="panel-empty">{{ t("files.empty") }}</p>
     </div>
-    <WorkspaceFileDialog v-if="searchable" ref="finder" :search="search" :grep="files.supports(sessionId, 'session.files.grep') ? (query) => files.grep(sessionId, query) : undefined" :title="t('files.find')" @select="pick" @match="match" />
+    <WorkspaceFileDialog v-if="searchable" ref="finder" :search="search" :grep="files.supports(sessionId, 'session.files.grep') ? (query) => files.grep(sessionId, query) : undefined" :title="t('files.find')" :root="root" @select="pick" @match="match" @reference="referenceFile" />
   </div>
 </template>
 

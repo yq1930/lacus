@@ -58,7 +58,8 @@ export function shellCommandText(code: string): string {
 
 /** Multiline commands travel as a bracketed paste so they wait for the operator's Enter. */
 function terminalInput(command: string): string {
-  return command.includes("\n") ? `\x1b[200~${command}\x1b[201~` : command
+  const normalized = command.replace(/\r\n?/g, "\n").replace(/\x1b\[201~/g, "")
+  return normalized.includes("\n") ? `\x1b[200~${normalized}\x1b[201~` : normalized
 }
 
 const commandQueues = new Map<string, Promise<unknown>>()

@@ -188,6 +188,7 @@ function noModel(): void {
       <ComposerPanel
         v-else-if="open"
         ref="composer"
+        :session-id="sessionId"
         :draft-key="`session:${sessionId}:${branchId}`"
         :running="running"
         :stopping="stopping"

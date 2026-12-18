@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref } from "vue"
 import { useI18n } from "vue-i18n"
-import { Pin, TableOfContents } from "lucide-vue-next"
+import { CircleX, FileDiff, Pin, Search, TableOfContents } from "lucide-vue-next"
 import { moveInMenu } from "../../../components/menu-keys"
 import { useSecretMask } from "../../../secret-mask"
 import type { RailMarker } from "../../../timeline-markers"
@@ -11,12 +11,13 @@ const GAP = 8
 const MARGIN = 8
 
 /**
- * The transcript's contents (§4.17), over the message rail: the chapters the model marked and
- * the messages whose turns were pinned as chapters, oldest first, the one being read marked.
- * Choosing one jumps there, as its rail marker does. It opens to the left of the rail, where the
- * markers' cards open.
+ * The transcript's contents (§4.17), over the message rail: every turn, the chapters the model
+ * marked and the messages whose turns were pinned as chapters, oldest first, the one being read
+ * marked. The filter narrows to turns, chapters or failed turns; a long history also filters by
+ * words. Choosing one jumps there, as its rail marker does. It opens to the left of the rail,
+ * where the markers' cards open.
  */
-const props = defineProps<{ entries: readonly RailMarker[]; current?: string }>()
+const props = defineProps<{ entries: readonly RailMarker[]; pinned?: readonly number[]; current?: string }>()
 const emit = defineEmits<{ jump: [marker: RailMarker] }>()
 const { t } = useI18n()
 const shown = useSecretMask()
@@ -26,7 +27,58 @@ const menu = ref<HTMLElement>()
 const expanded = ref(false)
 const frame = ref({ left: 0, top: 0 })
 const width = ref(WIDTH)
-const label = computed(() => t("timeline.contentsCount", { count: props.entries.length }, props.entries.length))
+type ContentsMode = "turns" | "chapters" | "errors"
+const mode = ref<ContentsMode>("turns")
+const query = ref("")
+const label = computed(() => t("timeline.contents"))
+const pinnedSet = computed(() => new Set(props.pinned ?? []))
+const turns = computed(() => props.entries.filter((entry) => entry.chapter !== true))
+const chapters = computed(() => props.entries.filter((entry) => entry.chapter === true || pinnedSet.value.has(entry.sequence)))
+const errors = computed(() => turns.value.filter((entry) => entry.hasError === true))
+const modes = computed(() => [
+  { value: "turns" as const, label: t("timeline.outlineTurns") },
+  ...(chapters.value.length > 0 ? [{ value: "chapters" as const, label: t("timeline.outlineChapters") }] : []),
+  ...(errors.value.length > 0 ? [{ value: "errors" as const, label: t("timeline.outlineErrors") }] : []),
+])
+const activeMode = computed<ContentsMode>(() => modes.value.some((entry) => entry.value === mode.value) ? mode.value : "turns")
+const turnNumbers = computed(() => {
+  const numbers = new Map<string, number>()
+  turns.value.forEach((entry, index) => numbers.set(entry.key, index + 1))
+  return numbers
+})
+const baseEntries = computed(() => activeMode.value === "chapters" ? chapters.value : activeMode.value === "errors" ? errors.value : turns.value)
+const queryText = computed(() => query.value.trim().toLocaleLowerCase())
+const shownEntries = computed(() => {
+  const wanted = queryText.value
+  if (wanted === "") return baseEntries.value
+  return baseEntries.value.filter((entry) => [entry.prompt, entry.reply].some((value) => value?.toLocaleLowerCase().includes(wanted)))
+})
+const showQuickFilter = computed(() => turns.value.length >= 8)
+const currentTurn = computed(() => {
+  if (props.current === undefined) return undefined
+  let turn: string | undefined
+  for (const entry of props.entries) {
+    if (entry.chapter !== true) turn = entry.key
+    if (entry.key === props.current) break
+  }
+  return turn
+})
+const currentChapter = computed(() => {
+  if (props.current === undefined) return undefined
+  let chapter: string | undefined
+  for (const entry of props.entries) {
+    if (entry.chapter === true || pinnedSet.value.has(entry.sequence)) chapter = entry.key
+    if (entry.key === props.current) break
+  }
+  return chapter
+})
+const activeKey = computed(() => activeMode.value === "chapters" ? currentChapter.value : currentTurn.value)
+
+function kindOf(entry: RailMarker): "chapter" | "pinned" | "turn" {
+  if (entry.chapter === true) return "chapter"
+  if (pinnedSet.value.has(entry.sequence)) return "pinned"
+  return "turn"
+}
 
 async function open(): Promise<void> {
   const element = dialog.value
@@ -38,6 +90,8 @@ async function open(): Promise<void> {
   const preferredLeft = anchor.left - GAP - width.value
   const left = preferredLeft >= MARGIN ? preferredLeft : Math.min(anchor.right + GAP, maxLeft)
   frame.value = { left: Math.max(MARGIN, Math.min(left, maxLeft)), top: anchor.top }
+  mode.value = "turns"
+  query.value = ""
   element.showModal()
   expanded.value = true
   if (typeof window !== "undefined") window.addEventListener?.("resize", close)
@@ -78,7 +132,18 @@ function choose(marker: RailMarker): void {
 }
 
 function onKey(event: KeyboardEvent): void {
+  if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return
+  if (event.target instanceof HTMLInputElement) return
   if (menu.value) moveInMenu(event, menu.value)
+}
+
+function onFilterKeydown(event: KeyboardEvent): void {
+  if (event.isComposing || event.keyCode === 229) return
+  if (event.key !== "Escape") return
+  event.preventDefault()
+  event.stopPropagation()
+  if (query.value !== "") query.value = ""
+  else close()
 }
 
 onBeforeUnmount(close)
@@ -108,24 +173,45 @@ onBeforeUnmount(close)
     @click="onClick"
     @keydown="onKey"
   >
-    <p class="timeline-contents-heading" aria-hidden="true">{{ t("timeline.contents") }}</p>
+    <div class="timeline-contents-controls">
+      <p class="timeline-contents-heading" aria-hidden="true">{{ t("timeline.contents") }}</p>
+      <div class="ui-segmented timeline-contents-filter" role="group" :aria-label="t('timeline.contents')">
+        <button v-for="item in modes" :key="item.value" type="button" :aria-pressed="activeMode === item.value" @click="mode = item.value">{{ item.label }}</button>
+      </div>
+      <div v-if="showQuickFilter" class="ui-field-wrap timeline-contents-search">
+        <Search aria-hidden="true" />
+        <input v-model="query" class="ui-field" data-size="xs" type="search" :placeholder="t('timeline.outlineFilter')" :aria-label="t('timeline.outlineFilter')" @keydown="onFilterKeydown">
+      </div>
+    </div>
     <div ref="menu" class="timeline-contents-list" role="menu" :aria-label="t('timeline.contents')">
+      <p v-if="shownEntries.length === 0" class="timeline-contents-empty" role="status">{{ t("timeline.outlineEmpty") }}</p>
       <button
-        v-for="entry in entries"
+        v-for="entry in shownEntries"
         :key="entry.key"
         type="button"
         role="menuitem"
         class="timeline-contents-item"
-        :data-current="entry.key === current || undefined"
-        :data-kind="entry.chapter ? 'chapter' : 'pinned'"
-        :aria-current="entry.key === current ? 'location' : undefined"
+        :data-current="entry.key === activeKey || undefined"
+        :data-kind="kindOf(entry)"
+        :aria-current="entry.key === activeKey ? 'location' : undefined"
         @click="choose(entry)"
       >
-        <span class="timeline-contents-mark" aria-hidden="true"><Pin v-if="!entry.chapter" /></span>
+        <span class="timeline-contents-mark" aria-hidden="true">
+          <span v-if="kindOf(entry) === 'turn'" class="timeline-contents-number">#{{ turnNumbers.get(entry.key) ?? "" }}</span>
+          <Pin v-else-if="kindOf(entry) === 'pinned'" />
+        </span>
         <span class="timeline-contents-text">
           <span class="timeline-contents-title">{{ shown(entry.prompt) }}</span>
-          <span v-if="entry.chapter && entry.reply" class="timeline-contents-summary">{{ shown(entry.reply) }}</span>
-          <span v-if="!entry.chapter" class="timeline-contents-summary">{{ t("timeline.pinnedChapter") }}</span>
+          <span v-if="entry.reply" class="timeline-contents-summary">{{ shown(entry.reply) }}</span>
+          <span v-else-if="kindOf(entry) === 'pinned'" class="timeline-contents-summary">{{ t("timeline.pinnedChapter") }}</span>
+          <span v-if="activeMode !== 'chapters' && (entry.hasError === true || (entry.editedFiles ?? 0) > 0)" class="timeline-contents-badges">
+            <span v-if="(entry.editedFiles ?? 0) > 0" class="ui-badge" data-size="sm" data-tone="info" :title="t('timeline.outlineEdited', { count: entry.editedFiles ?? 0 }, entry.editedFiles ?? 0)">
+              <FileDiff aria-hidden="true" />{{ entry.editedFiles }}
+            </span>
+            <span v-if="entry.hasError === true" class="ui-badge" data-size="sm" data-tone="danger" :title="t('timeline.outlineHasError')" :aria-label="t('timeline.outlineHasError')">
+              <CircleX aria-hidden="true" />
+            </span>
+          </span>
         </span>
       </button>
     </div>
@@ -137,17 +223,26 @@ onBeforeUnmount(close)
 .timeline-contents-trigger[aria-expanded="true"] { background: var(--hover); color: var(--foreground); }
 .timeline-contents { position: fixed; max-width: calc(100vw - 16px); max-height: min(60vh, 480px); margin: 0; padding: var(--space-1); overflow-y: auto; }
 .timeline-contents::backdrop { background: transparent; }
-.timeline-contents-heading { margin: 0; padding: var(--space-2) var(--space-2) var(--space-1); color: var(--muted-foreground); font-size: var(--text-xs); font-weight: var(--weight-medium); }
+.timeline-contents-controls { display: grid; gap: var(--space-1); padding: var(--space-2) var(--space-2) var(--space-1); }
+.timeline-contents-heading { margin: 0; color: var(--muted-foreground); font-size: var(--text-xs); font-weight: var(--weight-medium); }
+.timeline-contents-filter { width: 100%; height: var(--control-sm); padding: 2px; border-radius: var(--control-sm-radius); }
+.timeline-contents-filter > button { min-width: 0; flex: 1; height: 22px; padding: 0 var(--space-2); overflow: hidden; border-radius: var(--control-xs-radius); font-size: var(--text-xs); text-overflow: ellipsis; white-space: nowrap; }
+.timeline-contents-search { width: 100%; }
+.timeline-contents-empty { margin: 0; padding: var(--space-3) var(--space-2); color: var(--muted-foreground); font-size: var(--text-xs); }
 .timeline-contents-list { display: grid; }
-.timeline-contents-item { display: grid; grid-template-columns: 14px minmax(0, 1fr); align-items: start; gap: var(--space-2); width: 100%; padding: var(--space-2); border: 0; border-radius: var(--control-md-radius); background: transparent; color: var(--foreground); font: inherit; text-align: left; cursor: pointer; outline: none; transition: background-color var(--duration-hover) ease; }
+.timeline-contents-item { display: grid; grid-template-columns: 22px minmax(0, 1fr); align-items: start; gap: var(--space-2); width: 100%; padding: var(--space-2); border: 0; border-radius: var(--control-md-radius); background: transparent; color: var(--foreground); font: inherit; text-align: left; cursor: pointer; outline: none; transition: background-color var(--duration-hover) ease; }
 .timeline-contents-item:is(:hover, :focus-visible) { background: var(--hover); }
 /* The chapter mark is the rail's: a chapter's longer tick, a pinned message's pin; the one being read is colored. */
 .timeline-contents-mark { display: flex; height: 1lh; align-items: center; color: var(--muted-foreground); font-size: var(--text-sm); }
 .timeline-contents-item[data-kind="chapter"] .timeline-contents-mark::before { width: 12px; height: 2px; border-radius: 1px; background: currentcolor; content: ""; }
 .timeline-contents-mark > svg { width: 12px; height: 12px; }
+.timeline-contents-number { font-family: var(--font-mono); font-size: var(--text-2xs); font-variant-numeric: tabular-nums; }
 .timeline-contents-item[data-current] .timeline-contents-mark { color: var(--primary); }
 .timeline-contents-text { display: grid; min-width: 0; gap: 2px; }
 .timeline-contents-title { overflow: hidden; font-size: var(--text-sm); font-weight: var(--weight-medium); text-overflow: ellipsis; white-space: nowrap; }
 .timeline-contents-item[data-kind="pinned"] .timeline-contents-title { font-weight: var(--weight-regular); }
 .timeline-contents-summary { display: -webkit-box; overflow: hidden; color: var(--muted-foreground); font-size: var(--text-xs); -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+.timeline-contents-badges { display: inline-flex; align-items: center; gap: var(--space-1); margin-top: 2px; }
+.timeline-contents-badges .ui-badge { min-width: 18px; height: 18px; gap: 2px; padding: 0 5px; font-size: var(--text-2xs); }
+.timeline-contents-badges .ui-badge > svg { width: 10px; height: 10px; flex: none; }
 </style>

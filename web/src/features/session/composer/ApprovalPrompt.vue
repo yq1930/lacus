@@ -184,6 +184,13 @@ async function denyWithFeedback(): Promise<void> {
   }
 }
 
+function onFeedbackKeydown(event: KeyboardEvent): void {
+  if (event.key !== "Escape" || event.isComposing || event.keyCode === 229) return
+  event.preventDefault()
+  event.stopPropagation()
+  closeFeedback()
+}
+
 /** A prompt that comes up while the operator types takes no keys for this long. */
 const KEY_GRACE_MS = 600
 /** A key this soon after the one before belongs to a run of typing, not to a decision. */
@@ -302,7 +309,7 @@ watch(() => props.keyboard, () => props.keyboard === false ? detach() : attach()
 
     <p v-if="error" class="prompt-error" role="alert">{{ error }}</p>
     <form v-if="feedback !== undefined" class="prompt-feedback" @submit.prevent="denyWithFeedback">
-      <input ref="feedbackField" v-model="feedback" class="ui-field" data-size="md" type="text" :placeholder="t('prompt.feedbackPlaceholder')" :aria-label="t('prompt.feedbackPlaceholder')" @keydown.esc.stop.prevent="closeFeedback">
+      <input ref="feedbackField" v-model="feedback" class="ui-field" data-size="md" type="text" :placeholder="t('prompt.feedbackPlaceholder')" :aria-label="t('prompt.feedbackPlaceholder')" @keydown="onFeedbackKeydown">
       <button type="button" class="ui-button" data-size="md" data-variant="ghost" :disabled="pending" @click="closeFeedback">{{ t("common.cancel") }}</button>
       <button type="submit" class="ui-button" data-size="md" data-variant="secondary" :disabled="pending">{{ t("prompt.rejectWithFeedback") }}</button>
     </form>

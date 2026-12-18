@@ -438,7 +438,13 @@ const settledMarkers = computed(() => timelineMarkers(settled.value, t))
 const markers = computed(() => railMarkers(settledMarkers.value.concat(timelineMarkers(active.value, t).map((marker) => ({
   ...marker, index: marker.index + settled.value.length,
 }))), props.prompts ?? [], props.chapterMarks ?? []))
-const showRail = computed(() => props.variant !== "panel" && markers.value.length >= RAIL_MIN_MARKERS)
+/** The messages whose turns are pinned as chapters; the rail marks them. */
+const pinnable = computed(() => props.sessionId !== undefined && props.variant !== "panel")
+const chapters = computed(() => new Set(props.sessionId === undefined ? [] : panes.chaptersOf(props.sessionId)))
+const pinnedSequences = computed(() => [...chapters.value])
+/** The contents (§4.17): the chapters the model marked and the pinned messages, oldest first, and the one being read. */
+const contents = computed(() => markers.value.filter((marker) => marker.chapter === true || chapters.value.has(marker.sequence)))
+const showRail = computed(() => props.variant !== "panel" && (markers.value.length >= RAIL_MIN_MARKERS || contents.value.length > 0))
 /** Markers sit this far apart until the rail reaches its height; a long history packs them closer. */
 const RAIL_PITCH_PX = 12
 const RAIL_MAX_HEIGHT_PX = 420
@@ -481,19 +487,6 @@ const displayedMarkers = computed<RailMarker[]>(() => {
   return all.filter((marker) => keep.has(marker.key))
 })
 const railHeight = computed(() => Math.min(RAIL_MAX_HEIGHT_PX, (displayedMarkers.value.length - 1) * RAIL_PITCH_PX))
-/** The messages whose turns are pinned as chapters; the rail marks them. */
-const pinnable = computed(() => props.sessionId !== undefined && props.variant !== "panel")
-const chapters = computed(() => new Set(props.sessionId === undefined ? [] : panes.chaptersOf(props.sessionId)))
-/** The contents (§4.17): the chapters the model marked and the pinned messages, oldest first, and the one being read. */
-const contents = computed(() => markers.value.filter((marker) => marker.chapter === true || chapters.value.has(marker.sequence)))
-const currentContent = computed(() => {
-  let current: string | undefined
-  for (const marker of markers.value) {
-    if (marker.chapter === true || chapters.value.has(marker.sequence)) current = marker.key
-    if (marker.key === currentMarker.value) break
-  }
-  return currentMarker.value === undefined ? undefined : current
-})
 const jumpTarget = ref<number>()
 let jumpTimer: ReturnType<typeof setTimeout> | undefined
 let jumpFrame: number | undefined
@@ -546,7 +539,31 @@ function jumpToMessage(sequence: number): boolean {
   }
   return false
 }
-defineExpose({ jumpToMessage, jumpToLatest, openFind, dismissFind })
+
+/** Jumps to the previous or next loaded turn, or loads the history back to it; false at the ends. */
+function jumpAdjacentTurn(direction: -1 | 1): boolean {
+  const turns = markers.value.filter((marker) => marker.chapter !== true)
+  if (turns.length === 0) return false
+  const element = viewport.value
+  const offset = element === undefined
+    ? readingOffset.value
+    : element.scrollTop - (list.value?.offsetTop ?? 0) + element.clientHeight / 3
+  const index = virtualRows.value.find((item) => item.end > offset)?.index ?? 0
+  let position = -1
+  for (let at = 0; at < turns.length; at++) {
+    const marker = turns[at]!
+    if (marker.index !== undefined && marker.index <= index) position = at
+  }
+  const next = turns[position + direction]
+  if (next === undefined) return false
+  if (next.index !== undefined) {
+    jumpTo(next.index)
+    return true
+  }
+  void jumpToMarker(next)
+  return true
+}
+defineExpose({ jumpToMessage, jumpToLatest, jumpAdjacentTurn, openFind, dismissFind })
 
 /** Jumps to a rail marker's message, loading the history back to it first when it is not loaded. */
 async function jumpToMarker(marker: RailMarker): Promise<void> {
@@ -1069,7 +1086,7 @@ onBeforeUnmount(() => {
       <div v-if="running" class="processing-row" role="status"><LoaderCircle :size="14" class="is-spinning" aria-hidden="true" /><span v-if="retryNote" class="processing-retry" v-tooltip="retryNote.message || undefined">{{ retryNote.reason }}</span><span v-else>{{ activeStatus }}</span><span class="processing-meta" aria-hidden="true"><template v-if="retryNote">{{ retryNote.wait }} · </template>{{ elapsed }}<template v-if="interruptible"> · {{ t("work.interruptHint") }}</template></span></div>
     </div>
     <nav v-if="showRail" class="timeline-rail" :data-find="findOpen || undefined" :style="{ height: `${railHeight}px` }" :aria-label="t('timeline.rail')">
-      <TimelineContents v-if="contents.length > 0" :entries="contents" :current="currentContent" @jump="jumpToMarker" />
+      <TimelineContents v-if="markers.length >= RAIL_MIN_MARKERS || contents.length > 0" :entries="markers" :pinned="pinnedSequences" :current="currentMarker" @jump="jumpToMarker" />
       <button
         v-for="(marker, position) in displayedMarkers"
         :key="marker.key"
@@ -1108,7 +1125,7 @@ onBeforeUnmount(() => {
 
 <style scoped>
 .timeline-older-anchor { position: relative; z-index: 3; height: 0; }
-.timeline-older { position: absolute; top: var(--space-2); left: 50%; display: inline-flex; align-items: center; gap: var(--space-2); margin: 0; padding: var(--space-1) var(--space-2) var(--space-1) var(--space-3); border: 1px solid var(--border); border-radius: 999px; background: var(--card); box-shadow: var(--shadow-pop); color: var(--muted-foreground); font-size: var(--text-sm); white-space: nowrap; transform: translateX(-50%); }
+.timeline-older { position: absolute; top: var(--space-2); left: 50%; display: inline-flex; align-items: center; gap: var(--space-2); margin: 0; padding: var(--space-1) var(--space-2) var(--space-1) var(--space-3); border: 1px solid var(--border); border-radius: var(--radius-pill); background: var(--card); box-shadow: var(--shadow-pop); color: var(--muted-foreground); font-size: var(--text-sm); white-space: nowrap; transform: translateX(-50%); }
 .timeline-older:has(> svg) { padding-right: var(--space-3); }
 .timeline-older > svg { width: 14px; height: 14px; flex: none; }
 /* The find bar holds the top right corner: the note goes below it. */

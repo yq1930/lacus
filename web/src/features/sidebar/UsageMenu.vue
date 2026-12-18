@@ -224,7 +224,7 @@ onBeforeUnmount(() => {
 .usage-meter-row > span { min-width: 0; overflow: hidden; color: var(--fg-2); text-overflow: ellipsis; white-space: nowrap; }
 .usage-meter-row > small { flex: none; color: var(--muted-foreground); font-size: var(--text-xs); }
 .usage-meter-row > strong { flex: none; margin-left: auto; font-weight: var(--weight-medium); font-variant-numeric: tabular-nums; }
-.usage-meter-bar { height: 4px; margin-top: 6px; overflow: hidden; border-radius: 3px; background: var(--muted); }
+.usage-meter-bar { height: 4px; margin-top: 6px; overflow: hidden; border-radius: var(--radius-pill); background: var(--muted); }
 .usage-meter-bar > span { display: block; height: 100%; border-radius: inherit; background: var(--primary); }
 .usage-popover-session[data-divided] { margin-top: var(--space-4); padding-top: var(--space-3); border-top: 1px solid var(--border); }
 </style>

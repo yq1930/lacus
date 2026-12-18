@@ -10,6 +10,8 @@ import { parseTokenTarget } from "../../../budget"
 import { cacheHitRatio, formatShare, formatTokens } from "./usage-format"
 import { useModelsStore } from "../../../stores/models"
 import { useConnectionStore } from "../../../stores/connection"
+import { useFilesStore } from "../../../stores/files"
+import { useGitStore } from "../../../stores/git"
 import { useSessionsStore } from "../../../stores/sessions"
 import { useUiStore } from "../../../stores/ui"
 import SessionUsageReport from "../../sidebar/SessionUsageReport.vue"
@@ -131,10 +133,13 @@ const contextMenu = ref<InstanceType<typeof ComposerContextMenu>>()
 
 const models = useModelsStore()
 const sessions = useSessionsStore()
+const filesStore = useFilesStore()
+const gitStore = useGitStore()
 const field = ref<HTMLTextAreaElement>()
 const upload = ref<HTMLInputElement>()
 const fileDialog = ref<InstanceType<typeof WorkspaceFileDialog>>()
 const drafts = useComposerDrafts()
+const dialogRoot = computed(() => props.sessionId === undefined ? "" : sessions.byId.get(props.sessionId)?.cwd ?? "")
 const localDraft = createComposerDraft()
 const draft = computed(() => props.draftKey === undefined ? localDraft : drafts.get(props.draftKey))
 const modelMenu = ref<InstanceType<typeof ComposerModelMenu>>()
@@ -242,7 +247,22 @@ async function expandPaste(paste: { id: number; text: string }): Promise<void> {
   element?.focus()
   element?.setSelectionRange(text.value.length, text.value.length)
 }
-const { candidates, active: candidateActive, open: mentionOpen, shown: mentionShown, searching: mentionSearching, update: updateMention, accept: acceptCandidate, insert: insertFile, move: moveCandidate, dismiss: dismissMention, reset: resetMention } = useMentionPicker({ field, draft, focused, search: () => shellCommand.value === undefined ? props.searchFiles : undefined, resize })
+/** Open and changed files already loaded come first in the `@` picker, with no extra request. */
+function mentionMark(candidate: FileCandidate): { rank: number; badge?: "open" | "changed" } | undefined {
+  const sessionId = props.sessionId
+  if (sessionId === undefined) return undefined
+  const active = filesStore?.active?.[sessionId]
+  if (active !== undefined && active === candidate.absolutePath) return { rank: 0, badge: "open" }
+  const open = filesStore?.bySession?.[sessionId] ?? []
+  if (open.some((file) => file.path === candidate.absolutePath)) return { rank: 1, badge: "open" }
+  const cwd = sessions.byId.get(sessionId)?.cwd
+  if (cwd !== undefined) {
+    const changed = gitStore?.changesFor?.(cwd)
+    if (changed?.[candidate.relativePath.replace(/^\.\//, "")] !== undefined) return { rank: 2, badge: "changed" }
+  }
+  return undefined
+}
+const { candidates, active: candidateActive, open: mentionOpen, shown: mentionShown, searching: mentionSearching, update: updateMention, accept: acceptCandidate, insert: insertFile, move: moveCandidate, dismiss: dismissMention, reset: resetMention } = useMentionPicker({ field, draft, focused, search: () => shellCommand.value === undefined ? props.searchFiles : undefined, resize, mark: mentionMark })
 const { recall, forget: forgetRecall } = useHistoryRecall({ field, draft, history: () => props.history ?? [], resize })
 const mentionMenuId = useId()
 watch(() => props.draftKey, () => {
@@ -769,7 +789,7 @@ function onKeydown(event: KeyboardEvent): void {
     }
     return
   }
-  if (event.key === "Enter" && !event.shiftKey && !event.altKey) {
+  if (event.key === "Enter" && !event.shiftKey && !event.altKey && !event.metaKey && !event.ctrlKey) {
     event.preventDefault()
     void submit()
   }
@@ -813,6 +833,14 @@ async function insertMentions(items: readonly FileMention[]): Promise<void> {
   const caret = before.length + prefix.length + labels.length + suffix.length
   element?.focus()
   element?.setSelectionRange(caret, caret)
+}
+
+function referenceFile(file: { relativePath: string; absolutePath?: string; line?: number }): void {
+  const path = file.absolutePath
+  if (path === undefined) return
+  const label = file.line === undefined ? `@${file.relativePath}` : `@${file.relativePath}:${file.line}`
+  const target = file.line === undefined ? path : `${path}#L${file.line}`
+  void insertMentions([{ label, path: target }])
 }
 
 /** Quotes `message` at the end of the draft (see quote.ts). */
@@ -915,6 +943,7 @@ defineExpose({
           @click.stop="acceptCandidate(candidate)"
         >
           <span class="mention-name">{{ candidate.relativePath }}<template v-if="candidate.dir">/</template></span>
+          <span v-if="candidate.badge" class="ui-badge mention-badge" data-size="sm" :data-tone="candidate.badge === 'open' ? 'primary' : 'warning'">{{ t(candidate.badge === "open" ? "composer.mentionOpen" : "composer.mentionChanged") }}</span>
         </button>
         <p v-if="candidates.length === 0" class="mention-status" role="status">{{ t(mentionSearching ? "composer.searchingFiles" : "composer.noFiles") }}</p>
         <p v-if="candidates.length > 0" class="command-keys">{{ t("composer.mentionKeys") }}</p>
@@ -1008,7 +1037,7 @@ defineExpose({
       <button v-if="previewPaste" type="button" class="ui-button" data-variant="primary" @click="expandPaste(previewPaste)">{{ t("composer.expandPaste") }}</button>
     </footer>
   </dialog>
-  <WorkspaceFileDialog v-if="searchFiles" ref="fileDialog" :search="searchFiles" @select="insertFile" />
+  <WorkspaceFileDialog v-if="searchFiles" ref="fileDialog" :search="searchFiles" :root="dialogRoot" @select="insertFile" @reference="referenceFile" />
 </template>
 
 <style scoped>
@@ -1038,6 +1067,7 @@ defineExpose({
 .usage-popover { display: grid; max-height: min(520px, 70dvh); overflow-y: auto; padding: var(--space-3) var(--space-4) var(--space-4); }
 .mention-item { display: flex; min-width: 0; align-items: center; }
 .mention-name { min-width: 0; flex: 1; overflow: hidden; font-family: var(--font-mono); text-overflow: ellipsis; white-space: nowrap; }
+.mention-badge { flex: none; margin-left: var(--space-1); }
 .mention-status { margin: 0; padding: var(--space-2) var(--space-3); color: var(--muted-foreground); font-size: var(--text-xs); }
 .draft-attachments { display: flex; flex-wrap: wrap; gap: var(--space-2); padding: var(--space-2) var(--space-3) 0; }
 .draft-chip { display: inline-flex; min-width: 0; align-items: center; gap: var(--space-1); padding: 2px var(--space-1) 2px var(--space-2); border: 1px solid var(--border); border-radius: var(--control-sm-radius); background: var(--muted); font-size: var(--text-xs); }

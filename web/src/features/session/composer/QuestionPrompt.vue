@@ -6,6 +6,7 @@ import type { AskQuestion, PendingQuestion, QuestionAnswer } from "../../../rpc/
 import { RpcError } from "../../../rpc/client"
 import { shortcutContext } from "../../../app/shortcuts"
 import { useChatStore } from "../../../stores/chat"
+import { usePanesStore } from "../../../stores/panes"
 import { useComposerDrafts } from "./composer-drafts"
 import { takeFocus } from "./prompt-focus"
 
@@ -29,6 +30,7 @@ const card = ref<HTMLElement>()
 const titleId = useId()
 const mac = shortcutContext().mac
 const chat = useChatStore()
+const panes = usePanesStore()
 const drafts = useComposerDrafts()
 const busy = ref(false)
 const error = ref("")
@@ -79,9 +81,19 @@ function textFocus(): boolean {
   return (active as HTMLElement).isContentEditable === true
 }
 
+function outsideCard(target: EventTarget | null): boolean {
+  if (typeof Element === "undefined" || !(target instanceof Element)) return false
+  if (card.value?.contains(target) === true) return false
+  if (target.closest(".detail-panel, .app-sidebar, .composer-panel") !== null) return true
+  return target.closest("input, textarea, [contenteditable]") !== null
+}
+
 function onKeydown(event: KeyboardEvent): void {
+  if (event.defaultPrevented) return
+  if (panes?.focused) return
   if (event.isComposing || event.keyCode === 229) return
   if (typeof document !== "undefined" && document.querySelector("dialog[open]") !== null) return
+  if (outsideCard(event.target)) return
   const primary = mac ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey
   if (primary && !event.altKey && !event.shiftKey && event.key === "Enter") {
     event.preventDefault()
@@ -90,7 +102,7 @@ function onKeydown(event: KeyboardEvent): void {
   }
   if (event.metaKey || event.ctrlKey || event.altKey) return
   if (textFocus() || busy.value || sent.value) return
-  if (!/^[1-9]$/.test(event.key)) return
+  if (!/^[1-9]$/.test(event.key) || event.repeat) return
   const option = current.value.options[Number(event.key) - 1]
   if (option === undefined) return
   event.preventDefault()

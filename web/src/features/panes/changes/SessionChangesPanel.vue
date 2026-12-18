@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from "vue"
 import { useI18n } from "vue-i18n"
-import { ChevronRight, FileCode, MessageSquare, Minus, Plus, RefreshCw, Search, Trash2, X } from "lucide-vue-next"
+import { ChevronRight, Copy, FileCode, MessageSquare, Minus, Plus, RefreshCw, Search, Trash2, X } from "lucide-vue-next"
+import { copyText } from "../../../clipboard"
 import { useChatStore } from "../../../stores/chat"
 import { useConnectionStore } from "../../../stores/connection"
 import { useFilesStore } from "../../../stores/files"
@@ -14,6 +15,7 @@ import DiffLines from "../../../components/DiffLines.vue"
 import { parseGitDiff, type GitChangedFile, type GitChanges, type GitDiff } from "../../../rpc/git"
 import type { DiffLine } from "../../session/transcript/tool-display"
 import FileContextMenu from "../files/FileContextMenu.vue"
+import { fileLanguage } from "../files/file-language"
 import { sessionChanges, workspacePath, type FileEdit } from "./session-changes"
 
 /**
@@ -49,7 +51,7 @@ const running = computed(() => view.value?.sessionRunning === true || view.value
 const totals = computed(() => files.value.reduce((sum, file) => ({ added: sum.added + file.added, removed: sum.removed + file.removed }), { added: 0, removed: 0 }))
 /** Files the reader folded; every file starts open. */
 const folded = ref<Record<string, boolean>>({})
-const allFolded = computed(() => files.value.length > 0 && files.value.every((file) => folded.value[file.path] === true))
+const allFolded = computed(() => visibleFiles.value.length > 0 && visibleFiles.value.every((file) => folded.value[file.path] === true))
 const notes = computed(() => ui.reviewNotes[props.sessionId] ?? [])
 const mode = ref<"turn" | "tree">("turn")
 const treeModeAvailable = computed(() => git.changesAvailable && cwd.value !== undefined && git.places[cwd.value]?.root !== undefined)
@@ -91,11 +93,44 @@ const visibleTreeGroups = computed<TreeGroup[]>(() => {
     .map((group) => ({ ...group, files: group.files.filter((row) => fileLabel(row.file).toLowerCase().includes(query) || row.file.path.toLowerCase().includes(query)) }))
     .filter((group) => group.files.length > 0)
 })
+const visibleTreeRows = computed(() => visibleTreeGroups.value.flatMap((group) => group.files))
 const filterVisible = computed(() => mode.value === "turn" ? files.value.length >= 4 : treeCount.value >= 4)
 const allTreeOpen = computed(() => {
-  const rows = treeGroups.value.flatMap((group) => group.files)
+  const rows = visibleTreeRows.value
   return rows.length > 0 && rows.every((row) => row.open)
 })
+type ReviewedMark = { meta: string; content?: string }
+const reviewed = ref<Record<string, ReviewedMark>>({})
+const turnKey = (path: string): string => `turn:${path}`
+const treeKey = (rowKey: string): string => `tree:${rowKey}`
+function lineSignature(lines: readonly DiffLine[]): string {
+  return lines.map((line) => `${line.sign}${line.line ?? ""}:${line.text}`).join("\n")
+}
+function turnSignature(file: { path: string; added: number; removed: number; edits: readonly FileEdit[] }): { meta: string; content: string } {
+  return {
+    meta: JSON.stringify([file.path, file.edits.length, file.added, file.removed]),
+    content: file.edits.map((edit) => `${edit.key}:${edit.hidden}:${lineSignature(edit.lines)}`).join("\u0001"),
+  }
+}
+function treeSignature(row: TreeRow): { meta: string; content?: string } {
+  const meta = JSON.stringify([row.key, row.file.oldPath ?? "", row.file.status, row.file.added ?? null, row.file.removed ?? null, row.file.binary])
+  const state = diffs.value[row.key]
+  const lines = state?.status === "loaded" ? state.lines : undefined
+  return lines === undefined ? { meta } : { meta, content: lineSignature(lines) }
+}
+const signatures = computed(() => {
+  const map = new Map<string, { meta: string; content?: string }>()
+  for (const file of files.value) map.set(turnKey(file.path), turnSignature(file))
+  for (const group of treeGroups.value) {
+    for (const row of group.files) map.set(treeKey(row.key), treeSignature(row))
+  }
+  return map
+})
+const reviewKeys = computed(() => mode.value === "turn"
+  ? files.value.map((file) => turnKey(file.path))
+  : treeGroups.value.flatMap((group) => group.files.map((row) => treeKey(row.key))))
+const reviewDone = computed(() => reviewKeys.value.filter((key) => reviewed.value[key] !== undefined).length)
+const reviewTotal = computed(() => reviewKeys.value.length)
 /** The line being commented on, and the comment so far. */
 const drafting = ref<{ key: string; file: string; lines: readonly DiffLine[]; index: number }>()
 const draftText = ref("")
@@ -104,6 +139,7 @@ const fileMenu = ref<InstanceType<typeof FileContextMenu>>()
 const body = ref<HTMLElement>()
 watch(() => props.sessionId, () => {
   folded.value = {}
+  reviewed.value = {}
   fileFilter.value = ""
   drafting.value = undefined
   mode.value = "turn"
@@ -161,23 +197,40 @@ function fileLabel(file: GitChangedFile): string {
 }
 
 function toggleAllFold(): void {
-  if (allFolded.value) folded.value = {}
-  else folded.value = Object.fromEntries(files.value.map((file) => [file.path, true]))
+  const next = { ...folded.value }
+  if (allFolded.value) for (const file of visibleFiles.value) next[file.path] = false
+  else for (const file of visibleFiles.value) next[file.path] = true
+  folded.value = next
+}
+
+const DIFF_LOAD_CONCURRENCY = 4
+async function loadDiffsLimited(tasks: readonly (() => Promise<void>)[]): Promise<void> {
+  let next = 0
+  const worker = async (): Promise<void> => {
+    while (next < tasks.length) await tasks[next++]!()
+  }
+  await Promise.all(Array.from({ length: Math.min(DIFF_LOAD_CONCURRENCY, tasks.length) }, () => worker()))
 }
 
 function toggleAllTree(): void {
+  const next = { ...expanded.value }
   if (allTreeOpen.value) {
-    expanded.value = {}
+    for (const row of visibleTreeRows.value) next[row.key] = false
+    expanded.value = next
     return
   }
-  const next: Record<string, boolean> = {}
-  for (const group of treeGroups.value) {
+  const loads: Array<() => Promise<void>> = []
+  for (const group of visibleTreeGroups.value) {
     for (const row of group.files) {
       next[row.key] = true
-      if (diffs.value[row.key] === undefined) void loadDiff(row.key, group.staged, row.file.path)
+      const state = diffs.value[row.key]
+      if (state === undefined || state.status === "failed" || state.error !== undefined) {
+        loads.push(() => loadDiff(row.key, group.staged, row.file.path))
+      }
     }
   }
   expanded.value = next
+  if (loads.length > 0) void loadDiffsLimited(loads)
 }
 
 function clearFileFilter(): void {
@@ -282,8 +335,131 @@ function toggleDiff(staged: boolean, file: GitChangedFile): void {
   const key = diffKey(staged, file.path)
   const open = expanded.value[key] !== true
   expanded.value = { ...expanded.value, [key]: open }
-  if (!open || diffs.value[key] !== undefined) return
+  if (!open || (diffs.value[key] !== undefined && diffs.value[key]?.status !== "failed")) return
   void loadDiff(key, staged, file.path)
+}
+
+watch(signatures, (current) => {
+  let changed = false
+  const next: Record<string, ReviewedMark> = {}
+  for (const [key, mark] of Object.entries(reviewed.value)) {
+    const now = current.get(key)
+    if (now === undefined || now.meta !== mark.meta) {
+      changed = true
+      continue
+    }
+    if (mark.content !== undefined && now.content !== undefined && mark.content !== now.content) {
+      changed = true
+      continue
+    }
+    if (mark.content === undefined && now.content !== undefined) {
+      next[key] = { meta: mark.meta, content: now.content }
+      changed = true
+      continue
+    }
+    next[key] = mark
+  }
+  if (changed) reviewed.value = next
+})
+
+function isTurnReviewed(path: string): boolean {
+  return reviewed.value[turnKey(path)] !== undefined
+}
+
+function isTreeReviewed(rowKey: string): boolean {
+  return reviewed.value[treeKey(rowKey)] !== undefined
+}
+
+function setReviewed(key: string, checked: boolean, collapse?: () => void): void {
+  if (!checked) {
+    const { [key]: _, ...rest } = reviewed.value
+    reviewed.value = rest
+    return
+  }
+  const signature = signatures.value.get(key)
+  reviewed.value = {
+    ...reviewed.value,
+    [key]: signature === undefined ? { meta: "" } : { meta: signature.meta, ...(signature.content === undefined ? {} : { content: signature.content }) },
+  }
+  collapse?.()
+}
+
+function toggleTurnReviewed(file: { path: string }, checked: boolean): void {
+  setReviewed(turnKey(file.path), checked, () => { folded.value = { ...folded.value, [file.path]: true } })
+}
+
+function toggleTreeReviewed(row: TreeRow, checked: boolean): void {
+  setReviewed(treeKey(row.key), checked, () => { if (expanded.value[row.key] === true) expanded.value = { ...expanded.value, [row.key]: false } })
+}
+
+function unifiedHunks(lines: readonly DiffLine[]): string {
+  const hunks: string[] = []
+  let pending: DiffLine[] = []
+  const flush = (): void => {
+    const body = pending
+    pending = []
+    if (body.length === 0 || !body.some((line) => line.sign !== " ")) return
+    const first = body[0]!
+    const oldCount = body.filter((line) => line.sign !== "+").length
+    const newCount = body.filter((line) => line.sign !== "-").length
+    const oldStart = oldCount === 0 ? 0 : first.oldLine ?? first.line ?? 1
+    const newStart = newCount === 0 ? 0 : first.line ?? first.oldLine ?? 1
+    hunks.push(`@@ -${oldStart},${oldCount} +${newStart},${newCount} @@\n${body.map((line) => `${line.sign}${line.text}`).join("\n")}\n`)
+  }
+  for (const line of lines) {
+    if (line.omitted !== undefined) flush()
+    else pending.push(line)
+  }
+  flush()
+  return hunks.join("")
+}
+
+function unifiedHeader(path: string): string {
+  const name = workspacePath(path, cwd.value).replace(/^(\.\/)+/, "")
+  return `--- a/${name}\n+++ b/${name}\n`
+}
+
+function unifiedDiffText(path: string, lines: readonly DiffLine[]): string {
+  return `${unifiedHeader(path)}${unifiedHunks(lines)}`
+}
+
+async function copyDiff(text: string): Promise<void> {
+  try {
+    await copyText(text)
+    toast.push({ tone: "success", title: t("sessionChanges.diffCopied") })
+  } catch (cause) {
+    toast.push({ tone: "danger", title: t("chat.copyFailed"), description: errorMessage(cause) })
+  }
+}
+
+function copyTurnDiff(file: { path: string; edits: readonly FileEdit[] }): void {
+  const body = file.edits.map((edit) => unifiedHunks(edit.lines)).join("")
+  void copyDiff(`${unifiedHeader(file.path)}${body}`)
+}
+
+async function copyTreeDiff(row: TreeRow, staged: boolean): Promise<void> {
+  const directory = cwd.value
+  if (directory === undefined) return
+  const cached = diffs.value[row.key]
+  let diff = cached?.status === "loaded" ? cached.diff : undefined
+  if (diff === undefined) {
+    try {
+      diff = await git.diff(directory, row.file.path, staged)
+    } catch (cause) {
+      toast.push({ tone: "danger", title: t("sessionChanges.copyDiffFailed"), description: errorMessage(cause) })
+      return
+    }
+  }
+  if (diff.diff !== "") {
+    await copyDiff(diff.diff)
+    return
+  }
+  const lines = cached?.lines ?? []
+  if (lines.length === 0) {
+    toast.push({ tone: "info", title: t("git.noDiff") })
+    return
+  }
+  await copyDiff(unifiedDiffText(row.file.path, lines))
 }
 
 async function runAction(action: "stage" | "unstage", options: { paths?: string[]; all?: boolean }, key: string): Promise<void> {
@@ -376,6 +552,20 @@ function onNoteKeydown(event: KeyboardEvent): void {
   saveNote()
 }
 
+function onNoteEscape(event: KeyboardEvent): void {
+  if (event.key !== "Escape" || event.isComposing || event.keyCode === 229) return
+  event.preventDefault()
+  event.stopPropagation()
+  drafting.value = undefined
+}
+
+function onFilterKeydown(event: KeyboardEvent): void {
+  if (event.key !== "Escape" || event.isComposing || event.keyCode === 229) return
+  event.preventDefault()
+  event.stopPropagation()
+  clearFileFilter()
+}
+
 /** One message for the composer: each comment with where it is and the line it is on. */
 function reviewMessage(): string {
   const items = notes.value.map((note, index) => {
@@ -402,19 +592,20 @@ function putIntoComposer(): void {
           <span class="changes-stat" data-tone="success">+{{ totals.added }}</span>
           <span class="changes-stat" data-tone="danger">−{{ totals.removed }}</span>
         </span>
-        <button v-if="files.length" type="button" class="ui-button" data-variant="ghost" data-size="xs" @click="toggleAllFold">{{ allFolded ? t("sessionChanges.expandAll") : t("sessionChanges.collapseAll") }}</button>
+        <button v-if="visibleFiles.length" type="button" class="ui-button" data-variant="ghost" data-size="xs" @click="toggleAllFold">{{ allFolded ? t("sessionChanges.expandAll") : t("sessionChanges.collapseAll") }}</button>
       </template>
       <template v-else>
         <span class="changes-summary">
           {{ t("sessionChanges.workingTree") }}
           <span v-if="treeCount > 0" class="ui-badge" data-size="sm">{{ treeCount }}</span>
         </span>
-        <button v-if="treeCount > 0" type="button" class="ui-button" data-variant="ghost" data-size="xs" @click="toggleAllTree">{{ allTreeOpen ? t("sessionChanges.collapseAll") : t("sessionChanges.expandAll") }}</button>
+        <button v-if="visibleTreeRows.length" type="button" class="ui-button" data-variant="ghost" data-size="xs" @click="toggleAllTree">{{ allTreeOpen ? t("sessionChanges.collapseAll") : t("sessionChanges.expandAll") }}</button>
       </template>
+      <span v-if="reviewTotal > 0" class="ui-badge changes-reviewed-progress" data-size="sm" :data-tone="reviewDone === reviewTotal ? 'success' : undefined">{{ t("sessionChanges.reviewedCount", { done: reviewDone, total: reviewTotal }) }}</span>
       <div v-if="filterVisible" class="changes-filter">
         <div class="ui-field-wrap">
           <Search :size="14" aria-hidden="true" />
-          <input v-model="fileFilter" class="ui-field changes-filter-input" data-size="xs" type="search" :placeholder="t('sessionChanges.filterPlaceholder')" :aria-label="t('sessionChanges.filter')" @keydown.esc.stop.prevent="clearFileFilter">
+          <input v-model="fileFilter" class="ui-field changes-filter-input" data-size="xs" type="search" :placeholder="t('sessionChanges.filterPlaceholder')" :aria-label="t('sessionChanges.filter')" @keydown="onFilterKeydown">
         </div>
         <button v-if="fileFilter !== ''" type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-label="t('sidebar.clearFilter')" v-tooltip="t('sidebar.clearFilter')" @click="clearFileFilter">
           <X aria-hidden="true" />
@@ -445,6 +636,13 @@ function putIntoComposer(): void {
               <span class="changes-stat" data-tone="success">+{{ file.added }}</span>
               <span v-if="file.removed" class="changes-stat" data-tone="danger">−{{ file.removed }}</span>
             </button>
+            <button type="button" class="ui-icon-button changes-file-copy" data-variant="ghost" data-size="sm" :aria-label="t('sessionChanges.copyDiff')" v-tooltip="t('sessionChanges.copyDiff')" @click="copyTurnDiff(file)">
+              <Copy aria-hidden="true" />
+            </button>
+            <label class="ui-choice changes-reviewed">
+              <input class="ui-check" type="checkbox" :checked="isTurnReviewed(file.path)" :aria-label="t('sessionChanges.reviewed')" @change="toggleTurnReviewed(file, ($event.target as HTMLInputElement).checked)">
+              <span>{{ t("sessionChanges.reviewed") }}</span>
+            </label>
             <button type="button" class="ui-icon-button changes-file-open" data-variant="ghost" data-size="sm" :aria-label="t('sessionChanges.openInFiles')" v-tooltip="t('sessionChanges.openInFiles')" @click="openInFiles(file.path)">
               <FileCode aria-hidden="true" />
             </button>
@@ -452,10 +650,10 @@ function putIntoComposer(): void {
           <div v-if="!folded[file.path]" class="changes-file-body">
             <template v-for="(edit, index) in file.edits" :key="edit.key">
               <hr v-if="index > 0" class="changes-separator">
-              <DiffLines :lines="edit.lines" numbered pickable jumpable view-switch :marked="marked(edit)" @pick="pickEdit(file.path, edit, $event)" @jump="openInFiles(file.path, undefined, $event)">
+              <DiffLines :lines="edit.lines" :lang="fileLanguage(file.path)" numbered pickable jumpable view-switch :marked="marked(edit)" @pick="pickEdit(file.path, edit, $event)" @jump="openInFiles(file.path, undefined, $event)">
                 <template #after="{ index: line }">
                   <form v-if="drafting?.key === noteKey(edit, line)" class="review-draft" @submit.prevent="saveNote">
-                    <textarea ref="draftField" v-model="draftText" class="ui-field" rows="2" :placeholder="t('review.placeholder')" :aria-label="t('review.placeholder')" @keydown.enter.exact="onNoteKeydown" @keydown.esc.stop.prevent="drafting = undefined" />
+                    <textarea ref="draftField" v-model="draftText" class="ui-field" rows="2" :placeholder="t('review.placeholder')" :aria-label="t('review.placeholder')" @keydown.enter.exact="onNoteKeydown" @keydown="onNoteEscape" />
                     <div class="review-draft-actions">
                       <button type="button" class="ui-button" data-variant="ghost" data-size="sm" @click="drafting = undefined">{{ t("common.cancel") }}</button>
                       <button type="submit" class="ui-button" data-variant="secondary" data-size="sm">{{ t("review.save") }}</button>
@@ -499,6 +697,13 @@ function putIntoComposer(): void {
                   </template>
                 </button>
                 <div class="changes-tree-actions">
+                  <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-label="t('sessionChanges.copyDiff')" v-tooltip="t('sessionChanges.copyDiff')" @click="copyTreeDiff(row, group.staged)">
+                    <Copy aria-hidden="true" />
+                  </button>
+                  <label class="ui-choice changes-reviewed">
+                    <input class="ui-check" type="checkbox" :checked="isTreeReviewed(row.key)" :aria-label="t('sessionChanges.reviewed')" @change="toggleTreeReviewed(row, ($event.target as HTMLInputElement).checked)">
+                    <span>{{ t("sessionChanges.reviewed") }}</span>
+                  </label>
                   <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-label="t('sessionChanges.openInFiles')" v-tooltip="t('sessionChanges.openInFiles')" @click="openInFiles(row.file.path, tree?.root)">
                     <FileCode aria-hidden="true" />
                   </button>
@@ -519,6 +724,7 @@ function putIntoComposer(): void {
                     <DiffLines
                       v-if="(row.diff?.lines?.length ?? 0) > 0"
                       :lines="row.diff?.lines ?? []"
+                      :lang="fileLanguage(row.file.path)"
                       numbered
                       pickable
                       jumpable
@@ -529,7 +735,7 @@ function putIntoComposer(): void {
                     >
                       <template #after="{ index: line }">
                         <form v-if="drafting?.key === treeNoteKey(row.key, line)" class="review-draft" @submit.prevent="saveNote">
-                          <textarea ref="draftField" v-model="draftText" class="ui-field" rows="2" :placeholder="t('review.placeholder')" :aria-label="t('review.placeholder')" @keydown.enter.exact="onNoteKeydown" @keydown.esc.stop.prevent="drafting = undefined" />
+                          <textarea ref="draftField" v-model="draftText" class="ui-field" rows="2" :placeholder="t('review.placeholder')" :aria-label="t('review.placeholder')" @keydown.enter.exact="onNoteKeydown" @keydown="onNoteEscape" />
                           <div class="review-draft-actions">
                             <button type="button" class="ui-button" data-variant="ghost" data-size="sm" @click="drafting = undefined">{{ t("common.cancel") }}</button>
                             <button type="submit" class="ui-button" data-variant="secondary" data-size="sm">{{ t("review.save") }}</button>
@@ -563,13 +769,14 @@ function putIntoComposer(): void {
 </template>
 
 <style scoped>
-.changes-panel { display: flex; min-width: 0; min-height: 0; flex-direction: column; background: var(--background); }
+.changes-panel { display: flex; min-width: 0; min-height: 0; flex-direction: column; background: var(--background); container-type: inline-size; }
 .changes-header { display: flex; min-width: 0; min-height: 36px; flex: none; flex-wrap: wrap; align-items: center; gap: var(--space-1) var(--space-2); padding: var(--space-1) var(--space-3); border-bottom: 1px solid var(--border); font-size: var(--text-sm); }
 .changes-summary { display: flex; min-width: 0; flex: 1 1 auto; align-items: center; gap: var(--space-1); overflow: hidden; color: var(--muted-foreground); white-space: nowrap; }
 .changes-filter { display: flex; min-width: 0; max-width: 220px; flex: 1 1 140px; align-items: center; gap: 2px; }
 .changes-filter .ui-field-wrap { min-width: 0; flex: 1; }
 .changes-filter-input { height: var(--control-xs); font-size: var(--text-xs); }
 .changes-mode { margin-left: auto; }
+.changes-reviewed-progress { flex: none; }
 .changes-body { display: flex; min-height: 0; flex: 1; flex-direction: column; gap: var(--space-2); padding: var(--space-3); overflow-y: auto; }
 .changes-empty { margin: auto; color: var(--muted-foreground); font-size: var(--text-sm); }
 .changes-file { flex: none; overflow: hidden; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--card); }
@@ -579,6 +786,7 @@ function putIntoComposer(): void {
 .changes-file-toggle > svg { flex: none; color: var(--muted-foreground); transition: transform var(--duration-press) var(--ease-out); }
 .changes-file-toggle > svg.is-expanded { transform: rotate(90deg); }
 .changes-file-open { margin-right: var(--space-1); }
+.changes-reviewed { flex: none; gap: var(--space-1); padding: 0 var(--space-1); color: var(--muted-foreground); font-size: var(--text-xs); white-space: nowrap; }
 .changes-file-path { min-width: 0; flex: 1; overflow: hidden; font-family: var(--font-mono); font-size: var(--text-xs); text-overflow: ellipsis; white-space: nowrap; }
 .changes-stat { flex: none; font-family: var(--font-mono); font-size: var(--text-xs); font-variant-numeric: tabular-nums; }
 .changes-stat[data-tone="success"] { color: var(--success); }
@@ -605,6 +813,10 @@ function putIntoComposer(): void {
 .changes-tree-toggle > svg.is-expanded { transform: rotate(90deg); }
 .changes-status { min-width: 18px; padding: 0 4px; font-family: var(--font-mono); }
 .changes-tree-actions { display: flex; flex: none; align-items: center; gap: 1px; padding-right: var(--space-1); }
+.changes-tree-actions .changes-reviewed { margin-right: var(--space-1); }
 .changes-tree-diff { border-top: 1px solid var(--border); overflow-x: auto; }
 .changes-tree-note { margin: 0; padding: var(--space-2) var(--space-3); color: var(--muted-foreground); font-size: var(--text-xs); overflow-wrap: anywhere; }
+@container (max-width: 420px) {
+  .changes-filter { max-width: none; flex: 1 1 100%; }
+}
 </style>

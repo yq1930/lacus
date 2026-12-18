@@ -4,14 +4,22 @@ import { useI18n } from "vue-i18n"
 import { FileText, Folder, Search } from "lucide-vue-next"
 import type { TextMatch, TextSearch } from "../rpc/files"
 import type { FileCandidate } from "../rpc/protocol"
+import { useGitStore } from "../stores/git"
 
 /**
  * Finds a file of the workspace by name. With `grep`, a query that starts with
- * `?` searches the files' contents instead and offers the lines it finds.
+ * `?` searches the files' contents instead and offers the lines it finds. A
+ * trailing `:line` in the name query opens the chosen file there; Tab switches
+ * between names and contents, and ⌥Enter references the chosen file instead.
  */
-const props = defineProps<{ search: (query: string) => Promise<FileCandidate[]>; grep?: (query: string) => Promise<TextSearch>; title?: string }>()
-const emit = defineEmits<{ select: [file: FileCandidate]; match: [found: TextMatch] }>()
+const props = defineProps<{ search: (query: string) => Promise<FileCandidate[]>; grep?: (query: string) => Promise<TextSearch>; title?: string; root?: string }>()
+const emit = defineEmits<{
+  select: [file: FileCandidate, line?: number]
+  match: [found: TextMatch]
+  reference: [file: { relativePath: string; absolutePath?: string; line?: number }]
+}>()
 const { t } = useI18n()
+const git = useGitStore()
 const id = useId()
 const dialog = ref<HTMLDialogElement>()
 const field = ref<HTMLInputElement>()
@@ -30,6 +38,22 @@ let resetting = false
 const searchMode = computed<"name" | "content">(() => props.grep !== undefined && mode.value === "content" ? "content" : "name")
 /** The text to search the contents for, when the contents tab is active. */
 const contents = computed(() => searchMode.value === "content" ? query.value.trim() : undefined)
+/** A trailing `:line` in the name query, with the name query without it. */
+const lineQuery = computed(() => {
+  if (searchMode.value !== "name") return undefined
+  const match = /:([1-9]\d*)(?::\d+)?$/.exec(query.value)
+  if (match === null) return undefined
+  const line = Number(match[1])
+  if (!Number.isSafeInteger(line)) return undefined
+  return { line, query: query.value.slice(0, match.index) }
+})
+const lineNumber = computed(() => lineQuery.value?.line)
+const nameQuery = computed(() => lineQuery.value?.query ?? query.value)
+/** Git status cached for the workspace, by relative path; no request is made here. */
+const changes = computed(() => {
+  const root = props.root
+  return root === undefined || root === "" ? undefined : git.changesFor(root)
+})
 /** The content matches by file, in the order found, each line split around its match. */
 const groups = computed(() => {
   const byFile = new Map<string, Array<TextMatch & { parts: ReturnType<typeof parts>; index: number }>>()
@@ -66,7 +90,7 @@ async function load(): Promise<void> {
       const result = text === "" ? undefined : await props.grep!(text)
       if (request === sequence) found.value = result
     } else {
-      const result = await props.search(query.value)
+      const result = await props.search(nameQuery.value)
       if (request === sequence) candidates.value = result
     }
   } catch (cause) {
@@ -74,6 +98,23 @@ async function load(): Promise<void> {
   } finally {
     if (request === sequence) loading.value = false
   }
+}
+function changeMark(candidate: FileCandidate): string | undefined {
+  const status = changes.value?.[candidate.relativePath.replace(/^\.\//, "")]
+  if (status === undefined) return undefined
+  if (status === "?") return "U"
+  if (status === "A") return "A"
+  if (status === "M") return "M"
+  if (status === "D") return "D"
+  if (status === "R" || status === "C") return "R"
+  return status
+}
+function changeTone(candidate: FileCandidate): string {
+  const mark = changeMark(candidate)
+  if (mark === "A" || mark === "U") return "success"
+  if (mark === "M") return "warning"
+  if (mark === "D") return "danger"
+  return "primary"
 }
 function scrollActive(): void {
   void nextTick(() => {
@@ -84,6 +125,12 @@ function scrollActive(): void {
 function onKeydown(event: KeyboardEvent): void {
   if (event.isComposing || event.keyCode === 229) return
   const count = activeCount.value
+  if (event.key === "Tab" && !event.shiftKey && !event.altKey && !event.ctrlKey && !event.metaKey) {
+    if (props.grep === undefined) return
+    event.preventDefault()
+    setMode(searchMode.value === "name" ? "content" : "name")
+    return
+  }
   if (event.key === "ArrowDown" || event.key === "ArrowUp") {
     if (count === 0) return
     event.preventDefault()
@@ -91,14 +138,19 @@ function onKeydown(event: KeyboardEvent): void {
     scrollActive()
     return
   }
-  if (event.key === "Enter") {
+  if (event.key === "Enter" && event.altKey && !event.shiftKey && !event.ctrlKey && !event.metaKey) {
+    event.preventDefault()
+    referenceActive()
+    return
+  }
+  if (event.key === "Enter" && !event.altKey) {
     event.preventDefault()
     if (contents.value !== undefined) {
       const match = flatMatches.value[activeIndex.value]
       if (match !== undefined) choose(match)
     } else {
       const candidate = candidates.value[activeIndex.value]
-      if (candidate !== undefined) select(candidate)
+      if (candidate !== undefined) select(candidate, lineNumber.value)
     }
   }
 }
@@ -145,13 +197,30 @@ async function open(): Promise<void> {
   void load()
 }
 function close(): void { ++sequence; clearTimeout(timer); loading.value = false; dialog.value?.close() }
-function select(candidate: FileCandidate): void {
+function select(candidate: FileCandidate, line?: number): void {
   if (candidate.dir) { query.value = `${candidate.relativePath}/`; return }
-  emit("select", candidate)
+  emit("select", candidate, line)
   close()
 }
 function choose(match: TextMatch): void {
   emit("match", match)
+  close()
+}
+function referenceActive(): void {
+  if (contents.value !== undefined) {
+    const match = flatMatches.value[activeIndex.value]
+    if (match === undefined) return
+    emit("reference", { relativePath: match.path, line: match.line })
+    close()
+    return
+  }
+  const candidate = candidates.value[activeIndex.value]
+  if (candidate === undefined || candidate.dir) return
+  emit("reference", {
+    relativePath: candidate.relativePath,
+    absolutePath: candidate.absolutePath,
+    ...(lineNumber.value === undefined ? {} : { line: lineNumber.value }),
+  })
   close()
 }
 
@@ -194,10 +263,18 @@ defineExpose({ open, close })
       </template>
       <template v-else>
         <p v-if="!candidates.length" role="status">{{ t("composer.noFiles") }}</p>
-        <button v-for="(candidate, index) in candidates" :id="optionId(index)" :key="candidate.absolutePath" type="button" class="ui-menu-item" :aria-selected="index === activeIndex" :data-highlighted="index === activeIndex ? '' : undefined" @mouseenter="activeIndex = index" @click="select(candidate)"><Folder v-if="candidate.dir" aria-hidden="true" /><FileText v-else aria-hidden="true" /><span>{{ candidate.relativePath }}</span></button>
+        <button v-for="(candidate, index) in candidates" :id="optionId(index)" :key="candidate.absolutePath" type="button" class="ui-menu-item" :aria-selected="index === activeIndex" :data-highlighted="index === activeIndex ? '' : undefined" @mouseenter="activeIndex = index" @click="select(candidate, lineNumber)">
+          <Folder v-if="candidate.dir" aria-hidden="true" /><FileText v-else aria-hidden="true" />
+          <span class="file-candidate-name">{{ candidate.relativePath }}</span>
+          <span v-if="lineNumber !== undefined && !candidate.dir && index === activeIndex" class="ui-badge file-line-badge" data-size="sm" data-mono>:{{ lineNumber }}</span>
+          <span v-if="changeMark(candidate) !== undefined" class="ui-badge file-change-badge" data-size="sm" :data-tone="changeTone(candidate)" data-mono>{{ changeMark(candidate) }}</span>
+        </button>
       </template>
     </div>
-    <footer class="ui-dialog-footer"><button type="button" class="ui-button" data-variant="secondary" @click="close">{{ t("common.close") }}</button></footer>
+    <footer class="ui-dialog-footer file-dialog-footer">
+      <span class="file-dialog-hint">{{ t("files.reference") }} <kbd class="ui-kbd">⌥↵</kbd></span>
+      <button type="button" class="ui-button" data-variant="secondary" @click="close">{{ t("common.close") }}</button>
+    </footer>
   </dialog>
 </template>
 
@@ -208,6 +285,10 @@ defineExpose({ open, close })
 .file-results { min-height: 120px; max-height: 50dvh; overflow: auto; padding: 0 var(--space-4); }
 .file-results p { padding: var(--space-2); color: var(--muted-foreground); }
 .file-results .ui-menu-item span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--font-mono); }
+.file-results .ui-menu-item .file-candidate-name { min-width: 0; flex: 1; }
+.file-results .ui-menu-item .ui-badge { flex: none; min-width: 18px; padding: 0 5px; overflow: visible; }
+.file-dialog-footer { align-items: center; }
+.file-dialog-hint { display: inline-flex; align-items: center; gap: var(--space-1); margin-right: auto; color: var(--muted-foreground); font-size: var(--text-xs); }
 .match-group + .match-group { margin-top: var(--space-2); }
 .match-file { margin: 0; padding: var(--space-1) var(--space-2); overflow: hidden; color: var(--muted-foreground); font: var(--weight-medium) var(--text-xs)/1.5 var(--font-mono); text-overflow: ellipsis; white-space: nowrap; }
 .match-row { gap: var(--space-3); }

@@ -57,14 +57,24 @@ function openPanel(): void {
   panes.show(props.sessionId, "plan")
 }
 
+function outsideCard(target: EventTarget | null): boolean {
+  if (typeof Element === "undefined" || !(target instanceof Element)) return false
+  if (card.value?.contains(target) === true) return false
+  if (target.closest(".detail-panel, .app-sidebar, .composer-panel") !== null) return true
+  return target.closest("input, textarea, [contenteditable]") !== null
+}
+
 function onKeydown(event: KeyboardEvent): void {
+  if (event.defaultPrevented) return
+  if (panes?.focused) return
   if (event.isComposing || event.keyCode === 229) return
   if (typeof document !== "undefined" && document.querySelector("dialog[open]") !== null) return
+  if (outsideCard(event.target)) return
   const primary = mac ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey
   if (!primary || event.altKey || event.key !== "Enter") return
   if (busy.value || sent.value) return
   event.preventDefault()
-  if (event.shiftKey || feedback.value.trim() !== "" || event.target === feedbackField.value) {
+  if (event.shiftKey || feedback.value.trim() !== "") {
     void decide(false)
     return
   }

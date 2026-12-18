@@ -2,10 +2,11 @@
 import { computed, nextTick, ref, useId, watch, type Component } from "vue"
 import { useRoute, useRouter, type RouteLocationRaw } from "vue-router"
 import { useI18n } from "vue-i18n"
-import { CalendarClock, Check, CodeXml, CornerDownLeft, Folder, LoaderCircle, MessageSquare, MessageSquarePlus, X } from "lucide-vue-next"
+import { CalendarClock, Check, CodeXml, Columns2, CornerDownLeft, Folder, LoaderCircle, MessageSquare, MessageSquarePlus, X } from "lucide-vue-next"
 import { useSessionState, type SessionState } from "../features/sidebar/session-state"
 import { sessionName, useSessionsStore } from "../stores/sessions"
 import { useConnectionStore } from "../stores/connection"
+import { useGitStore } from "../stores/git"
 import { useToastStore } from "../stores/toast"
 import { useUiStore, type Pane } from "../stores/ui"
 import { canChooseWorkspace, openSessionWindow } from "../desktop"
@@ -14,6 +15,8 @@ import { readSessionSearch } from "../rpc/read"
 import { readScheduleJobs, type ScheduleJob } from "../rpc/schedule"
 import { usePaletteActions, type PaletteAction } from "./palette-actions"
 import type { ShortcutCommand } from "./shortcuts"
+import { useMinuteClock } from "../features/session/transcript/minute-clock"
+import { formatRelativeTimeShort } from "../features/session/transcript/timeline-time"
 
 /**
  * ⌘K: the switcher and command palette. It finds Sessions, message text, folders and schedules, and
@@ -27,7 +30,7 @@ const props = defineProps<{
   command: (command: ShortcutCommand, dry: boolean) => boolean
 }>()
 
-type Category = "all" | "sessions" | "messages" | "workspaces" | "schedules" | "actions"
+type Category = "all" | "attention" | "sessions" | "messages" | "workspaces" | "schedules" | "actions"
 /** A row opens a page (`to`) or runs an action (`run`). */
 type Row = {
   key: string
@@ -41,6 +44,8 @@ type Row = {
   state?: SessionState
   keys?: string
   meta?: string
+  branch?: string
+  time?: string
   current?: boolean
   keepsDrawer?: boolean
 }
@@ -54,10 +59,12 @@ const route = useRoute()
 const router = useRouter()
 const sessions = useSessionsStore()
 const connection = useConnectionStore()
+const git = useGitStore()
 const toast = useToastStore()
 const ui = useUiStore()
 const desktop = canChooseWorkspace
 const stateOf = useSessionState()
+const nowMs = useMinuteClock()
 const id = useId()
 const dialog = ref<HTMLDialogElement>()
 const field = ref<HTMLInputElement>()
@@ -80,21 +87,26 @@ const scope = computed<Category>(() => actionMode.value ? "actions" : category.v
 const queryText = computed(() => (actionMode.value ? query.value.trimStart().slice(1) : query.value).trim())
 const words = computed(() => queryText.value.toLocaleLowerCase().split(/\s+/).filter(Boolean))
 
-const categories = computed<{ value: Category; label: string }[]>(() => [
-  { value: "all", label: t("switcher.all") },
-  { value: "sessions", label: t("switcher.sessions") },
-  ...(bodySearch.value ? [{ value: "messages" as const, label: t("switcher.messages") }] : []),
-  { value: "workspaces", label: t("switcher.workspaces") },
-  ...(scheduleSearch.value ? [{ value: "schedules" as const, label: t("schedules.title") }] : []),
-  { value: "actions", label: t("switcher.actions") },
-])
 const searchesMessages = computed(() => bodySearch.value && (scope.value === "all" || scope.value === "messages"))
 const searchesSchedules = computed(() => scheduleSearch.value && (scope.value === "schedules" || scope.value === "all" && queryText.value !== ""))
 const current = computed(() => typeof route.params.sessionId === "string" ? route.params.sessionId : undefined)
 const sessionsByRecency = computed(() => sessions.workspaces
   .flatMap((workspace) => workspace.sessions.map((session) => ({ session, workspace: workspace.name })))
   .sort((left, right) => right.session.updatedAt - left.session.updatedAt))
+const attentionSessions = computed(() => sessionsByRecency.value.filter(({ session }) => {
+  const state = stateOf(session)
+  return state === "waiting" || state === "failed" || state === "unread"
+}))
 const sessionsById = computed(() => new Map(sessionsByRecency.value.map((item) => [item.session.sessionId, item])))
+const categories = computed<{ value: Category; label: string; count?: number }[]>(() => [
+  { value: "all", label: t("switcher.all") },
+  ...(attentionSessions.value.length > 0 ? [{ value: "attention" as const, label: t("switcher.attention"), count: attentionSessions.value.length }] : []),
+  { value: "sessions", label: t("switcher.sessions") },
+  ...(bodySearch.value ? [{ value: "messages" as const, label: t("switcher.messages") }] : []),
+  { value: "workspaces", label: t("switcher.workspaces") },
+  ...(scheduleSearch.value ? [{ value: "schedules" as const, label: t("schedules.title") }] : []),
+  { value: "actions", label: t("switcher.actions") },
+])
 
 function matched(...fields: (string | undefined)[]): boolean {
   const text = fields.join(" ").toLocaleLowerCase()
@@ -146,6 +158,7 @@ const newSessionRoute = computed<RouteLocationRaw>(() => {
 })
 
 function sessionRow({ session, workspace }: { session: SessionSummary; workspace: string }, hit?: SessionSearchHit): Row {
+  const branch = git.places[session.cwd]?.branch
   return {
     key: hit === undefined ? session.sessionId : `message:${session.sessionId}:${hit.sequence}`,
     icon: hit === undefined ? CodeXml : MessageSquare,
@@ -154,6 +167,8 @@ function sessionRow({ session, workspace }: { session: SessionSummary; workspace
     snippet: hit?.snippet,
     sessionId: session.sessionId,
     state: stateOf(session),
+    ...(branch === undefined ? {} : { branch }),
+    time: formatRelativeTimeShort(new Date(session.updatedAt), nowMs.value),
     to: { name: "chat-session", params: { sessionId: session.sessionId }, query: hit && { message: String(hit.sequence) } },
   }
 }
@@ -164,6 +179,12 @@ const groups = computed(() => {
     if (rows.length) result.push({ id, label, rows })
   }
   const all = scope.value === "all"
+  if (scope.value === "attention") {
+    add("attention", t("switcher.attention"), attentionSessions.value
+      .filter(({ session, workspace }) => matched(session.title, session.preview, workspace, session.cwd))
+      .slice(0, LIMIT)
+      .map((item) => sessionRow(item)))
+  }
   if (all || scope.value === "sessions") {
     const recent = all && queryText.value === ""
     add("sessions", t(recent ? "switcher.recent" : "switcher.sessions"), sessionsByRecency.value
@@ -242,6 +263,9 @@ const picked = computed(() => rows.value.find((row) => row.key === activeKey.val
   ?? rows.value[0])
 const rowId = (row: Row) => `${id}-${encodeURIComponent(row.key)}`
 watch(query, () => { activeKey.value = undefined })
+watch(() => attentionSessions.value.length, (count) => {
+  if (count === 0 && category.value === "attention") category.value = "all"
+})
 
 watch([queryText, () => ui.switcherOpen, searchesMessages, () => connection.phase], ([value, open, available, phase], _, onCleanup) => {
   matches.value = []
@@ -425,59 +449,82 @@ function onClick(event: MouseEvent): void {
       </div>
       <div class="switcher-categories" role="group" :aria-label="t('switcher.categories')">
         <button v-for="item in categories" :key="item.value" type="button" class="ui-button" data-variant="ghost" data-size="sm" :aria-pressed="scope === item.value" @click="selectCategory(item.value)">
-          {{ item.label }}
+          {{ item.label }}<span v-if="item.count !== undefined" class="ui-badge switcher-category-count" data-size="sm" :data-tone="scope === item.value ? 'primary' : undefined">{{ item.count }}</span>
         </button>
       </div>
     </header>
     <div :id="id" class="switcher-list" role="listbox" :aria-label="t('switcher.title')">
       <div v-for="group in groups" :key="group.id" class="switcher-group" role="group" :aria-label="group.label">
         <p class="ui-menu-label" aria-hidden="true">{{ group.label }}</p>
-        <button
+        <div
           v-for="row in group.rows"
-          :id="rowId(row)"
           :key="row.key"
-          type="button"
-          role="option"
-          class="ui-menu-item"
-          :class="{ 'message-match': row.snippet !== undefined }"
-          tabindex="-1"
-          :aria-selected="row === picked"
+          class="switcher-row"
+          role="presentation"
           :data-highlighted="row === picked ? '' : undefined"
           @pointermove="activeKey = row.key"
-          @click="go(row)"
         >
-          <span class="switcher-icon">
-            <LoaderCircle v-if="row.state === 'running'" class="is-spinning" aria-hidden="true" />
-            <component :is="row.icon" v-else aria-hidden="true" />
-            <span v-if="row.state === 'waiting' || row.state === 'unread' || row.state === 'failed'" class="status-dot" :data-state="row.state" :title="t(`sidebar.state.${row.state}`)" />
-          </span>
-          <span class="switcher-label">
-            <span class="switcher-title">{{ row.label }}<small v-if="row.secondary" class="switcher-secondary"> · {{ row.secondary }}</small></span>
-            <small v-if="row.snippet !== undefined" class="switcher-snippet">
-              <template v-for="(part, index) in snippetSegments(row.snippet, words)" :key="index">
-                <mark v-if="part.hit" class="switcher-hit">{{ part.text }}</mark>
-                <template v-else>{{ part.text }}</template>
-              </template>
-            </small>
-          </span>
-          <span v-if="row.meta !== undefined" :class="row.meta.startsWith('/') ? 'ui-menu-meta' : 'switcher-state'">{{ row.meta }}</span>
-          <kbd v-if="row.keys !== undefined" class="ui-menu-meta switcher-keycap">{{ row.keys }}</kbd>
-          <span v-if="row.current" class="switcher-current"><Check aria-hidden="true" /><span class="sr-only">{{ t("switcher.current") }}</span></span>
-          <CornerDownLeft v-if="row === picked" class="switcher-enter" aria-hidden="true" />
-        </button>
+          <button
+            :id="rowId(row)"
+            type="button"
+            role="option"
+            class="ui-menu-item switcher-row-main"
+            :class="{ 'message-match': row.snippet !== undefined }"
+            tabindex="-1"
+            :aria-selected="row === picked"
+            :data-highlighted="row === picked ? '' : undefined"
+            @click="go(row)"
+          >
+            <span class="switcher-icon">
+              <LoaderCircle v-if="row.state === 'running'" class="is-spinning" aria-hidden="true" />
+              <component :is="row.icon" v-else aria-hidden="true" />
+              <span v-if="row.state === 'waiting' || row.state === 'unread' || row.state === 'failed'" class="status-dot" :data-state="row.state" :title="t(`sidebar.state.${row.state}`)" />
+            </span>
+            <span class="switcher-label">
+              <span class="switcher-title">{{ row.label }}<small v-if="row.secondary" class="switcher-secondary"> · {{ row.secondary }}</small></span>
+              <small v-if="row.snippet !== undefined" class="switcher-snippet">
+                <template v-for="(part, index) in snippetSegments(row.snippet, words)" :key="index">
+                  <mark v-if="part.hit" class="switcher-hit">{{ part.text }}</mark>
+                  <template v-else>{{ part.text }}</template>
+                </template>
+              </small>
+            </span>
+            <span v-if="row.branch !== undefined || row.time !== undefined" class="switcher-session-meta">
+              <span v-if="row.branch !== undefined" class="switcher-branch" :title="row.branch">{{ row.branch }}</span>
+              <span v-if="row.time !== undefined" class="switcher-time">{{ row.time }}</span>
+            </span>
+            <span v-if="row.meta !== undefined" :class="row.meta.startsWith('/') ? 'ui-menu-meta' : 'switcher-state'">{{ row.meta }}</span>
+            <kbd v-if="row.keys !== undefined" class="ui-menu-meta switcher-keycap">{{ row.keys }}</kbd>
+            <span v-if="row.current" class="switcher-current"><Check aria-hidden="true" /><span class="sr-only">{{ t("switcher.current") }}</span></span>
+            <CornerDownLeft v-if="row === picked" class="switcher-enter" aria-hidden="true" />
+          </button>
+          <button
+            v-if="row.sessionId !== undefined && ui.splitAvailable"
+            type="button"
+            class="ui-icon-button switcher-split"
+            data-variant="ghost"
+            data-size="xs"
+            tabindex="-1"
+            :aria-label="t('switcher.openInSplit')"
+            v-tooltip="{ text: t('switcher.openInSplit'), keys: '⌥↵' }"
+            @click.stop="openSplit(row)"
+          >
+            <Columns2 aria-hidden="true" />
+          </button>
+        </div>
       </div>
       <p v-if="searching || loadingJobs" class="menu-empty" role="status">{{ t("switcher.searching") }}</p>
       <p v-else-if="searchError || jobsError" class="menu-empty" role="status">{{ t("switcher.searchFailed") }}</p>
       <p v-else-if="rows.length === 0" class="menu-empty" role="status">{{ t(scope === "messages" && queryText === "" ? "switcher.messagePrompt" : "switcher.none") }}</p>
     </div>
     <footer class="switcher-keys" aria-hidden="true">
-      <span>{{ t("common.close") }} <kbd>Esc</kbd></span>
-      <span>{{ t("switcher.switchCategory") }} <kbd>Tab</kbd><kbd>⇧Tab</kbd><template v-if="query === ''"><kbd>←</kbd><kbd>→</kbd></template></span>
-      <span v-if="query === ''">{{ t("switcher.actionsOnly") }} <kbd>&gt;</kbd></span>
-      <span>{{ t("switcher.move") }} <kbd>↑</kbd><kbd>↓</kbd></span>
-      <span>{{ t(picked?.run !== undefined ? "switcher.run" : "switcher.open") }} <kbd>↵</kbd></span>
-      <span v-if="ui.splitAvailable && picked?.sessionId !== undefined">{{ t("switcher.split") }} <kbd>⌥</kbd><kbd>↵</kbd></span>
-      <span v-if="desktop && picked?.sessionId !== undefined">{{ t("switcher.window") }} <kbd>⇧</kbd><kbd>↵</kbd></span>
+      <span>{{ t("common.close") }} <kbd class="ui-kbd">Esc</kbd></span>
+      <span>{{ t("switcher.switchCategory") }} <kbd class="ui-kbd">Tab</kbd><kbd class="ui-kbd">⇧Tab</kbd><template v-if="query === ''"><kbd class="ui-kbd">←</kbd><kbd class="ui-kbd">→</kbd></template></span>
+      <span v-if="query === ''">{{ t("switcher.actionsOnly") }} <kbd class="ui-kbd">&gt;</kbd></span>
+      <span>{{ t("switcher.move") }} <kbd class="ui-kbd">↑</kbd><kbd class="ui-kbd">↓</kbd></span>
+      <span>{{ t(picked?.run !== undefined ? "switcher.run" : "switcher.open") }} <kbd class="ui-kbd">↵</kbd></span>
+      <span v-if="ui.splitAvailable && picked?.sessionId !== undefined">{{ t("switcher.split") }} <kbd class="ui-kbd">⌥</kbd><kbd class="ui-kbd">↵</kbd></span>
+      <span v-if="desktop && picked?.sessionId !== undefined">{{ t("switcher.window") }} <kbd class="ui-kbd">⇧</kbd><kbd class="ui-kbd">↵</kbd></span>
     </footer>
   </dialog>
 </template>
@@ -498,6 +545,8 @@ function onClick(event: MouseEvent): void {
 .switcher-list { min-height: 0; flex: 1; overflow-y: auto; padding: var(--space-3) var(--space-2); }
 .switcher-group + .switcher-group { margin-top: var(--space-2); }
 .switcher-group .ui-menu-label { padding-inline: var(--space-3); }
+.switcher-row { display: flex; min-width: 0; align-items: center; }
+.switcher-row > .ui-menu-item { min-width: 0; flex: 1; }
 .switcher-list .ui-menu-item { min-height: 36px; padding-inline: var(--space-3); color: var(--muted-foreground); font-size: var(--text-base); font-weight: var(--weight-ui); }
 .switcher-list .ui-menu-item[data-highlighted] { background: var(--press); color: var(--foreground); }
 .switcher-icon { position: relative; display: grid; width: 18px; height: 18px; flex: none; place-items: center; }
@@ -509,15 +558,24 @@ function onClick(event: MouseEvent): void {
 .switcher-hit { padding: 0; border-radius: 2px; background: color-mix(in oklab, var(--primary) 24%, transparent); color: var(--foreground); }
 .switcher-list .message-match { height: auto; min-height: var(--space-12); padding-block: var(--space-2); }
 .switcher-state { flex: none; color: var(--muted-foreground); font-size: var(--text-sm); }
+.switcher-session-meta { display: inline-flex; min-width: 0; flex: none; align-items: center; gap: var(--space-1); color: var(--muted-foreground); font-size: var(--text-xs); }
+.switcher-branch { max-width: 120px; overflow: hidden; font-family: var(--font-mono); text-overflow: ellipsis; white-space: nowrap; }
+.switcher-time { flex: none; font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+.switcher-split { flex: none; margin-right: 2px; opacity: 0; pointer-events: none; transition: opacity var(--duration-hover) ease; }
+.switcher-row:is(:hover, [data-highlighted]) .switcher-split { opacity: 1; pointer-events: auto; }
 .switcher-keycap { padding: 1px 5px; border: 1px solid var(--border); border-radius: var(--control-xs-radius); }
 /* relative: its hidden label would otherwise sit far down the list and make the dialog itself scroll. */
 .switcher-current { position: relative; display: grid; flex: none; place-items: center; color: var(--foreground); }
 .switcher-current svg { width: 16px; height: 16px; }
 .switcher-list .ui-menu-item .switcher-enter { flex: none; }
 .switcher-keys { display: flex; flex-wrap: wrap; gap: var(--space-2) var(--space-4); padding: var(--space-3) var(--space-5); border-top: 1px solid var(--border); color: var(--muted-foreground); font-size: var(--text-xs); }
-.switcher-keys kbd { margin-left: var(--space-1); padding: 1px 4px; border: 1px solid var(--border); border-radius: var(--control-xs-radius); font: inherit; }
+.switcher-keys .ui-kbd { margin-left: var(--space-1); }
+.switcher-category-count { margin-left: var(--space-1); }
 
 @media (max-width: 520px) {
   .switcher-header, .switcher-keys { padding-inline: var(--space-3); }
+}
+@media (hover: none) {
+  .switcher-split { opacity: 1; pointer-events: auto; }
 }
 </style>

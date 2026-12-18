@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from "vue"
+import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from "vue"
 import { useI18n } from "vue-i18n"
 import { Ban, CircleCheck, CircleX, GitBranch, LoaderCircle, Square } from "lucide-vue-next"
 import { useChatStore, type SessionMember } from "../../../stores/chat"
@@ -58,12 +58,25 @@ watch(() => props.sessionId, () => {
 const selected = computed(() => members.value.find((member) => member.requestId === panes.activeMember[props.sessionId]))
 const now = ref(Date.now())
 let ticker: ReturnType<typeof setInterval> | undefined
-watch(() => members.value.some((member) => member.finish === undefined), (running) => {
+let active = true
+function startTicker(): void {
+  if (!active || ticker !== undefined || !members.value.some((member) => member.finish === undefined)) return
+  ticker = setInterval(() => { now.value = Date.now() }, 1000)
+}
+function stopTicker(): void {
+  if (ticker === undefined) return
   clearInterval(ticker)
+  ticker = undefined
+}
+watch(() => members.value.some((member) => member.finish === undefined), (running) => {
+  stopTicker()
   now.value = Date.now()
-  if (running) ticker = setInterval(() => { now.value = Date.now() }, 1000)
+  if (running) startTicker()
 }, { immediate: true })
-onBeforeUnmount(() => clearInterval(ticker))
+onMounted(() => { active = true; startTicker() })
+onActivated(() => { active = true; startTicker() })
+onDeactivated(() => { active = false; stopTicker() })
+onBeforeUnmount(() => { active = false; stopTicker() })
 
 function elapsed(member: SessionMember): string {
   return formatElapsedSeconds((member.finish?.at ?? now.value) - member.startedAt, locale.value)

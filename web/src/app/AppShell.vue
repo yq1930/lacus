@@ -209,6 +209,15 @@ function nextAttentionSession(dry = false): boolean {
   return true
 }
 
+/** Jumps the routed pane's transcript to the previous or next turn. */
+function jumpTurn(direction: -1 | 1, dry = false): boolean {
+  if (route.name !== "chat-session") return false
+  if (dry) return true
+  if (document.querySelector("dialog[open]") !== null) return false
+  ui.requestTurnNav(activePane.value, direction)
+  return true
+}
+
 /**
  * What each command of the shortcut table does here; false when it does nothing on this page. With
  * `dry` it only says so, for the command palette, which lists the ones that would do something.
@@ -239,6 +248,8 @@ const commands: Record<ShortcutCommand, (dry?: boolean) => boolean> = {
     return true
   },
   nextAttentionSession,
+  prevTurn: (dry) => jumpTurn(-1, dry),
+  nextTurn: (dry) => jumpTurn(1, dry),
   openSettings: (dry) => {
     if (soloWindow) return false
     if (!dry && !settingsRoute.value) void router.push("/settings")
@@ -546,10 +557,14 @@ function pressMain(event: PointerEvent): void {
       <button autofocus class="ui-icon-button drawer-close" data-variant="ghost" data-size="md" type="button" :aria-label="t('sidebar.closeMenu')" @click="ui.drawerOpen = false">
         <X aria-hidden="true" />
       </button>
-      <AppSidebar @navigate="ui.drawerOpen = false" />
+      <div class="sidebar-host" @pointerdown="panes.focused = false" @focusin="panes.focused = false">
+        <AppSidebar @navigate="ui.drawerOpen = false" />
+      </div>
     </dialog>
 
-    <AppSidebar v-if="ui.shellMode !== 'compact' && sidebarShown && !settingsRoute" />
+    <div v-if="ui.shellMode !== 'compact' && sidebarShown && !settingsRoute" class="sidebar-host" @pointerdown="panes.focused = false" @focusin="panes.focused = false">
+      <AppSidebar />
+    </div>
 
     <div
       class="content-region"
@@ -619,3 +634,9 @@ function pressMain(event: PointerEvent): void {
     <SessionSwitcher :pane="activePane" :command="paletteCommand" />
   </div>
 </template>
+
+<style scoped>
+.sidebar-host { display: flex; grid-column: 1; min-width: 0; min-height: 0; }
+.sidebar-host > :deep(.app-sidebar) { width: 100%; min-width: 0; flex: 1; }
+.drawer-content > .sidebar-host { height: 100%; }
+</style>

@@ -22,6 +22,7 @@ import { useToastStore } from "../../../stores/toast"
 import { sendCommandToTerminal } from "../../../components/markdown-code"
 import TimelineThinkingCard from "./TimelineThinkingCard.vue"
 import { parseAnsi, type AnsiSpan } from "./ansi"
+import { fileLanguage } from "../../panes/files/file-language"
 
 /**
  * One step of a turn's work: an icon for its kind, then what it did. A tool call names
@@ -114,7 +115,7 @@ const rerunCommand = computed(() => {
   if (call?.name !== "exec" || call.status === "running" || props.live || sessionId === undefined || context === undefined || !terminals.available) return undefined
   const command = inputString("command")
   if (command === undefined || command.trim() === "") return undefined
-  return { sessionId, base: context.base, command }
+  return { sessionId, base: inputString("cwd") || context.base, command }
 })
 const sendingCommand = ref(false)
 async function sendToTerminal(): Promise<void> {
@@ -219,6 +220,10 @@ const shownDiff = computed<DiffLine[]>(() => {
   const diff = panel.value?.diff ?? []
   const texts = shown.value(diff.map((line) => line.text).join("\n")).split("\n")
   return diff.map((line, index) => ({ ...line, text: texts[index] ?? line.text }))
+})
+const diffLanguage = computed(() => {
+  const path = inputString("path") ?? fileTarget.value?.path
+  return path === undefined ? undefined : fileLanguage(path)
 })
 
 /** An edit's `+N −N` line counts; an edit that failed changed nothing. */
@@ -350,7 +355,7 @@ async function copy(section: PanelSection): Promise<void> {
               <div class="is-strong" data-find>{{ shown(displaySection(section)) }}</div>
               <div v-if="inputString('pattern') && inputString('path')" class="is-faint">  path: {{ inputString("path") }}</div>
             </div>
-            <DiffLines v-else-if="section.body === 'diff'" :lines="shownDiff" numbered data-find view-switch :jumpable="fileTarget !== undefined" @jump="jumpToFileLine" />
+            <DiffLines v-else-if="section.body === 'diff'" :lines="shownDiff" :lang="diffLanguage" numbered data-find view-switch :jumpable="fileTarget !== undefined" @jump="jumpToFileLine" />
             <div v-else-if="section.body === 'lines'" class="tool-panel-lines" data-find>
               <template v-if="sectionExpanded(section) && section.rawCopy !== undefined">
                 <template v-for="(line, index) in shown(section.rawCopy).split('\n')" :key="index">
