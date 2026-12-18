@@ -322,8 +322,8 @@ function closeTabOrWindow(): void {
     if (terminals.active[id] !== undefined) panes.requestCommand(id, "terminal", "closeTerminal")
     return
   }
-  if (filesPaneFocused() && id !== undefined && files.active[id] !== undefined) {
-    panes.requestCommand(id, "files", "closeActiveTab")
+  if (filesPaneFocused() && id !== undefined) {
+    if (files.active[id] !== undefined) panes.requestCommand(id, "files", "closeActiveTab")
     return
   }
   void closeDesktopWindow().catch(() => undefined)
@@ -498,6 +498,11 @@ function focusMain(): void {
   ui.activePane = "main"
 }
 
+function focusSplit(): void {
+  panes.focused = false
+  ui.activePane = "split"
+}
+
 /** A key pressed in the panel lying over the transcript, or with nothing focused. */
 function drawerKey(target: EventTarget | null): boolean {
   if (!(target instanceof Element)) return false
@@ -583,7 +588,7 @@ function pressMain(event: PointerEvent): void {
         @keydown.right.prevent="resizeSplitBy(5)"
       />
 
-      <section v-if="splitId" class="split-region" :aria-label="t('split.region')" :data-active="ui.activePane === 'split'" @pointerdown="ui.activePane = 'split'" @focusin="ui.activePane = 'split'">
+      <section v-if="splitId" class="split-region" :aria-label="t('split.region')" :data-active="ui.activePane === 'split'" @pointerdown="focusSplit" @focusin="focusSplit">
         <ChatPage :key="splitId" :session-id="splitId" pane="split" />
       </section>
 

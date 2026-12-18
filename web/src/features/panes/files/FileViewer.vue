@@ -1,12 +1,12 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, provide, ref, shallowRef, watch } from "vue"
 import { useI18n } from "vue-i18n"
-import { AtSign, Check, ChevronDown, ChevronUp, Code, Copy, ExternalLink, Eye, FolderOpen, MessageSquarePlus, Pencil, RefreshCw, WrapText, X } from "lucide-vue-next"
+import { AtSign, CaseSensitive, Check, ChevronDown, ChevronUp, Code, Copy, ExternalLink, Eye, FolderOpen, MessageSquarePlus, Pencil, RefreshCw, Regex, Search, WrapText, X } from "lucide-vue-next"
 import { codeToTokens } from "../../../vendor/shiki-web"
 import { copyText } from "../../../clipboard"
 import ConfirmDialog from "../../../components/ConfirmDialog.vue"
 import { canChooseWorkspace, openWorkspacePath } from "../../../desktop"
-import { keyText, shortcutContext } from "../../../app/shortcuts"
+import { keyText, shortcutContext, withKeys } from "../../../app/shortcuts"
 import { normalize, useFilesStore, type OpenFile } from "../../../stores/files"
 import { useToastStore } from "../../../stores/toast"
 import { useUiStore } from "../../../stores/ui"
@@ -30,6 +30,7 @@ const toast = useToastStore()
 const ui = useUiStore()
 const code = ref<HTMLElement>()
 const scroller = ref<HTMLElement>()
+const root = ref<HTMLElement>()
 const editor = ref<InstanceType<typeof FileEditor>>()
 const confirm = ref<InstanceType<typeof ConfirmDialog>>()
 const view = computed(() => props.file.view)
@@ -48,7 +49,8 @@ const editable = computed(() => view.value?.kind === "text" && view.value.editab
 const editing = computed(() => props.file.editing === true && editable.value)
 const editorText = computed(() => props.file.draft ?? normalize(text.value ?? ""))
 const dirty = computed(() => props.file.draft !== undefined)
-const saveKey = keyText("cmd+s", shortcutContext().mac)
+const mac = shortcutContext().mac
+const saveKey = keyText("cmd+s", mac)
 const highlighted = shallowRef<string[]>()
 const HIGHLIGHT_MAX_CHARS = 256 * 1024
 let job = 0
@@ -66,24 +68,53 @@ const lines = computed(() => {
 
 const findOpen = ref(false)
 const findQuery = ref("")
+const findMatchCase = ref(false)
+const findRegex = ref(false)
 const findIndex = ref(0)
 const findInput = ref<HTMLInputElement>()
+const jumpLine = ref<number>()
+const jumpSeq = ref(0)
 const canFind = computed(() => text.value !== undefined && mode.value === "source" && !editing.value)
-const findMatches = computed<number[]>(() => {
+function lineJumpNumber(query: string): number | undefined {
+  const match = /^:([1-9]\d*)$/.exec(query.trim())
+  if (match === null) return undefined
+  const line = Number(match[1])
+  return Number.isSafeInteger(line) ? line : undefined
+}
+const lineJumpTarget = computed(() => lineJumpNumber(findQuery.value))
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+}
+const findResult = computed<{ matches: number[]; invalid: boolean }>(() => {
   const query = findQuery.value
-  if (query === "") return []
-  const caseless = query === query.toLowerCase()
-  const needle = caseless ? query.toLowerCase() : query
-  return lines.value.flatMap((line, index) => {
-    const haystack = caseless ? line.toLowerCase() : line
-    return haystack.includes(needle) ? [index + 1] : []
-  })
+  if (query === "" || lineJumpNumber(query) !== undefined) return { matches: [], invalid: false }
+  let pattern: RegExp
+  try {
+    pattern = new RegExp(findRegex.value ? query : escapeRegExp(query), findMatchCase.value ? "" : "i")
+  } catch {
+    return { matches: [], invalid: true }
+  }
+  return {
+    matches: lines.value.flatMap((line, index) => pattern.test(line) ? [index + 1] : []),
+    invalid: false,
+  }
 })
+const findMatches = computed(() => findResult.value.matches)
+const findInvalid = computed(() => findResult.value.invalid)
+const findError = computed(() => findInvalid.value ? t("files.findInvalidRegex") : "")
 const findMatchPosition = computed(() => ({
   current: findMatches.value.length === 0 ? 0 : Math.min(findIndex.value + 1, findMatches.value.length),
   total: findMatches.value.length,
 }))
-watch(findQuery, () => { findIndex.value = 0 })
+const findCount = computed(() => {
+  if (lineJumpTarget.value !== undefined) return lines.value.length === 0 ? "" : `:${lineJumpTarget.value} / ${lines.value.length}`
+  if (findQuery.value === "" || findInvalid.value) return ""
+  return t("files.findCount", findMatchPosition.value)
+})
+watch(findQuery, () => {
+  findIndex.value = 0
+  jumpLine.value = undefined
+})
 watch(findMatches, (matches) => {
   if (matches.length === 0) findIndex.value = 0
   else if (findIndex.value >= matches.length) findIndex.value = 0
@@ -140,18 +171,18 @@ watch([html, () => props.file.target?.seq, mode], async () => {
   scroller.value.scrollTop = Math.max(0, row.offsetTop - (scroller.value.clientHeight - row.offsetHeight) / 2)
 }, { immediate: true, flush: "post" })
 
-watch([html, findOpen, findMatches, findIndex], (now, before) => {
+watch([html, findOpen, findMatches, findIndex, jumpLine, jumpSeq], (now, before) => {
   const container = code.value
   if (container === undefined) return
   for (const row of container.querySelectorAll(".is-find-match, .is-find-current")) row.classList.remove("is-find-match", "is-find-current")
   if (!findOpen.value) return
   const rows = container.children
   for (const line of findMatches.value) rows[line - 1]?.classList.add("is-find-match")
-  const currentLine = findMatches.value[findIndex.value]
+  const currentLine = jumpLine.value ?? findMatches.value[findIndex.value]
   const row = currentLine === undefined ? undefined : rows[currentLine - 1]
   if (row === undefined) return
   row.classList.add("is-find-current")
-  const moved = now[1] !== before[1] || now[2] !== before[2] || now[3] !== before[3]
+  const moved = now[1] !== before[1] || now[2] !== before[2] || now[3] !== before[3] || now[4] !== before[4] || now[5] !== before[5]
   if (!moved || !(row instanceof HTMLElement) || scroller.value === undefined) return
   scroller.value.scrollTop = Math.max(0, row.offsetTop - (scroller.value.clientHeight - row.offsetHeight) / 2)
 }, { flush: "post" })
@@ -184,7 +215,8 @@ function mentionFile(): void {
 }
 
 async function openFind(): Promise<void> {
-  if (!canFind.value) return
+  if (text.value === undefined || editing.value) return
+  if (mode.value !== "source") mode.value = "source"
   findOpen.value = true
   await nextTick()
   findInput.value?.focus()
@@ -195,6 +227,7 @@ function closeFind(): void {
   findOpen.value = false
   findQuery.value = ""
   findIndex.value = 0
+  jumpLine.value = undefined
 }
 
 function stepFind(step: 1 | -1): void {
@@ -203,9 +236,34 @@ function stepFind(step: 1 | -1): void {
   findIndex.value = (findIndex.value + step + total) % total
 }
 
+function toggleMatchCase(): void {
+  findMatchCase.value = !findMatchCase.value
+  findInput.value?.focus()
+}
+
+function toggleFindRegex(): void {
+  findRegex.value = !findRegex.value
+  findInput.value?.focus()
+}
+
+function isFindStep(event: KeyboardEvent): boolean {
+  return (mac ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey) && !event.altKey && event.key.toLowerCase() === "g"
+}
+
 function onFindKeydown(event: KeyboardEvent): void {
   if (event.isComposing || event.keyCode === 229) return
   if (event.key === "Enter") {
+    event.preventDefault()
+    const requested = lineJumpNumber(findQuery.value)
+    if (requested !== undefined) {
+      if (requested >= 1 && requested <= lines.value.length) {
+        jumpLine.value = requested
+        jumpSeq.value++
+      }
+      return
+    }
+    stepFind(event.shiftKey ? -1 : 1)
+  } else if (isFindStep(event)) {
     event.preventDefault()
     stepFind(event.shiftKey ? -1 : 1)
   } else if (event.key === "Escape") {
@@ -213,6 +271,16 @@ function onFindKeydown(event: KeyboardEvent): void {
     event.stopPropagation()
     closeFind()
   }
+}
+
+/** ⌘G and ⇧⌘G while the file or its find bar holds the keyboard. */
+function onWindowKey(event: KeyboardEvent): void {
+  if (!findOpen.value || event.defaultPrevented || event.isComposing || event.keyCode === 229 || !isFindStep(event)) return
+  if (typeof document !== "undefined" && document.querySelector("dialog[open]") !== null) return
+  const active = document.activeElement
+  if (active !== null && active !== undefined && active !== document.body && root.value?.contains(active) !== true) return
+  event.preventDefault()
+  stepFind(event.shiftKey ? -1 : 1)
 }
 
 /** Edits the file where it is shown: the same scroll, the caret on the first line in view. */
@@ -447,6 +515,7 @@ onMounted(() => {
   document.addEventListener("selectionchange", onSelectionChange)
   document.addEventListener("pointerdown", onDocumentPointerDown, true)
   window.addEventListener?.("resize", updateSelectionViewport)
+  window.addEventListener?.("keydown", onWindowKey)
   if (typeof ResizeObserver === "function" && scroller.value !== undefined) {
     viewportObserver = new ResizeObserver(() => updateSelectionViewport())
     viewportObserver.observe(scroller.value)
@@ -457,13 +526,14 @@ onBeforeUnmount(() => {
   document.removeEventListener("selectionchange", onSelectionChange)
   document.removeEventListener("pointerdown", onDocumentPointerDown, true)
   window.removeEventListener?.("resize", updateSelectionViewport)
+  window.removeEventListener?.("keydown", onWindowKey)
   viewportObserver?.disconnect()
 })
 defineExpose({ openFind })
 </script>
 
 <template>
-  <div class="file-viewer">
+  <div ref="root" class="file-viewer">
     <ConfirmDialog ref="confirm" />
     <ImageContextMenu ref="imageMenu" />
     <div class="file-toolbar">
@@ -488,6 +558,9 @@ defineExpose({ openFind })
           <button v-if="text !== undefined && mode === 'source'" type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :aria-label="t('files.wrap')" :aria-pressed="files.wrap" v-tooltip="t('files.wrap')" @click="files.wrap = !files.wrap">
             <WrapText aria-hidden="true" />
           </button>
+          <button v-if="text !== undefined && !editing" type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :aria-label="t('files.findInFile')" v-tooltip="withKeys(t('files.findInFile'), 'findInSession')" @click="openFind">
+            <Search aria-hidden="true" />
+          </button>
           <button v-if="editable" type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :aria-label="t('files.edit')" v-tooltip="t('files.edit')" @click="startEditing">
             <Pencil aria-hidden="true" />
           </button>
@@ -511,18 +584,28 @@ defineExpose({ openFind })
         </button>
       </div>
     </div>
-    <div v-if="findOpen" class="file-find" role="search" :aria-label="t('files.findInFile')">
-      <input ref="findInput" v-model="findQuery" class="ui-field file-find-input" data-size="xs" type="text" :placeholder="t('files.findInFile')" :aria-label="t('files.findInFile')" autocomplete="off" autocapitalize="off" spellcheck="false" @keydown="onFindKeydown">
-      <span class="file-find-count" aria-live="polite">{{ t("files.findCount", findMatchPosition) }}</span>
-      <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :disabled="findMatches.length === 0" :aria-label="t('find.previous')" v-tooltip="t('find.previous')" @click="stepFind(-1)">
-        <ChevronUp aria-hidden="true" />
-      </button>
-      <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :disabled="findMatches.length === 0" :aria-label="t('find.next')" v-tooltip="t('find.next')" @click="stepFind(1)">
-        <ChevronDown aria-hidden="true" />
-      </button>
-      <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-label="t('find.close')" v-tooltip="t('find.close')" @click="closeFind">
-        <X aria-hidden="true" />
-      </button>
+    <div v-if="findOpen" class="file-find" role="search" :aria-label="t('files.findInFile')" :data-empty="(lineJumpTarget !== undefined ? lineJumpTarget > lines.length : findQuery !== '' && findMatches.length === 0 && !findInvalid) ? '' : undefined">
+      <div class="file-find-row">
+        <Search :size="14" class="file-find-icon" aria-hidden="true" />
+        <input ref="findInput" v-model="findQuery" class="file-find-input" type="text" :placeholder="t('files.findInFile')" :aria-label="t('files.findInFile')" :aria-invalid="findInvalid ? 'true' : undefined" autocomplete="off" autocapitalize="off" spellcheck="false" @keydown="onFindKeydown">
+        <span class="file-find-count" aria-live="polite">{{ findCount }}</span>
+        <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-pressed="findMatchCase" :aria-label="t('find.matchCase')" v-tooltip="t('find.matchCase')" @mousedown.prevent @click="toggleMatchCase">
+          <CaseSensitive aria-hidden="true" />
+        </button>
+        <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-pressed="findRegex" :aria-label="t('files.findRegex')" v-tooltip="t('files.findRegex')" @mousedown.prevent @click="toggleFindRegex">
+          <Regex aria-hidden="true" />
+        </button>
+        <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :disabled="findMatches.length === 0" :aria-label="t('find.previous')" v-tooltip="t('find.previous')" @mousedown.prevent @click="stepFind(-1)">
+          <ChevronUp aria-hidden="true" />
+        </button>
+        <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :disabled="findMatches.length === 0" :aria-label="t('find.next')" v-tooltip="t('find.next')" @mousedown.prevent @click="stepFind(1)">
+          <ChevronDown aria-hidden="true" />
+        </button>
+        <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-label="t('find.close')" v-tooltip="{ text: t('find.close'), keys: 'Esc' }" @mousedown.prevent @click="closeFind">
+          <X aria-hidden="true" />
+        </button>
+      </div>
+      <p v-if="findError" class="file-find-error" role="alert">{{ findError }}</p>
     </div>
     <p v-if="file.error" class="ui-banner file-banner" data-tone="danger" role="alert">{{ file.error }}</p>
     <div v-if="file.stale && dirty" class="ui-banner file-banner file-conflict" data-tone="warning" role="alert">
@@ -568,9 +651,19 @@ defineExpose({ openFind })
 .file-empty { display: grid; min-height: 100%; place-items: center; margin: 0; color: var(--muted-foreground); font-size: var(--text-sm); }
 .file-preview { padding: var(--space-3) var(--space-4); }
 .file-add-selection { position: absolute; z-index: 2; display: inline-flex; align-items: center; gap: var(--space-1); padding: var(--space-1); border: 1px solid var(--border); border-radius: var(--control-md-radius); background: var(--card); box-shadow: var(--shadow-sm); }
-.file-find { display: flex; min-width: 0; height: 34px; flex: none; align-items: center; gap: var(--space-1); padding: 0 var(--space-2); border-bottom: 1px solid var(--border); }
-.file-find-input { min-width: 0; flex: 1; }
-.file-find-count { flex: none; color: var(--muted-foreground); font-size: var(--text-xs); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.file-find { flex: none; border-bottom: 1px solid var(--border); font-size: var(--text-sm); }
+.file-find:focus-within { border-color: color-mix(in oklab, var(--ring) 60%, var(--border)); }
+.file-find-row { display: flex; min-width: 0; align-items: center; gap: 2px; padding: 3px var(--space-2) 3px var(--space-3); }
+.file-find-icon { flex: none; margin-right: var(--space-1); color: var(--muted-foreground); }
+.file-find-input { min-width: 0; flex: 1; height: var(--control-sm); padding: 0; border: 0; background: transparent; color: var(--foreground); font: inherit; outline: none; }
+.file-find-input::placeholder { color: var(--muted-foreground); }
+.file-find-count { flex: none; margin-inline: var(--space-1); color: var(--muted-foreground); font-size: var(--text-xs); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.file-find[data-empty] .file-find-count { color: var(--danger); }
+.file-find .ui-icon-button[aria-pressed="true"] { background: var(--primary-soft); color: var(--primary-ink); }
+.file-find-error { margin: 0; padding: var(--space-1) var(--space-3) var(--space-2); border-top: 1px solid var(--border); color: var(--danger); font-size: var(--text-xs); }
 .file-body :deep(.file-line.is-find-match) { --line-bg: color-mix(in oklab, var(--highlight) 30%, var(--background)); }
-.file-body :deep(.file-line.is-find-current) { --line-bg: color-mix(in oklab, var(--highlight-current) 45%, var(--background)); }
+.file-body :deep(.file-line.is-find-current) { --line-bg: color-mix(in oklab, var(--warning) 13%, var(--background)); box-shadow: inset 2px 0 0 var(--warning); }
+.file-body :deep(.file-line.is-find-current)::before { box-shadow: inset 2px 0 0 var(--warning); }
+:global(.dark .file-body .file-line.is-find-current) { --line-bg: color-mix(in oklab, var(--warning) 20%, var(--background)); box-shadow: inset 2px 0 0 var(--warning); }
+:global(.dark .file-body .file-line.is-find-current::before) { box-shadow: inset 2px 0 0 var(--warning); }
 </style>

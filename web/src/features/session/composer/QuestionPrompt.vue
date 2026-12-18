@@ -4,6 +4,7 @@ import { useI18n } from "vue-i18n"
 import ChatMarkdown from "../../../components/ChatMarkdown.vue"
 import type { AskQuestion, PendingQuestion, QuestionAnswer } from "../../../rpc/protocol"
 import { RpcError } from "../../../rpc/client"
+import { shortcutContext } from "../../../app/shortcuts"
 import { useChatStore } from "../../../stores/chat"
 import { useComposerDrafts } from "./composer-drafts"
 import { takeFocus } from "./prompt-focus"
@@ -26,6 +27,7 @@ const props = defineProps<{ sessionId: string; question: PendingQuestion; keyboa
 const { t } = useI18n()
 const card = ref<HTMLElement>()
 const titleId = useId()
+const mac = shortcutContext().mac
 const chat = useChatStore()
 const drafts = useComposerDrafts()
 const busy = ref(false)
@@ -62,7 +64,57 @@ watch(() => shown.value.label, () => {
 })
 /** When the pointer last went down on an option; keys that move through the options choose without moving on. */
 let pointedAt = Number.NEGATIVE_INFINITY
-onMounted(() => { if (props.keyboard === true) takeFocus(card.value) })
+let listening = false
+
+function textFocus(): boolean {
+  if (typeof document === "undefined") return false
+  const active = document.activeElement
+  if (active === null || active === undefined) return false
+  const tag = active.tagName
+  if (tag === "TEXTAREA") return true
+  if (tag === "INPUT") {
+    const type = (active as HTMLInputElement).type
+    return type !== "checkbox" && type !== "radio" && type !== "button" && type !== "submit" && type !== "reset"
+  }
+  return (active as HTMLElement).isContentEditable === true
+}
+
+function onKeydown(event: KeyboardEvent): void {
+  if (event.isComposing || event.keyCode === 229) return
+  if (typeof document !== "undefined" && document.querySelector("dialog[open]") !== null) return
+  const primary = mac ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey
+  if (primary && !event.altKey && !event.shiftKey && event.key === "Enter") {
+    event.preventDefault()
+    submit()
+    return
+  }
+  if (event.metaKey || event.ctrlKey || event.altKey) return
+  if (textFocus() || busy.value || sent.value) return
+  if (!/^[1-9]$/.test(event.key)) return
+  const option = current.value.options[Number(event.key) - 1]
+  if (option === undefined) return
+  event.preventDefault()
+  pointedAt = Number.NEGATIVE_INFINITY
+  choose(current.value, option.label)
+}
+
+function attach(): void {
+  if (listening || props.keyboard === false || typeof window === "undefined" || typeof window.addEventListener !== "function") return
+  window.addEventListener("keydown", onKeydown)
+  listening = true
+}
+
+function detach(): void {
+  if (!listening) return
+  if (typeof window !== "undefined") window.removeEventListener?.("keydown", onKeydown)
+  listening = false
+}
+
+onMounted(() => {
+  attach()
+  if (props.keyboard === true) takeFocus(card.value)
+})
+watch(() => props.keyboard, (keyboard) => { if (keyboard === false) detach(); else attach() })
 // The next question replaces the controls focus was on; it moves to that question's choice, or its first option.
 watch(step, () => {
   hovered.value = undefined
@@ -78,6 +130,7 @@ watch(step, () => {
   })
 })
 onBeforeUnmount(() => {
+  detach()
   const { branchId, requestId, callId } = props.question
   if (chat.views[props.sessionId]?.questions.some((ask) => ask.branchId === branchId && ask.requestId === requestId && ask.callId === callId) !== true) drafts.forget(draftKey.value)
 })
@@ -167,7 +220,7 @@ async function send(decline: boolean): Promise<void> {
         <div class="question-body">
           <div class="question-choices" @pointerleave="hovered = undefined">
             <label
-              v-for="option in current.options"
+              v-for="(option, index) in current.options"
               :key="option.label"
               class="question-option"
               :data-shown="previewed && shown.label === option.label ? '' : undefined"
@@ -176,6 +229,7 @@ async function send(decline: boolean): Promise<void> {
             >
               <input
                 :type="current.multiSelect ? 'checkbox' : 'radio'"
+                :class="current.multiSelect ? 'ui-check' : 'ui-radio'"
                 :name="radioGroup(current)"
                 :checked="(selected[current.id] ?? []).includes(option.label)"
                 :aria-describedby="previewed && shown.label === option.label ? previewId : undefined"
@@ -186,6 +240,7 @@ async function send(decline: boolean): Promise<void> {
                 <span class="question-option-label">{{ option.label }}<span v-if="option.recommended" class="ui-badge" data-tone="primary" data-size="sm">{{ t("question.recommended") }}</span></span>
                 <small v-if="option.description" class="question-option-description">{{ option.description }}</small>
               </span>
+              <kbd v-if="keyboard !== false && index < 9" class="ui-kbd question-option-key" aria-hidden="true">{{ index + 1 }}</kbd>
             </label>
             <input
               v-if="current.allowCustom"
@@ -234,6 +289,7 @@ async function send(decline: boolean): Promise<void> {
 .question-header { margin-right: var(--space-2); color: var(--muted-foreground); }
 .question-hint { margin-left: var(--space-2); color: var(--muted-foreground); font-weight: var(--weight-regular); }
 .question-option { display: flex; align-items: flex-start; gap: var(--space-2); padding: var(--space-1) 0; font-size: var(--text-sm); cursor: pointer; }
+.question-option-key { flex: none; margin-left: auto; }
 .question-option-text { display: grid; min-width: 0; gap: 2px; }
 .question-option-label { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
 .question-option-description { color: var(--muted-foreground); }

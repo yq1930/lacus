@@ -16,8 +16,10 @@ import { shortcutText } from "../../../app/shortcuts"
 import { useChatStore } from "../../../stores/chat"
 import { useFilesStore } from "../../../stores/files"
 import { usePanesStore } from "../../../stores/panes"
+import { useTerminalsStore } from "../../../stores/terminals"
 import { localizeBackendText } from "../backend-text"
 import { useToastStore } from "../../../stores/toast"
+import { sendCommandToTerminal } from "../../../components/markdown-code"
 import TimelineThinkingCard from "./TimelineThinkingCard.vue"
 import { parseAnsi, type AnsiSpan } from "./ansi"
 
@@ -58,6 +60,8 @@ function inputString(key: string): string | undefined {
 const link = inject(LINK_CONTEXT, undefined)
 const files = useFilesStore()
 const panes = usePanesStore()
+const terminals = useTerminalsStore()
+const toast = useToastStore()
 const now = inject(TIMELINE_NOW, undefined)
 /** The Session whose file panel opens a file this call touched; absent in a transcript without one. */
 const fileSession = computed(() => {
@@ -78,10 +82,14 @@ const fileTarget = computed<{ sessionId: string; path: string; line?: number } |
 })
 async function openFileAt(sessionId: string, path: string, line?: number): Promise<void> {
   try {
-    await files.open(sessionId, path, line === undefined ? undefined : { line })
+    const opened = await files.open(sessionId, path, line === undefined ? undefined : { line })
+    if (!opened) {
+      toast.push({ tone: "danger", title: t("terminal.fileNotInWorkspace"), description: path })
+      return
+    }
     panes.show(sessionId, "files")
   } catch (cause) {
-    useToastStore().push({ tone: "danger", title: t("chat.openFailed"), description: cause instanceof Error ? cause.message : String(cause) })
+    toast.push({ tone: "danger", title: t("chat.openFailed"), description: cause instanceof Error ? cause.message : String(cause) })
   }
 }
 async function openFile(): Promise<void> {
@@ -96,6 +104,28 @@ function openSectionFile(path: string | undefined): void {
   const sessionId = fileSession.value
   if (sessionId === undefined || path === undefined) return
   void openFileAt(sessionId, path)
+}
+
+/** A finished `exec` call's command, ready to send to a terminal again. */
+const rerunCommand = computed(() => {
+  const call = tool.value
+  const sessionId = fileSession.value
+  const context = link?.value
+  if (call?.name !== "exec" || call.status === "running" || props.live || sessionId === undefined || context === undefined || !terminals.available) return undefined
+  const command = inputString("command")
+  if (command === undefined || command.trim() === "") return undefined
+  return { sessionId, base: context.base, command }
+})
+const sendingCommand = ref(false)
+async function sendToTerminal(): Promise<void> {
+  const target = rerunCommand.value
+  if (target === undefined || sendingCommand.value) return
+  sendingCommand.value = true
+  try {
+    await sendCommandToTerminal(target.sessionId, target.base, target.command, { panes, terminals, toast, t })
+  } finally {
+    sendingCommand.value = false
+  }
 }
 
 /**
@@ -234,7 +264,7 @@ async function copy(section: PanelSection): Promise<void> {
   try {
     await copyText(section.rawCopy ?? section.copy)
   } catch {
-    useToastStore().push({ tone: "danger", title: t("chat.copyFailed") })
+    toast.push({ tone: "danger", title: t("chat.copyFailed") })
     return
   }
   copiedId.value = section.id
@@ -270,6 +300,10 @@ async function copy(section: PanelSection): Promise<void> {
         </button>
         <button v-if="fileTarget && !live" type="button" class="ui-icon-button timeline-work-open" data-variant="ghost" data-size="xs" :aria-label="t('work.openFile')" v-tooltip="t('work.openFile')" @click.stop="openFile">
           <ExternalLink :size="12" aria-hidden="true" />
+        </button>
+        <button v-if="rerunCommand" type="button" class="ui-icon-button timeline-work-open" data-variant="ghost" data-size="xs" :disabled="sendingCommand" :aria-label="t('markdown.sendToTerminal')" v-tooltip="t('markdown.sendToTerminal')" @click.stop="sendToTerminal">
+          <LoaderCircle v-if="sendingCommand" :size="12" class="is-spinning" aria-hidden="true" />
+          <SquareTerminal v-else :size="12" aria-hidden="true" />
         </button>
       </div>
       <div v-if="commandTail.length" class="timeline-command-tail" aria-hidden="true"><span v-for="(line, index) in commandTail" :key="index"><template v-for="(spans, spansIndex) in [lineSpans(line)]" :key="spansIndex"><template v-if="spans !== undefined"><span v-for="(span, piece) in spans" :key="piece" class="ansi-tone" :data-tone="span.tone" :class="{ 'is-bold': span.bold, 'is-dim': span.dim }">{{ span.text }}</span></template><template v-else>{{ line || " " }}</template></template></span></div>

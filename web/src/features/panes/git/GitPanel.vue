@@ -227,6 +227,15 @@ async function copyCommitHash(hash: string): Promise<void> {
   }
 }
 
+async function copyBranch(branch: string): Promise<void> {
+  try {
+    await copyText(branch)
+    toast.push({ tone: "success", title: t("git.branchCopied"), description: branch })
+  } catch (cause) {
+    toast.push({ tone: "danger", title: message(cause) })
+  }
+}
+
 function changeEntries(changes: GitChanges): Map<string, ChangeEntry> {
   const entries = new Map<string, ChangeEntry>()
   const add = (staged: boolean, files: readonly GitChangedFile[]): void => {
@@ -482,6 +491,12 @@ function saveNote(): void {
   drafting.value = undefined
 }
 
+function onNoteKeydown(event: KeyboardEvent): void {
+  if (event.key !== "Enter" || event.isComposing || event.keyCode === 229) return
+  event.preventDefault()
+  saveNote()
+}
+
 /** One message for the composer: each comment with where it is and the line it is on. */
 function reviewMessage(): string {
   const items = notes.value.map((note, index) => {
@@ -612,6 +627,9 @@ async function removeWorktree(): Promise<void> {
       <header class="git-card-header">
         <GitFork :size="14" aria-hidden="true" />
         <strong class="git-branch" :title="status.branch">{{ status.branch ?? t("git.detached") }}</strong>
+        <button v-if="status.branch" type="button" class="ui-icon-button git-copy-branch" data-variant="ghost" data-size="xs" :aria-label="t('git.copyBranch')" v-tooltip="t('git.copyBranch')" @click="copyBranch(status.branch)">
+          <Copy aria-hidden="true" />
+        </button>
         <span v-if="worktree" class="ui-badge" data-size="sm">{{ t("git.worktree") }}</span>
         <button type="button" class="ui-icon-button git-refresh" data-variant="ghost" data-size="xs" :disabled="loading" :aria-label="t('git.refresh')" v-tooltip="t('git.refresh')" @click="refresh">
           <RefreshCw :class="{ 'is-spinning': loading }" aria-hidden="true" />
@@ -721,7 +739,7 @@ async function removeWorktree(): Promise<void> {
                   >
                     <template #after="{ index: line }">
                       <form v-if="drafting?.key === noteKey(row.key, line)" class="review-draft" @submit.prevent="saveNote">
-                        <textarea ref="draftField" v-model="draftText" class="ui-field" rows="2" :placeholder="t('review.placeholder')" :aria-label="t('review.placeholder')" @keydown.enter.exact.prevent="saveNote" @keydown.esc.stop.prevent="drafting = undefined" />
+                        <textarea ref="draftField" v-model="draftText" class="ui-field" rows="2" :placeholder="t('review.placeholder')" :aria-label="t('review.placeholder')" @keydown.enter.exact="onNoteKeydown" @keydown.esc.stop.prevent="drafting = undefined" />
                         <div class="review-draft-actions">
                           <button type="button" class="ui-button" data-variant="ghost" data-size="sm" @click="drafting = undefined">{{ t("common.cancel") }}</button>
                           <button type="submit" class="ui-button" data-variant="secondary" data-size="sm">{{ t("review.save") }}</button>
@@ -857,6 +875,7 @@ async function removeWorktree(): Promise<void> {
 .git-card-header { display: flex; min-width: 0; align-items: center; gap: var(--space-2); }
 .git-card-header > svg { flex: none; color: var(--muted-foreground); }
 .git-branch { min-width: 0; overflow: hidden; font-family: var(--font-mono); text-overflow: ellipsis; white-space: nowrap; }
+.git-copy-branch { flex: none; margin-left: calc(-1 * var(--space-1)); }
 .git-refresh { margin-left: auto; }
 .git-facts { display: grid; gap: var(--space-1); margin: 0; }
 .git-facts > div { display: grid; grid-template-columns: 5em minmax(0, 1fr); gap: var(--space-2); align-items: baseline; }

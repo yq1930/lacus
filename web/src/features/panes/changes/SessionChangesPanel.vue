@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from "vue"
 import { useI18n } from "vue-i18n"
-import { ChevronRight, FileCode, MessageSquare, Minus, Plus, RefreshCw, Trash2 } from "lucide-vue-next"
+import { ChevronRight, FileCode, MessageSquare, Minus, Plus, RefreshCw, Search, Trash2, X } from "lucide-vue-next"
 import { useChatStore } from "../../../stores/chat"
 import { useConnectionStore } from "../../../stores/connection"
 import { useFilesStore } from "../../../stores/files"
@@ -38,6 +38,13 @@ const ui = useUiStore()
 const view = computed(() => chat.views[props.sessionId])
 const cwd = computed(() => sessions.byId.get(props.sessionId)?.cwd)
 const files = computed(() => sessionChanges(view.value?.rows ?? [], cwd.value))
+const fileFilter = ref("")
+const filterQuery = computed(() => fileFilter.value.trim().toLowerCase())
+const visibleFiles = computed(() => {
+  const query = filterQuery.value
+  if (query === "") return files.value
+  return files.value.filter((file) => workspacePath(file.path, cwd.value).toLowerCase().includes(query) || file.path.toLowerCase().includes(query))
+})
 const running = computed(() => view.value?.sessionRunning === true || view.value?.running === true)
 const totals = computed(() => files.value.reduce((sum, file) => ({ added: sum.added + file.added, removed: sum.removed + file.removed }), { added: 0, removed: 0 }))
 /** Files the reader folded; every file starts open. */
@@ -77,6 +84,18 @@ const treeGroups = computed<TreeGroup[]>(() => {
     ...(current.untracked.length > 0 ? [build("untracked", t("git.untracked"), false, "stage", current.untracked)] : []),
   ]
 })
+const visibleTreeGroups = computed<TreeGroup[]>(() => {
+  const query = filterQuery.value
+  if (query === "") return treeGroups.value
+  return treeGroups.value
+    .map((group) => ({ ...group, files: group.files.filter((row) => fileLabel(row.file).toLowerCase().includes(query) || row.file.path.toLowerCase().includes(query)) }))
+    .filter((group) => group.files.length > 0)
+})
+const filterVisible = computed(() => mode.value === "turn" ? files.value.length >= 4 : treeCount.value >= 4)
+const allTreeOpen = computed(() => {
+  const rows = treeGroups.value.flatMap((group) => group.files)
+  return rows.length > 0 && rows.every((row) => row.open)
+})
 /** The line being commented on, and the comment so far. */
 const drafting = ref<{ key: string; file: string; lines: readonly DiffLine[]; index: number }>()
 const draftText = ref("")
@@ -85,6 +104,7 @@ const fileMenu = ref<InstanceType<typeof FileContextMenu>>()
 const body = ref<HTMLElement>()
 watch(() => props.sessionId, () => {
   folded.value = {}
+  fileFilter.value = ""
   drafting.value = undefined
   mode.value = "turn"
   tree.value = undefined
@@ -105,6 +125,7 @@ watch(() => [panes.changesTarget, files.value, view.value?.status, view.value?.l
   if (target?.sessionId !== props.sessionId || view.value?.status === "loading" || view.value?.loadingOlder) return
   panes.changesTarget = undefined
   mode.value = "turn"
+  fileFilter.value = ""
   const wanted = workspacePath(target.path, cwd.value).replace(/^(\.\/)+/, "")
   // A path written another way, such as through a linked folder, still finds the one changed file of its name.
   const name = wanted.split("/").at(-1)
@@ -114,6 +135,7 @@ watch(() => [panes.changesTarget, files.value, view.value?.status, view.value?.l
   folded.value = { ...folded.value, [file.path]: false }
   void nextTick(() => body.value?.querySelector(`[data-path="${CSS.escape(file.path)}"]`)?.scrollIntoView({ block: "start" }))
 }, { immediate: true })
+watch(filterVisible, (shown) => { if (!shown) fileFilter.value = "" })
 
 function errorMessage(cause: unknown): string {
   return cause instanceof Error && cause.message ? cause.message : String(cause)
@@ -141,6 +163,25 @@ function fileLabel(file: GitChangedFile): string {
 function toggleAllFold(): void {
   if (allFolded.value) folded.value = {}
   else folded.value = Object.fromEntries(files.value.map((file) => [file.path, true]))
+}
+
+function toggleAllTree(): void {
+  if (allTreeOpen.value) {
+    expanded.value = {}
+    return
+  }
+  const next: Record<string, boolean> = {}
+  for (const group of treeGroups.value) {
+    for (const row of group.files) {
+      next[row.key] = true
+      if (diffs.value[row.key] === undefined) void loadDiff(row.key, group.staged, row.file.path)
+    }
+  }
+  expanded.value = next
+}
+
+function clearFileFilter(): void {
+  fileFilter.value = ""
 }
 
 function showMode(next: "turn" | "tree"): void {
@@ -329,6 +370,12 @@ function saveNote(): void {
   drafting.value = undefined
 }
 
+function onNoteKeydown(event: KeyboardEvent): void {
+  if (event.key !== "Enter" || event.isComposing || event.keyCode === 229) return
+  event.preventDefault()
+  saveNote()
+}
+
 /** One message for the composer: each comment with where it is and the line it is on. */
 function reviewMessage(): string {
   const items = notes.value.map((note, index) => {
@@ -357,10 +404,22 @@ function putIntoComposer(): void {
         </span>
         <button v-if="files.length" type="button" class="ui-button" data-variant="ghost" data-size="xs" @click="toggleAllFold">{{ allFolded ? t("sessionChanges.expandAll") : t("sessionChanges.collapseAll") }}</button>
       </template>
-      <span v-else class="changes-summary">
-        {{ t("sessionChanges.workingTree") }}
-        <span v-if="treeCount > 0" class="ui-badge" data-size="sm">{{ treeCount }}</span>
-      </span>
+      <template v-else>
+        <span class="changes-summary">
+          {{ t("sessionChanges.workingTree") }}
+          <span v-if="treeCount > 0" class="ui-badge" data-size="sm">{{ treeCount }}</span>
+        </span>
+        <button v-if="treeCount > 0" type="button" class="ui-button" data-variant="ghost" data-size="xs" @click="toggleAllTree">{{ allTreeOpen ? t("sessionChanges.collapseAll") : t("sessionChanges.expandAll") }}</button>
+      </template>
+      <div v-if="filterVisible" class="changes-filter">
+        <div class="ui-field-wrap">
+          <Search :size="14" aria-hidden="true" />
+          <input v-model="fileFilter" class="ui-field changes-filter-input" data-size="xs" type="search" :placeholder="t('sessionChanges.filterPlaceholder')" :aria-label="t('sessionChanges.filter')" @keydown.esc.stop.prevent="clearFileFilter">
+        </div>
+        <button v-if="fileFilter !== ''" type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-label="t('sidebar.clearFilter')" v-tooltip="t('sidebar.clearFilter')" @click="clearFileFilter">
+          <X aria-hidden="true" />
+        </button>
+      </div>
       <div v-if="treeModeAvailable" class="ui-segmented changes-mode" role="group" :aria-label="t('sessionChanges.mode')">
         <button type="button" :aria-pressed="mode === 'turn'" @click="showMode('turn')">{{ t("sessionChanges.turnEdits") }} ({{ files.length }})</button>
         <button type="button" :aria-pressed="mode === 'tree'" @click="showMode('tree')">{{ t("sessionChanges.workingTree") }} ({{ treeCount }})</button>
@@ -377,7 +436,8 @@ function putIntoComposer(): void {
           <button type="button" class="ui-button" data-variant="secondary" data-size="sm" @click="chat.loadOlder(sessionId, 1)">{{ t("timeline.olderFailed") }}</button>
         </div>
         <p v-else-if="files.length === 0" class="changes-empty">{{ t("sessionChanges.empty") }}</p>
-        <section v-for="file in files" :key="file.path" class="changes-file" :data-path="file.path">
+        <p v-else-if="visibleFiles.length === 0" class="changes-empty">{{ t("sessionChanges.noMatches") }}</p>
+        <section v-for="file in visibleFiles" :key="file.path" class="changes-file" :data-path="file.path">
           <div class="changes-file-head">
             <button type="button" class="changes-file-toggle" :aria-expanded="!folded[file.path]" :title="file.path" @click="folded[file.path] = !folded[file.path]" @contextmenu.prevent="fileMenu?.open($event, { path: file.path, label: workspacePath(file.path, cwd), dir: false })">
               <ChevronRight :size="14" :class="{ 'is-expanded': !folded[file.path] }" aria-hidden="true" />
@@ -395,7 +455,7 @@ function putIntoComposer(): void {
               <DiffLines :lines="edit.lines" numbered pickable jumpable view-switch :marked="marked(edit)" @pick="pickEdit(file.path, edit, $event)" @jump="openInFiles(file.path, undefined, $event)">
                 <template #after="{ index: line }">
                   <form v-if="drafting?.key === noteKey(edit, line)" class="review-draft" @submit.prevent="saveNote">
-                    <textarea ref="draftField" v-model="draftText" class="ui-field" rows="2" :placeholder="t('review.placeholder')" :aria-label="t('review.placeholder')" @keydown.enter.exact.prevent="saveNote" @keydown.esc.stop.prevent="drafting = undefined" />
+                    <textarea ref="draftField" v-model="draftText" class="ui-field" rows="2" :placeholder="t('review.placeholder')" :aria-label="t('review.placeholder')" @keydown.enter.exact="onNoteKeydown" @keydown.esc.stop.prevent="drafting = undefined" />
                     <div class="review-draft-actions">
                       <button type="button" class="ui-button" data-variant="ghost" data-size="sm" @click="drafting = undefined">{{ t("common.cancel") }}</button>
                       <button type="submit" class="ui-button" data-variant="secondary" data-size="sm">{{ t("review.save") }}</button>
@@ -420,7 +480,8 @@ function putIntoComposer(): void {
         <template v-else-if="tree">
           <p v-if="tree.truncated" class="ui-banner" data-tone="warning">{{ t("git.truncated") }}</p>
           <p v-if="treeGroups.length === 0" class="changes-empty">{{ t("git.clean") }}</p>
-          <section v-for="group in treeGroups" :key="group.key" class="changes-group">
+          <p v-else-if="visibleTreeGroups.length === 0" class="changes-empty">{{ t("sessionChanges.noMatches") }}</p>
+          <section v-for="group in visibleTreeGroups" :key="group.key" class="changes-group">
             <header class="changes-group-header">
               <span class="changes-group-title">{{ group.title }}<span class="ui-badge" data-size="sm">{{ group.files.length }}</span></span>
               <button type="button" class="ui-button" data-variant="ghost" data-size="xs" :disabled="pending !== undefined || connection.phase !== 'connected'" @click="groupAction(group)">{{ group.action === "stage" ? t("git.stageAll") : t("git.unstageAll") }}</button>
@@ -468,7 +529,7 @@ function putIntoComposer(): void {
                     >
                       <template #after="{ index: line }">
                         <form v-if="drafting?.key === treeNoteKey(row.key, line)" class="review-draft" @submit.prevent="saveNote">
-                          <textarea ref="draftField" v-model="draftText" class="ui-field" rows="2" :placeholder="t('review.placeholder')" :aria-label="t('review.placeholder')" @keydown.enter.exact.prevent="saveNote" @keydown.esc.stop.prevent="drafting = undefined" />
+                          <textarea ref="draftField" v-model="draftText" class="ui-field" rows="2" :placeholder="t('review.placeholder')" :aria-label="t('review.placeholder')" @keydown.enter.exact="onNoteKeydown" @keydown.esc.stop.prevent="drafting = undefined" />
                           <div class="review-draft-actions">
                             <button type="button" class="ui-button" data-variant="ghost" data-size="sm" @click="drafting = undefined">{{ t("common.cancel") }}</button>
                             <button type="submit" class="ui-button" data-variant="secondary" data-size="sm">{{ t("review.save") }}</button>
@@ -505,6 +566,9 @@ function putIntoComposer(): void {
 .changes-panel { display: flex; min-width: 0; min-height: 0; flex-direction: column; background: var(--background); }
 .changes-header { display: flex; min-width: 0; min-height: 36px; flex: none; flex-wrap: wrap; align-items: center; gap: var(--space-1) var(--space-2); padding: var(--space-1) var(--space-3); border-bottom: 1px solid var(--border); font-size: var(--text-sm); }
 .changes-summary { display: flex; min-width: 0; flex: 1 1 auto; align-items: center; gap: var(--space-1); overflow: hidden; color: var(--muted-foreground); white-space: nowrap; }
+.changes-filter { display: flex; min-width: 0; max-width: 220px; flex: 1 1 140px; align-items: center; gap: 2px; }
+.changes-filter .ui-field-wrap { min-width: 0; flex: 1; }
+.changes-filter-input { height: var(--control-xs); font-size: var(--text-xs); }
 .changes-mode { margin-left: auto; }
 .changes-body { display: flex; min-height: 0; flex: 1; flex-direction: column; gap: var(--space-2); padding: var(--space-3); overflow-y: auto; }
 .changes-empty { margin: auto; color: var(--muted-foreground); font-size: var(--text-sm); }

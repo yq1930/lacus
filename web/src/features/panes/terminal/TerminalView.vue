@@ -309,8 +309,17 @@ async function pump(): Promise<void> {
     try {
       const chunk = await connection.client.call("terminal.read", { terminalId: props.terminalId, cursor, waitMs: 20_000 }, readTerminalChunk, 30_000)
       if (disposed || terminal === undefined) return
-      if (chunk.reset) terminal.reset()
-      if (chunk.data !== "") terminal.write(chunk.data)
+      if (chunk.reset) {
+        terminal.reset()
+        clearDecorations()
+        findMatches.value = []
+        findIndex.value = 0
+        findInvalid.value = false
+      }
+      if (chunk.data !== "") {
+        if (chunk.reset) terminal.write(chunk.data, () => { if (!disposed && terminal !== undefined && findOpen.value) runSearch() })
+        else terminal.write(chunk.data)
+      } else if (chunk.reset && findOpen.value) runSearch()
       cursor = chunk.cursor
       if (chunk.exited) {
         const notice = chunk.exitCode === undefined ? t("terminal.ended") : t("terminal.exited", { code: chunk.exitCode })
@@ -334,7 +343,6 @@ function paintDecoration(decoration: IDecoration, current: boolean): void {
   if (element === undefined) return
   element.classList.toggle("terminal-search-hit", true)
   element.classList.toggle("terminal-search-current", current)
-  element.style.backgroundColor = current ? "var(--highlight-current)" : "var(--highlight)"
 }
 
 function clearDecorations(): void {
@@ -396,12 +404,14 @@ function revealMatch(): void {
   const buffer = current.buffer.active
   if (match.row < 0 || match.row >= buffer.length) return
   current.scrollToLine(match.row)
-  current.select(match.col, match.row, match.width)
-  updateScroll()
   if (decorationsAvailable && findMatches.value.length > MAX_SEARCH_DECORATIONS && (findIndex.value < decoratedStart || findIndex.value >= decoratedEnd)) {
     decorateMatches()
   }
   updateDecorations()
+  const decorated = decorationsAvailable && decorations.some((entry) => entry.index === findIndex.value)
+  if (decorated) current.clearSelection()
+  else current.select(match.col, match.row, match.width)
+  updateScroll()
 }
 
 function runSearch(): void {
@@ -448,11 +458,22 @@ function isFindStep(event: KeyboardEvent): boolean {
   return (shortcutKeys.mac ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey) && !event.altKey && event.key.toLowerCase() === "g"
 }
 
+/** Runs a pending debounced query first, landing on its first match; existing results step instead. */
+function advanceFind(step: 1 | -1): void {
+  if (findQuery.value !== findTerm.value) {
+    clearTimeout(findTimer)
+    findTerm.value = findQuery.value
+    runSearch()
+    return
+  }
+  stepMatch(step)
+}
+
 function onFindKeydown(event: KeyboardEvent): void {
   if (event.isComposing || event.keyCode === 229) return
   if (event.key === "Enter" || isFindStep(event)) {
     event.preventDefault()
-    stepMatch(event.shiftKey ? -1 : 1)
+    advanceFind(event.shiftKey ? -1 : 1)
   } else if (event.key === "Escape") {
     event.preventDefault()
     event.stopPropagation()
@@ -503,6 +524,11 @@ onMounted(async () => {
       addSelectionToMessage()
       return false
     }
+    if (event.type === "keydown" && findOpen.value && isFindStep(event)) {
+      event.preventDefault()
+      advanceFind(event.shiftKey ? -1 : 1)
+      return false
+    }
     const command = matchShortcut(event, shortcutKeys)
     return !(command !== undefined && SHELL_SHORTCUTS.has(command))
   })
@@ -522,14 +548,16 @@ onMounted(async () => {
   themeObserver = new MutationObserver(() => { if (terminal !== undefined) terminal.options.theme = theme(element) })
   themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ["class", "data-theme"] })
   // The keys go to the terminal only where the operator moved to the panel, never to one the model showed.
-  if (panes.focused) terminal.focus()
+  if (findOpen.value) findInput.value?.focus()
+  else if (panes.focused) terminal.focus()
   if (findOpen.value && findTerm.value !== "") runSearch()
   void pump()
 })
 
 onActivated(() => {
   fitSize()
-  if (panes.focused) terminal?.focus()
+  if (findOpen.value) findInput.value?.focus()
+  else if (panes.focused) terminal?.focus()
 })
 
 onBeforeUnmount(() => {
@@ -616,5 +644,6 @@ watch(() => appearance.fontSize, (size) => {
 .terminal-search .ui-icon-button[aria-pressed="true"] { background: var(--primary-soft); color: var(--primary-ink); }
 .terminal-search-error { margin: 0; padding: var(--space-1) var(--space-3) var(--space-2); border-top: 1px solid var(--border); color: var(--danger); font-size: var(--text-xs); }
 .terminal-frame :deep(.xterm-decoration.terminal-search-hit) { border-radius: 2px; background-color: var(--highlight); }
-.terminal-frame :deep(.xterm-decoration.terminal-search-current) { background-color: var(--highlight-current); box-shadow: 0 0 0 1px var(--primary); }
+.terminal-frame :deep(.xterm-decoration.terminal-search-current) { border-radius: 2px; background-color: color-mix(in oklab, var(--warning) 26%, transparent); box-shadow: inset 0 0 0 1px var(--warning); }
+:global(.dark .terminal-frame .xterm-decoration.terminal-search-current) { background-color: color-mix(in oklab, var(--warning) 32%, transparent); box-shadow: inset 0 0 0 1px var(--warning); }
 </style>

@@ -57,9 +57,51 @@ const deviceSize = computed(() => {
   const mode = deviceMode.value
   return mode === "full" ? undefined : DEVICE_SIZES[mode][landscape.value ? "landscape" : "portrait"]
 })
+const surface = ref<HTMLElement>()
+const stageSize = ref({ width: 0, height: 0 })
+let surfaceObserver: ResizeObserver | undefined
+watch(() => deviceMode.value === "full" ? undefined : surface.value, (element, previous) => {
+  if (element === previous) return
+  surfaceObserver?.disconnect()
+  surfaceObserver = undefined
+  if (element === undefined || typeof ResizeObserver !== "function") return
+  surfaceObserver = new ResizeObserver(([entry]) => {
+    if (entry === undefined) return
+    stageSize.value = { width: entry.contentRect.width, height: entry.contentRect.height }
+  })
+  surfaceObserver.observe(element)
+})
+const deviceZoom = computed(() => {
+  const size = deviceSize.value
+  if (size === undefined) return 1
+  const { width, height } = stageSize.value
+  if (width <= 0 || height <= 0) return 1
+  const fitWidth = Math.max(0, width - 2) / size.width
+  const fitHeight = Math.max(0, height - 2) / size.height
+  return Math.max(0.05, Math.min(1, fitWidth, fitHeight))
+})
+const deviceZoomPercent = computed(() => Math.max(1, Math.floor(deviceZoom.value * 100 + 1e-6)))
+const deviceSizeText = computed(() => {
+  const size = deviceSize.value
+  if (size === undefined) return ""
+  const base = `${size.width}×${size.height}`
+  return deviceZoom.value < 1 ? `${base} · ${deviceZoomPercent.value}%` : base
+})
+const deviceSizeLabel = computed(() => {
+  const size = deviceSize.value
+  if (size === undefined) return ""
+  const base = t("preview.viewportSize", { width: size.width, height: size.height })
+  return deviceZoom.value < 1 ? `${base} · ${deviceZoomPercent.value}%` : base
+})
 const deviceStyle = computed(() => {
   const size = deviceSize.value
-  return size === undefined ? undefined : { "--device-width": `${size.width}px`, "--device-ratio": `${size.width} / ${size.height}` }
+  if (size === undefined) return undefined
+  return {
+    "--device-width": `${size.width}px`,
+    "--device-height": `${size.height}px`,
+    "--device-ratio": `${size.width} / ${size.height}`,
+    "--device-zoom": `${deviceZoom.value}`,
+  }
 })
 
 function selectViewport(mode: ViewportMode): void {
@@ -184,7 +226,10 @@ async function copyAddress(): Promise<void> {
 }
 
 onMounted(() => window.addEventListener("message", onFrameMessage))
-onBeforeUnmount(() => window.removeEventListener("message", onFrameMessage))
+onBeforeUnmount(() => {
+  window.removeEventListener("message", onFrameMessage)
+  surfaceObserver?.disconnect()
+})
 
 watch(() => props.sessionId, (sessionId) => {
   if (previews.configs[sessionId] === undefined) void previews.loadConfigs(sessionId)
@@ -228,7 +273,7 @@ watch(() => shown.value?.logs, async () => {
         </div>
         <template v-if="deviceSize">
           <button type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :aria-label="t('preview.rotate')" v-tooltip="t('preview.rotate')" @click="rotateViewport"><RotateCw aria-hidden="true" /></button>
-          <span class="preview-device-size" :aria-label="t('preview.viewportSize', { width: deviceSize.width, height: deviceSize.height })" :title="t('preview.viewportSize', { width: deviceSize.width, height: deviceSize.height })">{{ deviceSize.width }}×{{ deviceSize.height }}</span>
+          <span class="preview-device-size" :aria-label="deviceSizeLabel" :title="deviceSizeLabel">{{ deviceSizeText }}</span>
         </template>
       </template>
       <template v-if="shown">
@@ -238,7 +283,7 @@ watch(() => shown.value?.logs, async () => {
     </form>
     <div class="preview-body">
       <BrowserView v-if="preview.browser" :key="sessionId" :session-id="sessionId" @page="browserUrl = $event" />
-      <div v-else-if="preview.artifact || preview.url" class="preview-surface" :data-device="deviceMode === 'full' ? undefined : deviceMode">
+      <div v-else-if="preview.artifact || preview.url" ref="surface" class="preview-surface" :data-device="deviceMode === 'full' ? undefined : deviceMode">
         <div class="preview-device" :style="deviceStyle">
           <iframe v-if="preview.artifact" ref="artifactFrame" :key="`artifact#${preview.reload}`" class="preview-frame" :src="ARTIFACT_PAGE" :title="t(`preview.${preview.artifact.kind}`)" sandbox="allow-scripts" />
           <iframe v-else-if="preview.url" :key="`${preview.url}#${preview.reload}`" class="preview-frame" :src="preview.url" :title="t('preview.title')" sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-modals allow-downloads" />
@@ -289,7 +334,7 @@ watch(() => shown.value?.logs, async () => {
 </template>
 
 <style scoped>
-.preview-panel { display: flex; min-width: 0; min-height: 0; flex-direction: column; background: var(--background); }
+.preview-panel { display: flex; min-width: 0; min-height: 0; flex-direction: column; background: var(--background); container-type: inline-size; }
 .preview-bar { display: flex; min-width: 0; height: 40px; flex: none; align-items: center; gap: var(--space-1); padding: 0 var(--space-2); border-bottom: 1px solid var(--border); }
 .preview-address { min-width: 0; flex: 1; font-family: var(--font-mono); font-size: var(--text-xs); }
 .preview-artifact { display: inline-flex; min-width: 0; flex: 1; align-items: center; gap: 6px; padding: 0 var(--space-1); color: var(--muted-foreground); font-size: var(--text-xs); white-space: nowrap; }
@@ -311,9 +356,8 @@ watch(() => shown.value?.logs, async () => {
   background-size: 16px 16px;
 }
 .preview-surface[data-device] .preview-device {
-  width: min(var(--device-width), 100%);
-  max-width: 100%;
-  aspect-ratio: var(--device-ratio);
+  width: calc(var(--device-width) * var(--device-zoom, 1) + 2px);
+  height: calc(var(--device-height) * var(--device-zoom, 1) + 2px);
   flex: none;
   overflow: hidden;
   border: 1px solid color-mix(in oklab, var(--primary) 40%, var(--border));
@@ -321,7 +365,14 @@ watch(() => shown.value?.logs, async () => {
   background: var(--background);
   box-shadow: var(--shadow-sm), 0 18px 40px -20px color-mix(in oklab, var(--primary) 38%, transparent);
 }
-.preview-surface[data-device] .preview-device > .preview-frame { width: 100%; height: 100%; flex: none; }
+.preview-surface[data-device] .preview-device > .preview-frame {
+  display: block;
+  width: var(--device-width);
+  height: var(--device-height);
+  flex: none;
+  transform: scale(var(--device-zoom, 1));
+  transform-origin: top left;
+}
 .preview-frame { width: 100%; min-height: 0; flex: 1; border: 0; background: var(--background); }
 .preview-viewport-switch { height: var(--control-sm); padding: 2px; border-radius: var(--control-sm-radius); }
 .preview-viewport-switch > button { width: 24px; height: 22px; padding: 0; border-radius: var(--control-xs-radius); }
@@ -345,6 +396,12 @@ watch(() => shown.value?.logs, async () => {
 .preview-empty { display: grid; justify-items: start; gap: var(--space-3); color: var(--muted-foreground); font-size: var(--text-sm); }
 .preview-empty > p { margin: 0; }
 .preview-logs { height: 38%; min-height: 96px; flex: none; margin: 0; overflow: auto; padding: var(--space-2) var(--space-3); border-top: 1px solid var(--border); background: var(--muted); color: color-mix(in oklab, var(--foreground) 85%, transparent); font: var(--text-xs)/1.5 var(--font-mono); white-space: pre-wrap; overflow-wrap: anywhere; }
+@container (max-width: 460px) {
+  .preview-bar { height: auto; flex-wrap: wrap; row-gap: 6px; padding-block: 6px; }
+  .preview-bar > .preview-address,
+  .preview-bar > .preview-artifact { flex: 1 1 100%; order: -1; }
+  .preview-browser-url { flex: 1 1 100%; }
+}
 @media (prefers-reduced-motion: reduce) {
   .preview-viewport-switch > button { transition: none; }
 }

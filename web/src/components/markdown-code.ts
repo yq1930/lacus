@@ -5,6 +5,7 @@ import type { CodeBlockNodeProps } from "markstream-vue"
 import { usePanesStore } from "../stores/panes"
 import { useTerminalsStore } from "../stores/terminals"
 import { useToastStore } from "../stores/toast"
+import type { Translate } from "../features/session/composer/usage-format"
 import { LINK_CONTEXT } from "./link-context"
 import { vTooltip } from "./tooltip"
 
@@ -60,6 +61,55 @@ function terminalInput(command: string): string {
   return command.includes("\n") ? `\x1b[200~${command}\x1b[201~` : command
 }
 
+const commandQueues = new Map<string, Promise<unknown>>()
+
+function serializeCommand<T>(sessionId: string, run: () => Promise<T>): Promise<T> {
+  const previous = commandQueues.get(sessionId) ?? Promise.resolve()
+  const next = previous.catch(() => undefined).then(run)
+  commandQueues.set(sessionId, next)
+  return next.finally(() => {
+    if (commandQueues.get(sessionId) === next) commandQueues.delete(sessionId)
+  })
+}
+
+/**
+ * Sends a command to the Session's active terminal, opening one when none is
+ * live, as a bracketed paste so multiline commands wait for Enter. Sends to
+ * the same Session are serialized so two callers cannot open two terminals.
+ */
+export function sendCommandToTerminal(
+  sessionId: string,
+  base: string,
+  command: string,
+  deps: {
+    panes: ReturnType<typeof usePanesStore>
+    terminals: ReturnType<typeof useTerminalsStore>
+    toast: ReturnType<typeof useToastStore>
+    t: Translate
+  },
+): Promise<boolean> {
+  const { panes, terminals, toast, t } = deps
+  return serializeCommand(sessionId, async () => {
+    try {
+      await terminals.load(sessionId)
+      const list = terminals.bySession[sessionId] ?? []
+      const active = list.find((terminal) => terminal.terminalId === terminals.active[sessionId])
+      if (active === undefined || active.exited) await terminals.open(sessionId, base)
+      const target = terminals.active[sessionId]
+      if (target === undefined) throw new Error(t("markdown.sendToTerminalFailed"))
+      panes.show(sessionId, "terminal")
+      await terminals.write(target, terminalInput(command))
+      panes.focused = true
+      panes.trigger(sessionId, "terminal", "focusTerminal")
+      toast.push({ tone: "success", title: t("markdown.sentToTerminal"), description: t("markdown.sentToTerminalHint") })
+      return true
+    } catch (cause) {
+      toast.push({ tone: "danger", title: t("markdown.sendToTerminalFailed"), description: cause instanceof Error ? cause.message : String(cause) })
+      return false
+    }
+  })
+}
+
 type MarkdownCodeBlockNode = CodeBlockNodeProps["node"]
 
 /** Wraps markstream's CodeBlockNode with Lacus' clean header actions: wrap toggle and shell send-to-terminal. */
@@ -92,19 +142,7 @@ export function createMarkdownCodeBlock(nodeComponent: Component): Component {
         if (command === "") return
         sending.value = true
         try {
-          await terminals.load(context.sessionId)
-          const list = terminals.bySession[context.sessionId] ?? []
-          const active = list.find((terminal) => terminal.terminalId === terminals.active[context.sessionId])
-          if (active === undefined || active.exited) await terminals.open(context.sessionId, context.base)
-          const target = terminals.active[context.sessionId]
-          if (target === undefined) throw new Error(t("markdown.sendToTerminalFailed"))
-          panes.show(context.sessionId, "terminal")
-          await terminals.write(target, terminalInput(command))
-          panes.focused = true
-          panes.trigger(context.sessionId, "terminal", "focusTerminal")
-          toast.push({ tone: "success", title: t("markdown.sentToTerminal"), description: t("markdown.sentToTerminalHint") })
-        } catch (cause) {
-          toast.push({ tone: "danger", title: t("markdown.sendToTerminalFailed"), description: cause instanceof Error ? cause.message : String(cause) })
+          await sendCommandToTerminal(context.sessionId, context.base, command, { panes, terminals, toast, t })
         } finally {
           sending.value = false
         }

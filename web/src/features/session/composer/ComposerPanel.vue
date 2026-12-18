@@ -181,14 +181,17 @@ watch(previewImage, (image) => { if (image === undefined) imagePreview.value?.cl
 const pasteDialog = ref<HTMLDialogElement>()
 const previewPasteId = ref<number>()
 const previewPaste = computed(() => pastes.value.find((paste) => paste.id === previewPasteId.value))
+function lineCount(value: string): number {
+  let lines = 1
+  for (let index = 0; index < value.length; index++) {
+    if (value.charCodeAt(index) === 10) lines++
+  }
+  return lines
+}
 const previewPasteMeta = computed(() => {
   const paste = previewPaste.value
   if (paste === undefined) return undefined
-  let lines = 1
-  for (let index = 0; index < paste.text.length; index++) {
-    if (paste.text.charCodeAt(index) === 10) lines++
-  }
-  return { lines, chars: paste.text.length }
+  return { lines: lineCount(paste.text), chars: paste.text.length }
 })
 watch(pastes, (list) => {
   if (previewPasteId.value !== undefined && !list.some((paste) => paste.id === previewPasteId.value)) closePaste()
@@ -870,7 +873,7 @@ defineExpose({
           <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-label="t('composer.removeAttachment')" @click="removeImage(image.id)"><X aria-hidden="true" /></button>
         </span>
         <span v-for="paste in pastes" :key="paste.id" class="draft-chip">
-          <button type="button" class="draft-paste-trigger" :aria-label="t('composer.previewPastedText', { lines: paste.text.split('\n').length })" aria-haspopup="dialog" v-tooltip="t('composer.previewPastedText', { lines: paste.text.split('\n').length })" @click="showPaste(paste.id)">{{ t("composer.pastedText", { lines: paste.text.split("\n").length }) }}</button>
+          <button type="button" class="draft-paste-trigger" :aria-label="t('composer.previewPastedText', { lines: lineCount(paste.text) })" aria-haspopup="dialog" v-tooltip="t('composer.previewPastedText', { lines: lineCount(paste.text) })" @click="showPaste(paste.id)">{{ t("composer.pastedText", { lines: lineCount(paste.text) }) }}</button>
           <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-label="t('composer.removeAttachment')" @click="removePaste(paste.id)"><X aria-hidden="true" /></button>
         </span>
         <span v-for="file in files" :key="file.id" class="draft-chip" :title="file.name"><FileText :size="14" aria-hidden="true" /><span class="draft-file-name">{{ file.name }}</span><button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-label="t('composer.removeFile', { name: file.name })" @click="removeFile(file.id)"><X aria-hidden="true" /></button></span>

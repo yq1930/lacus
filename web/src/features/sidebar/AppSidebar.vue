@@ -2,7 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, ref, watch } from "vue"
 import { RouterLink, useRoute, useRouter, type RouteLocationRaw } from "vue-router"
 import { useI18n } from "vue-i18n"
-import { CalendarClock, Ellipsis, PanelLeftClose, Plus, Puzzle, Search, SlidersHorizontal } from "lucide-vue-next"
+import { CalendarClock, Ellipsis, PanelLeftClose, Plus, Puzzle, Search, SlidersHorizontal, X } from "lucide-vue-next"
 import { useConnectionStore } from "../../stores/connection"
 import RowActionMenu from "../../components/RowActionMenu.vue"
 import { shortcutText, withKeys } from "../../app/shortcuts"
@@ -43,6 +43,19 @@ function toggleSidebarFilter(): void {
   filterOpen.value = !filterOpen.value
   if (filterOpen.value) void nextTick(() => filterInput.value?.focus())
   else search.value = ""
+}
+
+function clearFilterSearch(): void {
+  search.value = ""
+  filterInput.value?.focus()
+}
+
+function escapeFilter(): void {
+  if (search.value !== "") {
+    search.value = ""
+    return
+  }
+  filterOpen.value = false
 }
 
 function openSearch(): void {
@@ -342,7 +355,10 @@ onBeforeUnmount(clearDrag)
 
     <div v-if="filterOpen" class="ui-field-wrap sidebar-search">
       <Search aria-hidden="true" />
-      <input ref="filterInput" v-model="search" class="ui-field" data-size="md" type="search" :placeholder="t('sidebar.searchPlaceholder')" :aria-label="t('sidebar.searchPlaceholder')">
+      <input ref="filterInput" v-model="search" class="ui-field" data-size="md" type="search" :placeholder="t('sidebar.searchPlaceholder')" :aria-label="t('sidebar.searchPlaceholder')" @keydown.esc.stop.prevent="escapeFilter">
+      <button v-if="search !== ''" type="button" class="ui-icon-button sidebar-search-clear" data-variant="ghost" data-size="xs" :aria-label="t('sidebar.clearFilter')" v-tooltip="t('sidebar.clearFilter')" @mousedown.prevent @click="clearFilterSearch">
+        <X aria-hidden="true" />
+      </button>
     </div>
     <div v-if="showFocusBar" class="sidebar-focus-bar" role="group" :aria-label="t('sidebar.focusFilter')">
       <button type="button" class="ui-chip sidebar-focus-pill" :aria-pressed="focusFilter === 'all'" @click="focusFilter = 'all'">{{ t("sidebar.focusAll") }}</button>
@@ -433,4 +449,6 @@ onBeforeUnmount(clearDrag)
 <style scoped>
 .workspace-scroll[data-reordering],
 .workspace-scroll[data-reordering] :deep(*) { cursor: grabbing; }
+.sidebar-search > .ui-field:has(~ .sidebar-search-clear) { padding-right: calc(var(--control-xs) + var(--space-3)); }
+.sidebar-search-clear { position: absolute; top: 50%; right: 2px; transform: translateY(-50%); }
 </style>

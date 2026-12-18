@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, ref, watch } from "vue"
+import { computed, onBeforeUnmount, ref, watch } from "vue"
 import { useI18n } from "vue-i18n"
 import { Ban, CircleCheck, CircleX, GitBranch, LoaderCircle, Square } from "lucide-vue-next"
 import { useChatStore, type SessionMember } from "../../../stores/chat"
+import { useConnectionStore } from "../../../stores/connection"
 import { usePanesStore } from "../../../stores/panes"
 import { formatElapsedSeconds } from "../../session/transcript/timeline-time"
 import MemberConversation from "./MemberConversation.vue"
@@ -13,24 +14,23 @@ import { useMemberStop } from "./stop-members"
 const props = defineProps<{ sessionId: string }>()
 const { t, locale } = useI18n()
 const chat = useChatStore()
+const connection = useConnectionStore()
 const panes = usePanesStore()
 
 const members = computed(() => chat.views[props.sessionId]?.members ?? [])
 const { working, stoppable, stopping, stoppingIds, stopAll, stopOne } = useMemberStop(() => props.sessionId)
 const openedMembers = new Set<string>()
 function openMemberActivity(memberSessionId: string): void {
-  if (chat.views[memberSessionId] !== undefined || openedMembers.has(memberSessionId)) return
+  const existing = chat.views[memberSessionId]
+  if (existing !== undefined && existing.status !== "failed") return
+  if (existing !== undefined) openedMembers.delete(memberSessionId)
+  if (openedMembers.has(memberSessionId)) return
   openedMembers.add(memberSessionId)
-  void (async () => {
-    try {
-      chat.open(memberSessionId)
-      await nextTick()
-      const view = chat.views[memberSessionId]
-      if (view === undefined || view.status !== "ready") openedMembers.delete(memberSessionId)
-    } catch {
-      openedMembers.delete(memberSessionId)
-    }
-  })()
+  try {
+    chat.open(memberSessionId)
+  } catch {
+    openedMembers.delete(memberSessionId)
+  }
 }
 
 function openWorkingMembers(): void {
@@ -40,6 +40,17 @@ function openWorkingMembers(): void {
 }
 
 watch(working, openWorkingMembers, { immediate: true })
+watch(() => connection.phase, (phase) => {
+  if (phase !== "connected") return
+  for (const member of working.value) {
+    if (member.sessionId === undefined) continue
+    const view = chat.views[member.sessionId]
+    if (view === undefined || view.status === "failed") {
+      openedMembers.delete(member.sessionId)
+      openMemberActivity(member.sessionId)
+    }
+  }
+})
 watch(() => props.sessionId, () => {
   openedMembers.clear()
   openWorkingMembers()
