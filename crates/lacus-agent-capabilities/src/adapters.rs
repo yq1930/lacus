@@ -241,8 +241,8 @@ impl PrepareModel for DefaultPrepareModel {
             ModelSettings::new(&self.config.model.provider_id, &self.config.model.model_id);
         settings.capability_snapshot = self.config.model.capability_snapshot.clone();
         settings.system = (!self.config.system_prompt.is_empty())
-            .then(|| SystemPrompt::Text(self.config.system_prompt.clone()));
-        settings.tools = Some(available_tools.to_vec());
+            .then(|| Arc::new(SystemPrompt::Text(self.config.system_prompt.clone())));
+        settings.tools = Some(Arc::new(available_tools.to_vec()));
         settings.config = self.config.model.config.clone();
         settings.metadata = self.config.model.metadata.clone();
         Ok(settings)

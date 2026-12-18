@@ -67,13 +67,13 @@ pub(crate) fn list(cwd: &Path, home: &Path, input: &str) -> Result<Value, RpcErr
             truncated = true;
             break;
         }
-        entries.push((name.to_owned(), entry.path().is_dir()));
+        let is_dir = match entry.file_type() {
+            Some(kind) if !kind.is_symlink() => kind.is_dir(),
+            _ => entry.path().is_dir(),
+        };
+        entries.push((name.to_owned(), is_dir));
     }
-    entries.sort_by(|(left, left_dir), (right, right_dir)| {
-        right_dir
-            .cmp(left_dir)
-            .then_with(|| left.to_lowercase().cmp(&right.to_lowercase()))
-    });
+    entries.sort_by_cached_key(|(name, dir)| (!*dir, name.to_lowercase()));
     Ok(json!({
         "path": folder.to_string_lossy(),
         "relativePath": relative.to_string_lossy(),

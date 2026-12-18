@@ -132,18 +132,22 @@ fn canonicalize_json(value: Value) -> Value {
 /// request's tool list; entries hold the list so an address cannot be reused.
 const TOOL_SCHEMA_CACHE_LIMIT: usize = 16;
 type CanonicalToolSchemas = Vec<Result<Value, String>>;
-type ToolSchemaCache = Vec<(Arc<Vec<ToolDefinition>>, CanonicalToolSchemas)>;
+type CachedToolSchemas = Arc<CanonicalToolSchemas>;
+type ToolSchemaCache = Vec<(Arc<Vec<ToolDefinition>>, CachedToolSchemas)>;
 
-fn cached_tool_schemas(tools: &Arc<Vec<ToolDefinition>>) -> CanonicalToolSchemas {
+fn cached_tool_schemas(tools: &Arc<Vec<ToolDefinition>>) -> CachedToolSchemas {
     static CACHE: OnceLock<Mutex<ToolSchemaCache>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(Vec::new()));
     {
-        let entries = cache.lock().unwrap();
-        if let Some((_, schemas)) = entries
+        let mut entries = cache.lock().unwrap();
+        if let Some(index) = entries
             .iter()
-            .find(|(cached, _)| Arc::ptr_eq(cached, tools))
+            .position(|(cached, _)| Arc::ptr_eq(cached, tools))
         {
-            return schemas.clone();
+            let entry = entries.remove(index);
+            let schemas = entry.1.clone();
+            entries.push(entry);
+            return schemas;
         }
     }
     let schemas: CanonicalToolSchemas = tools
@@ -154,12 +158,16 @@ fn cached_tool_schemas(tools: &Arc<Vec<ToolDefinition>>) -> CanonicalToolSchemas
                 .map_err(|error| error.to_string())
         })
         .collect();
+    let schemas = Arc::new(schemas);
     let mut entries = cache.lock().unwrap();
-    if let Some((_, cached)) = entries
+    if let Some(index) = entries
         .iter()
-        .find(|(cached, _)| Arc::ptr_eq(cached, tools))
+        .position(|(cached, _)| Arc::ptr_eq(cached, tools))
     {
-        return cached.clone();
+        let entry = entries.remove(index);
+        let cached = entry.1.clone();
+        entries.push(entry);
+        return cached;
     }
     if entries.len() >= TOOL_SCHEMA_CACHE_LIMIT {
         entries.remove(0);

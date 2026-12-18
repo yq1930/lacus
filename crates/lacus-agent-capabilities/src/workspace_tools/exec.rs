@@ -36,6 +36,8 @@ const MIN_EXEC_TIMEOUT_MS: u64 = 1_000;
 const MAX_EXEC_TIMEOUT_MS: u64 = 3_600_000;
 /// Foreground output stays inline until this UTF-16 length is exceeded.
 const INLINE_OUTPUT_CHAR_LIMIT: usize = 30_000;
+/// Minimum new raw output between in-memory cleanups of inline output.
+const INLINE_CLEANUP_INTERVAL: u64 = 4096;
 const OUTPUT_PREVIEW_MAX_LINES: usize = 2_000;
 const OUTPUT_PREVIEW_MAX_BYTES: usize = 50 * 1024;
 const PREVIEW_BUFFER_HEADROOM_BYTES: usize = OUTPUT_PREVIEW_MAX_BYTES * 2;
@@ -1733,7 +1735,23 @@ pub fn sanitize(text: &str) -> String {
     let mut index = 0;
     while index < chars.len() {
         if chars[index] == '\u{1b}' {
-            index = skip_escape(&chars, index);
+            let (next, effect) = skip_escape(&chars, index);
+            match effect {
+                EscapeEffect::None => {}
+                EscapeEffect::EraseLine => clear_current_line(&mut stripped),
+                EscapeEffect::CursorUp(lines) => {
+                    for _ in 0..lines {
+                        if stripped.is_empty() {
+                            break;
+                        }
+                        if stripped.ends_with('\n') {
+                            stripped.pop();
+                        }
+                        clear_current_line(&mut stripped);
+                    }
+                }
+            }
+            index = next;
         } else {
             stripped.push(chars[index]);
             index += 1;
@@ -1763,41 +1781,90 @@ fn needs_sanitizing(text: &str) -> bool {
             .any(|ch| matches!(ch, '\u{80}'..='\u{9f}' | '\u{fff9}'..='\u{fffb}'))
 }
 
-fn skip_escape(chars: &[char], start: usize) -> usize {
+#[derive(Clone, Copy)]
+enum EscapeEffect {
+    None,
+    EraseLine,
+    CursorUp(usize),
+}
+
+fn csi_count(params: &[char]) -> usize {
+    let mut count = 0usize;
+    let mut digits = false;
+    for &ch in params {
+        let Some(digit) = ch.to_digit(10) else {
+            return 1;
+        };
+        digits = true;
+        count = count.saturating_mul(10).saturating_add(digit as usize);
+    }
+    if digits { count.max(1) } else { 1 }
+}
+
+fn clear_current_line(text: &mut String) {
+    match text.rfind('\n') {
+        Some(index) => text.truncate(index + 1),
+        None => text.clear(),
+    }
+}
+
+fn skip_escape(chars: &[char], start: usize) -> (usize, EscapeEffect) {
     let Some(&next) = chars.get(start + 1) else {
-        return start + 1;
+        return (start + 1, EscapeEffect::None);
     };
     match next {
         '[' => {
             let mut index = start + 2;
+            let param_start = index;
             while let Some(&ch) = chars.get(index) {
                 if matches!(ch, '\u{30}'..='\u{3f}' | '\u{20}'..='\u{2f}') {
                     index += 1;
                 } else {
                     return if matches!(ch, '\u{40}'..='\u{7e}') {
-                        index + 1
+                        let params = &chars[param_start..index];
+                        let effect = match ch {
+                            'K' if matches!(params, ['1'] | ['2']) => EscapeEffect::EraseLine,
+                            'A' => EscapeEffect::CursorUp(csi_count(params)),
+                            _ => EscapeEffect::None,
+                        };
+                        (index + 1, effect)
                     } else {
-                        index
+                        (index, EscapeEffect::None)
                     };
                 }
             }
-            index
+            (index, EscapeEffect::None)
         }
         ']' => {
             let mut index = start + 2;
             while let Some(&ch) = chars.get(index) {
                 match ch {
-                    '\u{07}' => return index + 1,
-                    '\u{1b}' if chars.get(index + 1) == Some(&'\\') => return index + 2,
-                    '\n' => return index,
+                    '\u{07}' | '\u{9c}' => return (index + 1, EscapeEffect::None),
+                    '\u{1b}' if chars.get(index + 1) == Some(&'\\') => {
+                        return (index + 2, EscapeEffect::None);
+                    }
+                    '\n' => return (index, EscapeEffect::None),
                     _ => index += 1,
                 }
             }
-            index
+            (index, EscapeEffect::None)
         }
-        '\u{28}'..='\u{2f}' => (start + 3).min(chars.len()),
-        '\u{40}'..='\u{7e}' => start + 2,
-        _ => start + 1,
+        'P' | '_' | '^' | 'X' => {
+            let mut index = start + 2;
+            while let Some(&ch) = chars.get(index) {
+                if ch == '\u{9c}' {
+                    return (index + 1, EscapeEffect::None);
+                }
+                if ch == '\u{1b}' && chars.get(index + 1) == Some(&'\\') {
+                    return (index + 2, EscapeEffect::None);
+                }
+                index += 1;
+            }
+            (index, EscapeEffect::None)
+        }
+        '\u{28}'..='\u{2f}' => ((start + 3).min(chars.len()), EscapeEffect::None),
+        '\u{40}'..='\u{7e}' => (start + 2, EscapeEffect::None),
+        _ => (start + 1, EscapeEffect::None),
     }
 }
 
@@ -1863,6 +1930,27 @@ fn collapse_repeated_lines(text: &str) -> String {
         collapsed.push('\n');
     }
     collapsed
+}
+
+fn has_repeated_lines(text: &str) -> bool {
+    let mut previous: Option<&str> = None;
+    let mut count = 0usize;
+    for line in text.split('\n') {
+        if !line.is_empty() && previous == Some(line) {
+            count += 1;
+            if count >= 4 {
+                return true;
+            }
+        } else {
+            previous = Some(line);
+            count = 1;
+        }
+    }
+    false
+}
+
+fn needs_inline_cleanup(text: &str) -> bool {
+    needs_sanitizing(text) || has_repeated_lines(text)
 }
 
 /// The tail of `text` within `max` UTF-8 bytes, on a character boundary.
@@ -2026,6 +2114,7 @@ struct Capture {
     inline_units: usize,
     preview: String,
     head: String,
+    inline_cleanup_at: Option<u64>,
     file: Option<tokio::fs::File>,
     file_bytes: u64,
     output_bytes: u64,
@@ -2033,6 +2122,24 @@ struct Capture {
     failure: Option<String>,
 }
 impl Capture {
+    fn clean_inline(&mut self) {
+        self.inline = collapse_repeated_lines(&sanitize(&self.inline));
+        self.inline_units = self.inline.encode_utf16().count();
+        self.head = head_bytes(&self.inline, OFFLOAD_HEAD_BYTES).to_owned();
+    }
+    async fn settle_inline(&mut self) -> io::Result<()> {
+        if self.file.is_some() || self.inline_units <= INLINE_OUTPUT_CHAR_LIMIT {
+            return Ok(());
+        }
+        if needs_inline_cleanup(&self.inline) {
+            self.inline_cleanup_at = Some(self.output_bytes);
+            self.clean_inline();
+        }
+        if self.inline_units > INLINE_OUTPUT_CHAR_LIMIT {
+            self.create_file().await?;
+        }
+        Ok(())
+    }
     async fn process(&mut self, text: &str) -> io::Result<()> {
         self.output_bytes += text.len() as u64;
         if self.head.len() < OFFLOAD_HEAD_BYTES {
@@ -2043,7 +2150,24 @@ impl Capture {
             self.inline.push_str(text);
             self.inline_units += text.encode_utf16().count();
             if self.inline_units > INLINE_OUTPUT_CHAR_LIMIT {
-                self.create_file().await?;
+                let mut deferred = false;
+                if needs_inline_cleanup(&self.inline) {
+                    let throttled = self.inline_cleanup_at.is_some_and(|at| {
+                        self.output_bytes.saturating_sub(at) < INLINE_CLEANUP_INTERVAL
+                    });
+                    if throttled {
+                        deferred = true;
+                    } else {
+                        self.inline_cleanup_at = Some(self.output_bytes);
+                        self.clean_inline();
+                    }
+                }
+                if deferred {
+                    return Ok(());
+                }
+                if self.inline_units > INLINE_OUTPUT_CHAR_LIMIT {
+                    self.create_file().await?;
+                }
             }
             return Ok(());
         }
@@ -2272,6 +2396,11 @@ impl ExecProcess {
         self.stop_pumps.cancel();
         futures_util::future::join_all(std::mem::take(&mut self.pumps)).await;
         let mut capture = self.output.capture.lock().await;
+        if let Err(error) = capture.settle_inline().await
+            && capture.failure.is_none()
+        {
+            capture.failure = Some(error.to_string());
+        }
         if let Some(file) = capture.file.as_mut()
             && let Err(error) = tokio::io::AsyncWriteExt::flush(file).await
             && capture.failure.is_none()
@@ -2681,6 +2810,7 @@ async fn run_process(
             inline_units: 0,
             preview: String::new(),
             head: String::new(),
+            inline_cleanup_at: None,
             file: None,
             file_bytes: 0,
             output_bytes: 0,

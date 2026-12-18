@@ -52,6 +52,17 @@ struct Turn {
     /// outstanding operations have terminals, and starts no new work.
     failed: Option<String>,
 }
+#[derive(PartialEq, Eq)]
+enum ModelPartsKey {
+    Configured(String),
+    Prepared,
+}
+#[derive(Default)]
+struct ModelPartsCache {
+    key: Option<ModelPartsKey>,
+    tools: Option<Arc<Vec<ToolDefinition>>>,
+    system: Option<Arc<SystemPrompt>>,
+}
 /// An applied input waiting for this Loop to consume it.
 struct Applied {
     id: String,
@@ -120,6 +131,9 @@ pub struct AgentLoop {
     /// turn ends.
     binding: Arc<ToolBinding>,
     history: Arc<HistoryRenderer>,
+    /// The request's tool and system arcs, reused while the adopted
+    /// configuration they come from is unchanged.
+    model_parts: Mutex<ModelPartsCache>,
     /// The Session's guide entries, for the host-prepared path.
     guide: Arc<crate::prompt_guide::GuideEntries>,
     /// This Session's timeline identity.
@@ -709,32 +723,64 @@ impl AgentLoop {
                 }
                 let history = prefix.messages(&streamed.history);
                 let settings = match &configuration {
-                    Some(data) => crate::host::ModelSettings {
-                        provider_id: data.settings.provider_id.clone(),
-                        model_id: data.settings.model_id.clone(),
-                        capability_snapshot: data.settings.capability_snapshot.clone(),
-                        tools: Some(match &data.settings.tools {
-                            Some(tools) => {
+                    Some(data) => {
+                        let key = ModelPartsKey::Configured(data.revision.clone());
+                        let cached = {
+                            let cache = owner.model_parts.lock().unwrap();
+                            (cache.key.as_ref() == Some(&key))
+                                .then(|| (cache.tools.clone(), cache.system.clone()))
+                        };
+                        let tools = match &data.settings.tools {
+                            Some(declared) => {
                                 owner
                                     .binding
                                     .bind(
                                         &request_id,
                                         bind_through,
-                                        tools,
+                                        declared,
                                         &data.settings.tool_sources,
                                     )
                                     .map_err(AgentError::InvalidInput)?;
-                                tools.clone()
+                                match cached.as_ref().and_then(|(tools, _)| tools.clone()) {
+                                    Some(tools) => Some(tools),
+                                    None => Some(Arc::new(declared.clone())),
+                                }
                             }
-                            None => owner
-                                .binding
-                                .bind_current(&request_id, None)
-                                .map_err(AgentError::InvalidInput)?,
-                        }),
-                        system: data.system.clone(),
-                        config: data.settings.config.clone(),
-                        metadata: data.settings.metadata.clone(),
-                    },
+                            None => {
+                                let declared = owner
+                                    .binding
+                                    .bind_current(&request_id, None)
+                                    .map_err(AgentError::InvalidInput)?;
+                                match cached.as_ref().and_then(|(tools, _)| tools.clone()) {
+                                    Some(tools) if tools.as_slice() == declared.as_slice() => {
+                                        Some(tools)
+                                    }
+                                    _ => Some(Arc::new(declared)),
+                                }
+                            }
+                        };
+                        let system = data.system.as_ref().map(|system| {
+                            cached
+                                .as_ref()
+                                .and_then(|(_, cached)| cached.clone())
+                                .unwrap_or_else(|| Arc::new(system.clone()))
+                        });
+                        {
+                            let mut cache = owner.model_parts.lock().unwrap();
+                            cache.key = Some(key);
+                            cache.tools = tools.clone();
+                            cache.system = system.clone();
+                        }
+                        crate::host::ModelSettings {
+                            provider_id: data.settings.provider_id.clone(),
+                            model_id: data.settings.model_id.clone(),
+                            capability_snapshot: data.settings.capability_snapshot.clone(),
+                            tools,
+                            system,
+                            config: data.settings.config.clone(),
+                            metadata: data.settings.metadata.clone(),
+                        }
+                    }
                     None => {
                         let mut settings = owner
                             .binding
@@ -745,8 +791,31 @@ impl AgentLoop {
                                     .prepare(&turn_id, &request_id, &history, tools)
                                     .map_err(|error| AgentError::fault("Loop", error.to_string()))
                             })?;
-                        settings.system =
-                            Some(owner.guide.compose_system(&owner.branch, settings.system));
+                        let system = owner.guide.compose_system(
+                            &owner.branch,
+                            settings.system.as_deref().cloned(),
+                        );
+                        settings.system = Some(Arc::new(system));
+                        let key = ModelPartsKey::Prepared;
+                        let mut cache = owner.model_parts.lock().unwrap();
+                        let hit = cache.key.as_ref() == Some(&key);
+                        let tools = settings.tools.take().map(|tools| {
+                            match hit.then(|| cache.tools.clone()).flatten() {
+                                Some(cached) if cached == tools => cached,
+                                _ => tools,
+                            }
+                        });
+                        let system = settings.system.take().map(|system| {
+                            match hit.then(|| cache.system.clone()).flatten() {
+                                Some(cached) if cached == system => cached,
+                                _ => system,
+                            }
+                        });
+                        settings.tools = tools.clone();
+                        settings.system = system.clone();
+                        cache.key = Some(key);
+                        cache.tools = tools;
+                        cache.system = system;
                         settings
                     }
                 };
@@ -1445,6 +1514,7 @@ impl DynPlugin for LoopPlugin {
                 prepare,
                 binding,
                 history,
+                model_parts: Mutex::new(ModelPartsCache::default()),
                 guide,
                 session: identity.session_id.clone(),
                 branch: identity.branch_id.clone(),

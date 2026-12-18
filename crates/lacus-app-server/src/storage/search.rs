@@ -492,13 +492,16 @@ async fn sync_sessions(
             index.forget_session(&id)?;
         }
         let scan = index.scanned.entry(id.clone()).or_default();
-        while scan.through < through {
+        if scan.through >= through {
+            continue;
+        }
+        let mut next = scan.clone();
+        let mut documents = Vec::new();
+        while next.through < through {
             let batch = tokio::select! {
-                result = timeline.query(&key, &selection, scan.through + 1, through) => result?,
+                result = timeline.query(&key, &selection, next.through + 1, through) => result?,
                 _ = cancel.cancelled() => return Err(AgentError::Cancelled("Session search cancelled".into())),
             };
-            let mut next = scan.clone();
-            let mut documents = Vec::new();
             for event in &batch.events {
                 check(cancel)?;
                 next.apply(event, &mut documents);
@@ -508,38 +511,42 @@ async fn sync_sessions(
             } else {
                 batch.events.last().expect("full history page").sequence
             };
-            let tx = index.db.transaction().map_err(error)?;
-            for document in documents {
+        }
+        let tx = index.db.transaction().map_err(error)?;
+        {
+            let mut insert = tx
+                .prepare_cached("INSERT INTO transcript VALUES (?1, ?2, ?3, ?4, ?5)")
+                .map_err(error)?;
+            for document in &documents {
                 let text = document
                     .text
                     .split_whitespace()
                     .collect::<Vec<_>>()
                     .join(" ");
-                tx.execute(
-                    "INSERT INTO transcript VALUES (?1, ?2, ?3, ?4, ?5)",
-                    params![
+                insert
+                    .execute(params![
                         text,
                         id,
                         i64::try_from(document.sequence).map_err(error)?,
                         i64::try_from(document.time).map_err(error)?,
                         document.from_user
-                    ],
-                )
-                .map_err(error)?;
+                    ])
+                    .map_err(error)?;
             }
-            let scan_state = serde_json::to_string(&next).map_err(error)?;
-            tx.execute(
-                "INSERT OR REPLACE INTO watermarks (session_id, through, scan_state) VALUES (?1, ?2, ?3)",
-                params![
-                    id,
-                    i64::try_from(next.through).map_err(error)?,
-                    scan_state
-                ],
-            )
-            .map_err(error)?;
-            tx.commit().map_err(error)?;
-            *scan = next;
         }
+        let scan_state = serde_json::to_string(&next).map_err(error)?;
+        tx.prepare_cached(
+            "INSERT OR REPLACE INTO watermarks (session_id, through, scan_state) VALUES (?1, ?2, ?3)",
+        )
+        .map_err(error)?
+        .execute(params![
+            id,
+            i64::try_from(next.through).map_err(error)?,
+            scan_state
+        ])
+        .map_err(error)?;
+        tx.commit().map_err(error)?;
+        *scan = next;
     }
     Ok(())
 }

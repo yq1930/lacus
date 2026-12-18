@@ -154,7 +154,11 @@ impl ToolBinding {
         let settings = prepare(&definitions)?;
         self.bind_snapshot(
             request_id,
-            settings.tools.as_deref().unwrap_or_default(),
+            settings
+                .tools
+                .as_ref()
+                .map(|tools| tools.as_slice())
+                .unwrap_or_default(),
             sets,
         )
         .map_err(AgentError::InvalidInput)?;

@@ -72,12 +72,9 @@ pub(crate) struct ContextPolicy {
     /// Monotonic pre-compaction pruning state for the current checkpoint
     /// epoch.
     prune: Mutex<PruneState>,
-    /// The most recent committed `model/call` request, so a later estimate
-    /// can compare it without decoding the fact again.
-    last_call: Mutex<Option<(String, Arc<ModelRequest>)>>,
     /// The committed `model/call` event the request came from: its sequence
     /// and id place the cached request in a facts list like a store read.
-    last_call_event: Mutex<Option<(String, Arc<AgentEvent>)>>,
+    last_call_event: Mutex<Option<Arc<AgentEvent>>>,
 }
 pub(crate) struct Estimate {
     pub input: f64,
@@ -435,8 +432,8 @@ pub(crate) fn configured_request(
             provider_id: data.settings.provider_id.clone(),
             model_id: data.settings.model_id.clone(),
             capability_snapshot: data.settings.capability_snapshot.clone(),
-            tools: data.settings.tools.clone(),
-            system: data.system.clone(),
+            tools: data.settings.tools.clone().map(Arc::new),
+            system: data.system.clone().map(Arc::new),
             config: data.settings.config.clone(),
             metadata: data.settings.metadata.clone(),
         }
@@ -461,7 +458,6 @@ impl ContextPolicy {
                 history: history.clone(),
                 prepared: Mutex::new(None),
                 prune: Mutex::new(PruneState::default()),
-                last_call: Mutex::new(None),
                 last_call_event: Mutex::new(None),
             })),
             (None, None) => Ok(None),
@@ -469,25 +465,15 @@ impl ContextPolicy {
         }
     }
 
-    pub(crate) fn remember_call(&self, request_id: String, request: Arc<ModelRequest>) {
-        *self.last_call.lock().unwrap() = Some((request_id, request));
-    }
-
-    pub(crate) fn remember_call_event(&self, request_id: String, event: Arc<AgentEvent>) {
-        *self.last_call_event.lock().unwrap() = Some((request_id, event));
+    pub(crate) fn remember_call_event(&self, event: Arc<AgentEvent>) {
+        *self.last_call_event.lock().unwrap() = Some(event);
     }
 
     fn cached_call_event(&self, request_id: &str) -> Option<Arc<AgentEvent>> {
-        let last = self.last_call.lock().unwrap();
-        let (cached_id, _) = last.as_ref().filter(|(id, _)| id == request_id)?;
         let event = self.last_call_event.lock().unwrap();
-        let (event_id, event) = event.as_ref()?;
-        if event_id != cached_id
-            || !matches!(&event.kind, EventKind::ModelCall(data) if data.request_id == request_id)
-        {
-            return None;
-        }
-        Some(event.clone())
+        let event = event.as_ref()?;
+        matches!(&event.kind, EventKind::ModelCall(data) if data.request_id == request_id)
+            .then(|| event.clone())
     }
 
     /// Projects `request` under the compaction in effect: the context's own,

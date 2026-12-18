@@ -778,7 +778,9 @@ impl HistoryRenderer {
         let session = timeline.session_id();
         let branch = timeline.branch_id();
         let ancestors = timeline.ancestors();
-        if let Some(cached) = self.cached_stream(&session, &branch)
+        let cacheable = through <= timeline.sequence();
+        if cacheable
+            && let Some(cached) = self.cached_stream(&session, &branch)
             && through >= cached.through
             && cached.ancestors == ancestors
         {
@@ -815,14 +817,16 @@ impl HistoryRenderer {
             return Ok(streamed);
         }
         let (streamed, state) = self.rendered_stream_full(timeline, through, batch).await?;
-        self.store_cached_stream(
-            &session,
-            &branch,
-            through,
-            ancestors,
-            state,
-            streamed.clone(),
-        );
+        if cacheable {
+            self.store_cached_stream(
+                &session,
+                &branch,
+                through,
+                ancestors,
+                state,
+                streamed.clone(),
+            );
+        }
         Ok(streamed)
     }
 
@@ -853,10 +857,13 @@ impl HistoryRenderer {
                 break;
             };
             let short = (page.events.len() as u64) < batch;
-            saw_compaction |= page
-                .events
-                .iter()
-                .any(|event| matches!(event.kind, EventKind::ContextCompaction(_)));
+            saw_compaction |= page.events.iter().any(|event| {
+                matches!(
+                    &event.kind,
+                    EventKind::ContextCompaction(data)
+                        if matches!(data.outcome, ContextCompactionResult::Completed { .. })
+                )
+            });
             fold.fold_page(timeline, segments, &page).await?;
             if short {
                 break;

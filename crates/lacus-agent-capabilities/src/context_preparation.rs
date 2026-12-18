@@ -502,11 +502,10 @@ impl ContextPreparation {
             }),
         };
         let committed = self.timeline.append(kind.into())?;
-        if let EventKind::ModelCall(call) = &committed.kind
+        if matches!(&committed.kind, EventKind::ModelCall(_))
             && let Some(policy) = &self.policy
         {
-            policy.remember_call(call.request_id.clone(), call.request.clone());
-            policy.remember_call_event(call.request_id.clone(), committed.clone());
+            policy.remember_call_event(committed.clone());
         }
         Ok(())
     }

@@ -425,7 +425,12 @@ fn plain(script: &str) -> Option<Vec<Command>> {
             '#' if !reader.started => return None,
             c if c.is_control() => return None,
             c => {
-                reader.expands |= WILDCARDS.contains(&c) && (c != '~' || reader.started);
+                let wildcard = match c {
+                    '~' => false,
+                    '^' => reader.word.is_empty() || reader.word.ends_with('/'),
+                    _ => WILDCARDS.contains(&c),
+                };
+                reader.expands |= wildcard;
                 reader.word.push(c);
                 reader.started = true;
             }
@@ -690,6 +695,9 @@ impl Scope {
                         "-u" | "-R" | "--utc" | "--universal" | "--rfc-email"
                     )
             }),
+            "uname" => uname_flags(args),
+            "whoami" | "hostname" | "nproc" | "arch" => args.is_empty(),
+            "id" => id_flags(args),
             "ls" | "cat" | "head" | "tail" | "stat" | "nl" | "cut" | "test" | "[" => {
                 self.files(dir, args)
             }
@@ -734,6 +742,22 @@ impl Scope {
                     .any(|arg| FIND_ACTIONS.contains(&arg.text.as_str()))
                     && self.files(dir, args)
             }
+            "fd" | "fdfind" => {
+                !short(args, &['x', 'X', 'L'])
+                    && !long(args, &["exec", "exec-batch", "follow"])
+                    && self.files(dir, args)
+            }
+            "diff" | "cmp" | "comm" => self.files(dir, args),
+            "file" => !short(args, &['C']) && !long(args, &["compile"]) && self.files(dir, args),
+            "du" => {
+                !short(args, &['L', 'H'])
+                    && !long(args, &["dereference", "dereference-args"])
+                    && self.files(dir, args)
+            }
+            "cargo" | "rustc" | "node" | "pnpm" | "npm" | "python3" | "go" => {
+                version_query(program, args)
+                    || (program.text == "go" && matches!(args, [verb] if verb.text == "version"))
+            }
             "sed" => match args {
                 [quiet, script, files @ ..] if quiet.text == "-n" && prints_lines(script) => files
                     .iter()
@@ -777,6 +801,7 @@ impl Scope {
                 {
                     rest = tail;
                 }
+                [flag] if matches!(flag.text.as_str(), "--version" | "-v") => return true,
                 [command, args @ ..] if !command.starts_with('-') => {
                     break (command.text.as_str(), args);
                 }
@@ -791,8 +816,23 @@ impl Scope {
         };
         match command {
             "status" | "rev-parse" | "ls-files" | "ls-tree" | "blame" | "describe"
-            | "merge-base" | "rev-list" | "show-ref" | "for-each-ref" => self.files(&dir, args),
-            "diff" | "log" | "show" => shows(args),
+            | "merge-base" | "rev-list" | "show-ref" | "for-each-ref" | "check-ignore"
+            | "name-rev" | "count-objects" => self.files(&dir, args),
+            "diff" | "log" | "show" | "shortlog" | "diff-tree" | "diff-index" | "diff-files" => {
+                shows(args)
+            }
+            "cat-file" => {
+                !short(args, &['w'])
+                    && !long(args, &["filters", "textconv", "output"])
+                    && self.files(&dir, args)
+            }
+            "reflog" => match args {
+                [verb, rest @ ..] if verb.text == "show" => shows(rest),
+                [] => shows(args),
+                [flag, ..] if flag.text.starts_with('-') => shows(args),
+                _ => false,
+            },
+            "config" => self.git_config(&dir, args),
             "grep" => {
                 !short(args, &['O'])
                     && !long(args, &["open-files-in-pager"])
@@ -820,6 +860,103 @@ impl Scope {
             },
             _ => false,
         }
+    }
+
+    fn git_config(&self, dir: &Path, args: &[Word]) -> bool {
+        let opts = args.split(|arg| arg.text == "--").next().unwrap_or(args);
+        if opts.first().is_some_and(|arg| {
+            matches!(
+                arg.text.as_str(),
+                "set" | "unset" | "rename-section" | "remove-section" | "edit" | "write"
+            )
+        }) {
+            return false;
+        }
+        if short(opts, &['e'])
+            || long(
+                opts,
+                &[
+                    "add",
+                    "replace-all",
+                    "unset",
+                    "unset-all",
+                    "rename-section",
+                    "remove-section",
+                    "edit",
+                    "comment",
+                ],
+            )
+        {
+            return false;
+        }
+        let read = opts.iter().any(|arg| {
+            matches!(
+                arg.text.as_str(),
+                "--get"
+                    | "--get-all"
+                    | "--get-regexp"
+                    | "--get-color"
+                    | "--get-colorbool"
+                    | "--list"
+                    | "-l"
+            )
+        }) || opts
+            .first()
+            .is_some_and(|arg| matches!(arg.text.as_str(), "get" | "list"));
+        read && self.files(dir, args)
+    }
+}
+
+fn uname_flags(args: &[Word]) -> bool {
+    const SHORT: &str = "amsrvnpio";
+    args.iter().all(|arg| {
+        if let Some(long) = arg.strip_prefix("--") {
+            matches!(
+                long,
+                "all"
+                    | "machine"
+                    | "kernel-name"
+                    | "kernel-release"
+                    | "nodename"
+                    | "kernel-version"
+                    | "processor"
+                    | "hardware-platform"
+                    | "operating-system"
+                    | "help"
+                    | "version"
+            )
+        } else if let Some(flags) = arg.strip_prefix('-') {
+            !flags.is_empty() && flags.chars().all(|flag| SHORT.contains(flag))
+        } else {
+            false
+        }
+    })
+}
+
+fn id_flags(args: &[Word]) -> bool {
+    const SHORT: &str = "ugGnrZ";
+    args.iter().all(|arg| {
+        if let Some(long) = arg.strip_prefix("--") {
+            matches!(
+                long,
+                "user" | "group" | "groups" | "name" | "real" | "context"
+            )
+        } else if let Some(flags) = arg.strip_prefix('-') {
+            !flags.is_empty() && flags.chars().all(|flag| SHORT.contains(flag))
+        } else {
+            false
+        }
+    })
+}
+
+fn version_query(program: &str, args: &[Word]) -> bool {
+    let [flag] = args else {
+        return false;
+    };
+    match flag.text.as_str() {
+        "--version" | "-V" => true,
+        "-v" => matches!(program, "node" | "pnpm" | "npm"),
+        _ => false,
     }
 }
 

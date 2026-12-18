@@ -527,7 +527,7 @@ fn git_failed(failure: Failure) -> RpcError {
     }
 }
 
-pub(crate) async fn place(path: &str) -> Place {
+pub(crate) async fn place_root(path: &str) -> Place {
     let dir = Path::new(path);
     let mut place = Place {
         path: path.to_owned(),
@@ -558,10 +558,68 @@ pub(crate) async fn place(path: &str) -> Place {
         _ => None,
     }
     .unwrap_or_else(|| PathBuf::from(root));
-    place.branch = branch(dir).await;
     place.root = Some(root.to_owned());
     place.main = Some(main.to_string_lossy().into_owned());
     place
+}
+
+pub(crate) async fn place(path: &str) -> Place {
+    let dir = Path::new(path);
+    let mut place = Place {
+        path: path.to_owned(),
+        root: None,
+        main: None,
+        branch: None,
+    };
+    if !dir.is_absolute() {
+        return place;
+    }
+    let mut command = git(dir);
+    command.args([
+        "rev-parse",
+        "--path-format=absolute",
+        "--show-toplevel",
+        "--git-common-dir",
+        "--git-dir",
+    ]);
+    let Ok(found) = run(command, GIT_TIMEOUT).await else {
+        return place;
+    };
+    let mut lines = found.lines();
+    let (Some(root), Some(common), Some(git_dir)) = (lines.next(), lines.next(), lines.next())
+    else {
+        return place;
+    };
+    let common = Path::new(common);
+    let main = match common.file_name() {
+        Some(name) if name == ".git" => common.parent().map(Path::to_path_buf),
+        _ => None,
+    }
+    .unwrap_or_else(|| PathBuf::from(root));
+    place.branch = branch_from_head(Path::new(git_dir), dir).await;
+    place.root = Some(root.to_owned());
+    place.main = Some(main.to_string_lossy().into_owned());
+    place
+}
+
+/// The branch from `git_dir/HEAD`; none for a detached HEAD. Falls back to
+/// `symbolic-ref` for a reftable repository or an unreadable HEAD.
+async fn branch_from_head(git_dir: &Path, dir: &Path) -> Option<String> {
+    if let Ok(head) = tokio::fs::read_to_string(git_dir.join("HEAD")).await {
+        let trimmed = head.trim();
+        if let Some(branch) = trimmed
+            .strip_prefix("ref: refs/heads/")
+            .filter(|branch| !branch.is_empty() && *branch != ".invalid")
+        {
+            return Some(branch.to_owned());
+        }
+        if (trimmed.len() == 40 || trimmed.len() == 64)
+            && trimmed.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            return None;
+        }
+    }
+    branch(dir).await
 }
 
 /// The branch checked out in `dir`; none on a detached HEAD.
@@ -601,7 +659,7 @@ impl GitWorkspace {
     }
 
     async fn status(&self, request: CwdRequest) -> Result<Value, RpcError> {
-        let found = place(&request.cwd).await;
+        let found = place_root(&request.cwd).await;
         let (Some(root), Some(main)) = (found.root, found.main) else {
             return Err(not_repository());
         };
@@ -609,8 +667,18 @@ impl GitWorkspace {
         command.args(["status", "--porcelain=v2", "--branch"]);
         let status = run(command, GIT_TIMEOUT).await.map_err(git_failed)?;
         let (mut upstream, mut ahead, mut behind, mut changed) = (None, 0u64, 0u64, 0u64);
+        let mut branch_name = None;
+        let mut initial = false;
         for line in status.lines() {
-            if let Some(name) = line.strip_prefix("# branch.upstream ") {
+            if let Some(name) = line.strip_prefix("# branch.head ") {
+                if name == "(detached)" {
+                    branch_name = None;
+                } else if name == "(initial)" {
+                    initial = true;
+                } else {
+                    branch_name = Some(name.to_owned());
+                }
+            } else if let Some(name) = line.strip_prefix("# branch.upstream ") {
                 upstream = Some(name.to_owned());
             } else if let Some(counts) = line.strip_prefix("# branch.ab ") {
                 let mut counts = counts.split(' ');
@@ -626,11 +694,14 @@ impl GitWorkspace {
                 changed += 1;
             }
         }
+        if initial {
+            branch_name = branch(Path::new(&request.cwd)).await;
+        }
         let managed = root != main && self.managed(Path::new(&root));
         reply(json!({
             "root": root,
             "main": main,
-            "branch": found.branch,
+            "branch": branch_name,
             "upstream": upstream,
             "ahead": ahead,
             "behind": behind,
@@ -751,7 +822,7 @@ impl GitWorkspace {
     }
 
     async fn diff(&self, request: DiffRequest) -> Result<Value, RpcError> {
-        let found = place(&request.cwd).await;
+        let found = place_root(&request.cwd).await;
         let Some(root) = found.root else {
             return Err(not_repository());
         };
@@ -830,7 +901,7 @@ impl GitWorkspace {
     }
 
     async fn stage(&self, request: PathsRequest) -> Result<Value, RpcError> {
-        let found = place(&request.cwd).await;
+        let found = place_root(&request.cwd).await;
         let Some(root) = found.root else {
             return Err(not_repository());
         };
@@ -849,7 +920,7 @@ impl GitWorkspace {
     }
 
     async fn unstage(&self, request: PathsRequest) -> Result<Value, RpcError> {
-        let found = place(&request.cwd).await;
+        let found = place_root(&request.cwd).await;
         let Some(root) = found.root else {
             return Err(not_repository());
         };
@@ -906,7 +977,7 @@ impl GitWorkspace {
         if message.len() > MAX_COMMIT_MESSAGE_BYTES {
             return Err(RpcError::invalid("Commit message is too long"));
         }
-        let found = place(&request.cwd).await;
+        let found = place_root(&request.cwd).await;
         let Some(root) = found.root else {
             return Err(not_repository());
         };
@@ -966,7 +1037,7 @@ impl GitWorkspace {
     }
 
     async fn discard(&self, request: DiscardRequest) -> Result<Value, RpcError> {
-        let found = place(&request.cwd).await;
+        let found = place_root(&request.cwd).await;
         let Some(root) = found.root else {
             return Err(not_repository());
         };
@@ -1062,7 +1133,7 @@ impl GitWorkspace {
         if !(1..=50).contains(&limit) {
             return Err(RpcError::invalid("limit must be between 1 and 50"));
         }
-        let found = place(&request.cwd).await;
+        let found = place_root(&request.cwd).await;
         let Some(root) = found.root else {
             return Err(not_repository());
         };
@@ -1127,7 +1198,7 @@ impl GitWorkspace {
                 "commit must be 4 to 64 hexadecimal characters",
             ));
         }
-        let found = place(&request.cwd).await;
+        let found = place_root(&request.cwd).await;
         let Some(root) = found.root else {
             return Err(not_repository());
         };
@@ -1317,7 +1388,7 @@ impl GitWorkspace {
                 "{branch:?} is not a valid branch name"
             )));
         }
-        let found = place(&request.cwd).await;
+        let found = place_root(&request.cwd).await;
         let (Some(root), Some(main)) = (found.root, found.main) else {
             return Err(not_repository());
         };
@@ -1341,7 +1412,7 @@ impl GitWorkspace {
     }
 
     async fn remove_worktree(&self, request: RemoveRequest) -> Result<Value, RpcError> {
-        let found = place(&request.path).await;
+        let found = place_root(&request.path).await;
         let (Some(root), Some(main)) = (found.root, found.main) else {
             return Err(not_repository());
         };

@@ -98,8 +98,8 @@ pub struct ModelSettings {
     pub provider_id: String,
     pub model_id: String,
     pub capability_snapshot: Option<ModelCapabilitySnapshot>,
-    pub tools: Option<Vec<ToolDefinition>>,
-    pub system: Option<SystemPrompt>,
+    pub tools: Option<Arc<Vec<ToolDefinition>>>,
+    pub system: Option<Arc<SystemPrompt>>,
     pub config: Option<ModelConfig>,
     pub metadata: Option<RequestMetadata>,
 }
@@ -121,8 +121,8 @@ impl ModelSettings {
             model_id: self.model_id,
             capability_snapshot: self.capability_snapshot,
             messages,
-            tools: self.tools.map(Arc::new),
-            system: self.system.map(Arc::new),
+            tools: self.tools,
+            system: self.system,
             config: self.config,
             metadata: self.metadata,
         }

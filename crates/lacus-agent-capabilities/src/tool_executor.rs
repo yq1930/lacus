@@ -251,7 +251,8 @@ impl DynPlugin for ToolExecutorPlugin {
                                                 ) || call.name == "wait"
                                             })
                                             .collect();
-                                        if let Some(workspace) = workspace.as_ref()
+                                        if count > 1
+                                            && let Some(workspace) = workspace.as_ref()
                                             && !read_only.iter().all(|read| *read)
                                         {
                                             let mut candidates = Vec::new();
