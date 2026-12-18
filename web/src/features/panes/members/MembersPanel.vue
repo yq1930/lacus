@@ -17,6 +17,15 @@ const panes = usePanesStore()
 
 const members = computed(() => chat.views[props.sessionId]?.members ?? [])
 const { working, stoppable, stopping, stoppingIds, stopAll, stopOne } = useMemberStop(() => props.sessionId)
+const openedMembers = new Set<string>()
+watch(working, (running) => {
+  for (const member of running) {
+    const memberSessionId = member.sessionId
+    if (memberSessionId === undefined || chat.views[memberSessionId] !== undefined || openedMembers.has(memberSessionId)) continue
+    openedMembers.add(memberSessionId)
+    void chat.open(memberSessionId)
+  }
+}, { immediate: true })
 const selected = computed(() => members.value.find((member) => member.requestId === panes.activeMember[props.sessionId]))
 const now = ref(Date.now())
 let ticker: ReturnType<typeof setInterval> | undefined
@@ -100,7 +109,7 @@ function stopMember(member: SessionMember): void {
             class="ui-icon-button member-stop"
             data-variant="ghost"
             data-size="sm"
-            :disabled="stoppingIds.has(member.sessionId)"
+            :disabled="stopping || stoppingIds.has(member.sessionId)"
             :aria-label="t('members.stop')"
             v-tooltip="t('members.stop')"
             @click.stop="stopMember(member)"

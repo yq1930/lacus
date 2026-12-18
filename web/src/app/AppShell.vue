@@ -49,6 +49,7 @@ const stateOf = useSessionState()
 const root = ref<HTMLElement>()
 const drawer = ref<HTMLDialogElement>()
 const resizing = ref(false)
+const splitResizing = ref(false)
 let observer: ResizeObserver | undefined
 
 const settingsRoute = computed(() => route.path === "/settings" || route.path.startsWith("/settings/"))
@@ -440,6 +441,31 @@ function resizeBy(delta: number): void {
   ui.setDetailWidth(ui.detailWidth + delta)
 }
 
+function startSplitResize(event: PointerEvent): void {
+  const region = event.currentTarget instanceof Element ? event.currentTarget.closest(".content-region") : null
+  const contentWidth = region instanceof HTMLElement ? region.clientWidth : ui.shellWidth
+  const width = Math.max(1, contentWidth - (detailOpen.value ? ui.detailWidth : 0))
+  const startX = event.clientX
+  const startRatio = ui.splitRatio
+  splitResizing.value = true
+  const move = (next: PointerEvent): void => {
+    ui.setSplitRatio(startRatio + ((next.clientX - startX) / width) * 100)
+  }
+  const stop = (): void => {
+    splitResizing.value = false
+    window.removeEventListener("pointermove", move)
+    window.removeEventListener("pointerup", stop)
+    window.removeEventListener("pointercancel", stop)
+  }
+  window.addEventListener("pointermove", move)
+  window.addEventListener("pointerup", stop, { once: true })
+  window.addEventListener("pointercancel", stop, { once: true })
+}
+
+function resizeSplitBy(delta: number): void {
+  ui.setSplitRatio(ui.splitRatio + delta)
+}
+
 function focusMain(): void {
   panes.focused = false
   ui.activePane = "main"
@@ -498,7 +524,7 @@ function pressMain(event: PointerEvent): void {
       :data-has-detail="detailOpen"
       :data-detail-expanded="layout?.expanded === true"
       :data-split="splitId !== undefined"
-      :style="{ '--detail-width': `${ui.detailWidth}px` }"
+      :style="{ '--detail-width': `${ui.detailWidth}px`, '--split-ratio': ui.splitRatio }"
     >
       <main id="main" class="main-region" :aria-label="t('a11y.mainContent')" :data-active="splitId !== undefined && ui.activePane === 'main'" @pointerdown="pressMain" @focusin="focusMain">
         <button v-if="!soloWindow && ui.sidebarCollapsed && ui.shellMode !== 'compact' && !settingsRoute" class="ui-icon-button sidebar-reopen" data-variant="ghost" data-size="md" type="button" :aria-label="t('sidebar.openMenu')" v-tooltip="withKeys(t('sidebar.openMenu'), 'toggleSidebar')" @click="ui.sidebarCollapsed = false">
@@ -511,6 +537,24 @@ function pressMain(event: PointerEvent): void {
         <p v-if="connection.phase === 'reconnecting'" class="reconnect-banner" role="status">{{ t("page.reconnecting") }}</p>
         <RouterView :key="settingsRoute ? 'settings' : route.fullPath" />
       </main>
+
+      <div
+        v-if="splitId"
+        class="split-resizer"
+        role="separator"
+        aria-orientation="vertical"
+        :aria-label="t('split.resize')"
+        :aria-valuenow="ui.splitRatio"
+        aria-valuemin="30"
+        aria-valuemax="70"
+        :aria-valuetext="`${ui.splitRatio}%`"
+        :data-resizing="splitResizing ? 'true' : undefined"
+        tabindex="0"
+        @pointerdown.prevent="startSplitResize"
+        @dblclick="ui.setSplitRatio(50)"
+        @keydown.left.prevent="resizeSplitBy(-5)"
+        @keydown.right.prevent="resizeSplitBy(5)"
+      />
 
       <section v-if="splitId" class="split-region" :aria-label="t('split.region')" :data-active="ui.activePane === 'split'" @pointerdown="ui.activePane = 'split'" @focusin="ui.activePane = 'split'">
         <ChatPage :key="splitId" :session-id="splitId" pane="split" />

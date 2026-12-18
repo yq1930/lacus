@@ -2,24 +2,25 @@
 import { computed, watch } from "vue"
 import { useI18n } from "vue-i18n"
 import { ChevronLeft, GitBranch, LoaderCircle, Square } from "lucide-vue-next"
-import { MAIN_BRANCH } from "../../../rpc/protocol"
 import { useChatStore, type SessionMember } from "../../../stores/chat"
 import TimelineView from "../../session/transcript/TimelineView.vue"
 import { memberStatus, memberTask } from "./member-state"
-import { MEMBER_STOP_REASON } from "./stop-members"
+import { useMemberStop } from "./stop-members"
 
 /** One member's own Session, read-only: its transcript as it works, and a stop while it runs. */
 const props = defineProps<{ member: SessionMember }>()
 const emit = defineEmits<{ back: [] }>()
 const { t } = useI18n()
 const chat = useChatStore()
+const { stoppingIds, stopOne } = useMemberStop(() => props.member.sessionId ?? "")
 
 watch(() => props.member.sessionId, (sessionId) => { if (sessionId !== undefined) chat.open(sessionId) }, { immediate: true })
 const view = computed(() => props.member.sessionId === undefined ? undefined : chat.views[props.member.sessionId])
 const status = computed(() => memberStatus(props.member))
+const stopping = computed(() => props.member.sessionId !== undefined && stoppingIds.value.has(props.member.sessionId))
 
 function stop(): void {
-  if (props.member.sessionId !== undefined) void chat.stop(props.member.sessionId, MAIN_BRANCH, MEMBER_STOP_REASON)
+  if (props.member.sessionId !== undefined) void stopOne(props.member.sessionId)
 }
 function loadOlder(): Promise<boolean> {
   return props.member.sessionId === undefined ? Promise.resolve(false) : chat.loadOlder(props.member.sessionId)
@@ -37,8 +38,9 @@ function loadOlder(): Promise<boolean> {
         <GitBranch :size="12" aria-hidden="true" />{{ t("members.worktree") }}
       </span>
       <span class="member-state" :data-status="status">{{ t(`members.status.${status}`) }}</span>
-      <button v-if="status === 'running' && view?.running" type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :aria-label="t('members.stop')" v-tooltip="t('members.stop')" @click="stop">
-        <Square aria-hidden="true" />
+      <button v-if="status === 'running' && view?.running" type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :aria-label="t('members.stop')" v-tooltip="t('members.stop')" :disabled="stopping" @click="stop">
+        <LoaderCircle v-if="stopping" :size="14" class="is-spinning" aria-hidden="true" />
+        <Square v-else aria-hidden="true" />
       </button>
     </header>
     <div v-if="!view || view.status === 'loading'" class="member-loading" role="status">

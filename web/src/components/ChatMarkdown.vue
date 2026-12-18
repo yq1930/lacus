@@ -65,6 +65,7 @@ import { copyText } from "../clipboard"
 import { canChooseWorkspace, openWorkspacePath } from "../desktop"
 import { type AlertKind, githubAlerts } from "./markdown-alerts"
 import { MARKDOWN_COMPONENTS, loadMarkdownRenderer } from "./markdown-renderer"
+import { codeWrap } from "./markdown-code"
 import { computed, inject, onBeforeUnmount, onMounted, shallowRef } from "vue"
 import { useI18n } from "vue-i18n"
 import { useAppearanceStore } from "../stores/appearance"
@@ -95,6 +96,7 @@ const link = inject(LINK_CONTEXT, undefined)
 const codeBlockOptions = computed(() => ({
   fontSize: Math.round(appearance.fontSize * 13 / 14),
   lineHeight: Math.round(appearance.fontSize * 20 / 14),
+  overflow: codeWrap.value ? "wrap" as const : "scroll" as const,
 }))
 const MarkdownRender = shallowRef(renderer)
 const mask = useSecretMask()
@@ -123,8 +125,8 @@ onBeforeUnmount(unwatchTheme)
 
 /** An HTML or SVG code block previews in the detail panel, where the Session has one. */
 const codeBlockProps = computed(() => link?.value?.filePane === true
-  ? { clipboardWriter: copyText, isShowPreview: true, onPreviewCode: previewCode }
-  : { clipboardWriter: copyText, isShowPreview: false })
+  ? { clipboardWriter: copyText, isShowPreview: true, showFontSizeButtons: false, onPreviewCode: previewCode }
+  : { clipboardWriter: copyText, isShowPreview: false, showFontSizeButtons: false })
 
 /** markstream's preview button: the block's code runs in the Session's preview pane. */
 function previewCode(payload: { node?: { code?: unknown }; artifactType?: unknown }): void {
@@ -206,6 +208,7 @@ async function onLinkClick(event: MouseEvent): Promise<void> {
     v-if="MarkdownRender"
     class="chat-markdown"
     :class="{ dark: isDark }"
+    :data-code-wrap="codeWrap ? '' : undefined"
     :content="masked"
     :parse-options="parseOptions"
     :custom-markdown-it="literal"

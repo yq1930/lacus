@@ -91,7 +91,7 @@ export function resolveToolDisplay(toolName: string, input: Record<string, unkno
  * One line of a display diff: removed, added or unchanged context. `line` is its number in
  * the file — the old file for a removed line, the new one otherwise — when the diff says.
  */
-export type DiffLine = { sign: "-" | "+" | " "; text: string; line?: number; omitted?: number }
+export type DiffLine = { sign: "-" | "+" | " "; text: string; line?: number; oldLine?: number; omitted?: number }
 
 const DIFF_LCS_MAX_CELLS = 40_000
 const DIFF_CONTEXT_LINES = 3
@@ -116,7 +116,7 @@ function lcsDiff(oldLines: readonly string[], newLines: readonly string[]): Diff
   let newLine = 1
   while (i < oldCount && j < newCount) {
     if (oldLines[i] === newLines[j]) {
-      ops.push({ sign: " ", text: oldLines[i]!, line: newLine })
+      ops.push({ sign: " ", text: oldLines[i]!, line: newLine, oldLine })
       i++; j++; oldLine++; newLine++
     } else if (lengths[(i + 1) * stride + j]! >= lengths[i * stride + j + 1]!) {
       ops.push({ sign: "-", text: oldLines[i]!, line: oldLine })
@@ -166,7 +166,8 @@ export function diffLines(input: Record<string, unknown>, diff: string | undefin
       }
       const sign = raw.startsWith("+") ? "+" : raw.startsWith("-") ? "-" : " "
       const line = sign === "-" ? oldLine : newLine
-      lines.push({ sign, text: sign === " " ? raw.replace(/^ /, "") : raw.slice(1), ...(line === undefined ? {} : { line }) })
+      const previousOld = sign === "+" ? undefined : oldLine
+      lines.push({ sign, text: sign === " " ? raw.replace(/^ /, "") : raw.slice(1), ...(line === undefined ? {} : { line }), ...(sign === " " && previousOld !== undefined ? { oldLine: previousOld } : {}) })
       if (sign !== "+" && oldLine !== undefined) oldLine++
       if (sign !== "-" && newLine !== undefined) newLine++
     }

@@ -307,6 +307,13 @@ function selectCategory(value: Category): void {
   field.value?.focus()
 }
 
+function cycleCategory(step: 1 | -1): void {
+  const index = categories.value.findIndex(({ value }) => value === scope.value)
+  const next = (index + step + categories.value.length) % categories.value.length
+  const selected = categories.value[next]
+  if (selected !== undefined) selectCategory(selected.value)
+}
+
 function move(step: 1 | -1): void {
   const selected = picked.value
   if (selected === undefined) return
@@ -375,12 +382,12 @@ function onKeydown(event: KeyboardEvent): void {
   } else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
     event.preventDefault()
     move(event.key === "ArrowDown" ? 1 : -1)
+  } else if (event.key === "Tab") {
+    event.preventDefault()
+    cycleCategory(event.shiftKey ? -1 : 1)
   } else if ((event.key === "ArrowLeft" || event.key === "ArrowRight") && query.value === "" && !event.shiftKey) {
     event.preventDefault()
-    const index = categories.value.findIndex(({ value }) => value === category.value)
-    const next = (index + (event.key === "ArrowRight" ? 1 : -1) + categories.value.length) % categories.value.length
-    const selected = categories.value[next]
-    if (selected !== undefined) selectCategory(selected.value)
+    cycleCategory(event.key === "ArrowRight" ? 1 : -1)
   } else if (event.key === "Enter" && picked.value !== undefined) {
     event.preventDefault()
     go(picked.value)
@@ -465,7 +472,7 @@ function onClick(event: MouseEvent): void {
     </div>
     <footer class="switcher-keys" aria-hidden="true">
       <span>{{ t("common.close") }} <kbd>Esc</kbd></span>
-      <span v-if="query === ''">{{ t("switcher.switchCategory") }} <kbd>←</kbd><kbd>→</kbd></span>
+      <span>{{ t("switcher.switchCategory") }} <kbd>Tab</kbd><kbd>⇧Tab</kbd><template v-if="query === ''"><kbd>←</kbd><kbd>→</kbd></template></span>
       <span v-if="query === ''">{{ t("switcher.actionsOnly") }} <kbd>&gt;</kbd></span>
       <span>{{ t("switcher.move") }} <kbd>↑</kbd><kbd>↓</kbd></span>
       <span>{{ t(picked?.run !== undefined ? "switcher.run" : "switcher.open") }} <kbd>↵</kbd></span>

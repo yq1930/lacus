@@ -82,6 +82,7 @@ type Persisted = {
   collapsedWorkspaces: string[]
   lastSessionId: string | undefined
   detailWidth: number
+  splitRatio: number
   /** Sessions shown first in the sidebar, in the order they were pinned. */
   pinnedSessions: string[]
   splitSessionId: string | undefined
@@ -99,7 +100,7 @@ type Persisted = {
 
 /** localStorage is outside the app: read it once, keeping only well-formed fields. */
 function readPersisted(): Persisted {
-  const fallback: Persisted = { sidebarCollapsed: false, collapsedWorkspaces: [], lastSessionId: undefined, detailWidth: DETAIL_MIN, pinnedSessions: [], splitSessionId: undefined, sidebarGroupBy: "project", sidebarSortBy: "recency", workspaceOrder: [], sessionGroups: [], sidebarItems: [...DEFAULT_SIDEBAR_ITEMS], sidebarShowEmpty: true, sidebarShowMembers: false }
+  const fallback: Persisted = { sidebarCollapsed: false, collapsedWorkspaces: [], lastSessionId: undefined, detailWidth: DETAIL_MIN, splitRatio: 50, pinnedSessions: [], splitSessionId: undefined, sidebarGroupBy: "project", sidebarSortBy: "recency", workspaceOrder: [], sessionGroups: [], sidebarItems: [...DEFAULT_SIDEBAR_ITEMS], sidebarShowEmpty: true, sidebarShowMembers: false }
   try {
     const value: unknown = JSON.parse(localStorage.getItem(STORAGE_KEY) ?? "null")
     if (value === null || typeof value !== "object") return fallback
@@ -107,11 +108,15 @@ function readPersisted(): Persisted {
     const width = typeof stored.detailWidth === "number" && Number.isFinite(stored.detailWidth)
       ? Math.min(DETAIL_MAX, Math.max(DETAIL_MIN, stored.detailWidth))
       : fallback.detailWidth
+    const ratio = typeof stored.splitRatio === "number" && Number.isFinite(stored.splitRatio)
+      ? Math.min(70, Math.max(30, Math.round(stored.splitRatio)))
+      : fallback.splitRatio
     return {
       sidebarCollapsed: stored.sidebarCollapsed === true,
       collapsedWorkspaces: Array.isArray(stored.collapsedWorkspaces) ? stored.collapsedWorkspaces.filter((item): item is string => typeof item === "string") : [],
       lastSessionId: typeof stored.lastSessionId === "string" ? stored.lastSessionId : undefined,
       detailWidth: width,
+      splitRatio: ratio,
       pinnedSessions: Array.isArray(stored.pinnedSessions) ? stored.pinnedSessions.filter((item): item is string => typeof item === "string") : [],
       splitSessionId: typeof stored.splitSessionId === "string" ? stored.splitSessionId : undefined,
       sidebarGroupBy: GROUP_BY.find((value) => value === stored.sidebarGroupBy) ?? fallback.sidebarGroupBy,
@@ -153,6 +158,7 @@ export const useUiStore = defineStore("ui", () => {
   const shellWidth = ref(typeof window !== "undefined" && window.innerWidth > 0 ? window.innerWidth : 1200)
   const shellMode = computed<ShellMode>(() => shellWidth.value < 720 ? "compact" : shellWidth.value < 960 ? "regular" : "wide")
   const detailWidth = ref(persisted.detailWidth)
+  const splitRatio = ref(persisted.splitRatio)
   const pinnedSessions = ref(persisted.pinnedSessions)
   const sidebarGroupBy = ref(persisted.sidebarGroupBy)
   const sidebarSortBy = ref(persisted.sidebarSortBy)
@@ -191,9 +197,9 @@ export const useUiStore = defineStore("ui", () => {
   const activePane = ref<Pane>("main")
 
   /** This window's own place, as it was read or last written. */
-  const ownPlace = () => ({ sidebarCollapsed: sidebarCollapsed.value, lastSessionId: lastSessionId.value, detailWidth: detailWidth.value, splitSessionId: splitSessionId.value })
+  const ownPlace = () => ({ sidebarCollapsed: sidebarCollapsed.value, lastSessionId: lastSessionId.value, detailWidth: detailWidth.value, splitRatio: splitRatio.value, splitSessionId: splitSessionId.value })
   let placeWritten = JSON.stringify(ownPlace())
-  watch([sidebarCollapsed, collapsedWorkspaces, lastSessionId, detailWidth, pinnedSessions, splitSessionId, sidebarGroupBy, sidebarSortBy, workspaceOrder, sessionGroups, sidebarItems, sidebarShowEmpty, sidebarShowMembers], () => {
+  watch([sidebarCollapsed, collapsedWorkspaces, lastSessionId, detailWidth, splitRatio, pinnedSessions, splitSessionId, sidebarGroupBy, sidebarSortBy, workspaceOrder, sessionGroups, sidebarItems, sidebarShowEmpty, sidebarShowMembers], () => {
     try {
       // A window writes its own place only when it changed it: one that only took up another
       // window's sidebar change leaves the place stored, the window used last, as it is.
@@ -201,7 +207,7 @@ export const useUiStore = defineStore("ui", () => {
       const changed = JSON.stringify(mine) !== placeWritten
       placeWritten = JSON.stringify(mine)
       const stored = changed ? undefined : readPersisted()
-      const place = stored === undefined ? mine : { sidebarCollapsed: stored.sidebarCollapsed, lastSessionId: stored.lastSessionId, detailWidth: stored.detailWidth, splitSessionId: stored.splitSessionId }
+      const place = stored === undefined ? mine : { sidebarCollapsed: stored.sidebarCollapsed, lastSessionId: stored.lastSessionId, detailWidth: stored.detailWidth, splitRatio: stored.splitRatio, splitSessionId: stored.splitSessionId }
       localStorage.setItem(STORAGE_KEY, JSON.stringify({
         ...place,
         collapsedWorkspaces: collapsedWorkspaces.value,
@@ -297,6 +303,10 @@ export const useUiStore = defineStore("ui", () => {
 
   function setDetailWidth(width: number): void {
     detailWidth.value = Math.min(DETAIL_MAX, Math.max(DETAIL_MIN, Math.round(width)))
+  }
+
+  function setSplitRatio(ratio: number): void {
+    splitRatio.value = Math.min(70, Math.max(30, Math.round(ratio)))
   }
 
   function viewSession(sessionId: string | undefined): void {
@@ -411,7 +421,7 @@ export const useUiStore = defineStore("ui", () => {
   return {
     sidebarCollapsed, lastSessionId, drawerOpen, shellWidth, shellMode, setShellWidth,
     isWorkspaceExpanded, toggleWorkspace, pinnedSessions, togglePinned, unpin,
-    detailWidth, newLine, endingLine, setDetailWidth,
+    detailWidth, splitRatio, setSplitRatio, newLine, endingLine, setDetailWidth,
     sidebarGroupBy, sidebarSortBy, workspaceOrder, sidebarItems, setSidebarItem, sidebarShowEmpty, sidebarShowMembers,
     sessionGroups, sessionGroupOf, moveToSessionGroup, createSessionGroup, renameSessionGroup, deleteSessionGroup,
     viewingSessionId, unread, viewSession, markUnread, setUnread, splitSessionId, splitAvailable, activePane, openSplit, closeSplit,

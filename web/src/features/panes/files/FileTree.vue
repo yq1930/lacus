@@ -96,7 +96,7 @@ const rows = computed<Row[]>(() => {
     if (read.listing.truncated) found.push({ key: `${folder}\0more`, path: folder, name: "", depth, kind: "more" })
   }
   walk("", 0)
-  const changes = git.changedByRoot[props.root]
+  const changes = git.changesFor(props.root)
   if (changes === undefined) return found
   const foldersWithChanges = folderChangesOf(changes)
   return found.map((row) => {
@@ -119,9 +119,9 @@ watch(() => props.sessionId, (sessionId) => {
 
 const requestedChanges = new Set<string>()
 
-/** Reads Git changes once per root on demand, silently leaving non-Git folders uncolored. */
-async function loadGitChanges(root: string): Promise<void> {
-  if (!git.changesAvailable || root === "" || git.changedByRoot[root] !== undefined || requestedChanges.has(root)) return
+/** Reads Git changes on demand (again when `force`), silently leaving non-Git folders uncolored. */
+async function loadGitChanges(root: string, force = false): Promise<void> {
+  if (!git.changesAvailable || root === "" || (!force && git.changesFor(root) !== undefined) || requestedChanges.has(root)) return
   requestedChanges.add(root)
   try {
     await git.changes(root)
@@ -165,7 +165,11 @@ async function revealActive(path: string | undefined): Promise<void> {
   if (props.sessionId !== sessionId || props.activePath !== path) return
   list.value?.querySelector?.<HTMLElement>('.file-tree-row[aria-current="true"]')?.scrollIntoView?.({ block: "nearest" })
 }
-watch(() => props.activePath, (path) => { void revealActive(path) }, { immediate: true })
+watch(() => [props.sessionId, props.activePath] as const, ([, path]) => { void revealActive(path) }, { immediate: true })
+
+async function refresh(): Promise<void> {
+  await Promise.all([files.refreshTree(props.sessionId), loadGitChanges(props.root, true)])
+}
 
 function openMenu(event: MouseEvent, row: Row): void {
   menu.value?.open(event, { path: `${props.root.replace(/\/+$/, "")}/${row.path}`, label: row.path, dir: row.kind === "folder" })
@@ -297,7 +301,7 @@ async function copyRelative(row: Row): Promise<void> {
     <div class="file-tree-head">
       <span class="file-tree-root" :title="root">{{ workspaceName(root) }}</span>
       <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-label="t('files.collapseTree')" v-tooltip="t('files.collapseTree')" @click="files.collapseTree(sessionId)"><ChevronsDownUp aria-hidden="true" /></button>
-      <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-label="t('files.refreshTree')" v-tooltip="t('files.refreshTree')" :disabled="loading" @click="files.refreshTree(sessionId)"><RefreshCw aria-hidden="true" /></button>
+      <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-label="t('files.refreshTree')" v-tooltip="t('files.refreshTree')" :disabled="loading" @click="refresh"><RefreshCw aria-hidden="true" /></button>
     </div>
     <ul ref="list" class="file-tree-list" role="tree">
       <li v-for="row in rows" :key="row.key" role="none">

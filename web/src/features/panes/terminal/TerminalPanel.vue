@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from "vue"
 import { useI18n } from "vue-i18n"
-import { Plus, SquareTerminal, X } from "lucide-vue-next"
+import { Eraser, Plus, RotateCcw, SquareTerminal, X } from "lucide-vue-next"
 import { useConnectionStore } from "../../../stores/connection"
 import { usePanesStore } from "../../../stores/panes"
 import { useSessionsStore } from "../../../stores/sessions"
@@ -17,7 +17,9 @@ const terminals = useTerminalsStore()
 const panes = usePanesStore()
 const list = computed(() => terminals.bySession[props.sessionId] ?? [])
 const active = computed(() => terminals.active[props.sessionId])
+const activeTerminal = computed(() => list.value.find((terminal) => terminal.terminalId === active.value))
 const cwd = computed(() => sessions.byId.get(props.sessionId)?.cwd)
+const view = ref<InstanceType<typeof TerminalView>>()
 const opening = ref(false)
 const error = ref("")
 /** The Session this panel already gave a first terminal, so closing the last tab leaves it empty. */
@@ -27,8 +29,7 @@ function message(cause: unknown): string {
   return cause instanceof Error && cause.message ? cause.message : String(cause)
 }
 
-async function openTerminal(): Promise<void> {
-  const directory = cwd.value
+async function openTerminal(directory = cwd.value): Promise<void> {
   if (directory === undefined || opening.value) return
   opening.value = true
   error.value = ""
@@ -74,6 +75,20 @@ watch(() => [props.sessionId, connection.phase === "connected"] as const, async 
   offered = sessionId
   if (list.value.length === 0) await openTerminal()
 }, { immediate: true })
+
+async function reopenTerminal(): Promise<void> {
+  const current = activeTerminal.value
+  if (current === undefined || !current.exited) return
+  const directory = current.cwd !== "" ? current.cwd : cwd.value
+  error.value = ""
+  try {
+    await terminals.close(props.sessionId, current.terminalId)
+  } catch (cause) {
+    error.value = message(cause)
+    return
+  }
+  await openTerminal(directory)
+}
 </script>
 
 <template>
@@ -88,14 +103,20 @@ watch(() => [props.sessionId, connection.phase === "connected"] as const, async 
           <button type="button" class="panel-tab-close" :aria-label="t('terminal.close')" @click="closeTerminal(terminal.terminalId)"><X :size="12" aria-hidden="true" /></button>
         </div>
       </div>
-      <button type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :disabled="opening || cwd === undefined || connection.phase !== 'connected'" :aria-label="t('terminal.new')" v-tooltip="t('terminal.new')" @click="openTerminal">
-        <Plus aria-hidden="true" />
-      </button>
+      <div class="panel-tab-actions">
+        <button v-if="activeTerminal?.exited" type="button" class="ui-button terminal-reopen" data-variant="secondary" data-size="xs" :disabled="opening || cwd === undefined || connection.phase !== 'connected'" @click="reopenTerminal"><RotateCcw aria-hidden="true" />{{ t("terminal.reopen") }}</button>
+        <button type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :disabled="active === undefined" :aria-label="t('terminal.clear')" v-tooltip="t('terminal.clear')" @click="view?.clear()">
+          <Eraser aria-hidden="true" />
+        </button>
+        <button type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :disabled="opening || cwd === undefined || connection.phase !== 'connected'" :aria-label="t('terminal.new')" v-tooltip="t('terminal.new')" @click="openTerminal()">
+          <Plus aria-hidden="true" />
+        </button>
+      </div>
     </header>
     <p v-if="error" class="ui-banner terminal-error" data-tone="danger" role="alert">{{ error }}</p>
-    <TerminalView v-if="active" :key="active" :terminal-id="active" :session-id="sessionId" @exited="terminals.markExited(sessionId, $event)" @gone="terminals.forget(sessionId, $event)" />
+    <TerminalView v-if="active" ref="view" :key="active" :terminal-id="active" :session-id="sessionId" @exited="terminals.markExited(sessionId, $event)" @gone="terminals.forget(sessionId, $event)" />
     <div v-else-if="!opening" class="terminal-empty">
-      <button type="button" class="ui-button" data-variant="secondary" data-size="sm" :disabled="cwd === undefined || connection.phase !== 'connected'" @click="openTerminal"><Plus aria-hidden="true" />{{ t("terminal.new") }}</button>
+      <button type="button" class="ui-button" data-variant="secondary" data-size="sm" :disabled="cwd === undefined || connection.phase !== 'connected'" @click="openTerminal()"><Plus aria-hidden="true" />{{ t("terminal.new") }}</button>
     </div>
   </div>
 </template>

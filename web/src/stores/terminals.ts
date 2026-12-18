@@ -51,6 +51,11 @@ export const useTerminalsStore = defineStore("terminals", () => {
     activate(sessionId, terminal.terminalId)
   }
 
+  /** Sends keystrokes or pasted text to a terminal without an Enter of its own. */
+  async function write(terminalId: string, data: string): Promise<void> {
+    await connection.client.call("terminal.write", { terminalId, data }, readAck)
+  }
+
   function activate(sessionId: string, terminalId: string | undefined): void {
     active.value = { ...active.value, [sessionId]: terminalId }
   }
@@ -77,5 +82,5 @@ export const useTerminalsStore = defineStore("terminals", () => {
     forget(sessionId, terminalId)
   }
 
-  return { bySession, active, available, load, reload, open, activate, markExited, forget, close }
+  return { bySession, active, available, load, reload, open, write, activate, markExited, forget, close }
 })

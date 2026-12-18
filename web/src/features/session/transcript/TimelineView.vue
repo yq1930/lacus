@@ -242,7 +242,7 @@ function noteActiveArrivals(): void {
 watch(settledRows, noteSettledArrivals, { immediate: true })
 watch(activeRows, noteActiveArrivals, { immediate: true })
 watch(following, (nowFollowing) => { if (nowFollowing) unseenCount.value = 0 })
-watch(() => props.sessionId, () => {
+watch(() => [props.sessionId, props.branchId] as const, () => {
   settledArrivalsInitialized = false
   activeArrivalsInitialized = false
   previousSettledKeys = []
@@ -458,7 +458,16 @@ const displayedMarkers = computed<RailMarker[]>(() => {
   const current = currentMarker.value
   const keep = new Set<string>()
   const chapters = all.filter((marker) => marker.chapter === true)
-  if (chapters.length <= RAIL_MAX_TICKS / 2) for (const marker of chapters) keep.add(marker.key)
+  const chapterLimit = Math.floor(RAIL_MAX_TICKS / 2)
+  if (chapters.length <= chapterLimit) {
+    for (const marker of chapters) keep.add(marker.key)
+  } else {
+    for (let index = 0; index < chapterLimit; index++) {
+      const at = chapterLimit <= 1 ? 0 : Math.round(index * (chapters.length - 1) / (chapterLimit - 1))
+      const marker = chapters[at]
+      if (marker !== undefined) keep.add(marker.key)
+    }
+  }
   const first = all[0]
   const last = all.at(-1)
   if (first !== undefined) keep.add(first.key)
@@ -511,6 +520,7 @@ function scheduleToEnd(): void {
 /** Scrolls the message at `index` into the middle of the view and marks it for a moment. */
 function jumpTo(index: number, behavior: "smooth" | "auto" = "auto"): void {
   following.value = false
+  cancelEndFrame()
   virtualizer.value.scrollToIndex(index, { align: "center", behavior })
   jumpTarget.value = index
   clearTimeout(jumpTimer)
@@ -750,7 +760,10 @@ function onScroll(): void {
   const resizing = lastHeight !== undefined && lastHeight !== element.clientHeight
   lastHeight = element.clientHeight
   if (distance <= 1) following.value = true
-  else if (up === undefined ? distance > FOLLOW_THRESHOLD_PX && !resizing : up) following.value = false
+  else if (up === undefined ? distance > FOLLOW_THRESHOLD_PX && !resizing : up) {
+    following.value = false
+    cancelEndFrame()
+  }
   else if (up === false && distance <= FOLLOW_THRESHOLD_PX) following.value = true
   lastTop = top
   readingOffset.value = top - (list.value?.offsetTop ?? 0) + element.clientHeight / 3
@@ -761,7 +774,10 @@ function onScroll(): void {
 function moved(up: boolean): void {
   settle()
   handMove = { up, at: performance.now() }
-  if (up && (viewport.value?.scrollTop ?? 0) > 0) following.value = false
+  if (up) {
+    cancelEndFrame()
+    if ((viewport.value?.scrollTop ?? 0) > 0) following.value = false
+  }
 }
 
 function onWheel(event: WheelEvent): void {
@@ -801,6 +817,7 @@ function released(): void {
 
 async function toEnd(): Promise<void> {
   await nextTick()
+  if (!following.value) return
   const element = viewport.value
   if (element !== undefined) element.scrollTop = element.scrollHeight
 }

@@ -9,6 +9,7 @@ import FindingsBlock from "./FindingsBlock.vue"
 import MarkdownImage from "./MarkdownImage.vue"
 import TaskBlock from "./TaskBlock.vue"
 import WidgetBlock from "./WidgetBlock.vue"
+import { createMarkdownCodeBlock } from "./markdown-code"
 
 /** The renderer's `custom-id`: a ```widget block draws as the picture it holds (WidgetBlock), a ```task block as a card (TaskBlock), a ```choices block as quick replies (ChoicesBlock), a ```findings block as review findings (FindingsBlock), and a Markdown image as MarkdownImage. */
 export const MARKDOWN_COMPONENTS = "lacus"
@@ -24,7 +25,7 @@ export function loadMarkdownRenderer(): Promise<Component> {
   return loading ??= import("markstream-vue").then(({ default: renderer, setCustomComponents, setMermaidLoader, setMermaidWorker, CodeBlockNode }) => {
     setMermaidLoader(loadMermaid)
     setMermaidWorker(inlineMermaidParser())
-    setCustomComponents(MARKDOWN_COMPONENTS, { [WIDGET_LANGUAGE]: WidgetBlock, [TASK_LANGUAGE]: TaskBlock, [CHOICES_LANGUAGE]: ChoicesBlock, [FINDINGS_LANGUAGE]: FindingsBlock, image: imageNode(CodeBlockNode) })
+    setCustomComponents(MARKDOWN_COMPONENTS, { code_block: createMarkdownCodeBlock(CodeBlockNode), [WIDGET_LANGUAGE]: WidgetBlock, [TASK_LANGUAGE]: TaskBlock, [CHOICES_LANGUAGE]: ChoicesBlock, [FINDINGS_LANGUAGE]: FindingsBlock, image: imageNode(CodeBlockNode) })
     return renderer
   })
 }

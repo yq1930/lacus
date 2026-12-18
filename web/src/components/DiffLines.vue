@@ -1,3 +1,29 @@
+<script lang="ts">
+import { ref as vueRef } from "vue"
+
+type DiffMode = "unified" | "split"
+const MODE_STORAGE_KEY = "lacus.diff.mode"
+
+function readStoredMode(): DiffMode | undefined {
+  try {
+    if (typeof localStorage === "undefined") return undefined
+    const stored = localStorage.getItem(MODE_STORAGE_KEY)
+    return stored === "unified" || stored === "split" ? stored : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/** The unified / split choice, shared by every diff in the window and kept across reloads. */
+const sharedMode = vueRef<DiffMode>(readStoredMode() ?? "unified")
+if (typeof window !== "undefined") {
+  window.addEventListener("storage", (event) => {
+    if (event.key !== MODE_STORAGE_KEY) return
+    if (event.newValue === "unified" || event.newValue === "split") sharedMode.value = event.newValue
+  })
+}
+</script>
+
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue"
 import { useI18n } from "vue-i18n"
@@ -11,7 +37,6 @@ import type { DiffLine } from "../features/session/transcript/tool-display"
  * `viewSwitch` adds a compact Unified / Split switch; Split pairs removed and added lines
  * side by side, and falls back to Unified when the container is too narrow.
  */
-type DiffMode = "unified" | "split"
 
 const props = defineProps<{
   lines: readonly DiffLine[]
@@ -276,7 +301,7 @@ function computeOldNumbers(source: readonly DiffLine[]): Array<number | undefine
 
 function fillSegmentOldNumbers(source: readonly DiffLine[], start: number, end: number, result: Array<number | undefined>): void {
   if (end <= start) return
-  const blocks: Array<{ start: number; end: number; deltaBefore?: number; deltaAfter?: number }> = []
+  const blocks: Array<{ start: number; end: number; removed: number; added: number; firstOld?: number; firstNew?: number }> = []
   let index = start
   while (index < end) {
     const line = source[index]!
@@ -301,26 +326,45 @@ function fillSegmentOldNumbers(source: readonly DiffLine[], start: number, end: 
       }
       index++
     }
-    if (removed > 0 && added > 0 && firstOld !== undefined && firstNew !== undefined) {
-      blocks.push({ start: blockStart, end: index, deltaBefore: firstOld - firstNew, deltaAfter: firstOld + removed - (firstNew + added) })
-    } else {
-      blocks.push({ start: blockStart, end: index })
+    blocks.push({ start: blockStart, end: index, removed, added, ...(firstOld === undefined ? {} : { firstOld }), ...(firstNew === undefined ? {} : { firstNew }) })
+  }
+  if (blocks.length === 0) return
+  const deltas = new Array<number | undefined>(blocks.length + 1)
+  const anchor = (gap: number, delta: number): void => {
+    if (deltas[gap] === undefined) deltas[gap] = delta
+  }
+  for (let blockIndex = 0; blockIndex < blocks.length; blockIndex++) {
+    const block = blocks[blockIndex]!
+    if (block.firstOld !== undefined && block.firstNew !== undefined) {
+      const before = block.firstOld - block.firstNew
+      anchor(blockIndex, before)
+      anchor(blockIndex + 1, before + block.removed - block.added)
     }
   }
-  const first = blocks[0]
-  if (first?.deltaBefore !== undefined) {
-    for (let at = start; at < first.start; at++) {
+  for (let blockIndex = 0; blockIndex <= blocks.length; blockIndex++) {
+    const gapStart = blockIndex === 0 ? start : blocks[blockIndex - 1]!.end
+    const gapEnd = blockIndex === blocks.length ? end : blocks[blockIndex]!.start
+    for (let at = gapStart; at < gapEnd; at++) {
       const line = source[at]!
-      if (line.sign === " " && line.line !== undefined) result[at] = line.line + first.deltaBefore
+      if (line.sign === " " && line.line !== undefined && line.oldLine !== undefined) anchor(blockIndex, line.oldLine - line.line)
     }
   }
   for (let blockIndex = 0; blockIndex < blocks.length; blockIndex++) {
     const block = blocks[blockIndex]!
-    const next = blocks[blockIndex + 1]
-    const delta = block.deltaAfter ?? next?.deltaBefore
+    const change = block.removed - block.added
+    if (deltas[blockIndex] !== undefined && deltas[blockIndex + 1] === undefined) deltas[blockIndex + 1] = deltas[blockIndex]! + change
+  }
+  for (let blockIndex = blocks.length - 1; blockIndex >= 0; blockIndex--) {
+    const block = blocks[blockIndex]!
+    const change = block.removed - block.added
+    if (deltas[blockIndex] === undefined && deltas[blockIndex + 1] !== undefined) deltas[blockIndex] = deltas[blockIndex + 1]! - change
+  }
+  for (let blockIndex = 0; blockIndex <= blocks.length; blockIndex++) {
+    const delta = deltas[blockIndex]
     if (delta === undefined) continue
-    const gapEnd = next?.start ?? end
-    for (let at = block.end; at < gapEnd; at++) {
+    const gapStart = blockIndex === 0 ? start : blocks[blockIndex - 1]!.end
+    const gapEnd = blockIndex === blocks.length ? end : blocks[blockIndex]!.start
+    for (let at = gapStart; at < gapEnd; at++) {
       const line = source[at]!
       if (line.sign === " " && line.line !== undefined) result[at] = line.line + delta
     }
@@ -365,7 +409,7 @@ function buildModel(source: readonly DiffLine[]): { inlines: Map<number, InlineS
       continue
     }
     if (line.sign === " ") {
-      const oldNumber = oldNumbers[index] ?? line.line
+      const oldNumber = line.oldLine ?? oldNumbers[index] ?? line.line
       splitRows.push({
         kind: "context",
         key: `context-${index}`,
@@ -457,29 +501,22 @@ function parts(index: number): readonly InlineSegment[] | undefined {
   return model.value.inlines.get(index)
 }
 
-const MODE_STORAGE_KEY = "lacus.diff.mode"
 const SPLIT_MIN_WIDTH = 560
 
-function readStoredMode(): DiffMode | undefined {
-  try {
-    if (typeof localStorage === "undefined") return undefined
-    const stored = localStorage.getItem(MODE_STORAGE_KEY)
-    return stored === "unified" || stored === "split" ? stored : undefined
-  } catch {
-    return undefined
-  }
-}
-
-const selectedMode = ref<DiffMode>(props.mode ?? (props.viewSwitch === true ? readStoredMode() : undefined) ?? "unified")
+const selectedMode = ref<DiffMode>(props.mode ?? (props.viewSwitch === true ? sharedMode.value : "unified"))
 watch(() => props.mode, (mode) => {
   if (mode !== undefined) selectedMode.value = mode
 })
 watch(() => props.viewSwitch, (enabled) => {
-  if (enabled && props.mode === undefined) selectedMode.value = readStoredMode() ?? selectedMode.value
+  if (enabled && props.mode === undefined) selectedMode.value = sharedMode.value
+})
+watch(sharedMode, (mode) => {
+  if (props.mode === undefined && props.viewSwitch === true) selectedMode.value = mode
 })
 
 function setMode(mode: DiffMode): void {
   selectedMode.value = mode
+  sharedMode.value = mode
   try {
     if (typeof localStorage !== "undefined") localStorage.setItem(MODE_STORAGE_KEY, mode)
   } catch {
@@ -524,9 +561,9 @@ const layout = computed<DiffMode>(() => (
 <template>
   <div ref="root" class="diff-shell" :data-layout="layout">
     <div v-if="viewSwitch && hasChanges && !narrow" class="diff-toolbar">
-      <div class="ui-segmented diff-view-switch" role="tablist" :aria-label="t('diff.view')">
-        <button type="button" role="tab" :aria-selected="selectedMode === 'unified'" @click="setMode('unified')">{{ t("diff.unified") }}</button>
-        <button type="button" role="tab" :aria-selected="selectedMode === 'split'" @click="setMode('split')">{{ t("diff.split") }}</button>
+      <div class="ui-segmented diff-view-switch" role="group" :aria-label="t('diff.view')">
+        <button type="button" :aria-pressed="selectedMode === 'unified'" @click="setMode('unified')">{{ t("diff.unified") }}</button>
+        <button type="button" :aria-pressed="selectedMode === 'split'" @click="setMode('split')">{{ t("diff.split") }}</button>
       </div>
     </div>
     <div v-if="layout === 'unified'" class="diff-lines" :data-numbered="numbered ? '' : undefined">
@@ -540,6 +577,7 @@ const layout = computed<DiffMode>(() => (
           :tabindex="pickable && line.omitted === undefined ? 0 : undefined"
           @click="pickable && line.omitted === undefined && emit('pick', index)"
           @keydown.enter.prevent="pickable && line.omitted === undefined && emit('pick', index)"
+          @keydown.space.prevent="pickable && line.omitted === undefined && emit('pick', index)"
         >
           <template v-if="line.omitted !== undefined">
             <span class="diff-omitted">{{ t("diff.omitted", { count: line.omitted }, line.omitted) }}</span>
@@ -591,6 +629,7 @@ const layout = computed<DiffMode>(() => (
                 :tabindex="pickable && cell.line.omitted === undefined ? 0 : undefined"
                 @click="pickable && cell.line.omitted === undefined && emit('pick', cell.index)"
                 @keydown.enter.prevent="pickable && cell.line.omitted === undefined && emit('pick', cell.index)"
+                @keydown.space.prevent="pickable && cell.line.omitted === undefined && emit('pick', cell.index)"
               >
                 <span
                   v-if="numbered"
@@ -639,7 +678,7 @@ const layout = computed<DiffMode>(() => (
 .diff-toolbar { display: flex; justify-content: flex-end; padding: var(--space-1) var(--space-2) 0; }
 .diff-toolbar .ui-segmented { height: var(--control-sm); padding: 2px; border-radius: var(--control-sm-radius); }
 .diff-toolbar .ui-segmented > button { height: 22px; padding: 0 var(--space-2); border-radius: var(--control-xs-radius); font-size: var(--text-xs); }
-.diff-toolbar .ui-segmented > button[aria-selected="true"] { color: var(--primary-ink); }
+.diff-toolbar .ui-segmented > button[aria-pressed="true"] { color: var(--primary-ink); }
 .diff-lines { padding: var(--space-2) 0; font: var(--text-sm)/var(--leading-mono) var(--font-mono); }
 .diff-line { display: grid; grid-template-columns: 1.8ch minmax(0, 1fr); padding: 0 var(--space-3); white-space: pre-wrap; overflow-wrap: anywhere; }
 .diff-lines[data-numbered] .diff-line { grid-template-columns: minmax(4.2ch, max-content) 1.8ch minmax(0, 1fr); }

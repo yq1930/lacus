@@ -2,7 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, useId, watch } from "vue"
 import { useRoute, useRouter } from "vue-router"
 import { useI18n } from "vue-i18n"
-import { ArrowUp, CornerDownRight, FileSearch, FileText, Gauge, Paperclip, Plus, Square, SquareTerminal, X } from "lucide-vue-next"
+import { ArrowUp, CornerDownRight, FileSearch, FileText, Gauge, Keyboard, Paperclip, Plus, Square, SquareSlash, SquareTerminal, X } from "lucide-vue-next"
 import type { ContextUsage, DraftAttachments, FileCandidate, ModelId, PermissionPreset, PermissionPolicy, UsageReport } from "../../../rpc/protocol"
 import type { ShellMode } from "../../../rpc/shell"
 import { linkMentions, type FileMention } from "../../../mentions"
@@ -27,6 +27,7 @@ import { useHistoryRecall } from "./composer-history"
 import { useMentionPicker } from "./composer-mentions"
 import { quoteInto } from "./quote"
 import { useOutputStyleCommand } from "./output-style-command"
+import { shortcutText, type ShortcutCommand } from "../../../app/shortcuts"
 
 /**
  * The Session commands the menu lists, each only when given. Errors are reported by the callee; one
@@ -139,6 +140,7 @@ const draft = computed(() => props.draftKey === undefined ? localDraft : drafts.
 const modelMenu = ref<InstanceType<typeof ComposerModelMenu>>()
 const modeMenu = ref<InstanceType<typeof ComposerModeMenu>>()
 const menuId = useId()
+const pasteDialogId = useId()
 const text = computed({ get: () => draft.value.text, set: (value) => { draft.value.text = value } })
 /** The draft as a shell command, when it starts with `!`. */
 const shellCommand = computed(() => {
@@ -176,11 +178,50 @@ const imagePreview = ref<InstanceType<typeof ImagePreviewDialog>>()
 const previewId = ref<number>()
 const previewImage = computed(() => images.value.find((image) => image.id === previewId.value))
 watch(previewImage, (image) => { if (image === undefined) imagePreview.value?.close() })
+const pasteDialog = ref<HTMLDialogElement>()
+const previewPasteId = ref<number>()
+const previewPaste = computed(() => pastes.value.find((paste) => paste.id === previewPasteId.value))
+watch(pastes, (list) => {
+  if (previewPasteId.value !== undefined && !list.some((paste) => paste.id === previewPasteId.value)) closePaste()
+})
 
 function showImage(id: number): void {
   previewId.value = id
   const image = images.value.find((candidate) => candidate.id === id)
   if (image !== undefined) imagePreview.value?.open(image.url)
+}
+
+function showPaste(id: number): void {
+  previewPasteId.value = id
+  const dialog = pasteDialog.value
+  if (dialog !== undefined && dialog.open !== true) dialog.showModal()
+}
+
+function closePaste(): void {
+  if (pasteDialog.value?.open === true) pasteDialog.value.close()
+  previewPasteId.value = undefined
+}
+
+function pasteClosed(): void {
+  previewPasteId.value = undefined
+}
+
+function deletePaste(paste: { id: number; text: string }): void {
+  removePaste(paste.id)
+  closePaste()
+}
+
+async function expandPaste(paste: { id: number; text: string }): Promise<void> {
+  const current = text.value
+  text.value = current === "" ? paste.text : `${current}${current.endsWith("\n") ? "" : "\n"}${paste.text}`
+  closePaste()
+  removePaste(paste.id)
+  forgetRecall()
+  await nextTick()
+  resize()
+  const element = field.value
+  element?.focus()
+  element?.setSelectionRange(text.value.length, text.value.length)
 }
 const { candidates, active: candidateActive, open: mentionOpen, shown: mentionShown, searching: mentionSearching, update: updateMention, accept: acceptCandidate, insert: insertFile, move: moveCandidate, dismiss: dismissMention, reset: resetMention } = useMentionPicker({ field, draft, focused, search: () => shellCommand.value === undefined ? props.searchFiles : undefined, resize })
 const { recall, forget: forgetRecall } = useHistoryRecall({ field, draft, history: () => props.history ?? [], resize })
@@ -191,6 +232,7 @@ watch(() => props.draftKey, () => {
   fileDialog.value?.close()
   imagePreview.value?.close()
   previewId.value = undefined
+  closePaste()
   void nextTick(resize)
 })
 // The draft also changes from outside the field: a send, a failed send, a stop that returns queued messages.
@@ -242,6 +284,25 @@ const { matches, commandMode, open: menuOpen, active: activeIndex, move: moveCom
   describe: (entry) => entry.category === "skill" ? entry.description ?? "" : t(`composer.command.${entry.name}`),
   listSkills: () => props.listSkills,
 })
+const COMMAND_SHORTCUTS: Partial<Record<string, ShortcutCommand>> = {
+  diff: "toggleDiff",
+  models: "openModelMenu",
+  permissions: "openModeMenu",
+  help: "showShortcuts",
+  config: "openSettings",
+  resume: "searchSessions",
+  new: "newSession",
+  clear: "newSession",
+}
+const commandShortcuts = new Map<string, string>()
+for (const [name, command] of Object.entries(COMMAND_SHORTCUTS) as Array<[string, ShortcutCommand]>) {
+  const keys = shortcutText(command)
+  if (keys !== undefined) commandShortcuts.set(name, keys)
+}
+function commandShortcut(name: string): string | undefined {
+  return commandShortcuts.get(name)
+}
+const shortcutsKey = shortcutText("showShortcuts") ?? (typeof navigator !== "undefined" && navigator.userAgent.includes("Mac") ? "⌘/" : "Ctrl+/")
 watch([activeIndex, menuOpen], () => {
   if (!menuOpen.value) return
   void nextTick(() => {
@@ -514,6 +575,20 @@ async function runMenuEntry(entry: MenuEntry): Promise<void> {
   field.value?.focus()
 }
 
+/** Tab completes the highlighted command into the field so Enter, not Tab, decides whether it runs. */
+async function completeMenuEntry(entry: MenuEntry): Promise<void> {
+  if (composing.value) return
+  if (entry.category === "skill") text.value = `$skill: ${entry.name} `
+  else if (ARGUMENT_COMMANDS.includes(entry.name) || COMMAND_ARGUMENTS[entry.name] !== undefined) text.value = `/${entry.name} `
+  else text.value = `/${entry.name}`
+  forgetRecall()
+  await nextTick()
+  resize()
+  const element = field.value
+  element?.focus()
+  element?.setSelectionRange(text.value.length, text.value.length)
+}
+
 /**
  * A failed command's words go back into the draft that ran it, even after a switch to another Session,
  * but only into an empty field: ahead of newly typed words they would turn those into its argument.
@@ -617,7 +692,7 @@ function onKeydown(event: KeyboardEvent): void {
   if (menuOpen.value && event.key === "Tab" && !event.shiftKey && !event.metaKey && !event.ctrlKey && !event.altKey) {
     event.preventDefault()
     const entry = matches.value[activeIndex.value]
-    if (entry !== undefined) void runMenuEntry(entry)
+    if (entry !== undefined) void completeMenuEntry(entry)
     return
   }
   if (event.key === "Escape" && text.value.startsWith("/") && !dismissed.value) {
@@ -739,6 +814,20 @@ function openMenu(menu: "mode" | "model" | "attach"): void {
   else if (!sending.value && !draft.value.reading) upload.value?.click()
 }
 
+async function openSlashCommands(): Promise<void> {
+  if (composing.value) return
+  if (text.value.trim() === "") {
+    text.value = "/"
+    dismissed.value = false
+    forgetRecall()
+  }
+  await nextTick()
+  resize()
+  const element = field.value
+  element?.focus()
+  element?.setSelectionRange(text.value.length, text.value.length)
+}
+
 /** A file drag is a drop target here; text dragged into the field keeps the field's own handling. */
 function onDragOver(event: DragEvent): void {
   if ([...(event.dataTransfer?.types ?? [])].includes("Files")) event.preventDefault()
@@ -765,7 +854,7 @@ defineExpose({
           <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-label="t('composer.removeAttachment')" @click="removeImage(image.id)"><X aria-hidden="true" /></button>
         </span>
         <span v-for="paste in pastes" :key="paste.id" class="draft-chip">
-          <span>{{ t("composer.pastedText", { lines: paste.text.split("\n").length }) }}</span>
+          <button type="button" class="draft-paste-trigger" :aria-label="t('composer.previewPastedText', { lines: paste.text.split('\n').length })" aria-haspopup="dialog" v-tooltip="t('composer.previewPastedText', { lines: paste.text.split('\n').length })" @click="showPaste(paste.id)">{{ t("composer.pastedText", { lines: paste.text.split("\n").length }) }}</button>
           <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-label="t('composer.removeAttachment')" @click="removePaste(paste.id)"><X aria-hidden="true" /></button>
         </span>
         <span v-for="file in files" :key="file.id" class="draft-chip" :title="file.name"><FileText :size="14" aria-hidden="true" /><span class="draft-file-name">{{ file.name }}</span><button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-label="t('composer.removeFile', { name: file.name })" @click="removeFile(file.id)"><X aria-hidden="true" /></button></span>
@@ -788,6 +877,7 @@ defineExpose({
           <span class="command-category">{{ index === 0 || matches[index - 1]?.category !== command.category ? t(`composer.category.${command.category}`) : '' }}</span>
           <span class="command-name">/{{ command.name }}<span v-if="command.category !== 'skill' && COMMAND_ARGUMENTS[command.name] !== undefined" class="command-argument">{{ ` ${COMMAND_ARGUMENTS[command.name]}` }}</span><span v-else-if="command.category === 'skill' && command.argument" class="command-argument">{{ ` ${command.argument}` }}</span></span>
           <span class="command-description">{{ command.category === 'skill' ? command.description : t(`composer.command.${command.name}`) }}</span>
+          <kbd v-if="command.category !== 'skill' && commandShortcut(command.name) !== undefined" class="ui-kbd command-shortcut">{{ commandShortcut(command.name) }}</kbd>
         </button>
         <p class="command-keys">{{ t("composer.commandKeys") }}</p>
       </div>
@@ -849,6 +939,9 @@ defineExpose({
             </template>
             <button v-if="attachments" type="button" class="ui-menu-item" :disabled="sending || !!draft.reading" @click="upload?.click()"><Paperclip aria-hidden="true" />{{ t("composer.attachFiles") }}</button>
             <button v-if="searchFiles" type="button" class="ui-menu-item" @click="fileDialog?.open()"><FileSearch aria-hidden="true" />{{ t("composer.workspaceFiles") }}</button>
+            <hr class="ui-menu-separator">
+            <button type="button" class="ui-menu-item" @click="openSlashCommands"><SquareSlash aria-hidden="true" /><span>{{ t("composer.slashCommands") }}</span><kbd class="ui-kbd ui-menu-meta">/</kbd></button>
+            <button type="button" class="ui-menu-item" @click="ui.shortcutsOpen = true"><Keyboard aria-hidden="true" /><span>{{ t("composer.keyboardShortcuts") }}</span><kbd class="ui-kbd ui-menu-meta">{{ shortcutsKey }}</kbd></button>
           </RowActionMenu>
           <ComposerModeMenu v-if="workModes.length && variant !== 'panel'" ref="modeMenu" :modes="workModes" :current="workMode" :policy="permission?.policy" :disabled="changingMode" @select="onMode" />
           <ComposerModelMenu v-if="variant !== 'panel'" ref="modelMenu" :model="model" :selectable="modelSelectable" :disabled="changingModel || changingEffort" :effort="reasoningEffort" :effort-selectable="selectEffort !== undefined" @select="onModel" @effort="onEffort" />
@@ -879,6 +972,23 @@ defineExpose({
     </div>
   </section>
   <ImagePreviewDialog ref="imagePreview" :label="t('composer.previewImage')" :alt="t('composer.imageAttachment')" @close="previewId = undefined" />
+  <dialog ref="pasteDialog" class="ui-dialog paste-preview" data-size="lg" :aria-labelledby="pasteDialogId" @cancel.prevent="closePaste" @close="pasteClosed" @click.self="closePaste" @keydown.esc.stop>
+    <header class="ui-dialog-header">
+      <div>
+        <h2 :id="pasteDialogId" class="ui-dialog-title">{{ t("composer.pastedTextPreview") }}</h2>
+        <p v-if="previewPaste" class="ui-dialog-description">{{ t("composer.pastePreviewMeta", { lines: previewPaste.text.split("\n").length, chars: [...previewPaste.text].length }) }}</p>
+      </div>
+      <button type="button" class="ui-icon-button ui-dialog-close" data-variant="ghost" data-size="sm" :aria-label="t('common.close')" @click="closePaste"><X aria-hidden="true" /></button>
+    </header>
+    <div v-if="previewPaste" class="paste-preview-body">
+      <pre class="paste-preview-text" tabindex="0">{{ previewPaste.text }}</pre>
+    </div>
+    <footer class="ui-dialog-footer">
+      <button v-if="previewPaste" type="button" class="ui-button paste-preview-delete" data-variant="danger-ghost" @click="deletePaste(previewPaste)">{{ t("composer.deletePaste") }}</button>
+      <button type="button" class="ui-button" data-variant="secondary" @click="closePaste">{{ t("common.close") }}</button>
+      <button v-if="previewPaste" type="button" class="ui-button" data-variant="primary" @click="expandPaste(previewPaste)">{{ t("composer.expandPaste") }}</button>
+    </footer>
+  </dialog>
   <WorkspaceFileDialog v-if="searchFiles" ref="fileDialog" :search="searchFiles" @select="insertFile" />
 </template>
 
@@ -897,7 +1007,8 @@ defineExpose({
 .composer-panel[data-variant="panel"] { padding: var(--space-2) var(--space-3) var(--space-3); }
 .composer-panel[data-variant="panel"] .composer-input { min-height: 48px; }
 .command-menu { position: absolute; bottom: calc(100% + var(--space-2)); left: 0; width: 100%; max-width: none; max-height: min(320px, 50dvh); overflow-y: auto; transform-origin: bottom left; --popover-enter-y: 4px; }
-.command-item { display: grid; grid-template-columns: 48px clamp(128px, 28%, 192px) minmax(0, 1fr); }
+.command-item { display: grid; grid-template-columns: 48px clamp(128px, 28%, 192px) minmax(0, 1fr) auto; }
+.command-shortcut { justify-self: end; }
 .command-category, .command-description { color: var(--muted-foreground); }
 .command-category { font-size: var(--text-xs); }
 .command-name { font-family: var(--font-mono); }
@@ -914,11 +1025,17 @@ defineExpose({
 .draft-thumb { width: 36px; height: 36px; border-radius: var(--control-xs-radius); object-fit: cover; }
 .draft-thumb-trigger { display: grid; flex: none; padding: 0; border: 0; border-radius: var(--control-xs-radius); background: none; cursor: zoom-in; }
 .draft-thumb-trigger:focus-visible { box-shadow: var(--focus-ring); }
+.draft-paste-trigger { min-width: 0; padding: 2px 4px; border: 0; border-radius: var(--control-xs-radius); background: none; color: inherit; font: inherit; cursor: pointer; }
+.draft-paste-trigger:hover { color: var(--primary-ink); }
+.draft-paste-trigger:focus-visible { outline: none; box-shadow: var(--focus-ring); }
+.paste-preview-body { margin-top: var(--space-4); }
+.paste-preview-text { max-height: min(50dvh, 360px); margin: 0; padding: var(--space-3); overflow: auto; overscroll-behavior: contain; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--muted); color: var(--foreground); font: var(--text-sm)/var(--leading-mono) var(--font-mono); white-space: pre-wrap; overflow-wrap: anywhere; }
+.paste-preview-delete { margin-right: auto; }
 .composer-surface[data-shell] { border-color: color-mix(in oklab, var(--info) 55%, var(--border)); }
 .composer-shell-hint { display: flex; margin: 0; padding: var(--space-1) var(--space-1) 0; }
 .command-keys { margin: var(--space-1) 0 0; padding: var(--space-2); border-top: 1px solid var(--border); color: var(--muted-foreground); font-size: var(--text-xs); }
 @container composer (max-width: 480px) {
-  .command-item { grid-template-columns: auto minmax(0, 1fr); }
+  .command-item { grid-template-columns: auto minmax(0, 1fr) auto; }
   .command-category { display: none; }
 }
 

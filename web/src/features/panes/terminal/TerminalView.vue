@@ -1,9 +1,9 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref, watch } from "vue"
 import { useI18n } from "vue-i18n"
-import { Terminal, type ITheme } from "@xterm/xterm"
+import { Terminal, type ILink, type ILinkProvider, type ITheme } from "@xterm/xterm"
 import { FitAddon } from "@xterm/addon-fit"
-import { MessageSquarePlus } from "lucide-vue-next"
+import { ArrowDown, MessageSquarePlus } from "lucide-vue-next"
 import "@xterm/xterm/css/xterm.css"
 import { matchShortcut, shortcutContext, type ShortcutCommand } from "../../../app/shortcuts"
 import { ConnectionLost, RpcError } from "../../../rpc/client"
@@ -11,7 +11,11 @@ import { readAck } from "../../../rpc/read"
 import { readTerminalChunk } from "../../../rpc/terminal"
 import { useAppearanceStore } from "../../../stores/appearance"
 import { useConnectionStore } from "../../../stores/connection"
+import { useFilesStore } from "../../../stores/files"
 import { usePanesStore } from "../../../stores/panes"
+import { localUrl, usePreviewsStore } from "../../../stores/previews"
+import { useSessionsStore } from "../../../stores/sessions"
+import { useToastStore } from "../../../stores/toast"
 import { useUiStore } from "../../../stores/ui"
 
 /**
@@ -25,8 +29,13 @@ const connection = useConnectionStore()
 const panes = usePanesStore()
 const ui = useUiStore()
 const appearance = useAppearanceStore()
+const files = useFilesStore()
+const previews = usePreviewsStore()
+const sessions = useSessionsStore()
+const toast = useToastStore()
 const host = ref<HTMLDivElement>()
 const selection = ref("")
+const atBottom = ref(true)
 let terminal: Terminal | undefined
 let fit: FitAddon | undefined
 let resizeObserver: ResizeObserver | undefined
@@ -45,6 +54,115 @@ const SHELL_SHORTCUTS: ReadonlySet<ShortcutCommand> = new Set([
 ])
 const shortcutKeys = shortcutContext()
 const selectionKeys = shortcutKeys.mac ? "⌘⇧L" : "Ctrl+Shift+L"
+
+const TERMINAL_URL = /(?:(?:https?:\/\/)?(?:localhost|127\.0\.0\.1):\d+(?:[/?#][^\s"'<>]*)?|https?:\/\/[^\s"'<>]+)/gi
+const TERMINAL_PATH = /(?<![\w./-])((?:~\/|\.{1,2}\/|\/)?(?:[\w.@+-]+\/)*[\w.@+-]+\.[A-Za-z0-9][A-Za-z0-9-]*):(\d+)(?::(\d+))?/g
+type TerminalLinkTarget = { kind: "url"; url: string } | { kind: "file"; path: string; line: number }
+type TerminalLink = { start: number; end: number; text: string; target: TerminalLinkTarget }
+
+function trimUrl(url: string): string {
+  let end = url.length
+  while (end > 0 && /[.,;:!?)\]}]/.test(url[end - 1] ?? "")) end--
+  return url.slice(0, end)
+}
+
+function findTerminalLinks(text: string): TerminalLink[] {
+  const links: TerminalLink[] = []
+  const urlRanges: Array<{ start: number; end: number }> = []
+  for (const match of text.matchAll(TERMINAL_URL)) {
+    const start = match.index ?? 0
+    const end = start + match[0].length
+    urlRanges.push({ start, end })
+    const trimmed = trimUrl(match[0])
+    const local = localUrl(trimmed)
+    if (local === undefined) continue
+    links.push({ start, end: start + trimmed.length, text: trimmed, target: { kind: "url", url: local } })
+  }
+  for (const match of text.matchAll(TERMINAL_PATH)) {
+    const start = match.index ?? 0
+    const end = start + match[0].length
+    if (urlRanges.some((range) => start < range.end && end > range.start)) continue
+    const line = Number(match[2])
+    if (!Number.isSafeInteger(line) || line <= 0) continue
+    links.push({ start, end, text: match[0], target: { kind: "file", path: match[1]!, line } })
+  }
+  return links.sort((left, right) => left.start - right.start || left.end - right.end)
+}
+
+function resolveWorkspacePath(path: string): string {
+  if (path.startsWith("/") || path.startsWith("~/")) return path
+  const base = sessions.byId.get(props.sessionId)?.cwd ?? ""
+  const relative = path.replace(/^\.\//, "")
+  return base === "" ? relative : `${base.replace(/\/+$/, "")}/${relative}`
+}
+
+function openTerminalLink(target: TerminalLinkTarget): void {
+  if (target.kind === "url") {
+    void previews.show(props.sessionId, target.url).catch((cause: unknown) => {
+      toast.push({ tone: "danger", title: t("chat.openFailed"), description: cause instanceof Error ? cause.message : String(cause) })
+    })
+    return
+  }
+  void files.open(props.sessionId, resolveWorkspacePath(target.path), { line: target.line, endLine: target.line }).catch((cause: unknown) => {
+    toast.push({ tone: "danger", title: t("chat.openFailed"), description: cause instanceof Error ? cause.message : String(cause) })
+  })
+}
+
+function terminalLinkProvider(): ILinkProvider {
+  return {
+    provideLinks(bufferLineNumber, callback) {
+      const current = terminal
+      const line = current?.buffer.active.getLine(bufferLineNumber - 1)
+      if (current === undefined || line === undefined) {
+        callback(undefined)
+        return
+      }
+      let text = ""
+      const starts: number[] = []
+      const ends: number[] = []
+      for (let col = 0; col < line.length; col++) {
+        const cell = line.getCell(col)
+        if (cell === undefined) break
+        const width = cell.getWidth()
+        if (width === 0) continue
+        const raw = cell.getChars()
+        const chars = raw === "" ? " " : raw
+        text += chars
+        for (let index = 0; index < chars.length; index++) {
+          starts.push(col + 1)
+          ends.push(col + width)
+        }
+      }
+      const found = findTerminalLinks(text)
+      if (found.length === 0) {
+        callback(undefined)
+        return
+      }
+      callback(found.map((entry): ILink => ({
+        range: { start: { x: starts[entry.start]!, y: bufferLineNumber }, end: { x: ends[entry.end - 1]!, y: bufferLineNumber } },
+        text: entry.text,
+        activate: () => { openTerminalLink(entry.target) },
+      })))
+    },
+  }
+}
+
+function updateScroll(position?: number): void {
+  const buffer = terminal?.buffer.active
+  if (buffer === undefined) return
+  atBottom.value = (position ?? buffer.viewportY) >= buffer.baseY
+}
+
+function scrollToBottom(): void {
+  terminal?.scrollToBottom()
+  atBottom.value = true
+}
+
+function clear(): void {
+  terminal?.clear()
+}
+
+defineExpose({ clear })
 
 function terminalFontSize(): number {
   return Math.max(11, appearance.fontSize - 2)
@@ -180,6 +298,10 @@ onMounted(async () => {
   terminal.open(element)
   terminal.onData(send)
   terminal.onSelectionChange(updateSelection)
+  terminal.registerLinkProvider(terminalLinkProvider())
+  terminal.onScroll((position) => { updateScroll(position) })
+  terminal.onWriteParsed(() => { updateScroll() })
+  updateScroll()
   fitSize()
   resizeObserver = new ResizeObserver(() => {
     cancelAnimationFrame(frame)
@@ -214,11 +336,15 @@ watch(() => appearance.fontSize, (size) => {
     <button v-if="selection" type="button" class="ui-button terminal-selection-action" data-variant="secondary" data-size="xs" :aria-label="t('terminal.addToMessage')" v-tooltip="{ text: t('terminal.addToMessage'), keys: selectionKeys }" @mousedown.prevent @click="addSelectionToMessage">
       <MessageSquarePlus :size="12" aria-hidden="true" />{{ t("terminal.addToMessage") }}
     </button>
+    <button v-if="!atBottom" type="button" class="ui-button terminal-jump-bottom" data-variant="secondary" data-size="xs" :aria-label="t('terminal.backToBottom')" v-tooltip="t('terminal.backToBottom')" @mousedown.prevent @click="scrollToBottom">
+      <ArrowDown :size="12" aria-hidden="true" />{{ t("terminal.backToBottom") }}
+    </button>
   </div>
 </template>
 
 <style scoped>
 .terminal-frame { position: relative; display: flex; min-width: 0; min-height: 0; flex: 1; padding: var(--space-2) var(--space-1) var(--space-1) var(--space-3); background: var(--background); }
 .terminal-selection-action { position: absolute; top: var(--space-3); right: var(--space-3); z-index: 2; border-radius: var(--radius-pill); box-shadow: var(--shadow-sm); }
+.terminal-jump-bottom { position: absolute; right: var(--space-3); bottom: var(--space-3); z-index: 2; border-radius: var(--radius-pill); box-shadow: var(--shadow-sm); }
 .terminal-host { min-width: 0; min-height: 0; flex: 1; }
 </style>

@@ -45,7 +45,19 @@ export const useGitStore = defineStore("git", () => {
     for (const file of found.staged) add(file)
     for (const file of found.unstaged) add(file)
     for (const file of found.untracked) add(file)
-    changedByRoot.value = { ...changedByRoot.value, [cwd]: map }
+    changedByRoot.value = { ...changedByRoot.value, [normalizeDir(cwd)]: map }
+  }
+
+  /** The changed files last read under `cwd`, keyed by `normalizeDir(cwd)`. */
+  function changesFor(cwd: string): Readonly<Record<string, string>> | undefined {
+    return changedByRoot.value[normalizeDir(cwd)]
+  }
+
+  function invalidateChanges(cwd: string): void {
+    const key = normalizeDir(cwd)
+    if (changedByRoot.value[key] === undefined) return
+    const { [key]: _, ...rest } = changedByRoot.value
+    changedByRoot.value = rest
   }
 
   /** Looks up the directories not known yet; one request for all of them. */
@@ -95,18 +107,23 @@ export const useGitStore = defineStore("git", () => {
 
   async function stage(cwd: string, options: { paths?: string[]; all?: boolean }): Promise<void> {
     await connection.client.call("git.stage", { cwd, paths: options.paths ?? [], all: options.all === true }, readGitEmpty)
+    invalidateChanges(cwd)
   }
 
   async function unstage(cwd: string, options: { paths?: string[]; all?: boolean }): Promise<void> {
     await connection.client.call("git.unstage", { cwd, paths: options.paths ?? [], all: options.all === true }, readGitEmpty)
+    invalidateChanges(cwd)
   }
 
   async function discard(cwd: string, options: { paths?: string[]; all?: boolean; includeUntracked?: boolean }): Promise<void> {
     await connection.client.call("git.discard", { cwd, paths: options.paths ?? [], all: options.all === true, includeUntracked: options.includeUntracked === true }, readGitEmpty)
+    invalidateChanges(cwd)
   }
 
-  function commit(cwd: string, message: string): Promise<GitCommitResult> {
-    return connection.client.call("git.commit", { cwd, message }, readGitCommit, 45_000)
+  async function commit(cwd: string, message: string): Promise<GitCommitResult> {
+    const result = await connection.client.call("git.commit", { cwd, message }, readGitCommit, 45_000)
+    invalidateChanges(cwd)
+    return result
   }
 
   function log(cwd: string, limit = 15): Promise<GitCommitEntry[]> {
@@ -134,5 +151,5 @@ export const useGitStore = defineStore("git", () => {
     places.value = rest
   }
 
-  return { places, changedByRoot, available, changesAvailable, discardAvailable, logAvailable, inspect, linkedMain, status, pullRequest, jobLogs, createWorktree, removeWorktree, changes, diff, stage, unstage, discard, commit, log, show }
+  return { places, changedByRoot, changesFor, available, changesAvailable, discardAvailable, logAvailable, inspect, linkedMain, status, pullRequest, jobLogs, createWorktree, removeWorktree, changes, diff, stage, unstage, discard, commit, log, show }
 })

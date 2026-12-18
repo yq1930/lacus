@@ -10,6 +10,7 @@ import type { TextMatch } from "../../../rpc/files"
 import type { FileCandidate } from "../../../rpc/protocol"
 import { useChatStore } from "../../../stores/chat"
 import { useFilesStore, type OpenFile } from "../../../stores/files"
+import { useGitStore } from "../../../stores/git"
 import { usePanesStore } from "../../../stores/panes"
 import { useSessionsStore } from "../../../stores/sessions"
 import { useToastStore } from "../../../stores/toast"
@@ -27,6 +28,7 @@ const props = defineProps<{ sessionId: string }>()
 const { t } = useI18n()
 const chat = useChatStore()
 const files = useFilesStore()
+const git = useGitStore()
 const panes = usePanesStore()
 const sessions = useSessionsStore()
 const toast = useToastStore()
@@ -166,7 +168,10 @@ watch(() => current.value?.path, async (path) => {
 watch(running, (now, before) => {
   if (!before || now) return
   if (current.value !== undefined) void files.reload(props.sessionId, current.value.path)
-  if (listable.value && files.folders[props.sessionId] !== undefined) void files.refreshTree(props.sessionId)
+  if (listable.value && files.folders[props.sessionId] !== undefined) {
+    void files.refreshTree(props.sessionId)
+    if (git.changesAvailable && root.value !== "") void git.changes(root.value).catch(() => undefined)
+  }
 })
 onMounted(() => {
   observer = new ResizeObserver(([entry]) => { if (entry !== undefined) wide.value = entry.contentRect.width >= WIDE_PX })

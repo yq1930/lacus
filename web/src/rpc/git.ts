@@ -214,7 +214,7 @@ export function parseGitDiff(unified: string): DiffLine[] {
       lines.push({ sign: "-", text: text.slice(1), line: oldLine })
       oldLine++
     } else if (text.startsWith(" ")) {
-      lines.push({ sign: " ", text: text.slice(1), line: newLine })
+      lines.push({ sign: " ", text: text.slice(1), line: newLine, oldLine })
       oldLine++
       newLine++
     }

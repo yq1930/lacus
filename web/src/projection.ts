@@ -355,6 +355,7 @@ export class Projection {
         this.requestStarts.set(content.requestId, event.createAt)
         break
       case "thinking": {
+        if (!visible) break
         const thought = this.openThinking(content.requestId)
         commit(thought, content.delta)
         const start = this.requestStarts.get(content.requestId)
@@ -362,6 +363,7 @@ export class Projection {
         break
       }
       case "text": {
+        if (!visible) break
         this.closeThinking(content.requestId)
         const answer = this.openAnswer(content.requestId)
         const row = this.rows[answer.index]
@@ -373,7 +375,7 @@ export class Projection {
         this.closeThinking(content.requestId)
         this.closeAnswer(content.requestId)
         this.requestStarts.delete(content.requestId)
-        {
+        if (visible) {
           const review = this.autoReviews.get(content.callId)
           this.tools.set(content.callId, this.push({ kind: "tool", key: `tool-${content.callId}`, callId: content.callId, name: content.name, input: content.input, pending: true, sequence: event.sequence, startedAt: event.createAt, ...(review === undefined ? {} : { review }) }))
         }
@@ -401,7 +403,7 @@ export class Projection {
         this.closeAnswer(content.requestId)
         this.requestStarts.delete(content.requestId)
         // A request the service found unfinished on loading ends its turn the same way, which says so.
-        if (content.error !== undefined && content.error !== RELOADING) {
+        if (visible && content.error !== undefined && content.error !== RELOADING) {
           this.push({ kind: "error", key: `error-${event.sequence}`, text: content.error, turnId: content.turnId })
         }
         break
