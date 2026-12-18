@@ -272,8 +272,7 @@ fn write_cache(
     let temporary = cache_dir.join(format!(".{CACHE_FILE}.{}.{nonce}.tmp", std::process::id()));
     let mut file = std::fs::OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
+        .create_new(true)
         .mode(0o600)
         .open(&temporary)?;
     if let Err(error) = file.write_all(&bytes) {

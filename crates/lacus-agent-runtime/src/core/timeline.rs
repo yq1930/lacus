@@ -228,6 +228,9 @@ impl Timeline {
     pub fn branch_id(&self) -> String {
         self.0.key.branch_id.clone()
     }
+    pub fn session_id(&self) -> String {
+        self.0.key.session_id.clone()
+    }
 
     pub fn ancestors(&self) -> Vec<(String, u64)> {
         self.0.ancestors.clone()

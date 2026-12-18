@@ -553,7 +553,9 @@ impl Drop for ThreadEntries<'_> {
         if self.entries.is_empty() {
             return;
         }
-        self.shared.lock().unwrap().append(&mut self.entries);
+        if let Ok(mut shared) = self.shared.lock() {
+            shared.append(&mut self.entries);
+        }
     }
 }
 
@@ -1019,6 +1021,10 @@ fn run_grep(
     active.check()?;
     let root = scope.output_root().to_owned();
     let base_bytes = results_base_bytes(request.mode);
+    let (before, after) = match request.mode {
+        OutputMode::Files => (0, 0),
+        OutputMode::Content => (request.before, request.after),
+    };
     let mut results = Results::new(request.limit, base_bytes);
     let mut search = FileSearch {
         request: &request,
@@ -1026,8 +1032,8 @@ fn run_grep(
         active: &active,
         searcher: SearcherBuilder::new()
             .line_number(true)
-            .before_context(request.before)
-            .after_context(request.after)
+            .before_context(before)
+            .after_context(after)
             .binary_detection(BinaryDetection::quit(b'\x00'))
             .build(),
     };
@@ -1070,8 +1076,8 @@ fn run_grep(
                     active: &active,
                     searcher: SearcherBuilder::new()
                         .line_number(true)
-                        .before_context(request.before)
-                        .after_context(request.after)
+                        .before_context(before)
+                        .after_context(after)
                         .binary_detection(BinaryDetection::quit(b'\x00'))
                         .build(),
                 };

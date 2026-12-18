@@ -170,6 +170,9 @@ fn parse_paths(input: &JsonObject, paths: &Value) -> Result<Vec<Input>, ToolResu
         .collect()
 }
 
+type ResolvedRead = (PathBuf, Option<FileStat>);
+type PreparedRead = (Input, Option<ResolvedRead>, Option<String>);
+
 pub(super) async fn run(
     tools: &FileTools,
     call_id: &str,
@@ -194,19 +197,22 @@ pub(super) async fn run(
         Err(result) => return Ok(result),
     };
     let (cwd, home) = (tools.cwd.clone(), tools.home.clone());
-    let (inputs, resolved_paths, regular_files) = blocking(move || {
+    let (inputs, resolved_paths, stats, regular_files) = blocking(move || {
         let resolved = inputs
             .iter()
             .map(|input| resolve_path(&cwd, &home, &input.path))
             .collect::<Vec<_>>();
-        let regular = resolved
-            .iter()
-            .map(|path| {
-                path.as_ref()
-                    .is_ok_and(|path| std::fs::metadata(path).is_ok_and(|m| m.is_file()))
-            })
-            .collect::<Vec<_>>();
-        (inputs, resolved, regular)
+        let mut regular = Vec::with_capacity(resolved.len());
+        let mut stats = Vec::with_capacity(resolved.len());
+        for path in &resolved {
+            let metadata = path
+                .as_ref()
+                .ok()
+                .and_then(|path| std::fs::metadata(path).ok());
+            regular.push(metadata.as_ref().is_some_and(|metadata| metadata.is_file()));
+            stats.push(metadata.as_ref().and_then(FileStat::from_metadata));
+        }
+        (inputs, resolved, stats, regular)
     })
     .await?;
     let mut duplicates: Vec<Option<String>> = vec![None; inputs.len()];
@@ -235,11 +241,14 @@ pub(super) async fn run(
             duplicates[index] = Some(inputs[earlier].path.clone());
         }
     }
-    let prepared: Vec<(Input, Option<PathBuf>, Option<String>)> = inputs
+    let prepared: Vec<PreparedRead> = inputs
         .into_iter()
         .zip(resolved_paths)
+        .zip(stats)
         .zip(duplicates)
-        .map(|((input, resolved), duplicate)| (input, resolved.ok(), duplicate))
+        .map(|(((input, resolved), stat), duplicate)| {
+            (input, resolved.ok().map(|path| (path, stat)), duplicate)
+        })
         .collect();
     let settled = futures_util::stream::iter(prepared.into_iter().enumerate().map(
         |(index, (input, resolved, duplicate_of))| {
@@ -407,24 +416,13 @@ async fn run_one(
     input: Input,
     reads: &FileReads,
     cancel: CancellationToken,
-    resolved: Option<PathBuf>,
+    resolved: Option<ResolvedRead>,
 ) -> Result<(ToolResult, Option<(PathBuf, [u8; 32], ReadWindow)>), HostError> {
     let established = reads.established();
     let requested_path = input.path.clone();
     let (offset, limit, force) = (input.offset, input.limit, input.force);
-    let (path, stat) = if let Some(path) = resolved {
-        let stat = if force {
-            None
-        } else {
-            let stat_path = path.clone();
-            blocking(move || {
-                std::fs::metadata(&stat_path)
-                    .ok()
-                    .and_then(|metadata| FileStat::from_metadata(&metadata))
-            })
-            .await?
-        };
-        (path, stat)
+    let (path, stat) = if let Some((path, stat)) = resolved {
+        (path, if force { None } else { stat })
     } else {
         let (cwd, home) = (tools.cwd.clone(), tools.home.clone());
         let input_path = input.path.clone();
@@ -751,10 +749,11 @@ fn read_text(
     {
         return done(binary(display));
     }
-    let size = match file.metadata() {
-        Ok(opened) => opened.len(),
+    let opened = match file.metadata() {
+        Ok(opened) => opened,
         Err(error) => return done(open_failure(&error, display)),
     };
+    let size = opened.len();
     let content_bytes = size.saturating_sub(codec::bom_bytes(resolved.bom).len() as u64);
     if content_bytes > 0 && input.offset > content_bytes {
         return done(offset_out_of_range(input.offset));
@@ -772,10 +771,10 @@ fn read_text(
         eol: text.eol,
     };
     let total_lines = text.total_lines;
-    let stat = FileStat::from_metadata(&metadata);
+    let stat = FileStat::from_metadata(&opened);
     let mut structured = json!({
         "path": display,
-        "size": metadata.len(),
+        "size": size,
         "revision": hex(&binding.raw_revision),
         "encoding": codec::encoding_json(&binding.encoding),
         "encodingSource": codec::source_str(binding.encoding_source),

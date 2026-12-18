@@ -173,11 +173,27 @@ impl Tally {
         self.non_ascii += non_ascii;
     }
     fn add(&mut self, value: &impl serde::Serialize) {
-        let Ok(bytes) = serde_json::to_vec(value) else {
-            return;
-        };
+        let before = (self.ascii, self.non_ascii);
+        if serde_json::to_writer(TallyWriter { tally: self }, value).is_err() {
+            self.ascii = before.0;
+            self.non_ascii = before.1;
+        }
+    }
+}
+
+struct TallyWriter<'a> {
+    tally: &'a mut Tally,
+}
+
+impl std::io::Write for TallyWriter<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
         let non_ascii = bytes.iter().filter(|byte| !byte.is_ascii()).count();
-        self.ascii += bytes.len() - non_ascii;
-        self.non_ascii += non_ascii;
+        self.tally.ascii += bytes.len() - non_ascii;
+        self.tally.non_ascii += non_ascii;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
     }
 }

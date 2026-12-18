@@ -72,6 +72,12 @@ pub(crate) struct ContextPolicy {
     /// Monotonic pre-compaction pruning state for the current checkpoint
     /// epoch.
     prune: Mutex<PruneState>,
+    /// The most recent committed `model/call` request, so a later estimate
+    /// can compare it without decoding the fact again.
+    last_call: Mutex<Option<(String, Arc<ModelRequest>)>>,
+    /// The committed `model/call` event the request came from: its sequence
+    /// and id place the cached request in a facts list like a store read.
+    last_call_event: Mutex<Option<(String, Arc<AgentEvent>)>>,
 }
 pub(crate) struct Estimate {
     pub input: f64,
@@ -455,10 +461,33 @@ impl ContextPolicy {
                 history: history.clone(),
                 prepared: Mutex::new(None),
                 prune: Mutex::new(PruneState::default()),
+                last_call: Mutex::new(None),
+                last_call_event: Mutex::new(None),
             })),
             (None, None) => Ok(None),
             _ => Err("ContextModelHost and CompactionStrategyHost must be bound together".into()),
         }
+    }
+
+    pub(crate) fn remember_call(&self, request_id: String, request: Arc<ModelRequest>) {
+        *self.last_call.lock().unwrap() = Some((request_id, request));
+    }
+
+    pub(crate) fn remember_call_event(&self, request_id: String, event: Arc<AgentEvent>) {
+        *self.last_call_event.lock().unwrap() = Some((request_id, event));
+    }
+
+    fn cached_call_event(&self, request_id: &str) -> Option<Arc<AgentEvent>> {
+        let last = self.last_call.lock().unwrap();
+        let (cached_id, _) = last.as_ref().filter(|(id, _)| id == request_id)?;
+        let event = self.last_call_event.lock().unwrap();
+        let (event_id, event) = event.as_ref()?;
+        if event_id != cached_id
+            || !matches!(&event.kind, EventKind::ModelCall(data) if data.request_id == request_id)
+        {
+            return None;
+        }
+        Some(event.clone())
     }
 
     /// Projects `request` under the compaction in effect: the context's own,
@@ -1114,40 +1143,41 @@ impl ContextPolicy {
         else {
             return Ok(None);
         };
-        let mut large: Vec<_> =
-            view.history
-                .iter()
-                .enumerate()
-                .filter_map(|(index, entry)| {
-                    if entry.tool_context || entry.message.role != Role::ToolResult {
-                        return None;
-                    }
-                    let MessageContent::Parts(parts) = &entry.message.content else {
-                        return None;
-                    };
-                    let [
-                        MessagePart::ToolResult {
-                            tool_use_id,
-                            content,
-                            structured_content,
-                            is_error,
-                        },
-                    ] = parts.as_slice()
-                    else {
-                        return None;
-                    };
-                    (tool_result_size(content, structured_content) > TOOL_RESULT_PRUNE_ABOVE)
-                        .then_some((
-                            index,
-                            first + index,
-                            &entry.position,
-                            tool_use_id,
-                            content,
-                            structured_content,
-                            *is_error,
-                        ))
-                })
-                .collect();
+        let mut large: Vec<_> = view
+            .history
+            .iter()
+            .enumerate()
+            .filter_map(|(index, entry)| {
+                if entry.tool_context || entry.message.role != Role::ToolResult {
+                    return None;
+                }
+                let MessageContent::Parts(parts) = &entry.message.content else {
+                    return None;
+                };
+                let [
+                    MessagePart::ToolResult {
+                        tool_use_id,
+                        content,
+                        structured_content,
+                        is_error,
+                    },
+                ] = parts.as_slice()
+                else {
+                    return None;
+                };
+                ((tool_result_size(content, structured_content) > TOOL_RESULT_PRUNE_ABOVE)
+                    || has_image(content))
+                .then_some((
+                    index,
+                    first + index,
+                    &entry.position,
+                    tool_use_id,
+                    content,
+                    structured_content,
+                    *is_error,
+                ))
+            })
+            .collect();
         if large.is_empty() {
             return Ok(None);
         }
@@ -1793,7 +1823,7 @@ impl ContextPolicy {
         let input = match prepared {
             Some(input) => input,
             None => {
-                let events: Vec<Arc<AgentEvent>> = estimate_events(&self.timeline)
+                let events: Vec<Arc<AgentEvent>> = estimate_events(&self.timeline, Some(self))
                     .await
                     .map_err(|error| HostError::failed(error.to_string()))?
                     .into_iter()
@@ -1850,11 +1880,11 @@ impl ContextPolicy {
                         && previous.provider_id == request.provider_id
                         && previous.model_id == request.model_id
                         && previous.capability_snapshot == request.capability_snapshot
-                        && previous.tools == request.tools
-                        && previous.system == request.system
+                        && same_arc(&previous.tools, &request.tools)
+                        && same_arc(&previous.system, &request.system)
                         && previous.config == request.config
                         && previous.metadata == request.metadata
-                        && request.messages.starts_with(&previous.messages)
+                        && starts_with_messages(&request.messages, &previous.messages)
                     {
                         let delta = if previous.messages.len() == request.messages.len() {
                             0.
@@ -1887,6 +1917,22 @@ impl ContextPolicy {
             delta: None,
         })
     }
+}
+
+fn same_arc<T: PartialEq>(left: &Option<Arc<T>>, right: &Option<Arc<T>>) -> bool {
+    match (left, right) {
+        (Some(left), Some(right)) => Arc::ptr_eq(left, right) || left == right,
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+fn starts_with_messages(left: &[Arc<Message>], right: &[Arc<Message>]) -> bool {
+    left.len() >= right.len()
+        && left
+            .iter()
+            .zip(right)
+            .all(|(left, right)| Arc::ptr_eq(left, right) || left == right)
 }
 
 impl View {
@@ -2911,6 +2957,16 @@ fn tool_result_size(content: &ToolContent, structured_content: &Option<JsonObjec
     text + structured_size(structured_content)
 }
 
+fn has_image(content: &ToolContent) -> bool {
+    matches!(
+        content,
+        ToolContent::Blocks(blocks)
+            if blocks
+                .iter()
+                .any(|block| matches!(block, ContentBlock::Image { .. }))
+    )
+}
+
 fn pruned_part(
     tool_use_id: &str,
     content: &ToolContent,
@@ -2936,14 +2992,14 @@ fn pruned_part(
             }
             let text = if combined.is_empty() {
                 hint
+            } else if combined.len() <= TOOL_RESULT_KEEP {
+                format!("{combined}\n{hint}")
             } else {
                 format!("{}\n{hint}", truncate_middle(&combined, TOOL_RESULT_KEEP))
             };
             let mut pruned = Vec::with_capacity(blocks.len());
             let mut text_placed = false;
-            let image_placeholder = format!(
-                "[Image omitted from earlier tool result; use recall with open=\"{event_id}\" to inspect if needed]"
-            );
+            let image_placeholder = "[Image omitted from earlier tool result]";
             for block in blocks {
                 match block {
                     ContentBlock::Text { .. } => {
@@ -2953,7 +3009,7 @@ fn pruned_part(
                         }
                     }
                     ContentBlock::Image { .. } => pruned.push(ContentBlock::Text {
-                        text: image_placeholder.clone(),
+                        text: image_placeholder.to_owned(),
                     }),
                 }
             }
@@ -3055,6 +3111,7 @@ fn later(branches: &[String], left: &TimelinePosition, right: &TimelinePosition)
 /// completed compaction and the newest adopted configuration. One page each.
 pub(crate) async fn estimate_events(
     timeline: &Timeline,
+    policy: Option<&ContextPolicy>,
 ) -> lacus_agent_runtime::Result<Vec<EstimateEvent>> {
     let mut facts: Vec<EstimateEvent> = Vec::new();
     let usage = timeline
@@ -3068,19 +3125,35 @@ pub(crate) async fn estimate_events(
         unreachable!("the read selects one model/usage")
     };
     let request_id = data.request_id.clone();
+    let usage_branch = usage_position.branch_id.clone();
+    let usage_sequence = usage_position.sequence;
     facts.push((usage_position, usage_event));
-    let call = timeline
-        .query(newest_chain(
-            Some("model/call"),
-            None,
-            Some(TimelineQueryPredicate {
-                path: "request_id".into(),
-                value: json!(request_id),
-            }),
-            1,
-        ))
-        .await?;
-    facts.extend(call.positions.into_iter().zip(call.events));
+    let cached = policy.and_then(|policy| {
+        let event = policy.cached_call_event(&request_id)?;
+        (usage_branch == timeline.branch_id() && event.sequence < usage_sequence).then_some(event)
+    });
+    if let Some(event) = cached {
+        facts.push((
+            TimelinePosition {
+                branch_id: timeline.branch_id(),
+                sequence: event.sequence,
+            },
+            event,
+        ));
+    } else {
+        let call = timeline
+            .query(newest_chain(
+                Some("model/call"),
+                None,
+                Some(TimelineQueryPredicate {
+                    path: "request_id".into(),
+                    value: json!(request_id),
+                }),
+                1,
+            ))
+            .await?;
+        facts.extend(call.positions.into_iter().zip(call.events));
+    }
     let compaction = timeline
         .query(newest_chain(
             Some("context/compaction"),

@@ -2099,7 +2099,7 @@ fn query_rows(
         sql.push_str(" LIMIT ?");
         parameters.push(rusqlite::types::Value::Integer(rows as i64));
     }
-    let mut statement = connection.prepare(&sql).map_err(error)?;
+    let mut statement = connection.prepare_cached(&sql).map_err(error)?;
     statement
         .query_map(params_from_iter(parameters), |row| {
             Ok((

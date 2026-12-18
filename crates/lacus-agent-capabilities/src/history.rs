@@ -341,9 +341,24 @@ pub struct HistoryRenderer {
     /// from the Loop to ContextPreparation without folding the timeline twice.
     #[doc(hidden)]
     pub streams: Mutex<HashMap<(String, String, u64), StreamedContext>>,
+    /// Bounded per-branch incremental fold state, so a later stream resumes
+    /// from the previous fold instead of reading the whole branch again.
+    #[doc(hidden)]
+    pub stream_cache: Mutex<Vec<(String, String, CachedHistoryStream)>>,
 }
 pub type DecodeProjectionCheckpoint =
     fn(&RecoverySnapshot, &AgentEvent) -> Option<ProjectionCheckpoint>;
+
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct CachedHistoryStream {
+    through: u64,
+    ancestors: Vec<(String, u64)>,
+    state: ProjectionCheckpointState,
+    context: StreamedContext,
+}
+
+const STREAM_CACHE_CAP: usize = 64;
 
 #[derive(Serialize, Deserialize)]
 struct CheckpointEnvelope {
@@ -406,6 +421,7 @@ impl Default for HistoryRenderer {
             encode_checkpoint,
             decode_checkpoint,
             streams: Mutex::new(HashMap::new()),
+            stream_cache: Mutex::new(Vec::new()),
         }
     }
 }
@@ -443,6 +459,53 @@ impl HistoryRenderer {
             .lock()
             .unwrap()
             .retain(|(owner, name, _), _| owner != session || name != branch);
+        self.stream_cache
+            .lock()
+            .unwrap()
+            .retain(|(owner, name, _)| owner != session || name != branch);
+    }
+
+    fn cached_stream(&self, session: &str, branch: &str) -> Option<CachedHistoryStream> {
+        self.stream_cache
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(owner, name, _)| owner == session && name == branch)
+            .map(|(_, _, cached)| cached.clone())
+    }
+
+    fn store_cached_stream(
+        &self,
+        session: &str,
+        branch: &str,
+        through: u64,
+        ancestors: Vec<(String, u64)>,
+        state: ProjectionCheckpointState,
+        context: StreamedContext,
+    ) {
+        let mut cache = self.stream_cache.lock().unwrap();
+        if let Some(index) = cache
+            .iter()
+            .position(|(owner, name, _)| owner == session && name == branch)
+        {
+            if cache[index].2.through > through {
+                return;
+            }
+            cache.remove(index);
+        }
+        while cache.len() >= STREAM_CACHE_CAP {
+            cache.remove(0);
+        }
+        cache.push((
+            session.to_owned(),
+            branch.to_owned(),
+            CachedHistoryStream {
+                through,
+                ancestors,
+                state,
+                context,
+            },
+        ));
     }
 
     /// Encode optional state only after the final compaction fact is adopted.
@@ -711,6 +774,123 @@ impl HistoryRenderer {
                 "a stream needs a positive batch size".into(),
             ));
         }
+        let through = timeline.bound(through)?;
+        let session = timeline.session_id();
+        let branch = timeline.branch_id();
+        let ancestors = timeline.ancestors();
+        if let Some(cached) = self.cached_stream(&session, &branch)
+            && through >= cached.through
+            && cached.ancestors == ancestors
+        {
+            let segments = timeline.segments(through)?;
+            if through == cached.through {
+                if cached.context.compaction.is_none()
+                    || cached_cut_matches(timeline, &cached.context).await
+                {
+                    return Ok(cached.context);
+                }
+            } else if let Ok(Some((streamed, state))) = self
+                .rendered_stream_incremental(timeline, through, batch, &cached, &segments)
+                .await
+            {
+                self.store_cached_stream(
+                    &session,
+                    &branch,
+                    through,
+                    cached.ancestors,
+                    state,
+                    streamed.clone(),
+                );
+                return Ok(streamed);
+            }
+            let (streamed, state) = self.rendered_stream_full(timeline, through, batch).await?;
+            self.store_cached_stream(
+                &session,
+                &branch,
+                through,
+                ancestors,
+                state,
+                streamed.clone(),
+            );
+            return Ok(streamed);
+        }
+        let (streamed, state) = self.rendered_stream_full(timeline, through, batch).await?;
+        self.store_cached_stream(
+            &session,
+            &branch,
+            through,
+            ancestors,
+            state,
+            streamed.clone(),
+        );
+        Ok(streamed)
+    }
+
+    async fn rendered_stream_incremental(
+        &self,
+        timeline: &Timeline,
+        through: u64,
+        batch: u64,
+        cached: &CachedHistoryStream,
+        segments: &[(String, u64)],
+    ) -> lacus_agent_runtime::Result<Option<(StreamedContext, ProjectionCheckpointState)>> {
+        let rank = |branch: &str| segments.iter().position(|(name, _)| name == branch);
+        let mut fold = StreamFold {
+            history: cached.context.history.clone(),
+            state: Some(cached.state.clone()),
+            compaction: cached.context.compaction.clone(),
+            compaction_cut: cached.context.compaction_cut.clone(),
+            cut_in_effect: cached
+                .context
+                .compaction_cut
+                .as_ref()
+                .map(|cut| (rank(&cut.branch_id), cut.sequence)),
+        };
+        let mut saw_compaction = false;
+        let mut read = FoldRead::from_sequence(timeline, cached.through + 1, through);
+        loop {
+            let Some(page) = read.next(batch).await? else {
+                break;
+            };
+            let short = (page.events.len() as u64) < batch;
+            saw_compaction |= page
+                .events
+                .iter()
+                .any(|event| matches!(event.kind, EventKind::ContextCompaction(_)));
+            fold.fold_page(timeline, segments, &page).await?;
+            if short {
+                break;
+            }
+        }
+        if !saw_compaction
+            && cached.context.compaction.is_some()
+            && !cached_cut_matches(timeline, &cached.context).await
+        {
+            return Ok(None);
+        }
+        let state = fold.state.unwrap_or_default();
+        let streamed = StreamedContext {
+            history: fold.history,
+            configuration: state.configuration.clone(),
+            prompt: PromptSnapshot::from_checkpoint(&state.prompts).revision,
+            ancestry: timeline
+                .ancestors()
+                .into_iter()
+                .map(|(branch, _)| branch)
+                .collect(),
+            compaction: fold.compaction,
+            branches: segments.iter().map(|(branch, _)| branch.clone()).collect(),
+            compaction_cut: fold.compaction_cut,
+        };
+        Ok(Some((streamed, state)))
+    }
+
+    async fn rendered_stream_full(
+        &self,
+        timeline: &Timeline,
+        through: u64,
+        batch: u64,
+    ) -> lacus_agent_runtime::Result<(StreamedContext, ProjectionCheckpointState)> {
         let checkpoint = timeline
             .checkpoint(through, self.checkpoint_interpreter, self.decode_checkpoint)
             .await?;
@@ -730,91 +910,133 @@ impl HistoryRenderer {
             begin = Some(checkpoint.resume.event_id.clone());
             state = Some(checkpoint.state.clone());
         }
-        let rank = |branch: &str| segments.iter().position(|(name, _)| name == branch);
-        let mut history = Vec::new();
-        let mut compaction = None;
-        let mut cut_in_effect: Option<(Option<usize>, u64)> = None;
-        let mut compaction_cut: Option<lacus_agent_types::TimelinePosition> = None;
+        let mut fold = StreamFold {
+            history: Vec::new(),
+            state,
+            compaction: None,
+            compaction_cut: None,
+            cut_in_effect: None,
+        };
         let mut read = FoldRead::timeline(timeline, begin, through);
         loop {
             let Some(page) = read.next(batch).await? else {
                 break;
             };
-            let projected = project_page(&page.events, &page.positions, state.as_ref())
-                .map_err(|error| AgentError::fault("History", error))?;
-            history.extend(projected.0);
-            state = Some(projected.1);
-            for event in page.events.iter() {
-                let EventKind::ContextCompaction(data) = &event.kind else {
-                    continue;
-                };
-                let ContextCompactionResult::Completed { retain_from, .. } = &data.outcome else {
-                    continue;
-                };
-                let cut = timeline
-                    .query(chain_by_id(retain_from))
-                    .await?
-                    .positions
-                    .into_iter()
-                    .next()
-                    .ok_or_else(|| {
-                        AgentError::fault(
-                            "History",
-                            "Compaction cut is outside the stream".to_owned(),
-                        )
-                    })?;
-                let Some(end) = segments
-                    .iter()
-                    .find(|(name, _)| name == &cut.branch_id)
-                    .map(|(_, end)| *end)
-                else {
-                    return Err(AgentError::fault(
-                        "History",
-                        "Compaction cut is outside the stream".to_owned(),
-                    ));
-                };
-                if cut.sequence > end {
-                    return Err(AgentError::fault(
-                        "History",
-                        "Compaction cut is outside the stream".to_owned(),
-                    ));
-                }
-                let at = (rank(&cut.branch_id), cut.sequence);
-                if cut_in_effect.is_some_and(|previous| at < previous) {
-                    return Err(AgentError::fault(
-                        "History",
-                        "Compaction cut precedes the cut in effect".to_owned(),
-                    ));
-                }
-                cut_in_effect = Some(at);
-                compaction_cut = Some(cut);
-                let kept = history
-                    .iter()
-                    .position(|entry| {
-                        (rank(&entry.position.branch_id), entry.position.sequence) >= at
-                    })
-                    .unwrap_or(history.len());
-                history.drain(..kept);
-            }
-            compaction = completed_compaction(&page.events).or(compaction);
-            if (page.events.len() as u64) < batch {
+            let short = (page.events.len() as u64) < batch;
+            fold.fold_page(timeline, &segments, &page).await?;
+            if short {
                 break;
             }
         }
-        let state = state.unwrap_or_default();
-        Ok(StreamedContext {
-            history,
-            configuration: state.configuration,
+        let state = fold.state.unwrap_or_default();
+        let streamed = StreamedContext {
+            history: fold.history,
+            configuration: state.configuration.clone(),
             prompt: PromptSnapshot::from_checkpoint(&state.prompts).revision,
             ancestry: timeline
                 .ancestors()
                 .into_iter()
                 .map(|(branch, _)| branch)
                 .collect(),
-            compaction,
+            compaction: fold.compaction,
             branches: segments.iter().map(|(branch, _)| branch.clone()).collect(),
-            compaction_cut,
-        })
+            compaction_cut: fold.compaction_cut,
+        };
+        Ok((streamed, state))
+    }
+}
+
+struct StreamFold {
+    history: Vec<HistoryEntry>,
+    state: Option<ProjectionCheckpointState>,
+    compaction: Option<Arc<AgentEvent>>,
+    compaction_cut: Option<TimelinePosition>,
+    cut_in_effect: Option<(Option<usize>, u64)>,
+}
+
+impl StreamFold {
+    async fn fold_page(
+        &mut self,
+        timeline: &Timeline,
+        segments: &[(String, u64)],
+        page: &ContextPage,
+    ) -> lacus_agent_runtime::Result<()> {
+        let projected = project_page(&page.events, &page.positions, self.state.as_ref())
+            .map_err(|error| AgentError::fault("History", error))?;
+        self.history.extend(projected.0);
+        self.state = Some(projected.1);
+        for event in page.events.iter() {
+            let EventKind::ContextCompaction(data) = &event.kind else {
+                continue;
+            };
+            let ContextCompactionResult::Completed { retain_from, .. } = &data.outcome else {
+                continue;
+            };
+            let cut = timeline
+                .query(chain_by_id(retain_from))
+                .await?
+                .positions
+                .into_iter()
+                .next()
+                .ok_or_else(|| {
+                    AgentError::fault("History", "Compaction cut is outside the stream".to_owned())
+                })?;
+            let Some(end) = segments
+                .iter()
+                .find(|(name, _)| name == &cut.branch_id)
+                .map(|(_, end)| *end)
+            else {
+                return Err(AgentError::fault(
+                    "History",
+                    "Compaction cut is outside the stream".to_owned(),
+                ));
+            };
+            if cut.sequence > end {
+                return Err(AgentError::fault(
+                    "History",
+                    "Compaction cut is outside the stream".to_owned(),
+                ));
+            }
+            let rank = |branch: &str| segments.iter().position(|(name, _)| name == branch);
+            let at = (rank(&cut.branch_id), cut.sequence);
+            if self.cut_in_effect.is_some_and(|previous| at < previous) {
+                return Err(AgentError::fault(
+                    "History",
+                    "Compaction cut precedes the cut in effect".to_owned(),
+                ));
+            }
+            self.cut_in_effect = Some(at);
+            self.compaction_cut = Some(cut);
+            let kept = self
+                .history
+                .iter()
+                .position(|entry| (rank(&entry.position.branch_id), entry.position.sequence) >= at)
+                .unwrap_or(self.history.len());
+            self.history.drain(..kept);
+        }
+        if let Some(compaction) = completed_compaction(&page.events) {
+            self.compaction = Some(compaction);
+        }
+        Ok(())
+    }
+}
+
+async fn cached_cut_matches(timeline: &Timeline, context: &StreamedContext) -> bool {
+    let Some(compaction) = &context.compaction else {
+        return true;
+    };
+    let EventKind::ContextCompaction(data) = &compaction.kind else {
+        return false;
+    };
+    let ContextCompactionResult::Completed { retain_from, .. } = &data.outcome else {
+        return false;
+    };
+    let Some(expected) = &context.compaction_cut else {
+        return false;
+    };
+    match timeline.query(chain_by_id(retain_from)).await {
+        Ok(reply) => reply.positions.into_iter().next().as_ref() == Some(expected),
+        Err(_) => false,
     }
 }
 
@@ -932,6 +1154,9 @@ fn render_input(event: &AgentEvent, input: &InputMessageData) -> Vec<ProjectionE
 /// Keeps about `keep` bytes of `text`, half from the start and half from
 /// the end, cut on UTF-8 character boundaries around a marker.
 pub(crate) fn truncate_middle(text: &str, keep: usize) -> String {
+    if text.len() <= keep {
+        return text.to_owned();
+    }
     let half = keep / 2;
     let mut head = half.min(text.len());
     while !text.is_char_boundary(head) {

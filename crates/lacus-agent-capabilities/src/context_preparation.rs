@@ -501,7 +501,13 @@ impl ContextPreparation {
                 },
             }),
         };
-        self.timeline.append(kind.into())?;
+        let committed = self.timeline.append(kind.into())?;
+        if let EventKind::ModelCall(call) = &committed.kind
+            && let Some(policy) = &self.policy
+        {
+            policy.remember_call(call.request_id.clone(), call.request.clone());
+            policy.remember_call_event(call.request_id.clone(), committed.clone());
+        }
         Ok(())
     }
     async fn run(
@@ -629,7 +635,7 @@ impl ContextPreparation {
             ContextOpError::Model(HostError::failed("Context compaction is not available"))
         })?;
         let through = self.timeline.sequence();
-        let events = estimate_events(&self.timeline)
+        let events = estimate_events(&self.timeline, Some(policy))
             .await
             .map_err(ContextOpError::Read)?;
         if let Some(request) = canary_request(&events)
@@ -905,7 +911,9 @@ impl ContextPreparation {
             || !context
                 .message_refs(&history)
                 .zip(&request.messages)
-                .all(|(entry, message)| entry == message.as_ref())
+                .all(|(entry, message)| {
+                    std::ptr::eq(entry, message.as_ref()) || entry == message.as_ref()
+                })
         {
             return Err(HostError::failed(
                 "Context preparation must preserve the timeline history prefix; additional messages may be appended.",
@@ -929,7 +937,7 @@ impl ContextPreparation {
         };
         match &self.policy {
             Some(policy) => {
-                let events = estimate_events(&self.timeline)
+                let events = estimate_events(&self.timeline, Some(policy))
                     .await
                     .map_err(|error| HostError::failed(error.to_string()))?
                     .into_iter()

@@ -20,11 +20,14 @@ use aimux_core::{
 use lacus_agent_capabilities::host::HostError;
 use lacus_agent_types::{
     ContentBlock, ContentMetadata, ImageSource, ImageSourceType, MessageContent, MessagePart,
-    ModelRequest, Role, SystemPrompt, SystemPromptPart, ToolContent,
+    ModelRequest, Role, SystemPrompt, SystemPromptPart, ToolContent, ToolDefinition,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex, OnceLock},
+};
 
 pub(crate) struct PreparedRequest {
     pub options: CallOptions,
@@ -125,6 +128,46 @@ fn canonicalize_json(value: Value) -> Value {
     }
 }
 
+/// Bounded cache of canonicalized tool schemas keyed by the identity of the
+/// request's tool list; entries hold the list so an address cannot be reused.
+const TOOL_SCHEMA_CACHE_LIMIT: usize = 16;
+type CanonicalToolSchemas = Vec<Result<Value, String>>;
+type ToolSchemaCache = Vec<(Arc<Vec<ToolDefinition>>, CanonicalToolSchemas)>;
+
+fn cached_tool_schemas(tools: &Arc<Vec<ToolDefinition>>) -> CanonicalToolSchemas {
+    static CACHE: OnceLock<Mutex<ToolSchemaCache>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(Vec::new()));
+    {
+        let entries = cache.lock().unwrap();
+        if let Some((_, schemas)) = entries
+            .iter()
+            .find(|(cached, _)| Arc::ptr_eq(cached, tools))
+        {
+            return schemas.clone();
+        }
+    }
+    let schemas: CanonicalToolSchemas = tools
+        .iter()
+        .map(|tool| {
+            serde_json::to_value(&tool.input_schema)
+                .map(canonicalize_json)
+                .map_err(|error| error.to_string())
+        })
+        .collect();
+    let mut entries = cache.lock().unwrap();
+    if let Some((_, cached)) = entries
+        .iter()
+        .find(|(cached, _)| Arc::ptr_eq(cached, tools))
+    {
+        return cached.clone();
+    }
+    if entries.len() >= TOOL_SCHEMA_CACHE_LIMIT {
+        entries.remove(0);
+    }
+    entries.push((tools.clone(), schemas.clone()));
+    schemas
+}
+
 pub(crate) fn convert(
     request: &ModelRequest,
     kind: &ProviderKind,
@@ -208,6 +251,7 @@ pub(crate) fn convert(
         .as_ref()
         .filter(|tools| !tools.is_empty())
         .map(|tools| {
+            let schemas = cached_tool_schemas(tools);
             tools
                 .iter()
                 .enumerate()
@@ -215,14 +259,9 @@ pub(crate) fn convert(
                     let name = tool_names.register(&tool.name).map_err(|reason| {
                         error(request, &format!("tools[{index}].name"), &reason)
                     })?;
-                    let schema = serde_json::to_value(&tool.input_schema).map_err(|reason| {
-                        error(
-                            request,
-                            &format!("tools[{index}].inputSchema"),
-                            &reason.to_string(),
-                        )
+                    let schema = schemas[index].clone().map_err(|reason| {
+                        error(request, &format!("tools[{index}].inputSchema"), &reason)
                     })?;
-                    let schema = canonicalize_json(schema);
                     Ok(Tool::Function(
                         FunctionTool::new(name, schema).with_description(&tool.description),
                     ))

@@ -471,11 +471,17 @@ impl AimuxDriver {
             ..ProxyConfig::default()
         };
         let key = proxy_transport_key(&config);
-        let mut transports = self.proxy_transports.lock().unwrap();
-        if let Some(transport) = transports.get(&key) {
-            return transport.clone();
+        {
+            let transports = self.proxy_transports.lock().unwrap();
+            if let Some(transport) = transports.get(&key) {
+                return transport.clone();
+            }
         }
         let transport = ReqwestFetch::new(config);
+        let mut transports = self.proxy_transports.lock().unwrap();
+        if let Some(existing) = transports.get(&key) {
+            return existing.clone();
+        }
         if transports.len() >= PROXY_TRANSPORT_CAP {
             transports.clear();
         }
