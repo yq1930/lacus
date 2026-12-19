@@ -363,9 +363,7 @@ fn walk_builder(
     let explicit_map = explicit
         .as_deref()
         .is_some_and(|glob| glob.contains(".map"));
-    let explicit_lock = explicit
-        .as_deref()
-        .is_some_and(|glob| glob.contains("lock"));
+    let explicit_lock = explicit.as_deref().is_some_and(glob_targets_lockfile);
     if !explicit_min {
         overrides.add("!*.min.js").map_err(backend)?;
     }
@@ -878,8 +876,51 @@ struct SkippedFile {
     reason: &'static str,
 }
 
+fn glob_targets_lockfile(glob: &str) -> bool {
+    const LOCKFILE_MARKERS: [&str; 6] = [
+        ".lock",
+        "-lock.",
+        "lock.yaml",
+        "lock.json",
+        "package-lock",
+        "pnpm-lock",
+    ];
+    if LOCKFILE_MARKERS.iter().any(|marker| glob.contains(marker)) {
+        return true;
+    }
+    let name = glob.rsplit('/').next().unwrap_or(glob);
+    if !name.contains(['*', '?', '[', '{']) {
+        return false;
+    }
+    let stem = name.split(['*', '?', '[', '{']).next().unwrap_or("");
+    if stem.is_empty() {
+        return false;
+    }
+    let Ok(matcher) = globset::Glob::new(name).map(|compiled| compiled.compile_matcher()) else {
+        return false;
+    };
+    const LOCKFILES: [&str; 4] = [
+        "package-lock.json",
+        "pnpm-lock.yaml",
+        "yarn.lock",
+        "cargo.lock",
+    ];
+    LOCKFILES.iter().any(|file| matcher.is_match(file))
+}
+
 fn json_len<T: Serialize>(value: &T) -> usize {
-    serde_json::to_vec(value).map_or(usize::MAX, |bytes| bytes.len())
+    struct CountWriter(usize);
+    impl std::io::Write for CountWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 = self.0.saturating_add(bytes.len());
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut writer = CountWriter(0);
+    serde_json::to_writer(&mut writer, value).map_or(usize::MAX, |()| writer.0)
 }
 
 /// Serialized size of one result array: element bytes plus separators.

@@ -375,8 +375,26 @@ fn prepare(
         return done(too_large(bytes.len() as u64));
     }
     if revision(&bytes) != binding.raw_revision {
+        let mut message =
+            "File was modified after it was last read. Use the read tool again before editing."
+                .to_owned();
+        const STALE_HINT_MAX_BYTES: usize = 256 * 1024;
+        if bytes.len() <= STALE_HINT_MAX_BYTES
+            && let Ok(current_text) = codec::decode_text(&bytes, &binding)
+        {
+            let lf_file = to_lf(&current_text);
+            let total_lines = lf_file.lines().count();
+            message.push_str(&format!("\nCurrent file has {total_lines} lines."));
+            if let Some(first_op) = input.ops.first()
+                && !first_op.old_text.is_empty()
+                && let Some(hint) = closest_lines(&lf_file, &to_lf(&first_op.old_text))
+            {
+                message.push('\n');
+                message.push_str(&hint);
+            }
+        }
         return done(failed(
-            "File was modified after it was last read. Use the read tool again before editing.",
+            message,
             json!({ "code": "file_modified_since_read" }),
         ));
     }

@@ -57,7 +57,7 @@ const TOOL_RESULT_PRUNE_TARGET_SHARE: f64 = 0.65;
 
 #[derive(Default)]
 struct PruneState {
-    checkpoint_seq: Option<u64>,
+    checkpoint_id: Option<String>,
     pruned_calls: HashSet<String>,
     call_event_ids: HashMap<String, String>,
 }
@@ -107,16 +107,15 @@ pub(crate) struct PolicyContext {
     branches: Vec<String>,
     /// The position of the in-effect cut, when the stream resolved it.
     compaction_cut: Option<TimelinePosition>,
-    /// The sequence of the active completed compaction event, when one
-    /// exists.
-    compaction_seq: Option<u64>,
+    /// The id of the active completed compaction event, when one exists.
+    compaction_id: Option<String>,
 }
 
 impl PolicyContext {
     pub fn from_context(context: ContextHistory) -> Self {
         let configuration = context_configuration(&context);
         let compaction = context_compaction(&context).cloned();
-        let compaction_seq = context
+        let compaction_id = context
             .events
             .iter()
             .rev()
@@ -124,7 +123,7 @@ impl PolicyContext {
                 EventKind::ContextCompaction(data)
                     if matches!(data.outcome, ContextCompactionResult::Completed { .. }) =>
                 {
-                    Some(event.sequence)
+                    Some(event.id.clone())
                 }
                 _ => None,
             });
@@ -140,7 +139,7 @@ impl PolicyContext {
             full: Some(context),
             branches,
             compaction_cut: None,
-            compaction_seq,
+            compaction_id,
         }
     }
 
@@ -152,11 +151,11 @@ impl PolicyContext {
                 EventKind::ContextCompaction(data) => Some(data.clone()),
                 _ => None,
             });
-        let compaction_seq = match streamed.compaction.as_ref().map(|event| &event.kind) {
+        let compaction_id = match streamed.compaction.as_ref().map(|event| &event.kind) {
             Some(EventKind::ContextCompaction(data))
                 if matches!(data.outcome, ContextCompactionResult::Completed { .. }) =>
             {
-                streamed.compaction.as_ref().map(|event| event.sequence)
+                streamed.compaction.as_ref().map(|event| event.id.clone())
             }
             _ => None,
         };
@@ -166,7 +165,7 @@ impl PolicyContext {
             full: None,
             branches: streamed.branches.clone(),
             compaction_cut: streamed.compaction_cut.clone(),
-            compaction_seq,
+            compaction_id,
         }
     }
 
@@ -282,8 +281,8 @@ pub(crate) struct View {
     /// retry may reuse.
     events: Vec<Arc<AgentEvent>>,
     checkpoint: Option<CompactionCheckpoint>,
-    /// The active completed compaction event's sequence, when one exists.
-    checkpoint_seq: Option<u64>,
+    /// The active completed compaction event's id, when one exists.
+    checkpoint_id: Option<String>,
     /// `request` projected under `checkpoint`.
     pub prepared: Arc<ModelRequest>,
 }
@@ -508,11 +507,11 @@ impl ContextPolicy {
                     context.position_entry(&history, &position)
                 }
             };
-            reused = Some((checkpoint, kept, event.sequence));
+            reused = Some((checkpoint, kept, event.id.clone()));
             break;
         }
-        let (history, checkpoint, prepared, checkpoint_seq) = match reused {
-            Some((checkpoint, kept, sequence)) => {
+        let (history, checkpoint, prepared, checkpoint_id) = match reused {
+            Some((checkpoint, kept, event_id)) => {
                 let history = history[kept..].to_vec();
                 let prepared = project(
                     &request,
@@ -521,13 +520,13 @@ impl ContextPolicy {
                     &checkpoint.context_baseline,
                     &history,
                 );
-                (history, Some(checkpoint), prepared, Some(sequence))
+                (history, Some(checkpoint), prepared, Some(event_id))
             }
             None => (
                 history,
                 context.compaction().and_then(checkpoint),
                 request.clone(),
-                context.compaction_seq,
+                context.compaction_id.clone(),
             ),
         };
         let mut events = events;
@@ -540,7 +539,7 @@ impl ContextPolicy {
             through,
             events,
             checkpoint,
-            checkpoint_seq,
+            checkpoint_id,
             prepared,
         })
     }
@@ -991,8 +990,8 @@ impl ContextPolicy {
         let recall = recall_mounted(&view.prepared);
         {
             let mut prune = self.prune.lock().unwrap();
-            if prune.checkpoint_seq != view.checkpoint_sequence() {
-                prune.checkpoint_seq = view.checkpoint_sequence();
+            if prune.checkpoint_id.as_deref() != view.checkpoint_id() {
+                prune.checkpoint_id = view.checkpoint_id().map(str::to_owned);
                 prune.pruned_calls.clear();
                 prune.call_event_ids.clear();
             }
@@ -1023,7 +1022,7 @@ impl ContextPolicy {
             let pruned_estimate = self.estimate(&pruned, model.as_ref(), &view.events)?;
             if pruned_estimate.input < model.threshold_tokens() {
                 let mut prune = self.prune.lock().unwrap();
-                if prune.checkpoint_seq == view.checkpoint_sequence() {
+                if prune.checkpoint_id.as_deref() == view.checkpoint_id() {
                     prune.pruned_calls.extend(newly_pruned);
                 }
                 ready = pruned;
@@ -1136,8 +1135,7 @@ impl ContextPolicy {
             .enumerate()
             .filter_map(|(index, _)| tool_result_entry(view, index, first))
             .filter(|entry| {
-                tool_result_size(entry.content, entry.structured_content)
-                    > TOOL_RESULT_PRUNE_SECONDARY_ABOVE
+                tool_result_size(entry.content) > TOOL_RESULT_PRUNE_SECONDARY_ABOVE
                     || has_image(entry.content)
             })
             .collect();
@@ -1165,8 +1163,7 @@ impl ContextPolicy {
         let large: Vec<&ToolResultEntry<'_>> = candidates
             .iter()
             .filter(|entry| {
-                (tool_result_size(entry.content, entry.structured_content)
-                    > TOOL_RESULT_PRUNE_ABOVE
+                (tool_result_size(entry.content) > TOOL_RESULT_PRUNE_ABOVE
                     || has_image(entry.content))
                     && (entry.position.branch_id != start.branch_id
                         || entry.position.sequence < start.sequence)
@@ -1191,7 +1188,7 @@ impl ContextPolicy {
         .await?;
         let threshold = model.threshold_tokens();
         let stop_at = threshold * TOOL_RESULT_PRUNE_TARGET_SHARE;
-        let mut projected = initial_input;
+        let mut projected = initial_input.max(model.count_tokens(&view.prepared));
         let mut working: Option<ModelRequest> = None;
         let mut newly_pruned = Vec::new();
         for entry in &large {
@@ -1215,7 +1212,7 @@ impl ContextPolicy {
                     Some("turn/start"),
                     Some(view.through),
                     None,
-                    CUT_PAGE,
+                    4,
                 ))
                 .await
                 .map_err(|error| HostError::failed(error.to_string()))?;
@@ -1230,8 +1227,7 @@ impl ContextPolicy {
                     .iter()
                     .filter(|entry| {
                         earlier(branches, entry.position, &previous_start)
-                            && tool_result_size(entry.content, entry.structured_content)
-                                > TOOL_RESULT_PRUNE_SECONDARY_ABOVE
+                            && tool_result_size(entry.content) > TOOL_RESULT_PRUNE_SECONDARY_ABOVE
                             && !already_pruned.contains(entry.tool_use_id)
                             && !newly_pruned
                                 .iter()
@@ -1998,8 +1994,8 @@ impl View {
     pub fn events(&self) -> &[Arc<AgentEvent>] {
         &self.events
     }
-    fn checkpoint_sequence(&self) -> Option<u64> {
-        self.checkpoint_seq
+    fn checkpoint_id(&self) -> Option<&str> {
+        self.checkpoint_id.as_deref()
     }
     /// The request with `history[..kept]` replaced and its token estimate.
     fn compacted(
@@ -3002,8 +2998,8 @@ fn structured_size(structured_content: &Option<JsonObject>) -> usize {
     })
 }
 
-fn tool_result_size(content: &ToolContent, structured_content: &Option<JsonObject>) -> usize {
-    let text = match content {
+fn tool_result_size(content: &ToolContent) -> usize {
+    match content {
         ToolContent::Text(text) => text.len(),
         ToolContent::Blocks(blocks) => blocks
             .iter()
@@ -3012,8 +3008,7 @@ fn tool_result_size(content: &ToolContent, structured_content: &Option<JsonObjec
                 ContentBlock::Image { .. } => TOOL_RESULT_IMAGE_BYTES,
             })
             .sum(),
-    };
-    text + structured_size(structured_content)
+    }
 }
 
 fn has_image(content: &ToolContent) -> bool {
@@ -3098,7 +3093,11 @@ fn prune_result(
         content: MessageContent::Parts(vec![part]),
     };
     let pruned = ModelRequest::new("", "", vec![replacement.clone()]);
-    let saved = (model.count_tokens(&original) - model.count_tokens(&pruned)).max(0.0);
+    let saved = model.count_tokens(&original) - model.count_tokens(&pruned);
+    const MIN_PRUNE_SAVED_TOKENS: f64 = 64.0;
+    if saved < MIN_PRUNE_SAVED_TOKENS {
+        return None;
+    }
     let request = working.get_or_insert_with(|| view.prepared.as_ref().clone());
     request.messages[entry.message_index] = Arc::new(replacement);
     *projected = (*projected - saved).max(0.0);
@@ -3115,10 +3114,20 @@ fn pruned_part(
     let hint = format!("Use recall with open=\"{event_id}\" to read the complete tool result.");
     let content = match content {
         ToolContent::Text(text) => {
+            if text.len() <= TOOL_RESULT_KEEP {
+                return None;
+            }
             let head_and_tail = truncate_middle(text, TOOL_RESULT_KEEP);
-            ToolContent::Text(format!("{head_and_tail}\n{hint}"))
+            let candidate = format!("{head_and_tail}\n{hint}");
+            if candidate.len() >= text.len() {
+                return None;
+            }
+            ToolContent::Text(candidate)
         }
         ToolContent::Blocks(blocks) => {
+            let contains_image = blocks
+                .iter()
+                .any(|block| matches!(block, ContentBlock::Image { .. }));
             let mut combined = String::new();
             for block in blocks {
                 if let ContentBlock::Text { text } = block {
@@ -3127,6 +3136,9 @@ fn pruned_part(
                     }
                     combined.push_str(text);
                 }
+            }
+            if !contains_image && combined.len() <= TOOL_RESULT_KEEP {
+                return None;
             }
             let text = if combined.is_empty() {
                 hint

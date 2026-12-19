@@ -1869,8 +1869,9 @@ fn skip_escape(chars: &[char], start: usize) -> (usize, EscapeEffect) {
     }
 }
 
-/// Splits `text` before an escape sequence that has not ended yet, so cleaning
-/// a prefix of the output cannot tear an escape sequence split across chunks.
+/// Splits `text` before an escape sequence that has not ended yet, or before a
+/// trailing `\r` that could be part of a split CRLF or progress-bar overwrite,
+/// so cleaning a prefix of the output cannot tear output split across chunks.
 fn split_incomplete_escape(text: &str) -> (&str, &str) {
     let mut index = 0;
     while let Some(relative) = text[index..].find('\u{1b}') {
@@ -1879,6 +1880,10 @@ fn split_incomplete_escape(text: &str) -> (&str, &str) {
             Some(end) => index = end,
             None => return (&text[..start], &text[start..]),
         }
+    }
+    if text.ends_with('\r') {
+        let end = text.len() - 1;
+        return (&text[..end], &text[end..]);
     }
     (text, "")
 }

@@ -749,8 +749,8 @@ impl Scope {
             }
             "diff" | "cmp" | "comm" => self.files(dir, args),
             "file" => {
-                !short(args, &['C', 'f'])
-                    && !long(args, &["compile", "files-from"])
+                !short(args, &['C', 'f', 'm', 'M'])
+                    && !long(args, &["compile", "files-from", "magic-file"])
                     && self.files(dir, args)
             }
             "du" => {

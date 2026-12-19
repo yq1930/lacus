@@ -842,21 +842,39 @@ impl GitWorkspace {
         } else {
             let mut command = git(dir);
             command
-                .args(["ls-files", "--others", "--exclude-standard", "-z", "--"])
+                .args(["-c", "core.quotepath=false", "diff", "--no-color", "--"])
                 .arg(&relative);
-            let untracked = run(command, GIT_TIMEOUT).await.map_err(git_failed)?;
-            let mut command = git(dir);
-            command.args(["-c", "core.quotepath=false", "diff"]);
-            if untracked.is_empty() {
-                command.args(["--no-color", "--"]).arg(&relative);
-            } else {
-                command
-                    .args(["--no-index", "--no-color", "--", "/dev/null"])
-                    .arg(&relative);
-            }
-            run_bounded(command, GIT_TIMEOUT, MAX_DIFF_BYTES)
+            let tracked = run_bounded(command, GIT_TIMEOUT, MAX_DIFF_BYTES)
                 .await
-                .map_err(git_failed)?
+                .map_err(git_failed)?;
+            if tracked.stdout.is_empty() && !tracked.truncated && tracked.code == Some(0) {
+                let mut command = git(dir);
+                command
+                    .args(["ls-files", "--others", "--exclude-standard", "-z", "--"])
+                    .arg(&relative);
+                let untracked = run(command, GIT_TIMEOUT).await.map_err(git_failed)?;
+                if untracked.is_empty() {
+                    tracked
+                } else {
+                    let mut command = git(dir);
+                    command
+                        .args([
+                            "-c",
+                            "core.quotepath=false",
+                            "diff",
+                            "--no-index",
+                            "--no-color",
+                            "--",
+                            "/dev/null",
+                        ])
+                        .arg(&relative);
+                    run_bounded(command, GIT_TIMEOUT, MAX_DIFF_BYTES)
+                        .await
+                        .map_err(git_failed)?
+                }
+            } else {
+                tracked
+            }
         };
         let permitted = result.code == Some(0) || (!request.staged && result.code == Some(1));
         if !result.truncated && !permitted {

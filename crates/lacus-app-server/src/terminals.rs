@@ -168,9 +168,9 @@ impl Output {
         }
     }
 
-    /// The text after `cursor`, the cursor after it, and whether output
+    /// The raw bytes after `cursor`, the cursor after them, and whether output
     /// before it is no longer kept.
-    fn after(&self, cursor: u64) -> (String, u64, bool) {
+    fn after_bytes(&self, cursor: u64) -> (Vec<u8>, u64, bool) {
         let end = self.end();
         let reset = cursor < self.start || cursor > end;
         let mut from = if reset { self.start } else { cursor };
@@ -187,11 +187,7 @@ impl Output {
         if !self.ended {
             bytes = &bytes[..complete(bytes)];
         }
-        (
-            String::from_utf8_lossy(bytes).into_owned(),
-            from + bytes.len() as u64,
-            reset,
-        )
+        (bytes.to_vec(), from + bytes.len() as u64, reset)
     }
 }
 
@@ -443,21 +439,28 @@ impl Terminals {
             tokio::time::Instant::now() + Duration::from_millis(request.wait_ms).min(MAX_WAIT);
         let mut changes = terminal.changed.subscribe();
         loop {
-            let (chunk, waiting) = {
+            let (bytes, cursor, reset, exited, exit_code, waiting) = {
                 let output = terminal.output.lock().unwrap();
-                let (data, cursor, reset) = output.after(request.cursor);
-                let waiting = data.is_empty() && !reset && output.exit.is_none();
-                let chunk = Chunk {
+                let (bytes, cursor, reset) = output.after_bytes(request.cursor);
+                let waiting = bytes.is_empty() && !reset && output.exit.is_none();
+                (
+                    bytes,
+                    cursor,
+                    reset,
+                    output.exit.is_some(),
+                    output.exit.flatten(),
+                    waiting,
+                )
+            };
+            if !waiting || tokio::time::Instant::now() >= deadline {
+                let data = String::from_utf8_lossy(&bytes).into_owned();
+                return reply(Chunk {
                     data,
                     cursor,
                     reset,
-                    exited: output.exit.is_some(),
-                    exit_code: output.exit.flatten(),
-                };
-                (chunk, waiting)
-            };
-            if !waiting || tokio::time::Instant::now() >= deadline {
-                return reply(chunk);
+                    exited,
+                    exit_code,
+                });
             }
             tokio::select! {
                 _ = changes.changed() => {}

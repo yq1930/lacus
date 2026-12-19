@@ -123,8 +123,10 @@ impl FileStat {
     /// A large file whose modification time is at least two seconds old can
     /// be trusted to match its cached binding (the racy-git rule).
     pub(crate) fn is_safe_for_fast_hit(&self) -> bool {
+        #[cfg(not(unix))]
         const FAST_HIT_MIN_BYTES: u64 = 64 * 1024;
         const RACY_GIT_SECS: i64 = 2;
+        #[cfg(not(unix))]
         if self.len < FAST_HIT_MIN_BYTES {
             return false;
         }

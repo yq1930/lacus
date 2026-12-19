@@ -408,19 +408,33 @@ fn find_ascii_case_insensitive(text: &str, needle: &str) -> Option<usize> {
     if needle.is_empty() {
         return Some(0);
     }
-    let needle: Vec<char> = needle
-        .chars()
-        .map(|character| character.to_ascii_lowercase())
-        .collect();
-    let characters: Vec<(usize, char)> = text.char_indices().collect();
-    let last_start = characters.len().checked_sub(needle.len())?;
-    (0..=last_start).find_map(|start| {
-        characters[start..start + needle.len()]
-            .iter()
-            .zip(&needle)
-            .all(|(&(_, character), expected)| character.to_ascii_lowercase() == *expected)
-            .then_some(characters[start].0)
-    })
+    let needle_bytes = needle.as_bytes();
+    if needle.is_ascii() {
+        let haystack = text.as_bytes();
+        let last_start = haystack.len().checked_sub(needle_bytes.len())?;
+        return (0..=last_start).find(|&start| {
+            haystack[start..start + needle_bytes.len()].eq_ignore_ascii_case(needle_bytes)
+        });
+    }
+    for (start, ch) in text.char_indices() {
+        let mut hay = text[start..].chars();
+        let mut ndl = needle.chars();
+        let mut matched = true;
+        for expected in &mut ndl {
+            match hay.next() {
+                Some(actual) if actual.eq_ignore_ascii_case(&expected) => {}
+                _ => {
+                    matched = false;
+                    break;
+                }
+            }
+        }
+        let _ = ch;
+        if matched {
+            return Some(start);
+        }
+    }
+    None
 }
 
 fn snippet(text: &str, query: &str, tokens: &[String]) -> String {
@@ -431,15 +445,13 @@ fn snippet(text: &str, query: &str, tokens: &[String]) -> String {
                 .find_map(|token| find_ascii_case_insensitive(text, token))
         })
         .unwrap_or(0);
-    let start = text
-        .char_indices()
-        .take_while(|&(index, _)| index < at)
-        .map(|(index, _)| index)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .nth(34)
-        .unwrap_or(0);
+    let mut start = 0;
+    for (count, (index, _)) in text[..at].char_indices().rev().enumerate() {
+        if count == 34 {
+            start = index;
+            break;
+        }
+    }
     let end = text[start..]
         .char_indices()
         .nth(170)

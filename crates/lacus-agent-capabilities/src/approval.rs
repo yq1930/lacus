@@ -89,6 +89,21 @@ impl Approval {
     /// the last cancellation check before the start happens here. The
     /// admission decision asks Permission's advisors with the call's source
     /// (Hooks A.6.1); the recheck after an answer is a plain decision.
+    pub(crate) async fn would_allow(
+        &self,
+        call: &ApprovalCallData,
+        risk: Option<&str>,
+        cancel: &CancellationToken,
+    ) -> bool {
+        if self.permission.has_advisors() || cancel.is_cancelled() {
+            return false;
+        }
+        matches!(
+            self.permission.decide(call, risk, cancel).await,
+            Ok(Decision::Allow)
+        )
+    }
+
     pub async fn admit(
         &self,
         call: AdmitCall,

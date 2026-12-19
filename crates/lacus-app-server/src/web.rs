@@ -1070,8 +1070,14 @@ impl SessionState {
                     value.push_str(&provider.display_name);
                 }
                 if uses_managed {
-                    for provider in &providers {
-                        match self.managed.status(&provider.provider_id, cancel).await {
+                    let statuses = futures_util::future::join_all(
+                        providers
+                            .iter()
+                            .map(|provider| self.managed.status(&provider.provider_id, cancel)),
+                    )
+                    .await;
+                    for status in statuses {
+                        match status {
                             Ok(snapshot) => {
                                 value.push_str("|status:ok:");
                                 value.push_str(&snapshot.credential_epoch);

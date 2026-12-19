@@ -214,6 +214,10 @@ impl Permission {
     /// a provider error counts as none, and an advisor withdrawn while its
     /// advice is pending has that advice dropped as none. A cancelled batch
     /// drops the advice and fails the admission as cancelled.
+    pub(crate) fn has_advisors(&self) -> bool {
+        !self.advisors.all().is_empty()
+    }
+
     pub async fn admit_decision(
         &self,
         call: &ApprovalCallData,

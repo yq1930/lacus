@@ -22,7 +22,11 @@ const IMAGE_TOKENS: f64 = 1_600.;
 /// Bounded cache of serialized tool-schema byte counts keyed by the request's
 /// tool-list identity; entries hold the list so an address cannot be reused.
 const TOOL_SCHEMA_CACHE_LIMIT: usize = 16;
+const SYSTEM_PROMPT_CACHE_LIMIT: usize = 16;
+const MESSAGE_CACHE_LIMIT: usize = 512;
 type ToolSchemaCache = Vec<(Arc<Vec<ToolDefinition>>, (usize, usize))>;
+type SystemPromptCache = Vec<(Arc<SystemPrompt>, (usize, usize))>;
+type MessageCache = Vec<(Arc<Message>, (usize, usize, f64))>;
 
 /// Resolves window facts from the request alone; no service is needed.
 pub struct ProductContextModel;
@@ -105,16 +109,10 @@ impl ContextModel for WindowFacts {
     }
     fn count_tokens(&self, request: &ModelRequest) -> f64 {
         let mut tally = Tally::default();
-        if let Some(system) = request.system.as_deref() {
-            match system {
-                SystemPrompt::Text(text) => tally.add_str(text),
-                SystemPrompt::Parts(parts) => {
-                    for part in parts {
-                        let SystemPromptPart::Text { text, .. } = part;
-                        tally.add_str(text);
-                    }
-                }
-            }
+        if let Some(system) = request.system.as_ref() {
+            let (ascii, non_ascii) = cached_system_prompt_bytes(system);
+            tally.ascii += ascii;
+            tally.non_ascii += non_ascii;
         }
         match &request.tools {
             Some(tools) => {
@@ -126,43 +124,10 @@ impl ContextModel for WindowFacts {
         }
         let mut images = 0.;
         for message in &request.messages {
-            match &message.content {
-                MessageContent::Text(text) => tally.add_str(text),
-                MessageContent::Parts(parts) => {
-                    for part in parts {
-                        match part {
-                            MessagePart::Text { text, .. } => tally.add_str(text),
-                            MessagePart::Thinking { thinking, .. } => tally.add_str(thinking),
-                            MessagePart::ToolUse {
-                                id, name, input, ..
-                            } => {
-                                tally.add_str(id);
-                                tally.add_str(name);
-                                tally.add(input);
-                            }
-                            MessagePart::ToolResult {
-                                tool_use_id,
-                                content,
-                                ..
-                            } => {
-                                tally.add_str(tool_use_id);
-                                match content {
-                                    ToolContent::Text(text) => tally.add_str(text),
-                                    ToolContent::Blocks(blocks) => {
-                                        for block in blocks {
-                                            match block {
-                                                ContentBlock::Image { .. } => images += 1.,
-                                                ContentBlock::Text { text } => tally.add_str(text),
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            MessagePart::Image { .. } => images += 1.,
-                        }
-                    }
-                }
-            }
+            let (ascii, non_ascii, msg_images) = cached_message_bytes(message);
+            tally.ascii += ascii;
+            tally.non_ascii += non_ascii;
+            images += msg_images;
         }
         tally.ascii as f64 / BYTES_PER_TOKEN
             + tally.non_ascii as f64 / NON_ASCII_BYTES_PER_TOKEN
@@ -190,6 +155,121 @@ impl Tally {
             self.non_ascii = before.1;
         }
     }
+}
+
+fn cached_system_prompt_bytes(system: &Arc<SystemPrompt>) -> (usize, usize) {
+    static CACHE: OnceLock<Mutex<SystemPromptCache>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(Vec::new()));
+    {
+        let mut entries = cache.lock().unwrap();
+        if let Some(index) = entries
+            .iter()
+            .position(|(cached, _)| Arc::ptr_eq(cached, system))
+        {
+            let entry = entries.remove(index);
+            let bytes = entry.1;
+            entries.push(entry);
+            return bytes;
+        }
+    }
+    let mut tally = Tally::default();
+    match system.as_ref() {
+        SystemPrompt::Text(text) => tally.add_str(text),
+        SystemPrompt::Parts(parts) => {
+            for part in parts {
+                let SystemPromptPart::Text { text, .. } = part;
+                tally.add_str(text);
+            }
+        }
+    }
+    let bytes = (tally.ascii, tally.non_ascii);
+    let mut entries = cache.lock().unwrap();
+    if let Some(index) = entries
+        .iter()
+        .position(|(cached, _)| Arc::ptr_eq(cached, system))
+    {
+        let entry = entries.remove(index);
+        let cached = entry.1;
+        entries.push(entry);
+        return cached;
+    }
+    if entries.len() >= SYSTEM_PROMPT_CACHE_LIMIT {
+        entries.remove(0);
+    }
+    entries.push((system.clone(), bytes));
+    bytes
+}
+
+fn cached_message_bytes(message: &Arc<Message>) -> (usize, usize, f64) {
+    static CACHE: OnceLock<Mutex<MessageCache>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(Vec::new()));
+    {
+        let mut entries = cache.lock().unwrap();
+        if let Some(index) = entries
+            .iter()
+            .position(|(cached, _)| Arc::ptr_eq(cached, message))
+        {
+            let entry = entries.remove(index);
+            let counted = entry.1;
+            entries.push(entry);
+            return counted;
+        }
+    }
+    let mut tally = Tally::default();
+    let mut images = 0.;
+    match &message.content {
+        MessageContent::Text(text) => tally.add_str(text),
+        MessageContent::Parts(parts) => {
+            for part in parts {
+                match part {
+                    MessagePart::Text { text, .. } => tally.add_str(text),
+                    MessagePart::Thinking { thinking, .. } => tally.add_str(thinking),
+                    MessagePart::ToolUse {
+                        id, name, input, ..
+                    } => {
+                        tally.add_str(id);
+                        tally.add_str(name);
+                        tally.add(input);
+                    }
+                    MessagePart::ToolResult {
+                        tool_use_id,
+                        content,
+                        ..
+                    } => {
+                        tally.add_str(tool_use_id);
+                        match content {
+                            ToolContent::Text(text) => tally.add_str(text),
+                            ToolContent::Blocks(blocks) => {
+                                for block in blocks {
+                                    match block {
+                                        ContentBlock::Image { .. } => images += 1.,
+                                        ContentBlock::Text { text } => tally.add_str(text),
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    MessagePart::Image { .. } => images += 1.,
+                }
+            }
+        }
+    }
+    let counted = (tally.ascii, tally.non_ascii, images);
+    let mut entries = cache.lock().unwrap();
+    if let Some(index) = entries
+        .iter()
+        .position(|(cached, _)| Arc::ptr_eq(cached, message))
+    {
+        let entry = entries.remove(index);
+        let cached = entry.1;
+        entries.push(entry);
+        return cached;
+    }
+    if entries.len() >= MESSAGE_CACHE_LIMIT {
+        entries.remove(0);
+    }
+    entries.push((message.clone(), counted));
+    counted
 }
 
 fn cached_tool_schema_bytes(tools: &Arc<Vec<ToolDefinition>>) -> (usize, usize) {

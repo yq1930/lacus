@@ -465,7 +465,8 @@ fn strip_noise_elements(html: &str) -> String {
     let without_comments = comment_regex().replace_all(html, "");
     let has_main = has_tag(&without_comments, "main") || has_tag(&without_comments, "article");
     let stripped = strip_noise_pass(&without_comments, true);
-    if has_main || plain_text(&stripped).chars().count() >= 80 {
+    let kept_main = has_main && (has_tag(&stripped, "main") || has_tag(&stripped, "article"));
+    if kept_main || plain_text(&stripped).chars().count() >= 80 {
         return stripped;
     }
     strip_noise_pass(&without_comments, false)

@@ -532,18 +532,20 @@ async fn run_one(
         .and_then(|structured| structured.get("offloaded"))
         .and_then(Value::as_bool)
         == Some(true);
-    let pending = (result.is_error != Some(true) && !offloaded && shown_lines > 0).then(|| {
-        (
-            path.clone(),
-            revision,
-            ReadWindow {
-                offset,
-                limit: shown_lines,
-                encoding,
-                established,
-            },
-        )
-    });
+    let pending =
+        (result.is_error != Some(true) && !offloaded && (shown_lines > 0 || total_lines == 0))
+            .then(|| {
+                (
+                    path.clone(),
+                    revision,
+                    ReadWindow {
+                        offset,
+                        limit: shown_lines,
+                        encoding,
+                        established,
+                    },
+                )
+            });
     reads.set(path.clone(), binding, established);
     if let Some(stat) = stat {
         reads.record_stat(&path, &revision, stat, total_lines);
