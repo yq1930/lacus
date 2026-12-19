@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, inject, ref } from "vue"
+import { computed, inject, ref, watch } from "vue"
 import { ChevronRight } from "lucide-vue-next"
 import { useI18n } from "vue-i18n"
 import type { TranslationKey } from "../../../i18n"
@@ -90,6 +90,9 @@ const toolDuration = computed(() => {
 /** The lines the group's edits and writes added and removed. */
 const totals = computed(() => editTotals(props.items))
 const failed = computed(() => props.items.filter((item) => item.kind === "tool" && item.status === "error").length)
+watch([() => props.expanded, failed], ([open, count]) => {
+  if (!open || count === 0) failedOnly.value = false
+})
 const visibleItems = computed(() => failedOnly.value && failed.value > 0
   ? props.items.filter((item) => item.kind === "tool" && item.status === "error")
   : props.items)
@@ -125,7 +128,7 @@ function toggleLive(item: WorkItem): void {
 <template>
   <div class="timeline-work-row">
     <template v-if="items.length > 1">
-      <div class="timeline-work-group-head">
+      <div class="timeline-work-group-head" :data-expanded="expanded || undefined">
         <button type="button" class="timeline-work-group-toggle" :class="{ 'is-running': running }" :aria-expanded="expanded" @click="emit('toggle')">
           <span class="timeline-work-group-summary">{{ summary }}</span>
           <span v-if="toolDuration" class="timeline-work-duration">{{ toolDuration }}</span>
@@ -138,7 +141,7 @@ function toggleLive(item: WorkItem): void {
         </button>
         <button v-if="failed" type="button" class="timeline-work-failed timeline-work-failed-btn" :aria-pressed="failedOnly" v-tooltip="t('work.failedOnly')" @click="toggleFailedOnly">{{ t("work.failed", { count: failed }, failed) }}</button>
       </div>
-      <div v-if="expanded && items.length >= 3" class="timeline-work-group-bar">
+      <div v-if="expanded && visibleItems.length >= 2" class="timeline-work-group-bar">
         <button type="button" class="ui-button" data-variant="ghost" data-size="xs" @click="toggleAllItems">{{ t(allItemsExpanded ? "work.collapseAll" : "work.expandAll") }}</button>
       </div>
       <template v-for="item in liveItems" :key="`live-${item.id}`">

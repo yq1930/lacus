@@ -8,7 +8,7 @@ import type { Loop } from "../repeat"
 import type { TokenTarget } from "../budget"
 import { canChooseWorkspace as inDesktopShell, notifyDesktop, soloWindow } from "../desktop"
 import { translate, type TranslationKey } from "../i18n"
-import { MAIN_BRANCH, type ApprovalRequest, type AutoReview, type ModelId, type ModelProgress, type ModelRetry, type Notification, type PendingPlan, type PendingQuestion, type PermissionPolicy, type QueuedInput, type SessionEvent, type SuggestionOffer, type TodoItem } from "../rpc/protocol"
+import { MAIN_BRANCH, type ApprovalRequest, type AutoReview, type ContextUsage, type ModelId, type ModelProgress, type ModelRetry, type Notification, type PendingPlan, type PendingQuestion, type PermissionPolicy, type QueuedInput, type SessionEvent, type SuggestionOffer, type TodoItem, type UsageReport } from "../rpc/protocol"
 import { ProtocolError, readAck, readHistory } from "../rpc/read"
 import { removeApproval, sessionCalls } from "./session-calls"
 import { useConnectionStore } from "./connection"
@@ -100,6 +100,10 @@ export type SessionView = {
   failedTurn: FailedTurn | undefined
   /** The message the Session suggests sending next, until it is taken, set aside or cleared. */
   suggestion: SuggestionOffer | undefined
+  /** The main line's context reading, shared by the details panel; read by the chat page. */
+  contextUsage?: ContextUsage
+  /** The Session's model usage report, shared by the details panel; read by the chat page. */
+  usageReport?: UsageReport
 }
 
 type BranchStream = {
@@ -252,6 +256,8 @@ export const useChatStore = defineStore("chat", () => {
       completedTurn: undefined,
       failedTurn: undefined,
       suggestion: undefined,
+      contextUsage: undefined,
+      usageReport: undefined,
     })
     const channel: Channel = {
       view,

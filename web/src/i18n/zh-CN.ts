@@ -1715,6 +1715,23 @@ const zhCN: Messages = {
   "git.collapseAll": "全部折叠",
   "git.copyPrLink": "复制链接",
   "git.prLinkCopied": "已复制链接",
+  "sessionChanges.reviewProgress": "审阅进度",
+  "markdown.lineCount": "{count} 行",
+  "markdown.collapseCode": "折叠代码",
+  "markdown.expandCode": "展开代码",
+  "markdown.expandRemainingLines": "展开其余 {count} 行",
+  "markdown.quoteCode": "引用到输入框",
+  "files.changedOnly": "仅看变更文件",
+  "files.filterTree": "筛选文件",
+  "files.filterPlaceholder": "筛选已加载文件…",
+  "tasks.copyOutput": "复制输出",
+  "tasks.outputCopied": "已复制输出",
+  "tasks.rerun": "发送到终端重跑",
+  "tasks.runningFor": "已运行 {duration}",
+  "session.worktree": "工作树",
+  "session.worktreeTooltip": "主仓：{main}\n当前工作树：{path}",
+  "details.usage": "会话用量",
+  "details.shortcuts": "直达面板",
 }
 
 export default zhCN

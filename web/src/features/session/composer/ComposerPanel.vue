@@ -271,6 +271,7 @@ const historySearchQuery = ref("")
 const historySearchIndex = ref(0)
 const historySearchInput = ref<HTMLInputElement>()
 const historySearchPopover = ref<HTMLElement>()
+const historyComposing = ref(false)
 let savedHistoryDraft: { text: string; mentions: FileMention[]; start: number; end: number } | undefined
 
 type HistoryEntry = { key: string; raw: string; text: string; mentions: FileMention[]; lines: number; order: number }
@@ -296,6 +297,12 @@ const dedupedHistory = computed<HistoryEntry[]>(() => {
   return entries
 })
 const historyTerms = computed(() => historySearchQuery.value.trim().toLocaleLowerCase().split(/\s+/).filter(Boolean))
+const historyHighlightPattern = computed<RegExp | null>(() => {
+  const terms = historyTerms.value
+  if (terms.length === 0) return null
+  const escaped = [...new Set(terms)].sort((a, b) => b.length - a.length).map((term) => term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
+  return new RegExp(`(${escaped.join("|")})`, "gi")
+})
 const filteredHistory = computed(() => {
   const terms = historyTerms.value
   if (terms.length === 0) return dedupedHistory.value
@@ -314,10 +321,8 @@ watch([historySearchIndex, historySearchOpen], () => {
 })
 
 function historyHighlightParts(value: string): Array<{ text: string; hit: boolean }> {
-  const terms = historyTerms.value
-  if (terms.length === 0) return [{ text: value, hit: false }]
-  const escaped = [...new Set(terms)].sort((a, b) => b.length - a.length).map((term) => term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
-  const pattern = new RegExp(`(${escaped.join("|")})`, "gi")
+  const pattern = historyHighlightPattern.value
+  if (pattern === null) return [{ text: value, hit: false }]
   const parts: Array<{ text: string; hit: boolean }> = []
   let last = 0
   for (const match of value.matchAll(pattern)) {
@@ -341,11 +346,12 @@ function openHistorySearch(): void {
   }
   historySearchQuery.value = ""
   historySearchIndex.value = 0
+  historyComposing.value = false
   historySearchOpen.value = true
   void nextTick(() => historySearchInput.value?.focus())
 }
 
-function closeHistorySearch(restore: boolean): void {
+function closeHistorySearch(restore: boolean, focusField = true): void {
   if (!historySearchOpen.value) return
   historySearchOpen.value = false
   const snapshot = savedHistoryDraft
@@ -355,6 +361,7 @@ function closeHistorySearch(restore: boolean): void {
     draft.value.mentions = snapshot.mentions
     void nextTick(() => {
       resize()
+      if (!focusField) return
       field.value?.focus()
       field.value?.setSelectionRange(snapshot.start, snapshot.end)
     })
@@ -394,14 +401,16 @@ function applyHistoryEntry(entry: HistoryEntry, append = false): void {
 }
 
 function onHistorySearchKeydown(event: KeyboardEvent): void {
-  if (event.isComposing || composing.value || event.keyCode === 229) return
+  const historyModR = event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "r"
+  if (historyModR) event.preventDefault()
+  if (event.isComposing || historyComposing.value || event.keyCode === 229) return
   if (event.key === "Escape") {
     event.preventDefault()
     event.stopPropagation()
     closeHistorySearch(true)
     return
   }
-  if (event.key === "ArrowDown" || (event.ctrlKey && !event.metaKey && !event.altKey && event.key.toLowerCase() === "r")) {
+  if (event.key === "ArrowDown" || historyModR) {
     event.preventDefault()
     event.stopPropagation()
     moveHistorySearch(1)
@@ -875,14 +884,13 @@ function onHistoryOutsidePointer(event: PointerEvent): void {
   if (!historySearchOpen.value) return
   const target = event.target
   if (target instanceof Node && historySearchPopover.value?.contains(target) === true) return
-  closeHistorySearch(true)
+  closeHistorySearch(true, false)
 }
 
 function onHistoryFocusOut(event: FocusEvent): void {
   if (!historySearchOpen.value) return
   const next = event.relatedTarget
-  if (next instanceof Node && historySearchPopover.value?.contains(next) === true) return
-  closeHistorySearch(true)
+  if (next instanceof Node && historySearchPopover.value?.contains(next) !== true) closeHistorySearch(true, false)
 }
 
 watch(historySearchOpen, (open) => {
@@ -900,16 +908,17 @@ function popoverOpen(): boolean {
 }
 
 function onKeydown(event: KeyboardEvent): void {
-  if (event.isComposing || composing.value || event.keyCode === 229) return
   if (event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "r") {
+    event.preventDefault()
+    if (event.isComposing || composing.value || event.keyCode === 229) return
     if (dedupedHistory.value.length > 0) {
-      event.preventDefault()
       event.stopPropagation()
       if (historySearchOpen.value) moveHistorySearch(1)
       else openHistorySearch()
     }
     return
   }
+  if (event.isComposing || composing.value || event.keyCode === 229) return
   if (historySearchOpen.value) {
     onHistorySearchKeydown(event)
     return
@@ -1109,15 +1118,30 @@ defineExpose({
         <span v-for="file in files" :key="file.id" class="draft-chip" :title="file.name"><FileText :size="14" aria-hidden="true" /><span class="draft-file-name">{{ file.name }}</span><button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-label="t('composer.removeFile', { name: file.name })" @click="removeFile(file.id)"><X aria-hidden="true" /></button></span>
       </div>
       <p v-if="draft.reading" role="status" class="attachment-status">{{ t("composer.readingFiles") }}</p>
-      <div v-if="historySearchOpen" ref="historySearchPopover" :id="historyMenuId" class="command-menu ui-popover history-search-popover" role="listbox" :aria-label="t('composer.historySearch')" @focusout="onHistoryFocusOut">
+      <div v-if="historySearchOpen" ref="historySearchPopover" :id="historyMenuId" class="command-menu ui-popover history-search-popover" @focusout="onHistoryFocusOut">
         <div class="history-search-head">
           <div class="ui-field-wrap">
             <Search :size="14" aria-hidden="true" />
-            <input ref="historySearchInput" v-model="historySearchQuery" class="ui-field" data-size="xs" type="search" :placeholder="t('composer.historySearchPlaceholder')" :aria-label="t('composer.historySearchPlaceholder')" :aria-activedescendant="filteredHistory.length > 0 ? `${historyMenuId}-${historySearchIndex}` : undefined" @keydown="onHistorySearchKeydown">
+            <input
+              ref="historySearchInput"
+              v-model="historySearchQuery"
+              class="ui-field"
+              data-size="xs"
+              type="search"
+              role="combobox"
+              :aria-controls="`${historyMenuId}-list`"
+              aria-expanded="true"
+              :placeholder="t('composer.historySearchPlaceholder')"
+              :aria-label="t('composer.historySearchPlaceholder')"
+              :aria-activedescendant="filteredHistory.length > 0 ? `${historyMenuId}-${historySearchIndex}` : undefined"
+              @keydown="onHistorySearchKeydown"
+              @compositionstart="historyComposing = true"
+              @compositionend="historyComposing = false"
+            >
           </div>
           <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-label="t('common.close')" @click="closeHistorySearch(true)"><X aria-hidden="true" /></button>
         </div>
-        <div class="history-search-list">
+        <div :id="`${historyMenuId}-list`" class="history-search-list" role="listbox" :aria-label="t('composer.historySearch')">
           <button
             v-for="(entry, index) in filteredHistory"
             :id="`${historyMenuId}-${index}`"

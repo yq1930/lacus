@@ -51,10 +51,10 @@ const contents = computed(() => searchMode.value === "content" ? query.value.tri
 /** A trailing `:line` (or bare trailing `:`) in the name query, with the name query without it. */
 const lineQuery = computed(() => {
   if (searchMode.value !== "name") return undefined
-  const match = /:([1-9]\d*)?(?::\d*)?$/.exec(query.value)
+  const match = /:(\d*)?(?::\d*)?$/.exec(query.value)
   if (match === null) return undefined
-  const line = match[1] === undefined ? undefined : Number(match[1])
-  if (line !== undefined && !Number.isSafeInteger(line)) return undefined
+  const parsed = match[1] === undefined || match[1] === "" ? undefined : Number(match[1])
+  const line = parsed !== undefined && Number.isSafeInteger(parsed) && parsed >= 1 ? parsed : undefined
   return { line, query: query.value.slice(0, match.index) }
 })
 const lineNumber = computed(() => lineQuery.value?.line)
@@ -211,6 +211,9 @@ async function open(): Promise<void> {
   void load()
 }
 function close(): void { ++sequence; clearTimeout(timer); loading.value = false; dialog.value?.close() }
+function onBackdropClick(event: MouseEvent): void {
+  if (event.target === dialog.value) close()
+}
 function select(candidate: FileCandidate, line?: number): void {
   if (candidate.dir) { query.value = `${candidate.relativePath}/`; return }
   emit("select", candidate, line)
@@ -253,7 +256,7 @@ defineExpose({ open, close })
 </script>
 
 <template>
-  <dialog ref="dialog" class="ui-dialog file-dialog" data-size="lg" :aria-labelledby="id" @cancel.prevent="close" @close="close">
+  <dialog ref="dialog" class="ui-dialog file-dialog" data-size="lg" :aria-labelledby="id" @cancel.prevent="close" @close="close" @click="onBackdropClick">
     <header class="ui-dialog-header"><h2 :id="id" class="ui-dialog-title">{{ title ?? t("composer.workspaceFiles") }}</h2></header>
     <div v-if="grep" class="ui-segmented file-search-tabs" role="tablist" :aria-label="t('files.searchMode')">
       <button type="button" role="tab" :aria-selected="searchMode === 'name'" :aria-controls="`${id}-results`" @click="setMode('name')">{{ t("files.tabNames") }}</button>

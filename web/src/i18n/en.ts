@@ -1713,6 +1713,23 @@ const en = {
   "git.collapseAll": "Collapse all",
   "git.copyPrLink": "Copy link",
   "git.prLinkCopied": "Link copied",
+  "sessionChanges.reviewProgress": "Review progress",
+  "markdown.lineCount": "{count} lines",
+  "markdown.collapseCode": "Collapse code",
+  "markdown.expandCode": "Expand code",
+  "markdown.expandRemainingLines": "Expand remaining {count} lines",
+  "markdown.quoteCode": "Quote to composer",
+  "files.changedOnly": "Only changed files",
+  "files.filterTree": "Filter files",
+  "files.filterPlaceholder": "Filter loaded files…",
+  "tasks.copyOutput": "Copy output",
+  "tasks.outputCopied": "Output copied",
+  "tasks.rerun": "Rerun in terminal",
+  "tasks.runningFor": "Running for {duration}",
+  "session.worktree": "Worktree",
+  "session.worktreeTooltip": "Main repository: {main}\nCurrent worktree: {path}",
+  "details.usage": "Session usage",
+  "details.shortcuts": "Open panels",
 } as const
 
 export type TranslationKey = keyof typeof en

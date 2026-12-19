@@ -141,17 +141,59 @@ const reviewKeys = computed(() => mode.value === "turn"
   : treeGroups.value.flatMap((group) => group.files.map((row) => treeKey(row.key))))
 const reviewDone = computed(() => reviewKeys.value.filter((key) => reviewed.value[key] !== undefined).length)
 const reviewTotal = computed(() => reviewKeys.value.length)
+const reviewPercent = computed(() => reviewTotal.value === 0 ? 0 : Math.min(100, Math.max(0, reviewDone.value / reviewTotal.value * 100)))
+const activeChangeKey = ref<string>()
+let lastJumpedKey: string | undefined
+type ChangeSelection =
+  | { key: string; kind: "turn"; file: { path: string } }
+  | { key: string; kind: "tree"; row: TreeRow; staged: boolean }
+const visibleChangeSelections = computed<ChangeSelection[]>(() => {
+  if (mode.value === "turn") return visibleFiles.value.map((file) => ({ key: turnKey(file.path), kind: "turn", file }))
+  return visibleTreeGroups.value.flatMap((group) => group.files.map((row) => ({ key: treeKey(row.key), kind: "tree", row, staged: group.staged })))
+})
+function filteredChangeSelections(): ChangeSelection[] {
+  const query = filterQuery.value
+  if (mode.value === "turn") {
+    return files.value
+      .filter((file) => query === "" || workspacePath(file.path, cwd.value).toLowerCase().includes(query) || file.path.toLowerCase().includes(query))
+      .map((file) => ({ key: turnKey(file.path), kind: "turn" as const, file }))
+  }
+  return treeGroups.value.flatMap((group) => group.files
+    .filter((row) => query === "" || fileLabel(row.file).toLowerCase().includes(query) || row.file.path.toLowerCase().includes(query))
+    .map((row) => ({ key: treeKey(row.key), kind: "tree" as const, row, staged: group.staged })))
+}
+function allChangeSelections(): ChangeSelection[] {
+  if (mode.value === "turn") return files.value.map((file) => ({ key: turnKey(file.path), kind: "turn", file }))
+  return treeGroups.value.flatMap((group) => group.files.map((row) => ({ key: treeKey(row.key), kind: "tree", row, staged: group.staged })))
+}
+function unreviewedSelections(list: readonly ChangeSelection[]): ChangeSelection[] {
+  return list.filter((item) => item.kind === "turn" ? !isTurnReviewed(item.file.path) : !isTreeReviewed(item.row.key))
+}
+function escapeSelector(value: string): string {
+  if (typeof CSS !== "undefined" && typeof CSS.escape === "function") return CSS.escape(value)
+  return value.replace(/["\\]/g, "\\$&")
+}
+function revealChange(key: string): void {
+  activeChangeKey.value = key
+  const selector = key.startsWith("turn:")
+    ? `[data-path="${escapeSelector(key.slice("turn:".length))}"]`
+    : `[data-tree-key="${escapeSelector(key.slice("tree:".length))}"]`
+  void nextTick(() => body.value?.querySelector<HTMLElement>(selector)?.scrollIntoView?.({ block: "nearest" }))
+}
 /** The line being commented on, and the comment so far. */
 const drafting = ref<{ key: string; file: string; lines: readonly DiffLine[]; index: number }>()
 const draftText = ref("")
 const draftField = ref<HTMLTextAreaElement[]>()
 const fileMenu = ref<InstanceType<typeof FileContextMenu>>()
 const body = ref<HTMLElement>()
+const panel = ref<HTMLElement>()
 watch(() => props.sessionId, () => {
   folded.value = {}
   reviewed.value = {}
   hideReviewed.value = false
   fileFilter.value = ""
+  activeChangeKey.value = undefined
+  lastJumpedKey = undefined
   drafting.value = undefined
   mode.value = "turn"
   tree.value = undefined
@@ -163,6 +205,13 @@ watch(() => props.sessionId, () => {
   treeDirectory = undefined
   ++treeGeneration
   ++diffGeneration
+})
+watch(mode, () => {
+  activeChangeKey.value = undefined
+  lastJumpedKey = undefined
+})
+watch(visibleChangeSelections, (list) => {
+  if (activeChangeKey.value !== undefined && !list.some((item) => item.key === activeChangeKey.value)) activeChangeKey.value = undefined
 })
 watch(() => [props.sessionId, view.value?.status] as const, ([sessionId, status]) => {
   if (status === "ready" && view.value?.hasOlder) void chat.loadOlder(sessionId, 1)
@@ -181,7 +230,7 @@ watch(() => [panes.changesTarget, files.value, view.value?.status, view.value?.l
   if (file === undefined) return
   if (hideReviewed.value && isTurnReviewed(file.path)) hideReviewed.value = false
   folded.value = { ...folded.value, [file.path]: false }
-  void nextTick(() => body.value?.querySelector(`[data-path="${CSS.escape(file.path)}"]`)?.scrollIntoView({ block: "start" }))
+  void nextTick(() => body.value?.querySelector(`[data-path="${escapeSelector(file.path)}"]`)?.scrollIntoView({ block: "start" }))
 }, { immediate: true })
 watch(filterVisible, (shown) => { if (!shown) fileFilter.value = "" })
 
@@ -351,6 +400,16 @@ function toggleDiff(staged: boolean, file: GitChangedFile): void {
   void loadDiff(key, staged, file.path)
 }
 
+function toggleTurnFold(file: { path: string }): void {
+  activeChangeKey.value = turnKey(file.path)
+  folded.value = { ...folded.value, [file.path]: !folded.value[file.path] }
+}
+
+function toggleTreeRow(staged: boolean, row: TreeRow): void {
+  activeChangeKey.value = treeKey(row.key)
+  toggleDiff(staged, row.file)
+}
+
 watch(signatures, (current) => {
   let changed = false
   const next: Record<string, ReviewedMark> = {}
@@ -412,31 +471,155 @@ function resetReviewed(): void {
   }
   reviewed.value = next
   hideReviewed.value = false
+  lastJumpedKey = undefined
 }
 
-function jumpNextUnreviewed(): void {
-  if (mode.value === "turn") {
-    const target = files.value.find((file) => !isTurnReviewed(file.path))
-    if (target === undefined) return
-    folded.value = { ...folded.value, [target.path]: false }
-    void nextTick(() => body.value?.querySelector(`[data-path="${CSS.escape(target.path)}"]`)?.scrollIntoView({ block: "start" }))
+function focusChangeSelection(item: ChangeSelection): void {
+  if (item.kind === "turn") {
+    folded.value = { ...folded.value, [item.file.path]: false }
+  } else {
+    expanded.value = { ...expanded.value, [item.row.key]: true }
+    if (diffs.value[item.row.key] === undefined || diffs.value[item.row.key]?.status === "failed") {
+      void loadDiff(item.row.key, item.staged, item.row.file.path)
+    }
+  }
+  revealChange(item.key)
+}
+
+function jumpNextUnreviewed(afterKey?: string): void {
+  let candidates = unreviewedSelections(visibleChangeSelections.value)
+  if (candidates.length === 0) {
+    const all = unreviewedSelections(allChangeSelections())
+    if (all.length === 0) {
+      activeChangeKey.value = undefined
+      return
+    }
+    if (fileFilter.value !== "") {
+      fileFilter.value = ""
+      lastJumpedKey = undefined
+    }
+    candidates = unreviewedSelections(visibleChangeSelections.value)
+    if (candidates.length === 0) candidates = all
+  }
+  let target: ChangeSelection | undefined
+  if (afterKey !== undefined) {
+    const ordered = filteredChangeSelections()
+    const candidateKeys = new Set(candidates.map((item) => item.key))
+    const start = ordered.findIndex((item) => item.key === afterKey)
+    if (start !== -1) {
+      for (let offset = 1; offset <= ordered.length; offset++) {
+        const item = ordered[(start + offset) % ordered.length]
+        if (item !== undefined && candidateKeys.has(item.key)) {
+          target = item
+          break
+        }
+      }
+    }
+  }
+  if (target === undefined) {
+    if (lastJumpedKey === undefined) target = candidates[0]
+    else {
+      const index = candidates.findIndex((item) => item.key === lastJumpedKey)
+      target = candidates[(index + 1) % candidates.length]
+    }
+  }
+  if (target === undefined) return
+  lastJumpedKey = target.key
+  focusChangeSelection(target)
+}
+
+function selectedChange(allowDefault = true): ChangeSelection | undefined {
+  const list = visibleChangeSelections.value
+  if (list.length === 0) return undefined
+  const current = activeChangeKey.value === undefined ? undefined : list.find((item) => item.key === activeChangeKey.value)
+  if (current !== undefined) return current
+  if (!allowDefault) return undefined
+  const first = list[0]!
+  activeChangeKey.value = first.key
+  return first
+}
+
+function moveActiveChange(step: 1 | -1): void {
+  const list = visibleChangeSelections.value
+  if (list.length === 0) return
+  const current = list.findIndex((item) => item.key === activeChangeKey.value)
+  const next = current === -1
+    ? list[step === 1 ? 0 : list.length - 1]!
+    : list[(current + step + list.length) % list.length]!
+  revealChange(next.key)
+}
+
+function toggleSelectedReviewedChange(): void {
+  const item = selectedChange()
+  if (item === undefined) return
+  if (item.kind === "turn") {
+    const checked = !isTurnReviewed(item.file.path)
+    toggleTurnReviewed(item.file, checked)
+    if (checked) jumpNextUnreviewed(item.key)
     return
   }
-  for (const group of treeGroups.value) {
-    const row = group.files.find((entry) => !isTreeReviewed(entry.key))
-    if (row === undefined) continue
-    expanded.value = { ...expanded.value, [row.key]: true }
-    if (diffs.value[row.key] === undefined || diffs.value[row.key]?.status === "failed") {
-      void loadDiff(row.key, group.staged, row.file.path)
-    }
-    void nextTick(() => body.value?.querySelector(`[data-tree-key="${CSS.escape(row.key)}"]`)?.scrollIntoView({ block: "start" }))
+  const checked = !isTreeReviewed(item.row.key)
+  toggleTreeReviewed(item.row, checked)
+  if (checked) jumpNextUnreviewed(item.key)
+}
+
+function toggleSelectedChangeFold(): void {
+  const item = selectedChange()
+  if (item === undefined) return
+  if (item.kind === "turn") {
+    folded.value = { ...folded.value, [item.file.path]: !folded.value[item.file.path] }
     return
+  }
+  toggleDiff(item.staged, item.row.file)
+}
+
+function openSelectedChange(): void {
+  const item = selectedChange()
+  if (item === undefined) return
+  if (item.kind === "turn") void openInFiles(item.file.path)
+  else void openInFiles(item.row.file.path, tree.value?.root)
+}
+
+function onPanelKeydown(event: KeyboardEvent): void {
+  if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return
+  if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return
+  if (drafting.value !== undefined) return
+  const target = event.target
+  if (typeof Element !== "undefined" && target instanceof Element && (target.closest("input, textarea, select, [contenteditable='true']") !== null || (target instanceof HTMLElement && target.isContentEditable))) return
+  if (typeof document !== "undefined" && typeof document.querySelector === "function" && document.querySelector("dialog[open]") !== null) return
+  const root = panel.value
+  if (root !== undefined && typeof Node !== "undefined" && target instanceof Node && !root.contains(target)) return
+  switch (event.key) {
+    case "j":
+      event.preventDefault()
+      moveActiveChange(1)
+      break
+    case "k":
+      event.preventDefault()
+      moveActiveChange(-1)
+      break
+    case "v":
+      event.preventDefault()
+      toggleSelectedReviewedChange()
+      break
+    case "Enter":
+    case " ":
+      if (typeof Element !== "undefined" && target instanceof Element && target.closest("button, a, [role='button'], [role='checkbox'], summary") !== null) return
+      event.preventDefault()
+      toggleSelectedChangeFold()
+      break
+    case "o":
+      event.preventDefault()
+      openSelectedChange()
+      break
   }
 }
 
 function unifiedHunks(lines: readonly DiffLine[]): string {
   const hunks: string[] = []
   let pending: DiffLine[] = []
+  let lastOld: number | undefined
+  let lastNew: number | undefined
   const flush = (): void => {
     const body = pending
     pending = []
@@ -450,8 +633,19 @@ function unifiedHunks(lines: readonly DiffLine[]): string {
     hunks.push(`@@ -${oldStart},${oldCount} +${newStart},${newCount} @@\n${body.map((line) => `${line.sign}${line.text}`).join("\n")}\n`)
   }
   for (const line of lines) {
-    if (line.omitted !== undefined) flush()
-    else pending.push(line)
+    const oldNumber = line.sign === "+" ? undefined : line.sign === " " ? line.oldLine ?? line.line : line.line
+    const newNumber = line.sign === "-" ? undefined : line.line
+    const oldJump = lastOld !== undefined && oldNumber !== undefined && oldNumber !== lastOld + 1
+    const newJump = lastNew !== undefined && newNumber !== undefined && newNumber !== lastNew + 1
+    if (line.omitted !== undefined || oldJump || newJump) {
+      flush()
+      lastOld = undefined
+      lastNew = undefined
+    }
+    if (line.omitted !== undefined) continue
+    pending.push(line)
+    if (oldNumber !== undefined) lastOld = oldNumber
+    if (newNumber !== undefined) lastNew = newNumber
   }
   flush()
   return hunks.join("")
@@ -627,45 +821,48 @@ function putIntoComposer(): void {
 </script>
 
 <template>
-  <div class="changes-panel" role="region" :aria-label="t('sessionChanges.title')">
+  <div ref="panel" class="changes-panel" role="region" :aria-label="t('sessionChanges.title')" tabindex="0" @keydown="onPanelKeydown">
     <header v-if="files.length || treeModeAvailable" class="changes-header">
-      <template v-if="mode === 'turn'">
-        <span v-if="files.length" class="changes-summary">
+      <div class="changes-header-main">
+        <div v-if="treeModeAvailable" class="ui-segmented changes-mode" role="group" :aria-label="t('sessionChanges.mode')">
+          <button type="button" :aria-pressed="mode === 'turn'" @click="showMode('turn')">{{ t("sessionChanges.turnEdits") }} ({{ files.length }})</button>
+          <button type="button" :aria-pressed="mode === 'tree'" @click="showMode('tree')">{{ t("sessionChanges.workingTree") }} ({{ treeCount }})</button>
+        </div>
+        <span v-if="mode === 'turn' && files.length" class="changes-summary">
           {{ t("sessionChanges.files", { count: files.length }, files.length) }}
           <span class="changes-stat" data-tone="success">+{{ totals.added }}</span>
           <span class="changes-stat" data-tone="danger">−{{ totals.removed }}</span>
         </span>
-        <button v-if="visibleFiles.length" type="button" class="ui-button" data-variant="ghost" data-size="xs" @click="toggleAllFold">{{ allFolded ? t("sessionChanges.expandAll") : t("sessionChanges.collapseAll") }}</button>
-      </template>
-      <template v-else>
-        <span class="changes-summary">
+        <span v-else-if="mode === 'tree'" class="changes-summary">
           {{ t("sessionChanges.workingTree") }}
           <span v-if="treeCount > 0" class="ui-badge" data-size="sm">{{ treeCount }}</span>
         </span>
-        <button v-if="visibleTreeRows.length" type="button" class="ui-button" data-variant="ghost" data-size="xs" @click="toggleAllTree">{{ allTreeOpen ? t("sessionChanges.collapseAll") : t("sessionChanges.expandAll") }}</button>
-      </template>
-      <span v-if="reviewTotal > 0" class="ui-badge changes-reviewed-progress" data-size="sm" :data-tone="reviewDone === reviewTotal ? 'success' : undefined">{{ t("sessionChanges.reviewedCount", { done: reviewDone, total: reviewTotal }) }}</span>
-      <button v-if="reviewTotal > 0" type="button" class="ui-button changes-review-action" data-variant="ghost" data-size="xs" :aria-pressed="hideReviewed" @click="hideReviewed = !hideReviewed">{{ t("sessionChanges.hideReviewed") }}</button>
-      <button v-if="reviewTotal > 0 && reviewDone < reviewTotal" type="button" class="ui-button changes-review-action" data-variant="ghost" data-size="xs" @click="jumpNextUnreviewed">{{ t("sessionChanges.nextUnreviewed") }}</button>
-      <div v-if="filterVisible" class="changes-filter">
-        <div class="ui-field-wrap">
-          <Search :size="14" aria-hidden="true" />
-          <input v-model="fileFilter" class="ui-field changes-filter-input" data-size="xs" type="search" :placeholder="t('sessionChanges.filterPlaceholder')" :aria-label="t('sessionChanges.filter')" @keydown="onFilterKeydown">
-        </div>
-        <button v-if="fileFilter !== ''" type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-label="t('sidebar.clearFilter')" v-tooltip="t('sidebar.clearFilter')" @click="clearFileFilter">
-          <X aria-hidden="true" />
+        <span v-if="reviewTotal > 0" class="ui-badge changes-reviewed-progress" data-size="sm" :data-tone="reviewDone === reviewTotal ? 'success' : undefined">{{ t("sessionChanges.reviewedCount", { done: reviewDone, total: reviewTotal }) }}</span>
+        <button v-if="mode === 'tree'" type="button" class="ui-icon-button changes-refresh" data-variant="ghost" data-size="sm" :disabled="treeLoading" :aria-label="t('git.refresh')" v-tooltip="t('git.refresh')" @click="loadTree()">
+          <RefreshCw :class="{ 'is-spinning': treeLoading }" aria-hidden="true" />
         </button>
       </div>
-      <div v-if="treeModeAvailable" class="ui-segmented changes-mode" role="group" :aria-label="t('sessionChanges.mode')">
-        <button type="button" :aria-pressed="mode === 'turn'" @click="showMode('turn')">{{ t("sessionChanges.turnEdits") }} ({{ files.length }})</button>
-        <button type="button" :aria-pressed="mode === 'tree'" @click="showMode('tree')">{{ t("sessionChanges.workingTree") }} ({{ treeCount }})</button>
+      <div v-if="filterVisible || reviewTotal > 0 || (mode === 'turn' ? visibleFiles.length > 0 : visibleTreeRows.length > 0)" class="changes-header-secondary">
+        <div v-if="filterVisible" class="changes-filter">
+          <div class="ui-field-wrap">
+            <Search :size="14" aria-hidden="true" />
+            <input v-model="fileFilter" class="ui-field changes-filter-input" data-size="xs" type="search" :placeholder="t('sessionChanges.filterPlaceholder')" :aria-label="t('sessionChanges.filter')" @keydown="onFilterKeydown">
+          </div>
+          <button v-if="fileFilter !== ''" type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-label="t('sidebar.clearFilter')" v-tooltip="t('sidebar.clearFilter')" @click="clearFileFilter">
+            <X aria-hidden="true" />
+          </button>
+        </div>
+        <button v-if="reviewTotal > 0" type="button" class="ui-button changes-review-action" data-variant="ghost" data-size="xs" :aria-pressed="hideReviewed" @click="hideReviewed = !hideReviewed">{{ t("sessionChanges.hideReviewed") }}</button>
+        <button v-if="reviewTotal > 0 && reviewDone < reviewTotal" type="button" class="ui-button changes-review-action" data-variant="ghost" data-size="xs" @click="jumpNextUnreviewed()">{{ t("sessionChanges.nextUnreviewed") }}</button>
+        <button v-if="mode === 'turn' && visibleFiles.length" type="button" class="ui-button changes-collapse-all" data-variant="ghost" data-size="xs" @click="toggleAllFold">{{ allFolded ? t("sessionChanges.expandAll") : t("sessionChanges.collapseAll") }}</button>
+        <button v-else-if="mode === 'tree' && visibleTreeRows.length" type="button" class="ui-button changes-collapse-all" data-variant="ghost" data-size="xs" @click="toggleAllTree">{{ allTreeOpen ? t("sessionChanges.collapseAll") : t("sessionChanges.expandAll") }}</button>
       </div>
-      <button v-if="mode === 'tree'" type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :disabled="treeLoading" :aria-label="t('git.refresh')" v-tooltip="t('git.refresh')" @click="loadTree()">
-        <RefreshCw :class="{ 'is-spinning': treeLoading }" aria-hidden="true" />
-      </button>
     </header>
 
     <div ref="body" class="changes-body app-scroll-viewport">
+      <div v-if="reviewTotal > 0" class="changes-review-progress" role="progressbar" :aria-label="t('sessionChanges.reviewProgress')" aria-valuemin="0" :aria-valuemax="reviewTotal" :aria-valuenow="reviewDone" :data-complete="reviewDone === reviewTotal ? '' : undefined">
+        <span :style="{ width: `${reviewPercent}%` }" />
+      </div>
       <template v-if="mode === 'turn'">
         <div v-if="!view || view.status === 'loading' || view.loadingOlder" class="changes-empty" role="status">{{ t("common.loading") }}</div>
         <div v-else-if="view.hasOlder && view.olderError" class="changes-empty" role="alert">
@@ -677,9 +874,9 @@ function putIntoComposer(): void {
           <button type="button" class="ui-button" data-variant="secondary" data-size="xs" @click="resetReviewed">{{ t("sessionChanges.resetReviewed") }}</button>
         </div>
         <p v-else-if="visibleFiles.length === 0" class="changes-empty">{{ t("sessionChanges.noMatches") }}</p>
-        <section v-for="file in visibleFiles" :key="file.path" class="changes-file" :data-path="file.path">
+        <section v-for="file in visibleFiles" :key="file.path" class="changes-file" :data-path="file.path" :data-active="activeChangeKey === turnKey(file.path) ? '' : undefined">
           <div class="changes-file-head">
-            <button type="button" class="changes-file-toggle" :aria-expanded="!folded[file.path]" :title="file.path" @click="folded[file.path] = !folded[file.path]" @contextmenu.prevent="fileMenu?.open($event, { path: file.path, label: workspacePath(file.path, cwd), dir: false })">
+            <button type="button" class="changes-file-toggle" :aria-expanded="!folded[file.path]" :title="file.path" @click="toggleTurnFold(file)" @contextmenu.prevent="fileMenu?.open($event, { path: file.path, label: workspacePath(file.path, cwd), dir: false })">
               <ChevronRight :size="14" :class="{ 'is-expanded': !folded[file.path] }" aria-hidden="true" />
               <span class="changes-file-path">{{ workspacePath(file.path, cwd) }}</span>
               <span class="changes-stat" data-tone="success">+{{ file.added }}</span>
@@ -737,9 +934,9 @@ function putIntoComposer(): void {
               <span class="changes-group-title">{{ group.title }}<span class="ui-badge" data-size="sm">{{ group.files.length }}</span></span>
               <button type="button" class="ui-button" data-variant="ghost" data-size="xs" :disabled="pending !== undefined || connection.phase !== 'connected'" @click="groupAction(group)">{{ group.action === "stage" ? t("git.stageAll") : t("git.unstageAll") }}</button>
             </header>
-            <div v-for="row in group.files" :key="row.key" class="changes-tree-file" :data-tree-key="row.key">
+            <div v-for="row in group.files" :key="row.key" class="changes-tree-file" :data-tree-key="row.key" :data-active="activeChangeKey === treeKey(row.key) ? '' : undefined">
               <div class="changes-tree-row">
-                <button type="button" class="changes-tree-toggle" :aria-expanded="row.open" :title="row.file.path" @click="toggleDiff(group.staged, row.file)">
+                <button type="button" class="changes-tree-toggle" :aria-expanded="row.open" :title="row.file.path" @click="toggleTreeRow(group.staged, row)">
                   <ChevronRight :size="14" :class="{ 'is-expanded': row.open }" aria-hidden="true" />
                   <span class="ui-badge changes-status" data-size="sm" :data-tone="statusTone(row.file.status)">{{ statusLabel(row.file.status) }}</span>
                   <span class="changes-file-path">{{ fileLabel(row.file) }}</span>
@@ -823,18 +1020,27 @@ function putIntoComposer(): void {
 
 <style scoped>
 .changes-panel { display: flex; min-width: 0; min-height: 0; flex-direction: column; background: var(--background); container-type: inline-size; }
-.changes-header { display: flex; min-width: 0; min-height: 36px; flex: none; flex-wrap: wrap; align-items: center; gap: var(--space-1) var(--space-2); padding: var(--space-1) var(--space-3); border-bottom: 1px solid var(--border); font-size: var(--text-sm); }
+.changes-panel:focus-visible { outline: none; box-shadow: inset 0 0 0 2px color-mix(in oklab, var(--primary) 55%, transparent); }
+.changes-header { display: grid; min-width: 0; flex: none; gap: var(--space-1) var(--space-2); padding: var(--space-2) var(--space-3); border-bottom: 1px solid var(--border); font-size: var(--text-sm); }
+.changes-header-main, .changes-header-secondary { display: flex; min-width: 0; flex-wrap: wrap; align-items: center; gap: var(--space-1) var(--space-2); }
 .changes-summary { display: flex; min-width: 0; flex: 1 1 auto; align-items: center; gap: var(--space-1); overflow: hidden; color: var(--muted-foreground); white-space: nowrap; }
-.changes-filter { display: flex; min-width: 0; max-width: 220px; flex: 1 1 140px; align-items: center; gap: 2px; }
+.changes-filter { display: flex; min-width: 0; max-width: none; flex: 1 1 140px; align-items: center; gap: 2px; }
 .changes-filter .ui-field-wrap { min-width: 0; flex: 1; }
 .changes-filter-input { height: var(--control-xs); font-size: var(--text-xs); }
-.changes-mode { margin-left: auto; }
+.changes-mode { margin-left: 0; flex: none; }
 .changes-reviewed-progress { flex: none; }
+.changes-refresh { flex: none; }
+.changes-collapse-all { margin-left: auto; flex: none; }
 .changes-review-action[aria-pressed="true"] { background: var(--primary-soft); color: var(--primary-ink); }
 .changes-all-reviewed { display: grid; justify-items: center; gap: var(--space-2); }
 .changes-body { display: flex; min-height: 0; flex: 1; flex-direction: column; gap: var(--space-2); padding: var(--space-3); overflow-y: auto; }
+.changes-body:has(> .changes-review-progress) { padding-top: calc(var(--space-3) + 2px); }
+.changes-review-progress { position: sticky; top: 0; z-index: 2; height: 2px; flex: none; margin: calc(-1 * var(--space-3) - 2px) calc(-1 * var(--space-3)) calc(var(--space-3) - var(--space-2)); overflow: hidden; background: color-mix(in oklab, var(--border) 55%, transparent); }
+.changes-review-progress > span { display: block; height: 100%; border-radius: 0 var(--radius-pill) var(--radius-pill) 0; background: var(--primary); transition: width var(--duration-hover) var(--ease-out); }
+.changes-review-progress[data-complete] > span { border-radius: 0; background: var(--success); }
 .changes-empty { margin: auto; color: var(--muted-foreground); font-size: var(--text-sm); }
-.changes-file { flex: none; overflow: hidden; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--card); }
+.changes-file { flex: none; overflow: hidden; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--card); transition: border-color var(--duration-hover) ease, box-shadow var(--duration-hover) ease; }
+.changes-file[data-active], .changes-tree-file[data-active] { border-color: color-mix(in oklab, var(--primary) 55%, var(--border)); box-shadow: 0 0 0 2px color-mix(in oklab, var(--primary) 26%, transparent); }
 .changes-file-head { display: flex; min-width: 0; align-items: center; background: var(--muted); }
 .changes-file-toggle { display: flex; min-width: 0; height: var(--control-md); flex: 1; align-items: center; gap: var(--space-2); padding: 0 var(--space-2); border: 0; background: transparent; color: var(--foreground); font: inherit; font-size: var(--text-sm); text-align: left; cursor: pointer; }
 .changes-file-toggle:focus-visible { outline: none; box-shadow: inset 0 0 0 2px var(--ring); }
@@ -860,7 +1066,7 @@ function putIntoComposer(): void {
 .changes-group { display: grid; min-width: 0; flex: none; gap: var(--space-1); }
 .changes-group-header { display: flex; min-width: 0; align-items: center; gap: var(--space-2); }
 .changes-group-title { display: inline-flex; min-width: 0; flex: 1; align-items: center; gap: var(--space-1); color: var(--muted-foreground); font-size: var(--text-xs); font-weight: var(--weight-medium); }
-.changes-tree-file { min-width: 0; overflow: hidden; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--card); }
+.changes-tree-file { min-width: 0; overflow: hidden; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--card); transition: border-color var(--duration-hover) ease, box-shadow var(--duration-hover) ease; }
 .changes-tree-row { display: flex; min-width: 0; align-items: center; }
 .changes-tree-toggle { display: flex; min-width: 0; min-height: var(--control-md); flex: 1; align-items: center; gap: var(--space-1); padding: var(--space-1) var(--space-2); border: 0; background: transparent; color: var(--foreground); font: inherit; font-size: var(--text-sm); text-align: left; cursor: pointer; }
 .changes-tree-toggle:focus-visible { outline: none; box-shadow: inset 0 0 0 2px var(--ring); }
@@ -873,6 +1079,10 @@ function putIntoComposer(): void {
 .changes-tree-note { margin: 0; padding: var(--space-2) var(--space-3); color: var(--muted-foreground); font-size: var(--text-xs); overflow-wrap: anywhere; }
 @container (max-width: 420px) {
   .changes-filter { max-width: none; flex: 1 1 100%; }
+  .changes-header-secondary .changes-collapse-all { margin-left: 0; }
   .changes-reviewed > span { display: none; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .changes-review-progress > span, .changes-file, .changes-tree-file { transition: none; }
 }
 </style>

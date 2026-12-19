@@ -252,13 +252,17 @@ onActivated(() => {
   attachFrameListener()
   void nextTick(syncStageSize)
 })
-onDeactivated(detachFrameListener)
+onDeactivated(() => {
+  detachFrameListener()
+  delivered = undefined
+})
 onBeforeUnmount(() => {
   detachFrameListener()
   surfaceObserver?.disconnect()
 })
 
 watch(() => props.sessionId, (sessionId) => {
+  delivered = undefined
   if (previews.configs[sessionId] === undefined) void previews.loadConfigs(sessionId)
   void previews.discover(sessionId).then(() => previews.restore(sessionId)).catch(() => undefined)
 }, { immediate: true })

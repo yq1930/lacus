@@ -327,6 +327,9 @@ function onNativeDragDrop(event: Event): void {
 onMounted(() => { if (typeof window !== "undefined") window.addEventListener?.("lacus:drag-drop", onNativeDragDrop) })
 onBeforeUnmount(() => { if (typeof window !== "undefined") window.removeEventListener?.("lacus:drag-drop", onNativeDragDrop) })
 const contextUsage = ref<ContextUsage>()
+watch(contextUsage, (reading) => {
+  if (reading !== undefined && view.value?.sessionId === props.sessionId) view.value.contextUsage = reading
+})
 const branchable = computed(() => connection.supports("session.branch_end") && view.value?.status === "ready")
 const canNewLine = computed(() => connection.supports("session.branch_create") && view.value?.status === "ready")
 watch(() => view.value?.status, (status) => { if (status === "ready") void models.load() }, { immediate: true })
@@ -395,7 +398,9 @@ const listSkills = computed(() => {
   if (cwd === undefined || !connection.supports("skills.catalog")) return undefined
   return async () => (await connection.client.call("skills.catalog", { cwd }, readSkills)).entries.filter((skill) => skill.enabled && skill.shadowedBy === undefined && skill.userInvocable)
 })
-watch(() => props.sessionId, () => { contextUsage.value = undefined })
+watch(() => props.sessionId, () => {
+  contextUsage.value = view.value?.contextUsage
+})
 watch(() => [props.sessionId, view.value?.status, view.value?.running] as const, async ([, status, running]) => {
   if (status !== "ready" || running || !view.value?.methods.includes("session.context.usage")) return
   try {
@@ -405,16 +410,24 @@ watch(() => [props.sessionId, view.value?.status, view.value?.running] as const,
 
 /** The current Session's lightweight usage summary for the composer's status bar pill. */
 const usageReport = ref<UsageReport>()
+watch(usageReport, (reading) => {
+  if (reading !== undefined && view.value?.sessionId === props.sessionId) view.value.usageReport = reading
+})
 const usageReportAvailable = computed(() => view.value?.methods?.includes("session.usage.report") === true && typeof chat.usageReport === "function")
+watch(() => props.sessionId, () => {
+  usageReport.value = view.value?.usageReport
+})
 async function readUsageReport(): Promise<void> {
   if (!usageReportAvailable.value) return
   const sessionId = props.sessionId
   try {
     const reading = await chat.usageReport(sessionId)
-    if (sessionId === props.sessionId) usageReport.value = reading
+    if (sessionId === props.sessionId) {
+      usageReport.value = reading
+      if (view.value?.sessionId === sessionId) view.value.usageReport = reading
+    }
   } catch { /* the report popover shows its own read failures */ }
 }
-watch(() => props.sessionId, () => { usageReport.value = undefined })
 watch(() => [props.sessionId, view.value?.status, usageReportAvailable.value] as const, ([, status, available]) => {
   if (status === "ready" && available) void readUsageReport()
 }, { immediate: true })
@@ -426,7 +439,10 @@ watch(() => view.value?.running, (running, before) => {
 async function readContext(): Promise<void> {
   const sessionId = props.sessionId
   const reading = await chat.usage(sessionId)
-  if (sessionId === props.sessionId) contextUsage.value = reading
+  if (sessionId === props.sessionId) {
+    contextUsage.value = reading
+    if (view.value?.sessionId === sessionId) view.value.contextUsage = reading
+  }
 }
 
 async function compactContext(): Promise<void> {

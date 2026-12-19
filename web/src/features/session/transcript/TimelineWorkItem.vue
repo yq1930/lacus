@@ -168,6 +168,13 @@ async function moveToBackground(): Promise<void> {
 const isError = computed(() => tool.value?.status === "error")
 const canAskAiFix = computed(() => isError.value && !props.live && fileSession.value !== undefined)
 const ANSI_ESCAPE = /\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[()#][0-9A-Za-z]|[@-Z\\-_])/g
+const ASK_AI_MAX_LINES = 30
+const ASK_AI_MAX_CHARS = 4000
+function tailForAi(text: string): string {
+  const clean = text.replace(/\r\n?/g, "\n").replace(ANSI_ESCAPE, "")
+  const tail = clean.split("\n").slice(-ASK_AI_MAX_LINES).join("\n").trim()
+  return tail.length > ASK_AI_MAX_CHARS ? tail.slice(-ASK_AI_MAX_CHARS) : tail
+}
 function askAiToFix(): void {
   const call = tool.value
   const sessionId = fileSession.value
@@ -175,8 +182,7 @@ function askAiToFix(): void {
   const toolLabel = call.primary ? `${call.name} (${shown.value(call.primary)})` : call.name
   const outputSection = sections.value.find((section) => section.id === "output" || section.id === "live")
   const rawOutput = outputSection?.rawCopy ?? outputSection?.copy ?? ""
-  const cleanOutput = shown.value(rawOutput.replace(ANSI_ESCAPE, ""))
-  const tailLines = cleanOutput.split("\n").slice(-30).join("\n").trim()
+  const tailLines = tailForAi(shown.value(rawOutput))
   ui.requestComposerInsert(sessionId, t("work.askAiFixPrompt", { tool: toolLabel, output: tailLines || "(no output)" }))
 }
 const images = computed(() => props.live ? [] : (tool.value?.result?.images ?? []).map((key) => ({ key, url: toolImage(key) })))
@@ -267,6 +273,10 @@ function toggleFullHeight(): void { fullHeight.value = !fullHeight.value }
 const sectionFilters = ref<Record<string, string>>({})
 const openFilters = ref<Record<string, boolean>>({})
 const FILTER_MIN_LINES = 15
+function escapeSelector(value: string): string {
+  if (typeof CSS !== "undefined" && typeof CSS.escape === "function") return CSS.escape(value)
+  return value.replace(/["\\]/g, "\\$&")
+}
 watch(() => props.item.id, () => {
   fullHeight.value = false
   localSections.value = {}
@@ -281,10 +291,9 @@ function sectionLineList(section: PanelSection): string[] {
   }
   return shown.value(displaySection(section)).split("\n")
 }
-function isFilterableSection(section: PanelSection): boolean {
-  if (section.body !== "pre" && section.body !== "lines") return false
-  return sectionLineList(section).length > FILTER_MIN_LINES
-}
+const filterableSections = computed(() => new Set(sections.value
+  .filter((section) => (section.body === "pre" || section.body === "lines") && sectionLineList(section).length > FILTER_MIN_LINES)
+  .map((section) => section.id)))
 function isFilterOpen(section: PanelSection): boolean {
   return openFilters.value[section.id] === true
 }
@@ -297,7 +306,7 @@ function toggleFilter(section: PanelSection): void {
     return
   }
   void nextTick(() => {
-    const input = panelBox.value?.querySelector<HTMLInputElement>(`[data-filter-section="${CSS.escape(section.id)}"]`)
+    const input = panelBox.value?.querySelector<HTMLInputElement>(`[data-filter-section="${escapeSelector(section.id)}"]`)
     input?.focus()
   })
 }
@@ -317,9 +326,17 @@ const filteredSections = computed(() => {
   for (const section of sections.value) {
     if (!isFilterOpen(section)) continue
     const query = (sectionFilters.value[section.id] ?? "").trim().toLowerCase()
-    const rawEntries: Array<{ number: string; text: string; omitted?: boolean }> = section.body === "lines" && !sectionExpanded(section) && section.displayLines !== undefined
-      ? section.displayLines.map((line, index) => ({ number: line.omitted ? "" : String(line.number ?? index + 1), text: shown.value(line.text), ...(line.omitted ? { omitted: true } : {}) }))
-      : sectionLineList(section).map((text, index) => ({ number: String(index + 1), text }))
+    const rawEntries: Array<{ number: string; text: string; omitted?: boolean }> = []
+    if (section.body === "lines" && !sectionExpanded(section) && section.displayLines !== undefined) {
+      section.displayLines.forEach((line, index) => {
+        if (line.omitted === true) return
+        rawEntries.push({ number: String(line.number ?? index + 1), text: shown.value(line.text).replace(ANSI_ESCAPE, "") })
+      })
+    } else {
+      sectionLineList(section).forEach((text, index) => {
+        rawEntries.push({ number: String(index + 1), text: shown.value(text).replace(ANSI_ESCAPE, "") })
+      })
+    }
     if (query === "") {
       map[section.id] = { total: rawEntries.length, rows: rawEntries }
     } else {
@@ -415,7 +432,7 @@ async function copy(section: PanelSection): Promise<void> {
             <div class="tool-panel-label">
               <span :title="section.label">{{ section.label }}</span>
               <span class="tool-panel-label-actions">
-                <button v-if="isFilterableSection(section)" type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-pressed="isFilterOpen(section)" :aria-label="t('work.filterOutput')" v-tooltip="t('work.filterOutput')" @click="toggleFilter(section)">
+                <button v-if="filterableSections.has(section.id)" type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-pressed="isFilterOpen(section)" :aria-label="t('work.filterOutput')" v-tooltip="t('work.filterOutput')" @click="toggleFilter(section)">
                   <Search :size="12" aria-hidden="true" />
                 </button>
                 <button v-if="section.path !== undefined && fileSession !== undefined" type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-label="t('work.openFile')" v-tooltip="t('work.openFile')" @click="openSectionFile(section.path)">
@@ -430,7 +447,7 @@ async function copy(section: PanelSection): Promise<void> {
                 </button>
               </span>
             </div>
-            <div v-if="isFilterableSection(section) && isFilterOpen(section)" class="tool-panel-filter">
+            <div v-if="filterableSections.has(section.id) && isFilterOpen(section)" class="tool-panel-filter">
               <div class="ui-field-wrap">
                 <Search :size="12" aria-hidden="true" />
                 <input v-model="sectionFilters[section.id]" class="ui-field" data-size="xs" :data-filter-section="section.id" type="search" :placeholder="t('work.filterPlaceholder')" :aria-label="t('work.filterPlaceholder')" @keydown="onFilterKeydown(section, $event)">

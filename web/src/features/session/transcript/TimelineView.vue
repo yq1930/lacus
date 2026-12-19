@@ -248,6 +248,7 @@ watch(() => [props.sessionId, props.branchId] as const, () => {
   previousSettledKeys = []
   seenRowKeys.clear()
   unseenCount.value = 0
+  lastAdjacentJump = undefined
   noteSettledArrivals()
   noteActiveArrivals()
 })
@@ -532,6 +533,7 @@ function scheduleToEnd(): void {
 
 /** Scrolls the message at `index` into the middle of the view and marks it for a moment. */
 function jumpTo(index: number, behavior: "smooth" | "auto" = "auto"): void {
+  lastAdjacentJump = undefined
   following.value = false
   cancelEndFrame()
   virtualizer.value.scrollToIndex(index, { align: "center", behavior })
@@ -577,6 +579,17 @@ function jumpAdjacentTurn(direction: -1 | 1): boolean {
   for (let at = 0; at < turns.length; at++) {
     const marker = turns[at]!
     if (marker.index !== undefined && marker.index <= index) position = at
+  }
+  if (position === -1 && direction === -1) {
+    let earlier: RailMarker | undefined
+    for (const marker of turns) {
+      if (marker.index !== undefined) break
+      earlier = marker
+    }
+    if (earlier === undefined) return false
+    lastAdjacentJump = undefined
+    void jumpToMarker(earlier)
+    return true
   }
   let next: RailMarker | undefined
   if (position === -1 && direction === 1) {
@@ -820,6 +833,7 @@ function onScroll(): void {
     cancelEndFrame()
   }
   else if (up === false && distance <= FOLLOW_THRESHOLD_PX) following.value = true
+  if (up !== undefined && lastAdjacentJump !== undefined && Math.abs(top - lastAdjacentJump.scrollTop) >= 8) lastAdjacentJump = undefined
   lastTop = top
   readingOffset.value = top - (list.value?.offsetTop ?? 0) + element.clientHeight / 3
   loadOlderNearTop()
@@ -878,6 +892,7 @@ async function toEnd(): Promise<void> {
 }
 
 function jumpToLatest(): void {
+  lastAdjacentJump = undefined
   following.value = true
   cancelEndFrame()
   void toEnd()
@@ -1220,7 +1235,7 @@ onBeforeUnmount(() => {
   .jump-latest-enter-active, .jump-latest-leave-active { transition: none; }
 }
 .error-heading { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
-.error-heading > span { flex: 1 1 16rem; min-width: 0; }
+.error-heading > :is(span, strong) { flex: 1 1 16rem; min-width: 0; }
 .error-heading > .error-copy { flex: none; color: var(--muted-foreground); }
 .error-heading > .ui-button { margin-inline-start: auto; }
 /* A turn Lacus cut off: the dashed notice, its words leading and "Continue" at the end. */

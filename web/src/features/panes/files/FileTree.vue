@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from "vue"
 import { useI18n } from "vue-i18n"
-import { AtSign, ChevronRight, ChevronsDownUp, Copy, FileText, Folder, FolderOpen, LoaderCircle, RefreshCw } from "lucide-vue-next"
+import { AtSign, ChevronRight, ChevronsDownUp, Copy, FileDiff, FileText, Folder, FolderOpen, LoaderCircle, RefreshCw, Search } from "lucide-vue-next"
 import { copyText } from "../../../clipboard"
 import { fileLink } from "../../../mentions"
 import { useFilesStore } from "../../../stores/files"
@@ -26,6 +26,13 @@ const ui = useUiStore()
 const toast = useToastStore()
 const menu = ref<InstanceType<typeof FileContextMenu>>()
 const list = ref<HTMLElement>()
+const changedOnly = ref(false)
+const changedCollapsed = ref<Record<string, boolean>>({})
+const filterOpen = ref(false)
+const filterQuery = ref("")
+const filterInput = ref<HTMLInputElement>()
+const filterComposing = ref(false)
+const filterCollapsed = ref<Record<string, boolean>>({})
 
 type ChangeKind = "modified" | "added" | "deleted" | "renamed"
 type ChangeMark = { kind: ChangeKind; label: string }
@@ -69,9 +76,38 @@ function folderChangesOf(changes: Readonly<Record<string, string>>): Map<string,
   return result
 }
 
-const rows = computed<Row[]>(() => {
+const changes = computed(() => git.changesFor(props.root))
+const changedCount = computed(() => changes.value === undefined ? 0 : Object.keys(changes.value).length)
+const filterTerms = computed(() => filterQuery.value.trim().toLowerCase().split(/\s+/).filter(Boolean))
+
+function fuzzyMatch(path: string, terms: readonly string[]): boolean {
+  const lower = path.toLowerCase()
+  return terms.every((term) => {
+    if (lower.includes(term)) return true
+    let at = 0
+    for (const char of term) {
+      at = lower.indexOf(char, at)
+      if (at === -1) return false
+      at++
+    }
+    return true
+  })
+}
+
+function fileRow(path: string, name: string, depth: number, changeMap: Readonly<Record<string, string>> | undefined): Row {
+  const status = changeMap?.[path]
+  return { key: path, path, name, depth, kind: "file", ...(status === undefined ? {} : { change: { kind: changeKind(status), label: changeLabel(status) } }) }
+}
+
+function folderRow(path: string, name: string, depth: number, open: boolean, foldersWithChanges: ReadonlyMap<string, ChangeKind>): Row {
+  const folderChange = foldersWithChanges.get(path)
+  return { key: path, path, name, depth, kind: "folder", open, ...(folderChange === undefined ? {} : { folderChange }) }
+}
+
+function loadedRows(changeMap: Readonly<Record<string, string>> | undefined): Row[] {
   const folders = files.folders[props.sessionId] ?? {}
   const open = new Set(files.expanded[props.sessionId] ?? [])
+  const foldersWithChanges = changeMap === undefined ? new Map<string, ChangeKind>() : folderChangesOf(changeMap)
   const found: Row[] = []
   const walk = (folder: string, depth: number): void => {
     const read = folders[folder]
@@ -86,36 +122,197 @@ const rows = computed<Row[]>(() => {
     for (const entry of read.listing.entries) {
       const path = folder === "" ? entry.name : `${folder}/${entry.name}`
       if (!entry.dir) {
-        found.push({ key: path, path, name: entry.name, depth, kind: "file" })
+        found.push(fileRow(path, entry.name, depth, changeMap))
         continue
       }
       const expanded = open.has(path)
-      found.push({ key: path, path, name: entry.name, depth, kind: "folder", open: expanded })
+      found.push(folderRow(path, entry.name, depth, expanded, foldersWithChanges))
       if (expanded) walk(path, depth + 1)
     }
     if (read.listing.truncated) found.push({ key: `${folder}\0more`, path: folder, name: "", depth, kind: "more" })
   }
   walk("", 0)
-  const changes = git.changesFor(props.root)
-  if (changes === undefined) return found
-  const foldersWithChanges = folderChangesOf(changes)
-  return found.map((row) => {
-    if (row.kind === "file") {
-      const status = changes[row.path]
-      return status === undefined ? row : { ...row, change: { kind: changeKind(status), label: changeLabel(status) } }
+  return found
+}
+
+function filteredLoadedRows(changeMap: Readonly<Record<string, string>> | undefined, terms: readonly string[]): Row[] {
+  const folders = files.folders[props.sessionId] ?? {}
+  const foldersWithChanges = changeMap === undefined ? new Map<string, ChangeKind>() : folderChangesOf(changeMap)
+  const root = folders[""]
+  if (root?.error !== undefined) return [{ key: "\0error", path: "", name: "", depth: 0, kind: "error", message: root.error }]
+  if (root?.listing === undefined) return [{ key: "\0loading", path: "", name: "", depth: 0, kind: "loading" }]
+  const walk = (folder: string, depth: number): { rows: Row[]; matched: boolean } => {
+    const read = folders[folder]
+    if (read?.error !== undefined || read?.listing === undefined) return { rows: [], matched: false }
+    const rows: Row[] = []
+    let matched = false
+    for (const entry of read.listing.entries) {
+      const path = folder === "" ? entry.name : `${folder}/${entry.name}`
+      if (!entry.dir) {
+        if (!fuzzyMatch(path, terms)) continue
+        rows.push(fileRow(path, entry.name, depth, changeMap))
+        matched = true
+        continue
+      }
+      const child = walk(path, depth + 1)
+      const selfMatch = fuzzyMatch(path, terms)
+      if (!child.matched && !selfMatch) continue
+      matched = true
+      const open = filterCollapsed.value[path] !== true
+      rows.push(folderRow(path, entry.name, depth, open, foldersWithChanges))
+      if (open) rows.push(...child.rows)
     }
-    if (row.kind === "folder") {
-      const folderChange = foldersWithChanges.get(row.path)
-      return folderChange === undefined ? row : { ...row, folderChange }
+    return { rows, matched }
+  }
+  return walk("", 0).rows
+}
+
+type ChangedNode =
+  | { kind: "file"; path: string; name: string }
+  | { kind: "folder"; path: string; name: string; children: Map<string, ChangedNode> }
+
+const changedTree = computed<Map<string, ChangedNode>>(() => {
+  const root = new Map<string, ChangedNode>()
+  const map = changes.value
+  if (map === undefined) return root
+  for (const path of Object.keys(map)) {
+    const parts = path.split("/").filter(Boolean)
+    if (parts.length === 0) continue
+    let children = root
+    let prefix = ""
+    for (let index = 0; index < parts.length; index++) {
+      const part = parts[index]!
+      prefix = prefix === "" ? part : `${prefix}/${part}`
+      if (index === parts.length - 1) {
+        children.set(part, { kind: "file", path, name: part })
+        continue
+      }
+      let node = children.get(part)
+      if (node === undefined || node.kind !== "folder") {
+        node = { kind: "folder", path: prefix, name: part, children: new Map() }
+        children.set(part, node)
+      }
+      children = node.children
     }
-    return row
-  })
+  }
+  return root
+})
+
+function changedRows(tree: ReadonlyMap<string, ChangedNode>, terms: readonly string[]): Row[] {
+  const changeMap = changes.value
+  const foldersWithChanges = changeMap === undefined ? new Map<string, ChangeKind>() : folderChangesOf(changeMap)
+  const walk = (children: ReadonlyMap<string, ChangedNode>, depth: number): { rows: Row[]; matched: boolean } => {
+    const nodes = [...children.values()].sort((left, right) => Number(left.kind === "file") - Number(right.kind === "file") || left.name.localeCompare(right.name))
+    const rows: Row[] = []
+    let matched = false
+    for (const node of nodes) {
+      if (node.kind === "file") {
+        if (terms.length > 0 && !fuzzyMatch(node.path, terms)) continue
+        rows.push(fileRow(node.path, node.name, depth, changeMap))
+        matched = true
+        continue
+      }
+      const child = walk(node.children, depth + 1)
+      const selfMatch = terms.length > 0 && fuzzyMatch(node.path, terms)
+      if (terms.length > 0 && !child.matched && !selfMatch) continue
+      matched = true
+      const open = terms.length > 0 ? filterCollapsed.value[node.path] !== true : changedCollapsed.value[node.path] !== true
+      rows.push(folderRow(node.path, node.name, depth, open, foldersWithChanges))
+      if (open) rows.push(...child.rows)
+    }
+    return { rows, matched }
+  }
+  return walk(tree, 0).rows
+}
+
+const rows = computed<Row[]>(() => {
+  const terms = filterTerms.value
+  if (changedOnly.value) return changedRows(changedTree.value, terms)
+  return terms.length > 0 ? filteredLoadedRows(changes.value, terms) : loadedRows(changes.value)
 })
 const loading = computed(() => files.folders[props.sessionId]?.[""] === undefined)
 
+watch(changedCount, (count) => {
+  if (count !== 0) return
+  changedOnly.value = false
+  changedCollapsed.value = {}
+})
+watch(filterQuery, (value) => {
+  if (value.trim() === "") filterCollapsed.value = {}
+})
+watch(() => [props.sessionId, props.root] as const, () => {
+  changedOnly.value = false
+  changedCollapsed.value = {}
+  filterOpen.value = false
+  filterQuery.value = ""
+  filterCollapsed.value = {}
+  filterComposing.value = false
+  focusedKey.value = undefined
+})
 watch(() => props.sessionId, (sessionId) => {
   if (files.folders[sessionId]?.[""] === undefined) void files.readFolder(sessionId, "")
 }, { immediate: true })
+
+function closeFilter(): void {
+  filterOpen.value = false
+  filterQuery.value = ""
+  filterCollapsed.value = {}
+  filterComposing.value = false
+}
+function toggleFilter(): void {
+  if (filterOpen.value) {
+    closeFilter()
+    return
+  }
+  filterOpen.value = true
+  void nextTick(() => filterInput.value?.focus())
+}
+function toggleChangedOnly(): void {
+  if (changedCount.value === 0) return
+  changedOnly.value = !changedOnly.value
+  filterCollapsed.value = {}
+}
+function collapseAll(): void {
+  if (filterTerms.value.length > 0) {
+    const next = { ...filterCollapsed.value }
+    for (const row of rows.value) if (row.kind === "folder") next[row.path] = true
+    filterCollapsed.value = next
+    return
+  }
+  if (changedOnly.value) {
+    const next = { ...changedCollapsed.value }
+    const walk = (children: ReadonlyMap<string, ChangedNode>): void => {
+      for (const node of children.values()) {
+        if (node.kind !== "folder") continue
+        next[node.path] = true
+        walk(node.children)
+      }
+    }
+    walk(changedTree.value)
+    changedCollapsed.value = next
+    return
+  }
+  void files.collapseTree(props.sessionId)
+}
+function onFilterKeydown(event: KeyboardEvent): void {
+  if (event.isComposing || filterComposing.value || event.keyCode === 229) return
+  if (event.key === "Escape") {
+    event.preventDefault()
+    event.stopPropagation()
+    if (filterQuery.value !== "") filterQuery.value = ""
+    else closeFilter()
+    return
+  }
+  if (event.key === "ArrowDown") {
+    event.preventDefault()
+    event.stopPropagation()
+    const target = rows.value.find(isInteractive)
+    if (target !== undefined) {
+      focusedKey.value = target.key
+      void nextTick(() => focusRow(target.key))
+    }
+  }
+}
 
 const requestedChanges = new Set<string>()
 
@@ -149,7 +346,7 @@ watch(
 /** Opens the folders above `activePath` and scrolls its row into view. */
 async function revealActive(path: string | undefined): Promise<void> {
   const sessionId = props.sessionId
-  if (path !== undefined && path !== "") {
+  if (path !== undefined && path !== "" && !changedOnly.value && filterQuery.value.trim() === "") {
     const parts = path.split("/")
     parts.pop()
     const ancestors: string[] = []
@@ -216,8 +413,20 @@ function focusRow(key: string): void {
 }
 
 function activateRow(row: InteractiveRow): void {
-  if (row.kind === "folder") void files.toggleFolder(props.sessionId, row.path)
+  if (row.kind === "folder") toggleFolder(row)
   else void openFile(row.path, false)
+}
+
+function toggleFolder(row: Extract<Row, { kind: "folder" }>): void {
+  if (filterQuery.value.trim() !== "") {
+    filterCollapsed.value = { ...filterCollapsed.value, [row.path]: filterCollapsed.value[row.path] !== true }
+    return
+  }
+  if (changedOnly.value) {
+    changedCollapsed.value = { ...changedCollapsed.value, [row.path]: changedCollapsed.value[row.path] !== true }
+    return
+  }
+  void files.toggleFolder(props.sessionId, row.path)
 }
 
 function onRowKeydown(event: KeyboardEvent, row: Row): void {
@@ -254,7 +463,7 @@ function onRowKeydown(event: KeyboardEvent, row: Row): void {
       if (row.kind !== "folder") break
       event.preventDefault()
       if (!row.open) {
-        void files.toggleFolder(props.sessionId, row.path)
+        toggleFolder(row)
         break
       }
       const index = rows.value.findIndex((candidate) => candidate.key === row.key)
@@ -265,7 +474,7 @@ function onRowKeydown(event: KeyboardEvent, row: Row): void {
     case "ArrowLeft": {
       if (row.kind === "folder" && row.open) {
         event.preventDefault()
-        void files.toggleFolder(props.sessionId, row.path)
+        toggleFolder(row)
         break
       }
       const slash = row.path.lastIndexOf("/")
@@ -306,10 +515,35 @@ async function copyRelative(row: Row): Promise<void> {
   <nav class="file-tree" :aria-label="t('files.tree')">
     <div class="file-tree-head">
       <span class="file-tree-root" :title="root">{{ workspaceName(root) }}</span>
-      <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-label="t('files.collapseTree')" v-tooltip="t('files.collapseTree')" @click="files.collapseTree(sessionId)"><ChevronsDownUp aria-hidden="true" /></button>
+      <button v-if="changedCount > 0" type="button" class="file-tree-changed-toggle" :aria-pressed="changedOnly" :aria-label="t('files.changedOnly')" v-tooltip="t('files.changedOnly')" @click="toggleChangedOnly">
+        <FileDiff :size="13" aria-hidden="true" />
+        <span class="ui-badge" data-size="sm" data-mono>{{ changedCount }}</span>
+      </button>
+      <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-pressed="filterOpen" :aria-label="t('files.filterTree')" v-tooltip="t('files.filterTree')" @click="toggleFilter"><Search aria-hidden="true" /></button>
+      <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-label="t('files.collapseTree')" v-tooltip="t('files.collapseTree')" @click="collapseAll"><ChevronsDownUp aria-hidden="true" /></button>
       <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-label="t('files.refreshTree')" v-tooltip="t('files.refreshTree')" :disabled="loading" @click="refresh"><RefreshCw aria-hidden="true" /></button>
     </div>
+    <div v-if="filterOpen" class="file-tree-filter">
+      <div class="ui-field-wrap">
+        <Search :size="12" aria-hidden="true" />
+        <input
+          ref="filterInput"
+          v-model="filterQuery"
+          class="ui-field"
+          data-size="xs"
+          type="search"
+          :placeholder="t('files.filterPlaceholder')"
+          :aria-label="t('files.filterTree')"
+          autocomplete="off"
+          spellcheck="false"
+          @keydown="onFilterKeydown"
+          @compositionstart="filterComposing = true"
+          @compositionend="filterComposing = false"
+        >
+      </div>
+    </div>
     <ul ref="list" class="file-tree-list" role="tree">
+      <li v-if="rows.length === 0 && filterTerms.length > 0" class="file-tree-empty" role="none">{{ t("sessionChanges.noMatches") }}</li>
       <li v-for="row in rows" :key="row.key" role="none">
         <div v-if="row.kind === 'folder' || row.kind === 'file'" class="file-tree-item" :style="{ '--depth': row.depth }" :data-current="row.kind === 'file' && row.path === activePath ? '' : undefined">
           <button
@@ -321,7 +555,7 @@ async function copyRelative(row: Row): Promise<void> {
             :aria-expanded="row.open"
             :tabindex="row.key === rovingKey ? 0 : -1"
             :title="row.path"
-            @click="files.toggleFolder(sessionId, row.path)"
+            @click="toggleFolder(row)"
             @focus="focusedKey = row.key"
             @keydown="onRowKeydown($event, row)"
             @contextmenu.prevent="openMenu($event, row)"
@@ -373,6 +607,15 @@ async function copyRelative(row: Row): Promise<void> {
 .file-tree { display: flex; min-width: 0; min-height: 0; flex-direction: column; background: var(--background); }
 .file-tree-head { display: flex; height: 36px; flex: none; align-items: center; gap: var(--space-1); padding: 0 var(--space-2) 0 var(--space-3); border-bottom: 1px solid var(--border); }
 .file-tree-root { min-width: 0; flex: 1; overflow: hidden; color: var(--muted-foreground); font-size: var(--text-xs); font-weight: var(--weight-medium); text-overflow: ellipsis; white-space: nowrap; }
+.file-tree-changed-toggle { display: inline-flex; height: 24px; flex: none; align-items: center; gap: 3px; padding: 0 4px; border: 1px solid color-mix(in oklab, var(--border) 85%, transparent); border-radius: var(--control-xs-radius); background: transparent; color: var(--muted-foreground); cursor: pointer; transition: border-color var(--duration-hover) ease, background-color var(--duration-hover) ease, color var(--duration-hover) ease; }
+.file-tree-changed-toggle:hover { border-color: color-mix(in oklab, var(--primary) 35%, var(--border)); background: var(--hover); color: var(--foreground); }
+.file-tree-changed-toggle[aria-pressed="true"] { border-color: color-mix(in oklab, var(--primary) 45%, var(--border)); background: var(--primary-soft); color: var(--primary-ink); }
+.file-tree-changed-toggle:focus-visible { outline: none; box-shadow: var(--focus-ring); }
+.file-tree-changed-toggle > svg { width: 13px; height: 13px; flex: none; }
+.file-tree-changed-toggle > .ui-badge { min-width: 16px; height: 16px; padding: 0 4px; }
+.file-tree-filter { flex: none; padding: var(--space-1) var(--space-2); border-bottom: 1px solid var(--border); background: var(--background); }
+.file-tree-filter .ui-field-wrap { min-width: 0; }
+.file-tree-filter .ui-field { height: var(--control-sm); font-size: var(--text-xs); }
 .file-tree-list { min-height: 0; flex: 1; margin: 0; padding: var(--space-1) 0 var(--space-2); overflow: auto; list-style: none; }
 .file-tree-item { position: relative; display: flex; min-width: 0; align-items: center; }
 .file-tree-item:hover { background: var(--hover); }
@@ -404,6 +647,7 @@ async function copyRelative(row: Row): Promise<void> {
 .file-tree-note { display: flex; align-items: center; gap: 6px; margin: 0; padding: 4px var(--space-2) 4px calc(var(--space-2) + 20px + var(--depth) * 14px); color: var(--muted-foreground); font-size: var(--text-xs); }
 .file-tree-note[data-tone="danger"] { color: var(--danger); }
 .file-tree-note > svg { width: 12px; height: 12px; }
+.file-tree-empty { padding: var(--space-4) var(--space-3); color: var(--muted-foreground); font-size: var(--text-xs); text-align: center; }
 @media (prefers-reduced-motion: reduce) {
   .file-tree-chevron { transition: none; }
   .file-tree-item:is(:hover, :focus-within) .file-tree-actions { animation: none; }

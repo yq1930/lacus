@@ -26,7 +26,17 @@ const terminals = useTerminalsStore()
 const session = computed(() => sessions.byId.get(props.sessionId))
 const cwd = computed(() => session.value?.cwd ?? "")
 const workspace = computed(() => cwd.value === "" ? "" : workspaceName(cwd.value))
-const branch = computed(() => cwd.value === "" ? undefined : git.places[cwd.value]?.branch)
+const place = computed(() => cwd.value === "" ? undefined : git.places[cwd.value])
+const branch = computed(() => place.value?.branch)
+const worktree = computed(() => {
+  const root = place.value?.root
+  const main = place.value?.main
+  return root !== undefined && main !== undefined && root !== main ? { root, main } : undefined
+})
+const branchText = computed(() => branch.value ?? (worktree.value === undefined ? undefined : t("git.detached")))
+const branchTooltip = computed(() => worktree.value === undefined
+  ? t("session.openGitPanel")
+  : `${t("session.openGitPanel")}\n${t("session.worktreeTooltip", { main: worktree.value.main, path: worktree.value.root })}`)
 const view = computed(() => chat.views[props.sessionId])
 const layout = computed(() => panes.of(props.sessionId))
 const transcriptView = computed(() => panes.transcriptOf(props.sessionId))
@@ -47,9 +57,10 @@ function cycleTranscript(): void { panes.cycleTranscript(props.sessionId) }
       <Folder :size="12" aria-hidden="true" />
       <span>{{ workspace }}</span>
     </span>
-    <button v-if="branch" type="button" class="session-meta-pill session-branch-pill" :aria-label="t('session.openGitPanel')" v-tooltip="t('session.openGitPanel')" @click="openGit">
+    <button v-if="branchText" type="button" class="session-meta-pill session-branch-pill" :aria-label="t('session.openGitPanel')" v-tooltip="branchTooltip" @click="openGit">
       <GitBranch :size="12" aria-hidden="true" />
-      <span>{{ branch }}</span>
+      <span class="session-branch-name">{{ branchText }}</span>
+      <span v-if="worktree" class="ui-badge session-worktree-badge" data-size="sm" data-tone="primary">{{ t("session.worktree") }}</span>
     </button>
     <button v-if="customTranscript" type="button" class="session-meta-pill session-transcript-pill" :aria-label="t('transcript.title')" v-tooltip="withKeys(t('transcript.title'), 'cycleTranscriptMode')" @click="cycleTranscript">
       <span>{{ t(`transcript.${transcriptView}`) }}</span>
@@ -80,7 +91,8 @@ function cycleTranscript(): void { panes.cycleTranscript(props.sessionId) }
 .session-meta-pill > svg { width: 12px; height: 12px; flex: none; }
 .session-meta-pill > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .session-branch-pill > svg { color: var(--primary); }
-.session-branch-pill > span { max-width: 120px; font-family: var(--font-mono); }
+.session-branch-pill > .session-branch-name { max-width: 120px; font-family: var(--font-mono); }
+.session-branch-pill > .session-worktree-badge { display: inline-flex; min-width: 0; max-width: none; height: 16px; flex: none; align-items: center; overflow: visible; padding: 0 5px; border-radius: var(--radius-pill); font-family: var(--font-sans); font-size: var(--text-2xs); font-weight: var(--weight-medium); line-height: 1; text-overflow: clip; }
 .session-transcript-pill { border-color: color-mix(in oklab, var(--primary) 25%, var(--border)); background: color-mix(in oklab, var(--primary) 9%, transparent); color: var(--primary-ink); }
 .session-meta-pill[aria-pressed="true"] { border-color: color-mix(in oklab, var(--primary) 45%, var(--border)); background: var(--primary-soft); color: var(--primary-ink); }
 .session-change-counts { display: inline-flex; align-items: center; gap: 4px; font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
@@ -89,6 +101,7 @@ function cycleTranscript(): void { panes.cycleTranscript(props.sessionId) }
 .session-terminal-button { flex: none; }
 @container session-header (max-width: 620px) {
   .session-workspace-label, .session-change-label { display: none; }
+  .session-branch-pill > .session-worktree-badge { display: none; }
 }
 @container session-header (max-width: 460px) {
   .session-heading-meta { display: none; }

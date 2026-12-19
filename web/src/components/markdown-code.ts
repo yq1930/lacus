@@ -1,10 +1,11 @@
-import { computed, defineComponent, h, inject, ref, withDirectives, type Component, type PropType } from "vue"
+import { computed, defineComponent, h, inject, ref, watch, withDirectives, type Component, type PropType } from "vue"
 import { useI18n } from "vue-i18n"
-import { LoaderCircle, SquareTerminal, WrapText } from "lucide-vue-next"
+import { ChevronDown, ChevronUp, LoaderCircle, MessageSquarePlus, SquareTerminal, WrapText } from "lucide-vue-next"
 import type { CodeBlockNodeProps } from "markstream-vue"
 import { usePanesStore } from "../stores/panes"
 import { useTerminalsStore } from "../stores/terminals"
 import { useToastStore } from "../stores/toast"
+import { useUiStore } from "../stores/ui"
 import type { Translate } from "../features/session/composer/usage-format"
 import { LINK_CONTEXT } from "./link-context"
 import { vTooltip } from "./tooltip"
@@ -112,6 +113,24 @@ export function sendCommandToTerminal(
 }
 
 type MarkdownCodeBlockNode = CodeBlockNodeProps["node"]
+const COLLAPSE_MIN_LINES = 25
+const COLLAPSED_LINES = 8
+
+function codeLineCount(code: string): number {
+  if (code === "") return 0
+  const normalized = code.replace(/\r\n?/g, "\n")
+  return (normalized.endsWith("\n") ? normalized.slice(0, -1) : normalized).split("\n").length
+}
+
+function fencedCode(code: string, language: string): string {
+  const lines = code.replace(/\r\n?/g, "\n").split("\n")
+  while (lines.length > 0 && lines[0]!.trim() === "") lines.shift()
+  while (lines.length > 0 && lines[lines.length - 1]!.trim() === "") lines.pop()
+  const body = lines.join("\n")
+  const longest = Math.max(2, ...[...body.matchAll(/`+/g)].map((match) => match[0].length))
+  const fence = "`".repeat(longest + 1)
+  return `${fence}${language || "text"}\n${body}\n${fence}`
+}
 
 /** Wraps markstream's CodeBlockNode with Lacus' clean header actions: wrap toggle and shell send-to-terminal. */
 export function createMarkdownCodeBlock(nodeComponent: Component): Component {
@@ -128,12 +147,20 @@ export function createMarkdownCodeBlock(nodeComponent: Component): Component {
       const panes = usePanesStore()
       const terminals = useTerminalsStore()
       const toast = useToastStore()
+      const ui = useUiStore()
       const sending = ref(false)
+      const collapsed = ref(false)
       const language = computed(() => String(props.node.language ?? "").trim().toLowerCase().split(/\s+/)[0] ?? "")
       const languageLabel = computed(() => language.value || (props.node.diff === true ? "diff" : "text"))
       const shell = computed(() => isShellLanguage(language.value))
       const canSend = computed(() => shell.value && props.node.diff !== true && link?.value?.filePane === true && terminals.available && shellCommandText(String(props.node.code ?? "")) !== "")
+      const canQuote = computed(() => props.node.diff !== true && link?.value?.filePane === true && String(props.node.code ?? "").trim() !== "")
+      const lineCount = computed(() => codeLineCount(String(props.node.code ?? "")))
+      const streaming = computed(() => typeof props.node.loading === "boolean" ? props.node.loading : props.loading === true)
+      const collapsible = computed(() => lineCount.value >= COLLAPSE_MIN_LINES && !streaming.value)
       const wrapLabel = computed(() => t("markdown.wrapCode"))
+      const collapseLabel = computed(() => t(collapsed.value ? "markdown.expandCode" : "markdown.collapseCode"))
+      watch(collapsible, (can) => { if (!can) collapsed.value = false })
 
       async function sendToTerminal(): Promise<void> {
         if (sending.value || !canSend.value) return
@@ -147,6 +174,11 @@ export function createMarkdownCodeBlock(nodeComponent: Component): Component {
         } finally {
           sending.value = false
         }
+      }
+      function quoteCode(): void {
+        const context = link?.value
+        if (!canQuote.value || context?.filePane !== true) return
+        ui.requestComposerInsert(context.sessionId, fencedCode(String(props.node.code ?? ""), language.value || "text"))
       }
 
       return () => {
@@ -164,6 +196,35 @@ export function createMarkdownCodeBlock(nodeComponent: Component): Component {
             },
           }, [h(WrapText, { "aria-hidden": "true" })]), [[vTooltip, wrapLabel.value]]),
         ]
+        if (canQuote.value) {
+          const quoteLabel = t("markdown.quoteCode")
+          actions.push(withDirectives(h("button", {
+            type: "button",
+            class: "ui-icon-button lacus-code-action",
+            "data-variant": "ghost",
+            "data-size": "xs",
+            "aria-label": quoteLabel,
+            onClick: (event: MouseEvent) => {
+              event.stopPropagation()
+              quoteCode()
+            },
+          }, [h(MessageSquarePlus, { "aria-hidden": "true" })]), [[vTooltip, quoteLabel]]))
+        }
+        if (collapsible.value) {
+          const label = collapseLabel.value
+          actions.push(withDirectives(h("button", {
+            type: "button",
+            class: "ui-icon-button lacus-code-action",
+            "data-variant": "ghost",
+            "data-size": "xs",
+            "aria-pressed": collapsed.value ? "true" : "false",
+            "aria-label": label,
+            onClick: (event: MouseEvent) => {
+              event.stopPropagation()
+              collapsed.value = !collapsed.value
+            },
+          }, [h(collapsed.value ? ChevronDown : ChevronUp, { "aria-hidden": "true" })]), [[vTooltip, label]]))
+        }
         if (canSend.value) {
           const sendLabel = t("markdown.sendToTerminal")
           actions.push(withDirectives(h("button", {
@@ -180,12 +241,29 @@ export function createMarkdownCodeBlock(nodeComponent: Component): Component {
             },
           }, [h(sending.value ? LoaderCircle : SquareTerminal, { "aria-hidden": "true", ...(sending.value ? { class: "is-spinning" } : {}) })]), [[vTooltip, sendLabel]]))
         }
-        return h(nodeComponent, { ...attrs, node: props.node, loading: props.loading }, {
-          "header-left": () => h("div", { class: "lacus-code-header" }, [
-            h("span", { class: "lacus-code-lang" }, languageLabel.value),
-            h("div", { class: "lacus-code-actions" }, actions),
-          ]),
-        })
+        const meta = lineCount.value >= 2 ? t("markdown.lineCount", { count: lineCount.value }) : ""
+        const collapsedNow = collapsible.value && collapsed.value
+        const shell = h("div", {
+          class: "lacus-code-shell",
+          "data-collapsed": collapsedNow ? "" : undefined,
+        }, [
+          h(nodeComponent, { ...attrs, node: props.node, loading: props.loading, showCollapseButton: false }, {
+            "header-left": () => h("div", { class: "lacus-code-header" }, [
+              h("span", { class: "lacus-code-lang" }, languageLabel.value),
+              ...(meta === "" ? [] : [h("span", { class: "lacus-code-meta" }, meta)]),
+              h("div", { class: "lacus-code-actions" }, actions),
+            ]),
+          }),
+          ...(collapsedNow ? [h("button", {
+            type: "button",
+            class: "lacus-code-expand-bar",
+            onClick: (event: MouseEvent) => {
+              event.stopPropagation()
+              collapsed.value = false
+            },
+          }, t("markdown.expandRemainingLines", { count: Math.max(0, lineCount.value - COLLAPSED_LINES) }))] : []),
+        ])
+        return shell
       }
     },
   })

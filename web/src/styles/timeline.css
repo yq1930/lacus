@@ -144,8 +144,22 @@
 /* Code block header-left: Lacus' clean language label and actions (wrap toggle, shell send-to-terminal). */
 .chat-markdown .lacus-code-header { display: flex; min-width: 0; flex: 1 1 auto; align-items: center; gap: var(--space-2); overflow: hidden; }
 .chat-markdown .lacus-code-lang { min-width: 0; overflow: hidden; color: var(--muted-foreground); font-family: var(--font-mono); font-size: var(--text-xs); font-weight: var(--weight-medium); letter-spacing: .02em; text-overflow: ellipsis; white-space: nowrap; }
+.chat-markdown .lacus-code-meta { flex: none; color: var(--muted-foreground); font-family: var(--font-mono); font-size: var(--text-2xs); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .chat-markdown .lacus-code-actions { display: inline-flex; flex: none; align-items: center; gap: 1px; }
 .chat-markdown .lacus-code-action[aria-pressed="true"] { color: var(--primary-ink); }
+/* A long settled block stays expanded by default; folded, its code is clipped to about eight lines with a fade and a bottom prompt. */
+.chat-markdown .lacus-code-shell { position: relative; min-width: 0; }
+.chat-markdown .lacus-code-shell[data-collapsed] :is(.code-block-shell-content, .code-editor-layer) { max-height: 176px; overflow: hidden; mask-image: linear-gradient(180deg, #000 0%, #000 62%, transparent 100%); }
+.chat-markdown > :first-child > .node-content > .lacus-code-shell > .code-block-container { margin-top: 0; }
+.chat-markdown > :last-child > .node-content > .lacus-code-shell > .code-block-container { margin-bottom: 0; }
+.chat-markdown .lacus-code-expand-bar {
+  position: absolute; right: 0; bottom: 0; left: 0; z-index: 1; display: flex; width: 100%; height: 32px; align-items: center; justify-content: center;
+  gap: var(--space-1); padding: 0 var(--space-3); border: 0; border-radius: 0 0 var(--radius-lg) var(--radius-lg);
+  background: linear-gradient(180deg, color-mix(in oklab, var(--card) 0%, transparent), var(--card) 58%);
+  color: var(--primary-ink); font: inherit; font-size: var(--text-xs); font-weight: var(--weight-medium); cursor: pointer;
+}
+.chat-markdown .lacus-code-expand-bar:hover { color: var(--foreground); }
+.chat-markdown .lacus-code-expand-bar:focus-visible { outline: none; box-shadow: inset 0 0 0 2px var(--primary); }
 /* Soft wrap: works with markstream's overflow option and keeps fallback code readable; Mermaid and HTML previews stay untouched. */
 .chat-markdown[data-code-wrap] :where(.code-block-container:not(.is-diff)) pre,
 .chat-markdown[data-code-wrap] :where(.code-block-container:not(.is-diff)) pre code { white-space: pre-wrap; word-break: break-word; overflow-wrap: anywhere; }
@@ -156,12 +170,13 @@
 /* Work rows: sm 28 rows pulled 8px left so a step's 14px icon sits on the text edge;
    hover and the expanded row take the --hover fill. */
 .timeline-work-group-toggle, .timeline-work-item-toggle { display: flex; width: calc(100% + var(--space-2)); min-width: 0; height: var(--control-sm); align-items: center; justify-content: flex-start; gap: var(--space-2); margin-left: calc(-1 * var(--space-2)); padding: 0 var(--space-2); border: 0; border-radius: var(--control-sm-radius); background: transparent; color: var(--muted-foreground); font-size: var(--text-md); font-weight: var(--weight-regular); text-align: left; cursor: pointer; transition: background-color var(--duration-hover) ease, color var(--duration-hover) ease; }
-.timeline-work-group-toggle:is(:hover, [aria-expanded="true"]), .timeline-work-item-toggle:is(:hover, [aria-expanded="true"]):not(.is-static) { background: var(--hover); color: var(--foreground); }
+.timeline-work-group-toggle:is(:hover, [aria-expanded="true"]), .timeline-work-item-toggle:is(:hover, [aria-expanded="true"]):not(.is-static) { color: var(--foreground); }
+.timeline-work-group-toggle:hover, .timeline-work-item-toggle:is(:hover, [aria-expanded="true"]):not(.is-static) { background: var(--hover); }
 .timeline-work-group-toggle:focus-visible, .timeline-work-item-toggle:focus-visible { outline: none; box-shadow: inset 0 0 0 2px var(--ring); }
 /* An open group's label stays at the top while its rows scroll past, so it can be
    closed from anywhere; the same fill laid on the page colour hides the rows under it.
    Sticky offsets start below the scroller's padding, so the label rises over it. */
-.timeline-work-group-toggle[aria-expanded="true"] { position: sticky; top: calc(-1 * var(--timeline-inset-top)); z-index: 1; background: linear-gradient(var(--hover), var(--hover)), var(--background); }
+.timeline-work-group-head[data-expanded] { position: sticky; top: calc(-1 * var(--timeline-inset-top)); z-index: 1; background: linear-gradient(var(--hover), var(--hover)), var(--background); }
 .timeline-work-group-toggle > span, .timeline-work-item-summary { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .timeline-work-item-summary { display: inline-flex; max-width: 100%; align-items: center; gap: var(--space-1); }
 .timeline-work-item-summary > span { flex: 0 0 auto; }

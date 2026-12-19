@@ -528,6 +528,8 @@ onMounted(async () => {
   fit = new FitAddon()
   terminal.loadAddon(fit)
   terminal.attachCustomKeyEventHandler((event) => {
+    const tabMod = shortcutKeys.mac ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey
+    if (tabMod && !event.altKey && !event.shiftKey && /^[1-9]$/.test(event.key)) return false
     if (event.type === "keydown" && isSelectionShortcut(event) && selection.value !== "") {
       event.preventDefault()
       addSelectionToMessage()
