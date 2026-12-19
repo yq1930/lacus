@@ -217,8 +217,8 @@ watch(() => [props.sessionId, view.value?.status] as const, ([sessionId, status]
   if (status === "ready" && view.value?.hasOlder) void chat.loadOlder(sessionId, 1)
 }, { immediate: true })
 // The file asked for is taken once its changes have loaded: unfolded and scrolled to.
-watch(() => [panes.changesTarget, files.value, view.value?.status, view.value?.loadingOlder] as const, ([target]) => {
-  if (target?.sessionId !== props.sessionId || view.value?.status === "loading" || view.value?.loadingOlder) return
+watch(() => [panes.changesTarget, files.value, view.value?.status, view.value?.loadingOlder, view.value?.hasOlder] as const, ([target]) => {
+  if (target?.sessionId !== props.sessionId || view.value?.status !== "ready" || view.value.loadingOlder || (view.value.hasOlder && !view.value.olderError)) return
   panes.changesTarget = undefined
   mode.value = "turn"
   fileFilter.value = ""

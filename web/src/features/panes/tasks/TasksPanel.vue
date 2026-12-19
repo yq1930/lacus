@@ -14,7 +14,7 @@ import { useSessionsStore } from "../../../stores/sessions"
 import { useTerminalsStore } from "../../../stores/terminals"
 import { useToastStore } from "../../../stores/toast"
 import { useUiStore } from "../../../stores/ui"
-import { parseAnsi } from "../../session/transcript/ansi"
+import { parseAnsi, stripAnsi } from "../../session/transcript/ansi"
 import { formatElapsedSeconds } from "../../session/transcript/timeline-time"
 import { purposeText } from "../lines/line-state"
 
@@ -166,7 +166,7 @@ watch(detailOutput, () => {
 })
 
 async function copyOutput(): Promise<void> {
-  const text = detailOutput.value
+  const text = stripAnsi(detailOutput.value)
   if (text === "" || copying.value) return
   copying.value = true
   try {
@@ -190,11 +190,10 @@ async function rerun(): Promise<void> {
   }
 }
 
-const ANSI_ESCAPE = /\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[()#][0-9A-Za-z]|[@-Z\\-_])/g
 const FIX_MAX_LINES = 30
 const FIX_MAX_CHARS = 4000
 function fixOutput(text: string): string {
-  const clean = text.replace(/\r\n?/g, "\n").replace(ANSI_ESCAPE, "")
+  const clean = stripAnsi(text).replace(/\r\n?/g, "\n")
   const tail = clean.split("\n").slice(-FIX_MAX_LINES).join("\n").trim()
   return tail.length > FIX_MAX_CHARS ? tail.slice(-FIX_MAX_CHARS) : tail
 }

@@ -9,6 +9,7 @@ import { linkMentions, unlinkMentions, type FileMention } from "../../../mention
 import { parseTokenTarget } from "../../../budget"
 import { cacheHitRatio, formatShare, formatTokens } from "./usage-format"
 import { useModelsStore } from "../../../stores/models"
+import { useChatStore } from "../../../stores/chat"
 import { useConnectionStore } from "../../../stores/connection"
 import { useFilesStore } from "../../../stores/files"
 import { useGitStore } from "../../../stores/git"
@@ -30,6 +31,7 @@ import { useMentionPicker } from "./composer-mentions"
 import { quoteInto } from "./quote"
 import { useOutputStyleCommand } from "./output-style-command"
 import { shortcutText, type ShortcutCommand } from "../../../app/shortcuts"
+import { sessionChanges, workspacePath } from "../../panes/changes/session-changes"
 
 /**
  * The Session commands the menu lists, each only when given. Errors are reported by the callee; one
@@ -132,6 +134,7 @@ const outputStyle = useOutputStyleCommand()
 const contextMenu = ref<InstanceType<typeof ComposerContextMenu>>()
 
 const models = useModelsStore()
+const chat = useChatStore()
 const sessions = useSessionsStore()
 const filesStore = useFilesStore()
 const gitStore = useGitStore()
@@ -247,6 +250,19 @@ async function expandPaste(paste: { id: number; text: string }): Promise<void> {
   element?.focus()
   element?.setSelectionRange(text.value.length, text.value.length)
 }
+const changedPathSet = computed(() => {
+  const sessionId = props.sessionId
+  if (sessionId === undefined) return new Set<string>()
+  const cwd = sessions.byId.get(sessionId)?.cwd
+  if (cwd === undefined) return new Set<string>()
+  const set = new Set<string>()
+  const changed = gitStore?.changesFor?.(cwd)
+  if (changed !== undefined) for (const path of Object.keys(changed)) set.add(path.replace(/^\.\//, ""))
+  const view = chat.views[sessionId]
+  if (view !== undefined) for (const file of sessionChanges(view.rows, cwd)) set.add(workspacePath(file.path, cwd).replace(/^\.\//, ""))
+  return set
+})
+
 /** Open and changed files already loaded come first in the `@` picker, with no extra request. */
 function mentionMark(candidate: FileCandidate): { rank: number; badge?: "open" | "changed" } | undefined {
   const sessionId = props.sessionId
@@ -256,13 +272,62 @@ function mentionMark(candidate: FileCandidate): { rank: number; badge?: "open" |
   const open = filesStore?.bySession?.[sessionId] ?? []
   if (open.some((file) => file.path === candidate.absolutePath)) return { rank: 1, badge: "open" }
   const cwd = sessions.byId.get(sessionId)?.cwd
-  if (cwd !== undefined) {
-    const changed = gitStore?.changesFor?.(cwd)
-    if (changed?.[candidate.relativePath.replace(/^\.\//, "")] !== undefined) return { rank: 2, badge: "changed" }
-  }
+  if (cwd !== undefined && changedPathSet.value.has(candidate.relativePath.replace(/^\.\//, ""))) return { rank: 2, badge: "changed" }
   return undefined
 }
-const { candidates, active: candidateActive, open: mentionOpen, shown: mentionShown, searching: mentionSearching, update: updateMention, accept: acceptCandidate, insert: insertFile, move: moveCandidate, dismiss: dismissMention, reset: resetMention } = useMentionPicker({ field, draft, focused, search: () => shellCommand.value === undefined ? props.searchFiles : undefined, resize, mark: mentionMark })
+
+/** The open tabs, the Session's changes and Git's cached changes, offered before the workspace search answers. */
+function localMentionCandidates(query: string): FileCandidate[] {
+  const sessionId = props.sessionId
+  if (sessionId === undefined) return []
+  const cwd = sessions.byId.get(sessionId)?.cwd
+  const entries = new Map<string, FileCandidate>()
+  const add = (candidate: FileCandidate): void => {
+    if (candidate.absolutePath === "" || entries.has(candidate.absolutePath)) return
+    entries.set(candidate.absolutePath, candidate)
+  }
+  for (const file of filesStore?.bySession?.[sessionId] ?? []) {
+    const relative = (file.view?.relativePath ?? (cwd === undefined ? file.path : workspacePath(file.path, cwd))).replace(/^\.\//, "")
+    add({ relativePath: relative, absolutePath: file.path, dir: false })
+  }
+  if (cwd !== undefined) {
+    const root = cwd.replace(/\/+$/, "")
+    const changed = gitStore?.changesFor?.(cwd)
+    if (changed !== undefined) {
+      for (const path of Object.keys(changed)) {
+        const relative = path.replace(/^\.\//, "")
+        add({ relativePath: relative, absolutePath: root === "" ? relative : `${root}/${relative}`, dir: false })
+      }
+    }
+    const view = chat.views[sessionId]
+    if (view !== undefined) {
+      for (const file of sessionChanges(view.rows, cwd)) {
+        const relative = workspacePath(file.path, cwd).replace(/^\.\//, "")
+        const absolute = file.path.startsWith("/") ? file.path : root === "" ? relative : `${root}/${relative}`
+        add({ relativePath: relative, absolutePath: absolute, dir: false })
+      }
+    }
+  }
+  const needle = query.trim().toLowerCase()
+  const matched = needle === "" ? [...entries.values()] : [...entries.values()].filter((candidate) => {
+    const path = candidate.relativePath.toLowerCase()
+    if (path.includes(needle)) return true
+    let at = 0
+    for (const char of needle) {
+      at = path.indexOf(char, at)
+      if (at === -1) return false
+      at++
+    }
+    return true
+  })
+  return matched
+    .map((candidate, index) => ({ candidate, index, rank: mentionMark(candidate)?.rank ?? Number.MAX_SAFE_INTEGER }))
+    .sort((left, right) => left.rank - right.rank || left.index - right.index)
+    .map((entry) => entry.candidate)
+    .slice(0, 40)
+}
+
+const { candidates, active: candidateActive, open: mentionOpen, shown: mentionShown, searching: mentionSearching, update: updateMention, accept: acceptCandidate, insert: insertFile, move: moveCandidate, dismiss: dismissMention, reset: resetMention } = useMentionPicker({ field, draft, focused, search: () => shellCommand.value === undefined ? props.searchFiles : undefined, resize, local: localMentionCandidates, mark: mentionMark })
 const { recall, forget: forgetRecall } = useHistoryRecall({ field, draft, history: () => props.history ?? [], resize })
 const mentionMenuId = useId()
 const historyMenuId = useId()

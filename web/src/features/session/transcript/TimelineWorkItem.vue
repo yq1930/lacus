@@ -22,7 +22,7 @@ import { localizeBackendText } from "../backend-text"
 import { useToastStore } from "../../../stores/toast"
 import { sendCommandToTerminal } from "../../../components/markdown-code"
 import TimelineThinkingCard from "./TimelineThinkingCard.vue"
-import { parseAnsi, type AnsiSpan } from "./ansi"
+import { parseAnsi, stripAnsi, type AnsiSpan } from "./ansi"
 import { fileLanguage } from "../../panes/files/file-language"
 
 /**
@@ -167,11 +167,10 @@ async function moveToBackground(): Promise<void> {
 
 const isError = computed(() => tool.value?.status === "error")
 const canAskAiFix = computed(() => isError.value && !props.live && fileSession.value !== undefined)
-const ANSI_ESCAPE = /\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[()#][0-9A-Za-z]|[@-Z\\-_])/g
 const ASK_AI_MAX_LINES = 30
 const ASK_AI_MAX_CHARS = 4000
 function tailForAi(text: string): string {
-  const clean = text.replace(/\r\n?/g, "\n").replace(ANSI_ESCAPE, "")
+  const clean = stripAnsi(text).replace(/\r\n?/g, "\n")
   const tail = clean.split("\n").slice(-ASK_AI_MAX_LINES).join("\n").trim()
   return tail.length > ASK_AI_MAX_CHARS ? tail.slice(-ASK_AI_MAX_CHARS) : tail
 }
@@ -330,11 +329,11 @@ const filteredSections = computed(() => {
     if (section.body === "lines" && !sectionExpanded(section) && section.displayLines !== undefined) {
       section.displayLines.forEach((line, index) => {
         if (line.omitted === true) return
-        rawEntries.push({ number: String(line.number ?? index + 1), text: shown.value(line.text).replace(ANSI_ESCAPE, "") })
+        rawEntries.push({ number: String(line.number ?? index + 1), text: stripAnsi(shown.value(line.text)) })
       })
     } else {
       sectionLineList(section).forEach((text, index) => {
-        rawEntries.push({ number: String(index + 1), text: shown.value(text).replace(ANSI_ESCAPE, "") })
+        rawEntries.push({ number: String(index + 1), text: stripAnsi(shown.value(text)) })
       })
     }
     if (query === "") {
@@ -366,8 +365,10 @@ function lineSpans(line: string): AnsiSpan[] | undefined {
 }
 
 async function copy(section: PanelSection): Promise<void> {
+  const value = section.rawCopy ?? section.copy
+  const text = section.id === "output" || section.id === "live" ? stripAnsi(value) : value
   try {
-    await copyText(section.rawCopy ?? section.copy)
+    await copyText(text)
   } catch {
     toast.push({ tone: "danger", title: t("chat.copyFailed") })
     return

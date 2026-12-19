@@ -30,6 +30,7 @@ const error = ref("")
 const loading = ref(false)
 const prices = ref<Map<string, UsagePrice>>(new Map())
 let priceReading = 0
+let reportReading = 0
 
 /** Reads the catalog's list prices when the server publishes them; no priced rows are shown without one. */
 async function loadPrices(): Promise<void> {
@@ -53,18 +54,18 @@ function message(cause: unknown): string {
 }
 
 async function load(): Promise<void> {
-  if (loading.value) return
+  const reading = ++reportReading
   loading.value = true
   const sessionId = props.sessionId
   try {
-    const reading = await chat.usageReport(sessionId)
-    if (sessionId !== props.sessionId) return
-    report.value = reading
+    const result = await chat.usageReport(sessionId)
+    if (reading !== reportReading || sessionId !== props.sessionId) return
+    report.value = result
     error.value = ""
   } catch (cause) {
-    if (sessionId === props.sessionId) error.value = message(cause)
+    if (reading === reportReading && sessionId === props.sessionId) error.value = message(cause)
   } finally {
-    loading.value = false
+    if (reading === reportReading && sessionId === props.sessionId) loading.value = false
   }
 }
 

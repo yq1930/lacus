@@ -74,10 +74,15 @@ function jump(line: DiffLine): void {
   if (canJump(line) && target !== undefined) emit("jump", target)
 }
 
-function clickNumber(event: MouseEvent, line: DiffLine): void {
-  if (!canJump(line)) return
+function clickNumber(event: MouseEvent, line: DiffLine, index: number): void {
+  if (canJump(line)) {
+    event.stopPropagation()
+    jump(line)
+    return
+  }
+  if (!props.pickable || line.omitted !== undefined) return
   event.stopPropagation()
-  jump(line)
+  emit("pick", index)
 }
 
 function pickByKey(event: KeyboardEvent, line: DiffLine, index: number): void {
@@ -695,7 +700,8 @@ let measuringWindow = false
 
 function measureWidth(): void {
   const element = root.value
-  if (element !== undefined) width.value = element.clientWidth
+  if (element === undefined || element.clientWidth <= 0) return
+  width.value = element.clientWidth
 }
 
 onMounted(() => {
@@ -737,11 +743,6 @@ const layout = computed<DiffMode>(() => (
           :data-sign="line.sign"
           :data-omitted="line.omitted !== undefined ? '' : undefined"
           :data-marked="marked?.has(index) ? '' : undefined"
-          :role="pickable && line.omitted === undefined ? 'button' : undefined"
-          :tabindex="pickable && line.omitted === undefined ? 0 : undefined"
-          @click="pickable && line.omitted === undefined && emit('pick', index)"
-          @keydown.enter="pickByKey($event, line, index)"
-          @keydown.space="pickByKey($event, line, index)"
         >
           <template v-if="line.omitted !== undefined">
             <span class="diff-omitted">{{ t("diff.omitted", { count: line.omitted }, line.omitted) }}</span>
@@ -756,20 +757,29 @@ const layout = computed<DiffMode>(() => (
               :title="jumpLabel(line)"
               :aria-label="jumpLabel(line)"
               :aria-hidden="canJump(line) ? undefined : true"
-              @click="clickNumber($event, line)"
+              @click="clickNumber($event, line, index)"
               @keydown.enter.stop.prevent="jump(line)"
               @keydown.space.stop.prevent="jump(line)"
             >{{ line.line ?? "" }}</span>
-            <span class="diff-sign" aria-hidden="true">{{ line.sign }}</span>
-            <span class="diff-text">
-              <template v-if="rendered[index]">
-                <template v-for="(part, partIndex) in rendered[index] ?? []" :key="partIndex">
-                  <mark v-if="part.changed" class="diff-inline">{{ part.text }}</mark>
-                  <span v-else-if="part.style" class="diff-token" :style="part.style">{{ part.text }}</span>
-                  <template v-else>{{ part.text }}</template>
+            <span
+              class="diff-line-body"
+              :role="pickable ? 'button' : undefined"
+              :tabindex="pickable ? 0 : undefined"
+              @click="pickable && emit('pick', index)"
+              @keydown.enter="pickByKey($event, line, index)"
+              @keydown.space="pickByKey($event, line, index)"
+            >
+              <span class="diff-sign" aria-hidden="true">{{ line.sign }}</span>
+              <span class="diff-text">
+                <template v-if="rendered[index]">
+                  <template v-for="(part, partIndex) in rendered[index] ?? []" :key="partIndex">
+                    <mark v-if="part.changed" class="diff-inline">{{ part.text }}</mark>
+                    <span v-else-if="part.style" class="diff-token" :style="part.style">{{ part.text }}</span>
+                    <template v-else>{{ part.text }}</template>
+                  </template>
                 </template>
-              </template>
-              <template v-else>{{ line.text }}</template>
+                <template v-else>{{ line.text }}</template>
+              </span>
             </span>
           </template>
         </div>
@@ -790,11 +800,6 @@ const layout = computed<DiffMode>(() => (
                 :data-side="cell.side"
                 :data-sign="cell.line.sign"
                 :data-marked="marked?.has(cell.index) ? '' : undefined"
-                :role="pickable && cell.line.omitted === undefined ? 'button' : undefined"
-                :tabindex="pickable && cell.line.omitted === undefined ? 0 : undefined"
-                @click="pickable && cell.line.omitted === undefined && emit('pick', cell.index)"
-                @keydown.enter="pickByKey($event, cell.line, cell.index)"
-                @keydown.space="pickByKey($event, cell.line, cell.index)"
               >
                 <span
                   v-if="numbered"
@@ -805,20 +810,29 @@ const layout = computed<DiffMode>(() => (
                   :title="jumpLabel(cell.line)"
                   :aria-label="jumpLabel(cell.line)"
                   :aria-hidden="canJump(cell.line) ? undefined : true"
-                  @click="clickNumber($event, cell.line)"
+                  @click="clickNumber($event, cell.line, cell.index)"
                   @keydown.enter.stop.prevent="jump(cell.line)"
                   @keydown.space.stop.prevent="jump(cell.line)"
                 >{{ cell.number ?? "" }}</span>
-                <span class="diff-sign" aria-hidden="true">{{ cell.line.sign }}</span>
-                <span class="diff-text">
-                  <template v-if="rendered[cell.index]">
-                    <template v-for="(part, partIndex) in rendered[cell.index] ?? []" :key="partIndex">
-                      <mark v-if="part.changed" class="diff-inline">{{ part.text }}</mark>
-                      <span v-else-if="part.style" class="diff-token" :style="part.style">{{ part.text }}</span>
-                      <template v-else>{{ part.text }}</template>
+                <span
+                  class="diff-line-body"
+                  :role="pickable && cell.line.omitted === undefined ? 'button' : undefined"
+                  :tabindex="pickable && cell.line.omitted === undefined ? 0 : undefined"
+                  @click="pickable && cell.line.omitted === undefined && emit('pick', cell.index)"
+                  @keydown.enter="pickByKey($event, cell.line, cell.index)"
+                  @keydown.space="pickByKey($event, cell.line, cell.index)"
+                >
+                  <span class="diff-sign" aria-hidden="true">{{ cell.line.sign }}</span>
+                  <span class="diff-text">
+                    <template v-if="rendered[cell.index]">
+                      <template v-for="(part, partIndex) in rendered[cell.index] ?? []" :key="partIndex">
+                        <mark v-if="part.changed" class="diff-inline">{{ part.text }}</mark>
+                        <span v-else-if="part.style" class="diff-token" :style="part.style">{{ part.text }}</span>
+                        <template v-else>{{ part.text }}</template>
+                      </template>
                     </template>
-                  </template>
-                  <template v-else>{{ cell.line.text }}</template>
+                    <template v-else>{{ cell.line.text }}</template>
+                  </span>
                 </span>
               </div>
               <div v-else class="diff-line diff-split-cell diff-placeholder" aria-hidden="true"></div>
@@ -846,12 +860,13 @@ const layout = computed<DiffMode>(() => (
 .diff-toolbar .ui-segmented > button { height: 22px; padding: 0 var(--space-2); border-radius: var(--control-xs-radius); font-size: var(--text-xs); }
 .diff-toolbar .ui-segmented > button[aria-pressed="true"] { color: var(--primary-ink); }
 .diff-lines { padding: var(--space-2) 0; font: var(--text-sm)/var(--leading-mono) var(--font-mono); }
-.diff-line { display: grid; grid-template-columns: 1.8ch minmax(0, 1fr); padding: 0 var(--space-3); white-space: pre-wrap; overflow-wrap: anywhere; }
-.diff-lines[data-numbered] .diff-line { grid-template-columns: minmax(4.2ch, max-content) 1.8ch minmax(0, 1fr); }
+.diff-line { display: grid; grid-template-columns: minmax(0, 1fr); padding: 0 var(--space-3); white-space: pre-wrap; overflow-wrap: anywhere; }
+.diff-lines[data-numbered] .diff-line { grid-template-columns: minmax(4.2ch, max-content) minmax(0, 1fr); }
+.diff-line-body { display: grid; min-width: 0; grid-template-columns: 1.8ch minmax(0, 1fr); white-space: pre-wrap; overflow-wrap: anywhere; }
 .diff-line[data-sign="-"] { background: color-mix(in oklab, var(--danger) 8%, transparent); color: color-mix(in oklab, var(--danger) 72%, var(--foreground)); }
 .diff-line[data-sign="+"] { background: color-mix(in oklab, var(--success) 10%, transparent); color: color-mix(in oklab, var(--success) 66%, var(--foreground)); }
-.diff-line[role="button"] { cursor: pointer; }
-.diff-line[role="button"]:hover, .diff-line[role="button"]:focus-visible { box-shadow: inset 2px 0 0 var(--primary); outline: none; }
+.diff-line-body[role="button"] { cursor: pointer; }
+.diff-line-body[role="button"]:hover, .diff-line-body[role="button"]:focus-visible { box-shadow: inset 2px 0 0 var(--primary); outline: none; }
 .diff-line[data-marked] { box-shadow: inset 3px 0 0 var(--warning); }
 .diff-number { border-right: 1px solid color-mix(in oklab, var(--border) 60%, transparent); margin-right: 0; padding-right: var(--space-2); color: color-mix(in oklab, var(--muted-foreground) 70%, transparent); text-align: right; user-select: none; }
 .diff-number[data-jumpable] { cursor: pointer; border-radius: 2px 0 0 2px; transition: background-color var(--duration-hover) ease, color var(--duration-hover) ease; }
@@ -868,7 +883,8 @@ const layout = computed<DiffMode>(() => (
 .diff-line[data-omitted] { padding-block: 2px; background: color-mix(in oklab, var(--muted) 55%, transparent); color: var(--muted-foreground); font-size: var(--text-xs); }
 .diff-omitted { grid-column: 1 / -1; }
 .diff-split .diff-line { padding: 0 var(--space-2); }
-.diff-lines.diff-split[data-numbered] .diff-line { grid-template-columns: minmax(3.4ch, max-content) 1.4ch minmax(0, 1fr); }
+.diff-lines.diff-split[data-numbered] .diff-line { grid-template-columns: minmax(3.4ch, max-content) minmax(0, 1fr); }
+.diff-split .diff-line-body { grid-template-columns: 1.4ch minmax(0, 1fr); }
 .diff-split .diff-number { padding-right: var(--space-1); }
 .diff-split-row { min-width: 0; }
 .diff-split-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); min-width: 0; }

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue"
+import { computed, nextTick, onActivated, onBeforeUnmount, onMounted, ref, watch } from "vue"
 import { useI18n } from "vue-i18n"
 import { Copy, FileText, MessageSquarePlus, PanelLeft, Search, X } from "lucide-vue-next"
 import { copyText } from "../../../clipboard"
@@ -36,6 +36,7 @@ const ui = useUiStore()
 const finder = ref<InstanceType<typeof WorkspaceFileDialog>>()
 const confirm = ref<InstanceType<typeof ConfirmDialog>>()
 const viewer = ref<InstanceType<typeof FileViewer>>()
+const tree = ref<InstanceType<typeof FileTree>>()
 const tabMenu = ref<InstanceType<typeof RowActionMenu>>()
 const menuTarget = ref<OpenFile>()
 const panel = ref<HTMLElement>()
@@ -87,6 +88,17 @@ async function show(path: string, lines?: { line: number }): Promise<void> {
   } catch (cause) {
     toast.push({ tone: "danger", title: t("chat.openFailed"), description: cause instanceof Error ? cause.message : String(cause) })
   }
+}
+
+async function revealFolder(folder: string): Promise<void> {
+  if (!listable.value) return
+  const base = root.value.replace(/\/+$/, "")
+  if (folder.startsWith("/") && folder !== base && !folder.startsWith(`${base}/`)) return
+  if (wide.value) files.tree = true
+  else drawer.value = true
+  const relative = base !== "" && folder.startsWith(`${base}/`) ? folder.slice(base.length + 1) : folder.replace(/^\.\//, "")
+  await nextTick()
+  await tree.value?.revealFolder(relative)
 }
 
 function match(found: TextMatch): Promise<void> {
@@ -162,6 +174,7 @@ function cycleFile(step: 1 | -1): void {
 watch(() => props.sessionId, (sessionId) => { void files.restore(sessionId) }, { immediate: true })
 /** The file view's shortcuts: show or hide the file tree, or go to a file; one sent before the view showed runs once it is mounted. */
 function takeCommand(): void {
+  if (panel.value?.isConnected !== true) return
   const command = panes.take(props.sessionId, "files")
   if (command === "toggleFileList" && listable.value) toggleTree()
   else if (command === "goToFile" && searchable.value) void finder.value?.open()
@@ -170,7 +183,8 @@ function takeCommand(): void {
   else if (command === "prevFile") cycleFile(-1)
   else if (command === "closeActiveTab" && current.value !== undefined) void close(current.value)
 }
-watch(() => panes.request, takeCommand)
+watch(() => panes.request, takeCommand, { flush: "post" })
+onActivated(() => void nextTick(takeCommand))
 watch(() => current.value?.path, async (path) => {
   if (path === undefined) return
   void files.reload(props.sessionId, path)
@@ -238,8 +252,8 @@ onBeforeUnmount(() => observer?.disconnect())
       </button>
     </header>
     <div class="files-body" :data-tree="showTree" :data-layout="wide || !current ? 'side' : 'over'">
-      <FileTree v-if="showTree" class="files-tree" :session-id="sessionId" :root="root" :active-path="current?.view?.relativePath" @opened="drawer = false" />
-      <FileViewer v-if="current" ref="viewer" :key="current.path" :session-id="sessionId" :file="current" />
+      <FileTree v-if="showTree" ref="tree" class="files-tree" :session-id="sessionId" :root="root" :active-path="current?.view?.relativePath" @opened="drawer = false" />
+      <FileViewer v-if="current" ref="viewer" :key="current.path" :session-id="sessionId" :file="current" @reveal-folder="revealFolder" />
       <p v-else-if="!listable" class="panel-empty">{{ t("files.empty") }}</p>
     </div>
     <WorkspaceFileDialog v-if="searchable" ref="finder" :search="search" :grep="files.supports(sessionId, 'session.files.grep') ? (query) => files.grep(sessionId, query) : undefined" :title="t('files.find')" :root="root" @select="pick" @match="match" @reference="referenceFile" />

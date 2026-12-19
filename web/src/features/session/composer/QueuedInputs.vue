@@ -66,7 +66,7 @@ async function save(): Promise<void> {
 }
 
 function editKeys(event: KeyboardEvent): void {
-  if (event.isComposing) return
+  if (event.isComposing || event.keyCode === 229) return
   if (event.key === "Escape") {
     event.preventDefault()
     event.stopPropagation()

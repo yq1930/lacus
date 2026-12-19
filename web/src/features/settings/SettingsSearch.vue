@@ -30,7 +30,7 @@ async function open(hit: SettingsHit): Promise<void> {
 }
 
 function onKey(event: KeyboardEvent): void {
-  if (event.isComposing) return
+  if (event.isComposing || event.keyCode === 229) return
   const count = hits.value.length
   if (event.key === "ArrowDown" || event.key === "ArrowUp") {
     event.preventDefault()

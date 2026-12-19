@@ -79,3 +79,8 @@ export function parseAnsi(input: string): AnsiSpan[] {
   push(input.slice(cursor))
   return spans
 }
+
+/** Removes every control sequence, leaving plain text for copying or prompts. */
+export function stripAnsi(input: string): string {
+  return input.replace(SEQUENCE, "")
+}

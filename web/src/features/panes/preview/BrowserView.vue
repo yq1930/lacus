@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref, watch } from "vue"
+import { onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from "vue"
 import { useI18n } from "vue-i18n"
 import { Globe, LoaderCircle } from "lucide-vue-next"
 import { ConnectionLost } from "../../../rpc/client"
@@ -36,6 +36,8 @@ let failing = false
 let wheel = { x: 0, y: 0, deltaX: 0, deltaY: 0 }
 let wheelFrame = 0
 let stopConnected: (() => void) | undefined
+let paused = false
+let pumpGeneration = 0
 
 function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms))
@@ -62,10 +64,12 @@ function connected(): Promise<void> {
 }
 
 async function pump(): Promise<void> {
-  while (!disposed) {
+  const gen = ++pumpGeneration
+  const stopped = (): boolean => disposed || paused || gen !== pumpGeneration
+  while (!stopped()) {
     if (connection.phase !== "connected") {
       await connected()
-      if (disposed) return
+      if (stopped()) return
       continue
     }
     if (connection.hello?.instanceId !== instance) {
@@ -73,8 +77,9 @@ async function pump(): Promise<void> {
       seq = 0
     }
     try {
+      if (stopped()) return
       const next = await connection.client.call("browser.view", { sessionId: props.sessionId, after: seq, waitMs: 20_000 }, readBrowserView, 30_000)
-      if (disposed) return
+      if (stopped()) return
       seq = next.seq
       if (!next.open) src.value = undefined
       else if (next.frame !== undefined) {
@@ -84,8 +89,9 @@ async function pump(): Promise<void> {
       view.value = next
       emit("page", next.open ? next.url : undefined)
     } catch (cause) {
-      if (disposed) return
+      if (stopped()) return
       await delay(cause instanceof ConnectionLost ? 300 : 1000)
+      if (stopped()) return
     }
   }
 }
@@ -155,11 +161,27 @@ function typed(event: Event): void {
 }
 
 onMounted(() => { void pump() })
+onDeactivated(() => {
+  paused = true
+  ++pumpGeneration
+  stopConnected?.()
+  stopConnected = undefined
+  if (wheelFrame !== 0) {
+    cancelAnimationFrame(wheelFrame)
+    wheelFrame = 0
+  }
+})
+onActivated(() => {
+  paused = false
+  if (!disposed) void pump()
+})
 onBeforeUnmount(() => {
   disposed = true
+  ++pumpGeneration
   stopConnected?.()
   stopConnected = undefined
   cancelAnimationFrame(wheelFrame)
+  wheelFrame = 0
   emit("page", undefined)
 })
 </script>

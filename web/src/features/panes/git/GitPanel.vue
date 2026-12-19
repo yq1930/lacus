@@ -2,9 +2,10 @@
 import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from "vue"
 import { useRouter } from "vue-router"
 import { useI18n } from "vue-i18n"
-import { ChevronRight, CircleCheck, CircleDashed, CircleMinus, CircleX, Copy, ExternalLink, FileCode, FileDiff, GitCommit, GitFork, GitPullRequest, History, LoaderCircle, MessageSquare, Minus, Plus, RefreshCw, RotateCcw, Trash2, Wrench } from "lucide-vue-next"
+import { ChevronRight, CircleCheck, CircleDashed, CircleMinus, CircleX, Copy, ExternalLink, FileCode, FileDiff, GitCommit, GitFork, GitPullRequest, History, LoaderCircle, MessageSquare, Minus, Plus, RefreshCw, RotateCcw, Search, Sparkles, Trash2, Wrench, X } from "lucide-vue-next"
 import ConfirmDialog from "../../../components/ConfirmDialog.vue"
 import DiffLines from "../../../components/DiffLines.vue"
+import { sendCommandToTerminal } from "../../../components/markdown-code"
 import { copyText } from "../../../clipboard"
 import { MAIN_BRANCH } from "../../../rpc/protocol"
 import { parseGitDiff, parseMultiFileGitDiff, type GitChangedFile, type GitChanges, type GitCheckState, type GitCommitEntry, type GitCommitFileDiff, type GitCommitShow, type GitDiff, type GitPullRequestView, type GitStatus } from "../../../rpc/git"
@@ -16,6 +17,7 @@ import { useGitStore } from "../../../stores/git"
 import { useSessionsStore } from "../../../stores/sessions"
 import { useToastStore } from "../../../stores/toast"
 import { usePanesStore } from "../../../stores/panes"
+import { useTerminalsStore } from "../../../stores/terminals"
 import { useUiStore, type ReviewNote } from "../../../stores/ui"
 import { notePullRequest } from "../../../app/auto-archive"
 import { autoFixOn, failedChecks, setAutoFix, useCiFix } from "../../../app/auto-fix"
@@ -37,6 +39,7 @@ const sessions = useSessionsStore()
 const toast = useToastStore()
 const ui = useUiStore()
 const panes = usePanesStore()
+const terminals = useTerminalsStore()
 const confirm = ref<InstanceType<typeof ConfirmDialog>>()
 const status = ref<GitStatus>()
 const pullRequest = ref<GitPullRequestView>()
@@ -50,6 +53,9 @@ type TreeGroup = { key: "staged" | "unstaged" | "untracked"; title: string; stag
 type ChangeEntry = { staged: boolean; path: string; signature: string }
 const workingTree = ref<GitChanges>()
 const workingTreeError = ref("")
+const treeFilter = ref("")
+const treeFilterQuery = computed(() => treeFilter.value.trim().toLowerCase())
+const syncing = ref<"push" | "pull" | undefined>()
 const commitMessage = ref("")
 const committing = ref(false)
 const pending = ref<string>()
@@ -97,6 +103,17 @@ const treeGroups = computed<TreeGroup[]>(() => {
     ...(current.unstaged.length > 0 ? [build("unstaged", t("git.unstaged"), false, "stage", current.unstaged)] : []),
     ...(current.untracked.length > 0 ? [build("untracked", t("git.untracked"), false, "stage", current.untracked)] : []),
   ]
+})
+const treeFilterVisible = computed(() => treeCount.value >= 4)
+const visibleTreeGroups = computed<TreeGroup[]>(() => {
+  const query = treeFilterQuery.value
+  if (query === "") return treeGroups.value
+  return treeGroups.value
+    .map((group) => ({
+      ...group,
+      files: group.files.filter(({ file }) => fileLabel(file).toLowerCase().includes(query) || file.path.toLowerCase().includes(query)),
+    }))
+    .filter((group) => group.files.length > 0)
 })
 const { requestFix } = useCiFix()
 const tally = computed(() => (["failure", "pending", "success", "skipped"] as const).flatMap((state) => {
@@ -345,7 +362,7 @@ function onCommitKeydown(event: KeyboardEvent): void {
 async function commit(): Promise<void> {
   const directory = cwd.value
   const text = commitMessage.value.trim()
-  if (directory === undefined || busy.value || text === "" || (workingTree.value?.staged.length ?? 0) === 0) return
+  if (directory === undefined || busy.value || text === "" || (workingTree.value?.staged.length ?? 0) === 0 || connection.phase !== "connected") return
   committing.value = true
   try {
     const result = await git.commit(directory, text)
@@ -359,6 +376,39 @@ async function commit(): Promise<void> {
     toast.push({ tone: "danger", title: t("git.commitFailed"), description: message(cause) })
   } finally {
     committing.value = false
+  }
+}
+
+function pathSummary(files: readonly GitChangedFile[]): string {
+  if (files.length === 0) return t("git.aiCommitEmpty")
+  const listed = files.slice(0, 20).map(fileLabel)
+  if (files.length > listed.length) listed.push(`… +${files.length - listed.length}`)
+  return listed.join(", ")
+}
+
+function askAiToCommit(): void {
+  const tree = workingTree.value
+  if (tree === undefined) return
+  const prompt = t("git.aiCommitPrompt", {
+    branch: status.value?.branch ?? t("git.detached"),
+    staged: tree.staged.length,
+    stagedFiles: pathSummary(tree.staged),
+    unstaged: tree.unstaged.length,
+    unstagedFiles: pathSummary(tree.unstaged),
+    untracked: tree.untracked.length,
+    untrackedFiles: pathSummary(tree.untracked),
+  })
+  ui.requestComposerInsert(props.sessionId, prompt)
+}
+
+async function syncUpstream(kind: "push" | "pull"): Promise<void> {
+  const directory = cwd.value ?? status.value?.root
+  if (directory === undefined || connection.phase !== "connected" || syncing.value !== undefined) return
+  syncing.value = kind
+  try {
+    await sendCommandToTerminal(props.sessionId, directory, kind === "push" ? "git push" : "git pull --rebase", { panes, terminals, toast, t })
+  } finally {
+    syncing.value = undefined
   }
 }
 
@@ -461,7 +511,7 @@ function toggleDiff(staged: boolean, file: GitChangedFile): void {
   void loadDiff(key, staged, file.path)
 }
 
-const treeRows = computed(() => treeGroups.value.flatMap((group) => group.files.map((row) => ({ group, row }))))
+const treeRows = computed(() => visibleTreeGroups.value.flatMap((group) => group.files.map((row) => ({ group, row }))))
 const allTreeExpanded = computed(() => treeRows.value.length > 0 && treeRows.value.every(({ row }) => row.open))
 const DIFF_LOAD_CONCURRENCY = 4
 
@@ -577,6 +627,17 @@ function onNoteEscape(event: KeyboardEvent): void {
   drafting.value = undefined
 }
 
+function clearTreeFilter(): void {
+  treeFilter.value = ""
+}
+
+function onTreeFilterKeydown(event: KeyboardEvent): void {
+  if (event.key !== "Escape" || event.isComposing || event.keyCode === 229) return
+  event.preventDefault()
+  event.stopPropagation()
+  clearTreeFilter()
+}
+
 /** One message for the composer: each comment with where it is and the line it is on. */
 function reviewMessage(): string {
   const items = notes.value.map((note, index) => {
@@ -593,18 +654,25 @@ function putIntoComposer(): void {
   ui.clearReviewNotes(props.sessionId)
 }
 
-watch([cwd, () => connection.phase], () => {
+watch(cwd, () => {
   status.value = undefined
   pullRequest.value = undefined
   workingTree.value = undefined
   workingTreeError.value = ""
   commitMessage.value = ""
+  treeFilter.value = ""
+  drafting.value = undefined
+  draftText.value = ""
   expanded.value = {}
   diffs.value = {}
   resetHistory()
   ++diffGeneration
   void refresh()
 }, { immediate: true })
+watch(treeFilterVisible, (shown) => { if (!shown) treeFilter.value = "" })
+watch(() => connection.phase, (phase) => {
+  if (phase === "connected") void refresh()
+})
 watch(treeMode, (available) => {
   if (!available) {
     workingTree.value = undefined
@@ -718,7 +786,15 @@ async function removeWorktree(): Promise<void> {
       <dl class="git-facts">
         <div>
           <dt>{{ t("git.upstream") }}</dt>
-          <dd v-if="status.upstream"><code>{{ status.upstream }}</code><span class="git-ahead">↑{{ status.ahead }} ↓{{ status.behind }}</span></dd>
+          <dd v-if="status.upstream">
+            <code>{{ status.upstream }}</code>
+            <span class="git-ahead">
+              <button v-if="status.ahead > 0" type="button" class="git-sync-chip" :disabled="syncing !== undefined || connection.phase !== 'connected'" v-tooltip="t('git.pushTerminalHint')" :aria-label="t('git.pushTerminalHint')" @click="syncUpstream('push')">↑{{ status.ahead }}</button>
+              <span v-else class="git-ahead-zero">↑0</span>
+              <button v-if="status.behind > 0" type="button" class="git-sync-chip" :disabled="syncing !== undefined || connection.phase !== 'connected'" v-tooltip="t('git.pullTerminalHint')" :aria-label="t('git.pullTerminalHint')" @click="syncUpstream('pull')">↓{{ status.behind }}</button>
+              <span v-else class="git-ahead-zero">↓0</span>
+            </span>
+          </dd>
           <dd v-else>{{ t("git.noUpstream") }}</dd>
         </div>
         <div>
@@ -758,17 +834,30 @@ async function removeWorktree(): Promise<void> {
             @keydown="onCommitKeydown"
           />
           <div class="git-commit-actions">
-            <button type="submit" class="ui-button" data-variant="primary" data-size="sm" :disabled="busy || commitMessage.trim() === '' || workingTree.staged.length === 0">
+            <button type="submit" class="ui-button" data-variant="primary" data-size="sm" :disabled="busy || commitMessage.trim() === '' || workingTree.staged.length === 0 || connection.phase !== 'connected'">
               <GitCommit aria-hidden="true" />{{ t("git.commit") }}<template v-if="workingTree.staged.length > 0"> ({{ workingTree.staged.length }})</template>
             </button>
             <button v-if="needsStageAll" type="button" class="ui-button" data-variant="secondary" data-size="sm" :disabled="busy || commitMessage.trim() === '' || connection.phase !== 'connected'" @click="stageAllAndCommit">
               {{ t("git.stageAllAndCommit") }}
             </button>
+            <button type="button" class="ui-button git-ai-commit" data-variant="ghost" data-size="sm" :disabled="busy || connection.phase !== 'connected'" v-tooltip="t('git.aiCommit')" @click="askAiToCommit">
+              <Sparkles aria-hidden="true" />{{ t("git.aiCommit") }}
+            </button>
           </div>
         </form>
         <p v-if="workingTree.truncated" class="git-note">{{ t("git.truncated") }}</p>
         <p v-if="treeCount === 0" class="git-note">{{ t("git.clean") }}</p>
-        <section v-for="group in treeGroups" :key="group.key" class="git-group">
+        <div v-if="treeFilterVisible" class="git-tree-filter">
+          <div class="ui-field-wrap">
+            <Search :size="14" aria-hidden="true" />
+            <input v-model="treeFilter" class="ui-field git-filter-input" data-size="xs" type="search" :placeholder="t('sessionChanges.filterPlaceholder')" :aria-label="t('sessionChanges.filter')" @keydown="onTreeFilterKeydown">
+          </div>
+          <button v-if="treeFilter !== ''" type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-label="t('sidebar.clearFilter')" v-tooltip="t('sidebar.clearFilter')" @click="clearTreeFilter">
+            <X aria-hidden="true" />
+          </button>
+        </div>
+        <p v-if="treeFilterVisible && treeFilterQuery !== '' && visibleTreeGroups.length === 0" class="git-note" role="status">{{ t("sessionChanges.noMatches") }}</p>
+        <section v-for="group in visibleTreeGroups" :key="group.key" class="git-group">
           <header class="git-group-header">
             <h4>{{ group.title }}<span class="ui-badge" data-size="sm">{{ group.files.length }}</span></h4>
             <button type="button" class="ui-button" data-variant="ghost" data-size="xs" :disabled="busy || connection.phase !== 'connected'" @click="groupAction(group)">{{ group.action === "stage" ? t("git.stageAll") : t("git.unstageAll") }}</button>
@@ -974,7 +1063,12 @@ async function removeWorktree(): Promise<void> {
 .git-facts dt { color: var(--muted-foreground); }
 .git-facts dd { display: flex; min-width: 0; align-items: center; gap: var(--space-2); margin: 0; }
 .git-facts code, .git-refs { min-width: 0; overflow: hidden; font-family: var(--font-mono); font-size: var(--text-xs); text-overflow: ellipsis; white-space: nowrap; }
-.git-ahead { flex: none; color: var(--muted-foreground); font-family: var(--font-mono); font-size: var(--text-xs); }
+.git-ahead { display: inline-flex; flex: none; align-items: center; gap: 4px; color: var(--muted-foreground); font-family: var(--font-mono); font-size: var(--text-xs); font-variant-numeric: tabular-nums; }
+.git-ahead-zero { color: var(--muted-foreground); }
+.git-sync-chip { display: inline-flex; height: 20px; align-items: center; padding: 0 7px; border: 1px solid color-mix(in oklab, var(--primary) 42%, var(--border)); border-radius: var(--radius-pill); background: color-mix(in oklab, var(--primary) 10%, var(--card)); color: var(--primary-ink); font-family: var(--font-mono); font-size: var(--text-xs); font-variant-numeric: tabular-nums; cursor: pointer; transition: border-color var(--duration-hover) ease, background-color var(--duration-hover) ease; }
+.git-sync-chip:hover:not(:disabled) { border-color: var(--primary); background: color-mix(in oklab, var(--primary) 16%, var(--card)); }
+.git-sync-chip:focus-visible { outline: none; box-shadow: var(--focus-ring); }
+.git-sync-chip:disabled { opacity: .55; cursor: default; }
 .git-note { margin: 0; color: var(--muted-foreground); }
 .git-pr-title { display: flex; min-width: 0; align-items: center; gap: var(--space-1); color: var(--foreground); font-weight: var(--weight-medium); text-decoration: none; }
 .git-pr-title > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -997,6 +1091,10 @@ async function removeWorktree(): Promise<void> {
 .git-commit { display: grid; min-width: 0; gap: var(--space-2); }
 .git-commit-input { width: 100%; min-height: 56px; resize: vertical; }
 .git-commit-actions { display: flex; flex-wrap: wrap; gap: var(--space-2); }
+.git-ai-commit { margin-left: auto; }
+.git-tree-filter { display: flex; min-width: 0; align-items: center; gap: 2px; }
+.git-tree-filter .ui-field-wrap { min-width: 0; flex: 1; }
+.git-filter-input { height: var(--control-xs); font-size: var(--text-xs); }
 .git-group { display: grid; min-width: 0; gap: var(--space-1); }
 .git-group + .git-group { padding-top: var(--space-2); border-top: 1px solid var(--border); }
 .git-group-header { display: flex; min-width: 0; align-items: center; gap: var(--space-2); }

@@ -158,7 +158,8 @@ function filteredLoadedRows(changeMap: Readonly<Record<string, string>> | undefi
       const selfMatch = fuzzyMatch(path, terms)
       if (!child.matched && !selfMatch) continue
       matched = true
-      const open = filterCollapsed.value[path] !== true
+      const loaded = folders[path]?.listing !== undefined
+      const open = loaded && filterCollapsed.value[path] !== true
       rows.push(folderRow(path, entry.name, depth, open, foldersWithChanges))
       if (open) rows.push(...child.rows)
     }
@@ -370,6 +371,31 @@ async function revealActive(path: string | undefined): Promise<void> {
 }
 watch(() => [props.sessionId, props.activePath] as const, ([, path]) => { void revealActive(path) }, { immediate: true })
 
+/** Opens `folder` and the folders above it, reads what is missing, and scrolls it into view. */
+async function revealFolder(folder: string): Promise<void> {
+  const cleaned = folder.replace(/\\/g, "/").replace(/^\.\//, "").replace(/\/+$/, "")
+  if (changedOnly.value) changedOnly.value = false
+  if (filterQuery.value.trim() !== "") {
+    filterOpen.value = false
+    filterQuery.value = ""
+    filterCollapsed.value = {}
+    filterComposing.value = false
+  }
+  if (cleaned !== "") {
+    const parts = cleaned.split("/").filter(Boolean)
+    const ancestors = parts.map((_, index) => parts.slice(0, index + 1).join("/"))
+    const open = files.expanded[props.sessionId] ?? []
+    const missing = ancestors.filter((ancestor) => !open.includes(ancestor))
+    if (missing.length > 0) files.expanded = { ...files.expanded, [props.sessionId]: [...open, ...missing] }
+    for (const ancestor of ancestors) {
+      if (files.folders[props.sessionId]?.[ancestor]?.listing === undefined) await files.readFolder(props.sessionId, ancestor)
+    }
+  }
+  await nextTick()
+  const rows = list.value === undefined ? [] : [...list.value.querySelectorAll<HTMLElement>(".file-tree-row")]
+  rows.find((row) => row.dataset.treeKey === cleaned)?.scrollIntoView?.({ block: "nearest" })
+}
+
 async function refresh(): Promise<void> {
   await Promise.all([files.refreshTree(props.sessionId), loadGitChanges(props.root, true)])
 }
@@ -419,6 +445,11 @@ function activateRow(row: InteractiveRow): void {
 
 function toggleFolder(row: Extract<Row, { kind: "folder" }>): void {
   if (filterQuery.value.trim() !== "") {
+    if (files.folders[props.sessionId]?.[row.path]?.listing === undefined) {
+      void files.readFolder(props.sessionId, row.path)
+      filterCollapsed.value = { ...filterCollapsed.value, [row.path]: false }
+      return
+    }
     filterCollapsed.value = { ...filterCollapsed.value, [row.path]: filterCollapsed.value[row.path] !== true }
     return
   }
@@ -509,6 +540,8 @@ async function copyRelative(row: Row): Promise<void> {
     toast.push({ tone: "danger", title: t("chat.copyFailed") })
   }
 }
+
+defineExpose({ revealFolder })
 </script>
 
 <template>

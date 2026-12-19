@@ -2,13 +2,18 @@
 import { computed, nextTick, ref, useId, watch, type Component } from "vue"
 import { useRoute, useRouter, type RouteLocationRaw } from "vue-router"
 import { useI18n } from "vue-i18n"
-import { CalendarClock, Check, CodeXml, Columns2, CornerDownLeft, Folder, LoaderCircle, MessageSquare, MessageSquarePlus, X } from "lucide-vue-next"
+import { CalendarClock, Check, CodeXml, Columns2, CornerDownLeft, FileText, Folder, LoaderCircle, MessageSquare, MessageSquarePlus, X } from "lucide-vue-next"
 import { useSessionState, type SessionState } from "../features/sidebar/session-state"
 import { sessionName, useSessionsStore } from "../stores/sessions"
+import { useChatStore } from "../stores/chat"
 import { useConnectionStore } from "../stores/connection"
+import { useFilesStore } from "../stores/files"
 import { useGitStore } from "../stores/git"
+import { usePanesStore } from "../stores/panes"
 import { useToastStore } from "../stores/toast"
 import { useUiStore, type Pane } from "../stores/ui"
+import { sessionChanges, workspacePath } from "../features/panes/changes/session-changes"
+import { fileLink } from "../mentions"
 import { canChooseWorkspace, openSessionWindow } from "../desktop"
 import type { SessionSearchHit, SessionSummary } from "../rpc/protocol"
 import { readSessionSearch } from "../rpc/read"
@@ -48,6 +53,8 @@ type Row = {
   time?: string
   current?: boolean
   keepsDrawer?: boolean
+  fileEntry?: true
+  altRun?: () => void
 }
 
 const LIMIT = 50
@@ -58,8 +65,11 @@ const { t } = useI18n()
 const route = useRoute()
 const router = useRouter()
 const sessions = useSessionsStore()
+const chat = useChatStore()
 const connection = useConnectionStore()
+const filesStore = useFilesStore()
 const git = useGitStore()
+const panes = usePanesStore()
 const toast = useToastStore()
 const ui = useUiStore()
 const desktop = canChooseWorkspace
@@ -74,6 +84,7 @@ const field = ref<HTMLInputElement>()
 const query = ref("")
 const category = ref<Category>("all")
 const activeKey = ref<string>()
+const composing = ref(false)
 const matches = ref<SessionSearchHit[]>([])
 const jobs = ref<ScheduleJob[]>([])
 const searching = ref(false)
@@ -93,6 +104,43 @@ const words = computed(() => queryText.value.toLocaleLowerCase().split(/\s+/).fi
 const searchesMessages = computed(() => bodySearch.value && (scope.value === "all" || scope.value === "messages"))
 const searchesSchedules = computed(() => scheduleSearch.value && (scope.value === "schedules" || scope.value === "all" && queryText.value !== ""))
 const current = computed(() => typeof route.params.sessionId === "string" ? route.params.sessionId : undefined)
+type SessionFileEntry = { sessionId: string; path: string; relative: string; open: boolean; changed: boolean; active: boolean }
+const sessionFiles = computed<SessionFileEntry[]>(() => {
+  const sessionId = current.value
+  if (sessionId === undefined) return []
+  const cwd = sessions.byId.get(sessionId)?.cwd
+  const entries = new Map<string, SessionFileEntry>()
+  const add = (entry: SessionFileEntry): void => {
+    if (entry.relative === "") return
+    const existing = entries.get(entry.path)
+    if (existing === undefined) {
+      entries.set(entry.path, entry)
+      return
+    }
+    if (entry.open) existing.open = true
+    if (entry.changed) existing.changed = true
+    if (entry.active) existing.active = true
+  }
+  const active = filesStore.active[sessionId]
+  for (const file of filesStore.bySession[sessionId] ?? []) {
+    const relative = (file.view?.relativePath ?? (cwd === undefined ? file.path : workspacePath(file.path, cwd))).replace(/^\.\//, "")
+    add({ sessionId, path: file.path, relative, open: true, changed: false, active: file.path === active })
+  }
+  const view = chat.views[sessionId]
+  if (cwd !== undefined && view !== undefined) {
+    const root = cwd.replace(/\/+$/, "")
+    for (const file of sessionChanges(view.rows, cwd)) {
+      const relative = workspacePath(file.path, cwd).replace(/^\.\//, "")
+      const path = file.path.startsWith("/") ? file.path : root === "" ? relative : `${root}/${relative}`
+      add({ sessionId, path, relative, open: false, changed: true, active: false })
+    }
+  }
+  return [...entries.values()].sort((left, right) =>
+    Number(right.active) - Number(left.active)
+    || Number(right.open) - Number(left.open)
+    || Number(right.changed) - Number(left.changed)
+    || left.relative.localeCompare(right.relative))
+})
 const sessionsByRecency = computed(() => sessions.workspaces
   .flatMap((workspace) => workspace.sessions.map((session) => ({ session, workspace: workspace.name })))
   .sort((left, right) => right.session.updatedAt - left.session.updatedAt))
@@ -176,6 +224,32 @@ function sessionRow({ session, workspace }: { session: SessionSummary; workspace
   }
 }
 
+function openSessionFile(entry: SessionFileEntry): void {
+  if (entry.open) {
+    filesStore.activate(entry.sessionId, entry.path)
+    panes.show(entry.sessionId, "files")
+    return
+  }
+  void filesStore.open(entry.sessionId, entry.path, undefined, true).then((opened) => {
+    if (!opened) toast.push({ tone: "danger", title: t("terminal.fileNotInWorkspace"), description: entry.relative })
+  }, (cause: unknown) => {
+    toast.push({ tone: "danger", title: t("chat.openFailed"), description: cause instanceof Error ? cause.message : String(cause) })
+  })
+}
+
+function sessionFileRow(entry: SessionFileEntry): Row {
+  const marks = [entry.open ? t("composer.mentionOpen") : "", entry.changed ? t("composer.mentionChanged") : ""].filter(Boolean).join(" · ")
+  return {
+    key: `session-file:${entry.sessionId}:${entry.path}`,
+    icon: FileText,
+    label: entry.relative,
+    ...(marks === "" ? {} : { meta: marks }),
+    fileEntry: true,
+    run: () => openSessionFile(entry),
+    altRun: () => ui.requestComposerInsert(entry.sessionId, fileLink(`@${entry.relative}`, entry.path)),
+  }
+}
+
 const groups = computed(() => {
   const result: { id: string; label: string; rows: Row[] }[] = []
   const add = (id: string, label: string, rows: Row[]): void => {
@@ -187,6 +261,12 @@ const groups = computed(() => {
       .filter(({ session, workspace }) => matched(session.title, session.preview, workspace, session.cwd))
       .slice(0, LIMIT)
       .map((item) => sessionRow(item)))
+  }
+  if (all && route.name === "chat-session" && current.value !== undefined) {
+    const files = sessionFiles.value
+      .filter((entry) => queryText.value === "" || matched(entry.relative, entry.path))
+      .slice(0, 6)
+    add("sessionFiles", t("switcher.sessionFiles"), files.map(sessionFileRow))
   }
   if (all || scope.value === "sessions") {
     const recent = all && queryText.value === ""
@@ -262,7 +342,7 @@ const groups = computed(() => {
 })
 const rows = computed(() => groups.value.flatMap((group) => group.rows))
 const picked = computed(() => rows.value.find((row) => row.key === activeKey.value)
-  ?? (queryText.value === "" ? rows.value.find((row) => row.key !== current.value) : undefined)
+  ?? (queryText.value === "" ? rows.value.find((row) => row.key !== current.value && row.fileEntry !== true) : undefined)
   ?? rows.value[0])
 const rowId = (row: Row) => `${id}-${encodeURIComponent(row.key)}`
 watch(query, () => { activeKey.value = undefined })
@@ -321,6 +401,7 @@ watch(() => ui.switcherOpen, async (open) => {
     query.value = ""
     category.value = "all"
     activeKey.value = undefined
+    composing.value = false
     element.showModal()
     field.value?.focus()
   } else if (!open && element.open) element.close()
@@ -363,6 +444,13 @@ function go(row: Row): void {
   else if (row.to !== undefined) void router.push(row.to)
 }
 
+function goAlt(row: Row): void {
+  if (row.altRun === undefined) return
+  dialog.value?.close()
+  if (!row.keepsDrawer) ui.drawerOpen = false
+  row.altRun()
+}
+
 function canSplitRow(row: Row | undefined): boolean {
   return row?.sessionId !== undefined && ui.splitAvailable && route.name === "chat-session" && row.sessionId !== current.value
 }
@@ -388,10 +476,17 @@ function openWindow(row: Row): void {
 }
 
 function onKeydown(event: KeyboardEvent): void {
-  if (event.isComposing || event.keyCode === 229 || event.ctrlKey || event.metaKey) return
+  if (event.isComposing || event.keyCode === 229) {
+    if (event.key === "Escape") event.stopPropagation()
+    return
+  }
+  if (event.ctrlKey || event.metaKey) return
   const target = picked.value
   if (event.key === "Enter" && event.altKey && !event.shiftKey) {
-    if (canSplitRow(target)) {
+    if (target?.altRun !== undefined) {
+      event.preventDefault()
+      goAlt(target)
+    } else if (canSplitRow(target)) {
       event.preventDefault()
       openSplit(target!)
     }
@@ -429,10 +524,14 @@ function onClick(event: MouseEvent): void {
   const box = element.getBoundingClientRect()
   if (event.clientX < box.left || event.clientX > box.right || event.clientY < box.top || event.clientY > box.bottom) element.close()
 }
+
+function onCancel(event: Event): void {
+  if (composing.value) event.preventDefault()
+}
 </script>
 
 <template>
-  <dialog ref="dialog" class="ui-dialog palette session-switcher" :aria-label="t('switcher.title')" @close="ui.switcherOpen = false" @click="onClick">
+  <dialog ref="dialog" class="ui-dialog palette session-switcher" :aria-label="t('switcher.title')" @cancel="onCancel" @close="ui.switcherOpen = false" @click="onClick">
     <header class="switcher-header">
       <div class="switcher-field">
         <input
@@ -449,6 +548,8 @@ function onClick(event: MouseEvent): void {
           :placeholder="t('switcher.placeholder')"
           :aria-label="t('switcher.title')"
           @keydown="onKeydown"
+          @compositionstart="composing = true"
+          @compositionend="composing = false"
         >
         <button type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :aria-label="t('common.close')" @click="dialog?.close()"><X aria-hidden="true" /></button>
       </div>
@@ -527,7 +628,8 @@ function onClick(event: MouseEvent): void {
       <span>{{ t("switcher.switchCategory") }} <kbd class="ui-kbd">Tab</kbd><kbd class="ui-kbd">{{ shiftKey }}Tab</kbd><template v-if="query === ''"><kbd class="ui-kbd">←</kbd><kbd class="ui-kbd">→</kbd></template></span>
       <span v-if="query === ''">{{ t("switcher.actionsOnly") }} <kbd class="ui-kbd">&gt;</kbd></span>
       <span>{{ t("switcher.move") }} <kbd class="ui-kbd">↑</kbd><kbd class="ui-kbd">↓</kbd></span>
-      <span>{{ t(picked?.run !== undefined ? "switcher.run" : "switcher.open") }} <kbd class="ui-kbd">↵</kbd></span>
+      <span>{{ t(picked?.run !== undefined && picked.fileEntry !== true ? "switcher.run" : "switcher.open") }} <kbd class="ui-kbd">↵</kbd></span>
+      <span v-if="picked?.altRun !== undefined">{{ t("switcher.reference") }} <kbd class="ui-kbd">{{ mac ? "⌥" : "Alt" }}</kbd><kbd class="ui-kbd">↵</kbd></span>
       <span v-if="canSplitRow(picked)">{{ t("switcher.split") }} <kbd class="ui-kbd">{{ mac ? "⌥" : "Alt" }}</kbd><kbd class="ui-kbd">↵</kbd></span>
       <span v-if="desktop && picked?.sessionId !== undefined">{{ t("switcher.window") }} <kbd class="ui-kbd">{{ mac ? "⇧" : "Shift" }}</kbd><kbd class="ui-kbd">↵</kbd></span>
     </footer>

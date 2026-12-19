@@ -1,7 +1,7 @@
 <script setup lang="ts">
-import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, provide, ref, shallowRef, watch } from "vue"
+import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, provide, ref, shallowRef, useId, watch } from "vue"
 import { useI18n } from "vue-i18n"
-import { AtSign, CaseSensitive, Check, ChevronDown, ChevronUp, Code, Copy, ExternalLink, Eye, FolderOpen, MessageSquarePlus, Pencil, RefreshCw, Regex, Search, WrapText, X } from "lucide-vue-next"
+import { AtSign, CaseSensitive, Check, ChevronDown, ChevronUp, Code, Copy, ExternalLink, Eye, FolderOpen, ListTree, MessageSquarePlus, Pencil, RefreshCw, Regex, Search, WrapText, X } from "lucide-vue-next"
 import { codeToTokens } from "../../../vendor/shiki-web"
 import { copyText } from "../../../clipboard"
 import ConfirmDialog from "../../../components/ConfirmDialog.vue"
@@ -16,6 +16,7 @@ import ImageContextMenu from "../../../components/ImageContextMenu.vue"
 import { LINK_CONTEXT } from "../../../components/link-context"
 import { fileLink } from "../../../mentions"
 import FileEditor from "./FileEditor.vue"
+import { extractSymbols, type FileSymbol } from "./file-symbols"
 import { fileLanguage } from "./file-language"
 import { selectionQuote, selectionRef } from "./selection-quote"
 
@@ -25,6 +26,7 @@ import { selectionQuote, selectionRef } from "./selection-quote"
  * saved; selected lines can be added to the Session's message.
  */
 const props = defineProps<{ sessionId: string; file: OpenFile }>()
+const emit = defineEmits<{ revealFolder: [folder: string] }>()
 const { t } = useI18n()
 const files = useFilesStore()
 const panes = usePanesStore()
@@ -38,6 +40,15 @@ const confirm = ref<InstanceType<typeof ConfirmDialog>>()
 const view = computed(() => props.file.view)
 const text = computed(() => view.value?.kind === "text" ? view.value.text : undefined)
 const label = computed(() => view.value?.relativePath ?? props.file.path)
+const breadcrumbs = computed(() => {
+  const shown = label.value.replace(/\\/g, "/")
+  const parts = shown.split("/").filter(Boolean)
+  let path = shown.startsWith("/") ? "/" : ""
+  return parts.map((name, index) => {
+    path = path === "" ? name : path.endsWith("/") ? `${path}${name}` : `${path}/${name}`
+    return { name, path, dir: index < parts.length - 1 }
+  })
+})
 /** The file's own name, which a saved copy of its picture takes. */
 const fileName = computed(() => props.file.path.split("/").at(-1) ?? "image")
 const imageMenu = ref<InstanceType<typeof ImageContextMenu>>()
@@ -57,6 +68,30 @@ const highlighted = shallowRef<string[]>()
 const HIGHLIGHT_MAX_CHARS = 256 * 1024
 let job = 0
 let scrolled: number | undefined
+const crumbNav = ref<HTMLElement>()
+const crumbTrack = ref<HTMLElement>()
+const crumbTruncated = ref(false)
+let crumbObserver: ResizeObserver | undefined
+
+function updateCrumbFit(): void {
+  const nav = crumbNav.value
+  const track = crumbTrack.value
+  if (nav === undefined || track === undefined) return
+  crumbTruncated.value = track.getBoundingClientRect().width > nav.clientWidth + 1
+}
+
+function observeBreadcrumb(): void {
+  updateCrumbFit()
+  if (typeof ResizeObserver !== "function" || crumbNav.value === undefined) return
+  crumbObserver?.disconnect()
+  crumbObserver = new ResizeObserver(updateCrumbFit)
+  crumbObserver.observe(crumbNav.value)
+}
+
+watch(label, async () => {
+  await nextTick()
+  updateCrumbFit()
+})
 
 provide(LINK_CONTEXT, computed(() => ({ sessionId: props.sessionId, base: props.file.path.slice(0, props.file.path.lastIndexOf("/")) || "/", filePane: true, fromFile: true })))
 
@@ -69,6 +104,89 @@ const lines = computed(() => {
 })
 
 const findOpen = ref(false)
+const outlineOpen = ref(false)
+const outlineQuery = ref("")
+const outlineIndex = ref(0)
+const outlineInput = ref<HTMLInputElement>()
+const outlineList = ref<HTMLElement>()
+const outlineRoot = ref<HTMLElement>()
+const outlineTrigger = ref<HTMLButtonElement>()
+const outlineId = useId()
+const symbols = computed(() => text.value === undefined ? [] : extractSymbols(text.value, props.file.path))
+const outlineAvailable = computed(() => symbols.value.length >= 2 && !editing.value)
+const filteredSymbols = computed(() => {
+  const query = outlineQuery.value.trim().toLowerCase()
+  if (query === "") return symbols.value
+  return symbols.value.filter((symbol) => symbol.name.toLowerCase().includes(query) || symbol.kind.toLowerCase().includes(query))
+})
+watch(outlineQuery, () => { outlineIndex.value = 0 })
+watch(filteredSymbols, (list) => { if (outlineIndex.value >= list.length) outlineIndex.value = Math.max(0, list.length - 1) })
+watch(editing, (now) => { if (now) closeOutline() })
+
+function closeOutline(): void {
+  outlineOpen.value = false
+  outlineQuery.value = ""
+}
+
+async function toggleOutline(): Promise<void> {
+  if (outlineOpen.value) {
+    closeOutline()
+    return
+  }
+  if (!outlineAvailable.value) return
+  outlineOpen.value = true
+  outlineQuery.value = ""
+  outlineIndex.value = 0
+  await nextTick()
+  outlineInput.value?.focus()
+}
+
+function jumpToSymbol(symbol: FileSymbol): void {
+  closeOutline()
+  if (mode.value !== "source") mode.value = "source"
+  void nextTick(() => {
+    const container = code.value
+    if (container === undefined) return
+    for (const row of container.querySelectorAll(".is-outline-target")) row.classList.remove("is-outline-target")
+    const row = container.children[symbol.line - 1]
+    if (!(row instanceof HTMLElement)) return
+    row.classList.add("is-outline-target")
+    if (scroller.value !== undefined) scroller.value.scrollTop = Math.max(0, row.offsetTop - (scroller.value.clientHeight - row.offsetHeight) / 2)
+  })
+}
+
+function onOutlineKeydown(event: KeyboardEvent): void {
+  if (event.isComposing || event.keyCode === 229) return
+  const list = filteredSymbols.value
+  if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+    if (list.length === 0) return
+    event.preventDefault()
+    outlineIndex.value = (outlineIndex.value + (event.key === "ArrowDown" ? 1 : -1) + list.length) % list.length
+    const index = outlineIndex.value
+    void nextTick(() => outlineList.value?.querySelector<HTMLElement>(`[data-outline-index="${index}"]`)?.scrollIntoView?.({ block: "nearest" }))
+    return
+  }
+  if (event.key === "Enter") {
+    const symbol = list[outlineIndex.value]
+    if (symbol === undefined) return
+    event.preventDefault()
+    jumpToSymbol(symbol)
+    return
+  }
+  if (event.key === "Escape") {
+    event.preventDefault()
+    event.stopPropagation()
+    closeOutline()
+    outlineTrigger.value?.focus()
+  }
+}
+
+function onOutlineOutside(event: PointerEvent): void {
+  if (!outlineOpen.value) return
+  const target = event.target
+  if (target instanceof Node && outlineRoot.value?.contains(target)) return
+  closeOutline()
+}
 const findQuery = ref("")
 const findMatchCase = ref(false)
 const findRegex = ref(false)
@@ -210,6 +328,30 @@ async function copyPath(event?: MouseEvent): Promise<void> {
   } catch {
     toast.push({ tone: "danger", title: t("chat.copyFailed") })
   }
+}
+
+async function onCrumbClick(event: MouseEvent, folder: string): Promise<void> {
+  if (event.altKey) {
+    event.preventDefault()
+    await copyCrumb(folder)
+    return
+  }
+  emit("revealFolder", folder)
+}
+
+async function copyCrumb(path: string): Promise<void> {
+  try {
+    await copyText(path)
+    toast.push({ tone: "success", title: t("chat.pathCopied"), description: path })
+  } catch {
+    toast.push({ tone: "danger", title: t("chat.copyFailed") })
+  }
+}
+
+function onCrumbFileClick(event: MouseEvent, path: string): void {
+  if (!event.altKey) return
+  event.preventDefault()
+  void copyCrumb(path)
 }
 
 function mentionFile(): void {
@@ -535,6 +677,7 @@ function attachListeners(): void {
   listening = true
   document.addEventListener("selectionchange", onSelectionChange)
   document.addEventListener("pointerdown", onDocumentPointerDown, true)
+  document.addEventListener("pointerdown", onOutlineOutside, true)
   window.addEventListener?.("resize", updateSelectionViewport)
   window.addEventListener?.("keydown", onWindowKey)
   if (typeof ResizeObserver === "function" && scroller.value !== undefined) {
@@ -548,15 +691,32 @@ function detachListeners(): void {
   listening = false
   document.removeEventListener("selectionchange", onSelectionChange)
   document.removeEventListener("pointerdown", onDocumentPointerDown, true)
+  document.removeEventListener("pointerdown", onOutlineOutside, true)
   window.removeEventListener?.("resize", updateSelectionViewport)
   window.removeEventListener?.("keydown", onWindowKey)
   viewportObserver?.disconnect()
   viewportObserver = undefined
 }
-onMounted(attachListeners)
-onActivated(attachListeners)
-onDeactivated(detachListeners)
-onBeforeUnmount(detachListeners)
+onMounted(() => {
+  attachListeners()
+  observeBreadcrumb()
+  void nextTick(updateCrumbFit)
+})
+onActivated(() => {
+  attachListeners()
+  observeBreadcrumb()
+  void nextTick(updateCrumbFit)
+})
+onDeactivated(() => {
+  detachListeners()
+  crumbObserver?.disconnect()
+  crumbObserver = undefined
+})
+onBeforeUnmount(() => {
+  detachListeners()
+  crumbObserver?.disconnect()
+  crumbObserver = undefined
+})
 defineExpose({ openFind })
 </script>
 
@@ -565,8 +725,50 @@ defineExpose({ openFind })
     <ConfirmDialog ref="confirm" />
     <ImageContextMenu ref="imageMenu" />
     <div class="file-toolbar">
-      <span class="file-path" :title="file.path"><span>{{ label }}</span></span>
+      <nav ref="crumbNav" class="file-breadcrumb" :data-truncated="crumbTruncated ? '' : undefined" :aria-label="t('files.pathBreadcrumb')">
+        <span v-if="crumbTruncated" class="file-crumb-more" aria-hidden="true">…</span>
+        <div ref="crumbTrack" class="file-crumb-track">
+          <template v-for="(crumb, index) in breadcrumbs" :key="crumb.path">
+            <span v-if="index > 0" class="file-crumb-sep" aria-hidden="true">›</span>
+            <button v-if="crumb.dir" type="button" class="file-crumb-dir" :title="t('files.revealFolder', { path: crumb.path })" @click="onCrumbClick($event, crumb.path)">{{ crumb.name }}</button>
+            <span v-else class="file-crumb-file" :title="file.path" @click="onCrumbFileClick($event, crumb.path)">{{ crumb.name }}</span>
+          </template>
+        </div>
+      </nav>
       <div class="panel-tab-actions">
+        <div v-if="outlineAvailable" ref="outlineRoot" class="file-outline">
+          <button ref="outlineTrigger" type="button" class="ui-button file-outline-trigger" data-variant="ghost" data-size="xs" :aria-expanded="outlineOpen" aria-haspopup="listbox" v-tooltip="t('files.outline')" @click="toggleOutline">
+            <ListTree aria-hidden="true" /><span>{{ t("files.outline") }}</span>
+          </button>
+          <div v-if="outlineOpen" class="ui-popover file-outline-menu">
+            <label class="ui-menu-search">
+              <Search aria-hidden="true" />
+              <input ref="outlineInput" v-model="outlineQuery" type="text" role="combobox" spellcheck="false" autocapitalize="off" :placeholder="t('files.outlineFilter')" :aria-label="t('files.outlineFilter')" aria-expanded="true" :aria-controls="`${outlineId}-list`" :aria-activedescendant="filteredSymbols.length > 0 ? `${outlineId}-${outlineIndex}` : undefined" @keydown="onOutlineKeydown">
+            </label>
+            <div :id="`${outlineId}-list`" ref="outlineList" class="file-outline-list" role="listbox" :aria-label="t('files.outline')">
+              <p v-if="filteredSymbols.length === 0" class="file-outline-empty" role="status">{{ t("files.outlineEmpty") }}</p>
+              <button
+                v-for="(symbol, index) in filteredSymbols"
+                :id="`${outlineId}-${index}`"
+                :key="`${symbol.line}:${symbol.name}:${index}`"
+                type="button"
+                role="option"
+                class="ui-menu-item file-outline-item"
+                :aria-selected="index === outlineIndex"
+                :data-highlighted="index === outlineIndex ? '' : undefined"
+                :data-outline-index="index"
+                :style="{ '--outline-depth': symbol.depth }"
+                @mousedown.prevent
+                @mouseenter="outlineIndex = index"
+                @click="jumpToSymbol(symbol)"
+              >
+                <span class="file-outline-kind">{{ symbol.kind }}</span>
+                <span class="file-outline-name">{{ symbol.name }}</span>
+                <span class="file-outline-line">{{ symbol.line }}</span>
+              </button>
+            </div>
+          </div>
+        </div>
         <template v-if="editing">
           <button v-if="text !== undefined" type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :aria-label="t('files.wrap')" :aria-pressed="files.wrap" v-tooltip="t('files.wrap')" @click="files.wrap = !files.wrap">
             <WrapText aria-hidden="true" />
@@ -671,8 +873,25 @@ defineExpose({ openFind })
 <style scoped>
 .file-viewer { display: flex; min-width: 0; min-height: 0; flex-direction: column; }
 .file-toolbar { display: flex; min-width: 0; height: 36px; flex: none; align-items: center; gap: var(--space-2); padding: 0 var(--space-2) 0 var(--space-3); border-bottom: 1px solid var(--border); }
-.file-path { min-width: 0; flex: 1; overflow: hidden; color: var(--muted-foreground); font-size: var(--text-xs); text-align: left; text-overflow: ellipsis; white-space: nowrap; direction: rtl; }
-.file-path > span { direction: ltr; unicode-bidi: isolate; }
+.file-breadcrumb { position: relative; display: flex; min-width: 0; flex: 1 1 auto; align-items: center; justify-content: flex-start; overflow: hidden; color: var(--muted-foreground); font-size: var(--text-xs); }
+.file-breadcrumb[data-truncated] { justify-content: flex-end; padding-left: 16px; }
+.file-crumb-track { display: flex; flex: none; align-items: center; gap: 2px; }
+.file-crumb-more { position: absolute; top: 0; bottom: 0; left: 0; z-index: 1; display: inline-flex; align-items: center; padding: 0 4px; background: var(--background); color: var(--muted-foreground); }
+.file-crumb-sep { flex: none; color: var(--muted-foreground); opacity: .65; }
+.file-crumb-dir, .file-crumb-file { display: inline-flex; height: var(--control-xs); align-items: center; padding: 0 4px; border: 0; border-radius: var(--control-xs-radius); background: transparent; color: var(--muted-foreground); font: inherit; white-space: nowrap; }
+.file-crumb-dir { cursor: pointer; }
+.file-crumb-dir:hover { background: var(--hover); color: var(--foreground); }
+.file-crumb-dir:focus-visible { outline: none; box-shadow: var(--focus-ring); }
+.file-outline { position: relative; display: flex; align-items: center; }
+.file-outline-trigger { gap: var(--space-1); padding-inline: var(--space-2); }
+.file-outline-trigger > svg { width: 13px; height: 13px; }
+.file-outline-menu { position: absolute; top: calc(100% + var(--space-1)); right: 0; z-index: var(--z-popover); display: flex; width: 260px; max-width: min(260px, calc(100vw - 32px)); flex-direction: column; padding: var(--space-1); }
+.file-outline-list { display: flex; max-height: 260px; flex-direction: column; gap: 2px; overflow-y: auto; }
+.file-outline-item { gap: var(--space-2); padding-left: calc(var(--space-2) + var(--outline-depth, 0) * 12px); font-size: var(--text-sm); }
+.file-outline-kind { flex: none; min-width: 4.6em; color: var(--muted-foreground); font-family: var(--font-mono); font-size: var(--text-2xs); text-transform: uppercase; }
+.file-outline-name { min-width: 0; flex: 1; overflow: hidden; font-family: var(--font-mono); text-overflow: ellipsis; white-space: nowrap; }
+.file-outline-line { flex: none; color: var(--muted-foreground); font-family: var(--font-mono); font-size: var(--text-2xs); font-variant-numeric: tabular-nums; }
+.file-outline-empty { margin: 0; padding: var(--space-2) var(--space-3); color: var(--muted-foreground); font-size: var(--text-xs); }
 .file-banner { flex: none; margin: var(--space-2) var(--space-3) 0; }
 .file-conflict { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-2); }
 .file-conflict-actions { display: inline-flex; gap: var(--space-2); }
@@ -695,9 +914,11 @@ defineExpose({ openFind })
 .file-body :deep(.file-line.is-find-match) { --line-bg: color-mix(in oklab, var(--highlight) 30%, var(--background)); }
 .file-body :deep(.file-line.is-find-current) { --line-bg: color-mix(in oklab, var(--warning) 13%, var(--background)); box-shadow: inset 2px 0 0 var(--warning); }
 .file-body :deep(.file-line.is-find-current)::before { box-shadow: inset 2px 0 0 var(--warning); }
+.file-body :deep(.file-line.is-outline-target) { --line-bg: color-mix(in oklab, var(--primary) 14%, var(--background)); box-shadow: inset 2px 0 0 var(--primary); }
 :global(.dark .file-body .file-line.is-find-match) { --line-bg: color-mix(in oklab, var(--highlight) 85%, var(--background)); }
 :global(.dark .file-body .file-line.is-find-current) { --line-bg: color-mix(in oklab, var(--warning) 20%, var(--background)); box-shadow: inset 2px 0 0 var(--warning); }
 :global(.dark .file-body .file-line.is-find-current::before) { box-shadow: inset 2px 0 0 var(--warning); }
+:global(.dark .file-body .file-line.is-outline-target) { --line-bg: color-mix(in oklab, var(--primary) 24%, var(--background)); }
 .file-image.is-svg {
   --checker-a: color-mix(in oklab, var(--foreground) 4%, var(--background));
   --checker-b: color-mix(in oklab, var(--foreground) 10%, var(--background));

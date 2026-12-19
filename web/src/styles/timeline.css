@@ -169,7 +169,10 @@
 .timeline-work-row { --work-row: var(--control-sm); min-width: 0; color: var(--muted-foreground); }
 /* Work rows: sm 28 rows pulled 8px left so a step's 14px icon sits on the text edge;
    hover and the expanded row take the --hover fill. */
-.timeline-work-group-toggle, .timeline-work-item-toggle { display: flex; width: calc(100% + var(--space-2)); min-width: 0; height: var(--control-sm); align-items: center; justify-content: flex-start; gap: var(--space-2); margin-left: calc(-1 * var(--space-2)); padding: 0 var(--space-2); border: 0; border-radius: var(--control-sm-radius); background: transparent; color: var(--muted-foreground); font-size: var(--text-md); font-weight: var(--weight-regular); text-align: left; cursor: pointer; transition: background-color var(--duration-hover) ease, color var(--duration-hover) ease; }
+.timeline-work-group-toggle, .timeline-work-item-toggle { display: flex; min-width: 0; height: var(--control-sm); align-items: center; justify-content: flex-start; gap: var(--space-2); padding: 0 var(--space-2); border: 0; border-radius: var(--control-sm-radius); background: transparent; color: var(--muted-foreground); font-size: var(--text-md); font-weight: var(--weight-regular); text-align: left; cursor: pointer; transition: background-color var(--duration-hover) ease, color var(--duration-hover) ease; }
+.timeline-work-item-toggle { width: calc(100% + var(--space-2)); margin-left: calc(-1 * var(--space-2)); }
+.timeline-work-group-head { width: calc(100% + var(--space-2)); margin-left: calc(-1 * var(--space-2)); border-radius: var(--control-sm-radius); }
+.timeline-work-group-head > .timeline-work-group-toggle { width: auto; margin-left: 0; }
 .timeline-work-group-toggle:is(:hover, [aria-expanded="true"]), .timeline-work-item-toggle:is(:hover, [aria-expanded="true"]):not(.is-static) { color: var(--foreground); }
 .timeline-work-group-toggle:hover, .timeline-work-item-toggle:is(:hover, [aria-expanded="true"]):not(.is-static) { background: var(--hover); }
 .timeline-work-group-toggle:focus-visible, .timeline-work-item-toggle:focus-visible { outline: none; box-shadow: inset 0 0 0 2px var(--ring); }

@@ -209,6 +209,7 @@ async function onAdderToggle(): Promise<void> {
 
 /** Escape closes the open folder menu; with it closed, the dialog. */
 function dismissAdder(event: KeyboardEvent): void {
+  if (event.isComposing || event.keyCode === 229) return
   if (adder.value?.open !== true) return
   event.preventDefault()
   event.stopPropagation()

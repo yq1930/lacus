@@ -63,6 +63,14 @@ const currentTurn = computed(() => {
   }
   return turn
 })
+const turnProgress = computed(() => {
+  const total = turns.value.length
+  if (total < 2) return undefined
+  const key = currentTurn.value
+  if (key === undefined) return undefined
+  const index = turns.value.findIndex((entry) => entry.key === key)
+  return index === -1 ? undefined : { current: index + 1, total }
+})
 const currentChapter = computed(() => {
   if (props.current === undefined) return undefined
   let chapter: string | undefined
@@ -168,6 +176,7 @@ onBeforeUnmount(close)
 </script>
 
 <template>
+  <span v-if="turnProgress" class="timeline-turn-progress" :title="t('timeline.turnProgress', { current: turnProgress.current, total: turnProgress.total })">{{ turnProgress.current }} / {{ turnProgress.total }}</span>
   <button
     ref="button"
     type="button"
@@ -238,6 +247,7 @@ onBeforeUnmount(close)
 
 <style scoped>
 .timeline-contents-trigger { position: absolute; right: -2px; bottom: calc(100% + var(--space-3)); left: auto; }
+.timeline-turn-progress { position: absolute; right: 28px; bottom: calc(100% + var(--space-3)); display: inline-flex; height: 20px; align-items: center; padding: 0 6px; border: 1px solid var(--border); border-radius: var(--radius-pill); background: var(--card); color: var(--muted-foreground); font-family: var(--font-mono); font-size: var(--text-2xs); font-variant-numeric: tabular-nums; white-space: nowrap; pointer-events: none; }
 .timeline-contents-trigger[aria-expanded="true"] { background: var(--hover); color: var(--foreground); }
 .timeline-contents { position: fixed; max-width: calc(100vw - 16px); max-height: min(60vh, 480px); margin: 0; padding: var(--space-1); overflow-y: auto; }
 .timeline-contents::backdrop { background: transparent; }

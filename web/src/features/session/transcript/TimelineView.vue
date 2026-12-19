@@ -2,7 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, provide, ref, watch, type ComponentPublicInstance } from "vue"
 import { useI18n } from "vue-i18n"
 import { useVirtualizer } from "@tanstack/vue-virtual"
-import { ArrowDown, Ban, Check, ChevronDown, ChevronRight, CircleCheck, CircleX, Copy, FileDiff, GitBranch, GitFork, LoaderCircle, Pin, Play, RotateCcw, Square, Volume2 } from "lucide-vue-next"
+import { ArrowDown, Ban, Check, ChevronDown, ChevronRight, CircleCheck, CircleX, Copy, FileDiff, GitBranch, GitFork, LoaderCircle, Pin, Play, RotateCcw, Square, TextQuote, Volume2 } from "lucide-vue-next"
 import type { TimelineRow, TranscriptRows } from "../../../projection"
 import { MAIN_BRANCH, type ModelRetry, type RetryCause, type SessionChapter, type SessionPrompt } from "../../../rpc/protocol"
 import { copyText } from "../../../clipboard"
@@ -102,6 +102,130 @@ const findBar = ref<InstanceType<typeof TimelineFindBar>>()
 const messageMenu = ref<InstanceType<typeof MessageContextMenu>>()
 /** One viewer for the whole timeline: a row unmounts as the view follows new output, which would take an open dialog with it. */
 const imagePreview = ref<InstanceType<typeof ImagePreviewDialog>>()
+const quoteBar = ref<HTMLElement>()
+type QuotePill = { text: string; left: number; top: number; below: boolean }
+const quotePill = ref<QuotePill>()
+let quoteCheckTimer: ReturnType<typeof setTimeout> | undefined
+const quotePillStyle = computed(() => quotePill.value === undefined ? undefined : { left: `${quotePill.value.left}px`, top: `${quotePill.value.top}px` })
+
+function assistantOf(node: Node | null): Element | undefined {
+  const element = node instanceof Element ? node : node?.parentElement
+  const assistant = element?.closest<HTMLElement>('[data-role="assistant"]')
+  return assistant !== null && assistant !== undefined && shell.value?.contains(assistant) === true ? assistant : undefined
+}
+
+function hideQuotePill(): void {
+  quotePill.value = undefined
+}
+
+function updateQuotePill(): void {
+  const selection = typeof window === "undefined" ? null : window.getSelection()
+  if (selection === null || selection.isCollapsed || selection.rangeCount === 0) {
+    hideQuotePill()
+    return
+  }
+  const anchor = assistantOf(selection.anchorNode)
+  const focus = assistantOf(selection.focusNode)
+  if (anchor === undefined || focus === undefined || anchor !== focus) {
+    hideQuotePill()
+    return
+  }
+  const text = selection.toString().trim()
+  if (text.length < 2) {
+    hideQuotePill()
+    return
+  }
+  const element = shell.value
+  if (element === undefined) {
+    hideQuotePill()
+    return
+  }
+  const range = selection.getRangeAt(0)
+  const rects = [...range.getClientRects()].filter((rect) => rect.width > 0 && rect.height > 0)
+  const rect = rects.at(-1) ?? range.getBoundingClientRect()
+  const shellRect = element.getBoundingClientRect()
+  if ((rect.width === 0 && rect.height === 0) || rect.bottom < shellRect.top || rect.top > shellRect.bottom) {
+    hideQuotePill()
+    return
+  }
+  const center = Math.min(Math.max(rect.left + rect.width / 2 - shellRect.left, 72), Math.max(72, shellRect.width - 72))
+  const below = rect.top - shellRect.top < 56
+  quotePill.value = {
+    text,
+    left: center,
+    top: below ? rect.bottom - shellRect.top + 8 : rect.top - shellRect.top - 8,
+    below,
+  }
+}
+
+function scheduleQuoteCheck(): void {
+  if (quoteCheckTimer !== undefined) return
+  quoteCheckTimer = setTimeout(() => {
+    quoteCheckTimer = undefined
+    updateQuotePill()
+  }, 70)
+}
+
+function clearQuoteCheck(): void {
+  clearTimeout(quoteCheckTimer)
+  quoteCheckTimer = undefined
+}
+
+function onDocumentMouseUp(event: MouseEvent): void {
+  if (event.button !== 0) return
+  scheduleQuoteCheck()
+}
+
+function onQuoteSelectionChange(): void {
+  if (quotePill.value !== undefined) {
+    const selection = typeof window === "undefined" ? null : window.getSelection()
+    if (selection === null || selection.isCollapsed || selection.rangeCount === 0) {
+      clearQuoteCheck()
+      hideQuotePill()
+      return
+    }
+  }
+  scheduleQuoteCheck()
+}
+
+function onQuotePointerDown(event: PointerEvent): void {
+  if (quotePill.value === undefined) return
+  const target = event.target
+  if (target instanceof Node && quoteBar.value?.contains(target) === true) return
+  hideQuotePill()
+}
+
+function onQuoteKeydown(event: KeyboardEvent): void {
+  if (quotePill.value === undefined || event.key !== "Escape" || event.isComposing || event.keyCode === 229) return
+  event.preventDefault()
+  event.stopPropagation()
+  hideQuotePill()
+}
+
+function onQuoteContextMenu(): void {
+  clearQuoteCheck()
+  hideQuotePill()
+}
+
+function quoteSelectedText(): void {
+  const pill = quotePill.value
+  if (pill === undefined) return
+  emit("quote", pill.text)
+  if (typeof document !== "undefined") document.getSelection()?.removeAllRanges()
+  hideQuotePill()
+}
+
+async function copySelectedText(): Promise<void> {
+  const pill = quotePill.value
+  if (pill === undefined) return
+  try {
+    await copyText(pill.text)
+    toast.push({ tone: "success", title: t("timeline.copied") })
+    hideQuotePill()
+  } catch {
+    toast.push({ tone: "danger", title: t("chat.copyFailed") })
+  }
+}
 /** The user messages on the list now, by row key, so the message menu's Edit opens the editor in that row. */
 const userRows = new Map<string, InstanceType<typeof TimelineUserMessage>>()
 function trackUserRow(key: string, row: Element | ComponentPublicInstance | null): void {
@@ -249,6 +373,8 @@ watch(() => [props.sessionId, props.branchId] as const, () => {
   seenRowKeys.clear()
   unseenCount.value = 0
   lastAdjacentJump = undefined
+  clearQuoteCheck()
+  hideQuotePill()
   noteSettledArrivals()
   noteActiveArrivals()
 })
@@ -822,6 +948,8 @@ function measure(element: Element | ComponentPublicInstance | null): void {
 function onScroll(): void {
   const element = viewport.value
   if (element === undefined) return
+  clearQuoteCheck()
+  hideQuotePill()
   const top = element.scrollTop
   const distance = element.scrollHeight - top - element.clientHeight
   const up = pressing ? top < lastTop : handMove !== undefined && performance.now() - handMove.at < 500 ? handMove.up : undefined
@@ -946,6 +1074,11 @@ onBeforeUnmount(() => {
 
 onMounted(() => {
   if (viewport.value !== undefined) resized.observe(viewport.value)
+  document.addEventListener("mouseup", onDocumentMouseUp)
+  document.addEventListener("selectionchange", onQuoteSelectionChange)
+  document.addEventListener("pointerdown", onQuotePointerDown, true)
+  document.addEventListener("keydown", onQuoteKeydown, true)
+  document.addEventListener("contextmenu", onQuoteContextMenu, true)
   if (place !== undefined && !place.following && place.row !== undefined) {
     returning = { row: place.row, offset: place.offset }
     following.value = false
@@ -956,6 +1089,12 @@ onMounted(() => {
 })
 onBeforeUnmount(() => {
   clearTimeout(jumpTimer)
+  clearQuoteCheck()
+  document.removeEventListener("mouseup", onDocumentMouseUp)
+  document.removeEventListener("selectionchange", onQuoteSelectionChange)
+  document.removeEventListener("pointerdown", onQuotePointerDown, true)
+  document.removeEventListener("keydown", onQuoteKeydown, true)
+  document.removeEventListener("contextmenu", onQuoteContextMenu, true)
   if (jumpFrame !== undefined && typeof cancelAnimationFrame === "function") cancelAnimationFrame(jumpFrame)
   cancelEndFrame()
   const element = viewport.value
@@ -1166,6 +1305,16 @@ onBeforeUnmount(() => {
     </nav>
     <MessageContextMenu ref="messageMenu" :quotable="quotable" :branchable="branchable === true" :rewindable="rewindable === true" :editable="edit !== undefined && editBlocked === undefined" @quote="emit('quote', $event)" @branch="(text, cut) => emit('branch', text, cut)" @rewind="emit('rewind', $event)" @edit="userRows.get($event.key)?.startEdit()" />
     <ImagePreviewDialog ref="imagePreview" :label="t('message.viewImage')" :alt="t('message.image')" />
+    <Transition name="quote-pill">
+      <div v-if="quotePill" ref="quoteBar" class="quote-pill" :data-placement="quotePill.below ? 'below' : 'above'" :style="quotePillStyle" role="toolbar" :aria-label="t('timeline.selectionActions')">
+        <button v-if="quotable" type="button" class="ui-button quote-pill-action" data-variant="primary" data-size="xs" @mousedown.prevent @click="quoteSelectedText">
+          <TextQuote aria-hidden="true" />{{ t("timeline.quoteSelection") }}
+        </button>
+        <button type="button" class="ui-button quote-pill-action" data-variant="secondary" data-size="xs" @mousedown.prevent @click="copySelectedText">
+          <Copy aria-hidden="true" />{{ t("timeline.copy") }}
+        </button>
+      </div>
+    </Transition>
     <Transition name="jump-latest" mode="out-in">
       <button v-if="!following && (running || unseenCount > 0)" class="ui-button jump-latest jump-latest-pill" :class="{ 'is-unread': unseenCount > 0 }" data-variant="secondary" data-size="sm" type="button" :aria-label="unseenCount > 0 ? t('timeline.newArrivals', { count: unseenCount }, unseenCount) : t('timeline.scrollToBottom')" v-tooltip="t('timeline.scrollToBottom')" @click="jumpToLatest">
         <span v-if="running" class="status-dot" data-state="running" aria-hidden="true" />
@@ -1229,10 +1378,17 @@ onBeforeUnmount(() => {
 .jump-latest-enter-active, .jump-latest-leave-active { transition: opacity var(--duration-hover) var(--ease-out), transform var(--duration-hover) var(--ease-out); }
 .jump-latest-enter-from, .jump-latest-leave-to { opacity: 0; transform: translateY(4px); }
 .jump-latest-count { font-variant-numeric: tabular-nums; }
-.jump-latest-pill.is-unread[data-variant] { border-color: color-mix(in oklab, var(--primary) 45%, var(--border)); background: var(--primary-soft); color: var(--primary-ink); }
+.quote-pill { position: absolute; z-index: var(--z-popover); display: flex; align-items: center; gap: 3px; padding: 3px; border: 1px solid color-mix(in oklab, var(--primary) 35%, var(--border)); border-radius: var(--radius-pill); background: var(--card); box-shadow: var(--shadow-pop); transform: translate(-50%, -100%); }
+.quote-pill[data-placement="below"] { transform: translate(-50%, 0); }
+.quote-pill-action { border-radius: var(--radius-pill); white-space: nowrap; }
+.quote-pill-action > svg { width: 12px; height: 12px; }
+.quote-pill-enter-active, .quote-pill-leave-active { transition: opacity var(--duration-hover) var(--ease-out); }
+.quote-pill-enter-from, .quote-pill-leave-to { opacity: 0; }
+.jump-latest-pill.is-unread[data-variant] { border-color: color-mix(in oklab, var(--primary) 45%, var(--border)); background: color-mix(in oklab, var(--primary) 12%, var(--card)); color: var(--primary-ink); }
 .jump-latest-pill.is-unread[data-variant]:hover:not(:disabled) { border-color: var(--primary); background: color-mix(in oklab, var(--primary) 16%, var(--card)); }
 @media (prefers-reduced-motion: reduce) {
   .jump-latest-enter-active, .jump-latest-leave-active { transition: none; }
+  .quote-pill-enter-active, .quote-pill-leave-active { transition: none; }
 }
 .error-heading { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
 .error-heading > :is(span, strong) { flex: 1 1 16rem; min-width: 0; }

@@ -178,6 +178,7 @@ async function onToggle(): Promise<void> {
 
 /** Escape closes the open menu; with it closed, the key goes on. */
 function dismiss(event: KeyboardEvent): void {
+  if (event.isComposing || event.keyCode === 229) return
   if (details.value?.open !== true) return
   event.preventDefault()
   event.stopPropagation()

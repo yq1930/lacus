@@ -177,7 +177,7 @@ function toggleLive(item: WorkItem): void {
 
 <style scoped>
 .timeline-work-group-head { display: flex; min-width: 0; align-items: center; gap: var(--space-1); }
-.timeline-work-group-head > .timeline-work-group-toggle { flex: 1 1 auto; min-width: 0; width: auto; }
+.timeline-work-group-head > .timeline-work-group-toggle { flex: 1 1 auto; min-width: 0; width: auto; margin-left: 0; }
 .timeline-work-failed-btn { flex: none; padding: 0 6px; border: 0; border-radius: var(--radius-pill); background: transparent; font: inherit; cursor: pointer; }
 .timeline-work-failed-btn:hover { background: color-mix(in oklab, var(--danger) 12%, transparent); }
 .timeline-work-failed-btn[aria-pressed="true"] { background: color-mix(in oklab, var(--danger) 18%, transparent); font-weight: var(--weight-medium); }

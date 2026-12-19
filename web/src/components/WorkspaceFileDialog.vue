@@ -134,7 +134,10 @@ function scrollActive(): void {
   })
 }
 function onKeydown(event: KeyboardEvent): void {
-  if (event.isComposing || event.keyCode === 229) return
+  if (event.isComposing || event.keyCode === 229) {
+    if (event.key === "Escape") event.stopPropagation()
+    return
+  }
   const count = activeCount.value
   if (event.key === "Tab" && !event.shiftKey && !event.altKey && !event.ctrlKey && !event.metaKey) {
     if (props.grep === undefined) return
@@ -203,7 +206,8 @@ async function open(): Promise<void> {
   query.value = ""
   lastSearchKey = effectiveSearchKey.value
   resetResults()
-  dialog.value?.showModal()
+  if (dialog.value?.isConnected !== true) await nextTick()
+  if (dialog.value?.isConnected === true && !dialog.value.open) dialog.value.showModal()
   await nextTick()
   resetting = false
   clearTimeout(timer)

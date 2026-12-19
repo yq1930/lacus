@@ -8,6 +8,42 @@ const SEARCH_DELAY_MS = 80
 
 export type MentionBadge = "open" | "changed"
 export type MentionCandidate = FileCandidate & { badge?: MentionBadge }
+export type MentionLineRange = { start: number; end: number }
+export type ParsedMentionQuery = { path: string; range?: MentionLineRange }
+
+/** Splits a trailing `:start` or `:start-end` line range off an `@` query, leaving other colons in the path. */
+export function parseMentionQuery(query: string): ParsedMentionQuery {
+  const match = /^(.*):L?(\d+)(?:-L?(\d+))?$/.exec(query)
+  if (match === null) return { path: query }
+  const path = match[1] ?? ""
+  if (path === "" || path.endsWith("/")) return { path: query }
+  const first = Number(match[2])
+  const second = match[3] === undefined ? first : Number(match[3])
+  if (!Number.isSafeInteger(first) || first < 1 || !Number.isSafeInteger(second) || second < 1) return { path: query }
+  return { path, range: { start: Math.min(first, second), end: Math.max(first, second) } }
+}
+
+function rangeLabel(range: MentionLineRange | undefined): string {
+  if (range === undefined) return ""
+  return range.end > range.start ? `:${range.start}-${range.end}` : `:${range.start}`
+}
+
+function rangePath(path: string, range: MentionLineRange | undefined): string {
+  if (range === undefined) return path
+  return range.end > range.start ? `${path}#L${range.start}-L${range.end}` : `${path}#L${range.start}`
+}
+
+function mergeCandidates(primary: readonly FileCandidate[], secondary: readonly FileCandidate[]): FileCandidate[] {
+  const seen = new Set<string>()
+  const merged: FileCandidate[] = []
+  for (const candidate of [...primary, ...secondary]) {
+    const key = candidate.absolutePath || candidate.relativePath
+    if (seen.has(key)) continue
+    seen.add(key)
+    merged.push(candidate)
+  }
+  return merged
+}
 
 /**
  * The `@` file picker: the mention the caret is in (read from the field, the
@@ -23,9 +59,11 @@ export function useMentionPicker(options: {
   focused: Ref<boolean>
   search: () => ((query: string) => Promise<FileCandidate[]>) | undefined
   resize: () => void
+  /** Files already in memory, offered at once while the workspace search is still on its way. */
+  local?: (query: string) => FileCandidate[]
   mark?: (candidate: FileCandidate) => { rank: number; badge?: MentionBadge } | undefined
 }) {
-  const { field, draft, focused, search, resize, mark } = options
+  const { field, draft, focused, search, resize, local, mark } = options
   const mention = ref<MentionTrigger>()
   const dismissedKey = ref<string>()
   const candidates = ref<MentionCandidate[]>([])
@@ -60,17 +98,20 @@ export function useMentionPicker(options: {
       candidates.value = []
       return
     }
+    const parsed = parseMentionQuery(query)
+    const preview = local === undefined ? [] : local(parsed.path)
+    if (local !== undefined) candidates.value = decorate(preview)
     searching.value = true
     const target = draft.value
     searchTimer = setTimeout(() => {
-      find(query).then((found) => {
+      find(parsed.path).then((found) => {
         if (seq !== searchSeq) return
         searching.value = false
-        candidates.value = decorate(found)
+        candidates.value = decorate(local === undefined ? found : mergeCandidates(preview, found))
       }, (cause: unknown) => {
         if (seq !== searchSeq) return
         searching.value = false
-        candidates.value = []
+        if (local === undefined) candidates.value = []
         target.error = cause instanceof Error ? cause.message : String(cause)
       })
     }, SEARCH_DELAY_MS)
@@ -83,10 +124,11 @@ export function useMentionPicker(options: {
     if (element === undefined || trigger === undefined) return
     const target = draft.value
     const cursor = element.selectionStart
-    const label = `@${candidate.relativePath}${candidate.dir ? "/" : ""}`
+    const range = candidate.dir ? undefined : parseMentionQuery(trigger.query).range
+    const label = `@${candidate.relativePath}${candidate.dir ? "/" : rangeLabel(range)}`
     const separator = candidate.dir ? "" : " "
     target.text = `${target.text.slice(0, trigger.start)}${label}${separator}${target.text.slice(cursor)}`
-    if (!candidate.dir) target.mentions = [...target.mentions, { label: `@${candidate.relativePath}`, path: candidate.absolutePath }]
+    if (!candidate.dir) target.mentions = [...target.mentions, { label, path: rangePath(candidate.absolutePath, range) }]
     const caret = trigger.start + label.length + separator.length
     void nextTick(() => {
       element.setSelectionRange(caret, caret)
