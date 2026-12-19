@@ -247,7 +247,7 @@ onBeforeUnmount(close)
 
 <style scoped>
 .timeline-contents-trigger { position: absolute; right: -2px; bottom: calc(100% + var(--space-3)); left: auto; }
-.timeline-turn-progress { position: absolute; right: 28px; bottom: calc(100% + var(--space-3)); display: inline-flex; height: 20px; align-items: center; padding: 0 6px; border: 1px solid var(--border); border-radius: var(--radius-pill); background: var(--card); color: var(--muted-foreground); font-family: var(--font-mono); font-size: var(--text-2xs); font-variant-numeric: tabular-nums; white-space: nowrap; pointer-events: none; }
+.timeline-turn-progress { position: absolute; right: -2px; bottom: calc(100% + var(--space-3) + 28px); display: inline-flex; height: 20px; align-items: center; padding: 0 6px; border: 1px solid var(--border); border-radius: var(--radius-pill); background: var(--card); color: var(--muted-foreground); font-family: var(--font-mono); font-size: var(--text-2xs); font-variant-numeric: tabular-nums; white-space: nowrap; pointer-events: none; }
 .timeline-contents-trigger[aria-expanded="true"] { background: var(--hover); color: var(--foreground); }
 .timeline-contents { position: fixed; max-width: calc(100vw - 16px); max-height: min(60vh, 480px); margin: 0; padding: var(--space-1); overflow-y: auto; }
 .timeline-contents::backdrop { background: transparent; }

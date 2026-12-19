@@ -30,6 +30,7 @@ const catalog = ref<SkillsView>()
 const cwd = ref("")
 const loadedCwd = ref("")
 const search = ref("")
+const stateFilter = ref<"all" | "enabled" | "issues">("all")
 const busy = ref(false)
 const error = ref("")
 const packages = ref<PluginEntry[]>([])
@@ -46,9 +47,20 @@ const dialogError = ref("")
 const dirty = computed(() => sourceEdited(source) || sourceEdited(packageSource) || selection.value.length > 0)
 bindSettingsDirty(dirty)
 
+const stateFilters = computed(() => {
+  const entries = catalog.value?.entries ?? []
+  return [
+    { value: "all" as const, label: s("All", "全部"), count: entries.length },
+    { value: "enabled" as const, label: s("Enabled", "已启用"), count: entries.filter((skill) => skill.enabled).length },
+    { value: "issues" as const, label: s("Issues / shadowed", "异常或被覆盖"), count: entries.filter((skill) => skill.shadowedBy !== undefined).length },
+  ]
+})
 const groups = computed(() => {
   const query = search.value.trim().toLocaleLowerCase()
-  const shown = catalog.value?.entries.filter((skill) => `${skill.name}\n${skill.description}\n${skill.filePath}`.toLocaleLowerCase().includes(query)) ?? []
+  const shown = catalog.value?.entries.filter((skill) => {
+    if ((stateFilter.value === "enabled" && !skill.enabled) || (stateFilter.value === "issues" && skill.shadowedBy === undefined)) return false
+    return `${skill.name}\n${skill.description}\n${skill.filePath}`.toLocaleLowerCase().includes(query)
+  }) ?? []
   return [
     { key: "user", label: s('Personal', '个人'), skills: shown.filter((skill) => skill.source === "user") },
     { key: "project", label: s('Project', '项目'), skills: shown.filter((skill) => skill.source === "project") },
@@ -221,6 +233,11 @@ onMounted(() => load())
         <Search aria-hidden="true" />
         <input v-model="search" class="ui-field" type="search" data-size="md" :placeholder="s('Search skills', '搜索技能')" :aria-label="s('Search skills', '搜索技能')">
       </label>
+      <div class="ui-segmented settings-state-filter" role="group" :aria-label="s('Filter by state', '按状态筛选')">
+        <button v-for="filter in stateFilters" :key="filter.value" type="button" :aria-pressed="stateFilter === filter.value" @click="stateFilter = filter.value">
+          {{ filter.label }}<span class="ui-badge" data-size="sm">{{ filter.count }}</span>
+        </button>
+      </div>
       <div class="settings-actions">
         <button class="ui-button" type="button" data-size="md" data-variant="secondary" :disabled="busy || !connection.supports('skills.refresh')" @click="load(true)"><RefreshCw aria-hidden="true" />{{ s('Rescan', '重新扫描') }}</button>
         <button class="ui-button" type="button" data-size="md" data-variant="primary" :disabled="busy || (!connection.supports('skills.preview') && !connection.supports('plugin.install'))" @click="openInstall"><Plus aria-hidden="true" />{{ s('Add skills', '添加技能') }}</button>
@@ -244,7 +261,7 @@ onMounted(() => load())
       </div>
     </template>
     <p v-if="catalog && !groups.length" class="settings-panel settings-empty" role="status">
-      {{ search.trim() ? s('No matching skills.', '没有匹配的技能。') : s('No skills yet. Add some, or put skills in a skill folder and rescan.', '还没有技能。可以添加技能，或把技能放进技能目录后重新扫描。') }}
+      {{ search.trim() || stateFilter !== 'all' ? s('No matching skills.', '没有匹配的技能。') : s('No skills yet. Add some, or put skills in a skill folder and rescan.', '还没有技能。可以添加技能，或把技能放进技能目录后重新扫描。') }}
     </p>
 
     <template v-if="installations.length || installationsError">
@@ -329,6 +346,9 @@ onMounted(() => load())
 
 <style scoped>
 .skill-dialog-mode { margin-block: var(--space-4); }
+.settings-state-filter { height: var(--control-sm); padding: 2px; }
+.settings-state-filter > button { height: 22px; padding: 0 var(--space-2); font-size: var(--text-xs); gap: 5px; }
+.settings-state-filter .ui-badge { min-width: 16px; height: 16px; padding: 0 4px; font-size: var(--text-2xs); }
 .skill-picks { max-height: min(40dvh, 360px); margin: 0; overflow-y: auto; }
 .skill-picks > label.skill-pick.settings-item { align-items: flex-start; gap: var(--space-3); cursor: pointer; }
 .skill-pick .ui-check { margin-top: 2px; }

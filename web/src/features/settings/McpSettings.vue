@@ -31,12 +31,25 @@ const detail = ref<{ server: McpEntry; inspection: McpInspection }>()
 const testResult = ref<{ id: string; probe: McpProbe }>()
 const editorForm = ref<HTMLFormElement>()
 const search = ref("")
+const stateFilter = ref<"all" | "enabled" | "issues">("all")
 let mounted = true
 const dirty = computed(() => draft.value !== undefined && JSON.stringify(draft.value) !== baseline.value)
 const oauthEnabled = computed(() => draft.value !== undefined && (editing.value ? draft.value.oauthAction === "set" || (draft.value.oauthAction === "keep" && draft.value.oauth) : draft.value.oauth))
 const staticCredentialWithheld = computed(() => draft.value !== undefined && draft.value.secretsInUserScope && draft.value.authConfigured)
-const entries = computed(() => catalog.value?.servers.filter((server) => server.id.toLocaleLowerCase().includes(search.value.toLocaleLowerCase())) ?? [])
-const invalidEntries = computed(() => catalog.value?.invalid.filter((entry) => entry.id.toLocaleLowerCase().includes(search.value.toLocaleLowerCase())) ?? [])
+const stateFilters = computed(() => {
+  const servers = catalog.value?.servers ?? []
+  const invalid = catalog.value?.invalid ?? []
+  return [
+    { value: "all" as const, label: s("All", "全部"), count: servers.length + invalid.length },
+    { value: "enabled" as const, label: s("Enabled", "已启用"), count: servers.filter((server) => server.enabled).length },
+    { value: "issues" as const, label: s("Issues / shadowed", "异常或被覆盖"), count: invalid.length + servers.filter((server) => server.unsetVariables.length > 0).length },
+  ]
+})
+const entries = computed(() => catalog.value?.servers.filter((server) =>
+  server.id.toLocaleLowerCase().includes(search.value.toLocaleLowerCase())
+  && (stateFilter.value === "all" || (stateFilter.value === "enabled" ? server.enabled : server.unsetVariables.length > 0))) ?? [])
+const invalidEntries = computed(() => (stateFilter.value === "enabled" ? [] : catalog.value?.invalid ?? [])
+  .filter((entry) => entry.id.toLocaleLowerCase().includes(search.value.toLocaleLowerCase())))
 const sourceOptions = computed<UiSelectOption[]>(() => [
   { value: "user", label: s("User", "用户") },
   ...(loadedCwd.value ? [{ value: "project", label: s("Project", "项目") }] : []),
@@ -357,6 +370,11 @@ onBeforeUnmount(() => {
         <Search aria-hidden="true" />
         <input v-model="search" class="ui-field" type="search" data-size="md" :placeholder="s('Search servers', '搜索服务器')" :aria-label="s('Search servers', '搜索服务器')">
       </label>
+      <div class="ui-segmented settings-state-filter" role="group" :aria-label="s('Filter by state', '按状态筛选')">
+        <button v-for="filter in stateFilters" :key="filter.value" type="button" :aria-pressed="stateFilter === filter.value" @click="stateFilter = filter.value">
+          {{ filter.label }}<span class="ui-badge" data-size="sm">{{ filter.count }}</span>
+        </button>
+      </div>
       <button class="ui-button" data-size="md" data-variant="primary" type="button" :disabled="busy || !catalog || !connection.supports('mcp.save')" @click="create">{{ s('Add server', '添加服务器') }}</button>
     </div>
     <p v-for="issue in catalog?.errors" :key="issue" class="ui-banner settings-banner" data-tone="warning">{{ issue }}</p>
@@ -450,7 +468,7 @@ onBeforeUnmount(() => {
       </section>
     </div>
     <p v-else-if="catalog && !invalidEntries.length && !draft" class="settings-panel settings-empty" role="status">
-      {{ search.trim() ? s('No matching MCP servers.', '没有匹配的 MCP 服务器。') : s('Add an MCP server to get started.', '添加 MCP 服务器后即可开始使用。') }}
+      {{ search.trim() || stateFilter !== 'all' ? s('No matching MCP servers.', '没有匹配的 MCP 服务器。') : s('Add an MCP server to get started.', '添加 MCP 服务器后即可开始使用。') }}
     </p>
   </article>
 </template>
@@ -469,5 +487,8 @@ label { display: grid; gap: var(--space-2); }
 .mcp-server-row > p { margin: 0; }
 .runtime-detail { border-top: 1px solid var(--border); padding-top: var(--space-3); }
 code, li p { overflow-wrap: anywhere; }
+.settings-state-filter { height: var(--control-sm); padding: 2px; }
+.settings-state-filter > button { height: 22px; padding: 0 var(--space-2); font-size: var(--text-xs); gap: 5px; }
+.settings-state-filter .ui-badge { min-width: 16px; height: 16px; padding: 0 4px; font-size: var(--text-2xs); }
 @media (max-width: 700px) { .secret-row { grid-template-columns: 1fr 1fr; } }
 </style>

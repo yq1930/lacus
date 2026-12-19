@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, shallowRef, watch } from "vue"
+import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from "vue"
+import { useI18n } from "vue-i18n"
 import { codeToTokens } from "../../../vendor/shiki-web"
 
 /**
@@ -8,8 +9,11 @@ import { codeToTokens } from "../../../vendor/shiki-web"
  * underneath show it; they follow each keystroke as plain text and are
  * highlighted again once typing pauses.
  */
-const props = defineProps<{ text: string; lang?: string; wrap: boolean }>()
-const emit = defineEmits<{ "update:text": [text: string]; save: []; select: []; cancel: [] }>()
+type CaretInfo = { line: number; column: number; selectedChars: number; selectedLines: number; indent: string }
+const props = defineProps<{ text: string; lang?: string; wrap: boolean; label?: string }>()
+const emit = defineEmits<{ "update:text": [text: string]; save: []; select: []; cancel: []; caret: [caret: CaretInfo] }>()
+const { t } = useI18n()
+const layer = ref<HTMLElement>()
 const field = ref<HTMLTextAreaElement>()
 /** Each line's highlighted HTML from the last highlighting, by the line's text. */
 const highlighted = shallowRef(new Map<string, string>())
@@ -36,6 +40,31 @@ const indent = computed(() => {
 
 function escapeHtml(value: string): string {
   return value.replace(/[&<>"]/g, (ch) => ch === "&" ? "&amp;" : ch === "<" ? "&lt;" : ch === ">" ? "&gt;" : "&quot;")
+}
+
+/** Emits the caret's line, column, selection and the file's indentation for the editor status bar. */
+function reportCaret(): void {
+  const element = field.value
+  if (element === undefined) return
+  const value = element.value
+  const start = element.selectionStart
+  const end = element.selectionEnd
+  const before = value.slice(0, start)
+  const line = before.split("\n").length
+  const column = start - (before.lastIndexOf("\n") + 1) + 1
+  const selectedChars = Math.max(0, end - start)
+  const selectedLines = selectedChars === 0 ? 0 : value.slice(start, end).split("\n").length
+  emit("caret", { line, column, selectedChars, selectedLines, indent: indent.value === "\t" ? "Tabs" : `Spaces: ${indent.value.length}` })
+}
+
+function onInput(event: Event): void {
+  emit("update:text", (event.target as HTMLTextAreaElement).value)
+  reportCaret()
+}
+
+function onSelectionEvent(): void {
+  emit("select")
+  reportCaret()
 }
 
 async function highlight(): Promise<void> {
@@ -69,11 +98,15 @@ onBeforeUnmount(() => clearTimeout(timer))
 
 /** Types `text` at the caret as the browser would, so undo still works. */
 function insert(text: string): void {
-  if (typeof document !== "undefined" && typeof document.execCommand === "function" && document.execCommand("insertText", false, text)) return
+  if (typeof document !== "undefined" && typeof document.execCommand === "function" && document.execCommand("insertText", false, text)) {
+    reportCaret()
+    return
+  }
   const element = field.value
   if (element === undefined) return
   element.setRangeText(text, element.selectionStart, element.selectionEnd, "end")
   emit("update:text", element.value)
+  reportCaret()
 }
 
 function onKey(event: KeyboardEvent): void {
@@ -160,6 +193,7 @@ function outdent(): void {
   insert(replaced)
   element.setSelectionRange(mapPosition(start), mapPosition(end))
   emit("select")
+  reportCaret()
 }
 
 /** The lines the selection covers and its text; none for an empty selection. */
@@ -173,13 +207,16 @@ function selection(): { line: number; endLine: number; text: string } | undefine
   return { line, endLine, text }
 }
 
-/** Puts the caret at the start of `line` without scrolling, for the view the edit replaces. */
+/** Puts the caret at the start of `line` and scrolls it into view. */
 function focusLine(line: number): void {
   const element = field.value
-  if (element === undefined) return
-  const offset = lines.value.slice(0, Math.max(0, line - 1)).reduce((total, text) => total + text.length + 1, 0)
+  if (element === undefined || !Number.isFinite(line)) return
+  const target = Math.min(Math.max(1, Math.round(line)), Math.max(1, lines.value.length))
+  const offset = lines.value.slice(0, target - 1).reduce((total, text) => total + text.length + 1, 0)
   element.focus({ preventScroll: true })
   element.setSelectionRange(offset, offset)
+  layer.value?.querySelector<HTMLElement>(`.file-line[data-n="${target}"]`)?.scrollIntoView?.({ block: "nearest", inline: "nearest" })
+  reportCaret()
 }
 
 /** Collapses the selection to its end, as after copying it elsewhere. */
@@ -189,11 +226,13 @@ function collapse(): void {
 }
 
 defineExpose({ selection, focusLine, collapse })
+
+onMounted(() => { reportCaret() })
 </script>
 
 <template>
   <div class="file-code file-editor" :data-wrap="wrap" :style="{ '--gutter': `${String(lines.length).length}ch` }">
-    <div class="file-editor-layer" aria-hidden="true" v-html="html" />
+    <div ref="layer" class="file-editor-layer" aria-hidden="true" v-html="html" />
     <textarea
       ref="field"
       class="file-editor-input"
@@ -202,11 +241,12 @@ defineExpose({ selection, focusLine, collapse })
       spellcheck="false"
       autocapitalize="off"
       autocomplete="off"
-      @input="emit('update:text', ($event.target as HTMLTextAreaElement).value)"
+      :aria-label="label || t('files.edit')"
+      @input="onInput"
       @keydown="onKey"
-      @select="emit('select')"
-      @keyup="emit('select')"
-      @mouseup="emit('select')"
+      @select="onSelectionEvent"
+      @keyup="onSelectionEvent"
+      @mouseup="onSelectionEvent"
     />
   </div>
 </template>

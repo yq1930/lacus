@@ -9,15 +9,17 @@ const CONTINUOUS_KEY_GRACE_MS = 80
 <script setup lang="ts">
 import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref, useId, watch } from "vue"
 import { useI18n } from "vue-i18n"
-import { Users } from "lucide-vue-next"
+import { Copy, Users } from "lucide-vue-next"
 import type { ApprovalDecision, ApprovalRequest, MemberApprovalDescriptor } from "../../../rpc/protocol"
 import { RpcError } from "../../../rpc/client"
 import { getActivePinia } from "pinia"
+import { copyText } from "../../../clipboard"
 import { useChatStore } from "../../../stores/chat"
 import { usePanesStore } from "../../../stores/panes"
+import { useToastStore } from "../../../stores/toast"
 import { fileLanguage } from "../../panes/files/file-language"
 import type { TerminalSummary } from "../../../rpc/terminal"
-import { alwaysRules, dirGrant, dirGrantLabel, fileGrant, namesRules } from "../../../approvals"
+import { alwaysRules, approvalRisk, dirGrant, dirGrantLabel, fileGrant, namesRules } from "../../../approvals"
 import { approvalKeyDecision } from "../../panes/lines/line-state"
 import { memberTask } from "../../panes/members/member-state"
 import { diffLines, resolveToolDisplay } from "../transcript/tool-display"
@@ -53,6 +55,7 @@ const titleId = useId()
 const chat = useChatStore()
 const pinia = getActivePinia()
 const panes = pinia ? usePanesStore(pinia) : undefined
+const toast = pinia ? useToastStore(pinia) : undefined
 const drafts = useComposerDrafts()
 const pending = ref(false)
 const error = ref("")
@@ -100,6 +103,7 @@ const action = computed(() => member.value?.call ?? props.request.call)
 const input = computed(() => action.value.input)
 const display = computed(() => resolveToolDisplay(action.value.name, input.value))
 const actionLabel = computed(() => display.value.labelKey === "prompt.useTool" ? action.value.name : t(display.value.labelKey))
+const risk = computed(() => approvalRisk(action.value))
 /** Who asks: the member's task by its first line, as the members panel names it. */
 const memberName = computed(() => {
   const descriptor = member.value
@@ -135,6 +139,8 @@ const terminalTarget = computed(() => {
 })
 const edit = computed(() => name.value === "edit" ? diffLines(input.value, undefined) : [])
 const content = computed(() => name.value === "write" ? text("content") : undefined)
+/** The code or path the file panel's copy button puts on the clipboard. */
+const fileCopy = computed(() => content.value ?? text("newText") ?? text("patch") ?? text("path"))
 /** Input fields other than the ones a panel already shows; a `terminal_run` call's action is its title's, and its wait no one decides on. */
 const extra = computed(() => Object.entries(input.value)
   .filter(([key]) => !["command", "cwd", "path", "pattern", "oldText", "newText", "content", "query", "url"].includes(key))
@@ -195,6 +201,16 @@ function onFeedbackKeydown(event: KeyboardEvent): void {
   closeFeedback()
 }
 
+async function copyAction(value: string | undefined): Promise<void> {
+  if (value === undefined || value === "") return
+  try {
+    await copyText(value)
+    toast?.push({ tone: "success", title: t("prompt.copied") })
+  } catch {
+    toast?.push({ tone: "danger", title: t("chat.copyFailed") })
+  }
+}
+
 /** A prompt that comes up while the operator types takes no keys for this long. */
 const KEY_GRACE_MS = 600
 /** A key this soon after the one before belongs to a run of typing, not to a decision. */
@@ -206,13 +222,18 @@ let lastKeyAt = Number.NEGATIVE_INFINITY
 function outsideCard(target: EventTarget | null): boolean {
   if (typeof Element === "undefined" || !(target instanceof Element)) return false
   if (card.value?.contains(target) === true) return false
-  if (target.closest(".detail-panel, .app-sidebar, .composer-panel") !== null) return true
+  const boundary = inDetailPanel() ? ".main-region, .split-region, .app-sidebar, .composer-panel" : ".detail-panel, .app-sidebar, .composer-panel"
+  if (target.closest(boundary) !== null) return true
   return target.closest("input, textarea, [contenteditable]") !== null
+}
+
+function inDetailPanel(): boolean {
+  return card.value?.closest(".detail-panel") != null
 }
 
 function onKeydown(event: KeyboardEvent): void {
   if (event.defaultPrevented) return
-  if (panes?.focused) return
+  if (!inDetailPanel() && panes?.focused) return
   if (outsideCard(event.target)) return
   const target = event.target as { tagName?: unknown; isContentEditable?: unknown } | null | undefined
   if (target !== null && typeof target === "object") {
@@ -279,7 +300,10 @@ watch(() => props.keyboard, () => props.keyboard === false ? detach() : attach()
 <template>
   <article ref="card" class="prompt-card" tabindex="-1" :aria-labelledby="titleId" data-inline-interaction-prompt>
     <header class="prompt-header">
-      <h2 :id="titleId" class="prompt-title"><Users v-if="isMember" class="prompt-member-icon" aria-hidden="true" /><span v-else class="wordmark prompt-brand" role="img" aria-label="Lacus"></span>{{ title }}</h2>
+      <div class="approval-title">
+        <h2 :id="titleId" class="prompt-title"><Users v-if="isMember" class="prompt-member-icon" aria-hidden="true" /><span v-else class="wordmark prompt-brand" role="img" aria-label="Lacus"></span>{{ title }}</h2>
+        <span v-if="risk" class="ui-badge" data-size="sm" :data-tone="risk.level" v-tooltip="t(risk.reason)">{{ t(risk.level === "danger" ? "prompt.risk.danger" : "prompt.risk.warning") }}</span>
+      </div>
       <span class="ui-badge" data-tone="warning">{{ t("prompt.awaitingApproval") }}<template v-if="(waiting ?? 1) > 1"> 1/{{ waiting }}</template></span>
     </header>
     <p v-if="isMember && !member" class="prompt-subtitle">{{ loading ? t("prompt.memberLoading") : t("prompt.memberUnavailable") }}</p>
@@ -288,12 +312,22 @@ watch(() => props.keyboard, () => props.keyboard === false ? detach() : attach()
 
     <!-- A member's action shows as the member's own call would: its command, diff or input. -->
     <template v-if="!isMember || member">
-    <div v-if="display.renderer === 'command'" class="approval-command">
-      <div><span class="approval-muted">$</span> {{ text("command") }}</div>
-      <div v-if="text('cwd')" class="approval-muted">  cwd: {{ text("cwd") }}</div>
+    <div v-if="display.renderer === 'command'" class="approval-command-shell">
+      <div class="approval-command">
+        <div><span class="approval-muted">$</span> {{ text("command") }}</div>
+        <div v-if="text('cwd')" class="approval-muted">  cwd: {{ text("cwd") }}</div>
+      </div>
+      <button v-if="text('command')" type="button" class="ui-icon-button approval-copy" data-variant="ghost" data-size="xs" :aria-label="t('prompt.copyCommand')" v-tooltip="t('prompt.copyCommand')" @click="copyAction(text('command'))">
+        <Copy aria-hidden="true" />
+      </button>
     </div>
     <div v-else-if="display.renderer === 'file'" class="approval-panel">
-      <div class="approval-panel-header">{{ text("path") ?? action.name }}</div>
+      <div class="approval-panel-header approval-file-header">
+        <span class="approval-file-title">{{ text("path") ?? action.name }}</span>
+        <button v-if="fileCopy" type="button" class="ui-icon-button approval-copy" data-variant="ghost" data-size="xs" :aria-label="t('prompt.copyCode')" v-tooltip="t('prompt.copyCode')" @click="copyAction(fileCopy)">
+          <Copy aria-hidden="true" />
+        </button>
+      </div>
       <DiffLines v-if="edit.length" :lines="edit" :lang="text('path') ? fileLanguage(text('path')!) : undefined" numbered />
       <div v-else-if="content !== undefined" class="approval-panel-body">
         <div v-for="(line, index) in content.split('\n')" :key="index" class="approval-code-line"><span class="approval-line-number">{{ index + 1 }}</span>{{ line }}</div>
@@ -341,6 +375,8 @@ watch(() => props.keyboard, () => props.keyboard === false ? detach() : attach()
 </template>
 
 <style scoped>
+.approval-title { display: flex; min-width: 0; flex: 1; align-items: center; gap: var(--space-2); }
+.approval-title > .prompt-title { flex: 0 1 auto; }
 .approval-options { display: grid; gap: var(--space-1); margin-top: var(--space-4); }
 .approval-option { min-width: 0; justify-content: space-between; text-align: left; overflow-wrap: anywhere; }
 .approval-option[data-key]::before { order: 1; content: attr(data-key); font: var(--text-xs) var(--font-mono); opacity: .82; }
@@ -348,4 +384,10 @@ watch(() => props.keyboard, () => props.keyboard === false ? detach() : attach()
 .prompt-feedback > .ui-field { min-width: 0; flex: 1; }
 /* Where the Lacus wordmark opens the title, a member card opens with the members icon, on the same baseline. */
 .prompt-member-icon { width: 1em; height: 1em; margin-right: .3em; color: var(--muted-foreground); vertical-align: -.125em; }
+.approval-command-shell { position: relative; margin-top: var(--space-3); }
+.approval-command-shell > .approval-command { margin-top: 0; padding-right: 36px; }
+.approval-copy { position: absolute; top: var(--space-1); right: var(--space-1); color: var(--muted-foreground); }
+.approval-file-header { display: flex; align-items: center; gap: var(--space-1); }
+.approval-file-title { min-width: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.approval-file-header > .approval-copy { position: static; flex: none; }
 </style>

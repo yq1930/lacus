@@ -84,13 +84,18 @@ function textFocus(): boolean {
 function outsideCard(target: EventTarget | null): boolean {
   if (typeof Element === "undefined" || !(target instanceof Element)) return false
   if (card.value?.contains(target) === true) return false
-  if (target.closest(".detail-panel, .app-sidebar, .composer-panel") !== null) return true
+  const boundary = inDetailPanel() ? ".main-region, .split-region, .app-sidebar, .composer-panel" : ".detail-panel, .app-sidebar, .composer-panel"
+  if (target.closest(boundary) !== null) return true
   return target.closest("input, textarea, [contenteditable]") !== null
+}
+
+function inDetailPanel(): boolean {
+  return card.value?.closest(".detail-panel") != null
 }
 
 function onKeydown(event: KeyboardEvent): void {
   if (event.defaultPrevented) return
-  if (panes?.focused) return
+  if (!inDetailPanel() && panes?.focused) return
   if (event.isComposing || event.keyCode === 229) return
   if (typeof document !== "undefined" && document.querySelector("dialog[open]") !== null) return
   if (outsideCard(event.target)) return

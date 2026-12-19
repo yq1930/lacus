@@ -950,13 +950,15 @@ async function removeWorktree(): Promise<void> {
         <p v-else-if="commits !== undefined && commits.length === 0" class="git-note">{{ t("git.noCommits") }}</p>
         <ul v-else-if="commits !== undefined" :id="historyListId" class="git-history-list">
           <li v-for="entry in commits" :key="entry.hash" class="git-commit-item">
-            <div class="git-commit-row" role="button" tabindex="0" :aria-expanded="isCommitOpen(entry.hash)" @click="toggleCommit(entry)" @keydown.enter.prevent="toggleCommit(entry)" @keydown.space.prevent="toggleCommit(entry)">
-              <ChevronRight :size="14" :class="{ 'is-expanded': isCommitOpen(entry.hash) }" aria-hidden="true" />
-              <div class="git-commit-body">
+            <div class="git-commit-row">
+              <button type="button" class="git-commit-toggle" :aria-expanded="isCommitOpen(entry.hash)" :aria-label="t('git.toggleCommit')" v-tooltip="t('git.toggleCommit')" @click="toggleCommit(entry)">
+                <ChevronRight :size="14" :class="{ 'is-expanded': isCommitOpen(entry.hash) }" aria-hidden="true" />
+              </button>
+              <button type="button" class="ui-badge git-commit-sha" data-size="sm" data-tone="primary" data-mono :aria-label="t('git.copyHash')" v-tooltip="t('git.copyHash')" @click="copyCommitHash(entry.shortHash)">
+                {{ entry.shortHash }}
+              </button>
+              <div class="git-commit-body" @click="toggleCommit(entry)">
                 <div class="git-commit-head">
-                  <button type="button" class="ui-badge git-commit-sha" data-size="sm" data-tone="primary" data-mono :aria-label="t('git.copyHash')" v-tooltip="t('git.copyHash')" @click.stop="copyCommitHash(entry.shortHash)" @keydown.enter.stop @keydown.space.stop>
-                    {{ entry.shortHash }}
-                  </button>
                   <span class="git-commit-subject" :title="entry.subject">{{ entry.subject }}</span>
                 </div>
                 <div class="git-commit-meta">
@@ -1119,14 +1121,15 @@ async function removeWorktree(): Promise<void> {
 .git-history-chevron.is-expanded { transform: rotate(90deg); }
 .git-history-list { display: grid; gap: var(--space-1); margin: 0; padding: 0; list-style: none; }
 .git-commit-item { min-width: 0; overflow: hidden; border: 1px solid var(--border); border-radius: var(--control-sm-radius); background: var(--background); }
-.git-commit-row { display: flex; min-width: 0; align-items: center; gap: var(--space-1); padding: var(--space-1) var(--space-2); cursor: pointer; }
+.git-commit-row { display: flex; min-width: 0; align-items: flex-start; gap: var(--space-1); padding: var(--space-1) var(--space-2); cursor: pointer; }
 .git-commit-row:hover { background: var(--hover); }
-.git-commit-row:focus-visible { outline: none; box-shadow: inset 0 0 0 2px var(--ring); }
-.git-commit-row > svg { flex: none; color: var(--muted-foreground); transition: transform var(--duration-press) var(--ease-out); }
-.git-commit-row > svg.is-expanded { transform: rotate(90deg); }
+.git-commit-toggle { display: inline-grid; width: 18px; height: 22px; flex: none; place-items: center; align-self: center; padding: 0; border: 0; border-radius: var(--control-xs-radius); background: transparent; color: inherit; cursor: pointer; }
+.git-commit-toggle:focus-visible { outline: none; box-shadow: inset 0 0 0 2px var(--ring); }
+.git-commit-toggle > svg { color: var(--muted-foreground); transition: transform var(--duration-press) var(--ease-out); }
+.git-commit-toggle > svg.is-expanded { transform: rotate(90deg); }
 .git-commit-body { display: grid; min-width: 0; flex: 1; gap: 2px; }
 .git-commit-head { display: flex; min-width: 0; align-items: center; gap: var(--space-1); }
-.git-commit-sha { border: 0; cursor: pointer; font-family: var(--font-mono); }
+.git-commit-sha { flex: none; margin-top: 1px; border: 0; cursor: pointer; font-family: var(--font-mono); }
 .git-commit-sha:hover, .git-commit-sha:focus-visible { background: color-mix(in oklab, var(--primary) 18%, transparent); outline: none; }
 .git-commit-subject { min-width: 0; flex: 1; overflow: hidden; color: var(--foreground); font-size: var(--text-sm); text-overflow: ellipsis; white-space: nowrap; }
 .git-commit-meta { display: flex; min-width: 0; align-items: center; gap: var(--space-1); color: var(--muted-foreground); font-size: var(--text-2xs); }

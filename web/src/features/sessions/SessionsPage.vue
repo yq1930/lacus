@@ -210,6 +210,17 @@ function copyPath(path: string): Promise<void> {
   return actions.copy(path, "chat.pathCopied")
 }
 
+function isSearchField(element: unknown): boolean {
+  if (element === null || typeof element !== "object") return false
+  const node = element as { tagName?: unknown; type?: unknown; props?: { type?: unknown } }
+  const tag = typeof node.tagName === "string"
+    ? node.tagName.toUpperCase()
+    : typeof node.type === "string" ? node.type.toUpperCase() : ""
+  if (tag !== "INPUT") return false
+  const type = typeof node.props?.type === "string" ? node.props.type : node.type
+  return String(type ?? "").toLowerCase() === "search"
+}
+
 /** ↑ and ↓ walk the rows, Home and End jump to the ends: the links, or the boxes while selecting. */
 function walk(event: KeyboardEvent): void {
   if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key) || list.value === undefined) return
@@ -224,10 +235,15 @@ function walk(event: KeyboardEvent): void {
 
 /** While selecting, Esc stops and ⌘A picks every row, outside the fields and any dialog. */
 function onKey(event: KeyboardEvent): void {
+  if (event.isComposing || event.keyCode === 229) return
   if (!selecting.value || event.defaultPrevented || document.querySelector("dialog[open]") !== null) return
   const target = event.target as HTMLElement | null
   const typing = target !== null && (target.isContentEditable || (["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName) && !(target instanceof HTMLInputElement && target.type === "checkbox")))
   if (event.key === "Escape") {
+    const search = searchInput.value
+    const searchFocused = (search !== undefined && (document.activeElement === search || event.target === search))
+      || isSearchField(document.activeElement) || isSearchField(event.target)
+    if (searchFocused && query.value.trim() !== "") return
     event.preventDefault()
     setSelecting(false)
   } else if (event.key.toLowerCase() === "a" && (event.metaKey || event.ctrlKey) && !event.altKey && !typing) {

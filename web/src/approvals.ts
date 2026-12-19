@@ -6,6 +6,7 @@
  */
 import type { ApprovalRequest } from "./rpc/protocol"
 import type { CommandRule } from "./rpc/general-settings"
+import type { TranslationKey } from "./i18n"
 
 /** Characters that make a command more than one simple command. */
 const COMMAND_SEPARATORS = /[;&|`()<>$\r\n]/
@@ -80,4 +81,114 @@ export function dirGrantLabel(grant: { path: string }): string {
   const parts = grant.path.replaceAll("\\", "/").split("/").filter((part) => part !== "" && !/^[A-Za-z]:$/.test(part))
   const tail = parts.slice(-2).join("/")
   return tail === "" ? `${grant.path.replaceAll("\\", "/")}/` : `${tail}/`
+}
+
+export type ApprovalRiskLevel = "danger" | "warning"
+export type ApprovalRisk = { level: ApprovalRiskLevel; reason: TranslationKey }
+
+type RiskRule = { reason: TranslationKey; pattern: RegExp }
+
+const DANGER_COMMANDS: readonly RiskRule[] = [
+  {
+    reason: "prompt.risk.rm",
+    pattern: /(?:^|[\s;&|(])rm\s+(?:-[A-Za-z]*(?:r[A-Za-z]*f|f[A-Za-z]*r)[A-Za-z]*|-[A-Za-z]*r\s+-[A-Za-z]*f|-[A-Za-z]*f\s+-[A-Za-z]*r|--recursive\s+--force|--force\s+--recursive)(?=\s|$|[;&|)])/,
+  },
+  {
+    reason: "prompt.risk.forcePush",
+    pattern: /\bgit\s+push\b[^\n;&|]*(?:\s--force(?:-with-lease)?\b|\s-[A-Za-z]*f[A-Za-z]*(?=\s|$|[;&|)]))/,
+  },
+  { reason: "prompt.risk.resetHard", pattern: /\bgit\s+reset\b[^\n;&|]*\s--hard\b/ },
+  { reason: "prompt.risk.pipeShell", pattern: /\b(?:curl|wget)\b[^|\n]*\|\s*(?:sudo\s+)?(?:sh|bash)\b/i },
+  { reason: "prompt.risk.sudo", pattern: /\bsudo\b/ },
+  { reason: "prompt.risk.chmod777", pattern: /\bchmod\b[^\n;&|]*\b0?777\b/ },
+  { reason: "prompt.risk.dd", pattern: /\bdd\b[^\n;&|]*\bif=/ },
+  { reason: "prompt.risk.mkfs", pattern: /\bmkfs(?:\.[A-Za-z0-9_-]+)?\b/ },
+]
+
+const WARNING_COMMANDS: readonly RiskRule[] = [
+  {
+    reason: "prompt.risk.gitClean",
+    pattern: /\bgit\s+clean\b[^\n;&|]*(?:\s-[A-Za-z]*f[A-Za-z]*(?=\s|$|[;&|)])|\s--force\b)/,
+  },
+  { reason: "prompt.risk.gitRestore", pattern: /\bgit\s+(?:checkout\s+--|restore\b)/ },
+  {
+    reason: "prompt.risk.envConfig",
+    pattern: /\b(?:export|unset)\s+[A-Za-z_][A-Za-z0-9_]*\b|\bgit\s+config\b|\b(?:npm|yarn|pnpm|pip3?)\s+config\s+set\b|\bdefaults\s+write\b|\blaunchctl\s+setenv\b|\bsetx\s+[A-Za-z_]/i,
+  },
+]
+
+const SENSITIVE_SYSTEM_PATH = /^(?:\/(?:etc|usr|bin|sbin|var|opt|boot|proc|sys|dev|root|library|system|applications|private\/etc|private\/var)(?:\/|$)|[a-z]:\/(?:windows|program files|programdata)(?:\/|$))/i
+const SENSITIVE_HOME_PATH = /(?:^|\/)(?:\.ssh|\.aws|\.gnupg|\.kube|\.docker)(?:\/|$)|^(?:~|\$home|\/users\/[^/]+|\/home\/[^/]+)\/\.(?:config|netrc|npmrc|pypirc|gitconfig|git-credentials|bashrc|bash_profile|zshrc|zprofile|profile|env)(?:\/|$)/i
+const CONFIG_FILE = /^(?:\.env(?:\..+)?|\.bashrc|\.bash_profile|\.zshrc|\.zprofile|\.profile|\.gitconfig|\.npmrc|\.pypirc|\.netrc)$/i
+const WRITE_TOOLS = new Set(["write", "write_file", "edit", "edit_file", "apply_patch"])
+
+function normalizePath(path: string): string {
+  return path.trim().replaceAll("\\", "/")
+}
+
+function isSensitiveWritePath(path: string): boolean {
+  const value = normalizePath(path)
+  if (value === "" || /^\/dev\/(?:null|stdout|stderr|stdin)$/i.test(value)) return false
+  return SENSITIVE_SYSTEM_PATH.test(value) || SENSITIVE_HOME_PATH.test(value)
+}
+
+function isConfigWritePath(path: string): boolean {
+  const value = normalizePath(path)
+  return CONFIG_FILE.test(value.slice(value.lastIndexOf("/") + 1))
+}
+
+function writeTargets(action: ApprovalRequest["call"]): string[] {
+  const raw = action.name.trim().toLowerCase()
+  const name = raw.split(/(?:__|[./\s:-])+/).filter(Boolean).at(-1) ?? raw
+  if (!WRITE_TOOLS.has(name)) return []
+  const paths: string[] = []
+  for (const key of ["path", "file_path", "filePath"]) {
+    const value = action.input[key]
+    if (typeof value === "string" && value.trim() !== "") paths.push(value)
+  }
+  const patch = action.input.patch ?? action.input.input
+  if (name === "apply_patch" && typeof patch === "string") {
+    for (const match of patch.matchAll(/^\*\*\* (?:Add|Update|Delete) File:\s*(.+?)\s*$/gm)) {
+      if (match[1] !== undefined && match[1] !== "") paths.push(match[1])
+    }
+  }
+  return paths
+}
+
+function commandWriteTargets(command: string): string[] {
+  const paths: string[] = []
+  const pattern = /(?:^|[\s;&|])(?:\d?>>?|\btee\b(?:\s+-[A-Za-z]+)*)\s*["']?([^\s"';&|)]+)/g
+  for (const match of command.matchAll(pattern)) {
+    if (match[1] !== undefined) paths.push(match[1])
+  }
+  return paths
+}
+
+/**
+ * Static, best-effort risk of an action the operator is asked to approve: high-risk
+ * commands that can destroy data or take over the machine, and cautious warnings for
+ * destructive Git operations, writes outside the workspace to sensitive paths, and
+ * environment or configuration changes.
+ */
+export function approvalRisk(action: ApprovalRequest["call"]): ApprovalRisk | undefined {
+  const command = typeof action.input.command === "string" ? action.input.command : ""
+  if (command !== "") {
+    for (const rule of DANGER_COMMANDS) {
+      if (rule.pattern.test(command)) return { level: "danger", reason: rule.reason }
+    }
+  }
+  for (const path of writeTargets(action)) {
+    if (isSensitiveWritePath(path)) return { level: "warning", reason: "prompt.risk.sensitivePath" }
+    if (isConfigWritePath(path)) return { level: "warning", reason: "prompt.risk.envConfig" }
+  }
+  if (command !== "") {
+    for (const rule of WARNING_COMMANDS) {
+      if (rule.pattern.test(command)) return { level: "warning", reason: rule.reason }
+    }
+    for (const path of commandWriteTargets(command)) {
+      if (isSensitiveWritePath(path)) return { level: "warning", reason: "prompt.risk.sensitivePath" }
+      if (isConfigWritePath(path)) return { level: "warning", reason: "prompt.risk.envConfig" }
+    }
+  }
+  return undefined
 }

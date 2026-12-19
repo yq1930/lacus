@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed } from "vue"
+import { computed, nextTick, ref } from "vue"
 import { useI18n } from "vue-i18n"
 import { GitBranch, ListTree, Plus, X } from "lucide-vue-next"
 import { MAIN_BRANCH } from "../../../rpc/protocol"
@@ -17,6 +17,7 @@ const chat = useChatStore()
 const ui = useUiStore()
 const panes = usePanesStore()
 const toast = useToastStore()
+const tablist = ref<HTMLElement>()
 
 const view = computed(() => chat.views[props.sessionId])
 const tabs = computed(() => panes.lineTabs[props.sessionId] ?? [])
@@ -70,20 +71,23 @@ function newLine(): void {
 }
 
 function onKeydown(event: KeyboardEvent): void {
+  if (event.isComposing || event.keyCode === 229) return
   if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return
+  if (typeof Element !== "undefined" && event.target instanceof Element && event.target.closest(".lines-tab-close") !== null) return
   const order = [undefined, ...tabs.value]
   const index = order.findIndex((id) => id === active.value)
   const next = order[(index + (event.key === "ArrowRight" ? 1 : -1) + order.length) % order.length]
   event.preventDefault()
   if (next === undefined) openLines()
   else activate(next)
+  void nextTick(() => tablist.value?.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]')?.focus())
 }
 </script>
 
 <template>
   <div class="lines-panel" role="region" :aria-label="t('lines.panelAria')">
     <header class="lines-tabs">
-      <div class="lines-tablist" role="tablist" :aria-label="t('lines.title')" @keydown="onKeydown">
+      <div ref="tablist" class="lines-tablist" role="tablist" :aria-label="t('lines.title')" @keydown="onKeydown">
         <button
           type="button"
           class="lines-tab"
@@ -132,6 +136,7 @@ function onKeydown(event: KeyboardEvent): void {
 .lines-tab-wrap.is-active, .lines-tab.is-active { background: var(--hover); }
 .lines-tab { display: flex; min-width: 0; height: 28px; align-items: center; gap: 6px; padding: 0 var(--space-1) 0 var(--space-2); border: 0; border-radius: var(--control-sm-radius); background: transparent; color: var(--muted-foreground); font: inherit; font-size: var(--text-sm); white-space: nowrap; cursor: pointer; }
 .lines-tab.is-active { color: var(--foreground); }
+.lines-tab:focus-visible, .lines-tab-close:focus-visible { outline: none; box-shadow: inset 0 0 0 2px var(--ring); }
 .lines-tab > svg { flex: none; color: var(--muted-foreground); }
 .lines-tab > svg.is-running { color: var(--primary); }
 .lines-tab-title { max-width: 150px; overflow: hidden; text-overflow: ellipsis; }

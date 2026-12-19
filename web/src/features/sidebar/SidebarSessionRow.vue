@@ -3,6 +3,8 @@ import { computed, ref } from "vue"
 import { RouterLink } from "vue-router"
 import { useI18n } from "vue-i18n"
 import { LoaderCircle, TriangleAlert } from "lucide-vue-next"
+import type { TimelineRow } from "../../projection"
+import { useChatStore, type SessionView } from "../../stores/chat"
 import { useGitStore } from "../../stores/git"
 import { sessionName, useSessionsStore } from "../../stores/sessions"
 import type { SessionSummary } from "../../rpc/protocol"
@@ -25,7 +27,9 @@ const { t } = useI18n()
 const stateOf = useSessionState()
 const drafts = useComposerDrafts()
 const menu = ref<InstanceType<typeof SessionRowMenu>>()
+const chat = useChatStore()
 const state = computed(() => stateOf(props.session))
+const view = computed(() => chat.views[props.session.sessionId])
 const hasDraft = computed(() => drafts.hasDraft(`session:${props.session.sessionId}:main`))
 const name = computed(() => sessionName(props.session))
 const git = useGitStore()
@@ -39,6 +43,38 @@ const leader = computed(() => {
 })
 const now = useMinuteClock()
 const when = computed(() => formatRelativeTimeShort(new Date(props.session.updatedAt), now.value))
+
+function activityFrom(rows: readonly TimelineRow[]): string | undefined {
+  for (let index = rows.length - 1; index >= 0; index--) {
+    const row = rows[index]!
+    if (row.kind === "tool" && row.pending) return t("sidebar.live.tool", { name: row.name })
+    if (row.kind === "thinking" && row.streaming) return t("sidebar.live.thinking")
+  }
+  return undefined
+}
+
+function currentActivity(current: SessionView): string | undefined {
+  const candidates: readonly (readonly TimelineRow[])[] = [
+    current.transcript.active,
+    ...Object.values(current.branches).filter((branch) => branch.running).map((branch) => branch.rows),
+  ]
+  for (const rows of candidates) {
+    const found = activityFrom(rows)
+    if (found !== undefined) return found
+  }
+  return undefined
+}
+
+/** A concise live hint from the Session view already in memory; never fetches anything. */
+const live = computed<{ text: string; tone: "warning" | "primary" } | undefined>(() => {
+  const current = view.value
+  if (current === undefined) return undefined
+  if (current.approvals.length > 0) return { tone: "warning", text: t("sidebar.live.approvals", { count: current.approvals.length }, current.approvals.length) }
+  if (current.questions.length > 0) return { tone: "warning", text: t("sidebar.live.question") }
+  if (current.reviews.length > 0) return { tone: "warning", text: t("sidebar.live.plan") }
+  if (state.value !== "running" && current.running !== true && current.sessionRunning !== true) return undefined
+  return { tone: "primary", text: currentActivity(current) ?? t("sidebar.live.thinking") }
+})
 </script>
 
 <template>
@@ -52,6 +88,7 @@ const when = computed(() => formatRelativeTimeShort(new Date(props.session.updat
       @click="emit('navigate')"
     >
       <strong>{{ name }}</strong>
+      <span v-if="live" class="ui-badge session-live" data-size="sm" :data-tone="live.tone" :title="live.text"><span class="session-live-text">{{ live.text }}</span></span>
       <span v-if="hasDraft && session.sessionId !== activeSessionId" class="session-draft" :title="t('sidebar.draft')">{{ t("sidebar.draft") }}</span>
       <span v-if="session.parentSessionId && (session.title ?? session.preview) !== undefined" class="session-member" :title="leader ? t('sidebar.memberOf', { name: leader }) : undefined">{{ t("sidebar.member") }}</span>
       <span v-if="branch" class="session-branch" :title="branch">{{ branch }}</span>
@@ -79,6 +116,8 @@ const when = computed(() => formatRelativeTimeShort(new Date(props.session.updat
 .session-row .session-open { flex: 1; min-width: 0; }
 .session-branch, .session-member { display: inline-block; max-width: 96px; flex: none; overflow: hidden; padding: 1px 6px; border: 1px solid color-mix(in oklab, var(--border) 85%, transparent); border-radius: var(--radius-pill); background: color-mix(in oklab, var(--sidebar-foreground) 5%, transparent); color: var(--muted-foreground); font-size: var(--text-2xs); font-weight: var(--weight-regular); line-height: 16px; text-overflow: ellipsis; white-space: nowrap; }
 .session-branch { font-family: var(--font-mono); }
+.session-live { min-width: 0; max-width: 44%; flex: 0 1 auto; overflow: hidden; }
+.session-live-text { display: block; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .session-draft { flex: none; padding: 1px 6px; border: 1px solid color-mix(in oklab, var(--primary) 35%, var(--border)); border-radius: var(--radius-pill); background: var(--primary-soft); color: var(--primary-ink); font-size: var(--text-2xs); font-weight: var(--weight-medium); line-height: 16px; white-space: nowrap; }
 .session-workspace { min-width: 0; max-width: 112px; flex: none; overflow: hidden; color: var(--muted-foreground); font-size: var(--text-xs); font-weight: var(--weight-regular); text-overflow: ellipsis; white-space: nowrap; }
 .session-state { display: grid; width: 14px; height: 14px; flex: none; place-items: center; color: var(--muted-foreground); }

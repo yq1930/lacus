@@ -172,6 +172,7 @@ onDeactivated(() => {
   }
 })
 onActivated(() => {
+  if (!paused) return
   paused = false
   if (!disposed) void pump()
 })

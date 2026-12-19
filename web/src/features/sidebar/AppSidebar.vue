@@ -2,7 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, ref, watch } from "vue"
 import { RouterLink, useRoute, useRouter, type RouteLocationRaw } from "vue-router"
 import { useI18n } from "vue-i18n"
-import { CalendarClock, Ellipsis, PanelLeftClose, Plus, Puzzle, Search, SlidersHorizontal, X } from "lucide-vue-next"
+import { ArrowRight, CalendarClock, Ellipsis, PanelLeftClose, Plus, Puzzle, Search, SlidersHorizontal, X } from "lucide-vue-next"
 import { useConnectionStore } from "../../stores/connection"
 import RowActionMenu from "../../components/RowActionMenu.vue"
 import { shortcutText, withKeys } from "../../app/shortcuts"
@@ -134,6 +134,29 @@ const activeCwd = computed(() => {
 })
 /** A current session seeds the new one's workspace. */
 const newSessionTo = computed(() => ({ name: "chat-new" as const, ...(activeCwd.value === undefined ? {} : { query: { cwd: activeCwd.value } }) }))
+
+/** Sessions waiting on the operator first, then failed ones, keeping the sidebar's order within each group. */
+const pendingSessions = computed(() => {
+  const waiting: SessionSummary[] = []
+  const failed: SessionSummary[] = []
+  for (const session of sessions.listed) {
+    const state = stateOf(session)
+    if (state === "waiting") waiting.push(session)
+    else if (state === "failed") failed.push(session)
+  }
+  return [...waiting, ...failed]
+})
+const nextPending = computed(() => {
+  const list = pendingSessions.value
+  if (list.length === 0) return undefined
+  const index = list.findIndex((session) => session.sessionId === activeSessionId.value)
+  if (index === -1) return list[0]
+  return list.length === 1 ? undefined : list[(index + 1) % list.length]
+})
+function goNextPending(): void {
+  const next = nextPending.value
+  if (next !== undefined) void go({ name: "chat-session", params: { sessionId: next.sessionId } })
+}
 
 const query = computed(() => search.value.trim().toLocaleLowerCase())
 const titled = (session: SessionSummary) => [session.title, session.preview].some((value) => value?.toLocaleLowerCase().includes(query.value))
@@ -373,6 +396,9 @@ onBeforeUnmount(clearDrag)
       <button v-if="waitingCount > 0" type="button" class="ui-chip sidebar-focus-pill" :aria-pressed="focusFilter === 'waiting'" @click="focusFilter = 'waiting'">{{ t("sidebar.focusWaiting", { count: waitingCount }) }}</button>
       <button v-if="failedCount > 0" type="button" class="ui-chip sidebar-focus-pill" :aria-pressed="focusFilter === 'failed'" @click="focusFilter = 'failed'">{{ t("sidebar.focusFailed", { count: failedCount }) }}</button>
       <button v-if="unreadCount > 0" type="button" class="ui-chip sidebar-focus-pill" :aria-pressed="focusFilter === 'unread'" @click="focusFilter = 'unread'">{{ t("sidebar.focusUnread", { count: unreadCount }) }}</button>
+      <button v-if="pendingSessions.length > 0" type="button" class="ui-button sidebar-next-pending" data-size="xs" data-variant="secondary" :disabled="nextPending === undefined" :aria-label="t('sidebar.nextPending')" v-tooltip="t('sidebar.nextPending')" @click="goNextPending">
+        <ArrowRight aria-hidden="true" />{{ t("sidebar.nextPending") }}
+      </button>
     </div>
 
     <div ref="workspaceScroll" class="workspace-scroll app-scroll-viewport" :data-reordering="dragging === undefined ? undefined : ''">
@@ -458,4 +484,5 @@ onBeforeUnmount(clearDrag)
 .workspace-scroll[data-reordering] :deep(*) { cursor: grabbing; }
 .sidebar-search > .ui-field:has(~ .sidebar-search-clear) { padding-right: calc(var(--control-xs) + var(--space-3)); }
 .sidebar-search-clear { position: absolute; top: 50%; right: 2px; transform: translateY(-50%); }
+.sidebar-next-pending { flex: none; margin-left: auto; white-space: nowrap; }
 </style>

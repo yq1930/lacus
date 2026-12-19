@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, provide, ref, watch, type ComponentPublicInstance } from "vue"
+import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, provide, ref, watch, type ComponentPublicInstance } from "vue"
 import { useI18n } from "vue-i18n"
 import { useVirtualizer } from "@tanstack/vue-virtual"
 import { ArrowDown, Ban, Check, ChevronDown, ChevronRight, CircleCheck, CircleX, Copy, FileDiff, GitBranch, GitFork, LoaderCircle, Pin, Play, RotateCcw, Square, TextQuote, Volume2 } from "lucide-vue-next"
@@ -430,14 +430,23 @@ const runStart = ref<number>()
 const now = ref(Date.now())
 provide(TIMELINE_NOW, now)
 provide(COMMAND_PLACE, computed(() => props.sessionId === undefined ? undefined : { sessionId: props.sessionId, branchId: props.branchId ?? MAIN_BRANCH }))
+let attached = true
 let ticker: ReturnType<typeof setInterval> | undefined
-watch(() => props.running, (running) => {
+function startTicker(): void {
+  if (ticker !== undefined || !attached || !props.running) return
+  now.value = Date.now()
+  ticker = setInterval(() => { now.value = Date.now() }, 1000)
+}
+function stopTicker(): void {
   clearInterval(ticker)
+  ticker = undefined
+}
+watch(() => props.running, (running) => {
+  stopTicker()
   now.value = Date.now()
   runStart.value = running ? now.value : undefined
-  if (running) ticker = setInterval(() => { now.value = Date.now() }, 1000)
+  if (running) startTicker()
 }, { immediate: true })
-onBeforeUnmount(() => clearInterval(ticker))
 const elapsed = computed(() => {
   const start = runStart.value === undefined ? undefined : props.runStartedAt ?? runStart.value
   return start === undefined ? "" : formatElapsedSeconds(now.value - start, locale.value)
@@ -801,8 +810,16 @@ function hasReplyActions(key: string): boolean {
 
 /** The footers' clock: their times read now, then minutes and hours ago. */
 const clock = ref(Date.now())
-const clockTimer = setInterval(() => { clock.value = Date.now() }, 30_000)
-onBeforeUnmount(() => clearInterval(clockTimer))
+let clockTimer: ReturnType<typeof setInterval> | undefined
+function startClock(): void {
+  if (clockTimer !== undefined || !attached) return
+  clock.value = Date.now()
+  clockTimer = setInterval(() => { clock.value = Date.now() }, 30_000)
+}
+function stopClock(): void {
+  clearInterval(clockTimer)
+  clockTimer = undefined
+}
 function turnTime(at: number): string {
   return formatTurnTime(new Date(at), locale.value, clock.value)
 }
@@ -851,11 +868,6 @@ function readAloud(key: string, text: string): void {
     if (failed) toast.push({ tone: "danger", title: t("timeline.readAloudFailed") })
   })
 }
-onBeforeUnmount(() => {
-  clearTimeout(copiedTimer)
-  if (reading.value !== undefined) stopSpeaking()
-})
-
 /**
  * Where the reader is, read from the rows on screen: the virtualizer may already count rows that
  * have yet to be laid out.
@@ -932,7 +944,6 @@ watch(() => props.loadingOlder === true, (loading) => {
   else slowOlder.value = false
 })
 watch(() => props.loadOlder, () => { void nextTick(loadOlderNearTop) })
-onBeforeUnmount(() => clearTimeout(slowOlderTimer))
 
 function measure(element: Element | ComponentPublicInstance | null): void {
   if (element instanceof Element) virtualizer.value.measureElement(element)
@@ -1064,21 +1075,50 @@ const resized = new ResizeObserver(() => {
   if (returning === undefined && following.value) scheduleToEnd()
   void nextTick(loadOlderNearTop)
 })
-window.addEventListener("pointerup", released)
-window.addEventListener("pointercancel", released)
-onBeforeUnmount(() => {
+let observingResize = false
+function attachResize(): void {
+  if (observingResize || viewport.value === undefined) return
+  observingResize = true
+  resized.observe(viewport.value)
+}
+function detachResize(): void {
+  observingResize = false
   resized.disconnect()
-  window.removeEventListener("pointerup", released)
-  window.removeEventListener("pointercancel", released)
-})
-
-onMounted(() => {
-  if (viewport.value !== undefined) resized.observe(viewport.value)
+}
+let globalListeners = false
+function attachGlobalListeners(): void {
+  if (globalListeners || typeof window === "undefined" || typeof document === "undefined") return
+  globalListeners = true
+  window.addEventListener("pointerup", released)
+  window.addEventListener("pointercancel", released)
   document.addEventListener("mouseup", onDocumentMouseUp)
   document.addEventListener("selectionchange", onQuoteSelectionChange)
   document.addEventListener("pointerdown", onQuotePointerDown, true)
   document.addEventListener("keydown", onQuoteKeydown, true)
   document.addEventListener("contextmenu", onQuoteContextMenu, true)
+}
+function detachGlobalListeners(): void {
+  if (!globalListeners) return
+  globalListeners = false
+  if (typeof window !== "undefined") {
+    window.removeEventListener("pointerup", released)
+    window.removeEventListener("pointercancel", released)
+  }
+  if (typeof document !== "undefined") {
+    document.removeEventListener("mouseup", onDocumentMouseUp)
+    document.removeEventListener("selectionchange", onQuoteSelectionChange)
+    document.removeEventListener("pointerdown", onQuotePointerDown, true)
+    document.removeEventListener("keydown", onQuoteKeydown, true)
+    document.removeEventListener("contextmenu", onQuoteContextMenu, true)
+  }
+}
+
+onMounted(() => {
+  attached = true
+  startClock()
+  startTicker()
+  attachGlobalListeners()
+  attachResize()
   if (place !== undefined && !place.following && place.row !== undefined) {
     returning = { row: place.row, offset: place.offset }
     following.value = false
@@ -1087,14 +1127,34 @@ onMounted(() => {
   }
   void toEnd().then(loadOlderNearTop)
 })
-onBeforeUnmount(() => {
-  clearTimeout(jumpTimer)
+onActivated(() => {
+  attached = true
+  attachGlobalListeners()
+  startClock()
+  if (props.running) startTicker()
+  attachResize()
+})
+onDeactivated(() => {
+  attached = false
+  stopTicker()
+  stopClock()
   clearQuoteCheck()
-  document.removeEventListener("mouseup", onDocumentMouseUp)
-  document.removeEventListener("selectionchange", onQuoteSelectionChange)
-  document.removeEventListener("pointerdown", onQuotePointerDown, true)
-  document.removeEventListener("keydown", onQuoteKeydown, true)
-  document.removeEventListener("contextmenu", onQuoteContextMenu, true)
+  hideQuotePill()
+  detachGlobalListeners()
+  detachResize()
+})
+onBeforeUnmount(() => {
+  attached = false
+  stopTicker()
+  stopClock()
+  clearTimeout(jumpTimer)
+  clearTimeout(copiedTimer)
+  clearTimeout(slowOlderTimer)
+  clearQuoteCheck()
+  hideQuotePill()
+  detachGlobalListeners()
+  detachResize()
+  if (reading.value !== undefined) stopSpeaking()
   if (jumpFrame !== undefined && typeof cancelAnimationFrame === "function") cancelAnimationFrame(jumpFrame)
   cancelEndFrame()
   const element = viewport.value

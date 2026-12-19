@@ -40,6 +40,12 @@ const confirm = ref<InstanceType<typeof ConfirmDialog>>()
 const view = computed(() => props.file.view)
 const text = computed(() => view.value?.kind === "text" ? view.value.text : undefined)
 const label = computed(() => view.value?.relativePath ?? props.file.path)
+const languageLabel = computed(() => fileLanguage(props.file.path))
+type EditorCaret = { line: number; column: number; selectedChars: number; selectedLines: number; indent: string }
+const caret = ref<EditorCaret>({ line: 1, column: 1, selectedChars: 0, selectedLines: 0, indent: "" })
+const lineJumpOpen = ref(false)
+const lineQuery = ref("")
+const lineJumpInput = ref<HTMLInputElement>()
 const breadcrumbs = computed(() => {
   const shown = label.value.replace(/\\/g, "/")
   const parts = shown.split("/").filter(Boolean)
@@ -72,6 +78,47 @@ const crumbNav = ref<HTMLElement>()
 const crumbTrack = ref<HTMLElement>()
 const crumbTruncated = ref(false)
 let crumbObserver: ResizeObserver | undefined
+
+function onCaret(value: EditorCaret): void {
+  caret.value = value
+}
+
+function openLineJump(): void {
+  lineJumpOpen.value = true
+  lineQuery.value = String(caret.value.line)
+  void nextTick(() => {
+    lineJumpInput.value?.focus()
+    lineJumpInput.value?.select?.()
+  })
+}
+
+function closeLineJump(): void {
+  lineJumpOpen.value = false
+  lineQuery.value = ""
+}
+
+function submitLineJump(): void {
+  const raw = lineQuery.value.trim().replace(/^:/, "")
+  if (!/^\d+$/.test(raw)) return
+  const line = Number(raw)
+  if (!Number.isSafeInteger(line) || line < 1) return
+  editor.value?.focusLine(line)
+  closeLineJump()
+}
+
+function onLineJumpKeydown(event: KeyboardEvent): void {
+  if (event.isComposing || event.keyCode === 229) return
+  if (event.key === "Escape") {
+    event.preventDefault()
+    event.stopPropagation()
+    closeLineJump()
+    return
+  }
+  if (event.key !== "Enter") return
+  event.preventDefault()
+  event.stopPropagation()
+  submitLineJump()
+}
 
 function updateCrumbFit(): void {
   const nav = crumbNav.value
@@ -709,6 +756,7 @@ onActivated(() => {
 })
 onDeactivated(() => {
   detachListeners()
+  closeOutline()
   crumbObserver?.disconnect()
   crumbObserver = undefined
 })
@@ -851,7 +899,7 @@ defineExpose({ openFind })
     <div ref="scroller" class="file-body" @scroll.passive="onBodyScroll" @mousedown="onBodyMousedown" @mouseup="!editing && readSelection()" @click="onBodyClick">
       <div v-if="view?.kind === 'image'" class="file-image" @contextmenu="imageMenu?.open($event, fileName)"><img :src="`data:${view.mime};base64,${view.data}`" :alt="label" /></div>
       <p v-else-if="view?.kind === 'binary'" class="file-empty">{{ t("files.binary") }}</p>
-      <FileEditor v-else-if="editing" ref="editor" :text="editorText" :lang="fileLanguage(file.path)" :wrap="files.wrap" @update:text="files.setDraft(sessionId, file.path, $event)" @save="save()" @select="readSelection" @cancel="!dirty && files.finish(sessionId, file.path)" />
+      <FileEditor v-else-if="editing" ref="editor" :text="editorText" :lang="languageLabel" :wrap="files.wrap" :label="label" @update:text="files.setDraft(sessionId, file.path, $event)" @save="save()" @select="readSelection" @cancel="!dirty && files.finish(sessionId, file.path)" @caret="onCaret" />
       <div v-else-if="mode === 'preview' && markdown && text !== undefined" class="file-preview"><ChatMarkdown :content="text" :final="true" :message-id="`file:${file.path}`" /></div>
       <div v-else-if="mode === 'preview' && text !== undefined" class="file-image is-svg" @contextmenu="imageMenu?.open($event, fileName)"><img :src="svgSource" :alt="label" /></div>
       <div v-else-if="text !== undefined" ref="code" class="file-code" :data-wrap="files.wrap" :data-long="lines.length > 2000 || undefined" :style="{ '--gutter': `${String(lines.length).length}ch` }" v-html="html" />
@@ -867,12 +915,25 @@ defineExpose({ openFind })
         </button>
       </div>
     </div>
+    <footer v-if="editing" class="file-status" :aria-label="t('files.statusBar')">
+      <input v-if="lineJumpOpen" ref="lineJumpInput" v-model="lineQuery" class="file-status-input" type="text" inputmode="numeric" :aria-label="t('files.lineNumber')" :placeholder="t('files.lineNumber')" @keydown="onLineJumpKeydown" @blur="closeLineJump">
+      <button v-else type="button" class="file-status-position" :aria-label="t('files.goToLine')" v-tooltip="t('files.goToLine')" @click="openLineJump">
+        {{ t("files.caretPosition", { line: caret.line, column: caret.column }) }}
+      </button>
+      <span v-if="caret.selectedChars > 0" class="file-status-selection">
+        {{ t("files.selectedChars", { count: caret.selectedChars }, caret.selectedChars) }} · {{ t("files.selectedLines", { count: caret.selectedLines }, caret.selectedLines) }}
+      </span>
+      <span v-if="caret.indent" class="file-status-meta">{{ caret.indent }}</span>
+      <span v-if="languageLabel" class="file-status-meta">{{ languageLabel }}</span>
+      <span v-if="dirty" class="file-status-dirty"><span class="file-status-dot" aria-hidden="true" />{{ t("files.unsaved") }}</span>
+      <button v-if="dirty" type="button" class="ui-button file-status-discard" data-variant="ghost" data-size="xs" :disabled="file.saving" @click="discardChanges">{{ t("files.discard") }}</button>
+    </footer>
   </div>
 </template>
 
 <style scoped>
 .file-viewer { display: flex; min-width: 0; min-height: 0; flex-direction: column; }
-.file-toolbar { display: flex; min-width: 0; height: 36px; flex: none; align-items: center; gap: var(--space-2); padding: 0 var(--space-2) 0 var(--space-3); border-bottom: 1px solid var(--border); }
+.file-toolbar { position: relative; display: flex; min-width: 0; height: 36px; flex: none; align-items: center; gap: var(--space-2); padding: 0 var(--space-2) 0 var(--space-3); border-bottom: 1px solid var(--border); }
 .file-breadcrumb { position: relative; display: flex; min-width: 0; flex: 1 1 auto; align-items: center; justify-content: flex-start; overflow: hidden; color: var(--muted-foreground); font-size: var(--text-xs); }
 .file-breadcrumb[data-truncated] { justify-content: flex-end; padding-left: 16px; }
 .file-crumb-track { display: flex; flex: none; align-items: center; gap: 2px; }
@@ -882,10 +943,10 @@ defineExpose({ openFind })
 .file-crumb-dir { cursor: pointer; }
 .file-crumb-dir:hover { background: var(--hover); color: var(--foreground); }
 .file-crumb-dir:focus-visible { outline: none; box-shadow: var(--focus-ring); }
-.file-outline { position: relative; display: flex; align-items: center; }
+.file-outline { display: flex; align-items: center; }
 .file-outline-trigger { gap: var(--space-1); padding-inline: var(--space-2); }
 .file-outline-trigger > svg { width: 13px; height: 13px; }
-.file-outline-menu { position: absolute; top: calc(100% + var(--space-1)); right: 0; z-index: var(--z-popover); display: flex; width: 260px; max-width: min(260px, calc(100vw - 32px)); flex-direction: column; padding: var(--space-1); }
+.file-outline-menu { position: absolute; top: calc(100% + var(--space-1)); right: var(--space-2); z-index: var(--z-popover); display: flex; width: min(280px, calc(100% - var(--space-4))); flex-direction: column; padding: var(--space-1); }
 .file-outline-list { display: flex; max-height: 260px; flex-direction: column; gap: 2px; overflow-y: auto; }
 .file-outline-item { gap: var(--space-2); padding-left: calc(var(--space-2) + var(--outline-depth, 0) * 12px); font-size: var(--text-sm); }
 .file-outline-kind { flex: none; min-width: 4.6em; color: var(--muted-foreground); font-family: var(--font-mono); font-size: var(--text-2xs); text-transform: uppercase; }
@@ -915,10 +976,22 @@ defineExpose({ openFind })
 .file-body :deep(.file-line.is-find-current) { --line-bg: color-mix(in oklab, var(--warning) 13%, var(--background)); box-shadow: inset 2px 0 0 var(--warning); }
 .file-body :deep(.file-line.is-find-current)::before { box-shadow: inset 2px 0 0 var(--warning); }
 .file-body :deep(.file-line.is-outline-target) { --line-bg: color-mix(in oklab, var(--primary) 14%, var(--background)); box-shadow: inset 2px 0 0 var(--primary); }
+.file-body :deep(.file-line.is-outline-target)::before { box-shadow: inset 2px 0 0 var(--primary); }
 :global(.dark .file-body .file-line.is-find-match) { --line-bg: color-mix(in oklab, var(--highlight) 85%, var(--background)); }
 :global(.dark .file-body .file-line.is-find-current) { --line-bg: color-mix(in oklab, var(--warning) 20%, var(--background)); box-shadow: inset 2px 0 0 var(--warning); }
 :global(.dark .file-body .file-line.is-find-current::before) { box-shadow: inset 2px 0 0 var(--warning); }
-:global(.dark .file-body .file-line.is-outline-target) { --line-bg: color-mix(in oklab, var(--primary) 24%, var(--background)); }
+:global(.dark .file-body .file-line.is-outline-target) { --line-bg: color-mix(in oklab, var(--primary) 24%, var(--background)); box-shadow: inset 2px 0 0 var(--primary); }
+:global(.dark .file-body .file-line.is-outline-target::before) { box-shadow: inset 2px 0 0 var(--primary); }
+.file-status { display: flex; min-width: 0; height: 26px; flex: none; align-items: center; gap: var(--space-2); overflow: hidden; padding: 0 var(--space-3); border-top: 1px solid var(--border); background: var(--background); color: var(--muted-foreground); font-family: var(--font-mono); font-size: var(--text-2xs); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.file-status-position { flex: none; height: 20px; padding: 0 var(--space-1); border: 0; border-radius: var(--control-xs-radius); background: transparent; color: var(--foreground); font: inherit; font-variant-numeric: tabular-nums; cursor: pointer; }
+.file-status-position:hover { background: var(--hover); }
+.file-status-position:focus-visible { outline: none; box-shadow: inset 0 0 0 2px var(--ring); }
+.file-status-input { width: 7ch; height: 20px; flex: none; padding: 0 4px; border: 1px solid var(--border); border-radius: var(--control-xs-radius); background: var(--muted); color: var(--foreground); font: inherit; font-variant-numeric: tabular-nums; outline: none; }
+.file-status-input:focus-visible { border-color: var(--primary); box-shadow: var(--focus-ring); }
+.file-status-selection, .file-status-meta { flex: none; overflow: hidden; text-overflow: ellipsis; }
+.file-status-dirty { display: inline-flex; min-width: 0; align-items: center; gap: 5px; margin-left: auto; overflow: hidden; color: var(--warning); text-overflow: ellipsis; }
+.file-status-dot { width: 6px; height: 6px; flex: none; border-radius: 50%; background: var(--warning); }
+.file-status-discard { flex: none; color: var(--danger); }
 .file-image.is-svg {
   --checker-a: color-mix(in oklab, var(--foreground) 4%, var(--background));
   --checker-b: color-mix(in oklab, var(--foreground) 10%, var(--background));

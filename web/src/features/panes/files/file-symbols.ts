@@ -25,8 +25,11 @@ const GO_RULES: readonly ScanRule[] = [
   { kind: "type", pattern: /^type\s+([A-Za-z_]\w*)/ },
 ]
 
+/** A Rust char or byte char literal (not a lifetime such as `'a` or `'static`). */
+const RUST_CHAR_LITERAL = /^'(?:\\(?:[nrt0\\'"abfv]|x[0-9A-Fa-f]{2}|u\{[0-9A-Fa-f]{1,6}\})|[^'\\\r\n])'/u
+
 /** Code with comments and quoted text blanked out, so braces and keywords count once. */
-function cleanCodeLine(raw: string, state: CodeState): string {
+function cleanCodeLine(raw: string, state: CodeState, rust = false): string {
   let out = ""
   let quote: string | undefined
   let index = 0
@@ -60,11 +63,19 @@ function cleanCodeLine(raw: string, state: CodeState): string {
       index += 2
       continue
     }
-    if (char === "\"" || char === "'" || char === "`") {
+    if (char === "\"" || char === "`" || (char === "'" && !rust)) {
       quote = char
       out += " "
       index++
       continue
+    }
+    if (char === "'" && rust) {
+      const literal = RUST_CHAR_LITERAL.exec(raw.slice(index))
+      if (literal !== null) {
+        out += " "
+        index += literal[0].length
+        continue
+      }
     }
     out += char
     index++
@@ -81,12 +92,12 @@ function braceDelta(line: string): number {
   return delta
 }
 
-function scanBraced(lines: readonly string[], startLine: number, baseDepth: number, rules: readonly ScanRule[]): FileSymbol[] {
+function scanBraced(lines: readonly string[], startLine: number, baseDepth: number, rules: readonly ScanRule[], rust = false): FileSymbol[] {
   const symbols: FileSymbol[] = []
   const state: CodeState = { blockComment: false }
   let depth = 0
   for (let index = 0; index < lines.length; index++) {
-    const cleaned = cleanCodeLine(lines[index]!, state)
+    const cleaned = cleanCodeLine(lines[index]!, state, rust)
     const trimmed = cleaned.trim()
     if (trimmed !== "") {
       for (const rule of rules) {
@@ -165,12 +176,33 @@ function scanVue(lines: readonly string[]): FileSymbol[] {
     const tag = open[1]!.toLowerCase()
     const lineNumber = index + 1
     symbols.push({ name: `<${tag}>`, kind: "section", line: lineNumber, depth: 0 })
-    const close = new RegExp(`</${tag}\\s*>`, "i")
     let end = index
-    while (end < lines.length) {
-      const rest = end === index ? lines[end]!.slice(open.index + open[0].length) : lines[end]!
-      if (close.test(rest)) break
-      end++
+    if (tag === "template") {
+      let depth = 1
+      const token = /<\/?template\b(?:"[^"]*"|'[^']*'|[^'">])*>/gi
+      while (end < lines.length) {
+        const rest = end === index ? lines[end]!.slice(open.index + open[0].length) : lines[end]!
+        let match: RegExpExecArray | null
+        while ((match = token.exec(rest)) !== null) {
+          const text = match[0]
+          if (text.startsWith("</")) {
+            depth--
+            if (depth === 0) break
+          } else if (!/\/\s*>$/.test(text)) {
+            depth++
+          }
+        }
+        token.lastIndex = 0
+        if (depth === 0) break
+        end++
+      }
+    } else {
+      const close = new RegExp(`</${tag}\\s*>`, "i")
+      while (end < lines.length) {
+        const rest = end === index ? lines[end]!.slice(open.index + open[0].length) : lines[end]!
+        if (close.test(rest)) break
+        end++
+      }
     }
     if (tag === "script" && end > index + 1) {
       const start = index + 1
@@ -199,7 +231,7 @@ export function extractSymbols(text: string, path: string): FileSymbol[] {
   const lines = text.split(/\r\n|\r|\n/)
   if (language === "vue") return scanVue(lines)
   if (language === "ts") return scanBraced(lines, 1, 0, TS_RULES)
-  if (language === "rust") return scanBraced(lines, 1, 0, RUST_RULES)
+  if (language === "rust") return scanBraced(lines, 1, 0, RUST_RULES, true)
   if (language === "go") return scanBraced(lines, 1, 0, GO_RULES)
   if (language === "python") return scanPython(lines, 1)
   return scanMarkdown(lines, 1)

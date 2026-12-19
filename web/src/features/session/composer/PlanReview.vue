@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, useId, watch } from "vue"
 import { useI18n } from "vue-i18n"
-import { Copy, PanelRightOpen } from "lucide-vue-next"
+import { Copy, Maximize2, Minimize2, PanelRightOpen } from "lucide-vue-next"
 import { copyText } from "../../../clipboard"
 import { shortcutContext } from "../../../app/shortcuts"
 import type { PendingPlan } from "../../../rpc/protocol"
@@ -10,6 +10,7 @@ import { useChatStore } from "../../../stores/chat"
 import { usePanesStore } from "../../../stores/panes"
 import { useToastStore } from "../../../stores/toast"
 import ChatMarkdown from "../../../components/ChatMarkdown.vue"
+import { extractSymbols, type FileSymbol } from "../../panes/files/file-symbols"
 import { useComposerDrafts } from "./composer-drafts"
 import { takeFocus } from "./prompt-focus"
 
@@ -26,6 +27,7 @@ import { takeFocus } from "./prompt-focus"
 const props = defineProps<{ sessionId: string; review: PendingPlan; keyboard?: boolean }>()
 const { t } = useI18n()
 const card = ref<HTMLElement>()
+const planBody = ref<HTMLElement>()
 const feedbackField = ref<HTMLTextAreaElement>()
 const titleId = useId()
 const chat = useChatStore()
@@ -42,7 +44,28 @@ const reviseHint = computed(() => feedback.value.trim() === "" ? reviseKeys : ap
 const sent = computed(() => kept.value.sent)
 const busy = ref(false)
 const error = ref("")
+const planExpanded = ref(false)
+const planHeadings = computed(() => extractSymbols(props.review.plan, "plan.md"))
 let listening = false
+let flashTimer: ReturnType<typeof setTimeout> | undefined
+
+/** Scrolls the plan to a heading and briefly tints it lake blue; reduced-motion keeps the plain jump. */
+function jumpToHeading(symbol: FileSymbol, index: number): void {
+  const container = planBody.value
+  if (container === undefined) return
+  const headings = [...container.querySelectorAll<HTMLElement>("h1, h2, h3")]
+  const named = symbol.name.trim()
+  const target = headings[index]?.textContent?.trim() === named
+    ? headings[index]
+    : headings.find((heading) => heading.textContent?.trim() === named) ?? headings[index]
+  if (target === undefined) return
+  const reduce = typeof window !== "undefined" && typeof window.matchMedia === "function" && window.matchMedia("(prefers-reduced-motion: reduce)").matches
+  target.scrollIntoView?.({ behavior: reduce ? "auto" : "smooth", block: "start" })
+  for (const heading of headings) heading.classList.remove("is-plan-heading-flash")
+  target.classList.add("is-plan-heading-flash")
+  clearTimeout(flashTimer)
+  flashTimer = setTimeout(() => target.classList.remove("is-plan-heading-flash"), 900)
+}
 
 async function copyPlan(): Promise<void> {
   try {
@@ -60,13 +83,18 @@ function openPanel(): void {
 function outsideCard(target: EventTarget | null): boolean {
   if (typeof Element === "undefined" || !(target instanceof Element)) return false
   if (card.value?.contains(target) === true) return false
-  if (target.closest(".detail-panel, .app-sidebar, .composer-panel") !== null) return true
+  const boundary = inDetailPanel() ? ".main-region, .split-region, .app-sidebar, .composer-panel" : ".detail-panel, .app-sidebar, .composer-panel"
+  if (target.closest(boundary) !== null) return true
   return target.closest("input, textarea, [contenteditable]") !== null
+}
+
+function inDetailPanel(): boolean {
+  return card.value?.closest(".detail-panel") != null
 }
 
 function onKeydown(event: KeyboardEvent): void {
   if (event.defaultPrevented) return
-  if (panes?.focused) return
+  if (!inDetailPanel() && panes?.focused) return
   if (event.isComposing || event.keyCode === 229) return
   if (typeof document !== "undefined" && document.querySelector("dialog[open]") !== null) return
   if (outsideCard(event.target)) return
@@ -99,6 +127,7 @@ onMounted(() => {
 })
 onBeforeUnmount(() => {
   detach()
+  clearTimeout(flashTimer)
   const { branchId, requestId, callId } = props.review
   if (chat.views[props.sessionId]?.reviews.some((plan) => plan.branchId === branchId && plan.requestId === requestId && plan.callId === callId) !== true) drafts.forget(draftKey.value)
 })
@@ -130,6 +159,10 @@ async function decide(approved: boolean): Promise<void> {
     <header class="prompt-header">
       <h2 :id="titleId" class="prompt-title"><span class="wordmark prompt-brand" role="img" aria-label="Lacus"></span>{{ t("plan.title") }}</h2>
       <div class="plan-header-actions">
+        <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-label="t(planExpanded ? 'plan.collapse' : 'plan.expand')" :aria-expanded="planExpanded" v-tooltip="t(planExpanded ? 'plan.collapse' : 'plan.expand')" @click="planExpanded = !planExpanded">
+          <Minimize2 v-if="planExpanded" aria-hidden="true" />
+          <Maximize2 v-else aria-hidden="true" />
+        </button>
         <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-label="t('plan.copy')" v-tooltip="t('plan.copy')" @click="copyPlan">
           <Copy aria-hidden="true" />
         </button>
@@ -139,7 +172,12 @@ async function decide(approved: boolean): Promise<void> {
         <span class="ui-badge" data-tone="warning">{{ sent ? t("plan.sent") : t("plan.awaiting") }}</span>
       </div>
     </header>
-    <div class="plan-body">
+    <nav v-if="planHeadings.length >= 2" class="plan-toc" :aria-label="t('plan.sections')">
+      <button v-for="(heading, index) in planHeadings" :key="`${heading.line}:${index}`" type="button" class="plan-toc-pill" :data-depth="heading.depth" :title="heading.name" @click="jumpToHeading(heading, index)">
+        <span class="plan-toc-label">{{ heading.name }}</span>
+      </button>
+    </nav>
+    <div ref="planBody" class="plan-body" :class="{ 'is-expanded': planExpanded }">
       <ChatMarkdown :content="review.plan" :final="true" :message-id="`plan-${review.requestId}-${review.callId}`" />
     </div>
     <textarea ref="feedbackField" v-model="feedback" class="ui-field plan-feedback" rows="2" :placeholder="t('plan.feedbackPlaceholder')" :aria-label="t('plan.feedback')" :disabled="busy || sent" />
@@ -159,7 +197,25 @@ async function decide(approved: boolean): Promise<void> {
 
 <style scoped>
 .plan-header-actions { display: inline-flex; flex: none; align-items: center; gap: var(--space-1); }
-.plan-body { max-height: min(50vh, 420px); margin-top: var(--space-3); overflow-y: auto; overscroll-behavior: contain; }
+.plan-toc { display: flex; min-width: 0; max-width: 100%; align-items: center; gap: var(--space-1); margin-top: var(--space-3); overflow-x: auto; overscroll-behavior: contain; padding-bottom: 2px; scrollbar-width: none; white-space: nowrap; }
+.plan-toc::-webkit-scrollbar { display: none; }
+.plan-toc-pill { display: inline-flex; min-width: 0; height: 24px; flex: none; align-items: center; padding: 0 var(--space-2); border: 1px solid var(--border); border-radius: var(--radius-pill); background: var(--background); color: var(--muted-foreground); font: inherit; font-size: var(--text-xs); cursor: pointer; }
+.plan-toc-pill:hover { background: var(--hover); color: var(--foreground); }
+.plan-toc-pill:focus-visible { outline: none; box-shadow: var(--focus-ring); }
+.plan-toc-pill[data-depth="1"] { padding-left: var(--space-3); }
+.plan-toc-pill[data-depth="2"] { padding-left: var(--space-4); }
+.plan-toc-label { min-width: 0; max-width: 200px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.plan-body { max-height: 420px; margin-top: var(--space-3); overflow-y: auto; overscroll-behavior: contain; }
+.plan-toc + .plan-body { margin-top: var(--space-2); }
+.plan-body.is-expanded { max-height: min(75vh, 720px); }
+.plan-body :deep(.is-plan-heading-flash) { border-radius: var(--radius-sm); background-color: color-mix(in oklab, var(--primary) 22%, transparent); box-shadow: inset 3px 0 0 var(--primary); animation: plan-heading-flash 900ms var(--ease-out); }
 .plan-feedback { width: 100%; margin-top: var(--space-3); resize: vertical; }
 .plan-action { display: inline-flex; align-items: center; gap: var(--space-1); }
+@keyframes plan-heading-flash {
+  from { background-color: color-mix(in oklab, var(--primary) 22%, transparent); box-shadow: inset 3px 0 0 var(--primary); }
+  to { background-color: transparent; box-shadow: inset 3px 0 0 transparent; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .plan-body :deep(.is-plan-heading-flash) { animation: none; }
+}
 </style>

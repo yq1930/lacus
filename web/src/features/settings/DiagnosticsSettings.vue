@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from "vue"
+import { useI18n } from "vue-i18n"
 import { ChevronRight, Copy, RefreshCw, Search } from "lucide-vue-next"
 import { copyText } from "../../clipboard"
 import ConfirmDialog from "../../components/ConfirmDialog.vue"
@@ -11,6 +12,7 @@ import GeneralSettingsStatus from "./GeneralSettingsStatus.vue"
 import { messageFrom, reloadSettingsOnReconnect } from "./context"
 
 const s = useSettingsText()
+const { locale } = useI18n()
 const connection = useConnectionStore()
 const toast = useToastStore()
 const confirm = ref<InstanceType<typeof ConfirmDialog>>()
@@ -66,6 +68,44 @@ async function copy(text: string | undefined): Promise<void> {
     toast.push({ tone: "success", title: s("Copied", "已复制"), description: text })
   } catch (cause) { toast.push({ tone: "danger", title: s("Copy failed", "复制失败"), description: messageFrom(cause) }) }
 }
+
+function reportValue(value: unknown): string {
+  if (value === undefined || value === null || value === "") return "—"
+  return String(value).replace(/[`\r\n]+/g, (match) => match === "`" ? "'" : " ").trim() || "—"
+}
+
+function platformName(): string {
+  if (typeof navigator === "undefined") return "—"
+  const data = (navigator as Navigator & { userAgentData?: { platform?: string } }).userAgentData
+  return reportValue(data?.platform || navigator.platform || "")
+}
+
+/** A strictly sanitized Markdown report of the facts already on this page; no credentials or values. */
+function diagnosticsReport(): string {
+  const hello = connection.hello
+  const total = hello?.features.length ?? 0
+  return [
+    `# ${s("Lacus diagnostics", "Lacus 诊断报告")}`,
+    "",
+    `- ${s("Server version", "服务器版本")}: ${reportValue(hello?.serverVersion)}`,
+    `- ${s("Protocol", "协议")}: ${reportValue(hello?.protocolVersion)}`,
+    `- ${s("Instance", "实例")}: ${reportValue(hello?.instanceId)}`,
+    `- ${s("Connection", "连接")}: ${reportValue(phase.value.label)}`,
+    `- ${s("Round trip", "往返延迟")}: ${latency.value === undefined ? "—" : `${latency.value} ms`}`,
+    `- ${s("Sessions", "会话")}: ${reportValue(ping.value?.sessions)}`,
+    `- ${s("Connections", "连接数")}: ${reportValue(ping.value?.connections)}`,
+    `- ${s("Advertised methods", "已声明的方法")}: ${total}`,
+    `- ${s("Interface language", "界面语言")}: ${reportValue(locale.value)}`,
+    `- ${s("Platform", "平台")}: ${platformName()}`,
+  ].join("\n")
+}
+
+async function copyReport(): Promise<void> {
+  try {
+    await copyText(diagnosticsReport())
+    toast.push({ tone: "success", title: s("Diagnostic report copied", "已复制诊断报告") })
+  } catch (cause) { toast.push({ tone: "danger", title: s("Copy failed", "复制失败"), description: messageFrom(cause) }) }
+}
 reloadSettingsOnReconnect(connection, refresh)
 onMounted(refresh)
 </script>
@@ -81,7 +121,10 @@ onMounted(refresh)
 
     <div class="diagnostics-head">
       <h3 class="settings-section-title">{{ s('Connection', '连接') }}</h3>
-      <button class="ui-button" type="button" data-size="sm" data-variant="ghost" :disabled="busy" @click="refresh"><RefreshCw aria-hidden="true" />{{ s('Refresh', '刷新') }}</button>
+      <div class="diagnostics-head-actions">
+        <button class="ui-button" type="button" data-size="sm" data-variant="ghost" :disabled="busy" @click="copyReport"><Copy aria-hidden="true" />{{ s('Copy diagnostics report', '复制诊断报告') }}</button>
+        <button class="ui-button" type="button" data-size="sm" data-variant="ghost" :disabled="busy" @click="refresh"><RefreshCw aria-hidden="true" />{{ s('Refresh', '刷新') }}</button>
+      </div>
     </div>
     <dl class="settings-panel diagnostics-facts">
       <div><dt>{{ s('Server version', '服务器版本') }}</dt><dd>{{ connection.hello?.serverVersion ?? '—' }}</dd></div>
@@ -153,6 +196,7 @@ onMounted(refresh)
 <style scoped>
 .diagnostics-head { display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); margin: var(--space-6) 0 var(--space-2); }
 .diagnostics-head > .settings-section-title { margin: 0; }
+.diagnostics-head-actions { display: flex; flex: none; align-items: center; gap: var(--space-1); }
 .diagnostics-facts { margin-block: 0; }
 .diagnostics-facts > div { display: grid; min-width: 0; grid-template-columns: minmax(0, 1fr) minmax(0, 1.6fr); align-items: center; gap: var(--space-4); min-height: var(--space-11); padding: var(--space-2) var(--space-5); }
 .diagnostics-facts > div + div { border-top: 1px solid var(--border); }
