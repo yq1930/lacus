@@ -3,14 +3,14 @@
 //! input, tracking to a terminal outcome, the steer report of a tool-saved
 //! job's outcome, and retention.
 use crate::{
-    document::{Job, Mode, Origin, Schedule, canonical_instant},
+    document::{Job, Mode, Origin, Schedule, ScheduleDocument, canonical_instant},
     methods::{Binding, Shared, bind_job, host_bound, read_document, session_policy, window_after},
     runs::{self, ReportTo, Run, RunEnded, RunState, SchedulerError, SessionOrigin, stamp},
 };
 use chrono::{DateTime, Duration, Local, SecondsFormat, Utc};
 use lacus_agent_capabilities::settings::SettingsScope;
 use lacus_agent_types::{AgentEvent, EventKind, PermissionPolicy, PermissionPreset, TurnOutcome};
-use lacus_app_server::settings::SettingsError;
+use lacus_app_server::settings::{SettingsError, SettingsSnapshot};
 use rutis_bridge::session::{HostDispatch, settle};
 use serde_json::{Value, json};
 use std::{collections::HashSet, sync::Arc, time::Duration as StdDuration};
@@ -153,15 +153,16 @@ pub async fn accept(shared: Arc<Shared>, job_id: &str) -> Result<Run, SchedulerE
 /// later when the job catches up ([`catches_up`]), and otherwise one `missed`
 /// record covers the gap. An `at` job is disabled once its instant has passed.
 /// `previous` is the clock of this timer's last completed pass; the pass
-/// returns its own.
+/// returns its own clock and the next window worth waking for.
 pub async fn tick(
     shared: &Arc<Shared>,
+    snapshot: &SettingsSnapshot<ScheduleDocument>,
     previous: Option<DateTime<Utc>>,
-) -> Result<DateTime<Utc>, SchedulerError> {
-    let cancel = CancellationToken::new();
-    let document = read_document(shared, &cancel).await?.document;
+) -> Result<(DateTime<Utc>, Option<DateTime<Utc>>), SchedulerError> {
+    let document = &snapshot.document;
     let history = runs::read(&shared.files).await?;
     let now = Utc::now();
+    let mut wake: Option<DateTime<Utc>> = None;
     for job in document.jobs.iter().filter(|job| job.enabled) {
         let Ok(next) = job.next_window(window_after(job, &history)) else {
             continue;
@@ -178,18 +179,33 @@ pub async fn tick(
             let missed = now - latest >= Duration::seconds(GRACE_SECONDS)
                 && !catches_up(job, latest, now, previous);
             record(shared, job, stamp(latest), missed).await?;
+            if matches!(job.schedule, Schedule::At(_)) {
+                wake = earlier_wake(wake, now + Duration::seconds(1));
+            } else if let Ok(Some(following)) = job.next_window(latest) {
+                wake = earlier_wake(wake, following);
+            }
             continue;
         }
-        if matches!(job.schedule, Schedule::At(_))
-            && next.is_none()
-            && !history
+        if matches!(job.schedule, Schedule::At(_)) && next.is_none() {
+            if !history
                 .iter()
                 .any(|run| run.job_id == job.id && !run.state.is_terminal())
-        {
-            disable(shared, &job.id).await?;
+            {
+                disable(shared, snapshot, &job.id).await?;
+            } else {
+                wake = earlier_wake(wake, now + Duration::seconds(1));
+            }
+            continue;
+        }
+        if let Some(due) = next {
+            wake = earlier_wake(wake, due);
         }
     }
-    Ok(now)
+    Ok((now, wake))
+}
+
+fn earlier_wake(current: Option<DateTime<Utc>>, candidate: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    Some(current.map_or(candidate, |current| current.min(candidate)))
 }
 
 /// Whether a window past its grace still runs (A.4): the job catches up, and
@@ -222,11 +238,14 @@ fn caught_up(run: &Run) -> Option<DateTime<Utc>> {
 }
 
 /// Disables a job whose `at` instant has passed. A conflicting write is left
-/// for the next tick, which repeats the check.
-async fn disable(shared: &Arc<Shared>, job_id: &str) -> Result<(), SchedulerError> {
+/// for the reloaded document, which repeats the check.
+async fn disable(
+    shared: &Arc<Shared>,
+    snapshot: &SettingsSnapshot<ScheduleDocument>,
+    job_id: &str,
+) -> Result<(), SchedulerError> {
     let cancel = CancellationToken::new();
-    let snapshot = read_document(shared, &cancel).await?;
-    let mut document = snapshot.document;
+    let mut document = snapshot.document.clone();
     let Some(job) = document
         .jobs
         .iter_mut()
@@ -242,7 +261,10 @@ async fn disable(shared: &Arc<Shared>, job_id: &str) -> Result<(), SchedulerErro
         .update(SettingsScope::User, &snapshot.revision, document, &cancel)
         .await
     {
-        Ok(_) | Err(SettingsError::Conflict) => Ok(()),
+        Ok(_) | Err(SettingsError::Conflict) => {
+            shared.schedule_changed();
+            Ok(())
+        }
         Err(error) => Err(SchedulerError::new(
             "service_unavailable",
             error.to_string(),

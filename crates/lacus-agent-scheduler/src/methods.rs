@@ -18,19 +18,28 @@ use lacus_app_server::{
     SessionPermissions, SessionRef, SessionsError,
     methods::ManagementMethods,
     plugin_files::PluginFileTransactions,
-    settings::{SettingsError, SettingsService},
+    settings::{
+        BusinessDocument, SettingsChanged, SettingsError, SettingsService, SettingsSnapshot,
+        settings_changes,
+    },
 };
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use rutis_bridge::session::{HostDispatch, host_key};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{collections::HashSet, sync::Arc};
+use std::{
+    collections::HashSet,
+    sync::{Arc, atomic::Ordering},
+};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 const NAMESPACE: &str = "schedule";
 const DEFAULT_HISTORY_LIMIT: u32 = 20;
 const MAX_HISTORY_LIMIT: u32 = 50;
+/// Longest the timer sleeps while work is enabled, so a wake from system sleep
+/// still catches up.
+const MAX_TIMER_SLEEP: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Process owner of the `schedule` namespace.
 pub struct SchedulerPlugin {
@@ -91,7 +100,25 @@ impl DynPlugin for SchedulerPlugin {
                 tasks: TaskTracker::new(),
                 retention: Default::default(),
                 reporting: Default::default(),
+                document: std::sync::Mutex::new(None),
+                document_generation: std::sync::atomic::AtomicU64::new(0),
+                document_changed: tokio::sync::Notify::new(),
             });
+            let changed = shared.clone();
+            let listener = ctx
+                .listen::<SettingsChanged>()
+                .name(settings_changes(ScheduleDocument::NAMESPACE))
+                .on(move |_, _| {
+                    let shared = changed.clone();
+                    async move {
+                        shared.schedule_changed();
+                        Ok(None)
+                    }
+                })?;
+            ctx.effect(move || async move {
+                drop(listener);
+                Ok(())
+            })?;
             let cleanup = shared.clone();
             ctx.effect(move || async move {
                 cleanup.stop.cancel();
@@ -142,18 +169,66 @@ impl DynPlugin for SchedulerPlugin {
             )?;
             let timer = shared.clone();
             shared.spawn(async move {
-                let mut ticks = 0u32;
                 // The clock of the last completed pass: a window after it came
                 // due while this timer was not passing, which a job may catch up.
                 let mut passed = None;
-                while timer.pause(std::time::Duration::from_secs(1)).await {
-                    match crate::engine::tick(&timer, passed).await {
-                        Ok(now) => passed = Some(now),
-                        Err(error) => tracing::warn!(%error, "scheduler tick failed"),
+                let mut last_retention = std::time::Instant::now();
+                while !timer.stop.is_cancelled() {
+                    let snapshot = match timer.schedule_snapshot(&timer.stop).await {
+                        Ok(snapshot) => snapshot,
+                        Err(error) => {
+                            if timer.stop.is_cancelled() {
+                                break;
+                            }
+                            tracing::warn!(%error, "scheduler tick failed");
+                            if !timer
+                                .wait_changed(Some(std::time::Duration::from_secs(1)))
+                                .await
+                            {
+                                break;
+                            }
+                            continue;
+                        }
+                    };
+                    if !snapshot.document.jobs.iter().any(|job| job.enabled) {
+                        let idle_wait = if timer.retention_pending() {
+                            if last_retention.elapsed() >= std::time::Duration::from_secs(60) {
+                                last_retention = std::time::Instant::now();
+                                crate::engine::prune(timer.clone()).await;
+                            }
+                            timer.retention_pending().then(|| {
+                                std::time::Duration::from_secs(60)
+                                    .saturating_sub(last_retention.elapsed())
+                                    .max(std::time::Duration::from_millis(1))
+                            })
+                        } else {
+                            None
+                        };
+                        if !timer.wait_changed(idle_wait).await {
+                            break;
+                        }
+                        continue;
                     }
-                    ticks += 1;
-                    if ticks.is_multiple_of(60) && timer.retention_pending() {
-                        crate::engine::prune(timer.clone()).await;
+                    let wait = match crate::engine::tick(&timer, &snapshot, passed).await {
+                        Ok((now, next)) => {
+                            passed = Some(now);
+                            if timer.retention_pending()
+                                && last_retention.elapsed() >= std::time::Duration::from_secs(60)
+                            {
+                                last_retention = std::time::Instant::now();
+                                crate::engine::prune(timer.clone()).await;
+                            }
+                            next.and_then(|at| (at - now).to_std().ok())
+                                .unwrap_or(MAX_TIMER_SLEEP)
+                                .clamp(std::time::Duration::from_millis(1), MAX_TIMER_SLEEP)
+                        }
+                        Err(error) => {
+                            tracing::warn!(%error, "scheduler tick failed");
+                            std::time::Duration::from_secs(1)
+                        }
+                    };
+                    if !timer.wait_changed(Some(wait)).await {
+                        break;
                     }
                 }
             });
@@ -182,6 +257,10 @@ pub(crate) struct Shared {
     /// Runs whose report call or diagnostic write is still in flight; their
     /// records are not eligible for retention (A.7).
     pub(crate) reporting: std::sync::Mutex<HashSet<String>>,
+    /// The last read of the schedule document; cleared on `SettingsChanged`.
+    pub(crate) document: std::sync::Mutex<Option<Arc<SettingsSnapshot<ScheduleDocument>>>>,
+    pub(crate) document_generation: std::sync::atomic::AtomicU64,
+    pub(crate) document_changed: tokio::sync::Notify,
 }
 
 impl Shared {
@@ -202,6 +281,44 @@ impl Shared {
         tokio::select! {
             _ = self.stop.cancelled() => false,
             _ = tokio::time::sleep(delay) => true,
+        }
+    }
+
+    /// The cached schedule snapshot, read again only after a change.
+    pub(crate) async fn schedule_snapshot(
+        &self,
+        cancel: &CancellationToken,
+    ) -> Result<Arc<SettingsSnapshot<ScheduleDocument>>, SchedulerError> {
+        if let Some(cached) = self.document.lock().unwrap().clone() {
+            return Ok(cached);
+        }
+        let generation = self.document_generation.load(Ordering::Acquire);
+        let snapshot = Arc::new(read_document(self, cancel).await?);
+        let mut cache = self.document.lock().unwrap();
+        if self.document_generation.load(Ordering::Acquire) == generation {
+            *cache = Some(snapshot.clone());
+        }
+        Ok(snapshot)
+    }
+
+    /// Drops the cached schedule document and wakes the timer.
+    pub(crate) fn schedule_changed(&self) {
+        self.document_generation.fetch_add(1, Ordering::AcqRel);
+        *self.document.lock().unwrap() = None;
+        self.document_changed.notify_one();
+    }
+
+    /// Waits for a schedule change, the stop signal, or `delay` when given.
+    pub(crate) async fn wait_changed(&self, delay: Option<std::time::Duration>) -> bool {
+        tokio::select! {
+            _ = self.stop.cancelled() => false,
+            _ = self.document_changed.notified() => true,
+            _ = async {
+                match delay {
+                    Some(delay) => tokio::time::sleep(delay).await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => true,
         }
     }
 }

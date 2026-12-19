@@ -266,8 +266,8 @@ impl FileTools {
         let input = &call.input;
         match call.name.as_str() {
             "read" => read::run(self, &call.id, input, reads, cancel).await,
-            "write" => write::run(self, input, reads, cancel).await,
-            "edit" => edit::run(self, input, reads, cancel).await,
+            "write" => write::run(self, &call.id, input, reads, cancel).await,
+            "edit" => edit::run(self, &call.id, input, reads, cancel).await,
             "glob" => search::glob(self, input, cancel).await,
             "grep" => search::grep(self, &call.id, input, cancel, true).await,
             name => Err(HostError::failed(format!("unknown file tool: {name}"))),

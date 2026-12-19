@@ -61,8 +61,10 @@ impl MemberWorktrees {
         Self { dir }
     }
 
-    fn dir(&self) -> PathBuf {
-        std::fs::canonicalize(&self.dir).unwrap_or_else(|_| self.dir.clone())
+    async fn dir(&self) -> PathBuf {
+        tokio::fs::canonicalize(&self.dir)
+            .await
+            .unwrap_or_else(|_| self.dir.clone())
     }
 
     /// Makes a worktree on a new branch `lacus/<name>-<6 hex>` from the HEAD
@@ -75,11 +77,13 @@ impl MemberWorktrees {
         let suffix = uuid::Uuid::new_v4().simple().to_string();
         let branch = format!("{PREFIX}{}-{}", slug(name), &suffix[..6]);
         let path = worktree_path(&self.dir, &main, &branch);
-        if path.exists() {
+        if tokio::fs::try_exists(&path).await.unwrap_or(false) {
             return Err(format!("{} already exists", path.display()));
         }
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+            tokio::fs::create_dir_all(parent)
+                .await
+                .map_err(|error| error.to_string())?;
         }
         let mut command = git(&root);
         command
@@ -88,13 +92,14 @@ impl MemberWorktrees {
             .arg(&base);
         if let Err(error) = run(command, ADD_TIMEOUT).await {
             if let Some(parent) = path.parent() {
-                let _ = std::fs::remove_dir(parent);
+                let _ = tokio::fs::remove_dir(parent).await;
             }
             return Err(error.to_string());
         }
-        let path = std::fs::canonicalize(&path).unwrap_or(path);
+        let path = tokio::fs::canonicalize(&path).await.unwrap_or(path);
+        let cwd = place_in(&path, &root, leader).await;
         Ok(Made {
-            cwd: place_in(&path, &root, leader),
+            cwd,
             root: path,
             branch,
             base,
@@ -114,7 +119,7 @@ impl MemberWorktrees {
             return;
         }
         if let Some(parent) = made.root.parent() {
-            let _ = std::fs::remove_dir(parent);
+            let _ = tokio::fs::remove_dir(parent).await;
         }
         let mut command = git(leader);
         command.args(["branch", "-D", "--", &made.branch]);
@@ -124,18 +129,20 @@ impl MemberWorktrees {
     /// The root of the member worktree `member` works in: one made under
     /// [`dir`](Self::dir), and not the worktree `leader` works in, which a
     /// member sharing its leader's directory shares too.
-    fn root_of(&self, member: &Path, leader: &Path) -> Option<PathBuf> {
-        let dir = self.dir();
+    async fn root_of(&self, member: &Path, leader: &Path) -> Option<PathBuf> {
+        let dir = self.dir().await;
         let mut parts = member.strip_prefix(&dir).ok()?.components();
         let root = dir.join(parts.next()?).join(parts.next()?);
-        let leader = std::fs::canonicalize(leader).unwrap_or_else(|_| leader.to_path_buf());
+        let leader = tokio::fs::canonicalize(leader)
+            .await
+            .unwrap_or_else(|_| leader.to_path_buf());
         (!leader.starts_with(&root)).then_some(root)
     }
 
     /// The branch and root of the member worktree `member` works in, while
     /// it exists.
     pub async fn describe(&self, member: &Path, leader: &Path) -> Option<(String, PathBuf)> {
-        let root = self.root_of(member, leader)?;
+        let root = self.root_of(member, leader).await?;
         let branch = branch(&root).await?;
         Some((branch, root))
     }
@@ -145,10 +152,10 @@ impl MemberWorktrees {
     /// anew from the HEAD of the worktree `leader` is in. `None` when the
     /// member has no worktree of its own or it is still there.
     pub async fn restore(&self, member: &Path, leader: &Path) -> Result<Option<Made>, String> {
-        let Some(root) = self.root_of(member, leader) else {
+        let Some(root) = self.root_of(member, leader).await else {
             return Ok(None);
         };
-        if root.exists() {
+        if tokio::fs::try_exists(&root).await.unwrap_or(false) {
             return Ok(None);
         }
         let leaf = root
@@ -165,7 +172,9 @@ impl MemberWorktrees {
         prune.args(["worktree", "prune"]);
         let _ = run(prune, GIT_TIMEOUT).await;
         if let Some(parent) = root.parent() {
-            std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+            tokio::fs::create_dir_all(parent)
+                .await
+                .map_err(|error| error.to_string())?;
         }
         let mut exists = git(&leader_root);
         exists.args(["rev-parse", "--verify", "--quiet"]);
@@ -235,7 +244,7 @@ impl MemberWorktrees {
             return Some(unreadable(error.to_string()));
         }
         if let Some(parent) = root.parent() {
-            let _ = std::fs::remove_dir(parent);
+            let _ = tokio::fs::remove_dir(parent).await;
         }
         let mut delete = git(leader);
         delete.args(["branch", "-d", "--", &branch]);
@@ -335,13 +344,24 @@ fn counted(count: u64, noun: &str) -> String {
 
 /// The member's directory in its worktree `made`: where `leader` lies in
 /// the leader's worktree `leader_root`, when the new worktree has it.
-fn place_in(made: &Path, leader_root: &Path, leader: &Path) -> PathBuf {
-    let leader = std::fs::canonicalize(leader).unwrap_or_else(|_| leader.to_path_buf());
-    let leader_root =
-        std::fs::canonicalize(leader_root).unwrap_or_else(|_| leader_root.to_path_buf());
-    match leader.strip_prefix(&leader_root) {
-        Ok(relative) if !relative.as_os_str().is_empty() && made.join(relative).is_dir() => {
-            made.join(relative)
+async fn place_in(made: &Path, leader_root: &Path, leader: &Path) -> PathBuf {
+    let leader = tokio::fs::canonicalize(leader)
+        .await
+        .unwrap_or_else(|_| leader.to_path_buf());
+    let leader_root = tokio::fs::canonicalize(leader_root)
+        .await
+        .unwrap_or_else(|_| leader_root.to_path_buf());
+    let placed = match leader.strip_prefix(&leader_root) {
+        Ok(relative) if !relative.as_os_str().is_empty() => Some(made.join(relative)),
+        _ => None,
+    };
+    match placed {
+        Some(placed)
+            if tokio::fs::metadata(&placed)
+                .await
+                .is_ok_and(|metadata| metadata.is_dir()) =>
+        {
+            placed
         }
         _ => made.to_path_buf(),
     }

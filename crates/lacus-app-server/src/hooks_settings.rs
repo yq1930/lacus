@@ -5,7 +5,10 @@
 use crate::{
     methods::{ManagementMethods, SelectionScope},
     protocol::canonical_cwd,
-    settings::{BusinessDocument, SettingsError, SettingsScope, SettingsService, SettingsSnapshot},
+    settings::{
+        BusinessDocument, SettingsChanged, SettingsError, SettingsScope, SettingsService,
+        SettingsSnapshot, settings_changes,
+    },
 };
 use lacus_agent_capabilities::{
     file_storage::{FileStorage, FileStorageError},
@@ -20,9 +23,12 @@ use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 use tokio_util::sync::CancellationToken;
 
@@ -30,6 +36,8 @@ use tokio_util::sync::CancellationToken;
 const PROJECT_FILE: &str = ".lacus/hooks.json";
 /// A hook document larger than this is refused without reading it.
 const PROJECT_FILE_LIMIT: usize = 1024 * 1024;
+/// The most project hook files one reader caches.
+const MAX_PROJECT_FILE_CACHE: usize = 64;
 
 impl BusinessDocument for HooksDocument {
     const NAMESPACE: &'static str = "hooks";
@@ -132,6 +140,45 @@ struct SettingsHookSources {
     settings: Arc<SettingsService>,
     files: Arc<FileStorage>,
     home: Option<PathBuf>,
+    generation: AtomicU64,
+    settings_cache: Mutex<Option<Arc<CachedHookSettings>>>,
+    project_files: Mutex<HashMap<PathBuf, CachedProjectFile>>,
+}
+
+struct CachedHookSettings {
+    user: SettingsSnapshot<HooksDocument>,
+    projects: SettingsSnapshot<HooksProjects>,
+    plugins: SettingsSnapshot<HooksPlugins>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ProjectFileStamp {
+    exists: bool,
+    modified: Option<std::time::SystemTime>,
+    len: u64,
+}
+
+async fn project_file_stamp(path: &Path) -> Option<ProjectFileStamp> {
+    match tokio::fs::metadata(path).await {
+        Ok(metadata) => Some(ProjectFileStamp {
+            exists: true,
+            modified: metadata.modified().ok(),
+            len: metadata.len(),
+        }),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(ProjectFileStamp {
+            exists: false,
+            modified: None,
+            len: 0,
+        }),
+        Err(_) => None,
+    }
+}
+
+#[derive(Clone)]
+struct CachedProjectFile {
+    stamp: ProjectFileStamp,
+    state: HookSourceState,
+    document: Option<HooksDocument>,
 }
 
 /// The user source of one read: missing until something is stored.
@@ -158,28 +205,20 @@ impl ReadHookSources for SettingsHookSources {
     ) -> lacus_agent_capabilities::host::HostFuture<'_, HookSourcesSnapshot> {
         let cwd = cwd.to_path_buf();
         Box::pin(async move {
-            let user = self
-                .settings
-                .read::<HooksDocument>(SettingsScope::User, &cancel)
-                .await
-                .map_err(host_error)?;
-            let projects = self
-                .settings
-                .read::<HooksProjects>(SettingsScope::User, &cancel)
-                .await
-                .map_err(host_error)?;
-            let plugins = self
-                .settings
-                .read::<HooksPlugins>(SettingsScope::User, &cancel)
-                .await
-                .map_err(host_error)?;
-            let mut sources = vec![user_source(&user.revision, user.document)];
+            let cached = self.cached_settings(&cancel).await?;
+            let mut sources = vec![user_source(
+                &cached.user.revision,
+                cached.user.document.clone(),
+            )];
             // A hook point reads; it never authorizes. The Session's own
             // creation registered its root.
             if let Some(root) = self.settings.project_root(&cwd) {
-                sources.push(self.project(root, &projects.document, &cancel).await?);
+                sources.push(
+                    self.project(root, &cached.projects.document, &cancel)
+                        .await?,
+                );
             }
-            sources.extend(plugin_sources(plugins.document));
+            sources.extend(plugin_sources(cached.plugins.document.clone()));
             Ok(HookSourcesSnapshot { sources })
         })
     }
@@ -190,6 +229,60 @@ impl ReadHookSources for SettingsHookSources {
 }
 
 impl SettingsHookSources {
+    fn new(settings: Arc<SettingsService>, files: Arc<FileStorage>, home: Option<PathBuf>) -> Self {
+        Self {
+            settings,
+            files,
+            home,
+            generation: AtomicU64::new(0),
+            settings_cache: Mutex::new(None),
+            project_files: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn invalidate(&self) {
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        *self.settings_cache.lock().unwrap() = None;
+    }
+
+    async fn cached_settings(
+        &self,
+        cancel: &CancellationToken,
+    ) -> Result<Arc<CachedHookSettings>, lacus_agent_capabilities::host::HostError> {
+        {
+            let cache = self.settings_cache.lock().unwrap();
+            if let Some(cached) = cache.as_ref() {
+                return Ok(cached.clone());
+            }
+        }
+        let generation = self.generation.load(Ordering::Acquire);
+        let user = self
+            .settings
+            .read::<HooksDocument>(SettingsScope::User, cancel)
+            .await
+            .map_err(host_error)?;
+        let projects = self
+            .settings
+            .read::<HooksProjects>(SettingsScope::User, cancel)
+            .await
+            .map_err(host_error)?;
+        let plugins = self
+            .settings
+            .read::<HooksPlugins>(SettingsScope::User, cancel)
+            .await
+            .map_err(host_error)?;
+        let cached = Arc::new(CachedHookSettings {
+            user,
+            projects,
+            plugins,
+        });
+        let mut cache = self.settings_cache.lock().unwrap();
+        if self.generation.load(Ordering::Acquire) == generation {
+            *cache = Some(cached.clone());
+        }
+        Ok(cached)
+    }
+
     /// The sources of a workspace whose root the caller authorized.
     async fn authorized(
         &self,
@@ -220,45 +313,98 @@ impl SettingsHookSources {
             .files
             .path(root, PROJECT_FILE)
             .map_err(|error| host_error_message(error.to_string()))?;
-        let state = match self
-            .files
-            .read_limited(&path, PROJECT_FILE_LIMIT, cancel)
-            .await
-        {
-            Ok(bytes) => match serde_json::from_slice::<HooksDocument>(&bytes) {
-                Ok(document) => {
-                    return Ok(HookSourceSnapshot {
-                        id: HookSourceId::Project,
-                        path: Some(workspace.join(PROJECT_FILE)),
-                        enabled: projects.enabled.contains(&workspace_key),
-                        state: HookSourceState::Ok,
-                        document: Some(document),
-                    });
+        let file_path = workspace.join(PROJECT_FILE);
+        let stamp = project_file_stamp(&file_path).await;
+        let cached = stamp.and_then(|stamp| {
+            let cache = self.project_files.lock().unwrap();
+            let entry = cache.get(&file_path)?;
+            (entry.stamp == stamp).then(|| (entry.state.clone(), entry.document.clone()))
+        });
+        let (state, document) = match cached {
+            Some(cached) => cached,
+            None => {
+                let read = match self
+                    .files
+                    .read_limited(&path, PROJECT_FILE_LIMIT, cancel)
+                    .await
+                {
+                    Ok(bytes) => match serde_json::from_slice::<HooksDocument>(&bytes) {
+                        Ok(document) => (HookSourceState::Ok, Some(document)),
+                        Err(error) => (
+                            HookSourceState::Invalid(format!(
+                                "invalid hook document at line {}, column {}",
+                                error.line(),
+                                error.column()
+                            )),
+                            None,
+                        ),
+                    },
+                    Err(FileStorageError::Io(error))
+                        if error.kind() == std::io::ErrorKind::NotFound =>
+                    {
+                        (HookSourceState::Missing, None)
+                    }
+                    Err(FileStorageError::Cancelled) => {
+                        return Err(lacus_agent_capabilities::host::HostError::Cancelled(
+                            "hook sources read cancelled".into(),
+                        ));
+                    }
+                    Err(error) => (HookSourceState::Invalid(error.to_string()), None),
+                };
+                if let Some(stamp) = stamp {
+                    let mut cache = self.project_files.lock().unwrap();
+                    if cache.len() >= MAX_PROJECT_FILE_CACHE && !cache.contains_key(&file_path) {
+                        cache.clear();
+                    }
+                    cache.insert(
+                        file_path.clone(),
+                        CachedProjectFile {
+                            stamp,
+                            state: read.0.clone(),
+                            document: read.1.clone(),
+                        },
+                    );
                 }
-                Err(error) => HookSourceState::Invalid(format!(
-                    "invalid hook document at line {}, column {}",
-                    error.line(),
-                    error.column()
-                )),
-            },
-            Err(FileStorageError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
-                HookSourceState::Missing
+                read
             }
-            Err(FileStorageError::Cancelled) => {
-                return Err(lacus_agent_capabilities::host::HostError::Cancelled(
-                    "hook sources read cancelled".into(),
-                ));
-            }
-            Err(error) => HookSourceState::Invalid(error.to_string()),
         };
         Ok(HookSourceSnapshot {
             id: HookSourceId::Project,
-            path: Some(workspace.join(PROJECT_FILE)),
+            path: Some(file_path),
             enabled: projects.enabled.contains(&workspace_key),
             state,
-            document: None,
+            document,
         })
     }
+}
+
+fn watch_hook_sources(ctx: &Ctx, sources: Arc<SettingsHookSources>) -> rutis::Result<()> {
+    let mut listeners = Vec::new();
+    for namespace in [
+        HooksDocument::NAMESPACE,
+        HooksProjects::NAMESPACE,
+        HooksPlugins::NAMESPACE,
+    ] {
+        listeners.push(
+            ctx.listen::<SettingsChanged>()
+                .name(settings_changes(namespace))
+                .on({
+                    let sources = sources.clone();
+                    move |_, _| {
+                        let sources = sources.clone();
+                        async move {
+                            sources.invalidate();
+                            Ok(None)
+                        }
+                    }
+                })?,
+        );
+    }
+    ctx.effect(move || async move {
+        drop(listeners);
+        Ok(())
+    })?;
+    Ok(())
 }
 
 fn host_error(error: SettingsError) -> lacus_agent_capabilities::host::HostError {
@@ -314,14 +460,9 @@ impl DynPlugin for HookSourcesPlugin {
         Box::pin(async move {
             let settings = ctx.require_at(&self.settings)?;
             let files = ctx.require_at(&self.files)?;
-            ctx.provide_at(
-                self.host.clone(),
-                Arc::new(HookSourcesHost(Arc::new(SettingsHookSources {
-                    settings,
-                    files,
-                    home: self.home.clone(),
-                }))),
-            )?;
+            let sources = Arc::new(SettingsHookSources::new(settings, files, self.home.clone()));
+            watch_hook_sources(ctx, sources.clone())?;
+            ctx.provide_at(self.host.clone(), Arc::new(HookSourcesHost(sources)))?;
             Ok(Effect::Done)
         })
     }
@@ -405,11 +546,11 @@ fn reader(
     files: &Arc<FileStorage>,
     home: Option<PathBuf>,
 ) -> Arc<SettingsHookSources> {
-    Arc::new(SettingsHookSources {
-        settings: settings.clone(),
-        files: files.clone(),
+    Arc::new(SettingsHookSources::new(
+        settings.clone(),
+        files.clone(),
         home,
-    })
+    ))
 }
 
 /// Hooks' owner operations (PluginManager §3.7): PluginManager registers and
@@ -579,6 +720,7 @@ impl DynPlugin for HooksSettingsPlugin {
             });
             ctx.provide_as::<HooksService>(service)?;
             let reader = reader(&settings, &files, self.product_home.clone());
+            watch_hook_sources(ctx, reader.clone())?;
             methods.register(
                 ctx,
                 "hooks",
@@ -761,11 +903,7 @@ mod tests {
             .unwrap();
         let settings = root.get::<SettingsService>().unwrap();
         let files = root.get::<FileStorage>().unwrap();
-        let sources = SettingsHookSources {
-            settings: settings.clone(),
-            files,
-            home: Some(home.clone()),
-        };
+        let sources = SettingsHookSources::new(settings.clone(), files, Some(home.clone()));
         let snapshot = sources.sources(&project, cancel.clone()).await.unwrap();
         assert_eq!(
             snapshot.sources.len(),

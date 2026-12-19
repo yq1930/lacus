@@ -59,6 +59,8 @@ pub struct SkillsCatalog {
     user_root: PathBuf,
     /// The user's Claude Code directory, `~/.claude`, read after the user root.
     user_claude: PathBuf,
+    canonical_user_root: Option<PathBuf>,
+    canonical_user_claude: Option<PathBuf>,
     settings: Arc<dyn SkillSettings>,
     state: tokio::sync::Mutex<CatalogState>,
     /// Serializes settings reloads so a later read is never overwritten by
@@ -131,26 +133,24 @@ impl SkillsCatalog {
         }
     }
 
-    /// The project root of `cwd`, unless it is the user root. Its scope also
-    /// reads the project's Claude Code directory, `cwd/.claude`.
-    fn project_root(&self, cwd: &Path) -> Option<PathBuf> {
-        let root = cwd.join(SKILLS_DIR);
-        let same = matches!(
-            (root.canonicalize(), self.user_root.canonicalize()),
-            (Ok(a), Ok(b)) if a == b
-        );
-        (!same).then_some(root)
+    async fn same_as(cached: Option<&PathBuf>, path: &Path) -> bool {
+        match (cached, tokio::fs::canonicalize(path).await) {
+            (Some(cached), Ok(path)) => *cached == path,
+            _ => false,
+        }
     }
 
-    /// The project's Claude Code directory, `<cwd>/.claude`, unless it is the
-    /// user's. Its scope reads its Skills and commands after the project root.
-    fn project_claude(&self, cwd: &Path) -> Option<PathBuf> {
+    /// The project root of `cwd`, unless it is the user root, and its Claude
+    /// Code directory, `cwd/.claude`, unless it is the user's.
+    async fn project_scope(&self, cwd: &Path) -> Option<(PathBuf, Option<PathBuf>)> {
+        let root = cwd.join(SKILLS_DIR);
+        if Self::same_as(self.canonical_user_root.as_ref(), &root).await {
+            return None;
+        }
         let claude = cwd.join(CLAUDE_DIR);
-        let same = matches!(
-            (claude.canonicalize(), self.user_claude.canonicalize()),
-            (Ok(a), Ok(b)) if a == b
-        );
-        (!same).then_some(claude)
+        let claude =
+            (!Self::same_as(self.canonical_user_claude.as_ref(), &claude).await).then_some(claude);
+        Some((root, claude))
     }
 
     /// A scope root (and its Claude Code directory) that cannot be read on
@@ -182,6 +182,10 @@ impl SkillsCatalog {
         if self.state.lock().await.settings.is_err() {
             self.reload_settings().await?;
         }
+        let project_scope = match cwd {
+            Some(cwd) => self.project_scope(cwd).await,
+            None => None,
+        };
         let mut state = self.state.lock().await;
         if state.user.is_none() {
             state.user = Some(
@@ -208,13 +212,12 @@ impl SkillsCatalog {
                 entry.insert((registration, snapshot));
             }
         }
-        let project_root = cwd.and_then(|cwd| self.project_root(cwd));
-        if let Some(root) = &project_root
-            && !state.projects.contains_key(root)
+        let project_root = project_scope.as_ref().map(|(root, _)| root.clone());
+        if let Some((root, claude)) = project_scope
+            && !state.projects.contains_key(&root)
         {
-            let claude = cwd.and_then(|cwd| self.project_claude(cwd));
             let snapshot = Self::first_scan(root.clone(), claude, RootKind::Project).await;
-            state.projects.insert(root.clone(), snapshot);
+            state.projects.insert(root, snapshot);
         }
         let roots =
             std::iter::once((
@@ -416,6 +419,10 @@ impl SkillsCatalog {
     ) -> Result<(CatalogVersion, Vec<SkillIssue>), SkillsError> {
         self.check_open()?;
         let _operating = self.operating.lock().await;
+        let project_scope = match target.project {
+            Some(cwd) => self.project_scope(&cwd).await,
+            None => None,
+        };
         self.reload_settings().await?;
         let mut state = self.state.lock().await;
         let root_error = |issue| match issue {
@@ -436,10 +443,7 @@ impl SkillsCatalog {
             ),
             false => None,
         };
-        let project = match target.project.and_then(|cwd| {
-            let root = self.project_root(&cwd)?;
-            Some((root, self.project_claude(&cwd)))
-        }) {
+        let project = match project_scope {
             Some((root, claude)) => {
                 let snapshot = scan_scope(root.clone(), claude, RootKind::Project)
                     .await
@@ -866,9 +870,15 @@ impl SkillsCatalogPlugin {
             .skills(lifecycle.child_token())
             .await
             .map_err(|error| SkillsError::SettingsRead(error.to_string()));
+        let user_root = platform.home.join(SKILLS_DIR);
+        let user_claude = platform.home.join(CLAUDE_DIR);
+        let canonical_user_root = tokio::fs::canonicalize(&user_root).await.ok();
+        let canonical_user_claude = tokio::fs::canonicalize(&user_claude).await.ok();
         let catalog = Arc::new(SkillsCatalog {
-            user_root: platform.home.join(SKILLS_DIR),
-            user_claude: platform.home.join(CLAUDE_DIR),
+            user_root,
+            user_claude,
+            canonical_user_root,
+            canonical_user_claude,
             settings: settings.clone(),
             state: tokio::sync::Mutex::new(CatalogState {
                 user: None,

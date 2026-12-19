@@ -47,6 +47,7 @@ pub(super) fn definition() -> Value {
 
 pub(super) async fn run(
     tools: &FileTools,
+    call_id: &str,
     input: &JsonObject,
     reads: &FileReads,
     cancel: CancellationToken,
@@ -122,6 +123,7 @@ pub(super) async fn run(
                     limit: total_lines,
                     encoding,
                     established,
+                    source_calls: vec![call_id.to_owned()],
                 },
             );
             if let Some(stat) = stat {

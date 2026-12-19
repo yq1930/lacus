@@ -4,12 +4,15 @@ use crate::{
         digest_message, newest_chain, rising_chain, truncate_middle, user_message,
     },
     host::*,
+    workspace_tools::file_reads::FileReads,
 };
 use lacus_agent_runtime::{
     ContextHistory, Timeline, TimelineQuery, TimelineQueryDirection, TimelineQueryOrderBy,
     TimelineQueryPredicate, TimelineQueryScope,
 };
 use lacus_agent_types::*;
+use rutis::Ctx;
+use rutis::host::{CtxHost, Key};
 use serde_json::json;
 use std::{
     collections::{HashMap, HashSet},
@@ -80,6 +83,9 @@ pub(crate) struct ContextPolicy {
     /// The committed `model/call` event the request came from: its sequence
     /// and id place the cached request in a facts list like a store read.
     last_call_event: Mutex<Option<Arc<AgentEvent>>>,
+    /// The branch's file read windows, looked up when the policy runs so the
+    /// assembly order of WorkspaceTools and this part does not matter.
+    file_reads: Option<(Ctx, Key<FileReads>)>,
 }
 pub(crate) struct Estimate {
     pub input: f64,
@@ -453,6 +459,7 @@ impl ContextPolicy {
         model: &ContextModelHost,
         strategy: &CompactionStrategyHost,
         history: &Arc<HistoryRenderer>,
+        file_reads: Option<(Ctx, Key<FileReads>)>,
     ) -> Result<Option<Self>, String> {
         match (&model.0, &strategy.0) {
             (Some(resolver), Some(strategy)) => Ok(Some(Self {
@@ -463,10 +470,16 @@ impl ContextPolicy {
                 prepared: Mutex::new(None),
                 prune: Mutex::new(PruneState::default()),
                 last_call_event: Mutex::new(None),
+                file_reads,
             })),
             (None, None) => Ok(None),
             _ => Err("ContextModelHost and CompactionStrategyHost must be bound together".into()),
         }
+    }
+
+    fn file_reads(&self) -> Option<Arc<FileReads>> {
+        let (ctx, key) = self.file_reads.as_ref()?;
+        ctx.get_at(key)
     }
 
     pub(crate) fn remember_call_event(&self, event: Arc<AgentEvent>) {
@@ -1045,12 +1058,19 @@ impl ContextPolicy {
         {
             let pruned_estimate = self.estimate(&pruned, model.as_ref(), &view.events)?;
             if pruned_estimate.input.max(projected) < model.threshold_tokens() {
-                let mut prune = self.prune.lock().unwrap();
-                if prune.checkpoint_id.as_deref() == view.checkpoint_id() {
-                    for (id, message) in newly_pruned {
-                        prune.pruned_calls.insert(id.clone());
-                        prune.pruned_messages.insert(id, message);
+                let mut pruned_ids = Vec::new();
+                {
+                    let mut prune = self.prune.lock().unwrap();
+                    if prune.checkpoint_id.as_deref() == view.checkpoint_id() {
+                        for (id, message) in newly_pruned {
+                            prune.pruned_calls.insert(id.clone());
+                            prune.pruned_messages.insert(id.clone(), message);
+                            pruned_ids.push(id);
+                        }
                     }
+                }
+                if let Some(reads) = self.file_reads() {
+                    reads.invalidate_calls(&pruned_ids);
                 }
                 ready = pruned;
                 estimate = pruned_estimate;
@@ -1169,6 +1189,86 @@ impl ContextPolicy {
         if candidates.is_empty() {
             return Ok(None);
         }
+        let branches = &view.context.branches;
+        let (mut already_pruned, mut event_ids, pruned_messages) = {
+            let prune = self.prune.lock().unwrap();
+            (
+                prune.pruned_calls.clone(),
+                prune.call_event_ids.clone(),
+                prune.pruned_messages.clone(),
+            )
+        };
+        let recent: HashSet<usize> = {
+            let tool_results: Vec<usize> = view
+                .history
+                .iter()
+                .enumerate()
+                .filter_map(|(index, _)| {
+                    tool_result_entry(view, index, first).map(|entry| entry.index)
+                })
+                .collect();
+            let keep_from = tool_results.len().saturating_sub(KEEP_RECENT_TOOL_RESULTS);
+            tool_results[keep_from..].iter().copied().collect()
+        };
+        let threshold = model.threshold_tokens();
+        let stop_at = threshold * TOOL_RESULT_PRUNE_TARGET_SHARE;
+        let mut projected = initial_input.max(model.count_tokens(&view.prepared));
+        let mut working: Option<ModelRequest> = None;
+        let mut newly_pruned = Vec::new();
+        let superseded = self
+            .file_reads()
+            .map(|reads| reads.superseded_calls())
+            .unwrap_or_default();
+        if !superseded.is_empty() {
+            let tier0: Vec<&ToolResultEntry<'_>> = candidates
+                .iter()
+                .filter(|entry| {
+                    superseded.contains(entry.tool_use_id)
+                        && !already_pruned.contains(entry.tool_use_id)
+                        && !recent.contains(&entry.index)
+                })
+                .collect();
+            if !tier0.is_empty() {
+                self.resolve_call_event_ids(
+                    view,
+                    cancel,
+                    &mut event_ids,
+                    tier0
+                        .iter()
+                        .map(|entry| (entry.tool_use_id, entry.position)),
+                )
+                .await?;
+                for entry in &tier0 {
+                    if newly_pruned.len() >= TOOL_RESULT_PRUNE_LIMIT || projected <= stop_at {
+                        break;
+                    }
+                    check_cancel(cancel)?;
+                    let Some(event_id) = event_ids.get(entry.tool_use_id).cloned() else {
+                        continue;
+                    };
+                    if let Some(pruned) = prune_result(
+                        view,
+                        model,
+                        entry,
+                        &event_id,
+                        &mut working,
+                        &mut projected,
+                        &pruned_messages,
+                    ) {
+                        newly_pruned.push(pruned);
+                    }
+                }
+                for (id, _) in &newly_pruned {
+                    already_pruned.insert(id.clone());
+                }
+                if newly_pruned.len() >= TOOL_RESULT_PRUNE_LIMIT || projected <= stop_at {
+                    check_cancel(cancel)?;
+                    return Ok(working
+                        .filter(|_| !newly_pruned.is_empty())
+                        .map(|request| (Arc::new(request), newly_pruned, projected)));
+                }
+            }
+        }
         let page = self
             .timeline
             .query(newest_chain(
@@ -1210,15 +1310,6 @@ impl ContextPolicy {
                 start
             }
         };
-        let branches = &view.context.branches;
-        let (already_pruned, mut event_ids, pruned_messages) = {
-            let prune = self.prune.lock().unwrap();
-            (
-                prune.pruned_calls.clone(),
-                prune.call_event_ids.clone(),
-                prune.pruned_messages.clone(),
-            )
-        };
         let large: Vec<&ToolResultEntry<'_>> = candidates
             .iter()
             .filter(|entry| {
@@ -1244,18 +1335,6 @@ impl ContextPolicy {
                 .collect(),
             None => Vec::new(),
         };
-        let recent: HashSet<usize> = {
-            let tool_results: Vec<usize> = view
-                .history
-                .iter()
-                .enumerate()
-                .filter_map(|(index, _)| {
-                    tool_result_entry(view, index, first).map(|entry| entry.index)
-                })
-                .collect();
-            let keep_from = tool_results.len().saturating_sub(KEEP_RECENT_TOOL_RESULTS);
-            tool_results[keep_from..].iter().copied().collect()
-        };
         let tertiary: Vec<&ToolResultEntry<'_>> = candidates
             .iter()
             .filter(|entry| {
@@ -1267,7 +1346,9 @@ impl ContextPolicy {
             })
             .collect();
         if large.is_empty() && secondary.is_empty() && tertiary.is_empty() {
-            return Ok(None);
+            return Ok(working
+                .filter(|_| !newly_pruned.is_empty())
+                .map(|request| (Arc::new(request), newly_pruned, projected)));
         }
         self.resolve_call_event_ids(
             view,
@@ -1278,11 +1359,6 @@ impl ContextPolicy {
                 .map(|entry| (entry.tool_use_id, entry.position)),
         )
         .await?;
-        let threshold = model.threshold_tokens();
-        let stop_at = threshold * TOOL_RESULT_PRUNE_TARGET_SHARE;
-        let mut projected = initial_input.max(model.count_tokens(&view.prepared));
-        let mut working: Option<ModelRequest> = None;
-        let mut newly_pruned = Vec::new();
         for entry in &large {
             if newly_pruned.len() >= TOOL_RESULT_PRUNE_LIMIT || projected <= stop_at {
                 break;

@@ -15,7 +15,7 @@ use lacus_agent_types::{ContextCompactionResult, EventKind};
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     num::NonZeroU64,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -152,6 +152,8 @@ pub(crate) struct ReadWindow {
     pub limit: u64,
     pub encoding: TextEncoding,
     pub established: u64,
+    /// The tool calls whose results carry this window in the model's context.
+    pub(crate) source_calls: Vec<String>,
 }
 
 /// A binding and the sequence the branch had reached when the operation that
@@ -176,25 +178,34 @@ pub(crate) enum WriteBinding {
     Text(TextFileBinding),
 }
 
+struct State {
+    bindings: HashMap<PathBuf, Binding>,
+    superseded_calls: HashSet<String>,
+}
+
 /// Bindings keyed by canonical path; lives as long as the branch instance.
 pub struct FileReads {
     timeline: Arc<Timeline>,
-    bindings: Mutex<HashMap<PathBuf, Binding>>,
+    state: Mutex<State>,
 }
 
 impl FileReads {
     pub fn new(timeline: Arc<Timeline>) -> Self {
         Self {
             timeline,
-            bindings: Mutex::new(HashMap::new()),
+            state: Mutex::new(State {
+                bindings: HashMap::new(),
+                superseded_calls: HashSet::new(),
+            }),
         }
     }
     /// The binding `edit` may use: it checks the model's `oldText` against the
     /// file itself, so a compaction does not take it away (#524).
     pub(crate) fn get(&self, path: &Path) -> Option<TextFileBinding> {
-        self.bindings
+        self.state
             .lock()
             .unwrap()
+            .bindings
             .get(path)
             .map(|binding| binding.text.clone())
     }
@@ -206,7 +217,7 @@ impl FileReads {
     /// The binding `write` may use: only while the operation that established
     /// it is still in the model's context.
     pub(crate) async fn write_binding(&self, path: &Path) -> Result<WriteBinding, HostError> {
-        let Some(binding) = self.bindings.lock().unwrap().get(path).cloned() else {
+        let Some(binding) = self.state.lock().unwrap().bindings.get(path).cloned() else {
             return Ok(WriteBinding::None);
         };
         Ok(if self.in_context(binding.established).await? {
@@ -216,14 +227,21 @@ impl FileReads {
         })
     }
     pub(crate) fn set(&self, path: PathBuf, text: TextFileBinding, established: u64) {
-        let mut bindings = self.bindings.lock().unwrap();
-        let (windows, stat, total_lines) = match bindings.remove(&path) {
+        let mut state = self.state.lock().unwrap();
+        let previous = state.bindings.remove(&path);
+        let (windows, stat, total_lines) = match previous {
             Some(binding) if binding.text.raw_revision == text.raw_revision => {
                 (binding.windows, binding.stat, binding.total_lines)
             }
-            _ => (Vec::new(), None, None),
+            Some(binding) => {
+                for window in binding.windows {
+                    state.superseded_calls.extend(window.source_calls);
+                }
+                (Vec::new(), None, None)
+            }
+            None => (Vec::new(), None, None),
         };
-        bindings.insert(
+        state.bindings.insert(
             path,
             Binding {
                 text,
@@ -234,19 +252,59 @@ impl FileReads {
             },
         );
     }
+    /// The tool calls whose read results an overwrite has made stale.
+    pub(crate) fn superseded_calls(&self) -> HashSet<String> {
+        let state = self.state.lock().unwrap();
+        let live: HashSet<&str> = state
+            .bindings
+            .values()
+            .flat_map(|binding| &binding.windows)
+            .flat_map(|window| window.source_calls.iter().map(String::as_str))
+            .collect();
+        state
+            .superseded_calls
+            .iter()
+            .filter(|source| !live.contains(source.as_str()))
+            .cloned()
+            .collect()
+    }
+    /// Drops every read window carried by a compacted tool result, and forgets
+    /// the pruned calls as superseded.
+    pub(crate) fn invalidate_calls(&self, call_ids: &[String]) {
+        if call_ids.is_empty() {
+            return;
+        }
+        let ids: HashSet<&str> = call_ids.iter().map(String::as_str).collect();
+        let mut state = self.state.lock().unwrap();
+        for call_id in call_ids {
+            state.superseded_calls.remove(call_id);
+        }
+        for binding in state.bindings.values_mut() {
+            binding.windows.retain(|window| {
+                !window
+                    .source_calls
+                    .iter()
+                    .any(|source| ids.contains(source.as_str()))
+            });
+        }
+    }
     /// Records a text read window when the binding still has the same raw
     /// revision.
     pub(crate) fn record_window(&self, path: &Path, raw_revision: &[u8; 32], window: ReadWindow) {
-        let mut bindings = self.bindings.lock().unwrap();
-        let Some(binding) = bindings.get_mut(path) else {
+        let mut state = self.state.lock().unwrap();
+        let Some(binding) = state.bindings.get_mut(path) else {
             return;
         };
         if binding.text.raw_revision != *raw_revision {
             return;
         }
+        let sources = window.source_calls.clone();
         binding.windows.push(window);
         if binding.windows.len() > 64 {
             binding.windows.remove(0);
+        }
+        for source in sources {
+            state.superseded_calls.remove(&source);
         }
     }
     /// Records the metadata and line count of a successful text read while the
@@ -258,8 +316,8 @@ impl FileReads {
         stat: FileStat,
         total_lines: u64,
     ) {
-        let mut bindings = self.bindings.lock().unwrap();
-        let Some(binding) = bindings.get_mut(path) else {
+        let mut state = self.state.lock().unwrap();
+        let Some(binding) = state.bindings.get_mut(path) else {
             return;
         };
         if binding.text.raw_revision != *raw_revision {
@@ -282,8 +340,8 @@ impl FileReads {
             return Ok(None);
         }
         let Some((binding, total_lines)) = ({
-            let bindings = self.bindings.lock().unwrap();
-            match bindings.get(path) {
+            let state = self.state.lock().unwrap();
+            match state.bindings.get(path) {
                 Some(binding)
                     if binding.stat.as_ref() == Some(stat) && binding.total_lines.is_some() =>
                 {
@@ -332,13 +390,29 @@ impl FileReads {
         limit: u64,
         total_lines: u64,
     ) -> Result<bool, HostError> {
+        Ok(self
+            .covered_sources(path, raw_revision, encoding, offset, limit, total_lines)
+            .await?
+            .is_some())
+    }
+    /// The tool calls carrying the windows that cover `[offset, offset + limit)`
+    /// of the text file at `raw_revision` within the uncompacted context.
+    pub(crate) async fn covered_sources(
+        &self,
+        path: &Path,
+        raw_revision: &[u8; 32],
+        encoding: &TextEncoding,
+        offset: u64,
+        limit: u64,
+        total_lines: u64,
+    ) -> Result<Option<Vec<String>>, HostError> {
         let windows: Vec<ReadWindow> = {
-            let bindings = self.bindings.lock().unwrap();
-            let Some(binding) = bindings.get(path) else {
-                return Ok(false);
+            let state = self.state.lock().unwrap();
+            let Some(binding) = state.bindings.get(path) else {
+                return Ok(None);
             };
             if binding.text.raw_revision != *raw_revision {
-                return Ok(false);
+                return Ok(None);
             }
             binding
                 .windows
@@ -348,7 +422,7 @@ impl FileReads {
                 .collect()
         };
         if windows.is_empty() {
-            return Ok(false);
+            return Ok(None);
         }
         let min_established = windows
             .iter()
@@ -357,7 +431,7 @@ impl FileReads {
             .expect("a window exists");
         let latest = self.latest_compaction_cut(min_established).await?;
         let mut intervals = Vec::with_capacity(windows.len());
-        let mut empty_window = false;
+        let mut empty_windows = Vec::new();
         for window in windows {
             let in_context = match latest {
                 None => true,
@@ -368,30 +442,47 @@ impl FileReads {
             };
             if in_context {
                 if window.offset == 1 && window.limit == 0 {
-                    empty_window = true;
+                    empty_windows.push(window.clone());
                 }
-                intervals.push((window.offset, window.offset.saturating_add(window.limit)));
+                intervals.push((
+                    window.offset,
+                    window.offset.saturating_add(window.limit),
+                    window,
+                ));
             }
         }
         if total_lines == 0 {
-            return Ok(offset == 1 && empty_window);
+            if offset != 1 || empty_windows.is_empty() {
+                return Ok(None);
+            }
+            let mut calls = Vec::new();
+            for window in empty_windows {
+                calls.extend(window.source_calls);
+            }
+            calls.sort();
+            calls.dedup();
+            return Ok(Some(calls));
         }
-        intervals.sort_unstable();
+        intervals.sort_unstable_by_key(|(start, stop, _)| (*start, *stop));
         let end = offset.saturating_add(limit);
         let mut cursor = offset;
-        for (start, stop) in intervals {
+        let mut calls = Vec::new();
+        for (start, stop, window) in intervals {
             if stop <= cursor {
                 continue;
             }
             if start > cursor {
-                return Ok(false);
+                return Ok(None);
             }
             cursor = cursor.max(stop);
+            calls.extend(window.source_calls);
             if cursor >= end {
-                return Ok(true);
+                calls.sort();
+                calls.dedup();
+                return Ok(Some(calls));
             }
         }
-        Ok(cursor >= end)
+        Ok(None)
     }
     /// Whether no completed `context/compaction` on this branch cut at or after
     /// the operation that ran when the branch reached `established` (#524).

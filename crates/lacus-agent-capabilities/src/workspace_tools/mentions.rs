@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{
     Arc, Condvar, Mutex,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use std::time::{Duration, Instant};
 
@@ -20,6 +20,8 @@ const MAX_ENTRIES: usize = 50_000;
 const WALK_BUDGET: Duration = Duration::from_secs(2);
 /// A walked index is reused this long before the workspace is walked again.
 const INDEX_TTL: Duration = Duration::from_secs(30);
+/// How many workspace indexes stay cached; the least recently used is dropped.
+const MAX_CACHED_WORKSPACES: usize = 16;
 
 /// Directories never walked, wherever they are.
 const SKIPPED: &[&str] = &[
@@ -65,8 +67,28 @@ pub struct Candidate {
 }
 
 struct Cached {
+    built: Instant,
     at: Instant,
     entries: Arc<Vec<Entry>>,
+}
+
+/// One walk thread's local entries, appended to the shared list once when the
+/// thread finishes.
+struct Collector<'a> {
+    shared: &'a Mutex<Vec<Entry>>,
+    local: Vec<Entry>,
+}
+impl Drop for Collector<'_> {
+    fn drop(&mut self) {
+        if self.local.is_empty() {
+            return;
+        }
+        let mut shared = self
+            .shared
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        shared.append(&mut self.local);
+    }
 }
 
 #[derive(Default)]
@@ -95,10 +117,25 @@ impl BuildGuard {
     fn finish(mut self, entries: Arc<Vec<Entry>>) {
         let (lock, ready) = &*self.state;
         let mut walked = lock.lock().unwrap_or_else(|error| error.into_inner());
+        if !walked.entries.contains_key(&self.root) {
+            while walked.entries.len() >= MAX_CACHED_WORKSPACES {
+                let Some(oldest) = walked
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, cached)| cached.at)
+                    .map(|(root, _)| root.clone())
+                else {
+                    break;
+                };
+                walked.entries.remove(&oldest);
+            }
+        }
+        let now = Instant::now();
         walked.entries.insert(
             self.root.clone(),
             Cached {
-                at: Instant::now(),
+                built: now,
+                at: now,
                 entries,
             },
         );
@@ -140,9 +177,11 @@ impl MentionIndex {
         let (lock, ready) = &*self.state;
         loop {
             let mut walked = lock.lock().unwrap();
-            if let Some(cached) = walked.entries.get(root) {
+            if let Some(cached) = walked.entries.get_mut(root) {
                 let entries = cached.entries.clone();
-                if cached.at.elapsed() < INDEX_TTL {
+                let fresh = cached.built.elapsed() < INDEX_TTL;
+                cached.at = Instant::now();
+                if fresh {
                     return entries;
                 }
                 if walked.building.insert(root.to_path_buf()) {
@@ -168,7 +207,8 @@ impl MentionIndex {
                     .wait(walked)
                     .unwrap_or_else(|error| error.into_inner());
             }
-            if let Some(cached) = walked.entries.get(root) {
+            if let Some(cached) = walked.entries.get_mut(root) {
+                cached.at = Instant::now();
                 return cached.entries.clone();
             }
         }
@@ -180,6 +220,9 @@ impl MentionIndex {
             || query.starts_with('/')
             || query.split('/').any(|part| part == "..")
         {
+            return Vec::new();
+        }
+        if limit == 0 {
             return Vec::new();
         }
         let (prefix, name) = match query.rfind('/') {
@@ -206,15 +249,20 @@ impl MentionIndex {
             };
             ranked.push((score, entry));
         }
-        ranked.sort_by(|(a, x), (b, y)| {
+        fn rank_order(left: &(i64, &Entry), right: &(i64, &Entry)) -> std::cmp::Ordering {
+            let ((a, x), (b, y)) = (left, right);
             b.cmp(a)
                 .then_with(|| x.depth.cmp(&y.depth))
                 .then_with(|| y.dir.cmp(&x.dir))
                 .then_with(|| x.rel.cmp(&y.rel))
-        });
+        }
+        if ranked.len() > limit {
+            ranked.select_nth_unstable_by(limit, rank_order);
+            ranked.truncate(limit);
+        }
+        ranked.sort_unstable_by(rank_order);
         ranked
             .into_iter()
-            .take(limit)
             .map(|(_, entry)| Candidate {
                 relative_path: entry.rel.clone(),
                 absolute_path: root.join(&entry.rel),
@@ -250,17 +298,24 @@ fn walk(root: &Path) -> Vec<Entry> {
         .unwrap_or(4);
     builder.threads(threads);
     let entries = Mutex::new(Vec::new());
+    let count = AtomicUsize::new(0);
     let stopped = AtomicBool::new(false);
     builder.build_parallel().run(|| {
-        let entries = &entries;
+        let mut collector = Collector {
+            shared: &entries,
+            local: Vec::new(),
+        };
         let stopped = &stopped;
+        let count = &count;
         let started = &started;
+        let mut processed = 0usize;
         Box::new(move |entry| {
-            if stopped.load(Ordering::Relaxed) {
+            processed += 1;
+            if processed.is_multiple_of(256) && started.elapsed() >= WALK_BUDGET {
+                stopped.store(true, Ordering::Relaxed);
                 return WalkState::Quit;
             }
-            if started.elapsed() > WALK_BUDGET {
-                stopped.store(true, Ordering::Relaxed);
+            if stopped.load(Ordering::Relaxed) {
                 return WalkState::Quit;
             }
             let Ok(entry) = entry else {
@@ -282,12 +337,11 @@ fn walk(root: &Path) -> Vec<Entry> {
                 dir: entry.file_type().is_some_and(|kind| kind.is_dir()),
                 depth: entry.depth(),
             };
-            let mut entries = entries.lock().unwrap();
-            if entries.len() >= MAX_ENTRIES {
+            if count.fetch_add(1, Ordering::Relaxed) >= MAX_ENTRIES {
                 stopped.store(true, Ordering::Relaxed);
                 return WalkState::Quit;
             }
-            entries.push(entry);
+            collector.local.push(entry);
             WalkState::Continue
         })
     });

@@ -726,7 +726,9 @@ impl Write for CappedBuffer {
         if data.len() > remaining {
             self.buf.extend_from_slice(&data[..remaining]);
             self.limited = true;
-        } else if remaining > 0 {
+            return Err(std::io::Error::other("download limit reached"));
+        }
+        if remaining > 0 {
             self.buf.extend_from_slice(data);
         }
         Ok(data.len())
@@ -813,9 +815,15 @@ impl Decoder {
                 Ok(cap.limited)
             }
             Self::Gzip(gz) => {
-                gz.write_all(chunk)
-                    .map_err(|_| WebError::new("connect_failed", "The connection failed."))?;
-                let _ = gz.flush();
+                if gz.get_ref().limited {
+                    return Ok(true);
+                }
+                if gz.write_all(chunk).is_err() && !gz.get_ref().limited {
+                    return Err(WebError::new("connect_failed", "The connection failed."));
+                }
+                if !gz.get_ref().limited {
+                    let _ = gz.flush();
+                }
                 Ok(gz.get_ref().limited)
             }
             Self::Deflate {
@@ -847,10 +855,13 @@ impl Decoder {
         match self {
             Self::Identity(cap) => Ok((cap.buf, cap.limited)),
             Self::Gzip(mut gz) => {
-                let finished = gz.try_finish();
-                let limited = gz.get_ref().limited;
-                if finished.is_err() && !limited {
-                    return Err(WebError::new("connect_failed", "The connection failed."));
+                let mut limited = gz.get_ref().limited;
+                if !limited {
+                    let finished = gz.try_finish();
+                    limited = gz.get_ref().limited;
+                    if finished.is_err() && !limited {
+                        return Err(WebError::new("connect_failed", "The connection failed."));
+                    }
                 }
                 let buf = std::mem::take(&mut gz.get_mut().buf);
                 Ok((buf, limited))

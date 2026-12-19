@@ -930,7 +930,10 @@ impl Scope {
         }) || opts
             .first()
             .is_some_and(|arg| matches!(arg.text.as_str(), "get" | "list"));
-        read && self.files(dir, args)
+        let workspace_scope = long(opts, &["local", "worktree", "blob"])
+            || short(opts, &['f'])
+            || long(opts, &["file"]);
+        read && workspace_scope && long(opts, &["no-includes"]) && self.files(dir, args)
     }
 }
 

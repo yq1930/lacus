@@ -48,6 +48,9 @@ pub struct WindowState {
     pub y: Option<f64>,
 }
 
+static SAVE_ORDER: AtomicU64 = AtomicU64::new(0);
+static SAVE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 impl Default for WindowState {
     fn default() -> Self {
         Self {
@@ -73,11 +76,31 @@ impl WindowState {
 
     /// Replaces the saved state; a reader never sees a partial file.
     pub fn save(&self, home: &Path) -> std::io::Result<()> {
-        let staged = home.join(format!("{STATE_FILE}.tmp"));
-        let mut file = std::fs::File::create(&staged)?;
-        file.write_all(&serde_json::to_vec_pretty(self)?)?;
-        file.sync_all()?;
-        std::fs::rename(staged, home.join(STATE_FILE))
+        let staged = home.join(format!("{STATE_FILE}.{}.tmp", uuid::Uuid::new_v4()));
+        let written = (|| -> std::io::Result<()> {
+            let mut file = std::fs::File::create(&staged)?;
+            file.write_all(&serde_json::to_vec_pretty(self)?)?;
+            file.sync_all()?;
+            std::fs::rename(&staged, home.join(STATE_FILE))
+        })();
+        if written.is_err() {
+            let _ = std::fs::remove_file(&staged);
+        }
+        written
+    }
+
+    /// Saves `state` off the UI and runtime threads; a later request wins.
+    pub fn save_in_background(state: Self, home: std::path::PathBuf) {
+        let order = SAVE_ORDER.fetch_add(1, Ordering::AcqRel) + 1;
+        tauri::async_runtime::spawn_blocking(move || {
+            let _serial = SAVE_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+            if SAVE_ORDER.load(Ordering::Acquire) != order {
+                return;
+            }
+            if let Err(error) = state.save(&home) {
+                eprintln!("Lacus: cannot save the window state: {error}");
+            }
+        });
     }
 
     fn normalized(self) -> Self {
@@ -432,9 +455,9 @@ pub fn remember(app: &AppHandle) {
     }
     state.maximized = maximized;
     *state = state.normalized();
-    if let Err(error) = state.save(desktop.service.home()) {
-        eprintln!("Lacus: cannot save the window state: {error}");
-    }
+    let saved = *state;
+    drop(state);
+    WindowState::save_in_background(saved, desktop.service.home().to_path_buf());
 }
 
 const SAVE_DEBOUNCE: Duration = Duration::from_millis(400);
@@ -463,12 +486,12 @@ pub fn zoom(app: &AppHandle, zoom: Zoom) {
         Zoom::Reset => 0,
     };
     *state = state.normalized();
+    let saved = *state;
     for (label, window) in app.webview_windows() {
         if shows_workspace(&label) || label.starts_with(crate::ssh::PREFIX) {
             let _ = window.set_zoom(state.zoom_factor());
         }
     }
-    if let Err(error) = state.save(desktop.service.home()) {
-        eprintln!("Lacus: cannot save the window state: {error}");
-    }
+    drop(state);
+    WindowState::save_in_background(saved, desktop.service.home().to_path_buf());
 }

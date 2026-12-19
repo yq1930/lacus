@@ -1501,7 +1501,7 @@ impl DynPlugin for LoopPlugin {
             let strategy = ctx.require_at(&self.strategy)?;
             let guide = ctx.require_at(&self.guide)?;
             let identity = ctx.require_at(&self.identity)?;
-            let policy = ContextPolicy::bind(&timeline, &context, &strategy, &history)
+            let policy = ContextPolicy::bind(&timeline, &context, &strategy, &history, None)
                 .map_err(|error| rutis::Error::from(ErrorKind::PluginFailed(error.into())))?;
             let service = Arc::new(AgentLoop {
                 turn: Mutex::new(None),

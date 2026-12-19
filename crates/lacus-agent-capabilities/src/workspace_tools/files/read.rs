@@ -184,7 +184,8 @@ pub(super) async fn run(
     let Some(paths) = field(input, "paths") else {
         return match parse(input) {
             Ok(input) => {
-                let (result, pending) = run_one(tools, call_id, input, reads, cancel, None).await?;
+                let (result, pending) =
+                    run_one(tools, call_id, call_id, input, reads, cancel, None).await?;
                 if let Some((path, revision, window)) = pending {
                     reads.record_window(&path, &revision, window);
                 }
@@ -261,7 +262,7 @@ pub(super) async fn run(
                     return Ok((path, duplicate_result(&first), None));
                 }
                 let (result, pending) =
-                    run_one(tools, &part, input, reads, cancel, resolved).await?;
+                    run_one(tools, &part, call_id, input, reads, cancel, resolved).await?;
                 Ok((path, result, pending))
             }
         },
@@ -414,6 +415,7 @@ async fn write_offload(tools: &FileTools, call_id: &str, text: &str) -> Result<P
 async fn run_one(
     tools: &FileTools,
     call_id: &str,
+    source_call: &str,
     input: Input,
     reads: &FileReads,
     cancel: CancellationToken,
@@ -544,6 +546,7 @@ async fn run_one(
                         limit: shown_lines,
                         encoding,
                         established,
+                        source_calls: vec![source_call.to_owned()],
                     },
                 )
             });

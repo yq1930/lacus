@@ -115,20 +115,43 @@ fn stable_prompt_cache_key(session_id: &str) -> String {
     format!("lacus:{hash}")
 }
 
-fn canonicalize_json(value: Value) -> Value {
+fn canonicalize_json(mut value: Value) -> Value {
+    canonicalize_json_in_place(&mut value);
+    value
+}
+
+fn canonicalize_json_in_place(value: &mut Value) {
     match value {
         Value::Object(object) => {
-            let mut entries: Vec<(String, Value)> = object.into_iter().collect();
-            entries.sort_by(|left, right| left.0.cmp(&right.0));
-            Value::Object(
-                entries
-                    .into_iter()
-                    .map(|(key, value)| (key, canonicalize_json(value)))
-                    .collect(),
-            )
+            let mut ordered = true;
+            let mut previous: Option<&str> = None;
+            for key in object.keys() {
+                if previous.is_some_and(|previous| previous >= key.as_str()) {
+                    ordered = false;
+                    break;
+                }
+                previous = Some(key.as_str());
+            }
+            if ordered {
+                for value in object.values_mut() {
+                    canonicalize_json_in_place(value);
+                }
+            } else {
+                let mut entries: Vec<(String, Value)> =
+                    std::mem::take(object).into_iter().collect();
+                entries.sort_by(|left, right| left.0.cmp(&right.0));
+                for (key, mut value) in entries {
+                    canonicalize_json_in_place(&mut value);
+                    object.insert(key, value);
+                }
+            }
         }
-        Value::Array(items) => Value::Array(items.into_iter().map(canonicalize_json).collect()),
-        other => other,
+        Value::Array(items) => {
+            for item in items {
+                canonicalize_json_in_place(item);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -221,23 +244,91 @@ fn cached_tool_schemas(tools: &Arc<Vec<ToolDefinition>>) -> CachedToolSchemas {
 /// Bounded cache of canonicalized `ToolUse` inputs keyed by the message's
 /// address; entries hold only a weak reference, so dead entries are reclaimed
 /// on demand and a live address cannot be reused while an entry lives.
-const TOOL_INPUT_CACHE_LIMIT: usize = 2048;
+const TOOL_INPUT_CACHE_LIMIT: usize = 512;
+/// Total estimated JSON bytes the cache keeps across its entries.
+const TOOL_INPUT_CACHE_MAX_BYTES: usize = 8 * 1024 * 1024;
+/// One message's estimated JSON bytes above which it is not cached.
+const TOOL_INPUT_SINGLE_MAX_BYTES: usize = 32 * 1024;
+/// How many insertions pass between sweeps of dead entries.
+const TOOL_INPUT_CACHE_SWEEP_EVERY: usize = 64;
+
+fn estimated_json_bytes(value: &Value) -> usize {
+    match value {
+        Value::Null => 4,
+        Value::Bool(value) => {
+            if *value {
+                4
+            } else {
+                5
+            }
+        }
+        Value::Number(number) => number.to_string().len(),
+        Value::String(text) => text.len().saturating_add(4),
+        Value::Array(items) => items
+            .iter()
+            .fold(2usize, |total, item| {
+                total
+                    .saturating_add(1)
+                    .saturating_add(estimated_json_bytes(item))
+            })
+            .saturating_sub(1),
+        Value::Object(object) => object
+            .iter()
+            .fold(2usize, |total, (key, value)| {
+                total
+                    .saturating_add(1)
+                    .saturating_add(key.len())
+                    .saturating_add(3)
+                    .saturating_add(estimated_json_bytes(value))
+            })
+            .saturating_sub(1),
+    }
+}
+
+fn estimated_input_bytes(inputs: &[Value]) -> usize {
+    inputs.iter().fold(2usize, |total, input| {
+        total
+            .saturating_add(1)
+            .saturating_add(estimated_json_bytes(input))
+    })
+}
+
 struct ToolInputCacheEntry {
     weak: Weak<Message>,
     value: Arc<Vec<Value>>,
     generation: u64,
+    bytes: usize,
 }
 struct ToolInputCache {
     entries: HashMap<usize, ToolInputCacheEntry>,
     generation: u64,
+    total_bytes: usize,
+    insertions: usize,
 }
 impl ToolInputCache {
+    fn remove(&mut self, key: usize) -> Option<ToolInputCacheEntry> {
+        let entry = self.entries.remove(&key)?;
+        self.total_bytes = self.total_bytes.saturating_sub(entry.bytes);
+        Some(entry)
+    }
+
+    fn sweep(&mut self) {
+        self.entries
+            .retain(|_, entry| entry.weak.strong_count() > 0);
+        self.total_bytes = self.entries.values().map(|entry| entry.bytes).sum();
+    }
+
     fn get(&mut self, message: &Arc<Message>) -> Option<Arc<Vec<Value>>> {
         let key = Arc::as_ptr(message) as usize;
         let next = self.generation.wrapping_add(1);
+        let dead = self.entries.get(&key)?.weak.strong_count() == 0;
+        if dead {
+            self.remove(key);
+            return None;
+        }
         let value = {
             let entry = self.entries.get_mut(&key)?;
-            if entry.weak.strong_count() == 0 || entry.weak.as_ptr() != Arc::as_ptr(message) {
+            if entry.weak.as_ptr() != Arc::as_ptr(message) {
                 return None;
             }
             entry.generation = next;
@@ -246,13 +337,21 @@ impl ToolInputCache {
         self.generation = next;
         Some(value)
     }
-    fn insert(&mut self, message: &Arc<Message>, value: Arc<Vec<Value>>) {
+    fn insert(&mut self, message: &Arc<Message>, value: Arc<Vec<Value>>, bytes: usize) {
         let key = Arc::as_ptr(message) as usize;
-        if self.entries.len() >= TOOL_INPUT_CACHE_LIMIT {
-            self.entries
-                .retain(|_, entry| entry.weak.strong_count() > 0);
+        if let Some(previous) = self.remove(key) {
+            let _ = previous;
         }
-        while self.entries.len() >= TOOL_INPUT_CACHE_LIMIT {
+        self.insertions = self.insertions.wrapping_add(1);
+        let reaches_limit = self.insertions.is_multiple_of(TOOL_INPUT_CACHE_SWEEP_EVERY)
+            || self.entries.len() >= TOOL_INPUT_CACHE_LIMIT
+            || self.total_bytes.saturating_add(bytes) >= TOOL_INPUT_CACHE_MAX_BYTES;
+        if reaches_limit {
+            self.sweep();
+        }
+        while self.entries.len() >= TOOL_INPUT_CACHE_LIMIT
+            || self.total_bytes.saturating_add(bytes) > TOOL_INPUT_CACHE_MAX_BYTES
+        {
             let Some((&oldest, _)) = self
                 .entries
                 .iter()
@@ -260,15 +359,17 @@ impl ToolInputCache {
             else {
                 break;
             };
-            self.entries.remove(&oldest);
+            self.remove(oldest);
         }
         self.generation = self.generation.wrapping_add(1);
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
         self.entries.insert(
             key,
             ToolInputCacheEntry {
                 weak: Arc::downgrade(message),
                 value,
                 generation: self.generation,
+                bytes,
             },
         );
     }
@@ -280,6 +381,8 @@ fn cached_tool_inputs(message: &Arc<Message>) -> Arc<Vec<Value>> {
         Mutex::new(ToolInputCache {
             entries: HashMap::new(),
             generation: 0,
+            total_bytes: 0,
+            insertions: 0,
         })
     });
     if let Some(inputs) = cache.lock().unwrap().get(message) {
@@ -298,11 +401,14 @@ fn cached_tool_inputs(message: &Arc<Message>) -> Arc<Vec<Value>> {
             .collect(),
     };
     let inputs = Arc::new(inputs);
+    let bytes = estimated_input_bytes(&inputs);
     let mut entries = cache.lock().unwrap();
     if let Some(cached) = entries.get(message) {
         return cached;
     }
-    entries.insert(message, inputs.clone());
+    if bytes <= TOOL_INPUT_SINGLE_MAX_BYTES {
+        entries.insert(message, inputs.clone(), bytes);
+    }
     inputs
 }
 

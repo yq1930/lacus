@@ -352,6 +352,10 @@ const DERIVED_INDEXES: &[(&str, &str)] = &[
         "timeline_policy_turns",
         "CREATE INDEX IF NOT EXISTS timeline_policy_turns ON timeline_events(session_id, branch_id, kind, sequence, event_id) WHERE kind = 'turn/start'",
     ),
+    (
+        "timeline_stats_facts",
+        "CREATE INDEX IF NOT EXISTS timeline_stats_facts ON timeline_events(kind, event_id, CASE WHEN json_valid(body) THEN json_extract(body, '$.record.event.create_at') END, CASE WHEN json_valid(body) THEN CASE kind WHEN 'turn/start' THEN json_extract(body, '$.record.event.data.turn_id') WHEN 'turn/end' THEN json_extract(body, '$.record.event.data.turn_id') ELSE json_extract(body, '$.record.event.data.request_id') END END, CASE WHEN json_valid(body) THEN CASE kind WHEN 'model/call' THEN json_extract(body, '$.record.event.data.request.providerId') WHEN 'model/usage' THEN json_extract(body, '$.record.event.data.usage') WHEN 'step/model-output-end' THEN json_extract(body, '$.record.event.data.status') WHEN 'turn/end' THEN json_extract(body, '$.record.event.data.status') END END, CASE WHEN json_valid(body) THEN CASE kind WHEN 'model/call' THEN json_extract(body, '$.record.event.data.request.modelId') END END) WHERE kind IN ('model/call', 'model/usage', 'step/model-output-end', 'turn/start', 'turn/end')",
+    ),
 ];
 /// The schema objects of `connection`'s database that belong to the format,
 /// sorted by name.

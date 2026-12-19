@@ -189,6 +189,7 @@ fn parse(input: &JsonObject) -> Result<Input, ToolResult> {
 
 pub(super) async fn run(
     tools: &FileTools,
+    call_id: &str,
     input: &JsonObject,
     reads: &FileReads,
     cancel: CancellationToken,
@@ -280,11 +281,12 @@ pub(super) async fn run(
     .await?;
     let (result, published) = written.map_err(|Cancelled| cancelled())?;
     if let Some(published) = published {
-        let record = published.exact
+        let record_sources = if published.exact
             && published.text_chars <= READ_INLINE_MAX_CHARS
             && !matches!(published.binding.encoding, TextEncoding::Legacy { .. })
-            && reads
-                .covered(
+        {
+            reads
+                .covered_sources(
                     &path,
                     &published.old_revision,
                     &published.old_encoding,
@@ -292,12 +294,18 @@ pub(super) async fn run(
                     published.old_total_lines,
                     published.old_total_lines,
                 )
-                .await?;
+                .await?
+        } else {
+            None
+        };
         let raw_revision = published.binding.raw_revision;
         let encoding = published.binding.encoding.clone();
         let total_lines = published.total_lines;
         reads.set(path.clone(), published.binding, established);
-        if record {
+        if let Some(mut sources) = record_sources {
+            sources.push(call_id.to_owned());
+            sources.sort();
+            sources.dedup();
             reads.record_window(
                 &path,
                 &raw_revision,
@@ -306,6 +314,7 @@ pub(super) async fn run(
                     limit: total_lines,
                     encoding,
                     established,
+                    source_calls: sources,
                 },
             );
             if let Some(stat) = published.stat {

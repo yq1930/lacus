@@ -429,6 +429,14 @@ pub(crate) fn error(failure: AiMuxError, cancel: &CancellationToken) -> HostErro
                             | "model_overloaded"
                             | "server_busy"
                             | "overloaded_error"
+                            | "resource_exhausted"
+                            | "unavailable"
+                            | "internal"
+                            | "deadline_exceeded"
+                            | "throttlingexception"
+                            | "serviceunavailableexception"
+                            | "internalserverexception"
+                            | "modeltimeoutexception"
                     )
                 });
                 let transient = if origin == ModelFailureOrigin::StreamEvent {

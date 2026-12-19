@@ -490,7 +490,7 @@ fn schema(connection: &Connection) -> Vec<String> {
         .prepare(
             "SELECT sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' \
              AND name NOT IN ('timeline_history_anchors', 'timeline_events_by_kind', \
-                              'timeline_policy_turns')",
+                              'timeline_policy_turns', 'timeline_stats_facts')",
         )
         .unwrap()
         .query_map([], |row| row.get(0))

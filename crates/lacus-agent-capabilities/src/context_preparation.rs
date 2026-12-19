@@ -1,3 +1,4 @@
+use crate::workspace_tools::file_reads::FileReads;
 use crate::{
     context_policy::{
         ContextPolicy, EstimateEvent, PolicyContext, configured_request, estimate_events,
@@ -979,9 +980,14 @@ pub struct ContextPreparationPlugin {
     identity: Key<TimelineIdentity>,
     guide: Key<GuideEntries>,
     branch_phase: Key<BranchLifecycle>,
+    file_reads: Option<Key<FileReads>>,
 }
 impl ContextPreparationPlugin {
     pub fn new(names: &Names<'_>) -> rutis::Result<Self> {
+        let file_reads = names
+            .registered::<FileReads>()
+            .then(|| names.key::<FileReads>())
+            .transpose()?;
         Ok(Self {
             publisher: names.key()?,
             context: names.key()?,
@@ -994,6 +1000,7 @@ impl ContextPreparationPlugin {
             identity: names.key()?,
             guide: names.key()?,
             branch_phase: names.key()?,
+            file_reads,
         })
     }
 }
@@ -1049,8 +1056,16 @@ impl DynPlugin for ContextPreparationPlugin {
                 errors: Mutex::new(Vec::new()),
                 prepared: Mutex::new(None),
                 host,
-                policy: ContextPolicy::bind(&timeline, &context, &strategy, &history)
-                    .map_err(|error| rutis::Error::from(ErrorKind::PluginFailed(error.into())))?,
+                policy: ContextPolicy::bind(
+                    &timeline,
+                    &context,
+                    &strategy,
+                    &history,
+                    self.file_reads
+                        .as_ref()
+                        .map(|key| (ctx.clone(), key.clone())),
+                )
+                .map_err(|error| rutis::Error::from(ErrorKind::PluginFailed(error.into())))?,
                 timeline,
                 history,
                 identity,

@@ -254,14 +254,21 @@ impl Service {
             let event = if connected {
                 events.recv().await
             } else {
-                tokio::time::timeout_at(deadline, events.recv())
-                    .await
-                    .map_err(|_| {
-                        Failure::new(
+                match tokio::time::timeout_at(deadline, events.recv()).await {
+                    Ok(event) => event,
+                    Err(_) => {
+                        if self.current.load(Ordering::Acquire) == run {
+                            let child = self.holder.lock().unwrap().take();
+                            if let Some(child) = child {
+                                let _ = child.kill();
+                            }
+                        }
+                        return Err(Failure::new(
                             Stage::LocalService,
                             "本地服务启动超时，请检查应用数据目录中的 rust/daemon.log。",
-                        )
-                    })?
+                        ));
+                    }
+                }
             };
             match event {
                 Some(CommandEvent::Stdout(bytes)) if !connected => {
