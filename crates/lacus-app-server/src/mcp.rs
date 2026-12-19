@@ -362,6 +362,17 @@ impl McpConnection {
     ) -> server::Result<lacus_agent_types::ToolResult> {
         self.service.call(name, arguments, cancel).await
     }
+    pub(super) async fn call_with_offload(
+        &self,
+        name: String,
+        arguments: lacus_agent_types::JsonObject,
+        cancel: &CancellationToken,
+        target: Option<&server::McpOutputTarget>,
+    ) -> server::Result<lacus_agent_types::ToolResult> {
+        self.service
+            .call_with_offload(name, arguments, cancel, target)
+            .await
+    }
     pub async fn call_result(
         &self,
         name: String,

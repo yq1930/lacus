@@ -635,7 +635,7 @@ async fn custom_preparation_keeps_none_empty_and_filtered_declarations() {
         ) -> std::result::Result<ModelSettings, HostError> {
             assert!(available_tools.iter().any(|tool| tool.name == "optional"));
             let mut settings = ModelSettings::new("mock", "echo");
-            settings.tools = self.0.clone();
+            settings.tools = self.0.clone().map(Arc::new);
             Ok(settings)
         }
     }

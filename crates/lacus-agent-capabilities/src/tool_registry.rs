@@ -56,6 +56,11 @@ pub trait ToolHandler: Send + Sync + 'static {
     fn risk(&self, _: &ToolCall) -> Option<&'static str> {
         None
     }
+    /// Whether the tool is declared read-only, so adjacent calls may run
+    /// concurrently once approval allows each without asking.
+    fn is_read_only_hint(&self) -> bool {
+        false
+    }
     fn execute(
         &self,
         call: ToolCall,

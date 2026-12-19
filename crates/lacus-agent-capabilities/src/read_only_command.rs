@@ -698,9 +698,19 @@ impl Scope {
             "uname" => uname_flags(args),
             "whoami" | "hostname" | "nproc" | "arch" => args.is_empty(),
             "id" => id_flags(args),
-            "ls" | "cat" | "head" | "tail" | "stat" | "nl" | "cut" | "test" | "[" => {
-                self.files(dir, args)
+            "ls" => {
+                !short(args, &['L', 'H'])
+                    && !long(
+                        args,
+                        &[
+                            "dereference",
+                            "dereference-command-line",
+                            "dereference-command-line-symlink-to-dir",
+                        ],
+                    )
+                    && self.files(dir, args)
             }
+            "cat" | "head" | "tail" | "stat" | "nl" | "cut" | "test" | "[" => self.files(dir, args),
             "wc" => !long(args, &["files0-from"]) && self.files(dir, args),
             "tree" => {
                 !short(args, &['o', 'l', 'R'])

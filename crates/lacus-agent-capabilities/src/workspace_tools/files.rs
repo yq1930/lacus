@@ -550,6 +550,16 @@ fn not_regular(display: &str) -> ToolResult {
 pub struct FileWriteCoordinator {
     entries: Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>,
 }
+
+#[cfg(any(target_os = "macos", windows))]
+pub(crate) fn normalized_write_key(path: &Path) -> PathBuf {
+    PathBuf::from(path.to_string_lossy().to_lowercase())
+}
+#[cfg(not(any(target_os = "macos", windows)))]
+pub(crate) fn normalized_write_key(path: &Path) -> PathBuf {
+    path.to_path_buf()
+}
+
 struct PathLock {
     locks: Arc<FileWriteCoordinator>,
     path: PathBuf,
@@ -563,16 +573,17 @@ impl FileWriteCoordinator {
         path: &Path,
         cancel: &CancellationToken,
     ) -> Result<PathLock, HostError> {
+        let key = normalized_write_key(path);
         let entry = self
             .entries
             .lock()
             .unwrap()
-            .entry(path.to_owned())
+            .entry(key.clone())
             .or_default()
             .clone();
         let mut lock = PathLock {
             locks: self.clone(),
-            path: path.to_owned(),
+            path: key,
             entry: Some(entry),
             guard: None,
         };

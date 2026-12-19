@@ -316,7 +316,7 @@ impl DynPlugin for BindingPlugin {
                         let lists = try_join_all(connections.iter().map(|(_,connection)| connection.tools(&stop))).await.map_err(|error| failed_because(&error))?;
                         if previous.as_ref() != Some(&lists) {
                         let next = connections.iter().zip(&lists).map(|((id,connection),tools)| {
-                            let mut contributions: Vec<_> = tools.iter().map(|tool| contribution(id,tool,connection.clone(),stop.clone())).collect();
+                            let mut contributions: Vec<_> = tools.iter().map(|tool| contribution(id,tool,connection.clone(),stop.clone(),None)).collect();
                             contributions.sort_by(|left, right| left.definition.name.cmp(&right.definition.name));
                             Arc::new(ToolSourceSet {
                                 key: format!("{prefix}:{id}"), version: uuid::Uuid::new_v4().to_string(),

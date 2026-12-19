@@ -717,6 +717,11 @@ pub trait ToolDriver: Send + Sync + 'static {
     fn definitions(&self) -> Vec<ToolDefinition> {
         Vec::new()
     }
+    /// The Session's output directory for oversized tool results, when this
+    /// driver has one; `None` falls back to a temporary directory.
+    fn output_directory(&self) -> Option<std::path::PathBuf> {
+        None
+    }
     /// Resolve a filesystem write's target without effects. The returned call
     /// is the one Approval admits and the handler executes.
     fn resolve_write(&self, call: ToolCall, _: CancellationToken) -> HostFuture<'_, ToolCall> {

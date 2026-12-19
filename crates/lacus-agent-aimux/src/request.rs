@@ -26,7 +26,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Arc, Mutex, OnceLock, Weak},
 };
 
 pub(crate) struct PreparedRequest {
@@ -128,27 +128,74 @@ fn canonicalize_json(value: Value) -> Value {
     }
 }
 
-/// Bounded cache of canonicalized tool schemas keyed by the identity of the
-/// request's tool list; entries hold the list so an address cannot be reused.
-const TOOL_SCHEMA_CACHE_LIMIT: usize = 16;
+/// Bounded cache of canonicalized tool schemas keyed by the request's tool-list
+/// address; entries hold only a weak reference, so a live address cannot be
+/// reused while an entry lives and dead entries are reclaimed on demand.
+const TOOL_SCHEMA_CACHE_LIMIT: usize = 32;
 type CanonicalToolSchemas = Vec<Result<Value, String>>;
 type CachedToolSchemas = Arc<CanonicalToolSchemas>;
-type ToolSchemaCache = Vec<(Arc<Vec<ToolDefinition>>, CachedToolSchemas)>;
+struct CacheEntry {
+    weak: Weak<Vec<ToolDefinition>>,
+    value: CachedToolSchemas,
+    generation: u64,
+}
+struct ToolSchemaCache {
+    entries: HashMap<usize, CacheEntry>,
+    generation: u64,
+}
+impl ToolSchemaCache {
+    fn get(&mut self, tools: &Arc<Vec<ToolDefinition>>) -> Option<CachedToolSchemas> {
+        let key = Arc::as_ptr(tools) as usize;
+        let next = self.generation.wrapping_add(1);
+        let value = {
+            let entry = self.entries.get_mut(&key)?;
+            if entry.weak.strong_count() == 0 || entry.weak.as_ptr() != Arc::as_ptr(tools) {
+                return None;
+            }
+            entry.generation = next;
+            entry.value.clone()
+        };
+        self.generation = next;
+        Some(value)
+    }
+    fn insert(&mut self, tools: &Arc<Vec<ToolDefinition>>, value: CachedToolSchemas) {
+        let key = Arc::as_ptr(tools) as usize;
+        if self.entries.len() >= TOOL_SCHEMA_CACHE_LIMIT {
+            self.entries
+                .retain(|_, entry| entry.weak.strong_count() > 0);
+        }
+        while self.entries.len() >= TOOL_SCHEMA_CACHE_LIMIT {
+            let Some((&oldest, _)) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.generation)
+            else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+        self.generation = self.generation.wrapping_add(1);
+        self.entries.insert(
+            key,
+            CacheEntry {
+                weak: Arc::downgrade(tools),
+                value,
+                generation: self.generation,
+            },
+        );
+    }
+}
 
 fn cached_tool_schemas(tools: &Arc<Vec<ToolDefinition>>) -> CachedToolSchemas {
     static CACHE: OnceLock<Mutex<ToolSchemaCache>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(Vec::new()));
-    {
-        let mut entries = cache.lock().unwrap();
-        if let Some(index) = entries
-            .iter()
-            .position(|(cached, _)| Arc::ptr_eq(cached, tools))
-        {
-            let entry = entries.remove(index);
-            let schemas = entry.1.clone();
-            entries.push(entry);
-            return schemas;
-        }
+    let cache = CACHE.get_or_init(|| {
+        Mutex::new(ToolSchemaCache {
+            entries: HashMap::new(),
+            generation: 0,
+        })
+    });
+    if let Some(schemas) = cache.lock().unwrap().get(tools) {
+        return schemas;
     }
     let schemas: CanonicalToolSchemas = tools
         .iter()
@@ -160,19 +207,10 @@ fn cached_tool_schemas(tools: &Arc<Vec<ToolDefinition>>) -> CachedToolSchemas {
         .collect();
     let schemas = Arc::new(schemas);
     let mut entries = cache.lock().unwrap();
-    if let Some(index) = entries
-        .iter()
-        .position(|(cached, _)| Arc::ptr_eq(cached, tools))
-    {
-        let entry = entries.remove(index);
-        let cached = entry.1.clone();
-        entries.push(entry);
+    if let Some(cached) = entries.get(tools) {
         return cached;
     }
-    if entries.len() >= TOOL_SCHEMA_CACHE_LIMIT {
-        entries.remove(0);
-    }
-    entries.push((tools.clone(), schemas.clone()));
+    entries.insert(tools, schemas.clone());
     schemas
 }
 

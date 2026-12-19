@@ -500,6 +500,7 @@ async fn run_one(
                 &binding.encoding,
                 offset,
                 limit,
+                lines,
             )
             .await?
         {

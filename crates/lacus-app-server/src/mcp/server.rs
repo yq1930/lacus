@@ -5,6 +5,7 @@ mod stdio;
 use super::auth::{Credential, McpAuth, Refusal, credential_key};
 use super::config::{BearerAuth, McpServerSettings, RemoteTransport};
 use futures_util::StreamExt;
+use lacus_agent_capabilities::host::SessionFilesHost;
 use lacus_agent_runtime::StateCell;
 use lacus_agent_types::{
     ContentBlock, ImageSource, ImageSourceType, JsonObject, JsonSchema, ToolContent, ToolResult,
@@ -37,7 +38,7 @@ use rutis::host::{CtxHost, Key};
 use rutis::{Ctx, Plugin};
 use std::{
     collections::{BTreeSet, HashMap},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -120,6 +121,9 @@ pub struct McpTool {
     pub name: String,
     pub description: Option<String>,
     pub input_schema: JsonSchema,
+    /// The server declared the tool does not modify its environment.
+    #[serde(skip)]
+    pub read_only_hint: bool,
     /// The tool's `_meta.ui`, which `session.mcp.app` reads. The probe reports
     /// the discovered tools without it.
     #[serde(skip)]
@@ -593,6 +597,13 @@ pub struct McpServer {
     gate: Mutex<()>,
     tasks: TaskTracker,
 }
+/// The Session-owned destination for oversized MCP output.
+#[derive(Clone)]
+pub(crate) struct McpOutputTarget {
+    pub directory: PathBuf,
+    pub files: Arc<SessionFilesHost>,
+    pub session_id: String,
+}
 impl McpServer {
     pub(super) fn snapshot(&self) -> McpRuntime {
         McpRuntime {
@@ -753,6 +764,11 @@ impl McpServer {
                         name,
                         description: tool.description.map(|s| s.into_owned()),
                         input_schema,
+                        read_only_hint: tool
+                            .annotations
+                            .as_ref()
+                            .and_then(|annotations| annotations.read_only_hint)
+                            == Some(true),
                         ui: tool
                             .meta
                             .as_ref()
@@ -782,6 +798,15 @@ impl McpServer {
         arguments: JsonObject,
         cancel: &CancellationToken,
     ) -> Result<ToolResult> {
+        self.call_with_offload(name, arguments, cancel, None).await
+    }
+    pub(super) async fn call_with_offload(
+        self: &Arc<Self>,
+        name: String,
+        arguments: JsonObject,
+        cancel: &CancellationToken,
+        target: Option<&McpOutputTarget>,
+    ) -> Result<ToolResult> {
         let mut answer = self
             .call_result(name, arguments, cancel)
             .await
@@ -792,7 +817,7 @@ impl McpServer {
             });
         }
         let structured_content =
-            guard_oversized_content(&mut answer.content, answer.structured_content);
+            guard_oversized_content(&mut answer.content, answer.structured_content, target).await;
         Ok(ToolResult {
             content: ToolContent::Blocks(answer.content),
             structured_content,
@@ -1286,9 +1311,10 @@ impl McpServer {
     }
 }
 
-fn guard_oversized_content(
+async fn guard_oversized_content(
     content: &mut Vec<ContentBlock>,
     structured_content: Option<JsonObject>,
+    target: Option<&McpOutputTarget>,
 ) -> Option<JsonObject> {
     let bytes: usize = content
         .iter()
@@ -1310,7 +1336,7 @@ fn guard_oversized_content(
         .join("\n\n");
     let full_bytes = full.len();
     let preview = mcp_head_tail_preview(&full, MCP_OFFLOAD_PREVIEW_MAX_BYTES);
-    let body = match write_mcp_offload(&full) {
+    let body = match save_mcp_offload(full, target).await {
         Ok(path) => format!(
             "{preview}\n\nFull MCP output ({full_bytes} bytes) saved to {}. Use read or grep to inspect specific sections.",
             path.display()
@@ -1360,9 +1386,46 @@ fn mcp_head_tail_preview(text: &str, limit: usize) -> String {
     )
 }
 
+async fn save_mcp_offload(
+    full: String,
+    target: Option<&McpOutputTarget>,
+) -> std::io::Result<PathBuf> {
+    let full = Arc::new(full);
+    if let Some(target) = target {
+        let directory = target.directory.clone();
+        let text = full.clone();
+        let written =
+            tokio::task::spawn_blocking(move || write_mcp_offload_in(&directory, &text)).await;
+        if let Ok(Ok(path)) = written {
+            match target
+                .files
+                .0
+                .register(target.session_id.clone(), path.clone())
+                .await
+            {
+                Ok(()) => return Ok(path),
+                Err(_) => {
+                    let _ = tokio::task::spawn_blocking(move || std::fs::remove_file(&path)).await;
+                }
+            }
+        }
+    }
+    tokio::task::spawn_blocking(move || write_mcp_offload(&full))
+        .await
+        .map_err(std::io::Error::other)?
+}
+
 fn write_mcp_offload(full: &str) -> std::io::Result<PathBuf> {
     let directory = std::env::temp_dir().join("lacus-mcp-output");
-    std::fs::create_dir_all(&directory)?;
+    write_mcp_offload_in(&directory, full)
+}
+
+fn write_mcp_offload_in(directory: &Path, full: &str) -> std::io::Result<PathBuf> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(directory)?;
     let path = directory.join(format!("mcp-{}.txt", uuid::Uuid::new_v4()));
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);

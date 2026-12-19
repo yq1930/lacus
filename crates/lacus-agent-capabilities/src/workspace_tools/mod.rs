@@ -341,6 +341,9 @@ impl ToolDriver for WorkspaceTools {
         definitions.push(files::present::definition());
         definitions
     }
+    fn output_directory(&self) -> Option<PathBuf> {
+        Some(self.output_dir.clone())
+    }
     fn resolve_write(
         &self,
         mut call: ToolCall,

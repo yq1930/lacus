@@ -14,7 +14,7 @@ use rutis::{Ctx, Error};
 use std::{
     collections::HashSet,
     panic::AssertUnwindSafe,
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
@@ -334,7 +334,7 @@ impl DynPlugin for ToolExecutorPlugin {
                                                 }
                                                 let settled = futures_util::stream::iter(
                                                     segment.into_iter().map(|(index, call)| {
-                                                        run_call(runtime.clone(), index, call)
+                                                        run_call(runtime.clone(), index, call, false)
                                                     }),
                                                 )
                                                 .buffer_unordered(16)
@@ -344,14 +344,12 @@ impl DynPlugin for ToolExecutorPlugin {
                                                     ordered[index] = Some(result);
                                                     errors.extend(failures);
                                                 }
-                                            } else if let Some(segment) =
-                                                concurrent_edit_write_segment(
-                                                    &runtime,
-                                                    &batch.calls[index..],
-                                                    &read_only[index..],
-                                                    workspace.as_deref(),
-                                                )
-                                                .await
+                                            } else if let Some(segment) = concurrent_read_only_segment(
+                                                &runtime,
+                                                &batch.calls[index..],
+                                                &read_only[index..],
+                                            )
+                                            .await
                                             {
                                                 let len = segment.len();
                                                 let settled = futures_util::stream::iter(
@@ -360,8 +358,40 @@ impl DynPlugin for ToolExecutorPlugin {
                                                             runtime.clone(),
                                                             index + offset,
                                                             call,
+                                                            false,
                                                         )
                                                     }),
+                                                )
+                                                .buffer_unordered(8)
+                                                .collect::<Vec<_>>()
+                                                .await;
+                                                for (call_index, result, failures) in settled {
+                                                    ordered[call_index] = Some(result);
+                                                    errors.extend(failures);
+                                                }
+                                                index += len;
+                                            } else if let Some(segment) =
+                                                concurrent_edit_write_segment(
+                                                    &runtime,
+                                                    &batch.calls[index..],
+                                                    &read_only[index..],
+                                                    workspace.as_deref(),
+                                                    home.as_deref(),
+                                                )
+                                                .await
+                                            {
+                                                let len = segment.len();
+                                                let settled = futures_util::stream::iter(
+                                                    segment
+                                                        .into_iter()
+                                                        .map(|(offset, call, resolved)| {
+                                                            run_call(
+                                                                runtime.clone(),
+                                                                index + offset,
+                                                                call,
+                                                                resolved,
+                                                            )
+                                                        }),
                                                 )
                                                 .buffer_unordered(8)
                                                 .collect::<Vec<_>>()
@@ -376,6 +406,7 @@ impl DynPlugin for ToolExecutorPlugin {
                                                     runtime.clone(),
                                                     index,
                                                     batch.calls[index].clone(),
+                                                    false,
                                                 )
                                                 .await;
                                                 ordered[call_index] = Some(result);
@@ -483,56 +514,36 @@ struct CallRuntime {
     emit_progress: bool,
 }
 
-fn canonical_write_target(raw: &str, workspace: Option<&Path>) -> Option<PathBuf> {
-    if raw.is_empty() {
-        return None;
-    }
-    let path = Path::new(raw);
-    let candidate = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        workspace?.join(path)
-    };
-    let mut normalized = PathBuf::new();
-    for component in candidate.components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if !normalized.pop() {
-                    return None;
-                }
-            }
-            other => normalized.push(other.as_os_str()),
-        }
-    }
-    if normalized.as_os_str().is_empty() {
-        return None;
-    }
-    if let Ok(resolved) = std::fs::canonicalize(&normalized) {
-        return Some(resolved);
-    }
-    let mut missing = Vec::new();
-    let mut ancestor = normalized.as_path();
-    while let Some(name) = ancestor.file_name() {
-        missing.push(name.to_os_string());
-        let parent = ancestor.parent()?;
-        if let Ok(mut resolved) = std::fs::canonicalize(parent) {
-            for part in missing.into_iter().rev() {
-                resolved.push(part);
-            }
-            return Some(resolved);
-        }
-        ancestor = parent;
-    }
-    None
-}
-
-fn edit_write_target(call: &ToolCall, workspace: Option<&Path>) -> Option<PathBuf> {
+fn resolved_write_target(call: &ToolCall) -> Option<PathBuf> {
     if !matches!(call.name.as_str(), "edit" | "write") {
         return None;
     }
     let raw = call.input.get("path")?.as_str()?;
-    canonical_write_target(raw, workspace)
+    let path = Path::new(raw);
+    (!raw.is_empty() && path.is_absolute()).then(|| path.to_path_buf())
+}
+
+fn fallback_write_target(
+    raw: &str,
+    workspace: Option<&Path>,
+    home: Option<&Path>,
+) -> Option<PathBuf> {
+    if raw.is_empty() {
+        return None;
+    }
+    let expanded = if raw == "~" {
+        home?.to_path_buf()
+    } else if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")) {
+        home?.join(rest)
+    } else {
+        PathBuf::from(raw)
+    };
+    let candidate = if expanded.is_absolute() {
+        expanded
+    } else {
+        workspace?.join(expanded)
+    };
+    crate::workspace_tools::files::canonical_prefix(candidate).ok()
 }
 
 /// Returns a maximal leading prefix (length >= 2) of contiguous `edit`/`write`
@@ -544,7 +555,8 @@ async fn concurrent_edit_write_segment(
     calls: &[ToolCall],
     read_only: &[bool],
     workspace: Option<&Path>,
-) -> Option<Vec<(usize, ToolCall)>> {
+    home: Option<&Path>,
+) -> Option<Vec<(usize, ToolCall, bool)>> {
     if calls.len() < 2 || read_only[0] || !matches!(calls[0].name.as_str(), "edit" | "write") {
         return None;
     }
@@ -558,7 +570,8 @@ async fn concurrent_edit_write_segment(
             break;
         };
         let risk = tool.handler.risk(call).or(tool.definition.risk.as_deref());
-        let resolved = if risk == Some("write_filesystem") {
+        let already_resolved = risk == Some("write_filesystem");
+        let resolved = if already_resolved {
             match tool
                 .handler
                 .resolve_write(call.clone(), runtime.cancel.clone())
@@ -570,10 +583,31 @@ async fn concurrent_edit_write_segment(
         } else {
             call.clone()
         };
-        let Some(target) = edit_write_target(&resolved, workspace) else {
+        let Some(raw_path) = resolved
+            .input
+            .get("path")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+        else {
             break;
         };
-        if !targets.insert(target) {
+        let target = if already_resolved && let Some(target) = resolved_write_target(&resolved) {
+            target
+        } else {
+            let (workspace, home) = (
+                workspace.map(Path::to_path_buf),
+                home.map(Path::to_path_buf),
+            );
+            match tokio::task::spawn_blocking(move || {
+                fallback_write_target(&raw_path, workspace.as_deref(), home.as_deref())
+            })
+            .await
+            {
+                Ok(Some(target)) => target,
+                _ => break,
+            }
+        };
+        if !targets.insert(crate::workspace_tools::files::normalized_write_key(&target)) {
             break;
         }
         let approval_call = ApprovalCallData {
@@ -587,9 +621,58 @@ async fn concurrent_edit_write_segment(
         {
             break;
         }
-        segment.push((offset, call.clone()));
+        segment.push((offset, resolved, already_resolved));
     }
     (segment.len() >= 2).then_some(segment)
+}
+
+async fn concurrent_read_only_segment(
+    runtime: &CallRuntime,
+    calls: &[ToolCall],
+    read_only: &[bool],
+) -> Option<Vec<(usize, ToolCall)>> {
+    if calls.len() < 2 || read_only.first().copied().unwrap_or(true) {
+        return None;
+    }
+    let mut segment = Vec::new();
+    for (offset, call) in calls.iter().enumerate() {
+        if read_only[offset] {
+            break;
+        }
+        let Ok(tool) = runtime.binding.handler(&runtime.request_id, &call.name) else {
+            break;
+        };
+        if !tool.handler.is_read_only_hint() {
+            break;
+        }
+        let risk = tool.handler.risk(call).or(tool.definition.risk.as_deref());
+        if risk == Some("write_filesystem") {
+            break;
+        }
+        segment.push((offset, call.clone(), risk.map(str::to_owned)));
+    }
+    if segment.len() < 2 {
+        return None;
+    }
+    for (_, call, risk) in &segment {
+        let approval_call = ApprovalCallData {
+            name: call.name.clone(),
+            input: call.input.clone(),
+        };
+        if !runtime
+            .approval
+            .would_allow(&approval_call, risk.as_deref(), &runtime.cancel)
+            .await
+        {
+            return None;
+        }
+    }
+    Some(
+        segment
+            .into_iter()
+            .map(|(offset, call, _)| (offset, call))
+            .collect(),
+    )
 }
 
 fn is_concurrent_read(binding: &ToolBinding, request_id: &str, call: &ToolCall) -> bool {
@@ -618,6 +701,7 @@ async fn run_call(
     runtime: Arc<CallRuntime>,
     index: usize,
     call: ToolCall,
+    already_resolved: bool,
 ) -> (usize, ToolCallResult, Vec<AgentError>) {
     if runtime.cancel.is_cancelled() {
         return (
@@ -678,6 +762,7 @@ async fn run_call(
                 call.clone(),
                 context.clone(),
                 runtime.cancel.clone(),
+                already_resolved,
             )
             .await
         })
@@ -750,13 +835,14 @@ async fn execute(
     call: ToolCall,
     context: ToolExecutionContext,
     cancel: CancellationToken,
+    already_resolved: bool,
 ) -> Result<ToolResult, HostError> {
     let tool = match binding.handler(&context.request_id, &call.name) {
         Ok(tool) => tool,
         Err(message) => return Ok(ToolResult::error(message)),
     };
     let risk = tool.handler.risk(&call).or(tool.definition.risk.as_deref());
-    let call = if risk == Some("write_filesystem") {
+    let call = if !already_resolved && risk == Some("write_filesystem") {
         tool.handler.resolve_write(call, cancel.clone()).await?
     } else {
         call

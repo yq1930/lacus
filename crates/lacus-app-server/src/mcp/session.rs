@@ -1,11 +1,14 @@
 //! Session visibility and versioned MCP contributions. No registry or prompt ownership.
 use super::{
     McpConnection, McpError, McpServerEntry, McpService,
-    server::{APP_MEDIA_TYPE, McpServerError, McpServerState, McpTool, ToolScope, ViewFailure},
+    server::{
+        APP_MEDIA_TYPE, McpOutputTarget, McpServerError, McpServerState, McpTool, ToolScope,
+        ViewFailure,
+    },
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use lacus_agent_capabilities::{
-    host::{HostError, HostFuture, ToolExecutionContext},
+    host::{HostError, HostFuture, SessionFilesHost, ToolExecutionContext, ToolHost},
     tool_registry::{
         ToolContribution, ToolHandler, ToolProvider, ToolProviderChanged, ToolRegistry,
         ToolSourceSet, allowlist_matches, tool_provider_changes,
@@ -13,7 +16,7 @@ use lacus_agent_capabilities::{
 };
 use lacus_agent_runtime::{
     AgentBuilder, CollaborationRole, Names, PublicService, SESSION_GROUP, SessionConfig,
-    SessionLifecycle, SessionLoader, StateCell,
+    SessionIdentity, SessionLifecycle, SessionLoader, StateCell,
 };
 use lacus_agent_types::{
     ToolCall, ToolContent, ToolDefinition, ToolMetadata, ToolResult, ToolSource,
@@ -197,6 +200,8 @@ pub struct McpSession {
     allowed_tools: Option<Vec<String>>,
     defer_threshold: usize,
     deferred: Mutex<DeferredCatalog>,
+    session_id: String,
+    tool_host: Option<Key<ToolHost>>,
 }
 
 struct DeferredCatalog {
@@ -241,6 +246,17 @@ struct PublishedTool {
 }
 impl PublicService for McpSession {}
 impl McpSession {
+    fn output_target(&self) -> Option<McpOutputTarget> {
+        let tool_host = self.tool_host.as_ref()?;
+        let host = self.ctx.get_at(tool_host)?;
+        let directory = host.0.output_directory()?;
+        let files = self.ctx.get::<SessionFilesHost>()?;
+        Some(McpOutputTarget {
+            directory,
+            files,
+            session_id: self.session_id.clone(),
+        })
+    }
     pub fn state(&self) -> McpSessionState {
         self.state.get()
     }
@@ -1001,20 +1017,28 @@ pub struct McpSessionPlugin {
     mcp: Key<McpSession>,
     directory: Key<McpService>,
     config: Key<SessionConfig>,
+    identity: Key<SessionIdentity>,
     loader: Key<SessionLoader>,
     lifecycle: Key<SessionLifecycle>,
     tools: Key<ToolRegistry>,
+    tool_host: Option<Key<ToolHost>>,
 }
 impl McpSessionPlugin {
     pub fn new(names: &Names<'_>) -> Result<Self, Error> {
+        let tool_host = names
+            .registered::<ToolHost>()
+            .then(|| names.key::<ToolHost>())
+            .transpose()?;
         Ok(Self {
             session: names.instance(SESSION_GROUP)?,
             mcp: names.key()?,
             directory: names.key()?,
             config: names.key()?,
+            identity: names.key()?,
             loader: names.key()?,
             lifecycle: names.key()?,
             tools: names.key()?,
+            tool_host,
         })
     }
 }
@@ -1026,6 +1050,7 @@ impl DynPlugin for McpSessionPlugin {
         vec![
             self.directory.erase(),
             self.config.erase(),
+            self.identity.erase(),
             self.loader.erase(),
             self.lifecycle.erase(),
             self.tools.erase(),
@@ -1034,6 +1059,7 @@ impl DynPlugin for McpSessionPlugin {
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let config = ctx.require_at(&self.config)?;
+            let session_id = ctx.require_at(&self.identity)?.session_id.clone();
             if config.collaboration_role == CollaborationRole::Member
                 && !member_allows_mcp(config.tools.as_deref())
             {
@@ -1057,6 +1083,8 @@ impl DynPlugin for McpSessionPlugin {
                     allowed_tools: config.tools.clone(),
                     defer_threshold: mcp_defer_threshold(),
                     deferred: Mutex::new(DeferredCatalog::new()),
+                    session_id,
+                    tool_host: self.tool_host.clone(),
                 });
                 let cleanup = owner.clone();
                 ctx.effect(move || async move {
@@ -1095,6 +1123,8 @@ impl DynPlugin for McpSessionPlugin {
                 allowed_tools: config.tools.clone(),
                 defer_threshold: mcp_defer_threshold(),
                 deferred: Mutex::new(DeferredCatalog::new()),
+                session_id,
+                tool_host: self.tool_host.clone(),
             });
             let refresh = owner.refresh.subscribe();
             let tasks = TaskTracker::new();
@@ -1387,6 +1417,7 @@ async fn discover(
                     let current = connection.generation();
                     if previous.as_ref() != Some(&tools) || current != generation {
                         let version = uuid::Uuid::new_v4().to_string();
+                        let output = owner.output_target();
                         let mut contributions: Vec<_> = tools
                             .iter()
                             .filter(|tool| model_visible(tool))
@@ -1396,6 +1427,7 @@ async fn discover(
                                     tool,
                                     connection.clone(),
                                     owner.stopped.clone(),
+                                    output.clone(),
                                 )
                             })
                             .collect();
@@ -1580,6 +1612,7 @@ pub(super) fn contribution(
     tool: &McpTool,
     connection: Arc<McpConnection>,
     stopped: CancellationToken,
+    output: Option<McpOutputTarget>,
 ) -> Arc<ToolContribution> {
     let mut hash = Sha256::new();
     hash.update((id.len() as u64).to_be_bytes());
@@ -1610,6 +1643,8 @@ pub(super) fn contribution(
             connection,
             original: tool.name.clone(),
             stopped,
+            read_only_hint: tool.read_only_hint,
+            output,
         }),
     })
 }
@@ -1619,8 +1654,13 @@ struct McpToolHandler {
     connection: Arc<McpConnection>,
     original: String,
     stopped: CancellationToken,
+    read_only_hint: bool,
+    output: Option<McpOutputTarget>,
 }
 impl ToolHandler for McpToolHandler {
+    fn is_read_only_hint(&self) -> bool {
+        self.read_only_hint
+    }
     fn execute(
         &self,
         call: ToolCall,
@@ -1632,9 +1672,12 @@ impl ToolHandler for McpToolHandler {
                 return Err(HostError::Cancelled("MCP Session closed".into()));
             }
             let cancel = cancel.child_token();
-            let operation = self
-                .connection
-                .call(self.original.clone(), call.input, &cancel);
+            let operation = self.connection.call_with_offload(
+                self.original.clone(),
+                call.input,
+                &cancel,
+                self.output.as_ref(),
+            );
             tokio::pin!(operation);
             let result = tokio::select! {
                 biased;

@@ -113,7 +113,7 @@ pub(super) async fn run(
         let raw_revision = binding.raw_revision;
         let encoding = binding.encoding.clone();
         reads.set(path.clone(), binding, established);
-        if total_lines > 0 && text_chars <= READ_INLINE_MAX_CHARS {
+        if text_chars <= READ_INLINE_MAX_CHARS {
             reads.record_window(
                 &path,
                 &raw_revision,

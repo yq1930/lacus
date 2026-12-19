@@ -1125,8 +1125,10 @@ fn run_grep(
             let stopped = AtomicBool::new(false);
             let collected_bytes = AtomicUsize::new(0);
             let budget_truncated = AtomicBool::new(false);
-            let files_cap = (request.mode == OutputMode::Files)
-                .then(|| request.limit.saturating_mul(200).max(4_000));
+            let files_cap = match request.mode {
+                OutputMode::Files => request.limit.saturating_mul(200).max(4_000),
+                OutputMode::Content => request.limit.saturating_mul(100).max(2_000),
+            };
             let matched_files = AtomicUsize::new(0);
             builder.build_parallel().run(|| {
                 let mut worker = FileSearch {
@@ -1192,9 +1194,7 @@ fn run_grep(
                                 return WalkState::Quit;
                             }
                             thread_outcomes.outcomes.push(outcome);
-                            if matched
-                                && let Some(cap) = files_cap
-                                && matched_files.fetch_add(1, Ordering::Relaxed) >= cap
+                            if matched && matched_files.fetch_add(1, Ordering::Relaxed) >= files_cap
                             {
                                 budget_truncated.store(true, Ordering::Relaxed);
                                 stopped.store(true, Ordering::Relaxed);

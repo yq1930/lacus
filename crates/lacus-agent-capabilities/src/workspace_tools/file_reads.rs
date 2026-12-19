@@ -312,6 +312,7 @@ impl FileReads {
                 &binding.encoding,
                 offset,
                 limit,
+                total_lines,
             )
             .await?
         {
@@ -329,6 +330,7 @@ impl FileReads {
         encoding: &TextEncoding,
         offset: u64,
         limit: u64,
+        total_lines: u64,
     ) -> Result<bool, HostError> {
         let windows: Vec<ReadWindow> = {
             let bindings = self.bindings.lock().unwrap();
@@ -355,6 +357,7 @@ impl FileReads {
             .expect("a window exists");
         let latest = self.latest_compaction_cut(min_established).await?;
         let mut intervals = Vec::with_capacity(windows.len());
+        let mut empty_window = false;
         for window in windows {
             let in_context = match latest {
                 None => true,
@@ -364,8 +367,14 @@ impl FileReads {
                 }
             };
             if in_context {
+                if window.offset == 1 && window.limit == 0 {
+                    empty_window = true;
+                }
                 intervals.push((window.offset, window.offset.saturating_add(window.limit)));
             }
+        }
+        if total_lines == 0 {
+            return Ok(offset == 1 && empty_window);
         }
         intervals.sort_unstable();
         let end = offset.saturating_add(limit);

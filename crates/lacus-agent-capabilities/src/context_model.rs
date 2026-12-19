@@ -2,7 +2,10 @@
 //! with a local token estimate (ContextCompaction §5.1).
 use crate::host::*;
 use lacus_agent_types::*;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex, OnceLock, Weak},
+};
 use tokio_util::sync::CancellationToken;
 
 /// The trigger leaves `RESERVE_RATIO` of the window: the next request's
@@ -19,14 +22,80 @@ const BYTES_PER_TOKEN: f64 = 4.;
 const NON_ASCII_BYTES_PER_TOKEN: f64 = 1.8;
 /// Estimated tokens of one image part.
 const IMAGE_TOKENS: f64 = 1_600.;
-/// Bounded cache of serialized tool-schema byte counts keyed by the request's
-/// tool-list identity; entries hold the list so an address cannot be reused.
-const TOOL_SCHEMA_CACHE_LIMIT: usize = 16;
-const SYSTEM_PROMPT_CACHE_LIMIT: usize = 16;
-const MESSAGE_CACHE_LIMIT: usize = 512;
-type ToolSchemaCache = Vec<(Arc<Vec<ToolDefinition>>, (usize, usize))>;
-type SystemPromptCache = Vec<(Arc<SystemPrompt>, (usize, usize))>;
-type MessageCache = Vec<(Arc<Message>, (usize, usize, f64))>;
+/// Bounded caches of serialized byte counts keyed by allocation address; each
+/// entry holds only a weak reference, so a live address cannot be reused while
+/// the entry lives and dead entries are dropped on demand.
+const TOOL_SCHEMA_CACHE_LIMIT: usize = 32;
+const SYSTEM_PROMPT_CACHE_LIMIT: usize = 32;
+const MESSAGE_CACHE_LIMIT: usize = 2048;
+
+struct CacheEntry<T, V> {
+    weak: Weak<T>,
+    value: V,
+    generation: u64,
+}
+
+struct WeakCache<T, V> {
+    entries: HashMap<usize, CacheEntry<T, V>>,
+    generation: u64,
+    limit: usize,
+}
+
+impl<T, V: Clone> WeakCache<T, V> {
+    fn new(limit: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            generation: 0,
+            limit,
+        }
+    }
+
+    fn get(&mut self, arc: &Arc<T>) -> Option<V> {
+        let key = Arc::as_ptr(arc) as usize;
+        let next = self.generation.wrapping_add(1);
+        let value = {
+            let entry = self.entries.get_mut(&key)?;
+            if entry.weak.strong_count() == 0 || entry.weak.as_ptr() != Arc::as_ptr(arc) {
+                return None;
+            }
+            entry.generation = next;
+            entry.value.clone()
+        };
+        self.generation = next;
+        Some(value)
+    }
+
+    fn insert(&mut self, arc: &Arc<T>, value: V) {
+        let key = Arc::as_ptr(arc) as usize;
+        if self.entries.len() >= self.limit {
+            self.entries
+                .retain(|_, entry| entry.weak.strong_count() > 0);
+        }
+        while self.entries.len() >= self.limit {
+            let Some((&oldest, _)) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.generation)
+            else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+        self.generation = self.generation.wrapping_add(1);
+        self.entries.insert(
+            key,
+            CacheEntry {
+                weak: Arc::downgrade(arc),
+                value,
+                generation: self.generation,
+            },
+        );
+    }
+}
+
+type ToolSchemaCache = WeakCache<Vec<ToolDefinition>, (usize, usize)>;
+type SystemPromptCache = WeakCache<SystemPrompt, (usize, usize)>;
+type MessageCache = WeakCache<Message, (usize, usize, f64)>;
 
 /// Resolves window facts from the request alone; no service is needed.
 pub struct ProductContextModel;
@@ -159,18 +228,9 @@ impl Tally {
 
 fn cached_system_prompt_bytes(system: &Arc<SystemPrompt>) -> (usize, usize) {
     static CACHE: OnceLock<Mutex<SystemPromptCache>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(Vec::new()));
-    {
-        let mut entries = cache.lock().unwrap();
-        if let Some(index) = entries
-            .iter()
-            .position(|(cached, _)| Arc::ptr_eq(cached, system))
-        {
-            let entry = entries.remove(index);
-            let bytes = entry.1;
-            entries.push(entry);
-            return bytes;
-        }
+    let cache = CACHE.get_or_init(|| Mutex::new(WeakCache::new(SYSTEM_PROMPT_CACHE_LIMIT)));
+    if let Some(bytes) = cache.lock().unwrap().get(system) {
+        return bytes;
     }
     let mut tally = Tally::default();
     match system.as_ref() {
@@ -184,36 +244,18 @@ fn cached_system_prompt_bytes(system: &Arc<SystemPrompt>) -> (usize, usize) {
     }
     let bytes = (tally.ascii, tally.non_ascii);
     let mut entries = cache.lock().unwrap();
-    if let Some(index) = entries
-        .iter()
-        .position(|(cached, _)| Arc::ptr_eq(cached, system))
-    {
-        let entry = entries.remove(index);
-        let cached = entry.1;
-        entries.push(entry);
+    if let Some(cached) = entries.get(system) {
         return cached;
     }
-    if entries.len() >= SYSTEM_PROMPT_CACHE_LIMIT {
-        entries.remove(0);
-    }
-    entries.push((system.clone(), bytes));
+    entries.insert(system, bytes);
     bytes
 }
 
 fn cached_message_bytes(message: &Arc<Message>) -> (usize, usize, f64) {
     static CACHE: OnceLock<Mutex<MessageCache>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(Vec::new()));
-    {
-        let mut entries = cache.lock().unwrap();
-        if let Some(index) = entries
-            .iter()
-            .position(|(cached, _)| Arc::ptr_eq(cached, message))
-        {
-            let entry = entries.remove(index);
-            let counted = entry.1;
-            entries.push(entry);
-            return counted;
-        }
+    let cache = CACHE.get_or_init(|| Mutex::new(WeakCache::new(MESSAGE_CACHE_LIMIT)));
+    if let Some(counted) = cache.lock().unwrap().get(message) {
+        return counted;
     }
     let mut tally = Tally::default();
     let mut images = 0.;
@@ -256,54 +298,27 @@ fn cached_message_bytes(message: &Arc<Message>) -> (usize, usize, f64) {
     }
     let counted = (tally.ascii, tally.non_ascii, images);
     let mut entries = cache.lock().unwrap();
-    if let Some(index) = entries
-        .iter()
-        .position(|(cached, _)| Arc::ptr_eq(cached, message))
-    {
-        let entry = entries.remove(index);
-        let cached = entry.1;
-        entries.push(entry);
+    if let Some(cached) = entries.get(message) {
         return cached;
     }
-    if entries.len() >= MESSAGE_CACHE_LIMIT {
-        entries.remove(0);
-    }
-    entries.push((message.clone(), counted));
+    entries.insert(message, counted);
     counted
 }
 
 fn cached_tool_schema_bytes(tools: &Arc<Vec<ToolDefinition>>) -> (usize, usize) {
     static CACHE: OnceLock<Mutex<ToolSchemaCache>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(Vec::new()));
-    {
-        let mut entries = cache.lock().unwrap();
-        if let Some(index) = entries
-            .iter()
-            .position(|(cached, _)| Arc::ptr_eq(cached, tools))
-        {
-            let entry = entries.remove(index);
-            let bytes = entry.1;
-            entries.push(entry);
-            return bytes;
-        }
+    let cache = CACHE.get_or_init(|| Mutex::new(WeakCache::new(TOOL_SCHEMA_CACHE_LIMIT)));
+    if let Some(bytes) = cache.lock().unwrap().get(tools) {
+        return bytes;
     }
     let mut tally = Tally::default();
     tally.add(tools.as_ref());
     let bytes = (tally.ascii, tally.non_ascii);
     let mut entries = cache.lock().unwrap();
-    if let Some(index) = entries
-        .iter()
-        .position(|(cached, _)| Arc::ptr_eq(cached, tools))
-    {
-        let entry = entries.remove(index);
-        let cached = entry.1;
-        entries.push(entry);
+    if let Some(cached) = entries.get(tools) {
         return cached;
     }
-    if entries.len() >= TOOL_SCHEMA_CACHE_LIMIT {
-        entries.remove(0);
-    }
-    entries.push((tools.clone(), bytes));
+    entries.insert(tools, bytes);
     bytes
 }
 
