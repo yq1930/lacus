@@ -369,7 +369,7 @@ fn canonical_target(target: &Path) -> Result<PathBuf, RpcError> {
 /// through symlinks: only `Normal` components are allowed and the resolved
 /// target (or nearest existing ancestor for a deleted file) must remain under
 /// the canonical repository root.
-fn validate_repo_path(root: &str, path: &str) -> Result<PathBuf, RpcError> {
+fn validate_repo_path_blocking(root: &str, path: &str) -> Result<PathBuf, RpcError> {
     if path.is_empty()
         || path.contains('\0')
         || path.starts_with('-')
@@ -401,7 +401,14 @@ fn validate_repo_path(root: &str, path: &str) -> Result<PathBuf, RpcError> {
     Ok(relative.to_path_buf())
 }
 
-fn validate_paths(root: &str, paths: &[String]) -> Result<Vec<PathBuf>, RpcError> {
+async fn validate_repo_path(root: &str, path: &str) -> Result<PathBuf, RpcError> {
+    let (root, path) = (root.to_owned(), path.to_owned());
+    tokio::task::spawn_blocking(move || validate_repo_path_blocking(&root, &path))
+        .await
+        .map_err(|error| RpcError::app(-32000, "git_failed", error.to_string()))?
+}
+
+async fn validate_paths(root: &str, paths: &[String]) -> Result<Vec<PathBuf>, RpcError> {
     if paths.is_empty() {
         return Err(RpcError::invalid("At least one path is required"));
     }
@@ -410,10 +417,15 @@ fn validate_paths(root: &str, paths: &[String]) -> Result<Vec<PathBuf>, RpcError
             "at most {MAX_PATHS} paths at a time"
         )));
     }
-    paths
-        .iter()
-        .map(|path| validate_repo_path(root, path))
-        .collect()
+    let (root, paths) = (root.to_owned(), paths.to_vec());
+    tokio::task::spawn_blocking(move || {
+        paths
+            .iter()
+            .map(|path| validate_repo_path_blocking(&root, path))
+            .collect()
+    })
+    .await
+    .map_err(|error| RpcError::app(-32000, "git_failed", error.to_string()))?
 }
 
 type Numstat = HashMap<String, (Option<u64>, Option<u64>, bool)>;
@@ -651,11 +663,13 @@ impl GitWorkspace {
         reply(json!({ "places": places }))
     }
 
-    fn managed(&self, root: &Path) -> bool {
-        self.worktrees
-            .as_deref()
-            .and_then(|worktrees| std::fs::canonicalize(worktrees).ok())
-            .is_some_and(|worktrees| root.starts_with(worktrees))
+    async fn managed(&self, root: &Path) -> bool {
+        let Some(worktrees) = self.worktrees.as_deref() else {
+            return false;
+        };
+        tokio::fs::canonicalize(worktrees)
+            .await
+            .is_ok_and(|worktrees| root.starts_with(worktrees))
     }
 
     async fn status(&self, request: CwdRequest) -> Result<Value, RpcError> {
@@ -693,7 +707,7 @@ impl GitWorkspace {
         }
         // An unborn repository reports `# branch.oid (initial)`; `branch.head`
         // still names the checked-out branch.
-        let managed = root != main && self.managed(Path::new(&root));
+        let managed = root != main && self.managed(Path::new(&root)).await;
         reply(json!({
             "root": root,
             "main": main,
@@ -822,7 +836,7 @@ impl GitWorkspace {
         let Some(root) = found.root else {
             return Err(not_repository());
         };
-        let relative = validate_repo_path(&root, &request.path)?;
+        let relative = validate_repo_path(&root, &request.path).await?;
         let dir = Path::new(&root);
         let result = if request.staged {
             let mut command = git(dir);
@@ -925,7 +939,7 @@ impl GitWorkspace {
             command.args(["add", "-A"]);
             run(command, GIT_TIMEOUT).await.map_err(git_failed)?;
         } else {
-            let paths = validate_paths(&root, &request.paths)?;
+            let paths = validate_paths(&root, &request.paths).await?;
             let mut command = git(dir);
             command.arg("add").arg("--").args(&paths);
             run(command, GIT_TIMEOUT).await.map_err(git_failed)?;
@@ -952,7 +966,7 @@ impl GitWorkspace {
                 command.args(["reset", "-q", "HEAD"]);
                 run(command, GIT_TIMEOUT).await.map_err(git_failed)?;
             } else {
-                let paths = validate_paths(&root, &request.paths)?;
+                let paths = validate_paths(&root, &request.paths).await?;
                 let mut command = git(dir);
                 command.args(["restore", "--staged", "--"]).args(&paths);
                 match run(command, GIT_TIMEOUT).await {
@@ -970,7 +984,7 @@ impl GitWorkspace {
             command.args(["rm", "-rf", "--cached", "--ignore-unmatch", "."]);
             run(command, GIT_TIMEOUT).await.map_err(git_failed)?;
         } else {
-            let paths = validate_paths(&root, &request.paths)?;
+            let paths = validate_paths(&root, &request.paths).await?;
             let mut command = git(dir);
             command
                 .args(["rm", "-f", "--cached", "--ignore-unmatch", "--"])
@@ -1099,7 +1113,7 @@ impl GitWorkspace {
             }
             return reply(json!({}));
         }
-        let paths = validate_paths(&root, &request.paths)?;
+        let paths = validate_paths(&root, &request.paths).await?;
         let mut listed = git(dir);
         listed
             .args([
@@ -1407,21 +1421,22 @@ impl GitWorkspace {
             return Err(not_repository());
         };
         let path = worktree_path(worktrees, &main, branch);
-        if path.exists() {
+        if tokio::fs::try_exists(&path).await.unwrap_or(false) {
             return Err(RpcError::app(
                 -32000,
                 "worktree_exists",
                 format!("{} already exists", path.display()),
             ));
         }
-        std::fs::create_dir_all(path.parent().expect("worktree group"))
+        tokio::fs::create_dir_all(path.parent().expect("worktree group"))
+            .await
             .map_err(|error| git_failed(Failure::Failed(error.to_string())))?;
         let mut command = git(Path::new(&root));
         command
             .args(["worktree", "add", "-b", branch, "--"])
             .arg(&path);
         run(command, WORKTREE_TIMEOUT).await.map_err(git_failed)?;
-        let path = std::fs::canonicalize(&path).unwrap_or(path);
+        let path = tokio::fs::canonicalize(&path).await.unwrap_or(path);
         reply(json!({ "path": path, "branch": branch }))
     }
 
@@ -1430,9 +1445,10 @@ impl GitWorkspace {
         let (Some(root), Some(main)) = (found.root, found.main) else {
             return Err(not_repository());
         };
-        let canonical =
-            std::fs::canonicalize(&request.path).unwrap_or_else(|_| request.path.clone().into());
-        if root == main || Path::new(&root) != canonical || !self.managed(Path::new(&root)) {
+        let canonical = tokio::fs::canonicalize(&request.path)
+            .await
+            .unwrap_or_else(|_| request.path.clone().into());
+        if root == main || Path::new(&root) != canonical || !self.managed(Path::new(&root)).await {
             return Err(RpcError::app(
                 -32000,
                 "worktree_unmanaged",
@@ -1443,7 +1459,7 @@ impl GitWorkspace {
         command.args(["worktree", "remove", "--"]).arg(&root);
         run(command, WORKTREE_TIMEOUT).await.map_err(git_failed)?;
         if let Some(group) = Path::new(&root).parent() {
-            let _ = std::fs::remove_dir(group);
+            let _ = tokio::fs::remove_dir(group).await;
         }
         reply(json!({}))
     }

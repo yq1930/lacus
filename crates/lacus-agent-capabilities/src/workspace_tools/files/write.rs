@@ -313,7 +313,7 @@ fn publish(
 }
 
 /// The line count `read` reports for the written text.
-fn written_lines(text: &str) -> u64 {
+pub(super) fn written_lines(text: &str) -> u64 {
     if text.is_empty() {
         return 0;
     }

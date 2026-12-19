@@ -53,6 +53,7 @@ pub fn side_request(
     question: &str,
 ) -> Arc<ModelRequest> {
     let mut request = request.clone();
+    let prefix_len = request.messages.len();
     let said = content
         .iter()
         .filter_map(|part| match part {
@@ -71,6 +72,10 @@ pub fn side_request(
         .push(Arc::new(Message::text(Role::User, instruction(question))));
     let mut metadata = request.metadata.clone().unwrap_or_default();
     metadata.turn_id = metadata.turn_id.map(|turn| format!("{turn}/btw"));
+    metadata.extensions.insert(
+        "cachePrefixMessages".into(),
+        serde_json::Value::from(prefix_len as u64),
+    );
     metadata.extensions.insert(
         REQUEST_ID.into(),
         format!("btw-{}", uuid::Uuid::new_v4()).into(),

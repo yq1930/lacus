@@ -1115,22 +1115,29 @@ impl ShellSession {
                         _ = lifecycle.cancelled() => return,
                         _ = tokio::time::sleep(PWSH_FILE_POLL) => {}
                     }
-                    let finished = {
+                    let description = {
                         let inner = this.inner.lock().await;
                         match inner.background.get(&watched) {
                             None => return,
-                            Some(task) => std::fs::read_to_string(&result_path)
-                                .ok()
-                                .and_then(|text| marker_code(&text, &marker))
-                                .map(|code| (code, task.description.clone())),
+                            Some(task) => task.description.clone(),
                         }
                     };
+                    let finished = tokio::fs::read_to_string(&result_path)
+                        .await
+                        .ok()
+                        .and_then(|text| marker_code(&text, &marker))
+                        .map(|code| (code, description));
                     if let Some((code, task_description)) = finished {
                         let task_id = watched.clone();
                         let mut inner = this.inner.lock().await;
                         inner.background.remove(&task_id);
                         drop(inner);
-                        let preview = file_tail(&output_path, OUTPUT_LIMIT);
+                        let tail_path = output_path.clone();
+                        let preview = tokio::task::spawn_blocking(move || {
+                            file_tail(&tail_path, OUTPUT_LIMIT)
+                        })
+                        .await
+                        .unwrap_or_default();
                         let mut result = ended_result(&task_id, &output_path, &preview, &code);
                         if let ToolContent::Text(text) = &mut result.content {
                             text.push_str(&format!("\nStandard error: {}", error_path.display()));

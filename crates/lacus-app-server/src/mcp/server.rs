@@ -1316,17 +1316,21 @@ async fn guard_oversized_content(
     structured_content: Option<JsonObject>,
     target: Option<&McpOutputTarget>,
 ) -> Option<JsonObject> {
+    let structured = structured_content
+        .as_ref()
+        .and_then(|structured| serde_json::to_string(structured).ok());
     let bytes: usize = content
         .iter()
         .filter_map(|block| match block {
             ContentBlock::Text { text } => Some(text.len()),
             _ => None,
         })
-        .sum();
+        .sum::<usize>()
+        + structured.as_ref().map_or(0, String::len);
     if bytes <= MCP_INLINE_TEXT_MAX_BYTES {
         return structured_content;
     }
-    let full = content
+    let mut full = content
         .iter()
         .filter_map(|block| match block {
             ContentBlock::Text { text } => Some(text.as_str()),
@@ -1334,6 +1338,13 @@ async fn guard_oversized_content(
         })
         .collect::<Vec<_>>()
         .join("\n\n");
+    if let Some(structured) = &structured {
+        if !full.is_empty() {
+            full.push_str("\n\n");
+        }
+        full.push_str("--- structuredContent ---\n");
+        full.push_str(structured);
+    }
     let full_bytes = full.len();
     let preview = mcp_head_tail_preview(&full, MCP_OFFLOAD_PREVIEW_MAX_BYTES);
     let body = match save_mcp_offload(full, target).await {

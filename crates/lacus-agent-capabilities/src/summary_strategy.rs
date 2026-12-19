@@ -445,12 +445,17 @@ impl SummaryStrategy {
     /// trailing instruction message and a fresh recording identity.
     fn fork_request(&self, input: &CompactionInput, target: Option<f64>) -> Arc<ModelRequest> {
         let mut request = (*input.request).clone();
+        let prefix_len = request.messages.len();
         request.messages.push(Arc::new(Message::text(
             Role::User,
             self.fork_instruction(target),
         )));
         let mut metadata = request.metadata.clone().unwrap_or_default();
         metadata.turn_id = metadata.turn_id.map(|turn| format!("{turn}/compact"));
+        metadata.extensions.insert(
+            "cachePrefixMessages".into(),
+            serde_json::Value::from(prefix_len as u64),
+        );
         metadata.extensions.insert(
             "requestId".into(),
             format!("compact-fork-{}", uuid::Uuid::new_v4()).into(),

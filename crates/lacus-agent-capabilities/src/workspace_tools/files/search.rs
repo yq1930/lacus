@@ -1503,7 +1503,10 @@ impl FileSearch<'_> {
                 context: None,
             });
             at = if found_match.is_empty() {
-                found_match.end() + 1
+                if found_match.end() >= text.len() {
+                    break;
+                }
+                text.ceil_char_boundary(found_match.end() + 1)
             } else {
                 found_match.end()
             };

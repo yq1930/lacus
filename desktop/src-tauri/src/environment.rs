@@ -139,7 +139,7 @@ struct EnvironmentCache {
 /// `PATH`, and the system proxy when no variable names one.
 #[allow(dead_code)]
 pub fn service_environment(user_home: &Path) -> BTreeMap<OsString, OsString> {
-    service_environment_with_cache(user_home, None)
+    service_environment_with_cache(user_home, None, false)
 }
 
 /// `service_environment`, caching the login shell's variables in `cache_dir`.
@@ -147,19 +147,35 @@ pub fn service_environment_cached(
     user_home: &Path,
     cache_dir: &Path,
 ) -> BTreeMap<OsString, OsString> {
-    service_environment_with_cache(user_home, Some(cache_dir))
+    service_environment_with_cache(user_home, Some(cache_dir), false)
+}
+
+/// Probes the login shell and system proxy again, replaces the cached login
+/// shell variables, and returns the environment for a restarted service.
+pub fn refresh_service_environment_cached(
+    user_home: &Path,
+    cache_dir: &Path,
+) -> BTreeMap<OsString, OsString> {
+    service_environment_with_cache(user_home, Some(cache_dir), true)
 }
 
 fn service_environment_with_cache(
     user_home: &Path,
     cache_dir: Option<&Path>,
+    refresh: bool,
 ) -> BTreeMap<OsString, OsString> {
     let mut variables: BTreeMap<OsString, OsString> = std::env::vars_os().collect();
     let now_secs = now_unix_secs();
     let fingerprint = cache_dir.map(|_| EnvironmentFingerprint::current(user_home, now_secs));
-    let cached = match (cache_dir, &fingerprint) {
-        (Some(dir), Some(fingerprint)) => read_cache(&dir.join(CACHE_FILE), fingerprint, now_secs),
-        _ => None,
+    let cached = if refresh {
+        None
+    } else {
+        match (cache_dir, &fingerprint) {
+            (Some(dir), Some(fingerprint)) => {
+                read_cache(&dir.join(CACHE_FILE), fingerprint, now_secs)
+            }
+            _ => None,
+        }
     };
     let proxy = if let Some(shell) = cached {
         merge(&mut variables, shell);

@@ -150,6 +150,7 @@ pub fn suggestion_request(
     instruction: &str,
 ) -> Arc<ModelRequest> {
     let mut request = (**request).clone();
+    let prefix_len = request.messages.len();
     request.messages.push(Arc::new(Message {
         role: Role::Assistant,
         content: MessageContent::Parts(content.to_vec()),
@@ -159,6 +160,10 @@ pub fn suggestion_request(
         .push(Arc::new(Message::text(Role::User, instruction)));
     let mut metadata = request.metadata.clone().unwrap_or_default();
     metadata.turn_id = metadata.turn_id.map(|turn| format!("{turn}/suggestion"));
+    metadata.extensions.insert(
+        "cachePrefixMessages".into(),
+        serde_json::Value::from(prefix_len as u64),
+    );
     let call = metadata
         .extensions
         .get(REQUEST_ID)

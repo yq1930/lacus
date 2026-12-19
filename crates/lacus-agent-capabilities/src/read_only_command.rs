@@ -747,9 +747,14 @@ impl Scope {
                     )
             }
             "find" => {
-                !args
+                let leading = &args[..args
                     .iter()
-                    .any(|arg| FIND_ACTIONS.contains(&arg.text.as_str()))
+                    .position(|arg| !(arg.starts_with('-') && !arg.starts_with("--")))
+                    .unwrap_or(args.len())];
+                !short(leading, &['L', 'H', 'f'])
+                    && !args
+                        .iter()
+                        .any(|arg| FIND_ACTIONS.contains(&arg.text.as_str()))
                     && self.files(dir, args)
             }
             "fd" | "fdfind" => {
@@ -757,7 +762,12 @@ impl Scope {
                     && !long(args, &["exec", "exec-batch", "follow"])
                     && self.files(dir, args)
             }
-            "diff" | "cmp" | "comm" => self.files(dir, args),
+            "diff" => {
+                !short(args, &['r'])
+                    && !long(args, &["recursive", "from-file", "to-file"])
+                    && self.files(dir, args)
+            }
+            "cmp" | "comm" => self.files(dir, args),
             "file" => {
                 !short(args, &['C', 'f', 'm', 'M'])
                     && !long(args, &["compile", "files-from", "magic-file"])
@@ -890,6 +900,9 @@ impl Scope {
             || long(
                 opts,
                 &[
+                    "global",
+                    "system",
+                    "includes",
                     "add",
                     "replace-all",
                     "unset",

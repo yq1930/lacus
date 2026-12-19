@@ -118,12 +118,12 @@ impl Service {
 
     /// Starts a run and opens its workspace in the main window once the
     /// service prints it.
-    pub fn start(self: &Arc<Self>, app: &AppHandle) {
+    pub fn start(self: &Arc<Self>, app: &AppHandle, refresh_env: bool) {
         let run = self.started.fetch_add(1, Ordering::AcqRel) + 1;
         self.current.store(run, Ordering::Release);
         let (service, app) = (self.clone(), app.clone());
         tauri::async_runtime::spawn(async move {
-            let result = service.hold(&app, run).await;
+            let result = service.hold(&app, run, refresh_env).await;
             service.settle(run);
             if let Err(failure) = result {
                 service.report(&app, run, failure);
@@ -154,7 +154,7 @@ impl Service {
                 eprintln!("Lacus restart: {error}");
             }
             if !service.quitting.load(Ordering::Acquire) {
-                service.start(&app);
+                service.start(&app, true);
             }
             service.restarting.store(false, Ordering::Release);
         });
@@ -190,7 +190,12 @@ impl Service {
         Ok(command)
     }
 
-    async fn hold(&self, app: &AppHandle, run: u64) -> std::result::Result<(), Failure> {
+    async fn hold(
+        &self,
+        app: &AppHandle,
+        run: u64,
+        refresh_env: bool,
+    ) -> std::result::Result<(), Failure> {
         let startup = |error: Box<dyn std::error::Error + Send + Sync>| {
             Failure::new(Stage::LocalService, error.to_string())
         };
@@ -208,10 +213,17 @@ impl Service {
             .map_err(|error| Failure::new(Stage::Environment, error.to_string()))?;
         let cache_dir = self.home.clone();
         let environment = tauri::async_runtime::spawn_blocking(move || {
-            environment::service_environment_cached(&user_home, &cache_dir)
+            if refresh_env {
+                environment::refresh_service_environment_cached(&user_home, &cache_dir)
+            } else {
+                environment::service_environment_cached(&user_home, &cache_dir)
+            }
         })
         .await
         .map_err(|error| Failure::new(Stage::Environment, error.to_string()))?;
+        if self.current.load(Ordering::Acquire) != run || self.quitting.load(Ordering::Acquire) {
+            return Ok(());
+        }
         let (mut events, child) = self
             .command(app)
             .map_err(startup)?
@@ -226,7 +238,15 @@ impl Service {
             .args(["web", "--no-open"])
             .spawn()
             .map_err(|error| startup(error.into()))?;
-        *self.holder.lock().unwrap() = Some(child);
+        {
+            let mut holder = self.holder.lock().unwrap();
+            if self.current.load(Ordering::Acquire) != run || self.quitting.load(Ordering::Acquire)
+            {
+                let _ = child.kill();
+                return Ok(());
+            }
+            *holder = Some(child);
+        }
         let deadline = tokio::time::Instant::now() + STARTUP_TIMEOUT;
         let mut stderr = Vec::new();
         let mut connected = false;

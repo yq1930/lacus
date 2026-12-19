@@ -19,8 +19,8 @@ use aimux_core::{
 };
 use lacus_agent_capabilities::host::HostError;
 use lacus_agent_types::{
-    ContentBlock, ContentMetadata, ImageSource, ImageSourceType, MessageContent, MessagePart,
-    ModelRequest, Role, SystemPrompt, SystemPromptPart, ToolContent, ToolDefinition,
+    ContentBlock, ContentMetadata, ImageSource, ImageSourceType, Message, MessageContent,
+    MessagePart, ModelRequest, Role, SystemPrompt, SystemPromptPart, ToolContent, ToolDefinition,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -46,6 +46,10 @@ const ANTHROPIC_CACHE_BREAKPOINTS: usize = 4;
 /// Bedrock's limit on cache points in one request: system, toolConfig and
 /// up to two trailing message blocks.
 const BEDROCK_CACHE_BREAKPOINTS: usize = 4;
+
+/// Records how many conversation messages precede a request's one-time tail
+/// instructions, so cache breakpoints stay on the cached prefix.
+const CACHE_PREFIX_MESSAGES_EXTENSION: &str = "cachePrefixMessages";
 
 /// The breakpoint this port marks on the System and the conversation tail: the
 /// API's five-minute lifetime, refreshed on each use.
@@ -214,6 +218,94 @@ fn cached_tool_schemas(tools: &Arc<Vec<ToolDefinition>>) -> CachedToolSchemas {
     schemas
 }
 
+/// Bounded cache of canonicalized `ToolUse` inputs keyed by the message's
+/// address; entries hold only a weak reference, so dead entries are reclaimed
+/// on demand and a live address cannot be reused while an entry lives.
+const TOOL_INPUT_CACHE_LIMIT: usize = 2048;
+struct ToolInputCacheEntry {
+    weak: Weak<Message>,
+    value: Arc<Vec<Value>>,
+    generation: u64,
+}
+struct ToolInputCache {
+    entries: HashMap<usize, ToolInputCacheEntry>,
+    generation: u64,
+}
+impl ToolInputCache {
+    fn get(&mut self, message: &Arc<Message>) -> Option<Arc<Vec<Value>>> {
+        let key = Arc::as_ptr(message) as usize;
+        let next = self.generation.wrapping_add(1);
+        let value = {
+            let entry = self.entries.get_mut(&key)?;
+            if entry.weak.strong_count() == 0 || entry.weak.as_ptr() != Arc::as_ptr(message) {
+                return None;
+            }
+            entry.generation = next;
+            entry.value.clone()
+        };
+        self.generation = next;
+        Some(value)
+    }
+    fn insert(&mut self, message: &Arc<Message>, value: Arc<Vec<Value>>) {
+        let key = Arc::as_ptr(message) as usize;
+        if self.entries.len() >= TOOL_INPUT_CACHE_LIMIT {
+            self.entries
+                .retain(|_, entry| entry.weak.strong_count() > 0);
+        }
+        while self.entries.len() >= TOOL_INPUT_CACHE_LIMIT {
+            let Some((&oldest, _)) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.generation)
+            else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+        self.generation = self.generation.wrapping_add(1);
+        self.entries.insert(
+            key,
+            ToolInputCacheEntry {
+                weak: Arc::downgrade(message),
+                value,
+                generation: self.generation,
+            },
+        );
+    }
+}
+
+fn cached_tool_inputs(message: &Arc<Message>) -> Arc<Vec<Value>> {
+    static CACHE: OnceLock<Mutex<ToolInputCache>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| {
+        Mutex::new(ToolInputCache {
+            entries: HashMap::new(),
+            generation: 0,
+        })
+    });
+    if let Some(inputs) = cache.lock().unwrap().get(message) {
+        return inputs;
+    }
+    let inputs: Vec<Value> = match &message.content {
+        MessageContent::Text(_) => Vec::new(),
+        MessageContent::Parts(parts) => parts
+            .iter()
+            .filter_map(|part| match part {
+                MessagePart::ToolUse { input, .. } => {
+                    Some(canonicalize_json(Value::Object(input.clone())))
+                }
+                _ => None,
+            })
+            .collect(),
+    };
+    let inputs = Arc::new(inputs);
+    let mut entries = cache.lock().unwrap();
+    if let Some(cached) = entries.get(message) {
+        return cached;
+    }
+    entries.insert(message, inputs.clone());
+    inputs
+}
+
 pub(crate) fn convert(
     request: &ModelRequest,
     kind: &ProviderKind,
@@ -335,7 +427,24 @@ pub(crate) fn convert(
     // Images a tool message cannot carry, in tool-call order; they become one
     // user message once the step's tool messages end.
     let mut following = Vec::new();
+    let cache_prefix_messages = request
+        .metadata
+        .as_ref()
+        .and_then(|metadata| metadata.extensions.get(CACHE_PREFIX_MESSAGES_EXTENSION))
+        .and_then(Value::as_u64)
+        .map(|prefix| prefix as usize)
+        .filter(|&prefix| prefix <= request.messages.len());
+    let mut cache_prefix_end = None;
     for (index, source) in request.messages.iter().enumerate() {
+        if cache_prefix_messages == Some(index) && cache_prefix_end.is_none() {
+            if !following.is_empty() {
+                prompt.push(LanguageModelMessage::User {
+                    content: std::mem::take(&mut following),
+                    provider_options: None,
+                });
+            }
+            cache_prefix_end = Some(prompt.len());
+        }
         if source.role != Role::ToolResult && !following.is_empty() {
             prompt.push(LanguageModelMessage::User {
                 content: std::mem::take(&mut following),
@@ -345,14 +454,9 @@ pub(crate) fn convert(
         let path = format!("messages[{index}].content");
         let message = match source.role {
             Role::User => user_message(request, kind, &path, &source.content)?,
-            Role::Assistant => assistant_message(
-                request,
-                kind,
-                &path,
-                &source.content,
-                &mut tool_names,
-                &mut calls,
-            )?,
+            Role::Assistant => {
+                assistant_message(request, kind, &path, source, &mut tool_names, &mut calls)?
+            }
             Role::ToolResult => tool_message(
                 request,
                 kind,
@@ -370,10 +474,16 @@ pub(crate) fn convert(
             provider_options: None,
         });
     }
+    if cache_prefix_messages == Some(request.messages.len()) && cache_prefix_end.is_none() {
+        cache_prefix_end = Some(prompt.len());
+    }
     match kind {
         ProviderKind::Anthropic => {
-            let blocks = logical_blocks(&prompt);
-            let tail_is_cacheable = prompt.last().is_some_and(is_cacheable_message);
+            let (prefix, blocks) = match cache_prefix_end {
+                Some(end) => (&prompt[..end], logical_blocks(&prompt[..end])),
+                None => (&prompt[..], logical_blocks(&prompt)),
+            };
+            let tail_is_cacheable = prefix.last().is_some_and(is_cacheable_message);
             if tail_is_cacheable && !blocks.is_empty() {
                 if blocks.len() >= 2 && cache_breakpoints + 2 <= ANTHROPIC_CACHE_BREAKPOINTS {
                     for index in blocks[blocks.len() - 2..].iter().copied() {
@@ -387,7 +497,10 @@ pub(crate) fn convert(
             }
         }
         ProviderKind::Bedrock => {
-            let blocks = logical_blocks(&prompt);
+            let blocks = match cache_prefix_end {
+                Some(end) => logical_blocks(&prompt[..end]),
+                None => logical_blocks(&prompt),
+            };
             if !blocks.is_empty() {
                 let start = blocks.len().saturating_sub(2);
                 for index in blocks[start..].iter().copied() {
@@ -685,10 +798,11 @@ fn assistant_message<'a>(
     request: &ModelRequest,
     kind: &ProviderKind,
     path: &str,
-    content: &'a MessageContent,
+    message: &'a Arc<Message>,
     tool_names: &mut ToolNames,
     calls: &mut HashMap<&'a str, String>,
 ) -> Result<LanguageModelMessage, HostError> {
+    let content = &message.content;
     let content = match content {
         MessageContent::Text(text) => vec![AssistantPart::Text(TextPart {
             text: text.clone(),
@@ -696,6 +810,8 @@ fn assistant_message<'a>(
         })],
         MessageContent::Parts(parts) => {
             let mut content = Vec::with_capacity(parts.len());
+            let mut tool_inputs: Option<Arc<Vec<Value>>> = None;
+            let mut tool_input_index = 0usize;
             for (index, part) in parts.iter().enumerate() {
                 let path = format!("{path}[{index}]");
                 let later_encrypted = *kind == ProviderKind::OpenaiResponses
@@ -722,24 +838,27 @@ fn assistant_message<'a>(
                             provider_options,
                         }));
                     }
-                    MessagePart::ToolUse {
-                        id, name, input, ..
-                    } if include => {
+                    MessagePart::ToolUse { id, name, .. } if include => {
                         let name = tool_names
                             .register(name)
                             .map_err(|reason| error(request, &format!("{path}.name"), &reason))?;
                         calls.insert(id.as_str(), name.clone());
+                        let inputs = tool_inputs.get_or_insert_with(|| cached_tool_inputs(message));
+                        let input = inputs
+                            .get(tool_input_index)
+                            .cloned()
+                            .expect("cached tool input for every ToolUse part");
+                        tool_input_index += 1;
                         content.push(AssistantPart::ToolCall(ToolCallPart {
                             tool_call_id: id.clone(),
                             tool_name: name,
-                            input: canonicalize_json(Value::Object(input.clone())),
+                            input,
                             provider_executed: None,
                             provider_options,
                         }));
                     }
-                    MessagePart::Text { .. }
-                    | MessagePart::Thinking { .. }
-                    | MessagePart::ToolUse { .. } => {}
+                    MessagePart::Text { .. } | MessagePart::Thinking { .. } => {}
+                    MessagePart::ToolUse { .. } => tool_input_index += 1,
                     _ => {
                         return Err(error(
                             request,

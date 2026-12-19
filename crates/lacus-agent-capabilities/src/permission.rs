@@ -501,11 +501,16 @@ impl Permission {
             && let Some(facts) = &read_facts
             && let Some(serde_json::Value::Array(paths)) = call.input.get("paths")
         {
-            for path in paths.iter().filter_map(|path| path.as_str()) {
-                let target = match self
-                    .resolve_target(category, Some(path), home.clone(), true, cancel)
-                    .await?
-                {
+            let path_strings: Vec<String> = paths
+                .iter()
+                .filter_map(|path| path.as_str())
+                .map(str::to_owned)
+                .collect();
+            let targets = self
+                .resolve_read_paths(path_strings, home.clone(), cancel)
+                .await?;
+            for target in targets {
+                let target = match target {
                     Some(Ok((_, target))) => target,
                     Some(Err(reason)) => return Ok(Decision::Deny { reason }),
                     None => {
@@ -805,6 +810,60 @@ impl Permission {
             _ = cancel.cancelled() => return Err(HostError::Cancelled(CANCELLED.into())),
         };
         Ok(Some(target))
+    }
+
+    /// Resolves a batch of `read.paths` targets in one blocking task; each
+    /// entry keeps the per-target shape [`Self::resolve_target`] returns.
+    async fn resolve_read_paths(
+        &self,
+        paths: Vec<String>,
+        home: Option<PathBuf>,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<Option<Result<(PathBuf, PathBuf), String>>>, HostError> {
+        if self.state.get().policy.preset.file_access() == FileAccess::Unrestricted {
+            return Ok(paths.into_iter().map(|_| None).collect());
+        }
+        let resolvable: Vec<Option<String>> = paths
+            .into_iter()
+            .map(|path| {
+                (!path.is_empty() && (home.is_some() || std::path::Path::new(&path).is_absolute()))
+                    .then_some(path)
+            })
+            .collect();
+        let (cwd, home) = (self.cwd.clone(), home);
+        let targets = tokio::task::spawn_blocking(
+            move || -> Vec<Option<Result<(PathBuf, PathBuf), String>>> {
+                let workspace = std::fs::canonicalize(&cwd).map_err(|error| {
+                    format!("Failed to resolve workspace {}: {error}", cwd.display())
+                });
+                let workspace = match workspace {
+                    Ok(workspace) => workspace,
+                    Err(reason) => {
+                        return resolvable
+                            .into_iter()
+                            .map(|path| path.map(|_| Err(reason.clone())))
+                            .collect();
+                    }
+                };
+                resolvable
+                    .into_iter()
+                    .map(|path| {
+                        path.map(|path| {
+                            let target = match &home {
+                                Some(home) => resolve_path(&cwd, home, &path),
+                                None => canonical_prefix(PathBuf::from(path)),
+                            };
+                            target.map(|target| (workspace.clone(), target))
+                        })
+                    })
+                    .collect()
+            },
+        );
+        let targets = tokio::select! {
+            result = targets => result.map_err(|error| HostError::failed(error.to_string()))?,
+            _ = cancel.cancelled() => return Err(HostError::Cancelled(CANCELLED.into())),
+        };
+        Ok(targets)
     }
 
     /// Writes `permission/changed` when `expected` is the last written

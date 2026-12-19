@@ -649,23 +649,21 @@ async fn concurrent_read_only_segment(
         if risk == Some("write_filesystem") {
             break;
         }
-        segment.push((offset, call.clone(), risk.map(str::to_owned)));
-    }
-    if segment.len() < 2 {
-        return None;
-    }
-    for (_, call, risk) in &segment {
         let approval_call = ApprovalCallData {
             name: call.name.clone(),
             input: call.input.clone(),
         };
         if !runtime
             .approval
-            .would_allow(&approval_call, risk.as_deref(), &runtime.cancel)
+            .would_allow(&approval_call, risk, &runtime.cancel)
             .await
         {
-            return None;
+            break;
         }
+        segment.push((offset, call.clone(), risk.map(str::to_owned)));
+    }
+    if segment.len() < 2 {
+        return None;
     }
     Some(
         segment

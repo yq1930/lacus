@@ -242,8 +242,32 @@ impl Terminal {
 }
 
 #[derive(Default)]
+struct OpenState {
+    terminals: HashMap<String, Arc<Terminal>>,
+    closed: bool,
+    pending_opens: usize,
+}
+
+struct OpenReservation<'a> {
+    open: &'a Mutex<OpenState>,
+    active: bool,
+}
+
+impl Drop for OpenReservation<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            let mut state = self
+                .open
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.pending_opens = state.pending_opens.saturating_sub(1);
+        }
+    }
+}
+
+#[derive(Default)]
 struct Terminals {
-    open: Mutex<HashMap<String, Arc<Terminal>>>,
+    open: Mutex<OpenState>,
     opened: AtomicU64,
     /// Counts input, so the terminal typed in last can be told.
     typed: AtomicU64,
@@ -256,6 +280,10 @@ fn unknown() -> RpcError {
 
 fn failed(error: impl ToString) -> RpcError {
     RpcError::app(-32000, "terminal_failed", error.to_string())
+}
+
+fn closed() -> RpcError {
+    RpcError::app(-32000, "terminal_closed", "The terminal service is closed")
 }
 
 fn size(cols: u16, rows: u16) -> Result<PtySize, RpcError> {
@@ -288,9 +316,29 @@ impl Terminals {
         self.open
             .lock()
             .unwrap()
+            .terminals
             .get(id)
             .cloned()
             .ok_or_else(unknown)
+    }
+
+    fn reserve(&self) -> Result<OpenReservation<'_>, RpcError> {
+        let mut state = self.open.lock().unwrap();
+        if state.closed {
+            return Err(closed());
+        }
+        if state.terminals.len() + state.pending_opens >= MAX_TERMINALS {
+            return Err(RpcError::app(
+                -32000,
+                "terminal_limit",
+                "Too many terminals are open",
+            ));
+        }
+        state.pending_opens += 1;
+        Ok(OpenReservation {
+            open: &self.open,
+            active: true,
+        })
     }
 
     async fn open(&self, platform: &HostPlatform, request: OpenRequest) -> Result<Value, RpcError> {
@@ -332,13 +380,7 @@ impl Terminals {
         {
             return Err(RpcError::invalid("title must be 1 to 100 characters"));
         }
-        if self.open.lock().unwrap().len() >= MAX_TERMINALS {
-            return Err(RpcError::app(
-                -32000,
-                "terminal_limit",
-                "Too many terminals are open",
-            ));
-        }
+        let mut reservation = self.reserve()?;
         let (mut executable, mut args) = login_shell(&platform.env);
         let started = request
             .command
@@ -388,10 +430,22 @@ impl Terminals {
         spawn_reader(reader, terminal.output.clone(), terminal.changed.clone());
         self.tasks.spawn(reap(terminal.clone()));
         let id = uuid::Uuid::new_v4().to_string();
-        self.open
-            .lock()
-            .unwrap()
-            .insert(id.clone(), terminal.clone());
+        let was_closed = {
+            let mut state = self.open.lock().unwrap();
+            if state.closed {
+                true
+            } else {
+                state.terminals.insert(id.clone(), terminal.clone());
+                state.pending_opens = state.pending_opens.saturating_sub(1);
+                reservation.active = false;
+                false
+            }
+        };
+        if was_closed {
+            drop(reservation);
+            terminal.end().await;
+            return Err(closed());
+        }
         Ok((id, terminal))
     }
 
@@ -401,6 +455,7 @@ impl Terminals {
             .open
             .lock()
             .unwrap()
+            .terminals
             .iter()
             .filter(|(_, terminal)| terminal.owner == owner)
             .map(|(id, terminal)| (id.clone(), terminal.clone()))
@@ -492,19 +547,30 @@ impl Terminals {
     }
 
     async fn close(&self, id: &str) -> Result<Value, RpcError> {
-        let terminal = self.open.lock().unwrap().remove(id).ok_or_else(unknown)?;
+        let terminal = self
+            .open
+            .lock()
+            .unwrap()
+            .terminals
+            .remove(id)
+            .ok_or_else(unknown)?;
         terminal.end().await;
         reply(json!({}))
     }
 
     async fn close_all(&self) {
-        let open: Vec<_> = self
-            .open
-            .lock()
-            .unwrap()
-            .drain()
-            .map(|(_, terminal)| terminal)
-            .collect();
+        let open: Vec<_> = {
+            let mut state = self
+                .open
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.closed = true;
+            state
+                .terminals
+                .drain()
+                .map(|(_, terminal)| terminal)
+                .collect()
+        };
         for terminal in open {
             terminal.end().await;
         }

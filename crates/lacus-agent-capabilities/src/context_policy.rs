@@ -926,7 +926,9 @@ impl ContextPolicy {
             .await?;
         let request = within_output(request, model.as_ref());
         let (request, input) = self
-            .prepare_estimated(request, source, context, history, events, cancel, cancelled)
+            .prepare_estimated(
+                request, model, source, context, history, events, cancel, cancelled,
+            )
             .await?;
         *self.prepared.lock().unwrap() = Some((request.clone(), input));
         Ok(request)
@@ -937,6 +939,7 @@ impl ContextPolicy {
     async fn prepare_estimated(
         &self,
         request: Arc<ModelRequest>,
+        model: Arc<dyn ContextModel>,
         source: &ContextPrepareData,
         context: PolicyContext,
         history: Vec<HistoryEntry>,
@@ -948,48 +951,57 @@ impl ContextPolicy {
         // An earlier attempt of this turn wrote these facts; they may still be
         // waiting for publication, so the read adds the branch's tail.
         let mut reusable = Vec::new();
-        let mut from = source.through.saturating_add(1);
-        loop {
-            let reply = self
-                .timeline
-                .query(TimelineQuery {
-                    scope: TimelineQueryScope::Branch,
-                    include_publishing: true,
-                    from_event: None,
-                    from_sequence: Some(from),
-                    order_by: TimelineQueryOrderBy::Sequence,
-                    direction: TimelineQueryDirection::Ascending,
-                    kinds: vec!["context/compaction".into(), "context/budget".into()],
-                    flags: Vec::new(),
-                    event_id: None,
-                    predicate: Some(TimelineQueryPredicate {
-                        path: "turn_id".into(),
-                        value: json!(source.turn_id),
-                    }),
-                    limit: NonZeroU64::new(REUSE_PAGE).expect("a page keeps at least one event"),
-                    offset: 0,
-                })
-                .await
-                .map_err(|e| HostError::failed(e.to_string()))?;
-            let short = (reply.events.len() as u64) < REUSE_PAGE;
-            let last = reply.events.last().map(|event| event.sequence);
-            reusable.extend(reply.events.into_iter().filter(|event| match &event.kind {
-                EventKind::ContextCompaction(data) => data.through == source.through,
-                EventKind::ContextBudget(_) => true,
-                _ => unreachable!("the read selects the two compaction facts"),
-            }));
-            match last {
-                Some(last) if !short => from = last + 1,
-                _ => break,
+        if self.timeline.committed() > source.through {
+            let mut from = source.through.saturating_add(1);
+            loop {
+                let reply = self
+                    .timeline
+                    .query(TimelineQuery {
+                        scope: TimelineQueryScope::Branch,
+                        include_publishing: true,
+                        from_event: None,
+                        from_sequence: Some(from),
+                        order_by: TimelineQueryOrderBy::Sequence,
+                        direction: TimelineQueryDirection::Ascending,
+                        kinds: vec!["context/compaction".into(), "context/budget".into()],
+                        flags: Vec::new(),
+                        event_id: None,
+                        predicate: Some(TimelineQueryPredicate {
+                            path: "turn_id".into(),
+                            value: json!(source.turn_id),
+                        }),
+                        limit: NonZeroU64::new(REUSE_PAGE)
+                            .expect("a page keeps at least one event"),
+                        offset: 0,
+                    })
+                    .await
+                    .map_err(|e| HostError::failed(e.to_string()))?;
+                let short = (reply.events.len() as u64) < REUSE_PAGE;
+                let last = reply.events.last().map(|event| event.sequence);
+                reusable.extend(reply.events.into_iter().filter(|event| match &event.kind {
+                    EventKind::ContextCompaction(data) => data.through == source.through,
+                    EventKind::ContextBudget(_) => true,
+                    _ => unreachable!("the read selects the two compaction facts"),
+                }));
+                match last {
+                    Some(last) if !short => from = last + 1,
+                    _ => break,
+                }
             }
         }
         let mut view = self
             .view(request, context, history, source.through, events, reusable)
             .await?;
-        let model = self
-            .resolver
-            .resolve(view.prepared.clone(), cancel.clone())
-            .await?;
+        let model = if view.request.provider_id == view.prepared.provider_id
+            && view.request.model_id == view.prepared.model_id
+            && view.request.capability_snapshot == view.prepared.capability_snapshot
+        {
+            model
+        } else {
+            self.resolver
+                .resolve(view.prepared.clone(), cancel.clone())
+                .await?
+        };
         check_cancel(&cancel)?;
         let recall = recall_mounted(&view.prepared);
         {
@@ -1157,23 +1169,46 @@ impl ContextPolicy {
         if candidates.is_empty() {
             return Ok(None);
         }
-        let mut query = newest_chain(
-            Some("turn/start"),
-            Some(view.through),
-            Some(TimelineQueryPredicate {
-                path: "turn_id".into(),
-                value: json!(turn_id),
-            }),
-            1,
-        );
-        query.scope = TimelineQueryScope::Branch;
-        let turn = self
+        let page = self
             .timeline
-            .query(query)
+            .query(newest_chain(
+                Some("turn/start"),
+                Some(view.through),
+                None,
+                4,
+            ))
             .await
             .map_err(|error| HostError::failed(error.to_string()))?;
-        let Some(start) = turn.positions.first().cloned() else {
-            return Ok(None);
+        let start = match page
+            .events
+            .iter()
+            .zip(&page.positions)
+            .find_map(|(event, position)| match &event.kind {
+                EventKind::TurnStart(data) if data.turn_id == turn_id => Some(position.clone()),
+                _ => None,
+            }) {
+            Some(start) => start,
+            None => {
+                let mut query = newest_chain(
+                    Some("turn/start"),
+                    Some(view.through),
+                    Some(TimelineQueryPredicate {
+                        path: "turn_id".into(),
+                        value: json!(turn_id),
+                    }),
+                    1,
+                );
+                query.scope = TimelineQueryScope::Branch;
+                let turn = self
+                    .timeline
+                    .query(query)
+                    .await
+                    .map_err(|error| HostError::failed(error.to_string()))?;
+                let Some(start) = turn.positions.first().cloned() else {
+                    return Ok(None);
+                };
+                start
+            }
         };
         let branches = &view.context.branches;
         let (already_pruned, mut event_ids, pruned_messages) = {
@@ -1193,16 +1228,6 @@ impl ContextPolicy {
                     && !already_pruned.contains(entry.tool_use_id)
             })
             .collect();
-        let page = self
-            .timeline
-            .query(newest_chain(
-                Some("turn/start"),
-                Some(view.through),
-                None,
-                4,
-            ))
-            .await
-            .map_err(|error| HostError::failed(error.to_string()))?;
         let previous_start = page
             .positions
             .iter()
@@ -1250,8 +1275,6 @@ impl ContextPolicy {
             &mut event_ids,
             large
                 .iter()
-                .chain(secondary.iter())
-                .chain(tertiary.iter())
                 .map(|entry| (entry.tool_use_id, entry.position)),
         )
         .await?;
@@ -1280,6 +1303,17 @@ impl ContextPolicy {
                 newly_pruned.push(pruned);
             }
         }
+        if projected > stop_at && newly_pruned.len() < TOOL_RESULT_PRUNE_LIMIT {
+            self.resolve_call_event_ids(
+                view,
+                cancel,
+                &mut event_ids,
+                secondary
+                    .iter()
+                    .map(|entry| (entry.tool_use_id, entry.position)),
+            )
+            .await?;
+        }
         for entry in &secondary {
             if newly_pruned.len() >= TOOL_RESULT_PRUNE_LIMIT || projected <= stop_at {
                 break;
@@ -1307,6 +1341,15 @@ impl ContextPolicy {
             }
         }
         if projected > stop_at && newly_pruned.len() < TOOL_RESULT_PRUNE_LIMIT {
+            self.resolve_call_event_ids(
+                view,
+                cancel,
+                &mut event_ids,
+                tertiary
+                    .iter()
+                    .map(|entry| (entry.tool_use_id, entry.position)),
+            )
+            .await?;
             for entry in &tertiary {
                 if newly_pruned.len() >= TOOL_RESULT_PRUNE_LIMIT || projected <= stop_at {
                     break;

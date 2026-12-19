@@ -717,16 +717,16 @@ async fn file_read_facts_decide_each_path_by_preset() {
         assert_eq!(read_verdict(&permission, &outside).await, "ask");
         session.close().await.unwrap();
 
-        // An unreadable ownership or grants source denies instead of asking.
+        // A workspace read never reads the stores; a path outside the workspace
+        // denies instead of asking when either store is unreadable.
         files.fail(true);
         let session = agent
             .create_session(config_in(&work, preset(PermissionPreset::WorkspaceWrite)))
             .await
             .unwrap();
         let permission = session.service::<Permission>("main").unwrap();
-        for path in [&inside, &outside] {
-            assert_eq!(read_verdict(&permission, path).await, "deny");
-        }
+        assert_eq!(read_verdict(&permission, &inside).await, "allow");
+        assert_eq!(read_verdict(&permission, &outside).await, "deny");
         session.close().await.unwrap();
         grants.set(None);
         files.fail(false);

@@ -21,7 +21,7 @@ use std::{
 };
 use tokio::{
     io::AsyncReadExt,
-    sync::{Mutex, watch},
+    sync::{Mutex, OnceCell, watch},
 };
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
@@ -93,6 +93,7 @@ struct Facts {
     files: Arc<SessionFilesHost>,
     grants: Arc<SessionGrantsHost>,
     worktrees: Arc<Worktrees>,
+    workspaces: OnceCell<Vec<PathBuf>>,
 }
 impl ReadFileAccessFacts for Facts {
     fn facts(
@@ -106,42 +107,80 @@ impl ReadFileAccessFacts for Facts {
         let path = path.to_path_buf();
         let session_id = session_id.to_owned();
         Box::pin(async move {
-            let roots: Vec<PathBuf> = std::iter::once(&self.config.cwd)
-                .chain(&self.config.additional_directories)
-                .map(PathBuf::from)
-                .collect();
-            let workspaces = tokio::task::spawn_blocking(move || {
-                roots
-                    .into_iter()
-                    .map(canonical_prefix)
-                    .collect::<Result<Vec<_>, _>>()
-            })
-            .await
-            .map_err(|error| HostError::failed(format!("file access facts task failed: {error}")))?
-            .map_err(HostError::failed)?;
+            let workspaces = self
+                .workspaces
+                .get_or_try_init(|| async {
+                    let roots: Vec<PathBuf> = std::iter::once(&self.config.cwd)
+                        .chain(&self.config.additional_directories)
+                        .map(PathBuf::from)
+                        .collect();
+                    tokio::task::spawn_blocking(move || {
+                        roots
+                            .into_iter()
+                            .map(canonical_prefix)
+                            .collect::<Result<Vec<_>, _>>()
+                    })
+                    .await
+                    .map_err(|error| {
+                        HostError::failed(format!("file access facts task failed: {error}"))
+                    })?
+                    .map_err(HostError::failed)
+                })
+                .await?;
+            let workspace = workspaces
+                .iter()
+                .any(|workspace| path.starts_with(workspace));
+            let system = self
+                .platform
+                .platform_roots
+                .iter()
+                .any(|root| path.starts_with(root));
+            if mode == GrantMode::Read && (workspace || system) {
+                return Ok(FileFacts {
+                    workspace,
+                    system,
+                    owned: false,
+                    grant: false,
+                    discovery_error: None,
+                });
+            }
+            if mode == GrantMode::Write && system {
+                return Ok(FileFacts {
+                    workspace,
+                    system,
+                    owned: false,
+                    grant: false,
+                    discovery_error: None,
+                });
+            }
             let owned = self
                 .files
                 .0
                 .owns(session_id, path.clone())
                 .await
                 .map_err(|error| HostError::failed(error.to_string()))?;
-            let grants = self.grants.0.grants(cancel.clone()).await?;
+            let grant = if mode == GrantMode::Write
+                && (owned || workspace || access != FileAccess::WorkspaceReadWrite)
+            {
+                false
+            } else {
+                self.grants
+                    .0
+                    .grants(cancel.clone())
+                    .await?
+                    .iter()
+                    .any(|grant| match mode {
+                        GrantMode::Write => {
+                            access == FileAccess::WorkspaceReadWrite && grant.matches(&path, mode)
+                        }
+                        GrantMode::Read => grant.matches(&path, mode),
+                    })
+            };
             let mut facts = FileFacts {
-                workspace: workspaces
-                    .iter()
-                    .any(|workspace| path.starts_with(workspace)),
-                system: self
-                    .platform
-                    .platform_roots
-                    .iter()
-                    .any(|root| path.starts_with(root)),
+                workspace,
+                system,
                 owned,
-                grant: grants.iter().any(|grant| match mode {
-                    GrantMode::Write => {
-                        access == FileAccess::WorkspaceReadWrite && grant.matches(&path, mode)
-                    }
-                    GrantMode::Read => grant.matches(&path, mode),
-                }),
+                grant,
                 discovery_error: None,
             };
             if !facts.workspace
@@ -234,6 +273,7 @@ impl DynPlugin for FileAccessFactsPlugin {
                     files: ctx.require_at(&self.files)?,
                     grants: ctx.require_at(&self.grants)?,
                     worktrees,
+                    workspaces: OnceCell::new(),
                 }))),
             )?;
             Ok(Effect::Done)

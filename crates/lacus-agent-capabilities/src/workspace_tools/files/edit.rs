@@ -1,8 +1,11 @@
 //! `edit` (TS `edit.ts`): exact replacement with EOL, Unicode and recovery fallbacks.
 
-use super::super::file_reads::{Eol, FileReads, TextFileBinding};
+use super::super::file_reads::{
+    Eol, FileReads, FileStat, ReadWindow, TextEncoding, TextFileBinding,
+};
 use super::codec;
-use super::write::write_target;
+use super::read::READ_INLINE_MAX_CHARS;
+use super::write::{write_target, written_lines};
 use super::{
     Before, Cancelled, FileTools, NotRegular, blocking, cancelled, failed, field, hex,
     invalid_input, js_len, not_regular, open_regular, record_published, resolve_path, revision,
@@ -275,9 +278,40 @@ pub(super) async fn run(
         (_lock, written)
     })
     .await?;
-    let (result, binding) = written.map_err(|Cancelled| cancelled())?;
-    if let Some(binding) = binding {
-        reads.set(path, binding, established);
+    let (result, published) = written.map_err(|Cancelled| cancelled())?;
+    if let Some(published) = published {
+        let record = published.exact
+            && published.text_chars <= READ_INLINE_MAX_CHARS
+            && !matches!(published.binding.encoding, TextEncoding::Legacy { .. })
+            && reads
+                .covered(
+                    &path,
+                    &published.old_revision,
+                    &published.old_encoding,
+                    1,
+                    published.old_total_lines,
+                    published.old_total_lines,
+                )
+                .await?;
+        let raw_revision = published.binding.raw_revision;
+        let encoding = published.binding.encoding.clone();
+        let total_lines = published.total_lines;
+        reads.set(path.clone(), published.binding, established);
+        if record {
+            reads.record_window(
+                &path,
+                &raw_revision,
+                ReadWindow {
+                    offset: 1,
+                    limit: total_lines,
+                    encoding,
+                    established,
+                },
+            );
+            if let Some(stat) = published.stat {
+                reads.record_stat(&path, &raw_revision, stat, total_lines);
+            }
+        }
     }
     Ok(result)
 }
@@ -295,6 +329,18 @@ struct Prepared {
     edits_applied: Option<usize>,
     recovery: Option<Recovery>,
     diff: String,
+    old_total_lines: u64,
+}
+
+struct Published {
+    binding: TextFileBinding,
+    old_revision: [u8; 32],
+    old_encoding: TextEncoding,
+    old_total_lines: u64,
+    total_lines: u64,
+    text_chars: usize,
+    exact: bool,
+    stat: Option<FileStat>,
 }
 
 fn prepare(
@@ -402,6 +448,7 @@ fn prepare(
         Ok(text) => text,
         Err(error) => return done(error.into_result()),
     };
+    let old_total_lines = written_lines(&before);
     let eol = match binding.eol {
         Eol::None => Eol::Lf,
         eol => eol,
@@ -446,6 +493,7 @@ fn prepare(
         edits_applied: input.batch.then_some(input.ops.len()),
         recovery,
         diff,
+        old_total_lines,
     }))
 }
 
@@ -455,7 +503,7 @@ fn publish(
     before: &Before,
     cancel: &CancellationToken,
     #[cfg(test)] hook: Option<super::CommitHook>,
-) -> Result<(ToolResult, Option<TextFileBinding>), Cancelled> {
+) -> Result<(ToolResult, Option<Published>), Cancelled> {
     let Prepared {
         display,
         original,
@@ -466,8 +514,12 @@ fn publish(
         edits_applied,
         recovery,
         diff,
+        old_total_lines,
         ..
     } = prepared;
+    let old_revision = binding.raw_revision;
+    let old_encoding = binding.encoding.clone();
+    let exact = recovery.is_none();
     Cancelled::check(cancel)?;
     let raw_revision = revision(&written);
     if let Err(mut result) = write_target(
@@ -509,7 +561,24 @@ fn publish(
         eol: codec::detect_eol(&after),
         ..binding
     };
-    Ok((result, Some(binding)))
+    let total_lines = written_lines(&after);
+    let text_chars = js_len(&after);
+    let stat = std::fs::metadata(path)
+        .ok()
+        .and_then(|metadata| FileStat::from_metadata(&metadata));
+    Ok((
+        result,
+        Some(Published {
+            binding,
+            old_revision,
+            old_encoding,
+            old_total_lines,
+            total_lines,
+            text_chars,
+            exact,
+            stat,
+        }),
+    ))
 }
 
 /// `size` is a lower bound when the file grew while being read.

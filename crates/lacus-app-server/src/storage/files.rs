@@ -133,14 +133,14 @@ fn session_exists(connection: &Connection, session_id: &str) -> rusqlite::Result
 /// The resolved form used by registration: the longest existing prefix is
 /// canonicalized and the remaining normal components are appended. A relative
 /// path, `.`, `..`, or an unresolvable prefix has no form (ADR 013 D3).
-fn resolve(path: &Path) -> Option<PathBuf> {
+async fn resolve(path: &Path) -> Option<PathBuf> {
     if !path.is_absolute() || has_relative_component(path) {
         return None;
     }
     let mut suffix: Vec<OsString> = Vec::new();
     let mut current = path;
     loop {
-        match std::fs::canonicalize(current) {
+        match tokio::fs::canonicalize(current).await {
             Ok(mut resolved) => {
                 for name in suffix.iter().rev() {
                     resolved.push(name);
@@ -167,11 +167,11 @@ fn resolve(path: &Path) -> Option<PathBuf> {
 /// symlink. `owns` uses it: a `..` or a symlinked component has no owned form
 /// (ADR 013 D3). Registration stores the canonical form, so `owns` receives
 /// one from a caller that resolved the path first.
-fn owned_path(path: &Path) -> Option<PathBuf> {
+async fn owned_path(path: &Path) -> Option<PathBuf> {
     if !path.is_absolute() || has_relative_component(path) {
         return None;
     }
-    let canonical = std::fs::canonicalize(path).ok()?;
+    let canonical = tokio::fs::canonicalize(path).await.ok()?;
     (canonical == path).then_some(canonical)
 }
 
@@ -403,7 +403,7 @@ impl SessionFiles {
         session_id: String,
         path: PathBuf,
     ) -> Result<(), SessionFileError> {
-        let resolved = resolve(&path).ok_or_else(|| {
+        let resolved = resolve(&path).await.ok_or_else(|| {
             file_error(
                 SessionFileErrorCode::Invalid,
                 "an output path must be absolute and resolvable",
@@ -456,7 +456,7 @@ impl SessionFiles {
         }) {
             return Ok(false);
         }
-        if let Some(output) = owned_path(&path) {
+        if let Some(output) = owned_path(&path).await {
             let id = session_id.clone();
             let text = output.to_string_lossy().into_owned();
             let owned = self

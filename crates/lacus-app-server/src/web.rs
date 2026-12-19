@@ -703,7 +703,7 @@ impl SessionState {
         if page.is_none() {
             let empty_headers = HashMap::new();
             for hop in 0.. {
-                let response = get(&url, &config, cancel, diagnostics, &empty_headers).await?;
+                let mut response = get(&url, &config, cancel, diagnostics, &empty_headers).await?;
                 if (300..400).contains(&response.status) {
                     let Some(location) = response.location.as_deref() else {
                         return Err(WebError::new(
@@ -759,7 +759,23 @@ impl SessionState {
                 if cancel.is_cancelled() {
                     return Err(WebError::new("cancelled", "Call cancelled."));
                 }
-                let converted = convert(&response.body, &response.content_type, &url, diagnostics)?;
+                let body = std::mem::take(&mut response.body);
+                let content_type = response.content_type.clone();
+                let convert_url = url.clone();
+                let mut conversion_diagnostics = std::mem::take(diagnostics);
+                let (converted, conversion_diagnostics) = tokio::task::spawn_blocking(move || {
+                    let converted = convert(
+                        &body,
+                        &content_type,
+                        &convert_url,
+                        &mut conversion_diagnostics,
+                    );
+                    (converted, conversion_diagnostics)
+                })
+                .await
+                .map_err(|error| WebError::new("fetch_failed", error.to_string()))?;
+                *diagnostics = conversion_diagnostics;
+                let converted = converted?;
                 let text = redact(&converted.text, key);
                 let title = converted
                     .title

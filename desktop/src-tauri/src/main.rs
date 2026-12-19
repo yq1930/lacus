@@ -136,7 +136,7 @@ fn main() {
             app.set_menu(menu::build(app.handle())?)?;
             window::build(app.handle(), &desktop).map_err(|error| error.to_string())?;
             notifications::install(app.handle());
-            desktop.service.start(app.handle());
+            desktop.service.start(app.handle(), false);
             update::watch(app.handle());
             Ok(())
         })
