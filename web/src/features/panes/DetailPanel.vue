@@ -65,10 +65,11 @@ const tabs = computed<Tab[]>(() => {
   const working = members.filter((member) => !member.finish).length
   const lines = view?.lines.filter((line) => line.id !== MAIN_BRANCH) ?? []
   const linesBusy = lines.some((line) => line.state.kind === "working" || view?.approvals.some((request) => request.branchId === line.id))
+  const dirtyCount = (files.bySession[props.sessionId] ?? []).filter((file) => file.draft !== undefined).length
   return [
     { view: "details", icon: List, label: t("details.title") },
     { view: "changes", icon: FileDiff, label: t("sessionChanges.title"), command: "toggleDiff", ...(changed > 0 ? { badge: changed } : {}) },
-    ...(files.readable(props.sessionId) ? [{ view: "files" as const, icon: Files, label: t("files.title"), command: "toggleFiles" as const }] : []),
+    ...(files.readable(props.sessionId) ? [{ view: "files" as const, icon: Files, label: t("files.title"), command: "toggleFiles" as const, ...(dirtyCount > 0 ? { badge: dirtyCount, tone: "warning" as const } : {}) }] : []),
     { view: "preview", icon: AppWindow, label: t("preview.title"), command: "togglePreview" },
     { view: "plan", icon: ListChecks, label: t("plan.panel"), ...(todos.length > 0 ? { badge: `${todos.filter((todo) => todo.status === "completed").length}/${todos.length}` } : {}) },
     { view: "tasks", icon: Activity, label: t("tasks.title"), ...(running > 0 ? { badge: running, tone: "primary" as const } : {}) },

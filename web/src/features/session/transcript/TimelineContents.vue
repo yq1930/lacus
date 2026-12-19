@@ -139,6 +139,24 @@ function onKey(event: KeyboardEvent): void {
 
 function onFilterKeydown(event: KeyboardEvent): void {
   if (event.isComposing || event.keyCode === 229) return
+  if (event.key === "ArrowDown") {
+    const first = menu.value?.querySelector<HTMLButtonElement>('[role="menuitem"]')
+    if (first) {
+      event.preventDefault()
+      event.stopPropagation()
+      first.focus()
+    }
+    return
+  }
+  if (event.key === "Enter") {
+    const first = shownEntries.value[0]
+    if (first !== undefined) {
+      event.preventDefault()
+      event.stopPropagation()
+      choose(first)
+    }
+    return
+  }
   if (event.key !== "Escape") return
   event.preventDefault()
   event.stopPropagation()

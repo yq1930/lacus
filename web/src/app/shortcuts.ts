@@ -169,6 +169,7 @@ export const SHORTCUT_HELP: readonly ShortcutHelp[] = [
   { group: "panes", label: "shortcuts.newTerminal", command: "newTerminal" },
   { group: "panes", label: "shortcuts.nextTerminal", command: "nextTerminal" },
   { group: "panes", label: "shortcuts.prevTerminal", command: "prevTerminal" },
+  { group: "panes", label: "shortcuts.jumpTab", keys: ["cmd+1"] },
   { group: "panes", label: "shortcuts.toggleFileList", command: "toggleFileList" },
   { group: "panes", label: "shortcuts.goToFile", command: "goToFile" },
   { group: "panes", label: "shortcuts.closePane", command: "closePane" },
@@ -185,5 +186,6 @@ export const SHORTCUT_HELP: readonly ShortcutHelp[] = [
   { group: "composer", label: "shortcuts.modelMenu", command: "openModelMenu" },
   { group: "composer", label: "shortcuts.attachFiles", command: "attachFiles" },
   { group: "composer", label: "shortcuts.recall", keys: ["up"] },
+  { group: "composer", label: "shortcuts.historySearch", keys: ["ctrl+r"] },
   { group: "composer", label: "shortcuts.rewind", keys: ["esc esc"] },
 ]

@@ -14,6 +14,8 @@ import type { ApprovalDecision, ApprovalRequest, MemberApprovalDescriptor } from
 import { RpcError } from "../../../rpc/client"
 import { getActivePinia } from "pinia"
 import { useChatStore } from "../../../stores/chat"
+import { usePanesStore } from "../../../stores/panes"
+import { fileLanguage } from "../../panes/files/file-language"
 import type { TerminalSummary } from "../../../rpc/terminal"
 import { alwaysRules, dirGrant, dirGrantLabel, fileGrant, namesRules } from "../../../approvals"
 import { approvalKeyDecision } from "../../panes/lines/line-state"
@@ -49,6 +51,8 @@ const reason = computed(() => approvalReason(t, props.request.reason))
 const card = ref<HTMLElement>()
 const titleId = useId()
 const chat = useChatStore()
+const pinia = getActivePinia()
+const panes = pinia ? usePanesStore(pinia) : undefined
 const drafts = useComposerDrafts()
 const pending = ref(false)
 const error = ref("")
@@ -199,7 +203,17 @@ const MODIFIERS = new Set(["Shift", "Control", "Alt", "Meta", "CapsLock"])
 let keysFrom = 0
 let lastKeyAt = Number.NEGATIVE_INFINITY
 
+function outsideCard(target: EventTarget | null): boolean {
+  if (typeof Element === "undefined" || !(target instanceof Element)) return false
+  if (card.value?.contains(target) === true) return false
+  if (target.closest(".detail-panel, .app-sidebar, .composer-panel") !== null) return true
+  return target.closest("input, textarea, [contenteditable]") !== null
+}
+
 function onKeydown(event: KeyboardEvent): void {
+  if (event.defaultPrevented) return
+  if (panes?.focused) return
+  if (outsideCard(event.target)) return
   const target = event.target as { tagName?: unknown; isContentEditable?: unknown } | null | undefined
   if (target !== null && typeof target === "object") {
     const tag = target.tagName
@@ -280,7 +294,7 @@ watch(() => props.keyboard, () => props.keyboard === false ? detach() : attach()
     </div>
     <div v-else-if="display.renderer === 'file'" class="approval-panel">
       <div class="approval-panel-header">{{ text("path") ?? action.name }}</div>
-      <DiffLines v-if="edit.length" :lines="edit" numbered />
+      <DiffLines v-if="edit.length" :lines="edit" :lang="text('path') ? fileLanguage(text('path')!) : undefined" numbered />
       <div v-else-if="content !== undefined" class="approval-panel-body">
         <div v-for="(line, index) in content.split('\n')" :key="index" class="approval-code-line"><span class="approval-line-number">{{ index + 1 }}</span>{{ line }}</div>
       </div>

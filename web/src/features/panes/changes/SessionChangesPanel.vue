@@ -44,8 +44,11 @@ const fileFilter = ref("")
 const filterQuery = computed(() => fileFilter.value.trim().toLowerCase())
 const visibleFiles = computed(() => {
   const query = filterQuery.value
-  if (query === "") return files.value
-  return files.value.filter((file) => workspacePath(file.path, cwd.value).toLowerCase().includes(query) || file.path.toLowerCase().includes(query))
+  return files.value.filter((file) => {
+    if (hideReviewed.value && isTurnReviewed(file.path)) return false
+    if (query === "") return true
+    return workspacePath(file.path, cwd.value).toLowerCase().includes(query) || file.path.toLowerCase().includes(query)
+  })
 })
 const running = computed(() => view.value?.sessionRunning === true || view.value?.running === true)
 const totals = computed(() => files.value.reduce((sum, file) => ({ added: sum.added + file.added, removed: sum.removed + file.removed }), { added: 0, removed: 0 }))
@@ -88,9 +91,15 @@ const treeGroups = computed<TreeGroup[]>(() => {
 })
 const visibleTreeGroups = computed<TreeGroup[]>(() => {
   const query = filterQuery.value
-  if (query === "") return treeGroups.value
   return treeGroups.value
-    .map((group) => ({ ...group, files: group.files.filter((row) => fileLabel(row.file).toLowerCase().includes(query) || row.file.path.toLowerCase().includes(query)) }))
+    .map((group) => ({
+      ...group,
+      files: group.files.filter((row) => {
+        if (hideReviewed.value && isTreeReviewed(row.key)) return false
+        if (query === "") return true
+        return fileLabel(row.file).toLowerCase().includes(query) || row.file.path.toLowerCase().includes(query)
+      }),
+    }))
     .filter((group) => group.files.length > 0)
 })
 const visibleTreeRows = computed(() => visibleTreeGroups.value.flatMap((group) => group.files))
@@ -101,6 +110,7 @@ const allTreeOpen = computed(() => {
 })
 type ReviewedMark = { meta: string; content?: string }
 const reviewed = ref<Record<string, ReviewedMark>>({})
+const hideReviewed = ref(false)
 const turnKey = (path: string): string => `turn:${path}`
 const treeKey = (rowKey: string): string => `tree:${rowKey}`
 function lineSignature(lines: readonly DiffLine[]): string {
@@ -140,6 +150,7 @@ const body = ref<HTMLElement>()
 watch(() => props.sessionId, () => {
   folded.value = {}
   reviewed.value = {}
+  hideReviewed.value = false
   fileFilter.value = ""
   drafting.value = undefined
   mode.value = "turn"
@@ -168,6 +179,7 @@ watch(() => [panes.changesTarget, files.value, view.value?.status, view.value?.l
   const named = files.value.filter((candidate) => candidate.path.split("/").at(-1) === name)
   const file = files.value.find((candidate) => workspacePath(candidate.path, cwd.value) === wanted) ?? (named.length === 1 ? named[0] : undefined)
   if (file === undefined) return
+  if (hideReviewed.value && isTurnReviewed(file.path)) hideReviewed.value = false
   folded.value = { ...folded.value, [file.path]: false }
   void nextTick(() => body.value?.querySelector(`[data-path="${CSS.escape(file.path)}"]`)?.scrollIntoView({ block: "start" }))
 }, { immediate: true })
@@ -392,6 +404,36 @@ function toggleTreeReviewed(row: TreeRow, checked: boolean): void {
   setReviewed(treeKey(row.key), checked, () => { if (expanded.value[row.key] === true) expanded.value = { ...expanded.value, [row.key]: false } })
 }
 
+function resetReviewed(): void {
+  const keys = new Set(reviewKeys.value)
+  const next: Record<string, ReviewedMark> = {}
+  for (const [key, value] of Object.entries(reviewed.value)) {
+    if (!keys.has(key)) next[key] = value
+  }
+  reviewed.value = next
+  hideReviewed.value = false
+}
+
+function jumpNextUnreviewed(): void {
+  if (mode.value === "turn") {
+    const target = files.value.find((file) => !isTurnReviewed(file.path))
+    if (target === undefined) return
+    folded.value = { ...folded.value, [target.path]: false }
+    void nextTick(() => body.value?.querySelector(`[data-path="${CSS.escape(target.path)}"]`)?.scrollIntoView({ block: "start" }))
+    return
+  }
+  for (const group of treeGroups.value) {
+    const row = group.files.find((entry) => !isTreeReviewed(entry.key))
+    if (row === undefined) continue
+    expanded.value = { ...expanded.value, [row.key]: true }
+    if (diffs.value[row.key] === undefined || diffs.value[row.key]?.status === "failed") {
+      void loadDiff(row.key, group.staged, row.file.path)
+    }
+    void nextTick(() => body.value?.querySelector(`[data-tree-key="${CSS.escape(row.key)}"]`)?.scrollIntoView({ block: "start" }))
+    return
+  }
+}
+
 function unifiedHunks(lines: readonly DiffLine[]): string {
   const hunks: string[] = []
   let pending: DiffLine[] = []
@@ -399,11 +441,12 @@ function unifiedHunks(lines: readonly DiffLine[]): string {
     const body = pending
     pending = []
     if (body.length === 0 || !body.some((line) => line.sign !== " ")) return
-    const first = body[0]!
+    const firstOld = body.find((line) => line.sign !== "+")
+    const firstNew = body.find((line) => line.sign !== "-")
     const oldCount = body.filter((line) => line.sign !== "+").length
     const newCount = body.filter((line) => line.sign !== "-").length
-    const oldStart = oldCount === 0 ? 0 : first.oldLine ?? first.line ?? 1
-    const newStart = newCount === 0 ? 0 : first.line ?? first.oldLine ?? 1
+    const oldStart = oldCount === 0 ? 0 : firstOld?.oldLine ?? firstOld?.line ?? 1
+    const newStart = newCount === 0 ? 0 : firstNew?.line ?? 1
     hunks.push(`@@ -${oldStart},${oldCount} +${newStart},${newCount} @@\n${body.map((line) => `${line.sign}${line.text}`).join("\n")}\n`)
   }
   for (const line of lines) {
@@ -602,6 +645,8 @@ function putIntoComposer(): void {
         <button v-if="visibleTreeRows.length" type="button" class="ui-button" data-variant="ghost" data-size="xs" @click="toggleAllTree">{{ allTreeOpen ? t("sessionChanges.collapseAll") : t("sessionChanges.expandAll") }}</button>
       </template>
       <span v-if="reviewTotal > 0" class="ui-badge changes-reviewed-progress" data-size="sm" :data-tone="reviewDone === reviewTotal ? 'success' : undefined">{{ t("sessionChanges.reviewedCount", { done: reviewDone, total: reviewTotal }) }}</span>
+      <button v-if="reviewTotal > 0" type="button" class="ui-button changes-review-action" data-variant="ghost" data-size="xs" :aria-pressed="hideReviewed" @click="hideReviewed = !hideReviewed">{{ t("sessionChanges.hideReviewed") }}</button>
+      <button v-if="reviewTotal > 0 && reviewDone < reviewTotal" type="button" class="ui-button changes-review-action" data-variant="ghost" data-size="xs" @click="jumpNextUnreviewed">{{ t("sessionChanges.nextUnreviewed") }}</button>
       <div v-if="filterVisible" class="changes-filter">
         <div class="ui-field-wrap">
           <Search :size="14" aria-hidden="true" />
@@ -627,6 +672,10 @@ function putIntoComposer(): void {
           <button type="button" class="ui-button" data-variant="secondary" data-size="sm" @click="chat.loadOlder(sessionId, 1)">{{ t("timeline.olderFailed") }}</button>
         </div>
         <p v-else-if="files.length === 0" class="changes-empty">{{ t("sessionChanges.empty") }}</p>
+        <div v-else-if="visibleFiles.length === 0 && hideReviewed && reviewDone === reviewTotal" class="changes-empty changes-all-reviewed">
+          <span>{{ t("sessionChanges.allReviewed") }}</span>
+          <button type="button" class="ui-button" data-variant="secondary" data-size="xs" @click="resetReviewed">{{ t("sessionChanges.resetReviewed") }}</button>
+        </div>
         <p v-else-if="visibleFiles.length === 0" class="changes-empty">{{ t("sessionChanges.noMatches") }}</p>
         <section v-for="file in visibleFiles" :key="file.path" class="changes-file" :data-path="file.path">
           <div class="changes-file-head">
@@ -636,14 +685,14 @@ function putIntoComposer(): void {
               <span class="changes-stat" data-tone="success">+{{ file.added }}</span>
               <span v-if="file.removed" class="changes-stat" data-tone="danger">−{{ file.removed }}</span>
             </button>
-            <button type="button" class="ui-icon-button changes-file-copy" data-variant="ghost" data-size="sm" :aria-label="t('sessionChanges.copyDiff')" v-tooltip="t('sessionChanges.copyDiff')" @click="copyTurnDiff(file)">
+            <button type="button" class="ui-icon-button changes-file-copy" data-variant="ghost" data-size="xs" :aria-label="t('sessionChanges.copyDiff')" v-tooltip="t('sessionChanges.copyDiff')" @click="copyTurnDiff(file)">
               <Copy aria-hidden="true" />
             </button>
-            <label class="ui-choice changes-reviewed">
+            <label class="ui-choice changes-reviewed" v-tooltip="t('sessionChanges.reviewed')">
               <input class="ui-check" type="checkbox" :checked="isTurnReviewed(file.path)" :aria-label="t('sessionChanges.reviewed')" @change="toggleTurnReviewed(file, ($event.target as HTMLInputElement).checked)">
               <span>{{ t("sessionChanges.reviewed") }}</span>
             </label>
-            <button type="button" class="ui-icon-button changes-file-open" data-variant="ghost" data-size="sm" :aria-label="t('sessionChanges.openInFiles')" v-tooltip="t('sessionChanges.openInFiles')" @click="openInFiles(file.path)">
+            <button type="button" class="ui-icon-button changes-file-open" data-variant="ghost" data-size="xs" :aria-label="t('sessionChanges.openInFiles')" v-tooltip="t('sessionChanges.openInFiles')" @click="openInFiles(file.path)">
               <FileCode aria-hidden="true" />
             </button>
           </div>
@@ -678,13 +727,17 @@ function putIntoComposer(): void {
         <template v-else-if="tree">
           <p v-if="tree.truncated" class="ui-banner" data-tone="warning">{{ t("git.truncated") }}</p>
           <p v-if="treeGroups.length === 0" class="changes-empty">{{ t("git.clean") }}</p>
+          <div v-else-if="visibleTreeGroups.length === 0 && hideReviewed && reviewDone === reviewTotal" class="changes-empty changes-all-reviewed">
+            <span>{{ t("sessionChanges.allReviewed") }}</span>
+            <button type="button" class="ui-button" data-variant="secondary" data-size="xs" @click="resetReviewed">{{ t("sessionChanges.resetReviewed") }}</button>
+          </div>
           <p v-else-if="visibleTreeGroups.length === 0" class="changes-empty">{{ t("sessionChanges.noMatches") }}</p>
           <section v-for="group in visibleTreeGroups" :key="group.key" class="changes-group">
             <header class="changes-group-header">
               <span class="changes-group-title">{{ group.title }}<span class="ui-badge" data-size="sm">{{ group.files.length }}</span></span>
               <button type="button" class="ui-button" data-variant="ghost" data-size="xs" :disabled="pending !== undefined || connection.phase !== 'connected'" @click="groupAction(group)">{{ group.action === "stage" ? t("git.stageAll") : t("git.unstageAll") }}</button>
             </header>
-            <div v-for="row in group.files" :key="row.key" class="changes-tree-file">
+            <div v-for="row in group.files" :key="row.key" class="changes-tree-file" :data-tree-key="row.key">
               <div class="changes-tree-row">
                 <button type="button" class="changes-tree-toggle" :aria-expanded="row.open" :title="row.file.path" @click="toggleDiff(group.staged, row.file)">
                   <ChevronRight :size="14" :class="{ 'is-expanded': row.open }" aria-hidden="true" />
@@ -700,7 +753,7 @@ function putIntoComposer(): void {
                   <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-label="t('sessionChanges.copyDiff')" v-tooltip="t('sessionChanges.copyDiff')" @click="copyTreeDiff(row, group.staged)">
                     <Copy aria-hidden="true" />
                   </button>
-                  <label class="ui-choice changes-reviewed">
+                  <label class="ui-choice changes-reviewed" v-tooltip="t('sessionChanges.reviewed')">
                     <input class="ui-check" type="checkbox" :checked="isTreeReviewed(row.key)" :aria-label="t('sessionChanges.reviewed')" @change="toggleTreeReviewed(row, ($event.target as HTMLInputElement).checked)">
                     <span>{{ t("sessionChanges.reviewed") }}</span>
                   </label>
@@ -777,6 +830,8 @@ function putIntoComposer(): void {
 .changes-filter-input { height: var(--control-xs); font-size: var(--text-xs); }
 .changes-mode { margin-left: auto; }
 .changes-reviewed-progress { flex: none; }
+.changes-review-action[aria-pressed="true"] { background: var(--primary-soft); color: var(--primary-ink); }
+.changes-all-reviewed { display: grid; justify-items: center; gap: var(--space-2); }
 .changes-body { display: flex; min-height: 0; flex: 1; flex-direction: column; gap: var(--space-2); padding: var(--space-3); overflow-y: auto; }
 .changes-empty { margin: auto; color: var(--muted-foreground); font-size: var(--text-sm); }
 .changes-file { flex: none; overflow: hidden; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--card); }
@@ -818,5 +873,6 @@ function putIntoComposer(): void {
 .changes-tree-note { margin: 0; padding: var(--space-2) var(--space-3); color: var(--muted-foreground); font-size: var(--text-xs); overflow-wrap: anywhere; }
 @container (max-width: 420px) {
   .changes-filter { max-width: none; flex: 1 1 100%; }
+  .changes-reviewed > span { display: none; }
 }
 </style>

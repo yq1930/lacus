@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue"
+import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from "vue"
 import { useI18n } from "vue-i18n"
 import { Copy, ExternalLink, Globe, LayoutList, LoaderCircle, Monitor, Play, RefreshCw, RotateCw, ScrollText, ShieldCheck, Smartphone, Sparkles, Square, Tablet } from "lucide-vue-next"
 import { copyText } from "../../../clipboard"
@@ -228,9 +228,33 @@ async function copyAddress(): Promise<void> {
   }
 }
 
-onMounted(() => window.addEventListener("message", onFrameMessage))
-onBeforeUnmount(() => {
+function syncStageSize(): void {
+  const element = surface.value
+  if (element !== undefined && deviceMode.value !== "full") {
+    stageSize.value = { width: element.clientWidth, height: element.clientHeight }
+  }
+}
+
+let frameListening = false
+function attachFrameListener(): void {
+  if (frameListening || typeof window === "undefined") return
+  frameListening = true
+  window.addEventListener("message", onFrameMessage)
+}
+function detachFrameListener(): void {
+  if (!frameListening || typeof window === "undefined") return
+  frameListening = false
   window.removeEventListener("message", onFrameMessage)
+}
+
+onMounted(attachFrameListener)
+onActivated(() => {
+  attachFrameListener()
+  void nextTick(syncStageSize)
+})
+onDeactivated(detachFrameListener)
+onBeforeUnmount(() => {
+  detachFrameListener()
   surfaceObserver?.disconnect()
 })
 

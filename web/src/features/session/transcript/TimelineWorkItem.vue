@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, inject, nextTick, onBeforeUnmount, ref, watch, type Component } from "vue"
-import { Check, ChevronRight, Copy, ExternalLink, FilePen, FileText, Globe, History, Link2, LoaderCircle, Maximize2, MessageCircleQuestion, Minimize2, PanelRightOpen, Repeat, Search, SquareTerminal, Terminal, Users, Wrench } from "lucide-vue-next"
+import { Check, ChevronRight, Copy, ExternalLink, FilePen, FileText, Globe, History, Link2, LoaderCircle, Maximize2, MessageCircleQuestion, Minimize2, PanelRightOpen, Repeat, Search, SquareTerminal, Terminal, Users, Wrench, X } from "lucide-vue-next"
 import { useI18n } from "vue-i18n"
 import { copyText } from "../../../clipboard"
 import { LINK_CONTEXT } from "../../../components/link-context"
@@ -17,6 +17,7 @@ import { useChatStore } from "../../../stores/chat"
 import { useFilesStore } from "../../../stores/files"
 import { usePanesStore } from "../../../stores/panes"
 import { useTerminalsStore } from "../../../stores/terminals"
+import { useUiStore } from "../../../stores/ui"
 import { localizeBackendText } from "../backend-text"
 import { useToastStore } from "../../../stores/toast"
 import { sendCommandToTerminal } from "../../../components/markdown-code"
@@ -63,6 +64,7 @@ const files = useFilesStore()
 const panes = usePanesStore()
 const terminals = useTerminalsStore()
 const toast = useToastStore()
+const ui = useUiStore()
 const now = inject(TIMELINE_NOW, undefined)
 /** The Session whose file panel opens a file this call touched; absent in a transcript without one. */
 const fileSession = computed(() => {
@@ -164,6 +166,19 @@ async function moveToBackground(): Promise<void> {
 }
 
 const isError = computed(() => tool.value?.status === "error")
+const canAskAiFix = computed(() => isError.value && !props.live && fileSession.value !== undefined)
+const ANSI_ESCAPE = /\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[()#][0-9A-Za-z]|[@-Z\\-_])/g
+function askAiToFix(): void {
+  const call = tool.value
+  const sessionId = fileSession.value
+  if (call === undefined || sessionId === undefined) return
+  const toolLabel = call.primary ? `${call.name} (${shown.value(call.primary)})` : call.name
+  const outputSection = sections.value.find((section) => section.id === "output" || section.id === "live")
+  const rawOutput = outputSection?.rawCopy ?? outputSection?.copy ?? ""
+  const cleanOutput = shown.value(rawOutput.replace(ANSI_ESCAPE, ""))
+  const tailLines = cleanOutput.split("\n").slice(-30).join("\n").trim()
+  ui.requestComposerInsert(sessionId, t("work.askAiFixPrompt", { tool: toolLabel, output: tailLines || "(no output)" }))
+}
 const images = computed(() => props.live ? [] : (tool.value?.result?.images ?? []).map((key) => ({ key, url: toolImage(key) })))
 const reviewReason = computed(() => tool.value?.review === undefined ? "" : localizeBackendText(t, tool.value.review.reason))
 /** The opened call's code panel: its sections and the diff, written file and answers they draw. */
@@ -249,7 +264,75 @@ const interactive = computed(() => props.live ? running.value || hasDetails.valu
 const fullHeight = ref(false)
 const panelFullHeight = computed(() => fullHeight.value)
 function toggleFullHeight(): void { fullHeight.value = !fullHeight.value }
-watch(() => props.item.id, () => { fullHeight.value = false; localSections.value = {} })
+const sectionFilters = ref<Record<string, string>>({})
+const openFilters = ref<Record<string, boolean>>({})
+const FILTER_MIN_LINES = 15
+watch(() => props.item.id, () => {
+  fullHeight.value = false
+  localSections.value = {}
+  sectionFilters.value = {}
+  openFilters.value = {}
+})
+
+function sectionLineList(section: PanelSection): string[] {
+  if (section.body === "lines") {
+    if (sectionExpanded(section) && section.rawCopy !== undefined) return shown.value(section.rawCopy).split("\n")
+    if (section.displayLines !== undefined) return section.displayLines.map((line) => shown.value(line.text))
+  }
+  return shown.value(displaySection(section)).split("\n")
+}
+function isFilterableSection(section: PanelSection): boolean {
+  if (section.body !== "pre" && section.body !== "lines") return false
+  return sectionLineList(section).length > FILTER_MIN_LINES
+}
+function isFilterOpen(section: PanelSection): boolean {
+  return openFilters.value[section.id] === true
+}
+function toggleFilter(section: PanelSection): void {
+  const open = !isFilterOpen(section)
+  openFilters.value = { ...openFilters.value, [section.id]: open }
+  if (!open) {
+    const { [section.id]: _, ...rest } = sectionFilters.value
+    sectionFilters.value = rest
+    return
+  }
+  void nextTick(() => {
+    const input = panelBox.value?.querySelector<HTMLInputElement>(`[data-filter-section="${CSS.escape(section.id)}"]`)
+    input?.focus()
+  })
+}
+function onFilterKeydown(section: PanelSection, event: KeyboardEvent): void {
+  if (event.key !== "Escape" || event.isComposing || event.keyCode === 229) return
+  event.preventDefault()
+  event.stopPropagation()
+  const current = sectionFilters.value[section.id] ?? ""
+  if (current !== "") {
+    sectionFilters.value = { ...sectionFilters.value, [section.id]: "" }
+  } else {
+    openFilters.value = { ...openFilters.value, [section.id]: false }
+  }
+}
+const filteredSections = computed(() => {
+  const map: Record<string, { total: number; rows: Array<{ number: string; text: string; omitted?: boolean }>; preText?: string }> = {}
+  for (const section of sections.value) {
+    if (!isFilterOpen(section)) continue
+    const query = (sectionFilters.value[section.id] ?? "").trim().toLowerCase()
+    const rawEntries: Array<{ number: string; text: string; omitted?: boolean }> = section.body === "lines" && !sectionExpanded(section) && section.displayLines !== undefined
+      ? section.displayLines.map((line, index) => ({ number: line.omitted ? "" : String(line.number ?? index + 1), text: shown.value(line.text), ...(line.omitted ? { omitted: true } : {}) }))
+      : sectionLineList(section).map((text, index) => ({ number: String(index + 1), text }))
+    if (query === "") {
+      map[section.id] = { total: rawEntries.length, rows: rawEntries }
+    } else {
+      const matched = rawEntries.filter((entry) => entry.text.toLowerCase().includes(query))
+      map[section.id] = {
+        total: rawEntries.length,
+        rows: matched,
+        ...(section.body === "pre" ? { preText: matched.map((entry) => entry.text).join("\n") } : {}),
+      }
+    }
+  }
+  return map
+})
 
 const copiedId = ref<string>()
 let copiedTimer: ReturnType<typeof setTimeout> | undefined
@@ -303,6 +386,9 @@ async function copy(section: PanelSection): Promise<void> {
           <span v-if="durationLabel" class="timeline-work-duration">{{ durationLabel }}</span>
           <ChevronRight v-if="interactive" :size="14" class="timeline-work-chevron" :class="{ 'is-expanded': !live && expanded }" aria-hidden="true" />
         </button>
+        <button v-if="canAskAiFix" type="button" class="ui-icon-button timeline-work-open" data-variant="ghost" data-size="xs" :aria-label="t('work.askAiFix')" v-tooltip="t('work.askAiFix')" @click.stop="askAiToFix">
+          <Wrench :size="12" aria-hidden="true" />
+        </button>
         <button v-if="fileTarget && !live" type="button" class="ui-icon-button timeline-work-open" data-variant="ghost" data-size="xs" :aria-label="t('work.openFile')" v-tooltip="t('work.openFile')" @click.stop="openFile">
           <ExternalLink :size="12" aria-hidden="true" />
         </button>
@@ -329,6 +415,9 @@ async function copy(section: PanelSection): Promise<void> {
             <div class="tool-panel-label">
               <span :title="section.label">{{ section.label }}</span>
               <span class="tool-panel-label-actions">
+                <button v-if="isFilterableSection(section)" type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-pressed="isFilterOpen(section)" :aria-label="t('work.filterOutput')" v-tooltip="t('work.filterOutput')" @click="toggleFilter(section)">
+                  <Search :size="12" aria-hidden="true" />
+                </button>
                 <button v-if="section.path !== undefined && fileSession !== undefined" type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-label="t('work.openFile')" v-tooltip="t('work.openFile')" @click="openSectionFile(section.path)">
                   <ExternalLink :size="12" aria-hidden="true" />
                 </button>
@@ -340,6 +429,16 @@ async function copy(section: PanelSection): Promise<void> {
                   <Check v-if="copiedId === section.id" aria-hidden="true" /><Copy v-else aria-hidden="true" />{{ t(copiedId === section.id ? "timeline.copied" : "timeline.copy") }}
                 </button>
               </span>
+            </div>
+            <div v-if="isFilterableSection(section) && isFilterOpen(section)" class="tool-panel-filter">
+              <div class="ui-field-wrap">
+                <Search :size="12" aria-hidden="true" />
+                <input v-model="sectionFilters[section.id]" class="ui-field" data-size="xs" :data-filter-section="section.id" type="search" :placeholder="t('work.filterPlaceholder')" :aria-label="t('work.filterPlaceholder')" @keydown="onFilterKeydown(section, $event)">
+              </div>
+              <span v-if="filteredSections[section.id]" class="tool-panel-filter-count">{{ t("work.filterCount", { shown: filteredSections[section.id]!.rows.length, total: filteredSections[section.id]!.total }) }}</span>
+              <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-label="t('common.close')" @click="toggleFilter(section)">
+                <X aria-hidden="true" />
+              </button>
             </div>
             <div v-if="(section.omittedChars ?? 0) > 0" class="tool-panel-omitted">
               <span class="tool-panel-omitted-text">{{ t("work.outputOmittedBar", { chars: section.omittedChars, lines: section.omittedLines ?? 0 }) }}</span>
@@ -357,7 +456,13 @@ async function copy(section: PanelSection): Promise<void> {
             </div>
             <DiffLines v-else-if="section.body === 'diff'" :lines="shownDiff" :lang="diffLanguage" numbered data-find view-switch :jumpable="fileTarget !== undefined" @jump="jumpToFileLine" />
             <div v-else-if="section.body === 'lines'" class="tool-panel-lines" data-find>
-              <template v-if="sectionExpanded(section) && section.rawCopy !== undefined">
+              <template v-if="isFilterOpen(section) && (sectionFilters[section.id] ?? '').trim() !== ''">
+                <template v-for="(entry, index) in filteredSections[section.id]?.rows ?? []" :key="index">
+                  <span class="tool-panel-line-number" aria-hidden="true">{{ entry.number }}</span><span class="tool-panel-line" :class="{ 'is-omitted': entry.omitted }">{{ entry.text }}</span>
+                </template>
+                <span v-if="(filteredSections[section.id]?.rows.length ?? 0) === 0" class="tool-panel-filter-empty">{{ t("work.filterEmpty") }}</span>
+              </template>
+              <template v-else-if="sectionExpanded(section) && section.rawCopy !== undefined">
                 <template v-for="(line, index) in shown(section.rawCopy).split('\n')" :key="index">
                   <span class="tool-panel-line-number" aria-hidden="true">{{ index + 1 }}</span><span class="tool-panel-line">{{ line }}</span>
                 </template>
@@ -376,7 +481,7 @@ async function copy(section: PanelSection): Promise<void> {
             <dl v-else-if="section.body === 'qa'" class="tool-panel-qa" data-find>
               <template v-for="(pair, index) in qa" :key="index"><dt>{{ shown(pair.question) }}</dt><dd v-if="pair.answer">{{ shown(pair.answer) }}</dd></template>
             </dl>
-            <pre v-else class="tool-panel-pre" :class="{ 'is-error': isError && section.id === 'output' }" data-find><template v-for="(spans, spansIndex) in [preSpans(section)]" :key="spansIndex"><template v-if="spans !== undefined"><span v-for="(span, piece) in spans" :key="piece" class="ansi-tone" :data-tone="span.tone" :class="{ 'is-bold': span.bold, 'is-dim': span.dim }">{{ span.text }}</span></template><template v-else>{{ shown(displaySection(section)) }}</template></template></pre>
+            <pre v-else class="tool-panel-pre" :class="{ 'is-error': isError && section.id === 'output' }" data-find><template v-if="isFilterOpen(section) && filteredSections[section.id]?.preText !== undefined"><template v-if="filteredSections[section.id]!.preText !== ''">{{ filteredSections[section.id]!.preText }}</template><span v-else class="tool-panel-filter-empty">{{ t("work.filterEmpty") }}</span></template><template v-else v-for="(spans, spansIndex) in [preSpans(section)]" :key="spansIndex"><template v-if="spans !== undefined"><span v-for="(span, piece) in spans" :key="piece" class="ansi-tone" :data-tone="span.tone" :class="{ 'is-bold': span.bold, 'is-dim': span.dim }">{{ span.text }}</span></template><template v-else>{{ shown(displaySection(section)) }}</template></template></pre>
           </template>
         </div>
       </div>
@@ -424,4 +529,8 @@ async function copy(section: PanelSection): Promise<void> {
 .tool-panel-line-number { color: var(--muted-foreground); text-align: right; user-select: none; }
 .tool-panel-line { color: color-mix(in oklab, var(--foreground) 80%, transparent); white-space: pre-wrap; overflow-wrap: anywhere; }
 .tool-panel-line.is-omitted { color: var(--muted-foreground); font-style: italic; }
+.tool-panel-filter { display: flex; align-items: center; gap: var(--space-1); padding: var(--space-1) var(--space-2); border-bottom: 1px solid var(--border); background: var(--card); }
+.tool-panel-filter > .ui-field-wrap { min-width: 0; flex: 1; }
+.tool-panel-filter-count { flex: none; color: var(--muted-foreground); font-family: var(--font-mono); font-size: var(--text-2xs); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.tool-panel-filter-empty { grid-column: 1 / -1; color: var(--muted-foreground); font-size: var(--text-xs); }
 </style>

@@ -404,6 +404,19 @@ function referenceLines(): void {
   clearSelectionUI()
 }
 
+async function copyLineReference(): Promise<void> {
+  const found = selected.value
+  if (found === undefined) return
+  const range = found.endLine > found.line ? `L${found.line}-L${found.endLine}` : `L${found.line}`
+  const refText = `${label.value}:${range}`
+  try {
+    await copyText(refText)
+    toast.push({ tone: "success", title: t("files.lineRefCopied"), description: refText })
+  } catch {
+    toast.push({ tone: "danger", title: t("chat.copyFailed") })
+  }
+}
+
 function addToMessage(): void {
   const found = selected.value
   if (found === undefined) return
@@ -646,6 +659,9 @@ defineExpose({ openFind })
         </button>
         <button type="button" class="ui-button" data-variant="secondary" data-size="sm" :aria-label="t('files.pasteCode')" v-tooltip="t('files.pasteCode')" @click="addToMessage">
           <MessageSquarePlus aria-hidden="true" />{{ t("files.pasteCode") }}
+        </button>
+        <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-label="t('files.copyLineRef')" v-tooltip="t('files.copyLineRef')" @click="copyLineReference">
+          <Copy aria-hidden="true" />
         </button>
       </div>
     </div>

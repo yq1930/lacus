@@ -2,10 +2,10 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, useId, watch } from "vue"
 import { useRoute, useRouter } from "vue-router"
 import { useI18n } from "vue-i18n"
-import { ArrowUp, CornerDownRight, FileSearch, FileText, Gauge, Keyboard, Paperclip, Plus, Square, SquareSlash, SquareTerminal, X } from "lucide-vue-next"
+import { ArrowUp, CornerDownRight, FileSearch, FileText, Gauge, Keyboard, Paperclip, Plus, Search, Square, SquareSlash, SquareTerminal, X } from "lucide-vue-next"
 import type { ContextUsage, DraftAttachments, FileCandidate, ModelId, PermissionPreset, PermissionPolicy, UsageReport } from "../../../rpc/protocol"
 import type { ShellMode } from "../../../rpc/shell"
-import { linkMentions, type FileMention } from "../../../mentions"
+import { linkMentions, unlinkMentions, type FileMention } from "../../../mentions"
 import { parseTokenTarget } from "../../../budget"
 import { cacheHitRatio, formatShare, formatTokens } from "./usage-format"
 import { useModelsStore } from "../../../stores/models"
@@ -265,9 +265,176 @@ function mentionMark(candidate: FileCandidate): { rank: number; badge?: "open" |
 const { candidates, active: candidateActive, open: mentionOpen, shown: mentionShown, searching: mentionSearching, update: updateMention, accept: acceptCandidate, insert: insertFile, move: moveCandidate, dismiss: dismissMention, reset: resetMention } = useMentionPicker({ field, draft, focused, search: () => shellCommand.value === undefined ? props.searchFiles : undefined, resize, mark: mentionMark })
 const { recall, forget: forgetRecall } = useHistoryRecall({ field, draft, history: () => props.history ?? [], resize })
 const mentionMenuId = useId()
+const historyMenuId = useId()
+const historySearchOpen = ref(false)
+const historySearchQuery = ref("")
+const historySearchIndex = ref(0)
+const historySearchInput = ref<HTMLInputElement>()
+const historySearchPopover = ref<HTMLElement>()
+let savedHistoryDraft: { text: string; mentions: FileMention[]; start: number; end: number } | undefined
+
+type HistoryEntry = { key: string; raw: string; text: string; mentions: FileMention[]; lines: number; order: number }
+const dedupedHistory = computed<HistoryEntry[]>(() => {
+  const rawList = props.history ?? []
+  const seen = new Set<string>()
+  const entries: HistoryEntry[] = []
+  for (let index = rawList.length - 1; index >= 0; index--) {
+    const raw = rawList[index]!
+    const unlinked = unlinkMentions(raw)
+    const normalized = unlinked.text.trim()
+    if (normalized === "" || seen.has(normalized)) continue
+    seen.add(normalized)
+    entries.push({
+      key: `${index}:${normalized.slice(0, 32)}`,
+      raw,
+      text: unlinked.text,
+      mentions: unlinked.mentions,
+      lines: lineCount(unlinked.text),
+      order: entries.length + 1,
+    })
+  }
+  return entries
+})
+const historyTerms = computed(() => historySearchQuery.value.trim().toLocaleLowerCase().split(/\s+/).filter(Boolean))
+const filteredHistory = computed(() => {
+  const terms = historyTerms.value
+  if (terms.length === 0) return dedupedHistory.value
+  return dedupedHistory.value.filter((entry) => {
+    const lower = entry.text.toLocaleLowerCase()
+    return terms.every((term) => lower.includes(term))
+  })
+})
+watch(historySearchQuery, () => { historySearchIndex.value = 0 })
+watch([historySearchIndex, historySearchOpen], () => {
+  if (!historySearchOpen.value) return
+  void nextTick(() => {
+    if (typeof document === "undefined" || typeof document.getElementById !== "function") return
+    document.getElementById(`${historyMenuId}-${historySearchIndex.value}`)?.scrollIntoView?.({ block: "nearest" })
+  })
+})
+
+function historyHighlightParts(value: string): Array<{ text: string; hit: boolean }> {
+  const terms = historyTerms.value
+  if (terms.length === 0) return [{ text: value, hit: false }]
+  const escaped = [...new Set(terms)].sort((a, b) => b.length - a.length).map((term) => term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
+  const pattern = new RegExp(`(${escaped.join("|")})`, "gi")
+  const parts: Array<{ text: string; hit: boolean }> = []
+  let last = 0
+  for (const match of value.matchAll(pattern)) {
+    const index = match.index ?? 0
+    if (index > last) parts.push({ text: value.slice(last, index), hit: false })
+    parts.push({ text: match[0], hit: true })
+    last = index + match[0].length
+  }
+  if (last < value.length) parts.push({ text: value.slice(last), hit: false })
+  return parts.length === 0 ? [{ text: value, hit: false }] : parts
+}
+
+function openHistorySearch(): void {
+  if (dedupedHistory.value.length === 0) return
+  const element = field.value
+  savedHistoryDraft = {
+    text: draft.value.text,
+    mentions: [...draft.value.mentions],
+    start: element?.selectionStart ?? draft.value.text.length,
+    end: element?.selectionEnd ?? draft.value.text.length,
+  }
+  historySearchQuery.value = ""
+  historySearchIndex.value = 0
+  historySearchOpen.value = true
+  void nextTick(() => historySearchInput.value?.focus())
+}
+
+function closeHistorySearch(restore: boolean): void {
+  if (!historySearchOpen.value) return
+  historySearchOpen.value = false
+  const snapshot = savedHistoryDraft
+  savedHistoryDraft = undefined
+  if (restore && snapshot !== undefined) {
+    draft.value.text = snapshot.text
+    draft.value.mentions = snapshot.mentions
+    void nextTick(() => {
+      resize()
+      field.value?.focus()
+      field.value?.setSelectionRange(snapshot.start, snapshot.end)
+    })
+  }
+}
+
+function moveHistorySearch(step: 1 | -1): void {
+  const count = filteredHistory.value.length
+  if (count === 0) return
+  historySearchIndex.value = (historySearchIndex.value + step + count) % count
+}
+
+function applyHistoryEntry(entry: HistoryEntry, append = false): void {
+  const snapshot = savedHistoryDraft
+  historySearchOpen.value = false
+  savedHistoryDraft = undefined
+  const target = draft.value
+  if (append && snapshot !== undefined && snapshot.text !== "") {
+    const sep = snapshot.text.endsWith("\n") ? "" : "\n"
+    target.text = `${snapshot.text}${sep}${entry.text}`
+    const merged = [...snapshot.mentions]
+    for (const mention of entry.mentions) {
+      if (!merged.some((known) => known.label === mention.label && known.path === mention.path)) merged.push(mention)
+    }
+    target.mentions = merged
+  } else {
+    target.text = entry.text
+    target.mentions = [...entry.mentions]
+  }
+  forgetRecall()
+  void nextTick(() => {
+    resize()
+    const end = target.text.length
+    field.value?.focus()
+    field.value?.setSelectionRange(end, end)
+  })
+}
+
+function onHistorySearchKeydown(event: KeyboardEvent): void {
+  if (event.isComposing || composing.value || event.keyCode === 229) return
+  if (event.key === "Escape") {
+    event.preventDefault()
+    event.stopPropagation()
+    closeHistorySearch(true)
+    return
+  }
+  if (event.key === "ArrowDown" || (event.ctrlKey && !event.metaKey && !event.altKey && event.key.toLowerCase() === "r")) {
+    event.preventDefault()
+    event.stopPropagation()
+    moveHistorySearch(1)
+    return
+  }
+  if (event.key === "ArrowUp") {
+    event.preventDefault()
+    event.stopPropagation()
+    moveHistorySearch(-1)
+    return
+  }
+  if (event.key === "Tab" && !event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey) {
+    event.preventDefault()
+    event.stopPropagation()
+    const entry = filteredHistory.value[historySearchIndex.value]
+    if (entry !== undefined) applyHistoryEntry(entry, true)
+    return
+  }
+  if (event.key === "Enter" && !event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey) {
+    event.preventDefault()
+    event.stopPropagation()
+    const entry = filteredHistory.value[historySearchIndex.value]
+    if (entry !== undefined) applyHistoryEntry(entry, false)
+  }
+}
+
 watch(() => props.draftKey, () => {
   resetMention()
   forgetRecall()
+  if (historySearchOpen.value) {
+    historySearchOpen.value = false
+    savedHistoryDraft = undefined
+  }
   fileDialog.value?.close()
   imagePreview.value?.close()
   previewId.value = undefined
@@ -704,12 +871,49 @@ function paletteCommands(): { category: string; name: string }[] {
 /** How soon a second Escape must follow the first to count as Esc Esc, and when the last one came. */
 const DOUBLE_ESCAPE_MS = 500
 let lastEscape = Number.NEGATIVE_INFINITY
+function onHistoryOutsidePointer(event: PointerEvent): void {
+  if (!historySearchOpen.value) return
+  const target = event.target
+  if (target instanceof Node && historySearchPopover.value?.contains(target) === true) return
+  closeHistorySearch(true)
+}
+
+function onHistoryFocusOut(event: FocusEvent): void {
+  if (!historySearchOpen.value) return
+  const next = event.relatedTarget
+  if (next instanceof Node && historySearchPopover.value?.contains(next) === true) return
+  closeHistorySearch(true)
+}
+
+watch(historySearchOpen, (open) => {
+  if (typeof document === "undefined") return
+  if (open) document.addEventListener("pointerdown", onHistoryOutsidePointer, true)
+  else document.removeEventListener("pointerdown", onHistoryOutsidePointer, true)
+})
+onBeforeUnmount(() => {
+  if (typeof document !== "undefined") document.removeEventListener("pointerdown", onHistoryOutsidePointer, true)
+})
+
 function popoverOpen(): boolean {
+  if (historySearchOpen.value) return true
   return typeof document !== "undefined" && typeof document.querySelector === "function" && document.querySelector("details.composer-popover[open]") !== null
 }
 
 function onKeydown(event: KeyboardEvent): void {
   if (event.isComposing || composing.value || event.keyCode === 229) return
+  if (event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "r") {
+    if (dedupedHistory.value.length > 0) {
+      event.preventDefault()
+      event.stopPropagation()
+      if (historySearchOpen.value) moveHistorySearch(1)
+      else openHistorySearch()
+    }
+    return
+  }
+  if (historySearchOpen.value) {
+    onHistorySearchKeydown(event)
+    return
+  }
   if (mentionOpen.value && candidates.value.length > 0) {
     if (event.key === "ArrowDown" || event.key === "ArrowUp") {
       event.preventDefault()
@@ -838,9 +1042,7 @@ async function insertMentions(items: readonly FileMention[]): Promise<void> {
 function referenceFile(file: { relativePath: string; absolutePath?: string; line?: number }): void {
   const path = file.absolutePath
   if (path === undefined) return
-  const label = file.line === undefined ? `@${file.relativePath}` : `@${file.relativePath}:${file.line}`
-  const target = file.line === undefined ? path : `${path}#L${file.line}`
-  void insertMentions([{ label, path: target }])
+  insertFile({ relativePath: file.relativePath, absolutePath: path, dir: false }, file.line)
 }
 
 /** Quotes `message` at the end of the draft (see quote.ts). */
@@ -907,6 +1109,43 @@ defineExpose({
         <span v-for="file in files" :key="file.id" class="draft-chip" :title="file.name"><FileText :size="14" aria-hidden="true" /><span class="draft-file-name">{{ file.name }}</span><button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-label="t('composer.removeFile', { name: file.name })" @click="removeFile(file.id)"><X aria-hidden="true" /></button></span>
       </div>
       <p v-if="draft.reading" role="status" class="attachment-status">{{ t("composer.readingFiles") }}</p>
+      <div v-if="historySearchOpen" ref="historySearchPopover" :id="historyMenuId" class="command-menu ui-popover history-search-popover" role="listbox" :aria-label="t('composer.historySearch')" @focusout="onHistoryFocusOut">
+        <div class="history-search-head">
+          <div class="ui-field-wrap">
+            <Search :size="14" aria-hidden="true" />
+            <input ref="historySearchInput" v-model="historySearchQuery" class="ui-field" data-size="xs" type="search" :placeholder="t('composer.historySearchPlaceholder')" :aria-label="t('composer.historySearchPlaceholder')" :aria-activedescendant="filteredHistory.length > 0 ? `${historyMenuId}-${historySearchIndex}` : undefined" @keydown="onHistorySearchKeydown">
+          </div>
+          <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-label="t('common.close')" @click="closeHistorySearch(true)"><X aria-hidden="true" /></button>
+        </div>
+        <div class="history-search-list">
+          <button
+            v-for="(entry, index) in filteredHistory"
+            :id="`${historyMenuId}-${index}`"
+            :key="entry.key"
+            type="button"
+            role="option"
+            class="ui-menu-item history-search-item"
+            :aria-selected="index === historySearchIndex"
+            :data-highlighted="index === historySearchIndex ? '' : undefined"
+            @mousedown.prevent
+            @mouseenter="historySearchIndex = index"
+            @click.stop="applyHistoryEntry(entry, false)"
+          >
+            <span class="history-search-text">
+              <template v-for="(part, partIndex) in historyHighlightParts(entry.text)" :key="partIndex">
+                <mark v-if="part.hit" class="history-search-hit">{{ part.text }}</mark>
+                <template v-else>{{ part.text }}</template>
+              </template>
+            </span>
+            <span class="history-search-meta">
+              <span class="ui-badge" data-size="sm" data-mono>#{{ entry.order }}</span>
+              <span v-if="entry.lines > 1" class="ui-badge" data-size="sm" data-mono>{{ t("composer.historySearchLines", { count: entry.lines }) }}</span>
+            </span>
+          </button>
+          <p v-if="filteredHistory.length === 0" class="mention-status" role="status">{{ t("composer.historySearchEmpty") }}</p>
+        </div>
+        <p class="command-keys">{{ t("composer.historySearchKeys") }}</p>
+      </div>
       <div v-if="menuOpen" :id="menuId" class="command-menu ui-popover" role="listbox" :aria-label="t('composer.commands')">
         <button
           v-for="(command, index) in matches"
@@ -1037,7 +1276,7 @@ defineExpose({
       <button v-if="previewPaste" type="button" class="ui-button" data-variant="primary" @click="expandPaste(previewPaste)">{{ t("composer.expandPaste") }}</button>
     </footer>
   </dialog>
-  <WorkspaceFileDialog v-if="searchFiles" ref="fileDialog" :search="searchFiles" :root="dialogRoot" @select="insertFile" @reference="referenceFile" />
+  <WorkspaceFileDialog v-if="searchFiles" ref="fileDialog" :search="searchFiles" :root="dialogRoot" :show-reference-hint="false" @select="insertFile" @reference="referenceFile" />
 </template>
 
 <style scoped>
@@ -1083,6 +1322,14 @@ defineExpose({
 .composer-surface[data-shell] { border-color: color-mix(in oklab, var(--info) 55%, var(--border)); }
 .composer-shell-hint { display: flex; margin: 0; padding: var(--space-1) var(--space-1) 0; }
 .command-keys { margin: var(--space-1) 0 0; padding: var(--space-2); border-top: 1px solid var(--border); color: var(--muted-foreground); font-size: var(--text-xs); }
+.history-search-popover { display: flex; flex-direction: column; padding: var(--space-1); overflow: hidden; }
+.history-search-head { display: flex; align-items: center; gap: var(--space-1); padding: var(--space-1); border-bottom: 1px solid var(--border); }
+.history-search-head > .ui-field-wrap { min-width: 0; flex: 1; }
+.history-search-list { min-height: 0; max-height: 220px; overflow-y: auto; padding: var(--space-1) 0; }
+.history-search-item { display: flex; min-width: 0; height: auto; align-items: flex-start; gap: var(--space-2); padding: var(--space-2); text-align: left; }
+.history-search-text { display: -webkit-box; min-width: 0; flex: 1; overflow: hidden; font-size: var(--text-xs); line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+.history-search-hit { border-radius: 2px; background: var(--highlight); color: inherit; }
+.history-search-meta { display: inline-flex; flex: none; align-items: center; gap: var(--space-1); }
 @container composer (max-width: 480px) {
   .command-item { grid-template-columns: auto minmax(0, 1fr) auto; }
   .command-category { display: none; }

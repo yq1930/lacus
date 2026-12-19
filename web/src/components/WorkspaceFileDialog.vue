@@ -5,6 +5,7 @@ import { FileText, Folder, Search } from "lucide-vue-next"
 import type { TextMatch, TextSearch } from "../rpc/files"
 import type { FileCandidate } from "../rpc/protocol"
 import { useGitStore } from "../stores/git"
+import { shortcutContext } from "../app/shortcuts"
 
 /**
  * Finds a file of the workspace by name. With `grep`, a query that starts with
@@ -12,7 +13,13 @@ import { useGitStore } from "../stores/git"
  * trailing `:line` in the name query opens the chosen file there; Tab switches
  * between names and contents, and ⌥Enter references the chosen file instead.
  */
-const props = defineProps<{ search: (query: string) => Promise<FileCandidate[]>; grep?: (query: string) => Promise<TextSearch>; title?: string; root?: string }>()
+const props = withDefaults(defineProps<{
+  search: (query: string) => Promise<FileCandidate[]>
+  grep?: (query: string) => Promise<TextSearch>
+  title?: string
+  root?: string
+  showReferenceHint?: boolean
+}>(), { showReferenceHint: true })
 const emit = defineEmits<{
   select: [file: FileCandidate, line?: number]
   match: [found: TextMatch]
@@ -20,6 +27,8 @@ const emit = defineEmits<{
 }>()
 const { t } = useI18n()
 const git = useGitStore()
+const mac = shortcutContext().mac
+const referenceKeycap = mac ? "⌥↵" : "Alt+↵"
 const id = useId()
 const dialog = ref<HTMLDialogElement>()
 const field = ref<HTMLInputElement>()
@@ -33,22 +42,24 @@ const error = ref("")
 let sequence = 0
 let timer: ReturnType<typeof setTimeout> | undefined
 let resetting = false
+let lastSearchKey: string | undefined
 
 /** Whether the dialog searches file names or file contents. */
 const searchMode = computed<"name" | "content">(() => props.grep !== undefined && mode.value === "content" ? "content" : "name")
 /** The text to search the contents for, when the contents tab is active. */
 const contents = computed(() => searchMode.value === "content" ? query.value.trim() : undefined)
-/** A trailing `:line` in the name query, with the name query without it. */
+/** A trailing `:line` (or bare trailing `:`) in the name query, with the name query without it. */
 const lineQuery = computed(() => {
   if (searchMode.value !== "name") return undefined
-  const match = /:([1-9]\d*)(?::\d+)?$/.exec(query.value)
+  const match = /:([1-9]\d*)?(?::\d*)?$/.exec(query.value)
   if (match === null) return undefined
-  const line = Number(match[1])
-  if (!Number.isSafeInteger(line)) return undefined
+  const line = match[1] === undefined ? undefined : Number(match[1])
+  if (line !== undefined && !Number.isSafeInteger(line)) return undefined
   return { line, query: query.value.slice(0, match.index) }
 })
 const lineNumber = computed(() => lineQuery.value?.line)
 const nameQuery = computed(() => lineQuery.value?.query ?? query.value)
+const effectiveSearchKey = computed(() => searchMode.value === "content" ? `content:${contents.value ?? ""}` : `name:${nameQuery.value}`)
 /** Git status cached for the workspace, by relative path; no request is made here. */
 const changes = computed(() => {
   const root = props.root
@@ -161,11 +172,13 @@ watch(query, () => {
     query.value = query.value.slice(1)
     return
   }
+  if (effectiveSearchKey.value === lastSearchKey) return
   scheduleLoad()
 })
 function scheduleLoad(delay = contents.value === undefined ? 150 : 300): void {
   ++sequence
   clearTimeout(timer)
+  lastSearchKey = effectiveSearchKey.value
   if (contents.value === "") {
     loading.value = false
     error.value = ""
@@ -188,6 +201,7 @@ async function open(): Promise<void> {
   resetting = true
   mode.value = "name"
   query.value = ""
+  lastSearchKey = effectiveSearchKey.value
   resetResults()
   dialog.value?.showModal()
   await nextTick()
@@ -272,7 +286,7 @@ defineExpose({ open, close })
       </template>
     </div>
     <footer class="ui-dialog-footer file-dialog-footer">
-      <span class="file-dialog-hint">{{ t("files.reference") }} <kbd class="ui-kbd">⌥↵</kbd></span>
+      <span v-if="showReferenceHint" class="file-dialog-hint">{{ t("files.reference") }} <kbd class="ui-kbd">{{ referenceKeycap }}</kbd></span>
       <button type="button" class="ui-button" data-variant="secondary" @click="close">{{ t("common.close") }}</button>
     </footer>
   </dialog>

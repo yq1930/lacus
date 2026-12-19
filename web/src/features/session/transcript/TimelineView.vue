@@ -280,6 +280,24 @@ function toggleItem(item: WorkItem): void {
   find.release(item.id)
 }
 
+function setItemsExpanded(items: readonly WorkItem[], value: boolean): void {
+  const next = { ...expandedItems.value }
+  for (const item of items) {
+    next[item.id] = value
+    find.release(item.id)
+  }
+  expandedItems.value = next
+}
+
+async function copyErrorText(text: string): Promise<void> {
+  try {
+    await copyText(shown(text))
+    toast.push({ tone: "success", title: t("timeline.errorCopied") })
+  } catch {
+    toast.push({ tone: "danger", title: t("chat.copyFailed") })
+  }
+}
+
 /** When the run under way began, as this view saw it, and a clock for its elapsed time. */
 const runStart = ref<number>()
 const now = ref(Date.now())
@@ -491,6 +509,8 @@ const jumpTarget = ref<number>()
 let jumpTimer: ReturnType<typeof setTimeout> | undefined
 let jumpFrame: number | undefined
 let endFrame: number | undefined
+/** Last turn row index jumped to by `jumpAdjacentTurn` and scroll position at that moment. */
+let lastAdjacentJump: { index: number; scrollTop: number } | undefined
 
 function cancelEndFrame(): void {
   if (endFrame !== undefined && typeof cancelAnimationFrame === "function") cancelAnimationFrame(endFrame)
@@ -547,19 +567,37 @@ function jumpAdjacentTurn(direction: -1 | 1): boolean {
   const element = viewport.value
   const offset = element === undefined
     ? readingOffset.value
-    : element.scrollTop - (list.value?.offsetTop ?? 0) + element.clientHeight / 3
-  const index = virtualRows.value.find((item) => item.end > offset)?.index ?? 0
+    : element.scrollTop - (list.value?.offsetTop ?? 0) + element.clientHeight / 2
+  const currentScrollTop = element?.scrollTop ?? 0
+  let index = virtualRows.value.find((item) => item.end > offset)?.index ?? 0
+  if (lastAdjacentJump !== undefined && Math.abs(currentScrollTop - lastAdjacentJump.scrollTop) < 8) {
+    index = lastAdjacentJump.index
+  }
   let position = -1
   for (let at = 0; at < turns.length; at++) {
     const marker = turns[at]!
     if (marker.index !== undefined && marker.index <= index) position = at
   }
-  const next = turns[position + direction]
+  let next: RailMarker | undefined
+  if (position === -1 && direction === 1) {
+    next = turns.find((marker) => marker.index !== undefined)
+  } else {
+    next = turns[position + direction]
+  }
   if (next === undefined) return false
   if (next.index !== undefined) {
     jumpTo(next.index)
+    lastAdjacentJump = { index: next.index, scrollTop: element?.scrollTop ?? 0 }
+    if (typeof requestAnimationFrame === "function") {
+      requestAnimationFrame(() => {
+        if (lastAdjacentJump !== undefined && viewport.value !== undefined) {
+          lastAdjacentJump = { index: lastAdjacentJump.index, scrollTop: viewport.value.scrollTop }
+        }
+      })
+    }
     return true
   }
+  lastAdjacentJump = undefined
   void jumpToMarker(next)
   return true
 }
@@ -967,6 +1005,7 @@ onBeforeUnmount(() => {
               :item-expanded="itemExpanded"
               @toggle="toggleGroup(entry.key, item.index)"
               @toggle-item="toggleItem"
+              @set-items-expanded="setItemsExpanded"
               @open-image="imagePreview?.open($event)"
             />
             <div v-else-if="entry.kind === 'chapter'" class="timeline-chapter">
@@ -1019,6 +1058,9 @@ onBeforeUnmount(() => {
               <div class="error-heading">
                 <strong v-if="failureHeading(entry.row.text) !== undefined" role="alert" data-find>{{ failureHeading(entry.row.text) }}</strong>
                 <span v-else role="alert" data-find>{{ shown(entry.row.text) }}</span>
+                <button type="button" class="ui-icon-button error-copy" data-variant="ghost" data-size="xs" :aria-label="t('timeline.copyError')" v-tooltip="t('timeline.copyError')" @click="copyErrorText(entry.row.text)">
+                  <Copy aria-hidden="true" />
+                </button>
                 <button v-if="!running && quotable && entry.row.turnEnd !== undefined && entry.row.turnEnd === continuableTurn" type="button" class="ui-button" data-variant="secondary" data-size="sm" @click="emit('retry')"><RotateCcw aria-hidden="true" />{{ t("timeline.retry") }}</button>
               </div>
               <details v-if="failureHeading(entry.row.text) !== undefined" class="stream-failure-detail ui-disclosure">
@@ -1179,6 +1221,7 @@ onBeforeUnmount(() => {
 }
 .error-heading { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
 .error-heading > span { flex: 1 1 16rem; min-width: 0; }
+.error-heading > .error-copy { flex: none; color: var(--muted-foreground); }
 .error-heading > .ui-button { margin-inline-start: auto; }
 /* A turn Lacus cut off: the dashed notice, its words leading and "Continue" at the end. */
 .interrupted-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); text-align: start; }

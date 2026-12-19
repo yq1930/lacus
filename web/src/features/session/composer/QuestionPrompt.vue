@@ -53,14 +53,14 @@ const focused = ref<string>()
 const previewPane = ref<HTMLElement | null>()
 const previewed = computed(() => current.value.options.some((option) => option.preview !== undefined))
 /** The option whose preview shows: pointed at, focused, chosen, recommended, or the first with one. */
-const shown = computed(() => {
+const shown = computed<AskQuestion["options"][number] | undefined>(() => {
   const options = current.value.options
   const named = (label: string | undefined) => label === undefined ? undefined : options.find((option) => option.label === label)
   return named(hovered.value) ?? named(focused.value) ?? named(selected.value[current.value.id]?.[0])
-    ?? options.find((option) => option.recommended) ?? options.find((option) => option.preview !== undefined) ?? options[0]!
+    ?? options.find((option) => option.recommended) ?? options.find((option) => option.preview !== undefined) ?? options[0]
 })
 // Another preview starts at its top.
-watch(() => shown.value.label, () => {
+watch(() => shown.value?.label, () => {
   const pane = previewPane.value
   if (pane) pane.scrollTop = 0
 })
@@ -235,7 +235,7 @@ async function send(decline: boolean): Promise<void> {
               v-for="(option, index) in current.options"
               :key="option.label"
               class="question-option"
-              :data-shown="previewed && shown.label === option.label ? '' : undefined"
+              :data-shown="previewed && shown?.label === option.label ? '' : undefined"
               @pointerdown="point"
               @pointerenter="hovered = option.label"
             >
@@ -244,7 +244,7 @@ async function send(decline: boolean): Promise<void> {
                 :class="current.multiSelect ? 'ui-check' : 'ui-radio'"
                 :name="radioGroup(current)"
                 :checked="(selected[current.id] ?? []).includes(option.label)"
-                :aria-describedby="previewed && shown.label === option.label ? previewId : undefined"
+                :aria-describedby="previewed && shown?.label === option.label ? previewId : undefined"
                 @focus="focused = option.label"
                 @change="choose(current, option.label)"
               >
@@ -265,7 +265,7 @@ async function send(decline: boolean): Promise<void> {
               @input="typeAnswer(current, ($event.target as HTMLInputElement).value)"
             >
           </div>
-          <section v-if="previewed" :id="previewId" ref="previewPane" class="question-preview" :aria-label="t('question.preview', { label: shown.label })">
+          <section v-if="previewed && shown" :id="previewId" ref="previewPane" class="question-preview" :aria-label="t('question.preview', { label: shown.label })">
             <p class="question-preview-caption" aria-hidden="true">{{ t("question.preview", { label: shown.label }) }}</p>
             <!-- Every preview takes the same cell, so the card keeps the tallest one's height and nothing moves under the pointer. -->
             <div class="question-preview-stack">

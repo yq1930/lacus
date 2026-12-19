@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, inject } from "vue"
+import { computed, inject, ref } from "vue"
 import { ChevronRight } from "lucide-vue-next"
 import { useI18n } from "vue-i18n"
 import type { TranslationKey } from "../../../i18n"
@@ -18,9 +18,10 @@ const props = defineProps<{
   expanded: boolean
   itemExpanded: (item: WorkItem) => boolean
 }>()
-const emit = defineEmits<{ toggle: []; toggleItem: [item: WorkItem]; openImage: [src: string] }>()
+const emit = defineEmits<{ toggle: []; toggleItem: [item: WorkItem]; setItemsExpanded: [items: WorkItem[], value: boolean]; openImage: [src: string] }>()
 const { t, locale } = useI18n()
 const now = inject(TIMELINE_NOW, undefined)
+const failedOnly = ref(false)
 
 const CATEGORY_KEYS = {
   read: "work.read",
@@ -89,6 +90,18 @@ const toolDuration = computed(() => {
 /** The lines the group's edits and writes added and removed. */
 const totals = computed(() => editTotals(props.items))
 const failed = computed(() => props.items.filter((item) => item.kind === "tool" && item.status === "error").length)
+const visibleItems = computed(() => failedOnly.value && failed.value > 0
+  ? props.items.filter((item) => item.kind === "tool" && item.status === "error")
+  : props.items)
+const allItemsExpanded = computed(() => visibleItems.value.length > 0 && visibleItems.value.every((item) => props.itemExpanded(item)))
+function toggleAllItems(): void {
+  emit("setItemsExpanded", visibleItems.value, !allItemsExpanded.value)
+}
+function toggleFailedOnly(): void {
+  if (failed.value <= 0) return
+  failedOnly.value = !failedOnly.value
+  if (failedOnly.value && !props.expanded) emit("toggle")
+}
 const isRunning = (item: WorkItem): boolean => item.kind === "thinking" ? item.running : item.status === "running"
 const running = computed(() => props.items.some(isRunning))
 const runningTools = computed(() => props.items.filter((item) => item.kind === "tool" && item.status === "running").length)
@@ -112,17 +125,22 @@ function toggleLive(item: WorkItem): void {
 <template>
   <div class="timeline-work-row">
     <template v-if="items.length > 1">
-      <button type="button" class="timeline-work-group-toggle" :class="{ 'is-running': running }" :aria-expanded="expanded" @click="emit('toggle')">
-        <span class="timeline-work-group-summary">{{ summary }}</span>
-        <span v-if="toolDuration" class="timeline-work-duration">{{ toolDuration }}</span>
-        <span v-if="runningTools > 1" class="timeline-work-concurrent">{{ t("work.parallelRunning", { count: runningTools }, runningTools) }}</span>
-        <template v-if="totals">
-          <span class="timeline-work-stat" data-tone="success">+{{ totals.added }}</span>
-          <span v-if="totals.removed" class="timeline-work-stat" data-tone="danger">−{{ totals.removed }}</span>
-        </template>
-        <span v-if="failed" class="timeline-work-failed">{{ t("work.failed", { count: failed }, failed) }}</span>
-        <ChevronRight :size="14" class="timeline-work-chevron" :class="{ 'is-expanded': expanded }" aria-hidden="true" />
-      </button>
+      <div class="timeline-work-group-head">
+        <button type="button" class="timeline-work-group-toggle" :class="{ 'is-running': running }" :aria-expanded="expanded" @click="emit('toggle')">
+          <span class="timeline-work-group-summary">{{ summary }}</span>
+          <span v-if="toolDuration" class="timeline-work-duration">{{ toolDuration }}</span>
+          <span v-if="runningTools > 1" class="timeline-work-concurrent">{{ t("work.parallelRunning", { count: runningTools }, runningTools) }}</span>
+          <template v-if="totals">
+            <span class="timeline-work-stat" data-tone="success">+{{ totals.added }}</span>
+            <span v-if="totals.removed" class="timeline-work-stat" data-tone="danger">−{{ totals.removed }}</span>
+          </template>
+          <ChevronRight :size="14" class="timeline-work-chevron" :class="{ 'is-expanded': expanded }" aria-hidden="true" />
+        </button>
+        <button v-if="failed" type="button" class="timeline-work-failed timeline-work-failed-btn" :aria-pressed="failedOnly" v-tooltip="t('work.failedOnly')" @click="toggleFailedOnly">{{ t("work.failed", { count: failed }, failed) }}</button>
+      </div>
+      <div v-if="expanded && items.length >= 3" class="timeline-work-group-bar">
+        <button type="button" class="ui-button" data-variant="ghost" data-size="xs" @click="toggleAllItems">{{ t(allItemsExpanded ? "work.collapseAll" : "work.expandAll") }}</button>
+      </div>
       <template v-for="item in liveItems" :key="`live-${item.id}`">
         <div class="timeline-work-live">
           <TimelineWorkItemView :item="item" :expanded="false" live @toggle="toggleLive(item)" @open-image="emit('openImage', $event)" />
@@ -135,7 +153,7 @@ function toggleLive(item: WorkItem): void {
       </template>
       <div v-if="expanded" class="timeline-work-group-content">
         <TimelineWorkItemView
-          v-for="item in items"
+          v-for="item in visibleItems"
           :key="item.id"
           :item="item"
           :expanded="itemExpanded(item)"
@@ -153,3 +171,13 @@ function toggleLive(item: WorkItem): void {
     />
   </div>
 </template>
+
+<style scoped>
+.timeline-work-group-head { display: flex; min-width: 0; align-items: center; gap: var(--space-1); }
+.timeline-work-group-head > .timeline-work-group-toggle { flex: 1 1 auto; min-width: 0; width: auto; }
+.timeline-work-failed-btn { flex: none; padding: 0 6px; border: 0; border-radius: var(--radius-pill); background: transparent; font: inherit; cursor: pointer; }
+.timeline-work-failed-btn:hover { background: color-mix(in oklab, var(--danger) 12%, transparent); }
+.timeline-work-failed-btn[aria-pressed="true"] { background: color-mix(in oklab, var(--danger) 18%, transparent); font-weight: var(--weight-medium); }
+.timeline-work-failed-btn:focus-visible { outline: none; box-shadow: var(--focus-ring); }
+.timeline-work-group-bar { display: flex; justify-content: flex-end; padding: 0 var(--space-1); }
+</style>

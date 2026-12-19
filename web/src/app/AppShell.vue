@@ -392,6 +392,30 @@ function onKey(event: KeyboardEvent): void {
     return
   }
   if (event.defaultPrevented || event.repeat || event.isComposing) return
+  if (route.name === "chat-session" && sessionId.value !== undefined && !event.shiftKey && /^[1-9]$/.test(event.key)) {
+    const tabMod = keys.mac ? event.metaKey && !event.ctrlKey && !event.altKey : event.ctrlKey && !event.metaKey && !event.altKey
+    if (tabMod && document.querySelector("dialog[open]:not(.drawer-content)") === null) {
+      const id = sessionId.value
+      const wanted = Number(event.key)
+      if (filesPaneFocused()) {
+        const list = files.bySession[id] ?? []
+        const target = wanted === 9 ? list.at(-1) : list[wanted - 1]
+        if (target !== undefined) {
+          event.preventDefault()
+          files.activate(id, target.path)
+          return
+        }
+      } else if (terminalPaneFocused()) {
+        const list = terminals.bySession[id] ?? []
+        const target = wanted === 9 ? list.at(-1) : list[wanted - 1]
+        if (target !== undefined) {
+          event.preventDefault()
+          terminals.activate(id, target.terminalId)
+          return
+        }
+      }
+    }
+  }
   const command = matchShortcut(event, keys)
   if (command === undefined) return
   // An open dialog keeps the keyboard; one a shortcut opened still closes with its own keys.

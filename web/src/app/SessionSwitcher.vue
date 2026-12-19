@@ -14,7 +14,7 @@ import type { SessionSearchHit, SessionSummary } from "../rpc/protocol"
 import { readSessionSearch } from "../rpc/read"
 import { readScheduleJobs, type ScheduleJob } from "../rpc/schedule"
 import { usePaletteActions, type PaletteAction } from "./palette-actions"
-import type { ShortcutCommand } from "./shortcuts"
+import { shortcutContext, type ShortcutCommand } from "./shortcuts"
 import { useMinuteClock } from "../features/session/transcript/minute-clock"
 import { formatRelativeTimeShort } from "../features/session/transcript/timeline-time"
 
@@ -63,6 +63,9 @@ const git = useGitStore()
 const toast = useToastStore()
 const ui = useUiStore()
 const desktop = canChooseWorkspace
+const mac = shortcutContext().mac
+const altKey = mac ? "⌥" : "Alt+"
+const shiftKey = mac ? "⇧" : "Shift+"
 const stateOf = useSessionState()
 const nowMs = useMinuteClock()
 const id = useId()
@@ -360,15 +363,17 @@ function go(row: Row): void {
   else if (row.to !== undefined) void router.push(row.to)
 }
 
+function canSplitRow(row: Row | undefined): boolean {
+  return row?.sessionId !== undefined && ui.splitAvailable && route.name === "chat-session" && row.sessionId !== current.value
+}
+
 /** Opens a Session beside the routed one in split view, where the shell has room and a chat is routed. */
 function openSplit(row: Row): void {
-  const sessionId = row.sessionId
-  if (sessionId === undefined || !ui.splitAvailable) return
+  if (!canSplitRow(row)) return
+  const sessionId = row.sessionId!
   dialog.value?.close()
   if (!row.keepsDrawer) ui.drawerOpen = false
-  const currentId = typeof route.params.sessionId === "string" ? route.params.sessionId : undefined
-  if (route.name === "chat-session" && currentId !== undefined && currentId !== sessionId) ui.openSplit(sessionId)
-  else if (route.name !== "chat-session") void router.push({ name: "chat-session", params: { sessionId } })
+  ui.openSplit(sessionId)
 }
 
 /** Opens a Session in a desktop window of its own. */
@@ -386,9 +391,9 @@ function onKeydown(event: KeyboardEvent): void {
   if (event.isComposing || event.keyCode === 229 || event.ctrlKey || event.metaKey) return
   const target = picked.value
   if (event.key === "Enter" && event.altKey && !event.shiftKey) {
-    if (ui.splitAvailable && target?.sessionId !== undefined) {
+    if (canSplitRow(target)) {
       event.preventDefault()
-      openSplit(target)
+      openSplit(target!)
     }
     return
   }
@@ -499,14 +504,14 @@ function onClick(event: MouseEvent): void {
             <CornerDownLeft v-if="row === picked" class="switcher-enter" aria-hidden="true" />
           </button>
           <button
-            v-if="row.sessionId !== undefined && ui.splitAvailable"
+            v-if="canSplitRow(row)"
             type="button"
             class="ui-icon-button switcher-split"
             data-variant="ghost"
             data-size="xs"
             tabindex="-1"
             :aria-label="t('switcher.openInSplit')"
-            v-tooltip="{ text: t('switcher.openInSplit'), keys: '⌥↵' }"
+            v-tooltip="{ text: t('switcher.openInSplit'), keys: `${altKey}↵` }"
             @click.stop="openSplit(row)"
           >
             <Columns2 aria-hidden="true" />
@@ -519,12 +524,12 @@ function onClick(event: MouseEvent): void {
     </div>
     <footer class="switcher-keys" aria-hidden="true">
       <span>{{ t("common.close") }} <kbd class="ui-kbd">Esc</kbd></span>
-      <span>{{ t("switcher.switchCategory") }} <kbd class="ui-kbd">Tab</kbd><kbd class="ui-kbd">⇧Tab</kbd><template v-if="query === ''"><kbd class="ui-kbd">←</kbd><kbd class="ui-kbd">→</kbd></template></span>
+      <span>{{ t("switcher.switchCategory") }} <kbd class="ui-kbd">Tab</kbd><kbd class="ui-kbd">{{ shiftKey }}Tab</kbd><template v-if="query === ''"><kbd class="ui-kbd">←</kbd><kbd class="ui-kbd">→</kbd></template></span>
       <span v-if="query === ''">{{ t("switcher.actionsOnly") }} <kbd class="ui-kbd">&gt;</kbd></span>
       <span>{{ t("switcher.move") }} <kbd class="ui-kbd">↑</kbd><kbd class="ui-kbd">↓</kbd></span>
       <span>{{ t(picked?.run !== undefined ? "switcher.run" : "switcher.open") }} <kbd class="ui-kbd">↵</kbd></span>
-      <span v-if="ui.splitAvailable && picked?.sessionId !== undefined">{{ t("switcher.split") }} <kbd class="ui-kbd">⌥</kbd><kbd class="ui-kbd">↵</kbd></span>
-      <span v-if="desktop && picked?.sessionId !== undefined">{{ t("switcher.window") }} <kbd class="ui-kbd">⇧</kbd><kbd class="ui-kbd">↵</kbd></span>
+      <span v-if="canSplitRow(picked)">{{ t("switcher.split") }} <kbd class="ui-kbd">{{ mac ? "⌥" : "Alt" }}</kbd><kbd class="ui-kbd">↵</kbd></span>
+      <span v-if="desktop && picked?.sessionId !== undefined">{{ t("switcher.window") }} <kbd class="ui-kbd">{{ mac ? "⇧" : "Shift" }}</kbd><kbd class="ui-kbd">↵</kbd></span>
     </footer>
   </dialog>
 </template>

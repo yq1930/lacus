@@ -200,7 +200,7 @@ function isCommitOpen(hash: string): boolean {
 function toggleCommit(entry: GitCommitEntry): void {
   const open = !isCommitOpen(entry.hash)
   commitExpanded.value = { ...commitExpanded.value, [entry.hash]: open }
-  if (!open || commitDiffs.value[entry.hash] !== undefined) return
+  if (!open || (commitDiffs.value[entry.hash] !== undefined && commitDiffs.value[entry.hash]?.status !== "failed")) return
   void loadCommitDiff(entry.hash)
 }
 
@@ -457,8 +457,72 @@ function toggleDiff(staged: boolean, file: GitChangedFile): void {
   const key = diffKey(staged, file.path)
   const open = expanded.value[key] !== true
   expanded.value = { ...expanded.value, [key]: open }
-  if (!open || diffs.value[key] !== undefined) return
+  if (!open || (diffs.value[key] !== undefined && diffs.value[key]?.status !== "failed")) return
   void loadDiff(key, staged, file.path)
+}
+
+const treeRows = computed(() => treeGroups.value.flatMap((group) => group.files.map((row) => ({ group, row }))))
+const allTreeExpanded = computed(() => treeRows.value.length > 0 && treeRows.value.every(({ row }) => row.open))
+const DIFF_LOAD_CONCURRENCY = 4
+
+async function loadDiffsLimited(tasks: readonly (() => Promise<void>)[]): Promise<void> {
+  let next = 0
+  const worker = async (): Promise<void> => {
+    while (next < tasks.length) await tasks[next++]!()
+  }
+  await Promise.all(Array.from({ length: Math.min(DIFF_LOAD_CONCURRENCY, tasks.length) }, () => worker()))
+}
+
+function toggleAllTreeDiffs(): void {
+  const next = { ...expanded.value }
+  if (allTreeExpanded.value) {
+    for (const { row } of treeRows.value) next[row.key] = false
+    expanded.value = next
+    return
+  }
+  const loads: Array<() => Promise<void>> = []
+  for (const { group, row } of treeRows.value) {
+    next[row.key] = true
+    const state = diffs.value[row.key]
+    if (state === undefined || state.status === "failed") {
+      loads.push(() => loadDiff(row.key, group.staged, row.file.path))
+    }
+  }
+  expanded.value = next
+  if (loads.length > 0) void loadDiffsLimited(loads)
+}
+
+async function copyTreeFileDiff(row: TreeRow, staged: boolean): Promise<void> {
+  const directory = cwd.value
+  if (directory === undefined) return
+  let diff = diffs.value[row.key]?.status === "loaded" ? diffs.value[row.key]?.diff : undefined
+  if (diff === undefined) {
+    try {
+      diff = await git.diff(directory, row.file.path, staged)
+    } catch (cause) {
+      toast.push({ tone: "danger", title: t("sessionChanges.copyDiffFailed"), description: message(cause) })
+      return
+    }
+  }
+  if (diff.diff === "") {
+    toast.push({ tone: "info", title: t("git.noDiff") })
+    return
+  }
+  try {
+    await copyText(diff.diff)
+    toast.push({ tone: "success", title: t("sessionChanges.diffCopied") })
+  } catch (cause) {
+    toast.push({ tone: "danger", title: t("chat.copyFailed"), description: message(cause) })
+  }
+}
+
+async function copyPrLink(url: string): Promise<void> {
+  try {
+    await copyText(url)
+    toast.push({ tone: "success", title: t("git.prLinkCopied") })
+  } catch (cause) {
+    toast.push({ tone: "danger", title: t("chat.copyFailed"), description: message(cause) })
+  }
 }
 
 function noteKey(rowKey: string, index: number): string {
@@ -677,6 +741,7 @@ async function removeWorktree(): Promise<void> {
         <FileDiff :size="14" aria-hidden="true" />
         <strong>{{ t("git.workingTree") }}</strong>
         <span v-if="treeCount > 0" class="ui-badge" data-size="sm">{{ treeCount }}</span>
+        <button v-if="treeRows.length > 0" type="button" class="ui-button git-tree-toggle-all" data-variant="ghost" data-size="xs" @click="toggleAllTreeDiffs">{{ t(allTreeExpanded ? "git.collapseAll" : "git.expandAll") }}</button>
       </header>
       <p v-if="workingTreeError" class="ui-banner" data-tone="danger" role="alert">{{ workingTreeError }}</p>
       <p v-if="!workingTree && loading && !workingTreeError" class="git-note" role="status">{{ t("common.loading") }}</p>
@@ -721,6 +786,9 @@ async function removeWorktree(): Promise<void> {
                 </template>
               </button>
               <div class="git-file-actions">
+                <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-label="t('sessionChanges.copyDiff')" v-tooltip="t('sessionChanges.copyDiff')" @click="copyTreeFileDiff(row, group.staged)">
+                  <Copy aria-hidden="true" />
+                </button>
                 <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-label="t('git.openInFiles')" v-tooltip="t('git.openInFiles')" @click="openFileAt(row.file.path)">
                   <FileCode aria-hidden="true" />
                 </button>
@@ -845,9 +913,14 @@ async function removeWorktree(): Promise<void> {
       <p v-if="pullRequest === undefined" class="git-note" role="status">{{ t("common.loading") }}</p>
       <p v-else-if="!pullRequest.available" class="git-note">{{ pullRequest.reason === "failed" ? pullRequest.message : t(`git.unavailable.${pullRequest.reason}`) }}</p>
       <template v-else-if="pullRequest.pullRequest">
-        <a class="git-pr-title" :href="pullRequest.pullRequest.url" target="_blank" rel="noopener noreferrer">
-          <span>{{ gitlab ? "!" : "#" }}{{ pullRequest.pullRequest.number }} {{ pullRequest.pullRequest.title }}</span><ExternalLink :size="12" aria-hidden="true" />
-        </a>
+        <div class="git-pr-head">
+          <a class="git-pr-title" :href="pullRequest.pullRequest.url" target="_blank" rel="noopener noreferrer">
+            <span>{{ gitlab ? "!" : "#" }}{{ pullRequest.pullRequest.number }} {{ pullRequest.pullRequest.title }}</span><ExternalLink :size="12" aria-hidden="true" />
+          </a>
+          <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-label="t('git.copyPrLink')" v-tooltip="t('git.copyPrLink')" @click="copyPrLink(pullRequest.pullRequest.url)">
+            <Copy aria-hidden="true" />
+          </button>
+        </div>
         <div class="git-pr-meta">
           <span class="ui-badge" data-size="sm" :data-tone="prTone(pullRequest.pullRequest.state, pullRequest.pullRequest.draft)">{{ pullRequest.pullRequest.draft && pullRequest.pullRequest.state === "open" ? t("git.prState.draft") : t(`git.prState.${pullRequest.pullRequest.state}`) }}</span>
           <span v-if="pullRequest.pullRequest.review" class="ui-badge" data-size="sm" :data-tone="pullRequest.pullRequest.review === 'approved' ? 'success' : pullRequest.pullRequest.review === 'changes_requested' ? 'warning' : undefined">{{ t(`git.review.${pullRequest.pullRequest.review}`) }}</span>
@@ -893,6 +966,9 @@ async function removeWorktree(): Promise<void> {
 .git-branch { min-width: 0; overflow: hidden; font-family: var(--font-mono); text-overflow: ellipsis; white-space: nowrap; }
 .git-copy-branch { flex: none; margin-left: calc(-1 * var(--space-1)); }
 .git-refresh { margin-left: auto; }
+.git-tree-toggle-all { margin-left: auto; }
+.git-pr-head { display: flex; min-width: 0; align-items: center; gap: var(--space-1); }
+.git-pr-head > .git-pr-title { flex: 1; }
 .git-facts { display: grid; gap: var(--space-1); margin: 0; }
 .git-facts > div { display: grid; grid-template-columns: 5em minmax(0, 1fr); gap: var(--space-2); align-items: baseline; }
 .git-facts dt { color: var(--muted-foreground); }

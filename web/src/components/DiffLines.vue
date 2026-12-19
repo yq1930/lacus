@@ -207,13 +207,20 @@ function prefixSuffixDiff(oldText: string, newText: string): InlineDiff | undefi
   const oldLength = oldText.length
   const newLength = newText.length
   const minLength = Math.min(oldLength, newLength)
+  const isHighSurrogate = (code: number): boolean => code >= 0xd800 && code <= 0xdbff
+  const isLowSurrogate = (code: number): boolean => code >= 0xdc00 && code <= 0xdfff
   let prefix = 0
   while (prefix < minLength && oldText.charCodeAt(prefix) === newText.charCodeAt(prefix)) prefix++
+  if (prefix > 0 && prefix < minLength && isHighSurrogate(oldText.charCodeAt(prefix - 1))
+    && (isLowSurrogate(oldText.charCodeAt(prefix)) || isLowSurrogate(newText.charCodeAt(prefix)))) prefix--
   while (prefix > 0 && prefix < minLength && isWordChar(oldText.charCodeAt(prefix - 1))
     && (isWordChar(oldText.charCodeAt(prefix)) || isWordChar(newText.charCodeAt(prefix)))) prefix--
   let suffix = 0
   while (suffix < minLength - prefix
     && oldText.charCodeAt(oldLength - 1 - suffix) === newText.charCodeAt(newLength - 1 - suffix)) suffix++
+  if (suffix > 0 && oldLength - suffix > prefix && newLength - suffix > prefix
+    && isLowSurrogate(oldText.charCodeAt(oldLength - suffix))
+    && (isHighSurrogate(oldText.charCodeAt(oldLength - suffix - 1)) || isHighSurrogate(newText.charCodeAt(newLength - suffix - 1)))) suffix--
   while (suffix > 0 && oldLength - suffix > prefix && newLength - suffix > prefix) {
     const before = oldLength - suffix - 1
     const next = oldLength - suffix
@@ -511,6 +518,37 @@ const HIGHLIGHT_MAX_CHARS = 64 * 1024
 const highlighted = shallowRef<Map<number, HighlightRun[]>>()
 let highlightJob = 0
 
+function stripTrailingCr(text: string): string {
+  return text.endsWith("\r") ? text.slice(0, -1) : text
+}
+
+async function highlightSide(
+  entries: ReadonlyArray<{ index: number; text: string }>,
+  lang: string,
+  target: Map<number, HighlightRun[]>,
+  overwrite: boolean,
+): Promise<boolean> {
+  if (entries.length === 0) return true
+  const { tokens } = await codeToTokens(entries.map((entry) => entry.text).join("\n"), {
+    lang,
+    themes: { light: "vitesse-light", dark: "vitesse-dark" },
+    defaultColor: false,
+  })
+  if (tokens.length !== entries.length) return false
+  entries.forEach((entry, at) => {
+    if (!overwrite && target.has(entry.index)) return
+    const runs: HighlightRun[] = []
+    for (const token of tokens[at] ?? []) {
+      if (token.content === "") continue
+      const style = token.htmlStyle === undefined || Object.keys(token.htmlStyle).length === 0 ? undefined : token.htmlStyle as Record<string, string>
+      runs.push({ text: token.content, ...(style === undefined ? {} : { style }) })
+    }
+    if (runs.map((run) => run.text).join("") !== entry.text) return
+    target.set(entry.index, runs)
+  })
+  return true
+}
+
 async function highlight(): Promise<void> {
   const request = ++highlightJob
   const lang = props.lang
@@ -519,44 +557,55 @@ async function highlight(): Promise<void> {
     highlighted.value = undefined
     return
   }
-  const entries: Array<{ index: number; text: string }> = []
+  const oldEntries: Array<{ index: number; text: string }> = []
+  const newEntries: Array<{ index: number; text: string }> = []
+  let hasRemoved = false
+  let hasAdded = false
   let total = 0
   for (let index = 0; index < source.length; index++) {
     const line = source[index]!
     if (line.omitted !== undefined) continue
-    total += line.text.length
+    const clean = stripTrailingCr(line.text)
+    total += clean.length
     if (total > HIGHLIGHT_MAX_CHARS) {
       highlighted.value = undefined
       return
     }
-    entries.push({ index, text: line.text })
+    if (line.sign === "-") {
+      hasRemoved = true
+      oldEntries.push({ index, text: clean })
+    } else if (line.sign === "+") {
+      hasAdded = true
+      newEntries.push({ index, text: clean })
+    } else {
+      oldEntries.push({ index, text: clean })
+      newEntries.push({ index, text: clean })
+    }
   }
-  if (entries.length === 0) {
+  if (oldEntries.length === 0 && newEntries.length === 0) {
     highlighted.value = undefined
     return
   }
   try {
-    const { tokens } = await codeToTokens(entries.map((entry) => entry.text).join("\n"), {
-      lang,
-      themes: { light: "vitesse-light", dark: "vitesse-dark" },
-      defaultColor: false,
-    })
-    if (request !== highlightJob) return
-    if (tokens.length !== entries.length) {
-      highlighted.value = undefined
-      return
-    }
     const next = new Map<number, HighlightRun[]>()
-    entries.forEach((entry, at) => {
-      const runs: HighlightRun[] = []
-      for (const token of tokens[at] ?? []) {
-        if (token.content === "") continue
-        const style = token.htmlStyle === undefined || Object.keys(token.htmlStyle).length === 0 ? undefined : token.htmlStyle as Record<string, string>
-        runs.push({ text: token.content, ...(style === undefined ? {} : { style }) })
+    if (hasRemoved && hasAdded) {
+      const [oldOk, newOk] = await Promise.all([
+        highlightSide(oldEntries, lang, next, false),
+        highlightSide(newEntries, lang, next, true),
+      ])
+      if (request !== highlightJob) return
+      if (!oldOk && !newOk) {
+        highlighted.value = undefined
+        return
       }
-      if (runs.map((run) => run.text).join("") !== entry.text) return
-      next.set(entry.index, runs)
-    })
+    } else {
+      const ok = await highlightSide(hasRemoved ? oldEntries : newEntries, lang, next, true)
+      if (request !== highlightJob) return
+      if (!ok) {
+        highlighted.value = undefined
+        return
+      }
+    }
     highlighted.value = next
   } catch {
     if (request === highlightJob) highlighted.value = undefined
@@ -571,7 +620,10 @@ function segments(index: number): RenderPart[] | undefined {
   if (line === undefined || line.omitted !== undefined) return undefined
   const inline = model.value.inlines.get(index)
   const runs = highlighted.value?.get(index)
-  const tokens = runs !== undefined && runs.length > 0 && runs.map((run) => run.text).join("") === line.text ? runs : undefined
+  const cleanText = stripTrailingCr(line.text)
+  const tokens = runs !== undefined && runs.length > 0 && runs.map((run) => run.text).join("") === cleanText
+    ? (cleanText.length === line.text.length ? runs : [...runs, { text: "\r" }])
+    : undefined
   if (tokens === undefined && inline === undefined) return undefined
   const sourceParts: InlineSegment[] = inline ?? [{ text: line.text, changed: false }]
   const sourceRuns: Array<{ text: string; style?: Record<string, string> }> = tokens ?? [{ text: line.text }]
