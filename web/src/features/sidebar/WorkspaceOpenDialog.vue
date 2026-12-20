@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { nextTick, ref, useId } from "vue"
+import { nextTick, onBeforeUnmount, ref, useId } from "vue"
 import { useI18n } from "vue-i18n"
 import { canChooseWorkspace, chooseWorkspace } from "../../desktop"
 import { isAbsolutePath } from "../../stores/sessions"
@@ -25,7 +25,7 @@ async function open(current = ""): Promise<void> {
     } catch (cause) { error.value = cause instanceof Error ? cause.message : String(cause) }
     finally { choosing.value = false }
   }
-  dialog.value?.showModal()
+  if (dialog.value && !dialog.value.open) dialog.value.showModal()
   await nextTick()
   field.value?.focus()
 }
@@ -35,6 +35,10 @@ function select(): void {
   emit("select", value)
   dialog.value?.close()
 }
+
+function close(): void { dialog.value?.close() }
+
+onBeforeUnmount(close)
 defineExpose({ open })
 </script>
 
@@ -43,7 +47,7 @@ defineExpose({ open })
     <form @submit.prevent="select">
       <header class="ui-dialog-header"><h2 :id="id" class="ui-dialog-title">{{ t("workspace.open") }}</h2></header>
       <div class="workspace-form"><label>{{ t("newThread.pathLabel") }}<input ref="field" v-model="path" class="ui-field" required placeholder="/path/to/project" spellcheck="false" /></label><p v-if="error" class="ui-banner" data-tone="danger" role="alert">{{ error }}</p></div>
-      <footer class="ui-dialog-footer"><button type="button" class="ui-button" data-variant="secondary" @click="dialog?.close()">{{ t("common.cancel") }}</button><button class="ui-button" data-variant="primary" :disabled="!path.trim()">{{ t("workspace.open") }}</button></footer>
+      <footer class="ui-dialog-footer"><button type="button" class="ui-button" data-variant="secondary" @click="close">{{ t("common.cancel") }}</button><button class="ui-button" data-variant="primary" :disabled="!path.trim()">{{ t("workspace.open") }}</button></footer>
     </form>
   </dialog>
 </template>

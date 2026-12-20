@@ -31,6 +31,8 @@ const busy = ref(false)
 const error = ref("")
 const requestedOnce = ref<Record<Permission, boolean>>({ accessibility: false, screenRecording: false })
 const restarting = ref(false)
+let mounted = false
+let refreshSeq = 0
 
 const permissions: { id: Permission; label: [string, string] }[] = [
   { id: "accessibility", label: ["Accessibility", "辅助功能"] },
@@ -61,16 +63,21 @@ async function load(): Promise<void> {
   finally { busy.value = false }
 }
 async function refreshPermissions(): Promise<void> {
-  if (!status.value) return
+  if (!mounted || connection.phase !== "connected" || !status.value) return
+  const seq = ++refreshSeq
   error.value = ""
   try {
     const [state, info] = await Promise.all([
       connection.client.call("computer.status", {}, readComputerStatus),
       readDesktopInfo(),
     ])
+    if (!mounted || seq !== refreshSeq) return
     status.value = state
     desktopInfo.value = info
-  } catch (cause) { error.value = messageFrom(cause) }
+  } catch (cause) {
+    if (!mounted || seq !== refreshSeq) return
+    error.value = messageFrom(cause)
+  }
 }
 async function write(document: Record<string, unknown>): Promise<void> {
   const current = snapshot.value
@@ -159,11 +166,14 @@ function onVisibilityChange(): void {
 
 reloadSettingsOnReconnect(connection, load)
 onMounted(() => {
+  mounted = true
   void load()
   window.addEventListener("focus", onFocus)
   document.addEventListener("visibilitychange", onVisibilityChange)
 })
 onBeforeUnmount(() => {
+  mounted = false
+  refreshSeq += 1
   window.removeEventListener("focus", onFocus)
   document.removeEventListener("visibilitychange", onVisibilityChange)
 })

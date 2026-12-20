@@ -35,6 +35,7 @@ const error = ref("")
 const recoveryProvider = ref<string>()
 const usageError = ref("")
 const confirm = ref<InstanceType<typeof ConfirmDialog>>()
+let loadSeq = 0
 const identity = computed(() => provider.value?.account?.state.identity)
 const signedIn = computed(() => provider.value?.account?.state.authenticated === true)
 const title = computed(() => identity.value?.name || identity.value?.email || t("account"))
@@ -45,56 +46,84 @@ watch([() => provider.value?.providerId, () => identity.value?.issuer, () => ide
   usage.value = undefined
   referral.value = undefined
 }, { flush: "sync" })
+function syncAccount(): void {
+  void import("../../stores/account").then(({ useAccountStore }) => { void useAccountStore().refresh() }).catch(() => undefined)
+}
+
 async function load(): Promise<void> {
+  const seq = ++loadSeq
   loading.value = true
   error.value = ""
   recoveryProvider.value = undefined
   usageError.value = ""
   try {
     const view = await connection.client.call("provider.management", {}, readManagement)
-    provider.value = view.providers.find((p) => p.credentialAuthority === "account")
+    if (seq !== loadSeq) return
+    const next = view.providers.find((p) => p.credentialAuthority === "account")
+    provider.value = next
     batches.value = undefined
     referralError.value = ""
-    if (provider.value?.account?.state.authenticated) {
-      const target = { providerId: provider.value.providerId }
+    if (next?.account?.state.authenticated) {
+      const target = { providerId: next.providerId }
       await Promise.all([
-        connection.client.call("account.usage", target, readUsage).then((result) => { usage.value = result }, (cause) => { usageError.value = messageFrom(cause) }),
+        connection.client.call("account.usage", target, readUsage).then((result) => { if (seq === loadSeq) usage.value = result }, (cause) => { if (seq === loadSeq) usageError.value = messageFrom(cause) }),
         connection.client.call("account.referral", target, readReferral).then((result) => { referral.value = result }, (cause) => {
-          if (!(cause instanceof RpcError && cause.appError === "account_invalid_input")) referralError.value = messageFrom(cause)
+          if (seq === loadSeq && !(cause instanceof RpcError && cause.appError === "account_invalid_input")) referralError.value = messageFrom(cause)
         }),
       ])
+      if (seq !== loadSeq) return
     }
-    let accountFailure = view.errors.find((e) => e.providerId === provider.value?.providerId)
-    if (!provider.value && view.errors.length) {
+    let accountFailure = view.errors.find((e) => e.providerId === next?.providerId)
+    if (!next && view.errors.length) {
       const managed = await connection.client.call("account.providers", {}, readAccountProviders)
+      if (seq !== loadSeq) return
       accountFailure = view.errors.find((e) => managed.some((p) => p.providerId === e.providerId))
     }
+    if (seq !== loadSeq) return
     if (accountFailure) {
       error.value = accountFailure.message
       recoveryProvider.value = accountFailure.providerId
     }
-  } catch (cause) { error.value = messageFrom(cause) }
-  finally { loading.value = false }
+  } catch (cause) { if (seq === loadSeq) error.value = messageFrom(cause) }
+  finally { if (seq === loadSeq) loading.value = false }
 }
 async function recover(): Promise<void> {
   if (!recoveryProvider.value || saving.value) return
+  const seq = ++loadSeq
   saving.value = true
   try {
     await connection.client.call("account.recover", { providerId: recoveryProvider.value }, readAck)
     await Promise.all([load(), useModelsStore().load()])
-  } catch (cause) { error.value = messageFrom(cause) }
+    syncAccount()
+  } catch (cause) {
+    if (seq === loadSeq) {
+      error.value = messageFrom(cause)
+      loading.value = false
+    }
+  }
   finally { saving.value = false }
 }
 async function logout(): Promise<void> {
   const current = provider.value
   if (!current || saving.value || !await confirm.value?.open(t("signOutConfirm"), { confirmLabel: t("signOut") })) return
+  const seq = ++loadSeq
   saving.value = true
   try {
     await connection.client.call("account.logout", { providerId: current.providerId }, readAck)
     pendingReset.value = undefined
     await Promise.all([load(), useModelsStore().load()])
-  } catch (cause) { error.value = messageFrom(cause) }
+    syncAccount()
+  } catch (cause) {
+    if (seq === loadSeq) {
+      error.value = messageFrom(cause)
+      loading.value = false
+    }
+  }
   finally { saving.value = false }
+}
+async function onAuthFinished(): Promise<void> {
+  await load()
+  syncAccount()
 }
 async function copyInvite(): Promise<void> {
   if (!referral.value?.inviteUrl) return
@@ -153,7 +182,7 @@ onMounted(load)
         </div>
         <template v-else>
           <div class="account-login-heading"><BrandMark class="account-login-mark" aria-hidden="true" /><h3>{{ signInTitle }}</h3></div>
-          <ProviderAuthFlow :key="provider.providerId" :provider="provider" @finished="load" />
+          <ProviderAuthFlow :key="provider.providerId" :provider="provider" @finished="onAuthFinished" />
         </template>
       </section>
       <section v-if="signedIn" class="settings-card settings-usage">

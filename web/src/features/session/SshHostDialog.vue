@@ -21,11 +21,12 @@ const port = ref("")
 const identityFile = ref("")
 const confirmingDelete = ref(false)
 const saving = ref(false)
+const deleting = ref(false)
 const error = ref("")
 
 const portNumber = computed(() => port.value.trim() === "" ? undefined : Number(port.value.trim()))
 const portValid = computed(() => portNumber.value === undefined || (Number.isInteger(portNumber.value) && portNumber.value > 0 && portNumber.value < 65536))
-const ready = computed(() => name.value.trim() !== "" && destination.value.trim() !== "" && portValid.value && !saving.value)
+const ready = computed(() => name.value.trim() !== "" && destination.value.trim() !== "" && portValid.value && !saving.value && !deleting.value)
 
 async function open(host?: SshHost): Promise<void> {
   editing.value = host?.id
@@ -35,12 +36,13 @@ async function open(host?: SshHost): Promise<void> {
   identityFile.value = host?.identityFile ?? ""
   confirmingDelete.value = false
   error.value = ""
-  dialog.value?.showModal()
+  if (dialog.value && !dialog.value.open) dialog.value.showModal()
   await nextTick()
   nameField.value?.focus()
 }
 
 function close(): void {
+  if (saving.value || deleting.value) return
   dialog.value?.close()
 }
 
@@ -58,6 +60,7 @@ async function submit(): Promise<void> {
       ...(identity === "" ? {} : { identityFile: identity }),
     })
     const added = editing.value === undefined
+    saving.value = false
     close()
     if (added) void ssh.open(saved.id)
   } catch (cause) {
@@ -68,18 +71,20 @@ async function submit(): Promise<void> {
 }
 
 async function remove(): Promise<void> {
-  if (editing.value === undefined) return
+  if (editing.value === undefined || saving.value || deleting.value) return
   if (!confirmingDelete.value) {
     confirmingDelete.value = true
     return
   }
+  deleting.value = true
   try {
     await ssh.remove(editing.value)
+    deleting.value = false
     close()
   } catch (cause) {
     error.value = cause instanceof Error ? cause.message : String(cause)
     confirmingDelete.value = false
-  }
+  } finally { deleting.value = false }
 }
 
 onBeforeUnmount(close)
@@ -91,7 +96,7 @@ defineExpose({ open })
     <form @submit.prevent="submit">
       <header class="ui-dialog-header">
         <h2 :id="id" class="ui-dialog-title">{{ t(editing ? "ssh.edit" : "ssh.add") }}</h2>
-        <button class="ui-icon-button ui-dialog-close" type="button" data-variant="close" data-size="sm" :aria-label="t('common.close')" @click="close"><X aria-hidden="true" /></button>
+        <button class="ui-icon-button ui-dialog-close" type="button" data-variant="close" data-size="sm" :aria-label="t('common.close')" :disabled="saving || deleting" @click="close"><X aria-hidden="true" /></button>
       </header>
       <div class="ssh-form">
         <label class="ssh-field">
@@ -115,8 +120,8 @@ defineExpose({ open })
         <p v-if="error" class="ui-banner" data-tone="danger" role="alert">{{ error }}</p>
       </div>
       <footer class="ui-dialog-footer">
-        <button v-if="editing" type="button" class="ui-button ssh-delete" :data-variant="confirmingDelete ? 'danger' : 'danger-ghost'" @click="remove">{{ t(confirmingDelete ? "ssh.removeConfirm" : "ssh.remove") }}</button>
-        <button type="button" class="ui-button" data-variant="secondary" @click="close">{{ t("common.cancel") }}</button>
+        <button v-if="editing" type="button" class="ui-button ssh-delete" :data-variant="confirmingDelete ? 'danger' : 'danger-ghost'" :disabled="saving || deleting" @click="remove">{{ t(confirmingDelete ? "ssh.removeConfirm" : "ssh.remove") }}</button>
+        <button type="button" class="ui-button" data-variant="secondary" :disabled="saving || deleting" @click="close">{{ t("common.cancel") }}</button>
         <button type="submit" class="ui-button" data-variant="primary" :disabled="!ready" :aria-busy="saving">{{ t(editing ? "common.save" : "environment.add") }}</button>
       </footer>
     </form>

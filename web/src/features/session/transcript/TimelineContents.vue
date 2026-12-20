@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, ref } from "vue"
+import { computed, nextTick, onBeforeUnmount, onDeactivated, ref } from "vue"
 import { useI18n } from "vue-i18n"
 import { CircleX, FileDiff, Pin, Search, TableOfContents } from "lucide-vue-next"
 import { moveInMenu } from "../../../components/menu-keys"
@@ -100,7 +100,7 @@ async function open(): Promise<void> {
   frame.value = { left: Math.max(MARGIN, Math.min(left, maxLeft)), top: anchor.top }
   mode.value = "turns"
   query.value = ""
-  element.showModal()
+  if (!element.open) element.showModal()
   expanded.value = true
   if (typeof window !== "undefined") window.addEventListener?.("resize", close)
   await nextTick()
@@ -173,6 +173,7 @@ function onFilterKeydown(event: KeyboardEvent): void {
 }
 
 onBeforeUnmount(close)
+onDeactivated(close)
 </script>
 
 <template>

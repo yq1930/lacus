@@ -147,6 +147,28 @@
 .chat-markdown .lacus-code-meta { flex: none; color: var(--muted-foreground); font-family: var(--font-mono); font-size: var(--text-2xs); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .chat-markdown .lacus-code-actions { display: inline-flex; flex: none; align-items: center; gap: 1px; }
 .chat-markdown .lacus-code-action[aria-pressed="true"] { color: var(--primary-ink); }
+.chat-markdown .lacus-code-path { max-width: 240px; min-width: 0; border-color: color-mix(in oklab, var(--primary) 28%, transparent); background: var(--primary-soft); color: var(--primary-ink); }
+.chat-markdown .lacus-code-path-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.chat-markdown .lacus-code-path:hover:not(:disabled) { border-color: color-mix(in oklab, var(--primary) 48%, transparent); color: var(--primary-ink); }
+
+/* Markdown tables: a hover/focus-visible utility bar above the table. */
+.chat-markdown .lacus-table-shell { position: relative; min-width: 0; margin-block: var(--ms-flow-table-y, 1em); }
+.chat-markdown .lacus-table-shell > .table-node-wrapper { margin-block: 0; }
+.chat-markdown .lacus-table-bar { display: flex; min-height: 22px; align-items: center; justify-content: flex-end; gap: 2px; margin-bottom: 4px; opacity: 0; transition: opacity var(--duration-hover) ease; }
+.chat-markdown .lacus-table-shell:hover .lacus-table-bar,
+.chat-markdown .lacus-table-shell:focus-within .lacus-table-bar { opacity: 1; }
+.chat-markdown .lacus-table-bar .ui-badge { margin-right: auto; }
+.chat-markdown .lacus-table-bar .ui-button { color: var(--primary-ink); }
+@media (hover: none) { .chat-markdown .lacus-table-bar { opacity: 1; } }
+@media (prefers-reduced-motion: reduce) { .chat-markdown .lacus-table-bar { transition: none; } }
+
+/* Mermaid diagrams: subtle top-right actions. */
+.chat-markdown .lacus-mermaid-shell { position: relative; min-width: 0; }
+.chat-markdown .lacus-mermaid-actions { position: absolute; z-index: 2; top: 6px; right: 6px; display: inline-flex; align-items: center; gap: 1px; padding: 2px; border: 1px solid var(--border); border-radius: var(--radius-pill); background: color-mix(in oklab, var(--card) 92%, transparent); box-shadow: var(--shadow-xs); opacity: 0; transition: opacity var(--duration-hover) ease; }
+.chat-markdown .lacus-mermaid-shell:hover .lacus-mermaid-actions,
+.chat-markdown .lacus-mermaid-shell:focus-within .lacus-mermaid-actions { opacity: 1; }
+@media (hover: none) { .chat-markdown .lacus-mermaid-actions { opacity: 1; } }
+@media (prefers-reduced-motion: reduce) { .chat-markdown .lacus-mermaid-actions { transition: none; } }
 /* A long settled block stays expanded by default; folded, its code is clipped to about eight lines with a fade and a bottom prompt. */
 .chat-markdown .lacus-code-shell { position: relative; min-width: 0; }
 .chat-markdown .lacus-code-shell[data-collapsed] :is(.code-block-shell-content, .code-editor-layer) { max-height: 176px; overflow: hidden; mask-image: linear-gradient(180deg, #000 0%, #000 62%, transparent 100%); }

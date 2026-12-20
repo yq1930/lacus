@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref } from "vue"
+import { onBeforeUnmount, onDeactivated, ref } from "vue"
 import { useI18n } from "vue-i18n"
 import { X } from "lucide-vue-next"
 
@@ -19,17 +19,33 @@ function close(): void {
   dialog.value?.close()
 }
 
+/** A click outside the dialog's box closes it; a click on its padding does not. */
+function onClick(event: MouseEvent): void {
+  const element = dialog.value
+  if (!element || event.target !== element) return
+  const box = typeof element.getBoundingClientRect === "function" ? element.getBoundingClientRect() : undefined
+  const width = box === undefined ? 0 : (box.width > 0 ? box.width : (typeof box.right === "number" && typeof box.left === "number" ? box.right - box.left : 0))
+  const height = box === undefined ? 0 : (box.height > 0 ? box.height : (typeof box.bottom === "number" && typeof box.top === "number" ? box.bottom - box.top : 0))
+  if (box !== undefined && width > 0 && height > 0) {
+    if (event.clientX < box.left || event.clientX > box.right || event.clientY < box.top || event.clientY > box.bottom) close()
+    return
+  }
+  close()
+}
+
 function closed(): void {
   src.value = undefined
   emit("close")
 }
 
+onBeforeUnmount(close)
+onDeactivated(close)
 defineExpose({ open, close })
 </script>
 
 <template>
   <!-- Esc closes the dialog only: it must not reach the page, where it would stop the run. -->
-  <dialog ref="dialog" class="ui-dialog image-preview" :aria-label="label" @click.self="close" @keydown.esc.stop @close="closed">
+  <dialog ref="dialog" class="ui-dialog image-preview" :aria-label="label" @click="onClick" @keydown.esc.stop @close="closed">
     <div class="image-preview-body">
       <button type="button" class="ui-icon-button image-preview-close" data-variant="secondary" data-size="sm" :aria-label="t('common.close')" autofocus @click="close"><X aria-hidden="true" /></button>
       <img v-if="src" :src="src" :alt="alt ?? label" draggable="false">

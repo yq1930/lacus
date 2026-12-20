@@ -28,12 +28,21 @@ export function useProviderManagement(providerId?: string, dirty?: Readonly<Ref<
   const view = ref<ManagementView>()
   const loading = ref(true)
   const error = ref("")
+  let loadSeq = 0
   async function load(): Promise<void> {
+    const seq = ++loadSeq
     loading.value = true
     error.value = ""
-    try { view.value = await connection.client.call("provider.management", providerId ? { providerId } : {}, readManagement) }
-    catch (cause) { error.value = messageFrom(cause) }
-    finally { loading.value = false }
+    try {
+      const next = await connection.client.call("provider.management", providerId ? { providerId } : {}, readManagement)
+      if (seq !== loadSeq) return
+      view.value = next
+    } catch (cause) {
+      if (seq !== loadSeq) return
+      error.value = messageFrom(cause)
+    } finally {
+      if (seq === loadSeq) loading.value = false
+    }
   }
   reloadSettingsOnReconnect(connection, load, dirty)
   onMounted(load)

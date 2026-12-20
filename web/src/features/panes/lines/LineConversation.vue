@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { computed, ref, watch } from "vue"
+import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from "vue"
 import { useI18n } from "vue-i18n"
-import { GitBranch, LoaderCircle, RotateCcw } from "lucide-vue-next"
+import { ChevronLeft, Copy, GitBranch, LoaderCircle, MessageSquarePlus, RotateCcw } from "lucide-vue-next"
+import { copyText } from "../../../clipboard"
 import { MAIN_BRANCH, type DraftAttachments } from "../../../rpc/protocol"
 import { useChatStore } from "../../../stores/chat"
 import { useConnectionStore } from "../../../stores/connection"
@@ -14,7 +15,7 @@ import ComposerPanel from "../../session/composer/ComposerPanel.vue"
 import QuestionPrompt from "../../session/composer/QuestionPrompt.vue"
 import TimelineView from "../../session/transcript/TimelineView.vue"
 import TurnChangesDialog from "../../session/transcript/TurnChangesDialog.vue"
-import { lineName, lineStateLabel, lineStateTone, shortId } from "./line-state"
+import { latestAssistantReply, lineName, lineStateLabel, lineStateTone, shortId } from "./line-state"
 
 const props = defineProps<{ sessionId: string; branchId: string }>()
 const { t } = useI18n()
@@ -24,6 +25,8 @@ const ui = useUiStore()
 const panes = usePanesStore()
 const composer = ref<InstanceType<typeof ComposerPanel>>()
 const transcript = ref<InstanceType<typeof TimelineView>>()
+const root = ref<HTMLElement>()
+const toast = useToastStore()
 
 const view = computed(() => chat.views[props.sessionId])
 const branch = computed(() => view.value?.branches[props.branchId])
@@ -57,6 +60,7 @@ const cut = computed(() => line.value?.cut === null || line.value?.cut === undef
 const rows = computed(() => branch.value?.rows ?? [])
 const running = computed(() => branch.value?.running ?? false)
 const stopping = computed(() => branch.value?.stopping ?? false)
+const latestReply = computed(() => latestAssistantReply(rows.value))
 
 watch(() => [props.sessionId, props.branchId], () => chat.ensureLine(props.sessionId, props.branchId), { immediate: true })
 
@@ -66,7 +70,6 @@ function send(text: string, attachments: DraftAttachments): Promise<void> {
 }
 
 /** Runs this line again after its latest turn failed; a second press waits for the first. */
-const toast = useToastStore()
 const retrying = ref(false)
 async function retryTurn(): Promise<void> {
   if (retrying.value) return
@@ -121,16 +124,73 @@ function retry(): void {
 
 function noModel(): void {
 }
+
+function backToLines(): void {
+  panes.openLines(props.sessionId)
+}
+
+async function copyReply(): Promise<void> {
+  const reply = latestReply.value
+  if (reply === "") return
+  try {
+    await copyText(reply)
+    toast.push({ tone: "success", title: t("lines.replyCopied") })
+  } catch {
+    toast.push({ tone: "danger", title: t("chat.copyFailed") })
+  }
+}
+
+function insertReply(): void {
+  const reply = latestReply.value
+  if (reply === "") return
+  ui.requestComposerInsert(props.sessionId, reply)
+}
+
+function onKeydown(event: KeyboardEvent): void {
+  if (event.key !== "ArrowLeft" || !event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return
+  if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return
+  if (root.value?.isConnected !== true) return
+  if (typeof document !== "undefined" && typeof document.querySelector === "function" && document.querySelector("dialog[open]") !== null) return
+  const target = event.target as { tagName?: unknown; isContentEditable?: unknown } | null | undefined
+  if (target !== null && typeof target === "object") {
+    if (target.isContentEditable === true) return
+    if (typeof HTMLElement !== "undefined" && target instanceof HTMLElement && target.isContentEditable) return
+    if (["INPUT", "TEXTAREA", "SELECT"].includes(String(target.tagName ?? "").toUpperCase())) return
+  }
+  event.preventDefault?.()
+  event.stopPropagation?.()
+  backToLines()
+}
+let listening = false
+function attachKeys(): void {
+  if (listening || typeof window === "undefined" || typeof window.addEventListener !== "function") return
+  listening = true
+  window.addEventListener("keydown", onKeydown, true)
+}
+function detachKeys(): void {
+  if (!listening) return
+  listening = false
+  if (typeof window !== "undefined" && typeof window.removeEventListener === "function") window.removeEventListener("keydown", onKeydown, true)
+}
+onMounted(attachKeys)
+onActivated(attachKeys)
+onDeactivated(detachKeys)
+onBeforeUnmount(detachKeys)
 </script>
 
 <template>
-  <section class="line-conversation" :aria-label="t('lines.lineAria', { name: title })">
+  <section ref="root" class="line-conversation" :aria-label="t('lines.lineAria', { name: title })">
     <header class="line-crumb">
       <div class="line-crumb-main">
+        <button type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :aria-label="t('lines.backToLines')" v-tooltip="{ text: t('lines.backToLines'), keys: 'Alt+←' }" @click="backToLines"><ChevronLeft aria-hidden="true" /></button>
         <GitBranch :size="14" aria-hidden="true" />
         <strong>{{ title }}</strong>
         <code>{{ shortId(branchId) }}</code>
         <span class="line-state" :data-tone="lineStateTone(state)">{{ lineStateLabel(t, state) }}</span>
+        <span class="line-crumb-actions">
+          <button type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :disabled="latestReply === ''" :aria-label="t('lines.copyLatestReply')" v-tooltip="t('lines.copyLatestReply')" @click="copyReply"><Copy aria-hidden="true" /></button>
+          <button type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :disabled="latestReply === ''" :aria-label="t('lines.insertLatestReply')" v-tooltip="t('lines.insertLatestReply')" @click="insertReply"><MessageSquarePlus aria-hidden="true" /></button>
+        </span>
       </div>
       <div class="line-crumb-meta">
         <span v-if="parentName">{{ t("lines.from", { name: parentName }) }}<template v-if="cut"> · {{ cut }}</template></span>
@@ -223,14 +283,15 @@ function noModel(): void {
 .line-crumb-main, .line-crumb-meta { display: flex; min-width: 0; align-items: center; gap: var(--space-2); }
 .line-crumb-meta { flex-wrap: wrap; }
 .line-crumb-main > svg { flex: none; color: var(--primary); }
-.line-crumb-main strong { min-width: 0; overflow: hidden; color: var(--foreground); font-size: var(--text-md); font-weight: var(--weight-medium); text-overflow: ellipsis; white-space: nowrap; }
+.line-crumb-main strong { min-width: 0; flex: 0 1 auto; overflow: hidden; color: var(--foreground); font-size: var(--text-md); font-weight: var(--weight-medium); text-overflow: ellipsis; white-space: nowrap; }
 .line-crumb-main code { flex: none; color: var(--muted-foreground); font-family: var(--font-mono); font-size: var(--text-xs); }
+.line-crumb-actions { display: inline-flex; flex: none; align-items: center; gap: 1px; margin-left: auto; }
 .line-crumb-meta { color: var(--muted-foreground); font-size: var(--text-xs); }
 .line-crumb-meta > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .line-crumb-meta > button { flex: none; }
 .line-crumb-meta > button:first-of-type { margin-left: auto; }
 .line-state[data-tone="primary"], .line-status[data-tone="primary"] { color: var(--primary-ink); }
-.line-state[data-tone="warning"], .line-status[data-tone="warning"] { color: var(--warning); }
+.line-state[data-tone="warning"], .line-status[data-tone="warning"] { color: color-mix(in oklab, var(--warning) 72%, var(--foreground)); }
 .line-state[data-tone="danger"], .line-status[data-tone="danger"] { color: var(--danger); }
 .line-state { flex: none; }
 .line-loading { display: flex; min-height: 0; flex: 1; align-items: center; justify-content: center; gap: var(--space-2); color: var(--muted-foreground); font-size: var(--text-sm); }

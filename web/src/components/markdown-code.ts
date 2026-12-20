@@ -1,8 +1,11 @@
 import { computed, defineComponent, h, inject, ref, watch, withDirectives, type Component, type PropType } from "vue"
 import { useI18n } from "vue-i18n"
-import { ChevronDown, ChevronUp, LoaderCircle, MessageSquarePlus, SquareTerminal, WrapText } from "lucide-vue-next"
+import { AppWindow, ChevronDown, ChevronUp, Copy, FileText, LoaderCircle, MessageSquarePlus, SquareTerminal, WrapText } from "lucide-vue-next"
 import type { CodeBlockNodeProps } from "markstream-vue"
+import { copyText } from "../clipboard"
+import { useFilesStore } from "../stores/files"
 import { usePanesStore } from "../stores/panes"
+import { usePreviewsStore } from "../stores/previews"
 import { useTerminalsStore } from "../stores/terminals"
 import { useToastStore } from "../stores/toast"
 import { useUiStore } from "../stores/ui"
@@ -47,6 +50,36 @@ export function toggleCodeWrap(): void {
 
 export function isShellLanguage(language: string | undefined): boolean {
   return SHELL_LANGUAGES.has((language ?? "").trim().toLowerCase())
+}
+
+const PATH_EXTENSION = /\.(?:[a-z][a-z0-9]{0,9})$/i
+const COMMENT_START = /^(?:\/\/|#|--|;|\/\*+|\*|<!--)/
+
+function pathToken(raw: string): string | undefined {
+  let token = raw.trim().replace(/^[("'`]+|[)"'`,;]+$/g, "").replace(/^(?:path|file)=/i, "")
+  token = token.replace(/:\d+(?::\d+)?$/, "")
+  if (token === "" || token.includes("://") || /^[a-z][a-z0-9+.-]*:/i.test(token)) return undefined
+  if (token.startsWith("/") || token.startsWith("~/") || token.startsWith("..") || token.startsWith("//")) return undefined
+  if (token.startsWith("#") || /[\s\\="'`]/.test(token)) return undefined
+  token = token.replace(/^\.\//, "")
+  if (token === "") return undefined
+  return token.includes("/") || PATH_EXTENSION.test(token) ? token : undefined
+}
+
+/** A workspace-relative path named by a code block's info string or first comment line. */
+export function codeBlockPath(info: string, code: string): string | undefined {
+  for (const raw of info.trim().split(/\s+/)) {
+    const token = raw === "" ? undefined : pathToken(raw)
+    if (token !== undefined) return token
+  }
+  const first = code.replace(/\r\n?/g, "\n").split("\n").find((line) => line.trim() !== "")?.trim()
+  if (first === undefined || !COMMENT_START.test(first)) return undefined
+  const body = first.replace(COMMENT_START, "").replace(/\s*(?:\*\/|-->)\s*$/, "").trim()
+  for (const raw of body.split(/\s+/)) {
+    const token = raw === "" ? undefined : pathToken(raw)
+    if (token !== undefined) return token
+  }
+  return undefined
 }
 
 /** A shell block as typed command text: common `$ ` prompts and surrounding blank lines removed. */
@@ -116,6 +149,11 @@ type MarkdownCodeBlockNode = CodeBlockNodeProps["node"]
 const COLLAPSE_MIN_LINES = 25
 const COLLAPSED_LINES = 8
 
+type MarkdownTableCell = { raw?: string; children?: readonly unknown[]; align?: string }
+type MarkdownTableRow = { cells?: readonly MarkdownTableCell[] }
+type MarkdownTableNode = { header?: MarkdownTableRow; rows?: readonly MarkdownTableRow[]; loading?: boolean }
+type MarkdownMermaidNode = { code?: string; loading?: boolean }
+
 function codeLineCount(code: string): number {
   if (code === "") return 0
   const normalized = code.replace(/\r\n?/g, "\n")
@@ -148,11 +186,14 @@ export function createMarkdownCodeBlock(nodeComponent: Component): Component {
       const terminals = useTerminalsStore()
       const toast = useToastStore()
       const ui = useUiStore()
+      const files = useFilesStore()
       const sending = ref(false)
       const collapsed = ref(false)
-      const language = computed(() => String(props.node.language ?? "").trim().toLowerCase().split(/\s+/)[0] ?? "")
+      const info = computed(() => String(props.node.language ?? "").trim())
+      const language = computed(() => info.value.toLowerCase().split(/\s+/)[0] ?? "")
       const languageLabel = computed(() => language.value || (props.node.diff === true ? "diff" : "text"))
       const shell = computed(() => isShellLanguage(language.value))
+      const filePath = computed(() => props.node.diff === true ? undefined : codeBlockPath(info.value, String(props.node.code ?? "")))
       const canSend = computed(() => shell.value && props.node.diff !== true && link?.value?.filePane === true && terminals.available && shellCommandText(String(props.node.code ?? "")) !== "")
       const canQuote = computed(() => props.node.diff !== true && link?.value?.filePane === true && String(props.node.code ?? "").trim() !== "")
       const lineCount = computed(() => codeLineCount(String(props.node.code ?? "")))
@@ -179,6 +220,14 @@ export function createMarkdownCodeBlock(nodeComponent: Component): Component {
         const context = link?.value
         if (!canQuote.value || context?.filePane !== true) return
         ui.requestComposerInsert(context.sessionId, fencedCode(String(props.node.code ?? ""), language.value || "text"))
+      }
+      function openPath(): void {
+        const context = link?.value
+        const path = filePath.value
+        if (context === undefined || path === undefined) return
+        void files.open(context.sessionId, path).catch((cause) => {
+          toast.push({ tone: "danger", title: t("chat.openFailed"), description: cause instanceof Error ? cause.message : String(cause) })
+        })
       }
 
       return () => {
@@ -243,6 +292,8 @@ export function createMarkdownCodeBlock(nodeComponent: Component): Component {
         }
         const meta = lineCount.value >= 2 ? t("markdown.lineCount", { count: lineCount.value }) : ""
         const collapsedNow = collapsible.value && collapsed.value
+        const path = filePath.value
+        const openPathLabel = path === undefined ? "" : t("markdown.openFile", { path })
         const shell = h("div", {
           class: "lacus-code-shell",
           "data-collapsed": collapsedNow ? "" : undefined,
@@ -251,6 +302,17 @@ export function createMarkdownCodeBlock(nodeComponent: Component): Component {
             "header-left": () => h("div", { class: "lacus-code-header" }, [
               h("span", { class: "lacus-code-lang" }, languageLabel.value),
               ...(meta === "" ? [] : [h("span", { class: "lacus-code-meta" }, meta)]),
+              ...(path === undefined || link?.value?.sessionId === undefined ? [] : [h("button", {
+                type: "button",
+                class: "ui-chip lacus-code-path",
+                "data-mono": "",
+                title: openPathLabel,
+                "aria-label": openPathLabel,
+                onClick: (event: MouseEvent) => {
+                  if (typeof event?.stopPropagation === "function") event.stopPropagation()
+                  openPath()
+                },
+              }, [h(FileText, { "aria-hidden": "true" }), h("span", { class: "lacus-code-path-text" }, path)])]),
               h("div", { class: "lacus-code-actions" }, actions),
             ]),
           }),
@@ -265,6 +327,138 @@ export function createMarkdownCodeBlock(nodeComponent: Component): Component {
         ])
         return shell
       }
+    },
+  })
+}
+
+function plainText(value: unknown): string {
+  if (value === null || typeof value !== "object") return ""
+  const node = value as Record<string, unknown>
+  if (Array.isArray(node.children) && node.children.length > 0) return node.children.map(plainText).join("")
+  if (typeof node.content === "string") return node.content
+  if (typeof node.text === "string") return node.text
+  if (typeof node.raw === "string") return node.raw
+  return ""
+}
+
+function tableCellText(cell: MarkdownTableCell): string {
+  const text = plainText(cell).replace(/\s+/g, " ").trim()
+  return text === "" ? String(cell.raw ?? "").trim() : text
+}
+
+function tableRows(node: MarkdownTableNode): readonly MarkdownTableRow[] {
+  return [node.header ?? {}, ...(node.rows ?? [])]
+}
+
+/** A Markdown table as tab-separated text, one line per row, ready to paste into a spreadsheet. */
+export function tableTsv(node: MarkdownTableNode): string {
+  return tableRows(node).map((row) => (row.cells ?? []).map((cell) => tableCellText(cell).replace(/\t/g, " ").replace(/\r?\n/g, " ")).join("\t")).join("\n")
+}
+
+/** A Markdown table written back as Markdown, keeping cell content and column alignment. */
+export function tableMarkdown(node: MarkdownTableNode): string {
+  const row = (value: MarkdownTableRow): string => `| ${(value.cells ?? []).map((cell) => String(cell.raw ?? tableCellText(cell)).replace(/\|/g, "\\|").replace(/\r?\n/g, " ").trim()).join(" | ")} |`
+  const header = node.header ?? {}
+  const align = (header.cells ?? []).map((cell) => cell.align === "center" ? ":---:" : cell.align === "right" ? "---:" : cell.align === "left" ? ":---" : "---")
+  return [row(header), `| ${align.join(" | ")} |`, ...(node.rows ?? []).map(row)].join("\n")
+}
+
+/** Wraps markstream's TableNode with the Lake Blue utility bar above the table. */
+export function createMarkdownTable(tableComponent: Component): Component {
+  return defineComponent({
+    name: "LacusMarkdownTable",
+    inheritAttrs: false,
+    props: { node: { type: Object as PropType<MarkdownTableNode>, required: true } },
+    setup(props, { attrs, slots }) {
+      const { t } = useI18n()
+      const toast = useToastStore()
+      const rows = computed(() => 1 + (props.node.rows?.length ?? 0))
+      const cols = computed(() => props.node.header?.cells?.length ?? 0)
+      async function copy(text: string): Promise<void> {
+        try {
+          await copyText(text)
+          toast.push({ tone: "success", title: t("markdown.tableCopied") })
+        } catch {
+          toast.push({ tone: "danger", title: t("chat.copyFailed") })
+        }
+      }
+      return () => h("div", { class: "lacus-table-shell" }, [
+        h("div", { class: "lacus-table-bar" }, [
+          h("span", { class: "ui-badge", "data-size": "sm", "data-tone": "primary", "aria-label": t("markdown.tableSize", { rows: rows.value, cols: cols.value }) }, `${rows.value}×${cols.value}`),
+          h("button", { type: "button", class: "ui-button", "data-variant": "ghost", "data-size": "xs", "aria-label": t("markdown.copyTsv"), onClick: () => void copy(tableTsv(props.node)) }, t("markdown.copyTsv")),
+          h("button", { type: "button", class: "ui-button", "data-variant": "ghost", "data-size": "xs", "aria-label": t("markdown.copyMarkdown"), onClick: () => void copy(tableMarkdown(props.node)) }, t("markdown.copyMarkdown")),
+        ]),
+        h(tableComponent, { ...attrs, node: props.node }, slots),
+      ])
+    },
+  })
+}
+
+/** Wraps markstream's Mermaid node with top-right preview and copy-source actions. */
+export function createMarkdownMermaid(mermaidComponent: Component): Component {
+  return defineComponent({
+    name: "LacusMarkdownMermaid",
+    inheritAttrs: false,
+    props: { node: { type: Object as PropType<MarkdownMermaidNode>, required: true } },
+    setup(props, { attrs, slots }) {
+      const { t } = useI18n()
+      const link = inject(LINK_CONTEXT, undefined)
+      const previews = usePreviewsStore()
+      const toast = useToastStore()
+      const root = ref<HTMLElement>()
+      const code = computed(() => String(props.node.code ?? ""))
+      function renderedSvg(): string {
+        const container = root.value
+        if (container === null || container === undefined) return ""
+        const svg = container.querySelector?.(".mermaid-preview-area svg") ?? container.querySelector?.("svg")
+        if (svg === null || svg === undefined) return ""
+        const outer = (svg as { outerHTML?: unknown }).outerHTML
+        if (typeof outer === "string" && outer !== "") return outer
+        return typeof XMLSerializer === "function" ? new XMLSerializer().serializeToString(svg) : ""
+      }
+      function openPreview(): void {
+        const context = link?.value
+        const markup = renderedSvg()
+        if (context === undefined || markup === "") return
+        previews.showArtifact(context.sessionId, { kind: "svg", code: markup })
+      }
+      async function copySource(): Promise<void> {
+        if (code.value.trim() === "") return
+        try {
+          await copyText(code.value)
+          toast.push({ tone: "success", title: t("markdown.mermaidCopied") })
+        } catch {
+          toast.push({ tone: "danger", title: t("chat.copyFailed") })
+        }
+      }
+      return () => h("div", { ref: root, class: "lacus-mermaid-shell" }, [
+        h("div", { class: "lacus-mermaid-actions" }, [
+          withDirectives(h("button", {
+            type: "button",
+            class: "ui-icon-button",
+            "data-variant": "ghost",
+            "data-size": "xs",
+            "aria-label": t("markdown.openPreview"),
+            onClick: (event: MouseEvent) => {
+              if (typeof event?.stopPropagation === "function") event.stopPropagation()
+              openPreview()
+            },
+          }, [h(AppWindow, { "aria-hidden": "true" })]), [[vTooltip, t("markdown.openPreview")]]),
+          withDirectives(h("button", {
+            type: "button",
+            class: "ui-icon-button",
+            "data-variant": "ghost",
+            "data-size": "xs",
+            "aria-label": t("markdown.copyMermaid"),
+            disabled: code.value.trim() === "",
+            onClick: (event: MouseEvent) => {
+              if (typeof event?.stopPropagation === "function") event.stopPropagation()
+              void copySource()
+            },
+          }, [h(Copy, { "aria-hidden": "true" })]), [[vTooltip, t("markdown.copyMermaid")]]),
+        ]),
+        h(mermaidComponent, { ...attrs, node: props.node }, slots),
+      ])
     },
   })
 }

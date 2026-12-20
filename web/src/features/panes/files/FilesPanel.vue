@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onActivated, onBeforeUnmount, onMounted, ref, watch } from "vue"
 import { useI18n } from "vue-i18n"
-import { Copy, FileText, MessageSquarePlus, PanelLeft, Search, X } from "lucide-vue-next"
+import { Copy, FileText, FolderSearch, MessageSquarePlus, PanelLeft, Search, X } from "lucide-vue-next"
 import { copyText } from "../../../clipboard"
 import ConfirmDialog from "../../../components/ConfirmDialog.vue"
 import RowActionMenu from "../../../components/RowActionMenu.vue"
@@ -171,6 +171,36 @@ function cycleFile(step: 1 | -1): void {
   if (next !== undefined) files.activate(props.sessionId, next.path)
 }
 
+function onTabKey(event: KeyboardEvent): void {
+  if (event.isComposing || event.keyCode === 229 || event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return
+  const tabs = list.value
+  if (tabs.length === 0) return
+  const index = tabs.findIndex((file) => file.path === (files.active[props.sessionId] ?? current.value?.path))
+  if (index < 0) return
+  let nextIndex = index
+  if (event.key === "ArrowRight") nextIndex = (index + 1) % tabs.length
+  else if (event.key === "ArrowLeft") nextIndex = (index - 1 + tabs.length) % tabs.length
+  else if (event.key === "Home") nextIndex = 0
+  else if (event.key === "End") nextIndex = tabs.length - 1
+  else return
+  event.preventDefault?.()
+  const next = tabs[nextIndex]!
+  files.activate(props.sessionId, next.path)
+  void nextTick(() => {
+    const element = strip.value
+    if (element === undefined || typeof element.querySelectorAll !== "function") return
+    element.querySelectorAll<HTMLElement>('[role="tab"]')[nextIndex]?.focus?.()
+  })
+}
+
+function revealCurrent(): void {
+  const file = current.value
+  if (file === undefined || !listable.value) return
+  const absolute = absolutePath(file.path)
+  const folder = absolute.replace(/[\\/][^\\/]*$/, "") || "/"
+  void revealFolder(folder)
+}
+
 watch(() => props.sessionId, (sessionId) => { void files.restore(sessionId) }, { immediate: true })
 /** The file view's shortcuts: show or hide the file tree, or go to a file; one sent before the view showed runs once it is mounted. */
 function takeCommand(): void {
@@ -226,12 +256,13 @@ onBeforeUnmount(() => observer?.disconnect())
       <button v-if="listable && current" type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :aria-pressed="showTree" :aria-label="showTree ? t('files.hideTree') : t('files.showTree')" v-tooltip="showTree ? t('files.hideTree') : t('files.showTree')" @click="toggleTree">
         <PanelLeft aria-hidden="true" />
       </button>
-      <div ref="strip" class="panel-tablist" role="tablist" :aria-label="t('files.tabs')">
+      <div ref="strip" class="panel-tablist" role="tablist" :aria-label="t('files.tabs')" @keydown="onTabKey">
         <div v-for="file in list" :key="file.path" class="panel-tab-wrap" :class="{ 'is-active': file.path === current?.path }" @contextmenu.prevent="openTabMenu($event, file)">
           <button
             type="button"
             role="tab"
             class="panel-tab"
+            :tabindex="file.path === current?.path ? 0 : -1"
             :aria-selected="file.path === current?.path"
             :data-preview="file.preview"
             :title="file.view?.relativePath ?? file.path"
@@ -249,6 +280,9 @@ onBeforeUnmount(() => observer?.disconnect())
       </div>
       <button v-if="searchable" type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :aria-label="t('files.find')" v-tooltip="t('files.find')" @click="finder?.open()">
         <Search aria-hidden="true" />
+      </button>
+      <button v-if="listable && current" type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :aria-label="t('files.revealInTree')" v-tooltip="t('files.revealInTree')" @click="revealCurrent">
+        <FolderSearch aria-hidden="true" />
       </button>
     </header>
     <div class="files-body" :data-tree="showTree" :data-layout="wide || !current ? 'side' : 'over'">

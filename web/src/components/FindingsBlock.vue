@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { computed, inject, ref, watch } from "vue"
 import { useI18n } from "vue-i18n"
-import { LoaderCircle, SearchCheck, Wrench } from "lucide-vue-next"
+import { Copy, LoaderCircle, SearchCheck, Wrench } from "lucide-vue-next"
+import { copyText } from "../clipboard"
 import { QUICK_REPLY } from "../quick-replies"
 import { findingHref, findingWhere, parseFindings, type Finding, type Severity } from "../review-findings"
 import { useToastStore } from "../stores/toast"
@@ -33,10 +34,27 @@ const send = computed(() => reply?.value)
 /** The findings ticked to fix, by index. */
 const chosen = ref(new Set<number>())
 const sending = ref(false)
+const copying = ref(false)
+const activeSeverity = ref<Severity | null>(null)
+const SEVERITY_ORDER: readonly Severity[] = ["critical", "high", "medium", "low"]
+const severityCounts = computed(() => {
+  const counts: Partial<Record<Severity, number>> = {}
+  for (const finding of findings.value ?? []) {
+    if (finding.severity !== undefined) counts[finding.severity] = (counts[finding.severity] ?? 0) + 1
+  }
+  return counts
+})
+const severityKeys = computed(() => SEVERITY_ORDER.filter((key) => (severityCounts.value[key] ?? 0) > 0))
+const showSeverityFilter = computed(() => (findings.value?.length ?? 0) >= 4 && severityKeys.value.length >= 2)
+const visibleFindings = computed(() => (findings.value ?? []).flatMap((finding, index) => activeSeverity.value === null || finding.severity === activeSeverity.value ? [{ finding, index }] : []))
 
 watch(() => findings.value?.map((finding) => finding.unsure).join(), () => {
   chosen.value = new Set((findings.value ?? []).flatMap((finding, index) => finding.unsure ? [] : [index]))
 }, { immediate: true })
+watch(severityKeys, (keys) => {
+  if (activeSeverity.value !== null && !keys.includes(activeSeverity.value)) activeSeverity.value = null
+})
+watch(showSeverityFilter, (show) => { if (!show) activeSeverity.value = null })
 
 const all = computed(() => findings.value !== undefined && chosen.value.size === findings.value.length)
 
@@ -48,6 +66,34 @@ function toggle(index: number): void {
 
 function toggleAll(): void {
   chosen.value = all.value ? new Set() : new Set((findings.value ?? []).map((_, index) => index))
+}
+
+function toggleSeverity(key: Severity): void {
+  activeSeverity.value = activeSeverity.value === key ? null : key
+}
+
+function checklist(list: readonly Finding[]): string {
+  return list.map((finding) => {
+    const mark = finding.severity
+    const where = findingWhere(finding)
+    const head = mark === undefined ? finding.title : `[${mark}] ${finding.title}`
+    return where === undefined ? `- ${head}` : `- ${head} (${where})`
+  }).join("\n")
+}
+
+async function copyChecklist(): Promise<void> {
+  const list = findings.value
+  if (list === undefined || list.length === 0 || copying.value) return
+  const picked = send.value !== undefined && chosen.value.size > 0 ? list.filter((_, index) => chosen.value.has(index)) : list
+  copying.value = true
+  try {
+    await copyText(checklist(picked))
+    toast.push({ tone: "success", title: t("findings.checklistCopied") })
+  } catch {
+    toast.push({ tone: "danger", title: t("chat.copyFailed") })
+  } finally {
+    copying.value = false
+  }
 }
 
 function severity(finding: Finding): string | undefined {
@@ -101,28 +147,34 @@ async function fix(): Promise<void> {
       <SearchCheck v-else aria-hidden="true" />
       <span>{{ t("findings.label") }}</span>
       <span class="findings-count">{{ t("findings.count", { count: findings.length }, findings.length) }}</span>
+      <button type="button" class="ui-icon-button findings-copy" data-variant="ghost" data-size="xs" :disabled="copying" :aria-label="t('findings.copyChecklist')" v-tooltip="t('findings.copyChecklist')" @click="copyChecklist"><Copy aria-hidden="true" /></button>
     </header>
+    <div v-if="showSeverityFilter" class="findings-filters" role="group" :aria-label="t('findings.filter')">
+      <button v-for="key in severityKeys" :key="key" type="button" class="ui-chip" :aria-pressed="activeSeverity === key" @click="toggleSeverity(key)">
+        {{ t(`findings.severity.${key}`) }}<span class="findings-filter-count">{{ severityCounts[key] }}</span>
+      </button>
+    </div>
     <ol class="findings-list">
-      <li v-for="(finding, index) in findings" :key="index" class="finding" :data-choosable="send !== undefined || undefined">
+      <li v-for="item in visibleFindings" :key="item.index" class="finding" :data-choosable="send !== undefined || undefined">
         <input
           v-if="send !== undefined"
           class="ui-check finding-check"
           type="checkbox"
-          :checked="chosen.has(index)"
+          :checked="chosen.has(item.index)"
           :disabled="sending"
-          :aria-label="t('findings.choose', { title: finding.title })"
-          @change="toggle(index)"
+          :aria-label="t('findings.choose', { title: item.finding.title })"
+          @change="toggle(item.index)"
         >
         <div class="finding-body">
           <p class="finding-title">
-            <span v-if="finding.severity !== undefined" class="ui-badge finding-severity" data-size="sm" :data-tone="TONES[finding.severity]" :data-severity="finding.severity">{{ severity(finding) }}</span>
-            <span v-if="finding.unsure" class="ui-badge finding-unsure" data-size="sm">{{ t("findings.unsure") }}</span>
-            <span class="finding-title-text">{{ finding.title }}</span>
+            <span v-if="item.finding.severity !== undefined" class="ui-badge finding-severity" data-size="sm" :data-tone="TONES[item.finding.severity]" :data-severity="item.finding.severity">{{ severity(item.finding) }}</span>
+            <span v-if="item.finding.unsure" class="ui-badge finding-unsure" data-size="sm">{{ t("findings.unsure") }}</span>
+            <span class="finding-title-text">{{ item.finding.title }}</span>
           </p>
-          <a v-if="findingHref(finding) !== undefined" class="finding-where" :href="findingHref(finding)">{{ findingWhere(finding) }}</a>
-          <span v-else-if="findingWhere(finding) !== undefined" class="finding-where">{{ findingWhere(finding) }}</span>
-          <p v-if="finding.failure !== undefined" class="finding-note"><span class="finding-note-label">{{ t("findings.failure") }}</span>{{ finding.failure }}</p>
-          <p v-if="finding.fix !== undefined" class="finding-note"><span class="finding-note-label">{{ t("findings.fix") }}</span>{{ finding.fix }}</p>
+          <a v-if="findingHref(item.finding) !== undefined" class="finding-where" :href="findingHref(item.finding)">{{ findingWhere(item.finding) }}</a>
+          <span v-else-if="findingWhere(item.finding) !== undefined" class="finding-where">{{ findingWhere(item.finding) }}</span>
+          <p v-if="item.finding.failure !== undefined" class="finding-note"><span class="finding-note-label">{{ t("findings.failure") }}</span>{{ item.finding.failure }}</p>
+          <p v-if="item.finding.fix !== undefined" class="finding-note"><span class="finding-note-label">{{ t("findings.fix") }}</span>{{ item.finding.fix }}</p>
         </div>
       </li>
     </ol>
@@ -145,6 +197,10 @@ async function fix(): Promise<void> {
 .findings-head { display: flex; align-items: center; gap: var(--space-2); min-height: var(--control-sm); color: var(--primary-ink); font-size: var(--text-xs); font-weight: var(--weight-medium); }
 .findings-head > svg { width: 14px; height: 14px; flex: none; }
 .findings-count { color: var(--muted-foreground); font-weight: var(--weight-regular); }
+.findings-copy { margin-left: auto; }
+.findings-filters { display: flex; flex-wrap: wrap; gap: var(--space-1); padding: var(--space-1) 0 var(--space-2); }
+.findings-filter-count { margin-left: 4px; color: var(--muted-foreground); font-variant-numeric: tabular-nums; }
+.findings-filters .ui-chip[aria-pressed="true"] .findings-filter-count { color: inherit; }
 .findings-list { margin: 0; padding: 0; list-style: none; }
 /* A ticked finding's box sits in a column of its own, so the title, location and notes line up beside it. */
 .finding { display: grid; grid-template-columns: minmax(0, 1fr); padding: var(--space-2) 0; border-top: 1px solid var(--border); }

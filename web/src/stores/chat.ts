@@ -341,6 +341,7 @@ export const useChatStore = defineStore("chat", () => {
       if (view.status !== "closed") {
         view.status = "ready"
         view.error = ""
+        channel.live = true
       }
       flush(channel)
       if (view.status !== "closed") void pumpHistory(channel)
@@ -355,7 +356,6 @@ export const useChatStore = defineStore("chat", () => {
       channel.main.syncing = false
       channel.queued = []
       flush(channel)
-      channel.live = true
     }
   }
 

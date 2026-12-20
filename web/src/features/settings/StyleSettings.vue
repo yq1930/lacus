@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from "vue"
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue"
 import { Plus, X } from "lucide-vue-next"
 import ConfirmDialog from "../../components/ConfirmDialog.vue"
 import { useSettingsText } from "../../i18n/settings-general"
@@ -112,7 +112,7 @@ function open(style?: OwnOutputStyle): void {
   original.value = JSON.stringify(draft.value)
   dialogError.value = ""
   filled.value = ""
-  editor.value?.showModal()
+  if (editor.value && !editor.value.open) editor.value.showModal()
 }
 
 function finishEditing(): void {
@@ -124,6 +124,7 @@ function finishEditing(): void {
 }
 
 async function closeEditor(): Promise<void> {
+  if (busy.value) return
   if (dirty.value && await confirm.value?.open(s("Discard unsaved changes?", "放弃未保存的更改？"), { confirmLabel: s("Discard", "放弃") }) !== true) return
   finishEditing()
 }
@@ -172,6 +173,7 @@ async function save(): Promise<void> {
 }
 
 async function remove(name: string): Promise<void> {
+  if (busy.value) return
   const inUse = chosen.value === ownValue(name)
   if (await confirm.value?.open(s(`Delete the style “${name}”?`, `删除风格“${name}”？`), { confirmLabel: s("Delete", "删除"), detail: inUse ? s("It is in use, so replies go back to the default style.", "它正在使用，删除后回复改回默认风格。") : undefined }) !== true) return
   if (!own.value || busy.value) return
@@ -194,6 +196,7 @@ async function remove(name: string): Promise<void> {
 
 reloadSettingsOnReconnect(connection, load, dirty)
 onMounted(() => void load())
+onBeforeUnmount(() => editor.value?.close())
 </script>
 
 <template>

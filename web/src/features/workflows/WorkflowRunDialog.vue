@@ -32,7 +32,7 @@ const duration = computed(() => {
 function open(target: string): void {
   runId.value = target
   stopping.value = false
-  dialog.value?.showModal()
+  if (dialog.value && !dialog.value.open) dialog.value.showModal()
 }
 
 function close(): void {

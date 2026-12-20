@@ -56,7 +56,7 @@ async function open(): Promise<void> {
   reset()
   const width = Math.min(Math.max(anchor.width, 220), window.innerWidth - 2 * MARGIN)
   frame.value = { left: Math.max(MARGIN, Math.min(anchor.left, window.innerWidth - width - MARGIN)), top: anchor.top, width }
-  element.showModal()
+  if (!element.open) element.showModal()
   expanded.value = true
   if (typeof window !== "undefined") window.addEventListener?.("resize", onResize)
   await nextTick()

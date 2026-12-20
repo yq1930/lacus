@@ -17,7 +17,7 @@ const dialog = ref<HTMLDialogElement>()
 const items = computed(() => offeredSidebarItems(connection))
 
 async function open(): Promise<void> {
-  dialog.value?.showModal()
+  if (dialog.value && !dialog.value.open) dialog.value.showModal()
   await nextTick()
   dialog.value?.querySelector<HTMLInputElement>("input")?.focus()
 }

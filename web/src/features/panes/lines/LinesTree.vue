@@ -1,12 +1,12 @@
 <script setup lang="ts">
-import { computed } from "vue"
+import { computed, ref, watch } from "vue"
 import { useI18n } from "vue-i18n"
 import { GitBranch } from "lucide-vue-next"
 import type { LineView } from "../../../lines"
 import { useChatStore } from "../../../stores/chat"
 import { usePanesStore } from "../../../stores/panes"
 import { useUiStore } from "../../../stores/ui"
-import { lineName, lineStateLabel, lineStateTone, shortId } from "./line-state"
+import { latestAssistantReply, lineName, lineStateLabel, lineStateTone, previewLine, shortId } from "./line-state"
 
 const props = defineProps<{ sessionId: string }>()
 const { t } = useI18n()
@@ -17,6 +17,33 @@ const panes = usePanesStore()
 const view = computed(() => chat.views[props.sessionId])
 const lines = computed(() => view.value?.lines ?? [])
 const hasLines = computed(() => lines.value.some((line) => line.id !== "main"))
+type LineFilter = "all" | "active" | "ended"
+const filter = ref<LineFilter>("all")
+const isActive = (line: LineView): boolean => line.id !== "main" && (line.state.kind === "working" || line.state.kind === "waiting")
+const isEnded = (line: LineView): boolean => line.id !== "main" && !isActive(line)
+const statusCounts = computed(() => {
+  const counts = { active: 0, ended: 0 }
+  for (const line of lines.value) {
+    if (line.id === "main") continue
+    if (isActive(line)) counts.active++
+    else counts.ended++
+  }
+  return counts
+})
+watch(statusCounts, (counts) => {
+  if (filter.value === "active" && counts.active === 0) filter.value = "all"
+  else if (filter.value === "ended" && counts.ended === 0) filter.value = "all"
+})
+const visibleLines = computed(() => filter.value === "all"
+  ? lines.value
+  : lines.value.filter((line) => line.id === "main" || (filter.value === "active" ? isActive(line) : isEnded(line))))
+const replyPreviews = computed(() => new Map(lines.value.map((line) => {
+  const rows = view.value?.branches[line.id]?.rows ?? (line.id === "main" ? view.value?.rows ?? [] : [])
+  return [line.id, previewLine(latestAssistantReply(rows))] as const
+})))
+function previewFor(line: LineView): string {
+  return replyPreviews.value.get(line.id) ?? ""
+}
 
 function open(line: LineView): void {
   if (line.id === "main" || line.state.kind === "creation-failed") return
@@ -59,9 +86,21 @@ function parent(line: LineView): string {
       <p>{{ t("lines.emptyHint") }}</p>
     </div>
 
-    <ol v-else class="lines-list" :aria-label="t('lines.title')">
+    <template v-else>
+    <header class="lines-summary">
+      <div class="lines-status-summary" role="group" :aria-label="t('lines.statusSummary')">
+        <span class="ui-badge" data-size="sm" data-tone="primary">{{ t("lines.summary.active", { count: statusCounts.active }) }}</span>
+        <span class="ui-badge" data-size="sm">{{ t("lines.summary.ended", { count: statusCounts.ended }) }}</span>
+      </div>
+      <div class="ui-segmented lines-filter" role="group" :aria-label="t('lines.filter')">
+        <button type="button" :aria-pressed="filter === 'all'" @click="filter = 'all'">{{ t("lines.filterAll") }}</button>
+        <button type="button" :aria-pressed="filter === 'active'" @click="filter = 'active'">{{ t("lines.filterActive") }}</button>
+        <button type="button" :aria-pressed="filter === 'ended'" @click="filter = 'ended'">{{ t("lines.filterEnded") }}</button>
+      </div>
+    </header>
+    <ol class="lines-list" :aria-label="t('lines.title')">
       <li
-        v-for="line in lines"
+        v-for="line in visibleLines"
         :key="line.id"
         class="lines-row"
         :data-depth="line.depth"
@@ -70,18 +109,24 @@ function parent(line: LineView): string {
       >
         <template v-if="line.id === 'main'">
           <span class="lines-state" :data-tone="tone(line)" aria-hidden="true" />
-          <span class="lines-name">{{ t("lines.main") }}</span>
-          <span class="lines-meta">{{ t("lines.mainHint") }}</span>
+          <span class="lines-text">
+            <span class="lines-name">{{ t("lines.main") }}</span>
+            <span class="lines-meta">{{ t("lines.mainHint") }}</span>
+            <span v-if="previewFor(line)" class="lines-preview" :title="previewFor(line)">{{ previewFor(line) }}</span>
+          </span>
         </template>
         <template v-else>
           <button type="button" class="lines-open" :aria-label="t('lines.openLine', { name: lineName(t, line, line.id) })" :disabled="line.state.kind === 'creation-failed'" @click="open(line)">
             <span class="lines-state" :data-tone="tone(line)" aria-hidden="true" />
-            <span class="lines-name">{{ lineName(t, line, line.id) }}</span>
-            <span class="lines-meta">
-              <span v-if="line.cut !== null">{{ cut(line) }} · </span>
-              <span class="lines-id">{{ shortId(line.id) }}</span>
-              <span v-if="line.parentId !== 'main'"> · {{ t("lines.from", { name: parent(line) }) }}</span>
-              <span> · {{ lineStateLabel(t, line.state) }}</span>
+            <span class="lines-text">
+              <span class="lines-name">{{ lineName(t, line, line.id) }}</span>
+              <span class="lines-meta">
+                <span v-if="line.cut !== null">{{ cut(line) }} · </span>
+                <span class="lines-id">{{ shortId(line.id) }}</span>
+                <span v-if="line.parentId !== 'main'"> · {{ t("lines.from", { name: parent(line) }) }}</span>
+                <span> · {{ lineStateLabel(t, line.state) }}</span>
+              </span>
+              <span v-if="previewFor(line)" class="lines-preview" :title="previewFor(line)">{{ previewFor(line) }}</span>
             </span>
           </button>
           <button v-if="canEnd(line)" type="button" class="ui-button lines-end" data-variant="ghost" data-size="xs" :aria-label="t('lines.endLine', { name: lineName(t, line, line.id) })" @click="end(line)">
@@ -90,23 +135,29 @@ function parent(line: LineView): string {
         </template>
       </li>
     </ol>
+    </template>
   </div>
 </template>
 
 <style scoped>
 .lines-tree { min-height: 0; flex: 1; overflow-y: auto; padding: var(--space-2); }
+.lines-summary { display: flex; flex: none; flex-wrap: wrap; align-items: center; gap: var(--space-2); margin-bottom: var(--space-2); color: var(--muted-foreground); font-size: var(--text-xs); font-variant-numeric: tabular-nums; }
+.lines-status-summary { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1); margin-right: auto; }
+.lines-filter { flex: none; }
 .lines-list { display: flex; min-width: 0; flex-direction: column; gap: 1px; margin: 0; padding: 0; list-style: none; }
-.lines-row { display: flex; min-width: 0; align-items: center; gap: var(--space-1); padding-left: calc(var(--space-2) + var(--depth, 0) * 16px); border-radius: var(--control-sm-radius); }
+.lines-row { display: flex; min-width: 0; align-items: flex-start; gap: var(--space-1); padding-left: calc(var(--space-2) + var(--depth, 0) * 16px); border-radius: var(--control-sm-radius); }
 .lines-row[data-active="true"] { background: var(--hover); }
-.lines-state { width: 7px; height: 7px; flex: none; margin-inline: var(--space-1); border-radius: 50%; background: var(--muted-foreground); }
+.lines-state { width: 7px; height: 7px; flex: none; margin: calc(var(--space-2) + 5px) var(--space-1) 0; border-radius: 50%; background: var(--muted-foreground); }
 .lines-state[data-tone="primary"] { background: var(--primary); }
 .lines-state[data-tone="warning"] { background: var(--warning); }
 .lines-state[data-tone="danger"] { background: var(--danger); }
-.lines-open { display: flex; min-width: 0; flex: 1; align-items: baseline; gap: var(--space-2); padding: var(--space-2) var(--space-1); border: 0; border-radius: var(--control-sm-radius); background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+.lines-open { display: flex; min-width: 0; flex: 1; align-items: flex-start; gap: var(--space-2); padding: var(--space-2) var(--space-1); border: 0; border-radius: var(--control-sm-radius); background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+.lines-text { display: grid; min-width: 0; flex: 1; gap: 1px; text-align: left; }
 .lines-open:hover:not(:disabled) { background: var(--hover); }
 .lines-open:disabled { cursor: default; opacity: .7; }
 .lines-name { min-width: 0; overflow: hidden; color: var(--foreground); font-size: var(--text-md); font-weight: var(--weight-ui); text-overflow: ellipsis; white-space: nowrap; }
 .lines-meta { min-width: 0; overflow: hidden; color: var(--muted-foreground); font-family: var(--font-mono); font-size: var(--text-xs); text-overflow: ellipsis; white-space: nowrap; }
+.lines-preview { min-width: 0; overflow: hidden; color: var(--fg-2); font-size: var(--text-xs); text-overflow: ellipsis; white-space: nowrap; }
 .lines-id { color: var(--fg-2); }
 .lines-end { flex: none; opacity: 0; }
 .lines-row:hover .lines-end, .lines-row:focus-within .lines-end { opacity: 1; }

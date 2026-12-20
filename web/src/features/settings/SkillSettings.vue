@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from "vue"
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue"
 import { Download, Plus, RefreshCw, Search, Trash2, X } from "lucide-vue-next"
 import ConfirmDialog from "../../components/ConfirmDialog.vue"
 import RowActionMenu from "../../components/RowActionMenu.vue"
@@ -147,7 +147,7 @@ function resetInstall(): void {
 function openInstall(): void {
   if (!connection.supports("skills.preview")) mode.value = "package"
   dialogError.value = ""
-  installDialog.value?.showModal()
+  if (installDialog.value && !installDialog.value.open) installDialog.value.showModal()
 }
 function closeInstall(): void {
   if (busy.value) return
@@ -210,6 +210,7 @@ async function installPackage(): Promise<void> {
 }
 reloadSettingsOnReconnect(connection, () => load(), dirty)
 onMounted(() => load())
+onBeforeUnmount(() => installDialog.value?.close())
 </script>
 
 <template>

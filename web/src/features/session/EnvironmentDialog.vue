@@ -44,6 +44,7 @@ const confirmingDelete = ref(false)
 const typed = ref("")
 const choosing = ref(false)
 const saving = ref(false)
+const deleting = ref(false)
 const error = ref("")
 const facts = ref<Record<string, FolderFacts>>({})
 /** How many notes memory keeps for the first folder's project; undefined until known. */
@@ -51,7 +52,7 @@ const notes = ref<number>()
 
 const primary = computed(() => folders.value[0] ?? "")
 const parsed = computed(() => parseVariables(variables.value))
-const ready = computed(() => name.value.trim() !== "" && primary.value !== "" && parsed.value.problem === undefined && !saving.value)
+const ready = computed(() => name.value.trim() !== "" && primary.value !== "" && parsed.value.problem === undefined && !saving.value && !deleting.value)
 const needle = computed(() => typed.value.trim().toLocaleLowerCase())
 /** Folders the user has worked in or kept an environment for, newest first. */
 const known = computed(() => sessions.workspaces.map((workspace) => workspace.cwd).filter((cwd) => cwd !== ""))
@@ -119,7 +120,7 @@ async function open(folder?: string): Promise<void> {
   load(folder)
   confirmingDelete.value = false
   error.value = ""
-  dialog.value?.showModal()
+  if (dialog.value && !dialog.value.open) dialog.value.showModal()
   await nextTick()
   nameField.value?.focus()
 }
@@ -136,6 +137,7 @@ function load(folder?: string): void {
 }
 
 function close(): void {
+  if (saving.value || deleting.value) return
   adderSide.value = undefined
   if (adder.value) adder.value.open = false
   dialog.value?.close()
@@ -263,6 +265,7 @@ async function submit(): Promise<void> {
     const environment: Environment = { folder: primary.value, name: name.value.trim(), additionalDirectories: folders.value.slice(1), env: parsed.value.env }
     const saved = connection.supports("environment.save") ? await environments.save(environment) : environment
     sessions.rememberWorkspace(saved.folder)
+    saving.value = false
     close()
     if (editing.value === "") emit("created", saved.folder)
     else emit("saved", saved.folder)
@@ -274,20 +277,23 @@ async function submit(): Promise<void> {
 }
 
 async function remove(): Promise<void> {
+  if (saving.value || deleting.value) return
   if (!confirmingDelete.value) {
     confirmingDelete.value = true
     return
   }
   const folder = editing.value
+  deleting.value = true
   try {
     await environments.remove(folder)
     if (!sessions.workspaces.some((workspace) => workspace.cwd === folder && workspace.sessions.length > 0)) sessions.forgetWorkspace(folder)
+    deleting.value = false
     close()
     emit("deleted", folder)
   } catch (cause) {
     error.value = cause instanceof Error ? cause.message : String(cause)
     confirmingDelete.value = false
-  }
+  } finally { deleting.value = false }
 }
 
 onBeforeUnmount(close)
@@ -299,7 +305,7 @@ defineExpose({ open })
     <form @submit.prevent="submit">
       <header class="ui-dialog-header">
         <h2 :id="id" class="ui-dialog-title">{{ t(editing ? "environment.edit" : "environment.new") }}</h2>
-        <button class="ui-icon-button ui-dialog-close" type="button" data-variant="close" data-size="sm" :aria-label="t('common.close')" @click="close"><X aria-hidden="true" /></button>
+        <button class="ui-icon-button ui-dialog-close" type="button" data-variant="close" data-size="sm" :aria-label="t('common.close')" :disabled="saving || deleting" @click="close"><X aria-hidden="true" /></button>
       </header>
       <div class="environment-form">
         <label class="environment-field">
@@ -381,8 +387,8 @@ defineExpose({ open })
         </RouterLink>
       </div>
       <footer class="ui-dialog-footer">
-        <button v-if="stored" type="button" class="ui-button environment-delete" :data-variant="confirmingDelete ? 'danger' : 'danger-ghost'" @click="remove">{{ t(confirmingDelete ? "environment.deleteConfirm" : "environment.delete") }}</button>
-        <button type="button" class="ui-button" data-variant="secondary" @click="close">{{ t("common.cancel") }}</button>
+        <button v-if="stored" type="button" class="ui-button environment-delete" :data-variant="confirmingDelete ? 'danger' : 'danger-ghost'" :disabled="saving || deleting" @click="remove">{{ t(confirmingDelete ? "environment.deleteConfirm" : "environment.delete") }}</button>
+        <button type="button" class="ui-button" data-variant="secondary" :disabled="saving || deleting" @click="close">{{ t("common.cancel") }}</button>
         <button type="submit" class="ui-button" data-variant="primary" :disabled="!ready">{{ t(editing ? "common.save" : "environment.create") }}</button>
       </footer>
     </form>

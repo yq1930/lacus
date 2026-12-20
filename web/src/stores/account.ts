@@ -2,6 +2,7 @@ import { ref } from "vue"
 import { defineStore } from "pinia"
 import { readManagement, readUsage } from "../rpc/management"
 import { readAck } from "../rpc/read"
+import { ConnectionLost, RequestTimeout } from "../rpc/client"
 import { useConnectionStore } from "./connection"
 import { useModelsStore } from "./models"
 
@@ -13,26 +14,42 @@ export const useAccountStore = defineStore("account", () => {
   const email = ref<string>()
   const plan = ref<string>()
   const loaded = ref(false)
+  let refreshSeq = 0
 
   /** Reads the account provider's identity and plan. A setup without one, or signed out, leaves them unset. */
   async function refresh(): Promise<void> {
+    const seq = ++refreshSeq
     try {
       const view = await connection.client.call("provider.management", {}, readManagement)
+      if (seq !== refreshSeq) return
       const provider = view.providers.find((candidate) => candidate.credentialAuthority === "account")
       const state = provider?.account?.state
+      const nextName = state?.authenticated ? state.identity?.name ?? state.identity?.email ?? state.preview : undefined
       providerId.value = provider?.providerId
-      name.value = state?.authenticated ? state.identity?.name ?? state.identity?.email ?? state.preview : undefined
+      name.value = nextName
       email.value = state?.authenticated ? state.identity?.email : undefined
       // The plan comes from the account service, which may be out of reach:
       // a failed read leaves the plan unknown, not the operator signed out.
-      plan.value = name.value === undefined || provider === undefined ? undefined
-        : await connection.client.call("account.usage", { providerId: provider.providerId }, readUsage).then((usage) => usage.plan?.name, () => undefined)
-    } catch {
-      providerId.value = undefined
-      name.value = undefined
-      email.value = undefined
-      plan.value = undefined
-    } finally { loaded.value = true }
+      if (nextName === undefined || provider === undefined) {
+        plan.value = undefined
+        return
+      }
+      const usage = await connection.client.call("account.usage", { providerId: provider.providerId }, readUsage).then(
+        (value) => ({ ok: true as const, plan: value.plan?.name }),
+        (cause: unknown) => ({ ok: false as const, transient: cause instanceof ConnectionLost || cause instanceof RequestTimeout }),
+      )
+      if (seq !== refreshSeq) return
+      if (usage.ok) plan.value = usage.plan
+      else if (!usage.transient) plan.value = undefined
+    } catch (cause) {
+      if (seq !== refreshSeq) return
+      if (!(cause instanceof ConnectionLost || cause instanceof RequestTimeout)) {
+        providerId.value = undefined
+        name.value = undefined
+        email.value = undefined
+        plan.value = undefined
+      }
+    } finally { if (seq === refreshSeq) loaded.value = true }
   }
 
   async function signOut(): Promise<void> {

@@ -46,7 +46,7 @@ async function open(): Promise<void> {
   frame.value = beside.value
     ? { left: right + GAP, top: anchor.top }
     : { left: Math.max(MARGIN, Math.min(anchor.right - MENU_WIDTH, window.innerWidth - MENU_WIDTH - MARGIN)), top: anchor.bottom + GAP }
-  element.showModal()
+  if (!element.open) element.showModal()
   expanded.value = true
   if (typeof window !== "undefined") window.addEventListener?.("resize", onResize)
   await nextTick()

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from "vue"
+import { computed, onBeforeUnmount, onMounted, ref } from "vue"
 import { Plus, X } from "lucide-vue-next"
 import ConfirmDialog from "../../components/ConfirmDialog.vue"
 import UiSelect, { type UiSelectOption } from "../../components/UiSelect.vue"
@@ -123,7 +123,7 @@ function open(agent?: DefinedAgent): void {
   editing.value = agent?.name ?? ""
   original.value = JSON.stringify(draft.value)
   dialogError.value = ""
-  editor.value?.showModal()
+  if (editor.value && !editor.value.open) editor.value.showModal()
 }
 
 function finishEditing(): void {
@@ -134,6 +134,7 @@ function finishEditing(): void {
 }
 
 async function closeEditor(): Promise<void> {
+  if (busy.value) return
   if (dirty.value && await confirm.value?.open(s("Discard unsaved changes?", "放弃未保存的更改？"), { confirmLabel: s("Discard", "放弃") }) !== true) return
   finishEditing()
 }
@@ -176,6 +177,7 @@ async function save(): Promise<void> {
 }
 
 async function remove(name: string): Promise<void> {
+  if (busy.value) return
   if (await confirm.value?.open(s(`Delete the subagent “${name}”?`, `删除子代理“${name}”？`), { confirmLabel: s("Delete", "删除"), detail: s("Members already working keep their instructions.", "已经在干活的成员不受影响。") }) !== true) return
   if (!snapshot.value || busy.value) return
   const rest = snapshot.value.agents.filter((agent) => agent.name !== name)
@@ -195,6 +197,7 @@ async function remove(name: string): Promise<void> {
 
 reloadSettingsOnReconnect(connection, load, dirty)
 onMounted(() => void load())
+onBeforeUnmount(() => editor.value?.close())
 </script>
 
 <template>

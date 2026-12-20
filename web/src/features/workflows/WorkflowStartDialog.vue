@@ -30,7 +30,7 @@ async function open(target: WorkflowDefinition, workspace: string, reportTo: Ses
   report.value = reportTo !== undefined
   starting.value = false
   error.value = ""
-  dialog.value?.showModal()
+  if (dialog.value && !dialog.value.open) dialog.value.showModal()
   await nextTick()
   form.value?.querySelector<HTMLElement>("textarea, button[type=submit]")?.focus()
 }

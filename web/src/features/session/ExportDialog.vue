@@ -69,7 +69,7 @@ async function open(sessionId: string, sessionTitle: string, name = ""): Promise
   saving.value = false
   includeTools.value = true
   fileName.value = exportFileName(name === "" ? sessionTitle : name)
-  dialog.value?.showModal()
+  if (dialog.value && !dialog.value.open) dialog.value.showModal()
   const complete = await chat.loadOlder(sessionId, 1)
   if (request !== generation) return
   const view = chat.views[sessionId]

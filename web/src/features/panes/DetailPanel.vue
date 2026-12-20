@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, provide, ref, useId, type Component } from "vue"
+import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, provide, ref, useId, type Component } from "vue"
 import { useI18n } from "vue-i18n"
 import { Activity, AppWindow, Ellipsis, FileDiff, Files, GitBranch, GitPullRequest, List, ListChecks, Maximize2, Minimize2, SquareTerminal, Users, X } from "lucide-vue-next"
 import RowActionMenu from "../../components/RowActionMenu.vue"
@@ -143,22 +143,53 @@ const visibleSet = computed(() => new Set(orderedTabs.value.slice(0, maxVisible.
 /** Visible tabs stay in their declared order so clicking one never moves it under the pointer. */
 const visibleTabs = computed(() => tabs.value.filter((tab) => visibleSet.value.has(tab.view)))
 const overflowTabs = computed(() => tabs.value.filter((tab) => !visibleSet.value.has(tab.view)))
+const overflowAlerts = computed(() => overflowTabs.value.filter((tab) => tab.badge !== undefined && (tab.tone === "warning" || tab.tone === "primary")))
+const overflowTooltip = computed(() => overflowAlerts.value.length === 0
+  ? t("detail.moreViews")
+  : t("detail.moreViewsActive", { names: overflowAlerts.value.map((tab) => tab.label).join(", ") }))
+const overflowDotTone = computed(() => overflowAlerts.value.some((tab) => tab.tone === "warning") ? "warning" : "primary")
 
 function tabTooltip(tab: Tab): string | { text: string; keys?: string } {
   return tab.command === undefined ? tab.label : withKeys(tab.label, tab.command)
+}
+
+function onTabKey(event: KeyboardEvent): void {
+  if (event.isComposing || event.keyCode === 229 || event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return
+  const list = visibleTabs.value
+  if (list.length === 0) return
+  const focused = typeof Element !== "undefined" && event.target instanceof Element ? event.target.closest<HTMLElement>('[role="tab"]') : null
+  const activeView = focused?.dataset.view as DetailView | undefined ?? current.value
+  const index = list.findIndex((tab) => tab.view === activeView)
+  if (index < 0) return
+  let nextIndex = index
+  if (event.key === "ArrowRight") nextIndex = (index + 1) % list.length
+  else if (event.key === "ArrowLeft") nextIndex = (index - 1 + list.length) % list.length
+  else if (event.key === "Home") nextIndex = 0
+  else if (event.key === "End") nextIndex = list.length - 1
+  else return
+  event.preventDefault?.()
+  const next = list[nextIndex]!
+  panes.show(props.sessionId, next.view)
+  void nextTick(() => {
+    const element = strip.value
+    if (element === undefined || typeof element.querySelector !== "function") return
+    element.querySelector<HTMLElement>(`[data-view="${next.view}"]`)?.focus?.()
+  })
 }
 </script>
 
 <template>
   <div class="detail-panel">
     <header class="panel-tabs" data-tauri-drag-region="deep">
-      <div ref="strip" class="panel-tab-strip" role="tablist" :aria-label="t('detail.views')">
+      <div ref="strip" class="panel-tab-strip" role="tablist" :aria-label="t('detail.views')" @keydown="onTabKey">
         <button
           v-for="tab in visibleTabs"
           :key="tab.view"
           type="button"
           role="tab"
           class="detail-tab"
+          :data-view="tab.view"
+          :tabindex="tab.view === current ? 0 : -1"
           :aria-selected="tab.view === current"
           :data-active="tab.view === current ? '' : undefined"
           :aria-label="tab.view === current || !compact ? undefined : tab.label"
@@ -171,8 +202,9 @@ function tabTooltip(tab: Tab): string | { text: string; keys?: string } {
         </button>
         <RowActionMenu v-if="overflowTabs.length > 0" :label="t('detail.moreViews')">
           <template #trigger="{ open, expanded }">
-            <button type="button" class="ui-icon-button detail-overflow" data-variant="ghost" data-size="sm" aria-haspopup="dialog" :aria-expanded="expanded" :aria-label="t('detail.moreViews')" v-tooltip="t('detail.moreViews')" @click.stop="open($event.currentTarget as HTMLElement)">
+            <button type="button" class="ui-icon-button detail-overflow" data-variant="ghost" data-size="sm" aria-haspopup="dialog" :aria-expanded="expanded" :aria-label="t('detail.moreViews')" v-tooltip="overflowTooltip" @click.stop="open($event.currentTarget as HTMLElement)">
               <Ellipsis aria-hidden="true" />
+              <span v-if="overflowAlerts.length > 0" class="detail-overflow-dot" :data-tone="overflowDotTone" aria-hidden="true" />
             </button>
           </template>
           <button v-for="tab in overflowTabs" :key="tab.view" type="button" role="menuitemradio" class="ui-menu-item" :aria-checked="tab.view === current" @click="panes.show(sessionId, tab.view)">
@@ -201,3 +233,9 @@ function tabTooltip(tab: Tab): string | { text: string; keys?: string } {
     </div>
   </div>
 </template>
+
+<style scoped>
+.detail-overflow { position: relative; }
+.detail-overflow-dot { position: absolute; top: 4px; right: 4px; width: 6px; height: 6px; border-radius: 50%; background: var(--primary); box-shadow: 0 0 0 2px var(--card); pointer-events: none; }
+.detail-overflow-dot[data-tone="warning"] { background: color-mix(in oklab, var(--warning) 72%, var(--foreground)); }
+</style>

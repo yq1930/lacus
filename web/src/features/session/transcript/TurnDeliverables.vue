@@ -1,15 +1,17 @@
 <script setup lang="ts">
 import { computed, inject, ref } from "vue"
 import { useI18n } from "vue-i18n"
-import { AppWindow, File, FolderOpen, Shapes } from "lucide-vue-next"
+import { AppWindow, Copy, File, FolderOpen, MessageSquarePlus, Shapes } from "lucide-vue-next"
 import { copyText } from "../../../clipboard"
 import { LINK_CONTEXT } from "../../../components/link-context"
 import { canChooseWorkspace, openWorkspacePath } from "../../../desktop"
+import { fileLink } from "../../../mentions"
 import type { DeliveredFile } from "../../../rpc/protocol"
 import { useSecretMask } from "../../../secret-mask"
 import { useFilesStore } from "../../../stores/files"
 import { artifactTitle, fencedArtifacts, usePreviewsStore, type Artifact } from "../../../stores/previews"
 import { useToastStore } from "../../../stores/toast"
+import { useUiStore } from "../../../stores/ui"
 
 /**
  * What a turn delivered: the files the agent handed over, and the HTML pages and
@@ -21,6 +23,7 @@ const link = inject(LINK_CONTEXT)
 const viewer = useFilesStore()
 const previews = usePreviewsStore()
 const toast = useToastStore()
+const ui = useUiStore()
 const mask = useSecretMask()
 const pending = ref<string>()
 
@@ -56,6 +59,28 @@ function preview(artifact: Artifact): void {
   const context = link?.value
   if (context !== undefined) previews.showArtifact(context.sessionId, artifact)
 }
+
+function displayPath(path: string): string {
+  const base = (link?.value?.base ?? "").replace(/\/+$/, "")
+  return base !== "" && path.startsWith(`${base}/`) ? path.slice(base.length + 1) : path
+}
+
+async function copyPath(path: string): Promise<void> {
+  try {
+    await copyText(path)
+    toast.push({ tone: "success", title: t("chat.pathCopied"), description: path })
+  } catch {
+    toast.push({ tone: "danger", title: t("chat.copyFailed") })
+  }
+}
+
+function reference(path: string): void {
+  const context = link?.value
+  if (context === undefined) return
+  const base = (context.base ?? "").replace(/\/+$/, "")
+  const target = /^[/~]|^[A-Za-z]:[\\/]/.test(path) || base === "" ? path : `${base}/${path}`
+  ui.requestComposerInsert(context.sessionId, fileLink(`@${displayPath(path)}`, target))
+}
 </script>
 
 <template>
@@ -71,6 +96,10 @@ function preview(artifact: Artifact): void {
       <button v-if="canChooseWorkspace" type="button" class="ui-icon-button delivery-reveal" data-size="sm" data-variant="ghost" :aria-label="t('files.reveal')" v-tooltip="t('files.reveal')" :disabled="pending !== undefined" @click="open(file.path, true)">
         <FolderOpen aria-hidden="true" />
       </button>
+      <div class="delivery-actions">
+        <button type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :aria-label="t('files.copyPath')" v-tooltip="t('files.copyPath')" @click="copyPath(file.path)"><Copy aria-hidden="true" /></button>
+        <button type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :disabled="link?.sessionId === undefined" :aria-label="t('timeline.referenceFile')" v-tooltip="t('timeline.referenceFile')" @click="reference(file.path)"><MessageSquarePlus aria-hidden="true" /></button>
+      </div>
     </li>
     <li v-for="(artifact, index) in artifacts" :key="`artifact-${index}`" class="delivery">
       <button type="button" class="ui-menu-item delivery-file" @click="preview(artifact)">
@@ -94,4 +123,8 @@ function preview(artifact: Artifact): void {
 .delivery-text strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: var(--weight-medium); }
 .delivery-text small { overflow: hidden; color: var(--muted-foreground); text-overflow: ellipsis; white-space: nowrap; }
 .delivery-reveal { flex: none; }
+.delivery-actions { display: inline-flex; flex: none; align-items: center; gap: 1px; opacity: 0; transition: opacity var(--duration-hover) ease; }
+.delivery:is(:hover, :focus-within) .delivery-actions { opacity: 1; }
+@media (hover: none) { .delivery-actions { opacity: 1; } }
+@media (prefers-reduced-motion: reduce) { .delivery-actions { transition: none; } }
 </style>

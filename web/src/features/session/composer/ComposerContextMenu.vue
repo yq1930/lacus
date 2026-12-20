@@ -10,7 +10,7 @@ export type ContextActions = {
 </script>
 
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, useId } from "vue"
+import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, useId } from "vue"
 import { useI18n } from "vue-i18n"
 import { RefreshCw } from "lucide-vue-next"
 import type { ContextPartKind, ContextUsage } from "../../../rpc/protocol"
@@ -43,8 +43,25 @@ const contentStyle = computed(() => shiftX.value === 0 ? undefined : { translate
 const onResize = () => {
   if (details.value?.open === true) shiftX.value = clampPopoverX(content.value)
 }
-onMounted(() => { if (typeof window !== "undefined") window.addEventListener?.("resize", onResize) })
-onBeforeUnmount(() => { if (typeof window !== "undefined") window.removeEventListener?.("resize", onResize) })
+let resizeAttached = false
+const attachResize = () => {
+  if (resizeAttached || typeof window === "undefined") return
+  resizeAttached = true
+  window.addEventListener?.("resize", onResize)
+}
+const detachResize = () => {
+  if (!resizeAttached) return
+  resizeAttached = false
+  if (typeof window !== "undefined") window.removeEventListener?.("resize", onResize)
+}
+onMounted(attachResize)
+onActivated(attachResize)
+onDeactivated(() => {
+  detachResize()
+  shiftX.value = 0
+  if (details.value) details.value.open = false
+})
+onBeforeUnmount(detachResize)
 
 /** Windows offered below the model's, largest first; each still leaves `MIN_ROOM` to fill once a reply's allowance is set aside. */
 const WINDOWS = [800_000, 512_000, 400_000, 256_000, 200_000, 160_000, 128_000, 100_000, 64_000]
@@ -62,7 +79,7 @@ const COLORS: Record<ContextPartKind, string> = {
 }
 const size = computed(() => props.usage.contextWindow)
 const used = computed(() => props.usage.estimatedInputTokens)
-const ratio = computed(() => Math.min(1, Math.max(0, used.value / size.value)))
+const ratio = computed(() => size.value <= 0 ? 0 : Math.min(1, Math.max(0, used.value / size.value)))
 const percentText = computed(() => `${Math.round(ratio.value * 100)}%`)
 const reserve = computed(() => Math.max(0, size.value - props.usage.thresholdTokens))
 const free = computed(() => Math.max(0, props.usage.thresholdTokens - used.value))
@@ -96,6 +113,10 @@ function share(tokens: number): string {
   return `${percent.toFixed(1)}%`
 }
 
+function shareWidth(tokens: number): string {
+  return `${size.value <= 0 ? 0 : Math.min(100, Math.max(0, tokens / size.value * 100))}%`
+}
+
 function message(cause: unknown): string {
   return cause instanceof Error && cause.message ? cause.message : String(cause)
 }
@@ -116,7 +137,7 @@ async function refresh(): Promise<void> {
 
 async function compact(): Promise<void> {
   const run = props.actions?.compact
-  if (run === undefined || compacting.value) return
+  if (run === undefined || compacting.value || props.running) return
   compacting.value = true
   try {
     await run()
@@ -164,6 +185,7 @@ defineExpose({ open })
 /** Escape closes the popover and leaves focus on the dial, so a second Escape is the pane's. */
 function dismiss(event: KeyboardEvent): void {
   if (details.value?.open !== true) return
+  if (event.isComposing || event.keyCode === 229) return
   event.preventDefault()
   event.stopPropagation()
   shiftX.value = 0
@@ -185,8 +207,8 @@ function dismiss(event: KeyboardEvent): void {
       </header>
       <p class="context-total"><strong>{{ t("context.used", { percent: share(used) }) }}</strong><span>{{ formatTokens(used) }} / {{ formatTokens(size) }}</span></p>
       <div class="context-bar" role="img" :aria-label="t('context.used', { percent: share(used) })">
-        <span v-for="part in parts" :key="part.kind" :style="{ width: `${part.tokens / size * 100}%`, background: COLORS[part.kind] }" />
-        <span v-if="parts.length === 0" :style="{ width: `${ratio * 100}%`, background: COLORS.messages }" />
+        <span v-for="part in parts" :key="part.kind" :style="{ width: shareWidth(part.tokens), background: COLORS[part.kind] }" />
+        <span v-if="parts.length === 0" :style="{ width: shareWidth(used), background: COLORS.messages }" />
       </div>
       <ul class="context-parts" :aria-label="t('context.title')">
         <li v-for="part in parts" :key="part.kind">
@@ -197,7 +219,7 @@ function dismiss(event: KeyboardEvent): void {
       </ul>
       <footer class="context-compact">
         <span :data-near="near ? '' : undefined">{{ near ? t("context.compactSoon") : t("context.untilCompact", { tokens: formatTokens(free) }) }}</span>
-        <button v-if="actions?.compact" type="button" class="ui-button" data-variant="secondary" data-size="sm" :disabled="running" :aria-busy="compacting" @click="compact">{{ t(compacting ? "context.compacting" : "context.compact") }}</button>
+        <button v-if="actions?.compact" type="button" class="ui-button" data-variant="secondary" data-size="sm" :disabled="running || compacting" :aria-busy="compacting" @click="compact">{{ t(compacting ? "context.compacting" : "context.compact") }}</button>
       </footer>
       <template v-if="actions?.setWindow">
         <div class="context-window">

@@ -1,4 +1,5 @@
 import type { LineState, LineView } from "../../../lines"
+import type { TimelineRow } from "../../../projection"
 import { MAIN_BRANCH, type ApprovalDecision } from "../../../rpc/protocol"
 
 export type Translate = (key: string, params?: Record<string, unknown>) => string
@@ -61,6 +62,23 @@ export function purposeText(t: Translate, purpose: string): string {
 export function lineName(t: Translate, line: LineView | undefined, branchId: string): string {
   const purpose = purposeText(t, line?.purpose ?? "")
   return purpose === "" ? shortId(branchId) : purpose
+}
+
+/** The latest non-empty assistant reply in a branch's in-memory rows. */
+export function latestAssistantReply(rows: readonly TimelineRow[]): string {
+  for (let index = rows.length - 1; index >= 0; index--) {
+    const row = rows[index]!
+    if (row.kind === "assistant" && row.text.trim() !== "") return row.text
+  }
+  return ""
+}
+
+/** Text flattened onto one line for a compact preview. */
+export function previewLine(text: string, max = 120): string {
+  const line = text.replace(/\s+/g, " ").trim()
+  if (line === "") return ""
+  const characters = [...line]
+  return characters.length <= max ? line : `${characters.slice(0, max).join("").trimEnd()}…`
 }
 
 /**

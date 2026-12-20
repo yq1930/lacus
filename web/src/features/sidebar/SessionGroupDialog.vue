@@ -26,7 +26,7 @@ const ready = computed(() => naming.value
   : choice.value !== "" && choice.value !== ui.sessionGroupOf(target.value)?.id)
 
 async function show(): Promise<void> {
-  dialog.value?.showModal()
+  if (dialog.value && !dialog.value.open) dialog.value.showModal()
   await nextTick()
   if (naming.value) field.value?.select()
 }

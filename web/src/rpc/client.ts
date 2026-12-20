@@ -80,6 +80,8 @@ export class RpcClient {
   stop(): void {
     this.stopped = true
     clearTimeout(this.retry)
+    clearInterval(this.heartbeat)
+    this.heartbeat = undefined
     this.socket?.close()
   }
 
@@ -123,7 +125,13 @@ export class RpcClient {
         if (method !== "daemon.ping") this.probe()
       }, timeoutMs)
       this.pending.set(id, { resolve, reject, timer, ...(progress === undefined ? {} : { progress }) })
-      socket.send(JSON.stringify({ jsonrpc: "2.0", id, method, params }))
+      try {
+        socket.send(JSON.stringify({ jsonrpc: "2.0", id, method, params }))
+      } catch (cause) {
+        clearTimeout(timer)
+        this.pending.delete(id)
+        reject(cause)
+      }
     }).then(read)
   }
 
@@ -190,6 +198,7 @@ export class RpcClient {
       if (socket !== undefined) this.abandon(socket)
       return
     }
+    if (this.stopped || this.socket !== socket) return
     if (hello.protocolVersion !== PROTOCOL_VERSION) {
       this.stopped = true
       this.handlers.phase("version-mismatch")
@@ -200,6 +209,7 @@ export class RpcClient {
     this.connectedOnce = true
     this.handshaken = true
     this.attempt = 0
+    clearInterval(this.heartbeat)
     this.heartbeat = setInterval(() => void this.ping(HEARTBEAT_TIMEOUT_MS), HEARTBEAT_INTERVAL_MS)
     this.handlers.phase("connected")
     this.handlers.ready(hello, reconnected)

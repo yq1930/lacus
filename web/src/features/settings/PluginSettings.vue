@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, ref, watch } from "vue"
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue"
 import { ChevronRight, Plus, Search, X } from "lucide-vue-next"
 import ConfirmDialog from "../../components/ConfirmDialog.vue"
 import { useSettingsText } from "../../i18n/settings-general"
@@ -26,7 +26,10 @@ const toast = useToastStore()
 const confirm = ref<InstanceType<typeof ConfirmDialog>>()
 const plugins = ref<PluginEntry[]>()
 const search = ref("")
-const busy = ref(false)
+const loadingPlugins = ref(false)
+const loadingMarkets = ref(false)
+const mutating = ref(false)
+const busy = computed(() => loadingPlugins.value || loadingMarkets.value || mutating.value)
 const error = ref("")
 const installDialog = ref<HTMLDialogElement>()
 const source = installSource()
@@ -72,40 +75,47 @@ function select(value: Tab): void {
 }
 /** Arrow keys move between the tabs, as a tab list's do. */
 function onTabKey(event: KeyboardEvent): void {
+  if (event.isComposing || event.keyCode === 229) return
   const index = tabs.value.indexOf(tab.value)
-  const step = event.key === "ArrowRight" ? 1 : event.key === "ArrowLeft" ? -1 : 0
-  if (step === 0 || index < 0) return
-  event.preventDefault()
-  const list = event.currentTarget as HTMLElement
-  const next = tabs.value[(index + step + tabs.value.length) % tabs.value.length]
+  if (index < 0) return
+  let next: Tab | undefined
+  if (event.key === "ArrowRight") next = tabs.value[(index + 1) % tabs.value.length]
+  else if (event.key === "ArrowLeft") next = tabs.value[(index - 1 + tabs.value.length) % tabs.value.length]
+  else if (event.key === "Home") next = tabs.value[0]
+  else if (event.key === "End") next = tabs.value[tabs.value.length - 1]
+  else return
   if (next === undefined) return
+  event.preventDefault?.()
   select(next)
-  void nextTick(() => list.querySelector<HTMLElement>(`#plugins-tab-${next}`)?.focus())
+  const list = event.currentTarget as HTMLElement | undefined
+  if (list !== undefined && typeof list.querySelector === "function") {
+    void nextTick(() => list.querySelector<HTMLElement>(`#plugins-tab-${next}`)?.focus?.())
+  }
 }
 
 async function read(): Promise<void> {
   plugins.value = await connection.client.call("plugin.list", {}, readPlugins)
 }
 async function load(): Promise<void> {
-  busy.value = true
+  loadingPlugins.value = true
   error.value = ""
   try {
     if (!connection.supports("plugin.list")) throw new Error(s('Plugin management is not available on this server.', '此服务器不支持插件管理。'))
     await read()
     await refreshMarketsIfLoaded()
   } catch (cause) { error.value = pluginErrorMessage(cause, s) }
-  finally { busy.value = false }
+  finally { loadingPlugins.value = false }
 }
 async function run(method: string, params: Record<string, unknown>): Promise<void> {
   if (busy.value) return
-  busy.value = true
+  mutating.value = true
   error.value = ""
   try {
     await connection.client.call(method, params, readAck, 180_000)
     await read()
     await refreshMarketsIfLoaded()
   } catch (cause) { error.value = pluginErrorMessage(cause, s) }
-  finally { busy.value = false }
+  finally { mutating.value = false }
 }
 const actions = pluginActions(s, async (text, options) => await confirm.value?.open(text, options) === true, run)
 
@@ -121,9 +131,10 @@ async function refreshMarketsIfLoaded(): Promise<void> {
   if (markets.value !== undefined) await refreshMarkets()
 }
 async function loadMarkets(): Promise<void> {
-  busy.value = true
+  if (loadingMarkets.value) return
+  loadingMarkets.value = true
   try { await refreshMarkets() }
-  finally { busy.value = false }
+  finally { loadingMarkets.value = false }
 }
 watch(tab, (value) => {
   if (value !== "installed" && markets.value === undefined) void loadMarkets()
@@ -132,7 +143,7 @@ watch(tab, (value) => {
 async function installFromMarket(market: string, plugin: string): Promise<void> {
   if (busy.value) return
   if (!await confirm.value?.open(s(`Install ${plugin}?`, `安装「${plugin}」？`), { confirmLabel: s('Install', '安装'), variant: "primary", detail: s('Plugins run code and configured commands with your user privileges.', '插件会以你的用户权限运行代码和已配置的命令。') })) return
-  busy.value = true
+  mutating.value = true
   error.value = ""
   installing.value = `${market}/${plugin}`
   try {
@@ -142,20 +153,20 @@ async function installFromMarket(market: string, plugin: string): Promise<void> 
     await refreshMarkets()
   } catch (cause) { error.value = pluginErrorMessage(cause, s) }
   finally {
-    busy.value = false
+    mutating.value = false
     installing.value = undefined
   }
 }
 /** Adds a marketplace; failures reach the caller, so the add dialog shows them inline and the official shortcut in the page banner. */
 async function addMarket(source: Record<string, string>): Promise<boolean> {
   if (busy.value || !canAdd.value) return false
-  busy.value = true
+  mutating.value = true
   try {
     const result = await connection.client.call("plugin.market.add", { source }, readMarketResult, 300_000)
     toast.push({ tone: "success", title: s('Marketplace added', '已添加插件市场'), description: result.name })
     await refreshMarkets()
     return true
-  } finally { busy.value = false }
+  } finally { mutating.value = false }
 }
 async function addOfficial(): Promise<void> {
   if (addingOfficial.value || busy.value || !canAdd.value) return
@@ -170,30 +181,30 @@ function showMarkets(): void {
 }
 async function updateMarket(name: string): Promise<void> {
   if (busy.value) return
-  busy.value = true
+  mutating.value = true
   error.value = ""
   try {
     const result = await connection.client.call("plugin.market.update", { name }, readMarketResult, 300_000)
     toast.push({ tone: "success", title: result.changed ? s('Marketplace updated', '插件市场已更新') : s('Marketplace is up to date', '插件市场已是最新') })
     await refreshMarkets()
   } catch (cause) { error.value = pluginErrorMessage(cause, s) }
-  finally { busy.value = false }
+  finally { mutating.value = false }
 }
 async function removeMarket(name: string): Promise<void> {
   if (busy.value) return
   if (!await confirm.value?.open(s(`Remove ${name}?`, `移除市场「${name}」？`), { confirmLabel: s('Remove', '移除'), detail: s('Installed plugins stay installed.', '已安装的插件不受影响。') })) return
-  busy.value = true
+  mutating.value = true
   error.value = ""
   try {
     await connection.client.call("plugin.market.remove", { name }, readAck)
     await refreshMarkets()
   } catch (cause) { error.value = pluginErrorMessage(cause, s) }
-  finally { busy.value = false }
+  finally { mutating.value = false }
 }
 
 function openInstall(): void {
   installError.value = ""
-  installDialog.value?.showModal()
+  if (installDialog.value && !installDialog.value.open) installDialog.value.showModal()
 }
 function resetInstall(): void {
   clearSource(source)
@@ -207,13 +218,13 @@ function closeInstall(): void {
 }
 async function install(): Promise<void> {
   if (busy.value || !source.location.trim()) return
-  busy.value = true
+  mutating.value = true
   installError.value = ""
   try {
     await connection.client.call("plugin.install", { source: sourceParams(source), ...idParams(source), enable: enable.value }, readAck, 180_000)
   } catch (cause) {
     installError.value = pluginErrorMessage(cause, s)
-    busy.value = false
+    mutating.value = false
     return
   }
   toast.push({ tone: "success", title: s('Plugin installed', '插件已安装'), description: sourceName(source) })
@@ -223,10 +234,11 @@ async function install(): Promise<void> {
     try { await read() } catch (cause) { error.value = pluginErrorMessage(cause, s) }
     await refreshMarketsIfLoaded()
   }
-  finally { busy.value = false }
+  finally { mutating.value = false }
 }
 reloadSettingsOnReconnect(connection, load, dirty)
 onMounted(load)
+onBeforeUnmount(() => installDialog.value?.close())
 </script>
 
 <template>

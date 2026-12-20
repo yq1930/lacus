@@ -14,40 +14,48 @@ export const useModelsStore = defineStore("models", () => {
   /** The providers the account serves, which an untargeted request tries before the static ones. */
   const accountIds = shallowRef<ReadonlySet<string>>(new Set())
   let loading: Promise<void> | undefined
+  let loadSeq = 0
 
   const available = computed(() => {
     const connection = useConnectionStore()
     return connection.supports("provider.list") && connection.supports("provider.catalog")
   })
 
-  function load(): Promise<void> {
-    loading ??= loadProviders().finally(() => { loading = undefined })
+  function load(force = false): Promise<void> {
+    if (!force && loading !== undefined) return loading
+    const seq = ++loadSeq
+    const current = loadProviders(seq).finally(() => {
+      if (loading === current) loading = undefined
+    })
+    loading = current
     return loading
   }
 
-  async function loadProviders(): Promise<void> {
+  async function loadProviders(seq: number): Promise<void> {
     const connection = useConnectionStore()
     const client = connection.client
-    error.value = ""
+    if (seq === loadSeq) error.value = ""
     const discovery = await Promise.allSettled([
       client.call("provider.list", {}, readProviderList).then((list) => list.filter((provider) => provider.enabled)),
       connection.supports("account.providers") ? client.call("account.providers", {}, readAccountProviders) : [],
     ])
+    if (seq !== loadSeq) return
+    let failure = ""
     const [listed, managed] = discovery.map((result) => {
       if (result.status === "rejected") {
-        error.value = result.reason instanceof Error ? result.reason.message : String(result.reason)
+        failure = failure || (result.reason instanceof Error ? result.reason.message : String(result.reason))
         return []
       }
       return result.value
     })
-    accountIds.value = new Set(managed!.map((provider) => provider.providerId))
     const candidates = [...listed!, ...managed!]
     const usable = [...new Map(candidates.map((provider) => [provider.providerId, provider])).values()]
     const catalogs = await Promise.allSettled(usable.map((provider) => client.call("provider.catalog", { providerId: provider.providerId }, readProviderCatalog)))
-    providers.value = usable.flatMap((provider, index) => {
+    if (seq !== loadSeq) return
+    const next = usable.flatMap((provider, index) => {
       const result = catalogs[index]!
       if (result.status === "rejected") {
-        error.value = result.reason instanceof Error ? result.reason.message : String(result.reason)
+        failure = failure || (result.reason instanceof Error ? result.reason.message : String(result.reason))
         return []
       }
       const catalog = result.value
@@ -56,6 +64,10 @@ export const useModelsStore = defineStore("models", () => {
       const models = catalog.models.filter((model) => model.unavailableReason === undefined && !disabled.has(model.id))
       return models.length === 0 ? [] : [{ providerId: provider.providerId, name: provider.displayName, models }]
     })
+    error.value = failure
+    if (next.length === 0 && failure !== "" && providers.value !== undefined) return
+    accountIds.value = new Set(managed!.map((provider) => provider.providerId))
+    providers.value = next
   }
 
   /** The defaults the entry reports for `cwd`: the workspace's (none for an empty `cwd`), then the global one. */

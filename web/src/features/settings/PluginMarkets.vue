@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref } from "vue"
+import { onBeforeUnmount, ref } from "vue"
 import { useI18n } from "vue-i18n"
 import { Plus, RefreshCw, Trash2, X } from "lucide-vue-next"
 import RowActionMenu from "../../components/RowActionMenu.vue"
@@ -36,7 +36,7 @@ function meta(market: Market): string[] {
 function open(): void {
   text.value = ""
   dialogError.value = ""
-  dialog.value?.showModal()
+  if (dialog.value && !dialog.value.open) dialog.value.showModal()
 }
 function close(): void {
   if (adding.value) return
@@ -57,6 +57,7 @@ async function submit(): Promise<void> {
     dialogError.value = pluginErrorMessage(cause, s)
   } finally { adding.value = false }
 }
+onBeforeUnmount(() => dialog.value?.close())
 </script>
 
 <template>

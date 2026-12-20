@@ -1,7 +1,9 @@
 <script setup lang="ts">
 import { computed, nextTick, ref } from "vue"
 import { useI18n } from "vue-i18n"
-import { GitBranch, ListTree, Plus, X } from "lucide-vue-next"
+import { Ban, Copy, GitBranch, ListTree, Plus, X } from "lucide-vue-next"
+import { copyText } from "../../../clipboard"
+import RowActionMenu from "../../../components/RowActionMenu.vue"
 import { MAIN_BRANCH } from "../../../rpc/protocol"
 import { useChatStore } from "../../../stores/chat"
 import { useToastStore } from "../../../stores/toast"
@@ -18,6 +20,8 @@ const ui = useUiStore()
 const panes = usePanesStore()
 const toast = useToastStore()
 const tablist = ref<HTMLElement>()
+const tabMenu = ref<InstanceType<typeof RowActionMenu>>()
+const menuTarget = ref<string>()
 
 const view = computed(() => chat.views[props.sessionId])
 const tabs = computed(() => panes.lineTabs[props.sessionId] ?? [])
@@ -61,6 +65,31 @@ function closeTab(branchId: string): void {
   panes.closeLineTab(props.sessionId, branchId)
 }
 
+function closeOtherTabs(branchId: string): void {
+  for (const id of [...tabs.value]) {
+    if (id !== branchId) panes.closeLineTab(props.sessionId, id)
+  }
+  activate(branchId)
+}
+
+async function copyBranchId(branchId: string): Promise<void> {
+  try {
+    await copyText(branchId)
+    toast.push({ tone: "success", title: t("lines.branchIdCopied"), description: shortId(branchId) })
+  } catch {
+    toast.push({ tone: "danger", title: t("chat.copyFailed") })
+  }
+}
+
+function endBranch(branchId: string): void {
+  ui.requestEndLine({ sessionId: props.sessionId, branchId, purpose: title(branchId) })
+}
+
+function openTabMenu(event: MouseEvent, branchId: string): void {
+  menuTarget.value = branchId
+  void tabMenu.value?.open(event)
+}
+
 function newLine(): void {
   const at = view.value?.lastTurnEnd
   if (at === undefined) {
@@ -77,15 +106,29 @@ function onKeydown(event: KeyboardEvent): void {
   const order = [undefined, ...tabs.value]
   const index = order.findIndex((id) => id === active.value)
   const next = order[(index + (event.key === "ArrowRight" ? 1 : -1) + order.length) % order.length]
-  event.preventDefault()
+  event.preventDefault?.()
   if (next === undefined) openLines()
   else activate(next)
-  void nextTick(() => tablist.value?.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]')?.focus())
+  void nextTick(() => {
+    const element = tablist.value
+    if (element === undefined || typeof element.querySelector !== "function") return
+    element.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]')?.focus?.()
+  })
 }
 </script>
 
 <template>
   <div class="lines-panel" role="region" :aria-label="t('lines.panelAria')">
+    <RowActionMenu ref="tabMenu" :label="t('lines.tabActions', { name: menuTarget === undefined ? '' : title(menuTarget) })">
+      <template #trigger />
+      <template v-if="menuTarget">
+        <button type="button" class="ui-menu-item" @click="closeTab(menuTarget)"><X aria-hidden="true" />{{ t("lines.closeTabAction") }}</button>
+        <button type="button" class="ui-menu-item" @click="closeOtherTabs(menuTarget)"><X aria-hidden="true" />{{ t("lines.closeOtherTabs") }}</button>
+        <button type="button" class="ui-menu-item" @click="copyBranchId(menuTarget)"><Copy aria-hidden="true" />{{ t("lines.copyBranchId") }}</button>
+        <hr class="ui-menu-separator">
+        <button type="button" class="ui-menu-item" data-tone="danger" @click="endBranch(menuTarget)"><Ban aria-hidden="true" />{{ t("lines.endBranch") }}</button>
+      </template>
+    </RowActionMenu>
     <header class="lines-tabs">
       <div ref="tablist" class="lines-tablist" role="tablist" :aria-label="t('lines.title')" @keydown="onKeydown">
         <button
@@ -100,8 +143,8 @@ function onKeydown(event: KeyboardEvent): void {
           <span class="lines-tab-title">{{ t("lines.title") }}</span>
           <span v-if="lineCount > 0" class="ui-badge" data-size="sm">{{ lineCount }}</span>
         </button>
-        <div v-for="branchId in tabs" :key="branchId" class="lines-tab-wrap" :class="{ 'is-active': active === branchId }">
-          <button type="button" class="lines-tab" role="tab" :aria-selected="active === branchId" @click="activate(branchId)">
+        <div v-for="branchId in tabs" :key="branchId" class="lines-tab-wrap" :class="{ 'is-active': active === branchId }" @contextmenu.prevent="openTabMenu($event, branchId)">
+          <button type="button" class="lines-tab" role="tab" :aria-selected="active === branchId" @mousedown.middle.prevent @auxclick.middle.prevent="closeTab(branchId)" @click="activate(branchId)">
             <GitBranch :size="14" aria-hidden="true" :class="{ 'is-running': busy(branchId) }" />
             <span class="lines-tab-title">{{ title(branchId) }}</span>
             <span class="lines-tab-id">{{ shortId(branchId) }}</span>

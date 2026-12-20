@@ -9,7 +9,7 @@ export const CYCLE_MODES: readonly WorkMode[] = ["auto", "workspace-write", "pla
 </script>
 
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, type Component } from "vue"
+import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, type Component } from "vue"
 import { RouterLink } from "vue-router"
 import { useI18n } from "vue-i18n"
 import { Check, ChevronDown, Eye, Hand, ListChecks, PencilLine, ShieldCheck, Zap } from "lucide-vue-next"
@@ -37,8 +37,25 @@ const contentStyle = computed(() => shiftX.value === 0 ? undefined : { translate
 const onResize = () => {
   if (details.value?.open === true) shiftX.value = clampPopoverX(content.value)
 }
-onMounted(() => { if (typeof window !== "undefined") window.addEventListener?.("resize", onResize) })
-onBeforeUnmount(() => { if (typeof window !== "undefined") window.removeEventListener?.("resize", onResize) })
+let resizeAttached = false
+const attachResize = () => {
+  if (resizeAttached || typeof window === "undefined") return
+  resizeAttached = true
+  window.addEventListener?.("resize", onResize)
+}
+const detachResize = () => {
+  if (!resizeAttached) return
+  resizeAttached = false
+  if (typeof window !== "undefined") window.removeEventListener?.("resize", onResize)
+}
+onMounted(attachResize)
+onActivated(attachResize)
+onDeactivated(() => {
+  detachResize()
+  shiftX.value = 0
+  if (details.value) details.value.open = false
+})
+onBeforeUnmount(detachResize)
 
 const ICONS: Record<WorkMode, Component> = {
   "ask": Hand,
@@ -143,8 +160,8 @@ defineExpose({ open: () => {
 .work-mode-menu .work-mode-trigger { gap: var(--space-1); color: var(--muted-foreground); }
 .work-mode-menu .work-mode-trigger > svg { width: 14px; height: 14px; }
 .work-mode-menu .work-mode-trigger[data-mode="plan"] { border-color: color-mix(in oklab, var(--primary) 25%, transparent); background: var(--primary-soft); color: var(--primary-ink); }
-.work-mode-menu .work-mode-trigger[data-mode="full-access"] { border-color: color-mix(in oklab, var(--warning) 40%, transparent); background: color-mix(in oklab, var(--warning) 16%, transparent); color: var(--warning); }
-.work-mode-menu .work-mode-trigger[data-mode="full-access"] > svg:first-child { color: var(--warning); }
+.work-mode-menu .work-mode-trigger[data-mode="full-access"] { border-color: color-mix(in oklab, var(--warning) 40%, transparent); background: color-mix(in oklab, var(--warning) 16%, transparent); color: color-mix(in oklab, var(--warning) 72%, var(--foreground)); }
+.work-mode-menu .work-mode-trigger[data-mode="full-access"] > svg:first-child { color: color-mix(in oklab, var(--warning) 72%, var(--foreground)); }
 .work-mode-menu .work-mode-trigger[data-mode="workspace-write"] > svg:first-child { color: var(--success); }
 .work-mode-chevron { transition: transform var(--duration-press) var(--ease-out); }
 .work-mode-menu[open] .work-mode-chevron { transform: rotate(180deg); }

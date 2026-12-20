@@ -69,9 +69,15 @@ const splitId = computed(() => {
   const id = ui.splitSessionId
   return route.name === "chat-session" && id !== undefined && id !== sessionId.value && ui.splitAvailable && sessions.byId.has(id) ? id : undefined
 })
-watch(splitId, (id) => { if (id === undefined) ui.activePane = "main" })
+watch(splitId, (id) => {
+  if (id === undefined) {
+    ui.activePane = "main"
+    return
+  }
+  clearSessionNotifications(id)
+  ui.setUnread(id, false)
+}, { immediate: true })
 watch(sessionId, (id) => { if (id) clearSessionNotifications(id) }, { immediate: true })
-watch(() => ui.splitSessionId, (id) => { if (id) clearSessionNotifications(id) })
 // Every window opens the panes the model shows in the Sessions it has open.
 useToolPanes()
 // Background work runs once, in the main window.

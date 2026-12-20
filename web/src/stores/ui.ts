@@ -200,6 +200,9 @@ export const useUiStore = defineStore("ui", () => {
   const splitAvailable = computed(() => shellWidth.value >= SPLIT_MIN_WIDTH)
   /** The split Session only counts while the shell shows it beside a routed Session. */
   const visibleSplitSessionId = computed(() => viewingSessionId.value !== undefined && splitAvailable.value ? splitSessionId.value : undefined)
+  watch(visibleSplitSessionId, (sessionId) => {
+    if (sessionId !== undefined && unread.value.includes(sessionId)) unread.value = unread.value.filter((id) => id !== sessionId)
+  })
   /** The pane the operator last pressed or focused; it takes the keyboard's approvals. */
   const activePane = ref<Pane>("main")
 

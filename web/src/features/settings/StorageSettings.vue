@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, useId } from "vue"
+import { computed, onBeforeUnmount, onMounted, ref, useId } from "vue"
 import { RouterLink } from "vue-router"
 import { useI18n } from "vue-i18n"
 import { FolderOpen, GitBranch, RefreshCw } from "lucide-vue-next"
@@ -55,7 +55,7 @@ const supported = computed(() => connection.supports("storage.usage"))
 const text = (value: Bilingual) => s(value[0], value[1])
 
 async function load(): Promise<void> {
-  if (busy.value || !supported.value) return
+  if (busy.value || working.value || !supported.value) return
   busy.value = true
   error.value = ""
   try {
@@ -187,7 +187,7 @@ async function removeOne(worktree: WorktreeView): Promise<void> {
 function openCleanup(): void {
   now.value = Date.now()
   cleanupUncommitted.value = false
-  cleanup.value?.showModal()
+  if (cleanup.value && !cleanup.value.open) cleanup.value.showModal()
 }
 
 async function runCleanup(): Promise<void> {
@@ -200,7 +200,8 @@ async function removeOrphans(): Promise<void> {
   const list = orphans.value
   if (working.value || list.length === 0) return
   const one = list.length === 1
-  if (!await confirm.value?.open(s(`Delete ${one ? "the folder" : `${list.length} folders`} of deleted chats?`, `删除 ${list.length} 个已删除会话留下的目录？`), { confirmLabel: s("Delete", "删除"), detail: s(`${one ? "Its chat is" : "Their chats are"} already deleted; the files in ${one ? "it" : "them"} (${formatBytes(orphanBytes.value)}) are deleted for good.`, `对应的会话已经删除，里面的文件（${formatBytes(orphanBytes.value)}）会被永久删除。`) })) return
+  const freed = orphanBytes.value
+  if (!await confirm.value?.open(s(`Delete ${one ? "the folder" : `${list.length} folders`} of deleted chats?`, `删除 ${list.length} 个已删除会话留下的目录？`), { confirmLabel: s("Delete", "删除"), detail: s(`${one ? "Its chat is" : "Their chats are"} already deleted; the files in ${one ? "it" : "them"} (${formatBytes(freed)}) are deleted for good.`, `对应的会话已经删除，里面的文件（${formatBytes(freed)}）会被永久删除。`) })) return
   working.value = true
   const failures: string[] = []
   for (const folder of list) {
@@ -209,12 +210,13 @@ async function removeOrphans(): Promise<void> {
   }
   working.value = false
   if (failures.length > 0) toast.push({ tone: "danger", title: s("Some folders were not deleted", "有目录没能删除"), description: failures.join("\n") })
-  else toast.push({ tone: "success", title: s(`Deleted ${one ? "1 folder" : `${list.length} folders`}`, `已删除 ${list.length} 个目录`), description: s(`Freed ${formatBytes(orphanBytes.value)}.`, `释放了 ${formatBytes(orphanBytes.value)}。`) })
+  else toast.push({ tone: "success", title: s(`Deleted ${one ? "1 folder" : `${list.length} folders`}`, `已删除 ${list.length} 个目录`), description: s(`Freed ${formatBytes(freed)}.`, `释放了 ${formatBytes(freed)}。`) })
   await load()
 }
 
 reloadSettingsOnReconnect(connection, load)
 onMounted(load)
+onBeforeUnmount(() => cleanup.value?.close())
 </script>
 
 <template>
