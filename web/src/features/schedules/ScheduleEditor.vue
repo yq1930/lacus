@@ -32,6 +32,7 @@ const maxRunMinutes = ref(60)
 const catchUp = ref(true)
 const enabled = ref(true)
 const saving = ref(false)
+const composing = ref(false)
 const error = ref("")
 let generation = 0
 
@@ -93,6 +94,7 @@ async function open(job?: ScheduleJob, folder = ""): Promise<void> {
   catchUp.value = job?.catchUp ?? true
   enabled.value = job?.enabled ?? true
   saving.value = false
+  composing.value = false
   error.value = ""
   dialog.value?.showModal()
   await nextTick()
@@ -101,8 +103,15 @@ async function open(job?: ScheduleJob, folder = ""): Promise<void> {
 }
 
 function close(): void {
+  if (saving.value) return
   ++generation
   dialog.value?.close()
+}
+
+function onCancel(event: Event): void {
+  event.preventDefault()
+  if (saving.value || composing.value || (event as Event & { isComposing?: boolean }).isComposing === true) return
+  close()
 }
 
 async function pickFolder(): Promise<void> {
@@ -135,6 +144,7 @@ async function save(): Promise<void> {
       ...(editing.value === undefined ? {} : { revision: editing.value.revision }),
     }, readSavedJob)
     if (request !== generation) return
+    saving.value = false
     emit("saved", job)
     close()
   } catch (cause) {
@@ -149,16 +159,16 @@ defineExpose({ open })
 </script>
 
 <template>
-  <dialog ref="dialog" class="ui-dialog schedule-editor" data-size="lg" :aria-labelledby="id" @cancel.prevent="close">
+  <dialog ref="dialog" class="ui-dialog schedule-editor" data-size="lg" :aria-labelledby="id" @cancel.prevent="onCancel">
     <form @submit.prevent="save">
       <header class="ui-dialog-header"><h2 :id="id" class="ui-dialog-title">{{ editing ? t("schedules.editTitle") : t("schedules.new") }}</h2></header>
       <div class="schedule-fields">
-        <label><span class="ui-label">{{ t("schedules.name") }}</span><input ref="nameField" v-model="name" class="ui-field" maxlength="256" required /></label>
-        <label><span class="ui-label">{{ t("schedules.prompt") }}</span><textarea v-model="prompt" class="ui-field" rows="4" required /></label>
+        <label><span class="ui-label">{{ t("schedules.name") }}</span><input ref="nameField" v-model="name" class="ui-field" maxlength="256" required @compositionstart="composing = true" @compositionend="composing = false" /></label>
+        <label><span class="ui-label">{{ t("schedules.prompt") }}</span><textarea v-model="prompt" class="ui-field" rows="4" required @compositionstart="composing = true" @compositionend="composing = false" /></label>
         <div>
           <span class="ui-label">{{ t("schedules.workspace") }}</span>
           <span class="schedule-row">
-            <input v-model="cwd" class="ui-field" spellcheck="false" required :aria-label="t('schedules.workspace')" />
+            <input v-model="cwd" class="ui-field" spellcheck="false" required :aria-label="t('schedules.workspace')" @compositionstart="composing = true" @compositionend="composing = false" />
             <UiSelect v-if="workspaces.length" class="schedule-workspace-picker" size="md" :model-value="workspaces.includes(cwd) ? cwd : ''" :options="workspaceOptions" :placeholder="t('schedules.chooseFolder')" :aria-label="t('schedules.workspace')" @change="cwd = $event" />
             <button v-if="canChooseWorkspace" type="button" class="ui-icon-button" data-variant="secondary" data-size="md" :aria-label="t('schedules.chooseFolder')" v-tooltip="t('schedules.chooseFolder')" @click="pickFolder"><FolderOpen aria-hidden="true" /></button>
           </span>
@@ -174,7 +184,7 @@ defineExpose({ open })
               <UiSelect :model-value="form.intervalUnit" :options="intervalUnitOptions" size="md" :aria-label="t('schedules.interval')" @update:model-value="form.intervalUnit = $event as ScheduleForm['intervalUnit']" />
             </template>
             <input v-else-if="form.frequency === 'once'" v-model="form.at" class="ui-field" type="datetime-local" :aria-label="t('schedules.at')" required />
-            <input v-else-if="form.frequency === 'cron'" v-model="form.cron" class="ui-field" spellcheck="false" placeholder="0 9 * * 1-5" :aria-label="t('schedules.cron')" required />
+            <input v-else-if="form.frequency === 'cron'" v-model="form.cron" class="ui-field" spellcheck="false" placeholder="0 9 * * 1-5" :aria-label="t('schedules.cron')" required @compositionstart="composing = true" @compositionend="composing = false" />
           </span>
           <p v-if="zoned(form.frequency) && form.tz !== ''" class="ui-field-hint">{{ t("schedules.timeZone", { tz: form.tz }) }}</p>
         </div>

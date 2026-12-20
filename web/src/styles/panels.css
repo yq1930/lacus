@@ -61,6 +61,7 @@
 .split-resizer:hover::after, .split-resizer:focus-visible::after, .split-resizer[data-resizing="true"]::after { height: 56px; background: var(--primary); }
 .split-resizer:focus-visible { outline: none; }
 .app-shell:has(.split-resizer[data-resizing="true"]) { cursor: col-resize; user-select: none; }
+.app-shell:has(.split-resizer[data-resizing="true"]) iframe { pointer-events: none; }
 .app-shell:has(.split-resizer[data-resizing="true"]) .split-region { border-left-color: transparent; }
 @media (max-width: 1099.98px) { .split-resizer { display: none; } }
 .content-region[data-split="true"] > :is(.main-region, .split-region)[data-active="true"] { box-shadow: inset 0 2px 0 color-mix(in oklab, var(--primary) 55%, transparent); }

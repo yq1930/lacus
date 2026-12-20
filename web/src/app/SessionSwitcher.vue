@@ -2,7 +2,7 @@
 import { computed, nextTick, ref, useId, watch, type Component } from "vue"
 import { useRoute, useRouter, type RouteLocationRaw } from "vue-router"
 import { useI18n } from "vue-i18n"
-import { CalendarClock, Check, CodeXml, Columns2, CornerDownLeft, FileText, Folder, LoaderCircle, MessageSquare, MessageSquarePlus, X } from "lucide-vue-next"
+import { BookOpen, CalendarClock, Check, CodeXml, Columns2, CornerDownLeft, FileText, Folder, Hash, LoaderCircle, MessageSquare, MessageSquarePlus, X } from "lucide-vue-next"
 import { useSessionState, type SessionState } from "../features/sidebar/session-state"
 import { sessionName, useSessionsStore } from "../stores/sessions"
 import { useChatStore } from "../stores/chat"
@@ -15,7 +15,7 @@ import { useUiStore, type Pane } from "../stores/ui"
 import { sessionChanges, workspacePath } from "../features/panes/changes/session-changes"
 import { fileLink } from "../mentions"
 import { canChooseWorkspace, openSessionWindow } from "../desktop"
-import type { SessionSearchHit, SessionSummary } from "../rpc/protocol"
+import type { FileCandidate, SessionSearchHit, SessionSummary } from "../rpc/protocol"
 import { readSessionSearch } from "../rpc/read"
 import { readScheduleJobs, type ScheduleJob } from "../rpc/schedule"
 import { usePaletteActions, type PaletteAction } from "./palette-actions"
@@ -55,6 +55,7 @@ type Row = {
   keepsDrawer?: boolean
   fileEntry?: true
   altRun?: () => void
+  badges?: Array<{ label: string; tone?: "primary" | "success" | "warning" | "danger" }>
 }
 
 const LIMIT = 50
@@ -86,6 +87,9 @@ const category = ref<Category>("all")
 const activeKey = ref<string>()
 const composing = ref(false)
 const matches = ref<SessionSearchHit[]>([])
+const searchedFiles = ref<FileCandidate[]>([])
+const fileSearching = ref(false)
+const fileSearchError = ref(false)
 const jobs = ref<ScheduleJob[]>([])
 const searching = ref(false)
 const searchError = ref(false)
@@ -104,6 +108,15 @@ const words = computed(() => queryText.value.toLocaleLowerCase().split(/\s+/).fi
 const searchesMessages = computed(() => bodySearch.value && (scope.value === "all" || scope.value === "messages"))
 const searchesSchedules = computed(() => scheduleSearch.value && (scope.value === "schedules" || scope.value === "all" && queryText.value !== ""))
 const current = computed(() => typeof route.params.sessionId === "string" ? route.params.sessionId : undefined)
+const canPrefixedSearch = computed(() => route.name === "chat-session" && current.value !== undefined)
+const filePrefixed = computed(() => canPrefixedSearch.value && query.value.trimStart().startsWith("@"))
+const turnPrefixed = computed(() => canPrefixedSearch.value && query.value.trimStart().startsWith("#"))
+const filePrefixText = computed(() => filePrefixed.value ? query.value.trimStart().slice(1).trim() : "")
+const turnPrefixText = computed(() => turnPrefixed.value ? query.value.trimStart().slice(1).trim() : "")
+const prefixed = computed(() => filePrefixed.value || turnPrefixed.value)
+const highlightTerms = computed(() => filePrefixed.value || turnPrefixed.value
+  ? (filePrefixed.value ? filePrefixText.value : turnPrefixText.value).toLocaleLowerCase().split(/\s+/).filter(Boolean)
+  : words.value)
 type SessionFileEntry = { sessionId: string; path: string; relative: string; open: boolean; changed: boolean; active: boolean }
 const sessionFiles = computed<SessionFileEntry[]>(() => {
   const sessionId = current.value
@@ -140,6 +153,114 @@ const sessionFiles = computed<SessionFileEntry[]>(() => {
     || Number(right.open) - Number(left.open)
     || Number(right.changed) - Number(left.changed)
     || left.relative.localeCompare(right.relative))
+})
+const fileSearchEntries = computed<SessionFileEntry[]>(() => {
+  const sessionId = current.value
+  if (sessionId === undefined) return []
+  const root = (sessions.byId.get(sessionId)?.cwd ?? "").replace(/\/+$/, "")
+  const terms = filePrefixText.value.toLocaleLowerCase().split(/\s+/).filter(Boolean)
+  const matchesQuery = (relative: string, path: string): boolean => {
+    if (terms.length === 0) return true
+    const text = `${relative} ${path}`.toLocaleLowerCase()
+    return terms.every((term) => text.includes(term))
+  }
+  const entries = new Map<string, SessionFileEntry>()
+  const add = (entry: SessionFileEntry): void => {
+    if (entry.relative === "") return
+    const existing = entries.get(entry.path)
+    if (existing === undefined) {
+      entries.set(entry.path, entry)
+      return
+    }
+    if (entry.open) existing.open = true
+    if (entry.changed) existing.changed = true
+    if (entry.active) existing.active = true
+  }
+  for (const entry of sessionFiles.value) {
+    if (matchesQuery(entry.relative, entry.path)) add({ ...entry })
+  }
+  for (const candidate of searchedFiles.value) {
+    if (candidate.dir) continue
+    const relative = candidate.relativePath.replace(/\\/g, "/").replace(/^(?:\.\/)+/, "")
+    const path = candidate.absolutePath !== "" ? candidate.absolutePath : root === "" ? relative : `${root}/${relative}`
+    if (matchesQuery(relative, path)) add({ sessionId, path, relative, open: false, changed: false, active: false })
+  }
+  return [...entries.values()].sort((left, right) =>
+    Number(right.active) - Number(left.active)
+    || Number(right.open) - Number(left.open)
+    || Number(right.changed) - Number(left.changed)
+    || left.relative.localeCompare(right.relative))
+})
+type TurnSearchEntry = { key: string; sequence: number; preview: string; chapter: boolean; error: boolean; changes: number }
+function oneLine(value: unknown): string {
+  return typeof value === "string" ? value.replace(/\s+/g, " ").trim() : ""
+}
+function previewText(text: string): string {
+  return oneLine(text).slice(0, 160)
+}
+const turnSearchEntries = computed<TurnSearchEntry[]>(() => {
+  const sessionId = current.value
+  const rows = sessionId === undefined ? undefined : chat.views[sessionId]?.rows
+  if (rows === undefined) return []
+  const entries: TurnSearchEntry[] = []
+  let turn: TurnSearchEntry | undefined
+  let changed = new Set<string>()
+  const finishTurn = (): void => {
+    if (turn !== undefined) turn.changes = changed.size
+  }
+  for (const row of rows) {
+    if (row.kind === "user") {
+      finishTurn()
+      turn = { key: `turn:${row.sequence}`, sequence: row.sequence, preview: previewText(row.text), chapter: false, error: false, changes: 0 }
+      entries.push(turn)
+      changed = new Set<string>()
+      continue
+    }
+    if (row.kind === "tool" && row.name === "mark_chapter" && row.result?.isError !== true) {
+      const title = oneLine(row.input.title)
+      if (title !== "" && row.sequence !== undefined) {
+        const summary = oneLine(row.input.summary)
+        entries.push({ key: `chapter:${row.sequence}`, sequence: row.sequence, preview: summary === "" ? title : `${title} — ${summary}`, chapter: true, error: false, changes: 0 })
+      }
+      continue
+    }
+    if (turn === undefined) continue
+    if (row.kind === "error") turn.error = true
+    else if (row.kind === "turn-summary" && row.outcome === "failed") turn.error = true
+    else if (row.kind === "tool") {
+      if (row.result?.isError === true) turn.error = true
+      const name = row.name.trim().toLowerCase()
+      if ((name === "write" || name === "edit") && row.result !== undefined && row.result.isError !== true) {
+        const declared = row.result.filesWritten?.[0]
+        const path = typeof declared === "string" && declared !== "" ? declared : typeof row.input.path === "string" ? row.input.path : undefined
+        if (path !== undefined && path !== "") changed.add(path)
+      }
+    }
+  }
+  finishTurn()
+  return entries
+})
+const turnRows = computed<Row[]>(() => {
+  const sessionId = current.value
+  if (sessionId === undefined) return []
+  const terms = turnPrefixText.value.toLocaleLowerCase().split(/\s+/).filter(Boolean)
+  return turnSearchEntries.value
+    .filter((entry) => terms.length === 0 || terms.every((term) => `#${entry.sequence} ${entry.preview}`.toLocaleLowerCase().includes(term)))
+    .slice(0, LIMIT)
+    .map((entry) => {
+      const badges: Array<{ label: string; tone?: "primary" | "success" | "warning" | "danger" }> = []
+      if (entry.chapter) badges.push({ label: t("switcher.chapter"), tone: "primary" })
+      if (entry.error) badges.push({ label: t("switcher.turnError"), tone: "danger" })
+      if (!entry.chapter && entry.changes > 0) badges.push({ label: t("switcher.turnChanges", { count: entry.changes }, entry.changes), tone: "warning" })
+      return {
+        key: `turn-search:${entry.key}`,
+        icon: entry.chapter ? BookOpen : Hash,
+        label: `#${entry.sequence}`,
+        ...(entry.preview === "" ? {} : { snippet: entry.preview }),
+        ...(badges.length > 0 ? { badges } : {}),
+        to: { name: "chat-session", params: { sessionId }, query: { message: String(entry.sequence) } },
+      }
+    })
 })
 const sessionsByRecency = computed(() => sessions.workspaces
   .flatMap((workspace) => workspace.sessions.map((session) => ({ session, workspace: workspace.name })))
@@ -255,6 +376,14 @@ const groups = computed(() => {
   const add = (id: string, label: string, rows: Row[]): void => {
     if (rows.length) result.push({ id, label, rows })
   }
+  if (filePrefixed.value) {
+    add("sessionFiles", t("switcher.files"), fileSearchEntries.value.slice(0, LIMIT).map(sessionFileRow))
+    return result
+  }
+  if (turnPrefixed.value) {
+    add("turns", t("switcher.turns"), turnRows.value)
+    return result
+  }
   const all = scope.value === "all"
   if (scope.value === "attention") {
     add("attention", t("switcher.attention"), attentionSessions.value
@@ -345,16 +474,18 @@ const picked = computed(() => rows.value.find((row) => row.key === activeKey.val
   ?? (queryText.value === "" ? rows.value.find((row) => row.key !== current.value && row.fileEntry !== true) : undefined)
   ?? rows.value[0])
 const rowId = (row: Row) => `${id}-${encodeURIComponent(row.key)}`
+const switcherBusy = computed(() => searching.value || loadingJobs.value || fileSearching.value)
+const switcherFailed = computed(() => searchError.value || jobsError.value || fileSearchError.value)
 watch(query, () => { activeKey.value = undefined })
 watch(() => attentionSessions.value.length, (count) => {
   if (count === 0 && category.value === "attention") category.value = "all"
 })
 
-watch([queryText, () => ui.switcherOpen, searchesMessages, () => connection.phase], ([value, open, available, phase], _, onCleanup) => {
+watch([queryText, () => ui.switcherOpen, searchesMessages, () => connection.phase, prefixed], ([value, open, available, phase, isPrefixed], _, onCleanup) => {
   matches.value = []
   searchError.value = false
   searching.value = false
-  if (!open || !available || phase !== "connected" || value === "") return
+  if (!open || !available || phase !== "connected" || value === "" || isPrefixed) return
   searching.value = true
   let stale = false
   const timer = setTimeout(async () => {
@@ -372,6 +503,30 @@ watch([queryText, () => ui.switcherOpen, searchesMessages, () => connection.phas
       if (!stale) searching.value = false
     }
   }, 240)
+  onCleanup(() => { stale = true; clearTimeout(timer) })
+})
+
+watch([filePrefixText, filePrefixed, current, () => ui.switcherOpen, () => connection.phase], ([value, active, sessionId, open, phase], _, onCleanup) => {
+  searchedFiles.value = []
+  fileSearching.value = false
+  fileSearchError.value = false
+  if (!open || !active || sessionId === undefined || phase !== "connected") return
+  fileSearching.value = true
+  let stale = false
+  const timer = setTimeout(async () => {
+    if (stale) return
+    try {
+      const result = await chat.searchFiles(sessionId, value)
+      if (!stale) {
+        searchedFiles.value = result
+        fileSearchError.value = false
+      }
+    } catch {
+      if (!stale) fileSearchError.value = true
+    } finally {
+      if (!stale) fileSearching.value = false
+    }
+  }, 220)
   onCleanup(() => { stale = true; clearTimeout(timer) })
 })
 
@@ -589,7 +744,7 @@ function onCancel(event: Event): void {
             <span class="switcher-label">
               <span class="switcher-title">{{ row.label }}<small v-if="row.secondary" class="switcher-secondary"> · {{ row.secondary }}</small></span>
               <small v-if="row.snippet !== undefined" class="switcher-snippet">
-                <template v-for="(part, index) in snippetSegments(row.snippet, words)" :key="index">
+                <template v-for="(part, index) in snippetSegments(row.snippet, highlightTerms)" :key="index">
                   <mark v-if="part.hit" class="switcher-hit">{{ part.text }}</mark>
                   <template v-else>{{ part.text }}</template>
                 </template>
@@ -598,6 +753,9 @@ function onCancel(event: Event): void {
             <span v-if="row.branch !== undefined || row.time !== undefined" class="switcher-session-meta">
               <span v-if="row.branch !== undefined" class="switcher-branch" :title="row.branch">{{ row.branch }}</span>
               <span v-if="row.time !== undefined" class="switcher-time">{{ row.time }}</span>
+            </span>
+            <span v-if="row.badges !== undefined" class="switcher-badges">
+              <span v-for="(badge, index) in row.badges" :key="index" class="ui-badge" data-size="sm" :data-tone="badge.tone">{{ badge.label }}</span>
             </span>
             <span v-if="row.meta !== undefined" :class="row.meta.startsWith('/') ? 'ui-menu-meta' : 'switcher-state'">{{ row.meta }}</span>
             <kbd v-if="row.keys !== undefined" class="ui-menu-meta switcher-keycap">{{ row.keys }}</kbd>
@@ -619,14 +777,16 @@ function onCancel(event: Event): void {
           </button>
         </div>
       </div>
-      <p v-if="searching || loadingJobs" class="menu-empty" role="status">{{ t("switcher.searching") }}</p>
-      <p v-else-if="searchError || jobsError" class="menu-empty" role="status">{{ t("switcher.searchFailed") }}</p>
+      <p v-if="switcherBusy" class="menu-empty" role="status">{{ t("switcher.searching") }}</p>
+      <p v-else-if="switcherFailed" class="menu-empty" role="status">{{ t("switcher.searchFailed") }}</p>
       <p v-else-if="rows.length === 0" class="menu-empty" role="status">{{ t(scope === "messages" && queryText === "" ? "switcher.messagePrompt" : "switcher.none") }}</p>
     </div>
     <footer class="switcher-keys" aria-hidden="true">
       <span>{{ t("common.close") }} <kbd class="ui-kbd">Esc</kbd></span>
       <span>{{ t("switcher.switchCategory") }} <kbd class="ui-kbd">Tab</kbd><kbd class="ui-kbd">{{ shiftKey }}Tab</kbd><template v-if="query === ''"><kbd class="ui-kbd">←</kbd><kbd class="ui-kbd">→</kbd></template></span>
       <span v-if="query === ''">{{ t("switcher.actionsOnly") }} <kbd class="ui-kbd">&gt;</kbd></span>
+      <span v-if="query === '' && canPrefixedSearch">{{ t("switcher.filesPrefix") }} <kbd class="ui-kbd">@</kbd></span>
+      <span v-if="query === '' && canPrefixedSearch">{{ t("switcher.turnsPrefix") }} <kbd class="ui-kbd">#</kbd></span>
       <span>{{ t("switcher.move") }} <kbd class="ui-kbd">↑</kbd><kbd class="ui-kbd">↓</kbd></span>
       <span>{{ t(picked?.run !== undefined && picked.fileEntry !== true ? "switcher.run" : "switcher.open") }} <kbd class="ui-kbd">↵</kbd></span>
       <span v-if="picked?.altRun !== undefined">{{ t("switcher.reference") }} <kbd class="ui-kbd">{{ mac ? "⌥" : "Alt" }}</kbd><kbd class="ui-kbd">↵</kbd></span>
@@ -665,6 +825,8 @@ function onCancel(event: Event): void {
 .switcher-hit { padding: 0; border-radius: 2px; background: color-mix(in oklab, var(--primary) 24%, transparent); color: var(--foreground); }
 .switcher-list .message-match { height: auto; min-height: var(--space-12); padding-block: var(--space-2); }
 .switcher-state { flex: none; color: var(--muted-foreground); font-size: var(--text-sm); }
+.switcher-badges { display: inline-flex; flex: none; align-items: center; gap: 4px; }
+.switcher-badges .ui-badge { height: 18px; font-size: var(--text-2xs); }
 .switcher-session-meta { display: inline-flex; min-width: 0; flex: none; align-items: center; gap: var(--space-1); color: var(--muted-foreground); font-size: var(--text-xs); }
 .switcher-branch { max-width: 120px; overflow: hidden; font-family: var(--font-mono); text-overflow: ellipsis; white-space: nowrap; }
 .switcher-time { flex: none; font-family: var(--font-mono); font-variant-numeric: tabular-nums; }

@@ -198,6 +198,8 @@ export const useUiStore = defineStore("ui", () => {
   /** The Session shown beside the routed one, when the shell is wide enough. */
   const splitSessionId = ref(persisted.splitSessionId)
   const splitAvailable = computed(() => shellWidth.value >= SPLIT_MIN_WIDTH)
+  /** The split Session only counts while the shell shows it beside a routed Session. */
+  const visibleSplitSessionId = computed(() => viewingSessionId.value !== undefined && splitAvailable.value ? splitSessionId.value : undefined)
   /** The pane the operator last pressed or focused; it takes the keyboard's approvals. */
   const activePane = ref<Pane>("main")
 
@@ -320,7 +322,7 @@ export const useUiStore = defineStore("ui", () => {
   }
 
   function markUnread(sessionId: string): void {
-    if (sessionId !== viewingSessionId.value && sessionId !== splitSessionId.value && !unread.value.includes(sessionId)) unread.value = [...unread.value, sessionId]
+    if (sessionId !== viewingSessionId.value && sessionId !== visibleSplitSessionId.value && !unread.value.includes(sessionId)) unread.value = [...unread.value, sessionId]
   }
 
   /** Marks a Session unread or read from its menu, as Claude Code's "Mark as unread". */
@@ -433,7 +435,7 @@ export const useUiStore = defineStore("ui", () => {
     detailWidth, splitRatio, setSplitRatio, newLine, endingLine, setDetailWidth,
     sidebarGroupBy, sidebarSortBy, workspaceOrder, sidebarItems, setSidebarItem, sidebarShowEmpty, sidebarShowMembers,
     sessionGroups, sessionGroupOf, moveToSessionGroup, createSessionGroup, renameSessionGroup, deleteSessionGroup,
-    viewingSessionId, unread, viewSession, markUnread, setUnread, splitSessionId, splitAvailable, activePane, openSplit, closeSplit,
+    viewingSessionId, unread, viewSession, markUnread, setUnread, splitSessionId, splitAvailable, visibleSplitSessionId, activePane, openSplit, closeSplit,
     reviewNotes, addReviewNote, removeReviewNote, clearReviewNotes, composerInsert, requestComposerInsert, composerMenu, requestComposerMenu, interruptRequest, requestInterrupt, findRequest, requestFind, turnNavRequest, requestTurnNav, shortcutsOpen, switcherOpen, statsTab,
     composers, registerComposer, newSessionText, requestNewSessionText,
     approvalKeyboard,

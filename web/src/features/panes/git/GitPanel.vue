@@ -2,7 +2,7 @@
 import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from "vue"
 import { useRouter } from "vue-router"
 import { useI18n } from "vue-i18n"
-import { ChevronRight, CircleCheck, CircleDashed, CircleMinus, CircleX, Copy, ExternalLink, FileCode, FileDiff, GitCommit, GitFork, GitPullRequest, History, LoaderCircle, MessageSquare, Minus, Plus, RefreshCw, RotateCcw, Search, Sparkles, Trash2, Wrench, X } from "lucide-vue-next"
+import { Check, ChevronRight, CircleCheck, CircleDashed, CircleMinus, CircleX, Copy, ExternalLink, FileCode, FileDiff, GitCommit, GitFork, GitPullRequest, History, LoaderCircle, MessageSquare, MessageSquarePlus, Minus, Plus, RefreshCw, RotateCcw, Search, Sparkles, Trash2, Wrench, X } from "lucide-vue-next"
 import ConfirmDialog from "../../../components/ConfirmDialog.vue"
 import DiffLines from "../../../components/DiffLines.vue"
 import { sendCommandToTerminal } from "../../../components/markdown-code"
@@ -61,10 +61,23 @@ const committing = ref(false)
 const pending = ref<string>()
 const expanded = ref<Record<string, boolean>>({})
 const diffs = ref<Record<string, DiffState>>({})
+const COMMIT_PAGE = 15
 const historyOpen = ref(false)
 const commits = ref<GitCommitEntry[]>()
 const commitsError = ref("")
 const commitsLoading = ref(false)
+const commitLimit = ref(COMMIT_PAGE)
+const commitHasMore = ref(true)
+const commitFilter = ref("")
+const commitFilterComposing = ref(false)
+const copiedCommit = ref<string>()
+let copiedCommitTimer: ReturnType<typeof setTimeout> | undefined
+const filteredCommits = computed(() => {
+  const list = commits.value ?? []
+  const query = commitFilter.value.trim().toLowerCase()
+  if (query === "") return list
+  return list.filter((entry) => entry.subject.toLowerCase().includes(query) || entry.author.toLowerCase().includes(query) || entry.hash.toLowerCase().includes(query) || entry.shortHash.toLowerCase().includes(query))
+})
 const commitExpanded = ref<Record<string, boolean>>({})
 const commitDiffs = ref<Record<string, CommitDiffState>>({})
 let historyGeneration = 0
@@ -184,6 +197,12 @@ function resetHistory(): void {
   commitsLoading.value = false
   commitExpanded.value = {}
   commitDiffs.value = {}
+  commitLimit.value = COMMIT_PAGE
+  commitHasMore.value = true
+  commitFilter.value = ""
+  commitFilterComposing.value = false
+  copiedCommit.value = undefined
+  clearTimeout(copiedCommitTimer)
 }
 
 function applyCommits(found: GitCommitEntry[]): void {
@@ -204,19 +223,78 @@ function applyCommits(found: GitCommitEntry[]): void {
 
 async function loadCommits(): Promise<void> {
   const directory = cwd.value
+  const limit = commitLimit.value
   if (directory === undefined || !git.logAvailable || connection.phase !== "connected") return
   const request = ++commitRequest
   commitsLoading.value = true
   commitsError.value = ""
   try {
-    const found = await git.log(directory, 15)
+    const found = await git.log(directory, limit)
     if (request !== commitRequest) return
     applyCommits(found)
+    commitHasMore.value = found.length >= limit
   } catch (cause) {
     if (request !== commitRequest) return
     commitsError.value = message(cause)
   } finally {
     if (request === commitRequest) commitsLoading.value = false
+  }
+}
+
+function loadMoreCommits(): void {
+  if (commitsLoading.value) return
+  commitLimit.value += COMMIT_PAGE
+  void loadCommits()
+}
+
+function onCommitFilterKeydown(event: KeyboardEvent): void {
+  if (event.isComposing || commitFilterComposing.value || event.keyCode === 229) return
+  if (event.key !== "Escape") return
+  if (commitFilter.value !== "") {
+    event.preventDefault()
+    event.stopPropagation()
+    commitFilter.value = ""
+  }
+}
+
+async function copyCommitPatch(entry: GitCommitEntry): Promise<void> {
+  const directory = cwd.value
+  if (directory === undefined) return
+  try {
+    const found = await git.show(directory, entry.hash)
+    await copyText(found.diff)
+    copiedCommit.value = entry.hash
+    clearTimeout(copiedCommitTimer)
+    copiedCommitTimer = setTimeout(() => { copiedCommit.value = undefined }, 1500)
+    toast.push({ tone: "success", title: t("git.commitPatchCopied"), description: entry.shortHash })
+  } catch (cause) {
+    toast.push({ tone: "danger", title: message(cause) })
+  }
+}
+
+async function commitFiles(entry: GitCommitEntry): Promise<string[]> {
+  const cached = commitDiffs.value[entry.hash]
+  if (cached?.status === "loaded") {
+    if (cached.files !== undefined) return cached.files.map((file) => file.path)
+    if (cached.show !== undefined) return parseMultiFileGitDiff(cached.show.diff).map((file) => file.path)
+  }
+  const directory = cwd.value
+  if (directory === undefined) return []
+  const found = await git.show(directory, entry.hash)
+  return parseMultiFileGitDiff(found.diff).map((file) => file.path)
+}
+
+async function askAiAboutCommit(entry: GitCommitEntry): Promise<void> {
+  try {
+    const files = await commitFiles(entry)
+    ui.requestComposerInsert(props.sessionId, t("git.askAiCommitPrompt", {
+      hash: entry.shortHash,
+      subject: entry.subject,
+      author: entry.author,
+      files: files.length > 0 ? files.join("\n") : t("git.askAiCommitNoFiles"),
+    }))
+  } catch (cause) {
+    toast.push({ tone: "danger", title: message(cause) })
   }
 }
 
@@ -728,6 +806,7 @@ onActivated(() => {
 onDeactivated(stopTimer)
 onBeforeUnmount(() => {
   stopTimer()
+  clearTimeout(copiedCommitTimer)
   ++generation
   ++diffGeneration
   ++historyGeneration
@@ -971,51 +1050,75 @@ async function removeWorktree(): Promise<void> {
         <p v-if="commitsError" class="ui-banner" data-tone="danger" role="alert">{{ commitsError }}</p>
         <p v-else-if="commitsLoading && commits === undefined" class="git-note" role="status">{{ t("common.loading") }}</p>
         <p v-else-if="commits !== undefined && commits.length === 0" class="git-note">{{ t("git.noCommits") }}</p>
-        <ul v-else-if="commits !== undefined" :id="historyListId" class="git-history-list">
-          <li v-for="entry in commits" :key="entry.hash" class="git-commit-item">
-            <div class="git-commit-row">
-              <button type="button" class="git-commit-toggle" :aria-expanded="isCommitOpen(entry.hash)" :aria-label="t('git.toggleCommit')" v-tooltip="t('git.toggleCommit')" @click="toggleCommit(entry)">
-                <ChevronRight :size="14" :class="{ 'is-expanded': isCommitOpen(entry.hash) }" aria-hidden="true" />
-              </button>
-              <button type="button" class="ui-badge git-commit-sha" data-size="sm" data-tone="primary" data-mono :aria-label="t('git.copyHash')" v-tooltip="t('git.copyHash')" @click="copyCommitHash(entry.shortHash)">
-                {{ entry.shortHash }}
-              </button>
-              <div class="git-commit-body" @click="toggleCommit(entry)">
-                <div class="git-commit-head">
-                  <span class="git-commit-subject" :title="entry.subject">{{ entry.subject }}</span>
+        <template v-else-if="commits !== undefined">
+          <div class="git-history-search">
+            <div class="ui-field-wrap">
+              <Search aria-hidden="true" />
+              <input v-model="commitFilter" class="ui-field git-filter-input" type="search" spellcheck="false" :placeholder="t('git.searchCommits')" :aria-label="t('git.searchCommits')" @keydown="onCommitFilterKeydown" @compositionstart="commitFilterComposing = true" @compositionend="commitFilterComposing = false">
+            </div>
+          </div>
+          <p v-if="filteredCommits.length === 0" class="git-note" role="status">{{ t("git.noMatchingCommits") }}</p>
+          <ul v-else :id="historyListId" class="git-history-list">
+            <li v-for="entry in filteredCommits" :key="entry.hash" class="git-commit-item">
+              <div class="git-commit-row">
+                <button type="button" class="git-commit-toggle" :aria-expanded="isCommitOpen(entry.hash)" :aria-label="t('git.toggleCommit')" v-tooltip="t('git.toggleCommit')" @click="toggleCommit(entry)">
+                  <ChevronRight :size="14" :class="{ 'is-expanded': isCommitOpen(entry.hash) }" aria-hidden="true" />
+                </button>
+                <button type="button" class="ui-badge git-commit-sha" data-size="sm" data-tone="primary" data-mono :aria-label="t('git.copyHash')" v-tooltip="t('git.copyHash')" @click="copyCommitHash(entry.shortHash)">
+                  {{ entry.shortHash }}
+                </button>
+                <div class="git-commit-body" @click="toggleCommit(entry)">
+                  <div class="git-commit-head">
+                    <span class="git-commit-subject" :title="entry.subject">{{ entry.subject }}</span>
+                  </div>
+                  <div class="git-commit-meta">
+                    <span class="git-commit-author">{{ entry.author }}</span>
+                    <time :datetime="entry.date">{{ formatCommitTime(entry.date) }}</time>
+                  </div>
                 </div>
-                <div class="git-commit-meta">
-                  <span class="git-commit-author">{{ entry.author }}</span>
-                  <time :datetime="entry.date">{{ formatCommitTime(entry.date) }}</time>
+                <div class="git-commit-actions">
+                  <button type="button" class="ui-icon-button git-commit-action" data-variant="ghost" data-size="xs" :aria-label="t('git.copyCommitPatch')" v-tooltip="t('git.copyCommitPatch')" @click.stop="copyCommitPatch(entry)">
+                    <Check v-if="copiedCommit === entry.hash" aria-hidden="true" />
+                    <Copy v-else aria-hidden="true" />
+                  </button>
+                  <button type="button" class="ui-icon-button git-commit-action" data-variant="ghost" data-size="xs" :aria-label="t('git.askAiAboutCommit')" v-tooltip="t('git.askAiAboutCommit')" @click.stop="askAiAboutCommit(entry)">
+                    <MessageSquarePlus aria-hidden="true" />
+                  </button>
                 </div>
               </div>
-            </div>
-            <div v-if="isCommitOpen(entry.hash)" class="git-diff">
-              <template v-if="commitDiffs[entry.hash]?.status === 'failed'">
-                <p class="git-diff-note" role="alert">{{ commitDiffs[entry.hash]?.error }}</p>
-              </template>
-              <template v-else-if="commitDiffs[entry.hash]?.status === 'loaded'">
-                <div v-for="(file, fileIndex) in commitDiffs[entry.hash]?.files ?? []" :key="`${file.path}:${fileIndex}`" class="git-commit-file">
-                  <button type="button" class="git-commit-file-header" :title="file.path" @click="openFileAt(file.path)">
-                    <FileCode :size="12" aria-hidden="true" />
-                    <span class="git-file-path">{{ file.path }}</span>
-                    <span v-if="file.binary" class="git-stat">{{ t("git.binary") }}</span>
-                    <template v-else>
-                      <span class="git-stat" data-tone="success">+{{ file.added }}</span>
-                      <span class="git-stat" data-tone="danger">−{{ file.removed }}</span>
-                    </template>
-                  </button>
-                  <p v-if="file.binary" class="git-diff-note">{{ t("git.binaryFile") }}</p>
-                  <DiffLines v-else-if="file.lines.length > 0" :lines="file.lines" numbered jumpable view-switch :lang="fileLanguage(file.path)" @jump="openFileAt(file.path, $event)" />
-                  <p v-else class="git-diff-note">{{ t("git.noDiff") }}</p>
-                </div>
-                <p v-if="(commitDiffs[entry.hash]?.files?.length ?? 0) === 0" class="git-diff-note">{{ t("git.noDiff") }}</p>
-                <p v-if="commitDiffs[entry.hash]?.show?.truncated" class="git-diff-note">{{ t("git.diffTruncated") }}</p>
-              </template>
-              <p v-else class="git-diff-note" role="status">{{ t("common.loading") }}</p>
-            </div>
-          </li>
-        </ul>
+              <div v-if="isCommitOpen(entry.hash)" class="git-diff">
+                <template v-if="commitDiffs[entry.hash]?.status === 'failed'">
+                  <p class="git-diff-note" role="alert">{{ commitDiffs[entry.hash]?.error }}</p>
+                </template>
+                <template v-else-if="commitDiffs[entry.hash]?.status === 'loaded'">
+                  <div v-for="(file, fileIndex) in commitDiffs[entry.hash]?.files ?? []" :key="`${file.path}:${fileIndex}`" class="git-commit-file">
+                    <button type="button" class="git-commit-file-header" :title="file.path" @click="openFileAt(file.path)">
+                      <FileCode :size="12" aria-hidden="true" />
+                      <span class="git-file-path">{{ file.path }}</span>
+                      <span v-if="file.binary" class="git-stat">{{ t("git.binary") }}</span>
+                      <template v-else>
+                        <span class="git-stat" data-tone="success">+{{ file.added }}</span>
+                        <span class="git-stat" data-tone="danger">−{{ file.removed }}</span>
+                      </template>
+                    </button>
+                    <p v-if="file.binary" class="git-diff-note">{{ t("git.binaryFile") }}</p>
+                    <DiffLines v-else-if="file.lines.length > 0" :lines="file.lines" numbered jumpable view-switch :lang="fileLanguage(file.path)" @jump="openFileAt(file.path, $event)" />
+                    <p v-else class="git-diff-note">{{ t("git.noDiff") }}</p>
+                  </div>
+                  <p v-if="(commitDiffs[entry.hash]?.files?.length ?? 0) === 0" class="git-diff-note">{{ t("git.noDiff") }}</p>
+                  <p v-if="commitDiffs[entry.hash]?.show?.truncated" class="git-diff-note">{{ t("git.diffTruncated") }}</p>
+                </template>
+                <p v-else class="git-diff-note" role="status">{{ t("common.loading") }}</p>
+              </div>
+            </li>
+          </ul>
+          <div v-if="commitHasMore && commits.length > 0" class="git-history-more">
+            <button type="button" class="ui-button" data-variant="secondary" data-size="sm" :disabled="commitsLoading" @click="loadMoreCommits">
+              <LoaderCircle v-if="commitsLoading" class="is-spinning" aria-hidden="true" />
+              {{ t("git.loadMoreCommits") }}
+            </button>
+          </div>
+        </template>
       </template>
     </section>
 
@@ -1142,10 +1245,18 @@ async function removeWorktree(): Promise<void> {
 .git-history-toggle:focus-visible { outline: none; box-shadow: var(--focus-ring); border-radius: var(--control-sm-radius); }
 .git-history-chevron { margin-left: auto; color: var(--muted-foreground); transition: transform var(--duration-press) var(--ease-out); }
 .git-history-chevron.is-expanded { transform: rotate(90deg); }
+.git-history-search { display: flex; min-width: 0; align-items: center; }
+.git-history-search .ui-field-wrap { min-width: 0; flex: 1; }
+.git-history-search .ui-field { padding-left: 28px; }
+.git-history-more { display: flex; justify-content: center; padding-top: var(--space-1); }
 .git-history-list { display: grid; gap: var(--space-1); margin: 0; padding: 0; list-style: none; }
 .git-commit-item { min-width: 0; overflow: hidden; border: 1px solid var(--border); border-radius: var(--control-sm-radius); background: var(--background); }
 .git-commit-row { display: flex; min-width: 0; align-items: flex-start; gap: var(--space-1); padding: var(--space-1) var(--space-2); cursor: pointer; }
 .git-commit-row:hover { background: var(--hover); }
+.git-commit-actions { display: inline-flex; flex: none; align-items: center; align-self: center; gap: 1px; }
+.git-commit-action { opacity: 0; pointer-events: none; transition: opacity var(--duration-hover) ease; }
+.git-commit-row:is(:hover, :focus-within) .git-commit-action, .git-commit-action:focus-visible { opacity: 1; pointer-events: auto; }
+@media (hover: none) { .git-commit-action { opacity: 1; pointer-events: auto; } }
 .git-commit-toggle { display: inline-grid; width: 18px; height: 22px; flex: none; place-items: center; align-self: center; padding: 0; border: 0; border-radius: var(--control-xs-radius); background: transparent; color: inherit; cursor: pointer; }
 .git-commit-toggle:focus-visible { outline: none; box-shadow: inset 0 0 0 2px var(--ring); }
 .git-commit-toggle > svg { color: var(--muted-foreground); transition: transform var(--duration-press) var(--ease-out); }

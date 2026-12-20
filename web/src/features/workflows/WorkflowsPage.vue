@@ -46,6 +46,7 @@ const download = computed(() => {
   return { received: progress.received, total: progress.total }
 })
 let generation = 0
+let unmounted = false
 let soon: ReturnType<typeof setTimeout> | undefined
 
 function initialWorkspace(): string {
@@ -59,8 +60,9 @@ function message(cause: unknown): string {
 }
 
 function later(milliseconds: number): void {
+  if (unmounted) return
   clearTimeout(soon)
-  soon = setTimeout(() => { void refresh() }, milliseconds)
+  soon = setTimeout(() => { if (!unmounted) void refresh() }, milliseconds)
 }
 
 /** Where the Workflow plugin is: absent, off, failed, waiting for its runtime, or running. */
@@ -70,12 +72,12 @@ async function readPlugin(): Promise<{ off: boolean; status?: string; error?: st
 }
 
 async function refresh(): Promise<void> {
-  if (connection.phase !== "connected") return
+  if (unmounted || connection.phase !== "connected") return
   const request = ++generation
   clearTimeout(soon)
   try {
     const plugin = await readPlugin()
-    if (request !== generation) return
+    if (unmounted || request !== generation) return
     if (plugin === undefined || plugin.off || plugin.status === "off") {
       phase.value = plugin === undefined ? "missing" : "off"
       return
@@ -87,7 +89,7 @@ async function refresh(): Promise<void> {
     }
     if (plugin.status !== "running") {
       const node = connection.supports("runtime.list") ? (await connection.client.call("runtime.list", {}, readRuntimes)).find((entry) => entry.name === "node") : undefined
-      if (request !== generation) return
+      if (unmounted || request !== generation) return
       runtime.value = node
       phase.value = node === undefined || node.status === "ready" ? "starting" : "runtime"
       if (phase.value === "starting") later(2000)
@@ -99,7 +101,7 @@ async function refresh(): Promise<void> {
       cwd.value === "" ? Promise.resolve(undefined) : connection.client.call("workflow.list", { cwd: cwd.value }, readWorkflowListing),
       connection.client.call("workflow.status", {}, readWorkflowRuns),
     ])
-    if (request !== generation) return
+    if (unmounted || request !== generation) return
     if (found.status === "fulfilled") listing.value = found.value
     if (stored.status === "fulfilled") runs.value = stored.value
     const failure = found.status === "rejected" ? found.reason : stored.status === "rejected" ? stored.reason : undefined
@@ -112,7 +114,7 @@ async function refresh(): Promise<void> {
     error.value = failure === undefined ? "" : message(failure)
     later(runs.value.some(runActive) ? 3000 : 30_000)
   } catch (cause) {
-    if (request === generation) error.value = message(cause)
+    if (!unmounted && request === generation) error.value = message(cause)
   }
 }
 
@@ -165,6 +167,7 @@ watch(cwd, () => {
 })
 watch(() => connection.phase, (value) => { if (value === "connected") void refresh() }, { immediate: true })
 onBeforeUnmount(() => {
+  unmounted = true
   clearTimeout(soon)
   ++generation
 })

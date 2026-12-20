@@ -371,7 +371,7 @@ export const useChatStore = defineStore("chat", () => {
     const sessionId = channel.view.sessionId
     const activeSession = typeof window !== "undefined" && (
       window.location.pathname === `/chat/${sessionId}` ||
-      useUiStore().splitSessionId === sessionId
+      useUiStore().visibleSplitSessionId === sessionId
     )
     notifyDesktop(translate(key), session?.title ?? session?.preview ?? translate("sidebar.untitled"), { sessionId, activeSession, sound: prefs.desktopNotifySound })
   }

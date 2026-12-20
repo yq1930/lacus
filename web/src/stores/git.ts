@@ -18,6 +18,8 @@ export const useGitStore = defineStore("git", () => {
   const changedByRoot = ref<Record<string, Readonly<Record<string, string>>>>({})
   /** Bumped whenever a directory's changed files were invalidated by a Git write. */
   const changesRevision = ref<Record<string, number>>({})
+  /** Latest `changes` request per normalized directory, so an older reply cannot overwrite a newer one. */
+  const changesSeq: Record<string, number> = {}
 
   const STATUS_PRIORITY: Record<string, number> = { D: 5, R: 4, C: 4, U: 3, A: 2, "?": 2, M: 1 }
 
@@ -99,8 +101,12 @@ export const useGitStore = defineStore("git", () => {
   }
 
   async function changes(cwd: string): Promise<GitChanges> {
+    const key = normalizeDir(cwd)
+    const rev = changesRevision.value[key] ?? 0
+    const seq = (changesSeq[key] ?? 0) + 1
+    changesSeq[key] = seq
     const found = await connection.client.call("git.changes", { cwd }, readGitChanges)
-    rememberChanges(cwd, found)
+    if ((changesRevision.value[key] ?? 0) === rev && changesSeq[key] === seq) rememberChanges(cwd, found)
     return found
   }
 

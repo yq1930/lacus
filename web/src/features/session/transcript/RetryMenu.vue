@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, ref, watch } from "vue"
+import { computed, nextTick, onBeforeUnmount, onDeactivated, ref, watch } from "vue"
 import { useI18n } from "vue-i18n"
 import { LoaderCircle, RotateCcw, Search, Square, SquareCheck } from "lucide-vue-next"
 import { moveInMenu } from "../../../components/menu-keys"
@@ -25,6 +25,7 @@ const expanded = ref(false)
 const left = ref(0)
 const top = ref(0)
 const query = ref("")
+const composing = ref(false)
 /** How many files changed since the message can be undone; undefined while it is read. */
 const restorable = ref<number>()
 const restoreCode = ref(false)
@@ -73,11 +74,18 @@ function onClosed(): void {
   expanded.value = false
 }
 
+function onCancel(event: Event): void {
+  event.preventDefault()
+  if (composing.value || (event as Event & { isComposing?: boolean }).isComposing === true) return
+  close()
+}
+
 async function open(): Promise<void> {
   const element = dialog.value
   anchor = trigger.value?.getBoundingClientRect()
   if (!element || !anchor || busy.value) return
   query.value = ""
+  composing.value = false
   restoreCode.value = false
   restorable.value = undefined
   const asked = ++reading
@@ -120,6 +128,7 @@ function place(): void {
 watch([restorable, () => models.providers, query], () => void nextTick(place))
 
 function onKey(event: KeyboardEvent): void {
+  if (event.isComposing || event.keyCode === 229) return
   const element = menu.value
   const field = search.value
   if (!element) return
@@ -176,6 +185,7 @@ async function run(model: ModelChoice | undefined): Promise<void> {
 }
 
 onBeforeUnmount(close)
+onDeactivated(close)
 </script>
 
 <template>
@@ -183,7 +193,7 @@ onBeforeUnmount(close)
     <LoaderCircle v-if="busy" class="is-spinning" aria-hidden="true" />
     <RotateCcw v-else aria-hidden="true" />
   </button>
-  <dialog ref="dialog" class="retry-menu ui-popover" :style="{ left: `${left}px`, top: `${top}px`, width: `${width}px` }" :aria-label="t('retry.again')" @cancel="expanded = false" @close="onClosed" @click="onClick">
+  <dialog ref="dialog" class="retry-menu ui-popover" :style="{ left: `${left}px`, top: `${top}px`, width: `${width}px` }" :aria-label="t('retry.again')" @cancel.prevent="onCancel" @close="onClosed" @click="onClick">
     <div v-if="expanded" ref="menu" role="menu" :aria-label="t('retry.again')" @keydown="onKey">
       <button type="button" role="menuitem" class="ui-menu-item" @click="run(undefined)">
         <RotateCcw aria-hidden="true" />
@@ -200,7 +210,7 @@ onBeforeUnmount(close)
         <p class="ui-menu-label">{{ t("retry.withModel") }}</p>
         <label v-if="others.length > SEARCH_FROM" class="ui-menu-search">
           <Search aria-hidden="true" />
-          <input ref="search" v-model="query" type="text" :placeholder="t('retry.searchModels')" :aria-label="t('retry.searchModels')" @keydown.enter="pickFirst">
+          <input ref="search" v-model="query" type="text" :placeholder="t('retry.searchModels')" :aria-label="t('retry.searchModels')" @compositionstart="composing = true" @compositionend="composing = false" @keydown.enter="pickFirst">
         </label>
         <div class="retry-models">
           <p v-if="models.providers === undefined && !models.error" class="menu-empty"><LoaderCircle class="is-spinning" aria-hidden="true" />{{ t("composer.modelLoading") }}</p>

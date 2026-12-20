@@ -151,7 +151,7 @@ onBeforeUnmount(detachWindowKey)
 .timeline-find[data-empty] .timeline-find-count { color: var(--danger); }
 .timeline-find .ui-icon-button[aria-pressed="true"] { background: var(--primary-soft); color: var(--primary-ink); }
 .timeline-find-older { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1) var(--space-2); margin: 0; padding: var(--space-1) var(--space-3) var(--space-2); border-top: 1px solid var(--border); color: var(--muted-foreground); font-size: var(--text-xs); }
-.timeline-find-load { display: inline-flex; align-items: center; gap: var(--space-1); padding: 0; border: 0; background: none; color: var(--primary); font: inherit; cursor: pointer; }
+.timeline-find-load { display: inline-flex; align-items: center; gap: var(--space-1); padding: 0; border: 0; background: none; color: var(--primary-ink); font: inherit; cursor: pointer; }
 .timeline-find-load:hover:not(:disabled) { text-decoration: underline; }
 .timeline-find-load:disabled { color: var(--muted-foreground); cursor: default; }
 </style>

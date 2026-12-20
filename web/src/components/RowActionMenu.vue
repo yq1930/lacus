@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { nextTick, onBeforeUnmount, ref, type Component } from "vue"
+import { nextTick, onBeforeUnmount, onDeactivated, ref, type Component } from "vue"
 import { MoreHorizontal } from "lucide-vue-next"
 /**
  * `icon` replaces the trigger's ⋯; `triggerClass` styles the trigger, since the menu has two roots.
@@ -42,7 +42,7 @@ async function open(from?: MouseEvent | HTMLElement): Promise<void> {
   const initialLeft = below?.left ?? event?.clientX ?? (origin?.right ?? 0) - 208
   left.value = side ? side.right + 4 : Math.max(8, viewportWidth > 0 ? Math.min(initialLeft, viewportWidth - 216) : initialLeft)
   top.value = side ? side.top : event?.clientY ?? (origin?.bottom ?? 0) + 4
-  element.showModal()
+  if (!element.open) element.showModal()
   expanded.value = true
   if (typeof window !== "undefined") window.addEventListener?.("resize", close)
   await nextTick()
@@ -106,15 +106,17 @@ function controlOf(target: HTMLElement | null): Element | null {
 }
 function key(event: KeyboardEvent): void {
   if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return
-  event.preventDefault()
-  const found = typeof dialog.value?.querySelectorAll === "function" ? dialog.value.querySelectorAll<HTMLButtonElement>("button:not(:disabled)") : []
+  const found = typeof dialog.value?.querySelectorAll === "function" ? dialog.value.querySelectorAll<HTMLElement>("button:not(:disabled), a[href]") : []
   const items = [...found]
+  if (items.length === 0) return
+  event.preventDefault()
   const focused = typeof document !== "undefined" ? document.activeElement : null
   const index = items.findIndex((item) => item === focused)
   const next = event.key === "Home" ? 0 : event.key === "End" ? items.length - 1 : (index + (event.key === "ArrowDown" ? 1 : -1) + items.length) % items.length
   items[next]?.focus()
 }
 onBeforeUnmount(close)
+onDeactivated(close)
 defineExpose({ open })
 </script>
 

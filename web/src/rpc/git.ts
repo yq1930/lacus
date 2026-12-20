@@ -189,14 +189,23 @@ export function parseGitDiff(unified: string): DiffLine[] {
   let newLine = 0
   let inHunk = false
   let hunkSeen = false
+  let hunkHeader: DiffLine | undefined
+  let hunkPatch: string[] | undefined
+  const flushHunk = (): void => {
+    if (hunkHeader === undefined || hunkPatch === undefined) return
+    hunkHeader.patch = hunkPatch.join("")
+    hunkHeader = undefined
+    hunkPatch = undefined
+  }
   for (const text of raw) {
-    if (text.startsWith("\\") || text.startsWith("Binary files ")) continue
     if (text.startsWith("diff --git ")) {
+      flushHunk()
       inHunk = false
       continue
     }
-    const hunk = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(text)
+    const hunk = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@(.*)$/.exec(text)
     if (hunk !== null) {
+      flushHunk()
       const nextOld = Number(hunk[1])
       const nextNew = Number(hunk[2])
       if (hunkSeen && nextNew > newLine) lines.push({ sign: " ", text: "", omitted: nextNew - newLine })
@@ -204,9 +213,16 @@ export function parseGitDiff(unified: string): DiffLine[] {
       newLine = nextNew
       inHunk = true
       hunkSeen = true
+      const context = (hunk[3] ?? "").trim()
+      const header: DiffLine = { sign: " ", text: "", header: text.trim(), ...(context === "" ? {} : { context }), patch: "" }
+      lines.push(header)
+      hunkHeader = header
+      hunkPatch = [`${text}\n`]
       continue
     }
     if (!inHunk) continue
+    if (hunkPatch !== undefined) hunkPatch.push(`${text}\n`)
+    if (text.startsWith("\\") || text.startsWith("Binary files ")) continue
     if (text.startsWith("+")) {
       lines.push({ sign: "+", text: text.slice(1), line: newLine })
       newLine++
@@ -219,6 +235,7 @@ export function parseGitDiff(unified: string): DiffLine[] {
       newLine++
     }
   }
+  flushHunk()
   return lines
 }
 

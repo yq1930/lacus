@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, useId, watch } from "vue"
+import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, useId, watch } from "vue"
 import { useRoute, useRouter } from "vue-router"
 import { useI18n } from "vue-i18n"
 import { ArrowUp, CornerDownRight, FileSearch, FileText, Gauge, Keyboard, Paperclip, Plus, Search, Square, SquareSlash, SquareTerminal, X } from "lucide-vue-next"
@@ -803,6 +803,13 @@ function onUsageResize(): void {
   if (usageDetails.value?.open === true) usageShiftX.value = clampPopoverX(usageContent.value)
 }
 onMounted(() => { if (typeof window !== "undefined") window.addEventListener?.("resize", onUsageResize) })
+onActivated(() => { if (typeof window !== "undefined") window.addEventListener?.("resize", onUsageResize) })
+onDeactivated(() => {
+  if (historySearchOpen.value) closeHistorySearch(true, false)
+  if (typeof document !== "undefined") document.removeEventListener("pointerdown", onHistoryOutsidePointer, true)
+  if (pasteDialog.value?.open === true) closePaste()
+  if (typeof window !== "undefined") window.removeEventListener?.("resize", onUsageResize)
+})
 onBeforeUnmount(() => { if (typeof window !== "undefined") window.removeEventListener?.("resize", onUsageResize) })
 async function onUsageToggle(): Promise<void> {
   usageOpen.value = usageDetails.value?.open === true

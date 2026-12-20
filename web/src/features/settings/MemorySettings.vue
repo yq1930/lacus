@@ -28,6 +28,7 @@ const snapshot = ref<MemorySettings>()
 const list = ref<MemoryList>()
 const cwd = ref("")
 const busy = ref(false)
+let readGeneration = 0
 const error = ref("")
 const draft = ref<Draft>()
 const original = ref("")
@@ -64,7 +65,14 @@ function scopeOf(scope: Scope): Record<string, string> {
 }
 
 async function readList(): Promise<void> {
-  list.value = await connection.client.call("memory.list", cwd.value === "" ? {} : { cwd: cwd.value }, readMemoryList)
+  const generation = ++readGeneration
+  const target = cwd.value
+  try {
+    const found = await connection.client.call("memory.list", target === "" ? {} : { cwd: target }, readMemoryList)
+    if (generation === readGeneration) list.value = found
+  } catch (cause) {
+    if (generation === readGeneration) throw cause
+  }
 }
 
 async function load(): Promise<void> {
@@ -119,6 +127,7 @@ function finishEditing(): void {
 }
 
 async function closeEditor(): Promise<void> {
+  if (busy.value) return
   if (dirty.value && await confirm.value?.open(s("Discard unsaved changes?", "放弃未保存的更改？"), { confirmLabel: s("Discard", "放弃") }) !== true) return
   finishEditing()
 }
@@ -154,7 +163,10 @@ async function clearAll(): Promise<void> {
 }
 
 watch(cwd, (next, before) => {
-  if (before !== "" && next !== before) void run(readList)
+  if (before !== "" && next !== before) {
+    error.value = ""
+    void readList().catch((cause) => { error.value = messageFrom(cause) })
+  }
 })
 reloadSettingsOnReconnect(connection, load, dirty)
 onMounted(() => void load())

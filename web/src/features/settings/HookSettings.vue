@@ -27,6 +27,7 @@ const catalog = ref<HooksCatalog>()
 const cwd = ref("")
 const projectError = ref("")
 const busy = ref(false)
+let readGeneration = 0
 const error = ref("")
 const draft = ref<HookDraft>()
 /** The handler the draft edits, as it was opened; none while it adds one. */
@@ -87,14 +88,25 @@ function stateTitle(state: string): string {
 }
 
 async function readCatalog(): Promise<void> {
+  const generation = ++readGeneration
+  const target = cwd.value
   projectError.value = ""
   try {
-    catalog.value = await connection.client.call("hooks.catalog", cwd.value === "" ? {} : { cwd: cwd.value }, readHooksCatalog)
+    const found = await connection.client.call("hooks.catalog", target === "" ? {} : { cwd: target }, readHooksCatalog)
+    if (generation === readGeneration) catalog.value = found
   } catch (cause) {
-    if (cwd.value === "") throw cause
+    if (generation !== readGeneration) return
+    if (target === "") throw cause
     // A folder Lacus cannot read as a project still leaves the user's hooks to show.
     projectError.value = messageFrom(cause)
-    catalog.value = await connection.client.call("hooks.catalog", {}, readHooksCatalog)
+    let found: HooksCatalog
+    try {
+      found = await connection.client.call("hooks.catalog", {}, readHooksCatalog)
+    } catch (fallbackCause) {
+      if (generation !== readGeneration) return
+      throw fallbackCause
+    }
+    if (generation === readGeneration) catalog.value = found
   }
 }
 
@@ -158,6 +170,7 @@ function finishEditing(): void {
   editor.value?.close()
 }
 async function closeEditor(): Promise<void> {
+  if (busy.value) return
   if (draft.value !== undefined && JSON.stringify(draft.value) !== original.value && await confirm.value?.open(s("Discard unsaved changes?", "放弃未保存的更改？"), { confirmLabel: s("Discard", "放弃") }) !== true) return
   finishEditing()
 }
@@ -228,6 +241,7 @@ function finishSource(): void {
   source.value?.close()
 }
 async function closeSource(): Promise<void> {
+  if (busy.value) return
   if (text.value !== textOriginal.value && await confirm.value?.open(s("Discard unsaved changes?", "放弃未保存的更改？"), { confirmLabel: s("Discard", "放弃") }) !== true) return
   finishSource()
 }
@@ -248,7 +262,10 @@ async function saveSource(): Promise<void> {
 }
 
 watch(cwd, (next, before) => {
-  if (before !== "" && next !== before) void run(readCatalog)
+  if (before !== "" && next !== before) {
+    error.value = ""
+    void readCatalog().catch((cause) => { error.value = messageFrom(cause) })
+  }
 })
 reloadSettingsOnReconnect(connection, load, dirty)
 onMounted(() => void load())

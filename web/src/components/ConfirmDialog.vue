@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onBeforeUnmount, ref, useId } from "vue"
+import { onBeforeUnmount, onDeactivated, ref, useId } from "vue"
 import { useI18n } from "vue-i18n"
 import { TriangleAlert } from "lucide-vue-next"
 import { settingsMessages } from "../i18n/settings"
@@ -16,22 +16,27 @@ let settle: ((value: boolean) => void) | undefined
 /** Asks `text`; `detail` adds a line on what follows, `confirmLabel` names the action and `variant` its button tone. */
 function open(text: string, options: { confirmLabel?: string; detail?: string; variant?: "danger" | "primary" } = {}): Promise<boolean> {
   settle?.(false)
+  settle = undefined
+  const element = dialog.value
+  if (element?.isConnected !== true) return Promise.resolve(false)
   message.value = text
   detail.value = options.detail ?? ""
   label.value = options.confirmLabel ?? t("confirm")
   variant.value = options.variant ?? "danger"
   return new Promise((resolve) => {
+    if (element.open === true) element.close()
     settle = resolve
-    dialog.value?.showModal()
+    element.showModal()
   })
 }
 function finish(value: boolean): void {
   const resolve = settle
   settle = undefined
-  dialog.value?.close()
+  if (dialog.value?.open === true) dialog.value.close()
   resolve?.(value)
 }
-onBeforeUnmount(() => settle?.(false))
+onBeforeUnmount(() => finish(false))
+onDeactivated(() => finish(false))
 defineExpose({ open })
 </script>
 

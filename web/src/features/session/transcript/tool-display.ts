@@ -91,7 +91,17 @@ export function resolveToolDisplay(toolName: string, input: Record<string, unkno
  * One line of a display diff: removed, added or unchanged context. `line` is its number in
  * the file — the old file for a removed line, the new one otherwise — when the diff says.
  */
-export type DiffLine = { sign: "-" | "+" | " "; text: string; line?: number; oldLine?: number; omitted?: number }
+export type DiffLine = {
+  sign: "-" | "+" | " ";
+  text: string;
+  line?: number;
+  oldLine?: number;
+  omitted?: number;
+  /** A `git diff` hunk separator row: its raw `@@ … @@` header, optional trailing symbol context, and the hunk patch. */
+  header?: string;
+  context?: string;
+  patch?: string;
+}
 
 const DIFF_LCS_MAX_CELLS = 40_000
 const DIFF_CONTEXT_LINES = 3

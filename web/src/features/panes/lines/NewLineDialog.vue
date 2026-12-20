@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from "vue"
+import { computed, onMounted, ref, useId, watch } from "vue"
 import { useI18n } from "vue-i18n"
 import { GitBranch } from "lucide-vue-next"
 import { MAIN_BRANCH } from "../../../rpc/protocol"
@@ -11,10 +11,12 @@ import { lineName, shortId } from "./line-state"
 const { t } = useI18n()
 const chat = useChatStore()
 const ui = useUiStore()
+const id = useId()
 const dialog = ref<HTMLDialogElement>()
 const prompt = ref("")
 const error = ref("")
 const creating = ref(false)
+const composing = ref(false)
 const request = computed(() => ui.newLine)
 
 const parentName = computed(() => {
@@ -36,13 +38,26 @@ function reset(): void {
   prompt.value = request.value?.text ?? ""
   error.value = ""
   creating.value = false
+  composing.value = false
 }
 
 watch(request, reset, { immediate: true })
 onMounted(() => dialog.value?.showModal())
 
 function close(): void {
+  if (creating.value) return
   dialog.value?.close()
+}
+
+function onCancel(event: Event): void {
+  event.preventDefault()
+  if (creating.value || composing.value || (event as Event & { isComposing?: boolean }).isComposing === true) return
+  close()
+}
+
+function onPromptKeydown(event: KeyboardEvent): void {
+  if (!(event.isComposing || event.keyCode === 229 || composing.value)) return
+  if (event.key === "Escape") event.preventDefault()
 }
 
 async function create(): Promise<void> {
@@ -58,6 +73,7 @@ async function create(): Promise<void> {
   try {
     const branchId = await chat.createLine(current.sessionId, current.parentBranchId, current.at, text)
     usePanesStore().openLine(current.sessionId, branchId)
+    creating.value = false
     close()
   } catch (cause) {
     error.value = cause instanceof Error ? cause.message : String(cause)
@@ -68,18 +84,18 @@ async function create(): Promise<void> {
 </script>
 
 <template>
-  <dialog ref="dialog" class="ui-dialog" data-size="md" @cancel.prevent="close" @close="ui.closeNewLine()">
+  <dialog ref="dialog" class="ui-dialog" data-size="md" :aria-labelledby="`${id}-title`" @cancel.prevent="onCancel" @close="ui.closeNewLine()">
     <form v-if="request" @submit.prevent="create">
       <header class="ui-dialog-header">
         <span class="ui-dialog-icon" data-tone="primary"><GitBranch :size="16" aria-hidden="true" /></span>
         <div>
-          <h2 class="ui-dialog-title">{{ t("lines.newLineTitle") }}</h2>
+          <h2 :id="`${id}-title`" class="ui-dialog-title">{{ t("lines.newLineTitle") }}</h2>
           <p class="ui-dialog-description">
             {{ t("lines.newLineFrom", { name: parentName }) }}<br>
             <span class="new-line-cut">{{ cutLabel }}</span>
           </p>
         </div>
-        <button type="button" class="ui-icon-button ui-dialog-close" data-variant="close" data-size="sm" :aria-label="t('common.close')" @click="close">
+        <button type="button" class="ui-icon-button ui-dialog-close" data-variant="close" data-size="sm" :aria-label="t('common.close')" :disabled="creating" @click="close">
           <span aria-hidden="true">×</span>
         </button>
       </header>
@@ -92,6 +108,9 @@ async function create(): Promise<void> {
         rows="4"
         :placeholder="t('lines.promptPlaceholder')"
         autofocus
+        @compositionstart="composing = true"
+        @compositionend="composing = false"
+        @keydown="onPromptKeydown"
       />
 
       <p v-if="error" class="ui-banner" data-tone="danger" role="alert">{{ error }}</p>

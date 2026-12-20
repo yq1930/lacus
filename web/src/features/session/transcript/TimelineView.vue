@@ -1130,37 +1130,8 @@ onMounted(() => {
   }
   void toEnd().then(loadOlderNearTop)
 })
-onActivated(() => {
-  attached = true
-  attachGlobalListeners()
-  startClock()
-  if (props.running) startTicker()
-  attachResize()
-})
-onDeactivated(() => {
-  attached = false
-  stopTicker()
-  stopClock()
-  clearQuoteCheck()
-  hideQuotePill()
-  find.close()
-  detachGlobalListeners()
-  detachResize()
-})
-onBeforeUnmount(() => {
-  attached = false
-  stopTicker()
-  stopClock()
-  clearTimeout(jumpTimer)
-  clearTimeout(copiedTimer)
-  clearTimeout(slowOlderTimer)
-  clearQuoteCheck()
-  hideQuotePill()
-  detachGlobalListeners()
-  detachResize()
-  if (reading.value !== undefined) stopSpeaking()
-  if (jumpFrame !== undefined && typeof cancelAnimationFrame === "function") cancelAnimationFrame(jumpFrame)
-  cancelEndFrame()
+/** Remembers where the reader is in the main transcript, so a `<KeepAlive>` tab can return there. */
+function saveReadingPlace(): void {
   const element = viewport.value
   if (place === undefined || element === undefined) return
   const offset = element.scrollTop - (list.value?.offsetTop ?? 0)
@@ -1172,6 +1143,70 @@ onBeforeUnmount(() => {
     groups: expandedGroups.value,
     items: expandedItems.value,
   })
+}
+
+/** Stops timers, speech and previews that cannot continue while the view is away. */
+function releaseTransient(): void {
+  if (reading.value !== undefined) {
+    stopSpeaking()
+    reading.value = undefined
+  }
+  clearTimeout(jumpTimer)
+  clearTimeout(copiedTimer)
+  clearTimeout(slowOlderTimer)
+  if (jumpFrame !== undefined && typeof cancelAnimationFrame === "function") cancelAnimationFrame(jumpFrame)
+  jumpFrame = undefined
+  cancelEndFrame()
+  imagePreview.value?.close()
+}
+
+onActivated(() => {
+  attached = true
+  attachGlobalListeners()
+  startClock()
+  if (props.running) startTicker()
+  attachResize()
+  void nextTick(() => {
+    if (following.value) {
+      void toEnd()
+      return
+    }
+    if (returning !== undefined) {
+      returnToPlace()
+      return
+    }
+    const saved = place
+    if (saved?.row === undefined) return
+    returning = { row: saved.row, offset: saved.offset }
+    if (!returnToPlace()) {
+      returning = undefined
+      following.value = true
+      void toEnd()
+    }
+  })
+})
+onDeactivated(() => {
+  saveReadingPlace()
+  releaseTransient()
+  attached = false
+  stopTicker()
+  stopClock()
+  clearQuoteCheck()
+  hideQuotePill()
+  find.close()
+  detachGlobalListeners()
+  detachResize()
+})
+onBeforeUnmount(() => {
+  saveReadingPlace()
+  releaseTransient()
+  attached = false
+  stopTicker()
+  stopClock()
+  clearQuoteCheck()
+  hideQuotePill()
+  detachGlobalListeners()
+  detachResize()
 })
 </script>
 

@@ -45,7 +45,7 @@ const { useChatStore } = await import("../src/stores/chat.ts")
 const { readNotification } = await import("../src/rpc/read.ts")
 const { RpcError } = await import("../src/rpc/client.ts")
 const node = (type, text = "") => ({
-  type, text, children: [], props: {}, parent: undefined, style: {}, value: "", scrollHeight: 40,
+  type, text, children: [], props: {}, parent: undefined, style: {}, value: "", scrollHeight: 40, isConnected: true,
   addEventListener() {}, focus() {}, getRootNode() { return {} },
   setSelectionRange(start) { this.selectionStart = start },
   showModal() { this.props.open = true }, close() { this.props.open = false },

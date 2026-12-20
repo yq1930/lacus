@@ -37,7 +37,7 @@ const workspace = computed(() => cwd.value === undefined ? undefined : git.linke
 const place = computed(() => cwd.value === undefined ? undefined : git.places[cwd.value])
 const branch = computed(() => place.value?.root === undefined ? undefined : place.value.branch ?? t("git.detached"))
 const model = computed(() => {
-  const id = summary.value?.model
+  const id = view.value?.model ?? summary.value?.model
   return id === undefined ? undefined : { name: models.nameOf(id), provider: models.providers?.find((provider) => provider.providerId === id.providerId)?.name }
 })
 const contextUsage = computed(() => view.value?.contextUsage)
@@ -109,7 +109,7 @@ async function copyField(value: string | undefined, titleKey: "chat.pathCopied" 
       </div>
       <div v-if="branch" class="details-row details-copy-row" :title="branch">
         <button type="button" class="details-branch-link" @click="panes.show(sessionId, 'git')"><GitBranch aria-hidden="true" /><span>{{ branch }}</span></button>
-        <button type="button" class="ui-icon-button details-copy" data-variant="ghost" data-size="xs" :aria-label="t('git.copyBranch')" v-tooltip="t('git.copyBranch')" @click="copyField(branch, 'git.branchCopied')"><Copy aria-hidden="true" /></button>
+        <button v-if="place?.branch !== undefined" type="button" class="ui-icon-button details-copy" data-variant="ghost" data-size="xs" :aria-label="t('git.copyBranch')" v-tooltip="t('git.copyBranch')" @click="copyField(branch, 'git.branchCopied')"><Copy aria-hidden="true" /></button>
       </div>
       <div class="details-row details-copy-row" :title="sessionId">
         <Fingerprint aria-hidden="true" /><span class="details-mono">{{ sessionId }}</span>

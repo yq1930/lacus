@@ -119,7 +119,7 @@
 /* GitHub's IMPORTANT alert (markdown-alerts.ts) has no markstream rule. The palette keeps no violet, so it takes the
    bright lake blue a step stronger than a note's deep blue; markstream's legend sits on the page colour. */
 .chat-markdown .admonition-important { border-color: color-mix(in oklab, var(--primary) 45%, transparent); background-color: color-mix(in oklab, var(--primary) 7%, transparent); }
-.chat-markdown .admonition-important .admonition-legend { color: var(--primary); }
+.chat-markdown .admonition-important .admonition-legend { color: var(--primary-ink); }
 /* The other four carry markstream's 14px stroke icons; this one draws GitHub's speech bubble the same way. */
 .chat-markdown .admonition-important .admonition-legend::before {
   content: ""; width: 14px; height: 14px; flex-shrink: 0; background-color: currentColor;

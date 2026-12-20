@@ -12,6 +12,7 @@ const id = useId()
 const dialog = ref<HTMLDialogElement>()
 const field = ref<HTMLInputElement>()
 const query = ref("")
+const composing = ref(false)
 const context = shortcutContext()
 
 /** Each row with its alternative keys as key caps; a command without keys here is left out. */
@@ -34,10 +35,36 @@ watch(() => ui.shortcutsOpen, async (open) => {
   if (element === undefined) return
   if (open && !element.open) {
     query.value = ""
+    composing.value = false
     element.showModal()
     field.value?.focus()
   } else if (!open && element.open) element.close()
 }, { immediate: true })
+
+function onSearchKeydown(event: KeyboardEvent): void {
+  if (event.isComposing || event.keyCode === 229 || composing.value) {
+    if (event.key === "Escape") event.preventDefault()
+    return
+  }
+  if (event.key === "Escape" && query.value !== "") {
+    event.preventDefault()
+    event.stopPropagation()
+    query.value = ""
+  }
+}
+
+/** Esc while composing belongs to the input method; a query clears before the dialog closes. */
+function onCancel(event: Event): void {
+  if (composing.value || (event as Event & { isComposing?: boolean }).isComposing === true) {
+    event.preventDefault()
+    return
+  }
+  if (query.value !== "") {
+    event.preventDefault()
+    query.value = ""
+    field.value?.focus()
+  }
+}
 
 /** A press on the backdrop, outside the dialog's box, closes it. */
 function onClick(event: MouseEvent): void {
@@ -49,14 +76,14 @@ function onClick(event: MouseEvent): void {
 </script>
 
 <template>
-  <dialog ref="dialog" class="ui-dialog shortcuts-dialog" data-size="md" :aria-labelledby="id" @close="ui.shortcutsOpen = false" @click="onClick">
+  <dialog ref="dialog" class="ui-dialog shortcuts-dialog" data-size="md" :aria-labelledby="id" @cancel="onCancel" @close="ui.shortcutsOpen = false" @click="onClick">
     <header class="ui-dialog-header">
       <h2 :id="id" class="ui-dialog-title">{{ t("shortcuts.title") }}</h2>
       <button type="button" class="ui-icon-button ui-dialog-close" data-variant="ghost" data-size="sm" :aria-label="t('common.close')" @click="dialog?.close()"><X aria-hidden="true" /></button>
     </header>
     <div class="ui-field-wrap shortcuts-search">
       <Search aria-hidden="true" />
-      <input ref="field" v-model="query" class="ui-field" data-size="md" type="search" :placeholder="t('shortcuts.search')" :aria-label="t('shortcuts.search')">
+      <input ref="field" v-model="query" class="ui-field" data-size="md" type="search" :placeholder="t('shortcuts.search')" :aria-label="t('shortcuts.search')" @compositionstart="composing = true" @compositionend="composing = false" @keydown="onSearchKeydown">
     </div>
     <div class="shortcuts-body">
       <section v-for="entry in groups" :key="entry.group" class="shortcuts-group" :aria-labelledby="`${id}-${entry.group}`">

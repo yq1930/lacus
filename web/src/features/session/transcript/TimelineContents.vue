@@ -265,7 +265,7 @@ onBeforeUnmount(close)
 .timeline-contents-item[data-kind="chapter"] .timeline-contents-mark::before { width: 12px; height: 2px; border-radius: 1px; background: currentcolor; content: ""; }
 .timeline-contents-mark > svg { width: 12px; height: 12px; }
 .timeline-contents-number { font-family: var(--font-mono); font-size: var(--text-2xs); font-variant-numeric: tabular-nums; }
-.timeline-contents-item[data-current] .timeline-contents-mark { color: var(--primary); }
+.timeline-contents-item[data-current] .timeline-contents-mark { color: var(--primary-ink); }
 .timeline-contents-text { display: grid; min-width: 0; gap: 2px; }
 .timeline-contents-title { overflow: hidden; font-size: var(--text-sm); font-weight: var(--weight-medium); text-overflow: ellipsis; white-space: nowrap; }
 .timeline-contents-item[data-kind="pinned"] .timeline-contents-title { font-weight: var(--weight-regular); }

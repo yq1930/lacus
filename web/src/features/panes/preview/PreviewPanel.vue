@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from "vue"
 import { useI18n } from "vue-i18n"
-import { Copy, ExternalLink, Globe, LayoutList, LoaderCircle, Monitor, Play, RefreshCw, RotateCw, ScrollText, ShieldCheck, Smartphone, Sparkles, Square, Tablet } from "lucide-vue-next"
+import { Check, Copy, ExternalLink, Globe, LayoutList, LoaderCircle, Monitor, Play, RefreshCw, RotateCw, ScrollText, Search, ShieldCheck, Smartphone, Sparkles, Square, Tablet, Wrench } from "lucide-vue-next"
 import { copyText } from "../../../clipboard"
 import { MAIN_BRANCH } from "../../../rpc/protocol"
 import { useChatStore } from "../../../stores/chat"
@@ -30,6 +30,11 @@ const sessions = useSessionsStore()
 const toast = useToastStore()
 const ui = useUiStore()
 const logView = ref<HTMLElement>()
+const logFilter = ref<"all" | "errors">("all")
+const logQuery = ref("")
+const logsCopied = ref(false)
+let logsCopiedTimer: ReturnType<typeof setTimeout> | undefined
+const ERROR_LINE = /\b(?:TypeError|SyntaxError|ReferenceError|Error)\s*:|Failed to compile|\bERR!|\bException\b|\bexit(?:ed)?\s+(?:with\s+)?(?:code\s+)?[1-9]\d*/i
 /** The launch file the agent is asked to write, in Claude Code's format. */
 const LAUNCH_EXAMPLE = JSON.stringify({ version: "0.0.1", configurations: [{ name: "web", runtimeExecutable: "npm", runtimeArgs: ["run", "dev"], port: 5173 }] })
 const address = ref("")
@@ -117,6 +122,54 @@ function rotateViewport(): void {
 
 function failure(cause: unknown): string {
   return cause instanceof Error && cause.message ? cause.message : String(cause)
+}
+
+const logLines = computed(() => (shown.value?.logs ?? "").split("\n"))
+const isErrorLine = (line: string): boolean => ERROR_LINE.test(line)
+const errorLines = computed(() => shown.value === undefined ? [] : logLines.value.filter(isErrorLine))
+const serverFailed = computed(() => shown.value !== undefined && shown.value.exited && shown.value.exitCode !== undefined && shown.value.exitCode !== 0)
+const errorCount = computed(() => errorLines.value.length)
+const showAskAi = computed(() => errorCount.value > 0 || serverFailed.value)
+const filteredLogs = computed(() => {
+  const lines = logFilter.value === "errors" ? errorLines.value : logLines.value
+  const query = logQuery.value.trim().toLowerCase()
+  const matched = query === "" ? lines : lines.filter((line) => line.toLowerCase().includes(query))
+  return matched.join("\n")
+})
+
+function onLogFilterKeydown(event: KeyboardEvent): void {
+  if (event.isComposing || event.keyCode === 229) return
+  if (event.key !== "Escape") return
+  event.stopPropagation()
+  if (logQuery.value !== "") {
+    event.preventDefault()
+    logQuery.value = ""
+  }
+}
+
+async function copyLogs(): Promise<void> {
+  try {
+    await copyText(shown.value?.logs ?? "")
+    logsCopied.value = true
+    clearTimeout(logsCopiedTimer)
+    logsCopiedTimer = setTimeout(() => { logsCopied.value = false }, 1500)
+    toast.push({ tone: "success", title: t("preview.logsCopied") })
+  } catch {
+    toast.push({ tone: "danger", title: t("chat.copyFailed") })
+  }
+}
+
+function scrollLogsToBottom(): void {
+  const element = logView.value
+  if (element !== undefined) element.scrollTop = element.scrollHeight
+}
+
+function askAiToFix(): void {
+  const lines = errorLines.value.length > 0 ? errorLines.value : logLines.value.filter((line) => line.trim() !== "")
+  const output = lines.slice(-40).join("\n") || "(no output)"
+  const code = shown.value?.exited === true ? shown.value.exitCode : undefined
+  const detail = code !== undefined && code !== 0 ? ` (${t("preview.exitCode", { code })})` : ""
+  ui.requestComposerInsert(props.sessionId, t("preview.askAiFixPrompt", { name: shown.value?.name ?? t("preview.title"), detail, output }))
 }
 
 /** The running server a launch entry started, if any. */
@@ -259,10 +312,15 @@ onDeactivated(() => {
 onBeforeUnmount(() => {
   detachFrameListener()
   surfaceObserver?.disconnect()
+  clearTimeout(logsCopiedTimer)
 })
 
 watch(() => props.sessionId, (sessionId) => {
   delivered = undefined
+  logFilter.value = "all"
+  logQuery.value = ""
+  logsCopied.value = false
+  clearTimeout(logsCopiedTimer)
   if (previews.configs[sessionId] === undefined) void previews.loadConfigs(sessionId)
   void previews.discover(sessionId).then(() => previews.restore(sessionId)).catch(() => undefined)
 }, { immediate: true })
@@ -308,7 +366,7 @@ watch(() => shown.value?.logs, async () => {
         </template>
       </template>
       <template v-if="shown">
-        <button type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :aria-pressed="previews.logsOpen" :aria-label="previews.logsOpen ? t('preview.hideLogs') : t('preview.showLogs')" v-tooltip="previews.logsOpen ? t('preview.hideLogs') : t('preview.showLogs')" @click="previews.logsOpen = !previews.logsOpen"><ScrollText aria-hidden="true" /></button>
+        <button type="button" class="ui-icon-button preview-log-toggle" data-variant="ghost" data-size="sm" :aria-pressed="previews.logsOpen" :aria-label="previews.logsOpen ? t('preview.hideLogs') : t('preview.showLogs')" v-tooltip="previews.logsOpen ? t('preview.hideLogs') : t('preview.showLogs')" @click="previews.logsOpen = !previews.logsOpen"><ScrollText aria-hidden="true" /><span v-if="errorCount > 0" class="ui-badge preview-log-badge" data-size="sm" data-tone="danger">{{ errorCount }}</span></button>
         <button v-if="!shown.exited" type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :aria-label="t('preview.stop')" v-tooltip="t('preview.stop')" @click="stop(shown.terminalId)"><Square aria-hidden="true" /></button>
       </template>
     </form>
@@ -360,7 +418,22 @@ watch(() => shown.value?.logs, async () => {
         </template>
       </section>
     </div>
-    <pre v-if="shown && previews.logsOpen" ref="logView" class="preview-logs">{{ shown.logs || t("preview.noLogs") }}</pre>
+    <template v-if="shown && previews.logsOpen">
+      <div class="preview-diag">
+        <div class="ui-segmented preview-log-filter" role="group" :aria-label="t('preview.logFilter')">
+          <button type="button" :aria-pressed="logFilter === 'all'" @click="logFilter = 'all'">{{ t("preview.logsAll") }}</button>
+          <button type="button" :aria-pressed="logFilter === 'errors'" @click="logFilter = 'errors'">{{ t("preview.logsErrors") }}<span v-if="errorCount > 0" class="preview-diag-count">{{ errorCount }}</span></button>
+        </div>
+        <div class="ui-field-wrap preview-log-search">
+          <Search aria-hidden="true" />
+          <input v-model="logQuery" class="ui-field" data-size="sm" type="search" spellcheck="false" :placeholder="t('preview.filterLogs')" :aria-label="t('preview.filterLogs')" @keydown="onLogFilterKeydown">
+        </div>
+        <button type="button" class="ui-button" data-variant="secondary" data-size="sm" @click="copyLogs"><Check v-if="logsCopied" aria-hidden="true" /><Copy v-else aria-hidden="true" />{{ t("preview.copyLogs") }}</button>
+        <button type="button" class="ui-button" data-variant="secondary" data-size="sm" @click="scrollLogsToBottom">{{ t("preview.scrollToBottom") }}</button>
+        <button v-if="showAskAi" type="button" class="ui-button preview-ask-ai" data-variant="secondary" data-size="sm" @click="askAiToFix"><Wrench aria-hidden="true" />{{ t("preview.askAiFix") }}</button>
+      </div>
+      <pre ref="logView" class="preview-logs">{{ filteredLogs || (shown.logs ? t("preview.noMatchingLogs") : t("preview.noLogs")) }}</pre>
+    </template>
   </div>
 </template>
 
@@ -426,6 +499,16 @@ watch(() => shown.value?.logs, async () => {
 .preview-heading-next { margin-top: var(--space-5); }
 .preview-empty { display: grid; justify-items: start; gap: var(--space-3); color: var(--muted-foreground); font-size: var(--text-sm); }
 .preview-empty > p { margin: 0; }
+.preview-log-toggle { position: relative; }
+.preview-log-badge { position: absolute; top: -3px; right: -3px; min-width: 15px; height: 15px; padding: 0 3px; font-size: var(--text-2xs); }
+.preview-diag { display: flex; min-width: 0; flex: none; flex-wrap: wrap; align-items: center; gap: var(--space-1) var(--space-2); padding: var(--space-1) var(--space-2); border-top: 1px solid var(--border); background: var(--background); }
+.preview-log-filter { height: var(--control-sm); padding: 2px; border-radius: var(--control-sm-radius); }
+.preview-log-filter > button { height: 22px; gap: 4px; padding: 0 var(--space-2); border-radius: var(--control-xs-radius); font-size: var(--text-xs); }
+.preview-log-filter > button[aria-pressed="true"] { color: var(--primary-ink); }
+.preview-diag-count { color: var(--danger); font-family: var(--font-mono); font-size: var(--text-2xs); font-variant-numeric: tabular-nums; }
+.preview-log-search { min-width: 96px; flex: 1 1 120px; }
+.preview-log-search .ui-field { height: var(--control-sm); padding-left: 28px; font-size: var(--text-xs); }
+.preview-diag .ui-button.preview-ask-ai { border-color: color-mix(in oklab, var(--primary) 38%, var(--border)); color: var(--primary-ink); }
 .preview-logs { height: 38%; min-height: 96px; flex: none; margin: 0; overflow: auto; padding: var(--space-2) var(--space-3); border-top: 1px solid var(--border); background: var(--muted); color: color-mix(in oklab, var(--foreground) 85%, transparent); font: var(--text-xs)/1.5 var(--font-mono); white-space: pre-wrap; overflow-wrap: anywhere; }
 @container (max-width: 460px) {
   .preview-bar { height: auto; flex-wrap: wrap; row-gap: 6px; padding-block: 6px; }

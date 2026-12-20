@@ -428,7 +428,7 @@ function onKey(event: KeyboardEvent): void {
 /** The directory has no change notification; coming back to the tab refreshes it. */
 function onFocus(): void {
   if (sessionId.value !== undefined) clearSessionNotifications(sessionId.value)
-  if (ui.splitSessionId !== undefined) clearSessionNotifications(ui.splitSessionId)
+  if (ui.visibleSplitSessionId !== undefined) clearSessionNotifications(ui.visibleSplitSessionId)
   if (connection.phase !== "connected") return
   void sessions.refresh()
   void useEnvironmentsStore().refresh()
@@ -475,6 +475,7 @@ function closeDrawerFromBackdrop(event: MouseEvent): void {
 }
 
 function startResize(event: PointerEvent): void {
+  if (event.button !== 0 || !event.isPrimary) return
   if (ui.shellMode === "compact") return
   endResize?.()
   const startX = event.clientX
@@ -488,12 +489,14 @@ function startResize(event: PointerEvent): void {
     window.removeEventListener("pointermove", move)
     window.removeEventListener("pointerup", stop)
     window.removeEventListener("pointercancel", stop)
+    window.removeEventListener("blur", stop)
     if (endResize === stop) endResize = undefined
   }
   endResize = stop
   window.addEventListener("pointermove", move)
   window.addEventListener("pointerup", stop, { once: true })
   window.addEventListener("pointercancel", stop, { once: true })
+  window.addEventListener("blur", stop, { once: true })
 }
 
 function resizeBy(delta: number): void {
@@ -501,6 +504,7 @@ function resizeBy(delta: number): void {
 }
 
 function startSplitResize(event: PointerEvent): void {
+  if (event.button !== 0 || !event.isPrimary) return
   endSplitResize?.()
   const region = event.currentTarget instanceof Element ? event.currentTarget.closest(".content-region") : null
   const contentWidth = region instanceof HTMLElement ? region.clientWidth : ui.shellWidth
@@ -516,12 +520,14 @@ function startSplitResize(event: PointerEvent): void {
     window.removeEventListener("pointermove", move)
     window.removeEventListener("pointerup", stop)
     window.removeEventListener("pointercancel", stop)
+    window.removeEventListener("blur", stop)
     if (endSplitResize === stop) endSplitResize = undefined
   }
   endSplitResize = stop
   window.addEventListener("pointermove", move)
   window.addEventListener("pointerup", stop, { once: true })
   window.addEventListener("pointercancel", stop, { once: true })
+  window.addEventListener("blur", stop, { once: true })
 }
 
 function resizeSplitBy(delta: number): void {

@@ -41,6 +41,7 @@ const REFRESH_MS = 30_000
 /** While a run is under way its state changes within seconds. */
 const ACTIVE_REFRESH_MS = 3_000
 let generation = 0
+let unmounted = false
 let timer: ReturnType<typeof setInterval> | undefined
 let soon: ReturnType<typeof setTimeout> | undefined
 /** The latest runs last read; a change means a run made or used a Session the sidebar should show. */
@@ -51,22 +52,24 @@ function message(cause: unknown): string {
 }
 
 async function load(): Promise<void> {
-  if (connection.phase !== "connected") return
+  if (unmounted || connection.phase !== "connected") return
   const request = ++generation
   try {
     const found = await connection.client.call("schedule.list", {}, readScheduleJobs)
-    if (request !== generation) return
+    if (unmounted || request !== generation) return
     jobs.value = found
     error.value = ""
     const runs = found.map((job) => `${job.lastRun?.runId}:${job.lastRun?.state}`).join()
     if (seenRuns !== undefined && runs !== seenRuns) void sessions.refresh()
     seenRuns = runs
     clearTimeout(soon)
-    if (found.some((job) => job.lastRun !== undefined && ["launching", "submitted", "running"].includes(job.lastRun.state))) soon = setTimeout(() => { void load() }, ACTIVE_REFRESH_MS)
+    if (found.some((job) => job.lastRun !== undefined && ["launching", "submitted", "running"].includes(job.lastRun.state))) {
+      soon = setTimeout(() => { if (!unmounted) void load() }, ACTIVE_REFRESH_MS)
+    }
   } catch (cause) {
-    if (request === generation) error.value = message(cause)
+    if (!unmounted && request === generation) error.value = message(cause)
   } finally {
-    if (request === generation) loaded.value = true
+    if (!unmounted && request === generation) loaded.value = true
   }
 }
 
@@ -123,6 +126,7 @@ function create(): void {
 watch(() => connection.phase, (phase) => { if (phase === "connected") void load() }, { immediate: true })
 onMounted(() => { timer = setInterval(() => { void load() }, REFRESH_MS) })
 onBeforeUnmount(() => {
+  unmounted = true
   clearInterval(timer)
   clearTimeout(soon)
   ++generation

@@ -660,12 +660,12 @@ function unifiedHunks(lines: readonly DiffLine[]): string {
     const newNumber = line.sign === "-" ? undefined : line.line
     const oldJump = lastOld !== undefined && oldNumber !== undefined && oldNumber !== lastOld + 1
     const newJump = lastNew !== undefined && newNumber !== undefined && newNumber !== lastNew + 1
-    if (line.omitted !== undefined || oldJump || newJump) {
+    if (line.header !== undefined || line.omitted !== undefined || oldJump || newJump) {
       flush()
       lastOld = undefined
       lastNew = undefined
     }
-    if (line.omitted !== undefined) continue
+    if (line.header !== undefined || line.omitted !== undefined) continue
     pending.push(line)
     if (oldNumber !== undefined) lastOld = oldNumber
     if (newNumber !== undefined) lastNew = newNumber

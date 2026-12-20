@@ -445,7 +445,7 @@ function activateRow(row: InteractiveRow): void {
 
 function toggleFolder(row: Extract<Row, { kind: "folder" }>): void {
   if (filterQuery.value.trim() !== "") {
-    if (files.folders[props.sessionId]?.[row.path]?.listing === undefined) {
+    if (!changedOnly.value && files.folders[props.sessionId]?.[row.path]?.listing === undefined) {
       void files.readFolder(props.sessionId, row.path)
       filterCollapsed.value = { ...filterCollapsed.value, [row.path]: false }
       return

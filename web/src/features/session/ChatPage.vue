@@ -414,15 +414,17 @@ watch(usageReport, (reading) => {
   if (reading !== undefined && view.value?.sessionId === props.sessionId) view.value.usageReport = reading
 })
 const usageReportAvailable = computed(() => view.value?.methods?.includes("session.usage.report") === true && typeof chat.usageReport === "function")
+let usageSeq = 0
 watch(() => props.sessionId, () => {
   usageReport.value = view.value?.usageReport
 })
 async function readUsageReport(): Promise<void> {
   if (!usageReportAvailable.value) return
   const sessionId = props.sessionId
+  const seq = ++usageSeq
   try {
     const reading = await chat.usageReport(sessionId)
-    if (sessionId === props.sessionId) {
+    if (sessionId === props.sessionId && seq === usageSeq) {
       usageReport.value = reading
       if (view.value?.sessionId === sessionId) view.value.usageReport = reading
     }
@@ -436,10 +438,12 @@ watch(() => view.value?.running, (running, before) => {
 })
 
 /** Reads the main line's context window again, for the Session still shown. */
+let contextSeq = 0
 async function readContext(): Promise<void> {
   const sessionId = props.sessionId
+  const seq = ++contextSeq
   const reading = await chat.usage(sessionId)
-  if (sessionId === props.sessionId) {
+  if (sessionId === props.sessionId && seq === contextSeq) {
     contextUsage.value = reading
     if (view.value?.sessionId === sessionId) view.value.contextUsage = reading
   }
@@ -786,7 +790,7 @@ async function setPermission(preset: PermissionPreset): Promise<void> {
         <GoalBar v-if="expandedDock === 'goal' && shownGoal" :session-id="sessionId" :goal="shownGoal" :writable="view.methods.includes('session.goal.set') && connection.phase === 'connected'" />
         <LoopBar v-else-if="expandedDock === 'loop' && view.loop" :session-id="sessionId" :loop="view.loop" :running="view.running" :writable="view.methods.includes('session.repeat.set') && connection.phase === 'connected'" />
         <BudgetBar v-else-if="expandedDock === 'budget' && view.budget" :budget="view.budget" :running="view.running" :stopping="view.stopping" @stop="stopRun" />
-        <TodoPanel v-else-if="expandedDock === 'todos' && view.todos.length" :todos="view.todos" />
+        <TodoPanel v-else-if="expandedDock === 'todos' && view.todos.length" :session-id="sessionId" :todos="view.todos" />
         <MembersBar v-else-if="expandedDock === 'members' && membersWorking" :session-id="sessionId" @open="panes.openMember(sessionId, undefined)" />
       </div>
       <div v-if="statusPills.length > 0" class="composer-dock-strip" role="group" :aria-label="t('composer.statusStrip')">

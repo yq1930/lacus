@@ -8,10 +8,15 @@ import ConfirmDialog from "../../../components/ConfirmDialog.vue"
 import { canChooseWorkspace, openWorkspacePath } from "../../../desktop"
 import { keyText, shortcutContext, withKeys } from "../../../app/shortcuts"
 import { normalize, useFilesStore, type OpenFile } from "../../../stores/files"
+import { useGitStore } from "../../../stores/git"
 import { usePanesStore } from "../../../stores/panes"
+import { useSessionsStore } from "../../../stores/sessions"
 import { useToastStore } from "../../../stores/toast"
 import { useUiStore } from "../../../stores/ui"
 import ChatMarkdown from "../../../components/ChatMarkdown.vue"
+import DiffLines from "../../../components/DiffLines.vue"
+import { parseGitDiff } from "../../../rpc/git"
+import type { DiffLine } from "../../session/transcript/tool-display"
 import ImageContextMenu from "../../../components/ImageContextMenu.vue"
 import { LINK_CONTEXT } from "../../../components/link-context"
 import { fileLink } from "../../../mentions"
@@ -29,7 +34,9 @@ const props = defineProps<{ sessionId: string; file: OpenFile }>()
 const emit = defineEmits<{ revealFolder: [folder: string] }>()
 const { t } = useI18n()
 const files = useFilesStore()
+const git = useGitStore()
 const panes = usePanesStore()
+const sessions = useSessionsStore()
 const toast = useToastStore()
 const ui = useUiStore()
 const code = ref<HTMLElement>()
@@ -73,7 +80,74 @@ const saveKey = keyText("cmd+s", mac)
 const highlighted = shallowRef<string[]>()
 const HIGHLIGHT_MAX_CHARS = 256 * 1024
 let job = 0
-let scrolled: number | undefined
+let scrolled: string | number | undefined
+const cwd = computed(() => sessions.byId.get(props.sessionId)?.cwd)
+const relativePath = computed(() => {
+  if (view.value?.relativePath !== undefined) return view.value.relativePath.replace(/\\/g, "/").replace(/^(?:\.\/)+/, "")
+  const root = cwd.value
+  const path = props.file.path.replace(/\\/g, "/")
+  if (root === undefined) return undefined
+  const base = root.replace(/\\/g, "/").replace(/\/+$/, "")
+  if (base === "") return path.replace(/^(?:\.\/)+/, "")
+  return path.startsWith(`${base}/`) ? path.slice(base.length + 1).replace(/^(?:\.\/)+/, "") : undefined
+})
+const gitChanges = computed(() => cwd.value === undefined ? undefined : git.changesFor(cwd.value))
+const gitStatus = computed(() => relativePath.value === undefined || gitChanges.value === undefined ? undefined : gitChanges.value[relativePath.value])
+const diffAvailable = computed(() => git.changesAvailable && view.value?.kind === "text" && text.value !== undefined && cwd.value !== undefined && relativePath.value !== undefined && gitStatus.value !== undefined)
+const fileMode = ref<"code" | "diff">("code")
+const diffLines = ref<DiffLine[]>()
+const diffLoading = ref(false)
+const diffError = ref("")
+const diffTruncated = ref(false)
+const diffBinary = ref(false)
+let diffSeq = 0
+const changesRevision = computed(() => {
+  const root = cwd.value
+  return root === undefined ? 0 : git.changesRevision[root.replace(/\\/g, "/").replace(/\/+$/, "")] ?? 0
+})
+const codeJump = ref<{ line: number; endLine?: number; seq: number }>()
+let codeJumpSeq = 0
+
+async function loadGitDiff(): Promise<void> {
+  const root = cwd.value
+  const relative = relativePath.value
+  if (root === undefined || relative === undefined) return
+  const request = ++diffSeq
+  diffLoading.value = true
+  diffError.value = ""
+  try {
+    const found = await git.diff(root, relative)
+    if (request !== diffSeq) return
+    diffBinary.value = found.binary
+    diffTruncated.value = found.truncated
+    diffLines.value = parseGitDiff(found.diff)
+  } catch (cause) {
+    if (request !== diffSeq) return
+    diffError.value = failure(cause)
+    diffLines.value = undefined
+    diffBinary.value = false
+    diffTruncated.value = false
+  } finally {
+    if (request === diffSeq) diffLoading.value = false
+  }
+}
+
+function showCode(): void {
+  fileMode.value = "code"
+  if (previewable.value && mode.value !== "source") mode.value = "source"
+}
+
+function showDiff(): void {
+  if (!diffAvailable.value || editing.value) return
+  fileMode.value = "diff"
+}
+
+function jumpToCodeLine(line: number): void {
+  fileMode.value = "code"
+  if (previewable.value && mode.value !== "source") mode.value = "source"
+  codeJump.value = { line, seq: ++codeJumpSeq }
+}
+
 const crumbNav = ref<HTMLElement>()
 const crumbTrack = ref<HTMLElement>()
 const crumbTruncated = ref(false)
@@ -319,22 +393,27 @@ watch(() => props.file.target?.seq, (seq) => { if (seq !== undefined) mode.value
 // A file whose text arrives after the viewer opened shows as it would have.
 watch(previewable, (now, before) => { if (now && !before && props.file.target === undefined) mode.value = "preview" })
 watch(editing, (now) => {
-  if (now) mode.value = "source"
+  if (now) {
+    mode.value = "source"
+    fileMode.value = "code"
+    codeJump.value = undefined
+  }
   selected.value = undefined
 })
 
-watch([html, () => props.file.target?.seq, mode], async () => {
+watch([html, () => props.file.target?.seq, () => codeJump.value?.seq, mode, fileMode], async () => {
   await nextTick()
   const container = code.value
   if (container === undefined) return
   for (const row of container.querySelectorAll("[data-target]")) row.removeAttribute("data-target")
-  const target = props.file.target
+  const target = codeJump.value ?? props.file.target
   if (target === undefined) return
   const rows = container.children
   for (let n = target.line; n <= (target.endLine ?? target.line) && n <= rows.length; n++) rows[n - 1]?.setAttribute("data-target", "")
   const row = rows[Math.min(target.line, rows.length) - 1]
-  if (scrolled === target.seq || !(row instanceof HTMLElement) || scroller.value === undefined) return
-  scrolled = target.seq
+  const key = codeJump.value !== undefined ? `jump:${codeJump.value.seq}` : target.seq
+  if (scrolled === key || !(row instanceof HTMLElement) || scroller.value === undefined) return
+  scrolled = key
   scroller.value.scrollTop = Math.max(0, row.offsetTop - (scroller.value.clientHeight - row.offsetHeight) / 2)
 }, { immediate: true, flush: "post" })
 
@@ -765,6 +844,33 @@ onBeforeUnmount(() => {
   crumbObserver?.disconnect()
   crumbObserver = undefined
 })
+watch([fileMode, changesRevision, relativePath, cwd, gitChanges, editing], () => {
+  if (editing.value) {
+    fileMode.value = "code"
+    return
+  }
+  const path = relativePath.value
+  if (path === undefined || (gitChanges.value !== undefined && gitChanges.value[path] === undefined)) {
+    if (fileMode.value === "diff") fileMode.value = "code"
+    return
+  }
+  if (fileMode.value === "diff" && diffAvailable.value) void loadGitDiff()
+})
+watch([cwd, () => git.changesAvailable], ([root, available]) => {
+  if (!available || root === undefined || git.changesFor(root) !== undefined) return
+  void git.changes(root).catch(() => undefined)
+}, { immediate: true })
+watch(() => props.file.target?.seq, () => { codeJump.value = undefined })
+watch(() => props.file.path, () => {
+  fileMode.value = "code"
+  codeJump.value = undefined
+  diffLines.value = undefined
+  diffError.value = ""
+  diffBinary.value = false
+  diffTruncated.value = false
+  diffLoading.value = false
+  ++diffSeq
+})
 defineExpose({ openFind })
 </script>
 
@@ -817,6 +923,10 @@ defineExpose({ openFind })
             </div>
           </div>
         </div>
+        <div v-if="diffAvailable && !editing" class="ui-segmented file-mode-switch" role="group" :aria-label="t('files.viewMode')">
+          <button type="button" :aria-pressed="fileMode === 'code'" @click="showCode">{{ t("files.code") }}</button>
+          <button type="button" :aria-pressed="fileMode === 'diff'" @click="showDiff"><span class="file-diff-dot" :data-status="gitStatus" aria-hidden="true" />{{ t("files.diff") }}</button>
+        </div>
         <template v-if="editing">
           <button v-if="text !== undefined" type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :aria-label="t('files.wrap')" :aria-pressed="files.wrap" v-tooltip="t('files.wrap')" @click="files.wrap = !files.wrap">
             <WrapText aria-hidden="true" />
@@ -829,17 +939,17 @@ defineExpose({ openFind })
           </button>
         </template>
         <template v-else>
-          <button v-if="previewable" type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :aria-label="mode === 'preview' ? t('files.source') : t('files.preview')" v-tooltip="mode === 'preview' ? t('files.source') : t('files.preview')" @click="mode = mode === 'preview' ? 'source' : 'preview'">
+          <button v-if="previewable && fileMode === 'code'" type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :aria-label="mode === 'preview' ? t('files.source') : t('files.preview')" v-tooltip="mode === 'preview' ? t('files.source') : t('files.preview')" @click="mode = mode === 'preview' ? 'source' : 'preview'">
             <Code v-if="mode === 'preview'" aria-hidden="true" />
             <Eye v-else aria-hidden="true" />
           </button>
-          <button v-if="text !== undefined && mode === 'source'" type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :aria-label="t('files.wrap')" :aria-pressed="files.wrap" v-tooltip="t('files.wrap')" @click="files.wrap = !files.wrap">
+          <button v-if="text !== undefined && mode === 'source' && fileMode === 'code'" type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :aria-label="t('files.wrap')" :aria-pressed="files.wrap" v-tooltip="t('files.wrap')" @click="files.wrap = !files.wrap">
             <WrapText aria-hidden="true" />
           </button>
-          <button v-if="text !== undefined && !editing" type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :aria-label="t('files.findInFile')" v-tooltip="withKeys(t('files.findInFile'), 'findInSession')" @click="openFind">
+          <button v-if="text !== undefined && !editing && fileMode === 'code'" type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :aria-label="t('files.findInFile')" v-tooltip="withKeys(t('files.findInFile'), 'findInSession')" @click="openFind">
             <Search aria-hidden="true" />
           </button>
-          <button v-if="editable" type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :aria-label="t('files.edit')" v-tooltip="t('files.edit')" @click="startEditing">
+          <button v-if="editable && fileMode === 'code'" type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :aria-label="t('files.edit')" v-tooltip="t('files.edit')" @click="startEditing">
             <Pencil aria-hidden="true" />
           </button>
           <button type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :aria-label="t('files.reload')" v-tooltip="t('files.reload')" @click="files.reload(sessionId, file.path)">
@@ -900,6 +1010,16 @@ defineExpose({ openFind })
       <div v-if="view?.kind === 'image'" class="file-image" @contextmenu="imageMenu?.open($event, fileName)"><img :src="`data:${view.mime};base64,${view.data}`" :alt="label" /></div>
       <p v-else-if="view?.kind === 'binary'" class="file-empty">{{ t("files.binary") }}</p>
       <FileEditor v-else-if="editing" ref="editor" :text="editorText" :lang="languageLabel" :wrap="files.wrap" :label="label" @update:text="files.setDraft(sessionId, file.path, $event)" @save="save()" @select="readSelection" @cancel="!dirty && files.finish(sessionId, file.path)" @caret="onCaret" />
+      <div v-else-if="fileMode === 'diff'" class="file-diff">
+        <p v-if="diffError" class="ui-banner file-banner" data-tone="danger" role="alert">{{ diffError }}</p>
+        <p v-else-if="diffLoading && diffLines === undefined" class="file-empty" role="status">{{ t("common.loading") }}</p>
+        <p v-else-if="diffBinary" class="file-empty">{{ t("git.binaryFile") }}</p>
+        <p v-else-if="diffLines === undefined || diffLines.length === 0" class="file-empty">{{ t("git.noDiff") }}</p>
+        <template v-else>
+          <DiffLines :lines="diffLines" numbered jumpable :lang="languageLabel" @jump="jumpToCodeLine" />
+          <p v-if="diffTruncated" class="ui-banner file-banner" data-tone="warning">{{ t("git.diffTruncated") }}</p>
+        </template>
+      </div>
       <div v-else-if="mode === 'preview' && markdown && text !== undefined" class="file-preview"><ChatMarkdown :content="text" :final="true" :message-id="`file:${file.path}`" /></div>
       <div v-else-if="mode === 'preview' && text !== undefined" class="file-image is-svg" @contextmenu="imageMenu?.open($event, fileName)"><img :src="svgSource" :alt="label" /></div>
       <div v-else-if="text !== undefined" ref="code" class="file-code" :data-wrap="files.wrap" :data-long="lines.length > 2000 || undefined" :style="{ '--gutter': `${String(lines.length).length}ch` }" v-html="html" />
@@ -962,6 +1082,14 @@ defineExpose({ openFind })
 .file-empty { display: grid; min-height: 100%; place-items: center; margin: 0; color: var(--muted-foreground); font-size: var(--text-sm); }
 .file-preview { padding: var(--space-3) var(--space-4); }
 .file-add-selection { position: absolute; z-index: 2; display: inline-flex; align-items: center; gap: var(--space-1); padding: var(--space-1); border: 1px solid var(--border); border-radius: var(--control-md-radius); background: var(--card); box-shadow: var(--shadow-sm); }
+.file-mode-switch { height: var(--control-sm); padding: 2px; border-radius: var(--control-sm-radius); }
+.file-mode-switch > button { height: 22px; gap: 5px; padding: 0 var(--space-2); border-radius: var(--control-xs-radius); font-size: var(--text-xs); }
+.file-mode-switch > button[aria-pressed="true"] { color: var(--primary-ink); }
+.file-diff-dot { width: 6px; height: 6px; flex: none; border-radius: 50%; background: var(--primary); }
+.file-diff-dot[data-status="M"], .file-diff-dot[data-status="?"], .file-diff-dot[data-status="U"] { background: var(--warning); }
+.file-diff-dot[data-status="A"] { background: var(--success); }
+.file-diff-dot[data-status="D"] { background: var(--danger); }
+.file-diff { min-width: 0; }
 .file-find { flex: none; border-bottom: 1px solid var(--border); font-size: var(--text-sm); }
 .file-find:focus-within { border-color: color-mix(in oklab, var(--ring) 60%, var(--border)); }
 .file-find-row { display: flex; min-width: 0; align-items: center; gap: 2px; padding: 3px var(--space-2) 3px var(--space-3); }
