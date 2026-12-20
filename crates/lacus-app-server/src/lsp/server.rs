@@ -3,6 +3,7 @@
 //! their own request.
 use super::{LspError, Operation};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashMap},
     path::PathBuf,
@@ -33,6 +34,7 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 /// write that waited on would hold the input, and every later query and
 /// the shutdown, forever.
 const WRITE_LIMIT: Duration = Duration::from_secs(10);
+const MAX_OPEN_DOCS: usize = 32;
 
 /// What a server process runs with; a call whose launch differs replaces it.
 #[derive(Clone, Debug, PartialEq)]
@@ -114,6 +116,29 @@ enum Fault {
 
 type Reply = Result<Value, Fault>;
 
+struct OpenDoc {
+    version: i32,
+    hash: [u8; 32],
+    last_used: u64,
+}
+
+struct DocGuard<'a> {
+    server: &'a Server,
+    uri: String,
+}
+
+impl Drop for DocGuard<'_> {
+    fn drop(&mut self) {
+        let mut in_flight = self.server.in_flight.lock().unwrap();
+        if let Some(count) = in_flight.get_mut(&self.uri) {
+            *count -= 1;
+            if *count == 0 {
+                in_flight.remove(&self.uri);
+            }
+        }
+    }
+}
+
 pub(super) struct Server {
     pub launch: Launch,
     folder: Value,
@@ -124,8 +149,11 @@ pub(super) struct Server {
     state: watch::Sender<State>,
     stderr: Arc<Mutex<Vec<u8>>>,
     stderr_done: Mutex<Option<oneshot::Receiver<()>>>,
-    /// Held by one query at a time, so documents are opened and closed in turn.
-    turn: tokio::sync::Mutex<()>,
+    documents: tokio::sync::Mutex<HashMap<String, OpenDoc>>,
+    in_flight: Mutex<HashMap<String, usize>>,
+    document_clock: AtomicU64,
+    /// Queries hold a read guard; `retire` waits with the write guard.
+    turn: tokio::sync::RwLock<()>,
     tasks: TaskTracker,
 }
 
@@ -173,7 +201,10 @@ impl Server {
             state: watch::Sender::new(State::default()),
             stderr: Arc::default(),
             stderr_done: Mutex::new(Some(stderr_done)),
-            turn: tokio::sync::Mutex::new(()),
+            documents: tokio::sync::Mutex::new(HashMap::new()),
+            in_flight: Mutex::default(),
+            document_clock: AtomicU64::new(0),
+            turn: tokio::sync::RwLock::new(()),
             tasks: TaskTracker::new(),
         });
         server
@@ -206,7 +237,7 @@ impl Server {
     ) -> Result<Answer, LspError> {
         let id = &self.launch.id;
         let _turn = tokio::select! {
-            turn = self.turn.lock() => turn,
+            turn = self.turn.read() => turn,
             () = sleep_until(deadline) => {
                 return Err(LspError::timeout(format!("{id} is still busy with an earlier query.")));
             }
@@ -223,18 +254,11 @@ impl Server {
                 operation.name()
             )));
         }
+        let _doc_guard = self
+            .sync_document(query)
+            .await
+            .map_err(|fault| self.failure(fault))?;
         let document = json!({ "uri": query.uri });
-        self.notify(
-            "textDocument/didOpen",
-            json!({ "textDocument": {
-                "uri": query.uri,
-                "languageId": query.language,
-                "version": 1,
-                "text": query.text,
-            }}),
-        )
-        .await
-        .map_err(|fault| self.failure(fault))?;
         let mut params = json!({
             "textDocument": document,
             "position": { "line": query.position.0, "character": query.position.1 },
@@ -245,11 +269,6 @@ impl Server {
         let outcome = self
             .exchange(operation.method(), params, deadline, cancel)
             .await;
-        if self.state.borrow().ended.is_none() {
-            let _ = self
-                .notify("textDocument/didClose", json!({ "textDocument": document }))
-                .await;
-        }
         normalize(operation, outcome?).ok_or_else(|| {
             LspError::failed(format!(
                 "{id} sent a malformed {} result.",
@@ -258,14 +277,99 @@ impl Server {
         })
     }
 
+    async fn sync_document(&self, query: &Query<'_>) -> Result<DocGuard<'_>, Fault> {
+        let hash: [u8; 32] = Sha256::digest(query.text.as_bytes()).into();
+        let mut documents = self.documents.lock().await;
+        let guard = {
+            let mut in_flight = self.in_flight.lock().unwrap();
+            *in_flight.entry(query.uri.to_owned()).or_insert(0) += 1;
+            DocGuard {
+                server: self,
+                uri: query.uri.to_owned(),
+            }
+        };
+        let last_used = self.document_clock.fetch_add(1, Ordering::Relaxed) + 1;
+        if let Some(document) = documents.get_mut(query.uri) {
+            document.last_used = last_used;
+            if document.hash == hash {
+                return Ok(guard);
+            }
+            let version = document
+                .version
+                .checked_add(1)
+                .expect("document version overflow");
+            self.notify(
+                "textDocument/didChange",
+                json!({
+                    "textDocument": { "uri": query.uri, "version": version },
+                    "contentChanges": [{ "text": query.text }],
+                }),
+            )
+            .await?;
+            document.version = version;
+            document.hash = hash;
+            return Ok(guard);
+        }
+        if documents.len() >= MAX_OPEN_DOCS {
+            let oldest = {
+                let in_flight = self.in_flight.lock().unwrap();
+                documents
+                    .iter()
+                    .filter(|(uri, _)| in_flight.get(*uri).copied().unwrap_or(0) == 0)
+                    .min_by_key(|(_, document)| document.last_used)
+                    .map(|(uri, _)| uri.clone())
+            };
+            if let Some(oldest) = oldest {
+                documents.remove(&oldest);
+                self.notify(
+                    "textDocument/didClose",
+                    json!({ "textDocument": { "uri": oldest } }),
+                )
+                .await?;
+            }
+        }
+        self.notify(
+            "textDocument/didOpen",
+            json!({ "textDocument": {
+                "uri": query.uri,
+                "languageId": query.language,
+                "version": 1,
+                "text": query.text,
+            }}),
+        )
+        .await?;
+        documents.insert(
+            query.uri.to_owned(),
+            OpenDoc {
+                version: 1,
+                hash,
+                last_used,
+            },
+        );
+        Ok(guard)
+    }
+
     /// Asks the server to shut down and exit, then stops the process if it
     /// does not.
     pub async fn shutdown(&self) {
-        if !self.failed()
-            && let Ok((_, reply)) = self.request("shutdown", Value::Null).await
-            && timeout(SHUTDOWN_GRACE, reply).await.is_ok()
-        {
-            let _ = self.notify("exit", Value::Null).await;
+        if !self.failed() {
+            let open: Vec<String> = {
+                let mut documents = self.documents.lock().await;
+                documents.drain().map(|(uri, _)| uri).collect()
+            };
+            for uri in open {
+                let _ = self
+                    .notify(
+                        "textDocument/didClose",
+                        json!({ "textDocument": { "uri": uri } }),
+                    )
+                    .await;
+            }
+            if let Ok((_, reply)) = self.request("shutdown", Value::Null).await
+                && timeout(SHUTDOWN_GRACE, reply).await.is_ok()
+            {
+                let _ = self.notify("exit", Value::Null).await;
+            }
         }
         self.stdin.lock().await.take();
         {
@@ -280,7 +384,7 @@ impl Server {
 
     /// [`Self::shutdown`] after the query in progress, if any.
     pub async fn retire(&self) {
-        let _turn = self.turn.lock().await;
+        let _turn = self.turn.write().await;
         self.shutdown().await;
     }
 

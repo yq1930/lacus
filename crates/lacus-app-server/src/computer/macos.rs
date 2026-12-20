@@ -17,6 +17,7 @@ use core_foundation::{
 use lacus_agent_capabilities::images::TOOL_IMAGE_BASE64_BYTES;
 use std::{
     ffi::{OsStr, c_void},
+    io::Read,
     os::{
         raw::c_ulong,
         unix::{ffi::OsStrExt, fs::MetadataExt},
@@ -429,10 +430,19 @@ pub(super) fn screenshot(window: &Window) -> Result<Vec<u8>, String> {
     let directory = std::env::temp_dir();
     let raw = directory.join(format!("{stem}.png"));
     let jpeg = directory.join(format!("{stem}.jpg"));
+    let files = TempFiles(vec![raw.clone(), jpeg.clone()]);
     let captured = capture(id, &raw, &jpeg, window.size.0);
-    let _ = std::fs::remove_file(&raw);
-    let _ = std::fs::remove_file(&jpeg);
+    drop(files);
     captured
+}
+
+struct TempFiles(Vec<PathBuf>);
+impl Drop for TempFiles {
+    fn drop(&mut self) {
+        for path in &self.0 {
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }
 
 pub(super) fn press(element: &Element) -> Result<(), String> {
@@ -1082,16 +1092,48 @@ fn capture(id: u32, raw: &Path, jpeg: &Path, width: f64) -> Result<Vec<u8>, Stri
     Err("The screenshot is too large to attach.".into())
 }
 
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
+
 fn run(command: &mut Command) -> Result<(), String> {
-    let output = command
-        .output()
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let mut child = command
+        .spawn()
         .map_err(|error| format!("Cannot take the screenshot: {error}."))?;
-    if output.status.success() {
+    let deadline = Instant::now() + COMMAND_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!(
+                        "Cannot take the screenshot: timed out after {}s.",
+                        COMMAND_TIMEOUT.as_secs()
+                    ));
+                }
+                sleep(Duration::from_millis(10));
+            }
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("Cannot take the screenshot: {error}."));
+            }
+        }
+    };
+    let mut stderr = Vec::new();
+    if let Some(mut pipe) = child.stderr.take() {
+        let _ = pipe.read_to_end(&mut stderr);
+    }
+    if status.success() {
         Ok(())
     } else {
         Err(format!(
             "Cannot take the screenshot: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
+            String::from_utf8_lossy(&stderr).trim()
         ))
     }
 }

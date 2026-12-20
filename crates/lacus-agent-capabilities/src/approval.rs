@@ -95,7 +95,7 @@ impl Approval {
         risk: Option<&str>,
         cancel: &CancellationToken,
     ) -> bool {
-        if self.permission.has_advisors() || cancel.is_cancelled() {
+        if cancel.is_cancelled() || self.permission.has_advisors_for(call, risk, cancel).await {
             return false;
         }
         matches!(

@@ -14,6 +14,7 @@ use std::{
     collections::{HashMap, HashSet},
     sync::{Arc, Mutex},
 };
+use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
 const EDIT_DOMAIN: &str = "input-queue";
@@ -186,9 +187,9 @@ pub struct InputQueue {
     state: Mutex<QueueState>,
     observable: Arc<StateCell<InputSnapshot>>,
     timeline: Arc<Timeline>,
-    /// Answers to input commands, until the caller collects them.
-    answers: Mutex<HashMap<u64, Withdrawal>>,
-    answered: tokio::sync::Notify,
+    /// Answers to input commands, by the command event's sequence, until the
+    /// caller collects them.
+    waiters: Mutex<HashMap<u64, oneshot::Sender<Withdrawal>>>,
     /// Ends waits when this generation unloads.
     lifecycle: CancellationToken,
 }
@@ -280,8 +281,9 @@ impl InputQueue {
                 Some(sequence) => Withdrawal::Deleted { sequence },
                 None => Withdrawal::NotHeld,
             };
-            self.answers.lock().unwrap().insert(event.sequence, answer);
-            self.answered.notify_waiters();
+            if let Some(waiter) = self.waiters.lock().unwrap().remove(&event.sequence) {
+                let _ = waiter.send(answer);
+            }
         }
         Ok(())
     }
@@ -323,9 +325,24 @@ impl InputQueue {
                 .map_err(|reason| AgentError::InvalidInput(reason.into()))?;
             drafts.push(EventKind::InputMessage(input).into());
         }
-        let mut events = self.timeline.append_batch_registered(drafts, |_| Ok(()))?;
+        let (sender, receiver) = oneshot::channel();
+        let mut registered = None;
+        let mut events = match self.timeline.append_batch_registered(drafts, |events| {
+            let sequence = events[0].sequence;
+            self.waiters.lock().unwrap().insert(sequence, sender);
+            registered = Some(sequence);
+            Ok(())
+        }) {
+            Ok(events) => events,
+            Err(error) => {
+                if let Some(sequence) = registered {
+                    self.waiters.lock().unwrap().remove(&sequence);
+                }
+                return Err(error);
+            }
+        };
         let replacement = (events.len() > 1).then(|| events.remove(1));
-        let answer = self.wait_for_answer(events[0].sequence).await?;
+        let answer = self.wait_for_answer(events[0].sequence, receiver).await?;
         Ok((answer, replacement))
     }
 
@@ -341,21 +358,50 @@ impl InputQueue {
         .map_err(|error| AgentError::fault("InputQueue", error.to_string()))?;
         let command = ExtensionEvent::new(EDIT_DOMAIN, EDIT_NAME, data)
             .map_err(|error| AgentError::fault("InputQueue", error))?;
-        let event = self.timeline.append(EventKind::Extension(command).into())?;
-        self.wait_for_answer(event.sequence).await
+        let (sender, receiver) = oneshot::channel();
+        let mut registered = None;
+        let event =
+            match self
+                .timeline
+                .append_registered(EventKind::Extension(command).into(), |event| {
+                    self.waiters.lock().unwrap().insert(event.sequence, sender);
+                    registered = Some(event.sequence);
+                    Ok(())
+                }) {
+                Ok(event) => event,
+                Err(error) => {
+                    if let Some(sequence) = registered {
+                        self.waiters.lock().unwrap().remove(&sequence);
+                    }
+                    return Err(error);
+                }
+            };
+        self.wait_for_answer(event.sequence, receiver).await
     }
 
-    async fn wait_for_answer(&self, sequence: u64) -> Result<Withdrawal> {
-        loop {
-            let answered = self.answered.notified();
-            if let Some(answer) = self.answers.lock().unwrap().remove(&sequence) {
-                return Ok(answer);
+    async fn wait_for_answer(
+        &self,
+        sequence: u64,
+        receiver: oneshot::Receiver<Withdrawal>,
+    ) -> Result<Withdrawal> {
+        struct Cleanup<'a> {
+            queue: &'a InputQueue,
+            sequence: u64,
+        }
+        impl Drop for Cleanup<'_> {
+            fn drop(&mut self) {
+                self.queue.waiters.lock().unwrap().remove(&self.sequence);
             }
-            tokio::select! {
-                _ = answered => {}
-                _ = self.lifecycle.cancelled() => {
-                    return Err(AgentError::Reloading("InputQueue".into()));
-                }
+        }
+        let _cleanup = Cleanup {
+            queue: self,
+            sequence,
+        };
+        tokio::select! {
+            biased;
+            answer = receiver => answer.map_err(|_| AgentError::Reloading("InputQueue".into())),
+            _ = self.lifecycle.cancelled() => {
+                Err(AgentError::Reloading("InputQueue".into()))
             }
         }
     }
@@ -391,8 +437,7 @@ impl DynPlugin for InputQueuePlugin {
                 state: Mutex::new(QueueState::default()),
                 observable: Arc::new(StateCell::new(InputSnapshot::default())),
                 timeline,
-                answers: Mutex::new(HashMap::new()),
-                answered: tokio::sync::Notify::new(),
+                waiters: Mutex::new(HashMap::new()),
                 lifecycle: ctx.cancellation_token(),
             });
             let owner = queue.clone();

@@ -648,10 +648,13 @@ impl RuntimeService {
             choice.auto = auto;
         }
         let bytes = serde_json::to_vec_pretty(&user).map_err(|e| e.to_string())?;
-        let partial = sibling(&path, &format!(".partial-{}", std::process::id()));
-        std::fs::write(&partial, bytes)
-            .and_then(|()| std::fs::rename(&partial, &path))
-            .map_err(|e| format!("{}: {e}", path.display()))?;
+        let partial = sibling(&path, &format!(".partial-{}", uuid::Uuid::new_v4()));
+        if let Err(error) =
+            std::fs::write(&partial, bytes).and_then(|()| std::fs::rename(&partial, &path))
+        {
+            let _ = std::fs::remove_file(&partial);
+            return Err(format!("{}: {error}", path.display()));
+        }
         self.install(kind)
     }
 
@@ -1342,9 +1345,19 @@ impl DynPlugin for RuntimeManagerPlugin {
                                 let kind = Kind::parse(&name).ok_or_else(|| {
                                     RpcError::invalid(format!("unknown runtime {name}"))
                                 })?;
-                                service.install(kind).map_err(|error| {
-                                    RpcError::app(-32000, "runtime_configuration", error)
-                                })?;
+                                let worker = service.clone();
+                                tokio::task::spawn_blocking(move || worker.install(kind))
+                                    .await
+                                    .map_err(|error| {
+                                        RpcError::app(
+                                            -32000,
+                                            "runtime_configuration",
+                                            error.to_string(),
+                                        )
+                                    })?
+                                    .map_err(|error| {
+                                        RpcError::app(-32000, "runtime_configuration", error)
+                                    })?;
                                 reply(service.list().into_iter().find(|s| s.name == kind.name()))
                             }
                             "runtime.configure" => {
@@ -1360,7 +1373,19 @@ impl DynPlugin for RuntimeManagerPlugin {
                                 let kind = Kind::parse(&name).ok_or_else(|| {
                                     RpcError::invalid(format!("unknown runtime {name}"))
                                 })?;
-                                service.configure(kind, source, auto).map_err(|error| {
+                                let worker = service.clone();
+                                tokio::task::spawn_blocking(move || {
+                                    worker.configure(kind, source, auto)
+                                })
+                                .await
+                                .map_err(|error| {
+                                    RpcError::app(
+                                        -32000,
+                                        "runtime_configuration",
+                                        error.to_string(),
+                                    )
+                                })?
+                                .map_err(|error| {
                                     RpcError::app(-32000, "runtime_configuration", error)
                                 })?;
                                 reply(service.list().into_iter().find(|s| s.name == kind.name()))
@@ -1371,10 +1396,17 @@ impl DynPlugin for RuntimeManagerPlugin {
                 }),
             )?;
             for kind in Kind::ALL {
-                if (self.runtimes.plan(kind).auto || records.contains_key(kind.name()))
-                    && let Err(error) = service.install(kind)
-                {
-                    tracing::warn!(runtime = kind.name(), %error, "runtime configuration did not read");
+                if self.runtimes.plan(kind).auto || records.contains_key(kind.name()) {
+                    let worker = service.clone();
+                    match tokio::task::spawn_blocking(move || worker.install(kind)).await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(error)) => {
+                            tracing::warn!(runtime = kind.name(), %error, "runtime configuration did not read");
+                        }
+                        Err(error) => {
+                            tracing::warn!(runtime = kind.name(), %error, "runtime configuration did not run");
+                        }
+                    }
                 }
             }
             Ok(Effect::Done)

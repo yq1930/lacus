@@ -92,6 +92,15 @@ pub trait AdviseTool: Send + Sync + 'static {
         request: ToolAdviceRequest,
         cancel: CancellationToken,
     ) -> HostFuture<'_, ToolAdviceReply>;
+
+    fn may_advise<'a>(
+        &'a self,
+        _call: &'a ApprovalCallData,
+        _risk: Option<&'a str>,
+        _cancel: CancellationToken,
+    ) -> HostFuture<'a, bool> {
+        Box::pin(async { Ok(true) })
+    }
 }
 
 /// An ask the admission is about to put to the user, put first to the
@@ -208,14 +217,29 @@ impl Permission {
         self.advisors.register(ctx, name, advise).map(|_| ())
     }
 
-    /// The admission decision (Hooks A.6.1): its own decision first, then
-    /// the advisors registered when it is made, in name order, when that
-    /// decision is not a deny. Any deny wins, then any ask, then any allow;
-    /// a provider error counts as none, and an advisor withdrawn while its
-    /// advice is pending has that advice dropped as none. A cancelled batch
-    /// drops the advice and fails the admission as cancelled.
-    pub(crate) fn has_advisors(&self) -> bool {
-        !self.advisors.all().is_empty()
+    /// Whether any registered advisor may advise this call. An advisor that
+    /// errors is treated as one that may advise, so the caller stays
+    /// conservative. A cancelled batch checks no further advisors.
+    pub(crate) async fn has_advisors_for(
+        &self,
+        call: &ApprovalCallData,
+        risk: Option<&str>,
+        cancel: &CancellationToken,
+    ) -> bool {
+        for registration in self.advisors.all() {
+            if cancel.is_cancelled() {
+                return true;
+            }
+            match registration
+                .value
+                .may_advise(call, risk, cancel.clone())
+                .await
+            {
+                Ok(false) => {}
+                Ok(true) | Err(_) => return true,
+            }
+        }
+        false
     }
 
     pub async fn admit_decision(

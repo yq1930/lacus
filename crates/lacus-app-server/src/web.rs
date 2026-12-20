@@ -397,6 +397,10 @@ struct WebToolHandler {
 }
 
 impl ToolHandler for WebToolHandler {
+    fn is_read_only_hint(&self) -> bool {
+        true
+    }
+
     fn execute(
         &self,
         call: ToolCall,
@@ -689,7 +693,7 @@ impl SessionState {
         let initial_url = url.as_str().to_owned();
         let start = parse_integer(args.get("start_char"), 0, 0, MAX_SAFE_INTEGER)? as usize;
         let count = parse_integer(args.get("max_chars"), 20_000, 1_000, 50_000)? as usize;
-        let config = NetworkConfig {
+        let mut config = NetworkConfig {
             allow_private_hosts: document.allow_private_hosts.clone(),
             proxy: web_proxy(document, &url)?,
             proxy_resolve_remote: false,
@@ -744,6 +748,7 @@ impl SessionState {
                         ));
                     }
                     url = target;
+                    config.proxy = web_proxy(document, &url)?;
                     continue;
                 }
                 if !(200..300).contains(&response.status) {

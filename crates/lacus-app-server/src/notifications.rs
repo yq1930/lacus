@@ -373,6 +373,136 @@ impl Reply {
 }
 
 async fn last_reply(sessions: &dyn HostDispatch, session_id: &str) -> Option<String> {
+    match newest_reply(sessions, session_id).await {
+        Ok(reply) => reply,
+        Err(()) => forward_reply(sessions, session_id).await,
+    }
+}
+
+fn request_id(event: &AgentEvent) -> Option<&str> {
+    match &event.kind {
+        EventKind::Text(delta) => Some(&delta.request_id),
+        EventKind::ModelContent(content) => Some(&content.request_id),
+        EventKind::ModelStart(step) => Some(&step.request_id),
+        EventKind::ModelOutputEnd(data) => Some(&data.request_id),
+        EventKind::ModelUsage(data) => Some(&data.request_id),
+        EventKind::Thinking(delta) => Some(&delta.request_id),
+        EventKind::ToolUseStart(data) => Some(&data.request_id),
+        EventKind::ToolUse(data) => Some(&data.request_id),
+        EventKind::ToolCall(data) => Some(&data.request_id),
+        EventKind::ToolStart(data) => Some(&data.request_id),
+        EventKind::ToolCompleted(data) => Some(&data.request_id),
+        _ => None,
+    }
+}
+
+fn has_reply_text(event: &AgentEvent) -> bool {
+    match &event.kind {
+        EventKind::Text(_) => true,
+        EventKind::ModelContent(content) => content
+            .content
+            .iter()
+            .any(|part| matches!(part, MessagePart::Text { text, .. } if !text.is_empty())),
+        _ => false,
+    }
+}
+
+fn finish_reply(collected: &[AgentEvent]) -> Option<String> {
+    let mut reply = Reply::default();
+    for event in collected.iter().rev() {
+        reply.observe(event);
+    }
+    reply.text()
+}
+
+async fn newest_reply(sessions: &dyn HostDispatch, session_id: &str) -> Result<Option<String>, ()> {
+    let (mut before, mut through) = (None::<u64>, None::<u64>);
+    let mut target: Option<String> = None;
+    let mut collected: Vec<AgentEvent> = Vec::new();
+    let mut first_page = true;
+    loop {
+        let mut request = json!({
+            "sessionId": session_id,
+            "branchId": "main",
+            "newestFirst": true,
+        });
+        if let Some(before) = before {
+            request["before"] = json!(before);
+        }
+        if let Some(through) = through {
+            request["through"] = json!(through);
+        }
+        let call = sessions
+            .invoke("history", json!([request]).into())
+            .map_err(|_| ())?;
+        let mut page: Value = settle(call).await.map_err(|_| ())?.json().map_err(|_| ())?;
+        if page["ok"] != true {
+            return Err(());
+        }
+        let page = page.get_mut("value").ok_or(())?;
+        let head = page["through"].as_u64().ok_or(())?;
+        let pinned = *through.get_or_insert(head);
+        let events: Vec<AgentEvent> =
+            serde_json::from_value(page["events"].take()).map_err(|_| ())?;
+        if first_page
+            && events
+                .windows(2)
+                .any(|pair| pair[0].sequence < pair[1].sequence)
+        {
+            return Err(());
+        }
+        if first_page && events.first().is_some_and(|event| event.sequence != pinned) {
+            return Err(());
+        }
+        first_page = false;
+        if events.is_empty() {
+            return Ok(None);
+        }
+        let oldest = events.last().map(|event| event.sequence).ok_or(())?;
+        let mut finished = false;
+        for event in &events {
+            match &target {
+                None => {
+                    if has_reply_text(event) {
+                        let id = request_id(event).ok_or(())?;
+                        target = Some(id.to_owned());
+                        collected.push(event.clone());
+                    }
+                }
+                Some(id) => {
+                    if let Some(candidate) = request_id(event) {
+                        if candidate != id {
+                            finished = true;
+                            break;
+                        }
+                        match &event.kind {
+                            EventKind::Text(_) | EventKind::ModelContent(_) => {
+                                collected.push(event.clone());
+                            }
+                            EventKind::ModelStart(_) => {
+                                finished = true;
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+        if finished {
+            return Ok(finish_reply(&collected));
+        }
+        if oldest <= 1 || pinned == 0 {
+            return Ok(target.map(|_| finish_reply(&collected)).unwrap_or(None));
+        }
+        if before == Some(oldest) {
+            return Ok(target.map(|_| finish_reply(&collected)).unwrap_or(None));
+        }
+        before = Some(oldest);
+    }
+}
+
+async fn forward_reply(sessions: &dyn HostDispatch, session_id: &str) -> Option<String> {
     let (mut after, mut through, mut reply) = (None::<u64>, None::<u64>, Reply::default());
     loop {
         let call = sessions

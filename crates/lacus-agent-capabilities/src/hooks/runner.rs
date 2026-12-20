@@ -24,9 +24,9 @@ use lacus_agent_runtime::{
     rebuild_facts,
 };
 use lacus_agent_types::{
-    AgentEvent, ApprovalCancelledData, ApprovalDecision, ApprovalRequestData, ApprovalRespondData,
-    BranchSource, ContentBlock, EventKind, InputBlock, InputMessageData, InputMode, JsonObject,
-    ToolCallResult, ToolContent, ToolDefinition, TurnOutcome, UserInput,
+    AgentEvent, ApprovalCallData, ApprovalCancelledData, ApprovalDecision, ApprovalRequestData,
+    ApprovalRespondData, BranchSource, ContentBlock, EventKind, InputBlock, InputMessageData,
+    InputMode, JsonObject, ToolCallResult, ToolContent, ToolDefinition, TurnOutcome, UserInput,
 };
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
@@ -819,6 +819,30 @@ impl AdviseTool for HookAdvice {
         cancel: CancellationToken,
     ) -> HostFuture<'_, ToolAdviceReply> {
         Box::pin(async move { Ok(self.branch.advise(&request, &cancel).await) })
+    }
+
+    fn may_advise<'a>(
+        &'a self,
+        call: &'a ApprovalCallData,
+        _risk: Option<&'a str>,
+        _cancel: CancellationToken,
+    ) -> HostFuture<'a, bool> {
+        Box::pin(async move {
+            let alias = {
+                let view = self.branch.view.lock().unwrap();
+                self.branch.alias(&view, &call.name)
+            };
+            let Some(snapshot) = self.branch.runtime.snapshot().await else {
+                return Ok(true);
+            };
+            Ok(!handlers(
+                &snapshot,
+                HookEvent::PreToolUse,
+                Some(&call.name),
+                alias.as_deref(),
+            )
+            .is_empty())
+        })
     }
 }
 

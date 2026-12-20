@@ -94,6 +94,12 @@ pub(crate) struct Estimate {
     delta: Option<f64>,
 }
 
+struct PrunedCandidate {
+    request: Arc<ModelRequest>,
+    newly_pruned: Vec<(String, Arc<Message>)>,
+    estimate: Estimate,
+}
+
 /// The caller of a compaction step and its reason; the ids and `through`
 /// are written into both facts.
 pub(crate) struct CompactionStep {
@@ -1020,6 +1026,7 @@ impl ContextPolicy {
         self.apply_pruned(&mut view, source.recovery.is_some());
         let mut estimate = self.estimate(&view.prepared, model.as_ref(), &view.events)?;
         let mut ready = view.prepared.clone();
+        let mut pruned_candidate: Option<PrunedCandidate> = None;
         if source.recovery.is_none()
             && recall
             && estimate.input >= model.threshold_tokens()
@@ -1034,41 +1041,30 @@ impl ContextPolicy {
                 .await?
         {
             let pruned_estimate = self.estimate(&pruned, model.as_ref(), &view.events)?;
-            if pruned_estimate.input.max(projected) < model.threshold_tokens() {
-                let mut pruned_ids = Vec::new();
-                {
-                    let mut prune = self.prune.lock().unwrap();
-                    if prune.checkpoint_id.as_deref() == view.checkpoint_id() {
-                        for (id, message) in newly_pruned {
-                            prune.pruned_calls.insert(id.clone());
-                            prune.pruned_messages.insert(id.clone(), message);
-                            pruned_ids.push(id);
-                        }
-                    }
+            if !newly_pruned.is_empty() {
+                if pruned_estimate.input.max(projected) < model.threshold_tokens() {
+                    self.commit_pruned(&view, newly_pruned);
+                    ready = pruned;
+                    estimate = pruned_estimate;
+                } else {
+                    pruned_candidate = Some(PrunedCandidate {
+                        request: pruned,
+                        newly_pruned,
+                        estimate: pruned_estimate,
+                    });
                 }
-                if let Some(reads) = self.file_reads() {
-                    reads.invalidate_calls(&pruned_ids);
-                }
-                ready = pruned;
-                estimate = pruned_estimate;
             }
         }
-        self.timeline
-            .append(
-                EventKind::ContextBudget(ContextBudgetData {
-                    turn_id: source.turn_id.clone(),
-                    request_id: source.request_id.clone(),
-                    boundary,
-                    estimated_input_tokens: estimate.input,
-                    baseline_source: estimate.source,
-                    baseline_prompt_tokens: estimate.baseline,
-                    delta_tokens: estimate.delta,
-                    context_window: model.context_window(),
-                    output_tokens: model.output_tokens(),
-                })
-                .into(),
-            )
-            .map_err(|e| HostError::failed(e.to_string()))?;
+        let budget = input_budget(model.as_ref());
+        if pruned_candidate
+            .as_ref()
+            .is_some_and(|candidate| estimate.input > budget && candidate.estimate.input <= budget)
+        {
+            let candidate = pruned_candidate.take().expect("checked candidate");
+            self.commit_pruned(&view, candidate.newly_pruned);
+            self.record_budget(source, &boundary, &candidate.estimate, model.as_ref())?;
+            return Ok((candidate.request, candidate.estimate.input));
+        }
         let provider_budget = source.recovery.clone().or_else(|| {
             (estimate.input > input_budget(model.as_ref())).then(|| ProviderOutputBudgetFacts {
                 input_tokens: estimate.input,
@@ -1080,10 +1076,17 @@ impl ContextPolicy {
         });
         let recovery = provider_budget.is_some();
         if !recovery && estimate.input < model.threshold_tokens() {
+            self.record_budget(source, &boundary, &estimate, model.as_ref())?;
             return Ok((ready, estimate.input));
         }
         if !recovery && !self.regrown(&view, model.as_ref()).await? {
-            return Ok((view.prepared, estimate.input));
+            if let Some(candidate) = pruned_candidate.take() {
+                self.commit_pruned(&view, candidate.newly_pruned);
+                ready = candidate.request;
+                estimate = candidate.estimate;
+            }
+            self.record_budget(source, &boundary, &estimate, model.as_ref())?;
+            return Ok((ready, estimate.input));
         }
         let step = CompactionStep {
             turn_id: Some(source.turn_id.clone()),
@@ -1097,6 +1100,7 @@ impl ContextPolicy {
             },
             provider_budget,
         };
+        self.record_budget(source, &boundary, &estimate, model.as_ref())?;
         let compacted = self
             .compact_step(
                 step,
@@ -1129,8 +1133,60 @@ impl ContextPolicy {
             (ContextCompactionResult::Skipped { reason, .. }, _) if recovery => Err(
                 HostError::failed(format!("Context recovery could not compact: {reason}")),
             ),
-            _ => Ok((view.prepared, estimate.input)),
+            _ => {
+                if let Some(candidate) = pruned_candidate.take() {
+                    self.commit_pruned(&view, candidate.newly_pruned);
+                    Ok((candidate.request, candidate.estimate.input))
+                } else {
+                    Ok((ready, estimate.input))
+                }
+            }
         }
+    }
+
+    fn commit_pruned(&self, view: &View, newly_pruned: Vec<(String, Arc<Message>)>) {
+        let mut pruned_ids = Vec::new();
+        {
+            let mut prune = self.prune.lock().unwrap();
+            if prune.checkpoint_id.as_deref() == view.checkpoint_id() {
+                for (id, message) in newly_pruned {
+                    prune.pruned_calls.insert(id.clone());
+                    prune.pruned_messages.insert(id.clone(), message);
+                    pruned_ids.push(id);
+                }
+            }
+        }
+        if !pruned_ids.is_empty()
+            && let Some(reads) = self.file_reads()
+        {
+            reads.invalidate_calls(&pruned_ids);
+        }
+    }
+
+    fn record_budget(
+        &self,
+        source: &ContextPrepareData,
+        boundary: &Option<String>,
+        estimate: &Estimate,
+        model: &dyn ContextModel,
+    ) -> Result<(), HostError> {
+        self.timeline
+            .append(
+                EventKind::ContextBudget(ContextBudgetData {
+                    turn_id: source.turn_id.clone(),
+                    request_id: source.request_id.clone(),
+                    boundary: boundary.clone(),
+                    estimated_input_tokens: estimate.input,
+                    baseline_source: estimate.source,
+                    baseline_prompt_tokens: estimate.baseline,
+                    delta_tokens: estimate.delta,
+                    context_window: model.context_window(),
+                    output_tokens: model.output_tokens(),
+                })
+                .into(),
+            )
+            .map(|_| ())
+            .map_err(|e| HostError::failed(e.to_string()))
     }
 
     async fn pruned_request(

@@ -52,6 +52,8 @@ pub(crate) fn convert(
         let mut ended_inputs = HashSet::new();
         let mut completed_calls = HashSet::new();
         let mut thinking = HashMap::<String, String>::new();
+        let idle = tokio::time::sleep(STREAM_IDLE_TIMEOUT);
+        tokio::pin!(idle);
         let terminal = loop {
             let next = tokio::select! {
                 biased;
@@ -61,7 +63,7 @@ pub(crate) fn convert(
                 _ = cancel.cancelled() => {
                     break Some(Err(HostError::Cancelled("Model request cancelled".into())));
                 }
-                _ = tokio::time::sleep(STREAM_IDLE_TIMEOUT) => {
+                _ = idle.as_mut() => {
                     break Some(Err(idle_failure(format!(
                         "the stream delivered nothing for {} seconds",
                         STREAM_IDLE_TIMEOUT.as_secs()
@@ -74,6 +76,8 @@ pub(crate) fn convert(
                 Ok(part) => part,
                 Err(failure) => break Some(Err(error(failure, &cancel))),
             };
+            idle.as_mut()
+                .reset(tokio::time::Instant::now() + STREAM_IDLE_TIMEOUT);
             match part {
                 StreamPart::StreamStart { warnings } => {
                     let mut unsupported = None;

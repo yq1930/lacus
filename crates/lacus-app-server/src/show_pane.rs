@@ -8,7 +8,6 @@
 //! comes. A member works for its leader rather than the user, so a member has
 //! no such tool.
 
-use crate::storage::COMMAND_OUTPUT_DIRECTORY;
 use crate::terminals::TerminalNames;
 use lacus_agent_capabilities::{
     environment_clients::{ClientChannel, SessionClientsHost},
@@ -24,7 +23,6 @@ use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use serde_json::{Value, json};
 use std::{
-    ffi::OsStr,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -89,15 +87,17 @@ pub(crate) struct ShowPanePlugin {
     terminals: Key<TerminalNames>,
     platform: Key<HostPlatform>,
     parts: Key<PartRegistry>,
+    output_root: PathBuf,
 }
 
 impl ShowPanePlugin {
-    pub(crate) fn new(names: &Names<'_>) -> rutis::Result<Self> {
+    pub(crate) fn new(names: &Names<'_>, output_root: PathBuf) -> rutis::Result<Self> {
         Ok(Self {
             clients: names.key()?,
             terminals: names.key()?,
             platform: names.key()?,
             parts: names.key()?,
+            output_root,
         })
     }
 }
@@ -121,6 +121,7 @@ impl DynPlugin for ShowPanePlugin {
             let clients = ctx.require_at(&self.clients)?;
             let terminals = ctx.require_at(&self.terminals)?;
             let home = ctx.require_at(&self.platform)?.home.clone();
+            let output_root = self.output_root.clone();
             let parts = ctx.require_at(&self.parts)?;
             PartRegistry::register(&parts, ctx, PartScope::Session, PART, move |mount| {
                 Ok(Some(Box::new(ShowPaneSessionPlugin {
@@ -130,6 +131,7 @@ impl DynPlugin for ShowPanePlugin {
                     clients: clients.clone(),
                     terminals: terminals.clone(),
                     home: home.clone(),
+                    output_root: output_root.clone(),
                 })))
             })?;
             Ok(Effect::Done)
@@ -145,6 +147,7 @@ struct ShowPaneSessionPlugin {
     clients: Arc<SessionClientsHost>,
     terminals: Arc<TerminalNames>,
     home: PathBuf,
+    output_root: PathBuf,
 }
 
 impl DynPlugin for ShowPaneSessionPlugin {
@@ -183,6 +186,7 @@ impl DynPlugin for ShowPaneSessionPlugin {
                         session_id: identity.session_id.clone(),
                         cwd: PathBuf::from(&config.cwd),
                         home: self.home.clone(),
+                        output_root: self.output_root.clone(),
                         clients: self.clients.clone(),
                         terminals: self.terminals.clone(),
                     }),
@@ -197,6 +201,7 @@ struct ShowPane {
     session_id: String,
     cwd: PathBuf,
     home: PathBuf,
+    output_root: PathBuf,
     clients: Arc<SessionClientsHost>,
     terminals: Arc<TerminalNames>,
 }
@@ -356,10 +361,14 @@ impl ShowPane {
                 line,
                 end_line,
             } => {
-                let (cwd, home, session) =
-                    (self.cwd.clone(), self.home.clone(), self.session_id.clone());
+                let (cwd, home, output_root, session) = (
+                    self.cwd.clone(),
+                    self.home.clone(),
+                    self.output_root.clone(),
+                    self.session_id.clone(),
+                );
                 let shown = tokio::task::spawn_blocking(move || {
-                    workspace_file(&cwd, &home, &session, &path)
+                    workspace_file(&cwd, &home, &output_root, &session, &path)
                 })
                 .await
                 .map_err(|error| format!("The file could not be checked: {error}"))??;
@@ -393,7 +402,13 @@ impl ShowPane {
 /// `input` as the file view names it, relative to the working directory when
 /// it is under it, when it is an existing file the view serves: one of the
 /// working directory or of the Session's command output.
-fn workspace_file(cwd: &Path, home: &Path, session: &str, input: &str) -> Result<String, String> {
+fn workspace_file(
+    cwd: &Path,
+    home: &Path,
+    output_root: &Path,
+    session: &str,
+    input: &str,
+) -> Result<String, String> {
     let named = if input == "~" {
         home.to_owned()
     } else if let Some(rest) = input.strip_prefix("~/") {
@@ -411,14 +426,8 @@ fn workspace_file(cwd: &Path, home: &Path, session: &str, input: &str) -> Result
     if let Ok(relative) = path.strip_prefix(&root) {
         return Ok(relative.to_string_lossy().into_owned());
     }
-    let output = path
-        .components()
-        .collect::<Vec<_>>()
-        .windows(2)
-        .any(|pair| {
-            pair[0].as_os_str() == OsStr::new(COMMAND_OUTPUT_DIRECTORY)
-                && pair[1].as_os_str() == OsStr::new(session)
-        });
+    let output = std::fs::canonicalize(output_root.join(session))
+        .is_ok_and(|directory| path.starts_with(directory));
     if output {
         return Ok(path.to_string_lossy().into_owned());
     }

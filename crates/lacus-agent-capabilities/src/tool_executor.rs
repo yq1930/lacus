@@ -584,8 +584,7 @@ async fn concurrent_edit_write_segment(
     if calls.len() < 2 || read_only[0] || !matches!(calls[0].name.as_str(), "edit" | "write") {
         return None;
     }
-    let mut targets = HashSet::new();
-    let mut segment = Vec::new();
+    let mut candidates = Vec::new();
     for (offset, call) in calls.iter().enumerate() {
         if read_only[offset] || !matches!(call.name.as_str(), "edit" | "write") {
             break;
@@ -593,56 +592,68 @@ async fn concurrent_edit_write_segment(
         let Ok(tool) = runtime.binding.handler(&runtime.request_id, &call.name) else {
             break;
         };
-        let risk = tool.handler.risk(call).or(tool.definition.risk.as_deref());
-        let already_resolved = risk == Some("write_filesystem");
-        let resolved = if already_resolved {
-            match tool
-                .handler
-                .resolve_write(call.clone(), runtime.cancel.clone())
-                .await
-            {
-                Ok(resolved) => resolved,
-                Err(_) => break,
+        let risk = tool
+            .handler
+            .risk(call)
+            .or(tool.definition.risk.as_deref())
+            .map(str::to_owned);
+        let already_resolved = risk.as_deref() == Some("write_filesystem");
+        candidates.push((offset, call.clone(), tool, already_resolved, risk));
+    }
+    let workspace = workspace.map(Path::to_path_buf);
+    let home = home.map(Path::to_path_buf);
+    let prepared = futures_util::future::join_all(candidates.into_iter().map(
+        |(offset, call, tool, already_resolved, risk)| {
+            let workspace = workspace.clone();
+            let home = home.clone();
+            let cancel = runtime.cancel.clone();
+            let approval = runtime.approval.clone();
+            async move {
+                let resolved = if already_resolved {
+                    tool.handler
+                        .resolve_write(call, cancel.clone())
+                        .await
+                        .ok()?
+                } else {
+                    call
+                };
+                let raw_path = resolved
+                    .input
+                    .get("path")
+                    .and_then(serde_json::Value::as_str)?
+                    .to_owned();
+                let target =
+                    if already_resolved && let Some(target) = resolved_write_target(&resolved) {
+                        target
+                    } else {
+                        tokio::task::spawn_blocking(move || {
+                            fallback_write_target(&raw_path, workspace.as_deref(), home.as_deref())
+                        })
+                        .await
+                        .ok()??
+                    };
+                let approval_call = ApprovalCallData {
+                    name: resolved.name.clone(),
+                    input: resolved.input.clone(),
+                };
+                let allowed = approval
+                    .would_allow(&approval_call, risk.as_deref(), &cancel)
+                    .await;
+                Some((offset, resolved, already_resolved, target, allowed))
             }
-        } else {
-            call.clone()
-        };
-        let Some(raw_path) = resolved
-            .input
-            .get("path")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_owned)
-        else {
+        },
+    ))
+    .await;
+    let mut targets = HashSet::new();
+    let mut segment = Vec::new();
+    for entry in prepared {
+        let Some((offset, resolved, already_resolved, target, allowed)) = entry else {
             break;
-        };
-        let target = if already_resolved && let Some(target) = resolved_write_target(&resolved) {
-            target
-        } else {
-            let (workspace, home) = (
-                workspace.map(Path::to_path_buf),
-                home.map(Path::to_path_buf),
-            );
-            match tokio::task::spawn_blocking(move || {
-                fallback_write_target(&raw_path, workspace.as_deref(), home.as_deref())
-            })
-            .await
-            {
-                Ok(Some(target)) => target,
-                _ => break,
-            }
         };
         if !targets.insert(crate::workspace_tools::files::normalized_write_key(&target)) {
             break;
         }
-        let approval_call = ApprovalCallData {
-            name: resolved.name.clone(),
-            input: resolved.input.clone(),
-        };
-        if !runtime
-            .approval
-            .would_allow(&approval_call, risk, &runtime.cancel)
-            .await
-        {
+        if !allowed {
             break;
         }
         segment.push((offset, resolved, already_resolved));
@@ -651,10 +662,7 @@ async fn concurrent_edit_write_segment(
 }
 
 fn is_concurrent_read(binding: &ToolBinding, request_id: &str, call: &ToolCall) -> bool {
-    if matches!(
-        call.name.as_str(),
-        "web_search" | "web_fetch" | "tool_search"
-    ) {
+    if call.name == "tool_search" {
         return true;
     }
     if let Ok(tool) = binding.handler(request_id, &call.name) {
@@ -669,10 +677,7 @@ fn is_concurrent_read(binding: &ToolBinding, request_id: &str, call: &ToolCall) 
             return false;
         }
     }
-    matches!(
-        call.name.as_str(),
-        "read" | "glob" | "grep" | "recall" | "web_search" | "web_fetch"
-    )
+    matches!(call.name.as_str(), "read" | "glob" | "grep" | "recall")
 }
 
 async fn run_call(

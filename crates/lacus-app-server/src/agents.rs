@@ -418,6 +418,24 @@ fn history_page_query(after: u64, limit: usize) -> lacus_agent_runtime::Timeline
     }
 }
 
+fn newest_history_query(top: u64, limit: usize) -> lacus_agent_runtime::TimelineQuery {
+    lacus_agent_runtime::TimelineQuery {
+        scope: lacus_agent_runtime::TimelineQueryScope::Branch,
+        include_publishing: false,
+        from_event: None,
+        from_sequence: Some(top),
+        order_by: lacus_agent_runtime::TimelineQueryOrderBy::Sequence,
+        direction: lacus_agent_runtime::TimelineQueryDirection::Descending,
+        kinds: Vec::new(),
+        flags: Vec::new(),
+        event_id: None,
+        predicate: None,
+        limit: NonZeroU64::new(u64::try_from(limit).unwrap_or(u64::MAX).max(1))
+            .expect("a page keeps one fact"),
+        offset: 0,
+    }
+}
+
 /// How many facts one page of a prefix read holds.
 const PREFIX_PAGE: u64 = 4096;
 

@@ -870,9 +870,38 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
         })?);
         // `show_pane` checks its calls against the terminals and the host's
         // home, which only a host with local execution has.
-        rows.push(register_part(&mut builtins, builder.catalog(), |names| {
-            Ok(Box::new(show_pane::ShowPanePlugin::new(names)?))
-        })?);
+        let command_output_root = {
+            let current = std::env::current_dir()?;
+            let native = current.join(
+                config
+                    .target_home
+                    .clone()
+                    .or_else(|| {
+                        config
+                            .database_path
+                            .as_ref()
+                            .and_then(|path| path.parent().map(PathBuf::from))
+                    })
+                    .unwrap_or_else(|| {
+                        config
+                            .product_home
+                            .clone()
+                            .unwrap_or_else(|| current.clone())
+                            .join("rust")
+                    }),
+            );
+            native.join(storage::COMMAND_OUTPUT_DIRECTORY)
+        };
+        rows.push(register_part(
+            &mut builtins,
+            builder.catalog(),
+            move |names| {
+                Ok(Box::new(show_pane::ShowPanePlugin::new(
+                    names,
+                    command_output_root.clone(),
+                )?))
+            },
+        )?);
         rows.push(register_part(&mut builtins, builder.catalog(), |names| {
             Ok(Box::new(widgets::WidgetsPlugin::new(names)?))
         })?);

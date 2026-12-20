@@ -3,7 +3,7 @@
 //! Sessions for process plugins in any language. The typed methods live on
 //! [`AgentIndex`]; Agents' directory part, which never reloads, serves them by
 //! name and looks up the index on each call.
-use super::AgentIndex;
+use super::{AgentIndex, newest_history_query};
 use crate::protocol::{Empty, PROTOCOL_VERSION, SessionId, SessionOrigin, session_cwd};
 use lacus_agent_capabilities::{
     input_queue::{InputQueue, Withdrawal},
@@ -173,6 +173,12 @@ pub struct HistoryRequest {
     /// 1 to 256, absent: 256.
     #[serde(default)]
     pub limit: Option<usize>,
+    /// Exclusive upper bound of a newest-first page.
+    #[serde(default)]
+    pub before: Option<u64>,
+    /// Read newest-first, from `before` (or `through`) downward.
+    #[serde(default)]
+    pub newest_first: bool,
 }
 /// The default and largest `history` page: paging bounds each reply that
 /// crosses the bridge (sessions service D11).
@@ -525,6 +531,45 @@ impl AgentIndex {
             }
             let lease = self.acquire(&request.session_id).await?;
             let head = lease.session.sequence(&request.branch_id)?;
+            if request.newest_first {
+                if request.after.is_some() || request.at_least.is_some() {
+                    return Err(SessionsError::rejected(
+                        "newestFirst and after/atLeast are mutually exclusive",
+                    ));
+                }
+                let through = match request.through {
+                    Some(bound) if bound > head => {
+                        return Err(SessionsError::FutureSequence {
+                            message: format!(
+                                "sequence {bound} is beyond the published head {head}"
+                            ),
+                        });
+                    }
+                    Some(bound) => bound,
+                    None => head,
+                };
+                if request.before == Some(0) {
+                    return Err(SessionsError::rejected("before must be at least 1"));
+                }
+                if request.before.is_some_and(|before| before > through) {
+                    return Err(SessionsError::rejected(
+                        "before exceeds the fixed through position",
+                    ));
+                }
+                let top = request
+                    .before
+                    .map_or(through, |before| before.saturating_sub(1).min(through));
+                let events = if top == 0 {
+                    Vec::new()
+                } else {
+                    lease
+                        .session
+                        .query(&request.branch_id, newest_history_query(top, limit))
+                        .await?
+                        .events
+                };
+                return Ok(HistoryPage { through, events });
+            }
             let through = match (request.at_least, request.through) {
                 (Some(bound), _) | (_, Some(bound)) if bound > head => {
                     return Err(SessionsError::FutureSequence {

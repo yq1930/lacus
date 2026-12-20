@@ -45,6 +45,97 @@ const FIND_ACTIONS: [&str; 13] = [
 const GREP_FLAGS: &str = "EFGHIPabchilnoqrsvwxz";
 /// `rg` short options that take no value.
 const RG_FLAGS: &str = "FHINPSUabchilnopqsuvwxz";
+/// Long options of `grep`/`rg` that take no value and only read.
+const SEARCH_FLAGS: &[&str] = &[
+    "basic-regexp",
+    "byte-offset",
+    "case-sensitive",
+    "column",
+    "count",
+    "crlf",
+    "extended-regexp",
+    "files-with-matches",
+    "files-without-match",
+    "fixed-strings",
+    "heading",
+    "help",
+    "hidden",
+    "ignore-case",
+    "initial-tab",
+    "invert-match",
+    "json",
+    "line-buffered",
+    "line-number",
+    "line-regexp",
+    "mmap",
+    "multiline",
+    "multiline-dotall",
+    "no-color",
+    "no-column",
+    "no-config",
+    "no-crlf",
+    "no-filename",
+    "no-group-separator",
+    "no-heading",
+    "no-ignore",
+    "no-ignore-case",
+    "no-ignore-dot",
+    "no-ignore-files",
+    "no-ignore-global",
+    "no-ignore-hidden",
+    "no-ignore-messages",
+    "no-ignore-parent",
+    "no-ignore-vcs",
+    "no-line-number",
+    "no-messages",
+    "no-mmap",
+    "no-require-git",
+    "no-search-zip",
+    "no-unicode",
+    "null",
+    "null-data",
+    "one-file-system",
+    "only-matching",
+    "pcre2",
+    "perl-regexp",
+    "quiet",
+    "recursive",
+    "search-zip",
+    "silent",
+    "smart-case",
+    "stats",
+    "text",
+    "trim",
+    "unicode",
+    "unix-byte-offsets",
+    "version",
+    "vimgrep",
+    "with-filename",
+    "word-regexp",
+];
+/// Long options of `grep`/`rg` whose value is not a path.
+const SEARCH_VALUE_FLAGS: &[&str] = &[
+    "type",
+    "type-not",
+    "glob",
+    "iglob",
+    "after-context",
+    "before-context",
+    "context",
+    "max-count",
+    "regexp",
+    "include",
+    "exclude",
+    "exclude-dir",
+    "max-depth",
+    "max-filesize",
+    "sort",
+    "sortr",
+    "type-add",
+    "encoding",
+    "engine",
+    "replace",
+];
 const BRANCH_FLAGS: [&str; 19] = [
     "-a",
     "--all",
@@ -656,24 +747,146 @@ impl Scope {
         })
     }
 
-    /// `grep`-style arguments. The pattern is not a file: it is the first
-    /// operand when only options from `flags`, which take no value, precede
-    /// it and no option gives the pattern, as `-e`, `-f` and `patterned` do.
-    fn searches(&self, dir: &Path, args: &[Word], flags: &str, patterned: &[&str]) -> bool {
-        let pattern = args
-            .iter()
-            .position(|arg| !arg.starts_with('-') || arg.text == "-")
-            .filter(|&index| {
-                !short(args, &['e', 'f'])
-                    && !long(args, patterned)
-                    && args[..index]
-                        .iter()
-                        .all(|option| option[1..].chars().all(|letter| flags.contains(letter)))
-            });
-        match pattern {
-            Some(index) => self.files(dir, &args[..index]) && self.files(dir, &args[index + 1..]),
-            None => self.files(dir, args),
+    /// `grep`/`rg` arguments: options are parsed so their non-path values are
+    /// skipped, the first positional operand is the pattern unless an option
+    /// supplied one, and every other positional is checked as a file path.
+    fn searches(&self, dir: &Path, args: &[Word], flags: &str, is_rg: bool) -> bool {
+        let mut options = true;
+        let mut pattern_supplied = false;
+        let mut positional: Vec<&Word> = Vec::new();
+        let mut index = 0;
+        while index < args.len() {
+            let arg = &args[index];
+            index += 1;
+            if options && arg.text == "--" {
+                options = false;
+                continue;
+            }
+            if options && arg.text.starts_with("--") && arg.text != "--" {
+                let option = &arg.text[2..];
+                let (name, value) = match option.split_once('=') {
+                    Some((name, value)) => (name, Some(value)),
+                    None => (option, None),
+                };
+                if name == "file" {
+                    pattern_supplied = true;
+                    let (value, expands) = match value {
+                        Some(value) => (value, arg.expands),
+                        None => match args.get(index) {
+                            Some(next) => {
+                                index += 1;
+                                (next.text.as_str(), next.expands)
+                            }
+                            None => return false,
+                        },
+                    };
+                    if value.is_empty() || value == "-" || !self.inside(dir, value, expands) {
+                        return false;
+                    }
+                    continue;
+                }
+                if name == "color" || name == "colour" {
+                    if is_rg
+                        && value.is_none()
+                        && args.get(index).is_some_and(|next| {
+                            matches!(next.text.as_str(), "always" | "auto" | "never" | "ansi")
+                        })
+                    {
+                        index += 1;
+                    }
+                    continue;
+                }
+                if matches!(name, "files" | "type-list") {
+                    if !is_rg || value.is_some() {
+                        return false;
+                    }
+                    pattern_supplied = true;
+                    continue;
+                }
+                if name == "regexp" {
+                    pattern_supplied = true;
+                    if value.is_none() {
+                        if index >= args.len() {
+                            return false;
+                        }
+                        index += 1;
+                    }
+                    continue;
+                }
+                if SEARCH_FLAGS.contains(&name) {
+                    if value.is_some() {
+                        return false;
+                    }
+                    continue;
+                }
+                if SEARCH_VALUE_FLAGS.contains(&name) {
+                    if value.is_none() {
+                        if index >= args.len() {
+                            return false;
+                        }
+                        index += 1;
+                    }
+                    continue;
+                }
+                return false;
+            }
+            if options && arg.text.starts_with('-') && arg.text != "-" {
+                let cluster = &arg.text[1..];
+                for (char_index, letter) in cluster.char_indices() {
+                    if letter == 'e' {
+                        pattern_supplied = true;
+                        let rest = &cluster[char_index + letter.len_utf8()..];
+                        if rest.is_empty() {
+                            if index >= args.len() {
+                                return false;
+                            }
+                            index += 1;
+                        }
+                        break;
+                    }
+                    if letter == 'f' {
+                        pattern_supplied = true;
+                        let rest = &cluster[char_index + letter.len_utf8()..];
+                        let (value, expands) = if !rest.is_empty() {
+                            (rest, arg.expands)
+                        } else {
+                            match args.get(index) {
+                                Some(next) => {
+                                    index += 1;
+                                    (next.text.as_str(), next.expands)
+                                }
+                                None => return false,
+                            }
+                        };
+                        if value.is_empty() || value == "-" || !self.inside(dir, value, expands) {
+                            return false;
+                        }
+                        break;
+                    }
+                    let value_flags = if is_rg { "gTtABCmMj" } else { "ABCm" };
+                    if value_flags.contains(letter) {
+                        let rest = &cluster[char_index + letter.len_utf8()..];
+                        if rest.is_empty() {
+                            if index >= args.len() {
+                                return false;
+                            }
+                            index += 1;
+                        }
+                        break;
+                    }
+                    if !flags.contains(letter) {
+                        return false;
+                    }
+                }
+                continue;
+            }
+            positional.push(arg);
         }
+        let mut positional = positional.into_iter();
+        if !pattern_supplied {
+            positional.next();
+        }
+        positional.all(|arg| self.inside(dir, arg.text.as_str(), arg.expands))
     }
 
     /// Whether one command other than `cd` only reads inside the workspace
@@ -734,17 +947,12 @@ impl Scope {
             "grep" | "egrep" | "fgrep" => {
                 !short(args, &['R', 'S'])
                     && !long(args, &["dereference-recursive"])
-                    && self.searches(dir, args, GREP_FLAGS, &["regexp", "file"])
+                    && self.searches(dir, args, GREP_FLAGS, false)
             }
             "rg" => {
                 !short(args, &['L'])
                     && !long(args, &["follow", "pre", "pre-glob", "hostname-bin"])
-                    && self.searches(
-                        dir,
-                        args,
-                        RG_FLAGS,
-                        &["regexp", "file", "files", "type-list"],
-                    )
+                    && self.searches(dir, args, RG_FLAGS, true)
             }
             "find" => {
                 let leading = &args[..args
@@ -836,7 +1044,75 @@ impl Scope {
             return false;
         }
         let shows = |args: &[Word]| {
-            !long(args, &["output", "ext-diff", "show-signature"]) && self.files(&dir, args)
+            if long(args, &["output", "ext-diff", "show-signature"]) {
+                return false;
+            }
+            let mut options = true;
+            let mut index = 0;
+            while index < args.len() {
+                let arg = &args[index];
+                index += 1;
+                if options && arg.text == "--" {
+                    options = false;
+                    continue;
+                }
+                if options && arg.text.starts_with("--") && arg.text != "--" {
+                    let option = &arg.text[2..];
+                    let (name, value) = match option.split_once('=') {
+                        Some((name, value)) => (name, Some(value)),
+                        None => (option, None),
+                    };
+                    if matches!(
+                        name,
+                        "grep"
+                            | "author"
+                            | "committer"
+                            | "format"
+                            | "pretty"
+                            | "since"
+                            | "until"
+                            | "after"
+                            | "before"
+                    ) {
+                        if value.is_none() {
+                            if index >= args.len() {
+                                return false;
+                            }
+                            index += 1;
+                        }
+                        continue;
+                    }
+                    if !self.argument(&dir, arg) {
+                        return false;
+                    }
+                    continue;
+                }
+                if options && arg.text.starts_with('-') && arg.text != "-" {
+                    let cluster = &arg.text[1..];
+                    let mut value_option = false;
+                    for (char_index, letter) in cluster.char_indices() {
+                        if letter == 'S' || letter == 'G' {
+                            let rest = &cluster[char_index + letter.len_utf8()..];
+                            if rest.is_empty() {
+                                if index >= args.len() {
+                                    return false;
+                                }
+                                index += 1;
+                            }
+                            value_option = true;
+                            break;
+                        }
+                    }
+                    if !value_option && !self.argument(&dir, arg) {
+                        return false;
+                    }
+                    continue;
+                }
+                if !self.inside(&dir, arg.text.as_str(), arg.expands) {
+                    return false;
+                }
+            }
+            true
         };
         match command {
             "status" | "rev-parse" | "ls-files" | "ls-tree" | "blame" | "describe"
@@ -930,10 +1206,10 @@ impl Scope {
         }) || opts
             .first()
             .is_some_and(|arg| matches!(arg.text.as_str(), "get" | "list"));
-        let workspace_scope = long(opts, &["local", "worktree", "blob"])
+        let workspace_scope = exact_long(opts, &["local", "worktree", "blob"])
             || short(opts, &['f'])
-            || long(opts, &["file"]);
-        read && workspace_scope && long(opts, &["no-includes"]) && self.files(dir, args)
+            || exact_long(opts, &["file"]);
+        read && workspace_scope && exact_long(opts, &["no-includes"]) && self.files(dir, args)
     }
 }
 
@@ -1003,6 +1279,16 @@ fn long(args: &[Word], names: &[&str]) -> bool {
         arg.strip_prefix("--").is_some_and(|option| {
             let name = option.split('=').next().unwrap_or(option);
             !name.is_empty() && names.iter().any(|known| known.starts_with(name))
+        })
+    })
+}
+
+/// Whether any long option of `args` names one of `names` exactly.
+fn exact_long(args: &[Word], names: &[&str]) -> bool {
+    args.iter().any(|arg| {
+        arg.strip_prefix("--").is_some_and(|option| {
+            let name = option.split('=').next().unwrap_or(option);
+            names.contains(&name)
         })
     })
 }

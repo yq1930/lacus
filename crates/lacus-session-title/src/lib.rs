@@ -309,6 +309,7 @@ impl Owner {
             let mut inputs = HashMap::<String, UserInput>::new();
             let mut after = None;
             let mut through = None;
+            let mut trigger_seen = false;
             loop {
                 let call = self.sessions.invoke("history", json!([{
                     "sessionId": self.id, "branchId":"main", "after":after, "through":through,
@@ -338,7 +339,13 @@ impl Owner {
                 }
                 let Some(last) = events.last() else { break; };
                 after = Some(last.sequence);
-                if last.sequence >= head { break; }
+                if events.iter().any(|event| event.sequence >= sequence) {
+                    trigger_seen = true;
+                }
+                let collected = (first.is_some() && model.is_some()) || !operator;
+                if last.sequence >= head || (trigger_seen && collected) {
+                    break;
+                }
             }
             if !self.current(epoch) || !operator { return Ok("skipped"); }
             let Some(first) = first else { return Ok("skipped"); };

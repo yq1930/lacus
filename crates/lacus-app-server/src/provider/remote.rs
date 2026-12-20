@@ -144,8 +144,19 @@ impl ProviderService {
             if !cursors.insert(cursor.clone()) || cursors.len() >= 100 {
                 return Err(ProviderError::Failed);
             }
-            url.set_query(None);
-            url.query_pairs_mut().append_pair(key, &cursor);
+            let preserved: Vec<(String, String)> = url
+                .query_pairs()
+                .filter(|(name, _)| name != key)
+                .map(|(name, value)| (name.into_owned(), value.into_owned()))
+                .collect();
+            {
+                let mut query = url.query_pairs_mut();
+                query.clear();
+                for (name, value) in preserved {
+                    query.append_pair(&name, &value);
+                }
+                query.append_pair(key, &cursor);
+            }
         }
 
         Ok(models)

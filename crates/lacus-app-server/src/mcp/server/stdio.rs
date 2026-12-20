@@ -31,6 +31,7 @@ struct StderrTail {
     bytes: usize,
 }
 const TAIL_LINES: usize = 20;
+const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 impl StderrTail {
     fn push(&mut self, line: &[u8]) {
         let line = String::from_utf8_lossy(line);
@@ -170,6 +171,11 @@ impl Config {
 }
 
 type Writer = FramedWrite<ChildStdin, JsonRpcMessageCodec<TxJsonRpcMessage<RoleClient>>>;
+enum SendOutcome {
+    Stopped,
+    Failed,
+    TimedOut,
+}
 pub(super) struct StdioTransport {
     child: Child,
     read: FramedRead<ChildStdout, JsonRpcMessageCodec<RxJsonRpcMessage<RoleClient>>>,
@@ -188,13 +194,36 @@ impl Transport<RoleClient> for StdioTransport {
         let write = self.write.clone();
         let stopping = self.stopping.clone();
         async move {
-            tokio::select! {
+            let mut slot = tokio::select! {
                 biased;
-                _ = stopping.cancelled() => Err(McpServerError::Closed),
-                result = async {
-                    let mut write = write.lock().await;
-                    write.as_mut().ok_or(McpServerError::Closed)?.send(item).await.map_err(|_| McpServerError::RequestFailed)
-                } => result,
+                _ = stopping.cancelled() => return Err(McpServerError::Closed),
+                slot = write.lock() => slot,
+            };
+            let send = {
+                let Some(writer) = slot.as_mut() else {
+                    return Err(McpServerError::Closed);
+                };
+                tokio::select! {
+                    biased;
+                    _ = stopping.cancelled() => Err(SendOutcome::Stopped),
+                    result = tokio::time::timeout(WRITE_TIMEOUT, writer.send(item)) => match result {
+                        Ok(result) => result.map_err(|_| SendOutcome::Failed),
+                        Err(_) => Err(SendOutcome::TimedOut),
+                    },
+                }
+            };
+            match send {
+                Ok(()) => Ok(()),
+                Err(SendOutcome::Stopped) => Err(McpServerError::Closed),
+                Err(SendOutcome::Failed) => Err(McpServerError::RequestFailed),
+                Err(SendOutcome::TimedOut) => {
+                    *slot = None;
+                    stopping.cancel();
+                    Err(McpServerError::Timeout {
+                        millis: WRITE_TIMEOUT.as_millis() as u64,
+                        origin: "the stdio write deadline",
+                    })
+                }
             }
         }
     }

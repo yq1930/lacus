@@ -472,6 +472,8 @@ impl FileStorage {
         self.stopping.cancel();
         loop {
             let changed = self.drained.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
             let leases = {
                 let mut state = self.state.lock().unwrap();
                 if state.active == 0 {

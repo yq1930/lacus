@@ -34,8 +34,8 @@ use lacus_agent_runtime::{
     CollaborationRole, Names, PartRegistry, PartScope, SESSION_GROUP, SessionConfig,
 };
 use lacus_agent_types::{
-    BranchSource, ContentBlock, ImageSource, ImageSourceType, JsonObject, ToolCall, ToolContent,
-    ToolDefinition, ToolResult, ToolSource,
+    ApprovalCallData, BranchSource, ContentBlock, ImageSource, ImageSourceType, JsonObject,
+    ToolCall, ToolContent, ToolDefinition, ToolResult, ToolSource,
 };
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, InstanceId, Key, TypeKey};
@@ -568,6 +568,15 @@ impl AdviseTool for Advice {
                 ),
             })
         })
+    }
+
+    fn may_advise<'a>(
+        &'a self,
+        call: &'a ApprovalCallData,
+        _risk: Option<&'a str>,
+        _cancel: CancellationToken,
+    ) -> HostFuture<'a, bool> {
+        Box::pin(async move { Ok(call.name == TOOL && platform::SUPPORTED) })
     }
 }
 
