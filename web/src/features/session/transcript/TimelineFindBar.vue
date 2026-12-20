@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from "vue"
+import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref } from "vue"
 import { useI18n } from "vue-i18n"
 import { CaseSensitive, ChevronDown, ChevronUp, LoaderCircle, Search, X } from "lucide-vue-next"
 import { shortcutContext } from "../../../app/shortcuts"
@@ -68,7 +68,9 @@ function onKey(event: KeyboardEvent): void {
  * the composer too, or with nothing focused while its pane is the one in use.
  */
 function onWindowKey(event: KeyboardEvent): void {
-  if (event.defaultPrevented || event.isComposing || !isStep(event) || root.value === undefined) return
+  if (root.value?.isConnected !== true) return
+  if (event.isComposing || event.keyCode === 229) return
+  if (event.defaultPrevented || !isStep(event)) return
   if (document.querySelector("dialog[open]") !== null) return
   const pane = root.value.closest(".main-region, .split-region") ?? root.value.closest(".timeline-shell")
   const focused = document.activeElement
@@ -82,8 +84,21 @@ function onWindowKey(event: KeyboardEvent): void {
 function inUse(pane: Element | null): boolean {
   return pane === null || document.querySelector(".split-region") === null || pane.getAttribute("data-active") === "true"
 }
-onMounted(() => window.addEventListener("keydown", onWindowKey))
-onBeforeUnmount(() => window.removeEventListener("keydown", onWindowKey))
+let windowKeyAttached = false
+function attachWindowKey(): void {
+  if (windowKeyAttached) return
+  windowKeyAttached = true
+  window.addEventListener("keydown", onWindowKey)
+}
+function detachWindowKey(): void {
+  if (!windowKeyAttached) return
+  windowKeyAttached = false
+  window.removeEventListener("keydown", onWindowKey)
+}
+onMounted(attachWindowKey)
+onActivated(attachWindowKey)
+onDeactivated(detachWindowKey)
+onBeforeUnmount(detachWindowKey)
 </script>
 
 <template>

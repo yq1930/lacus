@@ -123,6 +123,21 @@ const tally = computed(() => (["failure", "pending", "success", "skipped"] as co
 const REFRESH_MS = 60_000
 let generation = 0
 let timer: ReturnType<typeof setInterval> | undefined
+let seenChangesDirectory: string | undefined
+let seenChangesRevision: number | undefined
+
+function normalizeDirectory(path: string): string {
+  return path.replace(/\\/g, "/").replace(/\/+$/, "")
+}
+
+function changesRevisionOf(directory: string | undefined): number | undefined {
+  return directory === undefined ? undefined : git.changesRevision[normalizeDirectory(directory)] ?? 0
+}
+
+function rememberChangesRevision(directory: string): void {
+  seenChangesDirectory = directory
+  seenChangesRevision = changesRevisionOf(directory)
+}
 
 function message(cause: unknown): string {
   return cause instanceof Error && cause.message ? cause.message : String(cause)
@@ -299,6 +314,7 @@ async function refresh(): Promise<void> {
   if (directory === undefined || connection.phase !== "connected") return
   const request = ++generation
   loading.value = true
+  rememberChangesRevision(directory)
   const wantChanges = treeMode.value
   const changesPromise: Promise<GitChanges | undefined> = wantChanges ? git.changes(directory) : Promise.resolve(undefined)
   const [found, pr, changed] = await Promise.allSettled([git.status(directory), git.pullRequest(directory), changesPromise])
@@ -321,6 +337,7 @@ async function reloadAfterChange(): Promise<void> {
   if (directory === undefined || connection.phase !== "connected") return
   const request = ++generation
   loading.value = true
+  rememberChangesRevision(directory)
   const wantChanges = treeMode.value
   const changesPromise: Promise<GitChanges | undefined> = wantChanges ? git.changes(directory) : Promise.resolve(undefined)
   const [found, changed] = await Promise.allSettled([git.status(directory), changesPromise])
@@ -701,7 +718,13 @@ function stopTimer(): void {
   timer = undefined
 }
 onMounted(startTimer)
-onActivated(startTimer)
+onActivated(() => {
+  startTimer()
+  const directory = cwd.value
+  if (directory === undefined || connection.phase !== "connected") return
+  const currentRevision = changesRevisionOf(directory)
+  if (seenChangesDirectory !== directory || currentRevision !== seenChangesRevision) void refresh()
+})
 onDeactivated(stopTimer)
 onBeforeUnmount(() => {
   stopTimer()

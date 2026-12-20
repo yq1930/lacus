@@ -77,6 +77,7 @@ const selected = computed(() => allOptions.value.find((option) => option.value =
 const triggerTitle = computed(() => props.title ?? selected.value?.label ?? props.placeholder)
 
 const query = ref("")
+const composing = ref(false)
 const filtered = computed<UiSelectEntry[]>(() => {
   const needle = query.value.trim().toLocaleLowerCase()
   if (!showSearch.value || needle === "") return [...props.options]
@@ -170,6 +171,7 @@ async function open(): Promise<void> {
   left.value = Math.max(8, Math.min(alignedLeft, Math.max(8, viewportWidth - menuWidth - 8)))
   top.value = rect.bottom + 4
   query.value = ""
+  composing.value = false
   try {
     if (typeof element.showModal === "function") element.showModal()
     else if (typeof element.setAttribute === "function") element.setAttribute("open", "")
@@ -216,7 +218,13 @@ function close(restoreFocus = false): void {
     }
   }
   expanded.value = false
+  composing.value = false
   if (restoreFocus && trigger.value && typeof trigger.value.focus === "function") trigger.value.focus()
+}
+
+function onCancel(): void {
+  if (composing.value) return
+  close(true)
 }
 
 function onClosed(): void {
@@ -246,13 +254,16 @@ function onTriggerKey(event: KeyboardEvent): void {
 }
 
 function onMenuKey(event: KeyboardEvent): void {
+  if (event.isComposing || event.keyCode === 229 || composing.value) {
+    if (event.key === "Escape") event.stopPropagation()
+    return
+  }
   if (event.key === "Escape") {
     event.preventDefault()
     event.stopPropagation()
     close(true)
     return
   }
-  if (event.isComposing) return
   const target = event.target as HTMLElement | null
   const tag = String((target as unknown as { tagName?: string; type?: string } | null)?.tagName ?? (target as unknown as { type?: string } | null)?.type ?? "").toLowerCase()
   const typing = tag === "input" || tag === "textarea" || (target as unknown as { isContentEditable?: boolean } | null)?.isContentEditable === true
@@ -333,14 +344,14 @@ onBeforeUnmount(() => close())
       :style="menuStyle"
       :aria-label="ariaLabel"
       :aria-labelledby="ariaLabelledby"
-      @cancel.prevent="close(true)"
+      @cancel.prevent="onCancel"
       @close="onClosed"
       @click="onDialogClick"
       @keydown="onMenuKey"
     >
       <label v-if="showSearch" class="ui-menu-search">
         <Search aria-hidden="true" />
-        <input ref="searchInput" v-model="query" type="text" spellcheck="false" autocomplete="off" :placeholder="searchLabel" :aria-label="searchLabel">
+        <input ref="searchInput" v-model="query" type="text" spellcheck="false" autocomplete="off" :placeholder="searchLabel" :aria-label="searchLabel" @compositionstart="composing = true" @compositionend="composing = false">
       </label>
       <div :id="listId" class="ui-select-list" role="listbox" :aria-label="ariaLabel" :aria-labelledby="ariaLabelledby">
         <template v-if="rows.length">

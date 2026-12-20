@@ -1,7 +1,7 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, watch } from "vue"
+import { computed, nextTick, onActivated, onDeactivated, ref, watch } from "vue"
 import { useI18n } from "vue-i18n"
-import { ChevronRight, Copy, FileCode, MessageSquare, Minus, Plus, RefreshCw, Search, Trash2, X } from "lucide-vue-next"
+import { ChevronRight, Copy, FileCode, Keyboard, MessageSquare, Minus, Plus, RefreshCw, Search, Trash2, X } from "lucide-vue-next"
 import { copyText } from "../../../clipboard"
 import { useChatStore } from "../../../stores/chat"
 import { useConnectionStore } from "../../../stores/connection"
@@ -72,6 +72,13 @@ const pending = ref<string>()
 let treeGeneration = 0
 let diffGeneration = 0
 let treeDirectory: string | undefined
+let loadedTreeRevision: number | undefined
+let panelActive = true
+let treeStale = false
+
+function normalizeDirectory(path: string): string {
+  return path.replace(/\\/g, "/").replace(/\/+$/, "")
+}
 const treeGroups = computed<TreeGroup[]>(() => {
   const current = tree.value
   if (current === undefined) return []
@@ -203,6 +210,8 @@ watch(() => props.sessionId, () => {
   diffs.value = {}
   pending.value = undefined
   treeDirectory = undefined
+  loadedTreeRevision = undefined
+  treeStale = false
   ++treeGeneration
   ++diffGeneration
 })
@@ -361,6 +370,12 @@ function applyTree(found: GitChanges): void {
 async function loadTree(): Promise<void> {
   const directory = cwd.value
   if (directory === undefined || !git.changesAvailable) return
+  if (!panelActive) {
+    treeStale = true
+    return
+  }
+  const key = normalizeDirectory(directory)
+  const revision = git.changesRevision[key] ?? 0
   const request = ++treeGeneration
   treeLoading.value = true
   treeError.value = ""
@@ -368,12 +383,20 @@ async function loadTree(): Promise<void> {
     const found = await git.changes(directory)
     if (request !== treeGeneration) return
     treeDirectory = directory
+    loadedTreeRevision = revision
+    treeStale = (git.changesRevision[key] ?? 0) !== revision
     applyTree(found)
   } catch (cause) {
     if (request !== treeGeneration) return
     treeError.value = errorMessage(cause)
   } finally {
-    if (request === treeGeneration) treeLoading.value = false
+    if (request === treeGeneration) {
+      treeLoading.value = false
+      if (treeStale && panelActive) {
+        treeStale = false
+        void loadTree()
+      }
+    }
   }
 }
 
@@ -735,6 +758,24 @@ watch(running, (now, before) => {
   if (before && !now && treeModeAvailable.value && connection.phase === "connected") void loadTree()
 })
 
+onDeactivated(() => {
+  panelActive = false
+})
+onActivated(() => {
+  panelActive = true
+  const directory = cwd.value
+  if (directory === undefined || !git.changesAvailable || connection.phase !== "connected") return
+  const currentRevision = git.changesRevision[normalizeDirectory(directory)] ?? 0
+  const needsRefresh = treeStale || treeDirectory !== directory || loadedTreeRevision !== currentRevision
+  if (!needsRefresh) return
+  if (treeLoading.value) {
+    if (treeStale || (loadedTreeRevision !== undefined && loadedTreeRevision !== currentRevision)) treeStale = true
+    return
+  }
+  treeStale = false
+  void loadTree()
+})
+
 function noteKey(edit: FileEdit, index: number): string {
   return `${edit.key}:${index}`
 }
@@ -818,6 +859,71 @@ function putIntoComposer(): void {
   ui.requestComposerInsert(props.sessionId, reviewMessage())
   ui.clearReviewNotes(props.sessionId)
 }
+
+const reviewedUnstagedPaths = computed(() => {
+  if (mode.value !== "tree" || tree.value === undefined) return []
+  const paths = new Set<string>()
+  for (const group of treeGroups.value) {
+    if (group.action !== "stage") continue
+    for (const row of group.files) {
+      if (reviewed.value[treeKey(row.key)] !== undefined) paths.add(row.file.path)
+    }
+  }
+  return [...paths]
+})
+
+const visiblePatch = computed(() => {
+  const parts: string[] = []
+  if (mode.value === "turn") {
+    for (const file of visibleFiles.value) {
+      const body = file.edits.map((edit) => unifiedHunks(edit.lines)).join("")
+      if (body !== "") parts.push(`${unifiedHeader(file.path)}${body}`)
+    }
+    return parts.join("")
+  }
+  for (const group of visibleTreeGroups.value) {
+    for (const row of group.files) {
+      const state = diffs.value[row.key]
+      if (state?.status !== "loaded") continue
+      const raw = state.diff?.diff ?? ""
+      if (raw !== "") {
+        parts.push(raw.endsWith("\n") ? raw : `${raw}\n`)
+        continue
+      }
+      const lines = state.lines ?? []
+      if (lines.length > 0) parts.push(unifiedDiffText(row.file.path, lines))
+    }
+  }
+  return parts.join("")
+})
+
+async function stageReviewed(): Promise<void> {
+  const directory = cwd.value
+  const paths = reviewedUnstagedPaths.value
+  if (directory === undefined || paths.length === 0 || pending.value !== undefined || connection.phase !== "connected") return
+  pending.value = "stage-reviewed"
+  try {
+    await git.stage(directory, { paths })
+    toast.push({ tone: "success", title: t("sessionChanges.stageReviewedDone", { count: paths.length }, paths.length) })
+    await loadTree()
+  } catch (cause) {
+    toast.push({ tone: "danger", title: t("git.stageFailed"), description: errorMessage(cause) })
+  } finally {
+    pending.value = undefined
+  }
+}
+
+async function copyAllPatch(): Promise<void> {
+  if (visiblePatch.value === "") {
+    toast.push({ tone: "info", title: t("git.noDiff") })
+    return
+  }
+  await copyDiff(visiblePatch.value)
+}
+
+function showShortcutHint(): void {
+  toast.push({ tone: "info", title: t("sessionChanges.keyboardShortcuts") })
+}
 </script>
 
 <template>
@@ -838,11 +944,17 @@ function putIntoComposer(): void {
           <span v-if="treeCount > 0" class="ui-badge" data-size="sm">{{ treeCount }}</span>
         </span>
         <span v-if="reviewTotal > 0" class="ui-badge changes-reviewed-progress" data-size="sm" :data-tone="reviewDone === reviewTotal ? 'success' : undefined">{{ t("sessionChanges.reviewedCount", { done: reviewDone, total: reviewTotal }) }}</span>
+        <button type="button" class="ui-icon-button changes-copy-all" data-variant="ghost" data-size="sm" :disabled="visiblePatch === ''" :aria-label="t('sessionChanges.copyAllPatch')" v-tooltip="t('sessionChanges.copyAllPatch')" @click="copyAllPatch">
+          <Copy aria-hidden="true" />
+        </button>
+        <button type="button" class="ui-icon-button changes-shortcuts" data-variant="ghost" data-size="xs" :aria-label="t('sessionChanges.keyboardShortcuts')" v-tooltip="t('sessionChanges.keyboardShortcuts')" @click="showShortcutHint">
+          <Keyboard aria-hidden="true" />
+        </button>
         <button v-if="mode === 'tree'" type="button" class="ui-icon-button changes-refresh" data-variant="ghost" data-size="sm" :disabled="treeLoading" :aria-label="t('git.refresh')" v-tooltip="t('git.refresh')" @click="loadTree()">
           <RefreshCw :class="{ 'is-spinning': treeLoading }" aria-hidden="true" />
         </button>
       </div>
-      <div v-if="filterVisible || reviewTotal > 0 || (mode === 'turn' ? visibleFiles.length > 0 : visibleTreeRows.length > 0)" class="changes-header-secondary">
+      <div v-if="filterVisible || reviewTotal > 0 || (mode === 'tree' && reviewedUnstagedPaths.length > 0) || (mode === 'turn' ? visibleFiles.length > 0 : visibleTreeRows.length > 0)" class="changes-header-secondary">
         <div v-if="filterVisible" class="changes-filter">
           <div class="ui-field-wrap">
             <Search :size="14" aria-hidden="true" />
@@ -854,6 +966,7 @@ function putIntoComposer(): void {
         </div>
         <button v-if="reviewTotal > 0" type="button" class="ui-button changes-review-action" data-variant="ghost" data-size="xs" :aria-pressed="hideReviewed" @click="hideReviewed = !hideReviewed">{{ t("sessionChanges.hideReviewed") }}</button>
         <button v-if="reviewTotal > 0 && reviewDone < reviewTotal" type="button" class="ui-button changes-review-action" data-variant="ghost" data-size="xs" @click="jumpNextUnreviewed()">{{ t("sessionChanges.nextUnreviewed") }}</button>
+        <button v-if="mode === 'tree' && reviewedUnstagedPaths.length > 0" type="button" class="ui-button changes-stage-reviewed" data-variant="secondary" data-size="xs" :disabled="pending !== undefined || connection.phase !== 'connected'" @click="stageReviewed">{{ t("sessionChanges.stageReviewed", { count: reviewedUnstagedPaths.length }) }}</button>
         <button v-if="mode === 'turn' && visibleFiles.length" type="button" class="ui-button changes-collapse-all" data-variant="ghost" data-size="xs" @click="toggleAllFold">{{ allFolded ? t("sessionChanges.expandAll") : t("sessionChanges.collapseAll") }}</button>
         <button v-else-if="mode === 'tree' && visibleTreeRows.length" type="button" class="ui-button changes-collapse-all" data-variant="ghost" data-size="xs" @click="toggleAllTree">{{ allTreeOpen ? t("sessionChanges.collapseAll") : t("sessionChanges.expandAll") }}</button>
       </div>
@@ -1029,6 +1142,7 @@ function putIntoComposer(): void {
 .changes-filter-input { height: var(--control-xs); font-size: var(--text-xs); }
 .changes-mode { margin-left: 0; flex: none; }
 .changes-reviewed-progress { flex: none; }
+.changes-copy-all, .changes-shortcuts, .changes-stage-reviewed { flex: none; }
 .changes-refresh { flex: none; }
 .changes-collapse-all { margin-left: auto; flex: none; }
 .changes-review-action[aria-pressed="true"] { background: var(--primary-soft); color: var(--primary-ink); }

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, ref, useId, watch } from "vue"
+import { computed, nextTick, onBeforeUnmount, onDeactivated, ref, useId, watch } from "vue"
 import { useI18n } from "vue-i18n"
 import { FileText, Folder, Search } from "lucide-vue-next"
 import type { TextMatch, TextSearch } from "../rpc/files"
@@ -219,7 +219,11 @@ function onBackdropClick(event: MouseEvent): void {
   if (event.target === dialog.value) close()
 }
 function select(candidate: FileCandidate, line?: number): void {
-  if (candidate.dir) { query.value = `${candidate.relativePath}/`; return }
+  if (candidate.dir) {
+    query.value = `${candidate.relativePath}/`
+    void nextTick(() => field.value?.focus())
+    return
+  }
   emit("select", candidate, line)
   close()
 }
@@ -256,6 +260,7 @@ function parts(text: string): { before: string; hit: string; after: string } {
   return { before: `${start > 0 ? "…" : ""}${line.slice(start, at).trimStart()}`, hit: line.slice(at, at + wanted.length), after: line.slice(at + wanted.length) }
 }
 onBeforeUnmount(close)
+onDeactivated(close)
 defineExpose({ open, close })
 </script>
 
@@ -266,8 +271,8 @@ defineExpose({ open, close })
       <button type="button" role="tab" :aria-selected="searchMode === 'name'" :aria-controls="`${id}-results`" @click="setMode('name')">{{ t("files.tabNames") }}</button>
       <button type="button" role="tab" :aria-selected="searchMode === 'content'" :aria-controls="`${id}-results`" @click="setMode('content')">{{ t("files.tabContents") }}</button>
     </div>
-    <div class="file-search ui-field-wrap"><Search aria-hidden="true" /><input ref="field" v-model="query" class="ui-field" :placeholder="searchMode === 'content' ? t('files.searchContentsPlaceholder') : grep ? t('files.findPlaceholder') : t('composer.searchFiles')" :aria-label="searchMode === 'content' ? t('files.searchContentsPlaceholder') : t('composer.searchFiles')" :aria-activedescendant="activeDescendant" @keydown="onKeydown" /></div>
-    <div :id="`${id}-results`" class="file-results" role="tabpanel">
+    <div class="file-search ui-field-wrap"><Search aria-hidden="true" /><input ref="field" v-model="query" class="ui-field" role="combobox" :aria-controls="`${id}-results`" aria-expanded="true" :placeholder="searchMode === 'content' ? t('files.searchContentsPlaceholder') : grep ? t('files.findPlaceholder') : t('composer.searchFiles')" :aria-label="searchMode === 'content' ? t('files.searchContentsPlaceholder') : t('composer.searchFiles')" :aria-activedescendant="activeDescendant" @keydown="onKeydown" /></div>
+    <div :id="`${id}-results`" class="file-results" role="listbox">
       <p v-if="loading" role="status">{{ t("common.loading") }}</p>
       <p v-else-if="error" class="ui-banner" data-tone="danger" role="alert">{{ error }}</p>
       <template v-else-if="contents !== undefined">
@@ -275,7 +280,7 @@ defineExpose({ open, close })
         <p v-else-if="!groups.length" role="status">{{ t("files.noMatches") }}</p>
         <section v-for="group in groups" :key="group.path" class="match-group">
           <h3 class="match-file" :title="group.path">{{ group.path }}</h3>
-          <button v-for="match in group.matches" :id="optionId(match.index)" :key="`${match.line}:${match.column}`" type="button" class="ui-menu-item match-row" :aria-selected="match.index === activeIndex" :data-highlighted="match.index === activeIndex ? '' : undefined" @mouseenter="activeIndex = match.index" @click="choose(match)">
+          <button v-for="match in group.matches" :id="optionId(match.index)" :key="`${match.line}:${match.column}`" type="button" role="option" class="ui-menu-item match-row" :aria-selected="match.index === activeIndex" :data-highlighted="match.index === activeIndex ? '' : undefined" @mouseenter="activeIndex = match.index" @click="choose(match)">
             <span class="match-line">{{ match.line }}</span>
             <span class="match-text">{{ match.parts.before }}<mark>{{ match.parts.hit }}</mark>{{ match.parts.after }}</span>
           </button>
@@ -284,7 +289,7 @@ defineExpose({ open, close })
       </template>
       <template v-else>
         <p v-if="!candidates.length" role="status">{{ t("composer.noFiles") }}</p>
-        <button v-for="(candidate, index) in candidates" :id="optionId(index)" :key="candidate.absolutePath" type="button" class="ui-menu-item" :aria-selected="index === activeIndex" :data-highlighted="index === activeIndex ? '' : undefined" @mouseenter="activeIndex = index" @click="select(candidate, lineNumber)">
+        <button v-for="(candidate, index) in candidates" :id="optionId(index)" :key="candidate.absolutePath" type="button" role="option" class="ui-menu-item" :aria-selected="index === activeIndex" :data-highlighted="index === activeIndex ? '' : undefined" @mouseenter="activeIndex = index" @click="select(candidate, lineNumber)">
           <Folder v-if="candidate.dir" aria-hidden="true" /><FileText v-else aria-hidden="true" />
           <span class="file-candidate-name">{{ candidate.relativePath }}</span>
           <span v-if="lineNumber !== undefined && !candidate.dir && index === activeIndex" class="ui-badge file-line-badge" data-size="sm" data-mono>:{{ lineNumber }}</span>

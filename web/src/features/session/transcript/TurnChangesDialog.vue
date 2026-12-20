@@ -62,7 +62,7 @@ function open(turn: string): void {
   error.value = ""
   notice.value = ""
   loading.value = true
-  dialog.value?.showModal()
+  if (dialog.value && !dialog.value.open) dialog.value.showModal()
   void reload()
 }
 
@@ -72,7 +72,12 @@ function close(): void {
   dialog.value?.close()
 }
 
+function cancel(): void {
+  if (!busy.value) close()
+}
+
 async function undo(): Promise<void> {
+  if (busy.value) return
   const turn = turnId.value
   if (turn === undefined || restorable.value.length === 0) return
   busy.value = true
@@ -97,7 +102,7 @@ defineExpose({ open })
 </script>
 
 <template>
-  <dialog ref="dialog" class="ui-dialog changes-dialog" data-size="lg" :aria-labelledby="id" @cancel.prevent="close" @close="close">
+  <dialog ref="dialog" class="ui-dialog changes-dialog" data-size="lg" :aria-labelledby="id" @cancel.prevent="cancel" @close="close">
     <header class="ui-dialog-header"><h2 :id="id" class="ui-dialog-title">{{ t("changes.title") }}</h2></header>
     <div class="changes-body">
       <p v-if="loading" role="status">{{ t("common.loading") }}</p>
@@ -122,7 +127,7 @@ defineExpose({ open })
       </template>
     </div>
     <footer class="ui-dialog-footer">
-      <button type="button" class="ui-button" data-variant="secondary" @click="close">{{ t("common.close") }}</button>
+      <button type="button" class="ui-button" data-variant="secondary" :disabled="busy" @click="close">{{ t("common.close") }}</button>
       <button
         v-if="restorable.length"
         type="button"

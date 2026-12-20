@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onActivated, onBeforeUnmount, onMounted, ref, watch } from "vue"
+import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from "vue"
 import { useI18n } from "vue-i18n"
 import { Terminal, type IDecoration, type ILink, type ILinkProvider, type IMarker, type ITheme } from "@xterm/xterm"
 import { FitAddon } from "@xterm/addon-fit"
@@ -42,6 +42,7 @@ let fit: FitAddon | undefined
 let resizeObserver: ResizeObserver | undefined
 let themeObserver: MutationObserver | undefined
 let disposed = false
+let active = true
 let cursor = 0
 let writes = Promise.resolve()
 let sentSize = ""
@@ -206,7 +207,40 @@ async function openFind(): Promise<void> {
   input?.select()
 }
 
-defineExpose({ clear, focus, openFind })
+/** The last `maxLines` non-empty logical lines of the terminal buffer, with wrapped rows joined. */
+function recentOutput(maxLines = 40): string {
+  const current = terminal
+  const buffer = current?.buffer?.active
+  if (buffer === undefined || maxLines <= 0) return ""
+  const limit = Math.max(1, Math.floor(maxLines))
+  const collected: string[] = []
+  let parts: string[] = []
+  let pending = false
+  const flush = (): void => {
+    if (!pending) return
+    const text = parts.join("")
+    if (text.trim() !== "") collected.push(text)
+    parts = []
+    pending = false
+  }
+  for (let row = buffer.length - 1; row >= 0 && collected.length < limit; row--) {
+    const line = buffer.getLine(row)
+    if (line === undefined) continue
+    const text = line.translateToString(true)
+    if (line.isWrapped) {
+      parts.unshift(text)
+      pending = true
+      continue
+    }
+    parts.unshift(text)
+    pending = true
+    flush()
+  }
+  flush()
+  return collected.reverse().slice(-limit).join("\n")
+}
+
+defineExpose({ clear, focus, openFind, recentOutput })
 
 function terminalFontSize(): number {
   return Math.max(11, appearance.fontSize - 2)
@@ -246,8 +280,10 @@ function rgb(color: string): string {
   return `#${[...paint.getImageData(0, 0, 1, 1).data.slice(0, 3)].map((channel) => channel.toString(16).padStart(2, "0")).join("")}`
 }
 
-function theme(element: HTMLElement): ITheme {
-  const style = getComputedStyle(element)
+function theme(element?: HTMLElement): ITheme {
+  const style = element !== undefined && element.isConnected
+    ? getComputedStyle(element)
+    : getComputedStyle(document.documentElement)
   const color = (name: string) => rgb(style.getPropertyValue(name).trim())
   return {
     ...(document.documentElement.classList.contains("dark") ? DARK : LIGHT),
@@ -516,6 +552,29 @@ watch([findTerm, findMatchCase, findRegex], () => {
   if (findOpen.value) runSearch()
 })
 
+function attachObservers(): void {
+  const element = host.value
+  if (disposed || !active || element === undefined || resizeObserver !== undefined || themeObserver !== undefined) return
+  resizeObserver = new ResizeObserver(() => {
+    cancelAnimationFrame(frame)
+    frame = requestAnimationFrame(fitSize)
+  })
+  resizeObserver.observe(element)
+  themeObserver = new MutationObserver(() => {
+    if (terminal !== undefined) terminal.options.theme = theme(host.value)
+  })
+  themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ["class", "data-theme"] })
+}
+
+function detachObservers(): void {
+  resizeObserver?.disconnect()
+  resizeObserver = undefined
+  themeObserver?.disconnect()
+  themeObserver = undefined
+  cancelAnimationFrame(frame)
+  frame = 0
+}
+
 onMounted(async () => {
   const element = host.value
   if (element === undefined) return
@@ -551,13 +610,7 @@ onMounted(async () => {
   terminal.onWriteParsed(() => { updateScroll() })
   updateScroll()
   fitSize()
-  resizeObserver = new ResizeObserver(() => {
-    cancelAnimationFrame(frame)
-    frame = requestAnimationFrame(fitSize)
-  })
-  resizeObserver.observe(element)
-  themeObserver = new MutationObserver(() => { if (terminal !== undefined) terminal.options.theme = theme(element) })
-  themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ["class", "data-theme"] })
+  attachObservers()
   // The keys go to the terminal only where the operator moved to the panel, never to one the model showed.
   if (findOpen.value) findInput.value?.focus()
   else if (panes.focused) terminal.focus()
@@ -566,20 +619,35 @@ onMounted(async () => {
 })
 
 onActivated(() => {
+  active = true
+  attachObservers()
+  const element = host.value
+  if (terminal !== undefined) terminal.options.theme = theme(element)
   fitSize()
   if (findOpen.value) findInput.value?.focus()
   else if (panes.focused) terminal?.focus()
 })
 
+onDeactivated(() => {
+  active = false
+  detachObservers()
+  clearTimeout(findTimer)
+  findTimer = undefined
+  cancelAnimationFrame(frame)
+  frame = 0
+})
+
 onBeforeUnmount(() => {
   disposed = true
+  active = false
   stopConnected?.()
   stopConnected = undefined
   clearTimeout(findTimer)
+  findTimer = undefined
   clearDecorations()
   cancelAnimationFrame(frame)
-  resizeObserver?.disconnect()
-  themeObserver?.disconnect()
+  frame = 0
+  detachObservers()
   terminal?.dispose()
   terminal = undefined
   fit = undefined

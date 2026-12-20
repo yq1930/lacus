@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, inject, onBeforeUnmount, onMounted, ref, watch } from "vue"
+import { computed, inject, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from "vue"
 import { useI18n } from "vue-i18n"
 import { Code, Copy, Eye, LoaderCircle, Maximize2, TriangleAlert } from "lucide-vue-next"
 import { copyText } from "../clipboard"
@@ -75,14 +75,26 @@ const themes = new MutationObserver(() => {
   frame.value?.contentWindow?.postMessage({ lacusWidget: "theme", ...widgetTheme() }, "*")
 })
 
-onMounted(() => {
+let attached = false
+function attach(): void {
+  if (attached) return
+  attached = true
   window.addEventListener("message", onMessage)
   themes.observe(document.documentElement, { attributes: true, attributeFilter: ["class", "data-theme"] })
-})
-onBeforeUnmount(() => {
+}
+function detach(): void {
+  if (!attached) return
+  attached = false
   window.removeEventListener("message", onMessage)
   themes.disconnect()
+}
+onMounted(attach)
+onActivated(attach)
+onDeactivated(() => {
+  detach()
+  delivered = -1
 })
+onBeforeUnmount(detach)
 
 async function copy(): Promise<void> {
   try {

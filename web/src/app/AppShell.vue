@@ -363,7 +363,7 @@ const keys = shortcutContext()
  * nothing focused, outside text fields and dialogs.
  */
 function interruptPane(event: KeyboardEvent): Pane | undefined {
-  if (event.repeat || event.isComposing || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return undefined
+  if (event.repeat || event.isComposing || event.keyCode === 229 || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return undefined
   if (document.querySelector("dialog[open]") !== null) return undefined
   const target = event.target
   if (!(target instanceof HTMLElement) || target.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName)) return undefined
@@ -391,7 +391,7 @@ function onKey(event: KeyboardEvent): void {
     if (pane !== undefined) setTimeout(() => { if (!event.defaultPrevented) ui.requestInterrupt(pane) })
     return
   }
-  if (event.defaultPrevented || event.repeat || event.isComposing) return
+  if (event.defaultPrevented || event.repeat || event.isComposing || event.keyCode === 229) return
   if (route.name === "chat-session" && sessionId.value !== undefined && !event.shiftKey && /^[1-9]$/.test(event.key)) {
     const tabMod = keys.mac ? event.metaKey && !event.ctrlKey && !event.altKey : event.ctrlKey && !event.metaKey && !event.altKey
     if (tabMod && document.querySelector("dialog[open]:not(.drawer-content)") === null) {

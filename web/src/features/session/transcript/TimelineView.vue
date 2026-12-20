@@ -22,6 +22,7 @@ import TurnDeliverables from "./TurnDeliverables.vue"
 import { groupRows, TRANSCRIPT_VIEW, type DisplayRow, type WorkItem } from "./work"
 import { SECRET_MASK, maskSecrets } from "../../../secret-mask"
 import { usePanesStore } from "../../../stores/panes"
+import { useSessionsStore } from "../../../stores/sessions"
 import { usePreferencesStore } from "../../../stores/preferences"
 import { useToastStore } from "../../../stores/toast"
 import { RAIL_MIN_MARKERS, railMarkers, timelineMarkers, type RailMarker } from "../../../timeline-markers"
@@ -270,7 +271,9 @@ const expandedItems = ref<Record<string, boolean>>({ ...place?.items })
 const expandedSections = ref<Record<string, boolean>>({})
 provide(EXPANDED_SECTIONS, expandedSections)
 const panes = usePanesStore()
+const sessions = useSessionsStore()
 const view = computed(() => props.sessionId === undefined ? "normal" : panes.transcriptOf(props.sessionId))
+const shellCwd = computed(() => props.sessionId === undefined ? undefined : sessions.byId.get(props.sessionId)?.cwd)
 provide(TRANSCRIPT_VIEW, view)
 const preferences = usePreferencesStore()
 const masking = computed(() => preferences.maskSecrets)
@@ -1140,6 +1143,7 @@ onDeactivated(() => {
   stopClock()
   clearQuoteCheck()
   hideQuotePill()
+  find.close()
   detachGlobalListeners()
   detachResize()
 })
@@ -1286,7 +1290,7 @@ onBeforeUnmount(() => {
               <span data-find>{{ t(entry.row.cause === "quit" ? "timeline.interruptedQuit" : "timeline.interruptedRestart") }}</span>
               <button v-if="!running && quotable && entry.row.turnEnd === continuableTurn" type="button" class="ui-button" data-variant="secondary" data-size="sm" @click="emit('retry')"><Play aria-hidden="true" />{{ t("timeline.continue") }}</button>
             </div>
-            <TimelineShellRun v-else-if="entry.row.kind === 'shell'" :command="shown(entry.row.command)" :output="shown(entry.row.output)" :outcome="entry.row" />
+            <TimelineShellRun v-else-if="entry.row.kind === 'shell'" :command="shown(entry.row.command)" :output="shown(entry.row.output)" :outcome="entry.row" :session-id="sessionId" :cwd="shellCwd" />
             <div v-else-if="entry.row.kind === 'turn-summary'" class="turn-summary">
               <span v-for="footer in [footerOf(entry.row.key)]" :key="entry.row.key" class="turn-footer">
                 <button v-if="footer.reply !== undefined" class="ui-icon-button" data-variant="ghost" data-size="sm" type="button" v-tooltip="t('message.copyMarkdown')" :aria-label="t('message.copyMarkdown')" @click="copyReply(entry.row.key, footer.reply)">
@@ -1334,6 +1338,8 @@ onBeforeUnmount(() => {
           :private="run.mode === 'private'"
           :stopping="run.stopping"
           :error="run.error ?? (run.result?.recordError === undefined ? undefined : t('shell.notRecorded', { reason: run.result.recordError }))"
+          :session-id="sessionId"
+          :cwd="shellCwd"
           dismissible
           @stop="emit('stopShell', run.runId)"
           @dismiss="emit('dismissShell', run.runId)"

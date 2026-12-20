@@ -16,6 +16,8 @@ export const useGitStore = defineStore("git", () => {
   const asking = new Set<string>()
   /** Each directory's changed files by workspace-relative path, refreshed whenever `changes(cwd)` succeeds. */
   const changedByRoot = ref<Record<string, Readonly<Record<string, string>>>>({})
+  /** Bumped whenever a directory's changed files were invalidated by a Git write. */
+  const changesRevision = ref<Record<string, number>>({})
 
   const STATUS_PRIORITY: Record<string, number> = { D: 5, R: 4, C: 4, U: 3, A: 2, "?": 2, M: 1 }
 
@@ -55,6 +57,7 @@ export const useGitStore = defineStore("git", () => {
 
   function invalidateChanges(cwd: string): void {
     const key = normalizeDir(cwd)
+    changesRevision.value = { ...changesRevision.value, [key]: (changesRevision.value[key] ?? 0) + 1 }
     if (changedByRoot.value[key] === undefined) return
     const { [key]: _, ...rest } = changedByRoot.value
     changedByRoot.value = rest
@@ -151,5 +154,5 @@ export const useGitStore = defineStore("git", () => {
     places.value = rest
   }
 
-  return { places, changedByRoot, changesFor, available, changesAvailable, discardAvailable, logAvailable, inspect, linkedMain, status, pullRequest, jobLogs, createWorktree, removeWorktree, changes, diff, stage, unstage, discard, commit, log, show }
+  return { places, changedByRoot, changesRevision, changesFor, available, changesAvailable, discardAvailable, logAvailable, inspect, linkedMain, status, pullRequest, jobLogs, createWorktree, removeWorktree, changes, diff, stage, unstage, discard, commit, log, show }
 })

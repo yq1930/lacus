@@ -133,6 +133,10 @@ function close(): void {
   if (dialog.value?.open === true) dialog.value.close()
 }
 
+function cancel(): void {
+  if (!busy.value) close()
+}
+
 /** ↑ and ↓ move between the messages of the list, Home and End to its ends. */
 function onListKey(event: KeyboardEvent): void {
   const buttons = [...(list.value?.querySelectorAll<HTMLButtonElement>("button") ?? [])]
@@ -184,7 +188,7 @@ defineExpose({ open })
 </script>
 
 <template>
-  <dialog ref="dialog" class="ui-dialog rewind-dialog" data-size="lg" :aria-labelledby="id" @cancel.prevent="close" @close="close">
+  <dialog ref="dialog" class="ui-dialog rewind-dialog" data-size="lg" :aria-labelledby="id" @cancel.prevent="cancel" @close="close">
     <header class="ui-dialog-header">
       <div>
         <h2 :id="id" class="ui-dialog-title">{{ t(target ? "rewind.title" : "rewind.pickTitle") }}</h2>

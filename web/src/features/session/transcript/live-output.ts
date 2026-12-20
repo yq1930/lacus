@@ -1,4 +1,4 @@
-import { onBeforeUnmount, ref, watch, type InjectionKey, type Ref } from "vue"
+import { onActivated, onBeforeUnmount, onDeactivated, ref, watch, type InjectionKey, type Ref } from "vue"
 import { translate } from "../../../i18n"
 import { RpcError } from "../../../rpc/client"
 import { MAIN_BRANCH } from "../../../rpc/protocol"
@@ -31,8 +31,10 @@ export function useLiveOutput(place: Readonly<Ref<CommandPlace | undefined>> | u
   let generation = 0
   let timer: ReturnType<typeof setTimeout> | undefined
   let unavailable = false
+  let active = true
 
   async function read(request: number): Promise<void> {
+    if (!active) return
     const where = place?.value
     const from = source.value
     if (where === undefined || from === undefined || unavailable || connection.phase !== "connected") return
@@ -50,11 +52,12 @@ export function useLiveOutput(place: Readonly<Ref<CommandPlace | undefined>> | u
     } catch (cause) {
       if (request === generation && cause instanceof RpcError && !("callId" in from && cause.appError === "exec_call_unknown")) unavailable = true
     }
-    if (request === generation && !unavailable) timer = setTimeout(() => void read(request), INTERVAL_MS)
+    if (request === generation && active && !unavailable) timer = setTimeout(() => { timer = undefined; void read(request) }, INTERVAL_MS)
   }
 
   watch([() => place?.value?.sessionId, () => place?.value?.branchId, () => sourceKey(source.value), () => connection.phase], (next, previous) => {
     clearTimeout(timer)
+    timer = undefined
     const request = ++generation
     if (next[2] !== previous?.[2]) {
       movable.value = false
@@ -63,9 +66,23 @@ export function useLiveOutput(place: Readonly<Ref<CommandPlace | undefined>> | u
     }
     void read(request)
   }, { immediate: true })
-  onBeforeUnmount(() => {
+  onActivated(() => {
+    if (active) return
+    active = true
+    const request = ++generation
+    void read(request)
+  })
+  onDeactivated(() => {
+    active = false
     generation++
     clearTimeout(timer)
+    timer = undefined
+  })
+  onBeforeUnmount(() => {
+    active = false
+    generation++
+    clearTimeout(timer)
+    timer = undefined
   })
   return { text, movable }
 }

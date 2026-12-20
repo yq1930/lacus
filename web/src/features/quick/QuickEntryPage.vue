@@ -2,6 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue"
 import { useI18n } from "vue-i18n"
 import { Check, LoaderCircle } from "lucide-vue-next"
+import { shortcutContext } from "../../app/shortcuts"
 import BrandMark from "../../components/BrandMark.vue"
 import UiSelect, { type UiSelectOption } from "../../components/UiSelect.vue"
 import { closeQuickEntry, quickEntryReady } from "../../desktop"
@@ -31,6 +32,8 @@ const draft = ref("")
 const phase = ref<"idle" | "sending" | "done">("idle")
 const failure = ref("")
 const startedTitle = ref("")
+const openEntryKey = shortcutContext().mac ? "⌘↩" : "Ctrl+↩"
+let doneTimer: number | undefined
 
 const hasScratch = computed(() => sessions.scratchRoot !== undefined)
 /** The folders offered, most recently worked in first; no folder is offered on its own. */
@@ -121,7 +124,9 @@ async function send(open: boolean): Promise<void> {
     }
     startedTitle.value = text.split("\n")[0]!.slice(0, 80)
     phase.value = "done"
-    window.setTimeout(() => {
+    clearTimeout(doneTimer)
+    doneTimer = window.setTimeout(() => {
+      doneTimer = undefined
       if (phase.value !== "done") return
       phase.value = "idle"
       closeQuickEntry()
@@ -142,13 +147,15 @@ function onKeydown(event: KeyboardEvent): void {
 }
 
 function onWindowKeydown(event: KeyboardEvent): void {
-  if (event.key !== "Escape" || event.isComposing || event.defaultPrevented || phase.value === "sending") return
+  if (event.key !== "Escape" || event.isComposing || event.keyCode === 229 || event.defaultPrevented || phase.value === "sending") return
   event.preventDefault()
   closeQuickEntry()
 }
 
 /** Each opening: the latest folders and models, and the kept draft with the caret at its end. */
 async function onOpened(): Promise<void> {
+  clearTimeout(doneTimer)
+  doneTimer = undefined
   if (phase.value === "done") phase.value = "idle"
   failure.value = ""
   remembered.value = newSessionPreset()
@@ -172,6 +179,8 @@ onMounted(() => {
   quickEntryReady()
 })
 onBeforeUnmount(() => {
+  clearTimeout(doneTimer)
+  doneTimer = undefined
   window.removeEventListener("lacus:quick-entry", onOpened)
   window.removeEventListener("keydown", onWindowKeydown)
 })
@@ -227,7 +236,7 @@ onBeforeUnmount(() => {
         </template>
         <template v-else>
           <span><kbd class="ui-kbd">↩</kbd>{{ t("quick.start") }}</span>
-          <span><kbd class="ui-kbd">⌘↩</kbd>{{ t("quick.startOpen") }}</span>
+          <span><kbd class="ui-kbd">{{ openEntryKey }}</kbd>{{ t("quick.startOpen") }}</span>
           <span><kbd class="ui-kbd">esc</kbd>{{ t("common.close") }}</span>
         </template>
       </span>

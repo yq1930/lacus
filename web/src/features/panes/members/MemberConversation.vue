@@ -1,23 +1,31 @@
 <script setup lang="ts">
-import { computed, watch } from "vue"
+import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from "vue"
 import { useI18n } from "vue-i18n"
-import { ChevronLeft, GitBranch, LoaderCircle, Square } from "lucide-vue-next"
+import { ChevronLeft, Copy, GitBranch, LoaderCircle, MessageSquarePlus, Square } from "lucide-vue-next"
+import { copyText } from "../../../clipboard"
 import { useChatStore, type SessionMember } from "../../../stores/chat"
+import { useToastStore } from "../../../stores/toast"
+import { useUiStore } from "../../../stores/ui"
 import TimelineView from "../../session/transcript/TimelineView.vue"
 import { memberStatus, memberTask } from "./member-state"
 import { useMemberStop } from "./stop-members"
 
 /** One member's own Session, read-only: its transcript as it works, and a stop while it runs. */
-const props = defineProps<{ member: SessionMember }>()
+const props = defineProps<{ member: SessionMember; sessionId?: string }>()
 const emit = defineEmits<{ back: [] }>()
 const { t } = useI18n()
 const chat = useChatStore()
+const toast = useToastStore()
+const ui = useUiStore()
+const root = ref<HTMLElement>()
 const { stoppingIds, stopOne } = useMemberStop(() => props.member.sessionId ?? "")
 
 watch(() => props.member.sessionId, (sessionId) => { if (sessionId !== undefined) chat.open(sessionId) }, { immediate: true })
 const view = computed(() => props.member.sessionId === undefined ? undefined : chat.views[props.member.sessionId])
 const status = computed(() => memberStatus(props.member))
 const stopping = computed(() => props.member.sessionId !== undefined && stoppingIds.value.has(props.member.sessionId))
+const report = computed(() => props.member.finish?.text ?? "")
+const mainSessionId = computed(() => props.sessionId ?? props.member.sessionId)
 
 function stop(): void {
   if (props.member.sessionId !== undefined) void stopOne(props.member.sessionId)
@@ -25,12 +33,52 @@ function stop(): void {
 function loadOlder(): Promise<boolean> {
   return props.member.sessionId === undefined ? Promise.resolve(false) : chat.loadOlder(props.member.sessionId)
 }
+async function copyReport(): Promise<void> {
+  if (report.value === "") return
+  try {
+    await copyText(report.value)
+    toast.push({ tone: "success", title: t("members.reportCopied") })
+  } catch {
+    toast.push({ tone: "danger", title: t("chat.copyFailed") })
+  }
+}
+function insertReport(): void {
+  const target = mainSessionId.value
+  if (report.value === "" || target === undefined) return
+  ui.requestComposerInsert(target, report.value)
+}
+function onKeydown(event: KeyboardEvent): void {
+  if (event.key !== "ArrowLeft" || !event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return
+  if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return
+  if (root.value?.isConnected !== true) return
+  if (typeof document !== "undefined" && typeof document.querySelector === "function" && document.querySelector("dialog[open]") !== null) return
+  const target = event.target
+  if (typeof HTMLElement !== "undefined" && target instanceof HTMLElement && (target.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName))) return
+  event.preventDefault()
+  event.stopPropagation()
+  emit("back")
+}
+let listening = false
+function attachKeys(): void {
+  if (listening || typeof window === "undefined" || typeof window.addEventListener !== "function") return
+  listening = true
+  window.addEventListener("keydown", onKeydown, true)
+}
+function detachKeys(): void {
+  if (!listening) return
+  listening = false
+  if (typeof window !== "undefined" && typeof window.removeEventListener === "function") window.removeEventListener("keydown", onKeydown, true)
+}
+onMounted(attachKeys)
+onActivated(attachKeys)
+onDeactivated(detachKeys)
+onBeforeUnmount(detachKeys)
 </script>
 
 <template>
-  <section class="member-conversation" :aria-label="memberTask(member)">
+  <section ref="root" class="member-conversation" :aria-label="memberTask(member)">
     <header class="member-crumb">
-      <button type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :aria-label="t('members.all')" v-tooltip="t('members.all')" @click="emit('back')">
+      <button type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :aria-label="t('members.all')" v-tooltip="{ text: t('members.all'), keys: 'Alt+←' }" @click="emit('back')">
         <ChevronLeft aria-hidden="true" />
       </button>
       <strong>{{ memberTask(member) }}</strong>
@@ -38,6 +86,14 @@ function loadOlder(): Promise<boolean> {
         <GitBranch :size="12" aria-hidden="true" />{{ t("members.worktree") }}
       </span>
       <span class="member-state" :data-status="status">{{ t(`members.status.${status}`) }}</span>
+      <template v-if="member.finish !== undefined">
+        <button type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :disabled="report === ''" :aria-label="t('members.copyReport')" v-tooltip="t('members.copyReport')" @click="copyReport">
+          <Copy aria-hidden="true" />
+        </button>
+        <button type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :disabled="report === '' || mainSessionId === undefined" :aria-label="t('members.insertReport')" v-tooltip="t('members.insertReport')" @click="insertReport">
+          <MessageSquarePlus aria-hidden="true" />
+        </button>
+      </template>
       <button v-if="status === 'running' && view?.running" type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :aria-label="t('members.stop')" v-tooltip="t('members.stop')" :disabled="stopping" @click="stop">
         <LoaderCircle v-if="stopping" :size="14" class="is-spinning" aria-hidden="true" />
         <Square v-else aria-hidden="true" />

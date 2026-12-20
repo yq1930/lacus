@@ -1,10 +1,13 @@
 <script setup lang="ts">
 import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from "vue"
 import { useI18n } from "vue-i18n"
-import { Ban, CircleCheck, CircleX, GitBranch, LoaderCircle, Square } from "lucide-vue-next"
+import { Ban, CircleCheck, CircleX, Copy, GitBranch, LoaderCircle, MessageSquarePlus, Square } from "lucide-vue-next"
+import { copyText } from "../../../clipboard"
 import { useChatStore, type SessionMember } from "../../../stores/chat"
 import { useConnectionStore } from "../../../stores/connection"
 import { usePanesStore } from "../../../stores/panes"
+import { useToastStore } from "../../../stores/toast"
+import { useUiStore } from "../../../stores/ui"
 import { formatElapsedSeconds } from "../../session/transcript/timeline-time"
 import MemberConversation from "./MemberConversation.vue"
 import { memberStatus, memberTask } from "./member-state"
@@ -16,8 +19,32 @@ const { t, locale } = useI18n()
 const chat = useChatStore()
 const connection = useConnectionStore()
 const panes = usePanesStore()
+const toast = useToastStore()
+const ui = useUiStore()
 
 const members = computed(() => chat.views[props.sessionId]?.members ?? [])
+type MemberFilter = "all" | "running" | "failed"
+const filter = ref<MemberFilter>("all")
+const statusCounts = computed(() => {
+  const counts = { running: 0, completed: 0, failed: 0 }
+  for (const member of members.value) {
+    const status = memberStatus(member)
+    if (status === "running") counts.running++
+    else if (status === "completed") counts.completed++
+    else if (status === "failed") counts.failed++
+  }
+  return counts
+})
+const distinctStates = computed(() => new Set(members.value.map(memberStatus)).size)
+const showFilter = computed(() => members.value.length >= 3 && distinctStates.value >= 2)
+const filteredMembers = computed(() => filter.value === "all"
+  ? members.value
+  : members.value.filter((member) => memberStatus(member) === filter.value))
+watch([showFilter, statusCounts], ([show, counts]) => {
+  if (!show) filter.value = "all"
+  else if (filter.value === "running" && counts.running === 0) filter.value = "all"
+  else if (filter.value === "failed" && counts.failed === 0) filter.value = "all"
+})
 const { working, stoppable, stopping, stoppingIds, stopAll, stopOne } = useMemberStop(() => props.sessionId)
 const openedMembers = new Set<string>()
 function openMemberActivity(memberSessionId: string): void {
@@ -114,6 +141,33 @@ function activityOf(member: SessionMember): string | undefined {
 }
 
 const activities = computed(() => new Map(members.value.map((member) => [member.requestId, activityOf(member)])))
+const stepCounts = computed(() => new Map(members.value.map((member) => {
+  const view = member.sessionId === undefined ? undefined : chat.views[member.sessionId]
+  let count = 0
+  if (view !== undefined) for (const row of view.rows) if (row.kind === "tool") count++
+  return [member.requestId, count] as const
+})))
+function stepsOf(member: SessionMember): number {
+  return stepCounts.value.get(member.requestId) ?? 0
+}
+
+function summaryOf(member: SessionMember): string {
+  return member.finish?.text ?? ""
+}
+async function copySummary(member: SessionMember): Promise<void> {
+  const summary = summaryOf(member)
+  if (summary === "") return
+  try {
+    await copyText(summary)
+    toast.push({ tone: "success", title: t("members.summaryCopied") })
+  } catch {
+    toast.push({ tone: "danger", title: t("chat.copyFailed") })
+  }
+}
+function insertSummary(member: SessionMember): void {
+  const summary = summaryOf(member)
+  if (summary !== "") ui.requestComposerInsert(props.sessionId, summary)
+}
 
 function stopMember(member: SessionMember): void {
   if (member.sessionId === undefined) return
@@ -122,16 +176,26 @@ function stopMember(member: SessionMember): void {
 </script>
 
 <template>
-  <MemberConversation v-if="selected" :key="selected.requestId" :member="selected" @back="panes.openMember(sessionId, undefined)" />
+  <MemberConversation v-if="selected" :key="selected.requestId" :member="selected" :session-id="sessionId" @back="panes.openMember(sessionId, undefined)" />
   <div v-else-if="members.length" class="member-pane">
-    <header v-if="working.length" class="member-summary">
-      <span>{{ t("members.runningCount", { count: working.length }, working.length) }}</span>
-      <button type="button" class="ui-button" data-size="xs" data-variant="ghost" :disabled="stopping || !stoppable.length" :title="t('members.stopAllHint')" @click="stopAll">
+    <header class="member-summary">
+      <div class="member-status-summary" role="group" :aria-label="t('members.statusSummary')">
+        <span class="ui-badge" data-size="sm" data-tone="primary">{{ t("members.summary.running", { count: statusCounts.running }) }}</span>
+        <span class="ui-badge" data-size="sm" data-tone="success">{{ t("members.summary.completed", { count: statusCounts.completed }) }}</span>
+        <span class="ui-badge" data-size="sm" data-tone="danger">{{ t("members.summary.failed", { count: statusCounts.failed }) }}</span>
+      </div>
+      <div v-if="showFilter" class="ui-segmented member-filter" role="group" :aria-label="t('members.filter')">
+        <button type="button" :aria-pressed="filter === 'all'" @click="filter = 'all'">{{ t("members.filterAll") }}</button>
+        <button type="button" :aria-pressed="filter === 'running'" @click="filter = 'running'">{{ t("members.filterRunning") }}</button>
+        <button type="button" :aria-pressed="filter === 'failed'" @click="filter = 'failed'">{{ t("members.filterFailed") }}</button>
+      </div>
+      <span v-if="working.length" class="member-working-count">{{ t("members.runningCount", { count: working.length }, working.length) }}</span>
+      <button v-if="working.length" type="button" class="ui-button" data-size="xs" data-variant="ghost" :disabled="stopping || !stoppable.length" :title="t('members.stopAllHint')" @click="stopAll">
         <Square aria-hidden="true" />{{ t("members.stopAll") }}
       </button>
     </header>
     <ul class="member-list" :aria-label="t('members.title')">
-      <li v-for="member in members" :key="member.requestId">
+      <li v-for="member in filteredMembers" :key="member.requestId">
         <div class="member-item">
           <button type="button" class="member-row" @click="panes.openMember(sessionId, member.requestId)">
             <LoaderCircle v-if="memberStatus(member) === 'running'" :size="14" class="is-spinning member-icon" data-status="running" aria-hidden="true" />
@@ -142,9 +206,18 @@ function stopMember(member: SessionMember): void {
               <span class="member-task">{{ memberTask(member) || t("members.member") }}</span>
               <span v-if="activities.get(member.requestId)" class="member-activity">{{ activities.get(member.requestId) }}</span>
             </span>
+            <span v-if="stepsOf(member) > 0" class="ui-badge member-steps" data-size="sm" data-mono>{{ t("members.toolSteps", { count: stepsOf(member) }, stepsOf(member)) }}</span>
             <GitBranch v-if="member.worktree" :size="13" class="member-worktree" role="img" :aria-label="t('members.worktree')" v-tooltip="t('members.worktreeHint')" />
             <span class="member-meta">{{ t(`members.status.${memberStatus(member)}`) }} · {{ elapsed(member) }}</span>
           </button>
+          <div v-if="member.finish !== undefined" class="member-actions">
+            <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :disabled="summaryOf(member) === ''" :aria-label="t('members.copySummary')" v-tooltip="t('members.copySummary')" @click.stop="copySummary(member)">
+              <Copy aria-hidden="true" />
+            </button>
+            <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :disabled="summaryOf(member) === ''" :aria-label="t('members.insertSummary')" v-tooltip="t('members.insertSummary')" @click.stop="insertSummary(member)">
+              <MessageSquarePlus aria-hidden="true" />
+            </button>
+          </div>
           <button
             v-if="member.finish === undefined && member.sessionId !== undefined"
             type="button"
@@ -168,7 +241,10 @@ function stopMember(member: SessionMember): void {
 
 <style scoped>
 .member-pane { display: flex; min-height: 0; flex: 1; flex-direction: column; }
-.member-summary { display: flex; flex: none; align-items: center; justify-content: space-between; gap: var(--space-2); padding: var(--space-2) var(--space-2) 0 var(--space-4); color: var(--muted-foreground); font-size: var(--text-xs); font-variant-numeric: tabular-nums; }
+.member-summary { display: flex; flex: none; flex-wrap: wrap; align-items: center; gap: var(--space-2); padding: var(--space-2) var(--space-2) 0 var(--space-4); color: var(--muted-foreground); font-size: var(--text-xs); font-variant-numeric: tabular-nums; }
+.member-status-summary { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1); margin-right: auto; }
+.member-filter { flex: none; }
+.member-working-count { flex: none; }
 .member-list { display: flex; min-height: 0; flex: 1; flex-direction: column; gap: 2px; margin: 0; padding: var(--space-2); overflow-y: auto; list-style: none; }
 .member-item { display: flex; min-width: 0; align-items: center; border-radius: var(--control-md-radius); }
 .member-row { display: flex; min-width: 0; flex: 1 1 auto; align-items: center; gap: var(--space-2); padding: var(--space-2); border: 0; border-radius: var(--control-md-radius); background: transparent; color: var(--foreground); font: inherit; font-size: var(--text-sm); text-align: left; cursor: pointer; }
@@ -181,7 +257,12 @@ function stopMember(member: SessionMember): void {
 .member-task { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .member-activity { min-width: 0; overflow: hidden; color: var(--muted-foreground); font-size: var(--text-xs); text-overflow: ellipsis; white-space: nowrap; }
 .member-worktree { flex: none; color: var(--muted-foreground); }
+.member-steps { flex: none; }
 .member-meta { flex: none; color: var(--muted-foreground); font-size: var(--text-xs); font-variant-numeric: tabular-nums; }
+.member-actions { display: flex; flex: none; align-items: center; gap: 1px; opacity: 0; transition: opacity var(--duration-hover) ease; }
+.member-item:is(:hover, :focus-within) .member-actions { opacity: 1; }
+@media (hover: none) { .member-actions { opacity: 1; } }
+@media (prefers-reduced-motion: reduce) { .member-actions { transition: none; } }
 .member-stop { flex: none; margin-right: var(--space-1); }
 .members-empty { margin: 0; padding: var(--space-6) var(--space-4); color: var(--muted-foreground); font-size: var(--text-sm); text-align: center; }
 </style>

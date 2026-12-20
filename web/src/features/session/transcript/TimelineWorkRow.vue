@@ -21,7 +21,18 @@ const props = defineProps<{
 const emit = defineEmits<{ toggle: []; toggleItem: [item: WorkItem]; setItemsExpanded: [items: WorkItem[], value: boolean]; openImage: [src: string] }>()
 const { t, locale } = useI18n()
 const now = inject(TIMELINE_NOW, undefined)
-const failedOnly = ref(false)
+type WorkFilter = "all" | "edit" | "command" | "read" | "search" | "thinking" | "failed"
+const FILTER_KEYS: Record<WorkFilter, TranslationKey> = {
+  all: "work.filter.all",
+  edit: "work.filter.edit",
+  command: "work.filter.command",
+  read: "work.filter.read",
+  search: "work.filter.search",
+  thinking: "work.filter.thinking",
+  failed: "work.filter.failed",
+}
+const filter = ref<WorkFilter>("all")
+const failedOnly = computed(() => filter.value === "failed")
 
 const CATEGORY_KEYS = {
   read: "work.read",
@@ -90,20 +101,60 @@ const toolDuration = computed(() => {
 /** The lines the group's edits and writes added and removed. */
 const totals = computed(() => editTotals(props.items))
 const failed = computed(() => props.items.filter((item) => item.kind === "tool" && item.status === "error").length)
-watch([() => props.expanded, failed], ([open, count]) => {
-  if (!open || count === 0) failedOnly.value = false
+const bucketCounts = computed(() => {
+  const counts = { edit: 0, command: 0, read: 0, search: 0, thinking: 0, failed: 0 }
+  for (const item of props.items) {
+    if (item.kind === "thinking") {
+      counts.thinking++
+      continue
+    }
+    if (item.category === "edit" || item.category === "command" || item.category === "read" || item.category === "search") counts[item.category]++
+    if (item.status === "error") counts.failed++
+  }
+  return counts
 })
-const visibleItems = computed(() => failedOnly.value && failed.value > 0
-  ? props.items.filter((item) => item.kind === "tool" && item.status === "error")
-  : props.items)
+const distinctBuckets = computed(() => {
+  const counts = bucketCounts.value
+  return [counts.edit, counts.command, counts.read, counts.search, counts.thinking].filter((count) => count > 0).length + (counts.failed > 0 ? 1 : 0)
+})
+const showFilters = computed(() => props.expanded && props.items.length >= 5 && distinctBuckets.value >= 2)
+const filterOptions = computed(() => {
+  const counts = bucketCounts.value
+  const options: Array<{ key: WorkFilter; count: number }> = [{ key: "all", count: props.items.length }]
+  for (const key of ["edit", "command", "read", "search", "thinking"] as const) {
+    if (counts[key] > 0) options.push({ key, count: counts[key] })
+  }
+  if (counts.failed > 0) options.push({ key: "failed", count: counts.failed })
+  return options
+})
+watch([() => props.expanded, bucketCounts], ([open, counts]) => {
+  if (!open) {
+    filter.value = "all"
+    return
+  }
+  if (filter.value === "failed" && counts.failed === 0) filter.value = "all"
+  else if (filter.value !== "all" && filter.value !== "failed" && counts[filter.value] === 0) filter.value = "all"
+})
+function matchesFilter(item: WorkItem): boolean {
+  switch (filter.value) {
+    case "all": return true
+    case "failed": return item.kind === "tool" && item.status === "error"
+    case "thinking": return item.kind === "thinking"
+    default: return item.kind === "tool" && item.category === filter.value
+  }
+}
+const visibleItems = computed(() => props.items.filter(matchesFilter))
 const allItemsExpanded = computed(() => visibleItems.value.length > 0 && visibleItems.value.every((item) => props.itemExpanded(item)))
 function toggleAllItems(): void {
   emit("setItemsExpanded", visibleItems.value, !allItemsExpanded.value)
 }
 function toggleFailedOnly(): void {
   if (failed.value <= 0) return
-  failedOnly.value = !failedOnly.value
-  if (failedOnly.value && !props.expanded) emit("toggle")
+  filter.value = filter.value === "failed" ? "all" : "failed"
+  if (filter.value !== "all" && !props.expanded) emit("toggle")
+}
+function setFilter(next: WorkFilter): void {
+  filter.value = next
 }
 const isRunning = (item: WorkItem): boolean => item.kind === "thinking" ? item.running : item.status === "running"
 const running = computed(() => props.items.some(isRunning))
@@ -141,8 +192,13 @@ function toggleLive(item: WorkItem): void {
         </button>
         <button v-if="failed" type="button" class="timeline-work-failed timeline-work-failed-btn" :aria-pressed="failedOnly" v-tooltip="t('work.failedOnly')" @click="toggleFailedOnly">{{ t("work.failed", { count: failed }, failed) }}</button>
       </div>
-      <div v-if="expanded && visibleItems.length >= 2" class="timeline-work-group-bar">
-        <button type="button" class="ui-button" data-variant="ghost" data-size="xs" @click="toggleAllItems">{{ t(allItemsExpanded ? "work.collapseAll" : "work.expandAll") }}</button>
+      <div v-if="expanded && (showFilters || visibleItems.length >= 2)" class="timeline-work-group-bar">
+        <div v-if="showFilters" class="timeline-work-filters" role="group" :aria-label="t('work.filterLabel')">
+          <button v-for="option in filterOptions" :key="option.key" type="button" class="ui-chip" :aria-pressed="filter === option.key" @click="setFilter(option.key)">
+            {{ t(FILTER_KEYS[option.key], { count: option.count }) }}
+          </button>
+        </div>
+        <button v-if="visibleItems.length >= 2" type="button" class="ui-button" data-variant="ghost" data-size="xs" @click="toggleAllItems">{{ t(allItemsExpanded ? "work.collapseAll" : "work.expandAll") }}</button>
       </div>
       <template v-for="item in liveItems" :key="`live-${item.id}`">
         <div class="timeline-work-live">
@@ -182,5 +238,6 @@ function toggleLive(item: WorkItem): void {
 .timeline-work-failed-btn:hover { background: color-mix(in oklab, var(--danger) 12%, transparent); }
 .timeline-work-failed-btn[aria-pressed="true"] { background: color-mix(in oklab, var(--danger) 18%, transparent); font-weight: var(--weight-medium); }
 .timeline-work-failed-btn:focus-visible { outline: none; box-shadow: var(--focus-ring); }
-.timeline-work-group-bar { display: flex; justify-content: flex-end; padding: 0 var(--space-1); }
+.timeline-work-group-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: var(--space-1); padding: 0 var(--space-1); }
+.timeline-work-filters { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1); margin-right: auto; }
 </style>

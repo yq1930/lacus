@@ -166,6 +166,43 @@ async function moveToBackground(): Promise<void> {
 }
 
 const isError = computed(() => tool.value?.status === "error")
+const commandCopyText = computed(() => {
+  const call = tool.value
+  if (call === undefined || display.value?.renderer !== "command") return undefined
+  const command = inputString("command")
+  return command === undefined || command.trim() === "" ? undefined : command
+})
+const fileCopyText = computed(() => {
+  const call = tool.value
+  if (call === undefined || display.value?.renderer !== "file") return undefined
+  const listed = readPaths(call.input)
+  const single = inputString("path")
+  const paths = listed.length > 0 ? listed : single === undefined || single.trim() === "" ? [] : [single]
+  if (paths.length === 0) return undefined
+  const base = link?.value?.base
+  const root = base === undefined ? "" : base.replace(/\\/g, "/").replace(/\/+$/, "")
+  const relative = paths.map((path) => {
+    const normalized = path.replace(/\\/g, "/")
+    return root !== "" && normalized.startsWith(`${root}/`) ? normalized.slice(root.length + 1) : normalized.replace(/^(\.\/)+/, "")
+  }).filter((path) => path !== "")
+  return relative.length === 0 ? undefined : shown.value(relative.join("\n"))
+})
+const copiedTool = ref<"command" | "file">()
+let copiedToolTimer: ReturnType<typeof setTimeout> | undefined
+async function copyTool(kind: "command" | "file", value: string | undefined): Promise<void> {
+  if (value === undefined || value === "") return
+  try {
+    await copyText(value)
+  } catch {
+    toast.push({ tone: "danger", title: t("chat.copyFailed") })
+    return
+  }
+  copiedTool.value = kind
+  clearTimeout(copiedToolTimer)
+  copiedToolTimer = setTimeout(() => {
+    if (copiedTool.value === kind) copiedTool.value = undefined
+  }, 1500)
+}
 const canAskAiFix = computed(() => isError.value && !props.live && fileSession.value !== undefined)
 const ASK_AI_MAX_LINES = 30
 const ASK_AI_MAX_CHARS = 4000
@@ -352,7 +389,10 @@ const filteredSections = computed(() => {
 
 const copiedId = ref<string>()
 let copiedTimer: ReturnType<typeof setTimeout> | undefined
-onBeforeUnmount(() => clearTimeout(copiedTimer))
+onBeforeUnmount(() => {
+  clearTimeout(copiedTimer)
+  clearTimeout(copiedToolTimer)
+})
 
 /** Styled spans for command output carrying ANSI SGR codes; plain text keeps the plain path. */
 function preSpans(section: PanelSection): AnsiSpan[] | undefined {
@@ -413,6 +453,14 @@ async function copy(section: PanelSection): Promise<void> {
         <button v-if="rerunCommand" type="button" class="ui-icon-button timeline-work-open" data-variant="ghost" data-size="xs" :disabled="sendingCommand" :aria-label="t('markdown.sendToTerminal')" v-tooltip="t('markdown.sendToTerminal')" @click.stop="sendToTerminal">
           <LoaderCircle v-if="sendingCommand" :size="12" class="is-spinning" aria-hidden="true" />
           <SquareTerminal v-else :size="12" aria-hidden="true" />
+        </button>
+        <button v-if="commandCopyText && !live" type="button" class="ui-icon-button timeline-work-open" data-variant="ghost" data-size="xs" :aria-label="t('work.copyCommand')" v-tooltip="t('work.copyCommand')" @click.stop="copyTool('command', commandCopyText)">
+          <Check v-if="copiedTool === 'command'" aria-hidden="true" />
+          <Copy v-else aria-hidden="true" />
+        </button>
+        <button v-if="fileCopyText && !live" type="button" class="ui-icon-button timeline-work-open" data-variant="ghost" data-size="xs" :aria-label="t('work.copyPath')" v-tooltip="t('work.copyPath')" @click.stop="copyTool('file', fileCopyText)">
+          <Check v-if="copiedTool === 'file'" aria-hidden="true" />
+          <Copy v-else aria-hidden="true" />
         </button>
       </div>
       <div v-if="commandTail.length" class="timeline-command-tail" aria-hidden="true"><span v-for="(line, index) in commandTail" :key="index"><template v-for="(spans, spansIndex) in [lineSpans(line)]" :key="spansIndex"><template v-if="spans !== undefined"><span v-for="(span, piece) in spans" :key="piece" class="ansi-tone" :data-tone="span.tone" :class="{ 'is-bold': span.bold, 'is-dim': span.dim }">{{ span.text }}</span></template><template v-else>{{ line || " " }}</template></template></span></div>

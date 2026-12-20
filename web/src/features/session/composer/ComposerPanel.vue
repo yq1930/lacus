@@ -13,7 +13,9 @@ import { useChatStore } from "../../../stores/chat"
 import { useConnectionStore } from "../../../stores/connection"
 import { useFilesStore } from "../../../stores/files"
 import { useGitStore } from "../../../stores/git"
+import { usePanesStore } from "../../../stores/panes"
 import { useSessionsStore } from "../../../stores/sessions"
+import { useToastStore } from "../../../stores/toast"
 import { useUiStore } from "../../../stores/ui"
 import SessionUsageReport from "../../sidebar/SessionUsageReport.vue"
 import { clampPopoverX } from "../../../components/popover-clamp"
@@ -27,7 +29,7 @@ import { FILE_ACCEPT, useComposerAttachments } from "./composer-attachments"
 import { ARGUMENT_COMMANDS, COMMAND_ARGUMENTS, COMMAND_SKILLS, SETTINGS_COMMANDS, commandWords, promptCommand, skillMessage, useCommandMenu, type CommandEntry, type MenuEntry } from "./composer-commands"
 import { createComposerDraft, useComposerDrafts, type ComposerDraft } from "./composer-drafts"
 import { useHistoryRecall } from "./composer-history"
-import { useMentionPicker } from "./composer-mentions"
+import { parseMentionQuery, useMentionPicker } from "./composer-mentions"
 import { quoteInto } from "./quote"
 import { useOutputStyleCommand } from "./output-style-command"
 import { shortcutText, type ShortcutCommand } from "../../../app/shortcuts"
@@ -138,6 +140,8 @@ const chat = useChatStore()
 const sessions = useSessionsStore()
 const filesStore = useFilesStore()
 const gitStore = useGitStore()
+const panes = usePanesStore()
+const toast = useToastStore()
 const field = ref<HTMLTextAreaElement>()
 const upload = ref<HTMLInputElement>()
 const fileDialog = ref<InstanceType<typeof WorkspaceFileDialog>>()
@@ -195,6 +199,156 @@ function lineCount(value: string): number {
     if (value.charCodeAt(index) === 10) lines++
   }
   return lines
+}
+
+function isCjkCode(code: number): boolean {
+  return (code >= 0x3400 && code <= 0x4dbf)
+    || (code >= 0x4e00 && code <= 0x9fff)
+    || (code >= 0x3040 && code <= 0x30ff)
+    || (code >= 0xac00 && code <= 0xd7af)
+    || (code >= 0xf900 && code <= 0xfaff)
+}
+
+function estimateTextTokens(value: string): number {
+  let cjk = 0
+  let other = 0
+  for (const char of value) {
+    const code = char.codePointAt(0) ?? 0
+    if (isCjkCode(code)) cjk++
+    else other++
+  }
+  return cjk / 1.5 + other / 4
+}
+
+function segmentLineCount(value: string): number {
+  return value === "" ? 0 : lineCount(value)
+}
+
+const draftTextChars = computed(() =>
+  text.value.length
+  + pastes.value.reduce((sum, paste) => sum + paste.text.length, 0)
+  + files.value.reduce((sum, file) => sum + file.text.length, 0))
+const draftTextLines = computed(() =>
+  segmentLineCount(text.value)
+  + pastes.value.reduce((sum, paste) => sum + segmentLineCount(paste.text), 0)
+  + files.value.reduce((sum, file) => sum + segmentLineCount(file.text), 0))
+const draftAttachmentCount = computed(() => images.value.length + pastes.value.length + files.value.length)
+const draftTokens = computed(() => Math.ceil(
+  estimateTextTokens(text.value)
+  + pastes.value.reduce((sum, paste) => sum + estimateTextTokens(paste.text), 0)
+  + files.value.reduce((sum, file) => sum + estimateTextTokens(file.text), 0)))
+const draftTokenHint = computed(() => t("composer.draftTokensHint", {
+  chars: draftTextChars.value,
+  lines: draftTextLines.value,
+  attachments: draftAttachmentCount.value,
+}))
+const draftTokenWarning = computed(() => {
+  const usage = props.contextUsage
+  return usage !== undefined && usage.thresholdTokens > 0 && usage.estimatedInputTokens + draftTokens.value >= usage.thresholdTokens
+})
+
+const compactingContext = ref(false)
+const compactChipVisible = computed(() => {
+  const usage = props.contextUsage
+  return usage !== undefined
+    && usage.thresholdTokens > 0
+    && usage.estimatedInputTokens >= usage.thresholdTokens * 0.9
+    && !props.running
+    && props.contextActions?.compact !== undefined
+})
+async function compactContextNow(): Promise<void> {
+  const run = props.contextActions?.compact
+  if (run === undefined || compactingContext.value || props.running) return
+  compactingContext.value = true
+  try {
+    await run()
+  } catch {
+    // The action reports its own failure.
+  } finally {
+    compactingContext.value = false
+  }
+}
+
+const MENTION_CONTINUATION = /[\p{L}\p{N}_./~\\:-]/u
+function mentionSpans(value: string, label: string): Array<{ start: number; end: number }> {
+  const spans: Array<{ start: number; end: number }> = []
+  if (label === "") return spans
+  let from = 0
+  while (from < value.length) {
+    const start = value.indexOf(label, from)
+    if (start === -1) break
+    const end = start + label.length
+    const before = start === 0 ? undefined : value[start - 1]
+    const after = value[end]
+    if ((before === undefined || !MENTION_CONTINUATION.test(before)) && (after === undefined || !MENTION_CONTINUATION.test(after))) {
+      spans.push({ start, end })
+    }
+    from = end
+  }
+  return spans
+}
+const activeMentions = computed(() => {
+  const seen = new Set<string>()
+  return draft.value.mentions.filter((mention) => {
+    const key = `${mention.label}\0${mention.path}`
+    if (seen.has(key) || mentionSpans(text.value, mention.label).length === 0) return false
+    seen.add(key)
+    return true
+  })
+})
+function mentionTarget(mention: FileMention): { path: string; range?: { start: number; end: number } } {
+  const parsed = parseMentionQuery(mention.label.replace(/^@/, ""))
+  let range = parsed.range
+  if (range === undefined) {
+    const match = /#L(\d+)(?:-L?(\d+))?$/i.exec(mention.path)
+    if (match !== null) {
+      const start = Number(match[1])
+      const end = match[2] === undefined ? start : Number(match[2])
+      if (Number.isSafeInteger(start) && start > 0 && Number.isSafeInteger(end) && end > 0) {
+        range = { start: Math.min(start, end), end: Math.max(start, end) }
+      }
+    }
+  }
+  return { path: mention.path.replace(/#L\d+(?:-L?\d+)?$/i, ""), ...(range === undefined ? {} : { range }) }
+}
+async function openMention(mention: FileMention): Promise<void> {
+  const sessionId = props.sessionId
+  if (sessionId === undefined) return
+  const target = mentionTarget(mention)
+  try {
+    const range = target.range === undefined
+      ? undefined
+      : target.range.end > target.range.start ? { line: target.range.start, endLine: target.range.end } : { line: target.range.start }
+    const opened = await filesStore.open(sessionId, target.path, range)
+    if (!opened) {
+      toast.push({ tone: "danger", title: t("terminal.fileNotInWorkspace"), description: target.path })
+      return
+    }
+    panes.show(sessionId, "files")
+  } catch (cause) {
+    toast.push({ tone: "danger", title: t("chat.openFailed"), description: cause instanceof Error ? cause.message : String(cause) })
+  }
+}
+function removeMention(mention: FileMention): void {
+  const target = draft.value
+  const spans = mentionSpans(target.text, mention.label)
+  if (spans.length > 0) {
+    let next = ""
+    let cursor = 0
+    for (const span of spans) {
+      next += target.text.slice(cursor, span.start)
+      cursor = span.end
+      if (target.text[cursor] === " ") cursor++
+    }
+    next += target.text.slice(cursor)
+    target.text = next.replace(/[ \t]+$/, "")
+    forgetRecall()
+    void nextTick(() => {
+      resize()
+      field.value?.focus()
+    })
+  }
+  target.mentions = target.mentions.filter((item) => !(item.label === mention.label && item.path === mention.path))
 }
 const previewPasteMeta = computed(() => {
   const paste = previewPaste.value
@@ -1169,7 +1323,7 @@ defineExpose({
   <section class="composer-panel" :data-variant="variant ?? 'main'" :aria-label="t('chat.composer')">
     <p v-if="error" class="inline-error" role="alert">{{ error }}</p>
     <div class="composer-surface" :data-shell="shellCommand ? '' : undefined" @click.self="field?.focus()" @dragover="onDragOver" @drop="onDrop">
-      <div v-if="images.length > 0 || pastes.length > 0 || files.length > 0" class="draft-attachments">
+      <div v-if="images.length > 0 || pastes.length > 0 || files.length > 0 || activeMentions.length > 0" class="draft-attachments">
         <span v-for="image in images" :key="image.id" class="draft-chip">
           <button type="button" class="draft-thumb-trigger" :aria-label="t('composer.previewImage')" aria-haspopup="dialog" v-tooltip="t('composer.previewImage')" @click="showImage(image.id)">
             <img :src="image.url" alt="" class="draft-thumb" draggable="false">
@@ -1181,6 +1335,14 @@ defineExpose({
           <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-label="t('composer.removeAttachment')" @click="removePaste(paste.id)"><X aria-hidden="true" /></button>
         </span>
         <span v-for="file in files" :key="file.id" class="draft-chip" :title="file.name"><FileText :size="14" aria-hidden="true" /><span class="draft-file-name">{{ file.name }}</span><button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-label="t('composer.removeFile', { name: file.name })" @click="removeFile(file.id)"><X aria-hidden="true" /></button></span>
+        <span v-for="mention in activeMentions" :key="`mention:${mention.label}:${mention.path}`" class="ui-chip draft-mention-chip" data-mono @click="openMention(mention)">
+          <button type="button" class="draft-mention-open" :aria-label="t('composer.openMention', { path: mention.label })" v-tooltip="mention.path" @click.stop="openMention(mention)">
+            <FileText :size="12" aria-hidden="true" />{{ mention.label }}
+          </button>
+          <button type="button" class="ui-chip-remove" :aria-label="t('composer.removeMention', { name: mention.label })" v-tooltip="t('composer.removeMention', { name: mention.label })" @click.stop="removeMention(mention)">
+            <X aria-hidden="true" />
+          </button>
+        </span>
       </div>
       <p v-if="draft.reading" role="status" class="attachment-status">{{ t("composer.readingFiles") }}</p>
       <div v-if="historySearchOpen" ref="historySearchPopover" :id="historyMenuId" class="command-menu ui-popover history-search-popover" @focusout="onHistoryFocusOut">
@@ -1323,6 +1485,7 @@ defineExpose({
           <ComposerModelMenu v-if="variant !== 'panel'" ref="modelMenu" :model="model" :selectable="modelSelectable" :disabled="changingModel || changingEffort" :effort="reasoningEffort" :effort-selectable="selectEffort !== undefined" @select="onModel" @effort="onEffort" />
         </div>
         <div class="composer-controls-end">
+          <span v-if="draftTextChars >= 2000" class="ui-badge composer-draft-tokens" data-size="sm" data-mono :data-tone="draftTokenWarning ? 'warning' : undefined" v-tooltip="draftTokenHint">{{ t("composer.draftTokens", { tokens: draftTokens }) }}</span>
           <details v-if="usageSummary && sessionId" ref="usageDetails" class="composer-popover usage-menu" @toggle="onUsageToggle" @keydown.esc="dismissUsage">
             <summary class="ui-button usage-chip" data-variant="ghost" data-size="xs" aria-haspopup="dialog" :aria-label="usageSummary.text" v-tooltip="t('usage.session')">{{ usageSummary.text }}</summary>
             <div ref="usageContent" class="composer-popover-content is-end ui-popover usage-popover" :style="usageContentStyle" data-width="lg" role="dialog" :aria-label="t('usage.session')">
@@ -1330,6 +1493,7 @@ defineExpose({
             </div>
           </details>
           <ComposerContextMenu v-if="contextShown && contextUsage" ref="contextMenu" :usage="contextUsage" :running="running" :actions="contextActions" />
+          <button v-if="compactChipVisible" type="button" class="ui-chip composer-compact-chip" :disabled="compactingContext" :aria-busy="compactingContext" v-tooltip="t('context.compact')" @click.stop="compactContextNow">{{ t("composer.compactChip") }}</button>
           <button v-if="showStop" class="ui-icon-button" data-variant="contrast" data-size="sm" type="button" :aria-label="t('composer.stopResponse')" v-tooltip="t('composer.stopResponse')" :disabled="stopping" @click.stop="stop()">
             <Square fill="currentColor" aria-hidden="true" />
           </button>
@@ -1399,6 +1563,13 @@ defineExpose({
 .mention-status { margin: 0; padding: var(--space-2) var(--space-3); color: var(--muted-foreground); font-size: var(--text-xs); }
 .draft-attachments { display: flex; flex-wrap: wrap; gap: var(--space-2); padding: var(--space-2) var(--space-3) 0; }
 .draft-chip { display: inline-flex; min-width: 0; align-items: center; gap: var(--space-1); padding: 2px var(--space-1) 2px var(--space-2); border: 1px solid var(--border); border-radius: var(--control-sm-radius); background: var(--muted); font-size: var(--text-xs); }
+.draft-mention-chip { max-width: min(100%, 320px); }
+.draft-mention-open { display: inline-flex; min-width: 0; align-items: center; gap: var(--space-1); padding: 0; border: 0; background: none; color: inherit; font: inherit; cursor: pointer; }
+.draft-mention-open:hover { color: var(--primary-ink); }
+.draft-mention-open:focus-visible { outline: none; box-shadow: var(--focus-ring); }
+.draft-mention-chip .draft-mention-open { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.composer-draft-tokens { flex: none; }
+.composer-compact-chip { flex: none; }
 .draft-thumb { width: 36px; height: 36px; border-radius: var(--control-xs-radius); object-fit: cover; }
 .draft-thumb-trigger { display: grid; flex: none; padding: 0; border: 0; border-radius: var(--control-xs-radius); background: none; cursor: zoom-in; }
 .draft-thumb-trigger:focus-visible { box-shadow: var(--focus-ring); }

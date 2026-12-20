@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted } from "vue"
+import { onBeforeUnmount, onMounted, ref } from "vue"
 import { useI18n } from "vue-i18n"
 import { LoaderCircle, X } from "lucide-vue-next"
 import ChatMarkdown from "../../components/ChatMarkdown.vue"
@@ -11,15 +11,24 @@ import ChatMarkdown from "../../components/ChatMarkdown.vue"
 const props = defineProps<{ id: number; question: string; answer?: string; error?: string }>()
 const emit = defineEmits<{ close: [] }>()
 const { t } = useI18n()
+const root = ref<HTMLElement>()
 
 // Capture phase: the composer's own Escape stops the run, and this one only dismisses.
 // An open menu, and a field with an Escape of its own (editing a sent or queued
 // message, the find bar, the composer's mention or command list), take it first.
 function onKeydown(event: KeyboardEvent): void {
-  if (event.key !== "Escape" || event.isComposing || event.keyCode === 229 || document.querySelector("dialog[open]") !== null) return
+  if (event.key !== "Escape" || event.isComposing || event.keyCode === 229) return
+  if (root.value?.isConnected !== true) return
+  if (document.querySelector("dialog[open]") !== null) return
   if (document.querySelector("details.session-menu[open], details.composer-popover[open]") !== null) return
   const target = event.target
-  if (target instanceof HTMLElement && (target.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName))) {
+  if (typeof Element !== "undefined" && target instanceof Element) {
+    if (target.closest(".detail-panel, .app-sidebar, .history-search-popover, .file-outline-menu, .timeline-find, .terminal-search") !== null) return
+    const pane = root.value.closest(".main-region, .split-region")
+    const targetPane = target.closest(".main-region, .split-region")
+    if (pane !== null && targetPane !== null && targetPane !== pane) return
+  }
+  if (typeof HTMLElement !== "undefined" && target instanceof HTMLElement && (target.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName))) {
     const restingComposer = target.classList.contains("composer-input") && target.getAttribute("aria-expanded") !== "true"
     if (!restingComposer) return
   }
@@ -32,7 +41,7 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown, true))
 </script>
 
 <template>
-  <section class="aside-card" :aria-label="t('aside.title')" aria-live="polite">
+  <section ref="root" class="aside-card" :aria-label="t('aside.title')" aria-live="polite">
     <header class="aside-header">
       <span class="aside-tag">/btw</span>
       <span class="aside-question">{{ props.question }}</span>

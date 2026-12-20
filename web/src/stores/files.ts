@@ -56,6 +56,8 @@ export const useFilesStore = defineStore("files", () => {
   /** Each Session's open folders. */
   const expanded = ref<Record<string, string[]>>({})
   let seq = 0
+  const fileVersion = new Map<string, number>()
+  const openSeq = new Map<string, number>()
   const restoring = new Set<string>()
 
   watch(wrap, (value) => { try { localStorage.setItem(WRAP_KEY, String(value)) } catch { /* kept for this page load */ } })
@@ -75,6 +77,21 @@ export const useFilesStore = defineStore("files", () => {
 
   function find(sessionId: string, path: string): OpenFile | undefined {
     return bySession.value[sessionId]?.find((file) => file.path === path)
+  }
+
+  function fileKey(sessionId: string, path: string): string {
+    return `${sessionId}\0${path}`
+  }
+
+  function bumpFileVersion(sessionId: string, path: string): number {
+    const key = fileKey(sessionId, path)
+    const next = (fileVersion.get(key) ?? 0) + 1
+    fileVersion.set(key, next)
+    return next
+  }
+
+  function fileVersionOf(sessionId: string, path: string): number {
+    return fileVersion.get(fileKey(sessionId, path)) ?? 0
   }
 
   function remember(sessionId: string): void {
@@ -104,13 +121,17 @@ export const useFilesStore = defineStore("files", () => {
    * Session's workspace, which the view does not show.
    */
   async function open(sessionId: string, path: string, lines?: { line: number; endLine?: number }, keep = false): Promise<boolean> {
+    const request = (openSeq.get(sessionId) ?? 0) + 1
+    openSeq.set(sessionId, request)
     let view: FileView
     try {
       view = await chat.readFile(sessionId, path)
     } catch (cause) {
+      if (request !== openSeq.get(sessionId)) return true
       if (cause instanceof RpcError && cause.appError === "file_outside_workspace") return false
       throw cause
     }
+    if (request !== openSeq.get(sessionId)) return true
     if (view.kind === "directory") return false
     const named = lines ?? (view.line === undefined ? undefined : { line: view.line, endLine: view.endLine })
     const target = named === undefined ? undefined : { ...named, seq: ++seq }
@@ -134,8 +155,10 @@ export const useFilesStore = defineStore("files", () => {
 
   /** Reads an open file again; an unchanged file keeps its view, and one being edited keeps the edit and is marked stale. */
   async function reload(sessionId: string, path: string): Promise<void> {
+    const version = bumpFileVersion(sessionId, path)
     try {
       const view = await chat.readFile(sessionId, path)
+      if (version !== fileVersionOf(sessionId, path)) return
       update(sessionId, path, (file) => {
         if (view.kind === "directory") return file
         const same = sameContent(file.view, view)
@@ -144,6 +167,7 @@ export const useFilesStore = defineStore("files", () => {
         return { ...file, view, error: undefined, stale: false }
       })
     } catch (cause) {
+      if (version !== fileVersionOf(sessionId, path)) return
       update(sessionId, path, (file) => ({ ...file, error: message(cause) }))
     }
   }
@@ -186,6 +210,7 @@ export const useFilesStore = defineStore("files", () => {
 
   /** Ends editing and drops the unsaved changes, reading the file again. */
   async function discard(sessionId: string, path: string): Promise<void> {
+    bumpFileVersion(sessionId, path)
     update(sessionId, path, (file) => {
       const { draft: _, ...rest } = file
       return { ...rest, editing: false, stale: false }
@@ -206,11 +231,13 @@ export const useFilesStore = defineStore("files", () => {
   async function save(sessionId: string, path: string, force = false): Promise<void> {
     const file = find(sessionId, path)
     if (file?.draft === undefined || file.view?.kind !== "text" || file.saving) return
+    bumpFileVersion(sessionId, path)
     const text = file.draft
     const revision = force ? undefined : file.view.revision
     update(sessionId, path, (current) => ({ ...current, saving: true }))
     try {
       const saved = await useConnectionStore().client.call("session.files.save", { sessionId, path, text, ...(revision === undefined ? {} : { revision }) }, readSavedFile)
+      bumpFileVersion(sessionId, path)
       update(sessionId, path, (current) => {
         if (current.view?.kind !== "text") return current
         const { draft: _, ...rest } = current
