@@ -28,11 +28,11 @@ use std::{
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
-        mpsc,
+        mpsc::{self, TrySendError},
     },
     time::Duration,
 };
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 const NAMESPACE: &str = "terminal";
@@ -222,7 +222,7 @@ struct Terminal {
     /// When the operator last typed in it, by [`Terminals::typed`]; 0 before.
     typed: AtomicU64,
     pty: tokio::sync::Mutex<PtyProcessTree>,
-    input: mpsc::Sender<Vec<u8>>,
+    input: mpsc::SyncSender<Vec<u8>>,
     output: Arc<Mutex<Output>>,
     changed: Arc<watch::Sender<()>>,
     closed: CancellationToken,
@@ -250,6 +250,7 @@ struct OpenState {
 
 struct OpenReservation<'a> {
     open: &'a Mutex<OpenState>,
+    drained: &'a Notify,
     active: bool,
 }
 
@@ -261,6 +262,9 @@ impl Drop for OpenReservation<'_> {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             state.pending_opens = state.pending_opens.saturating_sub(1);
+            if state.pending_opens == 0 {
+                self.drained.notify_waiters();
+            }
         }
     }
 }
@@ -272,6 +276,7 @@ struct Terminals {
     /// Counts input, so the terminal typed in last can be told.
     typed: AtomicU64,
     tasks: TaskTracker,
+    drained: Notify,
 }
 
 fn unknown() -> RpcError {
@@ -337,6 +342,7 @@ impl Terminals {
         state.pending_opens += 1;
         Ok(OpenReservation {
             open: &self.open,
+            drained: &self.drained,
             active: true,
         })
     }
@@ -381,33 +387,39 @@ impl Terminals {
             return Err(RpcError::invalid("title must be 1 to 100 characters"));
         }
         let mut reservation = self.reserve()?;
-        let (mut executable, mut args) = login_shell(&platform.env);
-        let started = request
-            .command
-            .as_ref()
-            .map(|command| PathBuf::from(&command[0]));
-        let title = request.title.clone().unwrap_or_else(|| {
-            started
-                .as_deref()
-                .unwrap_or(&executable)
-                .file_stem()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_default()
-        });
-        if let Some(command) = &request.command {
-            executable = command_shell(executable);
-            args = program_args(command);
-        }
-        let mut pty = platform
-            .spawn_pty(
-                ProcessSpec {
-                    executable,
-                    args,
-                    cwd,
-                    env: terminal_env(&platform.env),
-                },
-                size,
-            )
+        let platform = platform.clone();
+        let spawn_cwd = cwd.clone();
+        let command = request.command.clone();
+        let title = request.title.clone();
+        let (title, mut pty) =
+            tokio::task::spawn_blocking(move || -> std::io::Result<(String, PtyProcessTree)> {
+                let (mut executable, mut args) = login_shell(&platform.env);
+                let started = command.as_ref().map(|command| PathBuf::from(&command[0]));
+                let title = title.unwrap_or_else(|| {
+                    started
+                        .as_deref()
+                        .unwrap_or(&executable)
+                        .file_stem()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_default()
+                });
+                if let Some(command) = &command {
+                    executable = command_shell(executable);
+                    args = program_args(command);
+                }
+                let pty = platform.spawn_pty(
+                    ProcessSpec {
+                        executable,
+                        args,
+                        cwd: spawn_cwd,
+                        env: terminal_env(&platform.env),
+                    },
+                    size,
+                )?;
+                Ok((title, pty))
+            })
+            .await
+            .map_err(failed)?
             .map_err(failed)?;
         let reader = pty.take_reader();
         let input = spawn_writer(pty.take_writer());
@@ -427,8 +439,6 @@ impl Terminals {
             changed: Arc::new(watch::Sender::new(())),
             closed: CancellationToken::new(),
         });
-        spawn_reader(reader, terminal.output.clone(), terminal.changed.clone());
-        self.tasks.spawn(reap(terminal.clone()));
         let id = uuid::Uuid::new_v4().to_string();
         let was_closed = {
             let mut state = self.open.lock().unwrap();
@@ -436,14 +446,19 @@ impl Terminals {
                 true
             } else {
                 state.terminals.insert(id.clone(), terminal.clone());
+                spawn_reader(reader, terminal.output.clone(), terminal.changed.clone());
+                self.tasks.spawn(reap(terminal.clone()));
                 state.pending_opens = state.pending_opens.saturating_sub(1);
+                if state.pending_opens == 0 {
+                    self.drained.notify_waiters();
+                }
                 reservation.active = false;
                 false
             }
         };
         if was_closed {
-            drop(reservation);
             terminal.end().await;
+            drop(reservation);
             return Err(closed());
         }
         Ok((id, terminal))
@@ -529,8 +544,13 @@ impl Terminals {
         let terminal = self.get(&request.terminal_id)?;
         terminal
             .input
-            .send(request.data.into_bytes())
-            .map_err(|_| failed("The terminal no longer takes input"))?;
+            .try_send(request.data.into_bytes())
+            .map_err(|error| match error {
+                TrySendError::Full(_) => {
+                    RpcError::app(-32000, "terminal_busy", "Terminal input buffer is full")
+                }
+                TrySendError::Disconnected(_) => failed("The terminal no longer takes input"),
+            })?;
         terminal.typed.store(
             self.typed.fetch_add(1, Ordering::Relaxed) + 1,
             Ordering::Relaxed,
@@ -574,6 +594,22 @@ impl Terminals {
         for terminal in open {
             terminal.end().await;
         }
+        loop {
+            let notified = self.drained.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let pending = {
+                let state = self
+                    .open
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                state.pending_opens
+            };
+            if pending == 0 {
+                break;
+            }
+            notified.await;
+        }
         self.tasks.close();
         self.tasks.wait().await;
     }
@@ -602,8 +638,8 @@ fn spawn_reader(
 
 /// Writes input in order on its own thread, so a shell that stops reading
 /// never blocks a call or the terminal's other operations.
-fn spawn_writer(mut writer: Box<dyn std::io::Write + Send>) -> mpsc::Sender<Vec<u8>> {
-    let (input, received) = mpsc::channel::<Vec<u8>>();
+fn spawn_writer(mut writer: Box<dyn std::io::Write + Send>) -> mpsc::SyncSender<Vec<u8>> {
+    let (input, received) = mpsc::sync_channel::<Vec<u8>>(256);
     std::thread::spawn(move || {
         for bytes in received {
             if writer

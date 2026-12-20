@@ -8,6 +8,7 @@ mod gitlab;
 
 use crate::methods::ManagementMethods;
 use crate::settings::SettingsService;
+use futures_util::StreamExt;
 use lacus_agent_capabilities::methods::{Interruption, MethodDecl, RpcError, params, reply};
 use lacus_agent_runtime::Names;
 use rutis::Ctx;
@@ -265,54 +266,80 @@ async fn run_bounded_input(
     let operation = async {
         let mut out = Vec::new();
         let mut err = Vec::new();
+        let cancel = CancellationToken::new();
         let write = async {
             if let (Some(mut stdin), Some(input)) = (stdin, input) {
-                stdin
-                    .write_all(input)
-                    .await
-                    .map_err(|error| Failure::Failed(error.to_string()))?;
+                let result = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => None,
+                    result = stdin.write_all(input) => result.err(),
+                };
+                if let Some(error) = result {
+                    return Ok::<_, Failure>(Some(error));
+                }
             }
-            Ok::<(), Failure>(())
+            Ok::<Option<std::io::Error>, Failure>(None)
         };
         let read_stdout = async {
             if let Some(stdout) = stdout {
-                stdout
-                    .take(max_bytes as u64 + 1)
-                    .read_to_end(&mut out)
-                    .await
-                    .map_err(|error| Failure::Failed(error.to_string()))?;
+                let mut stdout = stdout.take(max_bytes as u64 + 1);
+                let result = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => Ok(0),
+                    result = stdout.read_to_end(&mut out) => result,
+                };
+                if let Err(error) = result {
+                    cancel.cancel();
+                    return Err(Failure::Failed(error.to_string()));
+                }
+                if out.len() > max_bytes {
+                    cancel.cancel();
+                }
             }
             Ok::<(), Failure>(())
         };
         let read_stderr = async {
             if let Some(stderr) = stderr {
-                stderr
-                    .take(max_bytes as u64 + 1)
-                    .read_to_end(&mut err)
-                    .await
-                    .map_err(|error| Failure::Failed(error.to_string()))?;
+                let mut stderr = stderr.take(max_bytes as u64 + 1);
+                let result = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => Ok(0),
+                    result = stderr.read_to_end(&mut err) => result,
+                };
+                if let Err(error) = result {
+                    cancel.cancel();
+                    return Err(Failure::Failed(error.to_string()));
+                }
+                if err.len() > max_bytes {
+                    cancel.cancel();
+                }
             }
             Ok::<(), Failure>(())
         };
         let (written, out_read, err_read) = tokio::join!(write, read_stdout, read_stderr);
-        written?;
-        out_read?;
-        err_read?;
-        let truncated = out.len() > max_bytes;
-        let stderr_truncated = err.len() > max_bytes;
+        let truncated = out.len() > max_bytes || err.len() > max_bytes;
         out.truncate(max_bytes);
         err.truncate(max_bytes);
-        let code = if truncated || stderr_truncated {
+        if truncated {
             let _ = child.kill().await;
             let _ = child.wait().await;
-            None
-        } else {
-            child
-                .wait()
-                .await
-                .map_err(|error| Failure::Failed(error.to_string()))?
-                .code()
-        };
+            return Ok(Bounded {
+                stdout: out,
+                stderr: err,
+                code: None,
+                truncated: true,
+            });
+        }
+        if let Some(error) = written? {
+            return Err(Failure::Failed(error.to_string()));
+        }
+        out_read?;
+        err_read?;
+        let code = child
+            .wait()
+            .await
+            .map_err(|error| Failure::Failed(error.to_string()))?
+            .code();
         Ok(Bounded {
             stdout: out,
             stderr: err,
@@ -614,6 +641,10 @@ pub(crate) async fn place(path: &str) -> Place {
     place
 }
 
+async fn place_owned(path: String) -> Place {
+    place(&path).await
+}
+
 /// The branch from `git_dir/HEAD`; none for a detached HEAD. Falls back to
 /// `symbolic-ref` for a reftable repository or an unreadable HEAD.
 async fn branch_from_head(git_dir: &Path, dir: &Path) -> Option<String> {
@@ -658,8 +689,10 @@ impl GitWorkspace {
                 "at most {MAX_PATHS} paths at a time"
             )));
         }
-        let places =
-            futures_util::future::join_all(request.paths.iter().map(|path| place(path))).await;
+        let places = futures_util::stream::iter(request.paths.iter().cloned().map(place_owned))
+            .buffered(8)
+            .collect::<Vec<_>>()
+            .await;
         reply(json!({ "places": places }))
     }
 

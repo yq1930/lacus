@@ -181,15 +181,17 @@ async fn records(tree: &TreeCommands, params: &Value) -> Result<Value, RpcError>
         Some(_) => return Err(RpcError::invalid("branchId must be a non-empty string")),
     };
     let mut records = Vec::new();
+    let mut from_sequence = None;
     loop {
         let mut query = page(TimelineQueryScope::Branch, RECORD_PAGE);
         query.kinds = RECORDS.map(String::from).to_vec();
-        query.offset = records.len() as u64;
+        query.from_sequence = from_sequence;
         let found = tree
             .query(branch.clone(), query)
             .await
             .map_err(RpcError::from)?;
         let count = found.events.len() as u64;
+        let last = found.events.last().map(|event| event.sequence);
         for event in found.events {
             if let EventKind::Extension(extension) = &event.kind {
                 let data = extension.data();
@@ -207,6 +209,10 @@ async fn records(tree: &TreeCommands, params: &Value) -> Result<Value, RpcError>
         if count < RECORD_PAGE {
             return reply(json!({ "records": records }));
         }
+        let Some(last) = last else {
+            return reply(json!({ "records": records }));
+        };
+        from_sequence = Some(last + 1);
     }
 }
 
@@ -344,15 +350,24 @@ impl ModeNote {
     /// Whether the newest mode block the branch's model reads, its ancestors'
     /// included, says auto mode is on.
     async fn told(&self) -> bool {
-        let mut query = page(TimelineQueryScope::Chain, CONTEXT_PAGE);
+        let mut query = page(TimelineQueryScope::Chain, CONTEXT_PAGE + 2);
         query.direction = TimelineQueryDirection::Descending;
         query.include_publishing = true;
         query.kinds = vec!["input/message".to_owned()];
+        let mut cursor: Option<String> = None;
         loop {
+            query.from_event = cursor.clone();
             let Ok(reply) = self.timeline.query(query.clone()).await else {
                 return false;
             };
-            for event in &reply.events {
+            let mut events = reply.events.as_slice();
+            if let Some(boundary) = cursor.as_deref()
+                && events.first().is_some_and(|event| event.id == boundary)
+            {
+                events = &events[1..];
+            }
+            let has_more = events.len() as u64 > CONTEXT_PAGE;
+            for event in &events[..events.len().min(CONTEXT_PAGE as usize)] {
                 let EventKind::InputMessage(message) = &event.kind else {
                     continue;
                 };
@@ -363,10 +378,13 @@ impl ModeNote {
                     }
                 }
             }
-            if (reply.events.len() as u64) < CONTEXT_PAGE {
+            if !has_more {
                 return false;
             }
-            query.offset += CONTEXT_PAGE;
+            let Some(last) = events.get(CONTEXT_PAGE as usize - 1) else {
+                return false;
+            };
+            cursor = Some(last.id.clone());
         }
     }
 }

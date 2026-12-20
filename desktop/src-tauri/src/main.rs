@@ -255,11 +255,17 @@ fn main() {
             label,
             event: WindowEvent::Destroyed,
             ..
-        } if label.starts_with(ssh::PREFIX) => ssh::closed(app, &label),
+        } => {
+            quit::window_closed(app, &label);
+            app.state::<Arc<Desktop>>().awake.clear_window(&label);
+            if label.starts_with(ssh::PREFIX) {
+                ssh::closed(app, &label);
+            }
+        }
         RunEvent::Reopen { .. } => window::show(app),
         RunEvent::Exit => {
             window::remember(app);
-            let _ = app.state::<Arc<Desktop>>().awake.set(false);
+            tauri::async_runtime::block_on(app.state::<Arc<Desktop>>().awake.shutdown());
             app.state::<Arc<Desktop>>().ssh.quit(app);
             let service = app.state::<Arc<Desktop>>().service.clone();
             if let Err(error) = tauri::async_runtime::block_on(service.quit(app)) {

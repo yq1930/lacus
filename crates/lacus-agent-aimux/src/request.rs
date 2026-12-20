@@ -677,12 +677,21 @@ pub(crate) fn convert(
         preset,
         &mut options,
     )?;
-    if let Some(session_id) = request
+    let explicit_prompt_cache_key = request
+        .metadata
+        .as_ref()
+        .and_then(|metadata| metadata.extensions.get("promptCacheKey"))
+        .and_then(Value::as_str)
+        .filter(|key| !key.is_empty());
+    let session_id = request
         .metadata
         .as_ref()
         .and_then(|metadata| metadata.session_id.as_deref())
-        .filter(|id| !id.is_empty())
-    {
+        .filter(|id| !id.is_empty());
+    let prompt_cache_key = explicit_prompt_cache_key
+        .map(str::to_owned)
+        .or_else(|| session_id.map(stable_prompt_cache_key));
+    if let Some(prompt_cache_key) = prompt_cache_key {
         let namespace = match kind {
             ProviderKind::OpenaiChat | ProviderKind::OpenaiResponses => Some("openai"),
             ProviderKind::XaiResponses => Some("xai"),
@@ -696,7 +705,7 @@ pub(crate) fn convert(
                 .or_default();
             values
                 .entry("promptCacheKey")
-                .or_insert_with(|| json!(stable_prompt_cache_key(session_id)));
+                .or_insert_with(|| json!(prompt_cache_key));
         }
     }
     // The OpenAI-compatible Chat model consumes the fields of its generic

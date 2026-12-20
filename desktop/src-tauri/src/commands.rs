@@ -280,9 +280,18 @@ pub async fn save_file(
     }
     let bytes = match (text, base64) {
         (Some(text), None) => text.into_bytes(),
-        (None, Some(data)) => base64::engine::general_purpose::STANDARD
-            .decode(data)
-            .map_err(|error| error.to_string())?,
+        (None, Some(data)) => {
+            if data.len() > SAVE_MAX_BYTES.div_ceil(3) * 4 {
+                return Err("The file is too large to save".into());
+            }
+            tauri::async_runtime::spawn_blocking(move || {
+                base64::engine::general_purpose::STANDARD
+                    .decode(data)
+                    .map_err(|error| error.to_string())
+            })
+            .await
+            .map_err(|error| error.to_string())??
+        }
         _ => return Err("Give the file as text or as base64".into()),
     };
     if bytes.len() > SAVE_MAX_BYTES {

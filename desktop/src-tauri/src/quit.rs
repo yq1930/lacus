@@ -8,7 +8,10 @@
 use crate::{Desktop, commands::in_local_workspace, ssh, window};
 use std::{
     collections::{HashMap, HashSet},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 use tauri::{AppHandle, Manager, WebviewWindow};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
@@ -25,6 +28,8 @@ pub struct QuitGuard {
     asking: Mutex<Option<String>>,
     /// The SSH host windows whose closing is being confirmed.
     closing: Mutex<HashSet<String>>,
+    /// Identifies the current confirmation sheet against stale callbacks.
+    asking_generation: AtomicU64,
 }
 
 impl QuitGuard {
@@ -66,6 +71,17 @@ impl QuitGuard {
         if asking.as_deref() == Some(label) {
             *asking = None;
         }
+    }
+}
+
+/// The window `label` is gone: drop its running count and any confirmation it
+/// held, so the next Quit is not blocked forever.
+pub fn window_closed(app: &AppHandle, label: &str) {
+    let desktop = app.state::<Arc<Desktop>>();
+    desktop.quit.running.lock().unwrap().remove(label);
+    let mut asking = desktop.quit.asking.lock().unwrap();
+    if asking.as_deref() == Some(label) {
+        *asking = None;
     }
 }
 
@@ -195,24 +211,36 @@ pub fn request(app: &AppHandle, stop: Stop) {
             window::show(app);
             app.get_webview_window(window::MAIN)
         });
-    {
+    let (attached, generation) = {
         let mut asking = desktop.quit.asking.lock().unwrap();
         if asking.is_some() {
             return;
         }
-        *asking = Some(
-            parent
-                .as_ref()
-                .map_or(window::MAIN, |window| window.label())
-                .to_owned(),
-        );
-    }
+        let attached = parent
+            .as_ref()
+            .map_or(window::MAIN, |window| window.label())
+            .to_owned();
+        *asking = Some(attached.clone());
+        let generation = desktop
+            .quit
+            .asking_generation
+            .fetch_add(1, Ordering::Relaxed)
+            + 1;
+        (attached, generation)
+    };
     if let Some(window) = parent {
         dialog = dialog.parent(&window);
     }
     let app = app.clone();
     dialog.show(move |confirmed| {
-        *app.state::<Arc<Desktop>>().quit.asking.lock().unwrap() = None;
+        let desktop = app.state::<Arc<Desktop>>();
+        let mut asking = desktop.quit.asking.lock().unwrap();
+        if asking.as_deref() == Some(attached.as_str())
+            && desktop.quit.asking_generation.load(Ordering::Relaxed) == generation
+        {
+            *asking = None;
+        }
+        drop(asking);
         if confirmed {
             proceed(&app, stop);
         }

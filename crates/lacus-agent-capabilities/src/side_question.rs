@@ -5,9 +5,9 @@
 //! the conversation's cached prefix. The answer goes back to the caller only;
 //! nothing enters the Timeline and the running turn is not touched.
 use crate::context_preparation::ContextPreparation;
-use crate::host::{ModelChunk, ModelHost, ModelStream, ProviderConnectionResolver};
+use crate::host::{HostError, ModelChunk, ModelHost, ModelStream, ProviderConnectionResolver};
 use crate::methods::{Interruption, MethodDecl, RpcError, SessionMethods, params};
-use crate::model_provider::session_request;
+use crate::model_provider::{RetryScope, invoke_with_recovery, session_request};
 use crate::timeline_tree::TreeCommands;
 use futures_util::StreamExt;
 use lacus_agent_runtime::{AgentBuilder, Feature, Names, SessionIdentity};
@@ -210,13 +210,20 @@ impl Part {
             .resolve(request.clone(), cancel.clone())
             .await
             .map_err(failed)?;
-        let stream = self
-            .model
-            .0
-            .invoke(request, resolved.connection, cancel.clone())
-            .await
-            .map_err(failed)?;
-        let text = read_answer(stream, cancel).await?;
+        let text = invoke_with_recovery(
+            &self.model,
+            &request,
+            resolved,
+            cancel,
+            &mut (),
+            |stream, _, cancel, _| Box::pin(read_answer(stream, cancel)),
+            RetryScope::Side,
+        )
+        .await
+        .map_err(|error| match error {
+            HostError::Cancelled(message) => RpcError::service("cancelled", message),
+            error => RpcError::service("failed", error.to_string()),
+        })?;
         let text = text.trim();
         if text.is_empty() {
             return Err(RpcError::service(
@@ -232,14 +239,16 @@ impl Part {
 /// and what was said before it is the answer.
 async fn read_answer(
     mut stream: ModelStream,
-    cancel: &CancellationToken,
-) -> Result<String, RpcError> {
+    cancel: CancellationToken,
+) -> Result<String, HostError> {
     let mut text = String::new();
     loop {
         let chunk = tokio::select! {
             chunk = stream.next() => chunk,
             _ = cancel.cancelled() => {
-                return Err(RpcError::service("cancelled", "The side question was cancelled."));
+                return Err(HostError::Cancelled(
+                    "The side question was cancelled.".into(),
+                ));
             }
         };
         match chunk {
@@ -247,7 +256,7 @@ async fn read_answer(
             Some(Ok(ModelChunk::Text(delta))) => text.push_str(&delta),
             Some(Ok(ModelChunk::ToolStart { .. } | ModelChunk::ToolUse(_))) => break,
             Some(Ok(_)) => {}
-            Some(Err(error)) => return Err(RpcError::service("failed", error.to_string())),
+            Some(Err(error)) => return Err(error),
         }
     }
     Ok(text)

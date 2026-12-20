@@ -2,57 +2,181 @@
 //! desktop app does. The display may still sleep, and closing the lid still
 //! sleeps the Mac.
 
-use crate::{Desktop, commands::in_local_workspace};
+use crate::{Desktop, window::shows_workspace};
 use std::{
+    collections::HashSet,
+    io,
     process::{Child, Command, Stdio},
     sync::{Arc, Mutex},
 };
-use tauri::{AppHandle, Manager, WebviewWindow};
+use tauri::{State, WebviewWindow};
 
-/// The `caffeinate` holding the assertion, while one does.
+/// The windows holding an assertion and the `caffeinate` process, while one
+/// runs.
 #[derive(Default)]
-pub struct KeepAwake(Mutex<Option<Child>>);
+pub struct KeepAwake(Mutex<AwakeState>);
+
+#[derive(Default)]
+struct AwakeState {
+    active_windows: HashSet<String>,
+    child: Option<Child>,
+    starting: bool,
+}
+
+struct StartingGuard<'a>(&'a Mutex<AwakeState>);
+
+impl StartingGuard<'_> {
+    fn disarm(self) {
+        std::mem::forget(self);
+    }
+}
+
+impl Drop for StartingGuard<'_> {
+    fn drop(&mut self) {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .starting = false;
+    }
+}
+
+fn spawn_caffeinate() -> io::Result<Child> {
+    Command::new("/usr/bin/caffeinate")
+        .args(["-i", "-w", &std::process::id().to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+}
+
+fn stop_caffeinate(mut child: Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+}
 
 impl KeepAwake {
-    /// Holds the assertion while `active`. `caffeinate -w` also lets it go
-    /// when Lacus exits without releasing it.
-    pub fn set(&self, active: bool) -> std::io::Result<()> {
-        let mut held = self.0.lock().unwrap();
-        if let Some(child) = held.as_mut()
-            && child.try_wait()?.is_some()
-        {
-            *held = None;
+    /// Holds the assertion while any window is active. `caffeinate -w` also
+    /// lets it go when Lacus exits without releasing it.
+    pub async fn set_window(&self, label: String, active: bool) -> io::Result<()> {
+        let (start, stopped, starting) = {
+            let mut state = self.0.lock().unwrap();
+            if let Some(child) = state.child.as_mut()
+                && matches!(child.try_wait(), Ok(Some(_)))
+            {
+                state.child = None;
+            }
+            let was_holding = !state.active_windows.is_empty();
+            if active {
+                state.active_windows.insert(label);
+            } else {
+                state.active_windows.remove(&label);
+            }
+            let holding = !state.active_windows.is_empty();
+            let start = holding && state.child.is_none() && !state.starting;
+            if start {
+                state.starting = true;
+            }
+            let starting = start.then(|| StartingGuard(&self.0));
+            let stopped = if was_holding && !holding {
+                state.child.take()
+            } else {
+                None
+            };
+            (start, stopped, starting)
+        };
+        if let Some(child) = stopped {
+            stop_caffeinate_async(child).await?;
         }
-        match (active, held.take()) {
-            (true, Some(child)) => *held = Some(child),
-            (true, None) => {
-                *held = Some(
-                    Command::new("/usr/bin/caffeinate")
-                        .args(["-i", "-w", &std::process::id().to_string()])
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .spawn()?,
-                );
+        if start {
+            let spawned = tauri::async_runtime::spawn_blocking(spawn_caffeinate)
+                .await
+                .map_err(io::Error::other)
+                .and_then(|result| result);
+            match spawned {
+                Ok(child) => {
+                    let mut child = Some(child);
+                    {
+                        let mut state = self.0.lock().unwrap();
+                        state.starting = false;
+                        if !state.active_windows.is_empty() && state.child.is_none() {
+                            state.child = child.take();
+                        }
+                        if let Some(starting) = starting {
+                            starting.disarm();
+                        }
+                    }
+                    if let Some(child) = child {
+                        stop_caffeinate_async(child).await?;
+                    }
+                }
+                Err(error) => {
+                    {
+                        let mut state = self.0.lock().unwrap();
+                        state.starting = false;
+                        if let Some(starting) = starting {
+                            starting.disarm();
+                        }
+                    }
+                    return Err(error);
+                }
             }
-            (false, Some(mut child)) => {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
-            (false, None) => {}
         }
         Ok(())
     }
+
+    /// Forgets a destroyed window, dropping the assertion when it was the
+    /// last one holding it.
+    pub fn clear_window(&self, label: &str) {
+        let child = {
+            let mut state = self.0.lock().unwrap();
+            state.active_windows.remove(label);
+            if state.active_windows.is_empty() {
+                state.child.take()
+            } else {
+                None
+            }
+        };
+        if let Some(child) = child {
+            std::mem::drop(tauri::async_runtime::spawn_blocking(move || {
+                stop_caffeinate(child)
+            }));
+        }
+    }
+
+    /// Releases every window's assertion and terminates `caffeinate`.
+    pub async fn shutdown(&self) {
+        let child = {
+            let mut state = self.0.lock().unwrap();
+            state.active_windows.clear();
+            state.child.take()
+        };
+        if let Some(child) = child {
+            let _ = stop_caffeinate_async(child).await;
+        }
+    }
+}
+
+async fn stop_caffeinate_async(child: Child) -> io::Result<()> {
+    tauri::async_runtime::spawn_blocking(move || stop_caffeinate(child))
+        .await
+        .map_err(io::Error::other)?;
+    Ok(())
 }
 
 /// The workspace page reports whether a Session is running.
 #[tauri::command]
-pub fn keep_awake(app: AppHandle, window: WebviewWindow, active: bool) -> Result<(), String> {
-    if !in_local_workspace(&app, &window)? {
+pub async fn keep_awake(
+    window: WebviewWindow,
+    state: State<'_, Arc<Desktop>>,
+    active: bool,
+) -> Result<(), String> {
+    let url = window.url().map_err(|error| error.to_string())?;
+    if !shows_workspace(window.label()) || !state.service.in_workspace(&url) {
         return Err("Keeping the computer awake is only available in the local workspace".into());
     }
-    app.state::<Arc<Desktop>>()
+    state
         .awake
-        .set(active)
+        .set_window(window.label().to_owned(), active)
+        .await
         .map_err(|error| error.to_string())
 }

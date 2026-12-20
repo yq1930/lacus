@@ -811,13 +811,11 @@ impl McpServer {
             .call_result(name, arguments, cancel)
             .await
             .map_err(ViewFailure::error)?;
-        if let Some(structured) = &answer.structured_content {
-            answer.content.push(ContentBlock::Text {
-                text: serde_json::Value::Object(structured.clone()).to_string(),
-            });
-        }
-        let structured_content =
+        let (structured_content, structured_text) =
             guard_oversized_content(&mut answer.content, answer.structured_content, target).await;
+        if let Some(text) = structured_text {
+            answer.content.push(ContentBlock::Text { text });
+        }
         Ok(ToolResult {
             content: ToolContent::Blocks(answer.content),
             structured_content,
@@ -1315,10 +1313,10 @@ async fn guard_oversized_content(
     content: &mut Vec<ContentBlock>,
     structured_content: Option<JsonObject>,
     target: Option<&McpOutputTarget>,
-) -> Option<JsonObject> {
+) -> (Option<JsonObject>, Option<String>) {
     let structured = structured_content
         .as_ref()
-        .and_then(|structured| serde_json::to_string(structured).ok());
+        .map(|structured| serde_json::Value::Object(structured.clone()).to_string());
     let bytes: usize = content
         .iter()
         .filter_map(|block| match block {
@@ -1328,7 +1326,7 @@ async fn guard_oversized_content(
         .sum::<usize>()
         + structured.as_ref().map_or(0, String::len);
     if bytes <= MCP_INLINE_TEXT_MAX_BYTES {
-        return structured_content;
+        return (structured_content, structured);
     }
     let mut full = content
         .iter()
@@ -1373,7 +1371,7 @@ async fn guard_oversized_content(
         replaced.push(ContentBlock::Text { text: body });
     }
     *content = replaced;
-    None
+    (None, None)
 }
 
 fn mcp_head_tail_preview(text: &str, limit: usize) -> String {

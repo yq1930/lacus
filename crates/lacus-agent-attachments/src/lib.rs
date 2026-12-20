@@ -66,6 +66,14 @@ fn put_error(error: SessionFileError) -> RpcError {
     RpcError::app(-32000, code, error.message)
 }
 
+fn too_large() -> RpcError {
+    RpcError::app(-32000, "attachment_too_large", "Attachment exceeds 10 MiB")
+}
+
+fn invalid(message: impl Into<String>) -> RpcError {
+    RpcError::app(-32000, "attachment_invalid", message)
+}
+
 pub struct AttachmentsPlugin {
     identity: Key<SessionIdentity>,
     files: Key<SessionFilesHost>,
@@ -111,16 +119,21 @@ impl DynPlugin for AttachmentsPlugin {
                             office_base64,
                             ..
                         } = methods::params(value)?;
-                        let invalid =
-                            |message| RpcError::app(-32000, "attachment_invalid", message);
                         let (default_name, bytes) = match (text, pdf_base64, office_base64) {
                             (Some(text), None, None) if text.is_empty() => {
                                 return Err(invalid("Attachment text is empty"));
                             }
                             (Some(text), None, None) => ("paste.txt".to_owned(), text.into_bytes()),
                             (None, Some(encoded), None) => {
-                                let bytes = STANDARD
-                                    .decode(encoded)
+                                if encoded.len() > MAX_BYTES.div_ceil(3) * 4 {
+                                    return Err(too_large());
+                                }
+                                let bytes =
+                                    lacus_agent_runtime::spawn_blocking(move || {
+                                        STANDARD.decode(encoded)
+                                    })
+                                    .await
+                                    .map_err(|error| invalid(error.to_string()))?
                                     .map_err(|_| invalid("Attachment PDF is not valid base64"))?;
                                 if !bytes.starts_with(b"%PDF-") {
                                     return Err(invalid("Attachment is not a PDF"));
@@ -128,10 +141,21 @@ impl DynPlugin for AttachmentsPlugin {
                                 ("attachment.pdf".to_owned(), bytes)
                             }
                             (None, None, Some(encoded)) => {
-                                let bytes = STANDARD.decode(encoded).map_err(|_| {
-                                    invalid("Attachment Office file is not valid base64")
-                                })?;
-                                let Some(extension) = office_extension(&bytes) else {
+                                if encoded.len() > MAX_BYTES.div_ceil(3) * 4 {
+                                    return Err(too_large());
+                                }
+                                let (bytes, extension) =
+                                    lacus_agent_runtime::spawn_blocking(move || {
+                                        let bytes = STANDARD.decode(encoded).map_err(|_| {
+                                            "Attachment Office file is not valid base64"
+                                        })?;
+                                        let extension = office_extension(&bytes);
+                                        Ok::<_, &'static str>((bytes, extension))
+                                    })
+                                    .await
+                                    .map_err(|error| invalid(error.to_string()))?
+                                    .map_err(invalid)?;
+                                let Some(extension) = extension else {
                                     return Err(invalid(
                                         "Attachment is not a Word, Excel or PowerPoint file",
                                     ));
@@ -145,11 +169,7 @@ impl DynPlugin for AttachmentsPlugin {
                             }
                         };
                         if bytes.len() > MAX_BYTES {
-                            return Err(RpcError::app(
-                                -32000,
-                                "attachment_too_large",
-                                "Attachment exceeds 10 MiB",
-                            ));
+                            return Err(too_large());
                         }
                         let stored = files
                             .0

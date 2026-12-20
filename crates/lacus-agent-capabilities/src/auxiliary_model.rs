@@ -21,6 +21,7 @@ use rutis::host::CtxHost;
 use rutis_bridge::session::{Error, HostDispatch, Reply, Value};
 use serde::Deserialize;
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use std::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -81,6 +82,7 @@ pub async fn complete(
     cancel: &CancellationToken,
 ) -> Result<AuxiliaryReply, AuxiliaryError> {
     let limit = target.max_output_tokens;
+    let prompt_cache_key = auxiliary_prompt_cache_key(request.system.as_deref().unwrap_or(""));
     let mut model_request = ModelRequest::new(
         target.model.provider_id,
         target.model.model_id,
@@ -89,6 +91,11 @@ pub async fn complete(
     model_request.system = request
         .system
         .map(|text| Arc::new(SystemPrompt::Text(text)));
+    let mut metadata = model_request.metadata.take().unwrap_or_default();
+    metadata
+        .extensions
+        .insert("promptCacheKey".into(), json!(prompt_cache_key));
+    model_request.metadata = Some(metadata);
     model_request.capability_snapshot = target.capability_snapshot;
     model_request.config = Some(target.config);
     let model_request = Arc::new(model_request);
@@ -116,6 +123,18 @@ pub async fn complete(
     )
     .await
     .map_err(AuxiliaryError::from)
+}
+
+fn auxiliary_prompt_cache_key(system: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let digest = Sha256::digest(system.as_bytes());
+    let mut key = String::with_capacity("lacus:aux:".len() + 16);
+    key.push_str("lacus:aux:");
+    for byte in &digest[..8] {
+        key.push(HEX[(byte >> 4) as usize] as char);
+        key.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    key
 }
 
 /// The request with its reasoning turned down to the first of

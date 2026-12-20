@@ -8,7 +8,7 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, MutexGuard, PoisonError,
+        Arc, Mutex, MutexGuard, PoisonError, TryLockError,
         atomic::{AtomicUsize, Ordering},
     },
     time::Duration,
@@ -920,12 +920,21 @@ impl SqliteStorage {
     }
     fn reader(&self) -> Option<MutexGuard<'_, Option<Connection>>> {
         let readers = &self.readers;
-        if readers.connections.is_empty() {
+        let count = readers.connections.len();
+        if count == 0 {
             return None;
         }
-        let index = readers.next.fetch_add(1, Ordering::Relaxed) % readers.connections.len();
+        let start = readers.next.fetch_add(1, Ordering::Relaxed) % count;
+        for offset in 0..count {
+            let index = (start + offset) % count;
+            match readers.connections[index].try_lock() {
+                Ok(guard) => return Some(guard),
+                Err(TryLockError::Poisoned(poisoned)) => return Some(poisoned.into_inner()),
+                Err(TryLockError::WouldBlock) => {}
+            }
+        }
         Some(
-            readers.connections[index]
+            readers.connections[start]
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner),
         )

@@ -50,6 +50,26 @@ pub struct QuickEntry {
     /// The window is the panel (`make_panel`), which takes the keyboard
     /// without activating Lacus; otherwise showing it activates Lacus.
     panel: AtomicBool,
+    /// The box is being created, so a concurrent press does not build twice.
+    building: AtomicBool,
+}
+
+struct BuildingGuard<'a> {
+    flag: &'a AtomicBool,
+}
+
+impl<'a> BuildingGuard<'a> {
+    fn acquire(flag: &'a AtomicBool) -> Option<Self> {
+        flag.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Self { flag })
+    }
+}
+
+impl Drop for BuildingGuard<'_> {
+    fn drop(&mut self) {
+        self.flag.store(false, Ordering::Release);
+    }
 }
 
 impl QuickEntry {
@@ -95,6 +115,10 @@ pub fn on_shortcut(app: &AppHandle, _shortcut: &Shortcut, event: ShortcutEvent) 
 
 /// Shows the box over the app in front, or puts it away when it is in front.
 pub fn toggle(app: &AppHandle) {
+    let desktop = app.state::<Arc<Desktop>>().inner().clone();
+    if desktop.quick.building.load(Ordering::Acquire) {
+        return;
+    }
     if let Some(quick) = app.get_webview_window(LABEL) {
         if quick.is_visible().unwrap_or(false) && quick.is_focused().unwrap_or(false) {
             put_away(&quick);
@@ -103,7 +127,9 @@ pub fn toggle(app: &AppHandle) {
         }
         return;
     }
-    let desktop = app.state::<Arc<Desktop>>().inner().clone();
+    let Some(_building) = BuildingGuard::acquire(&desktop.quick.building) else {
+        return;
+    };
     let Some(mut url) = desktop.service.workspace() else {
         // No service yet: the main window shows why.
         window::show(app);
@@ -113,6 +139,7 @@ pub fn toggle(app: &AppHandle) {
     url.set_query(None);
     url.set_path("/quick");
     desktop.quick.ready.store(false, Ordering::Release);
+    desktop.quick.panel.store(false, Ordering::Release);
     let navigation = app.clone();
     let built = WebviewWindowBuilder::new(app, LABEL, WebviewUrl::External(url))
         .title("快速派活")
@@ -231,59 +258,67 @@ fn place(app: &AppHandle, quick: &WebviewWindow) {
 fn make_panel(app: &AppHandle, quick: &WebviewWindow) {
     let target = quick.clone();
     let app = app.clone();
-    let _ = quick.run_on_main_thread(move || {
-        let Ok(pointer) = target.ns_window() else {
-            return;
-        };
-        // SAFETY: Tauri hands out the NSWindow of a live window, and this runs
-        // on the main thread. The window's class becomes `QuickPanel`, whose
-        // instances are no larger than the window's: NSPanel adds no instance
-        // variables to NSWindow, and the window keeps the allocation of its
-        // own class, whose variables tao still reads where they were.
-        unsafe {
-            ffi::object_setClass(
-                pointer.cast::<AnyObject>(),
-                <QuickPanel as objc2::ClassType>::class(),
-            );
-        }
-        // SAFETY: as above; the window is a QuickPanel, so an NSPanel, now.
-        let panel = unsafe { &*pointer.cast::<NSPanel>() };
-        panel.setStyleMask(panel.styleMask() | NSWindowStyleMask::NonactivatingPanel);
-        // AppKit keeps a panel from activating its app only when the panel is
-        // created with that style; given the style later, a click on it still
-        // activates Lacus. The setter AppKit itself uses marks it now.
-        if panel.respondsToSelector(sel!(_setPreventsActivation:)) {
-            // SAFETY: AppKit's own setter for this state, taking a BOOL; it is
-            // there, and this runs on the main thread.
-            let () = unsafe { msg_send![panel, _setPreventsActivation: true] };
-        }
-        panel.setFloatingPanel(true);
-        panel.setHidesOnDeactivate(false);
-        panel.setCollectionBehavior(
-            panel.collectionBehavior()
-                | NSWindowCollectionBehavior::CanJoinAllSpaces
-                | NSWindowCollectionBehavior::FullScreenAuxiliary
-                | NSWindowCollectionBehavior::IgnoresCycle,
-        );
-        for kind in [
-            NSWindowButton::CloseButton,
-            NSWindowButton::MiniaturizeButton,
-            NSWindowButton::ZoomButton,
-        ] {
-            if let Some(button) = panel.standardWindowButton(kind) {
-                button.setHidden(true);
+    let (done, wait) = std::sync::mpsc::sync_channel(1);
+    let scheduled = quick.run_on_main_thread(move || {
+        if let Ok(pointer) = target.ns_window() {
+            // SAFETY: Tauri hands out the NSWindow of a live window, and this runs
+            // on the main thread. The window's class becomes `QuickPanel`, whose
+            // instances are no larger than the window's: NSPanel adds no instance
+            // variables to NSWindow, and the window keeps the allocation of its
+            // own class, whose variables tao still reads where they were.
+            unsafe {
+                ffi::object_setClass(
+                    pointer.cast::<AnyObject>(),
+                    <QuickPanel as objc2::ClassType>::class(),
+                );
             }
+            // SAFETY: as above; the window is a QuickPanel, so an NSPanel, now.
+            let panel = unsafe { &*pointer.cast::<NSPanel>() };
+            panel.setStyleMask(panel.styleMask() | NSWindowStyleMask::NonactivatingPanel);
+            // AppKit keeps a panel from activating its app only when the panel is
+            // created with that style; given the style later, a click on it still
+            // activates Lacus. The setter AppKit itself uses marks it now.
+            if panel.respondsToSelector(sel!(_setPreventsActivation:)) {
+                // SAFETY: AppKit's own setter for this state, taking a BOOL; it is
+                // there, and this runs on the main thread.
+                let () = unsafe { msg_send![panel, _setPreventsActivation: true] };
+            }
+            panel.setFloatingPanel(true);
+            panel.setHidesOnDeactivate(false);
+            panel.setCollectionBehavior(
+                panel.collectionBehavior()
+                    | NSWindowCollectionBehavior::CanJoinAllSpaces
+                    | NSWindowCollectionBehavior::FullScreenAuxiliary
+                    | NSWindowCollectionBehavior::IgnoresCycle,
+            );
+            for kind in [
+                NSWindowButton::CloseButton,
+                NSWindowButton::MiniaturizeButton,
+                NSWindowButton::ZoomButton,
+            ] {
+                if let Some(button) = panel.standardWindowButton(kind) {
+                    button.setHidden(true);
+                }
+            }
+            app.state::<Arc<Desktop>>()
+                .quick
+                .panel
+                .store(true, Ordering::Release);
         }
-        app.state::<Arc<Desktop>>()
-            .quick
-            .panel
-            .store(true, Ordering::Release);
+        let _ = done.send(());
     });
+    if scheduled.is_ok() {
+        let _ = wait.recv();
+    }
 }
 
 /// Drops the box with the page of a service that stopped; the next press
 /// builds it again on the new one.
 pub fn discard(app: &AppHandle) {
+    app.state::<Arc<Desktop>>()
+        .quick
+        .panel
+        .store(false, Ordering::Release);
     if let Some(quick) = app.get_webview_window(LABEL) {
         let _ = quick.destroy();
     }

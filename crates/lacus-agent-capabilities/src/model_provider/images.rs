@@ -4,7 +4,6 @@
 //! request would carry them again. They leave in batches, so the prefix a
 //! provider caches changes once per batch rather than with every new image.
 //! The adopted input and the history are never changed.
-use base64::Engine;
 use lacus_agent_types::*;
 use std::sync::Arc;
 
@@ -31,11 +30,57 @@ pub(super) fn adapt(request: &Arc<ModelRequest>) -> Arc<ModelRequest> {
         .capability_snapshot
         .as_ref()
         .is_none_or(|snapshot| snapshot.capabilities.vision);
-    let mut evict = evicted(&request.messages, vision);
+    let answered = request
+        .messages
+        .iter()
+        .rposition(|message| message.role == Role::Assistant)
+        .map_or(0, |index| index + 1);
+    let mut flags: Vec<bool> = Vec::new();
+    let mut removable = 0usize;
+    let mut images = 0usize;
+    let mut found = false;
+    for (index, message) in request.messages.iter().enumerate() {
+        let MessageContent::Parts(parts) = &message.content else {
+            continue;
+        };
+        for part in parts {
+            match part {
+                MessagePart::Image { source } => {
+                    found = true;
+                    flags.push(vision && sendable(source));
+                }
+                MessagePart::ToolResult {
+                    content: ToolContent::Blocks(blocks),
+                    ..
+                } => {
+                    for block in blocks {
+                        if let ContentBlock::Image { source } = block {
+                            found = true;
+                            let sendable = vision && sendable(source);
+                            flags.push(sendable);
+                            if sendable {
+                                images += 1;
+                                if index < answered {
+                                    removable += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if !found {
+        return request.clone();
+    }
+    const BATCH: usize = MAX_TOOL_IMAGES + 1 - KEPT_TOOL_IMAGES;
+    let mut evict = (images.saturating_sub(KEPT_TOOL_IMAGES) / BATCH * BATCH).min(removable);
+    let mut flags = flags.into_iter();
     let replaced: Vec<_> = request
         .messages
         .iter()
-        .map(|message| replace_images(message, vision, &mut evict))
+        .map(|message| replace_images(message, vision, &mut evict, &mut flags))
         .collect();
     if replaced.iter().all(Option::is_none) {
         return request.clone();
@@ -50,53 +95,14 @@ pub(super) fn adapt(request: &Arc<ModelRequest>) -> Arc<ModelRequest> {
     Arc::new(adapted)
 }
 
-/// How many of the oldest sendable tool-result images leave the request. They
-/// leave in whole batches, the count a function of the request's tool-result
-/// images alone: while that count grows from one batch to the next, every
-/// request removes the same oldest images and its prefix stays as the
-/// previous request sent it. Only images before the last assistant message
-/// leave.
-fn evicted(messages: &[Arc<Message>], vision: bool) -> usize {
-    const BATCH: usize = MAX_TOOL_IMAGES + 1 - KEPT_TOOL_IMAGES;
-    let answered = messages
-        .iter()
-        .rposition(|message| message.role == Role::Assistant)
-        .map_or(0, |index| index + 1);
-    let count = |messages: &[Arc<Message>]| -> usize {
-        messages
-            .iter()
-            .map(|message| tool_images(message, vision))
-            .sum()
-    };
-    let removable = count(&messages[..answered]);
-    let images = removable + count(&messages[answered..]);
-    (images.saturating_sub(KEPT_TOOL_IMAGES) / BATCH * BATCH).min(removable)
-}
-
-/// The sendable images in the message's tool results.
-fn tool_images(message: &Message, vision: bool) -> usize {
-    let MessageContent::Parts(parts) = &message.content else {
-        return 0;
-    };
-    parts
-        .iter()
-        .filter_map(|part| match part {
-            MessagePart::ToolResult {
-                content: ToolContent::Blocks(blocks),
-                ..
-            } => Some(blocks),
-            _ => None,
-        })
-        .flatten()
-        .filter(|block| {
-            matches!(block, ContentBlock::Image { source } if placeholder(source, vision).is_none())
-        })
-        .count()
-}
-
 /// The message with its unsendable images replaced and its first `evict`
 /// sendable tool-result images removed, or `None` if nothing changed.
-fn replace_images(message: &Message, vision: bool, evict: &mut usize) -> Option<Message> {
+fn replace_images(
+    message: &Message,
+    vision: bool,
+    evict: &mut usize,
+    flags: &mut impl Iterator<Item = bool>,
+) -> Option<Message> {
     let MessageContent::Parts(parts) = &message.content else {
         return None;
     };
@@ -104,8 +110,9 @@ fn replace_images(message: &Message, vision: bool, evict: &mut usize) -> Option<
     let parts = parts
         .iter()
         .map(|part| match part {
-            MessagePart::Image { source } => {
-                let Some(text) = placeholder(source, vision) else {
+            MessagePart::Image { .. } => {
+                let sendable = flags.next().expect("one flag per image");
+                let Some(text) = placeholder(sendable, vision) else {
                     return part.clone();
                 };
                 changed = true;
@@ -129,8 +136,9 @@ fn replace_images(message: &Message, vision: bool, evict: &mut usize) -> Option<
                 let blocks = blocks
                     .iter()
                     .map(|block| match block {
-                        ContentBlock::Image { source } => {
-                            let text = placeholder(source, vision).or_else(|| {
+                        ContentBlock::Image { .. } => {
+                            let sendable = flags.next().expect("one flag per image");
+                            let text = placeholder(sendable, vision).or_else(|| {
                                 let evicted = *evict > 0;
                                 *evict -= usize::from(evicted);
                                 evicted.then_some(EVICTED)
@@ -167,10 +175,10 @@ fn replace_images(message: &Message, vision: bool, evict: &mut usize) -> Option<
 }
 
 /// The placeholder an image becomes, or `None` when the image is sent as is.
-fn placeholder(source: &ImageSource, vision: bool) -> Option<&'static str> {
+fn placeholder(sendable: bool, vision: bool) -> Option<&'static str> {
     if !vision {
         Some(NO_IMAGE_INPUT)
-    } else if !sendable(source) {
+    } else if !sendable {
         Some(UNSENDABLE)
     } else {
         None
@@ -181,10 +189,52 @@ fn placeholder(source: &ImageSource, vision: bool) -> Option<&'static str> {
 fn sendable(source: &ImageSource) -> bool {
     source.source_type == ImageSourceType::Base64
         && FORMATS.contains(&source.media_type.as_str())
-        && source.data.as_deref().is_some_and(|data| {
-            !data.is_empty()
-                && base64::engine::general_purpose::STANDARD
-                    .decode(data)
-                    .is_ok()
-        })
+        && source
+            .data
+            .as_deref()
+            .is_some_and(|data| !data.is_empty() && is_valid_standard_base64(data))
+}
+
+/// Zero-allocation canonical standard Base64 validation, matching
+/// `base64::engine::general_purpose::STANDARD`.
+fn is_valid_standard_base64(data: &str) -> bool {
+    let bytes = data.as_bytes();
+    if !bytes.len().is_multiple_of(4) {
+        return false;
+    }
+    let mut padding = 0usize;
+    let mut last = 0u8;
+    for &byte in bytes {
+        if byte == b'=' {
+            padding += 1;
+            if padding > 2 {
+                return false;
+            }
+            continue;
+        }
+        if padding > 0 {
+            return false;
+        }
+        let Some(value) = base64_value(byte) else {
+            return false;
+        };
+        last = value;
+    }
+    match padding {
+        0 => true,
+        1 => last & 0x03 == 0,
+        2 => last & 0x0F == 0,
+        _ => false,
+    }
+}
+
+fn base64_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'A'..=b'Z' => Some(byte - b'A'),
+        b'a'..=b'z' => Some(byte - b'a' + 26),
+        b'0'..=b'9' => Some(byte - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
 }

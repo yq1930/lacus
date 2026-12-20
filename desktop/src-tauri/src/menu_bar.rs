@@ -308,7 +308,10 @@ pub fn handle(app: &AppHandle, id: &str) {
     match id {
         OPEN => window::show(app),
         NEW_SESSION => window::page_command(app, "newSession"),
-        QUICK_ENTRY => quick::toggle(app),
+        QUICK_ENTRY => {
+            let app = app.clone();
+            tauri::async_runtime::spawn(async move { quick::toggle(&app) });
+        }
         ALL_SESSIONS => navigate(app, "/sessions"),
         QUIT => quit::request(app, quit::Stop::Quit),
         _ => {
