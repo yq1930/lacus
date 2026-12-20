@@ -404,7 +404,11 @@ async fn usage(
     store: Arc<SessionStore>,
     cancel: CancellationToken,
 ) -> Result<Value, RpcError> {
-    let footprints = store.footprints().await.map_err(failed)?;
+    let footprints = match store.footprints(cancel.clone()).await {
+        Ok(footprints) => footprints,
+        Err(_) if cancel.is_cancelled() => return Err(RpcError::interrupted()),
+        Err(error) => return Err(failed(error)),
+    };
     let walk_cancel = cancel.clone();
     let (home, measured, disk, footprints, cwds) = tokio::task::spawn_blocking(move || {
         let home = canonical(&layout.home);

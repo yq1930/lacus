@@ -327,9 +327,20 @@ pub(super) async fn run(
         let full = text.unwrap_or_else(|| blocks_text(&blocks));
         let path = write_offload(tools, call_id, &full).await?;
         let path = path.to_string_lossy().into_owned();
-        let summary = batch_offload_summary(&files, &full, total_chars, &path);
+        let mut summary = batch_offload_summary(&files, &full, total_chars, &path);
+        let images: Vec<ContentBlock> = blocks
+            .into_iter()
+            .filter(|block| matches!(block, ContentBlock::Image { .. }))
+            .collect();
         output_path = Some(path);
-        ToolContent::Text(summary)
+        if images.is_empty() {
+            ToolContent::Text(summary)
+        } else {
+            summary.push_str("\n\nImage files remain attached inline.");
+            let mut parts = vec![ContentBlock::Text { text: summary }];
+            parts.extend(images);
+            ToolContent::Blocks(parts)
+        }
     } else if let Some(text) = text {
         ToolContent::Text(text)
     } else {

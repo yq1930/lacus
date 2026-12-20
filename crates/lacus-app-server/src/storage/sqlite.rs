@@ -341,6 +341,10 @@ fn same_schema(actual: &[(String, String)], mut expected: Vec<(&str, String)>) -
 /// and the format gate ignore them, and every open recreates them.
 const DERIVED_INDEXES: &[(&str, &str)] = &[
     (
+        "session_catalog_by_cwd",
+        "CREATE INDEX IF NOT EXISTS session_catalog_by_cwd ON session_catalog(cwd)",
+    ),
+    (
         "timeline_history_anchors",
         "CREATE INDEX IF NOT EXISTS timeline_history_anchors ON timeline_events(session_id, branch_id, kind, sequence) WHERE kind IN ('turn/start', 'input/message')",
     ),

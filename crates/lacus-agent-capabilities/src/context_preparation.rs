@@ -415,7 +415,7 @@ pub struct ContextPreparation {
     errors: Mutex<Vec<AgentError>>,
     prepared: Mutex<Option<(String, u64, Arc<ModelRequest>)>>,
     host: Arc<PrepareContextHost>,
-    policy: Option<ContextPolicy>,
+    policy: Option<Arc<ContextPolicy>>,
     history: Arc<HistoryRenderer>,
     timeline: Arc<Timeline>,
     identity: Arc<TimelineIdentity>,
@@ -588,6 +588,10 @@ impl ContextPreparation {
             Some(policy) => policy.validate(request, cancel).await,
             None => Ok(()),
         }
+    }
+
+    pub(crate) fn shared_policy(&self) -> Option<Arc<ContextPolicy>> {
+        self.policy.clone()
     }
     /// The line's newest model request and the content it produced so far,
     /// folded from that request's output events; `None` before the first
@@ -1065,7 +1069,8 @@ impl DynPlugin for ContextPreparationPlugin {
                         .as_ref()
                         .map(|key| (ctx.clone(), key.clone())),
                 )
-                .map_err(|error| rutis::Error::from(ErrorKind::PluginFailed(error.into())))?,
+                .map_err(|error| rutis::Error::from(ErrorKind::PluginFailed(error.into())))?
+                .map(Arc::new),
                 timeline,
                 history,
                 identity,

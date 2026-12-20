@@ -17,7 +17,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
     borrow::Cow,
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     io::Read,
     path::{Path, PathBuf},
     sync::{
@@ -1673,13 +1673,6 @@ impl FileSink<'_, '_> {
             let start = text.floor_char_boundary(start);
             let column = js_len(&text[..start]) + 1;
             let content = truncate_match_line(text, start, GREP_MAX_LINE_LENGTH);
-            if let Some(index) = self.after_of_last(line) {
-                let last = &mut self.current[index];
-                last.context
-                    .get_or_insert_with(MatchContext::default)
-                    .after
-                    .push(content.clone());
-            }
             let owned: Vec<(u64, String)> = self
                 .before
                 .drain(..)
@@ -1935,10 +1928,15 @@ fn grep_preview(content: &str, output_path: &str) -> String {
 
 fn format_content(matches: &[ContentMatch], line_numbers: bool, truncated: bool) -> String {
     let mut shown: Vec<&str> = Vec::new();
+    let mut grouped: HashMap<&str, Vec<&ContentMatch>> = HashMap::new();
     for record in matches {
-        if !shown.contains(&record.file.as_str()) {
-            shown.push(&record.file);
-        }
+        grouped
+            .entry(record.file.as_str())
+            .or_insert_with(|| {
+                shown.push(&record.file);
+                Vec::new()
+            })
+            .push(record);
     }
     let heading = if truncated {
         format!(
@@ -1966,18 +1964,58 @@ fn format_content(matches: &[ContentMatch], line_numbers: bool, truncated: bool)
     let mut lines = Vec::new();
     for file in shown {
         lines.push(file.to_owned());
-        for record in matches.iter().filter(|record| record.file == file) {
+        let mut last_rendered_line = 0u64;
+        let has_context = grouped[file].iter().any(|record| {
+            record
+                .context
+                .as_ref()
+                .is_some_and(|context| !context.before.is_empty() || !context.after.is_empty())
+        });
+        for record in &grouped[file] {
             let empty = MatchContext::default();
             let context = record.context.as_ref().unwrap_or(&empty);
             let before_start = record
                 .before_start_line
                 .unwrap_or(record.line - context.before.len() as u64);
+            let emit = |line: u64, text: &str, lines: &mut Vec<String>, last: &mut u64| {
+                if line <= *last {
+                    return;
+                }
+                if has_context && *last > 0 && line > *last + 1 {
+                    lines.push("--".to_owned());
+                }
+                lines.push(render(line, text));
+                *last = line;
+            };
             for (index, text) in context.before.iter().enumerate() {
-                lines.push(render(before_start + index as u64, text));
+                emit(
+                    before_start + index as u64,
+                    text,
+                    &mut lines,
+                    &mut last_rendered_line,
+                );
             }
-            lines.push(render(record.line, &record.content));
+            if record.line <= last_rendered_line {
+                if record.line == last_rendered_line
+                    && let Some(last) = lines.last_mut()
+                {
+                    *last = render(record.line, &record.content);
+                }
+            } else {
+                emit(
+                    record.line,
+                    &record.content,
+                    &mut lines,
+                    &mut last_rendered_line,
+                );
+            }
             for (index, text) in context.after.iter().enumerate() {
-                lines.push(render(record.line + index as u64 + 1, text));
+                emit(
+                    record.line + index as u64 + 1,
+                    text,
+                    &mut lines,
+                    &mut last_rendered_line,
+                );
             }
         }
     }

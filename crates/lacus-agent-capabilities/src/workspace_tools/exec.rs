@@ -1962,7 +1962,7 @@ fn collapse_carriage_returns(text: &str) -> String {
     output
 }
 
-fn collapse_repeated_lines(text: &str) -> String {
+pub(crate) fn collapse_repeated_lines(text: &str) -> String {
     if text.is_empty() {
         return String::new();
     }

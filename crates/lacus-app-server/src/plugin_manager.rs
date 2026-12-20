@@ -67,6 +67,17 @@ fn not_found(what: &str) -> PluginError {
     PluginError::new("plugin_not_found", format!("no plugin {what:?}"))
 }
 
+async fn read_manifest(
+    dir: PathBuf,
+    definition: Option<Definition>,
+) -> Result<Manifest, PluginError> {
+    acquire::spawn_blocking(move || match definition {
+        Some(definition) => Manifest::read_defined(&dir, Some(&definition)),
+        None => Manifest::read(&dir),
+    })
+    .await
+}
+
 /// The plugin a name uses (§2.2 `names.<name>.use`, resolved).
 #[derive(Clone, Debug, PartialEq)]
 enum Use {
@@ -358,7 +369,7 @@ impl State {
                 continue;
             };
             let plugin = own_id(&name, &used).expect("not a built-in").to_owned();
-            match Manifest::read_defined(&dir, definition.as_ref()) {
+            match read_manifest(dir.clone(), definition.clone()).await {
                 Ok(manifest) => {
                     let mut outcome = Outcome::default();
                     owners
@@ -1312,11 +1323,18 @@ impl Manager {
         let result = async {
             let (id, manifest, source, dir, origin, definition) = match params.source {
                 SourceParams::Path { path } => {
-                    let dir = std::fs::canonicalize(&path).map_err(|error| {
-                        PluginError::new("invalid_source", format!("{}: {error}", path.display()))
-                    })?;
+                    let source_path = path.clone();
+                    let dir = acquire::spawn_blocking(move || {
+                        std::fs::canonicalize(&source_path).map_err(|error| {
+                            PluginError::new(
+                                "invalid_source",
+                                format!("{}: {error}", source_path.display()),
+                            )
+                        })
+                    })
+                    .await?;
                     phase("check");
-                    let manifest = Manifest::read(&dir)?;
+                    let manifest = read_manifest(dir.clone(), None).await?;
                     let id = self.new_id(params.id.as_deref(), &manifest)?;
                     (
                         id,
@@ -1329,15 +1347,21 @@ impl Manager {
                 }
                 SourceParams::Git { git, reference } => {
                     acquire::check_git_url(&git)?;
-                    let staging = self.state.dirs.stage()?;
-                    let commit = acquire::clone(&git, reference.as_deref(), &staging).await?;
-                    phase("check");
-                    let manifest = acquire::manifest_of(&staging)?;
-                    let id = self.new_id(params.id.as_deref(), &manifest)?;
-                    let target = self.state.dirs.clone_dir(&id, &commit)?;
-                    let dir = staging.place(&self.state.dirs, &target)?;
-                    placed = Some(dir.clone());
-                    let manifest = Manifest::read(&dir)?;
+                    let staging = self.state.dirs.stage_async().await?;
+                    let prepared = async {
+                        let commit = acquire::clone(&git, reference.as_deref(), &staging).await?;
+                        phase("check");
+                        let manifest = acquire::manifest_of_async(&staging).await?;
+                        let id = self.new_id(params.id.as_deref(), &manifest)?;
+                        let target = self.state.dirs.clone_dir(&id, &commit)?;
+                        let dir = staging.place_async(&self.state.dirs, &target).await?;
+                        placed = Some(dir.clone());
+                        let manifest = read_manifest(dir.clone(), None).await?;
+                        Ok::<_, PluginError>((id, manifest, commit, dir))
+                    }
+                    .await;
+                    staging.remove_async().await;
+                    let (id, manifest, commit, dir) = prepared?;
                     let source = Source::Git {
                         git,
                         reference,
@@ -1353,7 +1377,8 @@ impl Manager {
                     match resolved {
                         market::Resolved::Path(dir) => {
                             phase("check");
-                            let manifest = Manifest::read_defined(&dir, Some(&definition))?;
+                            let manifest =
+                                read_manifest(dir.clone(), Some(definition.clone())).await?;
                             market::usable(&manifest)?;
                             let id = self.new_id(params.id.as_deref(), &manifest)?;
                             (
@@ -1371,28 +1396,37 @@ impl Manager {
                             sha,
                             subdir,
                         } => {
-                            let staging = self.state.dirs.stage()?;
-                            let commit = acquire::fetch(
-                                &url,
-                                reference.as_deref(),
-                                sha.as_deref(),
-                                subdir.as_deref(),
-                                &staging,
-                            )
-                            .await?;
-                            phase("check");
-                            let manifest = acquire::manifest_at(
-                                &staging,
-                                subdir.as_deref(),
-                                Some(&definition),
-                            )?;
-                            market::usable(&manifest)?;
-                            let id = self.new_id(params.id.as_deref(), &manifest)?;
-                            let target = self.state.dirs.clone_dir(&id, &commit)?;
-                            let dir =
-                                staging.place_from(&self.state.dirs, subdir.as_deref(), &target)?;
-                            placed = Some(dir.clone());
-                            let manifest = Manifest::read_defined(&dir, Some(&definition))?;
+                            let staging = self.state.dirs.stage_async().await?;
+                            let prepared = async {
+                                let commit = acquire::fetch(
+                                    &url,
+                                    reference.as_deref(),
+                                    sha.as_deref(),
+                                    subdir.as_deref(),
+                                    &staging,
+                                )
+                                .await?;
+                                phase("check");
+                                let manifest = acquire::manifest_at_async(
+                                    &staging,
+                                    subdir.as_deref(),
+                                    Some(&definition),
+                                )
+                                .await?;
+                                market::usable(&manifest)?;
+                                let id = self.new_id(params.id.as_deref(), &manifest)?;
+                                let target = self.state.dirs.clone_dir(&id, &commit)?;
+                                let dir = staging
+                                    .place_from_async(&self.state.dirs, subdir.as_deref(), &target)
+                                    .await?;
+                                placed = Some(dir.clone());
+                                let manifest =
+                                    read_manifest(dir.clone(), Some(definition.clone())).await?;
+                                Ok::<_, PluginError>((id, manifest, commit, dir))
+                            }
+                            .await;
+                            staging.remove_async().await;
+                            let (id, manifest, commit, dir) = prepared?;
                             (
                                 id,
                                 manifest,
@@ -1450,11 +1484,19 @@ impl Manager {
             Ok(done) => done,
             Err(error) => {
                 if let Some(dir) = placed {
-                    let _ = self.state.dirs.delete(&dir);
-                    if let Some(parent) = dir.parent()
-                        && std::fs::read_dir(parent).is_ok_and(|mut d| d.next().is_none())
-                    {
-                        let _ = self.state.dirs.delete(parent);
+                    let _ = self.state.dirs.delete_async(&dir).await;
+                    if let Some(parent) = dir.parent() {
+                        let parent = parent.to_path_buf();
+                        let check_parent = parent.clone();
+                        let empty = acquire::spawn_blocking(move || {
+                            Ok(std::fs::read_dir(&check_parent)
+                                .is_ok_and(|mut entries| entries.next().is_none()))
+                        })
+                        .await
+                        .unwrap_or(false);
+                        if empty {
+                            let _ = self.state.dirs.delete_async(&parent).await;
+                        }
                     }
                 }
                 return Err(error);
@@ -1597,13 +1639,16 @@ impl Manager {
             },
         )?;
         self.switch(&entry.name, change).await;
-        self.state
-            .dirs
-            .remove_python_link(&python_package(&entry.id));
+        let dirs = self.state.dirs.clone();
+        let package = python_package(&entry.id);
+        let _ = acquire::spawn_blocking(move || {
+            dirs.remove_python_link(&package);
+            Ok(())
+        })
+        .await;
         if let Source::Git { .. } = entry.source {
-            self.state
-                .dirs
-                .delete(&self.state.dirs.id_dir(&entry.id)?)?;
+            let dir = self.state.dirs.id_dir(&entry.id)?;
+            self.state.dirs.delete_async(&dir).await?;
         }
         Ok(json!({}))
     }
@@ -1658,7 +1703,7 @@ impl Manager {
             },
             None => definition,
         };
-        let manifest = Manifest::read_defined(&dir, definition.as_ref())?;
+        let manifest = read_manifest(dir.clone(), definition.clone()).await?;
         if manifest.name != name {
             return Err(PluginError::new(
                 "name_changed",
@@ -1787,105 +1832,134 @@ impl Manager {
             )
         };
         phase("fetch");
-        let staging = self.state.dirs.stage()?;
-        // An entry pinned to the installed commit has nothing to fetch.
-        let pinned = sha
-            .as_deref()
-            .filter(|sha| old.starts_with(&sha.to_ascii_lowercase()));
-        let commit = if pinned.is_some() {
-            old.clone()
-        } else if entry.origin.is_none() && subdir.is_none() {
-            acquire::clone(git, reference.as_deref(), &staging).await?
-        } else {
-            acquire::fetch(
-                &url,
-                reference.as_deref(),
-                sha.as_deref(),
-                subdir.as_deref(),
-                &staging,
-            )
-            .await?
-        };
-        if &commit == old {
-            if definition == entry.definition {
-                if &reference != recorded {
-                    self.commit(
-                        |_, ()| entry.name.clone(),
-                        |record| {
-                            if let Some(Installed {
-                                source:
-                                    Source::Git {
-                                        reference: stored, ..
-                                    },
-                                ..
-                            }) = record.installed.iter_mut().find(|current| current.id == id)
-                            {
-                                stored.clone_from(&reference);
-                            }
-                            Ok(())
-                        },
-                    )?;
+        let staging = self.state.dirs.stage_async().await?;
+        enum UpdateStep {
+            Done(Value),
+            Place {
+                commit: String,
+                manifest: Box<Manifest>,
+                dir: PathBuf,
+            },
+        }
+        let outcome = async {
+            // An entry pinned to the installed commit has nothing to fetch.
+            let pinned = sha
+                .as_deref()
+                .filter(|sha| old.starts_with(&sha.to_ascii_lowercase()));
+            let commit = if pinned.is_some() {
+                old.clone()
+            } else if entry.origin.is_none() && subdir.is_none() {
+                acquire::clone(git, reference.as_deref(), &staging).await?
+            } else {
+                acquire::fetch(
+                    &url,
+                    reference.as_deref(),
+                    sha.as_deref(),
+                    subdir.as_deref(),
+                    &staging,
+                )
+                .await?
+            };
+            if &commit == old {
+                if definition == entry.definition {
+                    if &reference != recorded {
+                        self.commit(
+                            |_, ()| entry.name.clone(),
+                            |record| {
+                                if let Some(Installed {
+                                    source:
+                                        Source::Git {
+                                            reference: stored, ..
+                                        },
+                                    ..
+                                }) = record.installed.iter_mut().find(|current| current.id == id)
+                                {
+                                    stored.clone_from(&reference);
+                                }
+                                Ok(())
+                            },
+                        )?;
+                    }
+                    return Ok(UpdateStep::Done(json!({"commit": commit})));
                 }
-                return Ok(json!({"commit": commit}));
+                // The entry's definition changed while its commit did not: the
+                // plugin's content may differ even though nothing was fetched.
+                let manifest = read_manifest(entry.dir.clone(), definition.clone()).await?;
+                if manifest.name != entry.name {
+                    return Err(PluginError::new(
+                        "name_changed",
+                        format!("the entry now names {:?}; install it again", manifest.name),
+                    ));
+                }
+                let kinds = manifest.kinds();
+                let ((), change) = self.commit(
+                    |_, ()| entry.name.clone(),
+                    |record| {
+                        let current = record
+                            .installed
+                            .iter_mut()
+                            .find(|current| current.id == id)
+                            .ok_or_else(|| not_found(&id))?;
+                        if let Source::Git {
+                            reference: stored, ..
+                        } = &mut current.source
+                            && &reference != recorded
+                        {
+                            stored.clone_from(&reference);
+                        }
+                        current.definition = definition.clone();
+                        current.kinds = kinds;
+                        Ok(())
+                    },
+                )?;
+                let mut reply = if change.after == Some(Use::Installed(id.clone())) {
+                    let mut outcome = Outcome::default();
+                    self.owners
+                        .register(&id, &entry.dir, &manifest, &CONTENT, &mut outcome)
+                        .await;
+                    outcome.into_map()
+                } else {
+                    Map::new()
+                };
+                reply.insert("commit".into(), json!(commit));
+                return Ok(UpdateStep::Done(Value::Object(reply)));
             }
-            // The entry's definition changed while its commit did not: the
-            // plugin's content may differ even though nothing was fetched.
-            let manifest = Manifest::read_defined(&entry.dir, definition.as_ref())?;
+            phase("check");
+            let manifest =
+                acquire::manifest_at_async(&staging, subdir.as_deref(), definition.as_ref())
+                    .await?;
             if manifest.name != entry.name {
                 return Err(PluginError::new(
                     "name_changed",
-                    format!("the entry now names {:?}; install it again", manifest.name),
+                    format!("the new commit names {:?}; install it again", manifest.name),
                 ));
             }
-            let kinds = manifest.kinds();
-            let ((), change) = self.commit(
-                |_, ()| entry.name.clone(),
-                |record| {
-                    let current = record
-                        .installed
-                        .iter_mut()
-                        .find(|current| current.id == id)
-                        .ok_or_else(|| not_found(&id))?;
-                    if let Source::Git {
-                        reference: stored, ..
-                    } = &mut current.source
-                        && &reference != recorded
-                    {
-                        stored.clone_from(&reference);
-                    }
-                    current.definition = definition;
-                    current.kinds = kinds;
-                    Ok(())
-                },
-            )?;
-            let mut reply = if change.after == Some(Use::Installed(id.clone())) {
-                let mut outcome = Outcome::default();
-                self.owners
-                    .register(&id, &entry.dir, &manifest, &CONTENT, &mut outcome)
-                    .await;
-                outcome.into_map()
-            } else {
-                Map::new()
+            let target = self.state.dirs.clone_dir(&id, &commit)?;
+            let dir = staging
+                .place_from_async(&self.state.dirs, subdir.as_deref(), &target)
+                .await?;
+            let manifest = match read_manifest(dir.clone(), definition.clone()).await {
+                Ok(manifest) => manifest,
+                Err(error) => {
+                    let _ = self.state.dirs.delete_async(&dir).await;
+                    return Err(error);
+                }
             };
-            reply.insert("commit".into(), json!(commit));
-            return Ok(Value::Object(reply));
+            Ok(UpdateStep::Place {
+                commit,
+                manifest: Box::new(manifest),
+                dir,
+            })
         }
-        phase("check");
-        let manifest = acquire::manifest_at(&staging, subdir.as_deref(), definition.as_ref())?;
-        if manifest.name != entry.name {
-            return Err(PluginError::new(
-                "name_changed",
-                format!("the new commit names {:?}; install it again", manifest.name),
-            ));
-        }
-        let target = self.state.dirs.clone_dir(&id, &commit)?;
-        let dir = staging.place_from(&self.state.dirs, subdir.as_deref(), &target)?;
-        let manifest = match Manifest::read_defined(&dir, definition.as_ref()) {
-            Ok(manifest) => manifest,
-            Err(error) => {
-                let _ = self.state.dirs.delete(&dir);
-                return Err(error);
-            }
+        .await;
+        staging.remove_async().await;
+        let (commit, manifest, dir) = match outcome? {
+            UpdateStep::Done(reply) => return Ok(reply),
+            UpdateStep::Place {
+                commit,
+                manifest,
+                dir,
+            } => (commit, *manifest, dir),
         };
         let committed = self.commit(
             |_, ()| entry.name.clone(),
@@ -1910,7 +1984,7 @@ impl Manager {
         let ((), change) = match committed {
             Ok(done) => done,
             Err(error) => {
-                let _ = self.state.dirs.delete(&dir);
+                let _ = self.state.dirs.delete_async(&dir).await;
                 return Err(error);
             }
         };
@@ -1919,7 +1993,7 @@ impl Manager {
         if change.after == Some(Use::Installed(id.clone())) {
             reply = self.switch(&entry.name, change).await.into_map();
         }
-        let _ = self.state.dirs.delete(&entry.dir);
+        let _ = self.state.dirs.delete_async(&entry.dir).await;
         reply.insert("commit".into(), json!(commit));
         Ok(Value::Object(reply))
     }
@@ -1932,7 +2006,13 @@ impl Manager {
     async fn apply(&self) {
         let _applying = self.state.applying.lock().await;
         let record = self.state.record.lock().unwrap().clone();
-        let (patches, _, unreadable) = self.state.derive(&record);
+        let state = self.state.clone();
+        let derive_record = record.clone();
+        let (patches, _, unreadable) =
+            match acquire::spawn_blocking(move || Ok(state.derive(&derive_record))).await {
+                Ok(derived) => derived,
+                Err(_) => self.state.derive(&record),
+            };
         let mut layers = self.loader.layers();
         match layers.iter_mut().find(|layer| layer.name == LAYER) {
             Some(layer) => layer.patches = patches,
@@ -1973,24 +2053,22 @@ impl Manager {
             let record = self.state.record.lock().unwrap();
             dir_of(&record, &self.state.defaults, name, used)
         };
-        let manifest = match dir
-            .as_ref()
-            .map(|(dir, definition)| Manifest::read_defined(dir, definition.as_ref()))
-        {
-            Some(Ok(manifest)) => manifest,
+        let Some((dir, definition)) = dir else {
+            return Outcome::default();
+        };
+        let manifest = match read_manifest(dir.clone(), definition).await {
+            Ok(manifest) => manifest,
             // `apply` above already withdrew a plugin whose manifest it could
             // not read.
-            Some(Err(error)) => {
+            Err(error) => {
                 return Outcome {
                     status: Some(json!({"status": "failed", "error": error.to_string()})),
                     ..Default::default()
                 };
             }
-            None => return Outcome::default(),
         };
         let mut outcome = Outcome::default();
         let plugin = own_id(name, used).expect("not a built-in");
-        let (dir, _) = dir.expect("a used plugin has a directory");
         self.owners
             .register(plugin, &dir, &manifest, &CONTENT, &mut outcome)
             .await;
@@ -2074,7 +2152,8 @@ impl Manager {
                     candidates.push(json!({"id": "builtin", "kinds": ["code"]}));
                 }
                 if let Some(dir) = self.state.defaults.plugins.get(&name) {
-                    let kinds = Manifest::read_defined(dir, None)
+                    let kinds = read_manifest(dir.clone(), None)
+                        .await
                         .map(|m| m.kinds())
                         .unwrap_or_default();
                     candidates.push(json!({"id": "default", "kinds": kinds}));
@@ -2103,9 +2182,11 @@ impl Manager {
                     None => {}
                     Some(Use::Builtin) => fields.extend(object(self.status(&name))),
                     Some(used) => {
-                        match dir_of(&record, &self.state.defaults, &name, used).map(
-                            |(dir, definition)| Manifest::read_defined(&dir, definition.as_ref()),
-                        ) {
+                        let manifest = match dir_of(&record, &self.state.defaults, &name, used) {
+                            Some((dir, definition)) => Some(read_manifest(dir, definition).await),
+                            None => None,
+                        };
+                        match manifest {
                             Some(Ok(manifest)) => {
                                 if manifest.code.is_some() {
                                     fields.extend(object(self.status(&row_id(&name))));

@@ -280,7 +280,7 @@ impl PinWindow {
 
 pub(crate) struct View {
     /// The request as built from the Timeline, with the history prefix.
-    request: Arc<ModelRequest>,
+    pub request: Arc<ModelRequest>,
     prefix_len: usize,
     context: PolicyContext,
     /// The entries from the cut in effect on.
@@ -1017,30 +1017,7 @@ impl ContextPolicy {
         };
         check_cancel(&cancel)?;
         let recall = recall_mounted(&view.prepared);
-        {
-            let mut prune = self.prune.lock().unwrap();
-            if prune.checkpoint_id.as_deref() != view.checkpoint_id() {
-                prune.checkpoint_id = view.checkpoint_id().map(str::to_owned);
-                prune.pruned_calls.clear();
-                prune.call_event_ids.clear();
-                prune.pruned_messages.clear();
-            }
-            if source.recovery.is_none()
-                && recall
-                && !prune.pruned_calls.is_empty()
-                && let Some(pruned) = {
-                    let PruneState {
-                        pruned_calls,
-                        call_event_ids,
-                        pruned_messages,
-                        ..
-                    } = &mut *prune;
-                    apply_pruned_calls(&view, pruned_calls, call_event_ids, pruned_messages)
-                }
-            {
-                view.prepared = pruned;
-            }
-        }
+        self.apply_pruned(&mut view, source.recovery.is_some());
         let mut estimate = self.estimate(&view.prepared, model.as_ref(), &view.events)?;
         let mut ready = view.prepared.clone();
         if source.recovery.is_none()
@@ -1451,6 +1428,33 @@ impl ContextPolicy {
         Ok(working
             .filter(|_| !newly_pruned.is_empty())
             .map(|request| (Arc::new(request), newly_pruned, projected)))
+    }
+
+    /// Applies the monotonic pre-compaction pruning state to `view`, so every
+    /// request built from the same history reuses the same cached prefix.
+    pub(crate) fn apply_pruned(&self, view: &mut View, recovery: bool) {
+        let recall = recall_mounted(&view.prepared);
+        let mut prune = self.prune.lock().unwrap();
+        if prune.checkpoint_id.as_deref() != view.checkpoint_id() {
+            prune.checkpoint_id = view.checkpoint_id().map(str::to_owned);
+            prune.pruned_calls.clear();
+            prune.call_event_ids.clear();
+            prune.pruned_messages.clear();
+        }
+        if !recovery && recall && !prune.pruned_calls.is_empty() {
+            let pruned = {
+                let PruneState {
+                    pruned_calls,
+                    call_event_ids,
+                    pruned_messages,
+                    ..
+                } = &mut *prune;
+                apply_pruned_calls(view, pruned_calls, call_event_ids, pruned_messages)
+            };
+            if let Some(pruned) = pruned {
+                view.prepared = pruned;
+            }
+        }
     }
 
     async fn resolve_call_event_ids<'a>(
@@ -2738,7 +2742,10 @@ fn regrown(view: &View, start: Option<(&TimelinePosition, u64)>, model: &dyn Con
 
 /// `request` with its `maxTokens` within the output allowance, so a request
 /// below the threshold leaves room for its output.
-fn within_output(request: Arc<ModelRequest>, model: &dyn ContextModel) -> Arc<ModelRequest> {
+pub(crate) fn within_output(
+    request: Arc<ModelRequest>,
+    model: &dyn ContextModel,
+) -> Arc<ModelRequest> {
     let allowance = model.output_tokens();
     let over = request
         .config

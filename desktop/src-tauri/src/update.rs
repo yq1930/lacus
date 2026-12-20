@@ -115,7 +115,7 @@ pub async fn check(app: &AppHandle, trigger: Trigger) {
     }
     let build = BuildInfo::read(app);
     match find(app, &build).await {
-        Ok(Some(update)) if trigger == Trigger::Menu || offerable(app, &desktop, &update) => {
+        Ok(Some(update)) if trigger == Trigger::Menu || offerable(app, &desktop, &update).await => {
             return offer(app, desktop, &build, update, trigger);
         }
         Ok(None) if trigger == Trigger::Menu => tell(
@@ -183,11 +183,15 @@ fn describe_release(version: &str) -> String {
     }
 }
 
-fn offerable(app: &AppHandle, desktop: &Desktop, update: &Update) -> bool {
+async fn offerable(app: &AppHandle, desktop: &Desktop, update: &Update) -> bool {
     let on_screen = app.get_webview_window(window::MAIN).is_some_and(|main| {
         main.is_visible().unwrap_or(false) && !main.is_minimized().unwrap_or(true)
     });
-    on_screen && skipped(desktop.service.home()).as_deref() != Some(update.version.as_str())
+    if !on_screen {
+        return false;
+    }
+    let home = desktop.service.home().to_path_buf();
+    skipped(home).await.as_deref() != Some(update.version.as_str())
 }
 
 /// A scheduled offer waits on the window without taking the focus, so a key
@@ -235,10 +239,18 @@ fn offer(
                 tauri::async_runtime::spawn(install(handle, desktop, update));
             }
             MessageDialogResult::Custom(label) if label == SKIP => {
-                if let Err(error) = skip(desktop.service.home(), &update.version) {
-                    eprintln!("Lacus update skip: {error}");
-                }
-                desktop.updating.store(false, Ordering::Release);
+                let home = desktop.service.home().to_path_buf();
+                let version = update.version.clone();
+                tauri::async_runtime::spawn(async move {
+                    let written =
+                        tauri::async_runtime::spawn_blocking(move || skip(&home, &version)).await;
+                    match written {
+                        Ok(Ok(())) => {}
+                        Ok(Err(error)) => eprintln!("Lacus update skip: {error}"),
+                        Err(error) => eprintln!("Lacus update skip: {error}"),
+                    }
+                    desktop.updating.store(false, Ordering::Release);
+                });
             }
             _ => desktop.updating.store(false, Ordering::Release),
         });
@@ -267,8 +279,21 @@ async fn install(app: AppHandle, desktop: Arc<Desktop>, update: Update) {
             progress(Some(percent.unwrap_or(0)));
         }
     })
-    .await
-    .and_then(|bytes| Ok(update.verify(&bytes).map(|()| bytes)?));
+    .await;
+    let downloaded = match downloaded {
+        Ok(bytes) => {
+            let verifier = update.clone();
+            match tauri::async_runtime::spawn_blocking(move || {
+                verifier.verify(&bytes).map(|()| bytes)
+            })
+            .await
+            {
+                Ok(result) => result.map_err(|error| error.to_string()),
+                Err(error) => Err(error.to_string()),
+            }
+        }
+        Err(error) => Err(error.to_string()),
+    };
     progress(None);
     let bytes = match downloaded {
         Ok(bytes) => bytes,
@@ -300,7 +325,13 @@ async fn install(app: AppHandle, desktop: Arc<Desktop>, update: Update) {
     if let Err(error) = desktop.service.quit(&app).await {
         eprintln!("Lacus update: {error}");
     }
-    match update.install(bytes) {
+    let installer = update.clone();
+    let installed =
+        match tauri::async_runtime::spawn_blocking(move || installer.install(bytes)).await {
+            Ok(result) => result.map_err(|error| error.to_string()),
+            Err(error) => Err(error.to_string()),
+        };
+    match installed {
         Ok(()) => app.request_restart(),
         Err(error) => {
             let message = format!("无法替换应用：{error}\n\nLacus 将以当前版本重新启动。");
@@ -436,18 +467,30 @@ fn tell(app: &AppHandle, kind: MessageDialogKind, title: &str, message: String) 
 }
 
 /// The version the user chose to skip, kept in the Desktop home.
-fn skipped(home: &Path) -> Option<String> {
-    let bytes = std::fs::read(home.join(SKIP_FILE)).ok()?;
-    let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
-    value["skippedVersion"].as_str().map(str::to_owned)
+async fn skipped(home: std::path::PathBuf) -> Option<String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let bytes = std::fs::read(home.join(SKIP_FILE)).ok()?;
+        let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+        value["skippedVersion"].as_str().map(str::to_owned)
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 fn skip(home: &Path, version: &str) -> std::io::Result<()> {
-    let staged = home.join(format!("{SKIP_FILE}.tmp"));
-    let mut file = std::fs::File::create(&staged)?;
-    file.write_all(&serde_json::to_vec_pretty(
-        &serde_json::json!({ "skippedVersion": version }),
-    )?)?;
-    file.sync_all()?;
-    std::fs::rename(staged, home.join(SKIP_FILE))
+    let staged = home.join(format!("{SKIP_FILE}.{}.tmp", uuid::Uuid::new_v4()));
+    let result = (|| -> std::io::Result<()> {
+        let mut file = std::fs::File::create(&staged)?;
+        file.write_all(&serde_json::to_vec_pretty(
+            &serde_json::json!({ "skippedVersion": version }),
+        )?)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&staged, home.join(SKIP_FILE))
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&staged);
+    }
+    result
 }

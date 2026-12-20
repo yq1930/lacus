@@ -239,6 +239,9 @@ impl RecallTool {
 }
 
 impl ToolHandler for RecallTool {
+    fn is_read_only_hint(&self) -> bool {
+        true
+    }
     fn execute(
         &self,
         call: ToolCall,

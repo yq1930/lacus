@@ -198,6 +198,7 @@ impl DynPlugin for BrowserSessionPlugin {
                 calls: AtomicU64::new(0),
                 closing: CancellationToken::new(),
                 idle: TaskTracker::new(),
+                idle_handle: Mutex::new(None),
                 screen: Arc::new(Screen::new()),
                 kept: AtomicU64::new(0),
             });
@@ -207,6 +208,9 @@ impl DynPlugin for BrowserSessionPlugin {
             ctx.effect(move || async move {
                 browsers.forget(&session, &cleanup);
                 cleanup.closing.cancel();
+                if let Some(handle) = cleanup.idle_handle.lock().unwrap().take() {
+                    handle.abort();
+                }
                 cleanup.idle.close();
                 cleanup.idle.wait().await;
                 if let Some(page) = cleanup.page.lock().await.take() {
@@ -257,6 +261,7 @@ struct Browser {
     calls: AtomicU64,
     closing: CancellationToken,
     idle: TaskTracker,
+    idle_handle: Mutex<Option<tokio::task::AbortHandle>>,
     screen: Arc<Screen>,
     /// When the user's input last kept the browser open, by [`Screen::now`].
     kept: AtomicU64,
@@ -348,8 +353,11 @@ impl Browser {
     }
 
     fn close_when_idle(self: &Arc<Self>, call: u64) {
+        if let Some(previous) = self.idle_handle.lock().unwrap().take() {
+            previous.abort();
+        }
         let browser = self.clone();
-        self.idle.spawn(async move {
+        let task = self.idle.spawn(async move {
             tokio::select! {
                 _ = tokio::time::sleep(IDLE_CLOSE) => {}
                 _ = browser.closing.cancelled() => return,
@@ -361,6 +369,7 @@ impl Browser {
                 page.close().await;
             }
         });
+        *self.idle_handle.lock().unwrap() = Some(task.abort_handle());
     }
 
     /// The user acted in the page: it stays open as after a call.

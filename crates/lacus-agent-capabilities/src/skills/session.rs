@@ -880,6 +880,9 @@ struct SkillTool {
     vars: Arc<LoadVars>,
 }
 impl ToolHandler for SkillTool {
+    fn is_read_only_hint(&self) -> bool {
+        true
+    }
     fn execute(
         &self,
         call: ToolCall,

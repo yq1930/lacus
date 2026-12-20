@@ -1,5 +1,6 @@
 use crate::{
-    context_policy::{CompactionStep, ContextPolicy, configured_request},
+    context_policy::{CompactionStep, ContextPolicy, configured_request, within_output},
+    context_preparation::ContextPreparation,
     history::HistoryRenderer,
     host::{CompactionStrategyHost, ContextModelHost, HostError, PrepareModelHost},
     steer::REPLACED_BY_STEER,
@@ -141,7 +142,9 @@ pub struct AgentLoop {
     /// This branch's timeline id, which selects the entries in force.
     branch: String,
     /// Compaction is bound: budget recovery and manual steps run.
-    policy: Option<ContextPolicy>,
+    policy: Option<Arc<ContextPolicy>>,
+    ctx: Ctx,
+    context_preparation: Option<Key<ContextPreparation>>,
     tasks: TaskTracker,
     lifecycle: CancellationToken,
     dispatcher: Arc<Dispatcher>,
@@ -366,7 +369,13 @@ impl AgentLoop {
                 .clone()
                 .unwrap_or_else(|| "Operation cancelled".to_owned())
         };
-        let Some(policy) = &self.policy else {
+        let shared = self
+            .context_preparation
+            .as_ref()
+            .and_then(|key| self.ctx.get_at(key))
+            .and_then(|preparation| preparation.shared_policy());
+        let policy = shared.as_deref().or(self.policy.as_deref());
+        let Some(policy) = policy else {
             return failed("Context compaction is not available".into());
         };
         let (context, history) = self
@@ -383,7 +392,7 @@ impl AgentLoop {
             .into_iter()
             .map(|(_, event)| event)
             .collect();
-        let view = policy
+        let mut view = policy
             .view(
                 request,
                 crate::context_policy::PolicyContext::from_context(context),
@@ -407,6 +416,9 @@ impl AgentLoop {
             Ok(model) => model,
             Err(error) => return failed(error.to_string()),
         };
+        view.request = within_output(view.request.clone(), model.as_ref());
+        view.prepared = within_output(view.prepared.clone(), model.as_ref());
+        policy.apply_pruned(&mut view, false);
         let estimate = policy
             .estimate(&view.prepared, model.as_ref(), view.events())
             .map_err(|error| AgentError::fault("Loop", error.to_string()))?;
@@ -1454,6 +1466,7 @@ pub struct LoopPlugin {
     strategy: Key<CompactionStrategyHost>,
     guide: Key<crate::prompt_guide::GuideEntries>,
     identity: Key<TimelineIdentity>,
+    context_preparation: Option<Key<ContextPreparation>>,
 }
 impl LoopPlugin {
     pub fn new(names: &Names<'_>) -> rutis::Result<Self> {
@@ -1470,6 +1483,10 @@ impl LoopPlugin {
             strategy: names.key()?,
             guide: names.key()?,
             identity: names.key()?,
+            context_preparation: names
+                .registered::<ContextPreparation>()
+                .then(|| names.key::<ContextPreparation>())
+                .transpose()?,
         })
     }
 }
@@ -1502,7 +1519,8 @@ impl DynPlugin for LoopPlugin {
             let guide = ctx.require_at(&self.guide)?;
             let identity = ctx.require_at(&self.identity)?;
             let policy = ContextPolicy::bind(&timeline, &context, &strategy, &history, None)
-                .map_err(|error| rutis::Error::from(ErrorKind::PluginFailed(error.into())))?;
+                .map_err(|error| rutis::Error::from(ErrorKind::PluginFailed(error.into())))?
+                .map(Arc::new);
             let service = Arc::new(AgentLoop {
                 turn: Mutex::new(None),
                 compaction: Mutex::new(CompactionSlot::default()),
@@ -1519,6 +1537,8 @@ impl DynPlugin for LoopPlugin {
                 session: identity.session_id.clone(),
                 branch: identity.branch_id.clone(),
                 policy,
+                ctx: ctx.clone(),
+                context_preparation: self.context_preparation.clone(),
                 tasks: TaskTracker::new(),
                 lifecycle: ctx.cancellation_token(),
                 dispatcher: dispatcher.clone(),

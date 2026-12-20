@@ -28,7 +28,7 @@ use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use serde_json::json;
 use std::{
     collections::{HashMap, VecDeque},
-    io::Write as _,
+    io::{Read as _, Seek as _, SeekFrom, Write as _},
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -156,6 +156,8 @@ struct Settlement {
 pub struct ShellSession {
     facts: Option<(Ctx, Key<crate::file_access::FileAccessFacts>)>,
     inner: tokio::sync::Mutex<Inner>,
+    output_notify: Arc<Notify>,
+    output_writer: tokio::sync::Mutex<()>,
     config: ShellSessionConfig,
     lifecycle: CancellationToken,
     host: Arc<HostPlatform>,
@@ -195,6 +197,8 @@ impl ShellSession {
                 occupy_tail: None,
                 occupy_exit: None,
             }),
+            output_notify: Arc::new(Notify::new()),
+            output_writer: tokio::sync::Mutex::new(()),
             config,
             lifecycle: CancellationToken::new(),
             host,
@@ -253,12 +257,13 @@ impl ShellSession {
         loop {
             let queued = {
                 let mut inner = self.inner.lock().await;
-                inner.queue.pop_front()
-            };
-            let Some(queued) = queued else {
-                let mut inner = self.inner.lock().await;
-                inner.queue_running = false;
-                break;
+                match inner.queue.pop_front() {
+                    Some(queued) => queued,
+                    None => {
+                        inner.queue_running = false;
+                        break;
+                    }
+                }
             };
             if queued.cancel.is_cancelled() || self.lifecycle.is_cancelled() {
                 let _ = queued.done.send(Err("cancelled".into()));
@@ -302,14 +307,20 @@ impl ShellSession {
         self: &Arc<Self>,
         queued: &QueuedCommand,
     ) -> Option<Result<ToolResult, String>> {
-        let notify = {
-            let inner = self.inner.lock().await;
-            inner.occupying.as_ref().map(|task| task.ended.clone())?
-        };
+        let inner = self.inner.lock().await;
+        let notify = inner.occupying.as_ref().map(|task| task.ended.clone())?;
+        let notified = notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        drop(inner);
         let deadline = tokio::time::Instant::now() + Duration::from_millis(queued.timeout_ms);
         let ended = tokio::select! {
-            _ = notify.notified() => true,
+            _ = &mut notified => true,
             _ = tokio::time::sleep_until(deadline) => false,
+            _ = queued.cancel.cancelled() => return Some(Err("cancelled".into())),
+            _ = self.lifecycle.cancelled() => {
+                return Some(Err("shell session closed".into()));
+            }
         };
         let mut inner = self.inner.lock().await;
         if ended || inner.occupying.is_none() {
@@ -447,18 +458,18 @@ impl ShellSession {
             inner.pty = Some(pty);
             inner.generation
         };
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Option<Vec<u8>>>();
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Option<Vec<u8>>>(256);
         std::thread::spawn(move || {
             let mut reader = reader;
             let mut buf = [0u8; 4096];
             loop {
                 match reader.read(&mut buf) {
                     Ok(0) | Err(_) => {
-                        let _ = tx.send(None);
+                        let _ = tx.blocking_send(None);
                         break;
                     }
                     Ok(n) => {
-                        if tx.send(Some(buf[..n].to_vec())).is_err() {
+                        if tx.blocking_send(Some(buf[..n].to_vec())).is_err() {
                             break;
                         }
                     }
@@ -544,6 +555,9 @@ impl ShellSession {
         let end_marker = end.full();
         let deadline = tokio::time::Instant::now() + INIT_TIMEOUT;
         loop {
+            let notified = self.output_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             {
                 let inner = self.inner.lock().await;
                 if inner.retained.contains(&end_marker) {
@@ -564,7 +578,10 @@ impl ShellSession {
                     "shell did not initialize; captured output: {captured}"
                 ));
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            tokio::select! {
+                _ = &mut notified => {}
+                _ = tokio::time::sleep_until(deadline) => {}
+            }
         }
     }
 
@@ -572,8 +589,8 @@ impl ShellSession {
     /// background tasks whose completion marker arrived (removing the marker
     /// from every capture), and advances the occupying task.
     async fn handle_output(self: &Arc<Self>, text: &str) {
-        let mut settled: Vec<Settlement> = Vec::new();
-        {
+        let mut finished_background: Vec<(String, PathBuf, String, String)> = Vec::new();
+        let (commit, finished_occ) = {
             let mut inner = self.inner.lock().await;
             inner.retained.push_str(text);
             if let Some(occ) = inner.occupying.as_mut().filter(|occ| occ.started) {
@@ -596,22 +613,48 @@ impl ShellSession {
                 if let Some(occ) = inner.occupying.as_mut() {
                     strip_marker(&mut occ.pending, &task.end_marker);
                 }
-                let preview = file_tail(&task.output_path, OUTPUT_LIMIT);
-                let data = ExecEndedData {
-                    task_id: task.task_id.clone(),
-                    status: exit_status(&code),
-                    result: ended_result(&task.task_id, &task.output_path, &preview, &code),
-                };
-                settled.push(Settlement {
-                    data,
-                    description: task.description,
-                    ended: None,
-                });
+                finished_background.push((
+                    task.task_id.clone(),
+                    task.output_path,
+                    task.description,
+                    code,
+                ));
             }
             if inner.retained.len() > RETAINED_BUFFER_LIMIT {
                 inner.retained = tail_bytes(&inner.retained, RETAINED_BUFFER_LIMIT).to_owned();
             }
-            settled.extend(advance_occupying(&mut inner));
+            let advance = advance_occupying(&mut inner);
+            (advance.commit, advance.finished)
+        };
+        if let Some((path, text)) = commit {
+            self.append_output(path, text).await;
+        }
+        let mut settled: Vec<Settlement> = Vec::new();
+        for (task_id, output_path, description, code) in finished_background {
+            let preview = file_tail_blocking(output_path.clone(), OUTPUT_LIMIT).await;
+            let data = ExecEndedData {
+                task_id: task_id.clone(),
+                status: exit_status(&code),
+                result: ended_result(&task_id, &output_path, &preview, &code),
+            };
+            settled.push(Settlement {
+                data,
+                description,
+                ended: None,
+            });
+        }
+        if let Some((task_id, output_path, code, description, ended)) = finished_occ {
+            let preview = file_tail_blocking(output_path.clone(), OUTPUT_LIMIT).await;
+            let data = ExecEndedData {
+                task_id: task_id.clone(),
+                status: exit_status(&code),
+                result: ended_result(&task_id, &output_path, &preview, &code),
+            };
+            settled.push(Settlement {
+                data,
+                description,
+                ended: Some(ended),
+            });
         }
         for settlement in settled {
             self.settle(settlement.data, &settlement.description);
@@ -619,6 +662,7 @@ impl ShellSession {
                 notify.notify_waiters();
             }
         }
+        self.output_notify.notify_waiters();
     }
 
     /// Whether the shell of `generation` still runs. A shell the session
@@ -646,8 +690,9 @@ impl ShellSession {
         generation: u64,
         status: Option<portable_pty::ExitStatus>,
     ) {
-        let mut settled: Vec<Settlement> = Vec::new();
         let mut orphans: Vec<BackgroundTask> = Vec::new();
+        let mut commits: Vec<(PathBuf, String)> = Vec::new();
+        let mut finished_occ: Option<(String, PathBuf, String, Arc<Notify>)> = None;
         {
             let mut inner = self.inner.lock().await;
             if inner.generation != generation {
@@ -665,32 +710,41 @@ impl ShellSession {
             }
             inner.had_reset = true;
             if let Some(mut occ) = inner.occupying.take() {
-                occ.commit(occ.pending.len());
-                let preview = file_tail(&occ.output_path, OUTPUT_LIMIT);
-                let data = ExecEndedData {
-                    task_id: occ.task_id.clone(),
-                    status: ExecStatus::Failed,
-                    result: reset_result(&occ.task_id, &occ.output_path, &preview),
-                };
-                let (tail, _) = bound_output(&occ.capture, OUTPUT_LIMIT);
-                inner.occupy_tail = Some(tail);
+                let text = occ.commit(occ.pending.len());
+                if !text.is_empty() {
+                    commits.push((occ.output_path.clone(), text));
+                }
+                inner.occupy_tail = Some(tail_bytes(&occ.capture, OUTPUT_LIMIT).to_owned());
                 inner.occupy_exit = None;
-                settled.push(Settlement {
-                    data,
-                    description: occ.description,
-                    ended: Some(occ.ended),
-                });
+                finished_occ = Some((occ.task_id, occ.output_path, occ.description, occ.ended));
             }
             if inner.dialect == ShellDialect::Posix {
                 orphans = inner.background.drain().map(|(_, task)| task).collect();
             }
+        }
+        for (path, text) in commits {
+            self.append_output(path, text).await;
+        }
+        let mut settled: Vec<Settlement> = Vec::new();
+        if let Some((task_id, output_path, description, ended)) = finished_occ {
+            let preview = file_tail_blocking(output_path.clone(), OUTPUT_LIMIT).await;
+            let data = ExecEndedData {
+                task_id: task_id.clone(),
+                status: ExecStatus::Failed,
+                result: reset_result(&task_id, &output_path, &preview),
+            };
+            settled.push(Settlement {
+                data,
+                description,
+                ended: Some(ended),
+            });
         }
         for task in orphans {
             let killed = match task.pid {
                 Ok(pid) => kill_job(pid).await,
                 Err(error) => Err(error),
             };
-            let preview = file_tail(&task.output_path, OUTPUT_LIMIT);
+            let preview = file_tail_blocking(task.output_path.clone(), OUTPUT_LIMIT).await;
             let mut result = reset_result(&task.task_id, &task.output_path, &preview);
             if let Err(error) = killed {
                 if let ToolContent::Text(text) = &mut result.content {
@@ -716,6 +770,7 @@ impl ShellSession {
                 notify.notify_waiters();
             }
         }
+        self.output_notify.notify_waiters();
     }
 
     /// Appends `exec/ended` and, for results the model should see, the wake
@@ -755,6 +810,9 @@ impl ShellSession {
         self.write_line(&wrapped).await.map_err(|e| e.to_string())?;
         let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
         loop {
+            let notified = self.output_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             {
                 let inner = self.inner.lock().await;
                 if inner.pty.is_none() {
@@ -823,7 +881,8 @@ impl ShellSession {
                         .await
                         .map(|result| ran(result, command, None));
                 }
-                _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+                _ = &mut notified => {}
+                _ = tokio::time::sleep_until(deadline) => {}
             }
         }
     }
@@ -843,6 +902,9 @@ impl ShellSession {
         }
         let deadline = tokio::time::Instant::now() + STOP_WAIT;
         loop {
+            let notified = self.output_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             {
                 let inner = self.inner.lock().await;
                 if inner.pty.is_none() {
@@ -878,7 +940,10 @@ impl ShellSession {
                     "[Command interrupted; the shell was terminated and reset]",
                 ));
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            tokio::select! {
+                _ = &mut notified => {}
+                _ = tokio::time::sleep_until(deadline) => {}
+            }
         }
     }
 
@@ -949,11 +1014,23 @@ impl ShellSession {
             inner.occupying = Some(task);
             advance_occupying(&mut inner)
         };
-        if let Some(settlement) = settled {
-            self.settle(settlement.data, &settlement.description);
+        if let Some((path, text)) = settled.commit {
+            self.append_output(path, text).await;
         }
-        let (preview, omitted) =
-            bound_output(&file_tail(&output_path, OUTPUT_LIMIT * 4), OUTPUT_LIMIT);
+        if let Some((task_id, output_path, code, description, ended)) = settled.finished {
+            let preview = file_tail_blocking(output_path.clone(), OUTPUT_LIMIT).await;
+            let data = ExecEndedData {
+                task_id: task_id.clone(),
+                status: exit_status(&code),
+                result: ended_result(&task_id, &output_path, &preview, &code),
+            };
+            self.settle(data, &description);
+            ended.notify_waiters();
+        }
+        let (preview, omitted) = bound_output(
+            &file_tail_blocking(output_path.clone(), OUTPUT_LIMIT * 4).await,
+            OUTPUT_LIMIT,
+        );
         let mut text = String::new();
         if !preview.is_empty() {
             text.push_str(&preview);
@@ -1076,7 +1153,10 @@ impl ShellSession {
         }
         let pid_marker_full = pid_marker.full();
         let deadline = tokio::time::Instant::now() + PID_WAIT;
-        while tokio::time::Instant::now() < deadline {
+        loop {
+            let notified = self.output_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             let found = {
                 let inner = self.inner.lock().await;
                 marker_code(&inner.retained, &pid_marker_full)
@@ -1100,7 +1180,13 @@ impl ShellSession {
                 }
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            if tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            tokio::select! {
+                _ = &mut notified => {}
+                _ = tokio::time::sleep_until(deadline) => {}
+            }
         }
         if let Some((result_path, error_path)) = pwsh_paths {
             let this = self.clone();
@@ -1133,11 +1219,7 @@ impl ShellSession {
                         inner.background.remove(&task_id);
                         drop(inner);
                         let tail_path = output_path.clone();
-                        let preview = tokio::task::spawn_blocking(move || {
-                            file_tail(&tail_path, OUTPUT_LIMIT)
-                        })
-                        .await
-                        .unwrap_or_default();
+                        let preview = file_tail_blocking(tail_path, OUTPUT_LIMIT).await;
                         let mut result = ended_result(&task_id, &output_path, &preview, &code);
                         if let ToolContent::Text(text) = &mut result.content {
                             text.push_str(&format!("\nStandard error: {}", error_path.display()));
@@ -1180,7 +1262,10 @@ impl ShellSession {
             }
         };
         if let Some(mut occ) = occupying {
-            occ.commit(occ.pending.len());
+            let text = occ.commit(occ.pending.len());
+            if !text.is_empty() {
+                self.append_output(occ.output_path.clone(), text).await;
+            }
             {
                 let mut inner = self.inner.lock().await;
                 if let Some(pty) = inner.pty.as_mut() {
@@ -1190,6 +1275,9 @@ impl ShellSession {
             let deadline = tokio::time::Instant::now() + STOP_WAIT;
             let mut found = false;
             loop {
+                let notified = self.output_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
                 let state = {
                     let inner = self.inner.lock().await;
                     (
@@ -1204,7 +1292,10 @@ impl ShellSession {
                 if tokio::time::Instant::now() >= deadline {
                     break;
                 }
-                tokio::time::sleep(Duration::from_millis(10)).await;
+                tokio::select! {
+                    _ = &mut notified => {}
+                    _ = tokio::time::sleep_until(deadline) => {}
+                }
             }
             if !found {
                 let mut inner = self.inner.lock().await;
@@ -1269,6 +1360,14 @@ impl ShellSession {
         pty.write(format!("{line}\n").as_bytes())
             .map_err(|e| HostError::failed(format!("Shell write failed: {e}")))
     }
+
+    async fn append_output(&self, path: PathBuf, text: String) {
+        if text.is_empty() {
+            return;
+        }
+        let _guard = self.output_writer.lock().await;
+        let _ = tokio::task::spawn_blocking(move || append_file(&path, &text)).await;
+    }
 }
 
 impl ExecStop for ShellSession {
@@ -1281,49 +1380,79 @@ impl ExecStop for ShellSession {
 }
 
 impl OccupyingTask {
-    /// Moves `pending[..upto]` into the capture and the output file.
-    fn commit(&mut self, upto: usize) {
+    /// Moves `pending[..upto]` into the bounded capture and returns the text
+    /// to append to the output file.
+    fn commit(&mut self, upto: usize) -> String {
         let text: String = self.pending.drain(..upto).collect();
-        append_file(&self.output_path, &text);
         self.capture.push_str(&text);
+        let limit = OUTPUT_LIMIT * 2;
+        if self.capture.len() > limit {
+            let mut start = self.capture.len() - limit;
+            while !self.capture.is_char_boundary(start) {
+                start += 1;
+            }
+            self.capture.drain(..start);
+            self.delivered = self.delivered.saturating_sub(start);
+        }
+        text
     }
+}
+
+struct OccupyAdvance {
+    commit: Option<(PathBuf, String)>,
+    finished: Option<(String, PathBuf, String, String, Arc<Notify>)>,
 }
 
 /// Advances the occupying task: seeds its output once the start marker is
 /// in the stream, commits what cannot be a marker, and settles it when its
 /// end marker line is complete.
-fn advance_occupying(inner: &mut Inner) -> Option<Settlement> {
+fn advance_occupying(inner: &mut Inner) -> OccupyAdvance {
     let Inner {
         retained,
         occupying,
+        occupy_tail,
+        occupy_exit,
         ..
     } = inner;
-    let occ = occupying.as_mut()?;
+    let Some(occ) = occupying.as_mut() else {
+        return OccupyAdvance {
+            commit: None,
+            finished: None,
+        };
+    };
     if !occ.started {
-        let pos = retained.rfind(&occ.start_marker)?;
+        let Some(pos) = retained.rfind(&occ.start_marker) else {
+            return OccupyAdvance {
+                commit: None,
+                finished: None,
+            };
+        };
         occ.started = true;
         occ.pending = retained[pos + occ.start_marker.len()..].to_owned();
     }
     let Some(code) = marker_code(&occ.pending, &occ.end_marker) else {
-        occ.commit(marker_hold(&occ.pending));
-        return None;
+        let text = occ.commit(marker_hold(&occ.pending));
+        return OccupyAdvance {
+            commit: (!text.is_empty()).then(|| (occ.output_path.clone(), text)),
+            finished: None,
+        };
     };
     let end = occ.pending.find(&occ.end_marker).expect("marker present");
-    occ.commit(end);
-    let occ = occupying.take()?;
-    let preview = file_tail(&occ.output_path, OUTPUT_LIMIT);
-    let (tail, _) = bound_output(&occ.capture, OUTPUT_LIMIT);
-    inner.occupy_tail = Some(tail);
-    inner.occupy_exit = Some(exit_line(&code));
-    Some(Settlement {
-        data: ExecEndedData {
-            task_id: occ.task_id.clone(),
-            status: exit_status(&code),
-            result: ended_result(&occ.task_id, &occ.output_path, &preview, &code),
-        },
-        description: occ.description,
-        ended: Some(occ.ended),
-    })
+    let text = occ.commit(end);
+    let commit = (!text.is_empty()).then(|| (occ.output_path.clone(), text));
+    let occ = occupying.take().expect("checked above");
+    *occupy_tail = Some(tail_bytes(&occ.capture, OUTPUT_LIMIT).to_owned());
+    *occupy_exit = Some(exit_line(&code));
+    OccupyAdvance {
+        commit,
+        finished: Some((
+            occ.task_id,
+            occ.output_path,
+            code,
+            occ.description,
+            occ.ended,
+        )),
+    }
 }
 
 /// The plugin.
@@ -1501,8 +1630,39 @@ fn append_file(path: &Path, text: &str) {
 }
 
 fn file_tail(path: &Path, limit: usize) -> String {
-    std::fs::read(path)
-        .map(|bytes| tail_bytes(&String::from_utf8_lossy(&bytes), limit).to_owned())
+    if limit == 0 {
+        return String::new();
+    }
+    const UTF8_MARGIN: u64 = 4;
+    let mut file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(_) => return String::new(),
+    };
+    let Ok(len) = file.seek(SeekFrom::End(0)) else {
+        return String::new();
+    };
+    let want = (limit as u64).saturating_add(UTF8_MARGIN);
+    let start = len.saturating_sub(want);
+    if file.seek(SeekFrom::Start(start)).is_err() {
+        return String::new();
+    }
+    let mut bytes = Vec::with_capacity((len - start).min(usize::MAX as u64) as usize);
+    if file.read_to_end(&mut bytes).is_err() {
+        return String::new();
+    }
+    let mut offset = 0;
+    if start > 0 {
+        while offset < bytes.len() && (bytes[offset] & 0xC0) == 0x80 {
+            offset += 1;
+        }
+    }
+    let text = String::from_utf8_lossy(&bytes[offset..]);
+    tail_bytes(&text, limit).to_owned()
+}
+
+async fn file_tail_blocking(path: PathBuf, limit: usize) -> String {
+    tokio::task::spawn_blocking(move || file_tail(&path, limit))
+        .await
         .unwrap_or_default()
 }
 
@@ -1608,37 +1768,8 @@ fn marker_hold(text: &str) -> usize {
 
 fn regularize_output(bytes: &[u8]) -> String {
     let text = String::from_utf8_lossy(bytes);
-    let mut out = String::new();
-    let mut chars = text.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '\x1b' {
-            while let Some(&next) = chars.peek() {
-                if next.is_ascii_alphabetic() || next == '[' {
-                    chars.next();
-                    break;
-                }
-                chars.next();
-            }
-        } else if ch == '\r' {
-            if chars.peek() == Some(&'\n') {
-                chars.next();
-                out.push('\n');
-            } else {
-                let mut segment = String::new();
-                while let Some(&next) = chars.peek() {
-                    if next == '\n' {
-                        break;
-                    }
-                    segment.push(next);
-                    chars.next();
-                }
-                out.push_str(&segment);
-            }
-        } else {
-            out.push(ch);
-        }
-    }
-    out
+    let sanitized = crate::workspace_tools::exec::sanitize(&text);
+    crate::workspace_tools::exec::collapse_repeated_lines(&sanitized)
 }
 
 fn tail_bytes(s: &str, limit: usize) -> &str {

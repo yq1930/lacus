@@ -370,6 +370,12 @@ fn read_records(path: &Path) -> BTreeMap<String, Record> {
         .unwrap_or_default()
 }
 
+async fn read_records_async(path: PathBuf) -> BTreeMap<String, Record> {
+    tokio::task::spawn_blocking(move || read_records(&path))
+        .await
+        .unwrap_or_default()
+}
+
 /// A runtime's entry in `runtime.list` (design §5).
 #[derive(Serialize, Clone, Debug, PartialEq)]
 pub struct RuntimeEntry {
@@ -678,24 +684,33 @@ impl RuntimeService {
             Source::Download => plan.version.clone(),
             Source::System => check_system(kind, &plan.interpreter).await?,
         };
-        let installed = read_records(&runtimes.record_file())
+        let archive_ready = match &plan.archive {
+            Some((_, directory)) => tokio::fs::metadata(directory)
+                .await
+                .is_ok_and(|meta| meta.is_dir()),
+            None => true,
+        };
+        let packages_ready = tokio::fs::metadata(&plan.packages)
+            .await
+            .is_ok_and(|meta| meta.is_dir());
+        let installed = read_records_async(runtimes.record_file())
+            .await
             .get(kind.name())
             .is_some_and(|record| *record == Record::of(&plan, &version, record.sha256.clone()))
-            && plan
-                .archive
-                .as_ref()
-                .is_none_or(|(_, directory)| directory.is_dir())
-            && plan.packages.is_dir();
+            && archive_ready
+            && packages_ready;
         if installed {
             return Ok(version);
         }
-        std::fs::create_dir_all(&runtimes.root).map_err(|e| e.to_string())?;
+        tokio::fs::create_dir_all(&runtimes.root)
+            .await
+            .map_err(|e| e.to_string())?;
         let sha256 = match &plan.archive {
             Some((archive, directory)) => {
                 let client = client()?;
                 report(Progress::step("checksum"));
                 let sha256 = checksum(&client, archive).await?;
-                if !directory.is_dir() {
+                if !archive_ready {
                     download(
                         &client,
                         &plan.sources,
@@ -711,7 +726,7 @@ impl RuntimeService {
             None => None,
         };
         let record = Record::of(&plan, &version, sha256);
-        if !plan.packages.is_dir() {
+        if !packages_ready {
             report(Progress::step("packages"));
             match kind {
                 Kind::Node => npm_ci(&plan).await?,
@@ -720,12 +735,15 @@ impl RuntimeService {
         }
         let _guard = self.record.lock().await;
         let path = runtimes.record_file();
-        let mut records = read_records(&path);
+        let mut records = read_records_async(path.clone()).await;
         records.insert(kind.name().to_owned(), record);
         let bytes = serde_json::to_vec_pretty(&records).expect("records serialize");
         let partial = sibling(&path, ".partial");
-        std::fs::write(&partial, bytes)
-            .and_then(|()| std::fs::rename(&partial, &path))
+        tokio::fs::write(&partial, bytes)
+            .await
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        tokio::fs::rename(&partial, &path)
+            .await
             .map_err(|e| format!("{}: {e}", path.display()))?;
         Ok(version)
     }
@@ -841,22 +859,24 @@ async fn download(
         }
     }
     if !acquired {
-        let _ = std::fs::remove_file(&archive);
+        let _ = tokio::fs::remove_file(&archive).await;
         return Err(format!("{file} not acquired: {}", errors.join("; ")));
     }
-    let _ = std::fs::remove_dir_all(&partial);
+    let _ = tokio::fs::remove_dir_all(&partial).await;
     report(Progress::step("unpack"));
     let name = file.to_owned();
     let (from, to) = (archive.clone(), partial.clone());
     let unpacked = tokio::task::spawn_blocking(move || unpack(&name, &from, &to))
         .await
         .map_err(|e| e.to_string())?;
-    let _ = std::fs::remove_file(&archive);
+    let _ = tokio::fs::remove_file(&archive).await;
     if let Err(error) = unpacked {
-        let _ = std::fs::remove_dir_all(&partial);
+        let _ = tokio::fs::remove_dir_all(&partial).await;
         return Err(format!("{file}: {error}"));
     }
-    std::fs::rename(&partial, directory).map_err(|e| format!("{}: {e}", directory.display()))
+    tokio::fs::rename(&partial, directory)
+        .await
+        .map_err(|e| format!("{}: {e}", directory.display()))
 }
 
 /// `false` when `hurry` and `url` turned out too slow (`SLOW_BYTES`), with
@@ -900,7 +920,7 @@ async fn fetch(
         if since.elapsed() >= SLOW_WINDOW {
             if hurry && recent < SLOW_BYTES {
                 drop(out);
-                let _ = std::fs::remove_file(path);
+                let _ = tokio::fs::remove_file(path).await;
                 return Ok(false);
             }
             (since, recent) = (Instant::now(), 0);
@@ -910,7 +930,7 @@ async fn fetch(
     drop(out);
     let actual = hex(&hash.finalize());
     if actual != expected {
-        let _ = std::fs::remove_file(path);
+        let _ = tokio::fs::remove_file(path).await;
         return Err(format!(
             "SHA-256 {actual} does not match the published {expected}"
         ));
@@ -1081,7 +1101,10 @@ async fn check_system(kind: Kind, interpreter: &Path) -> Result<String, String> 
             })
         }
     };
-    if !interpreter.is_file() {
+    if !tokio::fs::metadata(interpreter)
+        .await
+        .is_ok_and(|meta| meta.is_file())
+    {
         return Err(format!("no {} interpreter on PATH", kind.name()));
     }
     let what = format!("{} {}", kind.name(), interpreter.display());
@@ -1100,11 +1123,13 @@ async fn check_system(kind: Kind, interpreter: &Path) -> Result<String, String> 
             ));
         }
     }
-    if kind == Kind::Node && !npm_cli(interpreter).is_file() {
-        return Err(format!(
-            "{what} has no bundled npm at {}",
-            npm_cli(interpreter).display()
-        ));
+    let cli = npm_cli_async(interpreter).await;
+    if kind == Kind::Node
+        && !tokio::fs::metadata(&cli)
+            .await
+            .is_ok_and(|meta| meta.is_file())
+    {
+        return Err(format!("{what} has no bundled npm at {}", cli.display()));
     }
     Ok(version)
 }
@@ -1119,19 +1144,33 @@ fn npm_cli(node: &Path) -> PathBuf {
     }
 }
 
+async fn npm_cli_async(node: &Path) -> PathBuf {
+    let node = node.to_path_buf();
+    let fallback = node.clone();
+    tokio::task::spawn_blocking(move || npm_cli(&node))
+        .await
+        .unwrap_or(fallback)
+}
+
 async fn npm_ci(plan: &Plan) -> Result<(), String> {
     let partial = sibling(&plan.packages, ".partial");
-    let _ = std::fs::remove_dir_all(&partial);
-    std::fs::create_dir_all(&partial).map_err(|e| e.to_string())?;
-    std::fs::write(partial.join("package.json"), NODE_PACKAGE)
-        .and_then(|()| std::fs::write(partial.join("package-lock.json"), NODE_LOCK))
+    let _ = tokio::fs::remove_dir_all(&partial).await;
+    tokio::fs::create_dir_all(&partial)
+        .await
+        .map_err(|e| e.to_string())?;
+    tokio::fs::write(partial.join("package.json"), NODE_PACKAGE)
+        .await
+        .map_err(|e| e.to_string())?;
+    tokio::fs::write(partial.join("package-lock.json"), NODE_LOCK)
+        .await
         .map_err(|e| e.to_string())?;
     let cache = sibling(&plan.packages, ".npm-cache");
+    let cli = npm_cli_async(&plan.interpreter).await;
     let mut errors = Vec::new();
     for registry in &plan.indexes {
         let mut command = tokio::process::Command::new(&plan.interpreter);
         command
-            .arg(npm_cli(&plan.interpreter))
+            .arg(&cli)
             .args([
                 "ci",
                 "--ignore-scripts",
@@ -1151,22 +1190,26 @@ async fn npm_ci(plan: &Plan) -> Result<(), String> {
             Err(error) => errors.push(format!("{registry}: {error}")),
         }
     }
-    let _ = std::fs::remove_dir_all(&cache);
+    let _ = tokio::fs::remove_dir_all(&cache).await;
     if !errors.is_empty() {
-        let _ = std::fs::remove_dir_all(&partial);
+        let _ = tokio::fs::remove_dir_all(&partial).await;
         return Err(format!(
             "Node packages not installed: {}",
             errors.join("; ")
         ));
     }
-    std::fs::rename(&partial, &plan.packages).map_err(|e| e.to_string())
+    tokio::fs::rename(&partial, &plan.packages)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 async fn pip_install(plan: &Plan) -> Result<(), String> {
     let partial = sibling(&plan.packages, ".partial");
     let requirements = sibling(&plan.packages, ".requirements.txt");
-    let _ = std::fs::remove_dir_all(&partial);
-    std::fs::write(&requirements, PYTHON_REQUIREMENTS).map_err(|e| e.to_string())?;
+    let _ = tokio::fs::remove_dir_all(&partial).await;
+    tokio::fs::write(&requirements, PYTHON_REQUIREMENTS)
+        .await
+        .map_err(|e| e.to_string())?;
     let mut errors = Vec::new();
     for index in &plan.indexes {
         let mut command = tokio::process::Command::new(&plan.interpreter);
@@ -1200,19 +1243,21 @@ async fn pip_install(plan: &Plan) -> Result<(), String> {
                 break;
             }
             Err(error) => {
-                let _ = std::fs::remove_dir_all(&partial);
+                let _ = tokio::fs::remove_dir_all(&partial).await;
                 errors.push(format!("{index}: {error}"));
             }
         }
     }
-    let _ = std::fs::remove_file(&requirements);
+    let _ = tokio::fs::remove_file(&requirements).await;
     if !errors.is_empty() {
         return Err(format!(
             "Python packages not installed: {}",
             errors.join("; ")
         ));
     }
-    std::fs::rename(&partial, &plan.packages).map_err(|e| e.to_string())
+    tokio::fs::rename(&partial, &plan.packages)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 /// The process row `RuntimeManager`.
@@ -1247,7 +1292,7 @@ impl DynPlugin for RuntimeManagerPlugin {
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let methods = ctx.require_at(&self.methods)?;
-            let records = read_records(&self.runtimes.record_file());
+            let records = read_records_async(self.runtimes.record_file()).await;
             let service = Arc::new(RuntimeService {
                 runtimes: Mutex::new(self.runtimes.clone()),
                 plans: Mutex::new([

@@ -397,10 +397,13 @@ impl SessionStore {
     /// where it runs, its title, when it last changed, whether it is archived
     /// or Lacus's own, and the bytes of its timeline's events, content and
     /// snapshots. A reading of the database, not a listing for clients.
-    pub(crate) async fn footprints(&self) -> Result<Vec<SessionFootprint>> {
+    pub(crate) async fn footprints(
+        &self,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> Result<Vec<SessionFootprint>> {
         self.timeline
             .db
-            .run_read(|connection| {
+            .run_read_cancellable(cancel, |connection| {
                 let mut statement = connection
                     .prepare(
                         "SELECT c.session_id, c.cwd, m.title, c.updated_at_ms, a.session_id IS NOT NULL, s.origin = 'internal', \
@@ -437,20 +440,42 @@ impl SessionStore {
 
     /// Whether some Session, archived or not, runs in `directory` or below it.
     pub(crate) async fn directory_in_use(&self, directory: String) -> Result<bool> {
-        let below = format!("{directory}{}", std::path::MAIN_SEPARATOR);
         self.timeline
             .db
             .run_read(move |connection| {
-                connection
-                    .query_row(
+                match directory_bounds(&directory) {
+                    Some((below, upper)) => connection.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM session_catalog WHERE cwd=?1 OR (cwd >= ?2 AND cwd < ?3))",
+                        params![directory, below, upper],
+                        |row| row.get(0),
+                    ),
+                    None => {
+                        let below = format!("{directory}{}", std::path::MAIN_SEPARATOR);
+                        connection.query_row(
                         "SELECT EXISTS(SELECT 1 FROM session_catalog WHERE cwd=?1 OR substr(cwd, 1, length(?2))=?2)",
                         params![directory, below],
                         |row| row.get(0),
                     )
+                    }
+                }
                     .map_err(error)
             })
             .await
     }
+}
+
+/// The half-open string range covering `directory` itself and everything
+/// below it, or `None` when the platform separator has no next code point.
+fn directory_bounds(directory: &str) -> Option<(String, String)> {
+    let separator = std::path::MAIN_SEPARATOR;
+    let below = format!("{directory}{separator}");
+    let prefix = below.strip_suffix(separator)?.to_owned();
+    let next = match separator {
+        '/' => '0',
+        '\\' => ']',
+        other => char::from_u32(u32::from(other) + 1)?,
+    };
+    Some((below, format!("{prefix}{next}")))
 }
 
 /// A Session as the storage page counts it ([`SessionStore::footprints`]).

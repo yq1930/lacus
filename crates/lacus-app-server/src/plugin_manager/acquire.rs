@@ -196,6 +196,11 @@ impl PluginsDir {
         Ok(Staging(Some(dir)))
     }
 
+    pub async fn stage_async(&self) -> Result<Staging, PluginError> {
+        let dirs = self.clone();
+        spawn_blocking(move || dirs.stage()).await
+    }
+
     /// Deletes `dir` after checking it.
     pub fn delete(&self, dir: &Path) -> Result<(), PluginError> {
         self.check(dir)?;
@@ -205,6 +210,12 @@ impl PluginsDir {
             }
             _ => Ok(()),
         }
+    }
+
+    pub async fn delete_async(&self, dir: &Path) -> Result<(), PluginError> {
+        let dirs = self.clone();
+        let dir = dir.to_path_buf();
+        spawn_blocking(move || dirs.delete(&dir)).await
     }
 
     /// Startup cleanup: staging leftovers and Git clones no entry refers
@@ -266,6 +277,14 @@ impl Staging {
         self.place_from(dirs, None, target)
     }
 
+    pub async fn place_async(
+        &self,
+        dirs: &PluginsDir,
+        target: &Path,
+    ) -> Result<PathBuf, PluginError> {
+        self.place_from_async(dirs, None, target).await
+    }
+
     /// Renames the work tree's `subdir`, or the whole work tree, to `target`,
     /// which `dirs` checks; the rest of the staging directory, the clone's
     /// Git directory with it when only `subdir` moves, is deleted on drop.
@@ -275,27 +294,83 @@ impl Staging {
         subdir: Option<&str>,
         target: &Path,
     ) -> Result<PathBuf, PluginError> {
-        dirs.check(target)?;
-        let parent = target.parent().expect("a clone directory has a parent");
-        dirs.create(parent)?;
-        let from = match subdir {
-            Some(subdir) => work_dir(&self).join(subdir),
-            None => work_dir(&self),
-        };
-        std::fs::rename(from, target).map_err(acquire_failed)?;
-        Ok(target.to_owned())
+        place_from_at(dirs, self.path(), subdir, target)
     }
+
+    pub async fn place_from_async(
+        &self,
+        dirs: &PluginsDir,
+        subdir: Option<&str>,
+        target: &Path,
+    ) -> Result<PathBuf, PluginError> {
+        let dir = self.0.clone().expect("staging directory");
+        let dirs = dirs.clone();
+        let subdir = subdir.map(str::to_owned);
+        let target = target.to_path_buf();
+        spawn_blocking(move || place_from_at(&dirs, &dir, subdir.as_deref(), &target)).await
+    }
+
+    pub async fn remove_async(mut self) {
+        let Some(dir) = self.0.take() else {
+            return;
+        };
+        let _ = spawn_blocking(move || {
+            let _ = std::fs::remove_dir_all(&dir);
+            if let Some(parent) = dir.parent() {
+                let _ = std::fs::remove_dir(parent);
+            }
+            Ok(())
+        })
+        .await;
+    }
+}
+
+fn place_from_at(
+    dirs: &PluginsDir,
+    staging: &Path,
+    subdir: Option<&str>,
+    target: &Path,
+) -> Result<PathBuf, PluginError> {
+    dirs.check(target)?;
+    let parent = target.parent().expect("a clone directory has a parent");
+    dirs.create(parent)?;
+    let work = staging.join("work");
+    let from = match subdir {
+        Some(subdir) => work.join(subdir),
+        None => work,
+    };
+    std::fs::rename(from, target).map_err(acquire_failed)?;
+    Ok(target.to_owned())
 }
 
 impl Drop for Staging {
     fn drop(&mut self) {
         if let Some(dir) = self.0.take() {
-            let _ = std::fs::remove_dir_all(&dir);
-            if let Some(parent) = dir.parent() {
-                let _ = std::fs::remove_dir(parent);
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn_blocking(move || {
+                    let _ = std::fs::remove_dir_all(&dir);
+                    if let Some(parent) = dir.parent() {
+                        let _ = std::fs::remove_dir(parent);
+                    }
+                });
+            } else {
+                let _ = std::fs::remove_dir_all(&dir);
+                if let Some(parent) = dir.parent() {
+                    let _ = std::fs::remove_dir(parent);
+                }
             }
         }
     }
+}
+
+pub async fn spawn_blocking<T, F>(work: F) -> Result<T, PluginError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, PluginError> + Send + 'static,
+{
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(acquire_failed)?
 }
 
 /// A Python package name: what an id becomes with `-` as `_`.
@@ -423,7 +498,9 @@ pub async fn clone(
     let dir = staging.path();
     let hooks = dir.join("hooks");
     let work = dir.join("work");
-    std::fs::create_dir(&hooks).map_err(acquire_failed)?;
+    tokio::fs::create_dir(&hooks)
+        .await
+        .map_err(acquire_failed)?;
     let mut command = git(&hooks);
     command.args(["clone", "--no-recurse-submodules", "--quiet"]);
     if let Some(reference) = reference {
@@ -434,8 +511,12 @@ pub async fn clone(
     let mut command = git(&hooks);
     command.current_dir(&work).args(["rev-parse", "HEAD"]);
     let commit = run(command).await?;
-    let work = std::fs::canonicalize(&work).map_err(acquire_failed)?;
-    check_links(&work, &work)?;
+    spawn_blocking(move || {
+        let work = std::fs::canonicalize(&work).map_err(acquire_failed)?;
+        check_links(&work, &work)?;
+        Ok(())
+    })
+    .await?;
     Ok(commit)
 }
 
@@ -488,7 +569,9 @@ async fn clone_no_checkout(
 ) -> Result<PathBuf, PluginError> {
     let hooks = staging.path().join("hooks");
     let work = work_dir(staging);
-    std::fs::create_dir(&hooks).map_err(acquire_failed)?;
+    tokio::fs::create_dir(&hooks)
+        .await
+        .map_err(acquire_failed)?;
     let mut command = git(&hooks);
     command.args([
         "clone",
@@ -509,21 +592,26 @@ async fn clone_no_checkout(
 
 /// Writes `patterns`, one per line, to the sparse-checkout file of the
 /// clone at `work`.
-fn write_sparse(work: &Path, patterns: &[String]) -> Result<(), PluginError> {
-    let info = work.join(".git").join("info");
-    std::fs::create_dir_all(&info).map_err(acquire_failed)?;
-    let mut text = String::new();
-    for pattern in patterns {
-        text.push_str(pattern);
-        text.push('\n');
-    }
-    std::fs::write(info.join("sparse-checkout"), text).map_err(acquire_failed)
+async fn write_sparse(work: &Path, patterns: &[String]) -> Result<(), PluginError> {
+    let work = work.to_path_buf();
+    let patterns = patterns.to_vec();
+    spawn_blocking(move || {
+        let info = work.join(".git").join("info");
+        std::fs::create_dir_all(&info).map_err(acquire_failed)?;
+        let mut text = String::new();
+        for pattern in &patterns {
+            text.push_str(pattern);
+            text.push('\n');
+        }
+        std::fs::write(info.join("sparse-checkout"), text).map_err(acquire_failed)
+    })
+    .await
 }
 
 /// Writes `patterns` as the clone's sparse-checkout patterns and turns
 /// sparse checkout on, without cone mode.
 async fn set_sparse(hooks: &Path, work: &Path, patterns: &[String]) -> Result<(), PluginError> {
-    write_sparse(work, patterns)?;
+    write_sparse(work, patterns).await?;
     for (key, value) in [
         ("core.sparseCheckout", "true"),
         ("core.sparseCheckoutCone", "false"),
@@ -598,21 +686,25 @@ pub async fn fetch(
     let target = sha.unwrap_or("HEAD");
     run(in_work(&["checkout", "--quiet", "--detach", target])).await?;
     let commit = run(in_work(&["rev-parse", "HEAD"])).await?;
-    let root = match subdir {
-        Some(subdir) => {
-            let root = work.join(subdir);
-            if !std::fs::symlink_metadata(&root).is_ok_and(|meta| meta.is_dir()) {
-                return Err(PluginError::new(
-                    "invalid_source",
-                    format!("{subdir} is not a directory of the repository"),
-                ));
+    let subdir = subdir.map(str::to_owned);
+    spawn_blocking(move || {
+        let root = match subdir.as_deref() {
+            Some(subdir) => {
+                let root = work.join(subdir);
+                if !std::fs::symlink_metadata(&root).is_ok_and(|meta| meta.is_dir()) {
+                    return Err(PluginError::new(
+                        "invalid_source",
+                        format!("{subdir} is not a directory of the repository"),
+                    ));
+                }
+                root
             }
-            root
-        }
-        None => work,
-    };
-    let root = std::fs::canonicalize(&root).map_err(acquire_failed)?;
-    check_links(&root, &root)?;
+            None => work,
+        };
+        let root = std::fs::canonicalize(&root).map_err(acquire_failed)?;
+        check_links(&root, &root)
+    })
+    .await?;
     Ok(commit)
 }
 
@@ -640,8 +732,11 @@ pub async fn fetch_sparse(
     set_sparse(&hooks, &work, patterns).await?;
     run(in_work(&["checkout", "--quiet", "--detach", "HEAD"])).await?;
     let commit = run(in_work(&["rev-parse", "HEAD"])).await?;
-    let root = std::fs::canonicalize(&work).map_err(acquire_failed)?;
-    check_links(&root, &root)?;
+    spawn_blocking(move || {
+        let root = std::fs::canonicalize(&work).map_err(acquire_failed)?;
+        check_links(&root, &root)
+    })
+    .await?;
     Ok(commit)
 }
 
@@ -651,14 +746,17 @@ pub async fn fetch_sparse(
 pub async fn widen_sparse(patterns: &[String], staging: &Staging) -> Result<(), PluginError> {
     let hooks = staging.path().join("hooks");
     let work = work_dir(staging);
-    write_sparse(&work, patterns)?;
+    write_sparse(&work, patterns).await?;
     let mut command = git(&hooks);
     command
         .current_dir(&work)
         .args(["sparse-checkout", "reapply"]);
     run(command).await?;
-    let root = std::fs::canonicalize(&work).map_err(acquire_failed)?;
-    check_links(&root, &root)
+    spawn_blocking(move || {
+        let root = std::fs::canonicalize(&work).map_err(acquire_failed)?;
+        check_links(&root, &root)
+    })
+    .await
 }
 
 /// The checked-out tree of a clone in `staging`.
@@ -691,14 +789,13 @@ pub fn check_links(root: &Path, dir: &Path) -> Result<(), PluginError> {
     Ok(())
 }
 
-/// Reads a cloned plugin's manifest from its work tree.
-pub fn manifest_of(staging: &Staging) -> Result<Manifest, PluginError> {
-    manifest_at(staging, None, None)
+pub async fn manifest_of_async(staging: &Staging) -> Result<Manifest, PluginError> {
+    manifest_at_async(staging, None, None).await
 }
 
 /// Reads the manifest of the plugin at `subdir` of a clone's work tree, or
 /// at its root, with its marketplace entry's `definition`.
-pub fn manifest_at(
+pub async fn manifest_at_async(
     staging: &Staging,
     subdir: Option<&str>,
     definition: Option<&Definition>,
@@ -707,6 +804,10 @@ pub fn manifest_at(
         Some(subdir) => work_dir(staging).join(subdir),
         None => work_dir(staging),
     };
-    let root = std::fs::canonicalize(root).map_err(acquire_failed)?;
-    Manifest::read_defined(&root, definition)
+    let definition = definition.cloned();
+    spawn_blocking(move || {
+        let root = std::fs::canonicalize(root).map_err(acquire_failed)?;
+        Manifest::read_defined(&root, definition.as_ref())
+    })
+    .await
 }

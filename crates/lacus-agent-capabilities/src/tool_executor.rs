@@ -665,6 +665,9 @@ fn is_concurrent_read(binding: &ToolBinding, request_id: &str, call: &ToolCall) 
                 "read_filesystem" | "read_workspace" | "read_network" | "read_state" | "read_only"
             );
         }
+        if tool.handler.is_read_only_call(call) {
+            return false;
+        }
     }
     matches!(
         call.name.as_str(),

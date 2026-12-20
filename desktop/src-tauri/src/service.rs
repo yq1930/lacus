@@ -444,20 +444,37 @@ impl Service {
     }
 
     fn show_report(self: &Arc<Self>, app: &AppHandle, run: u64, failure: Arc<Failure>) {
-        match self.write_report(app, &failure).and_then(|path| {
-            app.opener().reveal_item_in_dir(path)?;
-            Ok(())
-        }) {
-            Ok(()) => self.recovery(app, run, failure),
-            Err(error) => {
-                eprintln!("Lacus diagnostic report: {error}");
-                let (service, app) = (self.clone(), app.clone());
-                app.dialog()
-                    .message("无法保存或显示诊断报告。")
-                    .kind(MessageDialogKind::Error)
-                    .show(move |_| service.recovery(&app, run, failure));
+        let service = self.clone();
+        let handle = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let writer = service.clone();
+            let write_app = handle.clone();
+            let write_failure = failure.clone();
+            let written = tauri::async_runtime::spawn_blocking(move || {
+                writer.write_report(&write_app, &write_failure)
+            })
+            .await;
+            let path = match written {
+                Ok(result) => result,
+                Err(error) => Err(Box::new(std::io::Error::other(error.to_string()))
+                    as Box<dyn std::error::Error + Send + Sync>),
+            };
+            match path.and_then(|path| {
+                handle.opener().reveal_item_in_dir(path)?;
+                Ok(())
+            }) {
+                Ok(()) => service.recovery(&handle, run, failure),
+                Err(error) => {
+                    eprintln!("Lacus diagnostic report: {error}");
+                    let (service, app) = (service.clone(), handle.clone());
+                    handle
+                        .dialog()
+                        .message("无法保存或显示诊断报告。")
+                        .kind(MessageDialogKind::Error)
+                        .show(move |_| service.recovery(&app, run, failure));
+                }
             }
-        }
+        });
     }
 
     fn write_report(&self, app: &AppHandle, failure: &Failure) -> Result<PathBuf> {
