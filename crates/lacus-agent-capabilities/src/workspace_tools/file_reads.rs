@@ -181,6 +181,8 @@ pub(crate) enum WriteBinding {
 struct State {
     bindings: HashMap<PathBuf, Binding>,
     superseded_calls: HashSet<String>,
+    compaction_checked_seq: u64,
+    latest_compaction: Option<(u64, Option<u64>)>,
 }
 
 /// Bindings keyed by canonical path; lives as long as the branch instance.
@@ -196,6 +198,8 @@ impl FileReads {
             state: Mutex::new(State {
                 bindings: HashMap::new(),
                 superseded_calls: HashSet::new(),
+                compaction_checked_seq: 0,
+                latest_compaction: None,
             }),
         }
     }
@@ -498,16 +502,46 @@ impl FileReads {
         &self,
         min_established: u64,
     ) -> Result<Option<(u64, Option<u64>)>, HostError> {
-        let now = self.timeline.sequence();
+        let now = self.timeline.committed();
         if now <= min_established {
             return Ok(None);
         }
-        let Some((compaction, retain_from)) = self.latest_completed(min_established).await? else {
-            return Ok(None);
+        let checked = {
+            let state = self.state.lock().unwrap();
+            if now <= state.compaction_checked_seq {
+                return Ok(state
+                    .latest_compaction
+                    .filter(|(compaction, _)| *compaction > min_established));
+            }
+            state.compaction_checked_seq
         };
+        let newest = match self.latest_completed(checked).await? {
+            Some((compaction, retain_from)) => {
+                let cut = self.compaction_cut(&retain_from).await?;
+                Some((compaction, cut))
+            }
+            None => None,
+        };
+        let mut state = self.state.lock().unwrap();
+        if now > state.compaction_checked_seq {
+            state.compaction_checked_seq = now;
+        }
+        if let Some((compaction, cut)) = newest
+            && state
+                .latest_compaction
+                .as_ref()
+                .is_none_or(|(current, _)| *current < compaction)
+        {
+            state.latest_compaction = Some((compaction, cut));
+        }
+        Ok(state
+            .latest_compaction
+            .filter(|(compaction, _)| *compaction > min_established))
+    }
+    async fn compaction_cut(&self, retain_from: &str) -> Result<Option<u64>, HostError> {
         let cut = self
             .timeline
-            .query(chain_by_id(&retain_from))
+            .query(chain_by_id(retain_from))
             .await
             .map_err(|error| {
                 HostError::failed(format!("Failed to read the branch timeline: {error}"))
@@ -515,10 +549,9 @@ impl FileReads {
             .positions
             .into_iter()
             .next();
-        let cut = cut
+        Ok(cut
             .filter(|cut| cut.branch_id == self.timeline.branch_id())
-            .map(|cut| cut.sequence);
-        Ok(Some((compaction, cut)))
+            .map(|cut| cut.sequence))
     }
     /// The newest completed compaction on this branch above `established`,
     /// read newest first: a compaction that completed earlier always cuts

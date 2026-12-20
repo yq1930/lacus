@@ -61,6 +61,15 @@ pub trait ToolHandler: Send + Sync + 'static {
     fn is_read_only_hint(&self) -> bool {
         false
     }
+    /// Whether this call only reads, for per-call concurrency scheduling.
+    fn is_read_only_call(&self, _call: &ToolCall) -> bool {
+        self.is_read_only_hint()
+    }
+    /// Whether this call may run alongside other pre-approved calls of the
+    /// same concurrent segment.
+    fn is_concurrent_call(&self, call: &ToolCall) -> bool {
+        self.is_read_only_call(call)
+    }
     fn execute(
         &self,
         call: ToolCall,

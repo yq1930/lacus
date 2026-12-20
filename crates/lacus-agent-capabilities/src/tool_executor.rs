@@ -69,6 +69,7 @@ impl DynPlugin for ToolExecutorPlugin {
             self.binding.erase(),
             self.approval.erase(),
             self.identity.erase(),
+            self.session_config.erase(),
         ]
     }
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
@@ -320,56 +321,79 @@ impl DynPlugin for ToolExecutorPlugin {
                                                 }
                                             }
                                         }
+                                        let mut concurrent = read_only.clone();
+                                        if count > 1 {
+                                            for (index, call) in batch.calls.iter().enumerate() {
+                                                if concurrent[index] {
+                                                    continue;
+                                                }
+                                                let Ok(tool) = runtime
+                                                    .binding
+                                                    .handler(&batch.request_id, &call.name)
+                                                else {
+                                                    continue;
+                                                };
+                                                if !tool.handler.is_concurrent_call(call) {
+                                                    continue;
+                                                }
+                                                let risk = tool
+                                                    .handler
+                                                    .risk(call)
+                                                    .or(tool.definition.risk.as_deref());
+                                                if risk == Some("write_filesystem") {
+                                                    continue;
+                                                }
+                                                let approval_call = ApprovalCallData {
+                                                    name: call.name.clone(),
+                                                    input: call.input.clone(),
+                                                };
+                                                if runtime
+                                                    .approval
+                                                    .would_allow(
+                                                        &approval_call,
+                                                        risk,
+                                                        &runtime.cancel,
+                                                    )
+                                                    .await
+                                                {
+                                                    concurrent[index] = true;
+                                                }
+                                            }
+                                        }
                                         let mut ordered: Vec<Option<ToolCallResult>> =
                                             vec![None; count];
                                         let mut errors = Vec::new();
                                         let mut index = 0;
                                         while index < count {
-                                            if read_only[index] {
-                                                let mut segment = Vec::new();
-                                                while index < count && read_only[index] {
-                                                    segment
-                                                        .push((index, batch.calls[index].clone()));
-                                                    index += 1;
+                                            if concurrent[index] {
+                                                let mut end = index + 1;
+                                                while end < count && concurrent[end] {
+                                                    end += 1;
                                                 }
+                                                let limit =
+                                                    if (index..end).all(|at| read_only[at]) {
+                                                        16
+                                                    } else {
+                                                        8
+                                                    };
+                                                let segment: Vec<_> = (index..end)
+                                                    .map(|at| {
+                                                        (at, batch.calls[at].clone())
+                                                    })
+                                                    .collect();
                                                 let settled = futures_util::stream::iter(
-                                                    segment.into_iter().map(|(index, call)| {
-                                                        run_call(runtime.clone(), index, call, false)
+                                                    segment.into_iter().map(|(at, call)| {
+                                                        run_call(runtime.clone(), at, call, false)
                                                     }),
                                                 )
-                                                .buffer_unordered(16)
+                                                .buffer_unordered(limit)
                                                 .collect::<Vec<_>>()
                                                 .await;
-                                                for (index, result, failures) in settled {
-                                                    ordered[index] = Some(result);
+                                                for (at, result, failures) in settled {
+                                                    ordered[at] = Some(result);
                                                     errors.extend(failures);
                                                 }
-                                            } else if let Some(segment) = concurrent_read_only_segment(
-                                                &runtime,
-                                                &batch.calls[index..],
-                                                &read_only[index..],
-                                            )
-                                            .await
-                                            {
-                                                let len = segment.len();
-                                                let settled = futures_util::stream::iter(
-                                                    segment.into_iter().map(|(offset, call)| {
-                                                        run_call(
-                                                            runtime.clone(),
-                                                            index + offset,
-                                                            call,
-                                                            false,
-                                                        )
-                                                    }),
-                                                )
-                                                .buffer_unordered(8)
-                                                .collect::<Vec<_>>()
-                                                .await;
-                                                for (call_index, result, failures) in settled {
-                                                    ordered[call_index] = Some(result);
-                                                    errors.extend(failures);
-                                                }
-                                                index += len;
+                                                index = end;
                                             } else if let Some(segment) =
                                                 concurrent_edit_write_segment(
                                                     &runtime,
@@ -624,53 +648,6 @@ async fn concurrent_edit_write_segment(
         segment.push((offset, resolved, already_resolved));
     }
     (segment.len() >= 2).then_some(segment)
-}
-
-async fn concurrent_read_only_segment(
-    runtime: &CallRuntime,
-    calls: &[ToolCall],
-    read_only: &[bool],
-) -> Option<Vec<(usize, ToolCall)>> {
-    if calls.len() < 2 || read_only.first().copied().unwrap_or(true) {
-        return None;
-    }
-    let mut segment = Vec::new();
-    for (offset, call) in calls.iter().enumerate() {
-        if read_only[offset] {
-            break;
-        }
-        let Ok(tool) = runtime.binding.handler(&runtime.request_id, &call.name) else {
-            break;
-        };
-        if !tool.handler.is_read_only_hint() {
-            break;
-        }
-        let risk = tool.handler.risk(call).or(tool.definition.risk.as_deref());
-        if risk == Some("write_filesystem") {
-            break;
-        }
-        let approval_call = ApprovalCallData {
-            name: call.name.clone(),
-            input: call.input.clone(),
-        };
-        if !runtime
-            .approval
-            .would_allow(&approval_call, risk, &runtime.cancel)
-            .await
-        {
-            break;
-        }
-        segment.push((offset, call.clone(), risk.map(str::to_owned)));
-    }
-    if segment.len() < 2 {
-        return None;
-    }
-    Some(
-        segment
-            .into_iter()
-            .map(|(offset, call, _)| (offset, call))
-            .collect(),
-    )
 }
 
 fn is_concurrent_read(binding: &ToolBinding, request_id: &str, call: &ToolCall) -> bool {

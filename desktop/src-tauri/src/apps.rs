@@ -10,6 +10,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::Arc,
+    time::{Duration, Instant},
 };
 use tauri::{AppHandle, Manager, WebviewWindow};
 
@@ -75,16 +76,39 @@ pub async fn installed_apps(
     }
     let desktop = app.state::<Arc<Desktop>>().inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        KNOWN
+        let bundles: Vec<(&'static str, &'static str, Kind, PathBuf)> = KNOWN
             .iter()
             .filter_map(|&(id, name, kind)| {
                 let bundle = locate(id)?;
-                Some(InstalledApp {
-                    id,
-                    name,
-                    kind,
-                    icon: desktop.icon(&bundle),
-                })
+                Some((id, name, kind, bundle))
+            })
+            .collect();
+        let icons = std::sync::Mutex::new(vec![None::<Option<String>>; bundles.len()]);
+        std::thread::scope(|scope| {
+            let workers = bundles.len().min(4);
+            for worker in 0..workers {
+                let bundles = &bundles;
+                let icons = &icons;
+                let desktop = &desktop;
+                scope.spawn(move || {
+                    let mut index = worker;
+                    while index < bundles.len() {
+                        let icon = desktop.icon(&bundles[index].3);
+                        icons.lock().unwrap()[index] = Some(icon);
+                        index += workers;
+                    }
+                });
+            }
+        });
+        let icons = icons.into_inner().unwrap();
+        bundles
+            .into_iter()
+            .zip(icons)
+            .map(|((id, name, kind, _), icon)| InstalledApp {
+                id,
+                name,
+                kind,
+                icon: icon.expect("every worker slot is filled"),
             })
             .collect()
     })
@@ -158,6 +182,14 @@ impl Desktop {
     }
 }
 
+struct TempPng(PathBuf);
+
+impl Drop for TempPng {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 /// The bundle's `CFBundleIconFile` as a 64-pixel PNG data URL, by `sips`.
 fn convert_icon(bundle: &Path) -> Option<String> {
     let info = plist::Value::from_file(bundle.join("Contents/Info.plist")).ok()?;
@@ -166,19 +198,37 @@ fn convert_icon(bundle: &Path) -> Option<String> {
     if source.extension().is_none() {
         source.set_extension("icns");
     }
-    let output = std::env::temp_dir().join(format!("lacus-icon-{}.png", uuid::Uuid::new_v4()));
-    let converted = Command::new("/usr/bin/sips")
+    let output =
+        TempPng(std::env::temp_dir().join(format!("lacus-icon-{}.png", uuid::Uuid::new_v4())));
+    let mut child = Command::new("/usr/bin/sips")
         .args(["-s", "format", "png", "-Z", "64"])
         .arg(&source)
         .arg("--out")
-        .arg(&output)
+        .arg(&output.0)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success());
-    let png = converted.then(|| std::fs::read(&output).ok()).flatten();
-    let _ = std::fs::remove_file(&output);
+        .spawn()
+        .ok()?;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    let converted = status.is_some_and(|status| status.success());
+    let png = converted.then(|| std::fs::read(&output.0).ok()).flatten();
     Some(format!(
         "data:image/png;base64,{}",
         base64::engine::general_purpose::STANDARD.encode(png?)

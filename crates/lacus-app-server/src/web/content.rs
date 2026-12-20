@@ -102,7 +102,7 @@ pub fn convert(
     let decoded = decoded_cow.into_owned();
     if !html {
         if (media == "application/json" || media.ends_with("+json"))
-            && let Some(formatted) = format_json_preserving_numbers(&decoded)
+            && let Some(formatted) = compact_json_preserving_numbers(&decoded)
         {
             return Ok(Converted {
                 text: formatted,
@@ -174,86 +174,32 @@ fn is_mime_token(s: &str) -> bool {
     })
 }
 
-fn format_json_preserving_numbers(input: &str) -> Option<String> {
+fn compact_json_preserving_numbers(input: &str) -> Option<String> {
     if serde_json::from_str::<serde_json::Value>(input).is_err() {
         return None;
-    }
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum Container {
-        Object,
-        Array,
     }
     let bytes = input.as_bytes();
     let len = bytes.len();
     let mut i = 0;
-    let mut out = String::with_capacity(len + len / 4);
-    let mut stack: Vec<(Container, bool)> = Vec::new();
-    let mut after_colon = false;
-    let indent = |out: &mut String, depth: usize| {
-        for _ in 0..depth {
-            out.push_str("  ");
-        }
-    };
+    let mut out = String::with_capacity(len);
     while i < len {
         let b = bytes[i];
         if b.is_ascii_whitespace() {
             i += 1;
             continue;
         }
-        let prepare_value =
-            |out: &mut String, stack: &mut Vec<(Container, bool)>, after_colon: &mut bool| {
-                if *after_colon {
-                    out.push(' ');
-                    *after_colon = false;
-                } else if let Some((_, has_items)) = stack.last_mut()
-                    && !*has_items
-                {
-                    *has_items = true;
-                    out.push('\n');
-                    indent(out, stack.len());
-                }
-            };
         match b {
-            b'{' | b'[' => {
-                prepare_value(&mut out, &mut stack, &mut after_colon);
+            b'{' | b'}' | b'[' | b']' | b',' | b':' => {
                 out.push(b as char);
-                stack.push((
-                    if b == b'{' {
-                        Container::Object
-                    } else {
-                        Container::Array
-                    },
-                    false,
-                ));
-                i += 1;
-            }
-            b'}' | b']' => {
-                let (_, has_items) = stack.pop()?;
-                if has_items {
-                    out.push('\n');
-                    indent(&mut out, stack.len());
-                }
-                out.push(b as char);
-                after_colon = false;
-                i += 1;
-            }
-            b',' => {
-                out.push_str(",\n");
-                indent(&mut out, stack.len());
-                after_colon = false;
-                i += 1;
-            }
-            b':' => {
-                out.push(':');
-                after_colon = true;
                 i += 1;
             }
             b'"' => {
-                prepare_value(&mut out, &mut stack, &mut after_colon);
                 let start = i;
                 i += 1;
+                let mut escaped = false;
                 while i < len {
                     if bytes[i] == b'\\' {
+                        escaped = true;
                         i += 2;
                     } else if bytes[i] == b'"' {
                         i += 1;
@@ -263,7 +209,8 @@ fn format_json_preserving_numbers(input: &str) -> Option<String> {
                     }
                 }
                 let raw_str = &input[start..i];
-                if let Ok(parsed) = serde_json::from_str::<String>(raw_str)
+                if escaped
+                    && let Ok(parsed) = serde_json::from_str::<String>(raw_str)
                     && let Ok(normalized) = serde_json::to_string(&parsed)
                 {
                     out.push_str(&normalized);
@@ -272,15 +219,19 @@ fn format_json_preserving_numbers(input: &str) -> Option<String> {
                 }
             }
             _ => {
-                prepare_value(&mut out, &mut stack, &mut after_colon);
                 let start = i;
                 while i < len
                     && !bytes[i].is_ascii_whitespace()
-                    && !matches!(bytes[i], b',' | b'}' | b']' | b':')
+                    && !matches!(bytes[i], b'{' | b'}' | b'[' | b']' | b',' | b':' | b'"')
                 {
                     i += 1;
                 }
-                out.push_str(&input[start..i]);
+                if i == start {
+                    out.push(b as char);
+                    i += 1;
+                } else {
+                    out.push_str(&input[start..i]);
+                }
             }
         }
     }

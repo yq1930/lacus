@@ -43,7 +43,7 @@ use serde_json::{Value, json};
 #[cfg(feature = "testing")]
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     num::NonZeroU64,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -2589,10 +2589,17 @@ async fn read_events(
     session: &Session,
     event_ids: &[String],
 ) -> lacus_agent_runtime::Result<HashMap<String, Arc<lacus_agent_types::AgentEvent>>> {
-    let mut found = HashMap::with_capacity(event_ids.len());
+    let mut unique = Vec::with_capacity(event_ids.len());
+    let mut seen = HashSet::with_capacity(event_ids.len());
     for event_id in event_ids {
-        let reply = session
-            .query(
+        if seen.insert(event_id.as_str()) {
+            unique.push(event_id.as_str());
+        }
+    }
+    let mut found = HashMap::with_capacity(unique.len());
+    for chunk in unique.chunks(8) {
+        let replies = futures_util::future::join_all(chunk.iter().map(|event_id| {
+            session.query(
                 "main",
                 TimelineQuery {
                     scope: TimelineQueryScope::Branch,
@@ -2603,15 +2610,19 @@ async fn read_events(
                     direction: TimelineQueryDirection::Ascending,
                     kinds: vec!["step/tool-call".into()],
                     flags: Vec::new(),
-                    event_id: Some(event_id.clone()),
+                    event_id: Some((*event_id).to_owned()),
                     predicate: None,
                     limit: NonZeroU64::MIN,
                     offset: 0,
                 },
             )
-            .await?;
-        if let Some(event) = reply.events.into_iter().next() {
-            found.insert(event.id.clone(), event);
+        }))
+        .await;
+        for reply in replies {
+            let reply = reply?;
+            if let Some(event) = reply.events.into_iter().next() {
+                found.insert(event.id.clone(), event);
+            }
         }
     }
     Ok(found)
@@ -2621,14 +2632,21 @@ async fn read_tool_use_starts(
     session: &Session,
     keys: &[(String, String)],
 ) -> lacus_agent_runtime::Result<HashMap<(String, String), Arc<lacus_agent_types::AgentEvent>>> {
-    let mut starts = HashMap::with_capacity(keys.len());
+    let wanted: HashSet<(&str, &str)> = keys
+        .iter()
+        .map(|(request_id, call_id)| (request_id.as_str(), call_id.as_str()))
+        .collect();
+    let mut starts = HashMap::with_capacity(wanted.len());
+    if wanted.is_empty() {
+        return Ok(starts);
+    }
     let mut query = TimelineQuery {
         scope: TimelineQueryScope::Branch,
         include_publishing: false,
         from_event: None,
-        from_sequence: Some(1),
+        from_sequence: None,
         order_by: TimelineQueryOrderBy::Sequence,
-        direction: TimelineQueryDirection::Ascending,
+        direction: TimelineQueryDirection::Descending,
         kinds: vec!["step/tool-use-start".into()],
         flags: Vec::new(),
         event_id: None,
@@ -2644,17 +2662,17 @@ async fn read_tool_use_starts(
             let EventKind::ToolUseStart(start) = &event.kind else {
                 continue;
             };
-            let key = (start.request_id.clone(), start.call_id.clone());
-            if keys.contains(&key) {
-                starts.insert(key, event);
+            if wanted.contains(&(start.request_id.as_str(), start.call_id.as_str())) {
+                starts.insert((start.request_id.clone(), start.call_id.clone()), event);
             }
         }
-        if short || starts.len() == keys.len() {
+        if short || starts.len() == wanted.len() {
             break;
         }
         match last {
-            Some(last) => query.from_sequence = Some(last + 1),
+            Some(last) if last > 1 => query.from_sequence = Some(last - 1),
             None => break,
+            _ => break,
         }
     }
     Ok(starts)
@@ -2966,6 +2984,24 @@ struct AgentTool {
     stopping: CancellationToken,
 }
 impl ToolHandler for AgentTool {
+    fn is_read_only_call(&self, call: &ToolCall) -> bool {
+        matches!(
+            call.input.get("action").and_then(Value::as_str),
+            Some("list" | "models" | "inspect" | "result" | "read")
+        )
+    }
+    fn is_concurrent_call(&self, call: &ToolCall) -> bool {
+        if self.is_read_only_call(call) {
+            return true;
+        }
+        let request = call.input.get("action").and_then(Value::as_str) == Some("request");
+        let no_member = match call.input.get("sessionId") {
+            None | Some(Value::Null) => true,
+            Some(Value::String(session)) => session.is_empty(),
+            _ => false,
+        };
+        request && no_member
+    }
     fn execute(
         &self,
         call: ToolCall,

@@ -198,27 +198,43 @@ fn main() {
                 tauri::DragDropEvent::Leave => Some(serde_json::json!({ "type": "leave" })),
                 tauri::DragDropEvent::Drop { paths, position } => {
                     record_dropped(app, &paths);
-                    let items: Vec<serde_json::Value> = paths
-                        .iter()
-                        .map(|path| {
-                            let is_dir = std::fs::metadata(path).is_ok_and(|meta| meta.is_dir());
-                            let name = path
-                                .file_name()
-                                .map(|name| name.to_string_lossy().into_owned())
-                                .unwrap_or_else(|| path.to_string_lossy().into_owned());
-                            serde_json::json!({
-                                "path": path.to_string_lossy(),
-                                "name": name,
-                                "isDir": is_dir,
-                            })
+                    let window = win.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let Ok(items) = tauri::async_runtime::spawn_blocking(move || {
+                            paths
+                                .iter()
+                                .map(|path| {
+                                    let is_dir =
+                                        std::fs::metadata(path).is_ok_and(|meta| meta.is_dir());
+                                    let name = path
+                                        .file_name()
+                                        .map(|name| name.to_string_lossy().into_owned())
+                                        .unwrap_or_else(|| path.to_string_lossy().into_owned());
+                                    serde_json::json!({
+                                        "path": path.to_string_lossy(),
+                                        "name": name,
+                                        "isDir": is_dir,
+                                    })
+                                })
+                                .collect::<Vec<_>>()
                         })
-                        .collect();
-                    Some(serde_json::json!({
-                        "type": "drop",
-                        "x": position.x * factor,
-                        "y": position.y * factor,
-                        "items": items,
-                    }))
+                        .await
+                        else {
+                            return;
+                        };
+                        let detail = serde_json::json!({
+                            "type": "drop",
+                            "x": position.x * factor,
+                            "y": position.y * factor,
+                            "items": items,
+                        });
+                        if let Ok(detail) = serde_json::to_string(&detail) {
+                            let _ = window.eval(format!(
+                                "window.dispatchEvent(new CustomEvent(\"lacus:drag-drop\", {{ detail: {detail} }}))"
+                            ));
+                        }
+                    });
+                    None
                 }
                 _ => None,
             };

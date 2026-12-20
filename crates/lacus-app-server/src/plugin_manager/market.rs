@@ -706,12 +706,21 @@ async fn checkout_market(
     if unchanged == Some(commit.as_str()) {
         return Ok(None);
     }
-    let work = std::fs::canonicalize(acquire::work_dir(staging))
-        .map_err(|error| PluginError::new("acquire_failed", error.to_string()))?;
-    let catalog = Catalog::read(&work)?;
+    let staging_dir = acquire::work_dir(staging);
+    let catalog = tokio::task::spawn_blocking(move || -> Result<Catalog, PluginError> {
+        let work = std::fs::canonicalize(&staging_dir)
+            .map_err(|error| PluginError::new("acquire_failed", error.to_string()))?;
+        Catalog::read(&work)
+    })
+    .await
+    .map_err(task_failed)??;
     acquire::widen_sparse(&checkout_patterns(&catalog), staging).await?;
     phase("check");
     Ok(Some((commit, catalog)))
+}
+
+fn task_failed(error: tokio::task::JoinError) -> PluginError {
+    PluginError::new("acquire_failed", error.to_string())
 }
 
 impl Manager {
@@ -722,53 +731,58 @@ impl Manager {
     /// `plugin.market.list` (§3.8): every marketplace with its entries, each
     /// with the installed plugins it was installed as.
     pub(super) async fn market_list(&self) -> Result<Value, PluginError> {
-        let markets = Markets::read(&self.markets_path())?;
+        let path = self.markets_path();
         let record = self.state.record.lock().unwrap().clone();
-        let views = markets
-            .markets
-            .iter()
-            .map(|market| {
-                let mut view = json!({
-                    "name": market.name,
-                    "source": source_view(&market.source),
-                    "updated": market.updated,
-                });
-                match Catalog::read(&market.dir) {
-                    Ok(catalog) => {
-                        if let Some(description) = &catalog.description {
-                            view["description"] = json!(description);
-                        }
-                        if let Some(owner) = &catalog.owner {
-                            view["owner"] = json!(owner);
-                        }
-                        view["plugins"] = catalog
-                            .plugins
-                            .iter()
-                            .map(|entry| {
-                                let installed = record
-                                    .installed
-                                    .iter()
-                                    .filter(|installed| {
-                                        installed.origin.as_ref().is_some_and(|origin| {
-                                            origin.market.eq_ignore_ascii_case(&market.name)
-                                                && origin.plugin == entry.name
+        tokio::task::spawn_blocking(move || {
+            let markets = Markets::read(&path)?;
+            let views = markets
+                .markets
+                .iter()
+                .map(|market| {
+                    let mut view = json!({
+                        "name": market.name,
+                        "source": source_view(&market.source),
+                        "updated": market.updated,
+                    });
+                    match Catalog::read(&market.dir) {
+                        Ok(catalog) => {
+                            if let Some(description) = &catalog.description {
+                                view["description"] = json!(description);
+                            }
+                            if let Some(owner) = &catalog.owner {
+                                view["owner"] = json!(owner);
+                            }
+                            view["plugins"] = catalog
+                                .plugins
+                                .iter()
+                                .map(|entry| {
+                                    let installed = record
+                                        .installed
+                                        .iter()
+                                        .filter(|installed| {
+                                            installed.origin.as_ref().is_some_and(|origin| {
+                                                origin.market.eq_ignore_ascii_case(&market.name)
+                                                    && origin.plugin == entry.name
+                                            })
                                         })
-                                    })
-                                    .map(|installed| installed.id.clone())
-                                    .collect();
-                                entry_view(market, entry, installed)
-                            })
-                            .collect();
+                                        .map(|installed| installed.id.clone())
+                                        .collect();
+                                    entry_view(market, entry, installed)
+                                })
+                                .collect();
+                        }
+                        Err(error) => {
+                            view["plugins"] = json!([]);
+                            view["error"] = json!(error.to_string());
+                        }
                     }
-                    Err(error) => {
-                        view["plugins"] = json!([]);
-                        view["error"] = json!(error.to_string());
-                    }
-                }
-                view
-            })
-            .collect::<Vec<_>>();
-        Ok(json!({"markets": views}))
+                    view
+                })
+                .collect::<Vec<_>>();
+            Ok(json!({"markets": views}))
+        })
+        .await
+        .map_err(task_failed)?
     }
 
     /// `plugin.market.add` (§3.8).
@@ -779,15 +793,29 @@ impl Manager {
     ) -> Result<Value, PluginError> {
         let _markets = self.state.markets_lock.lock().await;
         let path = self.markets_path();
-        let mut markets = Markets::read(&path)?;
+        let read_path = path.clone();
+        let mut markets = tokio::task::spawn_blocking(move || Markets::read(&read_path))
+            .await
+            .map_err(task_failed)??;
         phase("fetch");
         let (catalog, source, dir) = match params.source {
-            AddSource::Path { path } => {
-                let dir = std::fs::canonicalize(&path).map_err(|error| {
-                    PluginError::new("invalid_source", format!("{}: {error}", path.display()))
-                })?;
+            AddSource::Path { path: source_path } => {
+                let display_path = source_path.clone();
+                let dir = tokio::task::spawn_blocking(move || {
+                    std::fs::canonicalize(&source_path).map_err(|error| {
+                        PluginError::new(
+                            "invalid_source",
+                            format!("{}: {error}", display_path.display()),
+                        )
+                    })
+                })
+                .await
+                .map_err(task_failed)??;
                 phase("check");
-                let catalog = Catalog::read(&dir)?;
+                let catalog_dir = dir.clone();
+                let catalog = tokio::task::spawn_blocking(move || Catalog::read(&catalog_dir))
+                    .await
+                    .map_err(task_failed)??;
                 (catalog, Source::Path { path: dir.clone() }, dir)
             }
             AddSource::Git { git, reference } => {
@@ -804,29 +832,35 @@ impl Manager {
             }
         };
         let name = catalog.name.clone();
-        let written = (|| {
-            market_key(&name)?;
-            if markets.find(&name).is_ok() {
+        let plugins = catalog.plugins.len();
+        let write_name = name.clone();
+        let write_source = source.clone();
+        let write_dir = dir.clone();
+        let written = tokio::task::spawn_blocking(move || {
+            market_key(&write_name)?;
+            if markets.find(&write_name).is_ok() {
                 return Err(PluginError::new(
                     "market_exists",
-                    format!("a marketplace named {name:?} is added"),
+                    format!("a marketplace named {write_name:?} is added"),
                 ));
             }
             markets.markets.push(Market {
-                name: name.clone(),
-                source: source.clone(),
-                dir: dir.clone(),
+                name: write_name,
+                source: write_source,
+                dir: write_dir,
                 updated: now(),
             });
             markets.write(&path)
-        })();
+        })
+        .await
+        .map_err(task_failed)?;
         if let Err(error) = written {
             if matches!(source, Source::Git { .. }) {
-                self.delete_market_dir(&dir);
+                self.delete_market_dir(&dir).await;
             }
             return Err(error);
         }
-        Ok(json!({"name": name, "plugins": catalog.plugins.len()}))
+        Ok(json!({"name": name, "plugins": plugins}))
     }
 
     /// Fetches a marketplace from Git into its sparse checkout and reads
@@ -855,7 +889,7 @@ impl Manager {
                 format!("a marketplace named {:?} is added", catalog.name),
             ));
         }
-        let dir = self.place_market(staging, &key, &commit)?;
+        let dir = self.place_market(staging, &key, &commit).await?;
         let source = Source::Git {
             git,
             reference,
@@ -868,29 +902,41 @@ impl Manager {
     /// Moves a marketplace's sparse checkout, the catalog and the entries'
     /// `.json` and `.md` files, to `<home>/plugins/.markets/<key>/<commit>`
     /// without its Git directory, which nothing reads again.
-    fn place_market(
+    async fn place_market(
         &self,
         staging: Staging,
         key: &str,
         commit: &str,
     ) -> Result<PathBuf, PluginError> {
-        let git_dir = acquire::work_dir(&staging).join(".git");
-        let _ = std::fs::remove_dir_all(git_dir);
-        let target = self.state.dirs.market_dir(key, commit)?;
-        if target.exists() {
-            self.state.dirs.delete(&target)?;
-        }
-        staging.place(&self.state.dirs, &target)
+        let dirs = self.state.dirs.clone();
+        let key = key.to_owned();
+        let commit = commit.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let git_dir = acquire::work_dir(&staging).join(".git");
+            let _ = std::fs::remove_dir_all(git_dir);
+            let target = dirs.market_dir(&key, &commit)?;
+            if target.exists() {
+                dirs.delete(&target)?;
+            }
+            staging.place(&dirs, &target)
+        })
+        .await
+        .map_err(task_failed)?
     }
 
     /// Deletes a marketplace checkout, and its name's directory once empty.
-    fn delete_market_dir(&self, dir: &Path) {
-        if self.state.dirs.delete(dir).is_ok()
-            && let Some(parent) = dir.parent()
-            && std::fs::read_dir(parent).is_ok_and(|mut entries| entries.next().is_none())
-        {
-            let _ = std::fs::remove_dir(parent);
-        }
+    async fn delete_market_dir(&self, dir: &Path) {
+        let dirs = self.state.dirs.clone();
+        let dir = dir.to_path_buf();
+        let _ = tokio::task::spawn_blocking(move || {
+            if dirs.delete(&dir).is_ok()
+                && let Some(parent) = dir.parent()
+                && std::fs::read_dir(parent).is_ok_and(|mut entries| entries.next().is_none())
+            {
+                let _ = std::fs::remove_dir(parent);
+            }
+        })
+        .await;
     }
 
     /// `plugin.market.update` (§3.8): a Git marketplace fetches its tip
@@ -903,26 +949,35 @@ impl Manager {
     ) -> Result<Value, PluginError> {
         let _markets = self.state.markets_lock.lock().await;
         let path = self.markets_path();
-        let mut markets = Markets::read(&path)?;
+        let read_path = path.clone();
+        let mut markets = tokio::task::spawn_blocking(move || Markets::read(&read_path))
+            .await
+            .map_err(task_failed)??;
         let market = markets.find(name)?.clone();
-        let Source::Git {
-            git,
-            reference,
-            commit: old,
-            ..
-        } = &market.source
-        else {
+        let git_source = match &market.source {
+            Source::Git {
+                git,
+                reference,
+                commit,
+                ..
+            } => Some((git.clone(), reference.clone(), commit.clone())),
+            _ => None,
+        };
+        let Some((git, reference, old)) = git_source else {
             phase("check");
-            let catalog = Catalog::read(&market.dir)?;
-            self.touch_market(&mut markets, &market.name, None)?;
-            return Ok(
-                json!({"name": market.name, "changed": false, "plugins": catalog.plugins.len()}),
-            );
+            let (name, plugins) = tokio::task::spawn_blocking(move || {
+                let catalog = Catalog::read(&market.dir)?;
+                touch_market(&mut markets, &market.name, None, &path)?;
+                Ok::<_, PluginError>((market.name, catalog.plugins.len()))
+            })
+            .await
+            .map_err(task_failed)??;
+            return Ok(json!({"name": name, "changed": false, "plugins": plugins}));
         };
         phase("fetch");
         let staging = self.state.dirs.stage()?;
         let Some((commit, catalog)) = checkout_market(
-            git,
+            &git,
             reference.as_deref(),
             Some(old.as_str()),
             &staging,
@@ -931,51 +986,39 @@ impl Manager {
         .await?
         else {
             phase("check");
-            let catalog = Catalog::read(&market.dir)?;
-            self.touch_market(&mut markets, &market.name, None)?;
-            return Ok(
-                json!({"name": market.name, "changed": false, "plugins": catalog.plugins.len()}),
-            );
+            let (name, plugins) = tokio::task::spawn_blocking(move || {
+                let catalog = Catalog::read(&market.dir)?;
+                touch_market(&mut markets, &market.name, None, &path)?;
+                Ok::<_, PluginError>((market.name, catalog.plugins.len()))
+            })
+            .await
+            .map_err(task_failed)??;
+            return Ok(json!({"name": name, "changed": false, "plugins": plugins}));
         };
         let key = market_key(&market.name)?;
-        let dir = self.place_market(staging, &key, &commit)?;
+        let dir = self.place_market(staging, &key, &commit).await?;
         let source = Source::Git {
-            git: git.clone(),
-            reference: reference.clone(),
+            git,
+            reference,
             commit,
             subdir: None,
         };
-        if let Err(error) =
-            self.touch_market(&mut markets, &market.name, Some((source, dir.clone())))
-        {
-            self.delete_market_dir(&dir);
+        let name = market.name.clone();
+        let plugins = catalog.plugins.len();
+        let cleanup_dir = dir.clone();
+        let written = tokio::task::spawn_blocking(move || {
+            touch_market(&mut markets, &name, Some((source, dir)), &path)
+        })
+        .await
+        .map_err(task_failed)?;
+        if let Err(error) = written {
+            self.delete_market_dir(&cleanup_dir).await;
             return Err(error);
         }
-        if market.dir != dir {
-            self.delete_market_dir(&market.dir);
+        if market.dir != cleanup_dir {
+            self.delete_market_dir(&market.dir).await;
         }
-        Ok(json!({"name": market.name, "changed": true, "plugins": catalog.plugins.len()}))
-    }
-
-    /// Stamps the marketplace `name` as updated now, with its new source and
-    /// directory when it has them, and writes the record.
-    fn touch_market(
-        &self,
-        markets: &mut Markets,
-        name: &str,
-        replaced: Option<(Source, PathBuf)>,
-    ) -> Result<(), PluginError> {
-        let market = markets
-            .markets
-            .iter_mut()
-            .find(|market| market.name == name)
-            .ok_or_else(|| market_not_found(name))?;
-        market.updated = now();
-        if let Some((source, dir)) = replaced {
-            market.source = source;
-            market.dir = dir;
-        }
-        markets.write(&self.markets_path())
+        Ok(json!({"name": market.name, "changed": true, "plugins": plugins}))
     }
 
     /// `plugin.market.remove` (§3.8): the plugins installed from it stay
@@ -983,41 +1026,75 @@ impl Manager {
     pub(super) async fn market_remove(&self, name: &str) -> Result<Value, PluginError> {
         let _markets = self.state.markets_lock.lock().await;
         let path = self.markets_path();
-        let mut markets = Markets::read(&path)?;
-        let market = markets.find(name)?.clone();
-        markets
-            .markets
-            .retain(|current| current.name != market.name);
-        markets.write(&path)?;
+        let name = name.to_owned();
+        let market = tokio::task::spawn_blocking(move || {
+            let mut markets = Markets::read(&path)?;
+            let market = markets.find(&name)?.clone();
+            markets
+                .markets
+                .retain(|current| current.name != market.name);
+            markets.write(&path)?;
+            Ok::<_, PluginError>(market)
+        })
+        .await
+        .map_err(task_failed)??;
         if matches!(market.source, Source::Git { .. }) {
-            self.delete_market_dir(&market.dir);
+            self.delete_market_dir(&market.dir).await;
         }
         Ok(json!({"name": market.name}))
     }
 
     /// The source an entry of an added marketplace installs from.
-    pub(super) fn market_entry(
+    pub(super) async fn market_entry(
         &self,
         market: &str,
         plugin: &str,
     ) -> Result<(String, Resolved, Definition), PluginError> {
-        let markets = Markets::read(&self.markets_path())?;
-        let market = markets.find(market)?;
-        let catalog = Catalog::read(&market.dir)?;
-        let entry = catalog
-            .plugins
-            .iter()
-            .find(|entry| entry.name == plugin)
-            .ok_or_else(|| {
-                PluginError::new(
-                    "plugin_not_found",
-                    format!("{plugin:?} is not in the marketplace {:?}", market.name),
-                )
-            })?;
-        Ok((
-            market.name.clone(),
-            market.resolve(entry)?,
-            definition(entry),
-        ))
+        let path = self.markets_path();
+        let market = market.to_owned();
+        let plugin = plugin.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let markets = Markets::read(&path)?;
+            let market = markets.find(&market)?;
+            let catalog = Catalog::read(&market.dir)?;
+            let entry = catalog
+                .plugins
+                .iter()
+                .find(|entry| entry.name == plugin)
+                .ok_or_else(|| {
+                    PluginError::new(
+                        "plugin_not_found",
+                        format!("{plugin:?} is not in the marketplace {:?}", market.name),
+                    )
+                })?;
+            Ok((
+                market.name.clone(),
+                market.resolve(entry)?,
+                definition(entry),
+            ))
+        })
+        .await
+        .map_err(task_failed)?
     }
+}
+
+/// Stamps the marketplace `name` as updated now, with its new source and
+/// directory when it has them, and writes the record.
+fn touch_market(
+    markets: &mut Markets,
+    name: &str,
+    replaced: Option<(Source, PathBuf)>,
+    path: &Path,
+) -> Result<(), PluginError> {
+    let market = markets
+        .markets
+        .iter_mut()
+        .find(|market| market.name == name)
+        .ok_or_else(|| market_not_found(name))?;
+    market.updated = now();
+    if let Some((source, dir)) = replaced {
+        market.source = source;
+        market.dir = dir;
+    }
+    markets.write(path)
 }

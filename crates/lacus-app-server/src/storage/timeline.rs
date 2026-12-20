@@ -1080,7 +1080,10 @@ pub struct TurnWindow {
 #[derive(Clone)]
 pub struct SessionStore {
     pub(super) timeline: Arc<SqliteTimelineStore>,
-    pub(super) search: Arc<tokio::sync::Mutex<Option<super::search::SessionSearchIndex>>>,
+    pub(super) search: Arc<std::sync::Mutex<Option<super::search::SessionSearchIndex>>>,
+    /// Serializes search index operations across awaits; the inner state
+    /// mutex is only held inside blocking tasks.
+    pub(super) search_gate: Arc<tokio::sync::Mutex<()>>,
     pub(super) search_path: Option<PathBuf>,
     /// The file steps on the Session's resource node: Session files and the
     /// command output a delete removes.
@@ -1120,6 +1123,7 @@ impl SessionStore {
         Self {
             timeline,
             search: Arc::default(),
+            search_gate: Arc::default(),
             search_path,
             files,
             titles,

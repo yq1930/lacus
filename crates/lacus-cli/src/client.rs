@@ -326,6 +326,7 @@ pub async fn connect_inner(options: &Options, start: bool) -> Result<Option<Clie
         .into());
     }
     let log_path = native_home.join("daemon.log");
+    rotate_daemon_log(&log_path);
     let mut log = std::fs::OpenOptions::new();
     log.create(true).append(true);
     #[cfg(unix)]
@@ -446,6 +447,20 @@ pub async fn connect_inner(options: &Options, start: bool) -> Result<Option<Clie
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+}
+
+const DAEMON_LOG_ROTATE_BYTES: u64 = 10 * 1024 * 1024;
+
+fn rotate_daemon_log(path: &Path) {
+    let Ok(metadata) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    if !metadata.file_type().is_file() || metadata.len() < DAEMON_LOG_ROTATE_BYTES {
+        return;
+    }
+    let mut rotated = path.as_os_str().to_os_string();
+    rotated.push(".1");
+    let _ = std::fs::rename(path, PathBuf::from(rotated));
 }
 
 /// The storage startup note this child left, if it is a private file owned by

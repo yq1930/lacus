@@ -771,7 +771,6 @@ impl ToolProvider for Sources {
         if self.0.defer_threshold == 0 {
             return entries.into_iter().map(|(_, set)| set).collect();
         }
-        let settled = self.settled();
         let mut deferred = self.0.deferred.lock().unwrap();
         if !deferred.deferred_active {
             let total_eligible: usize = entries
@@ -779,8 +778,8 @@ impl ToolProvider for Sources {
                 .map(|(_, set)| eligible_tool_count(self.0.allowed_tools.as_deref(), set))
                 .sum();
             if total_eligible <= self.0.defer_threshold {
-                if settled {
-                    for (id, _) in &entries {
+                for (id, set) in &entries {
+                    if !set.tools.is_empty() {
                         deferred.inline_servers.insert(id.clone());
                     }
                 }

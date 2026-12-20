@@ -352,7 +352,7 @@ pub async fn choose_workspace(
 /// anything that could run, and when no application opens it. A `:line` or
 /// `:line:column` suffix that is not part of the name is dropped.
 #[tauri::command]
-pub fn open_workspace_path(
+pub async fn open_workspace_path(
     app: AppHandle,
     window: WebviewWindow,
     path: String,
@@ -361,13 +361,19 @@ pub fn open_workspace_path(
     if !in_local_workspace(&app, &window)? {
         return Err("Opening files is only available in the local workspace".into());
     }
-    let target = existing(&path).ok_or_else(|| format!("{path} does not exist"))?;
-    // What opens is the file the links end at: a link named like a document
-    // must not open a target of a kind that runs, so the checks and the
-    // open both use the resolved path.
-    let resolved = std::fs::canonicalize(&target).map_err(|error| error.to_string())?;
+    let (target, resolved, openable) = tauri::async_runtime::spawn_blocking(move || {
+        let target = existing(&path).ok_or_else(|| format!("{path} does not exist"))?;
+        // What opens is the file the links end at: a link named like a document
+        // must not open a target of a kind that runs, so the checks and the
+        // open both use the resolved path.
+        let resolved = std::fs::canonicalize(&target).map_err(|error| error.to_string())?;
+        let openable = openable(&resolved);
+        Ok::<_, String>((target, resolved, openable))
+    })
+    .await
+    .map_err(|error| error.to_string())??;
     let opener = app.opener();
-    if reveal || !openable(&resolved) {
+    if reveal || !openable {
         return opener
             .reveal_item_in_dir(&target)
             .map_err(|error| error.to_string());

@@ -590,7 +590,7 @@ pub(crate) fn convert(
                 None => (&prompt[..], logical_blocks(&prompt)),
             };
             let tail_is_cacheable = prefix.last().is_some_and(is_cacheable_message);
-            if tail_is_cacheable && !blocks.is_empty() {
+            if (tail_is_cacheable || cache_prefix_end.is_some()) && !blocks.is_empty() {
                 if blocks.len() >= 2 && cache_breakpoints + 2 <= ANTHROPIC_CACHE_BREAKPOINTS {
                     for index in blocks[blocks.len() - 2..].iter().copied() {
                         mark_message_cache_breakpoint(&mut prompt[index], cache_breakpoint());

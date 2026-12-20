@@ -287,6 +287,7 @@ fn measure(layout: &Layout, cancel: CancellationToken) -> Measured {
     special.insert(native.join(COMMAND_OUTPUT_DIRECTORY), Part::Output as usize);
     special.insert(program.clone(), Part::Program as usize);
     special.insert(native.join("daemon.log"), Part::Logs as usize);
+    special.insert(native.join("daemon.log.1"), Part::Logs as usize);
     special.insert(native.join("model-log"), Part::Logs as usize);
     special.insert(home.join("diagnostics"), Part::Logs as usize);
     let mut counter = Counter::new(Instant::now() + WALK_LIMIT, cancel);

@@ -1347,7 +1347,8 @@ impl Manager {
                     (id, manifest, source, dir, None, None)
                 }
                 SourceParams::Market { market, plugin } => {
-                    let (market, resolved, definition) = self.market_entry(&market, &plugin)?;
+                    let (market, resolved, definition) =
+                        self.market_entry(&market, &plugin).await?;
                     let origin = Some(Origin { market, plugin });
                     match resolved {
                         market::Resolved::Path(dir) => {
@@ -1649,7 +1650,7 @@ impl Manager {
         // A plugin whose directory is the local marketplace's is read with
         // the entry's definition as the marketplace has it now (§2.6, §3.8).
         let definition = match local_market {
-            Some(origin) => match self.market_entry(&origin.market, &origin.plugin) {
+            Some(origin) => match self.market_entry(&origin.market, &origin.plugin).await {
                 Ok((_, market::Resolved::Path(path), definition)) if path == dir => {
                     Some(definition)
                 }
@@ -1757,18 +1758,23 @@ impl Manager {
         // A plugin installed from a marketplace follows its entry's Git
         // source, which may pin a commit, unless the caller gives a ref;
         // every other update fetches the recorded source again (§3.8).
-        let (url, reference, sha, subdir, definition) = if reference.is_none()
+        let market_source = if reference.is_none()
             && let Some(origin) = &entry.origin
-            && let Ok((
-                _,
-                market::Resolved::Git {
-                    url,
-                    reference,
-                    sha,
-                    subdir,
-                },
-                definition,
-            )) = self.market_entry(&origin.market, &origin.plugin)
+        {
+            self.market_entry(&origin.market, &origin.plugin).await.ok()
+        } else {
+            None
+        };
+        let (url, reference, sha, subdir, definition) = if let Some((
+            _,
+            market::Resolved::Git {
+                url,
+                reference,
+                sha,
+                subdir,
+            },
+            definition,
+        )) = market_source
         {
             (url, reference, sha, subdir, Some(definition))
         } else {

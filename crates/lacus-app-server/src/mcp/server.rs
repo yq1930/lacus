@@ -40,7 +40,7 @@ use std::{
     collections::{BTreeSet, HashMap},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
@@ -1505,12 +1505,19 @@ fn http_configuration(
     Ok(config)
 }
 
+static CLIENT: OnceLock<std::result::Result<Client, String>> = OnceLock::new();
+
 fn http_client() -> Result<Client> {
-    Client::builder()
-        .redirect(reqwest_mcp::redirect::Policy::none())
-        .retry(reqwest_mcp::retry::never())
-        .connect_timeout(Duration::from_secs(15))
-        .build()
+    CLIENT
+        .get_or_init(|| {
+            Client::builder()
+                .redirect(reqwest_mcp::redirect::Policy::none())
+                .retry(reqwest_mcp::retry::never())
+                .connect_timeout(Duration::from_secs(15))
+                .build()
+                .map_err(|error| error.to_string())
+        })
+        .clone()
         .map_err(|_| McpServerError::Configuration("HTTP client initialization failed"))
 }
 

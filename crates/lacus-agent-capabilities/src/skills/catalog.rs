@@ -26,6 +26,7 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 const SKILLS_DIR: &str = ".agents/skills";
 const CLAUDE_DIR: &str = ".claude";
+const MAX_PROJECT_CACHE: usize = 64;
 
 /// The catalog advanced to `version`: a root was rescanned or the disabled set
 /// changed. It never carries the view; a listener queries the catalog.
@@ -52,6 +53,17 @@ struct CatalogState {
     projects: HashMap<PathBuf, Arc<RootSnapshot>>,
     settings: Result<SkillSettingsSnapshot, SkillsError>,
     version: CatalogVersion,
+}
+
+fn cache_project(
+    projects: &mut HashMap<PathBuf, Arc<RootSnapshot>>,
+    root: PathBuf,
+    snapshot: Arc<RootSnapshot>,
+) {
+    if !projects.contains_key(&root) && projects.len() >= MAX_PROJECT_CACHE {
+        projects.clear();
+    }
+    projects.insert(root, snapshot);
 }
 
 /// Process-wide Skill discovery and global enablement.
@@ -186,17 +198,68 @@ impl SkillsCatalog {
             Some(cwd) => self.project_scope(cwd).await,
             None => None,
         };
-        let mut state = self.state.lock().await;
-        if state.user.is_none() {
-            state.user = Some(
-                Self::first_scan(
-                    self.user_root.clone(),
-                    Some(self.user_claude.clone()),
-                    RootKind::User,
-                )
-                .await,
-            );
+        enum Scanned {
+            User(Arc<RootSnapshot>),
+            Plugin {
+                plugin: String,
+                registration: PluginSkills,
+                snapshot: Arc<RootSnapshot>,
+            },
+            Project {
+                root: PathBuf,
+                snapshot: Arc<RootSnapshot>,
+            },
         }
+        let (missing_user, missing_plugins, missing_project) = {
+            let mut state = self.state.lock().await;
+            let registered = state
+                .settings
+                .as_ref()
+                .map(|settings| settings.plugins.clone())
+                .map_err(Clone::clone)?;
+            state
+                .plugins
+                .retain(|plugin, (registration, _)| registered.get(plugin) == Some(registration));
+            let missing_plugins: Vec<(String, PluginSkills)> = registered
+                .iter()
+                .filter(|(plugin, _)| !state.plugins.contains_key(*plugin))
+                .map(|(plugin, registration)| (plugin.clone(), registration.clone()))
+                .collect();
+            let missing_project = project_scope
+                .as_ref()
+                .filter(|(root, _)| !state.projects.contains_key(root))
+                .cloned();
+            (state.user.is_none(), missing_plugins, missing_project)
+        };
+        let mut scans: Vec<futures_util::future::BoxFuture<'static, Scanned>> = Vec::new();
+        if missing_user {
+            let root = self.user_root.clone();
+            let claude = Some(self.user_claude.clone());
+            scans.push(Box::pin(async move {
+                Scanned::User(Self::first_scan(root, claude, RootKind::User).await)
+            }));
+        }
+        for (plugin, registration) in missing_plugins {
+            scans.push(Box::pin(async move {
+                let snapshot = first_plugin_scan(plugin.clone(), registration.clone()).await;
+                Scanned::Plugin {
+                    plugin,
+                    registration,
+                    snapshot,
+                }
+            }));
+        }
+        if let Some((root, claude)) = missing_project {
+            let scan_root = root.clone();
+            scans.push(Box::pin(async move {
+                Scanned::Project {
+                    root,
+                    snapshot: Self::first_scan(scan_root, claude, RootKind::Project).await,
+                }
+            }));
+        }
+        let scanned = futures_util::future::join_all(scans).await;
+        let mut state = self.state.lock().await;
         let registered = state
             .settings
             .as_ref()
@@ -204,21 +267,34 @@ impl SkillsCatalog {
             .map_err(Clone::clone)?;
         state
             .plugins
-            .retain(|plugin, (registration, _)| registered.get(plugin) == Some(&*registration));
-        for (plugin, registration) in registered {
-            if let std::collections::btree_map::Entry::Vacant(entry) = state.plugins.entry(plugin) {
-                let plugin_id = entry.key().clone();
-                let snapshot = first_plugin_scan(plugin_id, registration.clone()).await;
-                entry.insert((registration, snapshot));
+            .retain(|plugin, (registration, _)| registered.get(plugin) == Some(registration));
+        for item in scanned {
+            match item {
+                Scanned::User(snapshot) => {
+                    if state.user.is_none() {
+                        state.user = Some(snapshot);
+                    }
+                }
+                Scanned::Plugin {
+                    plugin,
+                    registration,
+                    snapshot,
+                } => {
+                    if registered.get(&plugin) == Some(&registration) {
+                        state
+                            .plugins
+                            .entry(plugin)
+                            .or_insert((registration, snapshot));
+                    }
+                }
+                Scanned::Project { root, snapshot } => {
+                    if !state.projects.contains_key(&root) {
+                        cache_project(&mut state.projects, root, snapshot);
+                    }
+                }
             }
         }
         let project_root = project_scope.as_ref().map(|(root, _)| root.clone());
-        if let Some((root, claude)) = project_scope
-            && !state.projects.contains_key(&root)
-        {
-            let snapshot = Self::first_scan(root.clone(), claude, RootKind::Project).await;
-            state.projects.insert(root, snapshot);
-        }
         let roots =
             std::iter::once((
                 SkillSource::User,
@@ -459,7 +535,7 @@ impl SkillsCatalog {
         }
         if let Some((root, project)) = project {
             issues.extend(project.issues.iter().cloned());
-            state.projects.insert(root, Arc::new(project));
+            cache_project(&mut state.projects, root, Arc::new(project));
         }
         Ok((self.advance(&mut state), issues))
     }

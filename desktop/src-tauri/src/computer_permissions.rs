@@ -9,10 +9,11 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
     sync::{Arc, OnceLock},
+    time::Duration,
 };
 use tauri::{AppHandle, Manager, WebviewWindow};
 use tauri_plugin_opener::OpenerExt;
-use tauri_plugin_shell::ShellExt;
+use tauri_plugin_shell::{ShellExt, process::CommandEvent};
 
 #[repr(C)]
 struct CFDictionaryKeyCallBacks {
@@ -136,14 +137,30 @@ async fn screen_recording(app: &AppHandle) -> bool {
     if CGPreflightScreenCaptureAccess() {
         return true;
     }
+    const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
     let Ok(command) = app.shell().sidecar("lacus-cli") else {
         return false;
     };
-    command
-        .args(["--probe-screen-recording"])
-        .output()
-        .await
-        .is_ok_and(|output| output.status.success())
+    let Ok((mut rx, child)) = command.args(["--probe-screen-recording"]).spawn() else {
+        return false;
+    };
+    let waited = tokio::time::timeout(PROBE_TIMEOUT, async move {
+        let mut success = false;
+        while let Some(event) = rx.recv().await {
+            if let CommandEvent::Terminated(status) = event {
+                success = status.code == Some(0);
+            }
+        }
+        success
+    })
+    .await;
+    match waited {
+        Ok(success) => success,
+        Err(_) => {
+            let _ = child.kill();
+            false
+        }
+    }
 }
 
 async fn permission_info(app: &AppHandle) -> Result<DesktopPermissionInfo, String> {

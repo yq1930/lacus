@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
     num::NonZeroU64,
-    path::Path,
+    path::{Path, PathBuf},
     time::Duration,
 };
 use tokio_util::sync::CancellationToken;
@@ -520,24 +520,70 @@ fn commit_search_batch(
     Ok(())
 }
 
+type SearchSlot = std::sync::Arc<std::sync::Mutex<Option<SessionSearchIndex>>>;
+
+async fn with_index<T: Send + 'static>(
+    slot: SearchSlot,
+    path: Option<PathBuf>,
+    cancel: CancellationToken,
+    operation: impl FnOnce(&mut SessionSearchIndex) -> Result<T> + Send + 'static,
+) -> Result<T> {
+    check(&cancel)?;
+    tokio::task::spawn_blocking(move || {
+        check(&cancel)?;
+        let mut slot = slot.lock().unwrap();
+        if slot.is_none() {
+            *slot = Some(SessionSearchIndex::new(path.as_deref())?);
+        }
+        operation(slot.as_mut().expect("search index initialized"))
+    })
+    .await
+    .map_err(error)?
+}
+
+async fn ensure_index(
+    slot: &SearchSlot,
+    path: Option<&Path>,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    with_index(
+        slot.clone(),
+        path.map(Path::to_path_buf),
+        cancel.clone(),
+        |_| Ok(()),
+    )
+    .await
+}
+
 async fn sync_sessions(
     timeline: &super::timeline::SqliteTimelineStore,
-    index: &mut SessionSearchIndex,
+    slot: &SearchSlot,
+    path: Option<&Path>,
     sessions: &[(String, u64)],
     prune: bool,
     cancel: &CancellationToken,
 ) -> Result<()> {
+    ensure_index(slot, path, cancel).await?;
     if prune {
-        let visible: HashSet<&str> = sessions.iter().map(|(id, _)| id.as_str()).collect();
-        let obsolete: Vec<_> = index
-            .scanned
-            .keys()
-            .filter(|id| !visible.contains(id.as_str()))
-            .cloned()
-            .collect();
-        for id in obsolete {
-            index.forget_session(&id)?;
-        }
+        let visible: HashSet<String> = sessions.iter().map(|(id, _)| id.clone()).collect();
+        with_index(
+            slot.clone(),
+            path.map(Path::to_path_buf),
+            cancel.clone(),
+            move |index| {
+                let obsolete: Vec<_> = index
+                    .scanned
+                    .keys()
+                    .filter(|id| !visible.contains(*id))
+                    .cloned()
+                    .collect();
+                for id in obsolete {
+                    index.forget_session(&id)?;
+                }
+                Ok(())
+            },
+        )
+        .await?;
     }
     let selection = selection(PAGE);
     for (id, through) in sessions {
@@ -545,18 +591,24 @@ async fn sync_sessions(
         let id = id.clone();
         let through = *through;
         let key = main_branch(&id);
-        if index
-            .scanned
-            .get(&id)
-            .is_some_and(|item| item.through > through)
-        {
-            index.forget_session(&id)?;
-        }
-        let scan = index.scanned.entry(id.clone()).or_default();
-        if scan.through >= through {
+        let scan = with_index(slot.clone(), path.map(Path::to_path_buf), cancel.clone(), {
+            let id = id.clone();
+            move |index| {
+                if index
+                    .scanned
+                    .get(&id)
+                    .is_some_and(|item| item.through > through)
+                {
+                    index.forget_session(&id)?;
+                }
+                Ok(index.scanned.entry(id).or_default().clone())
+            }
+        })
+        .await?;
+        let mut next = scan;
+        if next.through >= through {
             continue;
         }
-        let mut next = scan.clone();
         let mut documents = Vec::new();
         let mut pages = 0usize;
         while next.through < through {
@@ -575,65 +627,110 @@ async fn sync_sessions(
             };
             pages += 1;
             if pages >= 8 || documents.len() >= 2_048 {
-                commit_search_batch(&mut index.db, &id, &mut documents, &next, cancel)?;
-                *scan = next.clone();
+                let documents = std::mem::take(&mut documents);
+                let id = id.clone();
+                let next_commit = next.clone();
+                let commit_cancel = cancel.clone();
+                with_index(
+                    slot.clone(),
+                    path.map(Path::to_path_buf),
+                    cancel.clone(),
+                    move |index| {
+                        let mut documents = documents;
+                        commit_search_batch(
+                            &mut index.db,
+                            &id,
+                            &mut documents,
+                            &next_commit,
+                            &commit_cancel,
+                        )?;
+                        index.scanned.insert(id, next_commit);
+                        Ok(())
+                    },
+                )
+                .await?;
                 pages = 0;
             }
         }
-        if pages > 0 || !documents.is_empty() {
-            commit_search_batch(&mut index.db, &id, &mut documents, &next, cancel)?;
-        }
-        *scan = next;
+        let need_commit = pages > 0 || !documents.is_empty();
+        let id = id.clone();
+        let next = next.clone();
+        let commit_cancel = cancel.clone();
+        with_index(
+            slot.clone(),
+            path.map(Path::to_path_buf),
+            cancel.clone(),
+            move |index| {
+                let mut documents = documents;
+                if need_commit {
+                    commit_search_batch(&mut index.db, &id, &mut documents, &next, &commit_cancel)?;
+                }
+                index.scanned.insert(id, next);
+                Ok(())
+            },
+        )
+        .await?;
     }
     Ok(())
 }
 
 impl SessionStore {
-    async fn search_index(
+    async fn lock_search(
         &self,
         cancel: &CancellationToken,
-    ) -> Result<tokio::sync::MutexGuard<'_, Option<SessionSearchIndex>>> {
-        let mut slot = tokio::select! {
-            slot = self.search.lock() => slot,
-            _ = cancel.cancelled() => return Err(AgentError::Cancelled("Session search cancelled".into())),
-        };
-        if slot.is_none() {
-            *slot = Some(SessionSearchIndex::new(self.search_path.as_deref())?);
+    ) -> Result<tokio::sync::MutexGuard<'_, ()>> {
+        tokio::select! {
+            gate = self.search_gate.lock() => Ok(gate),
+            _ = cancel.cancelled() => Err(AgentError::Cancelled("Session search cancelled".into())),
         }
-        Ok(slot)
     }
 
     pub(crate) async fn forget_search_session(&self, session_id: &str) -> Result<()> {
-        let mut slot = self.search.lock().await;
-        if slot.is_none() {
-            if self
-                .search_path
-                .as_deref()
-                .is_some_and(|path| path.exists())
-            {
-                *slot = Some(SessionSearchIndex::new(self.search_path.as_deref())?);
-            } else {
-                return Ok(());
+        let _gate = self.search_gate.lock().await;
+        let slot = self.search.clone();
+        let path = self.search_path.clone();
+        let session_id = session_id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let mut slot = slot.lock().unwrap();
+            if slot.is_none() {
+                if path.as_deref().is_some_and(Path::exists) {
+                    *slot = Some(SessionSearchIndex::new(path.as_deref())?);
+                } else {
+                    return Ok(());
+                }
             }
-        }
-        if let Some(index) = slot.as_mut() {
-            index.forget_session(session_id)?;
-        }
-        Ok(())
+            if let Some(index) = slot.as_mut() {
+                index.forget_session(&session_id)?;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(error)?
     }
 
     pub(crate) async fn close_search(&self) {
-        let mut slot = self.search.lock().await;
-        slot.take();
+        let _gate = self.search_gate.lock().await;
+        let slot = self.search.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            slot.lock().unwrap().take();
+        })
+        .await;
     }
 
     pub(crate) async fn warm_search_index(&self, cancel: CancellationToken) -> Result<()> {
         check(&cancel)?;
         let sessions = self.warmup_sessions(cancel.clone()).await?;
         check(&cancel)?;
-        let mut slot = self.search_index(&cancel).await?;
-        let index = slot.as_mut().expect("search index initialized");
-        sync_sessions(&self.timeline, index, &sessions, true, &cancel).await
+        let _gate = self.lock_search(&cancel).await?;
+        sync_sessions(
+            &self.timeline,
+            &self.search,
+            self.search_path.as_deref(),
+            &sessions,
+            true,
+            &cancel,
+        )
+        .await
     }
 
     async fn warmup_sessions(&self, cancel: CancellationToken) -> Result<Vec<(String, u64)>> {
@@ -699,11 +796,25 @@ impl SessionStore {
             .iter()
             .map(|item| (item.session.session_id.clone(), item.session.sequence))
             .collect();
-        let mut slot = self.search_index(&cancel).await?;
-        let index = slot.as_mut().expect("search index initialized");
-        sync_sessions(&self.timeline, index, &entries, true, &cancel).await?;
+        let _gate = self.lock_search(&cancel).await?;
+        sync_sessions(
+            &self.timeline,
+            &self.search,
+            self.search_path.as_deref(),
+            &entries,
+            true,
+            &cancel,
+        )
+        .await?;
         check(&cancel)?;
-        index.document_matches(query, limit)
+        let query = query.to_owned();
+        with_index(
+            self.search.clone(),
+            self.search_path.clone(),
+            cancel,
+            move |index| index.document_matches(&query, limit),
+        )
+        .await
     }
 
     /// `session_id`'s conversation on its main branch through `through`, in

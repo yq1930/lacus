@@ -31,6 +31,8 @@ const STOP_TIMEOUT: Duration = Duration::from_secs(35);
 /// How much of `ssh`'s stderr an error quotes.
 const STDERR_TAIL: usize = 600;
 const NAME_MAX: usize = 80;
+/// Serializes SSH host file loads and stores across commands.
+static SSH_STORE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// A computer Lacus reaches with `ssh`.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -95,6 +97,11 @@ impl Ssh {
     }
 
     fn list(&self, app: &AppHandle) -> Vec<Host> {
+        let _store = SSH_STORE_LOCK.lock().unwrap();
+        self.list_locked(app)
+    }
+
+    fn list_locked(&self, app: &AppHandle) -> Vec<Host> {
         let mut hosts = self.hosts.lock().unwrap();
         hosts
             .get_or_insert_with(|| {
@@ -106,23 +113,25 @@ impl Ssh {
             .clone()
     }
 
-    fn store(&self, app: &AppHandle, hosts: Vec<Host>) -> Result<(), Failure> {
+    fn store_locked(&self, app: &AppHandle, hosts: Vec<Host>) -> Result<(), Failure> {
         use std::os::unix::fs::OpenOptionsExt;
         let file = Self::file(app);
-        let staged = file.with_extension("json.tmp");
+        let staged = file.with_file_name(format!("{HOSTS_FILE}.{}.tmp", uuid::Uuid::new_v4()));
         let bytes = serde_json::to_vec_pretty(&hosts).map_err(|error| error.to_string())?;
-        std::fs::OpenOptions::new()
+        let written = std::fs::OpenOptions::new()
             .write(true)
-            .create(true)
-            .truncate(true)
+            .create_new(true)
             .mode(0o600)
             .open(&staged)
             .and_then(|mut out| {
                 out.write_all(&bytes)?;
                 out.sync_all()
             })
-            .and_then(|()| std::fs::rename(&staged, &file))
-            .map_err(|error| format!("无法保存 SSH 主机：{error}"))?;
+            .and_then(|()| std::fs::rename(&staged, &file));
+        if let Err(error) = written {
+            let _ = std::fs::remove_file(&staged);
+            return Err(format!("无法保存 SSH 主机：{error}"));
+        }
         *self.hosts.lock().unwrap() = Some(hosts);
         Ok(())
     }
@@ -211,18 +220,23 @@ fn ssh(app: &AppHandle) -> Arc<Ssh> {
 
 /// The saved hosts and whether each one's window is connected.
 #[tauri::command]
-pub fn ssh_hosts(app: AppHandle, window: WebviewWindow) -> Result<Vec<HostState>, Failure> {
+pub async fn ssh_hosts(app: AppHandle, window: WebviewWindow) -> Result<Vec<HostState>, Failure> {
     require_local(&app, &window)?;
     let ssh = ssh(&app);
+    let worker_ssh = ssh.clone();
+    let worker_app = app.clone();
+    let listed = tauri::async_runtime::spawn_blocking(move || worker_ssh.list(&worker_app))
+        .await
+        .map_err(|error| error.to_string())?;
     let links = ssh.links.lock().unwrap();
-    let mut hosts: Vec<HostState> = ssh
-        .list(&app)
+    let mut hosts: Vec<HostState> = listed
         .into_iter()
         .map(|host| HostState {
             connected: links.contains_key(&host.id),
             host,
         })
         .collect();
+    drop(links);
     hosts.sort_by_key(|state| state.host.name.to_lowercase());
     Ok(hosts)
 }
@@ -230,7 +244,7 @@ pub fn ssh_hosts(app: AppHandle, window: WebviewWindow) -> Result<Vec<HostState>
 /// Adds a host, or changes the one `input.id` names; a changed host's open
 /// window is closed, since it reached the old address.
 #[tauri::command]
-pub fn save_ssh_host(
+pub async fn save_ssh_host(
     app: AppHandle,
     window: WebviewWindow,
     input: HostInput,
@@ -238,27 +252,35 @@ pub fn save_ssh_host(
     require_local(&app, &window)?;
     let host = validate(input)?;
     let ssh = ssh(&app);
-    let mut hosts = ssh.list(&app);
-    if hosts
-        .iter()
-        .any(|other| other.id != host.id && other.name.eq_ignore_ascii_case(&host.name))
-    {
-        return Err(format!("已有名为“{}”的 SSH 主机。", host.name));
-    }
-    let mut previous = None;
-    match hosts.iter_mut().find(|other| other.id == host.id) {
-        Some(existing) => {
-            if !same_address(existing, &host) {
-                previous = Some(existing.clone());
-            }
-            *existing = host.clone();
+    let worker_ssh = ssh.clone();
+    let worker_app = app.clone();
+    let worker_host = host.clone();
+    let (previous, host) = tauri::async_runtime::spawn_blocking(move || {
+        let _store = SSH_STORE_LOCK.lock().unwrap();
+        let mut hosts = worker_ssh.list_locked(&worker_app);
+        if hosts.iter().any(|other| {
+            other.id != worker_host.id && other.name.eq_ignore_ascii_case(&worker_host.name)
+        }) {
+            return Err(format!("已有名为“{}”的 SSH 主机。", worker_host.name));
         }
-        None => hosts.push(host.clone()),
-    }
-    // Saved first, so a connection to the old address that lands meanwhile
-    // is dropped (connect_and_show). The link reached the old address: it
-    // ends there, and the window that showed it closes.
-    ssh.store(&app, hosts)?;
+        let mut previous = None;
+        match hosts.iter_mut().find(|other| other.id == worker_host.id) {
+            Some(existing) => {
+                if !same_address(existing, &worker_host) {
+                    previous = Some(existing.clone());
+                }
+                *existing = worker_host.clone();
+            }
+            None => hosts.push(worker_host.clone()),
+        }
+        // Saved first, so a connection to the old address that lands meanwhile
+        // is dropped (connect_and_show). The link reached the old address: it
+        // ends there, and the window that showed it closes.
+        worker_ssh.store_locked(&worker_app, hosts)?;
+        Ok::<_, Failure>((previous, worker_host))
+    })
+    .await
+    .map_err(|error| error.to_string())??;
     if let Some(previous) = previous {
         ssh.disconnect(&previous);
         close_window(&app, &previous);
@@ -275,15 +297,27 @@ pub async fn remove_ssh_host(
 ) -> Result<(), Failure> {
     require_local(&app, &window)?;
     let ssh = ssh(&app);
-    let host = ssh.host(&app, &id)?;
-    let hosts = ssh
-        .list(&app)
-        .into_iter()
-        .filter(|other| other.id != id)
-        .collect();
-    // Unlisted first, so a connection that lands meanwhile is dropped
-    // (connect_and_show); the link ends with the address it reached.
-    ssh.store(&app, hosts)?;
+    let worker_ssh = ssh.clone();
+    let worker_app = app.clone();
+    let host = tauri::async_runtime::spawn_blocking(move || -> Result<Host, Failure> {
+        let _store = SSH_STORE_LOCK.lock().unwrap();
+        let hosts = worker_ssh.list_locked(&worker_app);
+        let host = hosts
+            .iter()
+            .find(|host| host.id == id)
+            .cloned()
+            .ok_or_else(|| "没有这台 SSH 主机。".to_owned())?;
+        let remaining = hosts
+            .into_iter()
+            .filter(|other| other.id != id)
+            .collect::<Vec<_>>();
+        // Unlisted first, so a connection that lands meanwhile is dropped
+        // (connect_and_show); the link ends with the address it reached.
+        worker_ssh.store_locked(&worker_app, remaining)?;
+        Ok(host)
+    })
+    .await
+    .map_err(|error| error.to_string())??;
     ssh.disconnect(&host);
     close_window(&app, &host);
     Ok(())

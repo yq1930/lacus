@@ -1087,6 +1087,12 @@ impl ToolProvider for Offer {
 struct MemoryTool(Arc<SessionMemory>);
 
 impl ToolHandler for MemoryTool {
+    fn is_read_only_call(&self, call: &ToolCall) -> bool {
+        matches!(
+            call.input.get("action").and_then(Value::as_str),
+            Some("list" | "read")
+        )
+    }
     fn execute(
         &self,
         call: ToolCall,
