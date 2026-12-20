@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from "vue"
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue"
 import ConfirmDialog from "../../components/ConfirmDialog.vue"
 import UiSelect, { type UiSelectOption } from "../../components/UiSelect.vue"
 import { useSettingsText } from "../../i18n/settings-general"
@@ -36,6 +36,14 @@ const error = ref("")
 const saved = ref(false)
 const testing = ref(false)
 const tested = ref<{ ok: boolean; text: string }>()
+let testSeq = 0
+let mounted = true
+
+function clearTest(): void {
+  ++testSeq
+  tested.value = undefined
+  testing.value = false
+}
 
 const storedKind = computed(() => snapshot.value?.kind ?? BUILTIN)
 const usesService = computed(() => kind.value !== ACCOUNT)
@@ -56,7 +64,7 @@ const dirty = computed(() => snapshot.value !== undefined && (
 const problem = computed(() => {
   if (requiresKey.value && apiKey.value === "" && !keepsKey.value) return s("Enter the service's API key.", "请填写该服务的 API Key。")
   for (const url of [usesService.value ? endpoint.value.trim() : "", proxy.value.trim()]) {
-    if (url !== "" && !URL.canParse(url)) return s("Enter a complete URL, including http:// or https://.", "请填写完整的网址，包含 http:// 或 https://。")
+    if (url !== "" && !(/^https?:\/\/[^/]/i.test(url) && URL.canParse(url))) return s("Enter a complete URL, including http:// or https://.", "请填写完整的网址，包含 http:// 或 https://。")
   }
   return ""
 })
@@ -64,7 +72,7 @@ bindSettingsDirty(dirty)
 watch(kind, (next) => {
   apiKey.value = ""
   endpoint.value = next === storedKind.value ? snapshot.value?.endpoint ?? "" : ""
-  tested.value = undefined
+  clearTest()
 })
 
 function apply(next: WebSearchSettings): void {
@@ -74,7 +82,7 @@ function apply(next: WebSearchSettings): void {
   endpoint.value = next.endpoint
   proxy.value = ""
   clearProxy.value = false
-  tested.value = undefined
+  clearTest()
 }
 async function load(): Promise<void> {
   if (busy.value) return
@@ -94,7 +102,7 @@ async function save(): Promise<void> {
   busy.value = true
   error.value = ""
   saved.value = false
-  tested.value = undefined
+  clearTest()
   try {
     const { searchService: _service, ...kept } = current.document
     const url = endpoint.value.trim()
@@ -122,22 +130,29 @@ async function save(): Promise<void> {
 }
 async function test(): Promise<void> {
   if (testing.value || busy.value || dirty.value) return
+  const seq = ++testSeq
   testing.value = true
   error.value = ""
   tested.value = undefined
   try {
     if (!connection.supports("web.test")) throw new Error(s("This server cannot test web search.", "此服务器不支持测试网络搜索。"))
     const result = await connection.client.call("web.test", {}, readWebTest, 30_000)
+    if (!mounted || seq !== testSeq) return
     tested.value = {
       ok: true,
       text: s(`Search works (${result.results.length} results).`, `搜索正常（返回 ${result.results.length} 条结果）。`),
     }
   } catch (cause) {
+    if (!mounted || seq !== testSeq) return
     tested.value = { ok: false, text: s(`Search failed: ${messageFrom(cause)}`, `搜索失败：${messageFrom(cause)}`) }
-  } finally { testing.value = false }
+  } finally { if (seq === testSeq) testing.value = false }
 }
 reloadSettingsOnReconnect(connection, load, dirty)
 onMounted(load)
+onBeforeUnmount(() => {
+  mounted = false
+  clearTest()
+})
 </script>
 
 <template>
@@ -149,7 +164,7 @@ onMounted(load)
     </header>
     <GeneralSettingsStatus :busy="busy" :error="error" :saved="saved && !dirty" @reload="load" />
     <form v-if="snapshot" class="settings-form" @submit.prevent="save">
-      <fieldset class="settings-fieldset" :disabled="busy || !connection.supports('settings.update')">
+      <fieldset class="settings-fieldset" :disabled="busy || !connection.supports('settings.edit')">
         <div class="settings-panel">
           <section class="settings-control-line" aria-labelledby="web-search-service">
             <div class="settings-control-label"><h3 id="web-search-service">{{ s('Search service', '搜索服务') }}</h3></div>
@@ -192,7 +207,7 @@ onMounted(load)
           :title="dirty ? s('Save first', '请先保存') : undefined"
           @click="test"
         >{{ testing ? s('Testing…', '测试中…') : s('Test Search', '测试搜索') }}</button>
-        <button class="ui-button" type="submit" data-size="md" data-variant="primary" :disabled="busy || !dirty || problem !== ''">{{ s('Save', '保存') }}</button>
+        <button class="ui-button" type="submit" data-size="md" data-variant="primary" :disabled="busy || !dirty || problem !== '' || !connection.supports('settings.edit') || connection.phase !== 'connected'">{{ s('Save', '保存') }}</button>
       </footer>
     </form>
   </article>

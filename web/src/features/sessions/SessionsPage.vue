@@ -88,8 +88,12 @@ const archivedError = ref("")
 /** What the shown pages were asked with, so a further page asks the same. */
 let archivedAsked = { search: "", folder: ALL }
 let archivedQueued = false
+let unmounted = false
+let archivedGeneration = 0
 async function loadArchived(more = false): Promise<void> {
+  if (unmounted) return
   if (archivedBusy.value) { if (!more) archivedQueued = true; return }
+  const request = ++archivedGeneration
   archivedBusy.value = true
   archivedError.value = ""
   try {
@@ -102,13 +106,18 @@ async function loadArchived(more = false): Promise<void> {
       ...(path === undefined ? {} : { cwd: connection.supports("session.catalog.workspaces") ? pathsOf(path) : path }),
       ...(more && archived.value?.nextCursor ? { cursor: archived.value.nextCursor } : {}),
     }, readSavedSessions)
+    if (unmounted || request !== archivedGeneration) return
     archived.value = { sessions: more ? [...(archived.value?.sessions ?? []), ...result.sessions] : result.sessions, nextCursor: result.nextCursor }
     archivedAsked = asked
     void git.inspect(result.sessions.map((session) => session.cwd)).catch(() => undefined)
-  } catch (cause) { archivedError.value = messageFrom(cause) }
+  } catch (cause) {
+    if (!unmounted && request === archivedGeneration) archivedError.value = messageFrom(cause)
+  }
   finally {
-    archivedBusy.value = false
-    if (archivedQueued) { archivedQueued = false; void loadArchived() }
+    if (!unmounted && request === archivedGeneration) {
+      archivedBusy.value = false
+      if (archivedQueued) { archivedQueued = false; void loadArchived() }
+    }
   }
 }
 
@@ -274,6 +283,9 @@ onMounted(() => {
   void nextTick(() => searchInput.value?.focus({ preventScroll: true }))
 })
 onBeforeUnmount(() => {
+  unmounted = true
+  archivedQueued = false
+  ++archivedGeneration
   clearInterval(clock)
   clearTimeout(searchTimer)
   window.removeEventListener("keydown", onKey)

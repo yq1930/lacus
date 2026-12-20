@@ -24,10 +24,16 @@ function open(text: string, options: { confirmLabel?: string; detail?: string; v
   label.value = options.confirmLabel ?? t("confirm")
   variant.value = options.variant ?? "danger"
   return new Promise((resolve) => {
-    if (element.open === true) element.close()
+    if (element.open === true) {
+      element.close()
+    }
     settle = resolve
-    element.showModal()
+    if (!element.open) element.showModal()
   })
+}
+function onClose(): void {
+  if (dialog.value?.open === true) return
+  finish(false)
 }
 function finish(value: boolean): void {
   const resolve = settle
@@ -41,7 +47,7 @@ defineExpose({ open })
 </script>
 
 <template>
-  <dialog ref="dialog" class="ui-dialog" data-size="md" :aria-labelledby="id" :aria-describedby="detail ? `${id}-detail` : undefined" @cancel.prevent="finish(false)" @close="finish(false)">
+  <dialog ref="dialog" class="ui-dialog" data-size="md" :aria-labelledby="id" :aria-describedby="detail ? `${id}-detail` : undefined" @cancel.prevent="finish(false)" @close="onClose">
     <header class="ui-dialog-header">
       <span class="ui-dialog-icon" data-tone="warning"><TriangleAlert aria-hidden="true" /></span>
       <div>

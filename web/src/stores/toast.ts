@@ -36,7 +36,7 @@ export const useToastStore = defineStore("toast", () => {
   function resume(id: number): void {
     clearTimeout(timers.get(id))
     const toast = toasts.value.find((shown) => shown.id === id)
-    if (toast?.sticky === true) return
+    if (toast === undefined || toast.sticky === true) return
     timers.set(id, setTimeout(() => dismiss(id), toast?.durationMs ?? DISMISS_AFTER_MS))
   }
 

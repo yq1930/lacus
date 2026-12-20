@@ -39,7 +39,7 @@ async function load(): Promise<void> {
 async function open(target: ScheduleJob): Promise<void> {
   job.value = target
   runs.value = []
-  dialog.value?.showModal()
+  if (dialog.value && !dialog.value.open) dialog.value.showModal()
   await nextTick()
   await load()
 }

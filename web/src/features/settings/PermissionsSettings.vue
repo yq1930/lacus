@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from "vue"
-import { Plus, Trash2 } from "lucide-vue-next"
+import { Plus, Search, Trash2 } from "lucide-vue-next"
 import ConfirmDialog from "../../components/ConfirmDialog.vue"
 import UiSelect, { type UiSelectOption } from "../../components/UiSelect.vue"
 import { useSettingsText } from "../../i18n/settings-general"
@@ -14,12 +14,31 @@ type Isolation = "off" | "sandboxed" | "network"
 const ISOLATIONS: readonly Isolation[] = ["off", "sandboxed", "network"]
 /** How much each choice lets a command reach: a change to a wider one asks first. */
 const REACH: Record<Isolation, number> = { sandboxed: 0, network: 1, off: 2 }
+type EditableRule = CommandRule & { _uid: number }
+type RuleFilter = "all" | "allow" | "deny"
+type RuleTemplate = { command: string; match: CommandRule["match"]; decision: CommandRule["decision"] }
+const RULE_FILTERS: readonly RuleFilter[] = ["all", "allow", "deny"]
+const RULE_TEMPLATES: readonly RuleTemplate[] = [
+  { command: "git status", match: "prefix", decision: "allow" },
+  { command: "git diff", match: "prefix", decision: "allow" },
+  { command: "pnpm test", match: "prefix", decision: "allow" },
+  { command: "rm -rf", match: "prefix", decision: "deny" },
+]
+const RULE_META = /[;&|`()<>$\n\r]/
+const META_CHAR = /[;&|`()<>$\n\r]/g
+let ruleSeq = 0
+function editableRule(rule: CommandRule): EditableRule {
+  return { ...rule, _uid: ++ruleSeq }
+}
+function storedRule(rule: EditableRule): CommandRule {
+  return { command: rule.command, match: rule.match, decision: rule.decision }
+}
 
 const s = useSettingsText()
 const connection = useConnectionStore()
 const confirm = ref<InstanceType<typeof ConfirmDialog>>()
 const snapshot = ref<RulesView>()
-const rules = ref<CommandRule[]>([])
+const rules = ref<EditableRule[]>([])
 const busy = ref(false)
 const error = ref("")
 const saved = ref(false)
@@ -27,8 +46,48 @@ const execution = ref<ExecutionSettings>()
 const isolation = ref<Isolation>("off")
 const sandboxBackend = ref<SandboxBackend>()
 const executionError = ref("")
-const dirty = computed(() => snapshot.value !== undefined && JSON.stringify(rules.value) !== JSON.stringify(snapshot.value.commandRules))
+const ruleFilter = ref<RuleFilter>("all")
+const ruleSearch = ref("")
+const dirty = computed(() => snapshot.value !== undefined && JSON.stringify(rules.value.map(storedRule)) !== JSON.stringify(snapshot.value.commandRules))
 bindSettingsDirty(dirty)
+const showRuleFilters = computed(() => rules.value.length >= 5)
+const visibleRules = computed(() => {
+  if (!showRuleFilters.value) return rules.value
+  const needle = ruleSearch.value.trim().toLocaleLowerCase()
+  return rules.value.filter((rule) =>
+    (ruleFilter.value === "all" || rule.decision === ruleFilter.value)
+    && (needle === "" || rule.command.toLocaleLowerCase().includes(needle)))
+})
+
+function ruleFilterLabel(filter: RuleFilter): string {
+  return filter === "all" ? s("All", "全部") : filter === "allow" ? s("Allow", "允许") : s("Deny", "拒绝")
+}
+function templateExists(template: RuleTemplate): boolean {
+  return rules.value.some((rule) => rule.command.trim() === template.command && rule.match === template.match && rule.decision === template.decision)
+}
+function addTemplate(template: RuleTemplate): void {
+  if (busy.value || !connection.supports("permission.set_rules") || templateExists(template)) return
+  rules.value = [...rules.value, editableRule(template)]
+}
+function removeRule(rule: EditableRule): void {
+  rules.value = rules.value.filter((item) => item._uid !== rule._uid)
+}
+function ruleProblem(rule: EditableRule): string | undefined {
+  return RULE_META.test(rule.command) ? s("Shell separators, substitutions and redirection are not allowed here.", "这里不允许使用 Shell 分隔符、替换或重定向。") : undefined
+}
+function ruleCommandParts(command: string): Array<{ text: string; bad: boolean }> {
+  const parts: Array<{ text: string; bad: boolean }> = []
+  META_CHAR.lastIndex = 0
+  let last = 0
+  for (let match = META_CHAR.exec(command); match !== null; match = META_CHAR.exec(command)) {
+    const at = match.index
+    if (at > last) parts.push({ text: command.slice(last, at), bad: false })
+    parts.push({ text: match[0], bad: true })
+    last = at + match[0].length
+  }
+  if (last < command.length) parts.push({ text: command.slice(last), bad: false })
+  return parts
+}
 
 function isolationOf(settings: ExecutionSettings): Isolation {
   return !settings.sandbox ? "off" : settings.network ? "network" : "sandboxed"
@@ -66,7 +125,7 @@ async function load(): Promise<void> {
   try {
     if (!connection.supports("permission.rules")) throw new Error(s('Command rules are not available on this server.', '此服务器不支持命令规则。'))
     snapshot.value = await connection.client.call("permission.rules", {}, readRules)
-    rules.value = snapshot.value.commandRules.map((rule) => ({ ...rule }))
+    rules.value = snapshot.value.commandRules.map(editableRule)
   } catch (cause) { error.value = messageFrom(cause) }
   try {
     executionError.value = ""
@@ -88,12 +147,14 @@ async function save(): Promise<void> {
     return
   }
   if (rules.value.some((rule) => rule.decision === "allow") && !await confirm.value?.open(s('Save rules that allow commands without asking?', '保存允许免询问执行命令的规则？'), { confirmLabel: s('Save', '保存'), detail: s('Deny presets still take precedence.', '拒绝预设仍然优先。') })) return
+  if (busy.value) return
   busy.value = true
   error.value = ""
   saved.value = false
   try {
-    const revision = await connection.client.call("permission.set_rules", { expectedRevision: snapshot.value.revision, commandRules: rules.value }, readRevision)
-    snapshot.value = { revision, commandRules: rules.value.map((rule) => ({ ...rule })) }
+    const pending = rules.value.map(storedRule)
+    const revision = await connection.client.call("permission.set_rules", { expectedRevision: snapshot.value.revision, commandRules: pending }, readRevision)
+    snapshot.value = { revision, commandRules: pending.map((rule) => ({ ...rule })) }
     saved.value = true
   } catch (cause) { error.value = messageFrom(cause) }
   finally { busy.value = false }
@@ -106,6 +167,10 @@ async function applyIsolation(next: Isolation): Promise<void> {
   if (next === before) return
   if (REACH[next] > REACH[before] && !await confirm.value?.open(s('Run new commands with less isolation?', '让新命令以更少的隔离运行？'), { confirmLabel: s('Change', '更改'), detail: isolationNote(next) })) {
     isolation.value = before
+    return
+  }
+  if (busy.value || execution.value?.revision !== current.revision) {
+    isolation.value = execution.value ? isolationOf(execution.value) : before
     return
   }
   busy.value = true
@@ -149,16 +214,44 @@ onMounted(load)
     <form v-if="snapshot" class="permissions-rules" @submit.prevent="save">
       <div class="permissions-rules-head">
         <h3 class="settings-section-title">{{ s('Command rules', '命令规则') }}</h3>
-        <button class="ui-button" type="button" data-size="sm" data-variant="secondary" :disabled="busy || !connection.supports('permission.set_rules')" @click="rules.push({ command: '', match: 'prefix', decision: 'deny' })"><Plus aria-hidden="true" />{{ s('Add rule', '添加规则') }}</button>
+        <button class="ui-button" type="button" data-size="sm" data-variant="secondary" :disabled="busy || !connection.supports('permission.set_rules')" @click="rules.push(editableRule({ command: '', match: 'prefix', decision: 'deny' }))"><Plus aria-hidden="true" />{{ s('Add rule', '添加规则') }}</button>
+      </div>
+      <div class="permission-templates" role="group" :aria-label="s('Quick templates', '快速模板')">
+        <span class="permission-templates-label">{{ s("Quick templates", "快速模板") }}</span>
+        <button
+          v-for="template in RULE_TEMPLATES"
+          :key="`${template.decision}:${template.command}`"
+          type="button"
+          class="ui-chip permission-template-chip"
+          :disabled="busy || !connection.supports('permission.set_rules') || templateExists(template)"
+          :aria-label="s(`Add rule: ${template.decision === 'allow' ? 'allow' : 'deny'} ${template.command}`, `添加规则：${template.decision === 'allow' ? '允许' : '拒绝'} ${template.command}`)"
+          @click="addTemplate(template)"
+        >
+          <span class="permission-template-kind">{{ template.decision === "allow" ? s("Allow", "允许") : s("Deny", "拒绝") }}</span><code>{{ template.command }}</code>
+        </button>
+      </div>
+      <div v-if="showRuleFilters" class="permission-rule-filters">
+        <div class="ui-segmented" role="group" :aria-label="s('Filter rules', '筛选规则')">
+          <button v-for="option in RULE_FILTERS" :key="option" type="button" :aria-pressed="ruleFilter === option" @click="ruleFilter = option">{{ ruleFilterLabel(option) }}</button>
+        </div>
+        <label class="ui-field-wrap permission-rule-search">
+          <Search aria-hidden="true" />
+          <input v-model="ruleSearch" class="ui-field" data-size="md" type="search" :placeholder="s('Search rules', '搜索规则')" :aria-label="s('Search rules', '搜索规则')">
+        </label>
       </div>
       <fieldset class="settings-fieldset" :disabled="busy || !connection.supports('permission.set_rules')">
         <div v-if="rules.length" class="settings-panel">
-          <div v-for="(rule, index) in rules" :key="index" class="permissions-rule">
-            <input v-model="rule.command" class="ui-field" data-size="md" data-mono spellcheck="false" :aria-label="s('Command', '命令')" placeholder="git status" required>
+          <div v-for="rule in visibleRules" :key="rule._uid" class="permissions-rule" :data-invalid="ruleProblem(rule) !== undefined || undefined">
+            <input v-model="rule.command" class="ui-field" data-size="md" data-mono spellcheck="false" :aria-label="s('Command', '命令')" placeholder="git status" required :aria-invalid="ruleProblem(rule) !== undefined || undefined">
             <UiSelect :model-value="rule.match" :options="matchOptions" size="md" :aria-label="s('Match', '匹配方式')" @update:model-value="rule.match = $event as CommandRule['match']" />
             <UiSelect :model-value="rule.decision" :options="decisionOptions" size="md" :aria-label="s('Decision', '决策')" @update:model-value="rule.decision = $event as CommandRule['decision']" />
-            <button class="ui-icon-button" type="button" data-size="md" data-variant="danger-ghost" :aria-label="s('Remove rule', '移除规则')" v-tooltip="s('Remove', '移除')" @click="rules.splice(index, 1)"><Trash2 aria-hidden="true" /></button>
+            <button class="ui-icon-button" type="button" data-size="md" data-variant="danger-ghost" :aria-label="s('Remove rule', '移除规则')" v-tooltip="s('Remove', '移除')" @click="removeRule(rule)"><Trash2 aria-hidden="true" /></button>
+            <p v-if="ruleProblem(rule)" class="permissions-rule-error" role="alert">
+              <span>{{ ruleProblem(rule) }}</span>
+              <code class="permissions-rule-preview"><template v-for="(part, partIndex) in ruleCommandParts(rule.command)" :key="partIndex"><mark v-if="part.bad" class="permission-meta-mark">{{ part.text }}</mark><template v-else>{{ part.text }}</template></template></code>
+            </p>
           </div>
+          <p v-if="visibleRules.length === 0" class="settings-empty permissions-rule-empty" role="status">{{ s("No rules match the filter.", "没有匹配筛选条件的规则。") }}</p>
         </div>
         <p v-else class="settings-panel settings-empty" role="status">{{ s('No command rules. The session permission preset and approvals decide each command.', '还没有命令规则，每条命令由会话的权限预设和审批决定。') }}</p>
       </fieldset>
@@ -176,8 +269,21 @@ onMounted(load)
 .permissions-rules .settings-panel { margin: 0; }
 .permissions-rules-head { display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); }
 .permissions-rules-head > .settings-section-title { margin: 0; }
+.permission-templates { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1) var(--space-2); }
+.permission-templates-label { color: var(--muted-foreground); font-size: var(--text-xs); }
+.permission-template-chip { height: auto; min-height: var(--control-xs); gap: 4px; border-color: color-mix(in oklab, var(--primary) 30%, var(--border)); background: var(--primary-soft); color: var(--primary-ink); }
+.permission-template-chip:hover:not(:disabled) { border-color: var(--primary); color: var(--primary-ink); }
+.permission-template-kind { font-size: var(--text-2xs); opacity: .85; }
+.permission-template-chip code { font-size: var(--text-xs); }
+.permission-rule-filters { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
+.permission-rule-search { min-width: 0; flex: 1 1 12rem; max-width: 280px; }
 .permissions-rule { display: grid; grid-template-columns: minmax(0, 1fr) 7.5rem 7.5rem auto; align-items: center; gap: var(--space-2); padding: var(--space-3) var(--space-4); }
 .permissions-rule + .permissions-rule { border-top: 1px solid var(--border); }
+.permissions-rule[data-invalid] input { border-color: var(--danger); }
+.permissions-rule-error { display: flex; grid-column: 1 / -1; flex-wrap: wrap; align-items: center; gap: var(--space-1) var(--space-2); margin: 0; color: var(--danger); font-size: var(--text-xs); }
+.permissions-rule-preview { padding: 1px 5px; border-radius: var(--control-xs-radius); background: var(--danger-soft); color: var(--foreground); font-family: var(--font-mono); font-size: var(--text-xs); white-space: pre-wrap; }
+.permission-meta-mark { border-radius: 2px; background: color-mix(in oklab, var(--danger) 22%, transparent); color: var(--danger); font-weight: var(--weight-semibold); }
+.permissions-rule-empty { padding: var(--space-4); }
 .permissions-rules > .ui-field-hint { margin: 0; padding-inline: var(--space-1); line-height: var(--leading-normal); }
 .permissions-rules > footer { justify-content: flex-end; }
 @container settings-content (max-width: 625px) {

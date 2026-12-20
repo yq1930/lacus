@@ -1,12 +1,14 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from "vue"
 import { useI18n } from "vue-i18n"
-import { Menu } from "lucide-vue-next"
+import { Copy, Download, Menu } from "lucide-vue-next"
 import BrandMark from "../../components/BrandMark.vue"
+import { copyText } from "../../clipboard"
 import type { SessionStats } from "../../rpc/protocol"
 import { readSessionStats } from "../../rpc/read"
 import { useAccountStore } from "../../stores/account"
 import { useConnectionStore } from "../../stores/connection"
+import { useToastStore } from "../../stores/toast"
 import { useUiStore } from "../../stores/ui"
 import { compactNumber, cumulative, summarize, weekly } from "./stats"
 import PlanUsage from "./PlanUsage.vue"
@@ -24,8 +26,10 @@ type Tab = "app" | "plan"
 const { t, locale } = useI18n()
 const connection = useConnectionStore()
 const account = useAccountStore()
+const toast = useToastStore()
 const ui = useUiStore()
 const stats = ref<SessionStats>()
+const details = ref<InstanceType<typeof UsageDetails>>()
 const error = ref("")
 const view = ref<View>("daily")
 const chart = ref<HTMLElement>()
@@ -101,6 +105,21 @@ async function load(): Promise<void> {
   }
 }
 
+async function copyReport(): Promise<void> {
+  const report = details.value?.markdownReport()
+  if (report === undefined) return
+  try {
+    await copyText(report)
+    toast.push({ tone: "success", title: t("stats.reportCopied") })
+  } catch {
+    toast.push({ tone: "danger", title: t("chat.copyFailed") })
+  }
+}
+
+function exportCsv(): void {
+  details.value?.exportCsv()
+}
+
 /** A window too narrow for a whole chart scrolls it, starting from the newest end. */
 watch([view, stats, tab], async () => {
   await nextTick()
@@ -119,6 +138,14 @@ watch(() => connection.phase, (phase) => {
     <header class="session-header" data-tauri-drag-region="deep">
       <button v-if="ui.shellMode === 'compact'" class="ui-icon-button session-nav" data-variant="ghost" data-size="md" type="button" :aria-label="t('sidebar.openMenu')" @click="ui.drawerOpen = true"><Menu aria-hidden="true" /></button>
       <h1>{{ t("stats.title") }}</h1>
+      <div v-if="tab === 'app' && stats" class="stats-header-actions">
+        <button type="button" class="ui-button stats-report-action" data-size="sm" data-variant="secondary" @click="copyReport">
+          <Copy aria-hidden="true" />{{ t("stats.copyReport") }}
+        </button>
+        <button type="button" class="ui-button stats-report-action" data-size="sm" data-variant="secondary" @click="exportCsv">
+          <Download aria-hidden="true" />{{ t("stats.exportCsv") }}
+        </button>
+      </div>
     </header>
     <div class="stats-body app-scroll-viewport">
       <div v-if="account.name !== undefined" class="stats-profile">
@@ -159,7 +186,7 @@ watch(() => connection.phase, (phase) => {
                 </tbody>
               </table>
             </UsageCard>
-            <UsageDetails :stats="stats" :week-start="weekStart" />
+            <UsageDetails ref="details" :stats="stats" :week-start="weekStart" />
           </template>
         </div>
       </div>
@@ -169,6 +196,9 @@ watch(() => connection.phase, (phase) => {
 
 <style scoped>
 .stats-page { display: grid; min-width: 0; min-height: 0; grid-template-rows: auto minmax(0, 1fr); overflow: hidden; }
+.stats-header-actions { display: flex; grid-area: panel; align-items: center; gap: var(--space-1); margin-left: auto; }
+.ui-button.stats-report-action[data-variant="secondary"] { border-color: color-mix(in oklab, var(--primary) 32%, var(--border)); background: var(--primary-soft); color: var(--primary-ink); }
+.ui-button.stats-report-action[data-variant="secondary"]:hover:not(:disabled) { border-color: var(--primary); background: color-mix(in oklab, var(--primary) 16%, var(--card)); color: var(--primary-ink); }
 .stats-body { display: grid; min-height: 0; grid-template-columns: minmax(0, 1fr); align-content: start; gap: var(--space-6); overflow-y: auto; padding: var(--space-6) clamp(var(--space-4), 4vw, var(--space-8)); }
 .stats-body > * { width: 100%; max-width: 880px; margin: 0 auto; }
 .stats-profile { display: flex; align-items: center; gap: var(--space-4); }

@@ -4,7 +4,7 @@ import { Search, Server } from "lucide-vue-next"
 import ConfirmDialog from "../../components/ConfirmDialog.vue"
 import UiSelect, { type UiSelectOption } from "../../components/UiSelect.vue"
 import { useSettingsText } from "../../i18n/settings-general"
-import { readMcp, readMcpAuthStart, readMcpEditableEntry, readMcpInspection, readMcpTest, type McpConfigurationPatch, type McpEntry, type McpInspection, type McpInvalidEntry, type McpProbe, type McpServerInput, type McpView } from "../../rpc/general-settings"
+import { readMcp, readMcpAuthStart, readMcpEditableEntry, readMcpInspection, readMcpTest, type McpConfigurationPatch, type McpEntry, type McpInspection, type McpInvalidEntry, type McpProbe, type McpServerInput, type McpTool, type McpView } from "../../rpc/general-settings"
 import { configuration, patch, type Draft } from "./mcp-form"
 import { readAck } from "../../rpc/read"
 import { useConnectionStore } from "../../stores/connection"
@@ -29,6 +29,9 @@ const callback = ref("")
 const clientSecret = ref("")
 const detail = ref<{ server: McpEntry; inspection: McpInspection }>()
 const testResult = ref<{ id: string; probe: McpProbe }>()
+/** The latest test outcome per `source:id`, shown beside each server row. */
+const probeCache = ref<Record<string, McpProbe>>({})
+const toolFilter = ref("")
 const editorForm = ref<HTMLFormElement>()
 const search = ref("")
 const stateFilter = ref<"all" | "enabled" | "issues">("all")
@@ -87,6 +90,34 @@ function secretActionOptions(secret: Draft["secrets"][number]): UiSelectOption[]
 }
 bindSettingsDirty(computed(() => dirty.value || !!clientSecret.value || !!callback.value))
 watch(draft, () => { testResult.value = undefined }, { deep: true })
+watch(() => detail.value === undefined ? "" : `${detail.value.server.source}:${detail.value.server.id}`, () => { toolFilter.value = "" })
+
+function probeFor(server: McpEntry): McpProbe | undefined {
+  return probeCache.value[`${server.source}:${server.id}`]
+}
+function probeSummary(probe: McpProbe): string {
+  if (probe.status === "connected") {
+    const tools = probe.tools === undefined ? "" : s(` · ${probe.tools.length} tools`, ` · ${probe.tools.length} 个工具`)
+    return s(`Connected · ${probe.latencyMs}ms${tools}`, `已连接 · ${probe.latencyMs}ms${tools}`)
+  }
+  if (probe.status === "authRequired") return s("Needs sign-in", "需要登录")
+  return s("Failed", "失败")
+}
+function probeTone(probe: McpProbe): "success" | "warning" | "danger" {
+  return probe.status === "connected" ? "success" : probe.status === "authRequired" ? "warning" : "danger"
+}
+function probeTitle(probe: McpProbe): string | undefined {
+  if (probe.status === "connected") return undefined
+  if (probe.status === "authRequired") return probe.expired ? s("The stored credential was rejected. Sign in again.", "已存储的凭据被拒绝，请重新登录。") : s("This server requires sign-in.", "此服务器需要登录。")
+  return [reasonText(probe.reason), probe.message].filter(Boolean).join(" · ") || undefined
+}
+const detailToolCount = computed(() => detail.value?.inspection.connections.reduce((count, connection) => count + (connection.tools?.length ?? 0), 0) ?? 0)
+function filteredTools(tools: McpTool[] | undefined): McpTool[] {
+  if (tools === undefined) return []
+  const needle = toolFilter.value.trim().toLocaleLowerCase()
+  if (needle === "") return tools
+  return tools.filter((tool) => `${tool.name} ${tool.description ?? ""}`.toLocaleLowerCase().includes(needle))
+}
 
 async function ask(text: string, confirmLabel: string, detail?: string): Promise<boolean> {
   return await confirm.value?.open(text, { confirmLabel, ...(detail ? { detail } : {}) }) === true
@@ -125,6 +156,7 @@ async function refreshDetail(): Promise<void> {
 async function inspect(server: McpEntry): Promise<void> {
   if (busy.value) return
   if (clientSecret.value && !await ask(s('Discard the entered OAuth client secret?', '放弃已输入的 OAuth 客户端密钥？'), s('Discard', '放弃'))) return
+  if (busy.value) return
   busy.value = true
   error.value = ""
   try {
@@ -136,6 +168,7 @@ async function inspect(server: McpEntry): Promise<void> {
 async function load(): Promise<void> {
   if (busy.value) return
   if (dirty.value && !await discard()) return
+  if (busy.value) return
   busy.value = true
   error.value = ""
   try {
@@ -153,14 +186,21 @@ async function load(): Promise<void> {
 }
 async function create(): Promise<void> {
   if (dirty.value && !await discard()) return
+  if (busy.value) return
+  try {
+    editorRevision.value = revision("user")
+  } catch (cause) {
+    error.value = messageFrom(cause)
+    return
+  }
   draft.value = { id: "", source: "user", type: "stdio", command: "", args: [], argsAction: "replace", storedArgsCount: 0, cwd: "", url: "", secrets: [], enabled: false, oauth: false, clientId: "", token: "", bearerAction: "keep", authConfigured: false, oauthAction: "keep", callbackPort: "", scopes: "", metadataUrl: "", metadataConfigured: false, metadataAction: "keep", secretsInUserScope: false, timeout: "" }
   baseline.value = JSON.stringify(draft.value)
   editing.value = false
-  editorRevision.value = revision("user")
 }
 async function edit(server: McpEntry): Promise<void> {
   if (server.source === "plugin" || busy.value) return
   if (dirty.value && !await discard()) return
+  if (busy.value) return
   busy.value = true
   error.value = ""
   try {
@@ -190,6 +230,7 @@ async function edit(server: McpEntry): Promise<void> {
 }
 async function closeEditor(): Promise<void> {
   if (dirty.value && !await discard()) return
+  if (busy.value) return
   draft.value = undefined
 }
 function validDraft(form: Draft): boolean {
@@ -214,14 +255,16 @@ async function save(): Promise<void> {
   if (!form || busy.value || !dirty.value) return
   error.value = ""
   if (!validDraft(form)) return
-  if (!editing.value && catalog.value?.servers.some((server) => server.id === form.id.trim())) { error.value = s('This ID already exists in the effective catalog. Edit the existing entry instead.', '此 ID 已存在于有效目录中。请编辑现有条目。'); return }
+  const id = form.id.trim()
+  if (!editing.value && catalog.value?.servers.some((server) => server.id === id)) { error.value = s('This ID already exists in the effective catalog. Edit the existing entry instead.', '此 ID 已存在于有效目录中。请编辑现有条目。'); return }
   if (!editing.value && form.source === "user" && form.enabled && !await turnOn()) return
+  if (busy.value) return
   busy.value = true
   try {
     if (editing.value) {
-      await connection.client.call("mcp.update", { ...scope(), id: form.id, source: form.source, expectedVersion: editorRevision.value, patch: patch(form) }, readAck)
+      await connection.client.call("mcp.update", { ...scope(), id, source: form.source, expectedVersion: editorRevision.value, patch: patch(form) }, readAck)
     } else {
-      await connection.client.call("mcp.save", { ...scope(), id: form.id.trim(), source: form.source, expectedVersion: revision(form.source), configuration: configuration(form) }, readAck)
+      await connection.client.call("mcp.save", { ...scope(), id, source: form.source, expectedVersion: revision(form.source), configuration: configuration(form) }, readAck)
     }
     draft.value = undefined
     await read()
@@ -234,21 +277,26 @@ async function testServer(server?: McpEntry): Promise<void> {
   error.value = ""
   let params: ReturnType<typeof target> | { id: string; source: "user" | "project"; cwd?: string; patch?: McpConfigurationPatch; configuration?: McpServerInput }
   let id: string
+  let source: "user" | "project" | "plugin"
   if (server) {
     params = target(server)
     id = server.id
+    source = server.source
   } else {
     const form = draft.value
     if (!form || !validDraft(form)) return
-    params = { ...scope(), id: form.id.trim(), source: form.source, ...(editing.value ? { patch: patch(form) } : { configuration: configuration(form) }) }
-    id = form.id
+    id = form.id.trim()
+    source = form.source
+    params = { ...scope(), id, source, ...(editing.value ? { patch: patch(form) } : { configuration: configuration(form) }) }
   }
   if (!await ask(s('Test this server?', '测试这个服务器？'), s('Test', '测试'), s('This opens a temporary connection and lists its tools: it runs the configured command or contacts the endpoint. Nothing is saved, and the connection closes after the test.', '会打开临时连接并列出工具：执行配置的命令或连接端点。测试不保存设置，结束后关闭连接。'))) return
+  if (busy.value) return
   busy.value = true
   testResult.value = undefined
   try {
     const probe = await connection.client.call("mcp.test", params, readMcpTest)
     testResult.value = { id, probe }
+    probeCache.value = { ...probeCache.value, [`${source}:${id}`]: probe }
     await read()
     await refreshDetail()
   } catch (cause) { error.value = messageFrom(cause) }
@@ -258,6 +306,7 @@ async function action(method: string, server: McpEntry): Promise<void> {
   if (busy.value) return
   if (method === "mcp.remove" && !await removal()) return
   if (method === "mcp.set_enabled" && !server.enabled && !await turnOn()) return
+  if (busy.value) return
   busy.value = true
   error.value = ""
   try {
@@ -286,6 +335,7 @@ async function action(method: string, server: McpEntry): Promise<void> {
 async function removeInvalid(entry: McpInvalidEntry): Promise<void> {
   if (busy.value || !!draft.value || entry.source === "plugin") return
   if (!await removal()) return
+  if (busy.value) return
   busy.value = true
   error.value = ""
   try {
@@ -300,10 +350,12 @@ async function move(server: McpEntry): Promise<void> {
   const to = from === "user" ? "project" as const : "user" as const
   if (to === "project" && !loadedCwd.value) { error.value = s('Load a project folder before moving a server into it.', '移入项目前请先加载项目文件夹。'); return }
   if (dirty.value && !await discard()) return
+  if (busy.value) return
   const moved = to === "project"
     ? await ask(s('Move this server to the project?', '把这个服务器移入项目？'), s('Move', '移动'), s('Withheld values stay in your local Lacus configuration, the workspace file gets only the public configuration, and the entry starts disabled.', '隐藏值保留在本地 Lacus 配置中，工作区文件只写入公开配置，且条目默认禁用。'))
     : await ask(s('Move this server to user scope?', '把这个服务器移到用户范围？'), s('Move', '移动'), s('It keeps its current enabled state, and its withheld values move to your local configuration.', '它保留当前的启用状态，隐藏值会移到本地配置。'))
   if (!moved) return
+  if (busy.value) return
   const user = catalog.value?.userRevision
   const project = catalog.value?.projectRevision
   const expectedFromVersion = from === "user" ? user : project
@@ -321,7 +373,7 @@ async function move(server: McpEntry): Promise<void> {
   finally { busy.value = false }
 }
 function moveToUser(id: string): void {
-  const server = catalog.value?.servers.find((entry) => entry.id === id && entry.source === "project")
+  const server = catalog.value?.servers.find((entry) => entry.id === id.trim() && entry.source === "project")
   if (server) void move(server)
 }
 async function finishAuth(cancel = false): Promise<void> {
@@ -394,8 +446,12 @@ onBeforeUnmount(() => {
       <template v-else><p>{{ s('Endpoint (origin only)', '端点（仅来源）') }}: <code>{{ detail.inspection.configuration.endpoint }}</code></p><p>{{ s('Header names', '请求头名称') }}: {{ detail.inspection.configuration.headerNames.join(', ') || '—' }}</p><p>{{ s('Stored bearer token', '已存储的 Bearer 令牌') }}: {{ detail.inspection.configuration.authConfigured ? s('Configured', '已配置') : s('None', '无') }}</p><p v-if="detail.inspection.configuration.oauth?.clientId">OAuth client ID: {{ detail.inspection.configuration.oauth.clientId }}</p><p>{{ s('Variables', '变量') }}: {{ detail.inspection.configuration.referencedVariables.join(', ') || '—' }}</p><p>{{ s('Unset variables', '未设置变量') }}: {{ detail.inspection.configuration.unsetVariables.join(', ') || '—' }}</p></template>
       <p v-if="detail.inspection.configuration.timeout !== undefined">{{ s('Tool call timeout', '工具调用超时') }}: {{ detail.inspection.configuration.timeout }} ms</p>
       <p>{{ s('Connection snapshots do not open a connection. Tool lists are the last successful discovery for each live connection generation.', '查看快照不会打开连接。工具列表来自每个活动连接代次最近一次成功的发现。') }}</p>
+      <label v-if="detailToolCount >= 8" class="ui-field-wrap mcp-tool-filter">
+        <Search aria-hidden="true" />
+        <input v-model="toolFilter" class="ui-field" data-size="md" type="search" :placeholder="s('Filter tools', '筛选工具')" :aria-label="s('Filter tools', '筛选工具')">
+      </label>
       <p v-if="!detail.inspection.connections.length" role="status">{{ s('No live session connections. Use Test connection to discover tools without creating a session.', '没有活动会话连接。可通过“测试连接”发现工具，无需创建会话。') }}</p>
-      <section v-for="(runtime, index) in detail.inspection.connections" :key="index" class="runtime-detail"><h4>{{ s('Connection', '连接') }} {{ index + 1 }} · {{ runtime.state }}<template v-if="runtime.expired"> · {{ s('Credential expired', '凭据已过期') }}</template></h4><ul v-if="runtime.tools"><li v-for="tool in runtime.tools" :key="tool.name"><strong>{{ tool.name }}</strong><p v-if="tool.description">{{ tool.description }}</p></li></ul><p v-if="runtime.tools === undefined">{{ s('Tools have not been discovered.', '尚未发现工具。') }}</p><p v-else-if="!runtime.tools.length">{{ s('The server exposes no tools.', '服务器没有提供工具。') }}</p></section>
+      <section v-for="(runtime, index) in detail.inspection.connections" :key="index" class="runtime-detail"><h4>{{ s('Connection', '连接') }} {{ index + 1 }} · {{ runtime.state }}<template v-if="runtime.expired"> · {{ s('Credential expired', '凭据已过期') }}</template></h4><ul v-if="runtime.tools && filteredTools(runtime.tools).length > 0"><li v-for="tool in filteredTools(runtime.tools)" :key="tool.name"><strong>{{ tool.name }}</strong><p v-if="tool.description">{{ tool.description }}</p></li></ul><p v-if="runtime.tools === undefined">{{ s('Tools have not been discovered.', '尚未发现工具。') }}</p><p v-else-if="!runtime.tools.length">{{ s('The server exposes no tools.', '服务器没有提供工具。') }}</p><p v-else-if="filteredTools(runtime.tools).length === 0">{{ s('No matching tools.', '没有匹配的工具。') }}</p></section>
       <label v-if="detail.inspection.configuration.type !== 'stdio' && detail.inspection.configuration.oauth?.clientId"><span>{{ s('OAuth client secret (optional, sent once on Sign in)', 'OAuth 客户端密钥（可选，仅在登录时发送一次）') }}</span><input v-model="clientSecret" class="ui-field" data-size="md" type="password" autocomplete="new-password" :disabled="busy" /></label>
       <div class="settings-actions"><button class="ui-button" data-size="md" data-variant="secondary" :disabled="busy" @click="inspect(detail.server)">{{ s('Refresh details', '刷新详情') }}</button><button class="ui-button" data-size="md" data-variant="secondary" :disabled="busy || !connection.supports('mcp.test') || (detail.server.source !== 'user' && !detail.server.enabled)" @click="testServer(detail.server)">{{ s('Test connection', '测试连接') }}</button><button v-if="detail.server.transport !== 'stdio'" class="ui-button" data-size="md" data-variant="secondary" :disabled="busy || !!authorization || !detail.server.enabled || !connection.supports('mcp.auth.start')" @click="action('mcp.auth.start', detail.server)">{{ s('Sign in', '登录') }}</button></div>
     </section>
@@ -448,6 +504,7 @@ onBeforeUnmount(() => {
             <p>{{ server.source }} · {{ server.transport }}<template v-if="server.auth"> · OAuth: {{ server.auth }}</template></p>
           </div>
           <span class="ui-badge" :data-tone="server.enabled ? 'success' : undefined">{{ server.enabled ? s('Enabled', '已启用') : s('Disabled', '已禁用') }}</span>
+          <span v-if="probeFor(server)" class="ui-badge mcp-probe-badge" data-size="sm" :data-tone="probeTone(probeFor(server)!)" :title="probeTitle(probeFor(server)!)">{{ probeSummary(probeFor(server)!) }}</span>
         </div>
         <div class="settings-actions">
           <button class="ui-button" data-size="sm" data-variant="secondary" :disabled="busy || !connection.supports('mcp.inspect')" @click="inspect(server)">{{ s('Details / tools', '详情 / 工具') }}</button>

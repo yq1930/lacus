@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref } from "vue"
+import { onActivated, onBeforeUnmount, onDeactivated, onMounted, ref } from "vue"
 import { useI18n } from "vue-i18n"
 import { LoaderCircle, X } from "lucide-vue-next"
 import ChatMarkdown from "../../components/ChatMarkdown.vue"
@@ -36,8 +36,21 @@ function onKeydown(event: KeyboardEvent): void {
   event.stopPropagation()
   emit("close")
 }
-onMounted(() => window.addEventListener("keydown", onKeydown, true))
-onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown, true))
+let listening = false
+function attach(): void {
+  if (listening || typeof window === "undefined" || typeof window.addEventListener !== "function") return
+  window.addEventListener("keydown", onKeydown, true)
+  listening = true
+}
+function detach(): void {
+  if (!listening) return
+  if (typeof window !== "undefined") window.removeEventListener?.("keydown", onKeydown, true)
+  listening = false
+}
+onMounted(attach)
+onActivated(attach)
+onDeactivated(detach)
+onBeforeUnmount(detach)
 </script>
 
 <template>

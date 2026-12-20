@@ -38,6 +38,8 @@ export const useSessionsStore = defineStore("sessions", () => {
   const loaded = ref(false)
   const error = ref("")
   let refreshing: Promise<void> | undefined
+  /** A mutation asked for a fresh directory while a read was in flight; that read repeats once more when it ends. */
+  let refreshDirty = false
   /** `<product home>/scratch` (web-workspace.md §4.11); undefined until known, and where the service has none. */
   const scratchRoot = ref<string>()
   /**
@@ -110,27 +112,40 @@ export const useSessionsStore = defineStore("sessions", () => {
   }
 
   /** Reloads the directory; concurrent callers share one request. */
-  function refresh(): Promise<void> {
+  function refresh(force = false): Promise<void> {
     const connection = useConnectionStore()
+    if (refreshing !== undefined) {
+      if (force) refreshDirty = true
+      return refreshing
+    }
     // The scratch root comes with the first directory, so no scratch Session is listed as a workspace.
-    refreshing ??= Promise.all([connection.client.call("session.summaries", connection.supports("session.archive") ? { archived: false } : {}, readSummaries), findScratchRoot()])
-      .then(([list]) => {
-        const kept = list.map((session) => {
-          const current = byId.value.get(session.sessionId)
-          return current && (current.titleRevision ?? -1) > (session.titleRevision ?? -1)
-            ? { ...session, title: current.title, titleRevision: current.titleRevision } : session
-        })
-        // A team member is listed under its leader's Members view, and among the Sessions only where the operator asks.
-        summaries.value = kept.filter((session) => session.parentSessionId === undefined)
-        members.value = kept.filter((session) => session.parentSessionId !== undefined)
-        loaded.value = true
-        error.value = ""
-        void useGitStore().inspect([...list.map((session) => session.cwd), ...recentWorkspaces.value.filter((cwd) => cwd !== "")])
-      })
-      .catch((cause: unknown) => {
-        error.value = cause instanceof Error ? cause.message : String(cause)
-      })
-      .finally(() => { refreshing = undefined })
+    const load = async (): Promise<void> => {
+      try {
+        do {
+          refreshDirty = false
+          await Promise.all([connection.client.call("session.summaries", connection.supports("session.archive") ? { archived: false } : {}, readSummaries), findScratchRoot()])
+            .then(([list]) => {
+              const kept = list.map((session) => {
+                const current = byId.value.get(session.sessionId)
+                return current && (current.titleRevision ?? -1) > (session.titleRevision ?? -1)
+                  ? { ...session, title: current.title, titleRevision: current.titleRevision } : session
+              })
+              // A team member is listed under its leader's Members view, and among the Sessions only where the operator asks.
+              summaries.value = kept.filter((session) => session.parentSessionId === undefined)
+              members.value = kept.filter((session) => session.parentSessionId !== undefined)
+              loaded.value = true
+              error.value = ""
+              void useGitStore().inspect([...list.map((session) => session.cwd), ...recentWorkspaces.value.filter((cwd) => cwd !== "")])
+            })
+            .catch((cause: unknown) => {
+              error.value = cause instanceof Error ? cause.message : String(cause)
+            })
+        } while (refreshDirty)
+      } finally {
+        refreshing = undefined
+      }
+    }
+    refreshing = load()
     return refreshing
   }
 
@@ -149,7 +164,7 @@ export const useSessionsStore = defineStore("sessions", () => {
     if (chosen !== undefined && chosen.additionalDirectories.length > 0 && connection.supports("session.create.additionalDirectories")) params.additionalDirectories = chosen.additionalDirectories
     const created = await connection.client.call("session.create", params, readCreate)
     announce()
-    void refresh().then(() => rememberWorkspace(byId.value.get(created.sessionId)?.cwd ?? cwd, cwd))
+    void refresh(true).then(() => rememberWorkspace(byId.value.get(created.sessionId)?.cwd ?? cwd, cwd))
     return created.sessionId
   }
 
@@ -204,7 +219,7 @@ export const useSessionsStore = defineStore("sessions", () => {
     await useConnectionStore().client.call("session.archive", { sessionId, archived }, readAck)
     announce()
     if (archived) forget(sessionId)
-    await refresh()
+    await refresh(true)
   }
 
   /** What a change to several Sessions came to: the ids it changed, and the first failure. */
@@ -222,7 +237,7 @@ export const useSessionsStore = defineStore("sessions", () => {
       } catch (cause) { result.error ??= cause instanceof Error ? cause.message : String(cause) }
     }
     if (result.done.length > 0) announce()
-    await refresh()
+    await refresh(true)
     return result
   }
 

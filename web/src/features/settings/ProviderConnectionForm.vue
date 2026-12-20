@@ -139,8 +139,15 @@ async function save(): Promise<void> {
   } finally { saving.value = false }
 }
 async function probe(): Promise<void> {
+  if (saving.value || connection.phase !== "connected") return
   if (awsIncomplete()) {
     error.value = t("awsPair")
+    return
+  }
+  const timeoutValue = timeout.value.trim()
+  const timeoutNumber = Number(timeoutValue)
+  if (timeoutValue !== "" && (!/^\d+$/.test(timeoutValue) || !Number.isSafeInteger(timeoutNumber) || timeoutNumber <= 0)) {
+    error.value = t("timeoutInvalid")
     return
   }
   saving.value = true

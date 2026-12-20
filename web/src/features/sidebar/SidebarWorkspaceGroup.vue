@@ -26,6 +26,22 @@ const hasMore = computed(() => props.workspace.sessions.length > limit.value)
 const running = computed(() => !props.expanded && props.workspace.sessions.some((session) => session.running))
 const newLabel = computed(() => props.workspace.cwd ? t("sidebar.newInWorkspace", { name: props.workspace.name }) : t("sidebar.newSession"))
 const waiting = computed(() => !props.expanded && props.workspace.sessions.some((session) => stateOf(session) === "waiting"))
+const glance = computed(() => {
+  if (props.expanded) return undefined
+  let unread = 0
+  let failed = 0
+  for (const session of props.workspace.sessions) {
+    const state = stateOf(session)
+    if (state === "unread") unread++
+    else if (state === "failed") failed++
+  }
+  return { total: props.workspace.sessions.length, unread, failed }
+})
+const glanceTooltip = computed(() => {
+  const counts = glance.value
+  if (counts === undefined) return ""
+  return t("sidebar.workspaceGlance", { count: counts.total, unread: counts.unread, failed: counts.failed }, counts.total)
+})
 const grip = ref<HTMLButtonElement>()
 
 async function move(offset: -1 | 1): Promise<void> {
@@ -57,6 +73,11 @@ function toggleReveal(): void {
         @click.stop="emit('toggle')"
       >
         <strong :title="workspace.cwd || undefined">{{ workspace.name }}</strong>
+        <span v-if="glance" class="workspace-glance" :title="glanceTooltip" :aria-label="glanceTooltip">
+          <span class="workspace-glance-total">{{ glance.total }}</span>
+          <span v-if="glance.unread > 0" class="workspace-glance-unread">{{ glance.unread }}</span>
+          <span v-if="glance.failed > 0" class="workspace-glance-failed">{{ glance.failed }}</span>
+        </span>
         <ChevronRight class="workspace-chevron" :data-open="expanded ? 'true' : undefined" aria-hidden="true" />
       </button>
       <!-- A collapsed group with a run in flight shows a spinner where the actions fade in. -->
@@ -117,6 +138,13 @@ function toggleReveal(): void {
 .workspace-chevron { width: 14px; height: 14px; flex: none; color: var(--muted-foreground); transition: transform var(--duration-press) var(--ease-out); }
 .workspace-chevron[data-open="true"] { transform: rotate(90deg); }
 .workspace-row:is(:hover, :focus-within) .workspace-toggle { background: var(--hover); }
+.workspace-toggle > strong { flex: 1 1 auto; }
+.workspace-glance { display: inline-flex; flex: none; align-items: center; gap: 5px; margin-left: auto; font-family: var(--font-mono); font-size: var(--text-2xs); font-variant-numeric: tabular-nums; line-height: 1; }
+.workspace-glance-total { color: var(--muted-foreground); }
+.workspace-glance-unread { color: var(--primary-ink); }
+.workspace-glance-unread::before, .workspace-glance-failed::before { display: inline-block; width: 4px; height: 4px; margin-right: 2px; border-radius: 50%; background: currentcolor; content: ""; vertical-align: middle; }
+.workspace-glance-failed { color: var(--danger); }
+.workspace-row:is(:hover, :focus-within) .workspace-glance { opacity: 0; }
 .workspace-row-actions { position: absolute; top: 0; right: var(--space-1); bottom: 0; z-index: 1; display: flex; align-items: center; gap: 1px; padding-left: var(--space-4); border-radius: 0 var(--control-sm-radius) var(--control-sm-radius) 0; background: linear-gradient(to right, transparent, color-mix(in oklab, var(--sidebar-foreground) 5%, var(--sidebar)) 16px, color-mix(in oklab, var(--sidebar-foreground) 5%, var(--sidebar))); opacity: 0; pointer-events: none; transition: opacity var(--duration-hover) ease; }
 .workspace-row:is(:hover, :focus-within) .workspace-row-actions, .workspace-row-actions:has([aria-expanded="true"]) { opacity: 1; pointer-events: auto; }
 .workspace-running { position: absolute; top: 0; right: 0; bottom: 0; display: grid; width: var(--control-sm); place-items: center; color: var(--muted-foreground); pointer-events: none; }

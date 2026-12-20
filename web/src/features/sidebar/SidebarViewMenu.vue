@@ -1,8 +1,9 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, useId } from "vue"
 import { useI18n } from "vue-i18n"
-import { Check, ChevronRight, ListFilter } from "lucide-vue-next"
+import { Check, ChevronRight, ChevronsDownUp, ChevronsUpDown, ListFilter } from "lucide-vue-next"
 import { useSubmenus } from "../../components/menu-submenus"
+import { useSessionsStore } from "../../stores/sessions"
 import { useUiStore, type SidebarGroupBy, type SidebarSortBy } from "../../stores/ui"
 
 type Submenu = "group" | "sort" | "show"
@@ -25,7 +26,9 @@ const props = defineProps<{ filtering: boolean }>()
 const emit = defineEmits<{ filter: []; newGroup: []; viewAll: [] }>()
 const { t } = useI18n()
 const ui = useUiStore()
+const sessions = useSessionsStore()
 const id = useId()
+const workspaceCwds = computed(() => sessions.workspaces.map((workspace) => workspace.cwd))
 const button = ref<HTMLButtonElement>()
 const menu = ref<HTMLDialogElement>()
 const expanded = ref(false)
@@ -213,6 +216,12 @@ onBeforeUnmount(close)
         <span>{{ t("sidebar.showMembers") }}</span><Check v-if="ui.sidebarShowMembers" class="ui-menu-check" aria-hidden="true" />
       </button>
     </div>
+    <button type="button" class="ui-menu-item" :disabled="workspaceCwds.length === 0" @mouseenter="hover()" @click="act(() => ui.setAllWorkspacesExpanded(workspaceCwds, true))">
+      <ChevronsUpDown aria-hidden="true" /><span>{{ t("sidebar.expandAllWorkspaces") }}</span>
+    </button>
+    <button type="button" class="ui-menu-item" :disabled="workspaceCwds.length === 0" @mouseenter="hover()" @click="act(() => ui.setAllWorkspacesExpanded(workspaceCwds, false))">
+      <ChevronsDownUp aria-hidden="true" /><span>{{ t("sidebar.collapseAllWorkspaces") }}</span>
+    </button>
     <hr class="ui-menu-separator">
     <button type="button" class="ui-menu-item" role="menuitemcheckbox" :aria-checked="props.filtering" @mouseenter="hover()" @click="act(() => emit('filter'))">
       <span>{{ t("sidebar.filter") }}</span><Check v-if="props.filtering" class="ui-menu-check" aria-hidden="true" />

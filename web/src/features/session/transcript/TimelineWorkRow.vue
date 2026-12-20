@@ -4,6 +4,7 @@ import { ChevronRight } from "lucide-vue-next"
 import { useI18n } from "vue-i18n"
 import type { TranslationKey } from "../../../i18n"
 import { formatElapsedSeconds, formatToolDuration, TIMELINE_NOW } from "./timeline-time"
+import { resolveToolDisplay } from "./tool-display"
 import { editTotals, readPaths, thinkingTime, type ToolCategory, type WorkItem } from "./work"
 import TimelineWorkItemView from "./TimelineWorkItem.vue"
 
@@ -101,6 +102,12 @@ const toolDuration = computed(() => {
 /** The lines the group's edits and writes added and removed. */
 const totals = computed(() => editTotals(props.items))
 const failed = computed(() => props.items.filter((item) => item.kind === "tool" && item.status === "error").length)
+const firstFailedName = computed(() => {
+  const item = props.items.find((entry) => entry.kind === "tool" && entry.status === "error")
+  if (item === undefined || item.kind !== "tool") return ""
+  const display = resolveToolDisplay(item.name, item.input)
+  return display.labelKey === "prompt.useTool" ? item.name : t(display.labelKey)
+})
 const bucketCounts = computed(() => {
   const counts = { edit: 0, command: 0, read: 0, search: 0, thinking: 0, failed: 0 }
   for (const item of props.items) {
@@ -148,10 +155,10 @@ const allItemsExpanded = computed(() => visibleItems.value.length > 0 && visible
 function toggleAllItems(): void {
   emit("setItemsExpanded", visibleItems.value, !allItemsExpanded.value)
 }
-function toggleFailedOnly(): void {
+function jumpToFailed(): void {
   if (failed.value <= 0) return
-  filter.value = filter.value === "failed" ? "all" : "failed"
-  if (filter.value !== "all" && !props.expanded) emit("toggle")
+  filter.value = "failed"
+  if (!props.expanded) emit("toggle")
 }
 function setFilter(next: WorkFilter): void {
   filter.value = next
@@ -190,7 +197,10 @@ function toggleLive(item: WorkItem): void {
           </template>
           <ChevronRight :size="14" class="timeline-work-chevron" :class="{ 'is-expanded': expanded }" aria-hidden="true" />
         </button>
-        <button v-if="failed" type="button" class="timeline-work-failed timeline-work-failed-btn" :aria-pressed="failedOnly" v-tooltip="t('work.failedOnly')" @click="toggleFailedOnly">{{ t("work.failed", { count: failed }, failed) }}</button>
+        <button v-if="failed" type="button" class="timeline-work-failed timeline-work-failed-btn" :aria-pressed="failedOnly" v-tooltip="t('work.failedOnly')" @click="jumpToFailed">
+          <span v-if="firstFailedName" class="timeline-work-failed-name">{{ firstFailedName }}</span>
+          {{ t("work.failed", { count: failed }, failed) }}
+        </button>
       </div>
       <div v-if="expanded && (showFilters || visibleItems.length >= 2)" class="timeline-work-group-bar">
         <div v-if="showFilters" class="timeline-work-filters" role="group" :aria-label="t('work.filterLabel')">
@@ -235,6 +245,7 @@ function toggleLive(item: WorkItem): void {
 .timeline-work-group-head { display: flex; min-width: 0; align-items: center; gap: var(--space-1); }
 .timeline-work-group-head > .timeline-work-group-toggle { flex: 1 1 auto; min-width: 0; width: auto; margin-left: 0; }
 .timeline-work-failed-btn { flex: none; padding: 0 6px; border: 0; border-radius: var(--radius-pill); background: transparent; font: inherit; cursor: pointer; }
+.timeline-work-failed-name { margin-right: 4px; font-family: var(--font-mono); font-size: var(--text-xs); }
 .timeline-work-failed-btn:hover { background: color-mix(in oklab, var(--danger) 12%, transparent); }
 .timeline-work-failed-btn[aria-pressed="true"] { background: color-mix(in oklab, var(--danger) 18%, transparent); font-weight: var(--weight-medium); }
 .timeline-work-failed-btn:focus-visible { outline: none; box-shadow: var(--focus-ring); }

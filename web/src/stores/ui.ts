@@ -311,6 +311,13 @@ export const useUiStore = defineStore("ui", () => {
       : collapsedWorkspaces.value.filter((item) => item !== cwd)
   }
 
+  /** Expands or collapses every listed workspace at once, leaving other collapse keys (custom groups) as they are. */
+  function setAllWorkspacesExpanded(cwds: readonly string[], expanded: boolean): void {
+    const paths = new Set(cwds)
+    const kept = collapsedWorkspaces.value.filter((item) => !paths.has(item))
+    collapsedWorkspaces.value = expanded ? kept : [...new Set([...kept, ...cwds])]
+  }
+
   function setDetailWidth(width: number): void {
     detailWidth.value = Math.min(DETAIL_MAX, Math.max(DETAIL_MIN, Math.round(width)))
   }
@@ -332,6 +339,10 @@ export const useUiStore = defineStore("ui", () => {
   function setUnread(sessionId: string, value: boolean): void {
     const others = unread.value.filter((id) => id !== sessionId)
     unread.value = value ? [...others, sessionId] : others
+  }
+
+  function markAllRead(): void {
+    unread.value = []
   }
 
   function openSplit(sessionId: string): void {
@@ -434,11 +445,11 @@ export const useUiStore = defineStore("ui", () => {
 
   return {
     sidebarCollapsed, lastSessionId, drawerOpen, shellWidth, shellMode, setShellWidth,
-    isWorkspaceExpanded, toggleWorkspace, pinnedSessions, togglePinned, unpin,
+    isWorkspaceExpanded, toggleWorkspace, setAllWorkspacesExpanded, pinnedSessions, togglePinned, unpin,
     detailWidth, splitRatio, setSplitRatio, newLine, endingLine, setDetailWidth,
     sidebarGroupBy, sidebarSortBy, workspaceOrder, sidebarItems, setSidebarItem, sidebarShowEmpty, sidebarShowMembers,
     sessionGroups, sessionGroupOf, moveToSessionGroup, createSessionGroup, renameSessionGroup, deleteSessionGroup,
-    viewingSessionId, unread, viewSession, markUnread, setUnread, splitSessionId, splitAvailable, visibleSplitSessionId, activePane, openSplit, closeSplit,
+    viewingSessionId, unread, viewSession, markUnread, setUnread, markAllRead, splitSessionId, splitAvailable, visibleSplitSessionId, activePane, openSplit, closeSplit,
     reviewNotes, addReviewNote, removeReviewNote, clearReviewNotes, composerInsert, requestComposerInsert, composerMenu, requestComposerMenu, interruptRequest, requestInterrupt, findRequest, requestFind, turnNavRequest, requestTurnNav, shortcutsOpen, switcherOpen, statsTab,
     composers, registerComposer, newSessionText, requestNewSessionText,
     approvalKeyboard,

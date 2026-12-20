@@ -2,7 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, ref, watch } from "vue"
 import { RouterLink, useRoute, useRouter, type RouteLocationRaw } from "vue-router"
 import { useI18n } from "vue-i18n"
-import { ArrowRight, CalendarClock, Ellipsis, PanelLeftClose, Plus, Puzzle, Search, SlidersHorizontal, X } from "lucide-vue-next"
+import { ArrowRight, CalendarClock, CheckCheck, ChevronsDownUp, ChevronsUpDown, Ellipsis, PanelLeftClose, Plus, Puzzle, Search, SlidersHorizontal, X } from "lucide-vue-next"
 import { useConnectionStore } from "../../stores/connection"
 import RowActionMenu from "../../components/RowActionMenu.vue"
 import { shortcutText, withKeys } from "../../app/shortcuts"
@@ -92,6 +92,9 @@ watch([runningCount, waitingCount, failedCount, unreadCount], ([running, waiting
 })
 function focusMatches(session: SessionSummary): boolean {
   return focusFilter.value === "all" || stateOf(session) === focusFilter.value
+}
+function setAllWorkspacesExpanded(expanded: boolean): void {
+  ui.setAllWorkspacesExpanded(sessions.workspaces.map((workspace) => workspace.cwd), expanded)
 }
 
 async function go(to: RouteLocationRaw): Promise<void> {
@@ -376,6 +379,10 @@ onBeforeUnmount(clearDrag)
     <div class="sidebar-list-head">
       <p class="section-label">{{ t("sidebar.sessions") }}</p>
       <div class="sidebar-list-actions">
+        <template v-if="ui.sidebarGroupBy === 'project' && sessions.workspaces.length >= 2">
+          <button type="button" class="ui-icon-button sidebar-list-expand" data-variant="ghost" data-size="xs" :aria-label="t('sidebar.expandAllWorkspaces')" v-tooltip="t('sidebar.expandAllWorkspaces')" @click="setAllWorkspacesExpanded(true)"><ChevronsUpDown aria-hidden="true" /></button>
+          <button type="button" class="ui-icon-button sidebar-list-collapse" data-variant="ghost" data-size="xs" :aria-label="t('sidebar.collapseAllWorkspaces')" v-tooltip="t('sidebar.collapseAllWorkspaces')" @click="setAllWorkspacesExpanded(false)"><ChevronsDownUp aria-hidden="true" /></button>
+        </template>
         <SidebarViewMenu :filtering="filterOpen" @filter="toggleSidebarFilter" @new-group="groupDialog?.openCreate()" @view-all="go({ name: 'sessions' })" />
         <button type="button" class="ui-icon-button sidebar-list-add" data-variant="ghost" data-size="xs" :aria-label="t('workspace.open')" v-tooltip="t('workspace.open')" @click="workspaceDialog?.open(activeCwd ?? '')">
           <Plus aria-hidden="true" />
@@ -396,6 +403,7 @@ onBeforeUnmount(clearDrag)
       <button v-if="waitingCount > 0" type="button" class="ui-chip sidebar-focus-pill" :aria-pressed="focusFilter === 'waiting'" @click="focusFilter = 'waiting'">{{ t("sidebar.focusWaiting", { count: waitingCount }) }}</button>
       <button v-if="failedCount > 0" type="button" class="ui-chip sidebar-focus-pill" :aria-pressed="focusFilter === 'failed'" @click="focusFilter = 'failed'">{{ t("sidebar.focusFailed", { count: failedCount }) }}</button>
       <button v-if="unreadCount > 0" type="button" class="ui-chip sidebar-focus-pill" :aria-pressed="focusFilter === 'unread'" @click="focusFilter = 'unread'">{{ t("sidebar.focusUnread", { count: unreadCount }) }}</button>
+      <button v-if="unreadCount > 0" type="button" class="ui-chip sidebar-focus-pill sidebar-mark-all-read" :aria-label="t('sidebar.markAllRead')" v-tooltip="t('sidebar.markAllRead')" @click="ui.markAllRead()"><CheckCheck aria-hidden="true" />{{ t("sidebar.markAllRead") }}</button>
       <button v-if="pendingSessions.length > 0" type="button" class="ui-button sidebar-next-pending" data-size="xs" data-variant="secondary" :disabled="nextPending === undefined" :aria-label="t('sidebar.nextPending')" v-tooltip="t('sidebar.nextPending')" @click="goNextPending">
         <ArrowRight aria-hidden="true" />{{ t("sidebar.nextPending") }}
       </button>
@@ -485,4 +493,5 @@ onBeforeUnmount(clearDrag)
 .sidebar-search > .ui-field:has(~ .sidebar-search-clear) { padding-right: calc(var(--control-xs) + var(--space-3)); }
 .sidebar-search-clear { position: absolute; top: 50%; right: 2px; transform: translateY(-50%); }
 .sidebar-next-pending { flex: none; margin-left: auto; white-space: nowrap; }
+.sidebar-mark-all-read { color: var(--primary-ink); }
 </style>

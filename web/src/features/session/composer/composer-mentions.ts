@@ -1,4 +1,4 @@
-import { computed, nextTick, onBeforeUnmount, ref, watch, type ComputedRef, type Ref } from "vue"
+import { computed, nextTick, onBeforeUnmount, onDeactivated, ref, watch, type ComputedRef, type Ref } from "vue"
 import { mentionTrigger, type MentionTrigger } from "../../../mentions"
 import type { FileCandidate } from "../../../rpc/protocol"
 import type { ComposerDraft } from "./composer-drafts"
@@ -72,6 +72,8 @@ export function useMentionPicker(options: {
   let searchSeq = 0
   let searchTimer: ReturnType<typeof setTimeout> | undefined
   const key = computed(() => mention.value === undefined ? undefined : `${mention.value.start}:${mention.value.query}`)
+  const query = computed(() => mention.value?.query ?? "")
+  const parsedQuery = computed<ParsedMentionQuery | undefined>(() => mention.value === undefined ? undefined : parseMentionQuery(mention.value.query))
   const open = computed(() => focused.value && search() !== undefined && mention.value !== undefined && key.value !== dismissedKey.value)
   const shown = computed(() => open.value)
 
@@ -153,10 +155,15 @@ export function useMentionPicker(options: {
     void nextTick(() => { element.focus(); element.setSelectionRange(caret, caret); resize() })
   }
 
-  onBeforeUnmount(() => { ++searchSeq; clearTimeout(searchTimer) })
+  function cancelSearch(): void {
+    ++searchSeq
+    clearTimeout(searchTimer)
+  }
+  onBeforeUnmount(cancelSearch)
+  onDeactivated(cancelSearch)
 
   return {
-    candidates, active, open, shown, searching, update, accept, insert,
+    candidates, active, open, shown, searching, update, accept, insert, query, parsedQuery,
     move: (step: 1 | -1) => { if (candidates.value.length > 0) active.value = (active.value + step + candidates.value.length) % candidates.value.length },
     /** Escape closes the picker for this mention until the caret moves to another. */
     dismiss: () => { dismissedKey.value = key.value },

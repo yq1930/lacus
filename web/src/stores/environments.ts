@@ -44,13 +44,16 @@ export const useEnvironmentsStore = defineStore("environments", () => {
   const list = ref<Environment[]>([])
   const byFolder = computed(() => new Map(list.value.map((environment) => [environment.folder, environment])))
   let refreshing: Promise<void> | undefined
+  let seq = 0
 
   /** Reloads the list; without the methods (an older service) there are none. */
   function refresh(): Promise<void> {
     const connection = useConnectionStore()
     if (!connection.supports("environment.list")) return Promise.resolve()
-    refreshing ??= connection.client.call("environment.list", {}, readList)
-      .then((environments) => { list.value = environments })
+    if (refreshing !== undefined) return refreshing
+    const mySeq = ++seq
+    refreshing = connection.client.call("environment.list", {}, readList)
+      .then((environments) => { if (mySeq === seq) list.value = environments })
       .catch(() => { /* the list stays as it was */ })
       .finally(() => { refreshing = undefined })
     return refreshing
@@ -63,12 +66,14 @@ export const useEnvironmentsStore = defineStore("environments", () => {
   }
 
   async function save(environment: Environment): Promise<Environment> {
+    ++seq
     const saved = await useConnectionStore().client.call("environment.save", environment, (value) => readEnvironment(value, "environment.save"))
     list.value = [...list.value.filter((other) => other.folder !== saved.folder), saved]
     return saved
   }
 
   async function remove(folder: string): Promise<void> {
+    ++seq
     await useConnectionStore().client.call("environment.delete", { folder }, () => undefined)
     list.value = list.value.filter((other) => other.folder !== folder)
   }

@@ -1,4 +1,4 @@
-import { computed, ref, watch, type Ref } from "vue"
+import { computed, onBeforeUnmount, ref, watch, type Ref } from "vue"
 
 /** A row of the `/` menu: a built-in command or a Skill. */
 export type MenuEntry = { category: string; name: string; description?: string; argument?: string }
@@ -44,12 +44,70 @@ const PROMPT_COMMANDS: Readonly<Record<string, PromptCommand>> = {
 export const COMMAND_SKILLS: ReadonlySet<string> = new Set(Object.values(PROMPT_COMMANDS).flatMap((command) => command.skill === undefined ? [] : [command.skill]))
 
 /** The prompt command `message` runs, with its message keys, its Skill and the words after it, else undefined. */
-export function promptCommand(message: string): PromptCommand & { words: string } | undefined {
+export function promptCommand(message: string): PromptCommand & { name: string; words: string } | undefined {
   for (const [name, command] of Object.entries(PROMPT_COMMANDS)) {
     const words = commandWords(message, name)
-    if (words !== undefined) return { ...command, words }
+    if (words !== undefined) return { ...command, name, words }
   }
   return undefined
+}
+
+/** Splits `value` into matched and unmatched runs for a case-insensitive substring `query`. */
+export function highlightParts(value: string, query: string): Array<{ text: string; hit: boolean }> {
+  const needle = query.trim().toLocaleLowerCase()
+  if (needle === "") return [{ text: value, hit: false }]
+  const lower = value.toLocaleLowerCase()
+  const parts: Array<{ text: string; hit: boolean }> = []
+  let last = 0
+  for (let at = lower.indexOf(needle); at !== -1; at = lower.indexOf(needle, last)) {
+    if (at > last) parts.push({ text: value.slice(last, at), hit: false })
+    parts.push({ text: value.slice(at, at + needle.length), hit: true })
+    last = at + needle.length
+  }
+  if (last < value.length) parts.push({ text: value.slice(last), hit: false })
+  return parts.length === 0 ? [{ text: value, hit: false }] : parts
+}
+
+const RECENT_COMMANDS_KEY = "lacus-web.recentCommands.v1"
+const RECENT_COMMANDS_MAX = 3
+let memoryRecent: string[] = []
+
+function normalizeRecent(value: unknown): string[] {
+  return Array.isArray(value)
+    ? [...new Set(value.filter((item): item is string => typeof item === "string" && item !== ""))].slice(0, RECENT_COMMANDS_MAX)
+    : []
+}
+
+/** The most recently run slash commands, newest first, as kept in this browser. */
+export function readRecentCommands(): string[] {
+  try {
+    if (typeof localStorage !== "undefined") {
+      const raw = localStorage.getItem(RECENT_COMMANDS_KEY)
+      if (raw !== null) {
+        const stored: unknown = JSON.parse(raw)
+        const normalized = normalizeRecent(stored)
+        if (normalized.length > 0 || Array.isArray(stored)) memoryRecent = normalized
+        return normalized
+      }
+    }
+  } catch {
+    // A disabled or full store still keeps this page's order in memory.
+  }
+  return [...memoryRecent]
+}
+
+/** Records `name` as the latest slash command run, keeping the three most recent. */
+export function rememberRecentCommand(name: string): string[] {
+  const trimmed = name.trim()
+  if (trimmed === "") return readRecentCommands()
+  const next = [trimmed, ...readRecentCommands().filter((item) => item !== trimmed)].slice(0, RECENT_COMMANDS_MAX)
+  memoryRecent = next
+  try {
+    if (typeof localStorage !== "undefined") localStorage.setItem(RECENT_COMMANDS_KEY, JSON.stringify(next))
+  } catch {
+    // Private browsing or a full store still keeps the order in memory.
+  }
+  return next
 }
 
 /** `/name words` when `message` is that command, else undefined. */
@@ -106,14 +164,30 @@ export function useCommandMenu(options: {
   /** The description a built-in command matches by, already translated. */
   describe?: (entry: MenuEntry) => string
   listSkills: () => (() => Promise<Array<{ name: string; description: string; argumentHint?: string }>>) | undefined
+  /** The three most recently run slash commands, offered first for a bare `/`. */
+  recent?: () => readonly string[]
 }) {
   const { text, focused, composing, dismissed } = options
   const prefix = computed(() => /^\/[^\s/]*$/.test(text.value) ? text.value.slice(1).toLowerCase() : undefined)
   const skills = ref<Array<{ name: string; description: string; argumentHint?: string }>>([])
+  let skillsSeq = 0
+  let unmounted = false
+  onBeforeUnmount(() => {
+    unmounted = true
+    ++skillsSeq
+  })
   watch(() => prefix.value !== undefined, async (typing) => {
+    const seq = ++skillsSeq
     const list = options.listSkills()
     if (!typing || list === undefined) return
-    try { skills.value = await list() } catch { skills.value = [] }
+    try {
+      const found = await list()
+      if (unmounted || seq !== skillsSeq) return
+      skills.value = found
+    } catch {
+      if (unmounted || seq !== skillsSeq) return
+      skills.value = []
+    }
   })
   const matches = computed<MenuEntry[]>(() => {
     const typed = prefix.value
@@ -130,7 +204,20 @@ export function useCommandMenu(options: {
       const rank = matchRank(entry.name, description, typed)
       if (rank !== undefined) ranked.push({ entry: { ...entry, description }, rank, order })
     })
-    return ranked.sort((left, right) => left.rank - right.rank || left.order - right.order).map((match) => match.entry)
+    const ordered = ranked.sort((left, right) => left.rank - right.rank || left.order - right.order).map((match) => match.entry)
+    if (typed !== "" || options.recent === undefined) return ordered
+    const recentNames = options.recent()
+    if (recentNames.length === 0) return ordered
+    const byName = new Map(ordered.filter((entry) => entry.category !== "skill").map((entry) => [entry.name, entry]))
+    const recentEntries: MenuEntry[] = []
+    for (const name of recentNames) {
+      const entry = byName.get(name)
+      if (entry === undefined || recentEntries.some((item) => item.name === entry.name)) continue
+      recentEntries.push({ ...entry, category: "recent" })
+    }
+    if (recentEntries.length === 0) return ordered
+    const names = new Set(recentEntries.map((entry) => entry.name))
+    return [...recentEntries, ...ordered.filter((entry) => !names.has(entry.name))]
   })
   const commandMode = computed(() => !composing.value && !dismissed.value && matches.value.length > 0)
   const open = computed(() => focused.value && commandMode.value)
@@ -143,6 +230,10 @@ export function useCommandMenu(options: {
 
   return {
     matches, commandMode, open, active,
-    move: (step: 1 | -1) => { active.value = (active.value + step + matches.value.length) % matches.value.length },
+    query: prefix,
+    move: (step: 1 | -1) => {
+      if (matches.value.length === 0) return
+      active.value = (active.value + step + matches.value.length) % matches.value.length
+    },
   }
 }

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, useId, watch } from "vue"
+import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, useId, watch } from "vue"
 import { useI18n } from "vue-i18n"
 import { Copy, Maximize2, Minimize2, PanelRightOpen } from "lucide-vue-next"
 import { copyText } from "../../../clipboard"
@@ -93,6 +93,7 @@ function inDetailPanel(): boolean {
 }
 
 function onKeydown(event: KeyboardEvent): void {
+  if (card.value?.isConnected !== true) return
   if (event.defaultPrevented) return
   if (!inDetailPanel() && panes?.focused) return
   if (event.isComposing || event.keyCode === 229) return
@@ -125,6 +126,8 @@ onMounted(() => {
   attach()
   if (props.keyboard === true) takeFocus(card.value)
 })
+onActivated(attach)
+onDeactivated(detach)
 onBeforeUnmount(() => {
   detach()
   clearTimeout(flashTimer)

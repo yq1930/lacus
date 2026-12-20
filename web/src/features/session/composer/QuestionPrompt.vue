@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, useId, watch } from "vue"
+import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, useId, watch } from "vue"
 import { useI18n } from "vue-i18n"
 import ChatMarkdown from "../../../components/ChatMarkdown.vue"
 import type { AskQuestion, PendingQuestion, QuestionAnswer } from "../../../rpc/protocol"
@@ -94,6 +94,7 @@ function inDetailPanel(): boolean {
 }
 
 function onKeydown(event: KeyboardEvent): void {
+  if (card.value?.isConnected !== true) return
   if (event.defaultPrevented) return
   if (!inDetailPanel() && panes?.focused) return
   if (event.isComposing || event.keyCode === 229) return
@@ -131,6 +132,8 @@ onMounted(() => {
   attach()
   if (props.keyboard === true) takeFocus(card.value)
 })
+onActivated(attach)
+onDeactivated(detach)
 watch(() => props.keyboard, (keyboard) => { if (keyboard === false) detach(); else attach() })
 // The next question replaces the controls focus was on; it moves to that question's choice, or its first option.
 watch(step, () => {

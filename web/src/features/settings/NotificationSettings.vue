@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from "vue"
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue"
 import { useI18n } from "vue-i18n"
 import ConfirmDialog from "../../components/ConfirmDialog.vue"
 import { useSettingsText } from "../../i18n/settings-general"
@@ -39,6 +39,14 @@ const error = ref("")
 const saved = ref(false)
 const testing = ref<NotificationChannel>()
 const tested = reactive<Partial<Record<NotificationChannel, { ok: boolean; text: string }>>>({})
+let testSeq = 0
+let mounted = true
+
+function clearTest(): void {
+  ++testSeq
+  testing.value = undefined
+  for (const id of NOTIFICATION_CHANNELS) delete tested[id]
+}
 
 const editable = computed(() => connection.supports("settings.edit"))
 const dirty = computed(() => {
@@ -63,11 +71,13 @@ const problem = computed(() => {
   return ""
 })
 bindSettingsDirty(dirty)
+watch(() => NOTIFICATION_CHANNELS.map((id) => [form[id].enabled, form[id].webhook, form[id].secret, form[id].forget]), clearTest)
 
 function apply(next: NotificationSettings): void {
   snapshot.value = next
   for (const id of NOTIFICATION_CHANNELS) Object.assign(form[id], { enabled: next.channels[id].enabled, webhook: "", secret: "", forget: false })
   Object.assign(events, next.events)
+  clearTest()
 }
 async function load(): Promise<void> {
   if (busy.value) return
@@ -75,6 +85,7 @@ async function load(): Promise<void> {
   busy.value = true
   error.value = ""
   saved.value = false
+  clearTest()
   try {
     if (!connection.supports("settings.view") || !connection.supports("notifications.test")) throw new Error(s("This server cannot send notifications.", "此服务器不支持推送通知。"))
     apply(await connection.client.call("settings.view", { source: "notifications", scope: "user" }, readNotificationSettings))
@@ -110,21 +121,29 @@ function forget(id: NotificationChannel): void {
     form[id].enabled = false
     form[id].secret = ""
   }
+  clearTest()
 }
 async function test(id: NotificationChannel): Promise<void> {
   if (testing.value !== undefined) return
+  const seq = ++testSeq
   testing.value = id
   delete tested[id]
   try {
     await connection.client.call("notifications.test", { channel: id }, () => undefined, 30_000)
+    if (!mounted || seq !== testSeq) return
     tested[id] = { ok: true, text: s("Sent. Check the group chat.", "已发送，请到群里查看。") }
   } catch (cause) {
+    if (!mounted || seq !== testSeq) return
     const reason = cause instanceof RpcError && cause.appError === "delivery_failed" ? s(`Not delivered: ${cause.message}`, `发送失败：${cause.message}`) : messageFrom(cause)
     tested[id] = { ok: false, text: reason }
-  } finally { testing.value = undefined }
+  } finally { if (seq === testSeq) testing.value = undefined }
 }
 reloadSettingsOnReconnect(connection, load, dirty)
 onMounted(load)
+onBeforeUnmount(() => {
+  mounted = false
+  clearTest()
+})
 </script>
 
 <template>
@@ -210,7 +229,7 @@ onMounted(load)
       </fieldset>
       <p v-if="dirty && problem" class="ui-banner" data-tone="warning" role="alert">{{ problem }}</p>
       <footer class="settings-actions settings-savebar">
-        <button class="ui-button" type="submit" data-size="md" data-variant="primary" :disabled="busy || !dirty || problem !== ''">{{ s('Save', '保存') }}</button>
+        <button class="ui-button" type="submit" data-size="md" data-variant="primary" :disabled="busy || !dirty || problem !== '' || !connection.supports('settings.edit') || connection.phase !== 'connected'">{{ s('Save', '保存') }}</button>
       </footer>
     </form>
   </article>

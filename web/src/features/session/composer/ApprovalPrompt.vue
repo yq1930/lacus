@@ -7,7 +7,7 @@ const CONTINUOUS_KEY_GRACE_MS = 80
 </script>
 
 <script setup lang="ts">
-import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref, useId, watch } from "vue"
+import { computed, defineAsyncComponent, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, useId, watch } from "vue"
 import { useI18n } from "vue-i18n"
 import { Copy, Users } from "lucide-vue-next"
 import type { ApprovalDecision, ApprovalRequest, MemberApprovalDescriptor } from "../../../rpc/protocol"
@@ -232,6 +232,7 @@ function inDetailPanel(): boolean {
 }
 
 function onKeydown(event: KeyboardEvent): void {
+  if (card.value?.isConnected !== true) return
   if (event.defaultPrevented) return
   if (!inDetailPanel() && panes?.focused) return
   if (outsideCard(event.target)) return
@@ -284,6 +285,8 @@ onMounted(() => {
   if (props.keyboard !== false) takeFocus(card.value)
   if (isMember.value) void loadMember()
 })
+onActivated(attach)
+onDeactivated(detach)
 
 /** Closing the feedback field takes the focused field away; focus goes back to the card. */
 function closeFeedback(): void {

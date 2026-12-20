@@ -97,10 +97,11 @@ async function open(): Promise<void> {
   width.value = Math.max(0, Math.min(WIDTH, viewportWidth - 2 * EDGE))
   left.value = Math.max(EDGE, Math.min(anchor.left, Math.max(EDGE, viewportWidth - width.value - EDGE)))
   top.value = anchor.bottom + GAP
-  element.showModal()
+  if (!element.open) element.showModal()
   expanded.value = true
   if (typeof window !== "undefined") window.addEventListener?.("resize", close)
   await nextTick()
+  if (!expanded.value || !element.open) return
   place()
   element.querySelector<HTMLButtonElement>("[role^='menuitem']")?.focus()
 }

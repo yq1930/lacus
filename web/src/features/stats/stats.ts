@@ -238,7 +238,17 @@ export function groups(rows: RequestUsage[], by: Dimension, prices: Map<string, 
 }
 
 /** A table row of the breakdown, its figures formatted by column. */
-export type BreakdownRow = { key: string; slot?: number; name: string; detail?: string; savings?: string; share: number; values: Record<string, string> }
+export type BreakdownRow = {
+  key: string
+  slot?: number
+  name: string
+  detail?: string
+  savings?: string
+  share: number
+  values: Record<string, string>
+  /** Raw figures for sorting, matching `values` by column key. */
+  sortValues?: Record<string, number | undefined>
+}
 
 export type Unit = "hour" | "day" | "week"
 /** One column's tokens by color slot; slot 0 is "Other". */

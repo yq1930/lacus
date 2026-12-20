@@ -33,7 +33,7 @@ async function open(session: SessionSummary): Promise<void> {
   saving.value = false
   composing.value = false
   error.value = ""
-  dialog.value?.showModal()
+  if (dialog.value && !dialog.value.open) dialog.value.showModal()
   await nextTick()
   field.value?.select()
   try {

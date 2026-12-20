@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from "vue"
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue"
 import { useRoute } from "vue-router"
 import { X } from "lucide-vue-next"
 import ConfirmDialog from "../../components/ConfirmDialog.vue"
@@ -116,7 +116,7 @@ async function open(scope: Scope, entry: MemoryEntry): Promise<void> {
     draft.value = { ...memory, scope, type: memory.type ?? (scope === "user" ? "user" : "project") }
     original.value = JSON.stringify(draft.value)
     dialogError.value = ""
-    editor.value?.showModal()
+    if (editor.value && !editor.value.open) editor.value.showModal()
   })
 }
 
@@ -170,6 +170,9 @@ watch(cwd, (next, before) => {
 })
 reloadSettingsOnReconnect(connection, load, dirty)
 onMounted(() => void load())
+onBeforeUnmount(() => {
+  if (editor.value?.open === true) editor.value.close()
+})
 </script>
 
 <template>

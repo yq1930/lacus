@@ -2,7 +2,7 @@
 import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, useId, watch } from "vue"
 import { useRoute, useRouter } from "vue-router"
 import { useI18n } from "vue-i18n"
-import { ArrowUp, CornerDownRight, FileSearch, FileText, Gauge, Keyboard, Paperclip, Plus, Search, Square, SquareSlash, SquareTerminal, X } from "lucide-vue-next"
+import { ArrowUp, CornerDownRight, FileSearch, FileText, Folder, Gauge, Keyboard, Paperclip, Plus, Search, Square, SquareSlash, SquareTerminal, X } from "lucide-vue-next"
 import type { ContextUsage, DraftAttachments, FileCandidate, ModelId, PermissionPreset, PermissionPolicy, UsageReport } from "../../../rpc/protocol"
 import type { ShellMode } from "../../../rpc/shell"
 import { linkMentions, unlinkMentions, type FileMention } from "../../../mentions"
@@ -26,7 +26,7 @@ import WorkspaceFileDialog from "../../../components/WorkspaceFileDialog.vue"
 import ImagePreviewDialog from "../../../components/ImagePreviewDialog.vue"
 import RowActionMenu from "../../../components/RowActionMenu.vue"
 import { FILE_ACCEPT, useComposerAttachments } from "./composer-attachments"
-import { ARGUMENT_COMMANDS, COMMAND_ARGUMENTS, COMMAND_SKILLS, SETTINGS_COMMANDS, commandWords, promptCommand, skillMessage, useCommandMenu, type CommandEntry, type MenuEntry } from "./composer-commands"
+import { ARGUMENT_COMMANDS, COMMAND_ARGUMENTS, COMMAND_SKILLS, SETTINGS_COMMANDS, commandWords, highlightParts, promptCommand, readRecentCommands, rememberRecentCommand, skillMessage, useCommandMenu, type CommandEntry, type MenuEntry } from "./composer-commands"
 import { createComposerDraft, useComposerDrafts, type ComposerDraft } from "./composer-drafts"
 import { useHistoryRecall } from "./composer-history"
 import { parseMentionQuery, useMentionPicker } from "./composer-mentions"
@@ -481,7 +481,14 @@ function localMentionCandidates(query: string): FileCandidate[] {
     .slice(0, 40)
 }
 
-const { candidates, active: candidateActive, open: mentionOpen, shown: mentionShown, searching: mentionSearching, update: updateMention, accept: acceptCandidate, insert: insertFile, move: moveCandidate, dismiss: dismissMention, reset: resetMention } = useMentionPicker({ field, draft, focused, search: () => shellCommand.value === undefined ? props.searchFiles : undefined, resize, local: localMentionCandidates, mark: mentionMark })
+const { candidates, active: candidateActive, open: mentionOpen, shown: mentionShown, searching: mentionSearching, parsedQuery: mentionParsed, update: updateMention, accept: acceptCandidate, insert: insertFile, move: moveCandidate, dismiss: dismissMention, reset: resetMention } = useMentionPicker({ field, draft, focused, search: () => shellCommand.value === undefined ? props.searchFiles : undefined, resize, local: localMentionCandidates, mark: mentionMark })
+const mentionQueryPath = computed(() => mentionParsed.value?.path ?? "")
+const mentionRange = computed(() => mentionParsed.value?.range)
+const mentionRangeLabel = computed(() => {
+  const range = mentionRange.value
+  if (range === undefined) return ""
+  return range.end > range.start ? `L${range.start}–L${range.end}` : `L${range.start}`
+})
 const { recall, forget: forgetRecall } = useHistoryRecall({ field, draft, history: () => props.history ?? [], resize })
 const mentionMenuId = useId()
 const historyMenuId = useId()
@@ -709,7 +716,16 @@ function builtInCommands(): CommandEntry[] {
   ]
 }
 
-const { matches, commandMode, open: menuOpen, active: activeIndex, move: moveCommand } = useCommandMenu({
+const recentCommands = ref(readRecentCommands())
+function noteRecentCommand(name: string): void {
+  if (name.trim() === "") return
+  recentCommands.value = rememberRecentCommand(name)
+}
+function commandDescription(command: MenuEntry): string {
+  return command.category === "skill" || command.category === "recent" ? command.description ?? "" : t(`composer.command.${command.name}`)
+}
+
+const { matches, commandMode, open: menuOpen, active: activeIndex, query: commandQuery, move: moveCommand } = useCommandMenu({
   text,
   focused,
   composing,
@@ -717,7 +733,9 @@ const { matches, commandMode, open: menuOpen, active: activeIndex, move: moveCom
   commands: builtInCommands,
   describe: (entry) => entry.category === "skill" ? entry.description ?? "" : t(`composer.command.${entry.name}`),
   listSkills: () => props.listSkills,
+  recent: () => recentCommands.value,
 })
+const commandQueryText = computed(() => commandQuery.value ?? "")
 const COMMAND_SHORTCUTS: Partial<Record<string, ShortcutCommand>> = {
   diff: "toggleDiff",
   models: "openModelMenu",
@@ -808,9 +826,16 @@ onDeactivated(() => {
   if (historySearchOpen.value) closeHistorySearch(true, false)
   if (typeof document !== "undefined") document.removeEventListener("pointerdown", onHistoryOutsidePointer, true)
   if (pasteDialog.value?.open === true) closePaste()
+  if (usageDetails.value) usageDetails.value.open = false
+  usageOpen.value = false
+  usageShiftX.value = 0
   if (typeof window !== "undefined") window.removeEventListener?.("resize", onUsageResize)
 })
-onBeforeUnmount(() => { if (typeof window !== "undefined") window.removeEventListener?.("resize", onUsageResize) })
+onBeforeUnmount(() => {
+  closePaste()
+  if (usageDetails.value) usageDetails.value.open = false
+  if (typeof window !== "undefined") window.removeEventListener?.("resize", onUsageResize)
+})
 async function onUsageToggle(): Promise<void> {
   usageOpen.value = usageDetails.value?.open === true
   if (!usageOpen.value) {
@@ -863,6 +888,7 @@ async function submit(mode: "queue" | "steer" = "queue"): Promise<void> {
   const message = text.value
   const branchWords = dismissed.value ? undefined : commandWords(message, "branch")
   if (branchWords === "") {
+    noteRecentCommand("branch")
     await runCommand("branch")
     return
   }
@@ -870,6 +896,7 @@ async function submit(mode: "queue" | "steer" = "queue"): Promise<void> {
     const handler = props.sessionCommands?.[name]
     const words = dismissed.value || handler === undefined ? undefined : commandWords(message, name)
     if (handler === undefined || words === undefined) continue
+    noteRecentCommand(name)
     text.value = ""
     await nextTick()
     resize()
@@ -879,6 +906,7 @@ async function submit(mode: "queue" | "steer" = "queue"): Promise<void> {
   // `/output-style` with a style's name chooses it, as Claude Code's does; on its own it opens the page.
   const styleWords = dismissed.value || !connection.supports("settings.view") ? undefined : commandWords(message, "output-style")
   if (styleWords !== undefined) {
+    noteRecentCommand("output-style")
     text.value = ""
     await nextTick()
     resize()
@@ -889,6 +917,7 @@ async function submit(mode: "queue" | "steer" = "queue"): Promise<void> {
   // A prompt command sends its prompt, the words after it as the focus, behind the reference that loads its
   // Skill; a failed send gives back what was typed.
   const asked = dismissed.value || branchWords !== undefined ? undefined : promptCommand(message)
+  if (asked !== undefined) noteRecentCommand(asked.name)
   const request = asked === undefined ? message : asked.words === "" ? t(asked.prompt) : `${t(asked.prompt)}\n\n${t(asked.focus, { focus: asked.words })}`
   let outgoing = asked?.skill === undefined ? request : `$skill: ${asked.skill}\n${request}`
   sending.value = true
@@ -1045,6 +1074,7 @@ function restoreCommand(target: ComposerDraft, words: string): void {
 async function runCommand(name: string, palette = false): Promise<void> {
   if (composing.value) return
   error.value = ""
+  noteRecentCommand(name)
   const target = draft.value
   // WebKit takes a clipboard write only within the key press or click that asked for it.
   const copying = name === "copy" ? props.sessionCommands?.copy?.() : undefined
@@ -1405,43 +1435,60 @@ defineExpose({
         <p class="command-keys">{{ t("composer.historySearchKeys") }}</p>
       </div>
       <div v-if="menuOpen" :id="menuId" class="command-menu ui-popover" role="listbox" :aria-label="t('composer.commands')">
-        <button
-          v-for="(command, index) in matches"
-          :id="`${menuId}-${index}`"
-          :key="`${command.category}:${command.name}`"
-          type="button"
-          role="option"
-          class="ui-menu-item command-item"
-          :aria-selected="index === activeIndex"
-          :data-highlighted="index === activeIndex ? '' : undefined"
-          @mousedown.prevent
-          @mouseenter="activeIndex = index"
-          @click.stop="runMenuEntry(command)"
-        >
-          <span class="command-category">{{ index === 0 || matches[index - 1]?.category !== command.category ? t(`composer.category.${command.category}`) : '' }}</span>
-          <span class="command-name">/{{ command.name }}<span v-if="command.category !== 'skill' && COMMAND_ARGUMENTS[command.name] !== undefined" class="command-argument">{{ ` ${COMMAND_ARGUMENTS[command.name]}` }}</span><span v-else-if="command.category === 'skill' && command.argument" class="command-argument">{{ ` ${command.argument}` }}</span></span>
-          <span class="command-description">{{ command.category === 'skill' ? command.description : t(`composer.command.${command.name}`) }}</span>
-          <kbd v-if="command.category !== 'skill' && commandShortcut(command.name) !== undefined" class="ui-kbd command-shortcut">{{ commandShortcut(command.name) }}</kbd>
-        </button>
+        <template v-for="(command, index) in matches" :key="`${command.category}:${command.name}`">
+          <div v-if="command.category === 'recent' && matches[index - 1]?.category !== 'recent'" class="command-group-head">
+            <span class="command-group-title">{{ t("composer.category.recent") }}</span>
+            <span class="command-group-hint" aria-hidden="true"><kbd class="ui-kbd">Tab</kbd><span>·</span><kbd class="ui-kbd">Enter</kbd></span>
+          </div>
+          <button
+            :id="`${menuId}-${index}`"
+            type="button"
+            role="option"
+            class="ui-menu-item command-item"
+            :aria-selected="index === activeIndex"
+            :data-highlighted="index === activeIndex ? '' : undefined"
+            @mousedown.prevent
+            @mouseenter="activeIndex = index"
+            @click.stop="runMenuEntry(command)"
+          >
+            <span class="command-category">{{ command.category !== 'recent' && (index === 0 || matches[index - 1]?.category !== command.category) ? t(`composer.category.${command.category}`) : '' }}</span>
+            <span class="command-name">/<template v-for="(part, partIndex) in highlightParts(command.name, commandQueryText)" :key="partIndex"><mark v-if="part.hit" class="menu-match">{{ part.text }}</mark><template v-else>{{ part.text }}</template></template><span v-if="command.category !== 'skill' && COMMAND_ARGUMENTS[command.name] !== undefined" class="command-argument">{{ ` ${COMMAND_ARGUMENTS[command.name]}` }}</span><span v-else-if="command.category === 'skill' && command.argument" class="command-argument">{{ ` ${command.argument}` }}</span></span>
+            <span class="command-description"><template v-for="(part, partIndex) in highlightParts(commandDescription(command), commandQueryText)" :key="partIndex"><mark v-if="part.hit" class="menu-match">{{ part.text }}</mark><template v-else>{{ part.text }}</template></template></span>
+            <kbd v-if="command.category !== 'skill' && commandShortcut(command.name) !== undefined" class="ui-kbd command-shortcut">{{ commandShortcut(command.name) }}</kbd>
+          </button>
+        </template>
         <p class="command-keys">{{ t("composer.commandKeys") }}</p>
       </div>
       <div v-if="mentionShown" :id="mentionMenuId" class="command-menu ui-popover" role="listbox" :aria-label="t('composer.files')">
-        <button
+        <div v-if="mentionRange !== undefined" class="mention-header">
+          <span class="ui-badge mention-range-badge" data-tone="primary" data-size="sm" data-mono :aria-label="t('composer.mentionLineRange', { range: mentionRangeLabel })">{{ mentionRangeLabel }}</span>
+          <span class="mention-header-path">{{ mentionQueryPath }}</span>
+        </div>
+        <div
           v-for="(candidate, index) in candidates"
-          :id="`${mentionMenuId}-${index}`"
           :key="candidate.absolutePath"
-          type="button"
-          role="option"
-          class="ui-menu-item mention-item"
-          :aria-selected="index === candidateActive"
-          :data-highlighted="index === candidateActive ? '' : undefined"
-          @mousedown.prevent
+          class="mention-entry"
+          :data-highlighted="index === candidateActive || undefined"
           @mouseenter="candidateActive = index"
-          @click.stop="acceptCandidate(candidate)"
         >
-          <span class="mention-name">{{ candidate.relativePath }}<template v-if="candidate.dir">/</template></span>
-          <span v-if="candidate.badge" class="ui-badge mention-badge" data-size="sm" :data-tone="candidate.badge === 'open' ? 'primary' : 'warning'">{{ t(candidate.badge === "open" ? "composer.mentionOpen" : "composer.mentionChanged") }}</span>
-        </button>
+          <span class="mention-icon" aria-hidden="true">
+            <Folder v-if="candidate.dir" :size="14" />
+            <FileText v-else :size="14" />
+          </span>
+          <button
+            :id="`${mentionMenuId}-${index}`"
+            type="button"
+            role="option"
+            class="ui-menu-item mention-item"
+            :aria-selected="index === candidateActive"
+            :data-highlighted="index === candidateActive ? '' : undefined"
+            @mousedown.prevent
+            @click.stop="acceptCandidate(candidate)"
+          >
+            <span class="mention-name"><template v-for="(part, partIndex) in highlightParts(candidate.relativePath, mentionQueryPath)" :key="partIndex"><mark v-if="part.hit" class="menu-match">{{ part.text }}</mark><template v-else>{{ part.text }}</template></template><template v-if="candidate.dir">/</template></span>
+            <span v-if="candidate.badge" class="ui-badge mention-badge" data-size="sm" :data-tone="candidate.badge === 'open' ? 'primary' : 'warning'">{{ t(candidate.badge === "open" ? "composer.mentionOpen" : "composer.mentionChanged") }}</span>
+          </button>
+        </div>
         <p v-if="candidates.length === 0" class="mention-status" role="status">{{ t(mentionSearching ? "composer.searchingFiles" : "composer.noFiles") }}</p>
         <p v-if="candidates.length > 0" class="command-keys">{{ t("composer.mentionKeys") }}</p>
       </div>
@@ -1558,6 +1605,10 @@ defineExpose({
 .command-shortcut { justify-self: end; }
 .command-category, .command-description { color: var(--muted-foreground); }
 .command-category { font-size: var(--text-xs); }
+.command-group-head { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); padding: var(--space-1) var(--space-2) 2px; color: var(--muted-foreground); font-size: var(--text-2xs); font-weight: var(--weight-medium); letter-spacing: .04em; text-transform: uppercase; }
+.command-group-hint { display: inline-flex; align-items: center; gap: 3px; font-weight: var(--weight-regular); letter-spacing: 0; text-transform: none; }
+.command-group-hint .ui-kbd { height: 16px; min-width: 16px; padding: 0 4px; }
+.menu-match { padding: 0 1px; border-radius: 2px; background: var(--primary-soft); color: var(--primary-ink); }
 .command-name { font-family: var(--font-mono); }
 .command-category, .command-name, .command-description { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .command-argument { color: var(--muted-foreground); font-size: var(--text-xs); }
@@ -1565,6 +1616,15 @@ defineExpose({
 .usage-chip { min-width: 0; max-width: 220px; overflow: hidden; color: var(--muted-foreground); font-family: var(--font-mono); font-size: var(--text-xs); font-variant-numeric: tabular-nums; text-overflow: ellipsis; white-space: nowrap; }
 .usage-popover { display: grid; max-height: min(520px, 70dvh); overflow-y: auto; padding: var(--space-3) var(--space-4) var(--space-4); }
 .mention-item { display: flex; min-width: 0; align-items: center; }
+.mention-entry { display: flex; min-width: 0; align-items: center; border-radius: var(--control-md-radius); transition: background-color var(--duration-hover) ease; }
+.mention-entry:hover, .mention-entry[data-highlighted] { background: var(--hover); }
+.mention-entry .mention-item { width: auto; flex: 1; padding-left: 0; }
+.mention-entry .mention-item:is(:hover, [data-highlighted]) { background: transparent; }
+.mention-icon { display: inline-flex; width: var(--control-md); height: var(--control-md); flex: none; align-items: center; justify-content: center; color: var(--muted-foreground); pointer-events: none; }
+.mention-entry:is(:hover, [data-highlighted]) .mention-icon { color: var(--foreground); }
+.mention-header { display: flex; min-width: 0; align-items: center; gap: var(--space-2); padding: var(--space-1) var(--space-3) var(--space-2); border-bottom: 1px solid var(--border); color: var(--muted-foreground); font-size: var(--text-xs); }
+.mention-range-badge { flex: none; background: var(--primary-soft); color: var(--primary-ink); font-family: var(--font-mono); }
+.mention-header-path { min-width: 0; overflow: hidden; font-family: var(--font-mono); text-overflow: ellipsis; white-space: nowrap; }
 .mention-name { min-width: 0; flex: 1; overflow: hidden; font-family: var(--font-mono); text-overflow: ellipsis; white-space: nowrap; }
 .mention-badge { flex: none; margin-left: var(--space-1); }
 .mention-status { margin: 0; padding: var(--space-2) var(--space-3); color: var(--muted-foreground); font-size: var(--text-xs); }

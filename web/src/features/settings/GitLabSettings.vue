@@ -92,7 +92,7 @@ onMounted(load)
       </fieldset>
       <p v-if="dirty && problem" class="ui-banner" data-tone="warning" role="alert">{{ problem }}</p>
       <footer class="settings-actions settings-savebar">
-        <button class="ui-button" type="submit" data-size="md" data-variant="primary" :disabled="busy || !dirty || problem !== ''">{{ s('Save', '保存') }}</button>
+        <button class="ui-button" type="submit" data-size="md" data-variant="primary" :disabled="busy || !dirty || problem !== '' || !connection.supports('settings.edit') || connection.phase !== 'connected'">{{ s('Save', '保存') }}</button>
       </footer>
     </form>
   </article>

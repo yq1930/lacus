@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from "vue"
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue"
 import { Braces, Plus, X } from "lucide-vue-next"
 import ConfirmDialog from "../../components/ConfirmDialog.vue"
 import UiSelect, { type UiSelectOption } from "../../components/UiSelect.vue"
@@ -161,7 +161,7 @@ function open(row?: HookRow): void {
   editing.value = row ? { ...row } : undefined
   original.value = JSON.stringify(draft.value)
   dialogError.value = ""
-  editor.value?.showModal()
+  if (editor.value && !editor.value.open) editor.value.showModal()
 }
 function finishEditing(): void {
   draft.value = undefined
@@ -233,7 +233,7 @@ function openSource(): void {
   text.value = readableDocument(document)
   textOriginal.value = text.value
   dialogError.value = ""
-  source.value?.showModal()
+  if (source.value && !source.value.open) source.value.showModal()
 }
 function finishSource(): void {
   text.value = ""
@@ -269,6 +269,10 @@ watch(cwd, (next, before) => {
 })
 reloadSettingsOnReconnect(connection, load, dirty)
 onMounted(() => void load())
+onBeforeUnmount(() => {
+  if (editor.value?.open === true) editor.value.close()
+  if (source.value?.open === true) source.value.close()
+})
 </script>
 
 <template>

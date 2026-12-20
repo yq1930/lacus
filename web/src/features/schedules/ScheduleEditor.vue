@@ -96,14 +96,14 @@ async function open(job?: ScheduleJob, folder = ""): Promise<void> {
   saving.value = false
   composing.value = false
   error.value = ""
-  dialog.value?.showModal()
+  if (dialog.value && !dialog.value.open) dialog.value.showModal()
   await nextTick()
   nameField.value?.focus()
   if (models.available) void models.load().catch(() => undefined)
 }
 
-function close(): void {
-  if (saving.value) return
+function close(force = false): void {
+  if (!force && saving.value) return
   ++generation
   dialog.value?.close()
 }
@@ -154,7 +154,7 @@ async function save(): Promise<void> {
   }
 }
 
-onBeforeUnmount(close)
+onBeforeUnmount(() => close(true))
 defineExpose({ open })
 </script>
 
@@ -215,7 +215,7 @@ defineExpose({ open })
         <p v-if="error" class="ui-banner" data-tone="danger" role="alert">{{ error }}</p>
       </div>
       <footer class="ui-dialog-footer">
-        <button type="button" class="ui-button" data-variant="secondary" @click="close">{{ t("common.cancel") }}</button>
+        <button type="button" class="ui-button" data-variant="secondary" @click="close()">{{ t("common.cancel") }}</button>
         <button class="ui-button" data-variant="primary" :disabled="!valid || saving || connection.phase !== 'connected'">{{ t("common.save") }}</button>
       </footer>
     </form>

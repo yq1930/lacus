@@ -45,6 +45,16 @@ const download = computed(() => {
   if (progress?.step !== "download" || progress.received === undefined) return undefined
   return { received: progress.received, total: progress.total }
 })
+const downloadPercent = computed(() => {
+  const current = download.value
+  if (current === undefined || current.total === undefined || !(current.total > 0)) return 0
+  return Math.min(100, Math.max(0, Math.round(current.received * 100 / current.total)))
+})
+const downloadValue = computed(() => {
+  const current = download.value
+  if (current === undefined || current.total === undefined || !(current.total > 0)) return 0
+  return Math.min(current.received, current.total)
+})
 let generation = 0
 let unmounted = false
 let soon: ReturnType<typeof setTimeout> | undefined
@@ -161,6 +171,9 @@ function opened(runId: string): void {
 }
 
 watch(() => route.query.cwd, (value) => { if (typeof value === "string" && value !== "") cwd.value = value })
+watch(workspaces, (list) => {
+  if (cwd.value === "" && list.length > 0) cwd.value = initialWorkspace()
+}, { immediate: true })
 watch(cwd, () => {
   listing.value = undefined
   void refresh()
@@ -192,7 +205,7 @@ onBeforeUnmount(() => {
       <section v-else-if="phase === 'runtime' && runtime" class="ui-card workflows-runtime" aria-labelledby="workflows-runtime-title">
         <h2 id="workflows-runtime-title">{{ t("workflows.runtime.title", { version: runtime.version ?? "" }) }}</h2>
         <template v-if="runtime.status === 'acquiring'">
-          <div v-if="download?.total" class="ui-progress" role="progressbar" :aria-valuenow="download.received" aria-valuemin="0" :aria-valuemax="download.total" :aria-label="t('workflows.runtime.title', { version: runtime.version ?? '' })"><span :style="{ '--value': `${Math.round(download.received * 100 / download.total)}%` }" /></div>
+          <div v-if="download?.total" class="ui-progress" role="progressbar" :aria-valuenow="downloadValue" aria-valuemin="0" :aria-valuemax="download.total" :aria-label="t('workflows.runtime.title', { version: runtime.version ?? '' })"><span :style="{ '--value': `${downloadPercent}%` }" /></div>
           <p class="workflows-step" aria-live="polite">
             <LoaderCircle class="is-spinning" :size="14" aria-hidden="true" />
             <template v-if="download">{{ download.total ? t("workflows.runtime.download", { received: megabytes(download.received), total: megabytes(download.total) }) : t("workflows.runtime.downloadUnknown", { received: megabytes(download.received) }) }}</template>

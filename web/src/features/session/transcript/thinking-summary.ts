@@ -27,6 +27,10 @@ export type ThinkingAnalysis = {
   sections: ThinkingSection[]
   /** Up to 3 concise stage chips for quick scanning */
   highlights: string[]
+  /** Up to 3 workspace file paths written as inline code (e.g. `src/foo.ts`) */
+  files: string[]
+  /** One-line concluding takeaway sentence (empty when none) */
+  takeaway: string
   /** Live active phase label detected from the trailing context (empty if none detected) */
   activePhase: string
   stats: ThinkingStats
@@ -37,6 +41,8 @@ const SECTION_MAX = 6
 const HIGHLIGHT_MAX = 3
 const HIGHLIGHT_CHARS = 28
 const PHASE_CHARS = 36
+const FILES_MAX = 3
+const TAKEAWAY_MAX = 160
 
 const HEADING = /^\s{0,3}#{1,4}\s+(.+)$/
 const BOLD_TITLE = /^\s{0,3}\*\*([^*\n]{2,72})\*\*\s*(?:[:：\-—]|$)/
@@ -48,6 +54,8 @@ const RULE_LINE = /^\s{0,3}(?:([-*_])(?:\s*\1){2,}|\|?\s*:?-{3,}:?\s*(?:\|\s*:?-
 const WORD = /[\p{L}\p{N}]/u
 const CJK = /[\u3400-\u9FFF\uF900-\uFAFF]/g
 const SENTENCE_BREAK = /(?<=[。！？])\s*|(?<=[.!?])\s+/
+const INLINE_CODE = /`([^`\n]+)`/g
+const WORKSPACE_FILE = /^(?:\.{1,2}\/|\/)?(?:[\w.@+-]+\/)*[\w.@+-]+\.[A-Za-z0-9]{1,10}$/
 
 const EN_DISCOURSE = /^(?:(?:okay|ok|alright|all right|sure|well|so|now|then|first(?:ly)?|second(?:ly)?|third(?:ly)?|next|finally|hmm+|hm+|wait|actually|basically|essentially|anyway)\b[\s,.;:!?—–-]*|(?:great|good|cool|right|interesting)\b[,.;:!?—–-]+\s*|(?:got it|i see)\b[\s,.;:!?—–-]*)/i
 const ZH_DISCOURSE = /^(?:(?:好的|好吧|嗯+|哦|噢|那么|首先|其次|然后|接下来|总之|另外|此外|同时)[，,。.!！、：:\s—–-]*|现在(?=[，,。.!！、：:\s—–-]|让|我|我们)[，,。.!！、：:\s—–-]*|(?:好|行|可以|那)(?=[，,。.!！、：:\s—–-]|$)[，,。.!！、：:\s—–-]*)/
@@ -204,6 +212,36 @@ function extractHeadline(content: string, lines: readonly SourceLine[]): string 
   return clip(oneLine(raw), HEADLINE_MAX)
 }
 
+function extractFiles(lines: readonly SourceLine[]): string[] {
+  const files: string[] = []
+  for (const line of lines) {
+    INLINE_CODE.lastIndex = 0
+    for (let match = INLINE_CODE.exec(line.text); match !== null; match = INLINE_CODE.exec(line.text)) {
+      const candidate = (match[1] ?? "").trim()
+      if (candidate === "" || files.includes(candidate) || !WORKSPACE_FILE.test(candidate)) continue
+      files.push(candidate)
+      if (files.length === FILES_MAX) return files
+    }
+  }
+  return files
+}
+
+function extractTakeaway(lines: readonly SourceLine[]): string {
+  for (let index = lines.length - 1; index >= 0; index--) {
+    const raw = lines[index]!.text
+    if (raw.trim() === "" || RULE_LINE.test(raw) || /^\s*\|/.test(raw)) continue
+    const clean = plainLine(raw)
+    if (clean === "" || !hasWord(clean)) continue
+    const sentences = clean.split(SENTENCE_BREAK).map((part) => part.trim()).filter((part) => part !== "")
+    for (let at = sentences.length - 1; at >= 0; at--) {
+      const sentence = sentences[at] ?? ""
+      const cleaned = meaningfulSegment(sentence) ?? sentence
+      if (cleaned !== "" && hasWord(cleaned)) return clip(oneLine(cleaned), TAKEAWAY_MAX)
+    }
+  }
+  return ""
+}
+
 const EN_PHASES: readonly { verb: RegExp; phase: string }[] = [
   { verb: /^(?:inspect|look(?: at| through| into)?|read|review|examine|explore|trace)\b/i, phase: "Inspecting" },
   { verb: /^(?:check|verify|test)\b/i, phase: "Verifying" },
@@ -261,6 +299,8 @@ export function analyzeThinking(content: string): ThinkingAnalysis {
   const lines = linesOutsideFences(content)
   const sections = extractSections(lines)
   const headline = extractHeadline(content, lines)
+  const files = extractFiles(lines)
+  const takeaway = extractTakeaway(lines)
   const highlights: string[] = []
   for (const section of sections) {
     const chip = clip(section.title, HIGHLIGHT_CHARS)
@@ -269,7 +309,7 @@ export function analyzeThinking(content: string): ThinkingAnalysis {
   }
   const latest = sections.at(-1)
   const activePhase = latest !== undefined ? clip(latest.title, PHASE_CHARS) : detectPhase(content)
-  return { headline, sections, highlights, activePhase, stats: measure(content) }
+  return { headline, sections, highlights, files, takeaway, activePhase, stats: measure(content) }
 }
 
 export function formatThinkingSize(stats: ThinkingStats, locale: string): string {

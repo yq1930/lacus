@@ -38,10 +38,12 @@ const selected = ref<string[]>([])
 const lastToggledId = ref<string | null>(null)
 /** A search that arrived while a search, a delete or an unarchive was running runs when it ends. */
 let queued = false
+let unmounted = false
+let loadGeneration = 0
 /** Ends what kept the page busy, then runs the search that waited on it. */
 function settle(): void {
   busy.value = false
-  if (queued) { queued = false; void load() }
+  if (queued && !unmounted) { queued = false; void load() }
 }
 const error = ref("")
 const projectOptions = computed<UiSelectOption[]>(() => [
@@ -50,19 +52,26 @@ const projectOptions = computed<UiSelectOption[]>(() => [
 ])
 
 async function load(more = false): Promise<void> {
+  if (unmounted) return
   if (busy.value) { if (!more) queued = true; return }
+  const request = ++loadGeneration
   busy.value = true
   error.value = ""
   try {
     const search = more ? loadedQuery.value : query.value.trim()
     const path = more ? loadedProject.value : project.value
     const result = await connection.client.call("session.catalog", { limit: 50, ...(archiveSupported.value ? { archived: true } : {}), ...(search ? { query: search } : {}), ...(path ? { cwd: path } : {}), ...(more && page.value?.nextCursor ? { cursor: page.value.nextCursor } : {}) }, readSavedSessions)
+    if (unmounted || request !== loadGeneration) return
     page.value = { sessions: more ? [...(page.value?.sessions ?? []), ...result.sessions] : result.sessions, nextCursor: result.nextCursor }
     loadedQuery.value = search
     loadedProject.value = path
     if (!path) projects.value = [...new Set([...projects.value, ...result.sessions.map((session) => session.cwd).filter((cwd) => hasProject(cwd))])]
-  } catch (cause) { error.value = messageFrom(cause) }
-  finally { settle() }
+  } catch (cause) {
+    if (!unmounted && request === loadGeneration) error.value = messageFrom(cause)
+  }
+  finally {
+    if (!unmounted && request === loadGeneration) settle()
+  }
 }
 
 function hasProject(cwd: string): boolean {
@@ -215,25 +224,33 @@ function onKey(event: KeyboardEvent): void {
 }
 
 async function remove(session: SessionSummary): Promise<void> {
-  if (busy.value || !await confirm.value?.open(s('Delete this chat permanently?', '永久删除这个聊天？'), { confirmLabel: s('Delete', '删除'), detail: s('Its whole history is deleted. This cannot be undone.', '它的全部历史都会删除，且无法撤销。') })) return
+  if (busy.value) return
+  if (!await confirm.value?.open(s('Delete this chat permanently?', '永久删除这个聊天？'), { confirmLabel: s('Delete', '删除'), detail: s('Its whole history is deleted. This cannot be undone.', '它的全部历史都会删除，且无法撤销。') })) return
+  if (unmounted || busy.value) return
   busy.value = true
   error.value = ""
   try {
     await sessions.remove(session.sessionId)
+    if (unmounted) return
     if (page.value) page.value.sessions = page.value.sessions.filter((item) => item.sessionId !== session.sessionId)
     drafts.discardSession(session.sessionId)
   } catch (cause) { error.value = messageFrom(cause) }
-  finally { settle() }
+  finally {
+    if (!unmounted) settle()
+  }
 }
 async function restore(session: SessionSummary): Promise<void> {
-  if (busy.value) return
+  if (busy.value || unmounted) return
   busy.value = true
   error.value = ""
   try {
     await sessions.setArchived(session.sessionId, false)
+    if (unmounted) return
     if (page.value) page.value.sessions = page.value.sessions.filter((item) => item.sessionId !== session.sessionId)
   } catch (cause) { error.value = messageFrom(cause) }
-  finally { settle() }
+  finally {
+    if (!unmounted) settle()
+  }
 }
 async function removeSelected(): Promise<void> {
   if (busy.value || selectedIds.value.length === 0 || !deleteSupported.value) return
@@ -246,10 +263,12 @@ async function removeSelected(): Promise<void> {
       detail: s("Their whole history is deleted. This cannot be undone.", "它们的全部历史都会删除，且无法撤销。"),
     },
   )) return
+  if (unmounted || busy.value) return
   busy.value = true
   error.value = ""
   try {
     const result = await sessions.removeEach(ids)
+    if (unmounted) return
     const done = new Set(result.done)
     if (page.value) page.value.sessions = page.value.sessions.filter((item) => !done.has(item.sessionId))
     for (const sessionId of result.done) drafts.discardSession(sessionId)
@@ -258,7 +277,9 @@ async function removeSelected(): Promise<void> {
     else if (selectedIds.value.length === 0) setSelecting(false)
     if (page.value && page.value.sessions.length === 0 && page.value.nextCursor !== undefined) queued = true
   } catch (cause) { error.value = messageFrom(cause) }
-  finally { settle() }
+  finally {
+    if (!unmounted) settle()
+  }
 }
 
 let searchTimer: ReturnType<typeof setTimeout> | undefined
@@ -276,6 +297,9 @@ watch(() => page.value?.sessions.length ?? 0, (length) => {
   if (length === 0 && selecting.value) setSelecting(false)
 })
 onBeforeUnmount(() => {
+  unmounted = true
+  ++loadGeneration
+  queued = false
   clearTimeout(searchTimer)
   if (typeof window !== "undefined") window.removeEventListener("keydown", onKey)
 })

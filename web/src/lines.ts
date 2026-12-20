@@ -162,9 +162,11 @@ export class Lines {
     return this.running.has(node.id) ? { kind: "working" } : { kind: "waiting" }
   }
 
-  private cutMessages(node: LineNode): number {
+  private cutMessages(node: LineNode, visited = new Set<string>()): number {
+    if (visited.has(node.id)) return 0
+    visited.add(node.id)
     const parent = this.nodes.get(node.parentId)
-    const inherited = parent === undefined ? 0 : this.cutMessages(parent)
+    const inherited = parent === undefined || visited.has(parent.id) ? 0 : this.cutMessages(parent, visited)
     return inherited + this.messagesThrough(node.parentId, node.at)
   }
 

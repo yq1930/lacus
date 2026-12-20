@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from "vue"
 import { useI18n } from "vue-i18n"
+import { X } from "lucide-vue-next"
 import UiSelect, { type UiSelectEntry } from "../../components/UiSelect.vue"
 import type { RequestUsage, SessionStats, UsagePrice } from "../../rpc/protocol"
 import { RANGES, cacheSavings, columns, compactNumber, dayNumber, groups, hitRate, modelKey, names, rangeStart, slots, speed, successRate, totals, type BreakdownRow, type Dimension, type Range, type Totals } from "./stats"
@@ -66,7 +67,7 @@ const filterOptions = computed<UiSelectEntry[]>(() => [
   ...options.value.map((provider) => ({
     label: provider.name,
     options: [
-      ...(provider.models.length > 1 ? [{ value: `p:${provider.id}`, label: t("stats.providerAll", { name: provider.name }) }] : []),
+      ...(provider.models.length > 1 || filter.value === `p:${provider.id}` ? [{ value: `p:${provider.id}`, label: t("stats.providerAll", { name: provider.name }) }] : []),
       ...provider.models.map((model) => ({ value: `m:${model.key}`, label: model.name })),
     ],
   })),
@@ -178,8 +179,28 @@ const breakdown = computed<BreakdownRow[]>(() => {
       ...(saved > 0 ? { savings: money(saved) } : {}),
       share,
       values: figures(group.totals, share),
+      sortValues: sortFigures(group.totals, share),
     }
   })
+})
+const filterLabel = computed(() => {
+  if (filter.value === "") return ""
+  if (filter.value.startsWith("p:")) return t("stats.providerAll", { name: providerName(filter.value.slice(2)) })
+  if (filter.value.startsWith("m:")) return modelName(filter.value.slice(2))
+  return ""
+})
+const activeBreakdownKey = computed(() => filter.value === "" ? undefined : filter.value.slice(2))
+const cacheInsight = computed(() => {
+  const cache = cacheSummary.value
+  const rate = hitRate(sum.value)
+  if (cache === undefined || rate === undefined) return undefined
+  const tokens = compactNumber(cache.read, locale.value)
+  return {
+    text: t("stats.cacheInsight", { rate: percentFormat.value.format(rate), tokens }),
+    title: cache.priced
+      ? t("stats.cacheSavingsDetail", { tokens, percent: percentFormat.value.format(cache.reduction) })
+      : t("stats.cacheHits"),
+  }
 })
 
 function matches(row: RequestUsage): boolean {
@@ -225,6 +246,125 @@ function figures(value: Totals, share: number): Record<string, string> {
     cost: money(value.cost),
   }
 }
+
+function sortFigures(value: Totals, share: number): Record<string, number | undefined> {
+  return {
+    requests: value.requests,
+    tokens: value.tokens,
+    share,
+    hitRate: hitRate(value),
+    successRate: successRate(value),
+    speed: speed(value),
+    cost: value.cost,
+  }
+}
+
+function drillDown(key: string): void {
+  filter.value = by.value === "model" ? `m:${key}` : `p:${key}`
+}
+
+function markdownCell(value: string): string {
+  return value.replace(/\|/g, "\\|").replace(/\s*\n\s*/g, " ")
+}
+
+function markdownReport(): string {
+  const cache = cacheSummary.value
+  const cacheText = cache === undefined
+    ? "—"
+    : cache.priced
+      ? `${money(cache.savings)} (${t("stats.cacheSavingsDetail", { tokens: compactNumber(cache.read, locale.value), percent: percentFormat.value.format(cache.reduction) })})`
+      : `${compactNumber(cache.read, locale.value)} ${t("stats.tokens")}`
+  const lines = [
+    `# ${t("stats.reportTitle")}`,
+    "",
+    `- ${t("stats.range")}: ${t(`stats.${range.value}`)}`,
+    `- ${t("stats.filter")}: ${filterLabel.value || t("stats.allModels")}`,
+    `- ${t("stats.tokens")}: ${compactNumber(sum.value.tokens, locale.value)}`,
+    `- ${t("stats.requests")}: ${integer.value.format(sum.value.requests)}`,
+    `- ${t("stats.hitRate")}: ${percent(hitRate(sum.value))}`,
+    `- ${t("stats.cacheSavings")}: ${cacheText}`,
+    `- ${t("stats.cost")}: ${money(sum.value.cost)}`,
+    "",
+    `## ${t("stats.breakdown")}`,
+    "",
+    `| ${[t("stats.model"), t("stats.provider"), t("stats.requests"), t("stats.tokens"), t("stats.share"), t("stats.hitRate"), t("stats.cost")].map(markdownCell).join(" | ")} |`,
+    `| ${["---", "---", "---:", "---:", "---:", "---:", "---:"].join(" | ")} |`,
+  ]
+  for (const group of groups(rows.value, "model", prices.value, colors.value)) {
+    const share = sum.value.tokens > 0 ? group.totals.tokens / sum.value.tokens : 0
+    const cells = [
+      modelName(group.key),
+      providerName(group.providerId),
+      integer.value.format(group.totals.requests),
+      compactNumber(group.totals.tokens, locale.value),
+      percent(share),
+      percent(hitRate(group.totals)),
+      money(group.totals.cost),
+    ]
+    lines.push(`| ${cells.map(markdownCell).join(" | ")} |`)
+  }
+  return `${lines.join("\n")}\n`
+}
+
+function csvCell(value: string | number | undefined): string {
+  if (value === undefined) return ""
+  const text = String(value)
+  return /[",\n\r]/.test(text) ? `"${text.replaceAll("\"", "\"\"")}"` : text
+}
+
+function rounded(value: number): number {
+  return Math.round(value * 1e6) / 1e6
+}
+
+function csvReport(): string {
+  const several = new Set(rows.value.map((row) => row.providerId)).size > 1
+  const header = [
+    t(`stats.${by.value}`),
+    ...(by.value === "model" && several ? [t("stats.provider")] : []),
+    t("stats.requests"),
+    t("stats.tokens"),
+    `${t("stats.share")} (%)`,
+    `${t("stats.hitRate")} (%)`,
+    `${t("stats.successRate")} (%)`,
+    `${t("stats.speed")} (tok/s)`,
+    `${t("stats.cost")} (USD)`,
+  ]
+  const lines = [header.map(csvCell).join(",")]
+  for (const group of groups(rows.value, by.value, prices.value, colors.value)) {
+    const share = sum.value.tokens > 0 ? group.totals.tokens / sum.value.tokens * 100 : 0
+    const hit = hitRate(group.totals)
+    const success = successRate(group.totals)
+    const rate = speed(group.totals)
+    const cells: Array<string | number | undefined> = [
+      label(group.key),
+      ...(by.value === "model" && several ? [providerName(group.providerId)] : []),
+      group.totals.requests,
+      group.totals.tokens,
+      rounded(share),
+      hit === undefined ? undefined : rounded(hit * 100),
+      success === undefined ? undefined : rounded(success * 100),
+      rate === undefined ? undefined : rounded(rate),
+      group.totals.cost === undefined ? undefined : rounded(group.totals.cost),
+    ]
+    lines.push(cells.map(csvCell).join(","))
+  }
+  return `${lines.join("\n")}\n`
+}
+
+function exportCsv(): void {
+  if (typeof document === "undefined" || typeof URL === "undefined" || typeof URL.createObjectURL !== "function") return
+  const blob = new Blob(["\uFEFF", csvReport()], { type: "text/csv;charset=utf-8" })
+  const url = URL.createObjectURL(blob)
+  const link = document.createElement("a")
+  link.href = url
+  link.download = `lacus-usage-${range.value}.csv`
+  document.body.appendChild(link)
+  link.click()
+  link.remove()
+  setTimeout(() => URL.revokeObjectURL(url), 1000)
+}
+
+defineExpose({ markdownReport, csvReport, exportCsv })
 </script>
 
 <template>
@@ -238,10 +378,21 @@ function figures(value: Totals, share: number): Record<string, string> {
         <button v-for="option in dimensions" :key="option" type="button" :aria-pressed="by === option" @click="by = option">{{ t(`stats.${option}`) }}</button>
       </div>
     </div>
+    <div v-if="filter !== ''" class="details-filter-bar">
+      <span class="ui-chip details-filter-chip">
+        <span>{{ t("stats.filteredBy", { filter: filterLabel }) }}</span>
+        <button type="button" class="ui-chip-remove" :aria-label="t('stats.clearFilter')" v-tooltip="t('stats.clearFilter')" @click="filter = ''">
+          <X aria-hidden="true" />
+        </button>
+      </span>
+    </div>
     <UsageTiles :tiles="tiles" />
     <div v-if="composition.length > 0" class="token-composition">
-      <div class="token-composition-bar" role="img" :aria-label="t('stats.tokenComposition')">
-        <div v-for="part in composition" :key="part.key" class="token-composition-segment" :style="{ flexGrow: part.value, background: part.color }" :title="`${part.label} ${part.tokens} (${part.percent})`" />
+      <div class="token-composition-top">
+        <div class="token-composition-bar" role="img" :aria-label="t('stats.tokenComposition')">
+          <div v-for="part in composition" :key="part.key" class="token-composition-segment" :style="{ flexGrow: part.value, background: part.color }" :title="`${part.label} ${part.tokens} (${part.percent})`" />
+        </div>
+        <span v-if="cacheInsight" class="ui-badge token-cache-insight" data-tone="primary" data-size="sm" :title="cacheInsight.title">{{ cacheInsight.text }}</span>
       </div>
       <ul class="token-composition-legend" :aria-label="t('stats.tokenComposition')">
         <li v-for="part in compositionAll" :key="part.key" :title="`${part.label} ${part.tokens} (${part.percent})`">
@@ -257,7 +408,7 @@ function figures(value: Totals, share: number): Record<string, string> {
         <UsageTrend :columns="trend.columns" :unit="trend.unit" :series="series" />
       </UsageCard>
       <UsageCard :title="t('stats.breakdown')">
-        <UsageBreakdown :rows="breakdown" :columns="breakdownColumns" :heading="t(`stats.${by}`)" />
+        <UsageBreakdown :rows="breakdown" :columns="breakdownColumns" :heading="t(`stats.${by}`)" :active-key="activeBreakdownKey" @select="drillDown" />
       </UsageCard>
     </template>
   </div>
@@ -269,9 +420,14 @@ function figures(value: Totals, share: number): Record<string, string> {
 .details-filters { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-3); }
 .details-filters > :deep(.ui-select) { width: auto; max-width: 260px; }
 .details-by { margin-left: auto; }
+.details-filter-bar { display: flex; }
+.details-filter-chip { color: var(--primary-ink); border-color: color-mix(in oklab, var(--primary) 35%, var(--border)); background: var(--primary-soft); }
 .token-composition { display: grid; gap: var(--space-2); }
+.token-composition-top { display: flex; min-width: 0; align-items: center; gap: var(--space-2); }
 .token-composition-bar { display: flex; height: 6px; gap: 2px; overflow: hidden; border-radius: var(--radius-pill); background: var(--muted); }
+.token-composition-top > .token-composition-bar { flex: 1; min-width: 0; }
 .token-composition-segment { min-width: 2px; flex-basis: 0; }
+.token-cache-insight { flex: none; color: var(--primary-ink); background: var(--primary-soft); font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
 .token-composition-legend { display: flex; min-width: 0; flex-wrap: nowrap; align-items: center; gap: var(--space-3); margin: 0; padding: 0; overflow-x: auto; color: var(--muted-foreground); font-size: var(--text-xs); list-style: none; white-space: nowrap; scrollbar-width: thin; }
 .token-composition-legend > li { display: inline-flex; flex: none; align-items: center; gap: var(--space-1); }
 .token-composition-legend i { width: 7px; height: 7px; flex: none; border-radius: 50%; }

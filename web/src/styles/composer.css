@@ -86,6 +86,9 @@
 .composer-popover.is-disabled { opacity: .5; pointer-events: none; }
 .composer-popover-content { position: absolute; bottom: calc(100% + var(--space-2)); left: 0; cursor: default; transform-origin: bottom left; --popover-enter-y: 4px; }
 .composer-popover-content.is-end { right: 0; left: auto; transform-origin: bottom right; }
+/* Lake Blue substring highlighting in the composer's slash-command and mention popovers. */
+.composer-panel .menu-match { padding: 0 1px; border-radius: 2px; background: var(--primary-soft); color: var(--primary-ink); }
+.composer-panel .mention-range-badge { background: var(--primary-soft); color: var(--primary-ink); }
 /* Narrow composer (phones): trigger-anchored panels ran off either edge (model
    picker is 400 wide). Anchor them to the composer surface / status bar instead
    and span its width. */

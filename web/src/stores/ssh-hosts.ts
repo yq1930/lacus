@@ -11,10 +11,15 @@ export const useSshHostsStore = defineStore("sshHosts", () => {
   const connecting = ref<string[]>([])
   /** Why a host's window did not open, by host id. */
   const failures = ref<Record<string, string>>({})
+  let seq = 0
 
   async function refresh(): Promise<void> {
     if (!canChooseWorkspace) return
-    try { hosts.value = await sshHosts() } catch { /* the list stays as it was */ }
+    const mySeq = ++seq
+    try {
+      const list = await sshHosts()
+      if (mySeq === seq) hosts.value = list
+    } catch { /* the list stays as it was */ }
   }
 
   async function open(id: string): Promise<void> {
@@ -36,12 +41,14 @@ export const useSshHostsStore = defineStore("sshHosts", () => {
   }
 
   async function save(input: SshHostInput): Promise<SshHost> {
+    ++seq
     const saved = await saveSshHost(input)
     await refresh()
     return saved
   }
 
   async function remove(id: string): Promise<void> {
+    ++seq
     await removeSshHost(id)
     const { [id]: _, ...rest } = failures.value
     failures.value = rest

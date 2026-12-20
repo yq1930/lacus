@@ -34,6 +34,7 @@ const hasText = computed(() => props.text.trim() !== "")
 /** What the bubble shows: the text without the references of the Skills the message loaded, which the lines under it name. */
 const words = computed(() => withoutLoadedReferences(props.text, props.skills ?? []))
 const sources = computed(() => (props.images ?? []).map((image) => `data:${image.source.mediaType};base64,${image.source.data}`))
+const totalLines = computed(() => props.text === "" ? 0 : props.text.split("\n").length)
 
 // Long messages clip at 300px until expanded, measured as the bubble shows: at once, or when an edit closes.
 watch(content, (element) => { if (element) overflows.value = element.scrollHeight > 300 }, { flush: "post" })
@@ -53,6 +54,28 @@ const editButton = ref<HTMLButtonElement>()
 const editable = computed(() => props.edit !== undefined && props.rowKey !== undefined && props.editBlocked === undefined)
 const sendable = computed(() => !sending.value && props.edit !== undefined && props.editBlocked === undefined && (draft.value.trim() !== "" || kept.value.length > 0))
 const keptSources = computed(() => kept.value.map((image) => `data:${image.source.mediaType};base64,${image.source.data}`))
+const originalDraft = computed(() => unlinkMentions(props.text).text)
+const draftDelta = computed(() => {
+  if (!editing.value) return undefined
+  const before = originalDraft.value
+  const after = draft.value
+  if (before === after) return undefined
+  let start = 0
+  while (start < before.length && start < after.length && before[start] === after[start]) start++
+  let endBefore = before.length - 1
+  let endAfter = after.length - 1
+  while (endBefore >= start && endAfter >= start && before[endBefore] === after[endAfter]) {
+    endBefore--
+    endAfter--
+  }
+  const added = Math.max(0, endAfter - start + 1)
+  const removed = Math.max(0, endBefore - start + 1)
+  return {
+    added,
+    removed,
+    text: [added > 0 ? `+${added}` : "", removed > 0 ? `−${removed}` : ""].filter(Boolean).join(" / "),
+  }
+})
 
 // The list lets go of rows far from view: an edit under way waits in `parked` and comes back as it was left.
 const parked = props.rowKey === undefined ? undefined : props.edit?.parked.get(props.rowKey)
@@ -126,7 +149,7 @@ function onEditKey(event: KeyboardEvent): void {
     if (!sending.value) cancelEdit()
     return
   }
-  if (event.key === "Enter" && !event.shiftKey && !event.altKey) {
+  if (event.key === "Enter" && !event.altKey && !(event.shiftKey && !event.metaKey && !event.ctrlKey)) {
     event.preventDefault()
     void sendEdit()
   }
@@ -174,6 +197,7 @@ defineExpose({ startEdit })
       <p class="user-edit-note" :data-blocked="editBlocked === undefined ? undefined : ''">{{ editBlocked ?? t("message.editNote") }}</p>
       <p v-if="failure" class="user-edit-error" role="alert">{{ failure }}</p>
       <div class="user-edit-actions">
+        <span v-if="draftDelta" class="ui-badge user-edit-delta" data-tone="primary" data-size="sm" data-mono :aria-label="t('message.editDelta', { added: draftDelta.added, removed: draftDelta.removed })">{{ draftDelta.text }}</span>
         <button type="button" class="ui-button" data-variant="secondary" data-size="sm" :disabled="sending" @click="cancelEdit">{{ t("common.cancel") }}</button>
         <button type="submit" class="ui-button" data-variant="primary" data-size="sm" :disabled="!sendable">{{ t("message.editSend") }}</button>
       </div>
@@ -188,7 +212,7 @@ defineExpose({ startEdit })
         <div ref="content" class="user-bubble-content" :class="{ 'is-clipped': overflows && !expanded }" data-find>{{ shown(words) }}</div>
         <button v-if="overflows" type="button" class="ui-button user-bubble-expand" data-variant="ghost" data-size="xs" :aria-expanded="expanded" @click="expanded = !expanded">
           <ChevronDown aria-hidden="true" :class="{ 'is-expanded': expanded }" />
-          <span>{{ expanded ? t("message.collapse") : t("message.expand") }}</span>
+          <span>{{ expanded ? t("message.collapse") : t("message.expandLines", { count: totalLines }, totalLines) }}</span>
         </button>
       </div>
       <div v-if="skills?.length" class="user-skills">
@@ -228,7 +252,7 @@ defineExpose({ startEdit })
 .user-image:focus-visible { box-shadow: var(--focus-ring); }
 .user-image img { display: block; width: 100%; height: 100%; object-fit: cover; }
 .user-bubble-content { max-width: 100%; white-space: pre-wrap; overflow-wrap: anywhere; }
-.user-bubble-content.is-clipped { max-height: 300px; overflow: hidden; }
+.user-bubble-content.is-clipped { max-height: 300px; overflow: hidden; mask-image: linear-gradient(180deg, #000 0%, #000 calc(100% - 44px), transparent 100%); -webkit-mask-image: linear-gradient(180deg, #000 0%, #000 calc(100% - 44px), transparent 100%); }
 .user-bubble-expand { margin: var(--space-1) auto 0; }
 .user-bubble-expand svg { transition: transform var(--duration-press) var(--ease-out); }
 .user-bubble-expand svg.is-expanded { transform: rotate(180deg); }
@@ -253,7 +277,8 @@ defineExpose({ startEdit })
 }
 .user-edit-code { font-size: var(--text-sm); }
 .user-edit-note { margin: 0; color: var(--muted-foreground); font-size: var(--text-sm); }
-.user-edit-note[data-blocked] { color: var(--warning); }
+.user-edit-note[data-blocked] { color: color-mix(in oklab, var(--warning) 72%, var(--foreground)); }
 .user-edit-error { margin: 0; color: var(--danger); font-size: var(--text-sm); }
 .user-edit-actions { display: flex; justify-content: flex-end; gap: var(--space-2); }
+.user-edit-delta { margin-right: auto; border: 1px solid color-mix(in oklab, var(--primary) 28%, transparent); background: var(--primary-soft); color: var(--primary-ink); font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
 </style>

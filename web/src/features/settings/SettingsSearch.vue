@@ -55,6 +55,7 @@ function onKey(event: KeyboardEvent): void {
 
 /** ⌘F (Ctrl+F) finds a setting, as in Claude Code's settings. */
 function onFind(event: KeyboardEvent): void {
+  if (event.isComposing || event.keyCode === 229) return
   const mac = shortcutContext().mac
   if ((mac ? !event.metaKey || event.ctrlKey : !event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey || event.key.toLowerCase() !== "f") return
   if (document.querySelector("dialog[open]") !== null) return

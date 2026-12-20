@@ -16,7 +16,7 @@ export type UiSelectEntry = UiSelectOption | UiSelectGroup
 </script>
 
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, ref, useId } from "vue"
+import { computed, nextTick, onBeforeUnmount, onDeactivated, ref, useId } from "vue"
 import { useI18n } from "vue-i18n"
 import { Check, ChevronDown, Search } from "lucide-vue-next"
 
@@ -173,14 +173,17 @@ async function open(): Promise<void> {
   query.value = ""
   composing.value = false
   try {
-    if (typeof element.showModal === "function") element.showModal()
-    else if (typeof element.setAttribute === "function") element.setAttribute("open", "")
+    if (!element.open) {
+      if (typeof element.showModal === "function") element.showModal()
+      else if (typeof element.setAttribute === "function") element.setAttribute("open", "")
+    }
   } catch {
     // A dialog already removed from the document cannot enter the top layer.
   }
   expanded.value = true
   if (typeof win?.addEventListener === "function") win.addEventListener("resize", onResize)
   await nextTick()
+  if (!expanded.value || element.open !== true) return
   let height = typeof element.offsetHeight === "number" ? element.offsetHeight : 0
   if (height === 0 && typeof element.getBoundingClientRect === "function") height = element.getBoundingClientRect().height ?? 0
   const roomAbove = rect.top - 4 - 8
@@ -311,6 +314,7 @@ function onDialogClick(event: MouseEvent): void {
 }
 
 onBeforeUnmount(() => close())
+onDeactivated(() => close())
 </script>
 
 <template>
