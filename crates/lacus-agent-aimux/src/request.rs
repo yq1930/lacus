@@ -422,15 +422,16 @@ pub(crate) fn convert(
     let mut cache_breakpoints = 0;
     match request.system.as_deref() {
         Some(SystemPrompt::Text(text)) => {
-            let provider_options = match kind {
-                ProviderKind::Anthropic => Some(cache_breakpoint()),
-                ProviderKind::Bedrock => Some(bedrock_cache_point()),
-                _ => None,
+            let provider_options = if text.is_empty() {
+                None
+            } else {
+                match kind {
+                    ProviderKind::Anthropic => Some(cache_breakpoint()),
+                    ProviderKind::Bedrock => Some(bedrock_cache_point()),
+                    _ => None,
+                }
             };
-            cache_breakpoints = usize::from(
-                matches!(*kind, ProviderKind::Anthropic | ProviderKind::Bedrock)
-                    && provider_options.is_some(),
-            );
+            cache_breakpoints = usize::from(provider_options.is_some());
             prompt.push(LanguageModelMessage::System {
                 content: text.clone(),
                 provider_options,
@@ -449,9 +450,13 @@ pub(crate) fn convert(
                     )
                 })
                 .count();
+            let last_nonempty = parts.iter().rposition(|part| {
+                let SystemPromptPart::Text { text, .. } = part;
+                !text.is_empty()
+            });
             let implicit = matches!(kind, ProviderKind::Anthropic | ProviderKind::Bedrock)
                 && explicit == 0
-                && !parts.is_empty();
+                && last_nonempty.is_some();
             cache_breakpoints = explicit + usize::from(implicit);
             for (
                 index,
@@ -473,7 +478,7 @@ pub(crate) fn convert(
                         provider_namespace("anthropic", json!({"cacheControl": control}))
                             .expect("a cache control value is an object"),
                     )
-                } else if implicit && index + 1 == parts.len() {
+                } else if implicit && Some(index) == last_nonempty {
                     match kind {
                         ProviderKind::Anthropic => Some(cache_breakpoint()),
                         ProviderKind::Bedrock => Some(bedrock_cache_point()),
@@ -761,6 +766,19 @@ pub(crate) fn convert(
             .and_then(|p| p.get("type"))
             .and_then(Value::as_str)
             .is_some_and(|kind| matches!(kind, "enabled" | "adaptive"))
+    {
+        strip_reasoning(&mut options.prompt, kind);
+    }
+    if *kind == ProviderKind::Bedrock
+        && options
+            .provider_options
+            .as_ref()
+            .and_then(|p| p.get("bedrock"))
+            .and_then(|p| p.get("additionalModelRequestFields"))
+            .and_then(|p| p.get("thinking"))
+            .and_then(|p| p.get("type"))
+            .and_then(Value::as_str)
+            != Some("enabled")
     {
         strip_reasoning(&mut options.prompt, kind);
     }
@@ -1300,7 +1318,10 @@ fn continuation(
         (ProviderKind::Bedrock, ContentMetadata::Bedrock { signature }) if thinking => {
             match signature {
                 Some(signature) => ("bedrock", json!({"signature":signature})),
-                None => ("bedrock", json!({})),
+                None => {
+                    warn_dropped(kind);
+                    return Ok(false);
+                }
             }
         }
         (ProviderKind::Bedrock, ContentMetadata::BedrockRedacted { data }) if thinking => {

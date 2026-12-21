@@ -434,6 +434,7 @@ pub(crate) fn managed_oauth_error(error: crate::managed_oauth::OAuthError) -> Rp
         OAuthError::TooManyAttempts => "login_attempt_limit",
         OAuthError::Transient(_) => "account_unavailable",
         OAuthError::Closed => "service_reloading",
+        OAuthError::Cancelled => "operation_interrupted",
         _ => "account_failed",
     };
     let message = match error {

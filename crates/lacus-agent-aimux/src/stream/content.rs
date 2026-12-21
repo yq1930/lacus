@@ -126,25 +126,54 @@ pub(super) fn update(part: &mut MessagePart, incoming: Option<ContentMetadata>) 
         _ => unreachable!(),
     };
     if let Some(mut incoming) = incoming {
-        if let (
-            Some(ContentMetadata::OpenaiResponses {
-                item_id: old_id,
-                encrypted_content: old_encrypted,
-                summary_index: old_index,
-                phase: old_phase,
-            }),
-            ContentMetadata::OpenaiResponses {
-                item_id,
-                encrypted_content,
-                summary_index,
-                phase,
-            },
-        ) = (target.as_ref(), &mut incoming)
-            && old_id == item_id
-        {
-            *encrypted_content = encrypted_content.take().or_else(|| old_encrypted.clone());
-            *summary_index = summary_index.or(*old_index);
-            *phase = phase.take().or_else(|| old_phase.clone());
+        if matches!(
+            (target.as_ref(), &incoming),
+            (
+                Some(ContentMetadata::Bedrock { signature: Some(_) })
+                    | Some(ContentMetadata::BedrockRedacted { .. }),
+                ContentMetadata::Bedrock { signature: None }
+            )
+        ) {
+            return;
+        }
+        match (target.as_ref(), &mut incoming) {
+            (
+                Some(ContentMetadata::OpenaiResponses {
+                    item_id: old_id,
+                    encrypted_content: old_encrypted,
+                    summary_index: old_index,
+                    phase: old_phase,
+                }),
+                ContentMetadata::OpenaiResponses {
+                    item_id,
+                    encrypted_content,
+                    summary_index,
+                    phase,
+                },
+            ) if old_id == item_id => {
+                *encrypted_content = encrypted_content.take().or_else(|| old_encrypted.clone());
+                *summary_index = summary_index.or(*old_index);
+                *phase = phase.take().or_else(|| old_phase.clone());
+            }
+            (
+                Some(ContentMetadata::XaiResponses {
+                    item_id: old_id,
+                    encrypted_content: old_encrypted,
+                }),
+                ContentMetadata::XaiResponses {
+                    item_id,
+                    encrypted_content,
+                },
+            ) if old_id == item_id
+                || item_id.is_empty()
+                || (encrypted_content.is_none() && old_encrypted.is_some()) =>
+            {
+                if item_id.is_empty() {
+                    *item_id = old_id.clone();
+                }
+                *encrypted_content = encrypted_content.take().or_else(|| old_encrypted.clone());
+            }
+            _ => {}
         }
         *target = Some(incoming);
     }

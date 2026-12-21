@@ -52,6 +52,8 @@ pub enum OAuthError {
     AccountChanged,
     #[error("OAuth service is closed")]
     Closed,
+    #[error("OAuth operation was cancelled")]
+    Cancelled,
     #[error("invalid OAuth response: {0}")]
     InvalidResponse(&'static str),
     #[error("OAuth worker failed: {0}")]
@@ -318,7 +320,7 @@ impl Service {
         self.owned(c, |s, c| async move {
             let mut lease = s.lease(&c).await?;
             let record = s.read(&mut lease, &c).await?;
-            s.refresh(&mut lease, record, true, &c).await?;
+            s.refresh(lease, record, true, &c).await?;
             Ok(())
         })
         .await
@@ -981,7 +983,7 @@ impl Service {
         if let Some(lease) = self.reusable(&record, rejected)? {
             return Ok(lease);
         }
-        self.refresh(&mut lease, record, false, cancel).await
+        self.refresh(lease, record, false, cancel).await
     }
     /// The record's lease when it needs no token request, after checking that
     /// it still belongs to the rejected account.
@@ -1010,7 +1012,7 @@ impl Service {
     }
     async fn refresh(
         &self,
-        lease: &mut FileLease,
+        lease: FileLease,
         mut record: Record,
         new_account: bool,
         cancel: &CancellationToken,
@@ -1026,38 +1028,91 @@ impl Service {
         {
             return Err(OAuthError::InvalidStore("credential revision exhausted"));
         }
+        let stamp = (
+            record
+                .state
+                .as_ref()
+                .map(|state| (state.generation, state.credential_revision)),
+            record.digest.clone(),
+        );
         let tokens = record.tokens.take().ok_or(OAuthError::Missing)?;
-        let response = self
+        drop(lease);
+        let sent = self
             .token_request()
             .form(&[
                 ("grant_type", "refresh_token"),
                 ("refresh_token", tokens.refresh.as_str()),
                 ("client_id", tokens.client_id.as_str()),
             ])
-            .send()
-            .await
-            .map_err(|_| OAuthError::Transient(None))?;
-        let (status, value) = response_json(response).await?;
-        if !status.is_success() {
+            .send();
+        let response = tokio::select! {
+            biased;
+            _ = self.stopping.cancelled() => return Err(OAuthError::Closed),
+            _ = cancel.cancelled() => return Err(OAuthError::Cancelled),
+            response = sent => response.map_err(|_| OAuthError::Transient(None))?,
+        };
+        let (status, value) = tokio::select! {
+            biased;
+            _ = self.stopping.cancelled() => return Err(OAuthError::Closed),
+            _ = cancel.cancelled() => return Err(OAuthError::Cancelled),
+            result = response_json(response) => result?,
+        };
+        let error = if status.is_success() {
+            None
+        } else {
             let error = classify(status, &value);
-            if matches!(error, OAuthError::Rejected) {
-                self.persist(lease, record, None, true).await?;
+            if !matches!(error, OAuthError::Rejected) {
+                return Err(error);
             }
+            Some(error)
+        };
+        let account_id = tokens.account_id.clone();
+        let tokens = if error.is_none() {
+            Some(self.tokens_from_value(value, Some(tokens))?)
+        } else {
+            None
+        };
+        let mut lease = self.lease(&CancellationToken::new()).await?;
+        let current = self.read(&mut lease, &CancellationToken::new()).await?;
+        if (
+            current
+                .state
+                .as_ref()
+                .map(|state| (state.generation, state.credential_revision)),
+            current.digest.clone(),
+        ) != stamp
+        {
+            return self.credential_lease(&current);
+        }
+        if !new_account {
+            current.revision()?;
+        }
+        if let Some(error) = error {
+            self.persist(&mut lease, current, None, true).await?;
             return Err(error);
         }
-        let account_id = tokens.account_id.clone();
-        let tokens = self.tokens_from_value(value, Some(tokens))?;
+        let tokens = tokens.expect("a successful refresh response has tokens");
         if !new_account && tokens.account_id != account_id {
-            self.persist(lease, record, Some(&tokens), true).await?;
+            self.persist(&mut lease, current, Some(&tokens), true)
+                .await?;
             return Err(OAuthError::AccountChanged);
         }
         let state = self
-            .persist(lease, record, Some(&tokens), new_account)
+            .persist(&mut lease, current, Some(&tokens), new_account)
             .await?;
-        if self.stopping.is_cancelled() || cancel.is_cancelled() {
+        if self.stopping.is_cancelled() {
             return Err(OAuthError::Closed);
         }
+        if cancel.is_cancelled() {
+            return Err(OAuthError::Cancelled);
+        }
         Ok(to_lease(tokens, &state, self.key))
+    }
+    fn credential_lease(&self, record: &Record) -> Result<CredentialLease> {
+        record.revision()?;
+        let tokens = record.tokens.as_ref().ok_or(OAuthError::Missing)?;
+        let state = record.state.as_ref().ok_or(OAuthError::RecoveryRequired)?;
+        Ok(to_lease(tokens.clone(), state, self.key))
     }
     async fn finish_rejected_inner(
         &self,

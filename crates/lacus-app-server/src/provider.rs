@@ -131,7 +131,7 @@ impl From<managed_oauth::OAuthError> for ProviderError {
             OAuthError::AccountChanged => Self::Conflict("Managed account changed".into()),
             OAuthError::Transient(Some(401 | 403)) => Self::AuthFailed,
             OAuthError::Transient(_) => Self::TransportFailed,
-            OAuthError::Closed => Self::Cancelled,
+            OAuthError::Closed | OAuthError::Cancelled => Self::Cancelled,
             _ => Self::Failed,
         }
     }

@@ -444,9 +444,9 @@ impl SessionStore {
             .db
             .run_read(move |connection| {
                 match directory_bounds(&directory) {
-                    Some((below, upper)) => connection.query_row(
+                    Some((normalized, below, upper)) => connection.query_row(
                         "SELECT EXISTS(SELECT 1 FROM session_catalog WHERE cwd=?1 OR (cwd >= ?2 AND cwd < ?3))",
-                        params![directory, below, upper],
+                        params![normalized, below, upper],
                         |row| row.get(0),
                     ),
                     None => {
@@ -464,18 +464,36 @@ impl SessionStore {
     }
 }
 
-/// The half-open string range covering `directory` itself and everything
-/// below it, or `None` when the platform separator has no next code point.
-fn directory_bounds(directory: &str) -> Option<(String, String)> {
+/// The normalized directory and the half-open string range covering `directory`
+/// itself and everything below it, or `None` when `directory` is empty or the
+/// platform separator has no next code point.
+fn directory_bounds(directory: &str) -> Option<(String, String, String)> {
+    if directory.is_empty() {
+        return None;
+    }
     let separator = std::path::MAIN_SEPARATOR;
-    let below = format!("{directory}{separator}");
-    let prefix = below.strip_suffix(separator)?.to_owned();
+    let root = directory.chars().all(|character| character == separator);
+    let normalized = if root {
+        separator.to_string()
+    } else {
+        directory.trim_end_matches(separator).to_owned()
+    };
     let next = match separator {
         '/' => '0',
         '\\' => ']',
         other => char::from_u32(u32::from(other) + 1)?,
     };
-    Some((below, format!("{prefix}{next}")))
+    let below = if root {
+        normalized.clone()
+    } else {
+        format!("{normalized}{separator}")
+    };
+    let upper = if root {
+        next.to_string()
+    } else {
+        format!("{normalized}{next}")
+    };
+    Some((normalized, below, upper))
 }
 
 /// A Session as the storage page counts it ([`SessionStore::footprints`]).

@@ -1346,7 +1346,16 @@ impl FileOutcome {
     fn bytes(&self) -> usize {
         self.matches
             .iter()
-            .map(|record| record.file.len() + record.content.len())
+            .map(|record| {
+                record.file.len()
+                    + record.content.len()
+                    + record
+                        .context
+                        .iter()
+                        .flat_map(|context| context.before.iter().chain(&context.after))
+                        .map(String::len)
+                        .sum::<usize>()
+            })
             .chain(self.files.iter().map(|record| record.file.len()))
             .chain(self.skipped.iter().map(|record| record.file.len()))
             .sum()
@@ -1432,6 +1441,24 @@ impl FileSearch<'_> {
                 return Ok(());
             }
         };
+        match handle.metadata() {
+            Ok(metadata) if metadata.is_file() => {}
+            Ok(_) => {
+                let name = cached_relative(&mut file, root, path);
+                results.add_skipped(name, "read_error")?;
+                return Ok(());
+            }
+            Err(error) => {
+                let reason = if error.kind() == std::io::ErrorKind::PermissionDenied {
+                    "permission_denied"
+                } else {
+                    "read_error"
+                };
+                let name = cached_relative(&mut file, root, path);
+                results.add_skipped(name, reason)?;
+                return Ok(());
+            }
+        }
         let mut head = [0u8; MULTILINE_HEAD_BYTES];
         let mut filled = 0;
         loop {
@@ -1462,7 +1489,11 @@ impl FileSearch<'_> {
         }
         let mut bytes = Vec::with_capacity(filled);
         bytes.extend_from_slice(&head[..filled]);
-        if let Err(error) = handle.read_to_end(&mut bytes) {
+        if let Err(error) = handle
+            .by_ref()
+            .take((SEARCH_MAX_FILE_SIZE_BYTES + 1).saturating_sub(filled as u64))
+            .read_to_end(&mut bytes)
+        {
             let reason = if error.kind() == std::io::ErrorKind::PermissionDenied {
                 "permission_denied"
             } else {
@@ -1473,6 +1504,11 @@ impl FileSearch<'_> {
             return Ok(());
         }
         self.active.check()?;
+        if bytes.len() as u64 > SEARCH_MAX_FILE_SIZE_BYTES {
+            let name = cached_relative(&mut file, root, path);
+            results.add_skipped(name, "too_large")?;
+            return Ok(());
+        }
         if bytes.contains(&0) {
             let name = cached_relative(&mut file, root, path);
             results.add_skipped(name, "binary")?;

@@ -3,7 +3,11 @@
 use super::PluginError;
 use super::record::{Definition, Manifest};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 use tokio::process::Command;
+
+const NETWORK_TIMEOUT: Duration = Duration::from_secs(120);
+const LOCAL_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// `[a-z0-9_-]{1,64}`, not `builtin` or `default`.
 pub fn check_id(id: &str) -> Result<(), PluginError> {
@@ -471,11 +475,20 @@ fn git(hooks: &Path) -> Command {
         .env_remove("GIT_WORK_TREE")
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true);
+    if std::env::var_os("GIT_SSH_COMMAND").is_none() {
+        command.env(
+            "GIT_SSH_COMMAND",
+            "ssh -o BatchMode=yes -o ConnectTimeout=15",
+        );
+    }
     command
 }
 
-async fn run(mut command: Command) -> Result<String, PluginError> {
-    let output = command.output().await.map_err(acquire_failed)?;
+async fn run(mut command: Command, timeout: Duration) -> Result<String, PluginError> {
+    let output = tokio::time::timeout(timeout, command.output())
+        .await
+        .map_err(|_| acquire_failed("git command timed out"))?
+        .map_err(acquire_failed)?;
     if !output.status.success() {
         return Err(acquire_failed(
             String::from_utf8_lossy(&output.stderr).trim(),
@@ -507,10 +520,10 @@ pub async fn clone(
         command.arg("--branch").arg(reference);
     }
     command.arg("--").arg(url).arg(&work);
-    run(command).await?;
+    run(command, NETWORK_TIMEOUT).await?;
     let mut command = git(&hooks);
     command.current_dir(&work).args(["rev-parse", "HEAD"]);
-    let commit = run(command).await?;
+    let commit = run(command, LOCAL_TIMEOUT).await?;
     spawn_blocking(move || {
         let work = std::fs::canonicalize(&work).map_err(acquire_failed)?;
         check_links(&work, &work)?;
@@ -586,7 +599,7 @@ async fn clone_no_checkout(
         command.arg("--branch").arg(reference);
     }
     command.arg("--").arg(url).arg(&work);
-    run(command).await?;
+    run(command, NETWORK_TIMEOUT).await?;
     Ok(work)
 }
 
@@ -618,7 +631,7 @@ async fn set_sparse(hooks: &Path, work: &Path, patterns: &[String]) -> Result<()
     ] {
         let mut command = git(hooks);
         command.current_dir(work).args(["config", key, value]);
-        run(command).await?;
+        run(command, LOCAL_TIMEOUT).await?;
     }
     Ok(())
 }
@@ -657,7 +670,7 @@ pub async fn fetch(
     // is, without its files. Asking Git whether it has the commit would
     // fetch it lazily from a partial clone, so the tip is compared instead.
     if let Some(sha) = sha {
-        let tip = run(in_work(&["rev-parse", "HEAD"])).await?;
+        let tip = run(in_work(&["rev-parse", "HEAD"]), LOCAL_TIMEOUT).await?;
         if !tip.starts_with(&sha.to_ascii_lowercase()) {
             let pinned = in_work(&[
                 "fetch",
@@ -668,14 +681,11 @@ pub async fn fetch(
                 "origin",
                 sha,
             ]);
-            if run(pinned).await.is_err() {
-                run(in_work(&[
-                    "fetch",
-                    "--quiet",
-                    "--no-tags",
-                    "--unshallow",
-                    "origin",
-                ]))
+            if run(pinned, NETWORK_TIMEOUT).await.is_err() {
+                run(
+                    in_work(&["fetch", "--quiet", "--no-tags", "--unshallow", "origin"]),
+                    NETWORK_TIMEOUT,
+                )
                 .await?;
             }
         }
@@ -684,8 +694,12 @@ pub async fn fetch(
         set_sparse(&hooks, &work, &[format!("/{subdir}/")]).await?;
     }
     let target = sha.unwrap_or("HEAD");
-    run(in_work(&["checkout", "--quiet", "--detach", target])).await?;
-    let commit = run(in_work(&["rev-parse", "HEAD"])).await?;
+    run(
+        in_work(&["checkout", "--quiet", "--detach", target]),
+        LOCAL_TIMEOUT,
+    )
+    .await?;
+    let commit = run(in_work(&["rev-parse", "HEAD"]), LOCAL_TIMEOUT).await?;
     let subdir = subdir.map(str::to_owned);
     spawn_blocking(move || {
         let root = match subdir.as_deref() {
@@ -730,8 +744,12 @@ pub async fn fetch_sparse(
         command
     };
     set_sparse(&hooks, &work, patterns).await?;
-    run(in_work(&["checkout", "--quiet", "--detach", "HEAD"])).await?;
-    let commit = run(in_work(&["rev-parse", "HEAD"])).await?;
+    run(
+        in_work(&["checkout", "--quiet", "--detach", "HEAD"]),
+        LOCAL_TIMEOUT,
+    )
+    .await?;
+    let commit = run(in_work(&["rev-parse", "HEAD"]), LOCAL_TIMEOUT).await?;
     spawn_blocking(move || {
         let root = std::fs::canonicalize(&work).map_err(acquire_failed)?;
         check_links(&root, &root)
@@ -751,7 +769,7 @@ pub async fn widen_sparse(patterns: &[String], staging: &Staging) -> Result<(), 
     command
         .current_dir(&work)
         .args(["sparse-checkout", "reapply"]);
-    run(command).await?;
+    run(command, NETWORK_TIMEOUT).await?;
     spawn_blocking(move || {
         let root = std::fs::canonicalize(&work).map_err(acquire_failed)?;
         check_links(&root, &root)

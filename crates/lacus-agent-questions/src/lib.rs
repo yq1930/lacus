@@ -276,12 +276,26 @@ struct Waiter {
     sender: oneshot::Sender<Answered>,
 }
 
+type WaiterKey = (String, String, String);
+
 #[derive(Default)]
 struct Waiters {
     /// Set by the unload; no call registers afterwards.
     closed: bool,
     /// By `(branch_id, request_id, call_id)`.
-    table: HashMap<(String, String, String), Waiter>,
+    table: HashMap<WaiterKey, Waiter>,
+}
+
+struct WaiterGuard<'a> {
+    waiters: &'a Mutex<Waiters>,
+    key: Option<WaiterKey>,
+}
+impl Drop for WaiterGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(key) = self.key.take() {
+            self.waiters.lock().unwrap().table.remove(&key);
+        }
+    }
 }
 
 struct Questions {
@@ -332,16 +346,23 @@ impl Questions {
                 },
             );
         }
+        let mut guard = WaiterGuard {
+            waiters: &self.waiters,
+            key: Some(key.clone()),
+        };
         let answered = tokio::select! {
             biased;
             answered = &mut answer => answered,
             _ = cancel.cancelled() => {
-                if self.waiters.lock().unwrap().table.remove(&key).is_some() {
+                let removed = self.waiters.lock().unwrap().table.remove(&key).is_some();
+                guard.key = None;
+                if removed {
                     return Err(HostError::Cancelled(CANCELLED.into()));
                 }
                 answer.await
             }
         };
+        guard.key = None;
         let answered = answered.map_err(|_| HostError::Cancelled(CAPABILITY_RELOADING.into()))?;
         Ok(result(&questions, answered))
     }

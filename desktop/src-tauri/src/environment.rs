@@ -25,6 +25,8 @@ use std::{
 const DELIMITER: &str = "_LACUS_SHELL_ENV_DELIMITER_";
 /// How long one candidate shell may take to print its variables.
 const SHELL_TIMEOUT: Duration = Duration::from_secs(10);
+/// The most output a probe shell may print before the read stops.
+const MAX_SHELL_OUTPUT: usize = 1024 * 1024;
 /// Tried in order after the account's login shell.
 const FALLBACK_SHELLS: [&str; 3] = ["/bin/zsh", "/bin/bash", "/bin/sh"];
 /// Keeps oh-my-zsh update prompts and tmux autostart from blocking a read that
@@ -384,13 +386,30 @@ fn read_shell(shell: &Path, user_home: &Path) -> Result<Vec<(OsString, OsString)
         // A background child of an rc file can hold stdout open long after the
         // shell exits, so the read ends at the closing delimiter rather than
         // at end of file.
+        let marker = [&[0], DELIMITER.as_bytes(), &[0]].concat();
         let (mut output, mut chunk) = (Vec::new(), [0; 8192]);
-        while let Ok(read) = stdout.read(&mut chunk) {
+        let mut scan_from = 0;
+        let mut hits = 0;
+        loop {
+            let remaining = MAX_SHELL_OUTPUT.saturating_sub(output.len());
+            if remaining == 0 {
+                break;
+            }
+            let limit = remaining.min(chunk.len());
+            let Ok(read) = stdout.read(&mut chunk[..limit]) else {
+                break;
+            };
             if read == 0 {
                 break;
             }
             output.extend_from_slice(&chunk[..read]);
-            if delimiters(&output) >= 2 {
+            while scan_from + marker.len() <= output.len() {
+                if output[scan_from..scan_from + marker.len()] == marker[..] {
+                    hits += 1;
+                }
+                scan_from += 1;
+            }
+            if hits >= 2 {
                 break;
             }
         }
@@ -403,14 +422,6 @@ fn read_shell(shell: &Path, user_home: &Path) -> Result<Vec<(OsString, OsString)
     let _ = child.wait();
     let output = output.map_err(|_| "timeout".to_owned())?;
     parse_dump(&output).ok_or_else(|| "unparsed output".to_owned())
-}
-
-fn delimiters(output: &[u8]) -> usize {
-    let marker = [&[0], DELIMITER.as_bytes(), &[0]].concat();
-    output
-        .windows(marker.len())
-        .filter(|window| *window == marker.as_slice())
-        .count()
 }
 
 /// The variables between the dump's two delimiters, or `None` when the

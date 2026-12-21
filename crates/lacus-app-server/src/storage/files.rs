@@ -448,34 +448,27 @@ impl SessionFiles {
         session_id: String,
         path: PathBuf,
     ) -> Result<bool, SessionFileError> {
-        if path.components().any(|component| {
-            !matches!(
-                component,
-                Component::Prefix(_) | Component::RootDir | Component::Normal(_)
-            )
-        }) {
+        let Some(path) = owned_path(&path).await else {
             return Ok(false);
-        }
-        if let Some(output) = owned_path(&path).await {
-            let id = session_id.clone();
-            let text = output.to_string_lossy().into_owned();
-            let owned = self
-                .0
-                .db
-                .run_read(move |connection| {
-                    connection
-                        .query_row(
-                            "SELECT EXISTS(SELECT 1 FROM session_output_owners WHERE session_id = ?1 AND path = ?2)",
-                            params![id, text],
-                            |row| row.get(0),
-                        )
-                        .map_err(error)
-                })
-                .await
-                .map_err(|failure| file_error(SessionFileErrorCode::Storage, failure))?;
-            if owned {
-                return Ok(true);
-            }
+        };
+        let id = session_id.clone();
+        let text = path.to_string_lossy().into_owned();
+        let owned = self
+            .0
+            .db
+            .run_read(move |connection| {
+                connection
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM session_output_owners WHERE session_id = ?1 AND path = ?2)",
+                        params![id, text],
+                        |row| row.get(0),
+                    )
+                    .map_err(error)
+            })
+            .await
+            .map_err(|failure| file_error(SessionFileErrorCode::Storage, failure))?;
+        if owned {
+            return Ok(true);
         }
 
         let storage = self

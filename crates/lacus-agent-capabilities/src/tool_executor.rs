@@ -323,8 +323,56 @@ impl DynPlugin for ToolExecutorPlugin {
                                         }
                                         let mut concurrent = read_only.clone();
                                         if count > 1 {
+                                            if read_only.iter().any(|read| *read) {
+                                                let checks = read_only
+                                                    .iter()
+                                                    .enumerate()
+                                                    .filter(|(index, _)| read_only[*index])
+                                                    .map(|(index, _)| {
+                                                        let call = &batch.calls[index];
+                                                        let approval_call = ApprovalCallData {
+                                                            name: call.name.clone(),
+                                                            input: call.input.clone(),
+                                                        };
+                                                        let risk = runtime
+                                                            .binding
+                                                            .handler(
+                                                                &batch.request_id,
+                                                                &call.name,
+                                                            )
+                                                            .ok()
+                                                            .and_then(|tool| {
+                                                                tool.handler
+                                                                    .risk(call)
+                                                                    .or(tool
+                                                                        .definition
+                                                                        .risk
+                                                                        .as_deref())
+                                                                    .map(str::to_owned)
+                                                            });
+                                                        let approval = &runtime.approval;
+                                                        let cancel = &runtime.cancel;
+                                                        async move {
+                                                            (
+                                                                index,
+                                                                approval
+                                                                    .would_allow(
+                                                                        &approval_call,
+                                                                        risk.as_deref(),
+                                                                        cancel,
+                                                                    )
+                                                                    .await,
+                                                            )
+                                                        }
+                                                    });
+                                                for (index, allowed) in
+                                                    futures_util::future::join_all(checks).await
+                                                {
+                                                    concurrent[index] = allowed;
+                                                }
+                                            }
                                             for (index, call) in batch.calls.iter().enumerate() {
-                                                if concurrent[index] {
+                                                if read_only[index] || concurrent[index] {
                                                     continue;
                                                 }
                                                 let Ok(tool) = runtime
@@ -677,7 +725,7 @@ fn is_concurrent_read(binding: &ToolBinding, request_id: &str, call: &ToolCall) 
             return false;
         }
     }
-    matches!(call.name.as_str(), "read" | "glob" | "grep" | "recall")
+    matches!(call.name.as_str(), "read" | "glob" | "grep")
 }
 
 async fn run_call(

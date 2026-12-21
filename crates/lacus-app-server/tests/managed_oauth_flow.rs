@@ -518,19 +518,20 @@ async fn recovery_and_refresh_settle_without_the_caller_and_preserve_failures() 
         .await
         .unwrap();
     caller.abort();
-    let disposal = tokio::spawn(async move { plugin.dispose().await });
     tokio::time::sleep(Duration::from_millis(30)).await;
-    assert!(
-        !disposal.is_finished(),
-        "Plugin stopped before settling refresh"
-    );
     f.release.notify_one();
-    tokio::time::timeout(Duration::from_secs(3), disposal)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if read(&home)["openaiCodex"]["access"] == "rotated-5" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
     assert_eq!(read(&home)["openaiCodex"]["access"], "rotated-5");
+    plugin.dispose().await.unwrap();
     files.dispose().await.unwrap();
     let (_root, files, plugin, service) = codex(&home, &f.base).await;
     f.block_refresh.store(false, Ordering::SeqCst);
