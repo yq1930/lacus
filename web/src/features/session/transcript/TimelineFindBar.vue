@@ -3,6 +3,7 @@ import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref }
 import { useI18n } from "vue-i18n"
 import { CaseSensitive, ChevronDown, ChevronUp, LoaderCircle, Search, X } from "lucide-vue-next"
 import { shortcutContext } from "../../../app/shortcuts"
+import type { FindScope } from "./timeline-find"
 
 /**
  * The transcript's find bar (⌘F), over its top right corner: the search, where the current match
@@ -21,11 +22,18 @@ const props = defineProps<{
 }>()
 const query = defineModel<string>("query", { required: true })
 const matchCase = defineModel<boolean>("matchCase", { required: true })
+const scope = defineModel<FindScope>("scope", { required: true })
 const emit = defineEmits<{ next: []; previous: []; close: []; loadOlder: [] }>()
 const { t } = useI18n()
 const root = ref<HTMLElement>()
 const input = ref<HTMLInputElement>()
 const mac = shortcutContext().mac
+const scopes = computed<Array<{ value: FindScope; label: string }>>(() => [
+  { value: "all", label: t("find.scopeAll") },
+  { value: "replies", label: t("find.scopeReplies") },
+  { value: "tools", label: t("find.scopeTools") },
+  { value: "mine", label: t("find.scopeMine") },
+])
 
 const searching = computed(() => query.value.trim() !== "")
 const empty = computed(() => searching.value && props.settled && props.total === 0)
@@ -40,6 +48,11 @@ function focus(): void {
   input.value?.select()
 }
 defineExpose({ focus })
+
+function clearQuery(): void {
+  query.value = ""
+  input.value?.focus()
+}
 
 /** ⌘G and ⇧⌘G (Ctrl elsewhere): the next and previous match. */
 function isStep(event: KeyboardEvent): boolean {
@@ -117,6 +130,9 @@ onBeforeUnmount(detachWindowKey)
         spellcheck="false"
         @keydown="onKey"
       >
+      <button v-if="query !== ''" type="button" class="ui-icon-button timeline-find-clear" data-variant="ghost" data-size="xs" :aria-label="t('find.clear')" v-tooltip="t('find.clear')" @click="clearQuery">
+        <X aria-hidden="true" />
+      </button>
       <span class="timeline-find-count" aria-live="polite">{{ count }}</span>
       <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-pressed="matchCase" :aria-label="t('find.matchCase')" v-tooltip="t('find.matchCase')" @click="matchCase = !matchCase; input?.focus()">
         <CaseSensitive aria-hidden="true" />
@@ -130,6 +146,9 @@ onBeforeUnmount(detachWindowKey)
       <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-label="t('find.close')" v-tooltip="{ text: t('find.close'), keys: 'Esc' }" @click="emit('close')">
         <X aria-hidden="true" />
       </button>
+    </div>
+    <div class="timeline-find-scopes" role="group" :aria-label="t('find.scopeLabel')">
+      <button v-for="item in scopes" :key="item.value" type="button" class="ui-chip timeline-find-scope" :aria-pressed="scope === item.value" @click="scope = item.value; input?.focus()">{{ item.label }}</button>
     </div>
     <p v-if="older && searching" class="timeline-find-older">
       <span>{{ t("find.olderHint") }}</span>
@@ -147,6 +166,9 @@ onBeforeUnmount(detachWindowKey)
 .timeline-find-icon { flex: none; margin-right: var(--space-2); color: var(--muted-foreground); }
 .timeline-find-input { min-width: 0; flex: 1; height: var(--control-sm); padding: 0; border: 0; background: transparent; color: var(--foreground); font: inherit; outline: none; }
 .timeline-find-input::placeholder { color: var(--muted-foreground); }
+.timeline-find-clear { flex: none; color: var(--muted-foreground); }
+.timeline-find-scopes { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; padding: var(--space-1) var(--space-3) var(--space-2); border-top: 1px solid var(--border); }
+.timeline-find-scope { height: 20px; padding: 0 8px; font-size: var(--text-2xs); }
 .timeline-find-count { flex: none; margin-inline: var(--space-1) var(--space-1); color: var(--muted-foreground); font-size: var(--text-xs); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .timeline-find[data-empty] .timeline-find-count { color: var(--danger); }
 .timeline-find .ui-icon-button[aria-pressed="true"] { background: var(--primary-soft); color: var(--primary-ink); }

@@ -27,11 +27,11 @@ const error = ref("")
 let timer: ReturnType<typeof setTimeout> | undefined
 let generation = 0
 let mounted = true
-const namespace = props.provider.account?.namespace ?? "account"
-const target = namespace === "account" ? { providerId: props.provider.providerId } : {}
+const namespace = computed(() => props.provider.account?.namespace ?? "account")
+const target = computed(() => namespace.value === "account" ? { providerId: props.provider.providerId } : {})
 const url = computed(() => attempt.value?.authorizationUrl ?? attempt.value?.verificationUriComplete ?? attempt.value?.verificationUri)
-const methods = props.provider.account?.loginMethods ?? []
-const methodOptions = computed<UiSelectOption[]>(() => methods.map((method) => ({ value: method, label: t(method) })))
+const methods = computed(() => props.provider.account?.loginMethods ?? [])
+const methodOptions = computed<UiSelectOption[]>(() => methods.value.map((method) => ({ value: method, label: t(method) })))
 /** A device login's complete verification URI, drawn as a QR code to scan with a phone. */
 const qr = computed(() => mode.value === "device" ? attempt.value?.verificationUriComplete : undefined)
 /** A WeChat QR code is only for WeChat to scan: there is no page to open or copy. */
@@ -40,7 +40,7 @@ const wechat = computed(() => {
 })
 
 async function cancelAttempt(current: LoginAttempt): Promise<void> {
-  await connection.client.call(`${namespace}.login.cancel`, { ...target, attemptId: current.attemptId }, readAck)
+  await connection.client.call(`${namespace.value}.login.cancel`, { ...target.value, attemptId: current.attemptId }, readAck)
 }
 async function poll(): Promise<void> {
   const current = attempt.value
@@ -50,7 +50,7 @@ async function poll(): Promise<void> {
   polling.value = true
   error.value = ""
   try {
-    const status = await connection.client.call(`${namespace}.login.status`, { ...target, attemptId: current.attemptId }, readLoginStatus)
+    const status = await connection.client.call(`${namespace.value}.login.status`, { ...target.value, attemptId: current.attemptId }, readLoginStatus)
     if (!mounted || generation !== epoch) return
     if (status === "pending") {
       timer = setTimeout(() => void poll(), 1500)
@@ -59,6 +59,7 @@ async function poll(): Promise<void> {
       callback.value = ""
       if (status === "completed") {
         await useModelsStore().load()
+        if (!mounted || generation !== epoch) return
         emit("finished")
       } else error.value = t(status)
     }
@@ -75,11 +76,11 @@ async function start(): Promise<void> {
   error.value = ""
   const epoch = ++generation
   try {
-    const method = `${namespace}.login.${mode.value === "browser" ? "browser.begin" : "begin"}`
+    const method = `${namespace.value}.login.${mode.value === "browser" ? "browser.begin" : "begin"}`
     if (!connection.supports(method)) throw new Error(t("missingMethod"))
     const current = await connection.client.call(method, {
-      ...target,
-      ...(namespace === "account" && mode.value === "browser" ? { redirectUri: "http://localhost:54321/auth/callback" } : {}),
+      ...target.value,
+      ...(namespace.value === "account" && mode.value === "browser" ? { redirectUri: "http://localhost:54321/auth/callback" } : {}),
     }, readLoginAttempt)
     if (!mounted || epoch !== generation) { await cancelAttempt(current); return }
     attempt.value = current
@@ -97,7 +98,7 @@ async function finish(): Promise<void> {
   error.value = ""
   const epoch = ++generation
   try {
-    await connection.client.call(`${namespace}.login.browser.complete`, { ...target, attemptId: current.attemptId, callbackUrl: callback.value.trim() }, readAck)
+    await connection.client.call(`${namespace.value}.login.browser.complete`, { ...target.value, attemptId: current.attemptId, callbackUrl: callback.value.trim() }, readAck)
     if (mounted && epoch === generation) timer = setTimeout(() => void poll(), 100)
   } catch (cause) {
     if (mounted && epoch === generation) error.value = messageFrom(cause)
@@ -121,6 +122,10 @@ function open(): void { if (url.value) window.open(url.value, "_blank", "noopene
 async function copy(): Promise<void> {
   if (!url.value) return
   try { await copyText(url.value) } catch (cause) { error.value = messageFrom(cause) }
+}
+function formatExpires(value: string | number): string {
+  const date = new Date(value)
+  return Number.isNaN(date.getTime()) ? "" : date.toLocaleTimeString()
 }
 reloadSettingsOnReconnect(connection, poll)
 onBeforeUnmount(() => {
@@ -146,7 +151,7 @@ onBeforeUnmount(() => {
         <div class="auth-qr-text">
           <strong role="status">{{ wechat ? s('Scan with WeChat to sign in', '用微信扫一扫登录') : s('Scan with your phone to sign in', '用手机扫码登录') }}</strong>
           <p v-if="attempt.userCode">{{ s('Code', wechat ? '验证码' : '配对码') }} <code class="auth-qr-code">{{ attempt.userCode }}</code></p>
-          <p class="settings-meta">{{ t("expires") }}: {{ new Date(attempt.expiresAt).toLocaleTimeString() }}</p>
+          <p class="settings-meta">{{ t("expires") }}: {{ formatExpires(attempt.expiresAt) }}</p>
         </div>
       </div>
       <template v-else>
@@ -157,7 +162,7 @@ onBeforeUnmount(() => {
         <button class="ui-button" data-variant="primary" type="button" @click="open"><ExternalLink aria-hidden="true" />{{ t("openAuth") }}</button>
         <button class="ui-button" data-variant="secondary" type="button" @click="copy"><Copy aria-hidden="true" />{{ t("copy") }}</button>
       </div>
-      <p v-if="!qr" class="settings-meta">{{ t("expires") }}: {{ new Date(attempt.expiresAt).toLocaleTimeString() }}</p>
+      <p v-if="!qr" class="settings-meta">{{ t("expires") }}: {{ formatExpires(attempt.expiresAt) }}</p>
       <template v-if="mode === 'browser'">
         <label><span>{{ t("callback") }}</span><textarea v-model="callback" class="ui-field" rows="3" autocomplete="off" spellcheck="false" /></label>
         <p class="settings-help">{{ t("callbackHint") }}</p>

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onDeactivated, ref } from "vue"
 import { useI18n } from "vue-i18n"
-import { CircleX, FileDiff, Pin, Search, TableOfContents } from "lucide-vue-next"
+import { CircleAlert, CircleX, FileDiff, Pin, Search, TableOfContents } from "lucide-vue-next"
 import { moveInMenu } from "../../../components/menu-keys"
 import { useSecretMask } from "../../../secret-mask"
 import type { RailMarker } from "../../../timeline-markers"
@@ -35,6 +35,7 @@ const pinnedSet = computed(() => new Set(props.pinned ?? []))
 const turns = computed(() => props.entries.filter((entry) => entry.chapter !== true))
 const chapters = computed(() => props.entries.filter((entry) => entry.chapter === true || pinnedSet.value.has(entry.sequence)))
 const errors = computed(() => turns.value.filter((entry) => entry.hasError === true))
+const latestError = computed(() => errors.value.at(-1))
 const modes = computed(() => [
   { value: "turns" as const, label: t("timeline.outlineTurns") },
   ...(chapters.value.length > 0 ? [{ value: "chapters" as const, label: t("timeline.outlineChapters") }] : []),
@@ -211,6 +212,12 @@ onDeactivated(close)
         <input v-model="query" class="ui-field" data-size="xs" type="search" :placeholder="t('timeline.outlineFilter')" :aria-label="t('timeline.outlineFilter')" @keydown="onFilterKeydown">
       </div>
     </div>
+    <div v-if="latestError !== undefined" class="timeline-contents-error-bar">
+      <button type="button" class="timeline-contents-error-pill" :aria-label="t('timeline.outlineErrorSummary', { count: errors.length }, errors.length)" v-tooltip="t('timeline.outlineErrorSummary', { count: errors.length }, errors.length)" @click="choose(latestError)">
+        <CircleAlert aria-hidden="true" />
+        <span>{{ t("timeline.outlineErrorSummary", { count: errors.length }, errors.length) }}</span>
+      </button>
+    </div>
     <div ref="menu" class="timeline-contents-list" role="menu" :aria-label="t('timeline.contents')">
       <p v-if="shownEntries.length === 0" class="timeline-contents-empty" role="status">{{ t("timeline.outlineEmpty") }}</p>
       <button
@@ -257,6 +264,12 @@ onDeactivated(close)
 .timeline-contents-filter { width: 100%; height: var(--control-sm); padding: 2px; border-radius: var(--control-sm-radius); }
 .timeline-contents-filter > button { min-width: 0; flex: 1; height: 22px; padding: 0 var(--space-2); overflow: hidden; border-radius: var(--control-xs-radius); font-size: var(--text-xs); text-overflow: ellipsis; white-space: nowrap; }
 .timeline-contents-search { width: 100%; }
+.timeline-contents-error-bar { padding: 0 var(--space-2) var(--space-1); }
+.timeline-contents-error-pill { display: inline-flex; width: 100%; min-width: 0; align-items: center; gap: var(--space-2); padding: 4px 10px; border: 1px solid color-mix(in oklab, var(--danger) 32%, var(--border)); border-radius: var(--radius-pill); background: var(--danger-soft); color: color-mix(in oklab, var(--danger) 80%, var(--foreground)); font: inherit; font-size: var(--text-xs); font-weight: var(--weight-medium); text-align: left; cursor: pointer; }
+.timeline-contents-error-pill:hover { border-color: color-mix(in oklab, var(--danger) 48%, var(--border)); background: color-mix(in oklab, var(--danger) 14%, var(--card)); }
+.timeline-contents-error-pill:focus-visible { outline: none; box-shadow: var(--focus-ring); }
+.timeline-contents-error-pill > svg { width: 12px; height: 12px; flex: none; }
+.timeline-contents-error-pill > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .timeline-contents-empty { margin: 0; padding: var(--space-3) var(--space-2); color: var(--muted-foreground); font-size: var(--text-xs); }
 .timeline-contents-list { display: grid; }
 .timeline-contents-item { display: grid; grid-template-columns: 22px minmax(0, 1fr); align-items: start; gap: var(--space-2); width: 100%; padding: var(--space-2); border: 0; border-radius: var(--control-md-radius); background: transparent; color: var(--foreground); font: inherit; text-align: left; cursor: pointer; outline: none; transition: background-color var(--duration-hover) ease; }

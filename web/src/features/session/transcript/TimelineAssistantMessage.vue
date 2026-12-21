@@ -1,7 +1,7 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, provide, ref } from "vue"
+import { computed, onBeforeUnmount, onDeactivated, provide, ref } from "vue"
 import { useI18n } from "vue-i18n"
-import { Check, Copy } from "lucide-vue-next"
+import { Check, Copy, TextQuote } from "lucide-vue-next"
 import ChatMarkdown from "../../../components/ChatMarkdown.vue"
 import { copyText } from "../../../clipboard"
 import { QUICK_REPLY } from "../../../quick-replies"
@@ -12,14 +12,20 @@ import { useToastStore } from "../../../stores/toast"
  * `actions: false` leaves the copy button to the turn footer below the reply. `reply` sends a quick reply
  * (§4.16): given to the Session's latest reply while the user may answer it, the buttons of its ```choices block.
  */
-const props = withDefaults(defineProps<{ text: string; final: boolean; messageId: string; actions?: boolean; reply?: (text: string) => Promise<void> }>(), { actions: true, reply: undefined })
+const props = withDefaults(defineProps<{ text: string; final: boolean; messageId: string; actions?: boolean; reply?: (text: string) => Promise<void>; quote?: (text: string) => void }>(), { actions: true, reply: undefined, quote: undefined })
 const { t } = useI18n()
 const toast = useToastStore()
 const copied = ref(false)
 provide(QUICK_REPLY, computed(() => props.reply))
 let copiedTimer: ReturnType<typeof setTimeout> | undefined
 
-onBeforeUnmount(() => clearTimeout(copiedTimer))
+function clearCopied(): void {
+  clearTimeout(copiedTimer)
+  copiedTimer = undefined
+  copied.value = false
+}
+onBeforeUnmount(clearCopied)
+onDeactivated(clearCopied)
 
 async function copy(): Promise<void> {
   try {
@@ -31,6 +37,13 @@ async function copy(): Promise<void> {
     toast.push({ tone: "danger", title: t("chat.copyFailed") })
   }
 }
+
+function quoteReply(): void {
+  if (props.quote === undefined) return
+  const text = replyWords(props.text, t)
+  if (text.trim() === "") return
+  props.quote(text)
+}
 </script>
 
 <template>
@@ -41,6 +54,9 @@ async function copy(): Promise<void> {
       <button class="ui-icon-button" data-variant="ghost" data-size="sm" type="button" v-tooltip="t('message.copyMarkdown')" :aria-label="t('message.copyMarkdown')" @click="copy">
         <Check v-if="copied" class="is-copied" aria-hidden="true" />
         <Copy v-else aria-hidden="true" />
+      </button>
+      <button v-if="quote !== undefined" class="ui-icon-button" data-variant="ghost" data-size="sm" type="button" v-tooltip="t('timeline.quoteSelection')" :aria-label="t('timeline.quoteSelection')" @click="quoteReply">
+        <TextQuote aria-hidden="true" />
       </button>
     </div>
   </article>

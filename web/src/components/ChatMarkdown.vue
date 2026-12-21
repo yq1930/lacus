@@ -169,7 +169,11 @@ async function onLinkClick(event: MouseEvent): Promise<void> {
   const local = /^https?:\/\//i.test(href) ? localUrl(href) : undefined
   if (local !== undefined && link?.value?.filePane === true && !event.metaKey) {
     event.preventDefault()
-    await previews.show(link.value.sessionId, local)
+    try {
+      await previews.show(link.value.sessionId, local)
+    } catch (cause) {
+      toast.push({ tone: "danger", title: t("chat.openFailed"), description: cause instanceof Error ? cause.message : String(cause) })
+    }
     return
   }
   const path = anchor === null ? undefined : markdownLinkPath(href)

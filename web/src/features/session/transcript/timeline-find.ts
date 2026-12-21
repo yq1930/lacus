@@ -1,6 +1,8 @@
 import { computed, nextTick, onBeforeUnmount, ref, watch, type Ref } from "vue"
-import { clearMatches, findMatches, findRoots, findTextRanges, paintMatches, revealRange, rowParts, ROW_SCOPE, type FindContext, type FindMatch } from "./find"
+import { clearMatches, findMatches, findRoots, findTextRanges, paintMatches, revealRange, rowParts, ROW_SCOPE, type FindContext, type FindMatch, type FindPart } from "./find"
 import type { DisplayRow, WorkItem } from "./work"
+
+export type FindScope = "all" | "replies" | "tools" | "mine"
 
 type Options = {
   settled: Readonly<Ref<readonly DisplayRow[]>>
@@ -38,6 +40,7 @@ export function useTimelineFind(options: Options) {
   /** The query a moment after typing stops, which the search runs on. */
   const term = ref("")
   const matchCase = ref(false)
+  const scope = ref<FindScope>("all")
   const index = ref(0)
   /** The user message the current match falls in, which opens past its clipped height. */
   const revealedUser = ref<string>()
@@ -45,16 +48,29 @@ export function useTimelineFind(options: Options) {
   /** The current match by where it falls, so new output does not move it. */
   let current: { key: string; scope: string; ordinal: number } | undefined
   /** What the last search ran on: a new one starts from the view, new output keeps the current match. */
-  let searched: { term: string; matchCase: boolean } | undefined
+  let searched: { term: string; matchCase: boolean; scope: FindScope } | undefined
   let navigation = 0
   let typing: ReturnType<typeof setTimeout> | undefined
   let paintFrame = 0
   let observer: MutationObserver | undefined
 
   const rows = computed(() => [...options.settled.value, ...options.active.value])
+  function scopedParts(entry: DisplayRow, context: FindContext, current: FindScope): FindPart[] {
+    if (current === "all") return rowParts(entry, context)
+    if (current === "tools") {
+      if (entry.kind === "work") {
+        const items = entry.items.filter((item) => item.kind === "tool")
+        return items.length === 0 ? [] : rowParts({ ...entry, items }, context)
+      }
+      return entry.kind === "row" && entry.row.kind === "shell" ? rowParts(entry, context) : []
+    }
+    if (entry.kind !== "row") return []
+    if (current === "replies") return entry.row.kind === "assistant" ? rowParts(entry, context) : []
+    return entry.row.kind === "user" ? rowParts(entry, context) : []
+  }
   // Apart, so a reply streaming in reads only the rows under way again.
-  const settledParts = computed(() => open.value ? options.settled.value.map((row) => rowParts(row, options.context())) : [])
-  const activeParts = computed(() => open.value ? options.active.value.map((row) => rowParts(row, options.context())) : [])
+  const settledParts = computed(() => open.value ? options.settled.value.map((row) => scopedParts(row, options.context(), scope.value)) : [])
+  const activeParts = computed(() => open.value ? options.active.value.map((row) => scopedParts(row, options.context(), scope.value)) : [])
   const result = computed(() => {
     if (!open.value) return { matches: [] as FindMatch[], capped: false }
     return findMatches([...settledParts.value, ...activeParts.value], rows.value.map((row) => row.key), term.value, matchCase.value)
@@ -70,8 +86,8 @@ export function useTimelineFind(options: Options) {
   watch(result, (next) => {
     // Closed, the bar keeps no search: opening it again starts a new one from the view.
     if (!open.value) return
-    const fresh = searched === undefined || searched.term !== term.value || searched.matchCase !== matchCase.value
-    searched = { term: term.value, matchCase: matchCase.value }
+    const fresh = searched === undefined || searched.term !== term.value || searched.matchCase !== matchCase.value || searched.scope !== scope.value
+    searched = { term: term.value, matchCase: matchCase.value, scope: scope.value }
     if (fresh) {
       current = undefined
       index.value = 0
@@ -258,7 +274,7 @@ export function useTimelineFind(options: Options) {
   })
 
   return {
-    open, query, matchCase, index, total, revealedUser,
+    open, query, matchCase, scope, index, total, revealedUser,
     capped: computed(() => result.value.capped),
     /** Whether the search has caught up with what was typed. */
     settledQuery: computed(() => term.value === query.value),

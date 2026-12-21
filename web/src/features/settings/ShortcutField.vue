@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, ref, useId } from "vue"
+import { computed, nextTick, onBeforeUnmount, onDeactivated, ref, useId } from "vue"
 import { RotateCcw, X } from "lucide-vue-next"
 import { acceleratorCaps, recordAccelerator } from "../../app/accelerator"
 import { recordingShortcut } from "../../app/quick-entry"
@@ -30,12 +30,22 @@ function start(): void {
   recording.value = true
   recordingShortcut.value = true
   hint.value = undefined
+  attachBlur()
   void nextTick(() => button.value?.focus())
 }
 
 function stop(): void {
+  detachBlur()
   recording.value = false
   recordingShortcut.value = false
+}
+
+function attachBlur(): void {
+  if (typeof window !== "undefined") window.addEventListener?.("blur", stop)
+}
+
+function detachBlur(): void {
+  if (typeof window !== "undefined") window.removeEventListener?.("blur", stop)
 }
 
 function choose(value: string): void {
@@ -44,6 +54,7 @@ function choose(value: string): void {
 }
 
 function onKeydown(event: KeyboardEvent): void {
+  if (event.isComposing || event.keyCode === 229) return
   if (!recording.value) return
   event.preventDefault()
   event.stopPropagation()
@@ -55,6 +66,7 @@ function onKeydown(event: KeyboardEvent): void {
   else choose(recorded.accelerator)
 }
 
+onDeactivated(() => { if (recording.value) stop() })
 onBeforeUnmount(() => { if (recording.value) stop() })
 </script>
 

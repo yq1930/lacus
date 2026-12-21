@@ -7,28 +7,38 @@ import { useConnectionStore } from "./connection"
 export const usePromptSuggestionStore = defineStore("prompt-suggestion", () => {
   const setting = ref<PromptSuggestionSetting>()
   const error = ref("")
+  const saving = ref(false)
+  let seq = 0
 
   /** Reads the switch; a daemon that cannot read or write the source shows no row. */
   async function load(): Promise<void> {
     const connection = useConnectionStore()
     if (!connection.supports("settings.read") || !connection.supports("settings.update")) return
+    if (saving.value) return
+    const ticket = ++seq
     try {
-      setting.value = await connection.client.call("settings.read", { source: "prompt-suggestion", scope: "user" }, readPromptSuggestionSetting)
+      const next = await connection.client.call("settings.read", { source: "prompt-suggestion", scope: "user" }, readPromptSuggestionSetting)
+      if (ticket === seq) setting.value = next
     } catch {
-      setting.value = undefined
+      if (ticket === seq) setting.value = undefined
     }
   }
 
   async function setEnabled(enabled: boolean): Promise<void> {
     const current = setting.value
-    if (current === undefined) return
+    if (current === undefined || saving.value) return
+    const ticket = ++seq
+    saving.value = true
     error.value = ""
     try {
-      setting.value = await useConnectionStore().client.call("settings.update", { source: "prompt-suggestion", scope: "user", expectedRevision: current.revision, document: { enabled, maxChars: current.maxChars } }, readPromptSuggestionSetting)
+      const next = await useConnectionStore().client.call("settings.update", { source: "prompt-suggestion", scope: "user", expectedRevision: current.revision, document: { enabled, maxChars: current.maxChars } }, readPromptSuggestionSetting)
+      if (ticket === seq) setting.value = next
     } catch (cause) {
-      error.value = cause instanceof Error ? cause.message : String(cause)
+      if (ticket === seq) error.value = cause instanceof Error ? cause.message : String(cause)
+    } finally {
+      saving.value = false
     }
   }
 
-  return { setting, error, load, setEnabled }
+  return { setting, error, saving, load, setEnabled }
 })

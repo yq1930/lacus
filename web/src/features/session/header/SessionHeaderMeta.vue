@@ -1,14 +1,16 @@
 <script setup lang="ts">
-import { computed } from "vue"
+import { computed, onBeforeUnmount, onDeactivated, ref } from "vue"
 import { useI18n } from "vue-i18n"
-import { FileDiff, Folder, GitBranch, SquareTerminal } from "lucide-vue-next"
+import { Check, CircleAlert, Copy, FileDiff, Folder, GitBranch, SquareTerminal } from "lucide-vue-next"
 import { withKeys } from "../../../app/shortcuts"
+import { copyText } from "../../../clipboard"
 import { sessionChanges } from "../../panes/changes/session-changes"
 import { useChatStore } from "../../../stores/chat"
 import { useGitStore } from "../../../stores/git"
 import { usePanesStore } from "../../../stores/panes"
 import { useSessionsStore, workspaceName } from "../../../stores/sessions"
 import { useTerminalsStore } from "../../../stores/terminals"
+import { useToastStore } from "../../../stores/toast"
 
 /**
  * Compact context and quick actions for a Session header. Mounted only inside the
@@ -16,12 +18,14 @@ import { useTerminalsStore } from "../../../stores/terminals"
  * the git, panes or terminal stores.
  */
 const props = withDefaults(defineProps<{ sessionId: string; part?: "heading" | "tools" }>(), { part: "heading" })
+const emit = defineEmits<{ jumpError: [] }>()
 const { t } = useI18n()
 const chat = useChatStore()
 const git = useGitStore()
 const panes = usePanesStore()
 const sessions = useSessionsStore()
 const terminals = useTerminalsStore()
+const toast = useToastStore()
 
 const session = computed(() => sessions.byId.get(props.sessionId))
 const cwd = computed(() => session.value?.cwd ?? "")
@@ -44,6 +48,31 @@ const customTranscript = computed(() => transcriptView.value === "thinking" || t
 const changes = computed(() => sessionChanges(view.value?.rows ?? [], cwd.value === "" ? undefined : cwd.value))
 const added = computed(() => changes.value.reduce((sum, file) => sum + file.added, 0))
 const removed = computed(() => changes.value.reduce((sum, file) => sum + file.removed, 0))
+const errorCount = computed(() => (view.value?.rows ?? []).reduce((count, row) => count + (row.kind === "error" || (row.kind === "tool" && row.result?.isError === true) ? 1 : 0), 0))
+const branchCopied = ref(false)
+let branchCopyTimer: ReturnType<typeof setTimeout> | undefined
+
+async function copyBranch(): Promise<void> {
+  const value = branch.value
+  if (value === undefined) return
+  try {
+    await copyText(value)
+    branchCopied.value = true
+    clearTimeout(branchCopyTimer)
+    branchCopyTimer = setTimeout(() => { branchCopied.value = false }, 1500)
+    toast.push({ tone: "success", title: t("git.branchCopied"), description: value })
+  } catch {
+    toast.push({ tone: "danger", title: t("chat.copyFailed") })
+  }
+}
+
+function clearTimers(): void {
+  clearTimeout(branchCopyTimer)
+  branchCopyTimer = undefined
+  branchCopied.value = false
+}
+onDeactivated(clearTimers)
+onBeforeUnmount(clearTimers)
 
 function openChanges(): void { panes.toggle(props.sessionId, "changes") }
 function openTerminal(): void { panes.toggle(props.sessionId, "terminal") }
@@ -62,11 +91,18 @@ function cycleTranscript(): void { panes.cycleTranscript(props.sessionId) }
       <span class="session-branch-name">{{ branchText }}</span>
       <span v-if="worktree" class="ui-badge session-worktree-badge" data-size="sm" data-tone="primary">{{ t("session.worktree") }}</span>
     </button>
+    <button v-if="branch !== undefined" type="button" class="ui-icon-button session-branch-copy" data-variant="ghost" data-size="xs" :aria-label="t('git.copyBranch')" v-tooltip="t('git.copyBranch')" @click="copyBranch">
+      <Check v-if="branchCopied" aria-hidden="true" /><Copy v-else aria-hidden="true" />
+    </button>
     <button v-if="customTranscript" type="button" class="session-meta-pill session-transcript-pill" :aria-label="t('transcript.title')" v-tooltip="withKeys(t('transcript.title'), 'cycleTranscriptMode')" @click="cycleTranscript">
       <span>{{ t(`transcript.${transcriptView}`) }}</span>
     </button>
   </span>
   <span v-else class="session-tools-meta">
+    <button v-if="errorCount > 0" type="button" class="session-meta-pill session-error-pill" :aria-label="t('session.jumpError', { count: errorCount }, errorCount)" v-tooltip="t('session.jumpError', { count: errorCount }, errorCount)" @click="emit('jumpError')">
+      <CircleAlert :size="12" aria-hidden="true" />
+      <span class="session-error-count">{{ errorCount }}</span>
+    </button>
     <button v-if="changes.length > 0" type="button" class="session-meta-pill session-change-pill" :aria-pressed="layout.open && layout.view === 'changes'" v-tooltip="withKeys(t('sessionChanges.title'), 'toggleDiff')" @click="openChanges">
       <FileDiff :size="12" aria-hidden="true" />
       <span class="session-change-label">{{ t("sessionChanges.title") }}</span>
@@ -90,11 +126,17 @@ function cycleTranscript(): void { panes.cycleTranscript(props.sessionId) }
 .session-meta-pill:focus-visible { outline: none; box-shadow: var(--focus-ring); }
 .session-meta-pill > svg { width: 12px; height: 12px; flex: none; }
 .session-meta-pill > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-.session-branch-pill > svg { color: var(--primary); }
+.session-branch-pill > svg { color: var(--primary-ink); }
 .session-branch-pill > .session-branch-name { max-width: 120px; font-family: var(--font-mono); }
+.session-branch-copy { flex: none; width: 20px; height: 20px; color: var(--muted-foreground); }
+.session-branch-copy > svg { width: 12px; height: 12px; }
 .session-branch-pill > .session-worktree-badge { display: inline-flex; min-width: 0; max-width: none; height: 16px; flex: none; align-items: center; overflow: visible; padding: 0 5px; border-radius: var(--radius-pill); font-family: var(--font-sans); font-size: var(--text-2xs); font-weight: var(--weight-medium); line-height: 1; text-overflow: clip; }
 .session-transcript-pill { border-color: color-mix(in oklab, var(--primary) 25%, var(--border)); background: color-mix(in oklab, var(--primary) 9%, transparent); color: var(--primary-ink); }
 .session-meta-pill[aria-pressed="true"] { border-color: color-mix(in oklab, var(--primary) 45%, var(--border)); background: var(--primary-soft); color: var(--primary-ink); }
+.session-error-pill { border-color: color-mix(in oklab, var(--danger) 32%, var(--border)); background: var(--danger-soft); color: color-mix(in oklab, var(--danger) 80%, var(--foreground)); }
+.session-error-pill:hover { border-color: color-mix(in oklab, var(--danger) 48%, var(--border)); background: color-mix(in oklab, var(--danger) 14%, var(--card)); color: color-mix(in oklab, var(--danger) 80%, var(--foreground)); }
+.session-error-pill > svg { color: currentcolor; }
+.session-error-count { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
 .session-change-counts { display: inline-flex; align-items: center; gap: 4px; font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
 .session-change-add { color: var(--success); }
 .session-change-remove { color: var(--danger); }

@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { computed, inject, nextTick, onBeforeUnmount, ref, watch, type Component } from "vue"
-import { Check, ChevronRight, Copy, ExternalLink, FilePen, FileText, Globe, History, Link2, LoaderCircle, Maximize2, MessageCircleQuestion, Minimize2, PanelRightOpen, Repeat, Search, SquareTerminal, Terminal, Users, Wrench, X } from "lucide-vue-next"
+import { computed, inject, nextTick, onBeforeUnmount, onDeactivated, ref, watch, type Component } from "vue"
+import { ArrowDown, Check, ChevronRight, Copy, ExternalLink, FilePen, FileText, Globe, History, Link2, LoaderCircle, Maximize2, MessageCircleQuestion, Minimize2, PanelRightOpen, Repeat, Search, SquareTerminal, Terminal, WrapText, Users, Wrench, X } from "lucide-vue-next"
 import { useI18n } from "vue-i18n"
 import { copyText } from "../../../clipboard"
 import { LINK_CONTEXT } from "../../../components/link-context"
@@ -256,21 +256,66 @@ function displaySection(section: PanelSection): string {
 }
 const panelBox = ref<HTMLElement | null>(null)
 /** An opened panel shows the end of the live output and follows it, until the reader scrolls up from the end. */
-let following = true
+const following = ref(true)
 async function follow(): Promise<void> {
   await nextTick()
   const box = panelBox.value
-  if (box !== null && following && liveText.value !== "") box.scrollTop = box.scrollHeight
+  if (box !== null && following.value && liveText.value !== "") box.scrollTop = box.scrollHeight
 }
 function panelScrolled(): void {
   const box = panelBox.value
-  if (box !== null) following = box.scrollHeight - box.scrollTop - box.clientHeight <= 24
+  if (box !== null) following.value = box.scrollHeight - box.scrollTop - box.clientHeight <= 24
+}
+function jumpToOutputBottom(): void {
+  following.value = true
+  void follow()
 }
 watch(panelBox, () => {
-  following = true
+  following.value = true
   void follow()
 })
 watch(liveText, () => void follow())
+
+const WRAP_KEY = "lacus-web.output.wrap"
+function readWrap(): boolean {
+  try {
+    if (typeof localStorage === "undefined") return true
+    const value = localStorage.getItem(WRAP_KEY)
+    return value === null ? true : value !== "false"
+  } catch {
+    return true
+  }
+}
+const wrap = ref(readWrap())
+function toggleWrap(): void {
+  wrap.value = !wrap.value
+  try {
+    if (typeof localStorage !== "undefined") localStorage.setItem(WRAP_KEY, String(wrap.value))
+  } catch {
+  }
+}
+const PRETTY_JSON_MAX = 100_000
+const jsonSections = computed<Record<string, string>>(() => {
+  const map: Record<string, string> = {}
+  for (const section of sections.value) {
+    if (section.body !== "pre") continue
+    const text = displaySection(section)
+    if (text.length > PRETTY_JSON_MAX) continue
+    const trimmed = text.trim()
+    if (trimmed === "" || !/^[\[{]/.test(trimmed)) continue
+    try {
+      const parsed: unknown = JSON.parse(trimmed)
+      if (parsed === null || typeof parsed !== "object") continue
+      map[section.id] = JSON.stringify(parsed, null, 2) ?? text
+    } catch {
+    }
+  }
+  return map
+})
+const jsonRaw = ref<Record<string, boolean>>({})
+function toggleJson(sectionId: string): void {
+  jsonRaw.value = { ...jsonRaw.value, [sectionId]: jsonRaw.value[sectionId] !== true }
+}
 const qa = computed(() => panel.value?.qa ?? [])
 /** The diff as shown: masking keeps the line breaks, so each line keeps its sign and number. */
 const shownDiff = computed<DiffLine[]>(() => {
@@ -318,6 +363,7 @@ watch(() => props.item.id, () => {
   localSections.value = {}
   sectionFilters.value = {}
   openFilters.value = {}
+  jsonRaw.value = {}
 })
 
 function sectionLineList(section: PanelSection): string[] {
@@ -389,10 +435,16 @@ const filteredSections = computed(() => {
 
 const copiedId = ref<string>()
 let copiedTimer: ReturnType<typeof setTimeout> | undefined
-onBeforeUnmount(() => {
+function clearCopyTimers(): void {
   clearTimeout(copiedTimer)
   clearTimeout(copiedToolTimer)
-})
+  copiedTimer = undefined
+  copiedToolTimer = undefined
+  copiedId.value = undefined
+  copiedTool.value = undefined
+}
+onBeforeUnmount(clearCopyTimers)
+onDeactivated(clearCopyTimers)
 
 /** Styled spans for command output carrying ANSI SGR codes; plain text keeps the plain path. */
 function preSpans(section: PanelSection): AnsiSpan[] | undefined {
@@ -476,11 +528,17 @@ async function copy(section: PanelSection): Promise<void> {
       </div>
 
       <div v-if="!live && expanded && hasDetails" class="timeline-work-item-details">
-        <div ref="panelBox" class="tool-panel" :class="{ 'is-full-height': panelFullHeight }" @scroll.passive="panelScrolled">
+        <div ref="panelBox" class="tool-panel" :class="{ 'is-full-height': panelFullHeight, 'is-nowrap': !wrap }" @scroll.passive="panelScrolled">
           <template v-for="(section, index) in sections" :key="section.id">
             <div class="tool-panel-label">
               <span :title="section.label">{{ section.label }}</span>
               <span class="tool-panel-label-actions">
+                <button v-if="index === 0" type="button" class="ui-icon-button tool-panel-wrap-toggle" data-variant="ghost" data-size="xs" :aria-pressed="wrap" :aria-label="t(wrap ? 'work.unwrapLines' : 'work.wrapLines')" v-tooltip="t(wrap ? 'work.unwrapLines' : 'work.wrapLines')" @click="toggleWrap">
+                  <WrapText :size="12" aria-hidden="true" />
+                </button>
+                <button v-if="jsonSections[section.id] !== undefined" type="button" class="ui-button tool-panel-json-toggle" data-variant="ghost" data-size="xs" :aria-pressed="jsonRaw[section.id] === true" :aria-label="t(jsonRaw[section.id] === true ? 'work.showPrettyJson' : 'work.showRawJson')" v-tooltip="t(jsonRaw[section.id] === true ? 'work.showPrettyJson' : 'work.showRawJson')" @click="toggleJson(section.id)">
+                  {{ t(jsonRaw[section.id] === true ? "work.jsonRaw" : "work.jsonPretty") }}
+                </button>
                 <button v-if="filterableSections.has(section.id)" type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-pressed="isFilterOpen(section)" :aria-label="t('work.filterOutput')" v-tooltip="t('work.filterOutput')" @click="toggleFilter(section)">
                   <Search :size="12" aria-hidden="true" />
                 </button>
@@ -547,9 +605,12 @@ async function copy(section: PanelSection): Promise<void> {
             <dl v-else-if="section.body === 'qa'" class="tool-panel-qa" data-find>
               <template v-for="(pair, index) in qa" :key="index"><dt>{{ shown(pair.question) }}</dt><dd v-if="pair.answer">{{ shown(pair.answer) }}</dd></template>
             </dl>
-            <pre v-else class="tool-panel-pre" :class="{ 'is-error': isError && section.id === 'output' }" data-find><template v-if="isFilterOpen(section) && filteredSections[section.id]?.preText !== undefined"><template v-if="filteredSections[section.id]!.preText !== ''">{{ filteredSections[section.id]!.preText }}</template><span v-else class="tool-panel-filter-empty">{{ t("work.filterEmpty") }}</span></template><template v-else v-for="(spans, spansIndex) in [preSpans(section)]" :key="spansIndex"><template v-if="spans !== undefined"><span v-for="(span, piece) in spans" :key="piece" class="ansi-tone" :data-tone="span.tone" :class="{ 'is-bold': span.bold, 'is-dim': span.dim }">{{ span.text }}</span></template><template v-else>{{ shown(displaySection(section)) }}</template></template></pre>
+            <pre v-else class="tool-panel-pre" :class="{ 'is-error': isError && section.id === 'output' }" data-find><template v-if="isFilterOpen(section) && filteredSections[section.id]?.preText !== undefined"><template v-if="filteredSections[section.id]!.preText !== ''">{{ filteredSections[section.id]!.preText }}</template><span v-else class="tool-panel-filter-empty">{{ t("work.filterEmpty") }}</span></template><template v-else-if="jsonSections[section.id] !== undefined && jsonRaw[section.id] !== true">{{ shown(jsonSections[section.id]!) }}</template><template v-else v-for="(spans, spansIndex) in [preSpans(section)]" :key="spansIndex"><template v-if="spans !== undefined"><span v-for="(span, piece) in spans" :key="piece" class="ansi-tone" :data-tone="span.tone" :class="{ 'is-bold': span.bold, 'is-dim': span.dim }">{{ span.text }}</span></template><template v-else>{{ shown(displaySection(section)) }}</template></template></pre>
           </template>
         </div>
+        <button v-if="running && !following" type="button" class="work-follow-pill" :aria-label="t('work.followOutput')" @click="jumpToOutputBottom">
+          <ArrowDown :size="12" aria-hidden="true" />{{ t("work.followOutput") }}
+        </button>
       </div>
     </template>
   </div>
@@ -570,12 +631,17 @@ async function copy(section: PanelSection): Promise<void> {
 .timeline-work-image img { display: block; width: auto; max-width: 160px; height: 100%; object-fit: cover; }
 .timeline-work-image.is-gone { display: inline-flex; align-items: center; padding: 0 var(--space-2); color: var(--muted-foreground); font-size: var(--text-xs); cursor: default; }
 .timeline-work-review { margin: 0; padding-left: calc(14px + var(--space-2)); overflow: hidden; color: var(--muted-foreground); font-size: var(--text-xs); text-overflow: ellipsis; white-space: nowrap; }
+.timeline-work-item-details { position: relative; }
 /* Code panel: a bordered card that scrolls at 240px; each section opens with a
    sticky muted label bar (mono label, ghost Copy). */
 .tool-panel { max-height: 240px; margin-top: var(--space-1); overflow: auto; isolation: isolate; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--card); }
 .tool-panel.is-full-height { max-height: min(65vh, 680px); }
+.tool-panel.is-nowrap :is(.tool-panel-code, .tool-panel-pre, .tool-panel-line) { white-space: pre; overflow-wrap: normal; }
+.tool-panel.is-nowrap .tool-panel-lines { width: max-content; min-width: 100%; }
 .tool-panel-label { position: sticky; z-index: var(--z-sticky); top: 0; display: flex; height: var(--control-md); align-items: center; justify-content: space-between; gap: var(--space-2); padding: 0 var(--space-1) 0 var(--space-3); border-bottom: 1px solid var(--border); background: var(--muted); color: var(--muted-foreground); }
 .tool-panel-label-actions { display: flex; flex: none; align-items: center; gap: var(--space-1); }
+.tool-panel-label-actions .ui-icon-button[aria-pressed="true"] { background: var(--primary-soft); color: var(--primary-ink); }
+.tool-panel-json-toggle { font-family: var(--font-mono); font-size: var(--text-2xs); }
 .tool-panel-label:not(:first-child) { border-top: 1px solid var(--border); }
 .tool-panel-label > span { min-width: 0; overflow: hidden; font-family: var(--font-mono); font-size: var(--text-xs); text-overflow: ellipsis; white-space: nowrap; }
 .tool-panel-omitted { display: flex; min-width: 0; align-items: center; justify-content: space-between; gap: var(--space-2); padding: var(--space-1) var(--space-2) var(--space-1) var(--space-3); border-bottom: 1px solid color-mix(in oklab, var(--primary) 18%, var(--border)); background: color-mix(in oklab, var(--primary) 7%, var(--card)); color: var(--primary-ink); font-size: var(--text-xs); }
@@ -599,4 +665,7 @@ async function copy(section: PanelSection): Promise<void> {
 .tool-panel-filter > .ui-field-wrap { min-width: 0; flex: 1; }
 .tool-panel-filter-count { flex: none; color: var(--muted-foreground); font-family: var(--font-mono); font-size: var(--text-2xs); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .tool-panel-filter-empty { grid-column: 1 / -1; color: var(--muted-foreground); font-size: var(--text-xs); }
+.work-follow-pill { position: absolute; right: var(--space-2); bottom: var(--space-2); z-index: 2; display: inline-flex; align-items: center; gap: 4px; padding: 2px 9px; border: 1px solid color-mix(in oklab, var(--primary) 35%, var(--border)); border-radius: var(--radius-pill); background: var(--card); color: var(--primary-ink); font: inherit; font-size: var(--text-2xs); font-weight: var(--weight-medium); line-height: 1.6; cursor: pointer; box-shadow: var(--shadow-xs); }
+.work-follow-pill:hover { border-color: var(--primary); background: var(--primary-soft); }
+.work-follow-pill:focus-visible { outline: none; box-shadow: var(--focus-ring); }
 </style>

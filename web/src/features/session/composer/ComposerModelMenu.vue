@@ -98,7 +98,11 @@ onDeactivated(() => {
   detachResize()
   close()
 })
-onBeforeUnmount(detachResize)
+let stopPinnedSync: (() => void) | undefined
+onBeforeUnmount(() => {
+  detachResize()
+  stopPinnedSync?.()
+})
 
 watch(pinned, (value) => {
   try {
@@ -107,7 +111,7 @@ watch(pinned, (value) => {
   }
 }, { deep: true })
 if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
-  onStoredElsewhere(PINNED_STORAGE_KEY, () => adopt(pinned, readPinnedModels()))
+  stopPinnedSync = onStoredElsewhere(PINNED_STORAGE_KEY, () => adopt(pinned, readPinnedModels()))
 }
 
 const providers = computed(() => models.providers ?? [])
@@ -520,7 +524,7 @@ defineExpose({ open: () => {
 .model-pin:hover:not(:disabled) { color: var(--foreground); }
 .model-effort { display: grid; gap: var(--space-1); padding: var(--space-1) var(--space-2) var(--space-2); }
 .model-effort-label { display: flex; align-items: center; gap: var(--space-1); margin: 0; padding: 0; }
-.model-effort-label > svg { width: 12px; height: 12px; flex: none; color: var(--warning); }
+.model-effort-label > svg { width: 12px; height: 12px; flex: none; color: color-mix(in oklab, var(--warning) 72%, var(--foreground)); }
 .model-effort-control { display: flex; width: 100%; height: auto; flex-wrap: wrap; gap: 2px; padding: 2px; }
 .model-effort-control > button { min-width: 0; height: var(--control-xs); flex: 1 1 auto; padding: 0 var(--space-2); font-size: var(--text-xs); white-space: nowrap; }
 .model-effort-hint { margin: 0; color: var(--muted-foreground); font-size: var(--text-xs); line-height: var(--leading-snug); }

@@ -1,10 +1,11 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from "vue"
+import { computed, onBeforeUnmount, onMounted, ref } from "vue"
 import { RouterLink } from "vue-router"
 import { useSettingsText } from "../../i18n/settings-general"
 import { OWN_STYLE_PREFIX, readAuxiliaryModelSettings, readDefaultSelection, readExecShell, readModelPolicy, readOutputStyleSettings, readOwnOutputStylesSettings, readReplyLanguageSettings, readRevision, readSelectedModel, type AuxiliaryModelSettings, type DefaultSelection, type ExecShellView, type ModelPolicyView, type OutputStyleSettings, type OwnOutputStyle, type ReplyLanguageSettings } from "../../rpc/general-settings"
 import { useConnectionStore } from "../../stores/connection"
 import { useModelsStore } from "../../stores/models"
+import { useSessionsStore } from "../../stores/sessions"
 import UiSelect, { type UiSelectEntry, type UiSelectGroup, type UiSelectOption } from "../../components/UiSelect.vue"
 import GeneralSettingsStatus from "./GeneralSettingsStatus.vue"
 import { messageFrom, reloadSettingsOnReconnect } from "./context"
@@ -13,6 +14,7 @@ import { builtInStyles } from "./output-styles"
 const s = useSettingsText()
 const connection = useConnectionStore()
 const models = useModelsStore()
+const sessions = useSessionsStore()
 const snapshot = ref<DefaultSelection>()
 const policy = ref<ModelPolicyView>()
 const memberModel = ref("agent")
@@ -45,12 +47,19 @@ const styleNote = computed(() => {
 })
 const loaded = ref(false)
 const cwd = ref("")
+const recentWorkspaces = computed(() => sessions.workspaces.slice(0, 5))
+function pickWorkspace(next: string): void {
+  cwd.value = next
+  void load()
+}
 const loadedCwd = ref("")
 const selected = ref("")
 const loading = ref(false)
 const writing = ref(false)
 const busy = computed(() => loading.value || writing.value)
 const error = ref("")
+let loadSeq = 0
+let mounted = true
 const options = computed(() => models.providers?.flatMap((provider) => provider.models.map((model) => ({ key: JSON.stringify([provider.providerId, model.id]), providerId: provider.providerId, modelId: model.id, label: `${provider.name} / ${model.name}` }))) ?? [])
 const modelGroups = computed<UiSelectGroup[]>(() => (models.providers ?? []).flatMap((provider) => {
   const models = provider.models.map((model) => ({ value: JSON.stringify([provider.providerId, model.id]), label: model.name }))
@@ -111,13 +120,14 @@ function reset(): void {
   shellPath.value = shell.value?.executablePath ?? ""
 }
 async function load(): Promise<void> {
-  if (busy.value) return
+  const seq = ++loadSeq
   loading.value = true
   error.value = ""
   try {
     if (!connection.supports("provider.selection")) throw new Error(s('Default model selection is not available on this server.', '此服务器不支持默认模型选择。'))
     const path = cwd.value.trim()
     const [next, nextPolicy, nextShell, nextAuxiliary, nextReply, nextStyle, nextOwnStyles] = await Promise.all([connection.client.call("provider.selection", path ? { cwd: path } : {}, readDefaultSelection), connection.supports("collaboration.model_policy") ? connection.client.call("collaboration.model_policy", {}, readModelPolicy) : undefined, connection.supports("host.exec_shell.get") ? connection.client.call("host.exec_shell.get", {}, readExecShell) : undefined, connection.supports("settings.view") ? connection.client.call("settings.view", { source: "auxiliary-model", scope: "user" }, readAuxiliaryModelSettings).catch(() => undefined) : undefined, connection.supports("settings.view") ? connection.client.call("settings.view", { source: "reply-language", scope: "user" }, readReplyLanguageSettings).catch(() => undefined) : undefined, connection.supports("settings.view") ? connection.client.call("settings.view", { source: "output-style", scope: "user" }, readOutputStyleSettings).catch(() => undefined) : undefined, connection.supports("settings.view") ? connection.client.call("settings.view", { source: "output-styles", scope: "user" }, readOwnOutputStylesSettings).catch(() => undefined) : undefined, models.load()])
+    if (!mounted || seq !== loadSeq) return
     snapshot.value = next
     policy.value = nextPolicy
     shell.value = nextShell
@@ -129,8 +139,8 @@ async function load(): Promise<void> {
     reset()
     loaded.value = true
     if (models.error) error.value = models.error
-  } catch (cause) { error.value = messageFrom(cause) }
-  finally { loading.value = false }
+  } catch (cause) { if (mounted && seq === loadSeq) error.value = messageFrom(cause) }
+  finally { if (mounted && seq === loadSeq) loading.value = false }
 }
 /** Writes the choice just made, as a choice in settings applies when made; a failed write shows why and reloads what the server holds. */
 async function apply(): Promise<void> {
@@ -177,6 +187,7 @@ async function apply(): Promise<void> {
 }
 reloadSettingsOnReconnect(connection, load)
 onMounted(load)
+onBeforeUnmount(() => { mounted = false })
 </script>
 
 <template>
@@ -192,6 +203,11 @@ onMounted(load)
       </label>
       <button class="ui-button" type="submit" data-size="md" data-variant="secondary" :disabled="busy">{{ s('Load defaults', '加载默认设置') }}</button>
       <p id="agent-scope-note" class="ui-field-hint">{{ s('Leave blank to load the global default model.', '留空可加载全局默认模型。') }}</p>
+      <div v-if="recentWorkspaces.length > 0 || cwd !== ''" class="agent-workspaces" role="group" :aria-label="s('Recent workspaces', '最近工作区')">
+        <span class="agent-workspaces-label">{{ s('Recent workspaces', '最近工作区') }}</span>
+        <button v-if="cwd !== ''" type="button" class="ui-chip" :aria-pressed="cwd === ''" @click="pickWorkspace('')">{{ s('Global', '全局') }}</button>
+        <button v-for="workspace in recentWorkspaces" :key="workspace.cwd || 'scratch'" type="button" class="ui-chip" :aria-pressed="cwd === workspace.cwd" :title="workspace.cwd" @click="pickWorkspace(workspace.cwd)">{{ workspace.name }}</button>
+      </div>
     </form>
     <GeneralSettingsStatus :busy="loading" :error="error" @reload="load" />
     <div v-if="loaded" class="settings-panel">
@@ -242,3 +258,8 @@ onMounted(load)
     </div>
   </article>
 </template>
+
+<style scoped>
+.agent-workspaces { display: flex; flex-basis: 100%; flex-wrap: wrap; align-items: center; gap: var(--space-1); }
+.agent-workspaces-label { margin-right: var(--space-1); color: var(--muted-foreground); font-size: var(--text-xs); }
+</style>

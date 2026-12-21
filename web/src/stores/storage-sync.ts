@@ -6,11 +6,13 @@ import type { Ref } from "vue"
  * and writes all of it back on its next change, which would otherwise undo
  * what the other page changed meanwhile.
  */
-export function onStoredElsewhere(key: string, apply: () => void): void {
-  if (typeof window === "undefined") return
-  window.addEventListener("storage", (event) => {
+export function onStoredElsewhere(key: string, apply: () => void): () => void {
+  if (typeof window === "undefined") return () => {}
+  const handler = (event: StorageEvent): void => {
     if (event.key === key) apply()
-  })
+  }
+  window.addEventListener("storage", handler)
+  return () => window.removeEventListener("storage", handler)
 }
 
 /**

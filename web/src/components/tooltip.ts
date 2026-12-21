@@ -44,11 +44,16 @@ function element(): HTMLDivElement {
   return tooltip
 }
 
+function tooltipText(value: TooltipValue): string {
+  const text = typeof value === "string" ? value : value?.text
+  return typeof text === "string" ? text : ""
+}
+
 function show(target: Target): void {
   clearTimeout(timer)
   pendingTarget = undefined
   const value = target._tooltip
-  const text = typeof value === "string" ? value : value?.text
+  const text = tooltipText(value)
   if (!text || !target.isConnected) return
   const node = element()
   node.textContent = text
@@ -60,7 +65,10 @@ function show(target: Target): void {
     keys.textContent = value.keys
     node.append(keys)
   }
-  if (!node.matches(":popover-open")) node.showPopover()
+  try {
+    if (!node.matches(":popover-open")) node.showPopover()
+  } catch {
+  }
   active = target
   if (target.getAttribute("aria-label") !== text) target.setAttribute("aria-describedby", TOOLTIP_ID)
   place(target, node)
@@ -102,7 +110,10 @@ function hide(): void {
   if (active === undefined) return
   if (active.getAttribute("aria-describedby") === TOOLTIP_ID) active.removeAttribute("aria-describedby")
   active = undefined
-  if (tooltip?.matches(":popover-open")) tooltip.hidePopover()
+  try {
+    if (tooltip?.matches(":popover-open")) tooltip.hidePopover()
+  } catch {
+  }
 }
 
 function onEnter(event: Event): void {
@@ -147,6 +158,7 @@ function onWindowBlur(): void {
 }
 
 function onKey(event: KeyboardEvent): void {
+  if (event.isComposing || event.keyCode === 229) return
   if (event.key === "Escape") hide()
 }
 
@@ -179,14 +191,18 @@ export const vTooltip: Directive<Target, TooltipValue> = {
   },
   updated(target, binding) {
     target._tooltip = binding.value
-    if (!binding.value && pendingTarget === target) {
-      clearTimeout(timer)
-      timer = undefined
-      pendingTarget = undefined
+    const text = tooltipText(binding.value)
+    if (text === "") {
+      if (pendingTarget === target) {
+        clearTimeout(timer)
+        timer = undefined
+        pendingTarget = undefined
+      }
+      if (active === target) hide()
+      return
     }
     if (active !== target) return
-    if (binding.value) show(target)
-    else hide()
+    show(target)
   },
   beforeUnmount(target) {
     if (pendingTarget === target) {

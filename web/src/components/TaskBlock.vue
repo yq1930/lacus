@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, inject, onBeforeUnmount, ref, watch } from "vue"
+import { computed, inject, onBeforeUnmount, onDeactivated, ref, watch } from "vue"
 import { useI18n } from "vue-i18n"
 import { useRouter } from "vue-router"
 import { Check, Copy, ListPlus, LoaderCircle, Play } from "lucide-vue-next"
@@ -37,6 +37,16 @@ const state = computed(() => key.value === undefined ? undefined : taskCard(key.
 /** The Session the card started, while it is still there. */
 const started = computed(() => state.value?.session === undefined ? undefined : sessions.byId.get(state.value.session))
 const starting = ref(false)
+const copied = ref(false)
+let copiedTimer: ReturnType<typeof setTimeout> | undefined
+const startedState = computed(() => {
+  const session = started.value
+  if (session === undefined) return undefined
+  const current = stateOf(session)
+  if (current === "running") return { label: t("taskCard.state.running"), tone: "primary", dot: "running" }
+  if (current === "waiting") return { label: t("taskCard.state.waiting"), tone: "warning", dot: "waiting" }
+  return { label: t("taskCard.state.done"), tone: "success", dot: "idle" }
+})
 
 /**
  * The brief shows three lines until expanded; the toggle shows only when it has more.
@@ -55,7 +65,13 @@ watch(brief, (element, previous) => {
   if (element) sizes.observe(element)
   measure()
 }, { flush: "post" })
-onBeforeUnmount(() => sizes.disconnect())
+function clearTimers(): void {
+  clearTimeout(copiedTimer)
+  copiedTimer = undefined
+  copied.value = false
+}
+onBeforeUnmount(() => { sizes.disconnect(); clearTimers() })
+onDeactivated(clearTimers)
 
 async function begin(): Promise<void> {
   const source = sourceId.value
@@ -90,6 +106,9 @@ async function copy(): Promise<void> {
   if (task.value === undefined) return
   try {
     await copyText(task.value.prompt)
+    copied.value = true
+    clearTimeout(copiedTimer)
+    copiedTimer = setTimeout(() => { copied.value = false }, 1500)
     toast.push({ tone: "success", title: t("taskCard.copied") })
   } catch {
     toast.push({ tone: "danger", title: t("chat.copyFailed") })
@@ -107,12 +126,12 @@ async function copy(): Promise<void> {
     <span class="task-dismissed-text">{{ t("taskCard.dismissed", { title: task.title }) }}</span>
     <button type="button" class="ui-button" data-variant="link" @click="restore">{{ t("taskCard.undo") }}</button>
   </p>
-  <section v-else class="task-card" :aria-label="t('taskCard.label')">
+  <section v-else class="task-card" :class="{ 'is-unstarted': state?.session === undefined }" :aria-label="t('taskCard.label')">
     <div class="task-card-head">
       <ListPlus aria-hidden="true" />
       <span>{{ t("taskCard.label") }}</span>
       <button type="button" class="ui-icon-button task-card-copy" data-variant="ghost" data-size="xs" :aria-label="t('taskCard.copy')" v-tooltip="t('taskCard.copy')" @click="copy">
-        <Copy aria-hidden="true" />
+        <Check v-if="copied" class="is-copied" aria-hidden="true" /><Copy v-else aria-hidden="true" />
       </button>
     </div>
     <p class="task-card-title">{{ task.title }}</p>
@@ -124,7 +143,9 @@ async function copy(): Promise<void> {
       <template v-if="state?.session !== undefined">
         <span class="task-card-started"><Check aria-hidden="true" />{{ t("taskCard.startedHere") }}</span>
         <template v-if="started !== undefined">
-          <i v-if="stateOf(started) !== 'idle'" class="status-dot" :data-state="stateOf(started)" aria-hidden="true" />
+          <span v-if="startedState !== undefined" class="ui-badge task-card-state" data-size="sm" :data-tone="startedState.tone">
+            <i v-if="startedState.dot !== 'idle'" class="status-dot" :data-state="startedState.dot" aria-hidden="true" />{{ startedState.label }}
+          </span>
           <button type="button" class="ui-button" data-variant="secondary" data-size="sm" @click="open(started.sessionId)">{{ t("taskCard.open") }}</button>
         </template>
       </template>
@@ -145,9 +166,11 @@ async function copy(): Promise<void> {
 .task-pending > svg { width: 14px; height: 14px; flex: none; }
 .task-code { max-height: 360px; margin: var(--space-3) 0; overflow: auto; padding: var(--space-3); border-radius: var(--radius-lg); background: var(--muted); font: var(--text-sm)/var(--leading-mono) var(--font-mono); white-space: pre-wrap; overflow-wrap: anywhere; }
 .task-card { margin: var(--space-3) 0; padding: var(--space-3) 14px 14px; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--card); box-shadow: var(--shadow-xs); }
+.task-card.is-unstarted { border-left: 3px solid var(--primary); }
 .task-card-head { display: flex; align-items: center; gap: var(--space-1); min-height: var(--control-xs); color: var(--primary-ink); font-size: var(--text-xs); font-weight: var(--weight-medium); }
 .task-card-head > svg { width: 14px; height: 14px; flex: none; }
 .task-card-copy { margin-left: auto; }
+.task-card-copy .is-copied { color: var(--success); }
 .task-card-title { margin: var(--space-1) 0 0; color: var(--foreground); font-size: var(--text-md); font-weight: var(--weight-semibold); overflow-wrap: anywhere; }
 /* Folded, the brief runs on as one paragraph: a blank line of it would leave the third line an ellipsis alone. */
 .task-card-brief { display: -webkit-box; margin: var(--space-1) 0 0; overflow: hidden; color: var(--fg-2); font-size: var(--text-sm); overflow-wrap: anywhere; -webkit-box-orient: vertical; -webkit-line-clamp: 3; line-clamp: 3; }
@@ -156,6 +179,7 @@ async function copy(): Promise<void> {
 .task-card-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); margin-top: var(--space-3); }
 .task-card-started { display: inline-flex; align-items: center; gap: var(--space-1); color: var(--success); font-size: var(--text-sm); font-weight: var(--weight-medium); }
 .task-card-started > svg { width: 14px; height: 14px; flex: none; }
+.task-card-state { gap: 4px; }
 .task-dismissed { display: flex; align-items: center; gap: var(--space-2); margin: var(--space-2) 0; color: var(--muted-foreground); font-size: var(--text-sm); }
 .task-dismissed-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 </style>

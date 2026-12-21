@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue"
 import { useI18n } from "vue-i18n"
-import { Check, LoaderCircle } from "lucide-vue-next"
+import { Check, LoaderCircle, X } from "lucide-vue-next"
 import { shortcutContext } from "../../app/shortcuts"
 import BrandMark from "../../components/BrandMark.vue"
 import UiSelect, { type UiSelectOption } from "../../components/UiSelect.vue"
@@ -74,26 +74,79 @@ function chooseMode(next: WorkMode): void {
   rememberNewSessionPreset(next)
   remembered.value = next
 }
+function cycleMode(): void {
+  const list = modes.value
+  if (list.length < 2) return
+  const index = list.indexOf(mode.value)
+  chooseMode(list[(index + 1) % list.length]!)
+}
 
 /** The model the task gets: the folder's default, or a usable one in its place. */
 const model = ref<ModelId>()
+let modelSeq = 0
+let mounted = true
+let modelOverride = false
 async function resolveModel(): Promise<void> {
+  const seq = ++modelSeq
   const dir = cwd.value
   if (dir === undefined) {
-    model.value = undefined
+    if (mounted && seq === modelSeq && cwd.value === dir && !modelOverride) model.value = undefined
     return
   }
   const chosen = await folderModel(dir).catch(() => undefined)
-  if (cwd.value === dir) model.value = chosen
+  if (mounted && seq === modelSeq && cwd.value === dir && !modelOverride) model.value = chosen
 }
-watch(cwd, () => { model.value = undefined; void resolveModel() }, { immediate: true })
+watch(cwd, () => { modelOverride = false; model.value = undefined; void resolveModel() }, { immediate: true })
 const modelName = computed(() => model.value === undefined ? "" : models.nameOf(model.value))
+const modelValue = computed(() => model.value === undefined ? "" : JSON.stringify([model.value.providerId, model.value.modelId]))
+const modelOptions = computed<UiSelectOption[]>(() => {
+  const list = (models.providers ?? []).flatMap((provider) => provider.models.map((item) => ({
+    value: JSON.stringify([provider.providerId, item.id]),
+    label: (models.providers?.length ?? 0) > 1 ? `${item.name} · ${provider.name}` : item.name,
+  })))
+  if (model.value !== undefined && !list.some((option) => option.value === modelValue.value)) {
+    list.unshift({ value: modelValue.value, label: modelName.value || model.value.modelId })
+  }
+  return list
+})
+function pickModel(value: string): void {
+  if (value === "") return
+  try {
+    const parsed: unknown = JSON.parse(value)
+    if (!Array.isArray(parsed) || typeof parsed[0] !== "string" || typeof parsed[1] !== "string") return
+    model.value = { providerId: parsed[0], modelId: parsed[1] }
+    modelOverride = true
+  } catch {
+  }
+}
 const folderOptions = computed<UiSelectOption[]>(() => [
   ...(cwd.value === undefined ? [{ value: "", label: t("quick.noFolders"), disabled: true }] : []),
   ...folders.value.map((folder) => ({ value: folder.cwd, label: labels.value.get(folder.cwd) ?? folder.name })),
   ...(hasScratch.value ? [{ value: "", label: t("workspace.none") }] : []),
 ])
 const modeOptions = computed<UiSelectOption[]>(() => modes.value.map((option) => ({ value: option, label: t(`composer.mode.${option}`) })))
+const templates = computed(() => [
+  { key: "review", label: t("newThread.starter.review"), prompt: t("newThread.starter.reviewPrompt") },
+  { key: "bug", label: t("newThread.starter.bug"), prompt: t("newThread.starter.bugPrompt") },
+  { key: "plan", label: t("newThread.starter.plan"), prompt: t("newThread.starter.planPrompt") },
+  { key: "architecture", label: t("newThread.starter.architecture"), prompt: t("newThread.starter.architecturePrompt") },
+])
+const canLaunch = computed(() => phase.value !== "sending" && draft.value.trim() !== "")
+
+async function applyTemplate(template: { prompt: string }): Promise<void> {
+  draft.value = template.prompt
+  failure.value = ""
+  await nextTick()
+  const element = field.value
+  element?.focus()
+  element?.setSelectionRange(draft.value.length, draft.value.length)
+}
+
+function clearDraft(): void {
+  draft.value = ""
+  failure.value = ""
+  void nextTick(() => field.value?.focus())
+}
 
 async function send(open: boolean): Promise<void> {
   const text = draft.value.trim()
@@ -140,8 +193,16 @@ async function send(open: boolean): Promise<void> {
 }
 
 function onKeydown(event: KeyboardEvent): void {
+  if (event.isComposing || event.keyCode === 229) return
+  if (event.key === "Tab" && event.shiftKey && !event.metaKey && !event.ctrlKey && !event.altKey) {
+    if (modes.value.length > 1) {
+      event.preventDefault()
+      cycleMode()
+    }
+    return
+  }
   // An input method's Enter picks a candidate; it is not a send.
-  if (event.key !== "Enter" || event.shiftKey || event.isComposing || event.keyCode === 229) return
+  if (event.key !== "Enter" || event.shiftKey) return
   event.preventDefault()
   void send(event.metaKey || event.ctrlKey)
 }
@@ -160,6 +221,7 @@ async function onOpened(): Promise<void> {
   failure.value = ""
   remembered.value = newSessionPreset()
   if (!modes.value.includes(mode.value)) mode.value = remembered.value
+  modelOverride = false
   seedFolder()
   void sessions.refresh()
   void models.load().then(resolveModel)
@@ -184,6 +246,7 @@ onBeforeUnmount(() => {
   window.removeEventListener("lacus:quick-entry", onOpened)
   window.removeEventListener("keydown", onWindowKeydown)
 })
+onBeforeUnmount(() => { mounted = false })
 </script>
 
 <template>
@@ -195,17 +258,26 @@ onBeforeUnmount(() => {
         <span class="quick-entry-done-title">{{ t("quick.started", { title: startedTitle }) }}</span>
         <span class="quick-entry-done-note">{{ preferences.menuBar ? t("quick.startedNoteMenuBar") : t("quick.startedNote") }}</span>
       </p>
-      <textarea
-        v-else
-        ref="field"
-        v-model="draft"
-        class="quick-entry-field"
-        rows="4"
-        :placeholder="t('quick.placeholder')"
-        :aria-label="t('quick.placeholder')"
-        :readonly="phase === 'sending'"
-        @keydown="onKeydown"
-      />
+      <div v-else class="quick-entry-input">
+        <div class="quick-entry-field-wrap">
+          <textarea
+            ref="field"
+            v-model="draft"
+            class="quick-entry-field"
+            rows="4"
+            :placeholder="t('quick.placeholder')"
+            :aria-label="t('quick.placeholder')"
+            :readonly="phase === 'sending'"
+            @keydown="onKeydown"
+          />
+          <button v-if="draft !== '' && phase === 'idle'" type="button" class="ui-icon-button quick-entry-clear" data-variant="ghost" data-size="xs" :aria-label="t('quick.clearDraft')" v-tooltip="t('quick.clearDraft')" @click="clearDraft">
+            <X aria-hidden="true" />
+          </button>
+        </div>
+        <div v-if="draft === '' && phase === 'idle'" class="quick-entry-templates" role="group" :aria-label="t('newThread.quickStart')">
+          <button v-for="template in templates" :key="template.key" type="button" class="ui-chip quick-entry-template" @click="applyTemplate(template)">{{ template.label }}</button>
+        </div>
+      </div>
     </div>
     <footer class="quick-entry-tray">
       <UiSelect
@@ -228,16 +300,30 @@ onBeforeUnmount(() => {
         :aria-label="t('composer.mode.label')"
         @change="chooseMode($event as WorkMode)"
       />
+      <UiSelect
+        class="quick-entry-select"
+        size="sm"
+        searchable
+        :model-value="modelValue"
+        :options="modelOptions"
+        :disabled="phase === 'sending' || modelOptions.length === 0"
+        :aria-label="t('quick.model')"
+        :placeholder="t('composer.notConfigured')"
+        @change="pickModel"
+      />
       <span v-if="failure" class="quick-entry-failure" role="alert" :title="failure">{{ failure }}</span>
-      <span v-else-if="modelName" class="quick-entry-model" :title="modelName">{{ modelName }}</span>
-      <span class="quick-entry-keys" aria-hidden="true">
+      <span class="quick-entry-keys">
         <template v-if="phase === 'sending'">
           <span><LoaderCircle class="quick-entry-spinner" />{{ t("quick.starting") }}</span>
         </template>
         <template v-else>
-          <span><kbd class="ui-kbd">↩</kbd>{{ t("quick.start") }}</span>
-          <span><kbd class="ui-kbd">{{ openEntryKey }}</kbd>{{ t("quick.startOpen") }}</span>
-          <span><kbd class="ui-kbd">esc</kbd>{{ t("common.close") }}</span>
+          <button type="button" class="ui-button quick-entry-start" data-variant="secondary" data-size="sm" :disabled="!canLaunch" @click="send(false)">
+            {{ t("quick.start") }}<kbd class="ui-kbd">↩</kbd>
+          </button>
+          <button type="button" class="ui-button quick-entry-start-open" data-variant="primary" data-size="sm" :disabled="!canLaunch" @click="send(true)">
+            {{ t("quick.startOpen") }}<kbd class="ui-kbd">{{ openEntryKey }}</kbd>
+          </button>
+          <span class="quick-entry-esc"><kbd class="ui-kbd">esc</kbd>{{ t("common.close") }}</span>
         </template>
       </span>
     </footer>
@@ -253,12 +339,19 @@ html[data-window="quick"], html[data-window="quick"] body { background: var(--ca
 .quick-entry { display: grid; height: 100vh; grid-template-rows: minmax(0, 1fr) auto; background: var(--card); color: var(--card-foreground); }
 .quick-entry-body { display: flex; min-height: 0; align-items: flex-start; gap: var(--space-3); padding: 18px var(--space-4) var(--space-2); }
 .quick-entry-mark { width: 22px; height: 22px; flex: none; margin-top: 1px; }
+.quick-entry-input { display: flex; min-width: 0; min-height: 0; flex: 1; flex-direction: column; gap: var(--space-2); }
+.quick-entry-field-wrap { position: relative; display: flex; min-width: 0; min-height: 0; flex: 1; }
+.quick-entry-field-wrap:has(> .quick-entry-clear) .quick-entry-field { padding-right: 28px; }
+.quick-entry-clear { position: absolute; top: 0; right: 0; color: var(--muted-foreground); }
 .quick-entry-field {
   width: 100%; height: 100%; min-height: 0; padding: 0; border: 0; outline: none; resize: none;
   background: transparent; color: inherit; font: inherit; font-size: calc(16px * var(--ui-scale, 1)); line-height: 1.5;
 }
 .quick-entry-field::placeholder { color: var(--muted-foreground); }
 .quick-entry-field:read-only { color: var(--muted-foreground); }
+.quick-entry-templates { display: flex; flex-wrap: wrap; gap: var(--space-1); }
+.quick-entry-template { border-color: color-mix(in oklab, var(--primary) 28%, var(--border)); background: var(--primary-soft); color: var(--primary-ink); }
+.quick-entry-template:hover:not(:disabled) { border-color: color-mix(in oklab, var(--primary) 55%, var(--border)); background: color-mix(in oklab, var(--primary) 16%, var(--card)); color: var(--primary-ink); }
 .quick-entry-done { display: grid; min-width: 0; margin: 0; grid-template-columns: auto minmax(0, 1fr); column-gap: var(--space-2); row-gap: 2px; align-items: center; font-size: calc(16px * var(--ui-scale, 1)); }
 .quick-entry-done > svg { width: 18px; height: 18px; color: var(--success); }
 .quick-entry-done-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -268,10 +361,12 @@ html[data-window="quick"], html[data-window="quick"] body { background: var(--ca
   border-top: 1px solid var(--border); background: color-mix(in oklab, var(--muted) 55%, var(--card));
 }
 .quick-entry-select { width: auto; max-width: 168px; flex: none; }
-.quick-entry-model, .quick-entry-failure { min-width: 0; overflow: hidden; color: var(--muted-foreground); font-size: var(--text-sm); text-overflow: ellipsis; white-space: nowrap; }
+.quick-entry-failure { min-width: 0; overflow: hidden; color: var(--muted-foreground); font-size: var(--text-sm); text-overflow: ellipsis; white-space: nowrap; }
 .quick-entry-failure { color: var(--danger); }
 .quick-entry-keys { display: inline-flex; min-width: max-content; flex: 1 0 auto; align-items: center; justify-content: flex-end; gap: var(--space-3); color: var(--muted-foreground); font-size: var(--text-sm); white-space: nowrap; }
 .quick-entry-keys > span { display: inline-flex; align-items: center; gap: 5px; }
+.quick-entry-keys .ui-button { flex: none; gap: 6px; }
+.quick-entry-keys .ui-kbd { height: 16px; min-width: 16px; padding: 0 4px; }
 .quick-entry-spinner { width: 14px; height: 14px; animation: quick-spin 1s linear infinite; }
 @keyframes quick-spin { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) { .quick-entry-spinner { animation: none; } }

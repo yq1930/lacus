@@ -1,7 +1,7 @@
 <script setup lang="ts">
-import { computed, inject, nextTick, onBeforeUnmount, ref, watch } from "vue"
+import { computed, inject, nextTick, onBeforeUnmount, onDeactivated, ref, watch } from "vue"
 import { useI18n } from "vue-i18n"
-import { Check, Copy, EyeOff, LoaderCircle, Square, SquareTerminal, Terminal, Wrench, X } from "lucide-vue-next"
+import { ArrowDown, Check, Copy, EyeOff, LoaderCircle, Square, SquareTerminal, Terminal, WrapText, Wrench, X } from "lucide-vue-next"
 import { copyText } from "../../../clipboard"
 import { sendCommandToTerminal } from "../../../components/markdown-code"
 import { LINK_CONTEXT } from "../../../components/link-context"
@@ -38,6 +38,25 @@ const ASK_AI_OUTPUT_LINES = 30
 const outputCollapsed = ref(true)
 const copied = ref<"command" | "output">()
 const rerunning = ref(false)
+const following = ref(true)
+const WRAP_KEY = "lacus-web.output.wrap"
+function readWrap(): boolean {
+  try {
+    if (typeof localStorage === "undefined") return true
+    const value = localStorage.getItem(WRAP_KEY)
+    return value === null ? true : value !== "false"
+  } catch {
+    return true
+  }
+}
+const wrap = ref(readWrap())
+function toggleWrap(): void {
+  wrap.value = !wrap.value
+  try {
+    if (typeof localStorage !== "undefined") localStorage.setItem(WRAP_KEY, String(wrap.value))
+  } catch {
+  }
+}
 let copiedTimer: ReturnType<typeof setTimeout> | undefined
 
 const outputLines = computed(() => props.output === "" ? [] : props.output.replace(/\r\n?/g, "\n").split("\n"))
@@ -72,7 +91,20 @@ const failureDetail = computed(() => {
 const sessionId = computed(() => props.sessionId ?? link?.value?.sessionId)
 const cwd = computed(() => props.cwd ?? link?.value?.base)
 const canRerun = computed(() => terminals.available && props.command.trim() !== "")
-const canAskAiFix = computed(() => failed.value)
+const canAskAiFix = computed(() => failed.value && sessionId.value !== undefined)
+
+function onOutputScroll(event: Event): void {
+  const box = event.currentTarget as HTMLElement | null
+  if (box === null) return
+  following.value = box.scrollHeight - box.scrollTop - box.clientHeight <= 24
+}
+
+async function followOutput(): Promise<void> {
+  following.value = true
+  await nextTick()
+  const box = pre.value
+  if (box !== null && box !== undefined) box.scrollTop = box.scrollHeight
+}
 
 async function copyValue(kind: "command" | "output", value: string, title: string): Promise<void> {
   if (value === "") return
@@ -112,11 +144,20 @@ function askAiToFix(): void {
 }
 
 watch(() => props.output, async () => {
-  if (!running.value) return
+  if (!running.value || !following.value) return
   await nextTick()
-  if (pre.value) pre.value.scrollTop = pre.value.scrollHeight
+  if (pre.value && following.value) pre.value.scrollTop = pre.value.scrollHeight
 })
-onBeforeUnmount(() => clearTimeout(copiedTimer))
+watch([running, () => props.command], ([isRunning]) => {
+  if (isRunning) following.value = true
+})
+function clearTimers(): void {
+  clearTimeout(copiedTimer)
+  copiedTimer = undefined
+  copied.value = undefined
+}
+onBeforeUnmount(clearTimers)
+onDeactivated(clearTimers)
 </script>
 
 <template>
@@ -128,6 +169,9 @@ onBeforeUnmount(() => clearTimeout(copiedTimer))
       <span v-if="running" class="shell-run-status" role="status"><LoaderCircle :size="13" class="is-spinning" aria-hidden="true" /><span class="sr-only">{{ t("shell.running") }}</span></span>
       <span v-else-if="status" class="shell-run-status" :data-tone="status.tone">{{ status.text }}</span>
       <div class="shell-run-actions">
+        <button type="button" class="ui-icon-button shell-run-wrap-toggle" data-variant="ghost" data-size="xs" :aria-pressed="wrap" :aria-label="t(wrap ? 'work.unwrapLines' : 'work.wrapLines')" v-tooltip="t(wrap ? 'work.unwrapLines' : 'work.wrapLines')" @click="toggleWrap">
+          <WrapText :size="12" aria-hidden="true" />
+        </button>
         <button v-if="command !== ''" type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-label="t('shell.copyCommand')" v-tooltip="t('shell.copyCommand')" @click="copyCommand">
           <Check v-if="copied === 'command'" aria-hidden="true" />
           <Copy v-else aria-hidden="true" />
@@ -152,7 +196,12 @@ onBeforeUnmount(() => clearTimeout(copiedTimer))
         {{ t(outputCollapsed ? "shell.expandOutput" : "shell.collapseOutput") }}<span class="ui-badge" data-size="sm" data-mono>{{ outputLineCount }}</span>
       </button>
     </div>
-    <pre v-if="output !== ''" ref="pre" class="shell-run-output" data-find><template v-if="outputSpans"><span v-for="(span, index) in outputSpans" :key="index" class="ansi-tone" :data-tone="span.tone" :class="{ 'is-bold': span.bold, 'is-dim': span.dim }">{{ span.text }}</span></template><template v-else>{{ shownOutput }}</template></pre>
+    <div v-if="output !== ''" class="shell-run-output-wrap">
+      <pre ref="pre" class="shell-run-output" :class="{ 'is-nowrap': !wrap }" data-find @scroll.passive="onOutputScroll"><template v-if="outputSpans"><span v-for="(span, index) in outputSpans" :key="index" class="ansi-tone" :data-tone="span.tone" :class="{ 'is-bold': span.bold, 'is-dim': span.dim }">{{ span.text }}</span></template><template v-else>{{ shownOutput }}</template></pre>
+      <button v-if="running && !following" type="button" class="shell-run-follow-pill" :aria-label="t('work.followOutput')" @click="followOutput">
+        <ArrowDown :size="12" aria-hidden="true" />{{ t("work.followOutput") }}
+      </button>
+    </div>
     <p v-if="outcome?.truncated" class="shell-run-note">{{ t("shell.truncated") }}</p>
     <p v-if="error" class="shell-run-note" data-tone="danger" role="alert">{{ error }}</p>
   </div>
@@ -167,10 +216,16 @@ onBeforeUnmount(() => clearTimeout(copiedTimer))
 .shell-run-status { display: inline-flex; flex: none; align-items: center; color: var(--muted-foreground); font-size: var(--text-xs); }
 .shell-run-status[data-tone="danger"] { color: var(--danger); }
 .shell-run-actions { display: flex; flex: none; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 1px; }
+.shell-run-actions .ui-icon-button[aria-pressed="true"] { background: var(--primary-soft); color: var(--primary-ink); }
 .shell-run-output-bar { display: flex; justify-content: flex-end; padding: 0 var(--space-2); border-top: 1px solid var(--border); background: var(--muted); }
 .shell-run-toggle { color: var(--muted-foreground); }
+.shell-run-output-wrap { position: relative; }
 .shell-run-output { max-height: 320px; margin: 0; padding: var(--space-2) var(--space-3); overflow: auto; border-top: 1px solid var(--border); background: var(--muted); font: var(--text-xs)/var(--leading-relaxed) var(--font-mono); white-space: pre-wrap; overflow-wrap: anywhere; }
-.shell-run-output-bar + .shell-run-output { border-top: 0; }
+.shell-run-output.is-nowrap { white-space: pre; overflow-wrap: normal; }
+.shell-run-output-bar + .shell-run-output-wrap .shell-run-output { border-top: 0; }
+.shell-run-follow-pill { position: absolute; right: var(--space-2); bottom: var(--space-2); z-index: 1; display: inline-flex; align-items: center; gap: 4px; padding: 2px 9px; border: 1px solid color-mix(in oklab, var(--primary) 35%, var(--border)); border-radius: var(--radius-pill); background: var(--card); color: var(--primary-ink); font: inherit; font-size: var(--text-2xs); font-weight: var(--weight-medium); line-height: 1.6; cursor: pointer; box-shadow: var(--shadow-xs); }
+.shell-run-follow-pill:hover { border-color: var(--primary); background: var(--primary-soft); }
+.shell-run-follow-pill:focus-visible { outline: none; box-shadow: var(--focus-ring); }
 .shell-run-note { margin: 0; padding: var(--space-1) var(--space-3) var(--space-2); color: var(--muted-foreground); font-size: var(--text-xs); }
 .shell-run-note[data-tone="danger"] { color: var(--danger); }
 </style>

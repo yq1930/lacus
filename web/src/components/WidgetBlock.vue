@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, inject, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from "vue"
 import { useI18n } from "vue-i18n"
-import { Code, Copy, Eye, LoaderCircle, Maximize2, TriangleAlert } from "lucide-vue-next"
+import { Check, Code, Copy, Eye, LoaderCircle, Maximize2, RotateCw, TriangleAlert } from "lucide-vue-next"
 import { copyText } from "../clipboard"
 import { usePreviewsStore } from "../stores/previews"
 import { useToastStore } from "../stores/toast"
@@ -33,10 +33,12 @@ const frame = ref<HTMLIFrameElement>()
 const height = ref(rememberedHeight(code.value) ?? WIDGET_START_HEIGHT)
 const showCode = ref(false)
 const error = ref<string>()
+const copied = ref(false)
 /** Each run is a new frame, which asks for the document once. */
 const run = ref(0)
 let delivered = -1
 const allowPrompt = promptGate()
+let copiedTimer: ReturnType<typeof setTimeout> | undefined
 
 watch(code, (next, previous) => {
   if (next === previous) return
@@ -93,16 +95,35 @@ onActivated(attach)
 onDeactivated(() => {
   detach()
   delivered = -1
+  clearCopyTimer()
 })
-onBeforeUnmount(detach)
+onBeforeUnmount(() => {
+  detach()
+  clearCopyTimer()
+})
+
+function clearCopyTimer(): void {
+  clearTimeout(copiedTimer)
+  copiedTimer = undefined
+  copied.value = false
+}
 
 async function copy(): Promise<void> {
   try {
     await copyText(code.value)
+    copied.value = true
+    clearTimeout(copiedTimer)
+    copiedTimer = setTimeout(() => { copied.value = false }, 1500)
     toast.push({ tone: "success", title: t("preview.codeCopied") })
   } catch {
     toast.push({ tone: "danger", title: t("chat.copyFailed") })
   }
+}
+
+function reload(): void {
+  error.value = undefined
+  delivered = -1
+  run.value++
 }
 
 /** Where the Session has a detail panel: the widget runs larger in its preview pane. */
@@ -125,8 +146,11 @@ function open(): void {
         <Eye v-if="showCode" aria-hidden="true" />
         <Code v-else aria-hidden="true" />
       </button>
+      <button type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :aria-label="t('preview.reload')" v-tooltip="t('preview.reload')" @click="reload">
+        <RotateCw aria-hidden="true" />
+      </button>
       <button type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :aria-label="t('preview.copyCode')" v-tooltip="t('preview.copyCode')" @click="copy">
-        <Copy aria-hidden="true" />
+        <Check v-if="copied" class="is-copied" aria-hidden="true" /><Copy v-else aria-hidden="true" />
       </button>
       <button v-if="openable" type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :aria-label="t('widget.open')" v-tooltip="t('widget.open')" @click="open">
         <Maximize2 aria-hidden="true" />
@@ -151,12 +175,15 @@ function open(): void {
 .widget-pending { display: flex; align-items: center; gap: var(--space-2); min-height: var(--control-lg); margin: var(--space-3) 0; padding: 0 var(--space-3); border: 1px dashed var(--border); border-radius: var(--radius-lg); color: var(--muted-foreground); font-size: var(--text-sm); }
 .widget-pending > svg { width: 14px; height: 14px; flex: none; }
 .widget-pending-lines { margin-left: auto; font-family: var(--font-mono); font-size: var(--text-xs); }
-.widget-block { position: relative; margin: var(--space-3) 0; }
+.widget-block { position: relative; margin: var(--space-3) 0; border: 1px solid transparent; border-radius: var(--radius-lg); transition: border-color var(--duration-hover) ease, box-shadow var(--duration-hover) ease; }
+.widget-block:is(:hover, :focus-within) { border-color: color-mix(in oklab, var(--primary) 35%, var(--border)); box-shadow: 0 0 0 2px color-mix(in oklab, var(--primary) 10%, transparent); }
+.widget-actions .is-copied { color: var(--success); }
 .widget-frame { display: block; width: 100%; border: 0; background: transparent; }
 .widget-code { max-height: 360px; margin: 0; overflow: auto; padding: var(--space-3); padding-right: calc(var(--space-3) + 96px); border-radius: var(--radius-lg); background: var(--muted); font: var(--text-sm)/var(--leading-mono) var(--font-mono); white-space: pre-wrap; overflow-wrap: anywhere; }
 .widget-actions { position: absolute; top: var(--space-1); right: var(--space-1); z-index: 1; display: flex; gap: 2px; padding: 2px; border: 1px solid var(--border); border-radius: var(--control-md-radius); background: var(--card); box-shadow: var(--shadow-sm); opacity: 0; transition: opacity 120ms ease; }
 .widget-block:hover > .widget-actions, .widget-block:focus-within > .widget-actions, .widget-actions:has([aria-pressed="true"]) { opacity: 1; }
-.widget-error { display: flex; align-items: center; gap: var(--space-1); margin: var(--space-1) 0 0; color: var(--warning); font-size: var(--text-xs); }
+@media (hover: none) { .widget-actions { opacity: 1; } }
+.widget-error { display: flex; align-items: center; gap: var(--space-1); margin: var(--space-1) 0 0; color: color-mix(in oklab, var(--warning) 72%, var(--foreground)); font-size: var(--text-xs); }
 .widget-error > svg { width: 12px; height: 12px; flex: none; }
-@media (prefers-reduced-motion: reduce) { .widget-actions { transition: none; } }
+@media (prefers-reduced-motion: reduce) { .widget-actions, .widget-block { transition: none; } }
 </style>

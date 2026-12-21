@@ -58,6 +58,7 @@ export const useFilesStore = defineStore("files", () => {
   let seq = 0
   const fileVersion = new Map<string, number>()
   const openSeq = new Map<string, number>()
+  const folderSeq = new Map<string, number>()
   const restoring = new Set<string>()
 
   watch(wrap, (value) => { try { localStorage.setItem(WRAP_KEY, String(value)) } catch { /* kept for this page load */ } })
@@ -183,6 +184,7 @@ export const useFilesStore = defineStore("files", () => {
 
   /** Closes a tab, activating its neighbour; its unsaved changes go with it. */
   function close(sessionId: string, path: string): void {
+    bumpFileVersion(sessionId, path)
     const files = bySession.value[sessionId] ?? []
     const index = files.findIndex((file) => file.path === path)
     const rest = files.filter((file) => file.path !== path)
@@ -231,13 +233,13 @@ export const useFilesStore = defineStore("files", () => {
   async function save(sessionId: string, path: string, force = false): Promise<void> {
     const file = find(sessionId, path)
     if (file?.draft === undefined || file.view?.kind !== "text" || file.saving) return
-    bumpFileVersion(sessionId, path)
+    const version = bumpFileVersion(sessionId, path)
     const text = file.draft
     const revision = force ? undefined : file.view.revision
     update(sessionId, path, (current) => ({ ...current, saving: true }))
     try {
       const saved = await useConnectionStore().client.call("session.files.save", { sessionId, path, text, ...(revision === undefined ? {} : { revision }) }, readSavedFile)
-      bumpFileVersion(sessionId, path)
+      if (version !== fileVersionOf(sessionId, path)) return
       update(sessionId, path, (current) => {
         if (current.view?.kind !== "text") return current
         const { draft: _, ...rest } = current
@@ -252,17 +254,22 @@ export const useFilesStore = defineStore("files", () => {
       })
     } catch (cause) {
       const changed = cause instanceof RpcError && cause.appError === "file_changed"
-      update(sessionId, path, (current) => ({ ...current, saving: false, stale: current.stale === true || changed }))
+      if (version === fileVersionOf(sessionId, path)) update(sessionId, path, (current) => ({ ...current, saving: false, stale: current.stale === true || changed }))
       throw cause
     }
   }
 
   /** Reads a folder of the workspace for the file tree. */
   async function readFolder(sessionId: string, folder: string): Promise<void> {
+    const key = fileKey(sessionId, folder)
+    const request = (folderSeq.get(key) ?? 0) + 1
+    folderSeq.set(key, request)
     try {
       const listing = await useConnectionStore().client.call("session.files.list", { sessionId, path: folder }, readFolderListing)
+      if (folderSeq.get(key) !== request) return
       folders.value = { ...folders.value, [sessionId]: { ...folders.value[sessionId], [folder]: { listing } } }
     } catch (cause) {
+      if (folderSeq.get(key) !== request) return
       folders.value = { ...folders.value, [sessionId]: { ...folders.value[sessionId], [folder]: { error: message(cause) } } }
     }
   }

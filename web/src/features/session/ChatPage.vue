@@ -609,6 +609,10 @@ function findFromMenu(): void {
   setTimeout(() => { void transcript.value?.openFind() })
 }
 
+function jumpNextError(): void {
+  transcript.value?.jumpToNextError()
+}
+
 function exportFromMenu(): void {
   setTimeout(() => { void exportDialog.value?.open(props.sessionId, title.value) })
 }
@@ -716,7 +720,7 @@ async function setPermission(preset: PermissionPreset): Promise<void> {
         </div>
         <span v-if="view.sessionRunning" class="ui-badge session-running" data-tone="primary"><span class="status-dot" data-state="running" aria-hidden="true" />{{ t(view.stopping ? "status.stopping" : "status.running") }}<button v-if="prompted && view.running" type="button" class="session-stop" :aria-label="t('composer.stopResponse')" v-tooltip="t('composer.stopResponse')" :disabled="view.stopping" @click="stopRun"><Square fill="currentColor" aria-hidden="true" /></button></span>
         <div class="session-tools">
-          <SessionHeaderMeta v-if="!split && summary" part="tools" :session-id="sessionId" />
+          <SessionHeaderMeta v-if="!split && summary" part="tools" :session-id="sessionId" @jump-error="jumpNextError" />
           <RowActionMenu v-if="!split && summary" :label="t('session.menu')">
             <button type="button" class="ui-menu-item" @click="findFromMenu"><TextSearch aria-hidden="true" /><span>{{ t("find.inSession") }}</span><kbd v-if="findKeys" class="ui-menu-meta">{{ findKeys }}</kbd></button>
             <button type="button" class="ui-menu-item" @click="exportFromMenu"><Download aria-hidden="true" /><span>{{ t("export.menu") }}</span></button>

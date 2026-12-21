@@ -74,7 +74,7 @@ watch(() => route.hash, async (hash) => {
           <h3 :id="`setting-${row.id}-label`">{{ text(row.label) }}</h3>
           <p v-if="row.description" :id="`setting-${row.id}-description`">{{ text(row.description) }}</p>
         </div>
-        <button v-if="row.control === 'switch'" type="button" role="switch" class="ui-switch" :aria-checked="row.get()" :aria-labelledby="`setting-${row.id}-label`" :aria-describedby="row.description ? `setting-${row.id}-description` : undefined" @click="row.set(!row.get())" />
+        <button v-if="row.control === 'switch'" type="button" role="switch" class="ui-switch" :aria-checked="row.get()" :aria-labelledby="`setting-${row.id}-label`" :aria-describedby="row.description ? `setting-${row.id}-description` : undefined" :disabled="row.id === 'prompt-suggestion' && promptSuggestion.saving" @click="row.set(!row.get())" />
         <ShortcutField v-else-if="row.control === 'shortcut'" :value="row.get()" :fallback="row.fallback" :failed="row.failed()" :labelledby="`setting-${row.id}-label`" :describedby="row.description ? `setting-${row.id}-description` : undefined" @change="row.set" />
         <UiSelect v-else-if="row.control === 'select'" :model-value="String(row.get())" :options="selectOptions(row)" size="md" :aria-labelledby="`setting-${row.id}-label`" :aria-describedby="row.description ? `setting-${row.id}-description` : undefined" @change="setSelect(row, $event)" />
         <div v-else class="ui-segmented setting-options" role="group" :aria-labelledby="`setting-${row.id}-label`" :aria-describedby="row.description ? `setting-${row.id}-description` : undefined">

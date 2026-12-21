@@ -68,7 +68,9 @@ async function read(sessionId: string, at: string): Promise<LoadedImage> {
   }
 }
 
-watch([path, () => link?.value?.sessionId, pending], async ([at, sessionId, writing]) => {
+watch([path, () => link?.value?.sessionId, pending, () => (link?.value?.sessionId ? files.readable(link.value.sessionId) : false)], async ([at, sessionId, writing], _previous, onCleanup) => {
+  let stale = false
+  onCleanup(() => { stale = true })
   broken.value = false
   loaded.value = undefined
   if (writing || source.value.kind !== "file" || at === undefined || sessionId === undefined) return
@@ -77,7 +79,7 @@ watch([path, () => link?.value?.sessionId, pending], async ([at, sessionId, writ
     return
   }
   const result = await loadImage(sessionId, at, () => read(sessionId, at))
-  if (path.value === at) loaded.value = result
+  if (!stale && path.value === at && link?.value?.sessionId === sessionId) loaded.value = result
 }, { immediate: true })
 
 watch(() => props.node.src, () => {

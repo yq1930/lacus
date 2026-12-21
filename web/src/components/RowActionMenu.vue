@@ -105,6 +105,7 @@ function controlOf(target: HTMLElement | null): Element | null {
   return null
 }
 function key(event: KeyboardEvent): void {
+  if (event.isComposing || event.keyCode === 229) return
   if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return
   const found = typeof dialog.value?.querySelectorAll === "function" ? dialog.value.querySelectorAll<HTMLElement>("button:not(:disabled), a[href]") : []
   const items = [...found]
@@ -112,7 +113,13 @@ function key(event: KeyboardEvent): void {
   event.preventDefault()
   const focused = typeof document !== "undefined" ? document.activeElement : null
   const index = items.findIndex((item) => item === focused)
-  const next = event.key === "Home" ? 0 : event.key === "End" ? items.length - 1 : (index + (event.key === "ArrowDown" ? 1 : -1) + items.length) % items.length
+  const next = event.key === "Home"
+    ? 0
+    : event.key === "End"
+      ? items.length - 1
+      : index === -1
+        ? (event.key === "ArrowDown" ? 0 : items.length - 1)
+        : (index + (event.key === "ArrowDown" ? 1 : -1) + items.length) % items.length
   items[next]?.focus()
 }
 onBeforeUnmount(close)

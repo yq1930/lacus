@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from "vue"
+import { computed, onBeforeUnmount, onMounted, ref } from "vue"
 import { useI18n } from "vue-i18n"
 import UiSelect, { type UiSelectOption } from "../../components/UiSelect.vue"
 import { useSettingsText } from "../../i18n/settings-general"
@@ -22,6 +22,8 @@ const loading = ref(false)
 const writing = ref(false)
 const busy = computed(() => loading.value || writing.value)
 const error = ref("")
+let loadSeq = 0
+let mounted = true
 const rows = computed(() => snapshot.value?.categories.find((category) => category.category === "image")?.operations ?? [])
 function keyOf(model: ModelId): string { return JSON.stringify([model.providerId, model.modelId]) }
 function baseline(row: ModalityOperation): string {
@@ -56,8 +58,13 @@ function effective(operation: ModalityOperation): string {
 }
 function modelFrom(draft: string): ModelId | null {
   if (draft === "") return null
-  const [providerId, modelId] = JSON.parse(draft) as [string, string]
-  return { providerId, modelId }
+  try {
+    const parsed: unknown = JSON.parse(draft)
+    if (!Array.isArray(parsed) || typeof parsed[0] !== "string" || typeof parsed[1] !== "string") return null
+    return { providerId: parsed[0], modelId: parsed[1] }
+  } catch {
+    return null
+  }
 }
 function optionsFor(row: ModalityOperation): UiSelectOption[] {
   return [
@@ -75,22 +82,25 @@ function fill(next: ModalitySnapshot): void {
 }
 async function load(): Promise<void> {
   if (busy.value) return
+  const seq = ++loadSeq
   loading.value = true
   error.value = ""
   try {
     if (!connection.supports("modality.capabilities")) throw new Error(s('Modality settings are not available on this server.', '此服务器不支持多模态设置。'))
     const [next] = await Promise.all([connection.client.call("modality.capabilities", {}, readModalitySnapshot), models.load()])
+    if (!mounted || seq !== loadSeq) return
     if (!next.categories.some((category) => category.category === "image")) throw new Error(s('The server reports no image category for Modality.', '服务器未返回多模态的图像类别。'))
     snapshot.value = next
     fill(next)
     if (models.error) error.value = models.error
-  } catch (cause) { error.value = messageFrom(cause) }
-  finally { loading.value = false }
+  } catch (cause) { if (mounted && seq === loadSeq) error.value = messageFrom(cause) }
+  finally { if (mounted && seq === loadSeq) loading.value = false }
 }
 /** Writes an operation's default when it is chosen; a failure shows why and puts the choice back, and a change made elsewhere reloads the page. */
 async function choose(row: ModalityOperation, value: string): Promise<void> {
-  drafts.value[row.key!] = value
-  if (!snapshot.value || busy.value || value === baseline(row)) return
+  if (row.key === undefined || !snapshot.value || busy.value) return
+  drafts.value[row.key] = value
+  if (value === baseline(row)) return
   writing.value = true
   error.value = ""
   let conflict = false
@@ -110,6 +120,7 @@ async function choose(row: ModalityOperation, value: string): Promise<void> {
 }
 reloadSettingsOnReconnect(connection, load)
 onMounted(load)
+onBeforeUnmount(() => { mounted = false })
 </script>
 
 <template>

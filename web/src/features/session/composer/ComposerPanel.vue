@@ -2,7 +2,7 @@
 import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, useId, watch } from "vue"
 import { useRoute, useRouter } from "vue-router"
 import { useI18n } from "vue-i18n"
-import { ArrowUp, CornerDownRight, FileSearch, FileText, Folder, Gauge, Keyboard, Paperclip, Plus, Search, Square, SquareSlash, SquareTerminal, X } from "lucide-vue-next"
+import { ArrowUp, CornerDownRight, Eraser, FileSearch, FileText, Folder, Gauge, History, Keyboard, Paperclip, Plus, Search, Square, SquareSlash, SquareTerminal, X } from "lucide-vue-next"
 import type { ContextUsage, DraftAttachments, FileCandidate, ModelId, PermissionPreset, PermissionPolicy, UsageReport } from "../../../rpc/protocol"
 import type { ShellMode } from "../../../rpc/shell"
 import { linkMentions, unlinkMentions, type FileMention } from "../../../mentions"
@@ -244,7 +244,7 @@ const draftTokenHint = computed(() => t("composer.draftTokensHint", {
 }))
 const draftTokenWarning = computed(() => {
   const usage = props.contextUsage
-  return usage !== undefined && usage.thresholdTokens > 0 && usage.estimatedInputTokens + draftTokens.value >= usage.thresholdTokens
+  return usage !== undefined && usage.thresholdTokens > 0 && usage.estimatedInputTokens + draftTokens.value >= usage.thresholdTokens * 0.9
 })
 
 const compactingContext = ref(false)
@@ -296,6 +296,8 @@ const activeMentions = computed(() => {
     return true
   })
 })
+const attachmentTotal = computed(() => draftAttachmentCount.value + activeMentions.value.length)
+const canClearDraft = computed(() => draftTextLines.value > 1 || draftTextChars.value >= 120)
 function mentionTarget(mention: FileMention): { path: string; range?: { start: number; end: number } } {
   const parsed = parseMentionQuery(mention.label.replace(/^@/, ""))
   let range = parsed.range
@@ -846,6 +848,7 @@ async function onUsageToggle(): Promise<void> {
   if (usageDetails.value?.open === true) usageShiftX.value = clampPopoverX(usageContent.value)
 }
 function dismissUsage(event: KeyboardEvent): void {
+  if (event.isComposing || event.keyCode === 229) return
   if (usageDetails.value?.open !== true) return
   event.preventDefault()
   event.stopPropagation()
@@ -865,6 +868,77 @@ function resize(): void {
   if (!element) return
   element.style.height = "auto"
   element.style.height = `${Math.min(element.scrollHeight, 300)}px`
+}
+
+type DraftSnapshot = Pick<ComposerDraft, "text" | "mentions" | "images" | "pastes" | "files">
+function snapshotDraft(target: ComposerDraft): DraftSnapshot {
+  return {
+    text: target.text,
+    mentions: [...target.mentions],
+    images: [...target.images],
+    pastes: [...target.pastes],
+    files: [...target.files],
+  }
+}
+
+function clearAllAttachmentsWithUndo(): void {
+  const target = draft.value
+  const count = attachmentTotal.value
+  if (count < 3) return
+  const snapshot = snapshotDraft(target)
+  target.mentions = []
+  target.images = []
+  target.pastes = []
+  target.files = []
+  void nextTick(resize)
+  toast.push({
+    tone: "info",
+    title: t("composer.attachmentsCleared", { count }),
+    action: {
+      label: t("common.undo"),
+      run: () => {
+        target.mentions = [...snapshot.mentions]
+        target.images = [...snapshot.images]
+        target.pastes = [...snapshot.pastes]
+        target.files = [...snapshot.files]
+        void nextTick(resize)
+      },
+    },
+    durationMs: 5000,
+  })
+}
+
+function clearDraftWithUndo(): void {
+  const target = draft.value
+  if (!canClearDraft.value) return
+  const snapshot = snapshotDraft(target)
+  target.text = ""
+  target.mentions = []
+  target.images = []
+  target.pastes = []
+  target.files = []
+  forgetRecall()
+  void nextTick(resize)
+  toast.push({
+    tone: "info",
+    title: t("composer.draftCleared"),
+    action: {
+      label: t("common.undo"),
+      run: () => {
+        target.text = snapshot.text
+        target.mentions = [...snapshot.mentions]
+        target.images = [...snapshot.images]
+        target.pastes = [...snapshot.pastes]
+        target.files = [...snapshot.files]
+        forgetRecall()
+        void nextTick(() => {
+          resize()
+          field.value?.focus()
+        })
+      },
+    },
+    durationMs: 5000,
+  })
 }
 
 async function submit(mode: "queue" | "steer" = "queue"): Promise<void> {
@@ -1380,6 +1454,9 @@ defineExpose({
             <X aria-hidden="true" />
           </button>
         </span>
+        <button v-if="attachmentTotal >= 3" type="button" class="ui-chip draft-clear-all" @click="clearAllAttachmentsWithUndo">
+          <span class="draft-clear-count">{{ attachmentTotal }}</span>{{ t("composer.clearAll") }}
+        </button>
       </div>
       <p v-if="draft.reading" role="status" class="attachment-status">{{ t("composer.readingFiles") }}</p>
       <div v-if="historySearchOpen" ref="historySearchPopover" :id="historyMenuId" class="command-menu ui-popover history-search-popover" @focusout="onHistoryFocusOut">
@@ -1537,9 +1614,15 @@ defineExpose({
           </RowActionMenu>
           <ComposerModeMenu v-if="workModes.length && variant !== 'panel'" ref="modeMenu" :modes="workModes" :current="workMode" :policy="permission?.policy" :disabled="changingMode" @select="onMode" />
           <ComposerModelMenu v-if="variant !== 'panel'" ref="modelMenu" :model="model" :selectable="modelSelectable" :disabled="changingModel || changingEffort" :effort="reasoningEffort" :effort-selectable="selectEffort !== undefined" @select="onModel" @effort="onEffort" />
+          <button v-if="dedupedHistory.length > 0" type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :aria-label="t('composer.historySearch')" v-tooltip="{ text: t('composer.historySearch'), keys: 'Ctrl+R' }" @click="openHistorySearch">
+            <History aria-hidden="true" />
+          </button>
         </div>
         <div class="composer-controls-end">
-          <span v-if="draftTextChars >= 2000" class="ui-badge composer-draft-tokens" data-size="sm" data-mono :data-tone="draftTokenWarning ? 'warning' : undefined" v-tooltip="draftTokenHint">{{ t("composer.draftTokens", { tokens: draftTokens }) }}</span>
+          <button v-if="canClearDraft" type="button" class="ui-icon-button composer-clear-draft" data-variant="ghost" data-size="sm" :disabled="sending || draft.reading > 0" :aria-label="t('composer.clearDraft')" v-tooltip="t('composer.clearDraft')" @click="clearDraftWithUndo">
+            <Eraser aria-hidden="true" />
+          </button>
+          <span v-if="draftTextChars >= 400 || draftAttachmentCount > 0" class="ui-badge composer-draft-tokens" data-size="sm" data-mono :data-tone="draftTokenWarning ? 'warning' : undefined" v-tooltip="draftTokenHint">{{ t("composer.draftTokens", { tokens: draftTokens }) }}</span>
           <details v-if="usageSummary && sessionId" ref="usageDetails" class="composer-popover usage-menu" @toggle="onUsageToggle" @keydown.esc="dismissUsage">
             <summary class="ui-button usage-chip" data-variant="ghost" data-size="xs" aria-haspopup="dialog" :aria-label="usageSummary.text" v-tooltip="t('usage.session')">{{ usageSummary.text }}</summary>
             <div ref="usageContent" class="composer-popover-content is-end ui-popover usage-popover" :style="usageContentStyle" data-width="lg" role="dialog" :aria-label="t('usage.session')">
@@ -1635,7 +1718,11 @@ defineExpose({
 .draft-mention-open:hover { color: var(--primary-ink); }
 .draft-mention-open:focus-visible { outline: none; box-shadow: var(--focus-ring); }
 .draft-mention-chip .draft-mention-open { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.composer-draft-tokens { flex: none; }
+.composer-draft-tokens { flex: none; border: 1px solid color-mix(in oklab, var(--primary) 24%, var(--border)); background: color-mix(in oklab, var(--primary) 6%, var(--card)); color: var(--muted-foreground); }
+.composer-draft-tokens[data-tone="warning"] { border-color: color-mix(in oklab, var(--warning) 40%, var(--border)); background: var(--warning-soft); color: color-mix(in oklab, var(--warning) 72%, var(--foreground)); }
+.composer-clear-draft { flex: none; color: var(--muted-foreground); }
+.draft-clear-all { gap: 5px; color: var(--muted-foreground); }
+.draft-clear-count { color: var(--primary-ink); font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
 .composer-compact-chip { flex: none; }
 .draft-thumb { width: 36px; height: 36px; border-radius: var(--control-xs-radius); object-fit: cover; }
 .draft-thumb-trigger { display: grid; flex: none; padding: 0; border: 0; border-radius: var(--control-xs-radius); background: none; cursor: zoom-in; }

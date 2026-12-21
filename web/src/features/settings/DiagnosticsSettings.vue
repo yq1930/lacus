@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from "vue"
+import { computed, onBeforeUnmount, onMounted, ref } from "vue"
 import { useI18n } from "vue-i18n"
 import { ChevronRight, Copy, RefreshCw, Search } from "lucide-vue-next"
 import { copyText } from "../../clipboard"
@@ -23,6 +23,9 @@ const error = ref("")
 const search = ref("")
 const methodsOpen = ref(false)
 const recording = ref<ModelRecording>()
+const confirming = ref(false)
+let mounted = true
+let requestSeq = 0
 const features = computed(() => connection.hello?.features.filter((method) => method.toLocaleLowerCase().includes(search.value.toLocaleLowerCase())).sort() ?? [])
 const phase = computed(() => {
   switch (connection.phase) {
@@ -40,26 +43,45 @@ const commands = computed(() => [
 
 async function refresh(): Promise<void> {
   if (busy.value) return
+  const seq = ++requestSeq
   busy.value = true
   error.value = ""
   try {
     const start = performance.now()
-    ping.value = await connection.client.call("daemon.ping", {}, readPing)
+    const nextPing = await connection.client.call("daemon.ping", {}, readPing)
+    if (!mounted || seq !== requestSeq) return
+    ping.value = nextPing
     latency.value = Math.round(performance.now() - start)
-    if (connection.supports("settings.read")) recording.value = await connection.client.call("settings.read", { source: "model-log", scope: "user" }, readModelRecording)
-  } catch (cause) { error.value = messageFrom(cause) }
-  finally { busy.value = false }
+    if (connection.supports("settings.read")) {
+      const nextRecording = await connection.client.call("settings.read", { source: "model-log", scope: "user" }, readModelRecording)
+      if (!mounted || seq !== requestSeq) return
+      recording.value = nextRecording
+    }
+  } catch (cause) { if (mounted && seq === requestSeq) error.value = messageFrom(cause) }
+  finally { if (mounted && seq === requestSeq) busy.value = false }
 }
 async function setRecording(enabled: boolean): Promise<void> {
+  if (!recording.value || busy.value || confirming.value) return
+  if (enabled) {
+    confirming.value = true
+    let confirmed = false
+    try {
+      confirmed = await confirm.value?.open(s("Record model requests and responses?", "录制模型请求和响应？"), { confirmLabel: s("Record", "开始录制"), detail: s("Recordings include prompts, source code and tool output. Custom headers may contain secrets. The file has no size limit or rotation.", "录制内容包含提示词、源代码和工具输出，自定义请求头可能含有密钥。文件没有大小限制，也不会轮换。") }) === true
+    } finally {
+      confirming.value = false
+    }
+    if (!confirmed || !mounted || busy.value) return
+  }
   const current = recording.value
-  if (!current || busy.value) return
-  if (enabled && !await confirm.value?.open(s("Record model requests and responses?", "录制模型请求和响应？"), { confirmLabel: s("Record", "开始录制"), detail: s("Recordings include prompts, source code and tool output. Custom headers may contain secrets. The file has no size limit or rotation.", "录制内容包含提示词、源代码和工具输出，自定义请求头可能含有密钥。文件没有大小限制，也不会轮换。") })) return
+  if (!current) return
+  const seq = ++requestSeq
   busy.value = true
   error.value = ""
   try {
-    recording.value = await connection.client.call("settings.update", { source: "model-log", scope: "user", expectedRevision: current.revision, document: { enabled } }, readModelRecording)
-  } catch (cause) { error.value = messageFrom(cause) }
-  finally { busy.value = false }
+    const next = await connection.client.call("settings.update", { source: "model-log", scope: "user", expectedRevision: current.revision, document: { enabled } }, readModelRecording)
+    if (mounted && seq === requestSeq) recording.value = next
+  } catch (cause) { if (mounted && seq === requestSeq) error.value = messageFrom(cause) }
+  finally { if (mounted && seq === requestSeq) busy.value = false }
 }
 async function copy(text: string | undefined): Promise<void> {
   if (text === undefined) return
@@ -108,6 +130,7 @@ async function copyReport(): Promise<void> {
 }
 reloadSettingsOnReconnect(connection, refresh)
 onMounted(refresh)
+onBeforeUnmount(() => { mounted = false })
 </script>
 
 <template>
@@ -153,7 +176,7 @@ onMounted(refresh)
             <p id="diagnostics-recording-note">{{ s('Written to model-log/recordings.jsonl in the daemon execution home. Applies to new requests without a restart.', '写入守护进程执行目录中的 model-log/recordings.jsonl，对新请求立即生效，无需重启。') }}</p>
             <p class="ui-field-hint" data-tone="warning">{{ s('Contains prompts, code and tool output; custom headers may contain secrets. No size limit or rotation.', '包含提示词、代码和工具输出，自定义请求头可能含有密钥；没有大小限制或轮换。') }}</p>
           </div>
-          <button type="button" role="switch" class="ui-switch" :aria-checked="recording.enabled" aria-labelledby="diagnostics-recording" aria-describedby="diagnostics-recording-note" :disabled="busy || !connection.supports('settings.update')" @click="setRecording(!recording.enabled)" />
+          <button type="button" role="switch" class="ui-switch" :aria-checked="recording.enabled" aria-labelledby="diagnostics-recording" aria-describedby="diagnostics-recording-note" :disabled="busy || confirming || !connection.supports('settings.update')" @click="setRecording(!recording.enabled)" />
         </section>
       </div>
     </template>

@@ -482,6 +482,10 @@ function onBranch(row: TimelineRow, text: string): void {
   if (row.kind === "user") emit("branch", text, row.cut)
 }
 
+function quoteReply(text: string): void {
+  emit("quote", text)
+}
+
 const virtualizer = useVirtualizer(computed(() => ({
   count: count.value,
   getScrollElement: () => viewport.value ?? null,
@@ -752,7 +756,7 @@ function jumpAdjacentTurn(direction: -1 | 1): boolean {
   void jumpToMarker(next)
   return true
 }
-defineExpose({ jumpToMessage, jumpToLatest, jumpAdjacentTurn, openFind, dismissFind })
+defineExpose({ jumpToMessage, jumpToLatest, jumpAdjacentTurn, jumpToNextError, openFind, dismissFind })
 
 /** Jumps to a rail marker's message, loading the history back to it first when it is not loaded. */
 async function jumpToMarker(marker: RailMarker): Promise<void> {
@@ -764,6 +768,26 @@ async function jumpToMarker(marker: RailMarker): Promise<void> {
   const loaded = await props.loadThrough?.(marker.sequence) ?? false
   await nextTick()
   if (!loaded || !jumpToMessage(marker.sequence)) toast.push({ tone: "danger", title: t("timeline.messageUnavailable") })
+}
+
+/** Jumps to the next turn with an error, wrapping to the first one at the end. */
+function jumpToNextError(): boolean {
+  const errors = markers.value.filter((marker) => marker.chapter !== true && marker.hasError === true && marker.index !== undefined)
+  const index = virtualRows.value.find((item) => item.end > readingOffset.value)?.index ?? 0
+  if (errors.length > 0) {
+    const next = errors.find((marker) => (marker.index ?? 0) > index) ?? errors[0]!
+    jumpTo(next.index!)
+    return true
+  }
+  const fallback: number[] = []
+  const entries = [...settled.value, ...active.value]
+  for (let at = 0; at < entries.length; at++) {
+    const entry = entries[at]!
+    if ((entry.kind === "row" && entry.row.kind === "error") || (entry.kind === "work" && entry.items.some((item) => item.kind === "tool" && item.result?.isError === true))) fallback.push(at)
+  }
+  if (fallback.length === 0) return false
+  jumpTo(fallback.find((at) => at > index) ?? fallback[0]!)
+  return true
 }
 
 /**
@@ -998,6 +1022,7 @@ function onWheel(event: WheelEvent): void {
 const KEYS_UP = new Set(["ArrowUp", "PageUp", "Home"])
 const KEYS_DOWN = new Set(["ArrowDown", "PageDown", "End"])
 function onKey(event: KeyboardEvent): void {
+  if (event.isComposing || event.keyCode === 229) return
   settle()
   const target = event.target
   if (target instanceof HTMLElement && (target.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName))) return
@@ -1225,6 +1250,7 @@ onBeforeUnmount(() => {
         ref="findBar"
         v-model:query="find.query.value"
         v-model:match-case="find.matchCase.value"
+        v-model:scope="find.scope.value"
         :total="find.total.value"
         :current="find.index.value"
         :capped="find.capped.value"
@@ -1266,7 +1292,7 @@ onBeforeUnmount(() => {
               <p v-if="entry.summary" class="timeline-chapter-summary" data-find>{{ shown(entry.summary) }}</p>
             </div>
             <TimelineUserMessage v-else-if="entry.row.kind === 'user'" :reveal="find.revealedUser.value === entry.row.key" :loop-run="entry.row.loopRun" :text="entry.row.text" :skills="entry.row.skills" :images="entry.row.images" :at="entry.row.at" :quotable="quotable" :branchable="branchable === true" :rewindable="rewindable === true && entry.row.midTurn !== true" :edit="entry.row.midTurn === true ? undefined : edit" :edit-blocked="editBlocked" :row-key="entry.row.key" :ref="(row) => trackUserRow(entry.row.key, row)" @branch="onBranch(entry.row, $event)" @rewind="emit('rewind', entry.row)" @quote="emit('quote', $event)" @open-image="imagePreview?.open($event)" @contextmenu.prevent="messageMenu?.open($event, entry.row)" />
-            <TimelineAssistantMessage v-else-if="entry.row.kind === 'assistant'" :text="entry.row.text" :final="!entry.row.streaming" :message-id="entry.row.key" :actions="!hasReplyActions(entry.row.key)" :reply="entry.row.key === replyKey ? reply : undefined" @contextmenu.prevent="messageMenu?.open($event, entry.row)" />
+            <TimelineAssistantMessage v-else-if="entry.row.kind === 'assistant'" :text="entry.row.text" :final="!entry.row.streaming" :message-id="entry.row.key" :actions="!hasReplyActions(entry.row.key)" :reply="entry.row.key === replyKey ? reply : undefined" :quote="quotable ? quoteReply : undefined" @contextmenu.prevent="messageMenu?.open($event, entry.row)" />
             <button
               v-else-if="entry.row.kind === 'line'"
               type="button"
