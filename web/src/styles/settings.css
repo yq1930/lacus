@@ -18,12 +18,18 @@
 .settings-nav nav a:focus-visible { outline: 2px solid var(--ring); outline-offset: 1px; }
 .settings-nav nav a.is-active { background: var(--primary-soft); color: var(--primary-ink); font-weight: var(--weight-medium); }
 .settings-nav svg { flex: none; }
-.settings-body { flex: 1; min-width: 0; min-height: 0; overflow-y: auto; }
+.settings-body { --settings-sticky-top: 0px; flex: 1; min-width: 0; min-height: 0; overflow-y: auto; }
+.settings-body:has(> .settings-compact-bar) { --settings-sticky-top: 48px; }
 .settings-content { min-width: 0; margin: 0; padding: 0; border: 0; container: settings-content / inline-size; }
-.settings-page { width: 100%; max-width: calc(var(--content-page) + var(--space-16)); margin-inline: auto; padding: clamp(var(--space-5), 3vw, var(--space-11)) clamp(var(--space-4), 3vw, var(--space-8)); }
-.settings-page > header { margin-bottom: var(--space-5); padding-bottom: var(--space-4); border-bottom: 1px solid var(--border); }
-.settings-page > header h2 { margin: 0; font-size: var(--text-title); font-weight: var(--weight-semibold); letter-spacing: -.02em; }
-.settings-page > header p, .settings-help { margin: var(--space-2) 0 0; color: var(--muted-foreground); font-size: var(--text-md); line-height: var(--leading-normal); }
+.settings-page {
+  --settings-page-pad-x: clamp(var(--space-4), 3vw, var(--space-8));
+  --settings-page-pad-y: clamp(var(--space-5), 3vw, var(--space-11));
+  width: 100%; max-width: calc(var(--content-page) + var(--space-16)); margin-inline: auto;
+  padding: var(--settings-page-pad-y) var(--settings-page-pad-x);
+}
+.settings-page > header, .settings-subpage-header { margin-bottom: var(--space-5); padding-bottom: var(--space-4); border-bottom: 1px solid var(--border); }
+.settings-page > header h2, .settings-subpage-header h2 { margin: 0; font-size: var(--text-title); font-weight: var(--weight-semibold); letter-spacing: -.02em; }
+.settings-page > header p, .settings-subpage-header p, .settings-help { margin: var(--space-2) 0 0; color: var(--muted-foreground); font-size: var(--text-md); line-height: var(--leading-normal); }
 .settings-page h3 { margin: 0 0 var(--space-4); font-size: var(--text-base); font-weight: var(--weight-medium); }
 .settings-panel { min-width: 0; margin: 0 0 var(--space-4); border: 1px solid var(--border); border-radius: var(--radius-xl); background: var(--card); }
 .settings-control-line { display: grid; min-width: 0; grid-template-columns: minmax(0, 1fr) minmax(0, 43%); align-items: center; gap: var(--space-4); padding: var(--space-4) var(--space-5); }
@@ -103,10 +109,23 @@ button.settings-row:focus-visible { outline: 2px solid var(--primary); outline-o
 .settings-page .ui-banner { flex-wrap: wrap; overflow-wrap: anywhere; }
 .settings-empty { padding: var(--space-8) var(--space-4); color: var(--muted-foreground); font-size: var(--text-md); text-align: center; }
 .settings-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-4); }
-.settings-compact-bar { position: sticky; top: 0; z-index: 2; display: flex; align-items: center; gap: var(--space-2); min-height: 48px; padding: var(--space-1) var(--space-3); background: var(--background); border-bottom: 1px solid var(--border); }
-.settings-page > .settings-subpage-header:has(> .ui-icon-button) { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; column-gap: var(--space-2); }
-.settings-subpage-header > .ui-icon-button ~ * { grid-column: 2; }
-.settings-subpage-header > h2 { overflow-wrap: anywhere; }
+.settings-compact-bar { position: sticky; top: 0; z-index: 3; display: flex; align-items: center; gap: var(--space-2); min-height: 48px; padding: var(--space-1) var(--space-3); background: var(--background); border-bottom: 1px solid var(--border); }
+.settings-sticky-top { position: sticky; top: var(--settings-sticky-top, 0px); z-index: 2; background: var(--settings-canvas, var(--background)); }
+.settings-subpage-header { display: grid; grid-template-columns: minmax(0, 1fr); align-items: center; column-gap: var(--space-3); row-gap: var(--space-2); }
+.settings-subpage-header:has(> .settings-subpage-back):has(> .settings-subpage-header-actions) { grid-template-columns: auto minmax(0, 1fr) auto; }
+.settings-subpage-header:has(> .settings-subpage-back):not(:has(> .settings-subpage-header-actions)) { grid-template-columns: auto minmax(0, 1fr); }
+.settings-subpage-header:not(:has(> .settings-subpage-back)):has(> .settings-subpage-header-actions) { grid-template-columns: minmax(0, 1fr) auto; }
+.settings-subpage-back { grid-column: 1; grid-row: 1; }
+.settings-subpage-heading { display: grid; grid-column: 1; grid-row: 1; min-width: 0; }
+.settings-subpage-header:has(> .settings-subpage-back) .settings-subpage-heading { grid-column: 2; }
+.settings-subpage-header h2 { overflow-wrap: anywhere; }
+.settings-subpage-header-actions { display: flex; grid-column: 2; grid-row: 1; min-width: 0; max-width: 100%; flex-wrap: wrap; align-items: center; justify-content: flex-end; justify-self: end; gap: var(--space-2); }
+.settings-subpage-header:has(> .settings-subpage-back) .settings-subpage-header-actions { grid-column: 3; }
+@container settings-content (max-width: 420px) {
+  .settings-subpage-header:has(> .settings-subpage-back):has(> .settings-subpage-header-actions) { grid-template-columns: auto minmax(0, 1fr); }
+  .settings-subpage-header:not(:has(> .settings-subpage-back)):has(> .settings-subpage-header-actions) { grid-template-columns: minmax(0, 1fr); }
+  .settings-subpage-header:has(> .settings-subpage-header-actions) .settings-subpage-header-actions { grid-column: 1 / -1; grid-row: 2; justify-self: start; justify-content: flex-start; }
+}
 .provider-models { display: grid; gap: var(--space-2); }
 .provider-models .settings-row { padding: var(--space-3); flex-wrap: wrap; }
 .provider-models .settings-row-main { flex-basis: 180px; }
@@ -129,7 +148,7 @@ button.settings-row:focus-visible { outline: 2px solid var(--primary); outline-o
 @media (max-width: 719.98px) {
   .settings-nav { flex: 1; border: 0; }
   .settings-nav nav a { min-height: 44px; }
-  .settings-page { padding: var(--space-5) var(--space-4); }
+  .settings-page { --settings-page-pad-x: var(--space-4); --settings-page-pad-y: var(--space-5); padding: var(--space-5) var(--space-4); }
   .settings-control-line, .settings-scope, .settings-status-panel, .settings-item { padding-inline: var(--space-3); }
   .settings-grid { grid-template-columns: minmax(0, 1fr); }
   .settings-row { flex-wrap: wrap; }

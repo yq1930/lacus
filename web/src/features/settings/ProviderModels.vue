@@ -177,7 +177,7 @@ async function save(): Promise<void> {
       <template v-if="original && provider.actions.includes('preferences.update') && (allowedEfforts.length || tiers.length)">
         <h3>{{ t("preferences") }}</h3><div class="settings-grid"><label v-if="allowedEfforts.length"><span>{{ t("effort") }}</span><UiSelect v-model="effort" :options="effortOptions" size="md" :aria-label="t('effort')" :disabled="busy || connection.phase !== 'connected'" /></label><label v-if="tiers.length"><span>{{ t("tier") }}</span><UiSelect v-model="tier" :options="tierOptions" size="md" :aria-label="t('tier')" :disabled="busy || connection.phase !== 'connected'" /></label></div>
       </template>
-      <div class="settings-actions"><button class="ui-button" data-variant="secondary" type="button" :disabled="busy" @click="close">{{ t("cancel") }}</button><button class="ui-button" data-variant="primary" type="submit" :disabled="busy || !(dirty || completing) || connection.phase !== 'connected'">{{ busy ? t("saving") : t("save") }}</button></div>
+      <footer class="settings-actions settings-savebar"><button class="ui-button" data-variant="secondary" type="button" :disabled="busy" @click="close">{{ t("cancel") }}</button><button class="ui-button" data-variant="primary" type="submit" :disabled="busy || !(dirty || completing) || connection.phase !== 'connected'">{{ busy ? t("saving") : t("save") }}</button></footer>
     </form>
     <template v-else>
       <div class="settings-list-toolbar">

@@ -405,6 +405,8 @@ onBeforeUnmount(() => {
           <button v-if="detailOutput" type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :disabled="copying" :aria-label="t('tasks.copyOutput')" v-tooltip="t('tasks.copyOutput')" @click="copyOutput"><Copy aria-hidden="true" /></button>
           <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :disabled="rerunning || !canRerun" :aria-label="t('tasks.rerun')" v-tooltip="t('tasks.rerun')" @click="rerun"><SquareTerminal aria-hidden="true" /></button>
           <button v-if="canAskAiFix" type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-label="t('work.askAiFix')" v-tooltip="t('work.askAiFix')" @click="askAiToFix"><Wrench aria-hidden="true" /></button>
+          <button v-if="!selected.finish && canRead" type="button" class="ui-button" data-variant="secondary" data-size="sm" :disabled="reading || connection.phase !== 'connected'" @click="retry"><RefreshCw aria-hidden="true" />{{ t("tasks.refresh") }}</button>
+          <button v-if="!selected.finish && canStop" type="button" class="ui-button" data-variant="danger" data-size="sm" :disabled="stopping || connection.phase !== 'connected'" @click="stop"><Square aria-hidden="true" />{{ t(stopping ? "tasks.stopping" : "tasks.stop") }}</button>
         </span>
       </div>
       <div class="task-command-row">
@@ -429,10 +431,6 @@ onBeforeUnmount(() => {
       </div>
       <p v-else role="status">{{ t(reading && !selected.finish ? "common.loading" : "tasks.noOutput") }}</p>
       <p v-if="stopError" class="ui-banner" data-tone="danger" role="alert">{{ stopError }}</p>
-      <footer v-if="!selected.finish" class="task-actions">
-        <button v-if="canRead" type="button" class="ui-button" data-variant="secondary" data-size="sm" :disabled="reading || connection.phase !== 'connected'" @click="retry"><RefreshCw aria-hidden="true" />{{ t("tasks.refresh") }}</button>
-        <button v-if="canStop" type="button" class="ui-button" data-variant="danger" data-size="sm" :disabled="stopping || connection.phase !== 'connected'" @click="stop"><Square aria-hidden="true" />{{ t(stopping ? "tasks.stopping" : "tasks.stop") }}</button>
-      </footer>
     </section>
     <ConfirmDialog ref="confirm" />
   </div>
@@ -456,10 +454,10 @@ onBeforeUnmount(() => {
 .task-elapsed { color: var(--muted-foreground); font-family: var(--font-mono); font-size: var(--text-2xs); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .task-detail { display: flex; min-width: 0; flex-direction: column; gap: var(--space-2); padding-top: var(--space-3); border-top: 1px solid var(--border); }
 .task-detail > p { margin: 0; }
-.task-toolbar { display: flex; min-width: 0; flex-wrap: wrap; align-items: center; gap: var(--space-1) var(--space-2); }
+.task-toolbar { position: sticky; top: calc(-1 * var(--space-3)); z-index: 2; display: flex; min-width: 0; flex-wrap: wrap; align-items: center; gap: var(--space-1) var(--space-2); margin: calc(-1 * var(--space-2)) calc(-1 * var(--space-3)) 0; padding: var(--space-2) var(--space-3); border-bottom: 1px solid var(--border); background: var(--background); }
 .task-toolbar strong { min-width: 0; flex: 1 1 auto; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .task-toolbar-status { display: inline-flex; flex: none; align-items: center; gap: var(--space-1); color: var(--muted-foreground); font-size: var(--text-xs); white-space: nowrap; }
-.task-toolbar-actions { display: inline-flex; flex: none; align-items: center; gap: 1px; }
+.task-toolbar-actions { display: inline-flex; flex: none; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: var(--space-1); margin-left: auto; }
 .task-command-row { display: flex; min-width: 0; align-items: center; gap: var(--space-1); }
 .task-command { display: block; min-width: 0; flex: 1 1 auto; white-space: pre-wrap; overflow-wrap: anywhere; }
 .task-search { display: flex; min-width: 0; align-items: center; gap: var(--space-1); margin-bottom: var(--space-1); }
@@ -470,5 +468,4 @@ onBeforeUnmount(() => {
 .task-output-match { border-radius: 2px; background: var(--highlight); color: inherit; }
 .task-output-match.is-current { background: var(--highlight-current); color: var(--highlight-current-foreground); }
 .task-output-jump { position: absolute; right: var(--space-2); bottom: var(--space-2); border-radius: var(--radius-pill); box-shadow: var(--shadow-sm); }
-.task-actions { display: flex; justify-content: flex-end; gap: var(--space-2); }
 </style>

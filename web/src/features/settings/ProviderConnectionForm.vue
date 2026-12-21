@@ -192,9 +192,9 @@ onBeforeUnmount(() => { key.value = ""; accessKey.value = ""; sessionToken.value
     </fieldset>
     <p v-if="error" class="ui-banner" data-tone="danger" role="alert">{{ error }} <button v-if="conflict" class="ui-button" data-variant="ghost" type="button" @click="$emit('reload')">{{ t("reload") }}</button></p>
     <p v-if="probed" class="settings-help">{{ t("probeResult") }} {{ probed.map((m) => m.modelId).join(', ') }}</p>
-    <div class="settings-actions">
+    <footer class="settings-actions settings-savebar">
       <button v-if="!accountOwned" class="ui-button" data-variant="secondary" type="button" :disabled="saving || !baseUrl || connection.phase !== 'connected'" @click="probe">{{ t("probe") }}</button>
       <button class="ui-button" data-variant="primary" type="submit" :disabled="saving || conflict || connection.phase !== 'connected' || (provider && !dirty)">{{ saving ? t("saving") : provider ? t("save") : t("create") }}</button>
-    </div>
+    </footer>
   </form>
 </template>

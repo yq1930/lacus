@@ -88,12 +88,19 @@ async function remove(logout = false): Promise<void> {
 <template>
   <article class="settings-page">
     <ConfirmDialog ref="confirm" />
-    <SettingsSubpageHeader :title="detail?.displayName ?? providerId" :subtitle="detail?.providerId" :back="{ name: 'settings-providers' }" />
+    <div class="provider-sticky-header settings-sticky-top">
+      <SettingsSubpageHeader :title="detail?.displayName ?? providerId" :subtitle="detail?.providerId" :back="{ name: 'settings-providers' }">
+        <template #actions>
+          <button v-if="detail?.actions.includes('refresh')" class="ui-button" data-variant="secondary" :disabled="locked" @click="refresh"><RefreshCw :size="14" aria-hidden="true" />{{ t("refresh") }}</button>
+          <button v-if="detail?.actions.includes('delete')" class="ui-button" data-variant="danger-ghost" :disabled="locked" @click="remove()">{{ t("remove") }}</button>
+        </template>
+      </SettingsSubpageHeader>
+      <nav v-if="detail" class="provider-tabs ui-segmented" :aria-label="t('providers')"><button type="button" :aria-pressed="tab === 'connection'" @click="changeTab('connection')">{{ t("connection") }}</button><button type="button" :aria-pressed="tab === 'models'" @click="changeTab('models')">{{ t("models") }} ({{ detail.models?.length ?? 0 }})</button></nav>
+    </div>
     <p v-if="connection.phase === 'reconnecting'" class="ui-banner settings-banner" role="status">{{ t("page.reconnecting") }}</p>
     <p v-if="loading || busy" class="ui-banner settings-banner" role="status">{{ t(busy ? "working" : "loading") }}</p>
     <p v-if="error || missing" class="ui-banner settings-banner" data-tone="danger" role="alert">{{ error || missing }} <button class="ui-button" data-variant="ghost" :disabled="loading || connection.phase !== 'connected'" @click="load">{{ t("retry") }}</button></p>
     <template v-if="detail">
-      <nav class="provider-tabs ui-segmented" :aria-label="t('providers')"><button type="button" :aria-pressed="tab === 'connection'" @click="changeTab('connection')">{{ t("connection") }}</button><button type="button" :aria-pressed="tab === 'models'" @click="changeTab('models')">{{ t("models") }} ({{ detail.models?.length ?? 0 }})</button></nav>
       <template v-if="tab === 'connection'">
         <section v-if="detail.account" class="settings-card">
           <div v-if="detail.account.state.authenticated" class="settings-list-toolbar"><span>{{ detail.account.state.identity?.email ?? detail.account.state.preview ?? t("connected") }}</span><button class="ui-button" data-variant="secondary" :disabled="locked" @click="remove(true)">{{ t("signOut") }}</button></div>
@@ -102,12 +109,12 @@ async function remove(logout = false): Promise<void> {
         <ProviderConnectionForm v-if="detail.connection && view" :key="`${detail.providerId}-${formKey}`" v-model:dirty="connectionDirty" :provider="detail" :drivers="view.drivers" @saved="saved" @reload="reload" />
       </template>
       <ProviderModels v-else :key="detail.providerId" v-model:dirty="modelDirty" :provider="detail" @updated="updated" />
-      <footer class="provider-footer"><button v-if="detail.actions.includes('delete')" class="ui-button" data-variant="danger-ghost" :disabled="locked" @click="remove()">{{ t("remove") }}</button><button v-if="detail.actions.includes('refresh')" class="ui-button" data-variant="secondary" :disabled="locked" @click="refresh"><RefreshCw :size="14" aria-hidden="true" />{{ t("refresh") }}</button></footer>
     </template>
   </article>
 </template>
 
 <style scoped>
-.provider-tabs { margin-bottom: var(--space-5); }
-.provider-footer { display: flex; flex-wrap: wrap; justify-content: space-between; gap: var(--space-3); margin-top: var(--space-6); padding-top: var(--space-4); border-top: 1px solid var(--border); }
+.provider-sticky-header { display: grid; gap: var(--space-3); margin: calc(-1 * var(--space-3)) calc(-1 * var(--settings-page-pad-x)) var(--space-5); padding: var(--space-3) var(--settings-page-pad-x); border-bottom: 1px solid var(--border); }
+.provider-sticky-header :deep(.settings-subpage-header) { margin: 0; padding-bottom: var(--space-3); border-bottom: 1px solid var(--border); }
+.provider-tabs { margin-bottom: 0; }
 </style>

@@ -15,8 +15,13 @@ const compact = computed(() => ui.shellMode === "compact")
 
 <template>
   <header class="settings-subpage-header">
-    <RouterLink v-if="!compact" class="ui-icon-button" data-variant="ghost" data-size="sm" :to="back" :aria-label="t('back')" v-tooltip="t('back')"><ArrowLeft :size="16" aria-hidden="true" /></RouterLink>
-    <h2 data-route-heading tabindex="-1">{{ title }}</h2>
-    <p v-if="subtitle">{{ subtitle }}</p>
+    <RouterLink v-if="!compact" class="ui-icon-button settings-subpage-back" data-variant="ghost" data-size="sm" :to="back" :aria-label="t('back')" v-tooltip="t('back')"><ArrowLeft :size="16" aria-hidden="true" /></RouterLink>
+    <div class="settings-subpage-heading">
+      <h2 data-route-heading tabindex="-1">{{ title }}</h2>
+      <p v-if="subtitle">{{ subtitle }}</p>
+    </div>
+    <div v-if="$slots.actions" class="settings-subpage-header-actions">
+      <slot name="actions" />
+    </div>
   </header>
 </template>

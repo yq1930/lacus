@@ -317,30 +317,32 @@ onMounted(() => {
       <h2 data-route-heading tabindex="-1">{{ archiveSupported ? s('Archived chats', '已归档的聊天') : s('Saved sessions', '已保存的会话') }}</h2>
       <p>{{ archiveSupported ? s('Find an archived chat and restore the ones you want to keep using.', '查找已归档的聊天，并恢复你想继续使用的聊天') : s('The sessions this server kept.', '此服务端保留的会话。') }}</p>
     </header>
-    <div class="archived-toolbar">
-      <div class="ui-field-wrap archived-search">
-        <Search aria-hidden="true" />
-        <input ref="searchInput" v-model="query" class="ui-field" data-size="md" type="search" :placeholder="s('Search archived chats', '搜索已归档的聊天')" :aria-label="s('Search archived chats', '搜索已归档的聊天')">
+    <div class="archived-sticky-bar settings-sticky-top">
+      <div class="archived-toolbar">
+        <div class="ui-field-wrap archived-search">
+          <Search aria-hidden="true" />
+          <input ref="searchInput" v-model="query" class="ui-field" data-size="md" type="search" :placeholder="s('Search archived chats', '搜索已归档的聊天')" :aria-label="s('Search archived chats', '搜索已归档的聊天')">
+        </div>
+        <div v-if="projects.length" class="ui-field-wrap archived-project">
+          <Folder aria-hidden="true" />
+          <UiSelect v-model="project" :options="projectOptions" size="md" :aria-label="s('Folder', '文件夹')" />
+        </div>
+        <button v-if="deleteSupported && (page?.sessions.length ?? 0) > 0" type="button" class="ui-button archived-batch-toggle" data-size="md" data-variant="secondary" :aria-pressed="selecting" :disabled="busy" @click="setSelecting(!selecting)">
+          <ListChecks aria-hidden="true" />{{ selecting ? s('Done', '完成') : s('Batch delete', '批量删除') }}
+        </button>
       </div>
-      <div v-if="projects.length" class="ui-field-wrap archived-project">
-        <Folder aria-hidden="true" />
-        <UiSelect v-model="project" :options="projectOptions" size="md" :aria-label="s('Folder', '文件夹')" />
+      <div v-if="selecting" class="archived-selection" role="toolbar" :aria-label="s('Batch delete', '批量删除')">
+        <label class="ui-choice archived-select-all">
+          <input type="checkbox" class="ui-check" :checked="allSelected" :indeterminate="selectedCount > 0 && !allSelected" :disabled="busy || selectableIds.length === 0" @change="toggleSelectAll">
+          <span>{{ s('Select all', '全选') }}</span>
+        </label>
+        <span class="archived-selected-count" aria-live="polite">{{ s(`${selectedCount} selected`, `已选 ${selectedCount} 项`) }}</span>
+        <span class="archived-selection-actions">
+          <button v-if="selectedCount > 0" type="button" class="ui-button" data-size="sm" data-variant="ghost" :disabled="busy" @click="clearSelection">{{ s('Clear', '取消选择') }}</button>
+          <button type="button" class="ui-button" data-size="sm" data-variant="danger" :disabled="busy || selectedCount === 0 || !deleteSupported" @click="removeSelected"><Trash2 aria-hidden="true" />{{ selectedCount > 0 ? s(`Delete (${selectedCount})`, `删除 (${selectedCount})`) : s('Delete', '删除') }}</button>
+          <button type="button" class="ui-button" data-size="sm" data-variant="secondary" :disabled="busy" @click="setSelecting(false)">{{ s('Done', '完成') }}</button>
+        </span>
       </div>
-      <button v-if="deleteSupported && (page?.sessions.length ?? 0) > 0" type="button" class="ui-button archived-batch-toggle" data-size="md" data-variant="secondary" :aria-pressed="selecting" :disabled="busy" @click="setSelecting(!selecting)">
-        <ListChecks aria-hidden="true" />{{ selecting ? s('Done', '完成') : s('Batch delete', '批量删除') }}
-      </button>
-    </div>
-    <div v-if="selecting" class="archived-selection" role="toolbar" :aria-label="s('Batch delete', '批量删除')">
-      <label class="ui-choice archived-select-all">
-        <input type="checkbox" class="ui-check" :checked="allSelected" :indeterminate="selectedCount > 0 && !allSelected" :disabled="busy || selectableIds.length === 0" @change="toggleSelectAll">
-        <span>{{ s('Select all', '全选') }}</span>
-      </label>
-      <span class="archived-selected-count" aria-live="polite">{{ s(`${selectedCount} selected`, `已选 ${selectedCount} 项`) }}</span>
-      <span class="archived-selection-actions">
-        <button v-if="selectedCount > 0" type="button" class="ui-button" data-size="sm" data-variant="ghost" :disabled="busy" @click="clearSelection">{{ s('Clear', '取消选择') }}</button>
-        <button type="button" class="ui-button" data-size="sm" data-variant="danger" :disabled="busy || selectedCount === 0 || !deleteSupported" @click="removeSelected"><Trash2 aria-hidden="true" />{{ selectedCount > 0 ? s(`Delete (${selectedCount})`, `删除 (${selectedCount})`) : s('Delete', '删除') }}</button>
-        <button type="button" class="ui-button" data-size="sm" data-variant="secondary" :disabled="busy" @click="setSelecting(false)">{{ s('Done', '完成') }}</button>
-      </span>
     </div>
     <GeneralSettingsStatus :busy="busy" :error="error" @reload="load()" />
     <section v-for="group in groups" :key="group.key" class="archived-group" :aria-label="group.name">
@@ -372,14 +374,15 @@ onMounted(() => {
 </template>
 
 <style scoped>
-.archived-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-3); margin-bottom: var(--space-6); }
+.archived-sticky-bar { display: grid; gap: var(--space-3); margin: calc(-1 * var(--space-2)) calc(-1 * var(--settings-page-pad-x)) var(--space-4); padding: var(--space-2) var(--settings-page-pad-x) var(--space-3); border-bottom: 1px solid var(--border); }
+.archived-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-3); }
 .archived-search { flex: 1 1 16rem; max-width: 26rem; }
 .archived-project { flex: none; }
 .archived-project :deep(.ui-select) { width: auto; min-width: 10rem; }
 .archived-project :deep(.ui-field) { padding-left: 36px; }
 .archived-batch-toggle { margin-left: auto; }
 .archived-batch-toggle[aria-pressed="true"] { border-color: var(--primary); color: var(--primary-ink); }
-.archived-selection { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2) var(--space-3); margin-bottom: var(--space-4); padding: var(--space-2) var(--space-3) var(--space-2) var(--space-4); border: 1px solid color-mix(in oklab, var(--primary) 28%, var(--border)); border-radius: var(--radius-lg); background: color-mix(in oklab, var(--primary) 6%, var(--card)); }
+.archived-selection { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2) var(--space-3); margin-bottom: 0; padding: var(--space-2) var(--space-3) var(--space-2) var(--space-4); border: 1px solid color-mix(in oklab, var(--primary) 28%, var(--border)); border-radius: var(--radius-lg); background: color-mix(in oklab, var(--primary) 6%, var(--card)); }
 .archived-select-all { flex: none; gap: var(--space-2); font-size: var(--text-sm); white-space: nowrap; }
 .archived-selected-count { color: var(--muted-foreground); font-size: var(--text-sm); font-variant-numeric: tabular-nums; }
 .archived-selection-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); margin-left: auto; }

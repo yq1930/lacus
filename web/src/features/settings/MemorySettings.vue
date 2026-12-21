@@ -178,9 +178,12 @@ onBeforeUnmount(() => {
 <template>
   <article class="settings-page">
     <ConfirmDialog ref="confirm" />
-    <header>
-      <h2 data-route-heading tabindex="-1">{{ s('Memory', '记忆') }}</h2>
-      <p>{{ s('The agent keeps what is worth knowing across sessions on this computer, and reads it when a session starts.', 'Agent 把跨会话有用的信息记在这台电脑上，新会话开始时读取。') }}</p>
+    <header class="settings-sticky-top memory-header">
+      <div class="memory-header-text">
+        <h2 data-route-heading tabindex="-1">{{ s('Memory', '记忆') }}</h2>
+        <p>{{ s('The agent keeps what is worth knowing across sessions on this computer, and reads it when a session starts.', 'Agent 把跨会话有用的信息记在这台电脑上，新会话开始时读取。') }}</p>
+      </div>
+      <button v-if="snapshot && list" type="button" class="ui-button memory-clear" data-size="md" data-variant="danger-ghost" :disabled="busy || !connection.supports('memory.clear')" @click="clearAll">{{ s('Clear all', '全部清除') }}</button>
     </header>
     <GeneralSettingsStatus :busy="busy" :error="error" @reload="load" />
     <template v-if="snapshot && list">
@@ -219,9 +222,6 @@ onBeforeUnmount(() => {
         </section>
       </div>
 
-      <div class="settings-actions">
-        <button type="button" class="ui-button" data-size="md" data-variant="danger" :disabled="busy || !connection.supports('memory.clear')" @click="clearAll">{{ s('Clear all', '全部清除') }}</button>
-      </div>
     </template>
 
     <dialog ref="editor" class="ui-dialog" data-size="lg" aria-labelledby="memory-editor-title" @cancel.prevent="closeEditor">
@@ -261,4 +261,7 @@ onBeforeUnmount(() => {
 .memory-project-title :deep(.ui-select) { width: auto; max-width: 60%; margin-left: auto; }
 .memory-content { min-height: 240px; font-family: var(--font-mono); font-size: var(--text-sm); resize: vertical; }
 .memory-delete { margin-right: auto; }
+.memory-header { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: var(--space-3); margin: calc(-1 * var(--space-3)) calc(-1 * var(--settings-page-pad-x)) var(--space-5); padding: var(--space-3) var(--settings-page-pad-x) var(--space-4); border-bottom: 1px solid var(--border); }
+.memory-header-text { min-width: 0; flex: 1 1 260px; }
+.memory-clear { flex: none; align-self: flex-start; }
 </style>

@@ -873,18 +873,24 @@ async function removeWorktree(): Promise<void> {
     <p v-if="error" class="ui-banner" data-tone="danger" role="alert">{{ error }}</p>
     <p v-if="!status && loading" class="panel-empty" role="status">{{ t("common.loading") }}</p>
 
-    <section v-if="status" class="git-card">
-      <header class="git-card-header">
-        <GitFork :size="14" aria-hidden="true" />
-        <strong class="git-branch" :title="status.branch">{{ status.branch ?? t("git.detached") }}</strong>
-        <button v-if="status.branch" type="button" class="ui-icon-button git-copy-branch" data-variant="ghost" data-size="xs" :aria-label="t('git.copyBranch')" v-tooltip="t('git.copyBranch')" @click="copyBranch(status.branch)">
-          <Copy aria-hidden="true" />
+    <header v-if="status" class="git-top-bar">
+      <GitFork :size="14" aria-hidden="true" />
+      <strong class="git-branch" :title="status.branch">{{ status.branch ?? t("git.detached") }}</strong>
+      <button v-if="status.branch" type="button" class="ui-icon-button git-copy-branch" data-variant="ghost" data-size="xs" :aria-label="t('git.copyBranch')" v-tooltip="t('git.copyBranch')" @click="copyBranch(status.branch)">
+        <Copy aria-hidden="true" />
+      </button>
+      <span v-if="worktree" class="ui-badge" data-size="sm">{{ t("git.worktree") }}</span>
+      <span class="git-top-actions">
+        <button v-if="status.managed" type="button" class="ui-icon-button git-remove-worktree" data-variant="danger-ghost" data-size="xs" :disabled="removing || running || connection.phase !== 'connected'" :aria-label="t('git.removeWorktree')" v-tooltip="t('git.removeWorktree')" @click="removeWorktree">
+          <Trash2 aria-hidden="true" />
         </button>
-        <span v-if="worktree" class="ui-badge" data-size="sm">{{ t("git.worktree") }}</span>
         <button type="button" class="ui-icon-button git-refresh" data-variant="ghost" data-size="xs" :disabled="loading" :aria-label="t('git.refresh')" v-tooltip="t('git.refresh')" @click="refresh">
           <RefreshCw :class="{ 'is-spinning': loading }" aria-hidden="true" />
         </button>
-      </header>
+      </span>
+    </header>
+
+    <section v-if="status" class="git-card">
       <dl class="git-facts">
         <div>
           <dt>{{ t("git.upstream") }}</dt>
@@ -1163,9 +1169,6 @@ async function removeWorktree(): Promise<void> {
       </template>
     </section>
 
-    <section v-if="status?.managed" class="git-card">
-      <button type="button" class="ui-button git-action" data-variant="danger" data-size="sm" :disabled="removing || running || connection.phase !== 'connected'" @click="removeWorktree">{{ t("git.removeWorktree") }}</button>
-    </section>
     <footer v-if="notes.length" class="review-bar">
       <span>{{ t("review.count", { count: notes.length }, notes.length) }}</span>
       <button type="button" class="ui-button" data-variant="ghost" data-size="sm" @click="ui.clearReviewNotes(sessionId)">{{ t("review.clear") }}</button>
@@ -1178,11 +1181,14 @@ async function removeWorktree(): Promise<void> {
 <style scoped>
 .git-panel { display: flex; min-width: 0; min-height: 0; flex-direction: column; gap: var(--space-3); padding: var(--space-3); overflow-y: auto; font-size: var(--text-sm); }
 .git-card { display: flex; flex: none; flex-direction: column; gap: var(--space-2); padding: var(--space-3); border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--card); }
+.git-top-bar { position: sticky; top: calc(-1 * var(--space-3)); z-index: 2; display: flex; min-width: 0; align-items: center; gap: var(--space-2); margin: 0 calc(-1 * var(--space-3)); padding: var(--space-3) calc(var(--space-3) * 2); border-bottom: 1px solid var(--border); background: var(--background); }
+.git-top-bar > svg { flex: none; color: var(--muted-foreground); }
+.git-top-bar > .ui-badge { flex: none; }
+.git-top-actions { display: inline-flex; flex: none; align-items: center; gap: 1px; margin-left: auto; }
 .git-card-header { display: flex; min-width: 0; align-items: center; gap: var(--space-2); }
 .git-card-header > svg { flex: none; color: var(--muted-foreground); }
 .git-branch { min-width: 0; overflow: hidden; font-family: var(--font-mono); text-overflow: ellipsis; white-space: nowrap; }
 .git-copy-branch { flex: none; margin-left: calc(-1 * var(--space-1)); }
-.git-refresh { margin-left: auto; }
 .git-tree-toggle-all { margin-left: auto; }
 .git-pr-head { display: flex; min-width: 0; align-items: center; gap: var(--space-1); }
 .git-pr-head > .git-pr-title { flex: 1; }
