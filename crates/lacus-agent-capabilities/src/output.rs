@@ -788,7 +788,18 @@ async fn parse_output(
     if cancel.is_cancelled() {
         return Err(HostError::Cancelled("Model invocation cancelled".into()));
     }
-    Err(HostError::failed(
-        "Provider stream ended without message_stop",
-    ))
+    Err(HostError::Failed {
+        message: "Provider stream ended without message_stop".into(),
+        budget: None,
+        kind: HostErrorKind::Other,
+        model: Some(Box::new(ModelFailureFacts {
+            origin: ModelFailureOrigin::StreamEvent,
+            error_type: Some(ModelFailureFacts::TRUNCATED.to_owned()),
+            message: None,
+            request_id: None,
+            transient: false,
+            retry_after: None,
+        })),
+        presentation: None,
+    })
 }

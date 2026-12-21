@@ -49,6 +49,21 @@ pub(crate) const REPORT_GUIDANCE: &str = "Inspect schedule.history for this job.
 /// A run detail set when a first-reuse binding conflicts twice (A.5.1).
 const BINDING_CONFLICT: &str = "binding_conflict";
 
+struct ReportingGuard {
+    shared: Arc<Shared>,
+    run_id: String,
+}
+
+impl Drop for ReportingGuard {
+    fn drop(&mut self) {
+        self.shared
+            .reporting
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&self.run_id);
+    }
+}
+
 /// Records a run of `window` for the job, unless one exists for that window,
 /// and starts it when it is accepted. A missed window is recorded `missed`;
 /// an overlapping run or a full host records `skipped`.
@@ -332,8 +347,15 @@ async fn finish(
     detail: String,
 ) -> Result<(), SchedulerError> {
     let run_id = run_id.to_owned();
-    shared.reporting.lock().unwrap().insert(run_id.clone());
-    let marked = run_id.clone();
+    shared
+        .reporting
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .insert(run_id.clone());
+    let reporting = ReportingGuard {
+        shared: shared.clone(),
+        run_id: run_id.clone(),
+    };
     let settled = runs::update(&shared.files, move |history| {
         let run = history
             .iter_mut()
@@ -360,17 +382,15 @@ async fn finish(
     let settled = match settled {
         Ok(settled) => settled,
         Err(error) => {
-            shared.reporting.lock().unwrap().remove(&marked);
             return Err(error);
         }
     };
     let Some(run) = settled else {
-        shared.reporting.lock().unwrap().remove(&marked);
         return Ok(());
     };
     announce(shared, &run).await;
     let outcome = report(shared, run).await;
-    shared.reporting.lock().unwrap().remove(&marked);
+    drop(reporting);
     shared.spawn(prune(shared.clone()));
     outcome
 }

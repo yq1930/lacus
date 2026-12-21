@@ -693,7 +693,7 @@ impl ModelDriver for AimuxDriver {
                 tool_names,
                 protocol,
                 cancel,
-                abort,
+                abort.clone(),
                 self.generation.clone(),
                 lease,
             );
@@ -709,6 +709,7 @@ impl ModelDriver for AimuxDriver {
             streams.push(Arc::downgrade(&stream));
             Ok(Box::pin(OwnedStream {
                 stream,
+                abort,
                 ended: false,
             }) as ModelStream)
         })
@@ -717,7 +718,15 @@ impl ModelDriver for AimuxDriver {
 
 struct OwnedStream {
     stream: Arc<Mutex<Option<ModelStream>>>,
+    abort: AbortSignal,
     ended: bool,
+}
+impl Drop for OwnedStream {
+    fn drop(&mut self) {
+        if !self.ended {
+            self.abort.abort();
+        }
+    }
 }
 impl Stream for OwnedStream {
     type Item = Result<ModelChunk, HostError>;

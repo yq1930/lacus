@@ -577,7 +577,12 @@ pub(crate) fn convert(
                 &mut following,
             )?,
         };
-        prompt.push(message);
+        if !matches!(
+            &message,
+            LanguageModelMessage::Assistant { content, .. } if content.is_empty()
+        ) {
+            prompt.push(message);
+        }
     }
     if !following.is_empty() {
         prompt.push(LanguageModelMessage::User {
@@ -587,43 +592,6 @@ pub(crate) fn convert(
     }
     if cache_prefix_messages == Some(request.messages.len()) && cache_prefix_end.is_none() {
         cache_prefix_end = Some(prompt.len());
-    }
-    match kind {
-        ProviderKind::Anthropic => {
-            let (prefix, blocks) = match cache_prefix_end {
-                Some(end) => (&prompt[..end], logical_blocks(&prompt[..end])),
-                None => (&prompt[..], logical_blocks(&prompt)),
-            };
-            let tail_is_cacheable = prefix.last().is_some_and(is_cacheable_message);
-            if (tail_is_cacheable || cache_prefix_end.is_some()) && !blocks.is_empty() {
-                if blocks.len() >= 2 && cache_breakpoints + 2 <= ANTHROPIC_CACHE_BREAKPOINTS {
-                    for index in blocks[blocks.len() - 2..].iter().copied() {
-                        mark_message_cache_breakpoint(&mut prompt[index], cache_breakpoint());
-                    }
-                } else if cache_breakpoints < ANTHROPIC_CACHE_BREAKPOINTS
-                    && let Some(&index) = blocks.last()
-                {
-                    mark_message_cache_breakpoint(&mut prompt[index], cache_breakpoint());
-                }
-            }
-        }
-        ProviderKind::Bedrock => {
-            let blocks = match cache_prefix_end {
-                Some(end) => logical_blocks(&prompt[..end]),
-                None => logical_blocks(&prompt),
-            };
-            if !blocks.is_empty() {
-                let start = blocks.len().saturating_sub(2);
-                for index in blocks[start..].iter().copied() {
-                    if cache_breakpoints >= BEDROCK_CACHE_BREAKPOINTS {
-                        break;
-                    }
-                    mark_message_cache_breakpoint(&mut prompt[index], bedrock_cache_point());
-                    cache_breakpoints += 1;
-                }
-            }
-        }
-        _ => {}
     }
 
     let mut options = CallOptions {
@@ -767,7 +735,7 @@ pub(crate) fn convert(
             .and_then(Value::as_str)
             .is_some_and(|kind| matches!(kind, "enabled" | "adaptive"))
     {
-        strip_reasoning(&mut options.prompt, kind);
+        strip_reasoning(&mut options.prompt, &mut cache_prefix_end, kind);
     }
     if *kind == ProviderKind::Bedrock
         && options
@@ -780,7 +748,7 @@ pub(crate) fn convert(
             .and_then(Value::as_str)
             != Some("enabled")
     {
-        strip_reasoning(&mut options.prompt, kind);
+        strip_reasoning(&mut options.prompt, &mut cache_prefix_end, kind);
     }
     if matches!(
         kind,
@@ -790,7 +758,53 @@ pub(crate) fn convert(
             | ProviderKind::Gemini
     ) && reasoning_explicitly_disabled(kind, preset, &options)
     {
-        strip_reasoning(&mut options.prompt, kind);
+        strip_reasoning(&mut options.prompt, &mut cache_prefix_end, kind);
+    }
+    match kind {
+        ProviderKind::Anthropic => {
+            let (prefix, blocks) = match cache_prefix_end {
+                Some(end) => (
+                    &options.prompt[..end],
+                    logical_blocks(&options.prompt[..end]),
+                ),
+                None => (&options.prompt[..], logical_blocks(&options.prompt)),
+            };
+            let tail_is_cacheable = prefix.last().is_some_and(is_cacheable_message);
+            if (tail_is_cacheable || cache_prefix_end.is_some()) && !blocks.is_empty() {
+                if blocks.len() >= 2 && cache_breakpoints + 2 <= ANTHROPIC_CACHE_BREAKPOINTS {
+                    for index in blocks[blocks.len() - 2..].iter().copied() {
+                        mark_message_cache_breakpoint(
+                            &mut options.prompt[index],
+                            cache_breakpoint(),
+                        );
+                    }
+                } else if cache_breakpoints < ANTHROPIC_CACHE_BREAKPOINTS
+                    && let Some(&index) = blocks.last()
+                {
+                    mark_message_cache_breakpoint(&mut options.prompt[index], cache_breakpoint());
+                }
+            }
+        }
+        ProviderKind::Bedrock => {
+            let blocks = match cache_prefix_end {
+                Some(end) => logical_blocks(&options.prompt[..end]),
+                None => logical_blocks(&options.prompt),
+            };
+            if !blocks.is_empty() {
+                let start = blocks.len().saturating_sub(2);
+                for index in blocks[start..].iter().copied() {
+                    if cache_breakpoints >= BEDROCK_CACHE_BREAKPOINTS {
+                        break;
+                    }
+                    mark_message_cache_breakpoint(
+                        &mut options.prompt[index],
+                        bedrock_cache_point(),
+                    );
+                    cache_breakpoints += 1;
+                }
+            }
+        }
+        _ => {}
     }
     let call_id = request
         .metadata
@@ -1481,15 +1495,39 @@ fn reasoning_explicitly_disabled(
     }
 }
 
-fn strip_reasoning(prompt: &mut [LanguageModelMessage], kind: &ProviderKind) {
+fn strip_reasoning(
+    prompt: &mut Vec<LanguageModelMessage>,
+    cache_prefix_end: &mut Option<usize>,
+    kind: &ProviderKind,
+) {
     let mut dropped = 0;
-    for message in prompt {
+    for message in prompt.iter_mut() {
         if let LanguageModelMessage::Assistant { content, .. } = message {
             content.retain(|part| {
                 let keep = !matches!(part, AssistantPart::Reasoning(_));
                 dropped += usize::from(!keep);
                 keep
             });
+        }
+    }
+    let original_end = *cache_prefix_end;
+    let mut removed_before_end = 0usize;
+    let mut index = 0;
+    prompt.retain(|message| {
+        let keep = !matches!(
+            message,
+            LanguageModelMessage::Assistant { content, .. } if content.is_empty()
+        );
+        if !keep && original_end.is_some_and(|end| index < end) {
+            removed_before_end += 1;
+        }
+        index += 1;
+        keep
+    });
+    if let Some(end) = cache_prefix_end.as_mut() {
+        *end = end.saturating_sub(removed_before_end);
+        if *end == 0 {
+            *cache_prefix_end = None;
         }
     }
     for _ in 0..dropped {

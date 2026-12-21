@@ -28,6 +28,12 @@ const START_TIMEOUT: Duration = Duration::from_secs(90);
 /// How long the forwarded port may take to answer.
 const FORWARD_TIMEOUT: Duration = Duration::from_secs(20);
 const STOP_TIMEOUT: Duration = Duration::from_secs(35);
+/// How long probing a host may take.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long copying the backend to a host may take.
+const INSTALL_TIMEOUT: Duration = Duration::from_secs(180);
+/// How much of a subprocess's error output is kept.
+const OUTPUT_LIMIT: usize = 64 * 1024;
 /// How much of `ssh`'s stderr an error quotes.
 const STDERR_TAIL: usize = 600;
 const NAME_MAX: usize = 80;
@@ -90,6 +96,31 @@ pub struct Ssh {
 }
 
 type Failure = String;
+
+struct ConnectingGuard {
+    ssh: Arc<Ssh>,
+    host_id: String,
+}
+
+impl ConnectingGuard {
+    fn acquire(ssh: Arc<Ssh>, host_id: String) -> Option<Self> {
+        if ssh.connecting.lock().unwrap().insert(host_id.clone()) {
+            Some(Self { ssh, host_id })
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for ConnectingGuard {
+    fn drop(&mut self) {
+        self.ssh
+            .connecting
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&self.host_id);
+    }
+}
 
 impl Ssh {
     fn file(app: &AppHandle) -> PathBuf {
@@ -343,12 +374,10 @@ pub async fn open_ssh_host(
         let _ = window.set_focus();
         return Ok(());
     }
-    if !ssh.connecting.lock().unwrap().insert(host.id.clone()) {
+    let Some(_connecting) = ConnectingGuard::acquire(ssh.clone(), host.id.clone()) else {
         return Err(format!("正在连接 {}，请稍候。", host.name));
-    }
-    let result = connect_and_show(&app, &ssh, &host).await;
-    ssh.connecting.lock().unwrap().remove(&host.id);
-    result
+    };
+    connect_and_show(&app, &ssh, &host).await
 }
 
 async fn connect_and_show(app: &AppHandle, ssh: &Arc<Ssh>, host: &Host) -> Result<(), Failure> {
@@ -370,12 +399,12 @@ async fn connect_and_show(app: &AppHandle, ssh: &Arc<Ssh>, host: &Host) -> Resul
     // Removed or changed while connecting: what answered is not the host
     // the list now names. The check and the insert share the links' lock,
     // which saving and removing a host take to end its link.
+    let listed = ssh.host(app, &host.id).ok();
     let replaced = {
         let mut links = ssh.links.lock().unwrap();
-        if ssh
-            .host(app, &host.id)
-            .ok()
-            .is_none_or(|listed| !same_address(&listed, host))
+        if listed
+            .as_ref()
+            .is_none_or(|listed| !same_address(listed, host))
         {
             drop(links);
             stop_link(host, connected);
@@ -387,6 +416,24 @@ async fn connect_and_show(app: &AppHandle, ssh: &Arc<Ssh>, host: &Host) -> Resul
         // A link opened meanwhile reaches the same remote service: only its
         // own ssh processes end.
         stop_children([&mut replaced.forward, &mut replaced.holder]);
+    }
+    if ssh
+        .host(app, &host.id)
+        .ok()
+        .is_none_or(|listed| !same_address(&listed, host))
+    {
+        let removed = {
+            let mut links = ssh.links.lock().unwrap();
+            if links.get(&host.id).is_some_and(|link| link.run == run) {
+                links.remove(&host.id)
+            } else {
+                None
+            }
+        };
+        if let Some(link) = removed {
+            stop_link(host, link);
+        }
+        return Err(changed());
     }
     watch(app, ssh, host, run);
     if let Err(error) = show(app, host, &label, url) {
@@ -547,11 +594,11 @@ fn lost(app: &AppHandle, host: &Host) {
                 let Ok(host) = ssh.host(&app, &id) else {
                     return;
                 };
-                if !ssh.connecting.lock().unwrap().insert(host.id.clone()) {
+                let Some(_connecting) = ConnectingGuard::acquire(ssh.clone(), host.id.clone())
+                else {
                     return;
-                }
+                };
                 let result = connect_and_show(&app, &ssh, &host).await;
-                ssh.connecting.lock().unwrap().remove(&host.id);
                 if let Err(error) = result
                     && let Some(window) = app.get_webview_window(&label)
                 {
@@ -767,7 +814,7 @@ fn remote_paths(build: &str) -> String {
 }
 
 fn probe(host: &Host, build: &str) -> Result<Probe, Failure> {
-    let output = remote(
+    let mut child = remote(
         host,
         &format!(
             "{}; uname -s; uname -m; if test -x \"$d/lacus-cli\" && test -f \"$d/.complete\"; then echo installed; else echo missing; fi",
@@ -776,12 +823,20 @@ fn probe(host: &Host, build: &str) -> Result<Probe, Failure> {
     )
     .stdout(Stdio::piped())
     .stderr(Stdio::piped())
-    .output()
+    .spawn()
     .map_err(|error| format!("无法运行 ssh：{error}"))?;
-    if !output.status.success() {
-        return Err(ssh_failure(host, &output.stderr));
+    let stdout = child.stdout.take().expect("piped stdout");
+    let stderr = child.stderr.take().expect("piped stderr");
+    let stdout = std::thread::spawn(move || read_tail(stdout, OUTPUT_LIMIT));
+    let stderr = std::thread::spawn(move || read_tail(stderr, OUTPUT_LIMIT));
+    let status = wait_timeout(&mut child, PROBE_TIMEOUT)
+        .map_err(|error| format!("无法连接 {}：{error}", host.name))?;
+    let stdout = stdout.join().unwrap_or_default();
+    let stderr = stderr.join().unwrap_or_default();
+    if !status.success() {
+        return Err(ssh_failure(host, &stderr));
     }
-    let text = String::from_utf8_lossy(&output.stdout);
+    let text = String::from_utf8_lossy(&stdout);
     let lines: Vec<&str> = text
         .lines()
         .map(str::trim)
@@ -813,28 +868,147 @@ fn install(host: &Host, payload: &Payload, probe: &Probe) -> Result<(), Failure>
         .spawn()
         .map_err(|error| format!("无法读取要复制的后端：{error}"))?;
     let stdout = source.stdout.take().expect("piped stdout");
-    let output = remote(host, &script)
+    let stderr = source.stderr.take().expect("piped stderr");
+    let source_stderr = std::thread::spawn(move || read_tail(stderr, OUTPUT_LIMIT));
+    let mut ssh = match remote(host, &script)
         .stdin(Stdio::from(stdout))
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
-        .output();
-    let source_status = source.wait();
-    let output = output.map_err(|error| format!("无法运行 ssh：{error}"))?;
-    if !matches!(source_status, Ok(status) if status.success()) {
-        let mut stderr = String::new();
-        if let Some(mut pipe) = source.stderr.take() {
-            let _ = pipe.read_to_string(&mut stderr);
+        .spawn()
+    {
+        Ok(ssh) => ssh,
+        Err(error) => {
+            let _ = source.kill();
+            let _ = source.wait();
+            let _ = source_stderr.join();
+            return Err(format!("无法运行 ssh：{error}"));
         }
-        return Err(format!("无法打包要复制的后端：{}", stderr.trim()));
-    }
-    if !output.status.success() {
+    };
+    let ssh_stderr = ssh.stderr.take().expect("piped stderr");
+    let ssh_stderr = std::thread::spawn(move || read_tail(ssh_stderr, OUTPUT_LIMIT));
+    let deadline = Instant::now() + INSTALL_TIMEOUT;
+    let ssh_status = match wait_until(&mut ssh, deadline) {
+        Ok(Some(status)) => status,
+        Ok(None) => {
+            let _ = ssh.kill();
+            let _ = ssh.wait();
+            let _ = source.kill();
+            let _ = source.wait();
+            let _ = source_stderr.join();
+            let _ = ssh_stderr.join();
+            return Err(format!(
+                "复制后端到 {} 失败：超时（{} 秒）",
+                host.name,
+                INSTALL_TIMEOUT.as_secs()
+            ));
+        }
+        Err(error) => {
+            let _ = ssh.kill();
+            let _ = ssh.wait();
+            let _ = source.kill();
+            let _ = source.wait();
+            let _ = source_stderr.join();
+            let _ = ssh_stderr.join();
+            return Err(format!("无法运行 ssh：{error}"));
+        }
+    };
+    if !ssh_status.success() {
+        let source_failed = matches!(source.try_wait(), Ok(Some(status)) if !status.success());
+        let _ = source.kill();
+        let _ = source.wait();
+        let source_stderr = source_stderr.join().unwrap_or_default();
+        let ssh_stderr = ssh_stderr.join().unwrap_or_default();
+        if source_failed {
+            return Err(format!(
+                "无法打包要复制的后端：{}",
+                String::from_utf8_lossy(&source_stderr).trim()
+            ));
+        }
         return Err(format!(
             "复制后端到 {} 失败：{}",
             host.name,
-            tail(&output.stderr)
+            tail(&ssh_stderr)
+        ));
+    }
+    let source_status = match wait_until(&mut source, deadline) {
+        Ok(Some(status)) => status,
+        Ok(None) => {
+            let _ = source.kill();
+            let _ = source.wait();
+            let _ = source_stderr.join();
+            let _ = ssh_stderr.join();
+            return Err(format!(
+                "无法打包要复制的后端：超时（{} 秒）",
+                INSTALL_TIMEOUT.as_secs()
+            ));
+        }
+        Err(error) => {
+            let _ = source.kill();
+            let _ = source.wait();
+            let _ = source_stderr.join();
+            let _ = ssh_stderr.join();
+            return Err(format!("无法打包要复制的后端：{error}"));
+        }
+    };
+    let source_stderr = source_stderr.join().unwrap_or_default();
+    let _ = ssh_stderr.join();
+    if !source_status.success() {
+        return Err(format!(
+            "无法打包要复制的后端：{}",
+            String::from_utf8_lossy(&source_stderr).trim()
         ));
     }
     Ok(())
+}
+
+fn wait_until(
+    child: &mut Child,
+    deadline: Instant,
+) -> std::io::Result<Option<std::process::ExitStatus>> {
+    loop {
+        match child.try_wait()? {
+            Some(status) => return Ok(Some(status)),
+            None if Instant::now() >= deadline => return Ok(None),
+            None => std::thread::sleep(Duration::from_millis(25)),
+        }
+    }
+}
+
+fn wait_timeout(
+    child: &mut Child,
+    timeout: Duration,
+) -> std::result::Result<std::process::ExitStatus, String> {
+    match wait_until(child, Instant::now() + timeout) {
+        Ok(Some(status)) => Ok(status),
+        Ok(None) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            Err(format!("超时（{} 秒）", timeout.as_secs()))
+        }
+        Err(error) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            Err(error.to_string())
+        }
+    }
+}
+
+fn read_tail(mut pipe: impl Read, limit: usize) -> Vec<u8> {
+    let mut kept = Vec::new();
+    let mut buffer = [0u8; 8192];
+    loop {
+        match pipe.read(&mut buffer) {
+            Ok(0) | Err(_) => break,
+            Ok(read) => {
+                kept.extend_from_slice(&buffer[..read]);
+                let excess = kept.len().saturating_sub(limit);
+                if excess > 0 {
+                    kept.drain(..excess);
+                }
+            }
+        }
+    }
+    kept
 }
 
 /// The holder runs under the account's login shell, so the tools its
@@ -1035,6 +1209,7 @@ fn http_answers(port: u16) -> bool {
         return false;
     };
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
     if stream
         .write_all(format!("HEAD / HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\n\r\n").as_bytes())
         .is_err()

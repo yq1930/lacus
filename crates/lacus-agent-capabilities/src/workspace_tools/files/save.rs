@@ -112,6 +112,9 @@ fn replace(
         text.to_owned()
     };
     let bytes = [bom, body.as_bytes()].concat();
+    if bytes.len() as u64 > SAVE_MAX_BYTES {
+        return Err(not_editable(format!("{display} is too large to edit here")));
+    }
     match write_target(
         path,
         &bytes,

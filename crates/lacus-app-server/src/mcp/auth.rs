@@ -199,10 +199,28 @@ impl Default for KeyState {
     }
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct TokenStamp {
+    access: Option<String>,
+    refresh: Option<String>,
+}
+
+impl TokenStamp {
+    fn of(document: &Document, key: &CredentialKey) -> Option<Self> {
+        let record = document.get(key)?;
+        let tokens = record.tokens.as_ref();
+        Some(Self {
+            access: tokens.map(|tokens| tokens.access_token.clone()),
+            refresh: tokens.and_then(|tokens| tokens.refresh_token.clone()),
+        })
+    }
+}
+
 pub struct McpAuth {
     store: Store,
     http: reqwest_mcp::Client,
     keys: Mutex<HashMap<CredentialKey, KeyState>>,
+    refreshes: Mutex<HashMap<CredentialKey, Arc<tokio::sync::Mutex<()>>>>,
     /// Each key's attempts. This lock orders attempt state (design §7):
     /// every change to it holds the lock, and an exchange holds it from its
     /// final currency check through its publication. Its holders never wait
@@ -223,6 +241,7 @@ impl McpAuth {
             store: Store::new(files, root)?,
             http: oauth::http()?,
             keys: Mutex::default(),
+            refreshes: Mutex::default(),
             attempts: tokio::sync::Mutex::default(),
             stopping: CancellationToken::new(),
             gate: Mutex::new(()),
@@ -253,6 +272,15 @@ impl McpAuth {
 
     fn changed(&self, key: &CredentialKey, usable: bool) {
         self.key(key, |state| state.usable.send_replace(usable));
+    }
+
+    fn refresh_gate(&self, key: &CredentialKey) -> Arc<tokio::sync::Mutex<()>> {
+        self.refreshes
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .entry(key.clone())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
     }
 
     /// The attempts lock, for a caller that may leave while a publication
@@ -464,9 +492,10 @@ impl McpAuth {
         attempt_id: Uuid,
         code: String,
     ) -> Result<(), McpAuthError> {
-        let mut locked = match self.store.lock(&self.stopping).await {
-            Ok(locked) => locked,
-            Err(error) => {
+        let gate = self.refresh_gate(&key);
+        let _exchange = tokio::select! {
+            biased;
+            _ = self.stopping.cancelled() => {
                 if let Some(attempt) = self
                     .attempts
                     .lock()
@@ -476,7 +505,25 @@ impl McpAuth {
                 {
                     attempt.exchanging = false;
                 }
-                return Err(closed(error));
+                return Err(McpAuthError::Closed);
+            }
+            guard = gate.lock() => guard,
+        };
+        let stamp = {
+            match self.store.lock(&self.stopping).await {
+                Ok(locked) => TokenStamp::of(&locked.document, &key),
+                Err(error) => {
+                    if let Some(attempt) = self
+                        .attempts
+                        .lock()
+                        .await
+                        .get_mut(&key)
+                        .and_then(|slot| slot.get(attempt_id))
+                    {
+                        attempt.exchanging = false;
+                    }
+                    return Err(closed(error));
+                }
             }
         };
         let current = self
@@ -492,21 +539,41 @@ impl McpAuth {
         let Some((verifier, client, binding)) = current else {
             return Err(McpAuthError::AttemptClosed);
         };
-        let response = oauth::token(
-            &self.http,
-            &binding.token_endpoint,
-            &client,
-            &binding.resource,
-            oauth::Grant::Code {
-                code: &code,
-                verifier: &verifier,
-            },
-            &binding.requested_scopes,
-        )
-        .await;
+        let response = tokio::select! {
+            biased;
+            response = oauth::token(
+                &self.http,
+                &binding.token_endpoint,
+                &client,
+                &binding.resource,
+                oauth::Grant::Code {
+                    code: &code,
+                    verifier: &verifier,
+                },
+                &binding.requested_scopes,
+            ) => response,
+            _ = self.stopping.cancelled() => {
+                if let Some(attempt) = self
+                    .attempts
+                    .lock()
+                    .await
+                    .get_mut(&key)
+                    .and_then(|slot| slot.get(attempt_id))
+                {
+                    attempt.exchanging = false;
+                }
+                return Err(McpAuthError::Closed);
+            }
+        };
+        let mut locked = self
+            .store
+            .lock(&CancellationToken::new())
+            .await
+            .map_err(closed)?;
         let mut attempts = self.attempts.lock().await;
         let Some(slot) = attempts.get_mut(&key).filter(|slot| slot.is(attempt_id)) else {
             drop(attempts);
+            drop(locked);
             if let (Ok(tokens), Some(endpoint)) = (&response, &binding.revocation_endpoint) {
                 self.revoke(endpoint, &client, tokens).await;
             }
@@ -515,6 +582,15 @@ impl McpAuth {
         let mut unwritten = None;
         let result = match response {
             Ok(tokens) => {
+                if TokenStamp::of(&locked.document, &key) != stamp {
+                    slot.current = None;
+                    drop(attempts);
+                    drop(locked);
+                    if let Some(endpoint) = &binding.revocation_endpoint {
+                        self.revoke(endpoint, &client, &tokens).await;
+                    }
+                    return Err(McpAuthError::AttemptClosed);
+                }
                 let record = Record::new(&key, binding.clone(), client.clone(), tokens.clone());
                 locked.document.put(record);
                 let written = locked.write().await;
@@ -536,7 +612,8 @@ impl McpAuth {
                 return Err(McpAuthError::Unavailable);
             }
             Err(oauth::TokenError::InvalidClient) => {
-                if let Some(record) = locked.document.get_mut(&key)
+                if TokenStamp::of(&locked.document, &key) == stamp
+                    && let Some(record) = locked.document.get_mut(&key)
                     && record
                         .client
                         .as_ref()
@@ -555,6 +632,7 @@ impl McpAuth {
         };
         slot.current = None;
         drop(attempts);
+        drop(locked);
         if let (Some(tokens), Some(endpoint)) = (&unwritten, &binding.revocation_endpoint) {
             self.revoke(endpoint, &client, tokens).await;
         }
@@ -566,16 +644,25 @@ impl McpAuth {
     async fn revoke(&self, endpoint: &str, client: &store::Client, tokens: &store::Tokens) -> bool {
         let mut revoked = true;
         if let Some(refresh) = &tokens.refresh_token {
-            revoked &= oauth::revoke(&self.http, endpoint, client, refresh, "refresh_token").await;
+            let call = tokio::select! {
+                biased;
+                _ = self.stopping.cancelled() => return false,
+                result = oauth::revoke(&self.http, endpoint, client, refresh, "refresh_token") => result,
+            };
+            revoked &= call;
         }
-        revoked &= oauth::revoke(
-            &self.http,
-            endpoint,
-            client,
-            &tokens.access_token,
-            "access_token",
-        )
-        .await;
+        let call = tokio::select! {
+            biased;
+            _ = self.stopping.cancelled() => return false,
+            result = oauth::revoke(
+                &self.http,
+                endpoint,
+                client,
+                &tokens.access_token,
+                "access_token",
+            ) => result,
+        };
+        revoked &= call;
         revoked
     }
 
@@ -591,8 +678,21 @@ impl McpAuth {
                 slot.current = None;
             }
             self.owned(cancel, move |auth| async move {
-                let mut locked = auth.store.lock(&auth.stopping).await.map_err(closed)?;
-                let record = locked.document.remove(&target);
+                let gate = auth.refresh_gate(&target);
+                let _logout = tokio::select! {
+                    biased;
+                    _ = auth.stopping.cancelled() => return Err(McpAuthError::Closed),
+                    guard = gate.lock() => guard,
+                };
+                let record = {
+                    let mut locked = auth.store.lock(&auth.stopping).await.map_err(closed)?;
+                    let record = locked.document.remove(&target);
+                    if record.is_some() {
+                        locked.write().await?;
+                    }
+                    drop(locked);
+                    record
+                };
                 let revoked = match &record {
                     Some(Record {
                         revocation_endpoint: Some(endpoint),
@@ -602,9 +702,6 @@ impl McpAuth {
                     }) => auth.revoke(endpoint, client, tokens).await,
                     _ => false,
                 };
-                if record.is_some() {
-                    locked.write().await?;
-                }
                 {
                     let mut attempts = auth.attempts.lock().await;
                     let slot = attempts.entry(target.clone()).or_default();
@@ -626,11 +723,16 @@ impl McpAuth {
         result.map(|(revoked, _)| revoked)
     }
 
-    /// Refreshes the key's tokens, holding the store lock from the re-read
-    /// through the request to the replace, so one refresh runs per key
-    /// across Sessions and daemons sharing the home (design §5.6).
+    /// Refreshes the key's tokens, serializing refreshes for one key across
+    /// Sessions and daemons sharing the home (design §5.6).
     async fn refresh(self: Arc<Self>, key: CredentialKey, stale: Stale) -> Result<String, Refusal> {
         let started = Instant::now();
+        let gate = self.refresh_gate(&key);
+        let _refresh = tokio::select! {
+            biased;
+            _ = self.stopping.cancelled() => return Err(Refusal::Unavailable),
+            guard = gate.lock() => guard,
+        };
         let mut locked = self
             .store
             .lock(&self.stopping)
@@ -648,6 +750,7 @@ impl McpAuth {
         let issuer = record.issuer.clone();
         let still_valid = tokens.expires_at.is_none_or(|at| at > oauth::now());
         let current = tokens.access_token.clone();
+        let stamp = TokenStamp::of(&locked.document, &key);
         let (Some(refresh_token), Some(client)) =
             (tokens.refresh_token.clone(), record.client.clone())
         else {
@@ -659,23 +762,46 @@ impl McpAuth {
             self.changed(&key, false);
             return Err(Refusal::Expired);
         };
+        let endpoint = record.token_endpoint.clone();
+        let resource = record.resource.clone();
+        let scopes = tokens.scopes.clone();
+        drop(locked);
         if self.stopping.is_cancelled() {
             return Err(Refusal::Unavailable);
         }
-        let response = oauth::token(
-            &self.http,
-            &record.token_endpoint,
-            &client,
-            &record.resource,
-            oauth::Grant::Refresh(&refresh_token),
-            &tokens.scopes,
-        )
-        .await;
-        let record = locked.document.get_mut(&key).unwrap();
+        let response = tokio::select! {
+            biased;
+            response = oauth::token(
+                &self.http,
+                &endpoint,
+                &client,
+                &resource,
+                oauth::Grant::Refresh(&refresh_token),
+                &scopes,
+            ) => response,
+            _ = self.stopping.cancelled() => return Err(Refusal::Unavailable),
+        };
         let result = match response {
             Ok(mut tokens) => {
                 tokens.refresh_token.get_or_insert(refresh_token);
                 let access = tokens.access_token.clone();
+                let mut locked = self
+                    .store
+                    .lock(&CancellationToken::new())
+                    .await
+                    .map_err(|_| Refusal::Unavailable)?;
+                if TokenStamp::of(&locked.document, &key) != stamp {
+                    let current = locked.document.get(&key);
+                    return match current.and_then(|record| record.tokens.as_ref()) {
+                        Some(tokens) => Ok(tokens.access_token.clone()),
+                        None if current.is_some() => Err(Refusal::Expired),
+                        None => Err(Refusal::Required),
+                    };
+                }
+                let record = locked
+                    .document
+                    .get_mut(&key)
+                    .expect("the record is still present");
                 record.tokens = Some(tokens);
                 locked.write().await.map_err(|_| Refusal::Unavailable)?;
                 self.changed(&key, true);
@@ -683,13 +809,31 @@ impl McpAuth {
             }
             // Only a refused grant or client ends the credential (§5.6).
             Err(error @ (oauth::TokenError::Rejected | oauth::TokenError::InvalidClient)) => {
-                record.tokens = None;
-                if matches!(error, oauth::TokenError::InvalidClient) {
-                    record.client = None;
+                let mut locked = self
+                    .store
+                    .lock(&CancellationToken::new())
+                    .await
+                    .map_err(|_| Refusal::Unavailable)?;
+                if TokenStamp::of(&locked.document, &key) == stamp {
+                    let record = locked
+                        .document
+                        .get_mut(&key)
+                        .expect("the record is still present");
+                    record.tokens = None;
+                    if matches!(error, oauth::TokenError::InvalidClient) {
+                        record.client = None;
+                    }
+                    locked.write().await.map_err(|_| Refusal::Unavailable)?;
+                    self.changed(&key, false);
+                    Err(Refusal::Expired)
+                } else {
+                    let current = locked.document.get(&key);
+                    match current.and_then(|record| record.tokens.as_ref()) {
+                        Some(tokens) => Ok(tokens.access_token.clone()),
+                        None if current.is_some() => Err(Refusal::Expired),
+                        None => Err(Refusal::Required),
+                    }
                 }
-                locked.write().await.map_err(|_| Refusal::Unavailable)?;
-                self.changed(&key, false);
-                Err(Refusal::Expired)
             }
             Err(oauth::TokenError::Unavailable | oauth::TokenError::Failed(_)) => match stale {
                 Stale::Expiring if still_valid => Ok(current),

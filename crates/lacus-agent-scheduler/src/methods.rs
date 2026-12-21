@@ -529,7 +529,10 @@ pub(crate) fn window_after(job: &Job, runs: &[Run]) -> DateTime<Utc> {
         job.enabled_at
             .as_deref()
             .and_then(canonical_instant)
-            .map(|anchor| anchor - Duration::milliseconds(1))
+            .map(|anchor| match job.schedule {
+                Schedule::Every(_) => anchor,
+                _ => anchor - Duration::milliseconds(1),
+            })
     })
     .unwrap_or_else(Utc::now)
 }

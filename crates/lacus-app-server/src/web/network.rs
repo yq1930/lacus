@@ -21,8 +21,16 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 
 pub const DOWNLOAD_LIMIT: usize = 5 * 1024 * 1024;
+const MAX_WIRE_BYTES: usize = DOWNLOAD_LIMIT * 2;
 const ERROR_BODY_LIMIT: usize = 4 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WebError {
@@ -1035,13 +1043,21 @@ async fn send(
     if cancel.is_cancelled() {
         return Err(WebError::new("cancelled", "Call cancelled."));
     }
-    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
-        .await
-        .map_err(|_| WebError::new("connect_failed", "The connection failed."))?;
-    let conn_task = tokio::spawn(async move {
+    let handshake = tokio::time::timeout(
+        CONNECT_TIMEOUT,
+        hyper::client::conn::http1::handshake(TokioIo::new(stream)),
+    );
+    let (mut sender, conn) = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(WebError::new("cancelled", "Call cancelled.")),
+        result = handshake => result
+            .map_err(|_| WebError::new("timeout", "Connection timed out."))?
+            .map_err(|_| WebError::new("connect_failed", "The connection failed."))?,
+    };
+    let _conn_task = AbortOnDrop(tokio::spawn(async move {
         let _ = conn.await;
-    });
-    let result = async {
+    }));
+    async {
         let path_and_query = match url.query() {
             Some(q) => format!("{}?{q}", url.path()),
             None => url.path().to_owned(),
@@ -1117,6 +1133,7 @@ async fn send(
         let mut body_stream = response.into_body();
         let mut raw = Vec::new();
         let mut decode_failed = false;
+        let mut wire_bytes = 0usize;
         loop {
             let next_frame = tokio::select! {
                 _ = cancel.cancelled() => return Err(WebError::new("cancelled", "Call cancelled.")),
@@ -1133,6 +1150,13 @@ async fn send(
                 Err(_) => break,
             };
             if let Ok(data) = frame.into_data() {
+                wire_bytes = wire_bytes.saturating_add(data.len());
+                if wire_bytes > MAX_WIRE_BYTES {
+                    return Err(WebError::new(
+                        "connect_failed",
+                        "The response exceeded the size limit.",
+                    ));
+                }
                 if !success {
                     let remaining = ERROR_BODY_LIMIT.saturating_sub(raw.len());
                     if remaining > 0 {
@@ -1170,9 +1194,7 @@ async fn send(
             download_limited,
         })
     }
-    .await;
-    conn_task.abort();
-    result
+    .await
 }
 
 fn is_tunnel_hostname(host: &str) -> bool {

@@ -32,8 +32,8 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{
-    io::{AsyncBufReadExt, BufReader},
-    process::{Child, Command},
+    io::{AsyncBufReadExt, AsyncReadExt, BufReader},
+    process::{Child, ChildStderr, Command},
     sync::{Mutex as AsyncMutex, mpsc, oneshot, watch},
 };
 use tokio_tungstenite::tungstenite::Message;
@@ -57,6 +57,8 @@ const VIEW_IDLE: Duration = Duration::from_secs(5);
 /// The user's input keeps the browser open as a call does, noted at most this often.
 const INPUT_KEEPALIVE: Duration = Duration::from_secs(30);
 const INPUT_TEXT_LIMIT: usize = 10_000;
+const STDERR_LINE_LIMIT: usize = 8 * 1024;
+const STDERR_TOTAL_LIMIT: usize = 64 * 1024;
 /// The keys besides text that the user can press in the page, with their
 /// Windows virtual key codes. Tab stays with the window, so the keyboard can
 /// leave the live view.
@@ -340,13 +342,19 @@ impl Browser {
             Ok(request) => request,
             Err(message) => return ToolResult::error(message),
         };
-        let mut page = self.page.lock().await;
         let outcome = tokio::select! {
+            biased;
             _ = cancel.cancelled() => Err("Call cancelled.".to_owned()),
             _ = self.closing.cancelled() => Err("Call cancelled.".to_owned()),
-            outcome = act(&mut page, request, &self.screen) => outcome,
+            page = self.page.lock() => {
+                let mut page = page;
+                tokio::select! {
+                    _ = cancel.cancelled() => Err("Call cancelled.".to_owned()),
+                    _ = self.closing.cancelled() => Err("Call cancelled.".to_owned()),
+                    outcome = act(&mut page, request, &self.screen) => outcome,
+                }
+            }
         };
-        drop(page);
         let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
         self.close_when_idle(call);
         outcome.unwrap_or_else(ToolResult::error)
@@ -501,6 +509,70 @@ struct Page {
     screen: Arc<Screen>,
 }
 
+struct LaunchGuard {
+    profile: Option<PathBuf>,
+    child: Option<Child>,
+    cdp_closed: Option<CancellationToken>,
+}
+
+impl LaunchGuard {
+    fn new(profile: PathBuf, child: Child) -> Self {
+        Self {
+            profile: Some(profile),
+            child: Some(child),
+            cdp_closed: None,
+        }
+    }
+
+    fn disarm(&mut self) -> (PathBuf, Child) {
+        self.cdp_closed = None;
+        (
+            self.profile
+                .take()
+                .expect("the launch guard owns a profile"),
+            self.child.take().expect("the launch guard owns the child"),
+        )
+    }
+}
+
+impl Drop for LaunchGuard {
+    fn drop(&mut self) {
+        if let Some(closed) = self.cdp_closed.take() {
+            closed.cancel();
+        }
+        let Some(mut child) = self.child.take() else {
+            if let Some(profile) = self.profile.take() {
+                cleanup_profile(profile);
+            }
+            return;
+        };
+        let _ = child.start_kill();
+        let profile = self.profile.take();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let _ = child.wait().await;
+                if let Some(profile) = profile {
+                    let _ =
+                        tokio::task::spawn_blocking(move || std::fs::remove_dir_all(profile)).await;
+                }
+            });
+        } else {
+            drop(child);
+            if let Some(profile) = profile {
+                cleanup_profile(profile);
+            }
+        }
+    }
+}
+
+fn cleanup_profile(profile: PathBuf) {
+    let _ = std::thread::Builder::new()
+        .name("lacus-browser-cleanup".into())
+        .spawn(move || {
+            let _ = std::fs::remove_dir_all(profile);
+        });
+}
+
 impl Page {
     async fn launch(screen: Arc<Screen>) -> Result<Self, String> {
         let binary = browser_binary().ok_or(
@@ -529,65 +601,70 @@ impl Page {
             .spawn()
             .map_err(|error| format!("{} could not start: {error}", binary.display()))?;
         let stderr = child.stderr.take().expect("stderr is piped");
+        let mut guard = LaunchGuard::new(profile, child);
         let (found, endpoint) = oneshot::channel();
-        tokio::spawn(async move {
-            let mut lines = BufReader::new(stderr).lines();
-            let mut found = Some(found);
-            while let Ok(Some(line)) = lines.next_line().await {
-                if let Some(url) = line.strip_prefix("DevTools listening on ")
-                    && let Some(found) = found.take()
-                {
-                    let _ = found.send(url.trim().to_owned());
-                }
-            }
-        });
+        tokio::spawn(read_devtools_endpoint(stderr, found));
+        let deadline = tokio::time::Instant::now() + START_TIMEOUT;
         let launched = async {
-            let endpoint = tokio::time::timeout(START_TIMEOUT, endpoint)
+            let endpoint = tokio::time::timeout_at(deadline, endpoint)
                 .await
                 .ok()
                 .and_then(Result::ok)
                 .ok_or("The browser did not open its DevTools endpoint in time.")?;
-            let (socket, _) = tokio_tungstenite::connect_async(endpoint.as_str())
-                .await
-                .map_err(|error| format!("The browser's DevTools endpoint refused: {error}"))?;
+            let (socket, _) = tokio::time::timeout_at(
+                deadline,
+                tokio_tungstenite::connect_async(endpoint.as_str()),
+            )
+            .await
+            .map_err(|_| "The browser did not open its DevTools endpoint in time.".to_owned())?
+            .map_err(|error| format!("The browser's DevTools endpoint refused: {error}"))?;
             let console = Arc::new(Mutex::new(Console::default()));
             let cdp = Arc::new(Cdp::start(socket, console.clone(), screen.clone()));
-            let target = cdp
-                .call(None, "Target.createTarget", json!({ "url": "about:blank" }))
-                .await?;
-            let target = target["targetId"]
-                .as_str()
-                .ok_or("The browser opened no page.")?
-                .to_owned();
-            let attached = cdp
-                .call(
+            guard.cdp_closed = Some(cdp.closed.clone());
+            let setup = async {
+                let target = cdp
+                    .call(None, "Target.createTarget", json!({ "url": "about:blank" }))
+                    .await?;
+                let target = target["targetId"]
+                    .as_str()
+                    .ok_or("The browser opened no page.")?
+                    .to_owned();
+                let attached = cdp
+                    .call(
+                        None,
+                        "Target.attachToTarget",
+                        json!({ "targetId": &target, "flatten": true }),
+                    )
+                    .await?;
+                let session = attached["sessionId"]
+                    .as_str()
+                    .ok_or("The browser did not attach to its page.")?
+                    .to_owned();
+                for method in ["Page.enable", "Runtime.enable", "Log.enable"] {
+                    cdp.call(Some(&session), method, json!({})).await?;
+                }
+                cdp.call(
                     None,
-                    "Target.attachToTarget",
-                    json!({ "targetId": &target, "flatten": true }),
+                    "Target.setDiscoverTargets",
+                    json!({ "discover": true }),
                 )
                 .await?;
-            let session = attached["sessionId"]
-                .as_str()
-                .ok_or("The browser did not attach to its page.")?
-                .to_owned();
-            for method in ["Page.enable", "Runtime.enable", "Log.enable"] {
-                cdp.call(Some(&session), method, json!({})).await?;
-            }
-            cdp.call(
-                None,
-                "Target.setDiscoverTargets",
-                json!({ "discover": true }),
-            )
-            .await?;
+                Ok::<_, String>((session, target))
+            };
+            let (session, target) = tokio::time::timeout_at(deadline, setup)
+                .await
+                .map_err(|_| "The browser did not finish opening its page in time.".to_owned())??;
             Ok::<_, String>((cdp, session, console, target))
         };
-        match launched.await {
+        let launched = launched.await;
+        match launched {
             Ok((cdp, session, console, target)) => {
                 screen.opened(Link {
                     cdp: cdp.clone(),
                     session: session.clone(),
                     target,
                 });
+                let (profile, child) = guard.disarm();
                 Ok(Self {
                     child,
                     profile,
@@ -597,11 +674,7 @@ impl Page {
                     screen,
                 })
             }
-            Err(error) => {
-                let _ = child.kill().await;
-                remove_profile(profile).await;
-                Err(error)
-            }
+            Err(error) => Err(error),
         }
     }
 
@@ -781,6 +854,54 @@ impl Page {
 
 async fn remove_profile(profile: PathBuf) {
     let _ = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(profile)).await;
+}
+
+async fn read_devtools_endpoint(stderr: ChildStderr, found: oneshot::Sender<String>) {
+    let mut reader = BufReader::new(stderr);
+    let mut found = Some(found);
+    let mut line = Vec::new();
+    let mut total = 0usize;
+    let mut scratch = [0u8; 4096];
+    while found.is_some() && total < STDERR_TOTAL_LIMIT {
+        let bytes = match reader.fill_buf().await {
+            Ok(bytes) if !bytes.is_empty() => bytes,
+            _ => break,
+        };
+        let len = bytes.len();
+        let mut consumed = 0;
+        while consumed < len && found.is_some() && total < STDERR_TOTAL_LIMIT {
+            let slice = &bytes[consumed..];
+            let (part, advance, newline) = match slice.iter().position(|&byte| byte == b'\n') {
+                Some(index) => (&slice[..index], index + 1, true),
+                None => (slice, slice.len(), false),
+            };
+            let room = STDERR_LINE_LIMIT.saturating_sub(line.len());
+            if room > 0 {
+                line.extend_from_slice(&part[..part.len().min(room)]);
+            }
+            consumed += advance;
+            total += advance;
+            if newline {
+                if let Ok(text) = std::str::from_utf8(&line)
+                    && let Some(url) = text.strip_prefix("DevTools listening on ")
+                    && let Some(found) = found.take()
+                {
+                    let _ = found.send(url.trim().to_owned());
+                }
+                line.clear();
+            }
+        }
+        reader.consume(consumed);
+        if consumed < len {
+            break;
+        }
+    }
+    loop {
+        match reader.read(&mut scratch).await {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+    }
 }
 
 /// The browser `LACUS_BROWSER` names, else the first installed Chrome,

@@ -13,6 +13,7 @@ use lacus_agent_runtime::{Names, SessionIdentity};
 use lacus_agent_types::*;
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
+use sha2::{Digest, Sha256};
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
@@ -605,6 +606,8 @@ impl SummaryStrategy {
             Some(session_id) => session_request(&request, session_id),
             None => request,
         };
+        let request =
+            isolate_prompt_cache_key(&request, self.session_id.as_deref().unwrap_or_default());
         let resolved = self
             .resolver
             .0
@@ -638,6 +641,35 @@ impl SummaryStrategy {
         }
         Ok(Some(text))
     }
+}
+
+/// A standalone summary has its own system prompt and no tools, so it must
+/// not share the Session's prompt cache slot.
+fn isolate_prompt_cache_key(request: &Arc<ModelRequest>, session_id: &str) -> Arc<ModelRequest> {
+    const PREFIX: &str = "lacus:summary:";
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let key = if !session_id.is_empty()
+        && session_id.bytes().all(|byte| (0x21..=0x7e).contains(&byte))
+        && PREFIX.len() + session_id.len() <= 64
+    {
+        format!("{PREFIX}{session_id}")
+    } else {
+        let digest = Sha256::digest(session_id.as_bytes());
+        let mut key = String::with_capacity(PREFIX.len() + 16);
+        key.push_str(PREFIX);
+        for byte in &digest[..8] {
+            key.push(HEX[(byte >> 4) as usize] as char);
+            key.push(HEX[(byte & 0x0f) as usize] as char);
+        }
+        key
+    };
+    let mut request = (**request).clone();
+    let mut metadata = request.metadata.take().unwrap_or_default();
+    metadata
+        .extensions
+        .insert("promptCacheKey".into(), serde_json::json!(key));
+    request.metadata = Some(metadata);
+    Arc::new(request)
 }
 
 /// One compaction's counters and the summarizer settings it ran with; they

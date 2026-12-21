@@ -312,10 +312,7 @@ impl SessionSearchIndex {
 
     fn forget_session(&mut self, id: &str) -> Result<()> {
         let tx = self.db.transaction().map_err(error)?;
-        tx.execute("DELETE FROM transcript WHERE session_id = ?1", [id])
-            .map_err(error)?;
-        tx.execute("DELETE FROM watermarks WHERE session_id = ?1", [id])
-            .map_err(error)?;
+        delete_session_rows(&tx, id)?;
         tx.commit().map_err(error)?;
         self.scanned.remove(id);
         Ok(())
@@ -541,18 +538,12 @@ async fn with_index<T: Send + 'static>(
     .map_err(error)?
 }
 
-async fn ensure_index(
-    slot: &SearchSlot,
-    path: Option<&Path>,
-    cancel: &CancellationToken,
-) -> Result<()> {
-    with_index(
-        slot.clone(),
-        path.map(Path::to_path_buf),
-        cancel.clone(),
-        |_| Ok(()),
-    )
-    .await
+fn delete_session_rows(tx: &rusqlite::Transaction<'_>, id: &str) -> Result<()> {
+    tx.execute("DELETE FROM transcript WHERE session_id = ?1", [id])
+        .map_err(error)?;
+    tx.execute("DELETE FROM watermarks WHERE session_id = ?1", [id])
+        .map_err(error)?;
+    Ok(())
 }
 
 async fn sync_sessions(
@@ -563,48 +554,59 @@ async fn sync_sessions(
     prune: bool,
     cancel: &CancellationToken,
 ) -> Result<()> {
-    ensure_index(slot, path, cancel).await?;
-    if prune {
-        let visible: HashSet<String> = sessions.iter().map(|(id, _)| id.clone()).collect();
-        with_index(
-            slot.clone(),
-            path.map(Path::to_path_buf),
-            cancel.clone(),
-            move |index| {
-                let obsolete: Vec<_> = index
+    let visible: HashSet<String> = if prune {
+        sessions.iter().map(|(id, _)| id.clone()).collect()
+    } else {
+        HashSet::new()
+    };
+    let entries: Vec<(String, u64)> = sessions.to_vec();
+    let stale = with_index(
+        slot.clone(),
+        path.map(Path::to_path_buf),
+        cancel.clone(),
+        move |index| {
+            let tx = index.db.transaction().map_err(error)?;
+            let mut removed = Vec::new();
+            if prune {
+                let obsolete: Vec<String> = index
                     .scanned
                     .keys()
                     .filter(|id| !visible.contains(*id))
                     .cloned()
                     .collect();
                 for id in obsolete {
-                    index.forget_session(&id)?;
+                    delete_session_rows(&tx, &id)?;
+                    removed.push(id);
                 }
-                Ok(())
-            },
-        )
-        .await?;
-    }
-    let selection = selection(PAGE);
-    for (id, through) in sessions {
-        check(cancel)?;
-        let id = id.clone();
-        let through = *through;
-        let key = main_branch(&id);
-        let scan = with_index(slot.clone(), path.map(Path::to_path_buf), cancel.clone(), {
-            let id = id.clone();
-            move |index| {
-                if index
-                    .scanned
-                    .get(&id)
-                    .is_some_and(|item| item.through > through)
-                {
-                    index.forget_session(&id)?;
-                }
-                Ok(index.scanned.entry(id).or_default().clone())
             }
-        })
-        .await?;
+            let mut stale = Vec::new();
+            for (id, through) in &entries {
+                let scan = index.scanned.get(id);
+                if scan.is_some_and(|item| item.through > *through) {
+                    delete_session_rows(&tx, id)?;
+                    removed.push(id.clone());
+                    if *through > 0 {
+                        stale.push((id.clone(), *through, Scan::default()));
+                    }
+                    continue;
+                }
+                let scan_through = scan.map_or(0, |item| item.through);
+                if scan_through < *through {
+                    stale.push((id.clone(), *through, scan.cloned().unwrap_or_default()));
+                }
+            }
+            tx.commit().map_err(error)?;
+            for id in removed {
+                index.scanned.remove(&id);
+            }
+            Ok(stale)
+        },
+    )
+    .await?;
+    let selection = selection(PAGE);
+    for (id, through, scan) in stale {
+        check(cancel)?;
+        let key = main_branch(&id);
         let mut next = scan;
         if next.through >= through {
             continue;

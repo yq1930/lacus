@@ -45,10 +45,10 @@ const CHUNK_BYTES: usize = 64 * 1024;
 /// A larger PDF is refused before it is read into memory.
 const PDF_MAX_BYTES: u64 = 256 * 1024 * 1024;
 /// How long a read waits for a PDF's or an Office file's text.
-const PARSE_TIMEOUT: Duration = Duration::from_secs(60);
+pub(super) const PARSE_TIMEOUT: Duration = Duration::from_secs(60);
 /// PDF objects nest as deep as the file says, and a parser recursing through
 /// them must not overflow the stack of the process hosting every Session.
-const PARSE_STACK_BYTES: usize = 64 * 1024 * 1024;
+pub(super) const PARSE_STACK_BYTES: usize = 64 * 1024 * 1024;
 
 /// Known binary extensions, refused once the head shows the content is not an
 /// image.

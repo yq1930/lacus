@@ -7,6 +7,7 @@
 
 use super::super::file_reads::TextEncoding;
 use super::office::{self, OFFICE_MAX_BYTES, Office, ZIP_MAGIC};
+use super::read::{PARSE_STACK_BYTES, PARSE_TIMEOUT};
 use super::{
     NotRegular, codec, hex, open_regular, read::BINARY_EXTENSIONS, resolve_path, revision,
 };
@@ -18,7 +19,7 @@ use serde_json::{Value, json};
 use std::{
     io::{ErrorKind, Read},
     path::{Path, PathBuf},
-    time::UNIX_EPOCH,
+    time::{Duration, Instant, UNIX_EPOCH},
 };
 
 /// Text past this many bytes is cut at its last whole line.
@@ -88,8 +89,17 @@ pub(crate) fn view(cwd: &Path, home: &Path, output: &Path, input: &str) -> Resul
         .map_err(|error| io_error(&error, input))?;
     match images::sniff(&bytes) {
         Some(Sniffed::Image(kind)) if size <= IMAGE_MAX_BYTES => {
-            file.read_to_end(&mut bytes)
+            (&mut file)
+                .take(
+                    IMAGE_MAX_BYTES
+                        .saturating_add(1)
+                        .saturating_sub(bytes.len() as u64),
+                )
+                .read_to_end(&mut bytes)
                 .map_err(|error| io_error(&error, input))?;
+            if bytes.len() as u64 > IMAGE_MAX_BYTES {
+                return Ok(binary(reply));
+            }
             reply["kind"] = json!("image");
             reply["mime"] = json!(kind.media_type());
             reply["data"] = json!(STANDARD.encode(&bytes));
@@ -230,9 +240,18 @@ fn office_text(
     if size > OFFICE_MAX_BYTES {
         return Ok(binary(reply));
     }
-    file.read_to_end(&mut bytes)
+    (&mut file)
+        .take(
+            OFFICE_MAX_BYTES
+                .saturating_add(1)
+                .saturating_sub(bytes.len() as u64),
+        )
+        .read_to_end(&mut bytes)
         .map_err(|error| io_error(&error, input))?;
-    let Ok(Ok(extracted)) = std::panic::catch_unwind(|| office::extract(office, &bytes)) else {
+    if bytes.len() as u64 > OFFICE_MAX_BYTES {
+        return Ok(binary(reply));
+    }
+    let Some(extracted) = extract_office(office, bytes, input)? else {
         return Ok(binary(reply));
     };
     let mut text = String::new();
@@ -255,6 +274,39 @@ fn office_text(
     reply["editable"] = json!(false);
     reply["converted"] = json!(office.kind());
     Ok(reply)
+}
+
+fn extract_office(
+    office: Office,
+    bytes: Vec<u8>,
+    input: &str,
+) -> Result<Option<office::OfficeText>, RpcError> {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let spawned = std::thread::Builder::new()
+        .name("lacus-view-office".into())
+        .stack_size(PARSE_STACK_BYTES)
+        .spawn(move || {
+            let parsed = std::panic::catch_unwind(|| office::extract(office, &bytes));
+            let _ = sender.send(parsed);
+        });
+    if spawned.is_err() {
+        return Ok(None);
+    }
+    let deadline = Instant::now() + PARSE_TIMEOUT;
+    loop {
+        match receiver.recv_timeout(Duration::from_millis(50)) {
+            Ok(Ok(Ok(extracted))) => return Ok(Some(extracted)),
+            Ok(Ok(Err(_))) | Ok(Err(_)) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return Ok(None);
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) if Instant::now() < deadline => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                return Err(failed(format!(
+                    "Could not read {input}: parsing it took too long"
+                )));
+            }
+        }
+    }
 }
 
 fn binary(mut reply: Value) -> Value {

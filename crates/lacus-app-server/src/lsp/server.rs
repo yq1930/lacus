@@ -254,10 +254,7 @@ impl Server {
                 operation.name()
             )));
         }
-        let _doc_guard = self
-            .sync_document(query)
-            .await
-            .map_err(|fault| self.failure(fault))?;
+        let _doc_guard = self.sync_document(query, deadline, cancel).await?;
         let document = json!({ "uri": query.uri });
         let mut params = json!({
             "textDocument": document,
@@ -277,9 +274,24 @@ impl Server {
         })
     }
 
-    async fn sync_document(&self, query: &Query<'_>) -> Result<DocGuard<'_>, Fault> {
+    async fn sync_document(
+        &self,
+        query: &Query<'_>,
+        deadline: Instant,
+        cancel: &CancellationToken,
+    ) -> Result<DocGuard<'_>, LspError> {
         let hash: [u8; 32] = Sha256::digest(query.text.as_bytes()).into();
-        let mut documents = self.documents.lock().await;
+        let mut documents = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(LspError::cancelled()),
+            () = sleep_until(deadline) => {
+                return Err(LspError::timeout(format!(
+                    "{} is still busy updating its documents.",
+                    self.launch.id
+                )));
+            }
+            documents = self.documents.lock() => documents,
+        };
         let guard = {
             let mut in_flight = self.in_flight.lock().unwrap();
             *in_flight.entry(query.uri.to_owned()).or_insert(0) += 1;
@@ -298,14 +310,16 @@ impl Server {
                 .version
                 .checked_add(1)
                 .expect("document version overflow");
-            self.notify(
+            self.notify_before(
                 "textDocument/didChange",
                 json!({
                     "textDocument": { "uri": query.uri, "version": version },
                     "contentChanges": [{ "text": query.text }],
                 }),
+                Some(deadline),
             )
-            .await?;
+            .await
+            .map_err(|fault| self.failure(fault))?;
             document.version = version;
             document.hash = hash;
             return Ok(guard);
@@ -321,14 +335,16 @@ impl Server {
             };
             if let Some(oldest) = oldest {
                 documents.remove(&oldest);
-                self.notify(
+                self.notify_before(
                     "textDocument/didClose",
                     json!({ "textDocument": { "uri": oldest } }),
+                    Some(deadline),
                 )
-                .await?;
+                .await
+                .map_err(|fault| self.failure(fault))?;
             }
         }
-        self.notify(
+        self.notify_before(
             "textDocument/didOpen",
             json!({ "textDocument": {
                 "uri": query.uri,
@@ -336,8 +352,10 @@ impl Server {
                 "version": 1,
                 "text": query.text,
             }}),
+            Some(deadline),
         )
-        .await?;
+        .await
+        .map_err(|fault| self.failure(fault))?;
         documents.insert(
             query.uri.to_owned(),
             OpenDoc {
@@ -365,7 +383,7 @@ impl Server {
                     )
                     .await;
             }
-            if let Ok((_, reply)) = self.request("shutdown", Value::Null).await
+            if let Ok((_, reply)) = self.request("shutdown", Value::Null, None).await
                 && timeout(SHUTDOWN_GRACE, reply).await.is_ok()
             {
                 let _ = self.notify("exit", Value::Null).await;
@@ -481,7 +499,7 @@ impl Server {
         cancel: &CancellationToken,
     ) -> Result<Value, LspError> {
         let (request, mut reply) = self
-            .request(method, params)
+            .request(method, params, Some(deadline))
             .await
             .map_err(|fault| self.failure(fault))?;
         let stopped = tokio::select! {
@@ -496,7 +514,7 @@ impl Server {
             () = cancel.cancelled() => LspError::cancelled(),
         };
         let _ = self
-            .notify("$/cancelRequest", json!({ "id": request }))
+            .notify_before("$/cancelRequest", json!({ "id": request }), Some(deadline))
             .await;
         if timeout(CANCEL_GRACE, reply).await.is_err() {
             self.pending.lock().unwrap().remove(&request);
@@ -506,7 +524,7 @@ impl Server {
     }
 
     async fn call(&self, method: &str, params: Value) -> Reply {
-        let (_, reply) = self.request(method, params).await?;
+        let (_, reply) = self.request(method, params, None).await?;
         reply.await.unwrap_or_else(|_| Err(self.fault()))
     }
 
@@ -514,6 +532,7 @@ impl Server {
         &self,
         method: &str,
         params: Value,
+        deadline: Option<Instant>,
     ) -> Result<(u64, oneshot::Receiver<Reply>), Fault> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (sender, reply) = oneshot::channel();
@@ -522,7 +541,7 @@ impl Server {
         if !params.is_null() {
             message["params"] = params;
         }
-        if let Err(fault) = self.send(&message).await {
+        if let Err(fault) = self.send(&message, deadline).await {
             self.pending.lock().unwrap().remove(&id);
             return Err(fault);
         }
@@ -530,34 +549,52 @@ impl Server {
     }
 
     async fn notify(&self, method: &str, params: Value) -> Result<(), Fault> {
+        self.notify_before(method, params, None).await
+    }
+
+    async fn notify_before(
+        &self,
+        method: &str,
+        params: Value,
+        deadline: Option<Instant>,
+    ) -> Result<(), Fault> {
         let mut message = json!({ "jsonrpc": "2.0", "method": method });
         if !params.is_null() {
             message["params"] = params;
         }
-        self.send(&message).await
+        self.send(&message, deadline).await
     }
 
-    async fn send(&self, message: &Value) -> Result<(), Fault> {
+    async fn send(&self, message: &Value, deadline: Option<Instant>) -> Result<(), Fault> {
         let body = serde_json::to_vec(message).expect("JSON values serialize");
         let mut stdin = self.stdin.lock().await;
         let Some(pipe) = stdin.as_mut() else {
             return Err(self.fault());
         };
-        let written = timeout(WRITE_LIMIT, async {
-            pipe.write_all(format!("Content-Length: {}\r\n\r\n", body.len()).as_bytes())
-                .await?;
-            pipe.write_all(&body).await?;
-            pipe.flush().await
-        })
-        .await;
+        let limit = deadline.map_or(WRITE_LIMIT, |deadline| {
+            WRITE_LIMIT.min(deadline.saturating_duration_since(Instant::now()))
+        });
+        let written = if limit.is_zero() {
+            Err(())
+        } else {
+            timeout(limit, async {
+                pipe.write_all(format!("Content-Length: {}\r\n\r\n", body.len()).as_bytes())
+                    .await?;
+                pipe.write_all(&body).await?;
+                pipe.flush().await
+            })
+            .await
+            .map_err(|_| ())
+        };
         match written {
             Ok(Ok(())) => Ok(()),
             Ok(Err(error)) => {
+                stdin.take();
                 drop(stdin);
                 self.stop(&format!("stopped reading its input ({error})"));
                 Err(self.fault())
             }
-            Err(_) => {
+            Err(()) => {
                 // A half-written message leaves the stream unusable.
                 stdin.take();
                 drop(stdin);
@@ -582,7 +619,7 @@ impl Server {
                 };
                 let server = self.clone();
                 self.tasks.spawn(async move {
-                    let _ = server.send(&reply).await;
+                    let _ = server.send(&reply, None).await;
                 });
             }
             (Some("experimental/serverStatus"), None) => {

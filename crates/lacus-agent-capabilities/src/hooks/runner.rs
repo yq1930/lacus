@@ -317,7 +317,7 @@ impl HooksRuntime {
             for token in tokens.iter().skip(stopped + 1) {
                 token.cancel();
             }
-            pending.clear();
+            let _ = futures_util::future::join_all(pending.drain(..)).await;
         }
         decisions
     }

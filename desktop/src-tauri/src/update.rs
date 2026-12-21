@@ -5,7 +5,7 @@
 use crate::{Desktop, Result, window};
 use reqwest::{
     StatusCode,
-    header::{ACCEPT, RANGE},
+    header::{ACCEPT, CONTENT_RANGE, ETAG, IF_RANGE, RANGE},
 };
 use std::{
     cmp::Ordering as Precedence,
@@ -31,6 +31,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Download attempts in a row that receive nothing before the update gives up.
 const ATTEMPTS: u32 = 4;
+/// A release package larger than this is refused.
+const MAX_UPDATE_BYTES: u64 = 512 * 1024 * 1024;
 /// How much of a release's notes the offer shows.
 const NOTE_LINES: usize = 12;
 const INSTALL: &str = "更新并重启";
@@ -55,6 +57,32 @@ pub struct BuildInfo {
     pub version: Option<String>,
     pub source_commit: Option<String>,
     pub built_at: Option<String>,
+}
+
+struct UpdatingGuard {
+    desktop: Arc<Desktop>,
+    armed: bool,
+}
+
+impl UpdatingGuard {
+    fn acquire(desktop: Arc<Desktop>) -> Option<Self> {
+        (!desktop.updating.swap(true, Ordering::AcqRel)).then_some(Self {
+            desktop,
+            armed: true,
+        })
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for UpdatingGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.desktop.updating.store(false, Ordering::Release);
+        }
+    }
 }
 
 impl BuildInfo {
@@ -110,13 +138,13 @@ pub fn watch(app: &AppHandle) {
 /// an open offer or an install is under way.
 pub async fn check(app: &AppHandle, trigger: Trigger) {
     let desktop = app.state::<Arc<Desktop>>().inner().clone();
-    if desktop.updating.swap(true, Ordering::AcqRel) {
+    let Some(guard) = UpdatingGuard::acquire(desktop.clone()) else {
         return;
-    }
+    };
     let build = BuildInfo::read(app);
     match find(app, &build).await {
         Ok(Some(update)) if trigger == Trigger::Menu || offerable(app, &desktop, &update).await => {
-            return offer(app, desktop, &build, update, trigger);
+            offer(app, desktop, &build, update, trigger, guard);
         }
         Ok(None) if trigger == Trigger::Menu => tell(
             app,
@@ -133,7 +161,6 @@ pub async fn check(app: &AppHandle, trigger: Trigger) {
         Err(error) => eprintln!("Lacus update check: {error}"),
         Ok(_) => {}
     }
-    desktop.updating.store(false, Ordering::Release);
 }
 
 /// The release the manifest names when it is newer than this build: a higher
@@ -203,6 +230,7 @@ fn offer(
     build: &BuildInfo,
     update: Update,
     trigger: Trigger,
+    guard: UpdatingGuard,
 ) {
     let notes = update
         .body
@@ -223,7 +251,7 @@ fn offer(
         window::show(app);
     }
     let Some(dialog) = sheet(app, MessageDialogKind::Info, "Lacus 有新版本", message) else {
-        return desktop.updating.store(false, Ordering::Release);
+        return;
     };
     let handle = app.clone();
     // The first button is the default one, which Return presses: installing
@@ -236,7 +264,7 @@ fn offer(
         ))
         .show_with_result(move |answer| match answer {
             MessageDialogResult::Custom(label) if label == INSTALL => {
-                tauri::async_runtime::spawn(install(handle, desktop, update));
+                tauri::async_runtime::spawn(install(handle, desktop, update, guard));
             }
             MessageDialogResult::Custom(label) if label == SKIP => {
                 let home = desktop.service.home().to_path_buf();
@@ -249,10 +277,10 @@ fn offer(
                         Ok(Err(error)) => eprintln!("Lacus update skip: {error}"),
                         Err(error) => eprintln!("Lacus update skip: {error}"),
                     }
-                    desktop.updating.store(false, Ordering::Release);
+                    drop(guard);
                 });
             }
-            _ => desktop.updating.store(false, Ordering::Release),
+            _ => drop(guard),
         });
 }
 
@@ -260,7 +288,7 @@ fn offer(
 /// running bundle's own CLI, swaps the bundle and restarts. A download that
 /// gives up or a signature failure leaves Lacus running as it was; a failed
 /// swap restores the previous bundle, which the restart then opens.
-async fn install(app: AppHandle, desktop: Arc<Desktop>, update: Update) {
+async fn install(app: AppHandle, desktop: Arc<Desktop>, update: Update, mut guard: UpdatingGuard) {
     let main = app.get_webview_window(window::MAIN);
     let progress = |progress: Option<u64>| {
         if let Some(main) = &main {
@@ -298,7 +326,6 @@ async fn install(app: AppHandle, desktop: Arc<Desktop>, update: Update) {
     let bytes = match downloaded {
         Ok(bytes) => bytes,
         Err(error) => {
-            desktop.updating.store(false, Ordering::Release);
             tell(
                 &app,
                 MessageDialogKind::Error,
@@ -314,7 +341,6 @@ async fn install(app: AppHandle, desktop: Arc<Desktop>, update: Update) {
     // restart asks first while any runs.
     let running = desktop.quit.running(&app, crate::quit::Stop::Quit);
     if running > 0 && !restart_now(&app, running).await {
-        desktop.updating.store(false, Ordering::Release);
         return;
     }
     if let Some(main) = &main
@@ -332,7 +358,10 @@ async fn install(app: AppHandle, desktop: Arc<Desktop>, update: Update) {
             Err(error) => Err(error.to_string()),
         };
     match installed {
-        Ok(()) => app.request_restart(),
+        Ok(()) => {
+            guard.disarm();
+            app.request_restart();
+        }
         Err(error) => {
             let message = format!("无法替换应用：{error}\n\nLacus 将以当前版本重新启动。");
             window::show(&app);
@@ -390,10 +419,23 @@ async fn download(update: &Update, mut progress: impl FnMut(u64, Option<u64>)) -
         .connect_timeout(CONNECT_TIMEOUT)
         .read_timeout(IDLE_TIMEOUT)
         .build()?;
-    let (mut bytes, mut total, mut stalled) = (Vec::new(), None, 0);
+    let (mut bytes, mut total, mut stalled, mut etag) = (Vec::new(), None, 0, None);
     loop {
         let received = bytes.len();
-        let attempt = resume(&client, update, &mut bytes, &mut total, &mut progress).await;
+        let mut too_large = false;
+        let attempt = resume(
+            &client,
+            update,
+            &mut bytes,
+            &mut total,
+            &mut etag,
+            &mut too_large,
+            &mut progress,
+        )
+        .await;
+        if too_large {
+            return Err(format!("更新包超过 {} MiB 上限", MAX_UPDATE_BYTES / (1024 * 1024)).into());
+        }
         if attempt.is_ok() && total.is_none_or(|total| bytes.len() as u64 >= total) {
             return Ok(bytes);
         }
@@ -418,24 +460,80 @@ async fn resume(
     update: &Update,
     bytes: &mut Vec<u8>,
     total: &mut Option<u64>,
+    etag: &mut Option<String>,
+    too_large: &mut bool,
     progress: &mut impl FnMut(u64, Option<u64>),
-) -> reqwest::Result<()> {
-    let mut request = client
-        .get(update.download_url.clone())
-        .header(ACCEPT, "application/octet-stream");
-    if !bytes.is_empty() {
-        request = request.header(RANGE, format!("bytes={}-", bytes.len()));
+) -> Result<()> {
+    let mut restarted = false;
+    loop {
+        let resuming = !bytes.is_empty();
+        let mut request = client
+            .get(update.download_url.clone())
+            .header(ACCEPT, "application/octet-stream");
+        if resuming {
+            request = request.header(RANGE, format!("bytes={}-", bytes.len()));
+            if let Some(etag) = etag.as_deref() {
+                request = request.header(IF_RANGE, etag);
+            }
+        }
+        let mut response = request.send().await?.error_for_status()?;
+        let status = response.status();
+        let response_etag = response
+            .headers()
+            .get(ETAG)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        if status == StatusCode::PARTIAL_CONTENT {
+            let parsed = response
+                .headers()
+                .get(CONTENT_RANGE)
+                .and_then(|value| value.to_str().ok())
+                .and_then(content_range);
+            if parsed.map(|(start, _)| start) != Some(bytes.len() as u64) {
+                bytes.clear();
+                *total = None;
+                *etag = None;
+                if restarted {
+                    return Err("服务器返回的断点范围无效".into());
+                }
+                restarted = true;
+                continue;
+            }
+            if total.is_none() {
+                *total = parsed.and_then(|(_, total)| total);
+            }
+            if etag.is_none() {
+                *etag = response_etag;
+            }
+        } else if status == StatusCode::OK {
+            if resuming {
+                bytes.clear();
+            }
+            *total = response.content_length();
+            *etag = response_etag;
+        } else {
+            bytes.clear();
+            *total = response.content_length();
+            *etag = response_etag;
+        }
+        while let Some(chunk) = response.chunk().await? {
+            if (bytes.len() as u64).saturating_add(chunk.len() as u64) > MAX_UPDATE_BYTES {
+                *too_large = true;
+                return Err(
+                    format!("更新包超过 {} MiB 上限", MAX_UPDATE_BYTES / (1024 * 1024)).into(),
+                );
+            }
+            bytes.extend_from_slice(&chunk);
+            progress(bytes.len() as u64, *total);
+        }
+        return Ok(());
     }
-    let mut response = request.send().await?.error_for_status()?;
-    if response.status() != StatusCode::PARTIAL_CONTENT {
-        bytes.clear();
-        *total = response.content_length();
-    }
-    while let Some(chunk) = response.chunk().await? {
-        bytes.extend_from_slice(&chunk);
-        progress(bytes.len() as u64, *total);
-    }
-    Ok(())
+}
+
+fn content_range(value: &str) -> Option<(u64, Option<u64>)> {
+    let (range, total) = value.trim().strip_prefix("bytes ")?.split_once('/')?;
+    let (start, _) = range.split_once('-')?;
+    Some((start.trim().parse().ok()?, total.trim().parse().ok()))
 }
 
 /// A dialog as a sheet on the main window: without a parent, macOS may not

@@ -486,7 +486,19 @@ pub(crate) fn error(failure: AiMuxError, cancel: &CancellationToken) -> HostErro
             HostErrorKind::InvalidRequest
         }
         AiMuxError::UnsupportedFunctionality(_) => HostErrorKind::Unsupported,
-        AiMuxError::Other { .. } | AiMuxError::Timeout(_) => HostErrorKind::Transport,
+        AiMuxError::Other { .. } | AiMuxError::Timeout(_) => {
+            model = Some(Box::new(ModelFailureFacts {
+                origin: ModelFailureOrigin::Transport,
+                error_type: None,
+                message: None,
+                request_id: None,
+                transient: true,
+                retry_after: failure
+                    .retry_after_hint()
+                    .map(|ms| std::time::Duration::from_millis(ms as u64)),
+            }));
+            HostErrorKind::Transport
+        }
         // A strict stream that closed without its terminal event: the reply
         // was cut off, which only the caller can judge safe to retry.
         AiMuxError::InvalidResponseData { message, .. }

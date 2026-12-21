@@ -280,9 +280,12 @@ impl Service {
                     if self.current.load(Ordering::Acquire) != run {
                         continue;
                     }
-                    self.open(app, url).map_err(|error| {
-                        Failure::new(Stage::WebInitialization, error.to_string())
-                    })?;
+                    if let Err(error) = self.open(app, url) {
+                        if let Some(child) = self.holder.lock().unwrap().take() {
+                            let _ = child.kill();
+                        }
+                        return Err(Failure::new(Stage::WebInitialization, error.to_string()));
+                    }
                 }
                 Some(CommandEvent::Stderr(bytes)) => {
                     stderr.extend(bytes);
@@ -331,53 +334,60 @@ impl Service {
     /// Grants the native commands to the workspace's origin and navigates
     /// the main window there.
     fn open(&self, app: &AppHandle, url: Url) -> Result<()> {
-        *self.workspace.lock().unwrap() = Some(url.clone());
-        let origin = url.origin().ascii_serialization();
-        if self.granted.lock().unwrap().insert(origin.clone()) {
-            app.add_capability(
-                tauri::ipc::CapabilityBuilder::new(format!(
-                    "workspace-{}",
-                    url.port().unwrap_or(0)
-                ))
-                .window(window::MAIN)
-                .window(format!("{}*", window::SESSION_PREFIX))
-                .window(crate::quick::LABEL)
-                .local(false)
-                .remote(format!("{origin}/*"))
-                .permission("allow-choose-workspace")
-                .permission("allow-clear-session-notifications")
-                .permission("allow-close-window")
-                .permission("allow-computer-permission-info")
-                .permission("allow-installed-apps")
-                .permission("allow-keep-awake")
-                .permission("allow-menu-bar-status")
-                .permission("allow-notify-attention")
-                .permission("allow-open-in-app")
-                .permission("allow-open-session-window")
-                .permission("allow-open-ssh-host")
-                .permission("allow-open-workspace-path")
-                .permission("allow-quick-entry-close")
-                .permission("allow-quick-entry-ready")
-                .permission("allow-quick-entry-shortcut")
-                .permission("allow-quit-guard")
-                .permission("allow-read-dropped-file")
-                .permission("allow-remove-ssh-host")
-                .permission("allow-request-computer-permission")
-                .permission("allow-restart-local-service")
-                .permission("allow-reveal-app-bundle")
-                .permission("allow-save-file")
-                .permission("allow-save-ssh-host")
-                .permission("allow-show-preview")
-                .permission("allow-ssh-hosts")
-                .permission("allow-workspace-boot-failed")
-                .permission("core:window:allow-start-dragging")
-                .permission("core:window:allow-internal-toggle-maximize"),
-            )?;
+        let previous = self.workspace.lock().unwrap().replace(url.clone());
+        let result = (|| -> Result<()> {
+            let origin = url.origin().ascii_serialization();
+            if !self.granted.lock().unwrap().contains(&origin) {
+                app.add_capability(
+                    tauri::ipc::CapabilityBuilder::new(format!(
+                        "workspace-{}",
+                        url.port().unwrap_or(0)
+                    ))
+                    .window(window::MAIN)
+                    .window(format!("{}*", window::SESSION_PREFIX))
+                    .window(crate::quick::LABEL)
+                    .local(false)
+                    .remote(format!("{origin}/*"))
+                    .permission("allow-choose-workspace")
+                    .permission("allow-clear-session-notifications")
+                    .permission("allow-close-window")
+                    .permission("allow-computer-permission-info")
+                    .permission("allow-installed-apps")
+                    .permission("allow-keep-awake")
+                    .permission("allow-menu-bar-status")
+                    .permission("allow-notify-attention")
+                    .permission("allow-open-in-app")
+                    .permission("allow-open-session-window")
+                    .permission("allow-open-ssh-host")
+                    .permission("allow-open-workspace-path")
+                    .permission("allow-quick-entry-close")
+                    .permission("allow-quick-entry-ready")
+                    .permission("allow-quick-entry-shortcut")
+                    .permission("allow-quit-guard")
+                    .permission("allow-read-dropped-file")
+                    .permission("allow-remove-ssh-host")
+                    .permission("allow-request-computer-permission")
+                    .permission("allow-restart-local-service")
+                    .permission("allow-reveal-app-bundle")
+                    .permission("allow-save-file")
+                    .permission("allow-save-ssh-host")
+                    .permission("allow-show-preview")
+                    .permission("allow-ssh-hosts")
+                    .permission("allow-workspace-boot-failed")
+                    .permission("core:window:allow-start-dragging")
+                    .permission("core:window:allow-internal-toggle-maximize"),
+                )?;
+                self.granted.lock().unwrap().insert(origin);
+            }
+            app.get_webview_window(window::MAIN)
+                .ok_or("桌面窗口已经关闭。")?
+                .navigate(url)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            *self.workspace.lock().unwrap() = previous;
         }
-        app.get_webview_window(window::MAIN)
-            .ok_or("桌面窗口已经关闭。")?
-            .navigate(url)?;
-        Ok(())
+        result
     }
 
     pub fn workspace_boot_failed(self: &Arc<Self>, app: &AppHandle) {
