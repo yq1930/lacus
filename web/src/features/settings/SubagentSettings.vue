@@ -1,13 +1,16 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from "vue"
-import { Plus, X } from "lucide-vue-next"
+import { AtSign, ClipboardCopy, Plus, Search, X } from "lucide-vue-next"
+import { copyText } from "../../clipboard"
 import ConfirmDialog from "../../components/ConfirmDialog.vue"
+import { useDialogImeGuard } from "../../components/dialog-ime"
 import UiSelect, { type UiSelectOption } from "../../components/UiSelect.vue"
 import { useSettingsText } from "../../i18n/settings-general"
 import { definedAgentsDocument, readAgentFiles, readDefinedAgentsSettings, readPluginAgents, type AgentFiles, type DefinedAgent, type DefinedAgentsSettings, type PluginAgent } from "../../rpc/general-settings"
 import type { ModelId } from "../../rpc/protocol"
 import { useConnectionStore } from "../../stores/connection"
 import { useModelsStore } from "../../stores/models"
+import { useToastStore } from "../../stores/toast"
 import GeneralSettingsStatus from "./GeneralSettingsStatus.vue"
 import { bindSettingsDirty, messageFrom, reloadSettingsOnReconnect } from "./context"
 
@@ -19,8 +22,10 @@ const READ_TOOLS = ["read", "glob", "grep"]
 const NAME_PATTERN = "[a-z0-9]+(-[a-z0-9]+)*"
 
 const s = useSettingsText()
+const ime = useDialogImeGuard()
 const connection = useConnectionStore()
 const models = useModelsStore()
+const toast = useToastStore()
 const confirm = ref<InstanceType<typeof ConfirmDialog>>()
 const editor = ref<HTMLDialogElement>()
 const snapshot = ref<DefinedAgentsSettings>()
@@ -35,9 +40,47 @@ const draft = ref<Draft>()
 const editing = ref("")
 const original = ref("")
 const dialogError = ref("")
+const search = ref("")
+type SourceFilter = "all" | "personal" | "files" | "plugin"
+const sourceFilter = ref<SourceFilter>("all")
 const dirty = computed(() => draft.value !== undefined && JSON.stringify(draft.value) !== original.value)
 bindSettingsDirty(dirty)
 const writable = computed(() => connection.supports("settings.edit"))
+const searchQuery = computed(() => search.value.trim().toLocaleLowerCase())
+function matchesAgent(agent: { name: string; description: string; instructions?: string }): boolean {
+  if (searchQuery.value === "") return true
+  return `${agent.name}\n${agent.description}\n${agent.instructions ?? ""}`.toLocaleLowerCase().includes(searchQuery.value)
+}
+const filteredOwn = computed(() => (snapshot.value?.agents ?? []).filter((agent) => (sourceFilter.value === "all" || sourceFilter.value === "personal") && matchesAgent(agent)))
+const filteredFileAgents = computed(() => (fileAgents.value?.agents ?? []).filter((agent) => (sourceFilter.value === "all" || sourceFilter.value === "files") && matchesAgent(agent)))
+const filteredPluginAgents = computed(() => pluginAgents.value.filter((agent) => (sourceFilter.value === "all" || sourceFilter.value === "plugin") && matchesAgent(agent)))
+const filesSectionVisible = computed(() => (sourceFilter.value === "all" || sourceFilter.value === "files")
+  && (fileError.value !== "" || (fileAgents.value !== undefined && (fileAgents.value.agents.length > 0 || fileAgents.value.issues.length > 0))))
+const pluginsSectionVisible = computed(() => (sourceFilter.value === "all" || sourceFilter.value === "plugin") && (pluginAgents.value.length > 0 || pluginError.value !== ""))
+const sourceFilters = computed<Array<{ value: SourceFilter; label: string; count: number }>>(() => [
+  { value: "all", label: s("All", "全部"), count: (snapshot.value?.agents.length ?? 0) + (fileAgents.value?.agents.length ?? 0) + pluginAgents.value.length },
+  { value: "personal", label: s("Personal", "个人"), count: snapshot.value?.agents.length ?? 0 },
+  { value: "files", label: s("Agent files", "代理文件"), count: fileAgents.value?.agents.length ?? 0 },
+  { value: "plugin", label: s("Plugins", "插件"), count: pluginAgents.value.length },
+])
+
+async function copyInvocation(name: string): Promise<void> {
+  try {
+    await copyText(`@${name}`)
+    toast.push({ tone: "success", title: s(`Copied @${name}`, `已复制 @${name}`) })
+  } catch {
+    toast.push({ tone: "danger", title: s("Clipboard access failed.", "复制失败。") })
+  }
+}
+
+async function copyPrompt(name: string, prompt: string): Promise<void> {
+  try {
+    await copyText(prompt)
+    toast.push({ tone: "success", title: s(`Copied prompt for ${name}`, `已复制 ${name} 的提示词`) })
+  } catch {
+    toast.push({ tone: "danger", title: s("Clipboard access failed.", "复制失败。") })
+  }
+}
 
 const modelOptions = computed(() => models.providers?.flatMap((provider) => provider.models.map((model) => ({ key: modelKey({ providerId: provider.providerId, modelId: model.id }), label: `${provider.name} / ${model.name}` }))) ?? [])
 const toolOptions = computed<UiSelectOption[]>(() => [
@@ -55,6 +98,15 @@ const modelSelectOptions = computed<UiSelectOption[]>(() => [
 
 function modelKey(model: ModelId | undefined): string {
   return model ? JSON.stringify([model.providerId, model.modelId]) : ""
+}
+function parseModelKey(raw: string): [string, string] | undefined {
+  if (raw === "") return undefined
+  let value: unknown
+  try { value = JSON.parse(raw) } catch { return undefined }
+  if (!Array.isArray(value) || value.length !== 2) return undefined
+  const [providerId, modelId] = value
+  if (typeof providerId !== "string" || providerId === "" || typeof modelId !== "string" || modelId === "") return undefined
+  return [providerId, modelId]
 }
 function modelLabel(model: ModelId): string {
   return modelOptions.value.find((option) => option.key === modelKey(model))?.label ?? `${model.providerId} / ${model.modelId} (${s("unavailable", "不可用")})`
@@ -160,7 +212,7 @@ async function save(): Promise<void> {
     dialogError.value = s("Name at least one tool, or choose all tools.", "请至少填一个工具名，或选择全部工具。")
     return
   }
-  const fixed = current.model === "" ? undefined : JSON.parse(current.model) as [string, string]
+  const fixed = parseModelKey(current.model)
   const agent: DefinedAgent = { name, description: current.description.trim(), instructions: current.instructions.trim(), tools, model: fixed ? { providerId: fixed[0], modelId: fixed[1] } : undefined }
   const others = snapshot.value.agents.filter((existing) => existing.name !== editing.value)
   busy.value = true
@@ -209,13 +261,24 @@ onBeforeUnmount(() => editor.value?.close())
     </header>
     <GeneralSettingsStatus :busy="busy" :error="error" @reload="load" />
     <template v-if="snapshot">
+      <div class="settings-list-toolbar subagent-toolbar">
+        <label class="ui-field-wrap">
+          <Search aria-hidden="true" />
+          <input v-model="search" class="ui-field" type="search" data-size="md" :placeholder="s('Search subagents', '搜索子代理')" :aria-label="s('Search subagents', '搜索子代理')">
+        </label>
+        <div class="ui-segmented subagent-source-filter" role="group" :aria-label="s('Source', '来源')">
+          <button v-for="option in sourceFilters" :key="option.value" type="button" :aria-pressed="sourceFilter === option.value" @click="sourceFilter = option.value">
+            {{ option.label }}<span class="ui-badge" data-size="sm">{{ option.count }}</span>
+          </button>
+        </div>
+      </div>
       <div class="settings-list-toolbar">
         <h3>{{ s('Your subagents', '你的子代理') }}</h3>
         <button class="ui-button" type="button" data-size="md" data-variant="primary" :disabled="busy || !writable" @click="open()"><Plus aria-hidden="true" />{{ s('New subagent', '新建子代理') }}</button>
       </div>
       <div class="settings-panel">
-        <p v-if="snapshot.agents.length === 0" class="settings-empty" role="status">{{ s('No subagents yet. Make one for work you hand off often, such as reviewing code.', '还没有子代理。可以为常交出去的工作建一个，比如审查代码。') }}</p>
-        <section v-for="agent in snapshot.agents" :key="agent.name" class="settings-item">
+        <p v-if="filteredOwn.length === 0" class="settings-empty" role="status">{{ snapshot.agents.length === 0 ? s('No subagents yet. Make one for work you hand off often, such as reviewing code.', '还没有子代理。可以为常交出去的工作建一个，比如审查代码。') : s('No matching subagents.', '没有匹配的子代理。') }}</p>
+        <section v-for="agent in filteredOwn" :key="agent.name" class="settings-item">
           <button type="button" class="settings-item-main subagent-open" :disabled="busy" @click="open(agent)">
             <span class="settings-item-title">{{ agent.name }}</span>
             <span class="settings-item-desc">{{ agent.description }}</span>
@@ -224,11 +287,15 @@ onBeforeUnmount(() => editor.value?.close())
               <span v-if="agent.model">{{ s('Model', '模型') }}: {{ modelLabel(agent.model) }}</span>
             </span>
           </button>
-          <button type="button" class="ui-button" data-size="md" data-variant="ghost" :disabled="busy || !writable" @click="remove(agent.name)">{{ s('Delete', '删除') }}</button>
+          <div class="settings-item-actions subagent-row-actions">
+            <button type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :aria-label="s(`Copy @${agent.name}`, `复制 @${agent.name}`)" v-tooltip="s(`Copy @${agent.name}`, `复制 @${agent.name}`)" @click="copyInvocation(agent.name)"><AtSign aria-hidden="true" /></button>
+            <button type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :aria-label="s(`Copy prompt for ${agent.name}`, `复制 ${agent.name} 的提示词`)" v-tooltip="s(`Copy prompt for ${agent.name}`, `复制 ${agent.name} 的提示词`)" @click="copyPrompt(agent.name, agent.instructions)"><ClipboardCopy aria-hidden="true" /></button>
+            <button type="button" class="ui-button" data-size="md" data-variant="ghost" :disabled="busy || !writable" @click="remove(agent.name)">{{ s('Delete', '删除') }}</button>
+          </div>
         </section>
       </div>
     </template>
-    <template v-if="fileError || (fileAgents && (fileAgents.agents.length > 0 || fileAgents.issues.length > 0))">
+    <template v-if="filesSectionVisible">
       <div class="settings-list-toolbar">
         <h3>{{ s('From ~/.claude/agents', '来自 ~/.claude/agents') }}</h3>
       </div>
@@ -242,35 +309,45 @@ onBeforeUnmount(() => editor.value?.close())
           <li v-for="(issue, index) in fileAgents.issues" :key="index">{{ issue }}</li>
         </ul>
       </div>
-      <div class="settings-panel">
-        <section v-for="agent in fileAgents?.agents ?? []" :key="agent.name" class="settings-item">
+      <div v-if="filteredFileAgents.length > 0" class="settings-panel">
+        <section v-for="agent in filteredFileAgents" :key="agent.name" class="settings-item">
           <div class="settings-item-main">
             <span class="settings-item-title">{{ agent.name }}</span>
             <span class="settings-item-desc subagent-plugin-desc" :title="agent.description">{{ agent.description }}</span>
             <span class="settings-item-meta">{{ s('Tools', '工具') }}: {{ agentToolsLabel(agent.tools) }}</span>
             <span v-if="snapshot?.agents.some((own) => own.name === agent.name)" class="settings-item-meta">{{ s('Not used: one of your subagents has this name', '不生效：你的子代理里有同名的') }}</span>
           </div>
+          <div class="settings-item-actions subagent-row-actions">
+            <button type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :aria-label="s(`Copy @${agent.name}`, `复制 @${agent.name}`)" v-tooltip="s(`Copy @${agent.name}`, `复制 @${agent.name}`)" @click="copyInvocation(agent.name)"><AtSign aria-hidden="true" /></button>
+            <button type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :aria-label="s(`Copy prompt for ${agent.name}`, `复制 ${agent.name} 的提示词`)" v-tooltip="s(`Copy prompt for ${agent.name}`, `复制 ${agent.name} 的提示词`)" @click="copyPrompt(agent.name, agent.description)"><ClipboardCopy aria-hidden="true" /></button>
+          </div>
         </section>
       </div>
+      <p v-else-if="(fileAgents?.agents.length ?? 0) > 0" class="settings-panel settings-empty" role="status">{{ s('No matching subagents.', '没有匹配的子代理。') }}</p>
     </template>
-    <template v-if="pluginAgents.length > 0 || pluginError">
+    <template v-if="pluginsSectionVisible">
       <div class="settings-list-toolbar">
         <h3>{{ s('From plugins', '来自插件') }}</h3>
       </div>
       <p class="settings-item-meta subagent-source-note">{{ s('Plugins you installed bring these subagents. They work like yours; to stop using them, turn the plugin off on the Plugins page.', '这些子代理来自你安装的插件，用法和你自己的一样。不想用时，到“插件”页关掉对应插件。') }}</p>
       <p v-if="pluginError" class="ui-banner" data-tone="danger" role="alert">{{ pluginError }}</p>
-      <div class="settings-panel">
-        <section v-for="agent in pluginAgents" :key="agent.name" class="settings-item">
+      <div v-if="filteredPluginAgents.length > 0" class="settings-panel">
+        <section v-for="agent in filteredPluginAgents" :key="agent.name" class="settings-item">
           <div class="settings-item-main">
             <span class="settings-item-title">{{ agent.name }}</span>
             <span class="settings-item-desc subagent-plugin-desc" :title="agent.description">{{ agent.description }}</span>
             <span class="settings-item-meta">{{ s('Tools', '工具') }}: {{ agentToolsLabel(agent.tools) }}</span>
           </div>
+          <div class="settings-item-actions subagent-row-actions">
+            <button type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :aria-label="s(`Copy @${agent.name}`, `复制 @${agent.name}`)" v-tooltip="s(`Copy @${agent.name}`, `复制 @${agent.name}`)" @click="copyInvocation(agent.name)"><AtSign aria-hidden="true" /></button>
+            <button type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :aria-label="s(`Copy prompt for ${agent.name}`, `复制 ${agent.name} 的提示词`)" v-tooltip="s(`Copy prompt for ${agent.name}`, `复制 ${agent.name} 的提示词`)" @click="copyPrompt(agent.name, agent.description)"><ClipboardCopy aria-hidden="true" /></button>
+          </div>
         </section>
       </div>
+      <p v-else-if="pluginAgents.length > 0" class="settings-panel settings-empty" role="status">{{ s('No matching subagents.', '没有匹配的子代理。') }}</p>
     </template>
 
-    <dialog ref="editor" class="ui-dialog" data-size="lg" aria-labelledby="subagent-editor-title" @cancel.prevent="closeEditor">
+    <dialog ref="editor" class="ui-dialog" data-size="lg" aria-labelledby="subagent-editor-title" @cancel="ime.cancel($event, closeEditor)" @compositionstart="ime.onCompositionStart" @compositionend="ime.onCompositionEnd">
       <template v-if="draft">
         <header class="ui-dialog-header">
           <div>
@@ -338,4 +415,9 @@ onBeforeUnmount(() => editor.value?.close())
 .subagent-instructions { min-height: 200px; font-family: var(--font-mono); font-size: var(--text-sm); resize: vertical; }
 .subagent-delete { margin-right: auto; }
 .subagent-form { margin-top: var(--space-4); }
+.subagent-toolbar { flex-wrap: wrap; }
+.subagent-source-filter { height: var(--control-sm); padding: 2px; }
+.subagent-source-filter > button { height: 22px; gap: 5px; padding: 0 var(--space-2); font-size: var(--text-xs); }
+.subagent-source-filter .ui-badge { min-width: 16px; height: 16px; padding: 0 4px; font-size: var(--text-2xs); }
+.subagent-row-actions { gap: 2px; }
 </style>

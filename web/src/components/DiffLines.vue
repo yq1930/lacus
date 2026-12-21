@@ -25,7 +25,7 @@ if (typeof window !== "undefined") {
 </script>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from "vue"
+import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, shallowRef, watch } from "vue"
 import { useI18n } from "vue-i18n"
 import { ArrowDown, ArrowUp, Check, Copy } from "lucide-vue-next"
 import { copyText } from "../clipboard"
@@ -805,8 +805,9 @@ function measureWidth(): void {
   width.value = element.clientWidth
 }
 
-onMounted(() => {
+function attachMeasure(): void {
   measureWidth()
+  if (observer !== undefined || measuringWindow) return
   if (typeof ResizeObserver !== "undefined" && root.value !== undefined) {
     observer = new ResizeObserver(measureWidth)
     observer.observe(root.value)
@@ -814,13 +815,17 @@ onMounted(() => {
     measuringWindow = true
     window.addEventListener("resize", measureWidth)
   }
-})
-onBeforeUnmount(() => {
+}
+function detachMeasure(): void {
   observer?.disconnect()
   observer = undefined
   if (measuringWindow && typeof window !== "undefined") window.removeEventListener("resize", measureWidth)
   measuringWindow = false
-})
+}
+onMounted(attachMeasure)
+onActivated(attachMeasure)
+onDeactivated(detachMeasure)
+onBeforeUnmount(detachMeasure)
 
 const narrow = computed(() => width.value !== undefined && width.value < SPLIT_MIN_WIDTH)
 const hasChanges = computed(() => props.lines.some((line) => line.omitted === undefined && (line.sign === "-" || line.sign === "+")))

@@ -2,7 +2,7 @@
 import { computed, onBeforeUnmount, ref, watch } from "vue"
 import { RouterLink, useRoute } from "vue-router"
 import { useI18n } from "vue-i18n"
-import { LoaderCircle, Menu, Play, Workflow } from "lucide-vue-next"
+import { LoaderCircle, Menu, Play, Search, Workflow } from "lucide-vue-next"
 import UiSelect, { type UiSelectOption } from "../../components/UiSelect.vue"
 import { RpcError } from "../../rpc/client"
 import { readPlugins } from "../../rpc/general-settings"
@@ -33,6 +33,8 @@ const pluginError = ref("")
 const runtime = ref<RuntimeEntry>()
 const listing = ref<WorkflowListing>()
 const runs = ref<WorkflowRun[]>([])
+const runQuery = ref("")
+const runFilter = ref<"all" | "running" | "failed" | "completed">("all")
 const error = ref("")
 const busy = ref<string>()
 const workspaces = computed(() => sessions.folders.flatMap((workspace) => workspace.cwd || []))
@@ -40,6 +42,26 @@ const workspaceOptions = computed<UiSelectOption[]>(() => workspaces.value.map((
 const cwd = ref(initialWorkspace())
 const reportSession = computed(() => typeof route.query.session === "string" ? sessions.byId.get(route.query.session) : undefined)
 const ordered = computed(() => [...runs.value].sort((a, b) => b.createdAt.localeCompare(a.createdAt)))
+const runQueryText = computed(() => runQuery.value.trim().toLocaleLowerCase())
+const searchedRuns = computed(() => {
+  const query = runQueryText.value
+  if (query === "") return ordered.value
+  return ordered.value.filter((run) => [run.name, run.runId, run.cwd, workspaceName(run.cwd)].some((text) => text.toLocaleLowerCase().includes(query)))
+})
+const runFilterOptions = computed(() => [
+  { value: "all" as const, label: t("workflows.filterAll"), count: searchedRuns.value.length },
+  { value: "running" as const, label: t("workflows.states.running"), count: searchedRuns.value.filter((run) => run.state === "running" || run.state === "stopping").length },
+  { value: "failed" as const, label: t("workflows.states.failed"), count: searchedRuns.value.filter((run) => run.state === "failed" || run.state === "interrupted").length },
+  { value: "completed" as const, label: t("workflows.states.completed"), count: searchedRuns.value.filter((run) => run.state === "completed").length },
+])
+const visibleRuns = computed(() => {
+  switch (runFilter.value) {
+    case "running": return searchedRuns.value.filter((run) => run.state === "running" || run.state === "stopping")
+    case "failed": return searchedRuns.value.filter((run) => run.state === "failed" || run.state === "interrupted")
+    case "completed": return searchedRuns.value.filter((run) => run.state === "completed")
+    default: return searchedRuns.value
+  }
+})
 const download = computed(() => {
   const progress = runtime.value?.status === "acquiring" ? runtime.value.progress : undefined
   if (progress?.step !== "download" || progress.received === undefined) return undefined
@@ -253,9 +275,21 @@ onBeforeUnmount(() => {
         </section>
         <section aria-labelledby="workflows-runs">
           <h2 id="workflows-runs" class="workflows-heading">{{ t("workflows.runs") }}</h2>
+          <div v-if="ordered.length > 0" class="workflows-runs-toolbar">
+            <label class="ui-field-wrap workflows-run-search">
+              <Search aria-hidden="true" />
+              <input v-model="runQuery" class="ui-field" data-size="sm" type="search" :placeholder="t('workflows.searchRuns')" :aria-label="t('workflows.searchRuns')">
+            </label>
+            <div class="ui-segmented workflows-run-filter" role="group" :aria-label="t('workflows.runs')">
+              <button v-for="option in runFilterOptions" :key="option.value" type="button" :aria-pressed="runFilter === option.value" @click="runFilter = option.value">
+                {{ option.label }}<span class="ui-badge" data-size="sm">{{ option.count }}</span>
+              </button>
+            </div>
+          </div>
           <p v-if="ordered.length === 0" class="workflows-note">{{ t("workflows.noRuns") }}</p>
+          <p v-else-if="visibleRuns.length === 0" class="workflows-note" role="status">{{ t("workflows.noMatchingRuns") }}</p>
           <ul v-else class="workflow-list">
-            <li v-for="run in ordered" :key="run.runId">
+            <li v-for="run in visibleRuns" :key="run.runId">
               <button type="button" class="workflow-run" @click="viewer?.open(run.runId)">
                 <span class="ui-badge" data-size="sm" :data-tone="RUN_TONE[run.state]">{{ t(`workflows.states.${run.state}`) }}</span>
                 <strong class="workflow-run-name">{{ run.name }}</strong>
@@ -291,6 +325,11 @@ onBeforeUnmount(() => {
 .workflows-reason { color: var(--muted-foreground); font-size: var(--text-xs); overflow-wrap: anywhere; }
 .workflows-note { margin: 0; color: var(--muted-foreground); font-size: var(--text-sm); }
 .workflows-heading { margin: 0 0 var(--space-3); font-size: var(--text-sm); font-weight: var(--weight-medium); }
+.workflows-runs-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); margin-bottom: var(--space-3); }
+.workflows-run-search { min-width: 180px; flex: 1 1 220px; max-width: 320px; }
+.workflows-run-filter { height: var(--control-sm); padding: 2px; }
+.workflows-run-filter > button { height: 22px; gap: 5px; padding: 0 var(--space-2); font-size: var(--text-xs); }
+.workflows-run-filter .ui-badge { min-width: 16px; height: 16px; padding: 0 4px; font-size: var(--text-2xs); }
 .workflow-list { display: grid; gap: var(--space-2); margin: 0; padding: 0; list-style: none; }
 .workflow-item { display: flex; align-items: center; gap: var(--space-3); padding: var(--space-3) var(--space-3) var(--space-3) var(--space-4); border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--card); }
 .workflow-item[data-enabled="false"] .workflow-main { opacity: .6; }

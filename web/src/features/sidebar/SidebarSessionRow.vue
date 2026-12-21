@@ -21,7 +21,7 @@ import { useComposerDrafts } from "../session/composer/composer-drafts"
  * a dot while it has news, then what can be done with it, which a right click on the row opens too.
  * A Collaboration member, listed where the sidebar shows members, is marked as one.
  */
-const props = defineProps<{ session: SessionSummary; workspace?: string; activeSessionId?: string; busy?: boolean }>()
+const props = defineProps<{ session: SessionSummary; workspace?: string; activeSessionId?: string; busy?: boolean; query?: string; located?: boolean }>()
 const emit = defineEmits<{ navigate: []; action: [kind: SessionAction, session: SessionSummary]; copy: [path: string] }>()
 const { t } = useI18n()
 const stateOf = useSessionState()
@@ -32,6 +32,23 @@ const state = computed(() => stateOf(props.session))
 const view = computed(() => chat.views[props.session.sessionId])
 const hasDraft = computed(() => drafts.hasDraft(`session:${props.session.sessionId}:main`))
 const name = computed(() => sessionName(props.session))
+type TitleSegment = { text: string; hit: boolean }
+const titleSegments = computed<TitleSegment[]>(() => {
+  const text = name.value
+  const needle = props.query?.trim().toLocaleLowerCase() ?? ""
+  if (needle === "" || text === "") return [{ text, hit: false }]
+  const pattern = new RegExp(`(${needle.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")})`, "gi")
+  const segments: TitleSegment[] = []
+  let last = 0
+  for (const match of text.matchAll(pattern)) {
+    const index = match.index ?? 0
+    if (index > last) segments.push({ text: text.slice(last, index), hit: false })
+    segments.push({ text: match[0], hit: true })
+    last = index + match[0].length
+  }
+  if (last < text.length) segments.push({ text: text.slice(last), hit: false })
+  return segments.length === 0 ? [{ text, hit: false }] : segments
+})
 const git = useGitStore()
 /** A Session in a linked worktree sits under its main repository, marked with the worktree's branch. */
 const branch = computed(() => git.linkedMain(props.session.cwd) === undefined ? undefined : git.places[props.session.cwd]?.branch)
@@ -78,7 +95,7 @@ const live = computed<{ text: string; tone: "warning" | "primary" } | undefined>
 </script>
 
 <template>
-  <li class="session-row" :data-waiting="state === 'waiting' ? 'true' : undefined" :data-failed="state === 'failed' ? 'true' : undefined" @contextmenu.prevent="menu?.open($event)">
+  <li class="session-row" :data-session-id="session.sessionId" :data-waiting="state === 'waiting' ? 'true' : undefined" :data-failed="state === 'failed' ? 'true' : undefined" :data-located="located ? '' : undefined" @contextmenu.prevent="menu?.open($event)">
     <RouterLink
       class="session-open"
       :to="{ name: 'chat-session', params: { sessionId: session.sessionId } }"
@@ -87,7 +104,7 @@ const live = computed<{ text: string; tone: "warning" | "primary" } | undefined>
       :title="session.title ?? session.preview"
       @click="emit('navigate')"
     >
-      <strong>{{ name }}</strong>
+      <strong><template v-for="(segment, index) in titleSegments" :key="index"><mark v-if="segment.hit" class="session-title-hit">{{ segment.text }}</mark><template v-else>{{ segment.text }}</template></template></strong>
       <span v-if="live" class="ui-badge session-live" data-size="sm" :data-tone="live.tone" :title="live.text"><span class="session-live-text">{{ live.text }}</span></span>
       <span v-if="hasDraft && session.sessionId !== activeSessionId" class="session-draft" :title="t('sidebar.draft')">{{ t("sidebar.draft") }}</span>
       <span v-if="session.parentSessionId && (session.title ?? session.preview) !== undefined" class="session-member" :title="leader ? t('sidebar.memberOf', { name: leader }) : undefined">{{ t("sidebar.member") }}</span>
@@ -112,6 +129,15 @@ const live = computed<{ text: string; tone: "warning" | "primary" } | undefined>
 :global(.dark .session-row:has(.session-open[data-open="true"]):not([data-waiting="true"])) { --_action-bg: color-mix(in oklab, rgb(227 247 255) 10%, var(--sidebar)); }
 .session-row[data-waiting="true"] { --_action-bg: color-mix(in oklab, var(--warning) 10%, var(--sidebar)); }
 .session-row[data-failed="true"] { --_action-bg: color-mix(in oklab, var(--danger) 8%, var(--sidebar)); }
+.session-row[data-located] { animation: session-locate-pulse 900ms ease-out; }
+.session-title-hit { padding: 0; border-radius: 2px; background: color-mix(in oklab, var(--primary) 24%, transparent); color: var(--foreground); }
+@keyframes session-locate-pulse {
+  0%, 100% { background: transparent; box-shadow: none; }
+  25% { background: color-mix(in oklab, var(--primary) 20%, var(--sidebar)); box-shadow: inset 0 0 0 2px color-mix(in oklab, var(--primary) 55%, transparent); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .session-row[data-located] { animation: none; background: color-mix(in oklab, var(--primary) 16%, var(--sidebar)); box-shadow: inset 0 0 0 2px color-mix(in oklab, var(--primary) 55%, transparent); }
+}
 :global(.dark .session-row[data-waiting="true"]) { --_action-bg: color-mix(in oklab, var(--warning) 10%, var(--sidebar)); }
 .session-row .session-open { flex: 1; min-width: 0; }
 .session-branch, .session-member { display: inline-block; max-width: 96px; flex: none; overflow: hidden; padding: 1px 6px; border: 1px solid color-mix(in oklab, var(--border) 85%, transparent); border-radius: var(--radius-pill); background: color-mix(in oklab, var(--sidebar-foreground) 5%, transparent); color: var(--muted-foreground); font-size: var(--text-2xs); font-weight: var(--weight-regular); line-height: 16px; text-overflow: ellipsis; white-space: nowrap; }

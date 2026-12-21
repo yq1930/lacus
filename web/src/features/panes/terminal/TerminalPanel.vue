@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from "vue"
 import { useI18n } from "vue-i18n"
-import { Copy, Eraser, MessageSquarePlus, Plus, RotateCcw, Search, SquareTerminal, X } from "lucide-vue-next"
+import { Copy, Eraser, MessageSquarePlus, Pencil, Plus, RotateCcw, Search, SquareTerminal, X } from "lucide-vue-next"
 import { withKeys } from "../../../app/shortcuts"
 import { copyText } from "../../../clipboard"
 import RowActionMenu from "../../../components/RowActionMenu.vue"
@@ -32,26 +32,90 @@ const view = ref<InstanceType<typeof TerminalView>>()
 const tabMenu = ref<InstanceType<typeof RowActionMenu>>()
 const menuTarget = ref<TerminalSummary>()
 const opening = ref(false)
+const reopening = ref(false)
 const error = ref("")
 const panelActive = ref(true)
 /** The Session this panel already gave a first terminal, so closing the last tab leaves it empty. */
 let offered: string | undefined
 let needsReload = false
+const closing = new Set<string>()
+let sessionSeq = 0
+const renamingId = ref<string>()
+const renameText = ref("")
+const renameInput = ref<HTMLInputElement[]>()
+const renameComposing = ref(false)
+const menuTitle = computed(() => menuTarget.value === undefined ? "" : terminals.aliases[menuTarget.value.terminalId] ?? menuTarget.value.title)
 
 function message(cause: unknown): string {
   return cause instanceof Error && cause.message ? cause.message : String(cause)
 }
 
+function terminalTitle(terminal: TerminalSummary, index: number): string {
+  const title = terminals.aliases[terminal.terminalId] ?? terminal.title
+  return list.value.length > 1 ? `${title} ${index + 1}` : title
+}
+
+function terminalState(terminal: TerminalSummary): "running" | "success" | "danger" | "ended" {
+  if (!terminal.exited) return "running"
+  const code = terminals.exitCodeOf(terminal.terminalId)
+  if (code === undefined) return "ended"
+  return code === 0 ? "success" : "danger"
+}
+
+function onTerminalExited(terminalId: string, code?: number): void {
+  terminals.markExited(props.sessionId, terminalId, code)
+}
+
+function startRename(terminal: TerminalSummary): void {
+  renamingId.value = terminal.terminalId
+  renameText.value = terminals.aliases[terminal.terminalId] ?? terminal.title
+  renameComposing.value = false
+  void nextTick(() => {
+    renameInput.value?.[0]?.focus()
+    renameInput.value?.[0]?.select()
+  })
+}
+
+function commitRename(): void {
+  const id = renamingId.value
+  if (id === undefined) return
+  terminals.rename(id, renameText.value)
+  renamingId.value = undefined
+  renameText.value = ""
+  renameComposing.value = false
+}
+
+function cancelRename(): void {
+  renamingId.value = undefined
+  renameText.value = ""
+  renameComposing.value = false
+}
+
+function onRenameKeydown(event: KeyboardEvent): void {
+  if (event.isComposing || renameComposing.value || event.keyCode === 229) return
+  if (event.key === "Enter") {
+    event.preventDefault()
+    commitRename()
+  } else if (event.key === "Escape") {
+    event.preventDefault()
+    event.stopPropagation()
+    cancelRename()
+  }
+}
+
 async function openTerminal(directory = cwd.value): Promise<void> {
+  const sessionId = props.sessionId
+  const seq = sessionSeq
   if (directory === undefined || opening.value) return
   opening.value = true
   error.value = ""
   try {
-    await terminals.open(props.sessionId, directory)
+    await terminals.open(sessionId, directory)
+    if (seq !== sessionSeq || props.sessionId !== sessionId) return
   } catch (cause) {
-    error.value = message(cause)
+    if (seq === sessionSeq && props.sessionId === sessionId) error.value = message(cause)
   } finally {
-    opening.value = false
+    if (seq === sessionSeq && props.sessionId === sessionId) opening.value = false
   }
 }
 
@@ -77,11 +141,18 @@ async function takeCommand(): Promise<void> {
 watch(() => panes.request, () => { void takeCommand() }, { flush: "post" })
 
 async function closeTerminal(terminalId: string): Promise<void> {
+  const sessionId = props.sessionId
+  const seq = sessionSeq
+  if (closing.has(terminalId)) return
+  closing.add(terminalId)
   error.value = ""
   try {
-    await terminals.close(props.sessionId, terminalId)
+    await terminals.close(sessionId, terminalId)
+    if (seq !== sessionSeq || props.sessionId !== sessionId) return
   } catch (cause) {
-    error.value = message(cause)
+    if (seq === sessionSeq && props.sessionId === sessionId) error.value = message(cause)
+  } finally {
+    closing.delete(terminalId)
   }
 }
 
@@ -106,19 +177,30 @@ watch(() => [props.sessionId, connection.phase === "connected"] as const, ([sess
   }
   void loadTerminals(sessionId)
 }, { immediate: true })
+watch(() => props.sessionId, () => {
+  ++sessionSeq
+  error.value = ""
+  opening.value = false
+  reopening.value = false
+})
 
 async function reopenTerminal(target?: TerminalSummary): Promise<void> {
+  const sessionId = props.sessionId
+  const seq = sessionSeq
   const current = target ?? activeTerminal.value
-  if (current === undefined || !current.exited) return
+  if (current === undefined || !current.exited || reopening.value) return
+  reopening.value = true
   const directory = current.cwd !== "" ? current.cwd : cwd.value
   error.value = ""
   try {
-    await terminals.close(props.sessionId, current.terminalId)
+    await terminals.close(sessionId, current.terminalId)
+    if (seq !== sessionSeq || props.sessionId !== sessionId) return
+    await openTerminal(directory)
   } catch (cause) {
-    error.value = message(cause)
-    return
+    if (seq === sessionSeq && props.sessionId === sessionId) error.value = message(cause)
+  } finally {
+    if (seq === sessionSeq && props.sessionId === sessionId) reopening.value = false
   }
-  await openTerminal(directory)
 }
 
 function recentOutput(): string {
@@ -156,10 +238,15 @@ function openTabMenu(event: MouseEvent, terminal: TerminalSummary): void {
 }
 
 async function closeOtherTerminals(keepId: string): Promise<void> {
-  for (const terminal of [...list.value]) {
+  const sessionId = props.sessionId
+  const seq = sessionSeq
+  const targets = [...list.value]
+  for (const terminal of targets) {
+    if (seq !== sessionSeq || props.sessionId !== sessionId) return
     if (terminal.terminalId !== keepId) await closeTerminal(terminal.terminalId)
+    if (seq !== sessionSeq || props.sessionId !== sessionId) return
   }
-  if (list.value.some((terminal) => terminal.terminalId === keepId)) terminals.activate(props.sessionId, keepId)
+  if (seq === sessionSeq && props.sessionId === sessionId && list.value.some((terminal) => terminal.terminalId === keepId)) terminals.activate(sessionId, keepId)
 }
 
 async function copyCwd(terminal: TerminalSummary): Promise<void> {
@@ -195,14 +282,16 @@ onDeactivated(() => {
 })
 onBeforeUnmount(() => {
   panelActive.value = false
+  ++sessionSeq
 })
 </script>
 
 <template>
   <div ref="panel" class="terminal-panel">
-    <RowActionMenu ref="tabMenu" :label="t('terminal.tabActions', { name: menuTarget?.title ?? '' })">
+    <RowActionMenu ref="tabMenu" :label="t('terminal.tabActions', { name: menuTitle })">
       <template #trigger />
       <template v-if="menuTarget">
+        <button type="button" class="ui-menu-item" @click="startRename(menuTarget)"><Pencil aria-hidden="true" />{{ t("terminal.renameTab") }}</button>
         <button type="button" class="ui-menu-item" @click="closeTerminal(menuTarget.terminalId)"><X aria-hidden="true" />{{ t("terminal.close") }}</button>
         <button type="button" class="ui-menu-item" @click="closeOtherTerminals(menuTarget.terminalId)"><X aria-hidden="true" />{{ t("terminal.closeOthers") }}</button>
         <hr class="ui-menu-separator">
@@ -214,9 +303,25 @@ onBeforeUnmount(() => {
     <header class="panel-subtabs">
       <div class="panel-tablist" role="tablist" :aria-label="t('terminal.title')">
         <div v-for="(terminal, index) in list" :key="terminal.terminalId" class="panel-tab-wrap" :class="{ 'is-active': terminal.terminalId === active }" @mousedown.middle.prevent @auxclick.middle.prevent="closeTerminal(terminal.terminalId)" @contextmenu.prevent="openTabMenu($event, terminal)">
-          <button type="button" role="tab" class="panel-tab" :aria-selected="terminal.terminalId === active" :data-ended="terminal.exited" :title="terminal.cwd" @click="terminals.activate(sessionId, terminal.terminalId)">
+          <input
+            v-if="renamingId === terminal.terminalId"
+            ref="renameInput"
+            v-model="renameText"
+            class="terminal-tab-rename"
+            type="text"
+            maxlength="80"
+            :aria-label="t('terminal.renameTab')"
+            @keydown="onRenameKeydown"
+            @blur="commitRename"
+            @compositionstart="renameComposing = true"
+            @compositionend="renameComposing = false"
+            @click.stop
+            @dblclick.stop
+          >
+          <button v-else type="button" role="tab" class="panel-tab" :aria-selected="terminal.terminalId === active" :data-ended="terminal.exited" :title="terminal.cwd" @click="terminals.activate(sessionId, terminal.terminalId)" @dblclick.prevent.stop="startRename(terminal)">
+            <span class="terminal-tab-dot" :data-state="terminalState(terminal)" aria-hidden="true" />
             <SquareTerminal :size="14" aria-hidden="true" />
-            <span class="panel-tab-title">{{ list.length > 1 ? `${terminal.title} ${index + 1}` : terminal.title }}</span>
+            <span class="panel-tab-title">{{ terminalTitle(terminal, index) }}</span>
           </button>
           <button type="button" class="panel-tab-close" :aria-label="t('terminal.close')" @click="closeTerminal(terminal.terminalId)"><X :size="12" aria-hidden="true" /></button>
         </div>
@@ -241,7 +346,7 @@ onBeforeUnmount(() => {
       </div>
     </header>
     <p v-if="error" class="ui-banner terminal-error" data-tone="danger" role="alert">{{ error }}</p>
-    <TerminalView v-if="active" ref="view" :key="active" :terminal-id="active" :session-id="sessionId" @exited="terminals.markExited(sessionId, $event)" @gone="terminals.forget(sessionId, $event)" />
+    <TerminalView v-if="active" ref="view" :key="active" :terminal-id="active" :session-id="sessionId" @exited="onTerminalExited" @gone="terminals.forget(sessionId, $event)" @restart="reopenTerminal()" />
     <div v-else-if="!opening" class="terminal-empty">
       <button type="button" class="ui-button" data-variant="secondary" data-size="sm" :disabled="cwd === undefined || connection.phase !== 'connected'" @click="openTerminal()"><Plus aria-hidden="true" />{{ t("terminal.new") }}</button>
     </div>
@@ -252,4 +357,10 @@ onBeforeUnmount(() => {
 .terminal-panel { display: flex; min-width: 0; min-height: 0; flex-direction: column; background: var(--background); }
 .terminal-error { margin: var(--space-2) var(--space-3) 0; }
 .terminal-empty { display: flex; flex: 1; align-items: center; justify-content: center; }
+.terminal-tab-dot { width: 6px; height: 6px; flex: none; border-radius: 50%; background: var(--muted-foreground); }
+.terminal-tab-dot[data-state="running"] { background: var(--primary); }
+.terminal-tab-dot[data-state="success"] { background: var(--success); }
+.terminal-tab-dot[data-state="danger"] { background: var(--danger); }
+.terminal-tab-rename { width: 120px; height: 28px; margin: 0 2px 0 4px; padding: 0 6px; border: 1px solid var(--border); border-radius: var(--control-sm-radius); background: var(--muted); color: var(--foreground); font: inherit; font-size: var(--text-sm); outline: none; }
+.terminal-tab-rename:focus-visible { border-color: var(--primary); box-shadow: var(--focus-ring); }
 </style>

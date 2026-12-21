@@ -34,6 +34,9 @@ const categories = computed(() => {
   }
   return [...counts.entries()].map(([name, count]) => ({ name, count })).sort((left, right) => right.count - left.count || left.name.localeCompare(right.name))
 })
+watch(categories, (list) => {
+  if (category.value !== "" && !list.some((item) => item.name === category.value)) category.value = ""
+})
 const shown = computed(() => category.value === "" ? matching.value : matching.value.filter(({ plugin }) => plugin.category === category.value))
 const multiple = computed(() => (props.markets?.length ?? 0) > 1)
 const marketOptions = computed<UiSelectOption[]>(() => [

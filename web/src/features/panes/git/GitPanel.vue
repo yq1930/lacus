@@ -57,6 +57,7 @@ const treeFilter = ref("")
 const treeFilterQuery = computed(() => treeFilter.value.trim().toLowerCase())
 const syncing = ref<"push" | "pull" | undefined>()
 const commitMessage = ref("")
+const commitInput = ref<HTMLTextAreaElement>()
 const committing = ref(false)
 const pending = ref<string>()
 const expanded = ref<Record<string, boolean>>({})
@@ -83,6 +84,8 @@ const commitDiffs = ref<Record<string, CommitDiffState>>({})
 let historyGeneration = 0
 let commitRequest = 0
 let diffGeneration = 0
+let sessionGeneration = 0
+let unmounted = false
 const cwd = computed(() => sessions.byId.get(props.sessionId)?.cwd)
 const view = computed(() => chat.views[props.sessionId])
 const running = computed(() => view.value?.sessionRunning === true || view.value?.running === true)
@@ -134,6 +137,33 @@ const tally = computed(() => (["failure", "pending", "success", "skipped"] as co
   return count === 0 ? [] : [t(`git.checks.${state}`, { count })]
 }).join(" · "))
 const REFRESH_MS = 60_000
+const COMMIT_PREFIXES = ["feat:", "fix:", "refactor:", "docs:", "test:", "chore:"] as const
+const CONVENTIONAL_PREFIX = /^(?:feat|fix|refactor|docs|test|chore)(?:\([^)\n]*\))?!?:\s*/i
+const commitFirstLineLength = computed(() => {
+  const newline = commitMessage.value.indexOf("\n")
+  return (newline === -1 ? commitMessage.value : commitMessage.value.slice(0, newline)).length
+})
+const currentCommitPrefix = computed(() => {
+  const match = CONVENTIONAL_PREFIX.exec(commitMessage.value)
+  if (match === null) return ""
+  const name = /^(feat|fix|refactor|docs|test|chore)/i.exec(match[0])
+  return name === null ? "" : `${name[1]!.toLowerCase()}:`
+})
+function applyCommitPrefix(prefix: string): void {
+  const current = commitMessage.value
+  const newline = current.indexOf("\n")
+  const first = newline === -1 ? current : current.slice(0, newline)
+  const rest = newline === -1 ? "" : current.slice(newline)
+  const body = CONVENTIONAL_PREFIX.test(first) ? first.replace(CONVENTIONAL_PREFIX, "") : first.replace(/^\s+/, "")
+  commitMessage.value = `${prefix}${body === "" ? " " : ` ${body}`}${rest}`
+  void nextTick(() => {
+    const input = commitInput.value
+    if (input === undefined) return
+    input.focus()
+    const caret = prefix.length + (body === "" ? 1 : body.length + 1)
+    input.setSelectionRange?.(caret, caret)
+  })
+}
 let generation = 0
 let timer: ReturnType<typeof setInterval> | undefined
 let seenChangesDirectory: string | undefined
@@ -258,17 +288,21 @@ function onCommitFilterKeydown(event: KeyboardEvent): void {
 }
 
 async function copyCommitPatch(entry: GitCommitEntry): Promise<void> {
+  const sessionId = props.sessionId
   const directory = cwd.value
+  const token = sessionGeneration
   if (directory === undefined) return
   try {
     const found = await git.show(directory, entry.hash)
+    if (!stillCurrent(sessionId, directory, token)) return
     await copyText(found.diff)
+    if (!stillCurrent(sessionId, directory, token)) return
     copiedCommit.value = entry.hash
     clearTimeout(copiedCommitTimer)
     copiedCommitTimer = setTimeout(() => { copiedCommit.value = undefined }, 1500)
     toast.push({ tone: "success", title: t("git.commitPatchCopied"), description: entry.shortHash })
   } catch (cause) {
-    toast.push({ tone: "danger", title: message(cause) })
+    if (stillCurrent(sessionId, directory, token)) toast.push({ tone: "danger", title: message(cause) })
   }
 }
 
@@ -285,16 +319,20 @@ async function commitFiles(entry: GitCommitEntry): Promise<string[]> {
 }
 
 async function askAiAboutCommit(entry: GitCommitEntry): Promise<void> {
+  const sessionId = props.sessionId
+  const directory = cwd.value
+  const token = sessionGeneration
   try {
     const files = await commitFiles(entry)
-    ui.requestComposerInsert(props.sessionId, t("git.askAiCommitPrompt", {
+    if (!stillCurrent(sessionId, directory, token)) return
+    ui.requestComposerInsert(sessionId, t("git.askAiCommitPrompt", {
       hash: entry.shortHash,
       subject: entry.subject,
       author: entry.author,
       files: files.length > 0 ? files.join("\n") : t("git.askAiCommitNoFiles"),
     }))
   } catch (cause) {
-    toast.push({ tone: "danger", title: message(cause) })
+    if (stillCurrent(sessionId, directory, token)) toast.push({ tone: "danger", title: message(cause) })
   }
 }
 
@@ -455,12 +493,15 @@ function onCommitKeydown(event: KeyboardEvent): void {
 }
 
 async function commit(): Promise<void> {
+  const sessionId = props.sessionId
   const directory = cwd.value
+  const token = sessionGeneration
   const text = commitMessage.value.trim()
   if (directory === undefined || busy.value || text === "" || (workingTree.value?.staged.length ?? 0) === 0 || connection.phase !== "connected") return
   committing.value = true
   try {
     const result = await git.commit(directory, text)
+    if (!stillCurrent(sessionId, directory, token)) return
     commitMessage.value = ""
     expanded.value = {}
     diffs.value = {}
@@ -468,7 +509,7 @@ async function commit(): Promise<void> {
     toast.push({ tone: "success", title: `${t("git.committed")} ${result.commit}`, description: result.summary || result.commit })
     await reloadAfterChange()
   } catch (cause) {
-    toast.push({ tone: "danger", title: t("git.commitFailed"), description: message(cause) })
+    if (stillCurrent(sessionId, directory, token)) toast.push({ tone: "danger", title: t("git.commitFailed"), description: message(cause) })
   } finally {
     committing.value = false
   }
@@ -508,7 +549,9 @@ async function syncUpstream(kind: "push" | "pull"): Promise<void> {
 }
 
 async function stageAllAndCommit(): Promise<void> {
+  const sessionId = props.sessionId
   const directory = cwd.value
+  const token = sessionGeneration
   const text = commitMessage.value.trim()
   if (directory === undefined || busy.value || text === "" || connection.phase !== "connected") return
   if ((workingTree.value?.staged.length ?? 0) > 0) {
@@ -520,21 +563,26 @@ async function stageAllAndCommit(): Promise<void> {
     await git.stage(directory, { all: true })
   } catch (cause) {
     committing.value = false
-    toast.push({ tone: "danger", title: t("git.stageFailed"), description: message(cause) })
+    if (stillCurrent(sessionId, directory, token)) toast.push({ tone: "danger", title: t("git.stageFailed"), description: message(cause) })
+    return
+  }
+  if (!stillCurrent(sessionId, directory, token)) {
+    committing.value = false
     return
   }
   try {
     const result = await git.commit(directory, text)
+    if (!stillCurrent(sessionId, directory, token)) return
     commitMessage.value = ""
     expanded.value = {}
     diffs.value = {}
     ++diffGeneration
     toast.push({ tone: "success", title: `${t("git.committed")} ${result.commit}`, description: result.summary || result.commit })
   } catch (cause) {
-    toast.push({ tone: "danger", title: t("git.commitFailed"), description: message(cause) })
+    if (stillCurrent(sessionId, directory, token)) toast.push({ tone: "danger", title: t("git.commitFailed"), description: message(cause) })
   } finally {
     committing.value = false
-    await reloadAfterChange()
+    if (stillCurrent(sessionId, directory, token)) await reloadAfterChange()
   }
 }
 
@@ -567,6 +615,7 @@ async function discardFile(group: TreeGroup, file: GitChangedFile): Promise<void
   const untracked = group.key === "untracked"
   const prompt = t(untracked ? "git.discardUntrackedConfirm" : "git.discardUnstagedConfirm", { path: file.path })
   if (!await confirm.value?.open(prompt, { confirmLabel: t("git.discard"), variant: "danger" })) return
+  if (busy.value || connection.phase !== "connected" || cwd.value !== directory) return
   pending.value = `discard:${file.path}`
   try {
     await git.discard(directory, { paths: [file.path], includeUntracked: untracked })
@@ -764,6 +813,7 @@ watch(cwd, () => {
   ++diffGeneration
   void refresh()
 }, { immediate: true })
+watch(() => props.sessionId, () => { ++sessionGeneration }, { flush: "sync" })
 watch(treeFilterVisible, (shown) => { if (!shown) treeFilter.value = "" })
 watch(() => connection.phase, (phase) => {
   if (phase === "connected") void refresh()
@@ -795,6 +845,9 @@ function stopTimer(): void {
   clearInterval(timer)
   timer = undefined
 }
+function stillCurrent(sessionId: string, directory: string | undefined, token: number): boolean {
+  return !unmounted && token === sessionGeneration && props.sessionId === sessionId && cwd.value === directory
+}
 onMounted(startTimer)
 onActivated(() => {
   startTimer()
@@ -803,10 +856,19 @@ onActivated(() => {
   const currentRevision = changesRevisionOf(directory)
   if (seenChangesDirectory !== directory || currentRevision !== seenChangesRevision) void refresh()
 })
-onDeactivated(stopTimer)
+onDeactivated(() => {
+  stopTimer()
+  clearTimeout(copiedCommitTimer)
+  copiedCommitTimer = undefined
+  copiedCommit.value = undefined
+})
 onBeforeUnmount(() => {
   stopTimer()
   clearTimeout(copiedCommitTimer)
+  copiedCommitTimer = undefined
+  copiedCommit.value = undefined
+  unmounted = true
+  ++sessionGeneration
   ++generation
   ++diffGeneration
   ++historyGeneration
@@ -931,7 +993,14 @@ async function removeWorktree(): Promise<void> {
       <p v-if="!workingTree && loading && !workingTreeError" class="git-note" role="status">{{ t("common.loading") }}</p>
       <template v-else-if="workingTree">
         <form v-if="treeCount > 0" class="git-commit" @submit.prevent="submitCommit">
+          <div class="git-commit-assist">
+            <div class="git-commit-prefixes" role="group" :aria-label="t('git.commitPrefixes')">
+              <button v-for="prefix in COMMIT_PREFIXES" :key="prefix" type="button" class="ui-chip" :aria-pressed="currentCommitPrefix === prefix" @click="applyCommitPrefix(prefix)">{{ prefix }}</button>
+            </div>
+            <span class="git-commit-ruler" :class="{ 'is-over': commitFirstLineLength > 72 }" :data-over="commitFirstLineLength > 72 ? '' : undefined" :aria-label="t('git.firstLineLength')">{{ commitFirstLineLength }} / 72</span>
+          </div>
           <textarea
+            ref="commitInput"
             v-model="commitMessage"
             class="ui-field git-commit-input"
             data-size="sm"
@@ -1223,6 +1292,10 @@ async function removeWorktree(): Promise<void> {
 .git-action { align-self: flex-start; }
 .git-tree { gap: var(--space-3); }
 .git-commit { display: grid; min-width: 0; gap: var(--space-2); }
+.git-commit-assist { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-1) var(--space-2); }
+.git-commit-prefixes { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
+.git-commit-ruler { flex: none; margin-left: auto; color: var(--muted-foreground); font-family: var(--font-mono); font-size: var(--text-2xs); font-variant-numeric: tabular-nums; }
+.git-commit-ruler.is-over { color: color-mix(in oklab, var(--warning) 72%, var(--foreground)); font-weight: var(--weight-medium); }
 .git-commit-input { width: 100%; min-height: 56px; resize: vertical; }
 .git-commit-actions { display: flex; flex-wrap: wrap; gap: var(--space-2); }
 .git-ai-commit { margin-left: auto; }

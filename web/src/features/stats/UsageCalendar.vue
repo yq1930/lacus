@@ -98,6 +98,7 @@ function moveFocus(day: number): void {
 }
 
 function onCellKey(event: KeyboardEvent, day: number): void {
+  if (event.isComposing || event.keyCode === 229) return
   if (event.key === "Escape") {
     if (locked.value !== undefined) {
       event.preventDefault()

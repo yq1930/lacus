@@ -2,7 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue"
 import { useRoute } from "vue-router"
 import { useI18n } from "vue-i18n"
-import { CalendarClock, History, Menu, Pencil, Play, Plus, Trash2 } from "lucide-vue-next"
+import { CalendarClock, History, Menu, Pencil, Play, Plus, Search, Trash2 } from "lucide-vue-next"
 import ConfirmDialog from "../../components/ConfirmDialog.vue"
 import RowActionMenu from "../../components/RowActionMenu.vue"
 import { readAck } from "../../rpc/read"
@@ -27,6 +27,8 @@ const editor = ref<InstanceType<typeof ScheduleEditor>>()
 const history = ref<InstanceType<typeof ScheduleHistory>>()
 const confirm = ref<InstanceType<typeof ConfirmDialog>>()
 const jobs = ref<ScheduleJob[]>([])
+const jobQuery = ref("")
+const jobFilter = ref<"all" | "enabled" | "paused" | "failed">("all")
 const foundJob = computed(() => jobs.value.find((job) => job.id === route.query.job)?.id)
 watch(foundJob, (id) => {
   if (id === undefined) return
@@ -86,6 +88,31 @@ function describe(spec: ScheduleSpec): string {
     case "cron": return t("schedules.describe.cron", { cron: "cron" in spec ? `${spec.cron}${spec.tz ? ` (${spec.tz})` : ""}` : form.cron })
   }
 }
+
+function jobFailed(job: ScheduleJob): boolean {
+  return job.scheduleError !== undefined || (job.lastRun !== undefined && ["failed", "timed_out", "lost"].includes(job.lastRun.state))
+}
+
+const jobQueryText = computed(() => jobQuery.value.trim().toLocaleLowerCase())
+const searchedJobs = computed(() => {
+  const query = jobQueryText.value
+  if (query === "") return jobs.value
+  return jobs.value.filter((job) => [job.name, job.cwd, workspaceName(job.cwd), describe(job.schedule), job.prompt].some((text) => text.toLocaleLowerCase().includes(query)))
+})
+const jobFilterOptions = computed(() => [
+  { value: "all" as const, label: t("schedules.filterAll"), count: searchedJobs.value.length },
+  { value: "enabled" as const, label: t("schedules.enabled"), count: searchedJobs.value.filter((job) => job.enabled).length },
+  { value: "paused" as const, label: t("schedules.paused"), count: searchedJobs.value.filter((job) => !job.enabled).length },
+  { value: "failed" as const, label: t("schedules.states.failed"), count: searchedJobs.value.filter(jobFailed).length },
+])
+const visibleJobs = computed(() => {
+  switch (jobFilter.value) {
+    case "enabled": return searchedJobs.value.filter((job) => job.enabled)
+    case "paused": return searchedJobs.value.filter((job) => !job.enabled)
+    case "failed": return searchedJobs.value.filter(jobFailed)
+    default: return searchedJobs.value
+  }
+})
 
 async function act(job: ScheduleJob, work: () => Promise<void>): Promise<void> {
   if (busy.value !== undefined) return
@@ -147,8 +174,21 @@ onBeforeUnmount(() => {
         <p>{{ t("schedules.empty") }}</p>
         <button type="button" class="ui-button" data-variant="primary" data-size="sm" :disabled="connection.phase !== 'connected'" @click="create"><Plus aria-hidden="true" />{{ t("schedules.new") }}</button>
       </div>
-      <ul v-else class="schedule-list">
-        <li v-for="job in jobs" :id="`schedule-${job.id}`" :key="job.id" class="schedule-item" :data-enabled="job.enabled" tabindex="-1">
+      <template v-else>
+        <div v-if="jobs.length > 0" class="schedules-toolbar">
+          <label class="ui-field-wrap schedules-search">
+            <Search aria-hidden="true" />
+            <input v-model="jobQuery" class="ui-field" data-size="sm" type="search" :placeholder="t('schedules.searchPlaceholder')" :aria-label="t('schedules.searchPlaceholder')">
+          </label>
+          <div class="ui-segmented schedules-filter" role="group" :aria-label="t('schedules.title')">
+            <button v-for="option in jobFilterOptions" :key="option.value" type="button" :aria-pressed="jobFilter === option.value" @click="jobFilter = option.value">
+              {{ option.label }}<span class="ui-badge" data-size="sm">{{ option.count }}</span>
+            </button>
+          </div>
+        </div>
+        <p v-if="loaded && jobs.length > 0 && visibleJobs.length === 0" class="schedules-note" role="status">{{ t("schedules.noMatches") }}</p>
+        <ul v-else class="schedule-list">
+        <li v-for="job in visibleJobs" :id="`schedule-${job.id}`" :key="job.id" class="schedule-item" :data-enabled="job.enabled" tabindex="-1">
           <button type="button" class="schedule-main" @click="history?.open(job)">
             <strong class="schedule-name">{{ job.name }}</strong>
             <span class="schedule-meta">
@@ -173,7 +213,8 @@ onBeforeUnmount(() => {
             </RowActionMenu>
           </div>
         </li>
-      </ul>
+        </ul>
+      </template>
     </div>
     <ScheduleEditor ref="editor" @saved="load" />
     <ScheduleHistory ref="history" />
@@ -189,6 +230,12 @@ onBeforeUnmount(() => {
 .schedules-body > * { max-width: 880px; margin-inline: auto; }
 .schedules-empty { display: grid; justify-items: center; gap: var(--space-3); margin-top: 12vh; color: var(--muted-foreground); font-size: var(--text-sm); }
 .schedules-empty p { margin: 0; }
+.schedules-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); margin-bottom: var(--space-4); }
+.schedules-search { min-width: 180px; flex: 1 1 220px; max-width: 320px; }
+.schedules-filter { height: var(--control-sm); padding: 2px; }
+.schedules-filter > button { height: 22px; gap: 5px; padding: 0 var(--space-2); font-size: var(--text-xs); }
+.schedules-filter .ui-badge { min-width: 16px; height: 16px; padding: 0 4px; font-size: var(--text-2xs); }
+.schedules-note { margin: 0; color: var(--muted-foreground); font-size: var(--text-sm); }
 .schedule-list { display: grid; gap: var(--space-2); padding: 0; list-style: none; }
 .schedule-item { display: flex; align-items: center; gap: var(--space-3); padding: var(--space-3) var(--space-3) var(--space-3) var(--space-4); border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--card); }
 .schedule-item:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }

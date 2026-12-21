@@ -53,6 +53,7 @@ async function open(): Promise<void> {
   expanded.value = true
   if (typeof window !== "undefined") window.addEventListener?.("resize", onResize)
   await nextTick()
+  if (!element.open) return
   const first = items(element)[0]
   // Beside the button, the first item is level with it.
   if (beside.value && first) frame.value.top = anchor.top + (anchor.height || 0) / 2 - (element.clientTop || 0) - (first.offsetTop || 0) - (first.offsetHeight || 0) / 2

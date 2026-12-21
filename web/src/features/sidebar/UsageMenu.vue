@@ -128,10 +128,12 @@ function open(): void {
 }
 
 function close(): void {
+  ++generation
   dialog.value?.close()
 }
 
 function onClosed(): void {
+  ++generation
   shown.value = false
 }
 
@@ -160,6 +162,7 @@ watch(shown, (value) => {
 // Signing in or out while it is open reads the plan again.
 watch(() => [account.providerId, account.name] as const, () => { if (shown.value) void loadPlan() })
 onBeforeUnmount(() => {
+  ++generation
   window.removeEventListener("resize", onResize)
   close()
 })

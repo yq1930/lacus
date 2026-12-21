@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onActivated, onDeactivated, ref, watch } from "vue"
+import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, ref, watch } from "vue"
 import { useI18n } from "vue-i18n"
 import { ChevronRight, Copy, FileCode, Keyboard, MessageSquare, Minus, Plus, RefreshCw, Search, Trash2, X } from "lucide-vue-next"
 import { copyText } from "../../../clipboard"
@@ -42,10 +42,19 @@ const cwd = computed(() => sessions.byId.get(props.sessionId)?.cwd)
 const files = computed(() => sessionChanges(view.value?.rows ?? [], cwd.value))
 const fileFilter = ref("")
 const filterQuery = computed(() => fileFilter.value.trim().toLowerCase())
+type QuickFilter = "all" | "added" | "modified" | "deleted" | "notes"
+const quickFilter = ref<QuickFilter>("all")
+function turnHasNotes(file: { edits: readonly FileEdit[] }): boolean {
+  return file.edits.some((edit) => notes.value.some((note) => note.key.startsWith(`${edit.key}:`)))
+}
+function treeHasNotes(rowKey: string): boolean {
+  return notes.value.some((note) => note.key.startsWith(`${rowKey}:`))
+}
 const visibleFiles = computed(() => {
   const query = filterQuery.value
   return files.value.filter((file) => {
     if (hideReviewed.value && isTurnReviewed(file.path)) return false
+    if (quickFilter.value === "notes" && !turnHasNotes(file)) return false
     if (query === "") return true
     return workspacePath(file.path, cwd.value).toLowerCase().includes(query) || file.path.toLowerCase().includes(query)
   })
@@ -103,6 +112,10 @@ const visibleTreeGroups = computed<TreeGroup[]>(() => {
       ...group,
       files: group.files.filter((row) => {
         if (hideReviewed.value && isTreeReviewed(row.key)) return false
+        if (quickFilter.value === "added" && row.file.status !== "A") return false
+        if (quickFilter.value === "modified" && (row.file.status === "A" || row.file.status === "D")) return false
+        if (quickFilter.value === "deleted" && row.file.status !== "D") return false
+        if (quickFilter.value === "notes" && !treeHasNotes(row.key)) return false
         if (query === "") return true
         return fileLabel(row.file).toLowerCase().includes(query) || row.file.path.toLowerCase().includes(query)
       }),
@@ -111,6 +124,38 @@ const visibleTreeGroups = computed<TreeGroup[]>(() => {
 })
 const visibleTreeRows = computed(() => visibleTreeGroups.value.flatMap((group) => group.files))
 const filterVisible = computed(() => mode.value === "turn" ? files.value.length >= 4 : treeCount.value >= 4)
+const statusCounts = computed(() => {
+  let added = 0
+  let modified = 0
+  let deleted = 0
+  for (const group of treeGroups.value) {
+    for (const row of group.files) {
+      if (row.file.status === "A") added++
+      else if (row.file.status === "D") deleted++
+      else modified++
+    }
+  }
+  return { added, modified, deleted, kinds: [added, modified, deleted].filter((count) => count > 0).length }
+})
+const notesFileCount = computed(() => mode.value === "turn"
+  ? files.value.filter(turnHasNotes).length
+  : treeGroups.value.reduce((sum, group) => sum + group.files.filter((row) => treeHasNotes(row.key)).length, 0))
+const quickFiltersVisible = computed(() => mode.value === "turn"
+  ? notesFileCount.value > 0
+  : statusCounts.value.kinds > 1 || notesFileCount.value > 0)
+const quickFilterOptions = computed(() => {
+  const list: Array<{ value: QuickFilter; label: string }> = [{ value: "all", label: t("sessionChanges.filterAll") }]
+  if (mode.value === "tree") {
+    if (statusCounts.value.added > 0) list.push({ value: "added", label: t("sessionChanges.filterAdded") })
+    if (statusCounts.value.modified > 0) list.push({ value: "modified", label: t("sessionChanges.filterModified") })
+    if (statusCounts.value.deleted > 0) list.push({ value: "deleted", label: t("sessionChanges.filterDeleted") })
+  }
+  if (notesFileCount.value > 0) list.push({ value: "notes", label: t("sessionChanges.withNotes", { count: notesFileCount.value }) })
+  return list
+})
+watch(quickFilterOptions, (list) => {
+  if (quickFilter.value !== "all" && !list.some((item) => item.value === quickFilter.value)) quickFilter.value = "all"
+})
 const allTreeOpen = computed(() => {
   const rows = visibleTreeRows.value
   return rows.length > 0 && rows.every((row) => row.open)
@@ -199,6 +244,7 @@ watch(() => props.sessionId, () => {
   reviewed.value = {}
   hideReviewed.value = false
   fileFilter.value = ""
+  quickFilter.value = "all"
   activeChangeKey.value = undefined
   lastJumpedKey = undefined
   drafting.value = undefined
@@ -760,6 +806,7 @@ watch(running, (now, before) => {
 
 onDeactivated(() => {
   panelActive = false
+  ++diffGeneration
 })
 onActivated(() => {
   panelActive = true
@@ -774,6 +821,12 @@ onActivated(() => {
   }
   treeStale = false
   void loadTree()
+})
+onBeforeUnmount(() => {
+  panelActive = false
+  treeStale = false
+  ++treeGeneration
+  ++diffGeneration
 })
 
 function noteKey(edit: FileEdit, index: number): string {
@@ -905,7 +958,7 @@ async function stageReviewed(): Promise<void> {
   try {
     await git.stage(directory, { paths })
     toast.push({ tone: "success", title: t("sessionChanges.stageReviewedDone", { count: paths.length }, paths.length) })
-    await loadTree()
+    if (panelActive && cwd.value === directory) await loadTree()
   } catch (cause) {
     toast.push({ tone: "danger", title: t("git.stageFailed"), description: errorMessage(cause) })
   } finally {
@@ -943,6 +996,9 @@ function showShortcutHint(): void {
           {{ t("sessionChanges.workingTree") }}
           <span v-if="treeCount > 0" class="ui-badge" data-size="sm">{{ treeCount }}</span>
         </span>
+        <div v-if="reviewTotal > 0" class="ui-progress changes-review-progress" data-size="md" :data-complete="reviewDone === reviewTotal ? '' : undefined" role="progressbar" :aria-label="t('sessionChanges.reviewProgress')" aria-valuemin="0" :aria-valuemax="reviewTotal" :aria-valuenow="reviewDone">
+          <span :style="{ '--value': `${reviewPercent}%` }" />
+        </div>
         <span v-if="reviewTotal > 0" class="ui-badge changes-reviewed-progress" data-size="sm" :data-tone="reviewDone === reviewTotal ? 'success' : undefined">{{ t("sessionChanges.reviewedCount", { done: reviewDone, total: reviewTotal }) }}</span>
         <button type="button" class="ui-icon-button changes-copy-all" data-variant="ghost" data-size="sm" :disabled="visiblePatch === ''" :aria-label="t('sessionChanges.copyAllPatch')" v-tooltip="t('sessionChanges.copyAllPatch')" @click="copyAllPatch">
           <Copy aria-hidden="true" />
@@ -954,7 +1010,10 @@ function showShortcutHint(): void {
           <RefreshCw :class="{ 'is-spinning': treeLoading }" aria-hidden="true" />
         </button>
       </div>
-      <div v-if="filterVisible || reviewTotal > 0 || (mode === 'tree' && reviewedUnstagedPaths.length > 0) || (mode === 'turn' ? visibleFiles.length > 0 : visibleTreeRows.length > 0)" class="changes-header-secondary">
+      <div v-if="filterVisible || reviewTotal > 0 || quickFiltersVisible || (mode === 'tree' && reviewedUnstagedPaths.length > 0) || (mode === 'turn' ? visibleFiles.length > 0 : visibleTreeRows.length > 0)" class="changes-header-secondary">
+        <div v-if="quickFiltersVisible" class="changes-quick-filters" role="group" :aria-label="t('sessionChanges.quickFilters')">
+          <button v-for="option in quickFilterOptions" :key="option.value" type="button" class="ui-chip" :aria-pressed="quickFilter === option.value" @click="quickFilter = option.value">{{ option.label }}</button>
+        </div>
         <div v-if="filterVisible" class="changes-filter">
           <div class="ui-field-wrap">
             <Search :size="14" aria-hidden="true" />
@@ -966,16 +1025,13 @@ function showShortcutHint(): void {
         </div>
         <button v-if="reviewTotal > 0" type="button" class="ui-button changes-review-action" data-variant="ghost" data-size="xs" :aria-pressed="hideReviewed" @click="hideReviewed = !hideReviewed">{{ t("sessionChanges.hideReviewed") }}</button>
         <button v-if="reviewTotal > 0 && reviewDone < reviewTotal" type="button" class="ui-button changes-review-action" data-variant="ghost" data-size="xs" @click="jumpNextUnreviewed()">{{ t("sessionChanges.nextUnreviewed") }}</button>
-        <button v-if="mode === 'tree' && reviewedUnstagedPaths.length > 0" type="button" class="ui-button changes-stage-reviewed" data-variant="secondary" data-size="xs" :disabled="pending !== undefined || connection.phase !== 'connected'" @click="stageReviewed">{{ t("sessionChanges.stageReviewed", { count: reviewedUnstagedPaths.length }) }}</button>
+        <button v-if="mode === 'tree' && reviewedUnstagedPaths.length > 0" type="button" class="ui-button changes-stage-reviewed" data-variant="primary" data-size="xs" :disabled="pending !== undefined || connection.phase !== 'connected'" @click="stageReviewed">{{ t("sessionChanges.stageReviewed", { count: reviewedUnstagedPaths.length }) }}</button>
         <button v-if="mode === 'turn' && visibleFiles.length" type="button" class="ui-button changes-collapse-all" data-variant="ghost" data-size="xs" @click="toggleAllFold">{{ allFolded ? t("sessionChanges.expandAll") : t("sessionChanges.collapseAll") }}</button>
         <button v-else-if="mode === 'tree' && visibleTreeRows.length" type="button" class="ui-button changes-collapse-all" data-variant="ghost" data-size="xs" @click="toggleAllTree">{{ allTreeOpen ? t("sessionChanges.collapseAll") : t("sessionChanges.expandAll") }}</button>
       </div>
     </header>
 
     <div ref="body" class="changes-body app-scroll-viewport">
-      <div v-if="reviewTotal > 0" class="changes-review-progress" role="progressbar" :aria-label="t('sessionChanges.reviewProgress')" aria-valuemin="0" :aria-valuemax="reviewTotal" :aria-valuenow="reviewDone" :data-complete="reviewDone === reviewTotal ? '' : undefined">
-        <span :style="{ width: `${reviewPercent}%` }" />
-      </div>
       <template v-if="mode === 'turn'">
         <div v-if="!view || view.status === 'loading' || view.loadingOlder" class="changes-empty" role="status">{{ t("common.loading") }}</div>
         <div v-else-if="view.hasOlder && view.olderError" class="changes-empty" role="alert">
@@ -1142,16 +1198,16 @@ function showShortcutHint(): void {
 .changes-filter-input { height: var(--control-xs); font-size: var(--text-xs); }
 .changes-mode { margin-left: 0; flex: none; }
 .changes-reviewed-progress { flex: none; }
+.changes-review-progress { width: clamp(72px, 18%, 140px); flex: 1 1 96px; max-width: 160px; }
+.changes-review-progress[data-complete] > span { border-radius: var(--radius-pill); background: var(--success); }
+.changes-quick-filters { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
 .changes-copy-all, .changes-shortcuts, .changes-stage-reviewed { flex: none; }
 .changes-refresh { flex: none; }
 .changes-collapse-all { margin-left: auto; flex: none; }
 .changes-review-action[aria-pressed="true"] { background: var(--primary-soft); color: var(--primary-ink); }
 .changes-all-reviewed { display: grid; justify-items: center; gap: var(--space-2); }
 .changes-body { display: flex; min-height: 0; flex: 1; flex-direction: column; gap: var(--space-2); padding: var(--space-3); overflow-y: auto; }
-.changes-body:has(> .changes-review-progress) { padding-top: calc(var(--space-3) + 2px); }
-.changes-review-progress { position: sticky; top: 0; z-index: 2; height: 2px; flex: none; margin: calc(-1 * var(--space-3) - 2px) calc(-1 * var(--space-3)) calc(var(--space-3) - var(--space-2)); overflow: hidden; background: color-mix(in oklab, var(--border) 55%, transparent); }
-.changes-review-progress > span { display: block; height: 100%; border-radius: 0 var(--radius-pill) var(--radius-pill) 0; background: var(--primary); transition: width var(--duration-hover) var(--ease-out); }
-.changes-review-progress[data-complete] > span { border-radius: 0; background: var(--success); }
+.changes-body { padding-top: var(--space-3); }
 .changes-empty { margin: auto; color: var(--muted-foreground); font-size: var(--text-sm); }
 .changes-file { flex: none; overflow: hidden; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--card); transition: border-color var(--duration-hover) ease, box-shadow var(--duration-hover) ease; }
 .changes-file[data-active], .changes-tree-file[data-active] { border-color: color-mix(in oklab, var(--primary) 55%, var(--border)); box-shadow: 0 0 0 2px color-mix(in oklab, var(--primary) 26%, transparent); }

@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue"
-import { Download, Plus, RefreshCw, Search, Trash2, X } from "lucide-vue-next"
+import { computed, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from "vue"
+import { Check, Copy, Download, Plus, RefreshCw, Search, Trash2, X } from "lucide-vue-next"
+import { copyText } from "../../clipboard"
 import ConfirmDialog from "../../components/ConfirmDialog.vue"
 import RowActionMenu from "../../components/RowActionMenu.vue"
 import { useSettingsText } from "../../i18n/settings-general"
@@ -44,6 +45,8 @@ const preview = ref<SkillPreview>()
 const selection = ref<string[]>([])
 const packageSource = installSource()
 const dialogError = ref("")
+const copiedSkill = ref<string>()
+let copiedSkillTimer: ReturnType<typeof setTimeout> | undefined
 const dirty = computed(() => sourceEdited(source) || sourceEdited(packageSource) || selection.value.length > 0)
 bindSettingsDirty(dirty)
 
@@ -69,6 +72,24 @@ const groups = computed(() => {
 })
 function scope(): Record<string, unknown> { return loadedCwd.value ? { cwd: loadedCwd.value } : {} }
 watch(source, () => { preview.value = undefined; selection.value = [] })
+
+function clearCopiedSkill(): void {
+  clearTimeout(copiedSkillTimer)
+  copiedSkillTimer = undefined
+  copiedSkill.value = undefined
+}
+
+async function copySkill(skill: SkillEntry): Promise<void> {
+  try {
+    await copyText(`/${skill.name}`)
+    copiedSkill.value = skill.id
+    clearTimeout(copiedSkillTimer)
+    copiedSkillTimer = setTimeout(() => { copiedSkill.value = undefined }, 1500)
+    toast.push({ tone: "success", title: s(`Copied /${skill.name}`, `已复制 /${skill.name}`) })
+  } catch {
+    toast.push({ tone: "danger", title: s("Clipboard access failed.", "复制失败。") })
+  }
+}
 
 async function loadInstallations(): Promise<void> {
   if (!connection.supports("skills.installations")) return
@@ -210,7 +231,11 @@ async function installPackage(): Promise<void> {
 }
 reloadSettingsOnReconnect(connection, () => load(), dirty)
 onMounted(() => load())
-onBeforeUnmount(() => installDialog.value?.close())
+onDeactivated(clearCopiedSkill)
+onBeforeUnmount(() => {
+  clearCopiedSkill()
+  installDialog.value?.close()
+})
 </script>
 
 <template>
@@ -257,7 +282,12 @@ onBeforeUnmount(() => installDialog.value?.close())
             <p v-if="skill.allowedTools.length" class="settings-item-meta">{{ s('Tools', '工具') }}: {{ skill.allowedTools.join(', ') }}</p>
             <p v-if="skill.shadowedBy" class="ui-field-hint" data-tone="warning">{{ s(`Hidden by ${skill.shadowedBy}`, `被 ${skill.shadowedBy} 覆盖`) }}</p>
           </div>
-          <button type="button" role="switch" class="ui-switch" :aria-checked="skill.enabled" :aria-labelledby="`skill-${skill.id}`" :disabled="busy || !!skill.shadowedBy || !connection.supports('skills.set_enabled')" @click="toggle(skill)" />
+          <div class="settings-item-actions">
+            <button type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :aria-label="s(`Copy /${skill.name}`, `复制 /${skill.name}`)" v-tooltip="s(`Copy /${skill.name}`, `复制 /${skill.name}`)" @click="copySkill(skill)">
+              <Check v-if="copiedSkill === skill.id" aria-hidden="true" /><Copy v-else aria-hidden="true" />
+            </button>
+            <button type="button" role="switch" class="ui-switch" :aria-checked="skill.enabled" :aria-labelledby="`skill-${skill.id}`" :disabled="busy || !!skill.shadowedBy || !connection.supports('skills.set_enabled')" @click="toggle(skill)" />
+          </div>
         </section>
       </div>
     </template>

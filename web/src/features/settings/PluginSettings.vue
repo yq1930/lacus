@@ -45,6 +45,7 @@ const installing = ref<string>()
 const addingOfficial = ref(false)
 const dirty = computed(() => sourceEdited(source))
 bindSettingsDirty(dirty)
+let loadSeq = 0
 
 const canInstall = computed(() => connection.supports("plugin.install"))
 const canAdd = computed(() => connection.supports("plugin.market.add"))
@@ -97,14 +98,17 @@ async function read(): Promise<void> {
   plugins.value = await connection.client.call("plugin.list", {}, readPlugins)
 }
 async function load(): Promise<void> {
+  const seq = ++loadSeq
   loadingPlugins.value = true
   error.value = ""
   try {
     if (!connection.supports("plugin.list")) throw new Error(s('Plugin management is not available on this server.', '此服务器不支持插件管理。'))
-    await read()
+    const next = await connection.client.call("plugin.list", {}, readPlugins)
+    if (seq !== loadSeq) return
+    plugins.value = next
     await refreshMarketsIfLoaded()
-  } catch (cause) { error.value = pluginErrorMessage(cause, s) }
-  finally { loadingPlugins.value = false }
+  } catch (cause) { if (seq === loadSeq) error.value = pluginErrorMessage(cause, s) }
+  finally { if (seq === loadSeq) loadingPlugins.value = false }
 }
 async function run(method: string, params: Record<string, unknown>): Promise<void> {
   if (busy.value) return
@@ -143,6 +147,7 @@ watch(tab, (value) => {
 async function installFromMarket(market: string, plugin: string): Promise<void> {
   if (busy.value) return
   if (!await confirm.value?.open(s(`Install ${plugin}?`, `安装「${plugin}」？`), { confirmLabel: s('Install', '安装'), variant: "primary", detail: s('Plugins run code and configured commands with your user privileges.', '插件会以你的用户权限运行代码和已配置的命令。') })) return
+  if (busy.value || connection.phase !== "connected") return
   mutating.value = true
   error.value = ""
   installing.value = `${market}/${plugin}`
@@ -193,6 +198,7 @@ async function updateMarket(name: string): Promise<void> {
 async function removeMarket(name: string): Promise<void> {
   if (busy.value) return
   if (!await confirm.value?.open(s(`Remove ${name}?`, `移除市场「${name}」？`), { confirmLabel: s('Remove', '移除'), detail: s('Installed plugins stay installed.', '已安装的插件不受影响。') })) return
+  if (busy.value || connection.phase !== "connected") return
   mutating.value = true
   error.value = ""
   try {
@@ -238,7 +244,10 @@ async function install(): Promise<void> {
 }
 reloadSettingsOnReconnect(connection, load, dirty)
 onMounted(load)
-onBeforeUnmount(() => installDialog.value?.close())
+onBeforeUnmount(() => {
+  ++loadSeq
+  installDialog.value?.close()
+})
 </script>
 
 <template>

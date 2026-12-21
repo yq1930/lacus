@@ -8,7 +8,7 @@ import SidebarSessionRow from "./SidebarSessionRow.vue"
 import type { SessionAction } from "./session-actions"
 
 /** A headed run of Sessions from any workspace, each row naming its workspace; `label` is absent when ungrouped. */
-const props = defineProps<{ label?: string; sessions: SessionSummary[]; activeSessionId?: string; busy?: boolean }>()
+const props = defineProps<{ label?: string; sessions: SessionSummary[]; activeSessionId?: string; busy?: boolean; query?: string; locatedSessionId?: string }>()
 const emit = defineEmits<{ navigate: []; action: [kind: SessionAction, session: SessionSummary]; copy: [path: string] }>()
 const { t } = useI18n()
 
@@ -31,6 +31,8 @@ const hasMore = computed(() => props.sessions.length > limit.value)
         :workspace="workspaceName(session.cwd)"
         :active-session-id="activeSessionId"
         :busy="busy"
+        :query="query"
+        :located="session.sessionId === locatedSessionId"
         @navigate="emit('navigate')"
         @action="(kind, target) => emit('action', kind, target)"
         @copy="emit('copy', $event)"

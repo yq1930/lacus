@@ -265,6 +265,10 @@ export const useUiStore = defineStore("ui", () => {
       : [...pinnedSessions.value, sessionId]
   }
 
+  function togglePinSession(sessionId: string): void {
+    togglePinned(sessionId)
+  }
+
   function unpin(sessionId: string): void {
     pinnedSessions.value = pinnedSessions.value.filter((id) => id !== sessionId)
   }
@@ -339,6 +343,10 @@ export const useUiStore = defineStore("ui", () => {
   function setUnread(sessionId: string, value: boolean): void {
     const others = unread.value.filter((id) => id !== sessionId)
     unread.value = value ? [...others, sessionId] : others
+  }
+
+  function markRead(sessionId: string): void {
+    setUnread(sessionId, false)
   }
 
   function markAllRead(): void {
@@ -445,11 +453,11 @@ export const useUiStore = defineStore("ui", () => {
 
   return {
     sidebarCollapsed, lastSessionId, drawerOpen, shellWidth, shellMode, setShellWidth,
-    isWorkspaceExpanded, toggleWorkspace, setAllWorkspacesExpanded, pinnedSessions, togglePinned, unpin,
+    isWorkspaceExpanded, toggleWorkspace, setAllWorkspacesExpanded, pinnedSessions, togglePinned, togglePinSession, unpin,
     detailWidth, splitRatio, setSplitRatio, newLine, endingLine, setDetailWidth,
     sidebarGroupBy, sidebarSortBy, workspaceOrder, sidebarItems, setSidebarItem, sidebarShowEmpty, sidebarShowMembers,
     sessionGroups, sessionGroupOf, moveToSessionGroup, createSessionGroup, renameSessionGroup, deleteSessionGroup,
-    viewingSessionId, unread, viewSession, markUnread, setUnread, markAllRead, splitSessionId, splitAvailable, visibleSplitSessionId, activePane, openSplit, closeSplit,
+    viewingSessionId, unread, viewSession, markUnread, setUnread, markRead, markAllRead, splitSessionId, splitAvailable, visibleSplitSessionId, activePane, openSplit, closeSplit,
     reviewNotes, addReviewNote, removeReviewNote, clearReviewNotes, composerInsert, requestComposerInsert, composerMenu, requestComposerMenu, interruptRequest, requestInterrupt, findRequest, requestFind, turnNavRequest, requestTurnNav, shortcutsOpen, switcherOpen, statsTab,
     composers, registerComposer, newSessionText, requestNewSessionText,
     approvalKeyboard,

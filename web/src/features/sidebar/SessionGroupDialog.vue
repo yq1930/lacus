@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, useId } from "vue"
 import { useI18n } from "vue-i18n"
+import { useDialogImeGuard } from "../../components/dialog-ime"
 import { useUiStore } from "../../stores/ui"
 
 /**
@@ -9,6 +10,7 @@ import { useUiStore } from "../../stores/ui"
  * as pinned Sessions do.
  */
 const { t } = useI18n()
+const ime = useDialogImeGuard()
 const ui = useUiStore()
 const id = useId()
 const dialog = ref<HTMLDialogElement>()
@@ -78,7 +80,7 @@ defineExpose({ openMove, openRename, openCreate })
 </script>
 
 <template>
-  <dialog ref="dialog" class="ui-dialog" :aria-labelledby="id" @cancel.prevent="close">
+  <dialog ref="dialog" class="ui-dialog" :aria-labelledby="id" @cancel="ime.cancel($event, close)" @compositionstart="ime.onCompositionStart" @compositionend="ime.onCompositionEnd">
     <form @submit.prevent="save">
       <header class="ui-dialog-header"><h2 :id="id" class="ui-dialog-title">{{ t({ move: "group.moveTitle", rename: "group.rename", create: "group.create" }[mode]) }}</h2></header>
       <div class="group-form">

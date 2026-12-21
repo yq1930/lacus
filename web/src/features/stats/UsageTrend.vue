@@ -96,6 +96,7 @@ function moveFocus(index: number): void {
 }
 
 function onKey(event: KeyboardEvent, index: number): void {
+  if (event.isComposing || event.keyCode === 229) return
   if (event.key === "Escape") {
     if (pinned.value !== undefined) {
       event.preventDefault()

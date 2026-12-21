@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, provide, ref, shallowRef, useId, watch } from "vue"
 import { useI18n } from "vue-i18n"
-import { AtSign, CaseSensitive, Check, ChevronDown, ChevronUp, Code, Copy, ExternalLink, Eye, FolderOpen, ListTree, MessageSquarePlus, Pencil, RefreshCw, Regex, Search, WrapText, X } from "lucide-vue-next"
+import { AtSign, CaseSensitive, Check, ChevronDown, ChevronUp, Code, Copy, ExternalLink, Eye, FolderOpen, ListTree, MessageSquarePlus, Pencil, RefreshCw, Regex, Search, Undo2, WrapText, X } from "lucide-vue-next"
 import { codeToTokens } from "../../../vendor/shiki-web"
 import { copyText } from "../../../clipboard"
 import ConfirmDialog from "../../../components/ConfirmDialog.vue"
@@ -16,7 +16,7 @@ import { useUiStore } from "../../../stores/ui"
 import ChatMarkdown from "../../../components/ChatMarkdown.vue"
 import DiffLines from "../../../components/DiffLines.vue"
 import { parseGitDiff } from "../../../rpc/git"
-import type { DiffLine } from "../../session/transcript/tool-display"
+import { diffLines as buildDiffLines, type DiffLine } from "../../session/transcript/tool-display"
 import ImageContextMenu from "../../../components/ImageContextMenu.vue"
 import { LINK_CONTEXT } from "../../../components/link-context"
 import { fileLink } from "../../../mentions"
@@ -75,6 +75,18 @@ const editable = computed(() => view.value?.kind === "text" && view.value.editab
 const editing = computed(() => props.file.editing === true && editable.value)
 const editorText = computed(() => props.file.draft ?? normalize(text.value ?? ""))
 const dirty = computed(() => props.file.draft !== undefined)
+const draftView = ref<"edit" | "diff">("edit")
+const draftDiff = computed<DiffLine[] | undefined>(() => {
+  if (!editing.value || props.file.draft === undefined || text.value === undefined) return undefined
+  return buildDiffLines({ oldText: normalize(text.value), newText: props.file.draft }, undefined)
+})
+const draftStats = computed(() => {
+  const lines = draftDiff.value ?? []
+  return {
+    added: lines.filter((line) => line.sign === "+").length,
+    removed: lines.filter((line) => line.sign === "-").length,
+  }
+})
 const mac = shortcutContext().mac
 const saveKey = keyText("cmd+s", mac)
 const highlighted = shallowRef<string[]>()
@@ -397,9 +409,12 @@ watch(editing, (now) => {
     mode.value = "source"
     fileMode.value = "code"
     codeJump.value = undefined
+  } else {
+    draftView.value = "edit"
   }
   selected.value = undefined
 })
+watch(dirty, (now) => { if (!now) draftView.value = "edit" })
 
 watch([html, () => props.file.target?.seq, () => codeJump.value?.seq, mode, fileMode], async () => {
   await nextTick()
@@ -482,6 +497,12 @@ function onCrumbFileClick(event: MouseEvent, path: string): void {
 
 function mentionFile(): void {
   ui.requestComposerInsert(props.sessionId, fileLink(`@${label.value}`, props.file.path))
+}
+
+function quoteLineToChat(): void {
+  const line = Math.max(1, caret.value.line)
+  const range = `L${line}`
+  ui.requestComposerInsert(props.sessionId, fileLink(`@${label.value}:${range}`, `${props.file.path}#${range}`))
 }
 
 async function openFind(): Promise<void> {
@@ -928,6 +949,10 @@ defineExpose({ openFind })
           <button type="button" :aria-pressed="fileMode === 'diff'" @click="showDiff"><span class="file-diff-dot" :data-status="gitStatus" aria-hidden="true" />{{ t("files.diff") }}</button>
         </div>
         <template v-if="editing">
+          <div v-if="dirty" class="ui-segmented file-draft-switch" role="group" :aria-label="t('files.draftDiff')">
+            <button type="button" :aria-pressed="draftView === 'edit'" @click="draftView = 'edit'">{{ t("files.edit") }}</button>
+            <button type="button" :aria-pressed="draftView === 'diff'" @click="draftView = 'diff'">{{ t("files.previewDiff") }}</button>
+          </div>
           <button v-if="text !== undefined" type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :aria-label="t('files.wrap')" :aria-pressed="files.wrap" v-tooltip="t('files.wrap')" @click="files.wrap = !files.wrap">
             <WrapText aria-hidden="true" />
           </button>
@@ -1009,7 +1034,16 @@ defineExpose({ openFind })
     <div ref="scroller" class="file-body" @scroll.passive="onBodyScroll" @mousedown="onBodyMousedown" @mouseup="!editing && readSelection()" @click="onBodyClick">
       <div v-if="view?.kind === 'image'" class="file-image" @contextmenu="imageMenu?.open($event, fileName)"><img :src="`data:${view.mime};base64,${view.data}`" :alt="label" /></div>
       <p v-else-if="view?.kind === 'binary'" class="file-empty">{{ t("files.binary") }}</p>
-      <FileEditor v-else-if="editing" ref="editor" :text="editorText" :lang="languageLabel" :wrap="files.wrap" :label="label" @update:text="files.setDraft(sessionId, file.path, $event)" @save="save()" @select="readSelection" @cancel="!dirty && files.finish(sessionId, file.path)" @caret="onCaret" />
+      <FileEditor v-else-if="editing && draftView === 'edit'" ref="editor" :text="editorText" :lang="languageLabel" :wrap="files.wrap" :label="label" @update:text="files.setDraft(sessionId, file.path, $event)" @save="save()" @select="readSelection" @cancel="!dirty && files.finish(sessionId, file.path)" @caret="onCaret" />
+      <div v-else-if="editing" class="file-draft-diff">
+        <div class="file-draft-diff-head">
+          <span class="file-draft-diff-title">{{ t("files.draftDiff") }}</span>
+          <span class="ui-badge file-draft-diff-count" data-size="sm" data-tone="primary" data-mono>+{{ draftStats.added }} / -{{ draftStats.removed }}</span>
+          <button type="button" class="ui-button file-draft-revert" data-variant="secondary" data-size="xs" :disabled="file.saving" @click="discardChanges"><Undo2 aria-hidden="true" />{{ t("files.revertDraft") }}</button>
+        </div>
+        <DiffLines v-if="draftDiff && draftDiff.length > 0" :lines="draftDiff" numbered :lang="languageLabel" />
+        <p v-else class="file-empty">{{ t("git.noDiff") }}</p>
+      </div>
       <div v-else-if="fileMode === 'diff'" class="file-diff">
         <p v-if="diffError" class="ui-banner file-banner" data-tone="danger" role="alert">{{ diffError }}</p>
         <p v-else-if="diffLoading && diffLines === undefined" class="file-empty" role="status">{{ t("common.loading") }}</p>
@@ -1045,7 +1079,11 @@ defineExpose({ openFind })
       </span>
       <span v-if="caret.indent" class="file-status-meta">{{ caret.indent }}</span>
       <span v-if="languageLabel" class="file-status-meta">{{ languageLabel }}</span>
+      <button type="button" class="ui-button file-status-quote" data-variant="ghost" data-size="xs" :aria-label="t('files.quoteLine')" v-tooltip="t('files.quoteLine')" @click="quoteLineToChat">
+        <MessageSquarePlus aria-hidden="true" />{{ t("files.quoteLine") }}
+      </button>
       <span v-if="dirty" class="file-status-dirty"><span class="file-status-dot" aria-hidden="true" />{{ t("files.unsaved") }}</span>
+      <span v-if="dirty" class="ui-badge file-status-diff" data-size="sm" data-tone="primary" data-mono>+{{ draftStats.added }} / -{{ draftStats.removed }}</span>
       <button v-if="dirty" type="button" class="ui-button file-status-discard" data-variant="ghost" data-size="xs" :disabled="file.saving" @click="discardChanges">{{ t("files.discard") }}</button>
     </footer>
   </div>
@@ -1090,6 +1128,14 @@ defineExpose({ openFind })
 .file-diff-dot[data-status="A"] { background: var(--success); }
 .file-diff-dot[data-status="D"] { background: var(--danger); }
 .file-diff { min-width: 0; }
+.file-draft-switch { height: var(--control-sm); padding: 2px; border-radius: var(--control-sm-radius); }
+.file-draft-switch > button { height: 22px; padding: 0 var(--space-2); border-radius: var(--control-xs-radius); font-size: var(--text-xs); }
+.file-draft-switch > button[aria-pressed="true"] { color: var(--primary-ink); }
+.file-draft-diff { min-width: 0; }
+.file-draft-diff-head { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); padding: var(--space-2) var(--space-3); border-bottom: 1px solid var(--border); background: var(--muted); }
+.file-draft-diff-title { color: var(--muted-foreground); font-size: var(--text-xs); font-weight: var(--weight-medium); }
+.file-draft-diff-count { flex: none; }
+.file-draft-revert { margin-left: auto; flex: none; }
 .file-find { flex: none; border-bottom: 1px solid var(--border); font-size: var(--text-sm); }
 .file-find:focus-within { border-color: color-mix(in oklab, var(--ring) 60%, var(--border)); }
 .file-find-row { display: flex; min-width: 0; align-items: center; gap: 2px; padding: 3px var(--space-2) 3px var(--space-3); }
@@ -1117,6 +1163,7 @@ defineExpose({ openFind })
 .file-status-input { width: 7ch; height: 20px; flex: none; padding: 0 4px; border: 1px solid var(--border); border-radius: var(--control-xs-radius); background: var(--muted); color: var(--foreground); font: inherit; font-variant-numeric: tabular-nums; outline: none; }
 .file-status-input:focus-visible { border-color: var(--primary); box-shadow: var(--focus-ring); }
 .file-status-selection, .file-status-meta { flex: none; overflow: hidden; text-overflow: ellipsis; }
+.file-status-quote { flex: none; }
 .file-status-dirty { display: inline-flex; min-width: 0; align-items: center; gap: 5px; margin-left: auto; overflow: hidden; color: var(--warning); text-overflow: ellipsis; }
 .file-status-dot { width: 6px; height: 6px; flex: none; border-radius: 50%; background: var(--warning); }
 .file-status-discard { flex: none; color: var(--danger); }

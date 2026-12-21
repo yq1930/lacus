@@ -81,13 +81,18 @@ watch(() => ui.statsTab, (request) => {
 
 /** Arrow keys move between the tabs, as a tab list's do. */
 function onTabKey(event: KeyboardEvent): void {
+  if (event.isComposing || event.keyCode === 229) return
   const index = tabs.value.indexOf(tab.value)
-  const step = event.key === "ArrowRight" ? 1 : event.key === "ArrowLeft" ? -1 : 0
-  if (step === 0 || index < 0) return
+  if (index < 0) return
+  let next: Tab | undefined
+  if (event.key === "ArrowRight") next = tabs.value[(index + 1) % tabs.value.length]
+  else if (event.key === "ArrowLeft") next = tabs.value[(index - 1 + tabs.value.length) % tabs.value.length]
+  else if (event.key === "Home") next = tabs.value[0]
+  else if (event.key === "End") next = tabs.value[tabs.value.length - 1]
+  else return
+  if (next === undefined) return
   event.preventDefault()
   const list = event.currentTarget as HTMLElement
-  const next = tabs.value[(index + step + tabs.value.length) % tabs.value.length]
-  if (next === undefined) return
   select(next)
   void nextTick(() => list.querySelector<HTMLElement>(`#stats-tab-${next}`)?.focus())
 }

@@ -3,8 +3,9 @@ import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMoun
 import { useI18n } from "vue-i18n"
 import { Terminal, type IDecoration, type ILink, type ILinkProvider, type IMarker, type ITheme } from "@xterm/xterm"
 import { FitAddon } from "@xterm/addon-fit"
-import { ArrowDown, CaseSensitive, ChevronDown, ChevronUp, MessageSquarePlus, Regex, Search, X } from "lucide-vue-next"
+import { ArrowDown, CaseSensitive, ChevronDown, ChevronUp, Copy, MessageSquarePlus, Regex, RotateCcw, Search, Sparkles, X } from "lucide-vue-next"
 import "@xterm/xterm/css/xterm.css"
+import { copyText } from "../../../clipboard"
 import { matchShortcut, shortcutContext, type ShortcutCommand } from "../../../app/shortcuts"
 import { ConnectionLost, RpcError } from "../../../rpc/client"
 import { readAck } from "../../../rpc/read"
@@ -24,7 +25,7 @@ import { searchTerminalBuffer, type TerminalSearchMatch } from "./terminal-searc
  * kept, then long-polls `terminal.read`, and sends keystrokes and its size.
  */
 const props = defineProps<{ terminalId: string; sessionId: string }>()
-const emit = defineEmits<{ exited: [terminalId: string]; gone: [terminalId: string] }>()
+const emit = defineEmits<{ exited: [terminalId: string, exitCode?: number]; gone: [terminalId: string]; restart: [] }>()
 const { t } = useI18n()
 const connection = useConnectionStore()
 const panes = usePanesStore()
@@ -48,6 +49,9 @@ let writes = Promise.resolve()
 let sentSize = ""
 let frame = 0
 let stopConnected: (() => void) | undefined
+let pumpGeneration = 0
+let exited = false
+const exitCode = ref<number | undefined>()
 
 /** The app shortcuts the shell runs; keystrokes matching them pass through xterm untouched. */
 const SHELL_SHORTCUTS: ReadonlySet<ShortcutCommand> = new Set([
@@ -265,6 +269,40 @@ function addSelectionToMessage(): void {
   selection.value = ""
 }
 
+async function copySelection(): Promise<void> {
+  const text = selection.value
+  if (text === "") return
+  try {
+    await copyText(text)
+    toast.push({ tone: "success", title: t("terminal.selectionCopied") })
+  } catch {
+    toast.push({ tone: "danger", title: t("chat.copyFailed") })
+  }
+}
+
+function findSelection(): void {
+  const text = selection.value
+  if (text === "") return
+  clearTimeout(findTimer)
+  findOpen.value = true
+  findQuery.value = text
+  findTerm.value = text
+  void nextTick(() => {
+    findInput.value?.focus()
+    findInput.value?.select?.()
+  })
+}
+
+function askAiToDiagnose(): void {
+  const code = exitCode.value
+  if (code === undefined) return
+  const output = recentOutput(40)
+  const longest = Math.max(2, ...[...output.matchAll(/`+/g)].map((run) => run[0].length))
+  const fence = "`".repeat(longest + 1)
+  const quoted = output === "" ? t("terminal.noOutput") : `${fence}text\n${output}\n${fence}`
+  ui.requestComposerInsert(props.sessionId, t("terminal.askAiDiagnosePrompt", { code, output: quoted }))
+}
+
 /** ANSI colors in the lake palette: blues from the app icon (deep lake, lake, bright lake, shallow water, ice white), the rest the status tones of styles/global.css, readable on its --background. */
 const LIGHT: ITheme = { black: "#0c213a", red: "#c32831", green: "#087961", yellow: "#9e5a03", blue: "#0668bf", magenta: "#9c3b96", cyan: "#197d99", white: "#53677b", brightBlack: "#697d8e", brightRed: "#d73e41", brightGreen: "#0d8f73", brightYellow: "#b56d13", brightBlue: "#0b80d6", brightMagenta: "#b357ad", brightCyan: "#0e93e9", brightWhite: "#94a8b6" }
 const DARK: ITheme = { black: "#273445", red: "#f47a79", green: "#53d1ab", yellow: "#eeb154", blue: "#0e93e9", magenta: "#d886d1", cyan: "#88dcf9", white: "#dbedf5", brightBlack: "#8b9fac", brightRed: "#ffa09c", brightGreen: "#80e9c6", brightYellow: "#facc7e", brightBlue: "#56b8f2", brightMagenta: "#e9a7e3", brightCyan: "#b6ebfe", brightWhite: "#e3f7ff" }
@@ -334,17 +372,19 @@ function send(data: string): void {
 }
 
 async function pump(): Promise<void> {
-  while (!disposed) {
+  const gen = ++pumpGeneration
+  const stopped = () => disposed || !active || exited || gen !== pumpGeneration
+  while (!stopped()) {
     if (connection.phase !== "connected") {
       await connected()
-      if (disposed) return
+      if (stopped()) return
       sentSize = ""
       fitSize()
       continue
     }
     try {
       const chunk = await connection.client.call("terminal.read", { terminalId: props.terminalId, cursor, waitMs: 20_000 }, readTerminalChunk, 30_000)
-      if (disposed || terminal === undefined) return
+      if (stopped() || terminal === undefined) return
       if (chunk.reset) {
         terminal.reset()
         clearDecorations()
@@ -358,18 +398,21 @@ async function pump(): Promise<void> {
       } else if (chunk.reset && findOpen.value) runSearch()
       cursor = chunk.cursor
       if (chunk.exited) {
+        exited = true
+        exitCode.value = chunk.exitCode
         const notice = chunk.exitCode === undefined ? t("terminal.ended") : t("terminal.exited", { code: chunk.exitCode })
         terminal.write(`\r\n\x1b[2m${notice}\x1b[0m\r\n`)
-        emit("exited", props.terminalId)
+        emit("exited", props.terminalId, chunk.exitCode)
         return
       }
     } catch (cause) {
-      if (disposed) return
+      if (stopped()) return
       if (cause instanceof RpcError && cause.appError === "terminal_unknown") {
         emit("gone", props.terminalId)
         return
       }
       await delay(cause instanceof ConnectionLost ? 300 : 1000)
+      if (stopped()) return
     }
   }
 }
@@ -587,6 +630,7 @@ onMounted(async () => {
   fit = new FitAddon()
   terminal.loadAddon(fit)
   terminal.attachCustomKeyEventHandler((event) => {
+    if (event.isComposing || event.keyCode === 229) return true
     const tabMod = shortcutKeys.mac ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey
     if (tabMod && !event.altKey && !event.shiftKey && /^[1-9]$/.test(event.key)) return false
     if (event.type === "keydown" && isSelectionShortcut(event) && selection.value !== "") {
@@ -626,10 +670,14 @@ onActivated(() => {
   fitSize()
   if (findOpen.value) findInput.value?.focus()
   else if (panes.focused) terminal?.focus()
+  if (!disposed && !exited && terminal !== undefined) void pump()
 })
 
 onDeactivated(() => {
   active = false
+  ++pumpGeneration
+  stopConnected?.()
+  stopConnected = undefined
   detachObservers()
   clearTimeout(findTimer)
   findTimer = undefined
@@ -662,6 +710,11 @@ watch(() => appearance.fontSize, (size) => {
 
 <template>
   <div class="terminal-frame">
+    <div v-if="exitCode !== undefined && exitCode !== 0" class="terminal-exit-bar" role="status">
+      <span class="ui-badge" data-size="sm" data-tone="danger" data-mono>{{ t("terminal.exitCode", { code: exitCode }) }}</span>
+      <button type="button" class="ui-button" data-variant="secondary" data-size="xs" @click="askAiToDiagnose"><Sparkles aria-hidden="true" />{{ t("terminal.askAiDiagnose") }}</button>
+      <button type="button" class="ui-button" data-variant="ghost" data-size="xs" @click="emit('restart')"><RotateCcw aria-hidden="true" />{{ t("terminal.restart") }}</button>
+    </div>
     <div ref="host" class="terminal-host" />
     <div v-if="findOpen" class="terminal-search" role="search" :aria-label="t('terminal.search')" :data-empty="findTerm !== '' && findMatches.length === 0 && !findInvalid ? '' : undefined" @keydown="onFindBarKeydown">
       <div class="terminal-search-row">
@@ -698,9 +751,17 @@ watch(() => appearance.fontSize, (size) => {
       </div>
       <p v-if="findError" class="terminal-search-error" role="alert">{{ findError }}</p>
     </div>
-    <button v-if="selection && !findOpen" type="button" class="ui-button terminal-selection-action" data-variant="secondary" data-size="xs" :aria-label="t('terminal.addToMessage')" v-tooltip="{ text: t('terminal.addToMessage'), keys: selectionKeys }" @mousedown.prevent @click="addSelectionToMessage">
-      <MessageSquarePlus :size="12" aria-hidden="true" />{{ t("terminal.addToMessage") }}
-    </button>
+    <div v-if="selection && !findOpen" class="terminal-selection-action" @mousedown.prevent>
+      <button type="button" class="ui-button" data-variant="secondary" data-size="xs" :aria-label="t('terminal.addToMessage')" v-tooltip="{ text: t('terminal.addToMessage'), keys: selectionKeys }" @click="addSelectionToMessage">
+        <MessageSquarePlus :size="12" aria-hidden="true" />{{ t("terminal.addToMessage") }}
+      </button>
+      <button type="button" class="ui-button" data-variant="ghost" data-size="xs" :aria-label="t('terminal.copySelection')" v-tooltip="t('terminal.copySelection')" @click="copySelection">
+        <Copy :size="12" aria-hidden="true" />{{ t("terminal.copySelection") }}
+      </button>
+      <button type="button" class="ui-button" data-variant="ghost" data-size="xs" :aria-label="t('terminal.findSelection')" v-tooltip="t('terminal.findSelection')" @click="findSelection">
+        <Search :size="12" aria-hidden="true" />{{ t("terminal.findSelection") }}
+      </button>
+    </div>
     <button v-if="!atBottom" type="button" class="ui-button terminal-jump-bottom" data-variant="secondary" data-size="xs" :aria-label="t('terminal.backToBottom')" v-tooltip="t('terminal.backToBottom')" @mousedown.prevent @click="scrollToBottom">
       <ArrowDown :size="12" aria-hidden="true" />{{ t("terminal.backToBottom") }}
     </button>
@@ -708,8 +769,10 @@ watch(() => appearance.fontSize, (size) => {
 </template>
 
 <style scoped>
-.terminal-frame { position: relative; display: flex; min-width: 0; min-height: 0; flex: 1; padding: var(--space-2) var(--space-1) var(--space-1) var(--space-3); background: var(--background); }
-.terminal-selection-action { position: absolute; top: var(--space-3); right: var(--space-3); z-index: 2; border-radius: var(--radius-pill); box-shadow: var(--shadow-sm); }
+.terminal-frame { position: relative; display: flex; min-width: 0; min-height: 0; flex: 1; flex-direction: column; padding: var(--space-2) var(--space-1) var(--space-1) var(--space-3); background: var(--background); }
+.terminal-exit-bar { display: flex; flex: none; align-items: center; gap: var(--space-2); margin-bottom: var(--space-1); padding-bottom: var(--space-1); border-bottom: 1px solid color-mix(in oklab, var(--danger) 35%, var(--border)); }
+.terminal-selection-action { position: absolute; top: var(--space-3); right: var(--space-3); z-index: 2; display: inline-flex; align-items: center; gap: 2px; padding: 2px; border: 1px solid var(--border); border-radius: var(--radius-pill); background: var(--card); box-shadow: var(--shadow-sm); }
+.terminal-selection-action .ui-button { border-radius: var(--radius-pill); }
 .terminal-jump-bottom { position: absolute; right: var(--space-3); bottom: var(--space-3); z-index: 2; border-radius: var(--radius-pill); box-shadow: var(--shadow-sm); }
 .terminal-host { min-width: 0; min-height: 0; flex: 1; }
 .terminal-search { position: absolute; top: var(--space-2); right: calc(var(--space-3) + 2px); z-index: 4; display: grid; width: min(360px, calc(100% - var(--space-4))); border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--card); box-shadow: var(--shadow-pop); font-size: var(--text-sm); }

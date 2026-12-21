@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { nextTick, onBeforeUnmount, ref, useId } from "vue"
 import { useI18n } from "vue-i18n"
+import { useDialogImeGuard } from "../../components/dialog-ime"
 import { MAIN_BRANCH, type SessionSummary } from "../../rpc/protocol"
 import { readStartedRun, type WorkflowDefinition } from "../../rpc/workflow"
 import { useConnectionStore } from "../../stores/connection"
@@ -8,6 +9,7 @@ import { useConnectionStore } from "../../stores/connection"
 /** Starts a definition with the parameters typed for it (`workflow.start`). */
 const emit = defineEmits<{ started: [runId: string] }>()
 const { t } = useI18n()
+const ime = useDialogImeGuard()
 const connection = useConnectionStore()
 const id = useId()
 const dialog = ref<HTMLDialogElement>()
@@ -75,7 +77,7 @@ defineExpose({ open })
 </script>
 
 <template>
-  <dialog ref="dialog" class="ui-dialog workflow-start" data-size="lg" :aria-labelledby="id" @cancel.prevent="close">
+  <dialog ref="dialog" class="ui-dialog workflow-start" data-size="lg" :aria-labelledby="id" @cancel="ime.cancel($event, close)" @compositionstart="ime.onCompositionStart" @compositionend="ime.onCompositionEnd">
     <form ref="form" @submit.prevent="start">
       <header class="ui-dialog-header"><h2 :id="id" class="ui-dialog-title">{{ t("workflows.startTitle", { name: definition?.name ?? "" }) }}</h2></header>
       <div class="workflow-fields">

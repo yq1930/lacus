@@ -58,10 +58,12 @@ export function useAutoArchive(shown: () => readonly (string | undefined)[]): vo
   const quiet = new Map<string, number>()
   let timer: ReturnType<typeof setTimeout> | undefined
   let busy = false
+  let unmounted = false
 
   const enabled = computed(() => preferences.autoArchive && connection.phase === "connected" && ["git.pr", "git.status", "session.archive"].every((method) => connection.supports(method)))
 
   function schedule(delay: number): void {
+    if (unmounted) return
     clearTimeout(timer)
     timer = enabled.value ? setTimeout(() => { void round() }, delay) : undefined
   }
@@ -97,11 +99,12 @@ export function useAutoArchive(shown: () => readonly (string | undefined)[]): vo
         .filter((cwd) => git.places[cwd]?.branch !== undefined)
         .slice(0, MAX_DIRECTORIES)
       for (const cwd of directories) {
-        if (!enabled.value) break
+        if (unmounted || !enabled.value) break
         const key = `${cwd}\n${git.places[cwd]?.branch}`
         const watched = readSeen()[cwd]
         if (watched === undefined && (quiet.get(key) ?? 0) > Date.now()) continue
         const view = await git.pullRequest(cwd).catch(() => undefined)
+        if (unmounted || !enabled.value) break
         if (view?.available !== true) continue
         const pullRequest = view.pullRequest
         if (pullRequest?.state === "open") {
@@ -115,6 +118,7 @@ export function useAutoArchive(shown: () => readonly (string | undefined)[]): vo
         }
         const merged = pullRequest.state === "merged"
         const archived = await archive(cwd, merged)
+        if (unmounted || !enabled.value) break
         if (archived === "later") continue
         updateSeen(cwd, undefined)
         const done = pullRequest.provider === "gitlab" ? (merged ? "autoArchive.mergedMr" : "autoArchive.closedMr") : merged ? "autoArchive.merged" : "autoArchive.closed"
@@ -122,10 +126,14 @@ export function useAutoArchive(shown: () => readonly (string | undefined)[]): vo
       }
     } finally {
       busy = false
-      schedule(ROUND_MS)
+      if (!unmounted) schedule(ROUND_MS)
     }
   }
 
   watch(enabled, () => schedule(FIRST_ROUND_MS), { immediate: true })
-  onBeforeUnmount(() => clearTimeout(timer))
+  onBeforeUnmount(() => {
+    unmounted = true
+    clearTimeout(timer)
+    timer = undefined
+  })
 }

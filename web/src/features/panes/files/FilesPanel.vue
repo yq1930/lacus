@@ -1,7 +1,7 @@
 <script setup lang="ts">
-import { computed, nextTick, onActivated, onBeforeUnmount, onMounted, ref, watch } from "vue"
+import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from "vue"
 import { useI18n } from "vue-i18n"
-import { Copy, FileText, FolderSearch, MessageSquarePlus, PanelLeft, Search, X } from "lucide-vue-next"
+import { Copy, FileText, FolderSearch, MessageSquarePlus, PanelLeft, Save, Search, X } from "lucide-vue-next"
 import { copyText } from "../../../clipboard"
 import ConfirmDialog from "../../../components/ConfirmDialog.vue"
 import RowActionMenu from "../../../components/RowActionMenu.vue"
@@ -48,6 +48,8 @@ const searchable = computed(() => session.value?.methods.includes("session.files
 const listable = computed(() => files.supports(props.sessionId, "session.files.list"))
 const running = computed(() => session.value?.sessionRunning === true || session.value?.running === true)
 const root = computed(() => sessions.byId.get(props.sessionId)?.cwd ?? "")
+const dirtyCount = computed(() => list.value.filter((file) => file.draft !== undefined).length)
+const savingAll = ref(false)
 /** Below this width the tree shows over the file instead of beside it. */
 const WIDE_PX = 600
 const wide = ref(true)
@@ -55,6 +57,8 @@ const wide = ref(true)
 const drawer = ref(false)
 const showTree = computed(() => listable.value && (current.value === undefined || (wide.value ? files.tree : drawer.value)))
 let observer: ResizeObserver | undefined
+let panelActive = true
+let staleOnDeactivate = false
 
 function name(path: string): string {
   return path.slice(path.lastIndexOf("/") + 1)
@@ -162,6 +166,34 @@ function mentionFile(file: OpenFile): void {
   ui.requestComposerInsert(props.sessionId, fileLink(`@${relative}`, file.path))
 }
 
+async function saveAll(): Promise<void> {
+  if (savingAll.value) return
+  const sessionId = props.sessionId
+  const targets = list.value.filter((file) => file.draft !== undefined)
+  if (targets.length === 0) return
+  savingAll.value = true
+  let saved = 0
+  let failed = 0
+  try {
+    for (const file of targets) {
+      if (props.sessionId !== sessionId) return
+      try {
+        await files.save(sessionId, file.path)
+        const current = files.bySession[sessionId]?.find((item) => item.path === file.path)
+        if (current === undefined || current.draft === undefined) saved += 1
+        else failed += 1
+      } catch {
+        failed += 1
+      }
+    }
+  } finally {
+    savingAll.value = false
+  }
+  if (props.sessionId !== sessionId) return
+  if (failed === 0) toast.push({ tone: "success", title: t("files.saveAllDone", { count: saved }, saved) })
+  else toast.push({ tone: "danger", title: t("files.saveAllFailed", { saved, failed }) })
+}
+
 function cycleFile(step: 1 | -1): void {
   const tabs = list.value
   if (tabs.length === 0) return
@@ -221,21 +253,61 @@ watch(() => current.value?.path, async (path) => {
   await nextTick()
   strip.value?.querySelector(".is-active")?.scrollIntoView({ block: "nearest", inline: "nearest" })
 }, { immediate: true })
-// A run may add, change or remove files; read the tree and the shown file again once it ends.
-watch(running, (now, before) => {
-  if (!before || now) return
+function refreshAfterRun(): void {
   if (current.value !== undefined) void files.reload(props.sessionId, current.value.path)
   if (listable.value && files.folders[props.sessionId] !== undefined) {
     void files.refreshTree(props.sessionId)
     if (git.changesAvailable && root.value !== "") void git.changes(root.value).catch(() => undefined)
   }
+}
+function attachObserver(): void {
+  const element = panel.value
+  if (observer !== undefined || element === undefined) return
+  observer = new ResizeObserver(([entry]) => {
+    if (entry === undefined) return
+    const width = entry.contentRect.width
+    if (width <= 0) return
+    wide.value = width >= WIDE_PX
+  })
+  observer.observe(element)
+  const width = element.getBoundingClientRect?.().width ?? element.clientWidth
+  if (width > 0) wide.value = width >= WIDE_PX
+}
+function detachObserver(): void {
+  observer?.disconnect()
+  observer = undefined
+}
+// A run may add, change or remove files; read the tree and the shown file again once it ends.
+watch(running, (now, before) => {
+  if (!before || now) return
+  if (!panelActive) {
+    staleOnDeactivate = true
+    return
+  }
+  refreshAfterRun()
 })
 onMounted(() => {
-  observer = new ResizeObserver(([entry]) => { if (entry !== undefined) wide.value = entry.contentRect.width >= WIDE_PX })
-  if (panel.value !== undefined) observer.observe(panel.value)
+  panelActive = true
+  attachObserver()
   takeCommand()
 })
-onBeforeUnmount(() => observer?.disconnect())
+onActivated(() => {
+  panelActive = true
+  attachObserver()
+  if (staleOnDeactivate) {
+    staleOnDeactivate = false
+    refreshAfterRun()
+  }
+})
+onDeactivated(() => {
+  panelActive = false
+  detachObserver()
+})
+onBeforeUnmount(() => {
+  panelActive = false
+  staleOnDeactivate = false
+  detachObserver()
+})
 </script>
 
 <template>
@@ -278,6 +350,9 @@ onBeforeUnmount(() => observer?.disconnect())
           <button type="button" class="panel-tab-close" :aria-label="t('files.close')" @click="close(file)"><X :size="12" aria-hidden="true" /></button>
         </div>
       </div>
+      <button v-if="dirtyCount >= 2" type="button" class="ui-button files-save-all" data-variant="primary" data-size="xs" :disabled="savingAll" :aria-busy="savingAll" @click="saveAll">
+        <Save aria-hidden="true" />{{ t("files.saveAll", { count: dirtyCount }) }}
+      </button>
       <button v-if="searchable" type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :aria-label="t('files.find')" v-tooltip="t('files.find')" @click="finder?.open()">
         <Search aria-hidden="true" />
       </button>
@@ -303,4 +378,5 @@ onBeforeUnmount(() => observer?.disconnect())
 .files-body[data-tree="true"][data-layout="side"]:has(.file-viewer) > .files-tree { width: clamp(180px, 30%, 280px); flex: none; border-right: 1px solid var(--border); }
 .files-body[data-layout="over"] > .files-tree { position: absolute; z-index: 3; inset: 0 auto 0 0; width: min(300px, 85%); border-right: 1px solid var(--border); box-shadow: var(--shadow-pop); }
 .panel-tab-dirty { width: 7px; height: 7px; flex: none; margin-left: 2px; border-radius: 50%; background: var(--foreground); opacity: .7; }
+.files-save-all { flex: none; margin-right: var(--space-1); }
 </style>

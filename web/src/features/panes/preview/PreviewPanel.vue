@@ -39,6 +39,7 @@ const ERROR_LINE = /\b(?:TypeError|SyntaxError|ReferenceError|Error)\s*:|Failed 
 const LAUNCH_EXAMPLE = JSON.stringify({ version: "0.0.1", configurations: [{ name: "web", runtimeExecutable: "npm", runtimeArgs: ["run", "dev"], port: 5173 }] })
 const address = ref("")
 const busy = ref<string>()
+const detecting = ref(false)
 
 const preview = computed(() => previews.previews[props.sessionId] ?? { reload: 0 })
 const servers = computed(() => previews.servers[props.sessionId] ?? [])
@@ -65,10 +66,9 @@ const deviceSize = computed(() => {
 const surface = ref<HTMLElement>()
 const stageSize = ref({ width: 0, height: 0 })
 let surfaceObserver: ResizeObserver | undefined
-watch(() => deviceMode.value === "full" ? undefined : surface.value, (element, previous) => {
-  if (element === previous) return
-  surfaceObserver?.disconnect()
-  surfaceObserver = undefined
+function attachSurfaceObserver(): void {
+  if (surfaceObserver !== undefined) return
+  const element = deviceMode.value === "full" ? undefined : surface.value
   if (element === undefined) return
   stageSize.value = { width: element.clientWidth, height: element.clientHeight }
   if (typeof ResizeObserver !== "function") return
@@ -77,6 +77,17 @@ watch(() => deviceMode.value === "full" ? undefined : surface.value, (element, p
     stageSize.value = { width: entry.contentRect.width, height: entry.contentRect.height }
   })
   surfaceObserver.observe(element)
+}
+function detachSurfaceObserver(): void {
+  surfaceObserver?.disconnect()
+  surfaceObserver = undefined
+}
+watch(() => deviceMode.value === "full" ? undefined : surface.value, (element, previous) => {
+  if (element === previous) return
+  detachSurfaceObserver()
+  if (element === undefined) return
+  if (deviceMode.value === "full") return
+  attachSurfaceObserver()
 })
 const FIT_MARGIN_PX = 4
 const deviceZoom = computed(() => {
@@ -221,11 +232,18 @@ async function openServer(terminalId: string): Promise<void> {
 
 /** Asks the main line to find the project's dev server and declare it, as Claude Code's "Detect dev server" does. */
 async function detect(): Promise<void> {
+  if (detecting.value) return
+  detecting.value = true
+  const sessionId = props.sessionId
   try {
-    await chat.submit(props.sessionId, MAIN_BRANCH, t("preview.detectPrompt", { format: LAUNCH_EXAMPLE }))
+    await chat.submit(sessionId, MAIN_BRANCH, t("preview.detectPrompt", { format: LAUNCH_EXAMPLE }))
+    if (props.sessionId !== sessionId) return
     toast.push({ tone: "info", title: t("preview.detectSent") })
   } catch (cause) {
+    if (props.sessionId !== sessionId) return
     toast.push({ tone: "danger", title: t("preview.detectFailed"), description: failure(cause) })
+  } finally {
+    detecting.value = false
   }
 }
 
@@ -303,16 +321,26 @@ function detachFrameListener(): void {
 onMounted(attachFrameListener)
 onActivated(() => {
   attachFrameListener()
-  void nextTick(syncStageSize)
+  attachSurfaceObserver()
+  void nextTick(() => {
+    attachSurfaceObserver()
+    syncStageSize()
+  })
 })
 onDeactivated(() => {
   detachFrameListener()
+  detachSurfaceObserver()
+  clearTimeout(logsCopiedTimer)
+  logsCopiedTimer = undefined
+  logsCopied.value = false
   delivered = undefined
 })
 onBeforeUnmount(() => {
   detachFrameListener()
-  surfaceObserver?.disconnect()
+  detachSurfaceObserver()
   clearTimeout(logsCopiedTimer)
+  logsCopiedTimer = undefined
+  logsCopied.value = false
 })
 
 watch(() => props.sessionId, (sessionId) => {
@@ -325,6 +353,9 @@ watch(() => props.sessionId, (sessionId) => {
   void previews.discover(sessionId).then(() => previews.restore(sessionId)).catch(() => undefined)
 }, { immediate: true })
 watch(() => preview.value.url, (url) => { address.value = url ?? "" }, { immediate: true })
+watch(() => connection.phase, (phase, before) => {
+  if (phase === "connected" && before !== "connected" && configs.value?.error !== undefined) void previews.loadConfigs(props.sessionId)
+})
 // The logs follow the end of the output while the reader is there.
 watch(() => shown.value?.logs, async () => {
   const element = logView.value
@@ -404,7 +435,7 @@ watch(() => shown.value?.logs, async () => {
         </ul>
         <div v-else-if="configs" class="preview-empty">
           <p>{{ t("preview.noServers") }}</p>
-          <button v-if="chat.views[sessionId]?.status === 'ready'" type="button" class="ui-button" data-variant="secondary" data-size="sm" @click="detect"><Sparkles aria-hidden="true" />{{ t("preview.detect") }}</button>
+          <button v-if="chat.views[sessionId]?.status === 'ready'" type="button" class="ui-button" data-variant="secondary" data-size="sm" :disabled="detecting" @click="detect"><Sparkles aria-hidden="true" />{{ t("preview.detect") }}</button>
         </div>
         <template v-if="browserAvailable">
           <h3 class="preview-heading preview-heading-next">{{ t("preview.browser") }}</h3>

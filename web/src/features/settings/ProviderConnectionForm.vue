@@ -117,6 +117,7 @@ async function save(): Promise<void> {
     error.value = t("awsPair")
     return
   }
+  if (!validateTimeout()) return
   saving.value = true
   error.value = ""
   try {
@@ -138,18 +139,22 @@ async function save(): Promise<void> {
     error.value = conflict.value ? t("conflict") : messageFrom(cause)
   } finally { saving.value = false }
 }
+function validateTimeout(): boolean {
+  const timeoutValue = timeout.value.trim()
+  const timeoutNumber = Number(timeoutValue)
+  if (timeoutValue !== "" && (!/^\d+$/.test(timeoutValue) || !Number.isSafeInteger(timeoutNumber) || timeoutNumber <= 0)) {
+    error.value = t("timeoutInvalid")
+    return false
+  }
+  return true
+}
 async function probe(): Promise<void> {
   if (saving.value || connection.phase !== "connected") return
   if (awsIncomplete()) {
     error.value = t("awsPair")
     return
   }
-  const timeoutValue = timeout.value.trim()
-  const timeoutNumber = Number(timeoutValue)
-  if (timeoutValue !== "" && (!/^\d+$/.test(timeoutValue) || !Number.isSafeInteger(timeoutNumber) || timeoutNumber <= 0)) {
-    error.value = t("timeoutInvalid")
-    return
-  }
+  if (!validateTimeout()) return
   saving.value = true
   error.value = ""
   try {

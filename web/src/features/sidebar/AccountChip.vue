@@ -60,6 +60,7 @@ async function open(): Promise<void> {
   expanded.value = true
   if (typeof window !== "undefined") window.addEventListener?.("resize", onResize)
   await nextTick()
+  if (!element.open) return
   // The chip sits at the bottom of the sidebar: the menu opens above it, or below it when there is no room above.
   const above = anchor.top - GAP - element.offsetHeight
   frame.value.top = above >= MARGIN ? above : Math.max(MARGIN, Math.min(anchor.bottom + GAP, window.innerHeight - element.offsetHeight - MARGIN))

@@ -116,10 +116,12 @@ export function useAutoFix(): void {
   const { requestFix } = useCiFix()
   let timer: ReturnType<typeof setTimeout> | undefined
   let busy = false
+  let unmounted = false
 
   const enabled = computed(() => Object.keys(watched.value).length > 0 && connection.phase === "connected" && connection.supports("git.pr"))
 
   function schedule(delay: number): void {
+    if (unmounted) return
     clearTimeout(timer)
     timer = enabled.value ? setTimeout(() => { void round() }, delay) : undefined
   }
@@ -129,7 +131,7 @@ export function useAutoFix(): void {
     busy = true
     try {
       for (const sessionId of Object.keys(watched.value)) {
-        if (!enabled.value) break
+        if (unmounted || !enabled.value) break
         const session = sessions.byId.get(sessionId)
         if (session === undefined) {
           // Deleted or archived: the watch ends with it.
@@ -138,6 +140,7 @@ export function useAutoFix(): void {
         }
         if (session.running) continue
         const view = await git.pullRequest(session.cwd).catch(() => undefined)
+        if (unmounted || !enabled.value) break
         if (view?.available !== true || view.pullRequest === null) continue
         const pullRequest = view.pullRequest
         if (pullRequest.state !== "open") {
@@ -149,15 +152,20 @@ export function useAutoFix(): void {
         if (sessions.byId.get(sessionId)?.running) continue
         try {
           await requestFix(sessionId, pullRequest, failed)
+          if (unmounted || !enabled.value) break
           toast.push({ tone: "info", title: t(pullRequest.provider === "gitlab" ? "autoFix.sentMr" : "autoFix.sent", { number: pullRequest.number, name: sessionName(session) }) })
         } catch { /* asked again next round */ }
       }
     } finally {
       busy = false
-      schedule(ROUND_MS)
+      if (!unmounted) schedule(ROUND_MS)
     }
   }
 
   watch(enabled, () => schedule(FIRST_ROUND_MS), { immediate: true })
-  onBeforeUnmount(() => clearTimeout(timer))
+  onBeforeUnmount(() => {
+    unmounted = true
+    clearTimeout(timer)
+    timer = undefined
+  })
 }

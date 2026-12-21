@@ -148,6 +148,7 @@ export const usePreviewsStore = defineStore("previews", () => {
   /** Whether the logs of the shown server are open below it. */
   const logsOpen = ref(false)
   const following = new Set<string>()
+  const discovering = new Map<string, Promise<void>>()
   /** The Sessions whose preview showed the model's browser in this window. */
   const browserShown = new Set<string>()
 
@@ -179,14 +180,27 @@ export const usePreviewsStore = defineStore("previews", () => {
   }
 
   /** Finds the Session's servers still running from before this page load and follows their output. */
-  async function discover(sessionId: string): Promise<void> {
-    if (!connection.supports("terminal.list")) return
-    const listed = await connection.client.call("terminal.list", { owner: sessionId }, readTerminals)
-    const known = servers.value[sessionId] ?? []
-    const found = listed.filter((terminal) => terminal.command !== undefined && !known.some((server) => server.terminalId === terminal.terminalId))
-    if (found.length === 0) return
-    servers.value = { ...servers.value, [sessionId]: [...known, ...found.map((terminal) => ({ terminalId: terminal.terminalId, name: terminal.title, ready: false, exited: terminal.exited, logs: "" }))] }
-    for (const terminal of found) void follow(sessionId, terminal.terminalId)
+  function discover(sessionId: string): Promise<void> {
+    if (!connection.supports("terminal.list")) return Promise.resolve()
+    const pending = discovering.get(sessionId)
+    if (pending !== undefined) return pending
+    const task = (async () => {
+      const listed = await connection.client.call("terminal.list", { owner: sessionId }, readTerminals)
+      const known = servers.value[sessionId] ?? []
+      const found = listed.filter((terminal) => terminal.command !== undefined && !known.some((server) => server.terminalId === terminal.terminalId))
+      if (found.length === 0) return
+      const current = servers.value[sessionId] ?? []
+      const fresh = found.filter((terminal) => !current.some((server) => server.terminalId === terminal.terminalId))
+      if (fresh.length === 0) return
+      servers.value = { ...servers.value, [sessionId]: [...current, ...fresh.map((terminal) => ({ terminalId: terminal.terminalId, name: terminal.title, ready: false, exited: terminal.exited, logs: "" }))] }
+      for (const terminal of fresh) void follow(sessionId, terminal.terminalId)
+    })()
+    discovering.set(sessionId, task)
+    const settle = (): void => {
+      if (discovering.get(sessionId) === task) discovering.delete(sessionId)
+    }
+    task.then(settle, settle)
+    return task
   }
 
   /** Shows `url` (an address on this computer) in the Session's preview, as part of the running server that serves its origin. */
@@ -276,13 +290,19 @@ export const usePreviewsStore = defineStore("previews", () => {
    * Resolves a moment after the connection is up again, so that a restarted
    * service, which forgets the servers, has been noticed first.
    */
-  function reconnected(): Promise<void> {
+  function reconnected(sessionId: string, terminalId: string): Promise<void> {
     const settle = () => new Promise<void>((resolve) => setTimeout(resolve, 1_000))
+    if (find(sessionId, terminalId) === undefined) return Promise.resolve()
     if (connection.phase === "connected") return settle()
     return new Promise((resolve) => {
       const stop = watch(
-        () => connection.phase,
-        (phase) => {
+        [() => connection.phase, () => connection.hello?.instanceId, () => find(sessionId, terminalId) === undefined],
+        ([phase, , gone]) => {
+          if (gone === true) {
+            stop()
+            resolve()
+            return
+          }
           if (phase !== "connected") return
           stop()
           void settle().then(resolve)
@@ -308,7 +328,7 @@ export const usePreviewsStore = defineStore("previews", () => {
           // The server's terminal outlives the connection: read on from the
           // same place once it is back.
           if (!(cause instanceof ConnectionLost || cause instanceof RequestTimeout)) throw cause
-          await reconnected()
+          await reconnected(sessionId, terminalId)
           continue
         }
         cursor = chunk.cursor

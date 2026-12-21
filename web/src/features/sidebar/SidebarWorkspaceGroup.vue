@@ -2,7 +2,7 @@
 import { computed, nextTick, ref } from "vue"
 import { RouterLink } from "vue-router"
 import { useI18n } from "vue-i18n"
-import { ChevronRight, Copy, GripVertical, Loader2, Plus, TriangleAlert, X } from "lucide-vue-next"
+import { ChevronRight, CircleDot, Copy, GripVertical, Loader2, Plus, TriangleAlert, X } from "lucide-vue-next"
 import { useSessionsStore, type Workspace } from "../../stores/sessions"
 import type { SessionSummary } from "../../rpc/protocol"
 import RowActionMenu from "../../components/RowActionMenu.vue"
@@ -11,7 +11,7 @@ import type { SessionAction } from "./session-actions"
 import { useSessionState } from "./session-state"
 
 /** One workspace (a working directory, or none: an empty `cwd`) and its sessions, most recent first; `hasPinned` marks one whose other sessions sit pinned or grouped above. */
-const props = defineProps<{ workspace: Workspace; expanded: boolean; activeSessionId?: string; busy?: boolean; hasPinned?: boolean; reorderable: boolean; dragging?: boolean; dropSide?: "before" | "after" }>()
+const props = defineProps<{ workspace: Workspace; expanded: boolean; activeSessionId?: string; busy?: boolean; hasPinned?: boolean; reorderable: boolean; dragging?: boolean; dropSide?: "before" | "after"; query?: string; locatedSessionId?: string }>()
 const emit = defineEmits<{ toggle: []; navigate: []; action: [kind: SessionAction, session: SessionSummary]; copy: [path: string]; reorderStart: [event: PointerEvent]; move: [offset: -1 | 1] }>()
 const { t } = useI18n()
 const sessions = useSessionsStore()
@@ -23,24 +23,19 @@ const STEP = 20
 const limit = ref(FIRST)
 const shown = computed(() => props.workspace.sessions.slice(0, limit.value))
 const hasMore = computed(() => props.workspace.sessions.length > limit.value)
-const running = computed(() => !props.expanded && props.workspace.sessions.some((session) => session.running))
 const newLabel = computed(() => props.workspace.cwd ? t("sidebar.newInWorkspace", { name: props.workspace.name }) : t("sidebar.newSession"))
-const waiting = computed(() => !props.expanded && props.workspace.sessions.some((session) => stateOf(session) === "waiting"))
-const glance = computed(() => {
+const rollup = computed(() => {
   if (props.expanded) return undefined
+  let waiting = 0
+  let running = 0
   let unread = 0
-  let failed = 0
   for (const session of props.workspace.sessions) {
     const state = stateOf(session)
-    if (state === "unread") unread++
-    else if (state === "failed") failed++
+    if (state === "waiting") waiting++
+    else if (state === "running") running++
+    else if (state === "unread") unread++
   }
-  return { total: props.workspace.sessions.length, unread, failed }
-})
-const glanceTooltip = computed(() => {
-  const counts = glance.value
-  if (counts === undefined) return ""
-  return t("sidebar.workspaceGlance", { count: counts.total, unread: counts.unread, failed: counts.failed }, counts.total)
+  return waiting + running + unread === 0 ? undefined : { waiting, running, unread }
 })
 const grip = ref<HTMLButtonElement>()
 
@@ -73,16 +68,13 @@ function toggleReveal(): void {
         @click.stop="emit('toggle')"
       >
         <strong :title="workspace.cwd || undefined">{{ workspace.name }}</strong>
-        <span v-if="glance" class="workspace-glance" :title="glanceTooltip" :aria-label="glanceTooltip">
-          <span class="workspace-glance-total">{{ glance.total }}</span>
-          <span v-if="glance.unread > 0" class="workspace-glance-unread">{{ glance.unread }}</span>
-          <span v-if="glance.failed > 0" class="workspace-glance-failed">{{ glance.failed }}</span>
+        <span v-if="rollup" class="workspace-rollup">
+          <span v-if="rollup.waiting > 0" class="ui-badge workspace-rollup-badge" data-size="sm" data-tone="warning" :title="t('sidebar.rollupWaiting', { count: rollup.waiting }, rollup.waiting)" :aria-label="t('sidebar.rollupWaiting', { count: rollup.waiting }, rollup.waiting)"><TriangleAlert aria-hidden="true" />{{ rollup.waiting }}</span>
+          <span v-if="rollup.running > 0" class="ui-badge workspace-rollup-badge" data-size="sm" data-tone="primary" :title="t('sidebar.rollupRunning', { count: rollup.running }, rollup.running)" :aria-label="t('sidebar.rollupRunning', { count: rollup.running }, rollup.running)"><Loader2 class="is-spinning" aria-hidden="true" />{{ rollup.running }}</span>
+          <span v-if="rollup.unread > 0" class="ui-badge workspace-rollup-badge" data-size="sm" data-tone="info" :title="t('sidebar.rollupUnread', { count: rollup.unread }, rollup.unread)" :aria-label="t('sidebar.rollupUnread', { count: rollup.unread }, rollup.unread)"><CircleDot aria-hidden="true" />{{ rollup.unread }}</span>
         </span>
         <ChevronRight class="workspace-chevron" :data-open="expanded ? 'true' : undefined" aria-hidden="true" />
       </button>
-      <!-- A collapsed group with a run in flight shows a spinner where the actions fade in. -->
-      <span v-if="waiting" class="workspace-running" data-state="waiting" aria-hidden="true"><TriangleAlert :size="13" /></span>
-      <span v-else-if="running" class="workspace-running" aria-hidden="true"><Loader2 :size="14" class="is-spinning" /></span>
       <div class="workspace-row-actions" @click.stop>
         <button
           v-if="reorderable" ref="grip" type="button" class="ui-icon-button workspace-grip"
@@ -112,6 +104,8 @@ function toggleReveal(): void {
         :session="session"
         :active-session-id="activeSessionId"
         :busy="busy"
+        :query="query"
+        :located="session.sessionId === locatedSessionId"
         @navigate="emit('navigate')"
         @action="(kind, target) => emit('action', kind, target)"
         @copy="emit('copy', $event)"
@@ -139,19 +133,13 @@ function toggleReveal(): void {
 .workspace-chevron[data-open="true"] { transform: rotate(90deg); }
 .workspace-row:is(:hover, :focus-within) .workspace-toggle { background: var(--hover); }
 .workspace-toggle > strong { flex: 1 1 auto; }
-.workspace-glance { display: inline-flex; flex: none; align-items: center; gap: 5px; margin-left: auto; font-family: var(--font-mono); font-size: var(--text-2xs); font-variant-numeric: tabular-nums; line-height: 1; }
-.workspace-glance-total { color: var(--muted-foreground); }
-.workspace-glance-unread { color: var(--primary-ink); }
-.workspace-glance-unread::before, .workspace-glance-failed::before { display: inline-block; width: 4px; height: 4px; margin-right: 2px; border-radius: 50%; background: currentcolor; content: ""; vertical-align: middle; }
-.workspace-glance-failed { color: var(--danger); }
-.workspace-row:is(:hover, :focus-within) .workspace-glance { opacity: 0; }
+.workspace-rollup { display: inline-flex; flex: none; align-items: center; gap: 3px; margin-left: auto; }
+.workspace-rollup-badge { gap: 3px; height: 17px; padding: 0 4px; font-family: var(--font-mono); font-size: var(--text-2xs); font-variant-numeric: tabular-nums; }
+.workspace-rollup-badge > svg { width: 9px; height: 9px; }
+.workspace-row:is(:hover, :focus-within) .workspace-rollup { opacity: 0; }
 .workspace-row-actions { position: absolute; top: 0; right: var(--space-1); bottom: 0; z-index: 1; display: flex; align-items: center; gap: 1px; padding-left: var(--space-4); border-radius: 0 var(--control-sm-radius) var(--control-sm-radius) 0; background: linear-gradient(to right, transparent, color-mix(in oklab, var(--sidebar-foreground) 5%, var(--sidebar)) 16px, color-mix(in oklab, var(--sidebar-foreground) 5%, var(--sidebar))); opacity: 0; pointer-events: none; transition: opacity var(--duration-hover) ease; }
 .workspace-row:is(:hover, :focus-within) .workspace-row-actions, .workspace-row-actions:has([aria-expanded="true"]) { opacity: 1; pointer-events: auto; }
-.workspace-running { position: absolute; top: 0; right: 0; bottom: 0; display: grid; width: var(--control-sm); place-items: center; color: var(--muted-foreground); pointer-events: none; }
-.workspace-running[data-state="waiting"] { color: var(--warning); }
-.workspace-row:is(:hover, :focus-within) .workspace-running { opacity: 0; }
 @media (hover: none) {
   .workspace-row-actions { position: static; padding-left: 0; border-radius: 0; background: none; opacity: 1; pointer-events: auto; }
-  .workspace-running { display: none; }
 }
 </style>

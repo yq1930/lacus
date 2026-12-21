@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue"
 import { Plus, X } from "lucide-vue-next"
 import ConfirmDialog from "../../components/ConfirmDialog.vue"
+import { useDialogImeGuard } from "../../components/dialog-ime"
 import { useSettingsText } from "../../i18n/settings-general"
 import { OWN_STYLE_PREFIX, ownOutputStylesDocument, readOutputStyleSettings, readOwnOutputStylesSettings, type OutputStyleSettings, type OwnOutputStyle, type OwnOutputStylesSettings } from "../../rpc/general-settings"
 import { useConnectionStore } from "../../stores/connection"
@@ -16,6 +17,7 @@ const NAME_MAX = 40
 const DESCRIPTION_MAX = 300
 
 const s = useSettingsText()
+const ime = useDialogImeGuard()
 const connection = useConnectionStore()
 const confirm = ref<InstanceType<typeof ConfirmDialog>>()
 const editor = ref<HTMLDialogElement>()
@@ -243,7 +245,7 @@ onBeforeUnmount(() => editor.value?.close())
       </div>
     </template>
 
-    <dialog ref="editor" class="ui-dialog" data-size="lg" aria-labelledby="style-editor-title" @cancel.prevent="closeEditor">
+    <dialog ref="editor" class="ui-dialog" data-size="lg" aria-labelledby="style-editor-title" @cancel="ime.cancel($event, closeEditor)" @compositionstart="ime.onCompositionStart" @compositionend="ime.onCompositionEnd">
       <template v-if="draft">
         <header class="ui-dialog-header">
           <div>

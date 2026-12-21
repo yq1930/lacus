@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue"
 import { Braces, Plus, X } from "lucide-vue-next"
 import ConfirmDialog from "../../components/ConfirmDialog.vue"
+import { useDialogImeGuard } from "../../components/dialog-ime"
 import UiSelect, { type UiSelectOption } from "../../components/UiSelect.vue"
 import { useSettingsText } from "../../i18n/settings-general"
 import { RpcError } from "../../rpc/client"
@@ -15,6 +16,7 @@ import { bindSettingsDirty, messageFrom, reloadSettingsOnReconnect } from "./con
 import { defaultTimeout, MOVED, NOT_OBJECT, pastedDocument, readableDocument, shapeProblem, toolEvent, userRows, withAllDisabled, withHandler, withoutHandler, type HookDraft, type HookPlace, type HookRow } from "./hooks-document"
 
 const s = useSettingsText()
+const ime = useDialogImeGuard()
 const connection = useConnectionStore()
 const sessions = useSessionsStore()
 const git = useGitStore()
@@ -27,6 +29,7 @@ const catalog = ref<HooksCatalog>()
 const cwd = ref("")
 const projectError = ref("")
 const busy = ref(false)
+const projectLoading = ref(false)
 let readGeneration = 0
 const error = ref("")
 const draft = ref<HookDraft>()
@@ -90,6 +93,7 @@ function stateTitle(state: string): string {
 async function readCatalog(): Promise<void> {
   const generation = ++readGeneration
   const target = cwd.value
+  projectLoading.value = true
   projectError.value = ""
   try {
     const found = await connection.client.call("hooks.catalog", target === "" ? {} : { cwd: target }, readHooksCatalog)
@@ -107,6 +111,8 @@ async function readCatalog(): Promise<void> {
       throw fallbackCause
     }
     if (generation === readGeneration) catalog.value = found
+  } finally {
+    if (generation === readGeneration) projectLoading.value = false
   }
 }
 
@@ -218,11 +224,14 @@ async function setAllDisabled(disabled: boolean): Promise<void> {
 }
 
 async function setProjectEnabled(enabled: boolean): Promise<void> {
-  const current = catalog.value
-  if (!current || cwd.value === "") return
+  const targetCwd = cwd.value
+  if (!catalog.value || targetCwd === "") return
   if (enabled && await confirm.value?.open(s("Run this project's hooks?", "启用这个项目的钩子？"), { confirmLabel: s("Turn on", "启用"), detail: s("The commands in its .lacus/hooks.json will run on this computer, and so will later edits to that file.", "它的 .lacus/hooks.json 里的命令会在这台电脑上运行，之后对这个文件的修改也会生效。") }) !== true) return
+  if (busy.value || projectLoading.value || cwd.value !== targetCwd || catalog.value === undefined) return
   await run(async () => {
-    await connection.client.call("hooks.set_enabled", { cwd: cwd.value, enabled, expectedRevision: current.projectsRevision }, readHooksRevision)
+    if (catalog.value === undefined) return
+    const expectedRevision = catalog.value.projectsRevision
+    await connection.client.call("hooks.set_enabled", { cwd: targetCwd, enabled, expectedRevision }, readHooksRevision)
     await readCatalog()
   })
 }
@@ -262,7 +271,7 @@ async function saveSource(): Promise<void> {
 }
 
 watch(cwd, (next, before) => {
-  if (before !== "" && next !== before) {
+  if (next !== before && !busy.value) {
     error.value = ""
     void readCatalog().catch((cause) => { error.value = messageFrom(cause) })
   }
@@ -323,7 +332,7 @@ onBeforeUnmount(() => {
 
       <h3 class="settings-section-title hook-project-title">
         <span>{{ s('Project', '项目') }}</span>
-        <UiSelect v-if="projects.length" v-model="cwd" :options="projectOptions" size="sm" :disabled="busy" :aria-label="s('Project', '项目')" :title="project?.path ?? cwd" />
+        <UiSelect v-if="projects.length" v-model="cwd" :options="projectOptions" size="sm" :disabled="busy || projectLoading" :aria-label="s('Project', '项目')" :title="project?.path ?? cwd" />
       </h3>
       <div class="settings-panel" :data-off="catalog.disableAllHooks || undefined">
         <p v-if="projectError" class="ui-banner settings-banner" data-tone="warning">{{ projectError }}</p>
@@ -334,7 +343,7 @@ onBeforeUnmount(() => {
               <h3 id="hooks-project-enabled">{{ s('Run this project’s hooks', '启用这个项目的钩子') }}</h3>
               <p id="hooks-project-file"><code>{{ project.path ?? '.lacus/hooks.json' }}</code></p>
             </div>
-            <button type="button" role="switch" class="ui-switch" :aria-checked="project.enabled" aria-labelledby="hooks-project-enabled" :disabled="busy || !connection.supports('hooks.set_enabled')" @click="setProjectEnabled(!project.enabled)" />
+            <button type="button" role="switch" class="ui-switch" :aria-checked="project.enabled" aria-labelledby="hooks-project-enabled" :disabled="busy || projectLoading || !connection.supports('hooks.set_enabled')" @click="setProjectEnabled(!project.enabled)" />
           </section>
           <p v-if="project.state === 'invalid'" class="ui-banner settings-banner" data-tone="danger">{{ s('This file cannot be used, so none of its hooks run', '这个文件无法使用，其中的钩子都不会运行') }}：{{ project.message }}</p>
           <p v-else-if="project.state === 'missing'" class="settings-empty" role="status">{{ s('This project has no .lacus/hooks.json. Add one to the repository, written as your hooks are, to share hooks with everyone who works on it.', '这个项目还没有 .lacus/hooks.json。在仓库里新建这个文件（写法和你的钩子一样），就能和一起做这个项目的人共用钩子。') }}</p>
@@ -378,7 +387,7 @@ onBeforeUnmount(() => {
       </template>
     </template>
 
-    <dialog ref="editor" class="ui-dialog" data-size="lg" aria-labelledby="hook-editor-title" @cancel.prevent="closeEditor">
+    <dialog ref="editor" class="ui-dialog" data-size="lg" aria-labelledby="hook-editor-title" @cancel="ime.cancel($event, closeEditor)" @compositionstart="ime.onCompositionStart" @compositionend="ime.onCompositionEnd">
       <template v-if="draft">
         <header class="ui-dialog-header">
           <div>
@@ -426,7 +435,7 @@ onBeforeUnmount(() => {
       </template>
     </dialog>
 
-    <dialog ref="source" class="ui-dialog" data-size="lg" aria-labelledby="hook-source-title" @cancel.prevent="closeSource">
+    <dialog ref="source" class="ui-dialog" data-size="lg" aria-labelledby="hook-source-title" @cancel="ime.cancel($event, closeSource)" @compositionstart="ime.onCompositionStart" @compositionend="ime.onCompositionEnd">
       <header class="ui-dialog-header">
         <div>
           <h2 id="hook-source-title" class="ui-dialog-title">{{ s('Edit hooks as JSON', '用 JSON 编辑钩子') }}</h2>

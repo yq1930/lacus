@@ -10,6 +10,8 @@ export const useTerminalsStore = defineStore("terminals", () => {
   const connection = useConnectionStore()
   const bySession = ref<Record<string, TerminalSummary[]>>({})
   const active = ref<Record<string, string | undefined>>({})
+  const aliases = ref<Record<string, string>>({})
+  const exitCodes = ref<Record<string, number | undefined>>({})
   const available = computed(() => connection.supports("terminal.open"))
   let loads = new Map<string, Promise<void>>()
   const mutationSeq = new Map<string, number>()
@@ -33,6 +35,8 @@ export const useTerminalsStore = defineStore("terminals", () => {
     closedTerminals.clear()
     bySession.value = {}
     active.value = {}
+    aliases.value = {}
+    exitCodes.value = {}
   })
 
   function mergeTerminals(sessionId: string, terminals: TerminalSummary[], startSeq: number): TerminalSummary[] {
@@ -100,15 +104,36 @@ export const useTerminalsStore = defineStore("terminals", () => {
     active.value = { ...active.value, [sessionId]: terminalId }
   }
 
-  function markExited(sessionId: string, terminalId: string): void {
+  function markExited(sessionId: string, terminalId: string, exitCode?: number): void {
     bumpMutation(sessionId)
+    if (exitCode !== undefined) exitCodes.value = { ...exitCodes.value, [terminalId]: exitCode }
     bySession.value = { ...bySession.value, [sessionId]: (bySession.value[sessionId] ?? []).map((terminal) => terminal.terminalId === terminalId ? { ...terminal, exited: true } : terminal) }
+  }
+
+  function rename(terminalId: string, alias: string): void {
+    const text = alias.trim()
+    const next = { ...aliases.value }
+    if (text === "") delete next[terminalId]
+    else next[terminalId] = text.slice(0, 80)
+    aliases.value = next
+  }
+
+  function exitCodeOf(terminalId: string): number | undefined {
+    return exitCodes.value[terminalId]
   }
 
   /** Drops a terminal from its Session's tabs, activating its neighbour. */
   function forget(sessionId: string, terminalId: string): void {
     bumpMutation(sessionId)
     closedTerminals.add(terminalKey(sessionId, terminalId))
+    if (aliases.value[terminalId] !== undefined) {
+      const { [terminalId]: _alias, ...restAliases } = aliases.value
+      aliases.value = restAliases
+    }
+    if (exitCodes.value[terminalId] !== undefined) {
+      const { [terminalId]: _code, ...restCodes } = exitCodes.value
+      exitCodes.value = restCodes
+    }
     const terminals = bySession.value[sessionId] ?? []
     const index = terminals.findIndex((terminal) => terminal.terminalId === terminalId)
     const rest = terminals.filter((terminal) => terminal.terminalId !== terminalId)
@@ -126,5 +151,5 @@ export const useTerminalsStore = defineStore("terminals", () => {
     forget(sessionId, terminalId)
   }
 
-  return { bySession, active, available, load, reload, open, write, activate, markExited, forget, close }
+  return { bySession, active, aliases, exitCodes, available, load, reload, open, write, activate, markExited, rename, exitCodeOf, forget, close }
 })

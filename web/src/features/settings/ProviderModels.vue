@@ -103,6 +103,7 @@ async function toggle(model: ManagementModel): Promise<void> {
 async function remove(model: ManagementModel, reset: boolean): Promise<void> {
   const question = reset ? "resetConfirm" : model.source === "user" ? "modelDeleteConfirm" : "defaultModelDeleteConfirm"
   if (busy.value || !await confirm.value?.open(t(question), { confirmLabel: t(reset ? "reset" : "remove") })) return
+  if (busy.value || connection.phase !== "connected") return
   busy.value = true
   error.value = ""
   try { await mutate(reset ? "provider.models.reset" : "provider.models.delete", { modelId: model.model.modelId }) }

@@ -2,7 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, ref, watch } from "vue"
 import { RouterLink, useRoute, useRouter, type RouteLocationRaw } from "vue-router"
 import { useI18n } from "vue-i18n"
-import { ArrowRight, CalendarClock, CheckCheck, ChevronsDownUp, ChevronsUpDown, Ellipsis, PanelLeftClose, Plus, Puzzle, Search, SlidersHorizontal, X } from "lucide-vue-next"
+import { ArrowRight, CalendarClock, CheckCheck, ChevronsDownUp, ChevronsUpDown, Ellipsis, LocateFixed, PanelLeftClose, Plus, Puzzle, Search, SlidersHorizontal, X } from "lucide-vue-next"
 import { useConnectionStore } from "../../stores/connection"
 import RowActionMenu from "../../components/RowActionMenu.vue"
 import { shortcutText, withKeys } from "../../app/shortcuts"
@@ -38,6 +38,8 @@ const ui = useUiStore()
 const search = ref("")
 const filterOpen = ref(false)
 const filterInput = ref<HTMLInputElement>()
+const locatedSessionId = ref<string>()
+let locateTimer: ReturnType<typeof setTimeout> | undefined
 
 function toggleSidebarFilter(): void {
   filterOpen.value = !filterOpen.value
@@ -161,8 +163,45 @@ function goNextPending(): void {
   if (next !== undefined) void go({ name: "chat-session", params: { sessionId: next.sessionId } })
 }
 
+function escapeSelector(value: string): string {
+  if (typeof CSS !== "undefined" && typeof CSS.escape === "function") return CSS.escape(value)
+  return value.replace(/["\\]/g, "\\$&")
+}
+
+async function locateActive(): Promise<void> {
+  const sessionId = activeSessionId.value
+  if (sessionId === undefined) return
+  const session = sessions.byId.get(sessionId)
+  if (session === undefined) return
+  if (!ui.pinnedSessions.includes(sessionId)) {
+    const group = ui.sessionGroupOf(sessionId)
+    if (group !== undefined) {
+      const key = groupKey(group.id)
+      if (!ui.isWorkspaceExpanded(key)) ui.toggleWorkspace(key)
+    } else {
+      const workspace = sessions.workspaces.find((item) => item.sessions.some((member) => member.sessionId === sessionId))
+      const key = workspace?.cwd ?? session.cwd
+      if (key !== "" && !ui.isWorkspaceExpanded(key)) ui.toggleWorkspace(key)
+    }
+  }
+  if (query.value !== "") search.value = ""
+  if (focusFilter.value !== "all") focusFilter.value = "all"
+  await nextTick()
+  const row = workspaceScroll.value?.querySelector<HTMLElement>(`[data-session-id="${escapeSelector(sessionId)}"]`)
+  if (row !== null && row !== undefined && typeof row.scrollIntoView === "function") row.scrollIntoView({ block: "center" })
+  locatedSessionId.value = sessionId
+  clearTimeout(locateTimer)
+  locateTimer = setTimeout(() => {
+    if (locatedSessionId.value === sessionId) locatedSessionId.value = undefined
+  }, 900)
+}
+
 const query = computed(() => search.value.trim().toLocaleLowerCase())
 const titled = (session: SessionSummary) => [session.title, session.preview].some((value) => value?.toLocaleLowerCase().includes(query.value))
+const filterMatchCount = computed(() => {
+  if (query.value === "") return 0
+  return sessions.listed.filter((session) => titled(session) || session.cwd.toLocaleLowerCase().includes(query.value)).length
+})
 /** Pinned Sessions head the sidebar instead of sitting in their workspace. */
 const pinned = computed(() => ui.pinnedSessions
   .map((sessionId) => sessions.byId.get(sessionId))
@@ -335,7 +374,10 @@ async function removeGroup(group: SessionGroupEntry): Promise<void> {
 }
 
 watch(reorderable, (allowed) => { if (!allowed) clearDrag() })
-onBeforeUnmount(clearDrag)
+onBeforeUnmount(() => {
+  clearDrag()
+  clearTimeout(locateTimer)
+})
 </script>
 
 <template>
@@ -379,6 +421,7 @@ onBeforeUnmount(clearDrag)
     <div class="sidebar-list-head">
       <p class="section-label">{{ t("sidebar.sessions") }}</p>
       <div class="sidebar-list-actions">
+        <button v-if="activeSessionId" type="button" class="ui-icon-button sidebar-list-locate" data-variant="ghost" data-size="xs" :aria-label="t('sidebar.locateActive')" v-tooltip="t('sidebar.locateActive')" @click="locateActive"><LocateFixed aria-hidden="true" /></button>
         <template v-if="ui.sidebarGroupBy === 'project' && sessions.workspaces.length >= 2">
           <button type="button" class="ui-icon-button sidebar-list-expand" data-variant="ghost" data-size="xs" :aria-label="t('sidebar.expandAllWorkspaces')" v-tooltip="t('sidebar.expandAllWorkspaces')" @click="setAllWorkspacesExpanded(true)"><ChevronsUpDown aria-hidden="true" /></button>
           <button type="button" class="ui-icon-button sidebar-list-collapse" data-variant="ghost" data-size="xs" :aria-label="t('sidebar.collapseAllWorkspaces')" v-tooltip="t('sidebar.collapseAllWorkspaces')" @click="setAllWorkspacesExpanded(false)"><ChevronsDownUp aria-hidden="true" /></button>
@@ -393,6 +436,7 @@ onBeforeUnmount(clearDrag)
     <div v-if="filterOpen" class="ui-field-wrap sidebar-search">
       <Search aria-hidden="true" />
       <input ref="filterInput" v-model="search" class="ui-field" data-size="md" type="search" :placeholder="t('sidebar.searchPlaceholder')" :aria-label="t('sidebar.searchPlaceholder')" @keydown="onFilterKeydown">
+      <span v-if="query !== ''" class="ui-badge sidebar-search-count" data-size="sm" data-tone="primary" :title="t('sidebar.matchCount', { count: filterMatchCount }, filterMatchCount)" :aria-label="t('sidebar.matchCount', { count: filterMatchCount }, filterMatchCount)">{{ filterMatchCount }}</span>
       <button v-if="search !== ''" type="button" class="ui-icon-button sidebar-search-clear" data-variant="ghost" data-size="xs" :aria-label="t('sidebar.clearFilter')" v-tooltip="t('sidebar.clearFilter')" @mousedown.prevent @click="clearFilterSearch">
         <X aria-hidden="true" />
       </button>
@@ -419,6 +463,8 @@ onBeforeUnmount(clearDrag)
             :session="session"
             :active-session-id="activeSessionId"
             :busy="busy"
+            :query="query"
+            :located="session.sessionId === locatedSessionId"
             @navigate="$emit('navigate')"
             @action="action"
             @copy="copyPath"
@@ -433,6 +479,8 @@ onBeforeUnmount(clearDrag)
         :expanded="query !== '' || focusFilter !== 'all' || ui.isWorkspaceExpanded(groupKey(group.id))"
         :active-session-id="activeSessionId"
         :busy="busy"
+        :query="query"
+        :located-session-id="locatedSessionId"
         @toggle="ui.toggleWorkspace(groupKey(group.id))"
         @rename="groupDialog?.openRename(group.id)"
         @remove="removeGroup(group)"
@@ -450,6 +498,8 @@ onBeforeUnmount(clearDrag)
           :sessions="group.sessions"
           :active-session-id="activeSessionId"
           :busy="busy"
+          :query="query"
+          :located-session-id="locatedSessionId"
           @navigate="$emit('navigate')"
           @action="action"
           @copy="copyPath"
@@ -462,6 +512,8 @@ onBeforeUnmount(clearDrag)
         :expanded="query !== '' || focusFilter !== 'all' || ui.isWorkspaceExpanded(workspace.cwd)"
         :active-session-id="activeSessionId"
         :busy="busy"
+        :query="query"
+        :located-session-id="locatedSessionId"
         :has-pinned="liftedCwds.has(workspace.cwd)"
         :reorderable="reorderable"
         :dragging="dragging === workspace.cwd"
@@ -491,7 +543,9 @@ onBeforeUnmount(clearDrag)
 .workspace-scroll[data-reordering],
 .workspace-scroll[data-reordering] :deep(*) { cursor: grabbing; }
 .sidebar-search > .ui-field:has(~ .sidebar-search-clear) { padding-right: calc(var(--control-xs) + var(--space-3)); }
+.sidebar-search > .ui-field:has(~ .sidebar-search-count) { padding-right: calc(var(--control-xs) + var(--space-3) + 42px); }
 .sidebar-search-clear { position: absolute; top: 50%; right: 2px; transform: translateY(-50%); }
+.sidebar-search-count { position: absolute; top: 50%; right: calc(var(--control-xs) + var(--space-2)); transform: translateY(-50%); pointer-events: none; }
 .sidebar-next-pending { flex: none; margin-left: auto; white-space: nowrap; }
 .sidebar-mark-all-read { color: var(--primary-ink); }
 </style>

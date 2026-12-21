@@ -78,6 +78,12 @@ const modeOptions = computed<UiSelectOption[]>(() => [
   { value: "create", label: t("schedules.modes.create") },
   { value: "reuse", label: t("schedules.modes.reuse") },
 ])
+const CRON_PRESETS = [
+  { key: "weekdays", cron: "0 9 * * 1-5" },
+  { key: "daily", cron: "0 8 * * *" },
+  { key: "every30m", cron: "*/30 * * * *" },
+  { key: "mondays", cron: "0 9 * * 1" },
+] as const
 const valid = computed(() => name.value.trim() !== "" && prompt.value.trim() !== "" && cwd.value.trim() !== "" && spec.value !== undefined && maxRunMinutes.value >= 1)
 
 async function open(job?: ScheduleJob, folder = ""): Promise<void> {
@@ -186,6 +192,9 @@ defineExpose({ open })
             <input v-else-if="form.frequency === 'once'" v-model="form.at" class="ui-field" type="datetime-local" :aria-label="t('schedules.at')" required />
             <input v-else-if="form.frequency === 'cron'" v-model="form.cron" class="ui-field" spellcheck="false" placeholder="0 9 * * 1-5" :aria-label="t('schedules.cron')" required @compositionstart="composing = true" @compositionend="composing = false" />
           </span>
+          <div v-if="form.frequency === 'cron'" class="schedule-cron-presets" role="group" :aria-label="t('schedules.cronPresetsLabel')">
+            <button v-for="preset in CRON_PRESETS" :key="preset.key" type="button" class="ui-chip" :aria-pressed="form.cron.trim().replace(/\s+/g, ' ') === preset.cron" @click="form.cron = preset.cron">{{ t(`schedules.cronPresets.${preset.key}`) }}</button>
+          </div>
           <p v-if="zoned(form.frequency) && form.tz !== ''" class="ui-field-hint">{{ t("schedules.timeZone", { tz: form.tz }) }}</p>
         </div>
         <div class="schedule-grid">
@@ -229,6 +238,7 @@ defineExpose({ open })
 .schedule-row > .ui-field { min-width: 0; flex: 1; }
 .schedule-row > .ui-select { min-width: 0; flex: 1; }
 .schedule-row > .schedule-workspace-picker { flex: 0 1 11rem; }
+.schedule-cron-presets { display: flex; flex-wrap: wrap; gap: 4px; margin-top: var(--space-2); }
 .schedule-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-3); }
 .schedule-check { font-size: var(--text-sm); }
 .schedule-check-hint { margin: var(--space-1) 0 0 calc(16px + 10px); }

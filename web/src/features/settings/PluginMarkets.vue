@@ -3,6 +3,7 @@ import { onBeforeUnmount, ref } from "vue"
 import { useI18n } from "vue-i18n"
 import { Plus, RefreshCw, Trash2, X } from "lucide-vue-next"
 import RowActionMenu from "../../components/RowActionMenu.vue"
+import { useDialogImeGuard } from "../../components/dialog-ime"
 import { useSettingsText } from "../../i18n/settings-general"
 import type { Market, MarketSource } from "../../rpc/general-settings"
 import { formatTurnTime } from "../session/transcript/timeline-time"
@@ -13,6 +14,7 @@ import { pluginErrorMessage } from "./plugin-errors"
 const props = defineProps<{ markets: Market[] | undefined; busy: boolean; canAdd: boolean; canUpdate: boolean; canRemove: boolean; add: (source: Record<string, string>) => Promise<boolean> }>()
 const emit = defineEmits<{ update: [name: string]; remove: [name: string] }>()
 const s = useSettingsText()
+const ime = useDialogImeGuard()
 const { locale } = useI18n()
 const dialog = ref<HTMLDialogElement>()
 const text = ref("")
@@ -86,7 +88,7 @@ onBeforeUnmount(() => dialog.value?.close())
       <p v-else class="settings-panel settings-empty" role="status">{{ s('No marketplaces added.', '还没有添加市场。') }}</p>
     </template>
 
-    <dialog ref="dialog" class="ui-dialog" data-size="md" aria-labelledby="market-add-title" aria-describedby="market-add-note" @cancel.prevent="close">
+    <dialog ref="dialog" class="ui-dialog" data-size="md" aria-labelledby="market-add-title" aria-describedby="market-add-note" @cancel="ime.cancel($event, close)" @compositionstart="ime.onCompositionStart" @compositionend="ime.onCompositionEnd">
       <form class="settings-form" @submit.prevent="submit">
         <header class="ui-dialog-header">
           <div>

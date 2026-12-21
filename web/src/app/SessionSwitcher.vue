@@ -1,8 +1,8 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, useId, watch, type Component } from "vue"
+import { computed, nextTick, onBeforeUnmount, ref, useId, watch, type Component } from "vue"
 import { useRoute, useRouter, type RouteLocationRaw } from "vue-router"
 import { useI18n } from "vue-i18n"
-import { BookOpen, CalendarClock, Check, CodeXml, Columns2, CornerDownLeft, FileText, Folder, Hash, LoaderCircle, MessageSquare, MessageSquarePlus, X } from "lucide-vue-next"
+import { BookOpen, CalendarClock, Check, CheckCheck, CodeXml, Columns2, CornerDownLeft, FileText, Folder, Hash, LoaderCircle, MessageSquare, MessageSquarePlus, Pin, PinOff, X } from "lucide-vue-next"
 import { useSessionState, type SessionState } from "../features/sidebar/session-state"
 import { sessionName, useSessionsStore } from "../stores/sessions"
 import { useChatStore } from "../stores/chat"
@@ -22,6 +22,7 @@ import { usePaletteActions, type PaletteAction } from "./palette-actions"
 import { shortcutContext, type ShortcutCommand } from "./shortcuts"
 import { useMinuteClock } from "../features/session/transcript/minute-clock"
 import { formatRelativeTimeShort } from "../features/session/transcript/timeline-time"
+import { onStoredElsewhere } from "../stores/storage-sync"
 
 /**
  * ⌘K: the switcher and command palette. It finds Sessions, message text, folders and schedules, and
@@ -62,6 +63,17 @@ const LIMIT = 50
 const RECENT_LIMIT = 8
 /** How many actions "All" shows among the other results; the Actions category shows every match. */
 const ACTION_LIMIT = 8
+const RECENT_COMMANDS_KEY = "lacus-web.switcher.recentCommands.v1"
+const RECENT_COMMANDS_LIMIT = 5
+function readRecentCommands(): string[] {
+  try {
+    const value: unknown = JSON.parse(localStorage.getItem(RECENT_COMMANDS_KEY) ?? "[]")
+    if (!Array.isArray(value)) return []
+    return value.filter((item): item is string => typeof item === "string" && item !== "").slice(0, RECENT_COMMANDS_LIMIT)
+  } catch {
+    return []
+  }
+}
 const { t } = useI18n()
 const route = useRoute()
 const router = useRouter()
@@ -95,10 +107,21 @@ const searching = ref(false)
 const searchError = ref(false)
 const loadingJobs = ref(false)
 const jobsError = ref(false)
+const recentCommandKeys = ref<string[]>(readRecentCommands())
 let inFlight: Promise<SessionSearchHit[]> | undefined
 const bodySearch = computed(() => connection.supports("session.search"))
 const scheduleSearch = computed(() => connection.supports("schedule.list"))
 const actionGroups = usePaletteActions({ pane: () => props.pane, command: (command, dry) => props.command(command, dry) })
+const actionIndex = computed(() => new Map(actionGroups.value.flatMap((group) => group.rows).map((action) => [action.key, action])))
+const recentCommandRows = computed<Row[]>(() => {
+  const terms = words.value
+  return recentCommandKeys.value.flatMap((key) => {
+    const action = actionIndex.value.get(key)
+    if (action === undefined) return []
+    if (terms.length > 0 && !matched(action.label, action.meta, action.aliases, action.keywords)) return []
+    return [action]
+  })
+})
 /** A leading `>` searches the actions alone, whatever the category. */
 const actionMode = computed(() => query.value.trimStart().startsWith(">"))
 const scope = computed<Category>(() => actionMode.value ? "actions" : category.value)
@@ -384,6 +407,9 @@ const groups = computed(() => {
     add("turns", t("switcher.turns"), turnRows.value)
     return result
   }
+  const showRecent = recentCommandRows.value.length > 0 && (actionMode.value || queryText.value === "")
+  const recentKeys = new Set(showRecent ? recentCommandRows.value.map((row) => row.key) : [])
+  if (showRecent) add("recentCommands", t("switcher.recentCommands"), recentCommandRows.value)
   const all = scope.value === "all"
   if (scope.value === "attention") {
     add("attention", t("switcher.attention"), attentionSessions.value
@@ -458,7 +484,7 @@ const groups = computed(() => {
         to: { name: "schedules", query: { job: job.id } },
       })))
   }
-  if (scope.value === "actions") for (const group of actionGroups.value) add(group.id, group.label, matchedActions(group.rows))
+  if (scope.value === "actions") for (const group of actionGroups.value) add(group.id, group.label, matchedActions(group.rows).filter((row) => !recentKeys.has(row.key)))
   if (all && queryText.value === "") {
     add("actions", t("switcher.actions"), [{
       key: "action:new",
@@ -570,6 +596,16 @@ function selectCategory(value: Category): void {
   field.value?.focus()
 }
 
+function applyPrefix(prefix: ">" | "@" | "#"): void {
+  query.value = prefix
+  activeKey.value = undefined
+  void nextTick(() => {
+    field.value?.focus()
+    const end = field.value?.value.length
+    if (end !== undefined) field.value?.setSelectionRange?.(end, end)
+  })
+}
+
 function cycleCategory(step: 1 | -1): void {
   const index = categories.value.findIndex(({ value }) => value === scope.value)
   const next = (index + step + categories.value.length) % categories.value.length
@@ -595,8 +631,33 @@ function move(step: 1 | -1): void {
 function go(row: Row): void {
   dialog.value?.close()
   if (!row.keepsDrawer) ui.drawerOpen = false
-  if (row.run !== undefined) row.run()
+  if (row.run !== undefined) {
+    if (/^(?:shell|command|preference|page|desktop):/.test(row.key)) rememberCommand(row.key)
+    row.run()
+  }
   else if (row.to !== undefined) void router.push(row.to)
+}
+
+function rememberCommand(key: string): void {
+  const next = [key, ...recentCommandKeys.value.filter((item) => item !== key)].slice(0, RECENT_COMMANDS_LIMIT)
+  recentCommandKeys.value = next
+  try { localStorage.setItem(RECENT_COMMANDS_KEY, JSON.stringify(next)) } catch { /* best effort */ }
+}
+
+function rowPinned(row: Row): boolean {
+  return row.sessionId !== undefined && ui.pinnedSessions.includes(row.sessionId)
+}
+
+function rowUnread(row: Row): boolean {
+  return row.sessionId !== undefined && ui.unread.includes(row.sessionId)
+}
+
+function togglePinRow(row: Row): void {
+  if (row.sessionId !== undefined) ui.togglePinSession(row.sessionId)
+}
+
+function markRowRead(row: Row): void {
+  if (row.sessionId !== undefined) ui.markRead(row.sessionId)
 }
 
 function goAlt(row: Row): void {
@@ -683,6 +744,8 @@ function onClick(event: MouseEvent): void {
 function onCancel(event: Event): void {
   if (composing.value) event.preventDefault()
 }
+const stopStoredCommands = onStoredElsewhere(RECENT_COMMANDS_KEY, () => { recentCommandKeys.value = readRecentCommands() })
+onBeforeUnmount(stopStoredCommands)
 </script>
 
 <template>
@@ -707,6 +770,11 @@ function onCancel(event: Event): void {
           @compositionend="composing = false"
         >
         <button type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :aria-label="t('common.close')" @click="dialog?.close()"><X aria-hidden="true" /></button>
+      </div>
+      <div v-if="query === '' && canPrefixedSearch" class="switcher-prefixes" role="group" :aria-label="t('switcher.prefixes')">
+        <button type="button" class="ui-chip" @mousedown.prevent @click="applyPrefix('>')"><kbd class="ui-kbd">&gt;</kbd>{{ t("switcher.prefixCommands") }}</button>
+        <button type="button" class="ui-chip" @mousedown.prevent @click="applyPrefix('@')"><kbd class="ui-kbd">@</kbd>{{ t("switcher.prefixFiles") }}</button>
+        <button type="button" class="ui-chip" @mousedown.prevent @click="applyPrefix('#')"><kbd class="ui-kbd">#</kbd>{{ t("switcher.prefixTurns") }}</button>
       </div>
       <div class="switcher-categories" role="group" :aria-label="t('switcher.categories')">
         <button v-for="item in categories" :key="item.value" type="button" class="ui-button" data-variant="ghost" data-size="sm" :aria-pressed="scope === item.value" @click="selectCategory(item.value)">
@@ -763,6 +831,32 @@ function onCancel(event: Event): void {
             <CornerDownLeft v-if="row === picked" class="switcher-enter" aria-hidden="true" />
           </button>
           <button
+            v-if="row.sessionId !== undefined"
+            type="button"
+            class="ui-icon-button switcher-quick"
+            data-variant="ghost"
+            data-size="xs"
+            tabindex="-1"
+            :aria-label="rowPinned(row) ? t('sidebar.unpin') : t('sidebar.pin')"
+            v-tooltip="rowPinned(row) ? t('sidebar.unpin') : t('sidebar.pin')"
+            @click.stop="togglePinRow(row)"
+          >
+            <PinOff v-if="rowPinned(row)" aria-hidden="true" /><Pin v-else aria-hidden="true" />
+          </button>
+          <button
+            v-if="rowUnread(row)"
+            type="button"
+            class="ui-icon-button switcher-quick"
+            data-variant="ghost"
+            data-size="xs"
+            tabindex="-1"
+            :aria-label="t('sidebar.markRead')"
+            v-tooltip="t('sidebar.markRead')"
+            @click.stop="markRowRead(row)"
+          >
+            <CheckCheck aria-hidden="true" />
+          </button>
+          <button
             v-if="canSplitRow(row)"
             type="button"
             class="ui-icon-button switcher-split"
@@ -807,6 +901,9 @@ function onCancel(event: Event): void {
 .switcher-field .ui-field:focus-visible { border-color: var(--border); }
 .switcher-field input::-webkit-search-cancel-button { display: none; }
 .switcher-categories { display: flex; flex-wrap: wrap; gap: var(--space-1); margin-top: var(--space-1); }
+.switcher-prefixes { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1); margin-top: var(--space-2); }
+.switcher-prefixes .ui-chip { height: 22px; gap: 4px; padding: 0 6px; font-size: var(--text-xs); }
+.switcher-prefixes .ui-kbd { min-width: 0; height: auto; padding: 0; border: 0; background: transparent; }
 .switcher-categories .ui-button { padding-inline: var(--space-3); font-weight: var(--weight-ui); }
 .switcher-categories .ui-button[aria-pressed="true"] { background: var(--press); }
 .switcher-list { min-height: 0; flex: 1; overflow-y: auto; padding: var(--space-3) var(--space-2); }
@@ -830,8 +927,10 @@ function onCancel(event: Event): void {
 .switcher-session-meta { display: inline-flex; min-width: 0; flex: none; align-items: center; gap: var(--space-1); color: var(--muted-foreground); font-size: var(--text-xs); }
 .switcher-branch { max-width: 120px; overflow: hidden; font-family: var(--font-mono); text-overflow: ellipsis; white-space: nowrap; }
 .switcher-time { flex: none; font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
-.switcher-split { flex: none; margin-right: 2px; opacity: 0; pointer-events: none; transition: opacity var(--duration-hover) ease; }
-.switcher-row:is(:hover, [data-highlighted]) .switcher-split { opacity: 1; pointer-events: auto; }
+.switcher-split, .switcher-quick { flex: none; opacity: 0; pointer-events: none; transition: opacity var(--duration-hover) ease; }
+.switcher-split { margin-right: 2px; }
+.switcher-quick { margin-right: 1px; }
+.switcher-row:is(:hover, [data-highlighted]) :is(.switcher-split, .switcher-quick), .switcher-row:focus-within :is(.switcher-split, .switcher-quick) { opacity: 1; pointer-events: auto; }
 .switcher-keycap { padding: 1px 5px; border: 1px solid var(--border); border-radius: var(--control-xs-radius); }
 /* relative: its hidden label would otherwise sit far down the list and make the dialog itself scroll. */
 .switcher-current { position: relative; display: grid; flex: none; place-items: center; color: var(--foreground); }
@@ -845,6 +944,6 @@ function onCancel(event: Event): void {
   .switcher-header, .switcher-keys { padding-inline: var(--space-3); }
 }
 @media (hover: none) {
-  .switcher-split { opacity: 1; pointer-events: auto; }
+  .switcher-split, .switcher-quick { opacity: 1; pointer-events: auto; }
 }
 </style>
