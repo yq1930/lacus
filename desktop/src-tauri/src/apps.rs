@@ -133,25 +133,52 @@ pub async fn open_in_app(
         .find(|(known, _, _)| *known == id)
         .ok_or_else(|| format!("{id} is not an application Lacus opens folders in"))?;
     let target = PathBuf::from(&path);
-    if !target.is_absolute() || !target.exists() {
+    if !target.is_absolute() {
         return Err(format!("{path} does not exist"));
     }
     tauri::async_runtime::spawn_blocking(move || {
+        if !target.exists() {
+            return Err(format!("{path} does not exist"));
+        }
         let mut command = Command::new("/usr/bin/open");
         if kind == Kind::Finder && !target.is_dir() {
             command.arg("-R");
         } else {
             command.args(["-b", id]);
         }
-        let output = command
+        let mut child = command
             .arg(&target)
             .stdin(Stdio::null())
-            .output()
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
             .map_err(|error| error.to_string())?;
-        if output.status.success() {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) if Instant::now() >= deadline => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("Opening the application timed out".into());
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+                Err(error) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(error.to_string());
+                }
+            }
+        };
+        if status.success() {
             Ok(())
         } else {
-            Err(String::from_utf8_lossy(&output.stderr).trim().to_owned())
+            let mut stderr = Vec::new();
+            if let Some(mut pipe) = child.stderr.take() {
+                use std::io::Read as _;
+                let _ = pipe.read_to_end(&mut stderr);
+            }
+            Err(String::from_utf8_lossy(&stderr).trim().to_owned())
         }
     })
     .await

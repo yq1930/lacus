@@ -8,6 +8,9 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
+/// The largest response body accepted from the account service.
+const MAX_RESPONSE_BYTES: usize = 256 * 1024;
+
 /// A started device login: the login page's address and the user code shown
 /// beside it.
 #[derive(Deserialize)]
@@ -71,25 +74,32 @@ impl Service {
     async fn send(
         &self,
         request: RequestBuilder,
-        cancel: Option<&CancellationToken>,
+        cancel: &CancellationToken,
     ) -> Result<(StatusCode, Value)> {
-        let sent = request.send();
-        let response = match cancel {
-            Some(cancel) => tokio::select! {
-                _ = cancel.cancelled() => return Err(ManagedError::ServiceReloading),
-                response = sent => response,
-            },
-            None => sent.await,
+        let mut response = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(ManagedError::ServiceReloading),
+            response = request.send() => response,
         }
         .map_err(|_| ManagedError::Transient)?;
         let status = response.status();
         if status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS {
             return Err(ManagedError::Transient);
         }
-        let body = response
-            .bytes()
-            .await
+        let mut body = Vec::new();
+        loop {
+            let chunk = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(ManagedError::ServiceReloading),
+                chunk = response.chunk() => chunk,
+            }
             .map_err(|_| ManagedError::Transient)?;
+            let Some(chunk) = chunk else { break };
+            if chunk.len() > MAX_RESPONSE_BYTES.saturating_sub(body.len()) {
+                return Err(ManagedError::InvalidResponse);
+            }
+            body.extend_from_slice(&chunk);
+        }
         if body.is_empty() {
             return Ok((status, Value::Null));
         }
@@ -101,9 +111,9 @@ impl Service {
         serde_json::from_value(body).map_err(|_| ManagedError::InvalidResponse)
     }
 
-    pub async fn authorize(&self) -> Result<Authorization> {
+    pub async fn authorize(&self, cancel: &CancellationToken) -> Result<Authorization> {
         let (status, body) = self
-            .send(self.post("v1/device/authorize").json(&json!({})), None)
+            .send(self.post("v1/device/authorize").json(&json!({})), cancel)
             .await?;
         if !status.is_success() {
             return Err(ManagedError::InvalidResponse);
@@ -126,7 +136,7 @@ impl Service {
         let request = self
             .post("v1/device/token")
             .json(&json!({ "deviceCode": device_code }));
-        let (status, body) = self.send(request, Some(cancel)).await?;
+        let (status, body) = self.send(request, cancel).await?;
         if status.is_success() {
             return Self::grant(body).map(Poll::Granted);
         }
@@ -151,11 +161,15 @@ impl Service {
     }
 
     /// `None`: the service rejected the refresh token, so the account is signed out.
-    pub async fn refresh(&self, refresh_token: &str) -> Result<Option<Grant>> {
+    pub async fn refresh(
+        &self,
+        refresh_token: &str,
+        cancel: &CancellationToken,
+    ) -> Result<Option<Grant>> {
         let request = self
             .post("v1/token/refresh")
             .json(&json!({ "refreshToken": refresh_token }));
-        match self.send(request, None).await? {
+        match self.send(request, cancel).await? {
             (status, body) if status.is_success() => Self::grant(body).map(Some),
             (StatusCode::UNAUTHORIZED, _) => Ok(None),
             _ => Err(ManagedError::InvalidResponse),
@@ -163,12 +177,16 @@ impl Service {
     }
 
     /// `None`: the service no longer accepts the access token.
-    pub async fn usage(&self, access_token: &str) -> Result<Option<Usage>> {
+    pub async fn usage(
+        &self,
+        access_token: &str,
+        cancel: &CancellationToken,
+    ) -> Result<Option<Usage>> {
         let request = self
             .client
             .get(self.base.join("v1/usage").expect("endpoint path"))
             .bearer_auth(access_token);
-        match self.send(request, None).await? {
+        match self.send(request, cancel).await? {
             (status, body) if status.is_success() => Self::parse(body).map(Some),
             (StatusCode::UNAUTHORIZED, _) => Ok(None),
             _ => Err(ManagedError::InvalidResponse),
@@ -188,7 +206,7 @@ impl Service {
             .post("v1/usage/report")
             .bearer_auth(access_token)
             .json(&json!({ "events": calls }));
-        match self.send(request, Some(cancel)).await? {
+        match self.send(request, cancel).await? {
             (status, _) if status.is_success() || status == StatusCode::BAD_REQUEST => Ok(true),
             (StatusCode::UNAUTHORIZED, _) => Ok(false),
             _ => Err(ManagedError::InvalidResponse),
@@ -196,9 +214,9 @@ impl Service {
     }
 
     /// Ends the service session; an already ended one is not an error.
-    pub async fn logout(&self, access_token: &str) -> Result<()> {
+    pub async fn logout(&self, access_token: &str, cancel: &CancellationToken) -> Result<()> {
         let (status, _) = self
-            .send(self.post("v1/logout").bearer_auth(access_token), None)
+            .send(self.post("v1/logout").bearer_auth(access_token), cancel)
             .await?;
         if status.is_success() || status == StatusCode::UNAUTHORIZED {
             Ok(())

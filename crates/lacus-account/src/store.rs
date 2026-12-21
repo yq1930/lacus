@@ -159,7 +159,10 @@ pub(crate) struct Store {
     files: Arc<FileStorage>,
     root: usize,
     issuer: String,
-    stopping: CancellationToken,
+    pub(crate) stopping: CancellationToken,
+    /// Serializes local refreshes without holding the shared auth.json lease
+    /// across the network request.
+    refresh_lock: tokio::sync::Mutex<()>,
 }
 
 impl Store {
@@ -169,6 +172,7 @@ impl Store {
             root,
             issuer,
             stopping: CancellationToken::new(),
+            refresh_lock: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -180,15 +184,19 @@ impl Store {
     /// The lease of a file under the product root, waiting while another
     /// process holds it.
     pub async fn lock(&self, name: &str) -> Result<FileLease> {
+        self.lock_with(name, &self.stopping).await
+    }
+
+    async fn lock_with(&self, name: &str, cancel: &CancellationToken) -> Result<FileLease> {
         let path = self.files.path(self.root, name).map_err(file_error)?;
         loop {
-            if self.stopping.is_cancelled() {
+            if cancel.is_cancelled() {
                 return Err(ManagedError::ServiceReloading);
             }
-            match self.files.lock(&path, &self.stopping).await {
+            match self.files.lock(&path, cancel).await {
                 Ok(lease) => return Ok(lease),
                 Err(FileStorageError::Locked) => tokio::select! {
-                    _ = self.stopping.cancelled() => {}
+                    _ = cancel.cancelled() => {}
                     _ = tokio::time::sleep(Duration::from_millis(25)) => {}
                 },
                 Err(error) => return Err(file_error(error)),
@@ -198,6 +206,12 @@ impl Store {
 
     async fn open(&self) -> Result<AuthFile> {
         AuthFile::open(self.lock(AUTH_FILE).await?).await
+    }
+
+    /// Opens `auth.json` with a fresh token, so a shutdown that arrives after
+    /// a refresh already rotated the tokens still persists them.
+    async fn open_to_persist(&self) -> Result<AuthFile> {
+        AuthFile::open(self.lock_with(AUTH_FILE, &CancellationToken::new()).await?).await
     }
 
     /// The signed-in account, if any.
@@ -242,36 +256,90 @@ impl Store {
     }
 
     /// A usable access token. One about to expire, or any when `force` is set,
-    /// is refreshed under the file lease; a rejected refresh signs the account
-    /// out.
+    /// is refreshed without holding the shared file lease across the network
+    /// call; a rejected refresh signs the account out.
     pub async fn access_token(&self, service: &Service, force: bool) -> Result<Access> {
-        let mut file = self.open().await?;
-        let session = file
-            .record
-            .session(&self.issuer)
-            .cloned()
-            .ok_or(ManagedError::TokenMissing)?;
-        if !force && session.access_expires_at > now() + FRESH_MS {
-            return Ok(Access {
-                subject: session.subject,
-                token: session.access_token,
-            });
+        if !force {
+            let file = self.open().await?;
+            let session = file
+                .record
+                .session(&self.issuer)
+                .cloned()
+                .ok_or(ManagedError::TokenMissing)?;
+            if session.access_expires_at > now() + FRESH_MS {
+                return Ok(Access {
+                    subject: session.subject,
+                    token: session.access_token,
+                });
+            }
         }
-        match service.refresh(&session.refresh_token).await? {
+        // Local refreshes serialize here, not on auth.json: another process
+        // can still use or sign in to its own fields while the HTTP runs.
+        let _refresh = self.refresh_lock.lock().await;
+        let (credential_epoch, generation, session) = {
+            let file = self.open().await?;
+            let session = file
+                .record
+                .session(&self.issuer)
+                .cloned()
+                .ok_or(ManagedError::TokenMissing)?;
+            if !force && session.access_expires_at > now() + FRESH_MS {
+                return Ok(Access {
+                    subject: session.subject,
+                    token: session.access_token,
+                });
+            }
+            (
+                file.record.credential_epoch.clone(),
+                file.record.generation,
+                session,
+            )
+        };
+        let unchanged = |file: &AuthFile| {
+            file.record.credential_epoch == credential_epoch
+                && file.record.generation == generation
+                && file
+                    .record
+                    .session(&self.issuer)
+                    .is_some_and(|stored| stored.refresh_token == session.refresh_token)
+        };
+        match service
+            .refresh(&session.refresh_token, &self.stopping)
+            .await?
+        {
             Some(grant) => {
                 let access = Access {
                     subject: grant.account.subject.clone(),
                     token: grant.access_token.clone(),
                 };
-                file.record.store(&self.issuer, grant);
-                file.commit().await?;
-                Ok(access)
+                let mut file = self.open_to_persist().await?;
+                if unchanged(&file) {
+                    file.record.store(&self.issuer, grant);
+                    file.commit().await?;
+                    Ok(access)
+                } else {
+                    stored_access(&file, &self.issuer).ok_or(ManagedError::TokenMissing)
+                }
             }
             None => {
-                file.record.sign_out();
-                file.commit().await?;
-                Err(ManagedError::RefreshRejected)
+                let mut file = self.open_to_persist().await?;
+                if unchanged(&file) {
+                    file.record.sign_out();
+                    file.commit().await?;
+                    Err(ManagedError::RefreshRejected)
+                } else if let Some(access) = stored_access(&file, &self.issuer) {
+                    Ok(access)
+                } else {
+                    Err(ManagedError::RefreshRejected)
+                }
             }
         }
     }
+}
+
+fn stored_access(file: &AuthFile, issuer: &str) -> Option<Access> {
+    file.record.session(issuer).map(|session| Access {
+        subject: session.subject.clone(),
+        token: session.access_token.clone(),
+    })
 }

@@ -1335,7 +1335,11 @@ impl GitWorkspace {
     ) -> Result<Value, RpcError> {
         if let Some((instance, project)) = self.gitlab(&request.cwd, &cancel).await {
             let branch = branch(Path::new(&request.cwd)).await;
-            return reply(instance.pull_request(&project, branch.as_deref()).await);
+            return reply(
+                instance
+                    .pull_request(&project, branch.as_deref(), &cancel)
+                    .await,
+            );
         }
         // gh runs in the folder: a folder deleted since, such as a removed
         // worktree's, would otherwise fail its start as a missing gh.
@@ -1433,7 +1437,7 @@ impl GitWorkspace {
             ));
         };
         let branch = branch(Path::new(&request.cwd)).await;
-        instance.logs(&project, branch.as_deref()).await
+        instance.logs(&project, branch.as_deref(), &cancel).await
     }
 
     async fn create_worktree(&self, request: CreateRequest) -> Result<Value, RpcError> {

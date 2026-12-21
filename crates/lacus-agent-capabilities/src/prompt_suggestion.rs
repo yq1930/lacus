@@ -17,7 +17,7 @@ use crate::host::{
     ResolvedModelConnection,
 };
 use crate::methods::{Interruption, MethodDecl, RpcError, SessionMethods, params, reply};
-use crate::model_provider::session_request;
+use crate::model_provider::{RetryScope, invoke_with_recovery, session_request};
 use crate::session_broadcast::{
     SessionBroadcast, SessionBroadcastEvent, SessionNotice, notify, session_channel,
 };
@@ -1167,15 +1167,19 @@ impl Part {
                 recovery: None,
             },
         };
-        let ResolvedModelConnection { connection, .. } = resolved;
-        let stream = self
-            .hosts
-            .model
-            .0
-            .invoke(request, connection, token.clone())
-            .await
-            .map_err(failed)?;
-        read_line(stream, max_chars as usize, token).await
+        let mut limit = max_chars as usize;
+        let text = invoke_with_recovery(
+            &self.hosts.model,
+            &request,
+            resolved,
+            token,
+            &mut limit,
+            |stream, limit, attempt, _| Box::pin(read_line_host(stream, *limit, attempt)),
+            RetryScope::Side,
+        )
+        .await
+        .map_err(failed)?;
+        Ok(text)
     }
 
     fn respond(&self, value: Value) -> Result<Value, RpcError> {
@@ -1223,16 +1227,19 @@ fn failed(_: HostError) -> &'static str {
     "failed"
 }
 
-async fn read_line(
+async fn read_line_host(
     mut stream: ModelStream,
     max_chars: usize,
-    token: &CancellationToken,
-) -> Result<String, &'static str> {
+    attempt: CancellationToken,
+) -> Result<String, HostError> {
     let mut text = String::new();
     loop {
         let chunk = tokio::select! {
+            biased;
+            _ = attempt.cancelled() => {
+                return Err(HostError::Cancelled("Model invocation cancelled".into()));
+            }
             chunk = stream.next() => chunk,
-            _ = token.cancelled() => return Err("failed"),
         };
         let Some(chunk) = chunk else {
             break;
@@ -1244,10 +1251,14 @@ async fn read_line(
                     break;
                 }
             }
-            Ok(ModelChunk::ToolStart { .. }) | Ok(ModelChunk::ToolUse(_)) => return Err("failed"),
+            Ok(ModelChunk::ToolStart { .. }) | Ok(ModelChunk::ToolUse(_)) => {
+                return Err(HostError::failed(
+                    "The suggestion called a tool it was not offered",
+                ));
+            }
             Ok(ModelChunk::MessageStop { .. }) => break,
             Ok(_) => {}
-            Err(_) => return Err("failed"),
+            Err(error) => return Err(error),
         }
     }
     Ok(text)

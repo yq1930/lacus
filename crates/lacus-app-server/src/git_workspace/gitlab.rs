@@ -8,7 +8,7 @@ use lacus_agent_capabilities::methods::{RpcError, reply};
 use reqwest::{Client, RequestBuilder, Response, StatusCode, header::HeaderValue, redirect};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::time::Duration;
+use std::{sync::OnceLock, time::Duration};
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
@@ -24,6 +24,8 @@ const LOG_LINES: usize = 80;
 const LOG_BYTES: usize = 6_000;
 /// The end of a job log kept while it downloads.
 const LOG_WINDOW: usize = 64 * 1024;
+/// The largest JSON or error reply read from GitLab.
+const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
 pub(super) fn source_declaration() -> SourceDeclaration {
     SourceDeclaration {
@@ -189,13 +191,18 @@ impl Instance {
     }
 
     /// `git.pr`'s reply for `branch` of `project`.
-    pub(super) async fn pull_request(&self, project: &str, branch: Option<&str>) -> Value {
+    pub(super) async fn pull_request(
+        &self,
+        project: &str,
+        branch: Option<&str>,
+        cancel: &CancellationToken,
+    ) -> Value {
         let found = match branch {
             None => Ok(None),
             Some(branch) => {
-                timed(VIEW_TIMEOUT, async {
+                timed(VIEW_TIMEOUT, cancel, async {
                     let client = client()?;
-                    self.merge_request(&client, project, branch).await
+                    self.merge_request(&client, project, branch, cancel).await
                 })
                 .await
             }
@@ -216,13 +223,14 @@ impl Instance {
         &self,
         project: &str,
         branch: Option<&str>,
+        cancel: &CancellationToken,
     ) -> Result<Value, RpcError> {
         let Some(branch) = branch else {
             return reply(json!({ "logs": [] }));
         };
-        let logs = timed(LOGS_TIMEOUT, async {
+        let logs = timed(LOGS_TIMEOUT, cancel, async {
             let client = client()?;
-            let Some(found) = self.merge_request(&client, project, branch).await? else {
+            let Some(found) = self.merge_request(&client, project, branch, cancel).await? else {
                 return Ok(Vec::new());
             };
             let mut logs = Vec::new();
@@ -234,7 +242,10 @@ impl Instance {
                 .take(MAX_LOGS)
             {
                 let trace = match job.get("id").and_then(Value::as_u64) {
-                    Some(id) => self.trace(&client, found.pipeline_project, id).await,
+                    Some(id) => {
+                        self.trace(&client, found.pipeline_project, id, cancel)
+                            .await
+                    }
                     None => Err(Problem::Failed("The job has no id".into())),
                 };
                 let (log, error) = match trace {
@@ -264,6 +275,7 @@ impl Instance {
         client: &Client,
         project: &str,
         branch: &str,
+        cancel: &CancellationToken,
     ) -> Result<Option<Found>, Problem> {
         let list = self
             .json(
@@ -276,6 +288,7 @@ impl Instance {
                     ("sort", "desc"),
                     ("per_page", MERGE_REQUESTS),
                 ],
+                cancel,
             )
             .await?;
         // Merge requests from forks into this project may share the branch name.
@@ -310,6 +323,7 @@ impl Instance {
                     &iid.to_string(),
                 ],
                 &[],
+                cancel,
             )
             .await?;
         let pipeline = detail
@@ -334,6 +348,7 @@ impl Instance {
                         "jobs",
                     ],
                     &[("per_page", "100")],
+                    cancel,
                 )
                 .await?
                 .as_array()
@@ -349,7 +364,13 @@ impl Instance {
         }))
     }
 
-    async fn trace(&self, client: &Client, project: u64, job: u64) -> Result<String, Problem> {
+    async fn trace(
+        &self,
+        client: &Client,
+        project: u64,
+        job: u64,
+        cancel: &CancellationToken,
+    ) -> Result<String, Problem> {
         let request = self
             .request(
                 client,
@@ -363,13 +384,18 @@ impl Instance {
                 &[],
             )?
             .timeout(TRACE_TIMEOUT);
-        let mut response = self.send(request).await?;
+        let mut response = self.send(request, cancel).await?;
         let mut window = Vec::new();
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|error| Problem::Failed(describe(&error)))?
-        {
+        loop {
+            let chunk = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    return Err(Problem::Failed("GitLab request was cancelled".into()));
+                }
+                chunk = response.chunk() => chunk,
+            }
+            .map_err(|error| Problem::Failed(describe(&error)))?;
+            let Some(chunk) = chunk else { break };
             window.extend_from_slice(&chunk);
             if window.len() > 2 * LOG_WINDOW {
                 window.drain(..window.len() - LOG_WINDOW);
@@ -384,14 +410,14 @@ impl Instance {
         client: &Client,
         segments: &[&str],
         query: &[(&str, &str)],
+        cancel: &CancellationToken,
     ) -> Result<Value, Problem> {
-        self.send(self.request(client, segments, query)?)
-            .await?
-            .json()
-            .await
-            .map_err(|error| {
-                Problem::Failed(format!("GitLab's reply is not JSON: {}", describe(&error)))
-            })
+        let response = self
+            .send(self.request(client, segments, query)?, cancel)
+            .await?;
+        let body = read_body(response, cancel).await?;
+        serde_json::from_slice(&body)
+            .map_err(|error| Problem::Failed(format!("GitLab's reply is not JSON: {error}")))
     }
 
     fn request(
@@ -422,20 +448,36 @@ impl Instance {
         Ok(request)
     }
 
-    async fn send(&self, request: RequestBuilder) -> Result<Response, Problem> {
-        let response = request.send().await.map_err(|error| {
-            Problem::Failed(format!("Cannot reach GitLab: {}", describe(&error)))
-        })?;
+    async fn send(
+        &self,
+        request: RequestBuilder,
+        cancel: &CancellationToken,
+    ) -> Result<Response, Problem> {
+        let response = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                return Err(Problem::Failed("GitLab request was cancelled".into()));
+            }
+            response = request.send() => response.map_err(|error| {
+                Problem::Failed(format!("Cannot reach GitLab: {}", describe(&error)))
+            })?,
+        };
         let status = response.status();
         if status.is_success() {
             return Ok(response);
         }
-        let message = response
-            .json::<Value>()
-            .await
-            .ok()
-            .and_then(|body| message(&body))
-            .unwrap_or_else(|| status.to_string());
+        let message = match read_body(response, cancel).await {
+            Ok(body) => serde_json::from_slice::<Value>(&body)
+                .ok()
+                .and_then(|body| message(&body))
+                .unwrap_or_else(|| status.to_string()),
+            Err(problem) => {
+                if cancel.is_cancelled() {
+                    return Err(problem);
+                }
+                status.to_string()
+            }
+        };
         Err(match status {
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Problem::Auth(message),
             // GitLab hides a private project from a request without a token.
@@ -447,30 +489,60 @@ impl Instance {
 }
 
 /// A client that follows redirects only within the same origin, so the
-/// token header never reaches another host.
+/// token header never reaches another host. Built once and cloned per call.
 fn client() -> Result<Client, Problem> {
-    Client::builder()
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(REQUEST_TIMEOUT)
-        .redirect(redirect::Policy::custom(|attempt| {
-            let origin = attempt.previous().first().map(Url::origin);
-            if attempt.previous().len() < 5 && origin == Some(attempt.url().origin()) {
-                attempt.follow()
-            } else {
-                attempt.stop()
+    static CLIENT: OnceLock<std::result::Result<Client, String>> = OnceLock::new();
+    let built = CLIENT.get_or_init(|| {
+        Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(REQUEST_TIMEOUT)
+            .redirect(redirect::Policy::custom(|attempt| {
+                let origin = attempt.previous().first().map(Url::origin);
+                if attempt.previous().len() < 5 && origin == Some(attempt.url().origin()) {
+                    attempt.follow()
+                } else {
+                    attempt.stop()
+                }
+            }))
+            .build()
+            .map_err(|error| describe(&error))
+    });
+    built.clone().map_err(Problem::Failed)
+}
+
+/// Streams a bounded response body before deserializing it.
+async fn read_body(mut response: Response, cancel: &CancellationToken) -> Result<Vec<u8>, Problem> {
+    let mut body = Vec::new();
+    loop {
+        let chunk = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                return Err(Problem::Failed("GitLab request was cancelled".into()));
             }
-        }))
-        .build()
-        .map_err(|error| Problem::Failed(describe(&error)))
+            chunk = response.chunk() => chunk,
+        }
+        .map_err(|error| Problem::Failed(describe(&error)))?;
+        let Some(chunk) = chunk else { break };
+        if chunk.len() > MAX_RESPONSE_BYTES.saturating_sub(body.len()) {
+            return Err(Problem::Failed("GitLab's reply was too large".into()));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
 }
 
 async fn timed<T>(
     limit: Duration,
+    cancel: &CancellationToken,
     work: impl Future<Output = Result<T, Problem>>,
 ) -> Result<T, Problem> {
-    tokio::time::timeout(limit, work)
-        .await
-        .unwrap_or_else(|_| Err(Problem::Failed("GitLab did not answer in time".into())))
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(Problem::Failed("GitLab request was cancelled".into())),
+        result = tokio::time::timeout(limit, work) => {
+            result.unwrap_or_else(|_| Err(Problem::Failed("GitLab did not answer in time".into())))
+        }
+    }
 }
 
 /// The error and its causes, without the request's URL.

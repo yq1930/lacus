@@ -264,7 +264,7 @@ fn main() {
         }
         RunEvent::Reopen { .. } => window::show(app),
         RunEvent::Exit => {
-            window::remember(app);
+            window::remember_sync(app);
             tauri::async_runtime::block_on(app.state::<Arc<Desktop>>().awake.shutdown());
             app.state::<Arc<Desktop>>().ssh.quit(app);
             let service = app.state::<Arc<Desktop>>().service.clone();

@@ -61,6 +61,9 @@ const MAX_VISITED: usize = 5000;
 const MAX_DEPTH: usize = 40;
 const WALK_TIME: Duration = Duration::from_secs(8);
 const OPEN_TIME: Duration = Duration::from_secs(10);
+const OPEN_COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
+const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const STDERR_LIMIT: usize = 64 * 1024;
 const ANSWER_TIME: f32 = 2.0;
 const GONE: &str = "It is gone; take a new snapshot.";
 
@@ -162,13 +165,15 @@ pub(super) fn screen_recording() -> bool {
     let Ok(executable) = std::env::current_exe() else {
         return false;
     };
-    Command::new(executable)
+    let child = Command::new(executable)
         .arg("--probe-screen-recording")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success())
+        .spawn();
+    child.is_ok_and(|child| {
+        wait_with_timeout(child, PROBE_TIMEOUT).is_some_and(|status| status.success())
+    })
 }
 
 /// Asks macOS for `permission`, which adds this app to the list in System
@@ -188,11 +193,17 @@ pub(super) fn request(permission: SystemPermission) {
             "Privacy_ScreenCapture"
         }
     };
-    let _ = Command::new("/usr/bin/open")
+    if let Ok(child) = Command::new("/usr/bin/open")
         .arg(format!(
             "x-apple.systempreferences:com.apple.preference.security?{pane}"
         ))
-        .status();
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        let _ = wait_with_timeout(child, OPEN_COMMAND_TIMEOUT);
+    }
 }
 
 /// The apps with a normal window on screen, front to back, except the
@@ -337,11 +348,16 @@ fn holds(bundle: &Path, this: &std::fs::Metadata) -> bool {
 
 /// Launches the app or brings it to the front, and waits for a window.
 pub(super) fn open(app: &AppInfo) -> Result<AppInfo, String> {
-    let status = Command::new("/usr/bin/open")
+    let child = Command::new("/usr/bin/open")
         .arg("-b")
         .arg(&app.bundle_id)
-        .status()
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
         .map_err(|error| format!("Could not run /usr/bin/open: {error}."))?;
+    let status = wait_with_timeout(child, OPEN_COMMAND_TIMEOUT)
+        .ok_or_else(|| format!("macOS did not open {} in time.", app.name))?;
     if !status.success() {
         return Err(format!("macOS could not open {}.", app.name));
     }
@@ -830,10 +846,16 @@ fn activate(app: &AppInfo) -> Result<i32, String> {
     }
     sleep(Duration::from_millis(150));
     if front_pid() != Some(pid) {
-        let _ = Command::new("/usr/bin/open")
+        if let Ok(child) = Command::new("/usr/bin/open")
             .arg("-b")
             .arg(&app.bundle_id)
-            .status();
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            let _ = wait_with_timeout(child, OPEN_COMMAND_TIMEOUT);
+        }
         sleep(Duration::from_millis(300));
     }
     if front_pid() == Some(pid) {
@@ -1094,6 +1116,30 @@ fn capture(id: u32, raw: &Path, jpeg: &Path, width: f64) -> Result<Vec<u8>, Stri
 
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// Waits for `child` until `timeout`, killing and reaping it on expiry.
+fn wait_with_timeout(
+    mut child: std::process::Child,
+    timeout: Duration,
+) -> Option<std::process::ExitStatus> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(status),
+            Ok(None) if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+            Ok(None) => sleep(Duration::from_millis(10)),
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
 fn run(command: &mut Command) -> Result<(), String> {
     command
         .stdin(Stdio::null())
@@ -1102,6 +1148,26 @@ fn run(command: &mut Command) -> Result<(), String> {
     let mut child = command
         .spawn()
         .map_err(|error| format!("Cannot take the screenshot: {error}."))?;
+    // Drain stderr while the command runs, keeping only a bounded head so a
+    // chatty process cannot block on a full pipe or grow memory without limit.
+    let stderr_reader = child.stderr.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut stderr = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                match pipe.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(count) => {
+                        let room = STDERR_LIMIT.saturating_sub(stderr.len());
+                        if room > 0 {
+                            stderr.extend_from_slice(&chunk[..count.min(room)]);
+                        }
+                    }
+                }
+            }
+            stderr
+        })
+    });
     let deadline = Instant::now() + COMMAND_TIMEOUT;
     let status = loop {
         match child.try_wait() {
@@ -1110,6 +1176,9 @@ fn run(command: &mut Command) -> Result<(), String> {
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
+                    if let Some(reader) = stderr_reader {
+                        let _ = reader.join();
+                    }
                     return Err(format!(
                         "Cannot take the screenshot: timed out after {}s.",
                         COMMAND_TIMEOUT.as_secs()
@@ -1120,14 +1189,16 @@ fn run(command: &mut Command) -> Result<(), String> {
             Err(error) => {
                 let _ = child.kill();
                 let _ = child.wait();
+                if let Some(reader) = stderr_reader {
+                    let _ = reader.join();
+                }
                 return Err(format!("Cannot take the screenshot: {error}."));
             }
         }
     };
-    let mut stderr = Vec::new();
-    if let Some(mut pipe) = child.stderr.take() {
-        let _ = pipe.read_to_end(&mut stderr);
-    }
+    let stderr = stderr_reader
+        .and_then(|reader| reader.join().ok())
+        .unwrap_or_default();
     if status.success() {
         Ok(())
     } else {

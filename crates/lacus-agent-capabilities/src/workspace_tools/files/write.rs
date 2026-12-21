@@ -5,12 +5,12 @@ use super::super::file_reads::{
     WriteBinding,
 };
 use super::codec;
-use super::edit::{to_lf, unified_diff};
+use super::edit::{EDIT_TARGET_MAX_BYTES, to_lf, unified_diff};
 use super::read::READ_INLINE_MAX_CHARS;
 use super::{
     Before, Cancelled, FileTools, NotRegular, blocking, cancelled, failed, field, hex,
     invalid_input, js_len, not_regular, open_options, open_regular, record_published, resolve_path,
-    revision, wrote,
+    revision, stream_revision, wrote,
 };
 use crate::host::HostError;
 use lacus_agent_types::{JsonObject, ToolEffect, ToolResult};
@@ -23,6 +23,8 @@ use tokio_util::sync::CancellationToken;
 
 /// A larger replaced file gets no display diff.
 const WRITE_DIFF_MAX_BYTES: usize = 256 * 1024;
+/// Read size per cancellation check when staging the replaced content.
+const READ_CHUNK_BYTES: usize = 64 * 1024;
 
 pub(super) fn definition() -> Value {
     json!({
@@ -207,7 +209,7 @@ fn prepare(
             }
             WriteBinding::Text(binding) => binding,
         };
-        let replaced = match current_bytes(path, &binding.raw_revision, display) {
+        let replaced = match current_bytes(path, &binding.raw_revision, display, cancel)? {
             Ok(bytes) => bytes,
             Err(conflict) => return done(conflict),
         };
@@ -230,7 +232,9 @@ fn prepare(
     };
     let diff = replaced
         .as_deref()
-        .filter(|replaced| replaced.len() <= WRITE_DIFF_MAX_BYTES)
+        .filter(|replaced| {
+            replaced.len() <= WRITE_DIFF_MAX_BYTES && text.len() <= WRITE_DIFF_MAX_BYTES
+        })
         .and_then(|replaced| codec::decode_text(replaced, &binding).ok())
         .map(|old| unified_diff(&to_lf(&old), &to_lf(&text)))
         .filter(|diff| !diff.is_empty());
@@ -327,34 +331,106 @@ pub(super) fn written_lines(text: &str) -> u64 {
     }
 }
 
-/// Fails closed: anything but the recorded bytes is a conflict.
-fn revision_conflict(path: &Path, expected: &[u8; 32], display: &str) -> Option<ToolResult> {
-    current_bytes(path, expected, display).err()
-}
-
-/// The file's bytes when they are the recorded ones; anything else is a
-/// conflict.
-fn current_bytes(path: &Path, expected: &[u8; 32], display: &str) -> Result<Vec<u8>, ToolResult> {
+/// Fails closed: anything but the recorded bytes is a conflict. The file is
+/// hashed as it is read, so checking a large target holds no bytes.
+fn revision_conflict(
+    path: &Path,
+    expected: &[u8; 32],
+    display: &str,
+    cancel: &CancellationToken,
+) -> Result<Option<ToolResult>, Cancelled> {
     let modified = || {
         failed(
             "File was modified after it was last read. Use the read tool again before writing.",
             json!({ "code": "file_modified_since_read" }),
         )
     };
-    let mut bytes = Vec::new();
-    let read = match open_regular(path) {
-        Ok(Ok(mut file)) => file.read_to_end(&mut bytes),
-        Ok(Err(NotRegular)) => return Err(not_regular(display)),
-        Err(error) => Err(error),
+    let file = match open_regular(path) {
+        Ok(Ok(file)) => file,
+        Ok(Err(NotRegular)) => return Ok(Some(not_regular(display))),
+        Err(error) if error.kind() == ErrorKind::PermissionDenied => {
+            return Ok(Some(permission_denied(display)));
+        }
+        Err(_) => return Ok(Some(modified())),
     };
-    match read {
-        Ok(_) if revision(&bytes) == *expected => Ok(bytes),
-        Err(error) if error.kind() == ErrorKind::PermissionDenied => Err(failed(
-            format!("Permission denied: {display}"),
-            json!({ "code": "permission_denied" }),
-        )),
-        _ => Err(modified()),
+    match stream_revision(file, cancel) {
+        Ok(Some(actual)) if actual == *expected => Ok(None),
+        Ok(Some(_)) => Ok(Some(modified())),
+        Ok(None) => Err(Cancelled),
+        Err(error) if error.kind() == ErrorKind::PermissionDenied => {
+            Ok(Some(permission_denied(display)))
+        }
+        Err(_) => Ok(Some(modified())),
     }
+}
+
+/// The file's bytes when they are the recorded ones; anything else is a
+/// conflict. The read is bounded by `EDIT_TARGET_MAX_BYTES` and checks
+/// cancellation between chunks.
+fn current_bytes(
+    path: &Path,
+    expected: &[u8; 32],
+    display: &str,
+    cancel: &CancellationToken,
+) -> Result<Result<Vec<u8>, ToolResult>, Cancelled> {
+    let modified = || {
+        failed(
+            "File was modified after it was last read. Use the read tool again before writing.",
+            json!({ "code": "file_modified_since_read" }),
+        )
+    };
+    let file = match open_regular(path) {
+        Ok(Ok(file)) => file,
+        Ok(Err(NotRegular)) => return Ok(Err(not_regular(display))),
+        Err(error) if error.kind() == ErrorKind::PermissionDenied => {
+            return Ok(Err(permission_denied(display)));
+        }
+        Err(_) => return Ok(Err(modified())),
+    };
+    let size = file.metadata().map(|metadata| metadata.len()).unwrap_or(0);
+    if size > EDIT_TARGET_MAX_BYTES {
+        return Ok(Err(target_too_large(size)));
+    }
+    let mut bytes = Vec::new();
+    let mut limited = file.take(EDIT_TARGET_MAX_BYTES + 1);
+    let mut chunk = vec![0u8; READ_CHUNK_BYTES];
+    loop {
+        if cancel.is_cancelled() {
+            return Err(Cancelled);
+        }
+        match limited.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(count) => bytes.extend_from_slice(&chunk[..count]),
+            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            Err(error) if error.kind() == ErrorKind::PermissionDenied => {
+                return Ok(Err(permission_denied(display)));
+            }
+            Err(_) => return Ok(Err(modified())),
+        }
+    }
+    if bytes.len() as u64 > EDIT_TARGET_MAX_BYTES {
+        return Ok(Err(target_too_large(bytes.len() as u64)));
+    }
+    if revision(&bytes) != *expected {
+        return Ok(Err(modified()));
+    }
+    Ok(Ok(bytes))
+}
+
+fn permission_denied(display: &str) -> ToolResult {
+    failed(
+        format!("Permission denied: {display}"),
+        json!({ "code": "permission_denied" }),
+    )
+}
+
+fn target_too_large(size: u64) -> ToolResult {
+    failed(
+        format!(
+            "write target file too large: file is {size} bytes, limit is {EDIT_TARGET_MAX_BYTES} bytes."
+        ),
+        json!({ "code": "write_target_file_too_large", "bytes": size, "limit": EDIT_TARGET_MAX_BYTES }),
+    )
 }
 
 /// Stages complete bytes before touching the destination. Verification is not
@@ -489,7 +565,7 @@ pub(super) fn write_target(
     }
     Cancelled::check(cancel)?;
     if let Some(original) = original {
-        if let Some(conflict) = revision_conflict(path, expected, display) {
+        if let Some(conflict) = revision_conflict(path, expected, display, cancel)? {
             return Ok(Err(conflict));
         }
         let same = open_regular(path)

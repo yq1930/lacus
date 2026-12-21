@@ -196,7 +196,11 @@ pub async fn read_dropped_file(
         }
     }
     tauri::async_runtime::spawn_blocking(move || {
-        let meta = std::fs::metadata(&source)
+        use std::io::Read as _;
+        let file = std::fs::File::open(&source)
+            .map_err(|error| format!("Cannot read the dropped file: {error}"))?;
+        let meta = file
+            .metadata()
             .map_err(|error| format!("Cannot read the dropped file: {error}"))?;
         if meta.is_dir() {
             return Err("Dropped folders cannot be attached as files".into());
@@ -207,7 +211,10 @@ pub async fn read_dropped_file(
         if meta.len() > DROPPED_READ_MAX_BYTES {
             return Err("The dropped file is larger than 12 MiB".into());
         }
-        let bytes = std::fs::read(&source)
+        let mut bytes = Vec::new();
+        let mut limited = file.take(DROPPED_READ_MAX_BYTES + 1);
+        limited
+            .read_to_end(&mut bytes)
             .map_err(|error| format!("Cannot read the dropped file: {error}"))?;
         if bytes.len() as u64 > DROPPED_READ_MAX_BYTES {
             return Err("The dropped file is larger than 12 MiB".into());

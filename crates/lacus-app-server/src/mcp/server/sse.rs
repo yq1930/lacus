@@ -46,23 +46,29 @@ impl SseTransport {
                 config.max_sse_event_size,
             )
         };
-        let stream = match &authorization {
-            None => get(config.auth_header.clone()).await,
-            Some(authorization) => authorization
-                .credential
-                .send(get, |result| match result {
-                    Err(HttpError::AuthRequired(error)) => {
-                        Some(Some(error.www_authenticate_header.clone()))
-                    }
-                    Err(HttpError::Client(error))
-                        if error.status() == Some(StatusCode::UNAUTHORIZED) =>
-                    {
-                        Some(None)
-                    }
-                    _ => None,
-                })
-                .await
-                .map_err(|refusal| authorization.refused(refusal))?,
+        let stream = tokio::select! {
+            biased;
+            _ = stopping.cancelled() => return Err(McpServerError::Closed),
+            stream = async {
+                match &authorization {
+                    None => Ok(get(config.auth_header.clone()).await),
+                    Some(authorization) => authorization
+                        .credential
+                        .send(get, |result| match result {
+                            Err(HttpError::AuthRequired(error)) => {
+                                Some(Some(error.www_authenticate_header.clone()))
+                            }
+                            Err(HttpError::Client(error))
+                                if error.status() == Some(StatusCode::UNAUTHORIZED) =>
+                            {
+                                Some(None)
+                            }
+                            _ => None,
+                        })
+                        .await
+                        .map_err(|refusal| authorization.refused(refusal)),
+                }
+            } => stream?,
         };
         let mut stream = match stream {
             Ok(stream) => stream,
@@ -78,15 +84,16 @@ impl SseTransport {
             Err(_) => return Err(McpServerError::RequestFailed),
         };
         let endpoint = loop {
-            let event = stream
-                .next()
-                .await
-                .ok_or(McpServerError::RequestFailed)?
-                .map_err(|_| {
-                    McpServerError::InvalidResponse(
-                        "the event stream failed before the endpoint event".into(),
-                    )
-                })?;
+            let next = tokio::select! {
+                biased;
+                _ = stopping.cancelled() => return Err(McpServerError::Closed),
+                next = stream.next() => next,
+            };
+            let event = next.ok_or(McpServerError::RequestFailed)?.map_err(|_| {
+                McpServerError::InvalidResponse(
+                    "the event stream failed before the endpoint event".into(),
+                )
+            })?;
             match event.event.as_deref() {
                 Some("endpoint") => {
                     let value = event.data.ok_or(McpServerError::InvalidResponse(

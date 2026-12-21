@@ -6,7 +6,7 @@
 //! and `revision` say what each change started from and what it left.
 
 use super::write::write_target;
-use super::{Cancelled, FileTools, NotRegular, blocking, open_regular, revision};
+use super::{Cancelled, FileTools, NotRegular, blocking, open_regular, revision, stream_revision};
 use crate::{
     context_block::{element, raw, text},
     methods::RpcError,
@@ -184,11 +184,11 @@ impl FileTools {
             commands,
         } = read_turn(branch, turn_id).await?;
         let files = blocking(move || {
+            let cancel = CancellationToken::new();
             files
                 .into_iter()
                 .map(|(path, record)| FileChange {
-                    status: assess(Path::new(&path), &record)
-                        .map_or_else(|status| status, |_| Status::Restorable),
+                    status: assess_status(Path::new(&path), &record, &cancel),
                     change: record.change(),
                     calls: record.calls,
                     path,
@@ -409,22 +409,49 @@ fn read_regular(path: &Path) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
-fn current(path: &Path) -> Current {
+fn file_revision(path: &Path, cancel: &CancellationToken) -> Option<[u8; 32]> {
+    let file = open_regular(path).ok()?.ok()?;
+    stream_revision(file, cancel).ok()?
+}
+
+fn current(path: &Path, cancel: &CancellationToken) -> Current {
     match std::fs::symlink_metadata(path) {
         Err(error) if error.kind() == ErrorKind::NotFound => Current::Absent,
         Ok(metadata) if metadata.is_file() => {
-            read_regular(path).map_or(Current::Other, |bytes| Current::File(revision(&bytes)))
+            file_revision(path, cancel).map_or(Current::Other, Current::File)
         }
         _ => Current::Other,
     }
 }
 
+/// The current status of one changed file without reading kept content:
+/// only hashes are computed, in chunks.
+fn assess_status(path: &Path, record: &Record, cancel: &CancellationToken) -> Status {
+    let (Some(start), Some(end)) = (&record.start, record.end) else {
+        return Status::Unrecorded;
+    };
+    let now = current(path, cancel);
+    match start {
+        Start::Absent if now == Current::Absent => Status::Restored,
+        Start::Kept { revision, .. } if now == Current::File(*revision) => Status::Restored,
+        _ if now != Current::File(end) => Status::Changed,
+        Start::Absent => Status::Restorable,
+        Start::Kept {
+            path: kept,
+            revision: kept_revision,
+        } => match file_revision(kept, cancel) {
+            Some(actual) if actual == *kept_revision => Status::Restorable,
+            _ => Status::Unrecorded,
+        },
+    }
+}
+
 /// How `path` gets back what it held before the turn, or why it cannot.
-fn assess(path: &Path, record: &Record) -> Result<Restore, Status> {
+fn assess(path: &Path, record: &Record, cancel: &CancellationToken) -> Result<Restore, Status> {
     let (Some(start), Some(end)) = (&record.start, record.end) else {
         return Err(Status::Unrecorded);
     };
-    let now = current(path);
+    let now = current(path, cancel);
     match start {
         Start::Absent if now == Current::Absent => Err(Status::Restored),
         Start::Kept { revision, .. } if now == Current::File(*revision) => Err(Status::Restored),
@@ -448,7 +475,7 @@ fn restore(
 ) -> Result<Restoration, RpcError> {
     let mut plan = Vec::with_capacity(records.len());
     for (path, record) in records {
-        match assess(Path::new(&path), &record) {
+        match assess(Path::new(&path), &record, cancel) {
             Ok(restore) => plan.push((path, restore)),
             Err(status) => {
                 let reason = match status {
@@ -472,7 +499,7 @@ fn restore(
             break;
         }
         let (action, outcome) = match restore {
-            Restore::Remove { end } => (Action::Removed, remove(Path::new(&path), &end)),
+            Restore::Remove { end } => (Action::Removed, remove(Path::new(&path), &end, cancel)),
             Restore::Write { bytes, end } => (
                 Action::Restored,
                 put_back(Path::new(&path), &bytes, &end, cancel),
@@ -531,8 +558,8 @@ fn put_back(
 }
 
 /// Removes the file the turn created, which must still hold `end`.
-fn remove(path: &Path, end: &[u8; 32]) -> Result<(), Stop> {
-    if current(path) != Current::File(*end) {
+fn remove(path: &Path, end: &[u8; 32], cancel: &CancellationToken) -> Result<(), Stop> {
+    if current(path, cancel) != Current::File(*end) {
         return Err(Stop {
             done: false,
             message: "The file changed while it was being restored".into(),

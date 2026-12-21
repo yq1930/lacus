@@ -28,7 +28,7 @@ const EDIT_BATCH_MAX_CHARS: usize = 60_000;
 /// Max number of edits in one atomic batch.
 const EDIT_BATCH_MAX_EDITS: usize = 50;
 /// TS limit: min(1 GiB, V8 `MAX_STRING_LENGTH`).
-const EDIT_TARGET_MAX_BYTES: u64 = 536_870_888;
+pub(super) const EDIT_TARGET_MAX_BYTES: u64 = 536_870_888;
 /// Read size per cancellation check.
 const READ_CHUNK_BYTES: usize = 64 * 1024;
 /// Context lines around each change in the display diff.

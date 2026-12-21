@@ -79,7 +79,7 @@ impl OutboxFile {
     /// A missing or unreadable file holds no calls.
     async fn open(store: &Store) -> Result<Self> {
         let mut lease = store.lock(OUTBOX_FILE).await?;
-        let unsent = match lease.read(&CancellationToken::new()).await {
+        let unsent = match lease.read(&store.stopping).await {
             Ok(bytes) => serde_json::from_slice::<Outbox>(&bytes)
                 .ok()
                 .filter(|outbox| outbox.schema_version == 1)
@@ -104,7 +104,7 @@ impl OutboxFile {
     }
 
     /// Writes the calls back, without those too old to count or over the cap.
-    async fn commit(mut self) -> Result<()> {
+    async fn commit(mut self, cancel: &CancellationToken) -> Result<()> {
         let since = now().saturating_sub(KEEP_MS);
         self.unsent.retain(|unsent| unsent.call.at > since);
         let excess = self.unsent.len().saturating_sub(KEEP_CALLS);
@@ -116,7 +116,7 @@ impl OutboxFile {
         let mut bytes = serde_json::to_vec(&outbox).map_err(|_| ManagedError::InvalidStore)?;
         bytes.push(b'\n');
         self.lease
-            .replace(bytes, private_permissions(), &CancellationToken::new())
+            .replace(bytes, private_permissions(), cancel)
             .await
             .map_err(file_error)
     }
@@ -217,7 +217,7 @@ impl Reporter {
                 subject: subject.clone(),
                 call: call.clone(),
             }));
-            file.commit().await
+            file.commit(&store.stopping).await
         }
         .await;
         if stored.is_err() {
@@ -266,7 +266,7 @@ impl Reporter {
             file.unsent.retain(|unsent| {
                 unsent.subject != subject || !sent.contains(unsent.call.id.as_str())
             });
-            file.commit().await?;
+            file.commit(&store.stopping).await?;
         }
     }
 }

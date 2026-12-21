@@ -142,9 +142,13 @@ impl Config {
         if let Some(cwd) = &self.cwd {
             command.current_dir(cwd);
         }
+        #[cfg(unix)]
+        command.process_group(0);
         let mut child = command
             .spawn()
             .map_err(|error| McpServerError::StartFailed(error.to_string()))?;
+        #[cfg(unix)]
+        let pid = child.id();
         let read = FramedRead::new(
             child.stdout.take().expect("piped stdout"),
             JsonRpcMessageCodec::new_with_max_length(4 * 1024 * 1024),
@@ -160,6 +164,8 @@ impl Config {
         tokio::spawn(drain_stderr(stderr, drained, done));
         Ok(StdioTransport {
             child,
+            #[cfg(unix)]
+            pid,
             read,
             write: Arc::new(Mutex::new(Some(write))),
             stopping: CancellationToken::new(),
@@ -178,6 +184,8 @@ enum SendOutcome {
 }
 pub(super) struct StdioTransport {
     child: Child,
+    #[cfg(unix)]
+    pid: Option<u32>,
     read: FramedRead<ChildStdout, JsonRpcMessageCodec<RxJsonRpcMessage<RoleClient>>>,
     write: Arc<Mutex<Option<Writer>>>,
     stopping: CancellationToken,
@@ -228,7 +236,12 @@ impl Transport<RoleClient> for StdioTransport {
         }
     }
     async fn receive(&mut self) -> Option<RxJsonRpcMessage<RoleClient>> {
-        match self.read.next().await {
+        let next = tokio::select! {
+            biased;
+            _ = self.stopping.cancelled() => return None,
+            next = self.read.next() => next,
+        };
+        match next {
             Some(Ok(message)) => Some(message),
             Some(Err(_)) | None => {
                 let status =
@@ -258,16 +271,42 @@ impl Transport<RoleClient> for StdioTransport {
     async fn close(&mut self) -> Result<()> {
         self.stopping.cancel();
         self.write.lock().await.take();
+        #[cfg(unix)]
+        let pid = self.pid.take();
         match tokio::time::timeout(Duration::from_secs(3), self.child.wait()).await {
             Ok(result) => {
                 result.map_err(|_| McpServerError::Cleanup)?;
             }
-            Err(_) => self
-                .child
-                .kill()
-                .await
-                .map_err(|_| McpServerError::Cleanup)?,
+            Err(_) => {
+                #[cfg(unix)]
+                kill_process_group(pid);
+                self.child
+                    .kill()
+                    .await
+                    .map_err(|_| McpServerError::Cleanup)?;
+            }
         }
         Ok(())
+    }
+}
+
+impl Drop for StdioTransport {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        kill_process_group(self.pid.take());
+        let _ = self.child.start_kill();
+    }
+}
+
+/// Kills the process group led by `pid`, so grandchildren of a wrapper
+/// process (`npx`, `uvx`, a shell) cannot outlive the transport.
+#[cfg(unix)]
+fn kill_process_group(pid: Option<u32>) {
+    if let Some(pid) = pid {
+        // SAFETY: `kill` with a negative pid signals the process group our
+        // child leads; the group is ours and no memory is involved.
+        unsafe {
+            libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+        }
     }
 }

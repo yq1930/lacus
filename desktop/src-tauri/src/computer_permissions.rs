@@ -6,10 +6,11 @@ use crate::{Desktop, commands::in_local_workspace};
 use serde::Serialize;
 use std::{
     ffi::c_void,
+    io::Read as _,
     path::{Path, PathBuf},
-    process::Command,
-    sync::{Arc, OnceLock},
-    time::Duration,
+    process::{Command, Stdio},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 use tauri::{AppHandle, Manager, WebviewWindow};
 use tauri_plugin_opener::OpenerExt;
@@ -73,7 +74,8 @@ pub struct DesktopPermissionInfo {
     ad_hoc_signed: bool,
 }
 
-static AD_HOC_SIGNED: OnceLock<bool> = OnceLock::new();
+static AD_HOC_SIGNED: Mutex<Option<bool>> = Mutex::new(None);
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn bundle_of_executable(executable: &Path) -> Option<PathBuf> {
     executable
@@ -97,17 +99,77 @@ fn is_ad_hoc_codesign(output: &str) -> bool {
     })
 }
 
+fn wait_with_timeout(
+    mut child: std::process::Child,
+    timeout: Duration,
+) -> Option<std::process::ExitStatus> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(status),
+            Ok(None) if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
+/// Runs `command` with null standard input/output and bounded standard error,
+/// waiting at most [`COMMAND_TIMEOUT`]. `None` means it did not execute
+/// cleanly, so callers must not cache a result derived from it.
+fn output_with_timeout(command: &mut Command) -> Option<(std::process::ExitStatus, Vec<u8>)> {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().ok()?;
+    let stderr = child.stderr.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let _ = pipe.read_to_end(&mut bytes);
+            bytes
+        })
+    });
+    let status = wait_with_timeout(child, COMMAND_TIMEOUT)?;
+    let stderr = stderr
+        .and_then(|reader| reader.join().ok())
+        .unwrap_or_default();
+    Some((status, stderr))
+}
+
 fn ad_hoc_signed(bundle: Option<&Path>) -> bool {
-    *AD_HOC_SIGNED.get_or_init(|| {
-        let Some(bundle) = bundle else {
-            return false;
-        };
-        Command::new("/usr/bin/codesign")
-            .arg("-dv")
-            .arg(bundle)
-            .output()
-            .is_ok_and(|output| is_ad_hoc_codesign(&String::from_utf8_lossy(&output.stderr)))
-    })
+    if let Some(cached) = *AD_HOC_SIGNED
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+    {
+        return cached;
+    }
+    let Some(bundle) = bundle else {
+        return false;
+    };
+    let mut command = Command::new("/usr/bin/codesign");
+    command.arg("-dv").arg(bundle);
+    let Some((status, stderr)) = output_with_timeout(&mut command) else {
+        return false;
+    };
+    // A non-zero exit with no diagnostic is not a clean answer; do not cache
+    // a transient failure permanently.
+    if !status.success() && stderr.is_empty() {
+        return false;
+    }
+    let signed = is_ad_hoc_codesign(&String::from_utf8_lossy(&stderr));
+    *AD_HOC_SIGNED
+        .lock()
+        .unwrap_or_else(|error| error.into_inner()) = Some(signed);
+    signed
 }
 
 fn prompt_accessibility() -> bool {
@@ -192,11 +254,17 @@ fn request(permission: &str) -> Result<(), String> {
         }
         other => return Err(format!("Unknown computer permission: {other}")),
     };
-    let _ = Command::new("/usr/bin/open")
+    let child = Command::new("/usr/bin/open")
         .arg(format!(
             "x-apple.systempreferences:com.apple.preference.security?{pane}"
         ))
-        .status();
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+    if let Ok(child) = child {
+        let _ = wait_with_timeout(child, COMMAND_TIMEOUT);
+    }
     Ok(())
 }
 

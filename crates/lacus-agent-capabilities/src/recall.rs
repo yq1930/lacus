@@ -204,12 +204,19 @@ impl RecallTool {
         };
         let mut exhausted = false;
         while !exhausted {
-            let page = branch
+            let mut page = branch
                 .query(query.clone())
                 .await
                 .map_err(Self::facade_error)?;
-            query.offset += page.events.len() as u64;
+            strip_boundary(&query, &mut page);
+            let last = last_event(&page);
             exhausted = read.push(page);
+            if !exhausted {
+                exhausted = match last {
+                    Some(last) => !advance_cursor(&mut query, &context.branch_id, last),
+                    None => true,
+                };
+            }
             check_cancel(&cancel)?;
             if !read.reached(&arguments) {
                 continue;
@@ -225,17 +232,84 @@ impl RecallTool {
         // from a fold the answer already reached, and a call folds at most
         // twice however many pages it reads.
         while !exhausted {
-            let page = branch
+            let mut page = branch
                 .query(query.clone())
                 .await
                 .map_err(Self::facade_error)?;
-            query.offset += page.events.len() as u64;
+            strip_boundary(&query, &mut page);
+            let last = last_event(&page);
             exhausted = read.push(page);
+            if !exhausted {
+                exhausted = match last {
+                    Some(last) => !advance_cursor(&mut query, &context.branch_id, last),
+                    None => true,
+                };
+            }
             check_cancel(&cancel)?;
         }
         let narrative = read.fold();
         Ok(narrative.answer(&context.turn_id, &arguments))
     }
+}
+
+/// Drops the repeated boundary event of an event-id cursor page; the page
+/// requested one event more than it keeps so the duplicate marks the same
+/// position and older events can follow it.
+fn strip_boundary(query: &TimelineQuery, page: &mut TimelineQueryReply) {
+    if let Some(boundary) = query.from_event.as_deref()
+        && page
+            .events
+            .first()
+            .is_some_and(|event| event.id == boundary)
+    {
+        page.events.remove(0);
+        if !page.positions.is_empty() {
+            page.positions.remove(0);
+        }
+    }
+}
+
+/// The event id, branch and sequence the next descending page continues
+/// after, from the scale of the page read.
+fn last_event(page: &TimelineQueryReply) -> Option<(String, String, u64)> {
+    page.events
+        .last()
+        .zip(page.positions.last())
+        .map(|(event, position)| {
+            (
+                event.id.clone(),
+                position.branch_id.clone(),
+                position.sequence,
+            )
+        })
+}
+
+/// The keyset cursor of the next page: within the queried branch the
+/// sequence goes one below the last one read; across ancestors, or once an
+/// event id anchors the read, the next page starts at the last event's id and
+/// skips its duplicate. Returns `false` when no older event can exist.
+fn advance_cursor(
+    query: &mut TimelineQuery,
+    own_branch: &str,
+    last: (String, String, u64),
+) -> bool {
+    let (last_id, branch_id, last_seq) = last;
+    if branch_id == own_branch && query.from_event.is_none() {
+        if last_seq == 0 {
+            return false;
+        }
+        if last_seq > 1 {
+            query.from_sequence = Some(last_seq.saturating_sub(1));
+            query.from_event = None;
+            query.limit =
+                std::num::NonZeroU64::new(PAGE_EVENTS as u64).expect("a page holds an event");
+            return true;
+        }
+    }
+    query.from_sequence = None;
+    query.from_event = Some(last_id);
+    query.limit = std::num::NonZeroU64::new(PAGE_EVENTS as u64 + 1).expect("a page holds an event");
+    true
 }
 
 impl ToolHandler for RecallTool {

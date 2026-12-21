@@ -310,6 +310,33 @@ fn revision(bytes: &[u8]) -> [u8; 32] {
     sha2::Sha256::digest(bytes).into()
 }
 
+/// Size of one read when hashing a file in place.
+const REVISION_CHUNK_BYTES: usize = 64 * 1024;
+
+/// SHA-256 of `file` read in 64 KiB chunks, checking cancellation between
+/// chunks; `None` when cancelled before the end. The file's bytes are never
+/// held in memory.
+pub(super) fn stream_revision(
+    mut file: std::fs::File,
+    cancel: &CancellationToken,
+) -> Result<Option<[u8; 32]>, std::io::Error> {
+    use std::io::Read as _;
+    let mut hasher = sha2::Sha256::new();
+    let mut chunk = [0u8; REVISION_CHUNK_BYTES];
+    loop {
+        if cancel.is_cancelled() {
+            return Ok(None);
+        }
+        match file.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(count) => hasher.update(&chunk[..count]),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(Some(hasher.finalize().into()))
+}
+
 /// Runs blocking file-system work off the async runtime.
 async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,

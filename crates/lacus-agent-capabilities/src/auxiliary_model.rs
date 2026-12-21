@@ -8,8 +8,9 @@
 //! Session parts ([AuxiliaryModel §4.3](../../../docs/design/appserver/auxiliary-model.md#43-named-binding)).
 use crate::host::{
     AuxiliaryError, AuxiliaryErrorCode, AuxiliaryModelHost, AuxiliaryReply, AuxiliaryRequest,
-    CompleteAuxiliary, HostError, ModelChunk, ModelConnection, ModelHost, ModelStopReason,
-    ModelStream, ResolveModelConnection, reasoning_config,
+    CompleteAuxiliary, HostError, HostErrorKind, ModelChunk, ModelConnection, ModelFailureFacts,
+    ModelFailureOrigin, ModelHost, ModelStopReason, ModelStream, ResolveModelConnection,
+    reasoning_config,
 };
 use crate::model_provider::{invoke_with_recovery, session_request};
 use futures_util::StreamExt;
@@ -32,6 +33,10 @@ use tokio_util::sync::CancellationToken;
 /// verdict is a judgment; turning reasoning off is the fallback. A model that
 /// declares neither keeps the reasoning it is configured with.
 const QUIET_EFFORTS: [&str; 2] = ["low", "none"];
+/// The efforts a short caller (under 1024 output tokens) asks for, in order:
+/// disabling reasoning first, since a small output must not be spent inside
+/// thinking when the model can turn it off cleanly.
+const SHORT_QUIET_EFFORTS: [&str; 2] = ["none", "low"];
 /// The output a reply may use when the caller names no limit and the model
 /// does not reason: a title or a verdict is a few dozen tokens.
 const SHORT_OUTPUT_TOKENS: u64 = 2048;
@@ -118,7 +123,7 @@ pub async fn complete(
         resolved,
         cancel,
         &mut (),
-        |stream, _, _, _| Box::pin(collect(stream)),
+        |stream, _, attempt, _| Box::pin(collect(stream, attempt)),
         crate::model_provider::RetryScope::Side,
     )
     .await
@@ -150,9 +155,14 @@ fn quiet(
 ) -> Arc<ModelRequest> {
     let base = request.config.clone().unwrap_or_default();
     let snapshot = request.capability_snapshot.as_ref();
+    let efforts: &[&str] = if asked.is_some_and(|tokens| tokens < 1024) {
+        &SHORT_QUIET_EFFORTS
+    } else {
+        &QUIET_EFFORTS
+    };
     let lowered = match (connection, snapshot) {
         (ModelConnection::Http(http), Some(snapshot)) if snapshot.capabilities.reasoning => {
-            QUIET_EFFORTS.iter().find_map(|effort| {
+            efforts.iter().find_map(|effort| {
                 reasoning_config(&base, snapshot, http.protocol, effort)
                     .ok()
                     .map(|config| (*effort, config))
@@ -167,10 +177,44 @@ fn quiet(
         None if !reasons => (base, SHORT_OUTPUT_TOKENS),
         None => (base, REASONING_OUTPUT_TOKENS),
     };
-    config.max_tokens = Some(asked.map_or(output, u64::from).min(limit) as f64);
+    let requested = asked.map_or(output, u64::from);
+    let mut max_tokens = requested.min(limit);
+    if let Some(budget) = thinking_budget(&config) {
+        // Some protocols require max_tokens to exceed the thinking budget;
+        // leaving room for the answer keeps a small output from being spent
+        // entirely inside thinking.
+        max_tokens = max_tokens.max(budget.saturating_add(requested).min(limit));
+    }
+    config.max_tokens = Some(max_tokens as f64);
     let mut quiet = (**request).clone();
     quiet.config = Some(config);
     Arc::new(quiet)
+}
+
+/// The positive thinking budget the configuration still carries, from the
+/// generic reasoning field or the native Anthropic thinking configuration.
+/// Bedrock carries its thinking budget in `config.reasoning`.
+fn thinking_budget(config: &ModelConfig) -> Option<u64> {
+    let positive = |value: Option<f64>| {
+        value
+            .filter(|budget| budget.is_finite() && *budget > 0.0)
+            .map(|budget| budget.ceil() as u64)
+    };
+    let generic = positive(
+        config
+            .reasoning
+            .as_ref()
+            .and_then(|reasoning| reasoning.budget_tokens),
+    );
+    let anthropic = positive(
+        config
+            .provider_options
+            .as_ref()
+            .and_then(|options| options.anthropic.as_ref())
+            .and_then(|anthropic| anthropic.thinking.as_ref())
+            .and_then(|thinking| thinking.budget_tokens),
+    );
+    generic.into_iter().chain(anthropic).max()
 }
 
 /// Records one finished call under `auxiliary.complete`: provider, model,
@@ -302,9 +346,21 @@ fn invalid(message: &str) -> AuxiliaryError {
     }
 }
 
-async fn collect(mut stream: ModelStream) -> Result<AuxiliaryReply, HostError> {
+async fn collect(
+    stream: ModelStream,
+    attempt: CancellationToken,
+) -> Result<AuxiliaryReply, HostError> {
     let (mut text, mut usage, mut stop_reason) = (String::new(), None, None);
-    while let Some(chunk) = stream.next().await {
+    let mut stream = stream;
+    loop {
+        let chunk = tokio::select! {
+            biased;
+            _ = attempt.cancelled() => {
+                return Err(HostError::Cancelled("Model invocation cancelled".into()));
+            }
+            chunk = stream.next() => chunk,
+        };
+        let Some(chunk) = chunk else { break };
         match chunk? {
             ModelChunk::Text(delta) => text.push_str(&delta),
             ModelChunk::Usage(value) => usage = Some(value),
@@ -312,8 +368,7 @@ async fn collect(mut stream: ModelStream) -> Result<AuxiliaryReply, HostError> {
             _ => {}
         }
     }
-    let stop_reason =
-        stop_reason.ok_or_else(|| HostError::failed("Model stream ended without a stop"))?;
+    let stop_reason = stop_reason.ok_or_else(truncated_stream)?;
     if stop_reason == ModelStopReason::ToolUse {
         return Err(HostError::failed(
             "Model stopped for a tool it was not offered",
@@ -324,4 +379,21 @@ async fn collect(mut stream: ModelStream) -> Result<AuxiliaryReply, HostError> {
         stop_reason,
         usage,
     })
+}
+
+fn truncated_stream() -> HostError {
+    HostError::Failed {
+        message: "Model stream ended without a stop".into(),
+        budget: None,
+        kind: HostErrorKind::Other,
+        model: Some(Box::new(ModelFailureFacts {
+            origin: ModelFailureOrigin::StreamEvent,
+            error_type: Some(ModelFailureFacts::TRUNCATED.to_owned()),
+            message: None,
+            request_id: None,
+            transient: true,
+            retry_after: None,
+        })),
+        presentation: None,
+    }
 }

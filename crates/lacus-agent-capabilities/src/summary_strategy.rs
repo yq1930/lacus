@@ -502,10 +502,7 @@ impl SummaryStrategy {
         if sent_before >= max_allowed {
             return Ok(None);
         }
-        stats
-            .budget
-            .limit
-            .store((sent_before + 1).min(max_allowed), Ordering::SeqCst);
+        stats.budget.limit.store(max_allowed, Ordering::SeqCst);
         let host = ModelHost(Arc::new(BudgetedDriver {
             inner: self.host.0.clone(),
             budget: stats.budget.clone(),
@@ -516,7 +513,7 @@ impl SummaryStrategy {
             resolved,
             cancel,
             stats,
-            |stream, stats, _, _| Box::pin(collect_fork(stream, stats)),
+            |stream, stats, attempt, _| Box::pin(collect_fork(stream, stats, attempt)),
             crate::model_provider::RetryScope::Side,
         )
         .await;
@@ -628,7 +625,7 @@ impl SummaryStrategy {
             resolved,
             cancel,
             stats,
-            |stream, stats, _, _| Box::pin(collect(stream, stats)),
+            |stream, stats, attempt, _| Box::pin(collect(stream, stats, attempt)),
             crate::model_provider::RetryScope::Side,
         )
         .await?;
@@ -869,10 +866,22 @@ fn truncate_to_fit(
 
 /// The text blocks of one reply and whether it completed; thinking is
 /// dropped, a tool stop fails, a `max_tokens` stop is incomplete.
-async fn collect(mut stream: ModelStream, stats: &mut Stats) -> Result<(String, bool), HostError> {
+async fn collect(
+    mut stream: ModelStream,
+    stats: &mut Stats,
+    attempt: CancellationToken,
+) -> Result<(String, bool), HostError> {
     let mut text = String::new();
     let mut stop = None;
-    while let Some(chunk) = stream.next().await {
+    loop {
+        let chunk = tokio::select! {
+            biased;
+            _ = attempt.cancelled() => {
+                return Err(HostError::Cancelled("Model invocation cancelled".into()));
+            }
+            chunk = stream.next() => chunk,
+        };
+        let Some(chunk) = chunk else { break };
         match chunk? {
             ModelChunk::Text(delta) => text.push_str(&delta),
             ModelChunk::MessageStop { reason, .. } => stop = Some(reason),
@@ -881,7 +890,7 @@ async fn collect(mut stream: ModelStream, stats: &mut Stats) -> Result<(String, 
         }
     }
     match stop {
-        None => Err(HostError::failed("Model stream ended without a stop")),
+        None => Err(truncated_stream()),
         Some(ModelStopReason::ToolUse) => Err(HostError::failed(
             "The summarizer stopped for a tool it was not offered",
         )),
@@ -895,10 +904,19 @@ async fn collect(mut stream: ModelStream, stats: &mut Stats) -> Result<(String, 
 async fn collect_fork(
     mut stream: ModelStream,
     stats: &mut Stats,
+    attempt: CancellationToken,
 ) -> Result<(String, bool), HostError> {
     let mut text = String::new();
     let mut stop = None;
-    while let Some(chunk) = stream.next().await {
+    loop {
+        let chunk = tokio::select! {
+            biased;
+            _ = attempt.cancelled() => {
+                return Err(HostError::Cancelled("Model invocation cancelled".into()));
+            }
+            chunk = stream.next() => chunk,
+        };
+        let Some(chunk) = chunk else { break };
         match chunk? {
             ModelChunk::Text(delta) => text.push_str(&delta),
             ModelChunk::MessageStop { reason, .. } => stop = Some(reason),
@@ -907,9 +925,28 @@ async fn collect_fork(
         }
     }
     match stop {
-        None => Err(HostError::failed("Model stream ended without a stop")),
+        None => Err(truncated_stream()),
         Some(ModelStopReason::ToolUse | ModelStopReason::MaxTokens) => Ok((text, false)),
         Some(_) => Ok((text, true)),
+    }
+}
+
+/// A reply whose stream ended without a stop event: transient, so the
+/// retry policy may try it again within the compaction's budget.
+fn truncated_stream() -> HostError {
+    HostError::Failed {
+        message: "Model stream ended without a stop".into(),
+        budget: None,
+        kind: HostErrorKind::Other,
+        model: Some(Box::new(ModelFailureFacts {
+            origin: ModelFailureOrigin::StreamEvent,
+            error_type: Some(ModelFailureFacts::TRUNCATED.to_owned()),
+            message: None,
+            request_id: None,
+            transient: true,
+            retry_after: None,
+        })),
+        presentation: None,
     }
 }
 

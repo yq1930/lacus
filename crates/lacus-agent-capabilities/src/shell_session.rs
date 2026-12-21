@@ -483,15 +483,21 @@ impl ShellSession {
             tasks.spawn(async move {
                 let mut poll = tokio::time::interval(SHELL_EXIT_POLL);
                 let mut reading = true;
+                let mut pending_utf8: Vec<u8> = Vec::new();
                 loop {
                     tokio::select! {
                         biased;
                         _ = lifecycle.cancelled() => break,
                         chunk = rx.recv(), if reading => match chunk {
                             Some(Some(bytes)) => {
-                                this.handle_output(&regularize_output(&bytes)).await;
+                                let text = decode_utf8_chunk(&mut pending_utf8, &bytes);
+                                this.handle_output(&text).await;
                             }
                             _ => {
+                                if !pending_utf8.is_empty() {
+                                    let bytes = std::mem::take(&mut pending_utf8);
+                                    this.handle_output(&regularize_output(&bytes)).await;
+                                }
                                 reading = false;
                             }
                         },
@@ -500,6 +506,11 @@ impl ShellSession {
                             Liveness::Replaced => break,
                             Liveness::Dead(status) => {
                                 while let Ok(Some(bytes)) = rx.try_recv() {
+                                    let text = decode_utf8_chunk(&mut pending_utf8, &bytes);
+                                    this.handle_output(&text).await;
+                                }
+                                if !pending_utf8.is_empty() {
+                                    let bytes = std::mem::take(&mut pending_utf8);
                                     this.handle_output(&regularize_output(&bytes)).await;
                                 }
                                 this.handle_shell_exit(generation, status).await;
@@ -567,21 +578,29 @@ impl ShellSession {
                     return Err("shell exited during initialization".into());
                 }
             }
-            if tokio::time::Instant::now() >= deadline {
-                let mut inner = self.inner.lock().await;
-                if let Some(mut pty) = inner.pty.take() {
-                    let _ = pty.terminate().await;
-                }
-                let captured = inner.retained.clone();
-                inner.had_reset = true;
-                return Err(format!(
-                    "shell did not initialize; captured output: {captured}"
-                ));
+            let expired = tokio::select! {
+                biased;
+                _ = &mut notified => false,
+                _ = tokio::time::sleep_until(deadline) => true,
+                _ = self.lifecycle.cancelled() => true,
+            };
+            if !expired {
+                continue;
             }
-            tokio::select! {
-                _ = &mut notified => {}
-                _ = tokio::time::sleep_until(deadline) => {}
+            let mut inner = self.inner.lock().await;
+            let pty = inner.pty.take();
+            let captured = inner.retained.clone();
+            inner.had_reset = true;
+            drop(inner);
+            if let Some(mut pty) = pty {
+                let _ = pty.terminate().await;
             }
+            if self.lifecycle.is_cancelled() {
+                return Err("shell session closed".into());
+            }
+            return Err(format!(
+                "shell did not initialize; captured output: {captured}"
+            ));
         }
     }
 
@@ -1772,6 +1791,25 @@ fn regularize_output(bytes: &[u8]) -> String {
     crate::workspace_tools::exec::collapse_repeated_lines(&sanitized)
 }
 
+/// Decodes a PTY chunk, keeping up to three trailing bytes of an incomplete
+/// multi-byte UTF-8 character in `pending` for the next chunk so a character
+/// split across two 4 KiB reads is never corrupted into replacement
+/// characters before [`regularize_output`].
+fn decode_utf8_chunk(pending: &mut Vec<u8>, bytes: &[u8]) -> String {
+    let mut buf = std::mem::take(pending);
+    buf.extend_from_slice(bytes);
+    match std::str::from_utf8(&buf) {
+        Ok(text) => regularize_output(text.as_bytes()),
+        Err(error) if error.error_len().is_none() => {
+            let valid = error.valid_up_to();
+            let text = regularize_output(&buf[..valid]);
+            *pending = buf.split_off(valid);
+            text
+        }
+        Err(_) => regularize_output(&buf),
+    }
+}
+
 fn tail_bytes(s: &str, limit: usize) -> &str {
     if s.len() <= limit {
         return s;
@@ -1819,12 +1857,23 @@ fn posix_escape(command: &str) -> String {
         match ch {
             '\\' => out.push_str("\\\\"),
             '\'' => out.push_str("'\\''"),
+            '\r' => out.push_str("\\r"),
             '\n' => out.push_str("\\n"),
             '\t' => out.push_str("\\t"),
             other => out.push(other),
         }
     }
     out
+}
+
+/// Escapes `value` for inside a POSIX single-quoted string.
+fn posix_single_quote(value: &str) -> String {
+    value.replace('\'', "'\\''")
+}
+
+/// Escapes `value` for inside a PowerShell single-quoted string.
+fn pwsh_single_quote(value: &str) -> String {
+    value.replace('\'', "''")
 }
 
 fn posix_command(command: &str, start: &MarkerPair, end: &MarkerPair) -> String {
@@ -1851,7 +1900,7 @@ fn posix_background(
     format!(
         "{{ {{ eval $'{}'; }} > '{}' 2>&1; printf '%s%s%d\\n' '{}' '{}' \"$?\"; }} & disown\nprintf '%s%s%d\\n' '{}' '{}' \"$!\"",
         posix_escape(command),
-        output_path.display(),
+        posix_single_quote(&output_path.to_string_lossy()),
         completion.first(),
         completion.second(),
         pid.first(),
@@ -1886,7 +1935,7 @@ fn pwsh_background(
     let encoded = base64_encode(command);
     let mut out = String::new();
     out.push_str("$__lacus_p = Start-Process -FilePath '");
-    out.push_str(&shell.to_string_lossy());
+    out.push_str(&pwsh_single_quote(&shell.to_string_lossy()));
     out.push_str("' -WorkingDirectory (Get-Location -PSProvider FileSystem).Path -ArgumentList '-NoProfile','-Command','");
     out.push_str(
         "$__lacus_before = $LASTEXITCODE; Invoke-Expression ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String(\"",
@@ -1894,16 +1943,16 @@ fn pwsh_background(
     out.push_str(&encoded);
     out.push_str("\"))); $__lacus_ok = $?; $__lacus_code = $LASTEXITCODE; $__lacus_exit = $(if ($__lacus_code -ne $__lacus_before) { $__lacus_code } elseif (-not $__lacus_ok) { 'failed' } else { 0 }); Add-Content ''",
     );
-    out.push_str(&result_path.to_string_lossy());
+    out.push_str(&pwsh_single_quote(&result_path.to_string_lossy()));
     out.push_str("'' (''");
     out.push_str(completion.first());
     out.push_str("'' + ''");
     out.push_str(completion.second());
     out.push_str("'' + $__lacus_exit)'");
     out.push_str(" -RedirectStandardOutput '");
-    out.push_str(&output_path.to_string_lossy());
+    out.push_str(&pwsh_single_quote(&output_path.to_string_lossy()));
     out.push_str("' -RedirectStandardError '");
-    out.push_str(&error_path.to_string_lossy());
+    out.push_str(&pwsh_single_quote(&error_path.to_string_lossy()));
     out.push_str("' -PassThru\nWrite-Output ('");
     out.push_str(pid.first());
     out.push_str("' + '");

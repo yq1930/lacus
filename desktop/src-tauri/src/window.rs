@@ -153,11 +153,17 @@ pub fn webview_store_id(home: &Path) -> Result<[u8; 16]> {
         Err(error) => return Err(error.into()),
     }
     let id = uuid::Uuid::new_v4();
-    let staged = home.join("webview-id.tmp");
-    let mut out = std::fs::File::create(&staged)?;
-    writeln!(out, "{id}")?;
-    out.sync_all()?;
-    std::fs::rename(&staged, &file)?;
+    let staged = home.join(format!("webview-id.{id}.tmp"));
+    let written = (|| -> std::io::Result<()> {
+        let mut out = std::fs::File::create(&staged)?;
+        writeln!(out, "{id}")?;
+        out.sync_all()?;
+        std::fs::rename(&staged, &file)
+    })();
+    if let Err(error) = written {
+        let _ = std::fs::remove_file(&staged);
+        return Err(error.into());
+    }
     Ok(id.into_bytes())
 }
 
@@ -356,7 +362,11 @@ const FULL_SCREEN_EXIT: Duration = Duration::from_millis(900);
 
 pub fn show(app: &AppHandle) {
     SHOWN.fetch_add(1, Ordering::AcqRel);
-    activate_app();
+    if objc2::MainThreadMarker::new().is_some() {
+        activate_app();
+    } else {
+        let _ = app.run_on_main_thread(activate_app);
+    }
     if let Some(window) = app.get_webview_window(MAIN) {
         let _ = window.show();
         let _ = window.unminimize();
@@ -424,11 +434,9 @@ pub fn hide(app: &AppHandle) {
     let _ = window.hide();
 }
 
-/// Saves the window's current size and whether it is maximized.
-pub fn remember(app: &AppHandle) {
-    let Some(window) = app.get_webview_window(MAIN) else {
-        return;
-    };
+/// The window's current state and the Desktop home it belongs to.
+fn capture_state(app: &AppHandle) -> Option<(WindowState, std::path::PathBuf)> {
+    let window = app.get_webview_window(MAIN)?;
     let desktop = app.state::<Arc<Desktop>>();
     let mut state = desktop.window_state.lock().unwrap();
     let maximized = window.is_maximized().unwrap_or(false);
@@ -457,7 +465,29 @@ pub fn remember(app: &AppHandle) {
     *state = state.normalized();
     let saved = *state;
     drop(state);
-    WindowState::save_in_background(saved, desktop.service.home().to_path_buf());
+    Some((saved, desktop.service.home().to_path_buf()))
+}
+
+/// Saves the window's current size and whether it is maximized.
+pub fn remember(app: &AppHandle) {
+    let Some((saved, home)) = capture_state(app) else {
+        return;
+    };
+    WindowState::save_in_background(saved, home);
+}
+
+/// Saves the window's current state synchronously, for application exit: it
+/// invalidates queued background saves, waits for any in-flight one and
+/// completes before the process leaves so no temporary file is left behind.
+pub fn remember_sync(app: &AppHandle) {
+    SAVE_ORDER.fetch_add(1, Ordering::AcqRel);
+    let _serial = SAVE_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let Some((state, home)) = capture_state(app) else {
+        return;
+    };
+    if let Err(error) = state.save(&home) {
+        eprintln!("Lacus: cannot save the window state: {error}");
+    }
 }
 
 const SAVE_DEBOUNCE: Duration = Duration::from_millis(400);

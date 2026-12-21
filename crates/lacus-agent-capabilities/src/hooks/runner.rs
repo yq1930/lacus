@@ -182,15 +182,34 @@ impl HooksRuntime {
         cancel: CancellationToken,
     ) {
         let owner = self.clone();
-        let generation = self.cancel.clone();
         self.tasks.spawn(async move {
+            let (token, bridge) = owner.linked_cancel(&cancel);
+            if token.is_cancelled() || cancel.is_cancelled() || owner.cancel.is_cancelled() {
+                bridge.abort();
+                return;
+            }
+            let _ = owner.run_one(&handler, stdin, &token).await;
+            bridge.abort();
+        });
+    }
+
+    /// A child of the runtime's token that also follows the caller's token.
+    /// The bridge task is aborted by its caller once the hook run finishes.
+    fn linked_cancel(
+        &self,
+        cancel: &CancellationToken,
+    ) -> (CancellationToken, tokio::task::JoinHandle<()>) {
+        let token = self.cancel.child_token();
+        let bridge = token.clone();
+        let caller = cancel.clone();
+        let handle = tokio::spawn(async move {
             tokio::select! {
                 biased;
-                _ = cancel.cancelled() => {}
-                _ = generation.cancelled() => {}
-                _ = owner.run_one(&handler, stdin, &generation) => {}
+                _ = caller.cancelled() => bridge.cancel(),
+                _ = bridge.cancelled() => {}
             }
         });
+        (token, handle)
     }
 
     /// `UserPromptSubmit` at an operator-input entry (A.6.2): the entry waits
@@ -223,12 +242,22 @@ impl HooksRuntime {
         }
         // An unload settles the pending check before the part goes: the
         // running commands are terminated and every handler answers by its
-        // `onFailure` (§1, A.5).
-        let decisions = tokio::select! {
-            biased;
-            _ = self.cancel.cancelled() => return Ok(unfinished_prompt(&matching)),
-            decisions = self.run_prompt_handlers(&matching, &payload, cancel) => decisions,
-        };
+        // `onFailure` (§1, A.5). The linked token cancels each command so it
+        // still finishes `tree.terminate().await` before this call returns.
+        let (token, bridge) = self.linked_cancel(cancel);
+        if self.cancel.is_cancelled() {
+            bridge.abort();
+            return Ok(unfinished_prompt(&matching));
+        }
+        if cancel.is_cancelled() {
+            bridge.abort();
+            return Err(interrupted());
+        }
+        let decisions = self.run_prompt_handlers(&matching, &payload, &token).await;
+        bridge.abort();
+        if self.cancel.is_cancelled() {
+            return Ok(unfinished_prompt(&matching));
+        }
         if cancel.is_cancelled() {
             return Err(interrupted());
         }

@@ -112,7 +112,7 @@ impl Inner {
 
     async fn begin_device(self: Arc<Self>, login: LoginBegin) -> Result<DeviceLogin> {
         input(&login.provider_id)?;
-        let authorization = self.service.authorize().await?;
+        let authorization = self.service.authorize(&self.store.stopping).await?;
         let expires_at = now() + authorization.expires_in * 1000;
         let id = Uuid::new_v4().to_string();
         let cancel = CancellationToken::new();
@@ -211,7 +211,7 @@ impl Inner {
         self.cancel_all();
         let (account, token) = self.store.sign_out().await?;
         if let Some(token) = token {
-            let _ = self.service.logout(&token).await;
+            let _ = self.service.logout(&token, &self.store.stopping).await;
         }
         Ok(account)
     }
@@ -222,12 +222,16 @@ impl Inner {
     async fn usage(self: Arc<Self>, provider: String) -> Result<Usage> {
         input(&provider)?;
         let access = self.store.access_token(&self.service, false).await?;
-        if let Some(usage) = self.service.usage(&access.token).await? {
+        if let Some(usage) = self
+            .service
+            .usage(&access.token, &self.store.stopping)
+            .await?
+        {
             return Ok(usage);
         }
         let access = self.store.access_token(&self.service, true).await?;
         self.service
-            .usage(&access.token)
+            .usage(&access.token, &self.store.stopping)
             .await?
             .ok_or(ManagedError::RefreshRejected)
     }
