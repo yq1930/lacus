@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from "vue"
+import { computed, onBeforeUnmount, onMounted, ref } from "vue"
 import ConfirmDialog from "../../components/ConfirmDialog.vue"
 import { useSettingsText } from "../../i18n/settings-general"
 import { readGitLabSettings, type GitLabSettings } from "../../rpc/general-settings"
@@ -16,6 +16,7 @@ const token = ref("")
 const busy = ref(false)
 const error = ref("")
 const saved = ref(false)
+let mounted = true
 
 function origin(address: string): string | undefined {
   return URL.canParse(address) ? new URL(address).origin : undefined
@@ -39,6 +40,7 @@ function apply(next: GitLabSettings): void {
 async function load(): Promise<void> {
   if (busy.value) return
   if (dirty.value && !await confirm.value?.open(s("Discard unsaved GitLab settings?", "放弃未保存的 GitLab 设置？"), { confirmLabel: s("Discard", "放弃") })) return
+  if (!mounted || busy.value) return
   busy.value = true
   error.value = ""
   saved.value = false
@@ -64,6 +66,9 @@ async function save(): Promise<void> {
 }
 reloadSettingsOnReconnect(connection, load, dirty)
 onMounted(load)
+onBeforeUnmount(() => {
+  mounted = false
+})
 </script>
 
 <template>

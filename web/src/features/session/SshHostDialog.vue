@@ -2,6 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, ref, useId } from "vue"
 import { useI18n } from "vue-i18n"
 import { X } from "lucide-vue-next"
+import { useDialogImeGuard } from "../../components/dialog-ime"
 import type { SshHost } from "../../desktop"
 import { useSshHostsStore } from "../../stores/ssh-hosts"
 
@@ -10,6 +11,7 @@ import { useSshHostsStore } from "../../stores/ssh-hosts"
  * connects to, its port and the key it uses. A host added opens its window right away.
  */
 const { t } = useI18n()
+const ime = useDialogImeGuard()
 const ssh = useSshHostsStore()
 const id = useId()
 const dialog = ref<HTMLDialogElement>()
@@ -23,6 +25,7 @@ const confirmingDelete = ref(false)
 const saving = ref(false)
 const deleting = ref(false)
 const error = ref("")
+let unmounted = false
 
 const portNumber = computed(() => port.value.trim() === "" ? undefined : Number(port.value.trim()))
 const portValid = computed(() => portNumber.value === undefined || (Number.isInteger(portNumber.value) && portNumber.value > 0 && portNumber.value < 65536))
@@ -38,7 +41,7 @@ async function open(host?: SshHost): Promise<void> {
   error.value = ""
   if (dialog.value && !dialog.value.open) dialog.value.showModal()
   await nextTick()
-  nameField.value?.focus()
+  if (!unmounted) nameField.value?.focus()
 }
 
 function close(): void {
@@ -59,14 +62,15 @@ async function submit(): Promise<void> {
       ...(portNumber.value === undefined ? {} : { port: portNumber.value }),
       ...(identity === "" ? {} : { identityFile: identity }),
     })
+    if (unmounted) return
     const added = editing.value === undefined
     saving.value = false
     close()
     if (added) void ssh.open(saved.id)
   } catch (cause) {
-    error.value = cause instanceof Error ? cause.message : String(cause)
+    if (!unmounted) error.value = cause instanceof Error ? cause.message : String(cause)
   } finally {
-    saving.value = false
+    if (!unmounted) saving.value = false
   }
 }
 
@@ -79,20 +83,26 @@ async function remove(): Promise<void> {
   deleting.value = true
   try {
     await ssh.remove(editing.value)
+    if (unmounted) return
     deleting.value = false
     close()
   } catch (cause) {
-    error.value = cause instanceof Error ? cause.message : String(cause)
-    confirmingDelete.value = false
-  } finally { deleting.value = false }
+    if (!unmounted) {
+      error.value = cause instanceof Error ? cause.message : String(cause)
+      confirmingDelete.value = false
+    }
+  } finally { if (!unmounted) deleting.value = false }
 }
 
-onBeforeUnmount(close)
+onBeforeUnmount(() => {
+  unmounted = true
+  dialog.value?.close()
+})
 defineExpose({ open })
 </script>
 
 <template>
-  <dialog ref="dialog" class="ui-dialog" :aria-labelledby="id" @cancel.prevent="close">
+  <dialog ref="dialog" class="ui-dialog" :aria-labelledby="id" @cancel="ime.cancel($event, close)" @compositionstart="ime.onCompositionStart" @compositionend="ime.onCompositionEnd">
     <form @submit.prevent="submit">
       <header class="ui-dialog-header">
         <h2 :id="id" class="ui-dialog-title">{{ t(editing ? "ssh.edit" : "ssh.add") }}</h2>

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from "vue"
+import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, shallowRef, watch } from "vue"
 import { useI18n } from "vue-i18n"
 import { codeToTokens } from "../../../vendor/shiki-web"
 
@@ -21,6 +21,8 @@ const HIGHLIGHT_MAX_CHARS = 256 * 1024
 const HIGHLIGHT_DELAY_MS = 250
 let timer: ReturnType<typeof setTimeout> | undefined
 let job = 0
+let highlightedKey: string | undefined
+let active = true
 
 const lines = computed(() => props.text.split("\n"))
 const html = computed(() => {
@@ -70,12 +72,15 @@ function onSelectionEvent(): void {
 async function highlight(): Promise<void> {
   const request = ++job
   const value = props.text
+  const lang = props.lang
+  const key = highlightKey()
   if (props.lang === undefined || value.length > HIGHLIGHT_MAX_CHARS) {
     highlighted.value = new Map()
+    highlightedKey = lang === undefined ? undefined : key
     return
   }
   try {
-    const { tokens } = await codeToTokens(value, { lang: props.lang, themes: { light: "vitesse-light", dark: "vitesse-dark" }, defaultColor: false })
+    const { tokens } = await codeToTokens(value, { lang, themes: { light: "vitesse-light", dark: "vitesse-dark" }, defaultColor: false })
     if (request !== job) return
     const known = new Map<string, string>()
     value.split("\n").forEach((line, index) => {
@@ -85,16 +90,45 @@ async function highlight(): Promise<void> {
       }).join(""))
     })
     highlighted.value = known
+    highlightedKey = key
   } catch {
     // An unbundled grammar leaves the text plain.
   }
 }
 
-watch(() => [props.text, props.lang] as const, () => {
+function highlightKey(): string {
+  return `${props.lang ?? ""}\0${props.text}`
+}
+
+function scheduleHighlight(): void {
   clearTimeout(timer)
-  timer = setTimeout(() => { void highlight() }, HIGHLIGHT_DELAY_MS)
+  timer = setTimeout(() => {
+    timer = undefined
+    if (active) void highlight()
+  }, HIGHLIGHT_DELAY_MS)
+}
+
+function cancelHighlight(): void {
+  ++job
+  clearTimeout(timer)
+  timer = undefined
+}
+
+watch(() => [props.text, props.lang] as const, () => {
+  if (active) scheduleHighlight()
 }, { immediate: true })
-onBeforeUnmount(() => clearTimeout(timer))
+onActivated(() => {
+  active = true
+  if (props.lang !== undefined && highlightedKey !== highlightKey()) scheduleHighlight()
+})
+onDeactivated(() => {
+  active = false
+  cancelHighlight()
+})
+onBeforeUnmount(() => {
+  active = false
+  cancelHighlight()
+})
 
 /** Types `text` at the caret as the browser would, so undo still works. */
 function insert(text: string): void {

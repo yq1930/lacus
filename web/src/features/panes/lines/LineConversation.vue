@@ -214,6 +214,7 @@ onBeforeUnmount(detachKeys)
       <TurnChangesDialog
         v-if="fileChanges"
         ref="changesDialog"
+        :session-id="sessionId"
         :cwd="cwd"
         :load="(turnId) => chat.turnChanges(sessionId, branchId, turnId)"
         :rewind="(turnId, paths) => chat.rewindTurn(sessionId, branchId, turnId, paths)"

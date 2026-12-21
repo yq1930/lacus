@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from "vue"
+import { computed, onBeforeUnmount, onDeactivated, ref, watch } from "vue"
 import { useI18n } from "vue-i18n"
 import { Check, Copy, ListChecks } from "lucide-vue-next"
 import { copyText } from "../../../clipboard"
@@ -79,7 +79,14 @@ async function copyPlan(): Promise<void> {
   }
 }
 
-onBeforeUnmount(() => { clearTimeout(flashTimer) })
+onDeactivated(() => {
+  clearTimeout(flashTimer)
+  flashTimer = undefined
+})
+onBeforeUnmount(() => {
+  clearTimeout(flashTimer)
+  flashTimer = undefined
+})
 </script>
 
 <template>

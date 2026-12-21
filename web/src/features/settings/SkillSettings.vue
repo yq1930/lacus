@@ -4,6 +4,7 @@ import { Check, Copy, Download, Plus, RefreshCw, Search, Trash2, X } from "lucid
 import { copyText } from "../../clipboard"
 import ConfirmDialog from "../../components/ConfirmDialog.vue"
 import RowActionMenu from "../../components/RowActionMenu.vue"
+import { useDialogImeGuard } from "../../components/dialog-ime"
 import { useSettingsText } from "../../i18n/settings-general"
 import {
   readPlugins, readSkillInstall, readSkillInstallations, readSkillPreview, readSkillSourceText, readSkills,
@@ -23,6 +24,7 @@ import { pluginActions } from "./plugin-actions"
 const SOURCE_TIMEOUT_MS = 180_000
 
 const s = useSettingsText()
+const ime = useDialogImeGuard()
 const connection = useConnectionStore()
 const toast = useToastStore()
 const confirm = ref<InstanceType<typeof ConfirmDialog>>()
@@ -321,7 +323,7 @@ onBeforeUnmount(() => {
       </div>
     </template>
 
-    <dialog ref="installDialog" class="ui-dialog" data-size="lg" aria-labelledby="skill-install-title" @cancel.prevent="closeInstall">
+    <dialog ref="installDialog" class="ui-dialog" data-size="lg" aria-labelledby="skill-install-title" @cancel="ime.cancel($event, closeInstall)" @compositionstart="ime.onCompositionStart" @compositionend="ime.onCompositionEnd">
       <header class="ui-dialog-header">
         <div><h2 id="skill-install-title" class="ui-dialog-title">{{ s('Add skills', '添加技能') }}</h2></div>
         <button class="ui-icon-button ui-dialog-close" type="button" data-variant="close" data-size="sm" :aria-label="s('Close', '关闭')" :disabled="busy" @click="closeInstall"><X aria-hidden="true" /></button>

@@ -1,10 +1,12 @@
 <script setup lang="ts">
 import { computed, ref, watch } from "vue"
 import { useI18n } from "vue-i18n"
-import { GitBranch } from "lucide-vue-next"
+import { Copy, GitBranch, MessageSquarePlus, Search } from "lucide-vue-next"
+import { copyText } from "../../../clipboard"
 import type { LineView } from "../../../lines"
 import { useChatStore } from "../../../stores/chat"
 import { usePanesStore } from "../../../stores/panes"
+import { useToastStore } from "../../../stores/toast"
 import { useUiStore } from "../../../stores/ui"
 import { latestAssistantReply, lineName, lineStateLabel, lineStateTone, previewLine, shortId } from "./line-state"
 
@@ -13,10 +15,14 @@ const { t } = useI18n()
 const chat = useChatStore()
 const ui = useUiStore()
 const panes = usePanesStore()
+const toast = useToastStore()
 
 const view = computed(() => chat.views[props.sessionId])
 const lines = computed(() => view.value?.lines ?? [])
 const hasLines = computed(() => lines.value.some((line) => line.id !== "main"))
+const branchCount = computed(() => lines.value.filter((line) => line.id !== "main").length)
+const showSearch = computed(() => branchCount.value >= 4)
+const search = ref("")
 type LineFilter = "all" | "active" | "ended"
 const filter = ref<LineFilter>("all")
 const isActive = (line: LineView): boolean => line.id !== "main" && (line.state.kind === "working" || line.state.kind === "waiting")
@@ -34,15 +40,41 @@ watch(statusCounts, (counts) => {
   if (filter.value === "active" && counts.active === 0) filter.value = "all"
   else if (filter.value === "ended" && counts.ended === 0) filter.value = "all"
 })
-const visibleLines = computed(() => filter.value === "all"
-  ? lines.value
-  : lines.value.filter((line) => line.id === "main" || (filter.value === "active" ? isActive(line) : isEnded(line))))
-const replyPreviews = computed(() => new Map(lines.value.map((line) => {
+const replyTexts = computed(() => new Map(lines.value.map((line) => {
   const rows = view.value?.branches[line.id]?.rows ?? (line.id === "main" ? view.value?.rows ?? [] : [])
-  return [line.id, previewLine(latestAssistantReply(rows))] as const
+  return [line.id, latestAssistantReply(rows)] as const
 })))
+const replyPreviews = computed(() => new Map(lines.value.map((line) => [line.id, previewLine(replyTexts.value.get(line.id) ?? "")] as const)))
+const visibleLines = computed(() => {
+  const needle = search.value.trim().toLocaleLowerCase()
+  return lines.value.filter((line) => {
+    if (filter.value !== "all" && line.id !== "main" && (filter.value === "active" ? !isActive(line) : !isEnded(line))) return false
+    if (needle === "") return true
+    const haystack = `${lineName(t, line, line.id)}\n${previewFor(line)}\n${line.id}\n${lineStateLabel(t, line.state)}`.toLocaleLowerCase()
+    return haystack.includes(needle)
+  })
+})
+watch(showSearch, (show) => { if (!show) search.value = "" })
+watch(() => props.sessionId, () => { search.value = "" })
+function replyFor(line: LineView): string {
+  return replyTexts.value.get(line.id) ?? ""
+}
 function previewFor(line: LineView): string {
   return replyPreviews.value.get(line.id) ?? ""
+}
+async function copyReply(line: LineView): Promise<void> {
+  const text = replyFor(line)
+  if (text === "") return
+  try {
+    await copyText(text)
+    toast.push({ tone: "success", title: t("lines.replyCopied") })
+  } catch {
+    toast.push({ tone: "danger", title: t("chat.copyFailed") })
+  }
+}
+function insertReply(line: LineView): void {
+  const text = replyFor(line)
+  if (text !== "") ui.requestComposerInsert(props.sessionId, text)
 }
 
 function open(line: LineView): void {
@@ -98,6 +130,11 @@ function parent(line: LineView): string {
         <button type="button" :aria-pressed="filter === 'ended'" @click="filter = 'ended'">{{ t("lines.filterEnded") }}</button>
       </div>
     </header>
+    <div v-if="showSearch" class="ui-field-wrap lines-search">
+      <Search aria-hidden="true" />
+      <input v-model="search" class="ui-field" data-size="sm" type="search" spellcheck="false" :placeholder="t('lines.searchPlaceholder')" :aria-label="t('lines.searchPlaceholder')">
+    </div>
+    <p v-if="visibleLines.length === 0 && search.trim() !== ''" class="lines-search-empty" role="status">{{ t("lines.noMatches") }}</p>
     <ol class="lines-list" :aria-label="t('lines.title')">
       <li
         v-for="line in visibleLines"
@@ -129,6 +166,13 @@ function parent(line: LineView): string {
               <span v-if="previewFor(line)" class="lines-preview" :title="previewFor(line)">{{ previewFor(line) }}</span>
             </span>
           </button>
+          <span v-if="awaitingApproval(line)" class="lines-approval-wrap">
+            <button type="button" class="ui-badge lines-approval" data-tone="warning" data-size="sm" :aria-label="t('lines.needsApproval')" @click.stop="open(line)">{{ t("lines.needsApproval") }}</button>
+          </span>
+          <span v-if="previewFor(line)" class="lines-reply-actions">
+            <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-label="t('lines.copyLatestReply')" v-tooltip="t('lines.copyLatestReply')" @click.stop="copyReply(line)"><Copy aria-hidden="true" /></button>
+            <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-label="t('lines.insertLatestReply')" v-tooltip="t('lines.insertLatestReply')" @click.stop="insertReply(line)"><MessageSquarePlus aria-hidden="true" /></button>
+          </span>
           <button v-if="canEnd(line)" type="button" class="ui-button lines-end" data-variant="ghost" data-size="xs" :aria-label="t('lines.endLine', { name: lineName(t, line, line.id) })" @click="end(line)">
             {{ t("lines.end") }}
           </button>
@@ -144,6 +188,10 @@ function parent(line: LineView): string {
 .lines-summary { display: flex; flex: none; flex-wrap: wrap; align-items: center; gap: var(--space-2); margin-bottom: var(--space-2); color: var(--muted-foreground); font-size: var(--text-xs); font-variant-numeric: tabular-nums; }
 .lines-status-summary { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1); margin-right: auto; }
 .lines-filter { flex: none; }
+.lines-search { flex: none; margin-bottom: var(--space-2); }
+.lines-search .ui-field { padding-left: 30px; font-size: var(--text-xs); }
+.lines-search > svg { width: 14px; height: 14px; left: 9px; }
+.lines-search-empty { margin: 0; padding: var(--space-4) var(--space-3); color: var(--muted-foreground); font-size: var(--text-xs); text-align: center; }
 .lines-list { display: flex; min-width: 0; flex-direction: column; gap: 1px; margin: 0; padding: 0; list-style: none; }
 .lines-row { display: flex; min-width: 0; align-items: flex-start; gap: var(--space-1); padding-left: calc(var(--space-2) + var(--depth, 0) * 16px); border-radius: var(--control-sm-radius); }
 .lines-row[data-active="true"] { background: var(--hover); }
@@ -161,7 +209,12 @@ function parent(line: LineView): string {
 .lines-id { color: var(--fg-2); }
 .lines-end { flex: none; opacity: 0; }
 .lines-row:hover .lines-end, .lines-row:focus-within .lines-end { opacity: 1; }
-@media (hover: none) { .lines-end { opacity: 1; } }
+.lines-reply-actions { display: inline-flex; flex: none; align-items: center; gap: 1px; opacity: 0; transition: opacity var(--duration-hover) ease; }
+.lines-row:hover .lines-reply-actions, .lines-row:focus-within .lines-reply-actions { opacity: 1; }
+.lines-approval-wrap { display: inline-flex; flex: none; align-items: center; margin-top: var(--space-2); }
+.lines-approval { height: 20px; padding: 0 8px; border: 0; font: inherit; font-size: var(--text-xs); cursor: pointer; }
+.lines-approval:focus-visible { box-shadow: var(--focus-ring); outline: none; }
+@media (hover: none) { .lines-end, .lines-reply-actions { opacity: 1; } }
 .lines-empty { display: flex; min-height: 100%; flex-direction: column; align-items: center; justify-content: center; gap: var(--space-2); padding: var(--space-6) var(--space-4); text-align: center; }
 .lines-empty-icon { display: grid; width: 44px; height: 44px; place-items: center; border-radius: var(--radius-xl); background: var(--muted); color: var(--primary); }
 .lines-empty strong { color: var(--foreground); font-size: var(--text-sm); font-weight: var(--weight-medium); }

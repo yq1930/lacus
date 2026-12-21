@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from "vue"
+import { computed, onBeforeUnmount, ref, watch } from "vue"
 import { useI18n } from "vue-i18n"
 import { RefreshCw } from "lucide-vue-next"
 import { MAIN_BRANCH, type UsagePrice, type UsageReport, type UsageTotals } from "../../rpc/protocol"
@@ -164,12 +164,16 @@ const turnBars = computed(() => {
 })
 /** The bar the strip's one tab stop sits on; arrows move it, as a toolbar's do. */
 const turnFocus = ref<number>()
-const turnElements: HTMLElement[] = []
-watch(report, () => { turnFocus.value = undefined })
+const turnElements: (HTMLElement | undefined)[] = []
+watch(report, () => {
+  turnFocus.value = undefined
+  turnElements.length = 0
+})
 function turnTabIndex(index: number): number {
   return index === (turnFocus.value ?? turnBars.value.bars.length - 1) ? 0 : -1
 }
 function moveTurn(event: KeyboardEvent, index: number): void {
+  if (event.isComposing || event.keyCode === 229) return
   const last = turnBars.value.bars.length - 1
   const next = { ArrowLeft: index - 1, ArrowRight: index + 1, Home: 0, End: last }[event.key]
   if (next === undefined || next < 0 || next > last) return
@@ -177,6 +181,13 @@ function moveTurn(event: KeyboardEvent, index: number): void {
   turnFocus.value = next
   turnElements[next]?.focus()
 }
+
+onBeforeUnmount(() => {
+  ++priceReading
+  ++reportReading
+  ++memberReading
+  turnElements.length = 0
+})
 </script>
 
 <template>
@@ -194,7 +205,7 @@ function moveTurn(event: KeyboardEvent, index: number): void {
           <span
             v-for="(bar, index) in turnBars.bars"
             :key="bar.turnId"
-            :ref="(element) => { if (element) turnElements[index] = element as HTMLElement }"
+            :ref="(element) => { if (element) turnElements[index] = element as HTMLElement; else turnElements[index] = undefined }"
             class="usage-turn"
             role="listitem"
             :tabindex="turnTabIndex(index)"

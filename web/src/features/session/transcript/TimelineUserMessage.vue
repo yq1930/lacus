@@ -28,6 +28,8 @@ const expanded = ref(false)
 watch(() => props.reveal, (reveal) => { if (reveal) expanded.value = true }, { immediate: true })
 const copied = ref(false)
 let copiedTimer: ReturnType<typeof setTimeout> | undefined
+let editSeq = 0
+let unmounted = false
 
 const sentTime = computed(() => formatTimelineTimestamp(new Date(props.at), locale.value))
 const hasText = computed(() => props.text.trim() !== "")
@@ -89,6 +91,8 @@ if (parked !== undefined && props.rowKey !== undefined) {
   editing.value = true
 }
 onBeforeUnmount(() => {
+  unmounted = true
+  ++editSeq
   clearTimeout(copiedTimer)
   const key = props.rowKey
   if (editing.value && key !== undefined) props.edit?.parked.set(key, { draft: draft.value, mentions, images: kept.value, restoreCode: restoreCode.value, restoreCount: restoreCount.value })
@@ -109,8 +113,11 @@ function startEdit(): void {
   restoreCount.value = 0
   failure.value = ""
   editing.value = true
+  const seq = ++editSeq
   const key = props.rowKey
-  if (key !== undefined) props.edit?.restorable(key).then((count) => { if (editing.value) restoreCount.value = count }, () => {})
+  if (key !== undefined) props.edit?.restorable(key).then((count) => {
+    if (!unmounted && editing.value && seq === editSeq) restoreCount.value = count
+  }, () => {})
   void nextTick(() => {
     const element = field.value
     if (!element) return
@@ -169,12 +176,16 @@ async function copy(): Promise<void> {
   try {
     await copyText(props.text)
   } catch {
-    useToastStore().push({ tone: "danger", title: t("chat.copyFailed") })
+    if (!unmounted) useToastStore().push({ tone: "danger", title: t("chat.copyFailed") })
     return
   }
+  if (unmounted) return
   copied.value = true
   clearTimeout(copiedTimer)
-  copiedTimer = setTimeout(() => { copied.value = false }, 1500)
+  copiedTimer = setTimeout(() => {
+    copiedTimer = undefined
+    if (!unmounted) copied.value = false
+  }, 1500)
 }
 
 defineExpose({ startEdit })

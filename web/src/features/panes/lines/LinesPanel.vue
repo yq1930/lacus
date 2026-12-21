@@ -21,7 +21,7 @@ const panes = usePanesStore()
 const toast = useToastStore()
 const tablist = ref<HTMLElement>()
 const tabMenu = ref<InstanceType<typeof RowActionMenu>>()
-const menuTarget = ref<string>()
+const menuTarget = ref<{ branchId: string }>()
 
 const view = computed(() => chat.views[props.sessionId])
 const tabs = computed(() => panes.lineTabs[props.sessionId] ?? [])
@@ -85,8 +85,13 @@ function endBranch(branchId: string): void {
   ui.requestEndLine({ sessionId: props.sessionId, branchId, purpose: title(branchId) })
 }
 
+function canEnd(branchId: string): boolean {
+  const kind = line(branchId)?.state.kind
+  return kind === "working" || kind === "waiting"
+}
+
 function openTabMenu(event: MouseEvent, branchId: string): void {
-  menuTarget.value = branchId
+  menuTarget.value = { branchId }
   void tabMenu.value?.open(event)
 }
 
@@ -119,14 +124,16 @@ function onKeydown(event: KeyboardEvent): void {
 
 <template>
   <div class="lines-panel" role="region" :aria-label="t('lines.panelAria')">
-    <RowActionMenu ref="tabMenu" :label="t('lines.tabActions', { name: menuTarget === undefined ? '' : title(menuTarget) })">
+    <RowActionMenu ref="tabMenu" :label="t('lines.tabActions', { name: menuTarget === undefined ? '' : title(menuTarget.branchId) })">
       <template #trigger />
       <template v-if="menuTarget">
-        <button type="button" class="ui-menu-item" @click="closeTab(menuTarget)"><X aria-hidden="true" />{{ t("lines.closeTabAction") }}</button>
-        <button type="button" class="ui-menu-item" @click="closeOtherTabs(menuTarget)"><X aria-hidden="true" />{{ t("lines.closeOtherTabs") }}</button>
-        <button type="button" class="ui-menu-item" @click="copyBranchId(menuTarget)"><Copy aria-hidden="true" />{{ t("lines.copyBranchId") }}</button>
-        <hr class="ui-menu-separator">
-        <button type="button" class="ui-menu-item" data-tone="danger" @click="endBranch(menuTarget)"><Ban aria-hidden="true" />{{ t("lines.endBranch") }}</button>
+        <button type="button" class="ui-menu-item" @click="closeTab(menuTarget.branchId)"><X aria-hidden="true" />{{ t("lines.closeTabAction") }}</button>
+        <button type="button" class="ui-menu-item" @click="closeOtherTabs(menuTarget.branchId)"><X aria-hidden="true" />{{ t("lines.closeOtherTabs") }}</button>
+        <button type="button" class="ui-menu-item" @click="copyBranchId(menuTarget.branchId)"><Copy aria-hidden="true" />{{ t("lines.copyBranchId") }}</button>
+        <template v-if="canEnd(menuTarget.branchId)">
+          <hr class="ui-menu-separator">
+          <button type="button" class="ui-menu-item" data-tone="danger" @click="endBranch(menuTarget.branchId)"><Ban aria-hidden="true" />{{ t("lines.endBranch") }}</button>
+        </template>
       </template>
     </RowActionMenu>
     <header class="lines-tabs">

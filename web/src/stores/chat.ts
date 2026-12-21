@@ -137,6 +137,10 @@ type Channel = {
   asked: Set<string>
   /** While `syncing`, every notification waits here so history applies first. */
   syncing: boolean
+  /** Incremented by every sync that starts; only the latest sync may settle the channel. */
+  syncSeq: number
+  /** A sync was asked for while one was running, so it runs again once the current one finishes. */
+  resyncPending: boolean
   queued: Notification[]
   historyQueue: string[]
   historyRunning: boolean
@@ -267,6 +271,8 @@ export const useChatStore = defineStore("chat", () => {
       states: new Map(),
       dirty: { transcript: true, meta: true, branches: true },
       syncing: false,
+      syncSeq: 0,
+      resyncPending: false,
       live: false,
       asked: new Set(),
       queued: [],
@@ -294,9 +300,14 @@ export const useChatStore = defineStore("chat", () => {
   }
 
   async function sync(channel: Channel): Promise<void> {
-    if (channel.syncing) return
-    const { view } = channel
+    if (channel.syncing) {
+      channel.resyncPending = true
+      return
+    }
+    const seq = ++channel.syncSeq
     channel.syncing = true
+    const { view } = channel
+    const current = () => seq === channel.syncSeq && channels.get(view.sessionId) === channel
     if (view.status === "failed") {
       view.status = "loading"
       view.error = ""
@@ -319,12 +330,15 @@ export const useChatStore = defineStore("chat", () => {
     }
     try {
       await client().call("session.attach", { sessionId: view.sessionId }, readAck, ATTACH_TIMEOUT_MS)
+      if (!current()) return
       view.methods = await sessionMethods(view.sessionId)
+      if (!current()) return
       const main = channel.main.projection.cursor === 0 && channel.history === undefined
         && useConnectionStore().supports("session.history.latestTurn")
         && useConnectionStore().supports("session.history.stateBefore")
         ? await openWindow(channel)
         : await loadHistory(channel, MAIN_BRANCH)
+      if (!current()) return
       if (main !== "ok") {
         if (main === "failed" && view.status !== "closed") {
           view.status = "failed"
@@ -332,13 +346,13 @@ export const useChatStore = defineStore("chat", () => {
         }
         return
       }
-      const queued = channel.queued
-      channel.queued = []
-      channel.syncing = false
-      for (const notification of queued) receive(notification)
-      if (view.status !== "closed") view.permission = await sessionPermission(view.sessionId)
-      if (view.status !== "closed") applyReviews(channel, MAIN_BRANCH, await autoReviews(view.sessionId, MAIN_BRANCH))
       if (view.status !== "closed") {
+        const permission = await sessionPermission(view.sessionId)
+        if (!current()) return
+        view.permission = permission
+        const reviews = await autoReviews(view.sessionId, MAIN_BRANCH)
+        if (!current()) return
+        applyReviews(channel, MAIN_BRANCH, reviews)
         view.status = "ready"
         view.error = ""
         channel.live = true
@@ -346,16 +360,27 @@ export const useChatStore = defineStore("chat", () => {
       flush(channel)
       if (view.status !== "closed") void pumpHistory(channel)
     } catch (error) {
+      if (!current()) return
       if (error instanceof RpcError && error.appError === "session_closed") view.status = "closed"
       else if (!(error instanceof ConnectionLost)) {
         view.status = "failed"
         view.error = loadError(error)
       }
     } finally {
-      channel.syncing = false
-      channel.main.syncing = false
-      channel.queued = []
-      flush(channel)
+      if (seq === channel.syncSeq) {
+        const pending = channel.queued
+        channel.queued = []
+        channel.syncing = false
+        channel.main.syncing = false
+        if (channels.get(view.sessionId) === channel) {
+          for (const notification of pending) receive(notification)
+          flush(channel)
+          if (channel.resyncPending) {
+            channel.resyncPending = false
+            void sync(channel)
+          }
+        }
+      }
     }
   }
 

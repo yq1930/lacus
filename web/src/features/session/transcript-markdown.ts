@@ -4,45 +4,127 @@ import { withFindingsListed, type FindingLabels } from "../../review-findings"
 import { chapterOf } from "./transcript/work"
 
 /** The words the export writes around the transcript, in the reader's language. */
-export type ExportLabels = { user: string; assistant: string; tool: string; error: string; findings: FindingLabels }
-export type TranscriptMarkdownOptions = { includeTools?: boolean }
+export type ExportLabels = { user: string; assistant: string; tool: string; error: string; findings: FindingLabels; thinking?: string }
+export type TranscriptFormat = "markdown" | "dialogue" | "json"
+export type TranscriptMarkdownOptions = { includeTools?: boolean; includeThinking?: boolean; includeTimestamps?: boolean; format?: TranscriptFormat }
 
-/**
- * A Session's main line as Markdown, for `/export`: the user's messages and
- * the replies under headings, each tool call on one quoted line, and each
- * chapter the model marked as a rule and a heading of its own, its summary
- * under it. Thinking, the bookkeeping rows (lines, turn summaries) and quick
- * replies are left out; review findings read as a numbered list. With
- * `includeTools: false`, only the user and assistant messages are written.
- */
-export function transcriptMarkdown(title: string, rows: readonly TimelineRow[], labels: ExportLabels, options: TranscriptMarkdownOptions = {}): string {
-  const includeTools = options.includeTools !== false
+type ExportEntry =
+  | { role: "user"; text: string; at?: number }
+  | { role: "assistant"; text: string; at?: number }
+  | { role: "thinking"; text: string; at?: number }
+  | { role: "tool"; name: string; input: Record<string, unknown>; text: string; at?: number }
+  | { role: "error"; text: string; at?: number }
+  | { role: "chapter"; text: string; summary?: string }
+
+function collectEntries(rows: readonly TimelineRow[], labels: ExportLabels, options: TranscriptMarkdownOptions, dialogueOnly: boolean): ExportEntry[] {
+  const includeTools = !dialogueOnly && options.includeTools !== false
+  const includeThinking = !dialogueOnly && options.includeThinking === true
+  const includeTimestamps = options.includeTimestamps === true
+  const entries: ExportEntry[] = []
+  let clock: number | undefined
+  for (const row of rows) {
+    if (row.kind === "user") {
+      clock = row.at
+      entries.push({ role: "user", text: row.text.trim(), ...(includeTimestamps ? { at: row.at } : {}) })
+    } else if (row.kind === "assistant" && withoutChoices(row.text).trim() !== "") {
+      entries.push({ role: "assistant", text: withFindingsListed(withoutChoices(row.text), labels.findings).trim(), ...(includeTimestamps && clock !== undefined ? { at: clock } : {}) })
+    } else if (includeThinking && row.kind === "thinking" && row.text.trim() !== "") {
+      if (row.startedAt !== undefined) clock = row.startedAt
+      entries.push({ role: "thinking", text: row.text.trim(), ...(includeTimestamps && clock !== undefined ? { at: clock } : {}) })
+    } else if (includeTools && row.kind === "tool" && chapterOf(row) !== undefined) {
+      const chapter = chapterOf(row)!
+      entries.push({ role: "chapter", text: chapter.title, ...(chapter.summary === undefined ? {} : { summary: chapter.summary }) })
+    } else if (includeTools && row.kind === "tool") {
+      if (row.startedAt !== undefined) clock = row.startedAt
+      entries.push({ role: "tool", name: row.name, input: row.input, text: brief(row.input), ...(includeTimestamps && clock !== undefined ? { at: clock } : {}) })
+    } else if (includeTools && row.kind === "error") {
+      entries.push({ role: "error", text: row.text.trim(), ...(includeTimestamps && clock !== undefined ? { at: clock } : {}) })
+    }
+  }
+  return entries
+}
+
+function stamp(at: number | undefined): string {
+  return at === undefined ? "" : `_[${new Date(at).toISOString()}]_\n\n`
+}
+
+function markdownText(title: string, rows: readonly TimelineRow[], labels: ExportLabels, options: TranscriptMarkdownOptions): string {
+  const entries = collectEntries(rows, labels, options, false)
   const parts = [`# ${title}`]
   let speaker: "user" | "assistant" | undefined
   const say = (who: "user" | "assistant") => {
     if (speaker !== who) parts.push(`## ${who === "user" ? labels.user : labels.assistant}`)
     speaker = who
   }
-  for (const row of rows) {
-    if (row.kind === "user") {
-      speaker = undefined
-      say("user")
-      parts.push(row.text.trim())
-    } else if (row.kind === "assistant" && withoutChoices(row.text).trim() !== "") {
-      say("assistant")
-      parts.push(withFindingsListed(withoutChoices(row.text), labels.findings).trim())
-    } else if (includeTools && row.kind === "tool" && chapterOf(row) !== undefined) {
-      const chapter = chapterOf(row)!
-      speaker = undefined
-      parts.push("---", `## ${chapter.title}`, ...(chapter.summary === undefined ? [] : [`*${chapter.summary}*`]))
-    } else if (includeTools && row.kind === "tool") {
-      say("assistant")
-      parts.push(`> ${labels.tool} \`${row.name}\`${brief(row.input)}`)
-    } else if (includeTools && row.kind === "error") {
-      parts.push(`> ${labels.error}${row.text.trim()}`)
+  for (const entry of entries) {
+    switch (entry.role) {
+      case "user":
+        speaker = undefined
+        say("user")
+        parts.push(`${stamp(entry.at)}${entry.text}`)
+        break
+      case "assistant":
+        say("assistant")
+        parts.push(`${stamp(entry.at)}${entry.text}`)
+        break
+      case "thinking":
+        say("assistant")
+        parts.push(`${stamp(entry.at)}> ${labels.thinking ?? "Thinking"}\n>\n> ${entry.text.replace(/\n/g, "\n> ")}`)
+        break
+      case "chapter":
+        speaker = undefined
+        parts.push("---", `## ${entry.text}`, ...(entry.summary === undefined ? [] : [`*${entry.summary}*`]))
+        break
+      case "tool":
+        say("assistant")
+        parts.push(`${stamp(entry.at)}> ${labels.tool} \`${entry.name}\`${entry.text}`)
+        break
+      case "error":
+        parts.push(`${stamp(entry.at)}> ${labels.error}${entry.text}`)
+        break
     }
   }
   return `${parts.join("\n\n")}\n`
+}
+
+function dialogueText(title: string, rows: readonly TimelineRow[], labels: ExportLabels, options: TranscriptMarkdownOptions): string {
+  const entries = collectEntries(rows, labels, options, true)
+  const blocks = [title]
+  for (const entry of entries) {
+    if (entry.role !== "user" && entry.role !== "assistant") continue
+    const who = entry.role === "user" ? labels.user : labels.assistant
+    const when = entry.at === undefined ? "" : ` [${new Date(entry.at).toISOString()}]`
+    blocks.push(`${who}${when}:\n${entry.text}`)
+  }
+  return `${blocks.join("\n\n")}\n`
+}
+
+function jsonText(rows: readonly TimelineRow[], labels: ExportLabels, options: TranscriptMarkdownOptions): string {
+  const entries = collectEntries(rows, labels, options, false)
+  const turns = entries.map((entry) => {
+    const when = entry.role === "chapter" || entry.at === undefined ? {} : { timestamp: new Date(entry.at).toISOString() }
+    if (entry.role === "tool") return { role: "tool", name: entry.name, input: entry.input, ...when }
+    if (entry.role === "chapter") return { role: "chapter", title: entry.text, ...(entry.summary === undefined ? {} : { summary: entry.summary }) }
+    return { role: entry.role, text: entry.text, ...when }
+  })
+  return `${JSON.stringify(turns, null, 2)}\n`
+}
+
+/**
+ * A Session's main line for `/export`: Markdown (the default), a plain dialogue of
+ * the user and assistant replies, or a JSON array of structured turns. Tool calls,
+ * thinking and timestamps are independent options.
+ */
+export function transcriptMarkdown(title: string, rows: readonly TimelineRow[], labels: ExportLabels, options: TranscriptMarkdownOptions = {}): string {
+  const format = options.format ?? "markdown"
+  if (format === "dialogue") return dialogueText(title, rows, labels, options)
+  if (format === "json") return jsonText(rows, labels, options)
+  return markdownText(title, rows, labels, options)
+}
+
+/** How many entries the export writes, for the telemetry bar. */
+export function transcriptTurnCount(rows: readonly TimelineRow[], labels: ExportLabels, options: TranscriptMarkdownOptions = {}): number {
+  return collectEntries(rows, labels, options, (options.format ?? "markdown") === "dialogue").length
 }
 
 /** The input that says what a tool call worked on: its command, path, pattern or address, on one line. */
@@ -56,9 +138,12 @@ function brief(input: Record<string, unknown>): string {
   return ""
 }
 
-/** A file name from a title or the name the operator gave: what the file system takes, ending in `.md` unless it names a text file already. */
-export function exportFileName(name: string): string {
+/** A file name from a title or the name the operator gave: what the file system takes, ending in the format's extension. */
+export function exportFileName(name: string, format: TranscriptFormat = "markdown"): string {
+  const extension = format === "dialogue" ? ".txt" : format === "json" ? ".json" : ".md"
   const clean = name.replace(/[\\/:*?"<>|\u0000-\u001f]/g, " ").replace(/\s+/g, " ").trim().slice(0, 80)
-  if (clean === "") return "session.md"
-  return /\.(md|markdown|txt)$/i.test(clean) ? clean : `${clean}.md`
+  if (clean === "") return `session${extension}`
+  if (format === "markdown" && /\.(md|markdown|txt)$/i.test(clean)) return clean
+  const base = clean.replace(/\.(md|markdown|txt|json)$/i, "")
+  return base === "" ? `session${extension}` : `${base}${extension}`
 }

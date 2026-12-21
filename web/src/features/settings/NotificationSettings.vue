@@ -82,6 +82,7 @@ function apply(next: NotificationSettings): void {
 async function load(): Promise<void> {
   if (busy.value) return
   if (dirty.value && !await confirm.value?.open(s("Discard unsaved notification settings?", "放弃未保存的通知设置？"), { confirmLabel: s("Discard", "放弃") })) return
+  if (!mounted || busy.value) return
   busy.value = true
   error.value = ""
   saved.value = false

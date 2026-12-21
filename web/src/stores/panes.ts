@@ -130,6 +130,10 @@ export const usePanesStore = defineStore("panes", () => {
     focused.value = true
   }
 
+  function open(sessionId: string, view: DetailView): void {
+    show(sessionId, view)
+  }
+
   /** Shows `view` without moving the keyboard there, as a pane the model opens: a view takes the focus only where the operator moved to the panel. */
   function reveal(sessionId: string, view: DetailView): void {
     update(sessionId, (panes) => ({ ...panes, open: true, view }))
@@ -270,7 +274,7 @@ export const usePanesStore = defineStore("panes", () => {
 
   return {
     layouts, transcripts, chapters, lineTabs, activeLine, activeMember, focused, request, changesTarget,
-    of, show, reveal, revealChange, send, trigger, requestCommand, take, toggle, close, toggleExpanded, openLines, toggleLines, openLine, openMember, closeLineTab, reset, setFiles, setPreview,
+    of, open, show, reveal, revealChange, send, trigger, requestCommand, take, toggle, close, toggleExpanded, openLines, toggleLines, openLine, openMember, closeLineTab, reset, setFiles, setPreview,
     transcriptOf, setTranscript, cycleTranscript, makeTranscriptDefault, chaptersOf, toggleChapter,
   }
 })

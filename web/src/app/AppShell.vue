@@ -666,7 +666,7 @@ function pressMain(event: PointerEvent): void {
 
     <NewLineDialog v-if="ui.newLine" />
     <EndLineDialog v-if="ui.endingLine" />
-    <ShortcutsDialog />
+    <ShortcutsDialog :command="paletteCommand" />
     <SessionSwitcher :pane="activePane" :command="paletteCommand" />
   </div>
 </template>

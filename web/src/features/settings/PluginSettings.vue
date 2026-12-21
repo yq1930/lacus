@@ -2,6 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue"
 import { ChevronRight, Plus, Search, X } from "lucide-vue-next"
 import ConfirmDialog from "../../components/ConfirmDialog.vue"
+import { useDialogImeGuard } from "../../components/dialog-ime"
 import { useSettingsText } from "../../i18n/settings-general"
 import { readMarketResult, readMarkets, readPlugins, type Market, type PluginEntry } from "../../rpc/general-settings"
 import { readAck } from "../../rpc/read"
@@ -21,6 +22,7 @@ import { pluginErrorMessage } from "./plugin-errors"
 type Tab = "installed" | "discover" | "markets"
 
 const s = useSettingsText()
+const ime = useDialogImeGuard()
 const connection = useConnectionStore()
 const toast = useToastStore()
 const confirm = ref<InstanceType<typeof ConfirmDialog>>()
@@ -295,7 +297,7 @@ onBeforeUnmount(() => {
       <PluginMarkets v-show="tab === 'markets'" :markets="markets" :busy="busy" :can-add="canAdd" :can-update="canUpdate" :can-remove="canRemove" :add="addMarket" @update="updateMarket" @remove="removeMarket" />
     </div>
 
-    <dialog ref="installDialog" class="ui-dialog" data-size="md" aria-labelledby="plugin-install-title" aria-describedby="plugin-install-note" @cancel.prevent="closeInstall">
+    <dialog ref="installDialog" class="ui-dialog" data-size="md" aria-labelledby="plugin-install-title" aria-describedby="plugin-install-note" @cancel="ime.cancel($event, closeInstall)" @compositionstart="ime.onCompositionStart" @compositionend="ime.onCompositionEnd">
       <form class="settings-form" @submit.prevent="install">
         <header class="ui-dialog-header">
           <div>

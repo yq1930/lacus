@@ -50,6 +50,9 @@ const startable = computed(() => connection.supports("terminal.open") && cwd.val
 const browserAvailable = computed(() => connection.supports("browser.view"))
 /** The address of the page the model's browser shows, while it shows one. */
 const browserUrl = ref<string>()
+/** The model's browser's newest frame size and whether it is live. */
+const browserHud = ref({ width: 1280, height: 800, live: false })
+const browserHudText = computed(() => `${browserHud.value.width}×${browserHud.value.height} · ${browserHud.value.live ? t("preview.browserLive") : t("preview.browserIdleStatus")}`)
 type ViewportMode = "full" | "tablet" | "mobile"
 const DEVICE_SIZES: Record<Exclude<ViewportMode, "full">, { portrait: { width: number; height: number }; landscape: { width: number; height: number } }> = {
   tablet: { portrait: { width: 768, height: 1024 }, landscape: { width: 1024, height: 768 } },
@@ -299,6 +302,23 @@ async function copyAddress(): Promise<void> {
   }
 }
 
+async function copyBrowserUrl(): Promise<void> {
+  const url = browserUrl.value
+  if (url === undefined || url === "") return
+  try {
+    await copyText(url)
+    toast.push({ tone: "success", title: t("preview.addressCopied") })
+  } catch {
+    toast.push({ tone: "danger", title: t("chat.copyFailed") })
+  }
+}
+
+function openBrowserExternal(): void {
+  const url = browserUrl.value
+  if (url === undefined || url === "") return
+  window.open(url, "_blank", "noopener,noreferrer")
+}
+
 function syncStageSize(): void {
   const element = surface.value
   if (element !== undefined && deviceMode.value !== "full") {
@@ -345,6 +365,8 @@ onBeforeUnmount(() => {
 
 watch(() => props.sessionId, (sessionId) => {
   delivered = undefined
+  browserUrl.value = undefined
+  browserHud.value = { width: 1280, height: 800, live: false }
   logFilter.value = "all"
   logQuery.value = ""
   logsCopied.value = false
@@ -378,6 +400,9 @@ watch(() => shown.value?.logs, async () => {
       <template v-else-if="preview.browser">
         <span class="preview-artifact preview-browser"><Globe aria-hidden="true" />{{ t("preview.browser") }}</span>
         <span v-if="browserUrl" class="preview-browser-url" :title="browserUrl">{{ browserUrl }}</span>
+        <span class="ui-badge preview-browser-badge" data-tone="primary" data-mono>{{ browserHudText }}</span>
+        <button type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :disabled="!browserUrl" :aria-label="t('preview.copyAddress')" v-tooltip="t('preview.copyAddress')" @click="copyBrowserUrl"><Copy aria-hidden="true" /></button>
+        <button type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :disabled="!browserUrl" :aria-label="t('preview.openExternal')" v-tooltip="t('preview.openExternal')" @click="openBrowserExternal"><ExternalLink aria-hidden="true" /></button>
       </template>
       <input v-else v-model="address" class="ui-field preview-address" data-size="sm" spellcheck="false" autocomplete="off" :placeholder="t('preview.addressPlaceholder')" :aria-label="t('preview.address')" />
       <template v-if="preview.url">
@@ -402,7 +427,7 @@ watch(() => shown.value?.logs, async () => {
       </template>
     </form>
     <div class="preview-body">
-      <BrowserView v-if="preview.browser" :key="sessionId" :session-id="sessionId" @page="browserUrl = $event" />
+      <BrowserView v-if="preview.browser" :key="sessionId" :session-id="sessionId" @page="browserUrl = $event" @hud="browserHud = $event" />
       <div v-else-if="preview.artifact || preview.url" ref="surface" class="preview-surface" :data-device="deviceMode === 'full' ? undefined : deviceMode">
         <div class="preview-device" :style="deviceStyle">
           <iframe v-if="preview.artifact" ref="artifactFrame" :key="`artifact#${preview.reload}`" class="preview-frame" :src="ARTIFACT_PAGE" :title="t(`preview.${preview.artifact.kind}`)" sandbox="allow-scripts" />
@@ -476,6 +501,7 @@ watch(() => shown.value?.logs, async () => {
 .preview-artifact > svg { width: 14px; height: 14px; flex: none; }
 .preview-browser { flex: none; }
 .preview-browser-url { min-width: 0; flex: 1; overflow: hidden; color: var(--muted-foreground); font-family: var(--font-mono); font-size: var(--text-xs); text-overflow: ellipsis; white-space: nowrap; }
+.preview-browser-badge { flex: none; }
 .preview-body { position: relative; display: flex; min-height: 0; flex: 1; flex-direction: column; }
 .preview-surface { display: flex; min-width: 0; min-height: 0; flex: 1; flex-direction: column; }
 .preview-device { display: flex; min-width: 0; min-height: 0; flex: 1; flex-direction: column; }

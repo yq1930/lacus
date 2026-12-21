@@ -4,6 +4,7 @@ import { useRoute } from "vue-router"
 import { X } from "lucide-vue-next"
 import ConfirmDialog from "../../components/ConfirmDialog.vue"
 import UiSelect, { type UiSelectOption } from "../../components/UiSelect.vue"
+import { useDialogImeGuard } from "../../components/dialog-ime"
 import { useSettingsText } from "../../i18n/settings-general"
 import { MEMORY_TYPES, readMemory, readMemoryList, readMemorySettings, type Memory, type MemoryEntry, type MemoryList, type MemorySettings, type MemoryType } from "../../rpc/general-settings"
 import { readAck } from "../../rpc/read"
@@ -18,6 +19,7 @@ type Scope = "user" | "project"
 type Draft = Memory & { scope: Scope; type: MemoryType }
 
 const s = useSettingsText()
+const ime = useDialogImeGuard()
 const connection = useConnectionStore()
 const sessions = useSessionsStore()
 const git = useGitStore()
@@ -224,7 +226,7 @@ onBeforeUnmount(() => {
 
     </template>
 
-    <dialog ref="editor" class="ui-dialog" data-size="lg" aria-labelledby="memory-editor-title" @cancel.prevent="closeEditor">
+    <dialog ref="editor" class="ui-dialog" data-size="lg" aria-labelledby="memory-editor-title" @cancel="ime.cancel($event, closeEditor)" @compositionstart="ime.onCompositionStart" @compositionend="ime.onCompositionEnd">
       <template v-if="draft">
         <header class="ui-dialog-header">
           <div>

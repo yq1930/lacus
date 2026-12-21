@@ -87,6 +87,7 @@ function apply(next: WebSearchSettings): void {
 async function load(): Promise<void> {
   if (busy.value) return
   if (dirty.value && !await confirm.value?.open(s("Discard unsaved search settings?", "放弃未保存的搜索设置？"), { confirmLabel: s("Discard", "放弃") })) return
+  if (!mounted || busy.value) return
   busy.value = true
   error.value = ""
   saved.value = false

@@ -21,7 +21,8 @@ const toast = useToastStore()
 const id = useId()
 const dialog = ref<HTMLDialogElement>()
 const runId = ref<string>()
-const stopping = ref(false)
+const stoppingIds = ref<Set<string>>(new Set())
+let unmounted = false
 const run = computed(() => props.runs.find((entry) => entry.runId === runId.value))
 const params = computed(() => Object.entries(run.value?.params ?? {}))
 const duration = computed(() => {
@@ -31,7 +32,6 @@ const duration = computed(() => {
 
 function open(target: string): void {
   runId.value = target
-  stopping.value = false
   if (dialog.value && !dialog.value.open) dialog.value.showModal()
 }
 
@@ -41,20 +41,27 @@ function close(): void {
 
 async function stop(): Promise<void> {
   const current = run.value
-  if (current === undefined || stopping.value) return
-  stopping.value = true
+  if (current === undefined || stoppingIds.value.has(current.runId)) return
+  stoppingIds.value = new Set(stoppingIds.value).add(current.runId)
   try {
     const settled = await connection.client.call("workflow.stop", { run_id: current.runId }, readStoppedRun)
     toast.push({ tone: "success", title: t("workflows.stopped"), description: t(`workflows.states.${settled.state}`) })
   } catch (cause) {
     toast.push({ tone: "danger", title: t("workflows.actionFailed"), description: cause instanceof Error ? cause.message : String(cause) })
   } finally {
-    stopping.value = false
-    emit("changed")
+    if (!unmounted) {
+      const next = new Set(stoppingIds.value)
+      next.delete(current.runId)
+      stoppingIds.value = next
+      emit("changed")
+    }
   }
 }
 
-onBeforeUnmount(close)
+onBeforeUnmount(() => {
+  unmounted = true
+  dialog.value?.close()
+})
 defineExpose({ open })
 </script>
 
@@ -95,7 +102,7 @@ defineExpose({ open })
       </details>
     </div>
     <footer class="ui-dialog-footer">
-      <button v-if="run && runActive(run)" type="button" class="ui-button" data-variant="danger-ghost" :disabled="stopping || run.state === 'stopping' || connection.phase !== 'connected'" @click="stop">{{ t("workflows.stop") }}</button>
+      <button v-if="run && runActive(run)" type="button" class="ui-button" data-variant="danger-ghost" :disabled="stoppingIds.has(run.runId) || run.state === 'stopping' || connection.phase !== 'connected'" @click="stop">{{ t("workflows.stop") }}</button>
       <button type="button" class="ui-button" data-variant="primary" @click="close">{{ t("common.close") }}</button>
     </footer>
   </dialog>

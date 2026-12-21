@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from "vue"
+import { computed, onBeforeUnmount, ref } from "vue"
 import { useRoute, useRouter } from "vue-router"
 import { useI18n } from "vue-i18n"
 import { RefreshCw } from "lucide-vue-next"
@@ -27,6 +27,7 @@ const connectionDirty = ref(false)
 const modelDirty = ref(false)
 const formKey = ref(0)
 const confirm = ref<InstanceType<typeof ConfirmDialog>>()
+let unmounted = false
 const dirty = computed(() => connectionDirty.value || modelDirty.value)
 bindSettingsDirty(dirty)
 const { view, loading, error, load } = useProviderManagement(providerId, dirty)
@@ -74,6 +75,8 @@ async function remove(logout = false): Promise<void> {
   const current = detail.value
   const namespace = current?.account?.namespace
   if (!current || locked.value || (logout && !namespace) || !await confirm.value?.open(t(logout ? "signOutConfirm" : "deleteConfirm"), { confirmLabel: t(logout ? "signOut" : "remove") })) return
+  const latest = detail.value
+  if (unmounted || locked.value || latest?.providerId !== current.providerId || latest.version !== current.version) return
   busy.value = true
   error.value = ""
   try {
@@ -83,6 +86,9 @@ async function remove(logout = false): Promise<void> {
   } catch (cause) { error.value = messageFrom(cause) }
   finally { busy.value = false }
 }
+onBeforeUnmount(() => {
+  unmounted = true
+})
 </script>
 
 <template>

@@ -316,6 +316,7 @@ function onFilterKeydown(event: KeyboardEvent): void {
 }
 
 const requestedChanges = new Set<string>()
+let revealSeq = 0
 
 /** Reads Git changes on demand (again when `force`), silently leaving non-Git folders uncolored. */
 async function loadGitChanges(root: string, force = false): Promise<void> {
@@ -373,6 +374,8 @@ watch(() => [props.sessionId, props.activePath] as const, ([, path]) => { void r
 
 /** Opens `folder` and the folders above it, reads what is missing, and scrolls it into view. */
 async function revealFolder(folder: string): Promise<void> {
+  const sessionId = props.sessionId
+  const seq = ++revealSeq
   const cleaned = folder.replace(/\\/g, "/").replace(/^\.\//, "").replace(/\/+$/, "")
   if (changedOnly.value) changedOnly.value = false
   if (filterQuery.value.trim() !== "") {
@@ -384,14 +387,16 @@ async function revealFolder(folder: string): Promise<void> {
   if (cleaned !== "") {
     const parts = cleaned.split("/").filter(Boolean)
     const ancestors = parts.map((_, index) => parts.slice(0, index + 1).join("/"))
-    const open = files.expanded[props.sessionId] ?? []
+    const open = files.expanded[sessionId] ?? []
     const missing = ancestors.filter((ancestor) => !open.includes(ancestor))
-    if (missing.length > 0) files.expanded = { ...files.expanded, [props.sessionId]: [...open, ...missing] }
+    if (missing.length > 0) files.expanded = { ...files.expanded, [sessionId]: [...open, ...missing] }
     for (const ancestor of ancestors) {
-      if (files.folders[props.sessionId]?.[ancestor]?.listing === undefined) await files.readFolder(props.sessionId, ancestor)
+      if (files.folders[sessionId]?.[ancestor]?.listing === undefined) await files.readFolder(sessionId, ancestor)
+      if (seq !== revealSeq || props.sessionId !== sessionId) return
     }
   }
   await nextTick()
+  if (seq !== revealSeq || props.sessionId !== sessionId) return
   const rows = list.value === undefined ? [] : [...list.value.querySelectorAll<HTMLElement>(".file-tree-row")]
   rows.find((row) => row.dataset.treeKey === cleaned)?.scrollIntoView?.({ block: "nearest" })
 }
@@ -461,6 +466,7 @@ function toggleFolder(row: Extract<Row, { kind: "folder" }>): void {
 }
 
 function onRowKeydown(event: KeyboardEvent, row: Row): void {
+  if (event.isComposing || event.keyCode === 229) return
   if (!isInteractive(row) || event.altKey || event.ctrlKey || event.metaKey) return
   const interactive = rows.value.filter(isInteractive)
   const current = interactive.findIndex((candidate) => candidate.key === row.key)

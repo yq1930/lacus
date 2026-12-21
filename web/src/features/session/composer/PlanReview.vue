@@ -127,10 +127,15 @@ onMounted(() => {
   if (props.keyboard === true) takeFocus(card.value)
 })
 onActivated(attach)
-onDeactivated(detach)
+onDeactivated(() => {
+  detach()
+  clearTimeout(flashTimer)
+  flashTimer = undefined
+})
 onBeforeUnmount(() => {
   detach()
   clearTimeout(flashTimer)
+  flashTimer = undefined
   const { branchId, requestId, callId } = props.review
   if (chat.views[props.sessionId]?.reviews.some((plan) => plan.branchId === branchId && plan.requestId === requestId && plan.callId === callId) !== true) drafts.forget(draftKey.value)
 })

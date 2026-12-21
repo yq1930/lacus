@@ -51,18 +51,27 @@ const error = ref("")
 const now = ref(Date.now())
 const cleanupDays = ref<number>(30)
 const cleanupUncommitted = ref(false)
+type WorktreeFilter = "all" | "inactive" | "dirty"
+type WorktreeSort = "size" | "activity"
+const worktreeFilter = ref<WorktreeFilter>("all")
+const worktreeSort = ref<WorktreeSort>("size")
+let loadSeq = 0
+let unmounted = false
 const supported = computed(() => connection.supports("storage.usage"))
 const text = (value: Bilingual) => s(value[0], value[1])
 
 async function load(): Promise<void> {
   if (busy.value || working.value || !supported.value) return
+  const seq = ++loadSeq
   busy.value = true
   error.value = ""
   try {
-    usage.value = await connection.client.call("storage.usage", {}, readStorageUsage, 60_000)
+    const found = await connection.client.call("storage.usage", {}, readStorageUsage, 60_000)
+    if (seq !== loadSeq || unmounted) return
+    usage.value = found
     now.value = Date.now()
-  } catch (cause) { error.value = messageFrom(cause) }
-  finally { busy.value = false }
+  } catch (cause) { if (seq === loadSeq && !unmounted) error.value = messageFrom(cause) }
+  finally { if (seq === loadSeq && !unmounted) busy.value = false }
 }
 
 const total = computed(() => usage.value === undefined ? 0 : STORAGE_PARTS.reduce((sum, part) => sum + usage.value!.parts[part], 0))
@@ -70,11 +79,18 @@ const total = computed(() => usage.value === undefined ? 0 : STORAGE_PARTS.reduc
 const parts = computed(() => {
   const found = usage.value
   if (found === undefined) return []
-  const largest = Math.max(1, ...STORAGE_PARTS.map((part) => found.parts[part]))
+  const sum = total.value
   return STORAGE_PARTS.filter((part) => found.parts[part] > 0 || part === "worktrees")
-    .map((part) => ({ part, bytes: found.parts[part], share: found.parts[part] / largest }))
+    .map((part) => ({ part, bytes: found.parts[part], percent: sum > 0 ? found.parts[part] / sum * 100 : 0 }))
     .sort((left, right) => right.bytes - left.bytes)
 })
+const segments = computed(() => parts.value.filter((row) => row.bytes > 0).map((row, index) => ({
+  part: row.part,
+  bytes: row.bytes,
+  percent: row.percent,
+  series: `var(--series-${(index % 7) + 1})`,
+  name: text(PART_TEXT[row.part].name),
+})))
 
 function isRunning(session: StorageSession): boolean {
   return sessions.byId.get(session.sessionId)?.running === true
@@ -88,6 +104,16 @@ const worktrees = computed<WorktreeView[]>(() => (usage.value?.worktrees ?? []).
   activity: Math.max(worktree.modifiedAt ?? 0, ...worktree.sessions.map((session) => session.updatedAt)),
 })))
 const worktreeBytes = computed(() => worktrees.value.reduce((sum, worktree) => sum + worktree.bytes, 0))
+const visibleWorktrees = computed(() => {
+  const list = worktrees.value.filter((worktree) => {
+    if (worktreeFilter.value === "inactive") return !worktree.running && now.value - worktree.activity >= 30 * DAY
+    if (worktreeFilter.value === "dirty") return worktree.changed !== 0
+    return true
+  })
+  return [...list].sort((left, right) => worktreeSort.value === "size"
+    ? right.bytes - left.bytes || right.activity - left.activity
+    : right.activity - left.activity || right.bytes - left.bytes)
+})
 
 /** Whether removing loses work: uncommitted changes, an unreadable status, or a folder that is no longer a worktree. */
 function risky(worktree: StorageWorktree): boolean {
@@ -97,6 +123,7 @@ function risky(worktree: StorageWorktree): boolean {
 const candidates = computed(() => worktrees.value.filter((worktree) => !worktree.running
   && now.value - worktree.activity >= cleanupDays.value * DAY
   && (cleanupUncommitted.value || !risky(worktree))))
+const reclaimBytes = computed(() => candidates.value.reduce((sum, worktree) => sum + worktree.bytes, 0))
 const idle = computed(() => worktrees.value.filter((worktree) => !worktree.running && now.value - worktree.activity >= 30 * DAY).length)
 
 const orphans = computed(() => (usage.value?.scratch ?? []).filter((folder) => folder.sessions.length === 0))
@@ -146,26 +173,34 @@ async function reveal(path: string): Promise<void> {
 
 /** Removes the worktrees one after another, archiving the sessions still listed in them, then measures again. */
 async function removeWorktrees(list: readonly WorktreeView[], discard: boolean): Promise<void> {
-  if (working.value || list.length === 0) return
+  if (working.value || busy.value || unmounted || list.length === 0) return
+  ++loadSeq
   working.value = true
   const failures: string[] = []
   const archive: string[] = []
   let removed = 0
   let freed = 0
-  for (const worktree of list) {
-    try {
-      await connection.client.call("storage.worktrees.remove", { path: worktree.path, ...(discard || worktree.repository === undefined ? { discardChanges: true } : {}) }, readAck, 150_000)
-    } catch (cause) {
-      failures.push(`${worktree.name}: ${messageFrom(cause)}`)
-      continue
+  let archived: { error?: string } | undefined
+  try {
+    for (const worktree of list) {
+      if (unmounted) break
+      try {
+        await connection.client.call("storage.worktrees.remove", { path: worktree.path, ...(discard || worktree.repository === undefined ? { discardChanges: true } : {}) }, readAck, 150_000)
+      } catch (cause) {
+        failures.push(`${worktree.name}: ${messageFrom(cause)}`)
+        continue
+      }
+      if (unmounted) break
+      removed += 1
+      freed += worktree.bytes
+      sessions.forgetWorkspace(worktree.path)
+      archive.push(...worktree.sessions.filter((session) => !session.archived).map((session) => session.sessionId))
     }
-    removed += 1
-    freed += worktree.bytes
-    sessions.forgetWorkspace(worktree.path)
-    archive.push(...worktree.sessions.filter((session) => !session.archived).map((session) => session.sessionId))
+    if (!unmounted && archive.length > 0) archived = await sessions.setArchivedEach(archive, true)
+  } finally {
+    if (!unmounted) working.value = false
   }
-  const archived = archive.length > 0 ? await sessions.setArchivedEach(archive, true) : undefined
-  working.value = false
+  if (unmounted) return
   if (removed > 0) toast.push({ tone: "success", title: s(`Removed ${removed} ${removed === 1 ? "worktree" : "worktrees"}`, `已移除 ${removed} 个工作树`), description: s(`Freed ${formatBytes(freed)}. The branches are kept.`, `释放了 ${formatBytes(freed)}，分支都保留着。`) })
   if (failures.length > 0) toast.push({ tone: "danger", title: s("Some worktrees were not removed", "有工作树没能移除"), description: failures.join("\n") })
   if (archived?.error !== undefined) toast.push({ tone: "danger", title: s("Some of their sessions were not archived", "有会话没能归档"), description: archived.error })
@@ -173,6 +208,7 @@ async function removeWorktrees(list: readonly WorktreeView[], discard: boolean):
 }
 
 async function removeOne(worktree: WorktreeView): Promise<void> {
+  if (working.value || busy.value || unmounted) return
   const ignored = s("Files Git ignores in it, such as .env files and build output, are deleted too.", "里面被 Git 忽略的文件（如 .env、构建产物）也会一起删除。")
   const archived = worktree.sessions.some((session) => !session.archived) ? s(" Its sessions are archived.", "其中的会话会被归档。") : ""
   const question = worktree.repository === undefined
@@ -181,6 +217,7 @@ async function removeOne(worktree: WorktreeView): Promise<void> {
       ? { title: s(`Discard the uncommitted changes and remove ${worktree.name}?`, `丢弃未提交的改动并移除 ${worktree.name}？`), confirmLabel: s("Discard and remove", "丢弃并移除"), detail: s(`The changes cannot be recovered; the branch is kept.${archived} ${ignored}`, `这些改动无法恢复，分支会保留。${archived}${ignored}`) }
       : { title: s(`Remove the worktree ${worktree.name}?`, `移除工作树 ${worktree.name}？`), confirmLabel: s("Remove", "移除"), detail: s(`The branch and its commits are kept.${archived} ${ignored}`, `分支和提交都会保留。${archived}${ignored}`) }
   if (!await confirm.value?.open(question.title, { confirmLabel: question.confirmLabel, detail: question.detail })) return
+  if (working.value || busy.value || unmounted) return
   await removeWorktrees([worktree], risky(worktree))
 }
 
@@ -198,17 +235,25 @@ async function runCleanup(): Promise<void> {
 
 async function removeOrphans(): Promise<void> {
   const list = orphans.value
-  if (working.value || list.length === 0) return
+  if (working.value || busy.value || unmounted || list.length === 0) return
   const one = list.length === 1
   const freed = orphanBytes.value
   if (!await confirm.value?.open(s(`Delete ${one ? "the folder" : `${list.length} folders`} of deleted chats?`, `删除 ${list.length} 个已删除会话留下的目录？`), { confirmLabel: s("Delete", "删除"), detail: s(`${one ? "Its chat is" : "Their chats are"} already deleted; the files in ${one ? "it" : "them"} (${formatBytes(freed)}) are deleted for good.`, `对应的会话已经删除，里面的文件（${formatBytes(freed)}）会被永久删除。`) })) return
+  if (working.value || busy.value || unmounted) return
+  ++loadSeq
   working.value = true
   const failures: string[] = []
-  for (const folder of list) {
-    try { await connection.client.call("storage.scratch.remove", { path: folder.path }, readAck, 60_000) }
-    catch (cause) { failures.push(`${folder.path.split(/[\\/]/).pop()}: ${messageFrom(cause)}`) }
+  try {
+    for (const folder of list) {
+      if (unmounted) break
+      try { await connection.client.call("storage.scratch.remove", { path: folder.path }, readAck, 60_000) }
+      catch (cause) { failures.push(`${folder.path.split(/[\\/]/).pop()}: ${messageFrom(cause)}`) }
+      if (unmounted) break
+    }
+  } finally {
+    if (!unmounted) working.value = false
   }
-  working.value = false
+  if (unmounted) return
   if (failures.length > 0) toast.push({ tone: "danger", title: s("Some folders were not deleted", "有目录没能删除"), description: failures.join("\n") })
   else toast.push({ tone: "success", title: s(`Deleted ${one ? "1 folder" : `${list.length} folders`}`, `已删除 ${list.length} 个目录`), description: s(`Freed ${formatBytes(freed)}.`, `释放了 ${formatBytes(freed)}。`) })
   await load()
@@ -216,7 +261,11 @@ async function removeOrphans(): Promise<void> {
 
 reloadSettingsOnReconnect(connection, load)
 onMounted(load)
-onBeforeUnmount(() => cleanup.value?.close())
+onBeforeUnmount(() => {
+  unmounted = true
+  ++loadSeq
+  cleanup.value?.close()
+})
 </script>
 
 <template>
@@ -242,13 +291,27 @@ onBeforeUnmount(() => cleanup.value?.close())
           </div>
         </div>
         <p v-if="usage.partial" class="storage-partial" role="status">{{ s('Measuring took too long, so some sizes count only part of their files.', '测量用时太长，有些大小只算了一部分文件。') }}</p>
+        <div v-if="segments.length" class="storage-overview">
+          <div class="storage-stack" role="img" :aria-label="s('Storage breakdown by part', '存储占用构成')">
+            <span v-for="segment in segments" :key="segment.part" class="storage-stack-segment" :style="{ inlineSize: `${Math.max(1, segment.percent)}%`, background: segment.series }" :title="`${segment.name} · ${segment.percent.toFixed(1)}%`" />
+          </div>
+          <ul class="storage-stack-legend">
+            <li v-for="segment in segments" :key="segment.part">
+              <span class="storage-stack-dot" :style="{ background: segment.series }" aria-hidden="true" />
+              <span>{{ segment.name }}</span>
+              <span class="storage-stack-percent">{{ segment.percent.toFixed(1) }}%</span>
+            </li>
+          </ul>
+        </div>
         <ul class="storage-parts">
           <li v-for="row in parts" :key="row.part" class="storage-part">
             <div class="storage-part-label">
               <strong>{{ text(PART_TEXT[row.part].name) }}</strong>
               <span>{{ text(PART_TEXT[row.part].note) }}</span>
             </div>
-            <span class="storage-bar" aria-hidden="true"><span :style="{ inlineSize: `${Math.max(row.bytes > 0 ? 1.5 : 0, row.share * 100)}%` }" /></span>
+            <div class="ui-progress" role="progressbar" :aria-label="text(PART_TEXT[row.part].name)" :aria-valuenow="Math.round(row.percent)" aria-valuemin="0" aria-valuemax="100">
+              <span :style="{ '--value': `${Math.max(row.bytes > 0 ? 1.5 : 0, row.percent)}%` }" />
+            </div>
             <span class="storage-size" :title="s(`${row.bytes.toLocaleString()} bytes`, `${row.bytes.toLocaleString()} 字节`)">{{ formatBytes(row.bytes) }}</span>
           </li>
         </ul>
@@ -262,8 +325,20 @@ onBeforeUnmount(() => cleanup.value?.close())
         <p class="storage-help">{{ worktrees.length
           ? s(`${formatBytes(worktreeBytes)} in all${idle ? `; ${idle} with no activity for 30 days` : ''}. Removing one keeps its branch and commits, and archives its sessions.`, `共 ${formatBytes(worktreeBytes)}${idle ? `，其中 ${idle} 个已 30 天没有活动` : ''}。移除后分支和提交都保留，其中的会话会被归档。`)
           : s('Lacus has created no worktrees. Choose “Worktree” when starting a session in a Git repository to work on a new branch in one.', 'Lacus 还没有创建工作树。在 Git 仓库里新建会话时选“工作树”，会在新分支的工作树里工作。') }}</p>
-        <ul v-if="worktrees.length" class="settings-panel storage-list">
-          <li v-for="worktree in worktrees" :key="worktree.path" class="settings-item">
+        <div v-if="worktrees.length" class="storage-toolbar">
+          <div class="ui-segmented" role="group" :aria-label="s('Filter worktrees', '筛选工作树')">
+            <button type="button" :aria-pressed="worktreeFilter === 'all'" @click="worktreeFilter = 'all'">{{ s('All', '全部') }}</button>
+            <button type="button" :aria-pressed="worktreeFilter === 'inactive'" @click="worktreeFilter = 'inactive'">{{ s('Inactive 30d+', '30 天未活动') }}</button>
+            <button type="button" :aria-pressed="worktreeFilter === 'dirty'" @click="worktreeFilter = 'dirty'">{{ s('Dirty', '有未提交改动') }}</button>
+          </div>
+          <div class="ui-segmented" role="group" :aria-label="s('Sort worktrees', '排序工作树')">
+            <button type="button" :aria-pressed="worktreeSort === 'size'" @click="worktreeSort = 'size'">{{ s('By size', '按大小') }}</button>
+            <button type="button" :aria-pressed="worktreeSort === 'activity'" @click="worktreeSort = 'activity'">{{ s('By activity', '按活动') }}</button>
+          </div>
+        </div>
+        <p v-if="worktrees.length && visibleWorktrees.length === 0" class="storage-help">{{ s('No worktree matches this filter.', '没有符合筛选条件的工作树。') }}</p>
+        <ul v-if="visibleWorktrees.length" class="settings-panel storage-list">
+          <li v-for="worktree in visibleWorktrees" :key="worktree.path" class="settings-item">
             <GitBranch class="storage-item-icon" aria-hidden="true" />
             <div class="settings-item-main">
               <p class="settings-item-title"><span class="storage-name" :title="worktree.path">{{ worktree.name }}</span><span v-if="state(worktree)" class="ui-badge" data-size="sm" :data-tone="state(worktree)!.tone">{{ state(worktree)!.label }}</span></p>
@@ -320,7 +395,10 @@ onBeforeUnmount(() => cleanup.value?.close())
             <button v-for="days in CLEANUP_DAYS" :key="days" type="button" role="radio" :aria-checked="cleanupDays === days" @click="cleanupDays = days">{{ s(`${days} days`, `${days} 天`) }}</button>
           </div>
         </div>
-        <label class="ui-choice"><input v-model="cleanupUncommitted" class="ui-check" type="checkbox">{{ s('Also remove the ones with uncommitted changes, losing them', '也移除有未提交改动的工作树（改动会丢失）') }}</label>
+        <div class="ui-choice storage-cleanup-switch">
+          <button type="button" role="switch" class="ui-switch" :aria-checked="cleanupUncommitted" :aria-label="s('Also remove the ones with uncommitted changes, losing them', '也移除有未提交改动的工作树（改动会丢失）')" @click="cleanupUncommitted = !cleanupUncommitted" />
+          <span>{{ s('Also remove the ones with uncommitted changes, losing them', '也移除有未提交改动的工作树（改动会丢失）') }}</span>
+        </div>
         <ul v-if="candidates.length" class="storage-cleanup-list">
           <li v-for="worktree in candidates" :key="worktree.path">
             <span class="storage-name" :title="worktree.path">{{ worktree.name }}</span>
@@ -329,7 +407,10 @@ onBeforeUnmount(() => cleanup.value?.close())
           </li>
         </ul>
         <p v-else class="storage-cleanup-empty" role="status">{{ s('No worktree has gone that long without activity.', '没有超过这个时长没活动的工作树。') }}</p>
-        <p v-if="candidates.length" class="storage-cleanup-note">{{ s(`Frees ${formatBytes(candidates.reduce((sum, worktree) => sum + worktree.bytes, 0))}. Files Git ignores, such as .env files and build output, are deleted too.`, `将释放 ${formatBytes(candidates.reduce((sum, worktree) => sum + worktree.bytes, 0))}。被 Git 忽略的文件（如 .env、构建产物）也会一起删除。`) }}</p>
+        <p v-if="candidates.length" class="storage-cleanup-note">
+          <span class="ui-badge storage-reclaim" data-tone="primary" data-mono>{{ s(`Frees ${formatBytes(reclaimBytes)}`, `将释放 ${formatBytes(reclaimBytes)}`) }}</span>
+          <span>{{ s('Files Git ignores, such as .env files and build output, are deleted too.', '被 Git 忽略的文件（如 .env、构建产物）也会一起删除。') }}</span>
+        </p>
       </div>
       <footer class="ui-dialog-footer">
         <button class="ui-button" data-variant="secondary" type="button" @click="cleanup?.close()">{{ s('Cancel', '取消') }}</button>
@@ -348,17 +429,26 @@ onBeforeUnmount(() => cleanup.value?.close())
 .storage-total-note { margin-top: var(--space-1) !important; color: var(--muted-foreground); font-size: var(--text-md); }
 .storage-total-actions { display: flex; flex-wrap: wrap; gap: var(--space-1); }
 .storage-partial { margin: var(--space-3) 0 0; color: color-mix(in oklab, var(--warning) 75%, var(--foreground)); font-size: var(--text-sm); }
+.storage-overview { display: grid; gap: var(--space-2); margin-top: var(--space-4); }
+.storage-stack { display: flex; height: 10px; overflow: hidden; border-radius: var(--radius-pill); background: var(--muted); }
+.storage-stack-segment { display: block; height: 100%; flex: none; }
+.storage-stack-legend { display: flex; flex-wrap: wrap; gap: var(--space-1) var(--space-3); margin: 0; padding: 0; list-style: none; color: var(--muted-foreground); font-size: var(--text-xs); }
+.storage-stack-legend li { display: inline-flex; align-items: center; gap: 5px; }
+.storage-stack-dot { width: 8px; height: 8px; flex: none; border-radius: 50%; }
+.storage-stack-percent { color: var(--fg-2); font-variant-numeric: tabular-nums; }
 .storage-parts { display: grid; gap: var(--space-1); margin: var(--space-4) 0 0; padding: var(--space-3) 0 0; border-top: 1px solid var(--border); list-style: none; }
 .storage-part { display: grid; grid-template-columns: minmax(0, 1fr) minmax(64px, 28%) 72px; align-items: center; gap: var(--space-4); min-height: var(--space-11); }
 .storage-part-label { display: grid; min-width: 0; gap: 2px; }
 .storage-part-label strong { font-size: var(--text-md); font-weight: var(--weight-medium); }
 .storage-part-label span { overflow: hidden; color: var(--muted-foreground); font-size: var(--text-sm); text-overflow: ellipsis; white-space: nowrap; }
-.storage-bar { display: block; height: 6px; overflow: hidden; border-radius: var(--radius-pill); background: var(--muted); }
-.storage-bar > span { display: block; height: 100%; border-radius: var(--radius-pill); background: var(--primary); }
+.storage-part .ui-progress { width: 100%; }
 .storage-size { flex: none; color: var(--fg-2); font-size: var(--text-md); font-variant-numeric: tabular-nums; text-align: end; white-space: nowrap; }
 .storage-head { display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); margin: var(--space-6) 0 var(--space-1); }
 .storage-head > .settings-section-title { margin: 0; }
 .storage-help { margin: 0 0 var(--space-3); padding-inline: var(--space-1); color: var(--muted-foreground); font-size: var(--text-sm); line-height: var(--leading-normal); }
+.storage-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); margin: 0 0 var(--space-3); padding-inline: var(--space-1); }
+.storage-toolbar .ui-segmented { height: var(--control-sm); padding: 2px; border-radius: var(--control-sm-radius); }
+.storage-toolbar .ui-segmented > button { height: 22px; padding: 0 var(--space-2); font-size: var(--text-xs); }
 .storage-list { margin: 0 0 var(--space-4); padding: 0; list-style: none; }
 .storage-item-icon { width: 16px; height: 16px; flex: none; align-self: flex-start; margin-top: 3px; color: var(--muted-foreground); }
 .storage-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -371,9 +461,13 @@ onBeforeUnmount(() => cleanup.value?.close())
 .storage-cleanup-list li { display: grid; grid-template-columns: minmax(0, auto) minmax(0, 1fr) auto; align-items: baseline; gap: var(--space-3); padding: var(--space-2) 0; font-size: var(--text-md); }
 .storage-cleanup-list li + li { border-top: 1px solid var(--border); }
 .storage-cleanup-meta { overflow: hidden; color: var(--muted-foreground); font-size: var(--text-sm); text-overflow: ellipsis; white-space: nowrap; }
+.storage-cleanup-switch { align-items: flex-start; color: var(--foreground); font-size: var(--text-sm); line-height: var(--leading-normal); }
+.storage-cleanup-switch .ui-switch { margin-top: 1px; }
 .storage-cleanup-empty, .storage-cleanup-note { margin: 0; color: var(--muted-foreground); font-size: var(--text-sm); line-height: var(--leading-normal); }
+.storage-cleanup-note { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
+.storage-reclaim { flex: none; }
 @container settings-content (max-width: 560px) {
   .storage-part { grid-template-columns: minmax(0, 1fr) 72px; }
-  .storage-bar { grid-column: 1 / -1; grid-row: 2; }
+  .storage-part .ui-progress { grid-column: 1 / -1; grid-row: 2; }
 }
 </style>

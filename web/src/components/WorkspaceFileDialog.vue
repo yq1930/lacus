@@ -4,6 +4,7 @@ import { useI18n } from "vue-i18n"
 import { FileText, Folder, Search } from "lucide-vue-next"
 import type { TextMatch, TextSearch } from "../rpc/files"
 import type { FileCandidate } from "../rpc/protocol"
+import { useDialogImeGuard } from "./dialog-ime"
 import { useGitStore } from "../stores/git"
 import { shortcutContext } from "../app/shortcuts"
 
@@ -26,6 +27,7 @@ const emit = defineEmits<{
   reference: [file: { relativePath: string; absolutePath?: string; line?: number }]
 }>()
 const { t } = useI18n()
+const ime = useDialogImeGuard()
 const git = useGitStore()
 const mac = shortcutContext().mac
 const referenceKeycap = mac ? "⌥↵" : "Alt+↵"
@@ -216,7 +218,14 @@ async function open(): Promise<void> {
 }
 function close(): void { ++sequence; clearTimeout(timer); loading.value = false; dialog.value?.close() }
 function onBackdropClick(event: MouseEvent): void {
-  if (event.target === dialog.value) close()
+  const element = dialog.value
+  if (element === undefined || event.target !== element) return
+  const box = element.getBoundingClientRect()
+  if (box.width === 0 && box.height === 0) {
+    close()
+    return
+  }
+  if (event.clientX < box.left || event.clientX > box.right || event.clientY < box.top || event.clientY > box.bottom) close()
 }
 function select(candidate: FileCandidate, line?: number): void {
   if (candidate.dir) {
@@ -265,7 +274,7 @@ defineExpose({ open, close })
 </script>
 
 <template>
-  <dialog ref="dialog" class="ui-dialog file-dialog" data-size="lg" :aria-labelledby="id" @cancel.prevent="close" @close="close" @click="onBackdropClick">
+  <dialog ref="dialog" class="ui-dialog file-dialog" data-size="lg" :aria-labelledby="id" @cancel="ime.cancel($event, close)" @compositionstart="ime.onCompositionStart" @compositionend="ime.onCompositionEnd" @close="close" @click="onBackdropClick">
     <header class="ui-dialog-header"><h2 :id="id" class="ui-dialog-title">{{ title ?? t("composer.workspaceFiles") }}</h2></header>
     <div v-if="grep" class="ui-segmented file-search-tabs" role="tablist" :aria-label="t('files.searchMode')">
       <button type="button" role="tab" :aria-selected="searchMode === 'name'" :aria-controls="`${id}-results`" @click="setMode('name')">{{ t("files.tabNames") }}</button>

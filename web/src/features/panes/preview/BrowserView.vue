@@ -15,7 +15,10 @@ import { useToastStore } from "../../../stores/toast"
  * the user can watch the model and take over, to sign in for one.
  */
 const props = defineProps<{ sessionId: string }>()
-const emit = defineEmits<{ page: [url: string | undefined] }>()
+const emit = defineEmits<{
+  page: [url: string | undefined]
+  hud: [state: { width: number; height: number; live: boolean }]
+}>()
 const { t } = useI18n()
 const connection = useConnectionStore()
 const toast = useToastStore()
@@ -23,6 +26,9 @@ const view = ref<BrowserView>()
 const src = ref<string>()
 const screen = ref<HTMLImageElement>()
 const keys = ref<HTMLTextAreaElement>()
+const frameSize = ref({ width: 1280, height: 800 })
+const keyboardFocused = ref(false)
+const scale = ref<"fit" | "one">("fit")
 /** The keys besides text the page takes; Tab stays with the window, so the keyboard can leave. */
 const KEYS = new Set(["Enter", "Backspace", "Escape", "Delete", "ArrowLeft", "ArrowUp", "ArrowRight", "ArrowDown", "Home", "End", "PageUp", "PageDown"])
 let disposed = false
@@ -38,9 +44,15 @@ let wheelFrame = 0
 let stopConnected: (() => void) | undefined
 let paused = false
 let pumpGeneration = 0
+let delayTimer: ReturnType<typeof setTimeout> | undefined
 
 function delay(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms))
+  return new Promise((resolve) => {
+    delayTimer = setTimeout(() => {
+      delayTimer = undefined
+      resolve()
+    }, ms)
+  })
 }
 
 function connected(): Promise<void> {
@@ -85,6 +97,7 @@ async function pump(): Promise<void> {
       else if (next.frame !== undefined) {
         src.value = `data:image/jpeg;base64,${next.frame.data}`
         viewport = { width: next.frame.width, height: next.frame.height }
+        frameSize.value = { width: next.frame.width, height: next.frame.height }
       }
       view.value = next
       emit("page", next.open ? next.url : undefined)
@@ -99,11 +112,19 @@ async function pump(): Promise<void> {
 /** Sends the user's input in order; one notice for a run of failures. */
 function send(event: Record<string, unknown>): void {
   const sessionId = props.sessionId
-  sends = sends.then(() => connection.client.call("browser.input", { sessionId, event }, readAck)).then(() => { failing = false }, (cause: unknown) => {
-    if (failing || disposed) return
+  sends = sends.then(() => {
+    if (disposed || paused) return
+    return connection.client.call("browser.input", { sessionId, event }, readAck)
+  }).then(() => { failing = false }, (cause: unknown) => {
+    if (failing || disposed || paused) return
     failing = true
     toast.push({ tone: "danger", title: t("preview.browserInputFailed"), description: cause instanceof Error ? cause.message : String(cause) })
   })
+}
+
+function sendKey(key: string): void {
+  if (disposed || paused) return
+  send({ kind: "key", key })
 }
 
 /** Where the pointer is on the frame, as fractions of its width and height. */
@@ -160,20 +181,35 @@ function typed(event: Event): void {
   if (!(event as InputEvent).isComposing) flush()
 }
 
+function isLive(): boolean {
+  return !paused && !disposed && view.value?.open === true && src.value !== undefined
+}
+function emitHud(): void {
+  emit("hud", { width: frameSize.value.width, height: frameSize.value.height, live: isLive() })
+}
+watch([frameSize, view, src], emitHud, { immediate: true })
+
 onMounted(() => { void pump() })
 onDeactivated(() => {
   paused = true
   ++pumpGeneration
   stopConnected?.()
   stopConnected = undefined
+  if (delayTimer !== undefined) {
+    clearTimeout(delayTimer)
+    delayTimer = undefined
+  }
   if (wheelFrame !== 0) {
     cancelAnimationFrame(wheelFrame)
     wheelFrame = 0
   }
+  wheel = { x: 0, y: 0, deltaX: 0, deltaY: 0 }
+  emitHud()
 })
 onActivated(() => {
   if (!paused) return
   paused = false
+  emitHud()
   if (!disposed) void pump()
 })
 onBeforeUnmount(() => {
@@ -181,17 +217,23 @@ onBeforeUnmount(() => {
   ++pumpGeneration
   stopConnected?.()
   stopConnected = undefined
+  if (delayTimer !== undefined) {
+    clearTimeout(delayTimer)
+    delayTimer = undefined
+  }
   cancelAnimationFrame(wheelFrame)
   wheelFrame = 0
+  wheel = { x: 0, y: 0, deltaX: 0, deltaY: 0 }
   emit("page", undefined)
+  emitHud()
 })
 </script>
 
 <template>
   <div class="browser-view">
-    <div v-if="src" class="browser-stage" @mousedown.prevent="focusKeys">
+    <div v-if="src" class="browser-stage" :data-scale="scale" @mousedown.prevent="focusKeys">
       <img ref="screen" class="browser-screen" :src="src" :alt="t('preview.browserScreen')" draggable="false" @click="click" @wheel.prevent="scroll">
-      <textarea ref="keys" class="browser-keys" :aria-label="t('preview.browserKeys')" autocomplete="off" autocapitalize="off" spellcheck="false" @keydown="keydown" @input="typed" @compositionend="flush" />
+      <textarea ref="keys" class="browser-keys" :aria-label="t('preview.browserKeys')" autocomplete="off" autocapitalize="off" spellcheck="false" @focus="keyboardFocused = true" @blur="keyboardFocused = false" @keydown="keydown" @input="typed" @compositionend="flush" />
     </div>
     <div v-else-if="view?.open" class="browser-cover" role="status"><LoaderCircle class="is-spinning" aria-hidden="true" />{{ t("preview.browserLoading") }}</div>
     <div v-else-if="view" class="browser-cover">
@@ -200,6 +242,18 @@ onBeforeUnmount(() => {
       <small>{{ t("preview.browserIdleHint") }}</small>
     </div>
     <div v-else class="browser-cover" role="status"><LoaderCircle class="is-spinning" aria-hidden="true" /></div>
+    <div v-if="view?.open" class="browser-hud" :data-keyboard="keyboardFocused ? 'true' : undefined">
+      <span class="browser-hud-status" role="status">{{ keyboardFocused ? t("preview.keyboardActive") : t("preview.keyboardInactive") }}</span>
+      <span class="browser-hud-keys">
+        <button type="button" class="ui-chip browser-hud-key" :aria-label="t('preview.keyEsc')" v-tooltip="t('preview.keyEsc')" @mousedown.prevent @click="sendKey('Escape')">Esc</button>
+        <button type="button" class="ui-chip browser-hud-key" :aria-label="t('preview.keyEnter')" v-tooltip="t('preview.keyEnter')" @mousedown.prevent @click="sendKey('Enter')">↵</button>
+        <button type="button" class="ui-chip browser-hud-key" :aria-label="t('preview.keyBackspace')" v-tooltip="t('preview.keyBackspace')" @mousedown.prevent @click="sendKey('Backspace')">⌫</button>
+      </span>
+      <div class="ui-segmented browser-hud-scale" role="group" :aria-label="t('preview.browserScale')">
+        <button type="button" :aria-pressed="scale === 'fit'" @mousedown.prevent @click="scale = 'fit'">{{ t("preview.scaleFit") }}</button>
+        <button type="button" :aria-pressed="scale === 'one'" @mousedown.prevent @click="scale = 'one'">1:1</button>
+      </div>
+    </div>
   </div>
 </template>
 
@@ -207,10 +261,31 @@ onBeforeUnmount(() => {
 .browser-view { position: relative; display: flex; min-height: 0; flex: 1; flex-direction: column; background: var(--muted); }
 .browser-stage { position: relative; display: grid; min-height: 0; flex: 1; place-items: center; overflow: hidden; padding: var(--space-2); }
 .browser-stage:has(.browser-keys:focus) .browser-screen { outline: 2px solid var(--ring); outline-offset: 2px; }
+.browser-stage[data-scale="one"] { align-items: start; justify-items: start; overflow: auto; }
+.browser-stage[data-scale="one"] .browser-screen { max-width: none; max-height: none; }
 .browser-screen { display: block; max-width: 100%; max-height: 100%; border-radius: var(--control-xs-radius); box-shadow: 0 0 0 1px var(--border); background: var(--background); cursor: default; user-select: none; }
 .browser-keys { position: absolute; top: 0; left: 0; width: 1px; height: 1px; padding: 0; border: 0; opacity: 0; resize: none; pointer-events: none; }
 .browser-cover { display: flex; flex: 1; flex-direction: column; align-items: center; justify-content: center; gap: var(--space-2); padding: var(--space-4); color: var(--muted-foreground); font-size: var(--text-sm); text-align: center; }
 .browser-cover > p { margin: 0; color: var(--foreground); }
 .browser-cover > small { max-width: 32ch; font-size: var(--text-xs); }
 .browser-cover > svg { width: 20px; height: 20px; }
+.browser-hud {
+  position: absolute; bottom: var(--space-3); left: 50%; z-index: 2;
+  display: flex; max-width: calc(100% - var(--space-4)); flex-wrap: wrap; align-items: center; justify-content: center; gap: var(--space-2);
+  padding: 6px var(--space-3); border: 1px solid var(--border); border-radius: var(--radius-pill);
+  background: var(--card); color: var(--fg-2); box-shadow: var(--shadow-pop);
+  font-size: var(--text-xs); transform: translateX(-50%);
+  transition: border-color var(--duration-hover) ease, background-color var(--duration-hover) ease, color var(--duration-hover) ease;
+}
+.browser-hud[data-keyboard="true"] {
+  border-color: color-mix(in oklab, var(--primary) 42%, var(--border));
+  background: linear-gradient(0deg, var(--primary-soft), var(--primary-soft)), var(--card);
+}
+.browser-hud-status { padding-inline: var(--space-1); font-weight: var(--weight-medium); white-space: nowrap; }
+.browser-hud[data-keyboard="true"] .browser-hud-status { color: var(--primary-ink); }
+.browser-hud-keys { display: inline-flex; align-items: center; gap: var(--space-1); }
+.browser-hud-key { height: 22px; padding: 0 var(--space-2); font-family: var(--font-mono); font-size: var(--text-2xs); }
+.browser-hud-scale { height: var(--control-sm); padding: 2px; border-radius: var(--control-sm-radius); }
+.browser-hud-scale > button { height: 22px; padding: 0 var(--space-2); font-size: var(--text-xs); }
+.browser-hud-scale > button[aria-pressed="true"] { color: var(--primary-ink); }
 </style>

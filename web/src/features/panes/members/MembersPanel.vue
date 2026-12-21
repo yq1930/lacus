@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from "vue"
 import { useI18n } from "vue-i18n"
-import { Ban, CircleCheck, CircleX, Copy, GitBranch, LoaderCircle, MessageSquarePlus, Square } from "lucide-vue-next"
+import { Ban, CircleCheck, CircleX, Copy, GitBranch, LoaderCircle, MessageSquarePlus, Search, Square } from "lucide-vue-next"
 import { copyText } from "../../../clipboard"
 import { useChatStore, type SessionMember } from "../../../stores/chat"
 import { useConnectionStore } from "../../../stores/connection"
@@ -25,6 +25,8 @@ const ui = useUiStore()
 const members = computed(() => chat.views[props.sessionId]?.members ?? [])
 type MemberFilter = "all" | "running" | "failed"
 const filter = ref<MemberFilter>("all")
+const search = ref("")
+const showSearch = computed(() => members.value.length >= 4)
 const statusCounts = computed(() => {
   const counts = { running: 0, completed: 0, failed: 0 }
   for (const member of members.value) {
@@ -37,14 +39,21 @@ const statusCounts = computed(() => {
 })
 const distinctStates = computed(() => new Set(members.value.map(memberStatus)).size)
 const showFilter = computed(() => members.value.length >= 3 && distinctStates.value >= 2)
-const filteredMembers = computed(() => filter.value === "all"
-  ? members.value
-  : members.value.filter((member) => memberStatus(member) === filter.value))
+const filteredMembers = computed(() => {
+  const needle = search.value.trim().toLocaleLowerCase()
+  return members.value.filter((member) => {
+    if (filter.value !== "all" && memberStatus(member) !== filter.value) return false
+    if (needle === "") return true
+    const haystack = `${memberTask(member)}\n${summaryOf(member)}\n${activities.value.get(member.requestId) ?? ""}`.toLocaleLowerCase()
+    return haystack.includes(needle)
+  })
+})
 watch([showFilter, statusCounts], ([show, counts]) => {
   if (!show) filter.value = "all"
   else if (filter.value === "running" && counts.running === 0) filter.value = "all"
   else if (filter.value === "failed" && counts.failed === 0) filter.value = "all"
 })
+watch(showSearch, (show) => { if (!show) search.value = "" })
 const { working, stoppable, stopping, stoppingIds, stopAll, stopOne } = useMemberStop(() => props.sessionId)
 const openedMembers = new Set<string>()
 function openMemberActivity(memberSessionId: string): void {
@@ -80,6 +89,7 @@ watch(() => connection.phase, (phase) => {
 })
 watch(() => props.sessionId, () => {
   openedMembers.clear()
+  search.value = ""
   openWorkingMembers()
 })
 const selected = computed(() => members.value.find((member) => member.requestId === panes.activeMember[props.sessionId]))
@@ -150,9 +160,22 @@ const stepCounts = computed(() => new Map(members.value.map((member) => {
 function stepsOf(member: SessionMember): number {
   return stepCounts.value.get(member.requestId) ?? 0
 }
+const doneCount = computed(() => members.value.filter((member) => member.finish !== undefined).length)
+const totalSteps = computed(() => [...stepCounts.value.values()].reduce((sum, count) => sum + count, 0))
+const progressPercent = computed(() => members.value.length === 0 ? 0 : Math.round(doneCount.value / members.value.length * 100))
 
 function summaryOf(member: SessionMember): string {
   return member.finish?.text ?? ""
+}
+const completedWithSummaries = computed(() => members.value.filter((member) => memberStatus(member) === "completed" && summaryOf(member).trim() !== ""))
+function summarizeAll(): void {
+  const completed = completedWithSummaries.value
+  if (completed.length < 2) return
+  const blocks = completed.map((member, index) => {
+    const task = memberTask(member) || t("members.member")
+    return `### ${index + 1}. ${task}\n\n${summaryOf(member).trim()}`
+  })
+  ui.requestComposerInsert(props.sessionId, `## ${t("members.summarizeHeading", { count: completed.length })}\n\n${blocks.join("\n\n")}`)
 }
 async function copySummary(member: SessionMember): Promise<void> {
   const summary = summaryOf(member)
@@ -178,6 +201,12 @@ function stopMember(member: SessionMember): void {
 <template>
   <MemberConversation v-if="selected" :key="selected.requestId" :member="selected" :session-id="sessionId" @back="panes.openMember(sessionId, undefined)" />
   <div v-else-if="members.length" class="member-pane">
+    <div class="member-progress">
+      <span class="member-progress-text">{{ t("members.progressSummary", { done: doneCount, total: members.length, steps: totalSteps }) }}</span>
+      <div class="ui-progress" role="progressbar" :aria-label="t('members.progressSummary', { done: doneCount, total: members.length, steps: totalSteps })" :aria-valuenow="doneCount" aria-valuemin="0" :aria-valuemax="members.length">
+        <span :style="{ '--value': `${progressPercent}%` }" />
+      </div>
+    </div>
     <header class="member-summary">
       <div class="member-status-summary" role="group" :aria-label="t('members.statusSummary')">
         <span class="ui-badge" data-size="sm" data-tone="primary">{{ t("members.summary.running", { count: statusCounts.running }) }}</span>
@@ -193,7 +222,14 @@ function stopMember(member: SessionMember): void {
       <button v-if="working.length" type="button" class="ui-button" data-size="xs" data-variant="ghost" :disabled="stopping || !stoppable.length" :title="t('members.stopAllHint')" @click="stopAll">
         <Square aria-hidden="true" />{{ t("members.stopAll") }}
       </button>
+      <button v-if="completedWithSummaries.length >= 2" type="button" class="ui-button" data-size="xs" data-variant="primary" @click="summarizeAll">
+        <MessageSquarePlus aria-hidden="true" />{{ t("members.summarizeAll") }}
+      </button>
     </header>
+    <div v-if="showSearch" class="ui-field-wrap member-search">
+      <Search aria-hidden="true" />
+      <input v-model="search" class="ui-field" data-size="sm" type="search" spellcheck="false" :placeholder="t('members.searchPlaceholder')" :aria-label="t('members.searchPlaceholder')">
+    </div>
     <ul class="member-list" :aria-label="t('members.title')">
       <li v-for="member in filteredMembers" :key="member.requestId">
         <div class="member-item">
@@ -241,9 +277,15 @@ function stopMember(member: SessionMember): void {
 
 <style scoped>
 .member-pane { display: flex; min-height: 0; flex: 1; flex-direction: column; }
+.member-progress { display: grid; flex: none; gap: var(--space-1); padding: var(--space-2) var(--space-4) 0; }
+.member-progress-text { color: var(--muted-foreground); font-size: var(--text-xs); font-variant-numeric: tabular-nums; }
+.member-progress .ui-progress { width: 100%; }
 .member-summary { display: flex; flex: none; flex-wrap: wrap; align-items: center; gap: var(--space-2); padding: var(--space-2) var(--space-2) 0 var(--space-4); color: var(--muted-foreground); font-size: var(--text-xs); font-variant-numeric: tabular-nums; }
 .member-status-summary { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1); margin-right: auto; }
 .member-filter { flex: none; }
+.member-search { flex: none; margin: var(--space-1) var(--space-2) 0; }
+.member-search .ui-field { padding-left: 30px; font-size: var(--text-xs); }
+.member-search > svg { width: 14px; height: 14px; left: 9px; }
 .member-working-count { flex: none; }
 .member-list { display: flex; min-height: 0; flex: 1; flex-direction: column; gap: 2px; margin: 0; padding: var(--space-2); overflow-y: auto; list-style: none; }
 .member-item { display: flex; min-width: 0; align-items: center; border-radius: var(--control-md-radius); }

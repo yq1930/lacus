@@ -266,6 +266,7 @@ provide(WIDGET_PROMPT, (text: string) => { void composer.value?.insert(text) })
 /** Files dragged in from outside over any part of the pane, while the composer is there to take them. */
 const dropping = ref(false)
 const pageEl = ref<HTMLElement>()
+let unmounted = false
 
 function onDragEnter(event: DragEvent): void {
   if (composer.value === undefined || !carriesFiles(event)) return
@@ -291,7 +292,9 @@ function inPane(x: number, y: number): boolean {
 }
 
 async function attachDroppedPaths(paths: string[]): Promise<void> {
+  const sessionId = props.sessionId
   const outcomes = await Promise.allSettled(paths.map((path) => readDroppedFile(path)))
+  if (unmounted || props.sessionId !== sessionId) return
   const loaded = outcomes.flatMap((outcome) => outcome.status === "fulfilled" ? [outcome.value] : [])
   if (loaded.length > 0) composer.value?.attach(loaded)
   const failure = outcomes.find((outcome): outcome is PromiseRejectedResult => outcome.status === "rejected")
@@ -325,7 +328,10 @@ function onNativeDragDrop(event: Event): void {
 }
 
 onMounted(() => { if (typeof window !== "undefined") window.addEventListener?.("lacus:drag-drop", onNativeDragDrop) })
-onBeforeUnmount(() => { if (typeof window !== "undefined") window.removeEventListener?.("lacus:drag-drop", onNativeDragDrop) })
+onBeforeUnmount(() => {
+  unmounted = true
+  if (typeof window !== "undefined") window.removeEventListener?.("lacus:drag-drop", onNativeDragDrop)
+})
 const contextUsage = ref<ContextUsage>()
 watch(contextUsage, (reading) => {
   if (reading !== undefined && view.value?.sessionId === props.sessionId) view.value.contextUsage = reading
@@ -450,11 +456,14 @@ async function readContext(): Promise<void> {
 }
 
 async function compactContext(): Promise<void> {
+  const sessionId = props.sessionId
   try {
-    const result = await chat.compact(props.sessionId)
+    const result = await chat.compact(sessionId)
+    if (unmounted || props.sessionId !== sessionId) return
     toast.push({ tone: result.status === "completed" ? "success" : "info", title: t(result.status === "completed" ? "context.compacted" : "context.compactSkipped") })
     await readContext()
   } catch (cause) {
+    if (unmounted || props.sessionId !== sessionId) return
     toast.push({ tone: "danger", title: t("context.compactFailed"), description: cause instanceof Error ? cause.message : String(cause) })
   }
 }
@@ -694,6 +703,7 @@ async function setPermission(preset: PermissionPreset): Promise<void> {
     <TurnChangesDialog
       v-if="fileChanges"
       ref="changesDialog"
+      :session-id="sessionId"
       :cwd="summary?.cwd"
       :load="(turnId) => chat.turnChanges(sessionId, MAIN_BRANCH, turnId)"
       :rewind="(turnId, paths) => chat.rewindTurn(sessionId, MAIN_BRANCH, turnId, paths)"

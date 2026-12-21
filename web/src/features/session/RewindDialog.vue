@@ -1,10 +1,14 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, useId } from "vue"
 import { useI18n } from "vue-i18n"
-import { ArrowLeft, FilePlus, FileText } from "lucide-vue-next"
+import { ArrowLeft, Copy, FilePlus, FileText, FolderOpen, Search } from "lucide-vue-next"
+import { copyText } from "../../clipboard"
+import { useDialogImeGuard } from "../../components/dialog-ime"
 import type { TranslationKey } from "../../i18n"
 import { MAIN_BRANCH, type FileChange, type TurnChanges } from "../../rpc/protocol"
 import { useChatStore } from "../../stores/chat"
+import { useFilesStore } from "../../stores/files"
+import { usePanesStore } from "../../stores/panes"
 import { useToastStore } from "../../stores/toast"
 import { rewindCommands, rewindFiles, turnsSince, type RewindMessage, type RewindScope, type RewindTurn } from "./rewind"
 import { formatTimelineTimestamp } from "./transcript/timeline-time"
@@ -27,7 +31,10 @@ const props = defineProps<{
   backgroundTasks: number
 }>()
 const { t, locale } = useI18n()
+const ime = useDialogImeGuard()
 const chat = useChatStore()
+const fileStore = useFilesStore()
+const panes = usePanesStore()
 const toast = useToastStore()
 const rewinding = useRewind()
 const id = useId()
@@ -44,7 +51,10 @@ const changes = ref<TurnChanges[]>()
 const loading = ref(false)
 const busy = ref(false)
 const error = ref("")
+const search = ref("")
+const withChangesOnly = ref(false)
 let request = 0
+let unmounted = false
 
 const STATUS_KEYS = {
   restored: "changes.status.restored",
@@ -53,6 +63,17 @@ const STATUS_KEYS = {
 } as const satisfies Record<Exclude<FileChange["status"], "restorable">, TranslationKey>
 
 const newestFirst = computed(() => [...props.messages].reverse())
+const messageNumbers = computed(() => new Map(props.messages.map((message, index) => [message.key, index + 1])))
+const filteredMessages = computed(() => {
+  const terms = search.value.trim().toLocaleLowerCase().split(/\s+/).filter((term) => term !== "")
+  return newestFirst.value.filter((message) => {
+    if (withChangesOnly.value && changedSince(message) === 0) return false
+    if (terms.length === 0) return true
+    const haystack = words(message).toLocaleLowerCase()
+    return terms.every((term) => haystack.includes(term))
+  })
+})
+const changedMessageCount = computed(() => props.messages.filter((message) => changedSince(message) > 0).length)
 const files = computed(() => rewindFiles(changes.value ?? []))
 const commands = computed(() => rewindCommands(changes.value ?? []))
 const restorable = computed(() => files.value.filter((file) => file.status === "restorable").length)
@@ -64,6 +85,16 @@ const scopes = computed<RewindScope[]>(() => {
 const scope = computed<RewindScope>({
   get: () => scopes.value.includes(picked.value) ? picked.value : scopes.value[0] ?? "conversation",
   set: (value) => { picked.value = value },
+})
+const impact = computed(() => {
+  const message = target.value
+  if (message === undefined || loading.value || changes.value === undefined) return undefined
+  const restoresCode = scope.value !== "conversation"
+  return {
+    turns: props.turns.filter((turn) => turn.sequence > message.cut).length,
+    files: restoresCode ? restorable.value : 0,
+    skipped: restoresCode ? files.value.filter((file) => file.status === "changed").length : 0,
+  }
 })
 
 function messageOf(cause: unknown): string {
@@ -83,8 +114,33 @@ function changedSince(message: RewindMessage): number {
   return turnsSince(props.turns, message).reduce((sum, turn) => sum + turn.files, 0)
 }
 
+function turnNumber(message: RewindMessage): number {
+  return messageNumbers.value.get(message.key) ?? 0
+}
+
+async function openFile(path: string): Promise<void> {
+  try {
+    await fileStore.open(props.sessionId, path)
+    panes.open(props.sessionId, "files")
+  } catch (cause) {
+    toast.push({ tone: "danger", title: t("chat.openFailed"), description: messageOf(cause) })
+  }
+}
+
+async function copyPath(path: string): Promise<void> {
+  const relative = shown(path)
+  try {
+    await copyText(relative)
+    toast.push({ tone: "success", title: t("chat.pathCopied"), description: relative })
+  } catch {
+    toast.push({ tone: "danger", title: t("chat.copyFailed") })
+  }
+}
+
 function open(message?: RewindMessage): void {
   error.value = ""
+  search.value = ""
+  withChangesOnly.value = false
   picked.value = "both"
   busy.value = false
   picking.value = message === undefined
@@ -110,13 +166,13 @@ function choose(message: RewindMessage): void {
   changes.value = undefined
   loading.value = true
   Promise.all(turns.map((turn) => chat.turnChanges(props.sessionId, MAIN_BRANCH, turn.turnId)))
-    .then((found) => { if (current === request) changes.value = found })
+    .then((found) => { if (!unmounted && current === request) changes.value = found })
     .catch((cause: unknown) => {
-      if (current !== request) return
+      if (unmounted || current !== request) return
       changes.value = []
       error.value = t("rewind.loadFailed", { message: messageOf(cause) })
     })
-    .finally(() => { if (current === request) loading.value = false })
+    .finally(() => { if (!unmounted && current === request) loading.value = false })
 }
 
 function back(): void {
@@ -130,6 +186,8 @@ function back(): void {
 function close(): void {
   ++request
   target.value = undefined
+  search.value = ""
+  withChangesOnly.value = false
   if (dialog.value?.open === true) dialog.value.close()
 }
 
@@ -150,45 +208,55 @@ function onListKey(event: KeyboardEvent): void {
 async function run(): Promise<void> {
   const message = target.value
   if (message === undefined || busy.value || loading.value || props.unavailable !== undefined || !scopes.value.includes(scope.value)) return
+  const req = request
   const sessionId = props.sessionId
   const chosen = scope.value
   busy.value = true
   error.value = ""
-  // The conversation first: a fork refused changes nothing, while files restored stay restored.
-  let forked: string | undefined
-  if (chosen !== "code") {
-    try {
-      forked = await rewinding.forkBefore(sessionId, message.cut)
-    } catch (cause) {
-      busy.value = false
-      error.value = messageOf(cause)
+  try {
+    // The conversation first: a fork refused changes nothing, while files restored stay restored.
+    let forked: string | undefined
+    if (chosen !== "code") {
+      try {
+        forked = await rewinding.forkBefore(sessionId, message.cut)
+      } catch (cause) {
+        if (!unmounted && req === request) error.value = messageOf(cause)
+        return
+      }
+      if (unmounted || req !== request) return
+    }
+    const outcome = chosen === "conversation" ? { restored: 0 } : await rewinding.restore(sessionId, turnsSince(props.turns, message), props.cwd)
+    if (unmounted || req !== request) return
+    if (forked !== undefined) {
+      close()
+      await rewinding.leave(sessionId, forked, message, outcome)
       return
     }
+    const restored = rewinding.restoredWords(outcome)
+    if (outcome.stopped === undefined) {
+      if (restored !== "") toast.push({ tone: "success", title: restored })
+      close()
+      return
+    }
+    // Stopped part way: what is left shows here, read again, for another try.
+    choose(message)
+    error.value = rewinding.sentences([restored, outcome.stopped])
+  } catch (cause) {
+    if (!unmounted && req === request) error.value = messageOf(cause)
+  } finally {
+    if (!unmounted) busy.value = false
   }
-  const outcome = chosen === "conversation" ? { restored: 0 } : await rewinding.restore(sessionId, turnsSince(props.turns, message), props.cwd)
-  if (forked !== undefined) {
-    close()
-    await rewinding.leave(sessionId, forked, message, outcome)
-    return
-  }
-  busy.value = false
-  const restored = rewinding.restoredWords(outcome)
-  if (outcome.stopped === undefined) {
-    if (restored !== "") toast.push({ tone: "success", title: restored })
-    close()
-    return
-  }
-  // Stopped part way: what is left shows here, read again, for another try.
-  choose(message)
-  error.value = rewinding.sentences([restored, outcome.stopped])
 }
 
-onBeforeUnmount(close)
+onBeforeUnmount(() => {
+  unmounted = true
+  close()
+})
 defineExpose({ open })
 </script>
 
 <template>
-  <dialog ref="dialog" class="ui-dialog rewind-dialog" data-size="lg" :aria-labelledby="id" @cancel.prevent="cancel" @close="close">
+  <dialog ref="dialog" class="ui-dialog rewind-dialog" data-size="lg" :aria-labelledby="id" @cancel="ime.cancel($event, cancel)" @compositionstart="ime.onCompositionStart" @compositionend="ime.onCompositionEnd" @close="close">
     <header class="ui-dialog-header">
       <div>
         <h2 :id="id" class="ui-dialog-title">{{ t(target ? "rewind.title" : "rewind.pickTitle") }}</h2>
@@ -199,33 +267,43 @@ defineExpose({ open })
       <p v-if="unavailable" class="ui-banner" data-tone="warning" role="status">{{ unavailable }}</p>
       <template v-if="!target">
         <p v-if="!messages.length" class="rewind-empty" role="status">{{ t("rewind.none") }}</p>
-        <div v-else ref="list" class="rewind-messages" role="list" @keydown="onListKey">
-          <div v-for="message in newestFirst" :key="message.key" role="listitem">
-            <button type="button" class="rewind-message" :data-key="message.key" @click="choose(message)">
-              <span class="rewind-message-words">{{ words(message) }}</span>
-              <span class="rewind-message-meta">
-                <span v-if="changedSince(message) > 0">{{ t("rewind.filesSince", { count: changedSince(message) }, changedSince(message)) }}</span>
-                <time :datetime="new Date(message.at).toISOString()">{{ formatTimelineTimestamp(new Date(message.at), locale) }}</time>
-              </span>
-            </button>
+        <template v-else>
+          <div class="rewind-list-tools">
+            <div class="ui-field-wrap rewind-search">
+              <Search aria-hidden="true" />
+              <input v-model="search" class="ui-field" data-size="sm" type="search" spellcheck="false" :placeholder="t('rewind.searchPlaceholder')" :aria-label="t('rewind.searchPlaceholder')" @compositionstart="ime.onCompositionStart" @compositionend="ime.onCompositionEnd">
+            </div>
+            <button type="button" class="ui-chip" :aria-pressed="withChangesOnly" @click="withChangesOnly = !withChangesOnly">{{ t("rewind.withChanges") }}<span v-if="changedMessageCount > 0" class="ui-badge" data-size="sm" data-mono>{{ changedMessageCount }}</span></button>
           </div>
-        </div>
+          <p v-if="filteredMessages.length === 0" class="rewind-empty" role="status">{{ t("rewind.noMatches") }}</p>
+          <div v-else ref="list" class="rewind-messages" role="list" @keydown="onListKey">
+            <div v-for="message in filteredMessages" :key="message.key" role="listitem">
+              <button type="button" class="rewind-message" :data-key="message.key" @click="choose(message)">
+                <span class="rewind-message-words">{{ words(message) }}</span>
+                <span class="rewind-message-meta">
+                  <span class="ui-badge rewind-turn-number" data-size="sm" data-mono>#{{ turnNumber(message) }}</span>
+                  <span v-if="changedSince(message) > 0" class="ui-badge" data-tone="primary" data-size="sm" data-mono :title="t('rewind.filesSince', { count: changedSince(message) }, changedSince(message))" :aria-label="t('rewind.filesSince', { count: changedSince(message) }, changedSince(message))">{{ t("rewind.filesBadge", { count: changedSince(message) }, changedSince(message)) }}</span>
+                  <time :datetime="new Date(message.at).toISOString()">{{ formatTimelineTimestamp(new Date(message.at), locale) }}</time>
+                </span>
+              </button>
+            </div>
+          </div>
+        </template>
       </template>
       <template v-else>
         <blockquote class="rewind-quote">{{ words(target) }}</blockquote>
         <p v-if="error" class="ui-banner" data-tone="danger" role="alert">{{ error }}</p>
         <p v-if="loading" class="rewind-empty" role="status">{{ t("rewind.loading") }}</p>
         <template v-else>
-          <fieldset v-if="scopes.length" class="rewind-scopes" :disabled="busy">
-            <legend class="sr-only">{{ t("rewind.scopeLabel") }}</legend>
-            <label v-for="option in scopes" :key="option" class="rewind-scope">
-              <input v-model="scope" class="ui-radio" type="radio" :name="`${id}-scope`" :value="option">
+          <p v-if="impact" class="rewind-impact" role="status">{{ t("rewind.impact", impact) }}</p>
+          <div v-if="scopes.length" class="rewind-scopes" role="radiogroup" :aria-label="t('rewind.scopeLabel')">
+            <button v-for="option in scopes" :key="option" type="button" role="radio" class="rewind-scope" :class="{ 'is-selected': scope === option }" :aria-checked="scope === option" :disabled="busy" @click="scope = option">
               <span class="rewind-scope-text">
                 <span class="rewind-scope-title">{{ t(`rewind.scope.${option}`) }}</span>
                 <span class="rewind-scope-note">{{ t(`rewind.note.${option}`) }}</span>
               </span>
-            </label>
-          </fieldset>
+            </button>
+          </div>
           <section v-if="canRestore" class="rewind-files" :aria-label="t('rewind.files', { count: files.length })">
             <p class="rewind-files-title">{{ files.length ? t("rewind.files", { count: files.length }) : t("rewind.noFiles") }}</p>
             <ul v-if="files.length" class="rewind-file-list">
@@ -235,6 +313,10 @@ defineExpose({ open })
                 <span class="rewind-path" :title="file.path">{{ shown(file.path) }}</span>
                 <span v-if="file.created" class="ui-badge" data-size="sm">{{ t("changes.created") }}</span>
                 <span v-if="file.status !== 'restorable'" class="ui-badge" data-size="sm" :data-tone="file.status === 'restored' ? 'success' : 'warning'">{{ t(STATUS_KEYS[file.status]) }}</span>
+                <span class="rewind-file-actions">
+                  <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-label="t('files.open')" v-tooltip="t('files.open')" @click="openFile(file.path)"><FolderOpen aria-hidden="true" /></button>
+                  <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-label="t('files.copyRelativePath')" v-tooltip="t('files.copyRelativePath')" @click="copyPath(file.path)"><Copy aria-hidden="true" /></button>
+                </span>
               </li>
             </ul>
             <div v-if="commands.length" class="rewind-commands">
@@ -270,6 +352,12 @@ defineExpose({ open })
 .rewind-body { display: grid; gap: var(--space-3); max-height: 64dvh; overflow: auto; margin: var(--space-3) calc(-1 * var(--space-2)) 0; padding: 0 var(--space-2); }
 .rewind-body > p { margin: 0; }
 .rewind-empty { color: var(--muted-foreground); }
+.rewind-list-tools { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
+.rewind-search { min-width: 160px; flex: 1 1 200px; }
+.rewind-search .ui-field { padding-left: 30px; font-size: var(--text-sm); }
+.rewind-search > svg { width: 14px; height: 14px; left: 9px; }
+.rewind-list-tools .ui-chip { gap: 5px; padding-right: 4px; }
+.rewind-list-tools .ui-badge { min-width: 18px; height: 18px; padding: 0 5px; font-size: var(--text-2xs); }
 .rewind-messages { display: grid; gap: 2px; margin: 0 calc(-1 * var(--space-2)); }
 .rewind-message {
   display: grid; width: 100%; gap: 2px; padding: var(--space-2); border: 0; border-radius: var(--radius-md);
@@ -279,15 +367,26 @@ defineExpose({ open })
 /* Drawn inside the row, which the scrolling body would clip outside it. */
 .rewind-message:focus-visible { outline: none; box-shadow: inset 0 0 0 1px var(--primary), inset 0 0 0 3px color-mix(in oklab, var(--primary) 20%, transparent); }
 .rewind-message-words { overflow: hidden; font-size: var(--text-md); text-overflow: ellipsis; white-space: nowrap; }
-.rewind-message-meta { display: flex; gap: var(--space-2); color: var(--muted-foreground); font-size: var(--text-xs); }
+.rewind-message-meta { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); color: var(--muted-foreground); font-size: var(--text-xs); font-variant-numeric: tabular-nums; }
+.rewind-turn-number { min-width: 26px; }
 .rewind-quote {
   display: -webkit-box; margin: 0; padding: var(--space-2) var(--space-3); overflow: hidden; border-radius: var(--radius-lg);
   background: var(--muted); color: var(--fg-2); font-size: var(--text-md); white-space: pre-wrap; overflow-wrap: anywhere;
   -webkit-box-orient: vertical; -webkit-line-clamp: 4; line-clamp: 4;
 }
-.rewind-scopes { display: grid; gap: var(--space-2); margin: 0; padding: 0; border: 0; }
-.rewind-scope { display: flex; align-items: flex-start; gap: var(--space-3); cursor: pointer; }
-.rewind-scope .ui-radio { flex: none; margin-top: 3px; }
+.rewind-impact { padding: var(--space-2) var(--space-3); border-radius: var(--radius-lg); background: var(--primary-soft); color: var(--primary-ink); font-size: var(--text-sm); line-height: var(--leading-normal); }
+.rewind-scopes { display: grid; gap: var(--space-2); }
+.rewind-scope {
+  display: flex; align-items: flex-start; gap: var(--space-3); padding: var(--space-3);
+  border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--control-bg); color: var(--foreground);
+  font: inherit; text-align: left; cursor: pointer; outline: none;
+  transition: border-color var(--duration-hover) ease, background-color var(--duration-hover) ease;
+}
+.rewind-scope:hover:not(:disabled) { border-color: var(--border-strong); }
+.rewind-scope.is-selected { border-color: var(--primary); background: var(--primary-soft); }
+.rewind-scope.is-selected .rewind-scope-title { color: var(--primary-ink); }
+.rewind-scope:focus-visible { box-shadow: var(--focus-ring); }
+.rewind-scope:disabled { opacity: .5; cursor: not-allowed; }
 .rewind-scope-text { display: grid; gap: 2px; }
 .rewind-scope-title { font-size: var(--text-md); }
 .rewind-scope-note { color: var(--muted-foreground); font-size: var(--text-sm); }
@@ -299,6 +398,9 @@ defineExpose({ open })
 .rewind-file[data-kept] .rewind-path { color: var(--muted-foreground); }
 .rewind-path { min-width: 0; flex: 1; overflow: hidden; font-family: var(--font-mono); font-size: var(--text-sm); text-overflow: ellipsis; white-space: nowrap; }
 .rewind-file .ui-badge { flex: none; }
+.rewind-file-actions { display: inline-flex; flex: none; align-items: center; gap: 1px; opacity: 0; transition: opacity var(--duration-hover) ease; }
+.rewind-file:is(:hover, :focus-within) .rewind-file-actions { opacity: 1; }
+@media (hover: none) { .rewind-file-actions { opacity: 1; } }
 .rewind-commands { display: grid; gap: var(--space-1); color: var(--muted-foreground); font-size: var(--text-sm); }
 .rewind-commands p { margin: 0; }
 .rewind-commands code { overflow: hidden; font-family: var(--font-mono); font-size: var(--text-xs); text-overflow: ellipsis; white-space: nowrap; }

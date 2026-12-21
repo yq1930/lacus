@@ -2,6 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, ref, useId, watch } from "vue"
 import { useI18n } from "vue-i18n"
 import { ChevronRight, FileText, Folder, GitBranch, Laptop, Plus, Search, X } from "lucide-vue-next"
+import { useDialogImeGuard } from "../../components/dialog-ime"
 import { canChooseWorkspace, chooseWorkspace, openWorkspacePath } from "../../desktop"
 import { readMemoryList } from "../../rpc/general-settings"
 import { useConnectionStore } from "../../stores/connection"
@@ -16,6 +17,7 @@ import { folderName, isAbsolutePath, useSessionsStore, workspaceName } from "../
  */
 const emit = defineEmits<{ created: [cwd: string]; saved: [cwd: string]; deleted: [cwd: string] }>()
 const { t } = useI18n()
+const ime = useDialogImeGuard()
 const sessions = useSessionsStore()
 const environments = useEnvironmentsStore()
 const connection = useConnectionStore()
@@ -49,6 +51,9 @@ const error = ref("")
 const facts = ref<Record<string, FolderFacts>>({})
 /** How many notes memory keeps for the first folder's project; undefined until known. */
 const notes = ref<number>()
+/** Folders whose instructions file is being created, so a double click only asks once. */
+const creatingInstructions = ref<Set<string>>(new Set())
+let unmounted = false
 
 const primary = computed(() => folders.value[0] ?? "")
 const parsed = computed(() => parseVariables(variables.value))
@@ -78,7 +83,7 @@ watch(primary, async (path) => {
   if (path === "" || !connection.supports("memory.list")) return
   try {
     const list = await connection.client.call("memory.list", { cwd: path }, readMemoryList)
-    if (primary.value === path) notes.value = list.project?.entries.length ?? 0
+    if (!unmounted && primary.value === path) notes.value = list.project?.entries.length ?? 0
   } catch { /* without the count the card stays hidden */ }
 })
 
@@ -92,7 +97,10 @@ watch(folders, (paths) => {
 async function inspect(paths: string[]): Promise<void> {
   if (!inspects.value) return
   try {
-    for (const fact of await environments.inspect(paths)) facts.value = { ...facts.value, [fact.path]: fact }
+    for (const fact of await environments.inspect(paths)) {
+      if (unmounted) return
+      facts.value = { ...facts.value, [fact.path]: fact }
+    }
   } catch { /* the rows go without it */ }
 }
 
@@ -122,7 +130,7 @@ async function open(folder?: string): Promise<void> {
   error.value = ""
   if (dialog.value && !dialog.value.open) dialog.value.showModal()
   await nextTick()
-  nameField.value?.focus()
+  if (!unmounted) nameField.value?.focus()
 }
 
 /** Fills the form from the environment the service keeps for `folder`, or a folder's defaults; empty without one. */
@@ -206,7 +214,7 @@ async function onAdderToggle(): Promise<void> {
     adderSide.value = undefined
   }
   await nextTick()
-  search.value?.focus()
+  if (!unmounted) search.value?.focus()
 }
 
 /** Escape closes the open folder menu; with it closed, the dialog. */
@@ -234,27 +242,37 @@ async function browse(): Promise<void> {
   error.value = ""
   try {
     const path = await chooseWorkspace(folders.value.at(-1) ?? "")
+    if (unmounted) return
     if (path !== null) addFolder(path)
   } catch (cause) {
-    error.value = cause instanceof Error ? cause.message : String(cause)
+    if (!unmounted) error.value = cause instanceof Error ? cause.message : String(cause)
   } finally {
-    choosing.value = false
+    if (!unmounted) choosing.value = false
   }
 }
 
 async function addInstructions(folder: string): Promise<void> {
+  if (creatingInstructions.value.has(folder)) return
+  creatingInstructions.value = new Set(creatingInstructions.value).add(folder)
   error.value = ""
   try {
     const path = await environments.createInstructions(folder)
+    if (unmounted) return
     facts.value = { ...facts.value, [folder]: { path: folder, directory: true, instructions: path } }
     if (canChooseWorkspace) await openWorkspacePath(path, false)
   } catch (cause) {
-    error.value = cause instanceof Error ? cause.message : String(cause)
+    if (!unmounted) error.value = cause instanceof Error ? cause.message : String(cause)
+  } finally {
+    if (!unmounted) {
+      const next = new Set(creatingInstructions.value)
+      next.delete(folder)
+      creatingInstructions.value = next
+    }
   }
 }
 
 async function openInstructions(path: string): Promise<void> {
-  try { await openWorkspacePath(path, false) } catch (cause) { error.value = cause instanceof Error ? cause.message : String(cause) }
+  try { await openWorkspacePath(path, false) } catch (cause) { if (!unmounted) error.value = cause instanceof Error ? cause.message : String(cause) }
 }
 
 async function submit(): Promise<void> {
@@ -264,15 +282,16 @@ async function submit(): Promise<void> {
   try {
     const environment: Environment = { folder: primary.value, name: name.value.trim(), additionalDirectories: folders.value.slice(1), env: parsed.value.env }
     const saved = connection.supports("environment.save") ? await environments.save(environment) : environment
+    if (unmounted) return
     sessions.rememberWorkspace(saved.folder)
     saving.value = false
     close()
     if (editing.value === "") emit("created", saved.folder)
     else emit("saved", saved.folder)
   } catch (cause) {
-    error.value = cause instanceof Error ? cause.message : String(cause)
+    if (!unmounted) error.value = cause instanceof Error ? cause.message : String(cause)
   } finally {
-    saving.value = false
+    if (!unmounted) saving.value = false
   }
 }
 
@@ -286,22 +305,28 @@ async function remove(): Promise<void> {
   deleting.value = true
   try {
     await environments.remove(folder)
+    if (unmounted) return
     if (!sessions.workspaces.some((workspace) => workspace.cwd === folder && workspace.sessions.length > 0)) sessions.forgetWorkspace(folder)
     deleting.value = false
     close()
     emit("deleted", folder)
   } catch (cause) {
-    error.value = cause instanceof Error ? cause.message : String(cause)
-    confirmingDelete.value = false
-  } finally { deleting.value = false }
+    if (!unmounted) {
+      error.value = cause instanceof Error ? cause.message : String(cause)
+      confirmingDelete.value = false
+    }
+  } finally { if (!unmounted) deleting.value = false }
 }
 
-onBeforeUnmount(close)
+onBeforeUnmount(() => {
+  unmounted = true
+  dialog.value?.close()
+})
 defineExpose({ open })
 </script>
 
 <template>
-  <dialog ref="dialog" class="ui-dialog environment-dialog" data-size="md" :aria-labelledby="id" @cancel.prevent="close">
+  <dialog ref="dialog" class="ui-dialog environment-dialog" data-size="md" :aria-labelledby="id" @cancel="ime.cancel($event, close)" @compositionstart="ime.onCompositionStart" @compositionend="ime.onCompositionEnd">
     <form @submit.prevent="submit">
       <header class="ui-dialog-header">
         <h2 :id="id" class="ui-dialog-title">{{ t(editing ? "environment.edit" : "environment.new") }}</h2>
@@ -366,7 +391,7 @@ defineExpose({ open })
                   <FileText aria-hidden="true" />{{ instructionName(facts[folder]!.instructions!) }}
                 </button>
                 <span v-else-if="facts[folder]?.instructions" class="environment-row-meta" :title="facts[folder]?.instructions"><FileText aria-hidden="true" />{{ instructionName(facts[folder]!.instructions!) }}</span>
-                <button v-else type="button" class="ui-button" data-variant="ghost" data-size="xs" @click="addInstructions(folder)">
+                <button v-else type="button" class="ui-button" data-variant="ghost" data-size="xs" :disabled="creatingInstructions.has(folder)" @click="addInstructions(folder)">
                   <Plus aria-hidden="true" />{{ t("environment.addInstructions") }}
                 </button>
               </template>
