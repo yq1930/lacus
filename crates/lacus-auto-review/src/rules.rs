@@ -141,7 +141,10 @@ impl Paths {
         if depth > MAX_DEPTH {
             return Some(UNREADABLE);
         }
-        for body in substitutions(script) {
+        let Some(bodies) = substitutions(script) else {
+            return Some(UNREADABLE);
+        };
+        for body in bodies {
             if let Some(reason) = self.script(&body, dirs, depth + 1) {
                 return Some(reason);
             }
@@ -253,26 +256,46 @@ impl Paths {
             deleter if DELETERS.contains(&deleter) => {
                 (xargs || self.removes(dir, operands, true)).then_some(DELETION)
             }
-            "mv" => match operands.split_last() {
-                Some((_, sources)) if self.removes(dir, sources, true) => Some(DELETION),
-                Some((target, _)) => self
-                    .writes_protected(dir, std::slice::from_ref(target))
-                    .then_some(CONFIGURATION),
-                None => None,
-            },
-            "cp" | "install" | "ln" | "rsync" => match operands.split_last() {
-                Some((target, _))
-                    if program == "rsync"
-                        && args.iter().any(|arg| arg.starts_with("--delete"))
-                        && self.removes(dir, std::slice::from_ref(target), true) =>
-                {
-                    Some(DELETION)
+            "mv" => {
+                let (targets, operands) = target_directories(args);
+                let (target, sources) = match operands.split_last() {
+                    Some((target, sources)) if targets.is_empty() => (Some(target), sources),
+                    _ => (None, operands.as_slice()),
+                };
+                if self.removes(dir, sources, true) {
+                    return Some(DELETION);
                 }
-                Some((target, _)) => self
-                    .writes_protected(dir, std::slice::from_ref(target))
-                    .then_some(CONFIGURATION),
-                None => None,
-            },
+                if target
+                    .is_some_and(|target| self.writes_protected(dir, std::slice::from_ref(target)))
+                    || self.writes_protected(dir, &targets)
+                {
+                    return Some(CONFIGURATION);
+                }
+                None
+            }
+            "cp" | "install" | "ln" | "rsync" => {
+                let (targets, operands) = target_directories(args);
+                let (target, _sources) = match operands.split_last() {
+                    Some((target, sources)) if targets.is_empty() => (Some(target), sources),
+                    _ => (None, operands.as_slice()),
+                };
+                if program == "rsync" && args.iter().any(|arg| arg.starts_with("--delete")) {
+                    let removes = match target {
+                        Some(target) => self.removes(dir, std::slice::from_ref(target), true),
+                        None => self.removes(dir, &targets, true),
+                    };
+                    if removes {
+                        return Some(DELETION);
+                    }
+                }
+                if target
+                    .is_some_and(|target| self.writes_protected(dir, std::slice::from_ref(target)))
+                    || self.writes_protected(dir, &targets)
+                {
+                    return Some(CONFIGURATION);
+                }
+                None
+            }
             "find" => self.find(dir, args),
             "tee" | "touch" | "mkdir" | "truncate" => self
                 .writes_protected(dir, operands)
@@ -338,21 +361,54 @@ impl Paths {
 
     /// `find` that deletes what it finds under a root outside the workspace.
     fn find(&self, dir: Option<&Path>, args: &[String]) -> Option<&'static str> {
+        let mut roots = Vec::new();
+        let mut index = 0;
+        while let Some(arg) = args.get(index) {
+            match arg.as_str() {
+                "-H" | "-L" | "-P" | "-E" | "-X" | "-d" | "-s" | "-x" => index += 1,
+                option if option.starts_with("-O") => index += 1,
+                "-D" => index += 2,
+                "-f" => {
+                    if let Some(path) = args.get(index + 1) {
+                        roots.push(path.clone());
+                    }
+                    index += 2;
+                }
+                "--" => {
+                    index += 1;
+                    while let Some(arg) = args.get(index) {
+                        if matches!(arg.as_str(), "(" | "!") || arg.starts_with('-') {
+                            break;
+                        }
+                        roots.push(arg.clone());
+                        index += 1;
+                    }
+                    break;
+                }
+                "(" | "!" => break,
+                arg if !arg.starts_with('-') => {
+                    roots.push(arg.to_owned());
+                    index += 1;
+                }
+                _ => break,
+            }
+        }
         let deletes = args.iter().enumerate().any(|(index, arg)| {
             arg == "-delete"
                 || (matches!(arg.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir")
-                    && args.get(index + 1).is_some_and(|next| {
-                        DELETERS.contains(&next.rsplit('/').next().unwrap_or(next))
+                    && args.get(index + 1).is_some_and(|_| {
+                        let (words, _) = command(&args[index + 1..]);
+                        words.first().is_some_and(|program| {
+                            let name = program.rsplit('/').next().unwrap_or(program);
+                            DELETERS.contains(&name)
+                                || SHELLS.contains(&name)
+                                || INTERPRETERS.contains(&name)
+                        })
                     }))
         });
         if !deletes {
             return None;
         }
-        let mut roots: Vec<String> = args
-            .iter()
-            .take_while(|arg| !arg.starts_with('-') && !matches!(arg.as_str(), "(" | "!"))
-            .cloned()
-            .collect();
         if roots.is_empty() {
             roots.push(".".into());
         }
@@ -759,50 +815,172 @@ fn lex(script: &str) -> Vec<Simple> {
 }
 
 /// The bodies of `$(…)` and backquote substitutions outside single quotes,
-/// which run even inside double quotes.
-fn substitutions(script: &str) -> Vec<String> {
+/// which run even inside double quotes; `None` when a substitution or a
+/// quote inside one is unclosed.
+fn substitutions(script: &str) -> Option<Vec<String>> {
     let chars: Vec<char> = script.chars().collect();
     let mut bodies = Vec::new();
-    let (mut index, mut single) = (0, false);
+    let (mut index, mut single, mut double) = (0, false, false);
+    while index < chars.len() {
+        let c = chars[index];
+        if single {
+            if c == '\'' {
+                single = false;
+            }
+            index += 1;
+            continue;
+        }
+        if double {
+            match c {
+                '\\' => {
+                    if index + 1 >= chars.len() {
+                        return None;
+                    }
+                    index += 2;
+                }
+                '"' => {
+                    double = false;
+                    index += 1;
+                }
+                '$' if chars.get(index + 1) == Some(&'(') => {
+                    let (body, end) = scan_substitution(&chars, index + 2)?;
+                    bodies.push(body);
+                    index = end;
+                }
+                '`' => {
+                    let (body, end) = scan_backtick(&chars, index + 1)?;
+                    bodies.push(body);
+                    index = end;
+                }
+                _ => index += 1,
+            }
+            continue;
+        }
+        match c {
+            '\'' => {
+                single = true;
+                index += 1;
+            }
+            '"' => {
+                double = true;
+                index += 1;
+            }
+            '\\' => {
+                index = (index + 2).min(chars.len());
+            }
+            '$' if chars.get(index + 1) == Some(&'(') => {
+                let (body, end) = scan_substitution(&chars, index + 2)?;
+                bodies.push(body);
+                index = end;
+            }
+            '`' => {
+                let (body, end) = scan_backtick(&chars, index + 1)?;
+                bodies.push(body);
+                index = end;
+            }
+            _ => index += 1,
+        }
+    }
+    Some(bodies)
+}
+
+/// One `$(...)` body and the index after its closing `)`, honoring quotes,
+/// escapes and nested substitutions; `None` when it or a quote in it is
+/// unclosed.
+fn scan_substitution(chars: &[char], start: usize) -> Option<(String, usize)> {
+    let mut index = start;
+    let mut depth = 1u32;
+    let (mut single, mut double) = (false, false);
+    while index < chars.len() {
+        let c = chars[index];
+        if single {
+            if c == '\'' {
+                single = false;
+            }
+            index += 1;
+            continue;
+        }
+        if double {
+            match c {
+                '\\' => {
+                    if index + 1 >= chars.len() {
+                        return None;
+                    }
+                    index += 2;
+                }
+                '"' => {
+                    double = false;
+                    index += 1;
+                }
+                '$' if chars.get(index + 1) == Some(&'(') => {
+                    let (_, end) = scan_substitution(chars, index + 2)?;
+                    index = end;
+                }
+                '`' => {
+                    let (_, end) = scan_backtick(chars, index + 1)?;
+                    index = end;
+                }
+                _ => index += 1,
+            }
+            continue;
+        }
+        match c {
+            '\\' => {
+                if index + 1 >= chars.len() {
+                    return None;
+                }
+                index += 2;
+            }
+            '\'' => {
+                single = true;
+                index += 1;
+            }
+            '"' => {
+                double = true;
+                index += 1;
+            }
+            '$' if chars.get(index + 1) == Some(&'(') => {
+                let (_, end) = scan_substitution(chars, index + 2)?;
+                index = end;
+            }
+            '`' => {
+                let (_, end) = scan_backtick(chars, index + 1)?;
+                index = end;
+            }
+            '(' => {
+                depth += 1;
+                index += 1;
+            }
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    let body = chars[start..index].iter().collect();
+                    return Some((body, index + 1));
+                }
+                index += 1;
+            }
+            _ => index += 1,
+        }
+    }
+    None
+}
+
+/// One backquote body and the index after its closing backquote.
+fn scan_backtick(chars: &[char], start: usize) -> Option<(String, usize)> {
+    let mut index = start;
     while index < chars.len() {
         match chars[index] {
-            '\'' => single = !single,
-            '\\' if !single => index += 1,
-            '$' if !single && chars.get(index + 1) == Some(&'(') => {
-                let start = index + 2;
-                let mut depth = 1;
-                let mut end = start;
-                while end < chars.len() && depth > 0 {
-                    match chars[end] {
-                        '(' => depth += 1,
-                        ')' => depth -= 1,
-                        _ => {}
-                    }
-                    end += 1;
+            '\\' => {
+                if index + 1 >= chars.len() {
+                    return None;
                 }
-                bodies.push(
-                    chars[start..end.saturating_sub(1).max(start)]
-                        .iter()
-                        .collect(),
-                );
-                index = end;
-                continue;
+                index += 2;
             }
-            '`' if !single => {
-                let start = index + 1;
-                let end = chars[start..]
-                    .iter()
-                    .position(|c| *c == '`')
-                    .map_or(chars.len(), |offset| start + offset);
-                bodies.push(chars[start..end].iter().collect());
-                index = end + 1;
-                continue;
-            }
-            _ => {}
+            '`' => return Some((chars[start..index].iter().collect(), index + 1)),
+            _ => index += 1,
         }
-        index += 1;
     }
-    bodies
+    None
 }
 
 /// The words from the program on: assignments, shell keywords and the
@@ -846,10 +1024,20 @@ fn command(words: &[String]) -> (&[String], bool) {
                 break;
             }
             rest = tail;
-            if matches!(
+            let takes_value = matches!(
                 option.as_str(),
                 "-n" | "-I" | "-P" | "-L" | "-s" | "-d" | "-u" | "-k" | "-E" | "-a"
-            ) {
+            ) || matches!(
+                (name, option.as_str()),
+                (
+                    "env",
+                    "-C" | "-S" | "-u" | "--chdir" | "--unset" | "--split-string"
+                ) | (
+                    "stdbuf",
+                    "-i" | "-o" | "-e" | "--input" | "--output" | "--error"
+                ) | ("timeout", "-k" | "-s" | "--kill-after" | "--signal")
+            );
+            if takes_value {
                 rest = rest.get(1..).unwrap_or_default();
             }
         }
@@ -886,6 +1074,50 @@ fn operands(args: &[String]) -> Vec<String> {
         }
     }
     operands
+}
+
+/// The operands of a copy or move command and the GNU `-t` /
+/// `--target-directory` directories it writes to.
+fn target_directories(args: &[String]) -> (Vec<String>, Vec<String>) {
+    let mut targets = Vec::new();
+    let mut operands = Vec::new();
+    let mut options = true;
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        index += 1;
+        if options && arg == "--" {
+            options = false;
+            continue;
+        }
+        if options && arg == "-t" {
+            if let Some(value) = args.get(index) {
+                targets.push(value.clone());
+                index += 1;
+            }
+            continue;
+        }
+        if options && arg.starts_with("-t") && arg.len() > 2 {
+            targets.push(arg[2..].to_owned());
+            continue;
+        }
+        if options && arg == "--target-directory" {
+            if let Some(value) = args.get(index) {
+                targets.push(value.clone());
+                index += 1;
+            }
+            continue;
+        }
+        if options && let Some(value) = arg.strip_prefix("--target-directory=") {
+            targets.push(value.to_owned());
+            continue;
+        }
+        if options && arg.starts_with('-') && arg != "-" {
+            continue;
+        }
+        operands.push(arg.clone());
+    }
+    (targets, operands)
 }
 
 /// The script of `sh -c SCRIPT` and its combined flags (`-lc`, `-ec`).

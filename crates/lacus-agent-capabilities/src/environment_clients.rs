@@ -3,7 +3,10 @@
 //! The App Server owns the connection and UI registries and provides the
 //! read-only `SessionClientsHost`. This capability appends a snapshot of the
 //! attached connections at branch open and on every `ClientsChanged` fact.
-use crate::{branch_input::append_own, context_block};
+use crate::{
+    branch_input::{append_own, latest_keyed_raw},
+    context_block,
+};
 use lacus_agent_runtime::{
     BranchLifecycle, BranchPhase, Names, PartRegistry, PartScope, SessionIdentity, Timeline,
 };
@@ -226,7 +229,13 @@ impl DynPlugin for ClientsBranchPlugin {
                     _ = lifecycle.cancelled() => return,
                     active = phase.activated() => if !active { return },
                 }
-                let mut last = None;
+                let mut last = match latest_keyed_raw(&timeline, "environment-clients").await {
+                    Ok(text) => text,
+                    Err(error) => {
+                        tracing::warn!(%error, "client presence snapshot was not read");
+                        None
+                    }
+                };
                 loop {
                     let current = snapshot(&clients.0.presences(&session));
                     if last.as_deref() != Some(current.as_str()) {

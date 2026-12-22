@@ -125,7 +125,7 @@ pub(super) async fn stop(
     let owner = branch
         .service::<BackgroundExec>()
         .map_err(super::host_error)?;
-    match owner.stop(&input.task_id).await {
+    match owner.stop_cancelled(&input.task_id, cancel).await {
         Ok(ended) => Ok(ToolResult {
             is_error: (ended.status == ExecStatus::Failed).then_some(true),
             ..ToolResult::text(
@@ -136,6 +136,9 @@ pub(super) async fn stop(
             "Command is not a task of this branch. Use the Task ID returned by exec on this branch; use agent for Collaboration members. No command was stopped.",
             "exec_task_unknown",
         )),
+        Err(super::background::TaskError::Cancelled) => {
+            Err(HostError::Cancelled("Tool execution cancelled.".into()))
+        }
         Err(super::background::TaskError::Closed) => Err(HostError::Cancelled(
             lacus_agent_runtime::CAPABILITY_RELOADING.into(),
         )),

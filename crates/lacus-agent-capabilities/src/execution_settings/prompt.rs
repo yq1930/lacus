@@ -6,7 +6,7 @@
 //! register a Prompt source.
 use super::{ExecutionSettings, ExecutionSettingsHost, SOURCE};
 use crate::{
-    branch_input::append_own,
+    branch_input::{append_own, latest_keyed_raw},
     host::ToolExecutionContext,
     settings::{SettingsChanged, settings_changes},
     tool_registry::{ToolContribution, ToolHandler, ToolRegistry},
@@ -252,7 +252,13 @@ impl DynPlugin for SettingsSnapshotBranch {
                     _ = lifecycle.cancelled() => return,
                     active = phase.activated() => if !active { return },
                 }
-                let mut last = None;
+                let mut last = match latest_keyed_raw(&timeline, "execution-settings").await {
+                    Ok(text) => text,
+                    Err(error) => {
+                        tracing::warn!(%error, "execution settings snapshot was not read");
+                        None
+                    }
+                };
                 let mut pending = true;
                 loop {
                     if pending {

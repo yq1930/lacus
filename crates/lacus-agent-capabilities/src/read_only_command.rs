@@ -896,7 +896,8 @@ impl Scope {
             return false;
         };
         match program.text.as_str() {
-            "echo" | "printf" | "which" | "basename" | "dirname" | "tr" | "true" | "false" => true,
+            "echo" | "which" | "basename" | "dirname" | "tr" | "true" | "false" => true,
+            "printf" => printf_reads(args),
             "pwd" | "uniq" => args.iter().all(|arg| arg.starts_with('-')),
             "date" => args.iter().all(|arg| {
                 arg.starts_with('+')
@@ -1211,6 +1212,17 @@ impl Scope {
             || exact_long(opts, &["file"]);
         read && workspace_scope && exact_long(opts, &["no-includes"]) && self.files(dir, args)
     }
+}
+
+/// Whether `printf` only formats its arguments: no option may appear before
+/// `--`, and a leading `-...` format string needs that `--`.
+fn printf_reads(args: &[Word]) -> bool {
+    let args = match args.first() {
+        Some(first) if first.text == "--" => &args[1..],
+        Some(first) if first.starts_with('-') && first.text != "-" => return false,
+        _ => args,
+    };
+    !args.is_empty()
 }
 
 fn uname_flags(args: &[Word]) -> bool {

@@ -392,12 +392,6 @@ async fn unsupported_parameters_and_results_end_the_call() {
             }],
         },
         provider_tool,
-        StreamPart::Source(Source::Url {
-            id: "source".into(),
-            url: "https://example.test/source".into(),
-            title: None,
-            provider_metadata: None,
-        }),
         finish(FinishReasonUnified::ContentFilter, NativeUsage::default()),
     ];
     for part in cases {
@@ -413,6 +407,32 @@ async fn unsupported_parameters_and_results_end_the_call() {
             "{case}: the stream did not end after the failure"
         );
     }
+    let (stream, _, _, dropped) = fixture(vec![
+        Ok(start()),
+        Ok(StreamPart::Source(Source::Url {
+            id: "source".into(),
+            url: "https://example.test/source".into(),
+            title: None,
+            provider_metadata: None,
+        })),
+        Ok(finish(FinishReasonUnified::Stop, NativeUsage::default())),
+    ]);
+    let chunks = collect_or_stall(stream, "source ignored").await;
+    assert!(
+        chunks.iter().all(Result::is_ok),
+        "a source result is ignored: {chunks:?}"
+    );
+    assert!(
+        matches!(
+            chunks.last(),
+            Some(Ok(ModelChunk::MessageStop {
+                reason: ModelStopReason::EndTurn,
+                ..
+            }))
+        ),
+        "the turn completes cleanly after a source result"
+    );
+    assert!(dropped.load(Ordering::SeqCst));
 }
 
 #[tokio::test]

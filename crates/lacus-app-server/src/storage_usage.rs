@@ -10,6 +10,7 @@
 use crate::git_workspace::{self, GIT_TIMEOUT};
 use crate::methods::ManagementMethods;
 use crate::storage::{COMMAND_OUTPUT_DIRECTORY, SessionFootprint, SessionStore};
+use futures_util::StreamExt;
 use lacus_agent_capabilities::methods::{Interruption, MethodDecl, RpcError, params, reply};
 use lacus_agent_runtime::Names;
 use rutis::Ctx;
@@ -367,13 +368,19 @@ fn text(path: &Path) -> String {
 
 /// The main worktree, branch and uncommitted entries of `path` when it is
 /// still the root of a linked worktree.
-async fn worktree_facts(path: &Path) -> (Option<String>, Option<String>, Option<u64>) {
-    let found = git_workspace::place(&text(path)).await;
+async fn worktree_facts(
+    path: &Path,
+    cancel: &CancellationToken,
+) -> (Option<String>, Option<String>, Option<u64>) {
+    if cancel.is_cancelled() {
+        return (None, None, None);
+    }
+    let found = git_workspace::place_with_cancel(&text(path), Some(cancel)).await;
     match (found.root, found.main) {
         (Some(root), Some(main)) if Path::new(&root) == path && root != main => {
             let mut command = git_workspace::git(path);
             command.args(["status", "--porcelain"]);
-            let changed = git_workspace::run(command, GIT_TIMEOUT)
+            let changed = git_workspace::run_cancelled(command, GIT_TIMEOUT, cancel)
                 .await
                 .ok()
                 .map(|status| status.lines().filter(|line| !line.is_empty()).count() as u64);
@@ -433,17 +440,25 @@ async fn usage(
         .filter(|(_, session)| !session.internal)
         .map(|(cwd, session)| (cwd.clone(), *session))
         .collect();
-    let facts = futures_util::future::join_all(
-        measured
-            .worktrees
-            .iter()
-            .map(|(path, _, _)| worktree_facts(path)),
-    )
-    .await;
+    let worktree_paths: Vec<_> = measured
+        .worktrees
+        .iter()
+        .enumerate()
+        .map(|(index, (path, _, _))| (index, path.clone(), cancel.clone()))
+        .collect();
+    let mut facts: Vec<_> = futures_util::stream::iter(worktree_paths)
+        .map(|(index, path, cancel)| async move { (index, worktree_facts(&path, &cancel).await) })
+        .buffer_unordered(8)
+        .collect()
+        .await;
+    if cancel.is_cancelled() {
+        return Err(RpcError::interrupted());
+    }
+    facts.sort_by_key(|(index, _)| *index);
     let mut worktrees: Vec<WorktreeRow> = measured
         .worktrees
         .iter()
-        .zip(facts)
+        .zip(facts.into_iter().map(|(_, facts)| facts))
         .map(
             |((path, bytes, modified), (repository, branch, changed))| WorktreeRow {
                 path: text(path),

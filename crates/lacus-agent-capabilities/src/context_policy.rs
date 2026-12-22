@@ -609,34 +609,41 @@ impl ContextPolicy {
             .collect();
         let window = cut_window(&view.history, model);
         let mut events = Vec::new();
-        let mut offset = 0;
+        let mut cursor = window.map(|entry| entry.event_id.clone());
+        let mut boundary: Option<String> = None;
         loop {
             let page = self
                 .timeline
                 .query(rising_chain(
-                    window.map(|entry| entry.event_id.as_str()),
+                    cursor.as_deref(),
                     vec!["turn/start".into()],
-                    offset,
-                    CUT_PAGE,
+                    0,
+                    CUT_PAGE + 1,
                 ))
                 .await
                 .map_err(|error| HostError::failed(error.to_string()))?;
-            let short = (page.events.len() as u64) < CUT_PAGE;
-            events.extend(
-                page.events
-                    .into_iter()
-                    .zip(page.positions)
-                    .map(|(event, position)| OrderEvent {
-                        id: event.id.clone(),
-                        position,
-                        turn_start: true,
-                        boundary: false,
-                    }),
-            );
+            let short = (page.events.len() as u64) <= CUT_PAGE;
+            let mut last_id = None;
+            for (event, position) in page.events.into_iter().zip(page.positions) {
+                if boundary.as_deref() == Some(event.id.as_str()) {
+                    continue;
+                }
+                last_id = Some(event.id.clone());
+                events.push(OrderEvent {
+                    id: event.id.clone(),
+                    position,
+                    turn_start: true,
+                    boundary: false,
+                });
+            }
             if short {
                 break;
             }
-            offset += CUT_PAGE;
+            let Some(id) = last_id else {
+                break;
+            };
+            cursor = Some(id.clone());
+            boundary = Some(id);
         }
         let page = self
             .timeline
@@ -764,21 +771,27 @@ impl ContextPolicy {
                 "input/consumed".to_owned(),
             ]
             .to_vec();
-            let mut offset = 0;
+            let mut cursor = Some(turn.id.clone());
+            let mut boundary: Option<String> = None;
             loop {
                 let page = self
                     .timeline
                     .query(rising_chain(
-                        Some(turn.id.as_str()),
+                        cursor.as_deref(),
                         window.clone(),
-                        offset,
-                        WINDOW_PAGE,
+                        0,
+                        WINDOW_PAGE + 1,
                     ))
                     .await
                     .map_err(|error| HostError::failed(error.to_string()))?;
-                let short = (page.events.len() as u64) < WINDOW_PAGE;
+                let short = (page.events.len() as u64) <= WINDOW_PAGE;
+                let mut last_id = None;
                 let mut passed = false;
                 for (event, position) in page.events.into_iter().zip(page.positions) {
+                    if boundary.as_deref() == Some(event.id.as_str()) {
+                        continue;
+                    }
+                    last_id = Some(event.id.clone());
                     if later(&branches, &position, at) {
                         passed = true;
                         break;
@@ -788,27 +801,37 @@ impl ContextPolicy {
                 if short || passed {
                     break;
                 }
-                offset += WINDOW_PAGE;
+                let Some(id) = last_id else {
+                    break;
+                };
+                cursor = Some(id.clone());
+                boundary = Some(id);
             }
             self.supply_inputs(&mut events).await?;
         }
         let tools = previous.as_ref().map(|(cut, _)| cut.as_str());
         let mut tool_results = Vec::new();
-        let mut offset = 0;
+        let mut cursor = tools.map(str::to_owned);
+        let mut boundary: Option<String> = None;
         loop {
             let page = self
                 .timeline
                 .query(rising_chain(
-                    tools,
+                    cursor.as_deref(),
                     vec!["step/tool-result".to_owned()],
-                    offset,
-                    WINDOW_PAGE,
+                    0,
+                    WINDOW_PAGE + 1,
                 ))
                 .await
                 .map_err(|error| HostError::failed(error.to_string()))?;
-            let short = (page.events.len() as u64) < WINDOW_PAGE;
+            let short = (page.events.len() as u64) <= WINDOW_PAGE;
+            let mut last_id = None;
             let mut passed = false;
             for (event, position) in page.events.into_iter().zip(page.positions) {
+                if boundary.as_deref() == Some(event.id.as_str()) {
+                    continue;
+                }
+                last_id = Some(event.id.clone());
                 if let Some(at) = &cut_position
                     && later(&branches, &position, at)
                 {
@@ -820,7 +843,11 @@ impl ContextPolicy {
             if short || passed {
                 break;
             }
-            offset += WINDOW_PAGE;
+            let Some(id) = last_id else {
+                break;
+            };
+            cursor = Some(id.clone());
+            boundary = Some(id);
         }
         events.sort_by_key(|(position, _)| {
             let rank = branches
@@ -865,28 +892,40 @@ impl ContextPolicy {
             return Ok(empty());
         };
         let mut events: Vec<(TimelinePosition, Arc<AgentEvent>)> = Vec::new();
-        let mut offset = 0;
+        let mut cursor = Some(turn.id.clone());
+        let mut boundary: Option<String> = None;
         loop {
             let page = self
                 .timeline
                 .query(rising_chain(
-                    Some(turn.id.as_str()),
+                    cursor.as_deref(),
                     vec![
                         "turn/start".to_owned(),
                         "input/message".to_owned(),
                         "input/consumed".to_owned(),
                     ],
-                    offset,
-                    WINDOW_PAGE,
+                    0,
+                    WINDOW_PAGE + 1,
                 ))
                 .await
                 .map_err(|error| HostError::failed(error.to_string()))?;
-            let short = (page.events.len() as u64) < WINDOW_PAGE;
-            events.extend(page.positions.into_iter().zip(page.events));
+            let short = (page.events.len() as u64) <= WINDOW_PAGE;
+            let mut last_id = None;
+            for (event, position) in page.events.into_iter().zip(page.positions) {
+                if boundary.as_deref() == Some(event.id.as_str()) {
+                    continue;
+                }
+                last_id = Some(event.id.clone());
+                events.push((position, event));
+            }
             if short {
                 break;
             }
-            offset += WINDOW_PAGE;
+            let Some(id) = last_id else {
+                break;
+            };
+            cursor = Some(id.clone());
+            boundary = Some(id);
         }
         self.supply_inputs(&mut events).await?;
         events.sort_by_key(|(position, _)| {

@@ -415,12 +415,14 @@ impl SqliteTimelineStore {
         query: &TimelineQuery,
         range: RangeInclusive<u64>,
         rows: u64,
-    ) -> Result<Vec<StoredEvent>> {
+        skip: u64,
+    ) -> Result<(Vec<StoredEvent>, u64)> {
         let session = key.session_id.clone();
         let branch = key.branch_id.clone();
         let selection = query.clone();
         let fetch = range.clone();
         let descending = query.direction == TimelineQueryDirection::Descending;
+        let pre_skip = (query.event_id.is_none() && query.predicate.is_none()).then_some(skip);
         let mut reader = self.reader(RequestBodies::Rebuild);
         let fetched = holds(
             &self.db,
@@ -429,8 +431,8 @@ impl SqliteTimelineStore {
             move |connection, reader, state: &mut Option<Rows>| {
                 let rows = match state {
                     Some(rows) => rows,
-                    None => state.insert(Rows {
-                        fetched: query_rows(
+                    None => {
+                        let (fetched, skipped) = query_rows(
                             connection,
                             &session,
                             &branch,
@@ -438,9 +440,14 @@ impl SqliteTimelineStore {
                             &fetch,
                             Some(rows),
                             descending,
-                        )?,
-                        decoded: vec![],
-                    }),
+                            pre_skip,
+                        )?;
+                        state.insert(Rows {
+                            fetched,
+                            decoded: vec![],
+                            skipped,
+                        })
+                    }
                 };
                 rows.advance(connection, &session, reader)
             },
@@ -448,6 +455,7 @@ impl SqliteTimelineStore {
         .await?;
         self.finish(reader);
         let mut rows = fetched.expect("a finished read fetched its rows");
+        let pre_skipped = rows.skipped;
         let mut records: Vec<StoredEvent> = rows
             .records(&range, false)?
             .into_iter()
@@ -456,7 +464,11 @@ impl SqliteTimelineStore {
         if descending {
             records.sort_by_key(|record| std::cmp::Reverse(record.event.sequence));
         }
-        Ok(records)
+        let remaining = skip.saturating_sub(pre_skipped);
+        let remaining = usize::try_from(remaining).unwrap_or(usize::MAX);
+        let skipped_after = records.len().min(remaining);
+        let page: Vec<StoredEvent> = records.into_iter().skip(skipped_after).collect();
+        Ok((page, pre_skipped.saturating_add(skipped_after as u64)))
     }
     /// The records of `segments`, decoded with one reader of `request_bodies`.
     async fn segments(
@@ -1990,7 +2002,8 @@ fn query_rows(
     range: &RangeInclusive<u64>,
     rows: Option<u64>,
     descending: bool,
-) -> Result<VecDeque<Fetched>> {
+    pre_skip: Option<u64>,
+) -> Result<(VecDeque<Fetched>, u64)> {
     let start = sql_sequence(*range.start())?;
     let end = sql_sequence(*range.end())?;
     let text = |value: &str| rusqlite::types::Value::Text(value.to_owned());
@@ -2104,7 +2117,7 @@ fn query_rows(
         parameters.push(rusqlite::types::Value::Integer(rows as i64));
     }
     let mut statement = connection.prepare_cached(&sql).map_err(error)?;
-    statement
+    let raw = statement
         .query_map(params_from_iter(parameters), |row| {
             Ok((
                 read_sequence(row, 0)?,
@@ -2113,12 +2126,28 @@ fn query_rows(
                 row.get::<_, String>(3)?,
             ))
         })
-        .map_err(error)?
-        .map(|row| {
-            let (first, last, kind, body) = row.map_err(error)?;
-            Fetched::parse(first, last, kind, &body, None)
-        })
-        .collect()
+        .map_err(error)?;
+    let mut fetched = VecDeque::new();
+    let mut skipped = 0u64;
+    let mut skipping = pre_skip;
+    for row in raw {
+        let (first, last, kind, body) = row.map_err(error)?;
+        if let Some(remaining) = skipping {
+            if remaining > 0 {
+                let start = (*range.start()).max(first);
+                let end = (*range.end()).min(last);
+                let count = if start <= end { end - start + 1 } else { 0 };
+                if count > 0 && count <= remaining {
+                    skipping = Some(remaining - count);
+                    skipped = skipped.saturating_add(count);
+                    continue;
+                }
+            }
+            skipping = None;
+        }
+        fetched.push_back(Fetched::parse(first, last, kind, &body, None)?);
+    }
+    Ok((fetched, skipped))
 }
 /// The SQLite value a predicate's JSON scalar binds as. JSON `true` and
 /// `false` extract as 1 and 0, and a number binds as the integer or real it
@@ -2143,6 +2172,7 @@ fn json_value(value: &serde_json::Value) -> Result<rusqlite::types::Value> {
 struct Rows {
     fetched: VecDeque<Fetched>,
     decoded: Vec<Fetched>,
+    skipped: u64,
 }
 impl Rows {
     /// The rows of `key` that hold a sequence of `range`.
@@ -2179,6 +2209,7 @@ impl Rows {
         Ok(Self {
             fetched,
             decoded: vec![],
+            skipped: 0,
         })
     }
     /// Decodes rows in order: `true` once every row is decoded, `false`
@@ -2987,9 +3018,10 @@ impl TimelineStore for SqliteTimelineStore {
             let offset = usize::try_from(query.offset).unwrap_or(usize::MAX);
             let limit = usize::try_from(query.limit.get()).unwrap_or(usize::MAX);
             let rows = u64::try_from(offset.saturating_add(limit)).unwrap_or(u64::MAX);
-            let records = self.query_page(key, query, from..=through, rows).await?;
-            let skipped = records.len().min(offset);
-            let page: Vec<StoredEvent> = records.into_iter().skip(skipped).take(limit).collect();
+            let (records, skipped) = self
+                .query_page(key, query, from..=through, rows, query.offset)
+                .await?;
+            let page: Vec<StoredEvent> = records.into_iter().take(limit).collect();
             Ok(TimelineQueryPage {
                 positions: page
                     .iter()
@@ -3243,7 +3275,11 @@ pub(super) async fn validate_session(
                             let (first, last, kind, body, event_id) = row.map_err(error)?;
                             Fetched::parse(first, last, kind, &body, event_id)
                         }).collect::<Result<_>>()?;
-                        rows.insert(Rows { fetched, decoded: vec![] })
+                        rows.insert(Rows {
+                            fetched,
+                            decoded: vec![],
+                            skipped: 0,
+                        })
                     }
                 };
                 rows.advance(connection, &key.session_id, reader)

@@ -49,6 +49,8 @@ pub enum TaskError {
     Unknown,
     /// This instance was unloaded.
     Closed,
+    /// The caller cancelled while waiting for the task to end.
+    Cancelled,
 }
 
 struct Task {
@@ -300,6 +302,17 @@ impl BackgroundExec {
     /// does not wake. Returns once its `exec/ended` is dispatched; a task that
     /// already ended keeps its result and its wake.
     pub async fn stop(&self, task_id: &str) -> Result<ExecEndedData, TaskError> {
+        self.stop_cancelled(task_id, &CancellationToken::new())
+            .await
+    }
+
+    /// [`Self::stop`] with a cancellation token that stops waiting for the
+    /// terminal event without undoing the stop already requested.
+    pub async fn stop_cancelled(
+        &self,
+        task_id: &str,
+        cancel: &CancellationToken,
+    ) -> Result<ExecEndedData, TaskError> {
         let mut ended = {
             let mut state = self.state.lock().unwrap();
             if state.closed {
@@ -312,11 +325,13 @@ impl BackgroundExec {
             task.cancel.cancel();
             task.ended.subscribe()
         };
-        ended
-            .wait_for(Option::is_some)
-            .await
-            .map(|done| done.clone().expect("waited for Some"))
-            .map_err(|_| TaskError::Closed)
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => Err(TaskError::Cancelled),
+            done = ended.wait_for(Option::is_some) => done
+                .map(|done| done.clone().expect("waited for Some"))
+                .map_err(|_| TaskError::Closed),
+        }
     }
 
     fn consume(

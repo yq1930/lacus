@@ -611,22 +611,32 @@ impl ContextPreparation {
         };
         let kinds: Vec<String> = REPLY_KINDS.iter().map(|kind| (*kind).to_owned()).collect();
         let mut content = Vec::new();
-        let mut offset = 0;
+        let mut cursor = Some(event.id.clone());
+        let mut boundary: Option<String> = None;
         for _ in 0..REPLY_PAGES {
-            let mut query = rising_chain(Some(&event.id), kinds.clone(), offset, REPLY_PAGE);
+            let mut query = rising_chain(cursor.as_deref(), kinds.clone(), 0, REPLY_PAGE + 1);
             query.predicate = Some(TimelineQueryPredicate {
                 path: "request_id".into(),
                 value: serde_json::json!(data.request_id),
             });
             let page = self.timeline.query(query).await?;
-            for event in &page.events {
+            let raw = page.events.len() as u64;
+            let fresh: Vec<_> = page
+                .events
+                .into_iter()
+                .filter(|event| boundary.as_deref() != Some(event.id.as_str()))
+                .collect();
+            let take = fresh.len().min(REPLY_PAGE as usize);
+            for event in fresh.iter().take(take) {
                 // Only the text is used; a part the fold cannot place is skipped.
                 let _ = fold_output_parts(&mut content, &event.kind);
             }
-            if (page.events.len() as u64) < REPLY_PAGE {
+            if raw < REPLY_PAGE + 1 || take == 0 {
                 break;
             }
-            offset += REPLY_PAGE;
+            let id = fresh[take - 1].id.clone();
+            cursor = Some(id.clone());
+            boundary = Some(id);
         }
         Ok(Some((data.request.clone(), content)))
     }

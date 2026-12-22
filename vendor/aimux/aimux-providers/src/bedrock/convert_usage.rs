@@ -23,7 +23,7 @@ pub fn convert_usage(usage: Option<&BedrockUsage>) -> aimux_core::types::Usage {
 
     Usage {
         input_tokens: aimux_core::types::InputTokenUsage {
-            total: Some(input + cache_read + cache_write),
+            total: Some(input.saturating_add(cache_read).saturating_add(cache_write)),
             no_cache: Some(input),
             cache_read: Some(cache_read),
             cache_write: Some(cache_write),

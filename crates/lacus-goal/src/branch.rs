@@ -986,14 +986,26 @@ impl Owner {
     /// The goal an inherited prefix left live, read newest first from the
     /// chain, if the branch has no copied facts to answer it (A11).
     async fn inherited_live(&self, at: u64) -> Result<bool, AgentError> {
-        let mut offset = 0;
+        let mut cursor: Option<String> = None;
+        let mut boundary: Option<String> = None;
         loop {
-            let mut query = read_page(TimelineQueryScope::Chain, Some(at), INHERITED_PAGE, false);
+            let mut query = read_page(
+                TimelineQueryScope::Chain,
+                if cursor.is_none() { Some(at) } else { None },
+                INHERITED_PAGE + 1,
+                false,
+            );
             query.kinds = vec!["input/message".into()];
             query.direction = TimelineQueryDirection::Descending;
-            query.offset = offset;
+            query.from_event = cursor.clone();
             let reply = self.timeline.query(query).await?;
+            let raw = reply.events.len() as u64;
+            let mut last_id = None;
             for (index, event) in reply.events.iter().enumerate() {
+                if boundary.as_deref() == Some(event.id.as_str()) {
+                    continue;
+                }
+                last_id = Some(event.id.clone());
                 if reply.positions[index].branch_id == self.branch_id {
                     continue;
                 }
@@ -1019,10 +1031,14 @@ impl Owner {
                     return Ok(live);
                 }
             }
-            if (reply.events.len() as u64) < INHERITED_PAGE {
+            if raw < INHERITED_PAGE + 1 {
                 return Ok(false);
             }
-            offset += reply.events.len() as u64;
+            let Some(id) = last_id else {
+                return Ok(false);
+            };
+            cursor = Some(id.clone());
+            boundary = Some(id);
         }
     }
 }

@@ -11,24 +11,36 @@ use tokio::{
 use url::Url;
 
 pub struct Capture {
-    ipv4: TcpListener,
-    ipv6: TcpListener,
+    ipv4: Option<TcpListener>,
+    ipv6: Option<TcpListener>,
     redirect: Url,
 }
 impl Capture {
     pub async fn bind(redirect: &str) -> Option<Self> {
         let redirect = Url::parse(redirect).ok()?;
-        if redirect.scheme() != "http"
-            || !matches!(
-                redirect.host_str(),
-                Some("localhost" | "127.0.0.1" | "[::1]")
-            )
-        {
+        if redirect.scheme() != "http" {
             return None;
         }
         let port = redirect.port_or_known_default()?;
-        let ipv4 = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await.ok()?;
-        let ipv6 = TcpListener::bind((Ipv6Addr::LOCALHOST, port)).await.ok()?;
+        let (ipv4, ipv6) = match redirect.host_str()? {
+            "127.0.0.1" => (
+                Some(TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await.ok()?),
+                None,
+            ),
+            "[::1]" | "::1" => (
+                None,
+                Some(TcpListener::bind((Ipv6Addr::LOCALHOST, port)).await.ok()?),
+            ),
+            "localhost" => {
+                let ipv4 = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await.ok();
+                let ipv6 = TcpListener::bind((Ipv6Addr::LOCALHOST, port)).await.ok();
+                if ipv4.is_none() && ipv6.is_none() {
+                    return None;
+                }
+                (ipv4, ipv6)
+            }
+            _ => return None,
+        };
         Some(Self {
             ipv4,
             ipv6,
@@ -37,7 +49,19 @@ impl Capture {
     }
     pub async fn receive(self) -> Result<(String, TcpStream)> {
         loop {
-            let (mut stream, _) = tokio::select! { value = self.ipv4.accept() => value?, value = self.ipv6.accept() => value? };
+            let ipv4 = async {
+                match &self.ipv4 {
+                    Some(listener) => listener.accept().await,
+                    None => std::future::pending().await,
+                }
+            };
+            let ipv6 = async {
+                match &self.ipv6 {
+                    Some(listener) => listener.accept().await,
+                    None => std::future::pending().await,
+                }
+            };
+            let (mut stream, _) = tokio::select! { value = ipv4 => value?, value = ipv6 => value? };
             let request = tokio::time::timeout(Duration::from_secs(2), async {
                 let mut request = Vec::new();
                 let mut reader = BufReader::new((&mut stream).take(16385));

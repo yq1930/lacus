@@ -167,7 +167,14 @@ pub(super) fn write_atomic(path: &Path, value: &impl Serialize) -> std::io::Resu
         .unwrap_or_default();
     let temporary = directory.join(format!(".{file_name}.{}", uuid::Uuid::new_v4()));
     let result = (|| {
-        let mut file = std::fs::File::create(&temporary)?;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&temporary)?;
         let mut text = serde_json::to_vec_pretty(value).expect("configuration serializes");
         text.push(b'\n');
         file.write_all(&text)?;

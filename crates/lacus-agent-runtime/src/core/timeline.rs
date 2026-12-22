@@ -235,7 +235,8 @@ impl Timeline {
     pub fn ancestors(&self) -> Vec<(String, u64)> {
         self.0.ancestors.clone()
     }
-    pub(crate) fn restored_sequence(&self) -> u64 {
+    /// The sequence this Timeline was restored at; 0 for a new branch.
+    pub fn restored_sequence(&self) -> u64 {
         self.0.restored_sequence
     }
     /// Appends one event; it is published once its batch commits. Parts in

@@ -619,6 +619,7 @@ impl DynPlugin for WorkspaceToolsPlugin {
                                 "No live output is available for this task",
                             ),
                             background::TaskError::Closed => RpcError::reloading(),
+                            background::TaskError::Cancelled => RpcError::interrupted(),
                         })
                     })
                 }),
@@ -658,6 +659,7 @@ impl DynPlugin for WorkspaceToolsPlugin {
                                     "No command of this call can move to the background",
                                 ),
                                 background::TaskError::Closed => RpcError::reloading(),
+                                background::TaskError::Cancelled => RpcError::interrupted(),
                             })?;
                         Ok(serde_json::json!({}))
                     })

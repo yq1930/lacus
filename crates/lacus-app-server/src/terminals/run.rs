@@ -20,6 +20,7 @@ use std::{
     sync::Arc,
     time::Duration,
 };
+use tokio::sync::mpsc::error::TrySendError;
 use tokio_util::sync::CancellationToken;
 
 pub(super) const NAME: &str = "terminal_run";
@@ -288,7 +289,19 @@ impl RunTool {
         }
         let mut line = command.clone().into_bytes();
         line.push(b'\r');
-        if exited(&terminal) || terminal.input.send(line).is_err() {
+        let sent = if exited(&terminal) {
+            false
+        } else {
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => {
+                    let _ = self.terminals.close(&id).await;
+                    return Err("The terminal command was cancelled before it could be typed.".into());
+                }
+                result = terminal.input.send(line) => result.is_ok(),
+            }
+        };
+        if !sent || exited(&terminal) {
             let owned = self.terminals.owned(&self.owner);
             return Ok(ToolResult::error(format!(
                 "The terminal's shell ended before the command could run, so it did not run.\n\n{}",
@@ -338,10 +351,19 @@ impl RunTool {
                 tool::read(&owned, &chosen, LINES, None)
             )));
         }
+        if cancel.is_cancelled() {
+            return Err("The stop was cancelled.".into());
+        }
         terminal
             .input
-            .send(INTERRUPT.to_vec())
-            .map_err(|_| "The terminal no longer takes input.".to_owned())?;
+            .try_send(INTERRUPT.to_vec())
+            .map_err(|error| match error {
+                TrySendError::Full(_) => {
+                    "The terminal input buffer is full; the terminal could not be stopped."
+                        .to_owned()
+                }
+                TrySendError::Closed(_) => "The terminal no longer takes input.".to_owned(),
+            })?;
         if !wait.is_zero() {
             let _ = tool::wait_for_output(terminal, wait, STOP_QUIET, cancel).await;
         }

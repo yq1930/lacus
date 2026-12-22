@@ -203,7 +203,7 @@ pub(crate) async fn run(command: Command, limit: Duration) -> Result<String, Fai
     run_inner(command, limit, None).await
 }
 
-async fn run_cancelled(
+pub(crate) async fn run_cancelled(
     command: Command,
     limit: Duration,
     cancel: &CancellationToken,
@@ -812,7 +812,7 @@ pub(crate) async fn place(path: &str) -> Place {
     place_with_cancel(path, None).await
 }
 
-async fn place_with_cancel(path: &str, cancel: Option<&CancellationToken>) -> Place {
+pub(crate) async fn place_with_cancel(path: &str, cancel: Option<&CancellationToken>) -> Place {
     let dir = Path::new(path);
     let mut place = Place {
         path: path.to_owned(),

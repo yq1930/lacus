@@ -187,7 +187,15 @@ async fn drive(
                         let _ = reply.send(result.map_err(|error| boundary(Box::new(error))));
                     }
                     Ok(Message::Notice { method, params }) => {
-                        if notices.try_send(Native::Notice { method, params }).is_err() { break 'connection; }
+                        tokio::select! {
+                            biased;
+                            () = stop.cancelled() => break 'connection,
+                            result = notices.send(Native::Notice { method, params }) => {
+                                if result.is_err() {
+                                    break 'connection;
+                                }
+                            }
+                        }
                     }
                     Err(error) if error.downcast_ref::<std::io::Error>().is_some() => break,
                     Err(_) => break 'connection,
@@ -203,7 +211,12 @@ async fn drive(
         for (_, reply) in pending.drain() {
             let _ = reply.send(Err(unavailable()));
         }
-        if notices.try_send(Native::Lost).is_err() {
+        let lost = tokio::select! {
+            biased;
+            () = stop.cancelled() => break 'connection,
+            result = notices.send(Native::Lost) => result.is_ok(),
+        };
+        if !lost {
             break;
         }
         let instance = client.instance_id().to_owned();
@@ -230,7 +243,13 @@ async fn drive(
                     client = restored;
                     usable = true;
                     { let mut state = state.write().unwrap(); state.ready = true; state.features = client.features().to_vec(); }
-                    if notices.try_send(Native::Restored { same_instance:client.instance_id() == instance,generation:state.read().unwrap().generation,deadline }).is_err() { break 'connection; }
+                    tokio::select! {
+                        biased;
+                        () = stop.cancelled() => break 'connection,
+                        result = notices.send(Native::Restored { same_instance:client.instance_id() == instance,generation:state.read().unwrap().generation,deadline }) => {
+                            if result.is_err() { break 'connection; }
+                        }
+                    }
                     break;
                 }
                 call = calls.recv()=>{
@@ -251,5 +270,5 @@ async fn drive(
         })
         .await;
     }
-    let _ = notices.try_send(Native::Closed);
+    let _ = tokio::time::timeout(Duration::from_secs(1), notices.send(Native::Closed)).await;
 }

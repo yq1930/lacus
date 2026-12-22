@@ -19,10 +19,10 @@ pub fn convert_xai_responses_usage(usage: &XaiResponsesUsage) -> aimux_core::typ
     let input_total = if input_includes_cached {
         usage.input_tokens
     } else {
-        usage.input_tokens + cache_read
+        usage.input_tokens.saturating_add(cache_read)
     };
     let input_no_cache = if input_includes_cached {
-        usage.input_tokens - cache_read
+        usage.input_tokens.saturating_sub(cache_read)
     } else {
         usage.input_tokens
     };
@@ -36,7 +36,7 @@ pub fn convert_xai_responses_usage(usage: &XaiResponsesUsage) -> aimux_core::typ
         },
         output_tokens: aimux_core::types::OutputTokenUsage {
             total: Some(usage.output_tokens as u32),
-            text: Some((usage.output_tokens - reasoning) as u32),
+            text: Some(usage.output_tokens.saturating_sub(reasoning) as u32),
             reasoning: Some(reasoning as u32),
         },
         // RFC-0015 P0-3: keep the raw provider usage payload.

@@ -1274,7 +1274,7 @@ impl Connection {
                 }
                 let result = session
                     .service::<BackgroundExec>(&p.branch_id)?
-                    .stop(&p.task_id)
+                    .stop_cancelled(&p.task_id, &rpc.unloading)
                     .await
                     .map_err(|error| match error {
                         TaskError::Unknown => RpcError::app(
@@ -1283,6 +1283,7 @@ impl Connection {
                             "Command is not a task of this branch",
                         ),
                         TaskError::Closed => RpcError::reloading(),
+                        TaskError::Cancelled => RpcError::interrupted(),
                     })?;
                 Reply::ExecEnded(result)
             }

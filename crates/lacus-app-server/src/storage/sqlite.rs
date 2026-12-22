@@ -23,6 +23,9 @@ const MIN_FORMAT: u32 = UPGRADES[0].0;
 /// SQLite's own automatic threshold (1000 pages of 4 KiB) moved off the
 /// commit path.
 const CHECKPOINT_BYTES: u64 = 4 * 1024 * 1024;
+/// WAL frames after which the writer checkpoints, about [`CHECKPOINT_BYTES`]
+/// at 4 KiB pages; the writer's WAL hook keeps the live count.
+const CHECKPOINT_FRAMES: usize = 1024;
 /// The WAL file is truncated to this size when a checkpoint restarts it.
 const WAL_LIMIT_BYTES: i64 = 64 * 1024 * 1024;
 /// The process connection's page cache in KiB. A measurement over a 650 MB
@@ -504,6 +507,8 @@ pub struct SqliteStorage {
     idle: tokio::sync::Notify,
     pub(super) path: PathBuf,
     upgraded_from: Option<u32>,
+    wal_frames: Arc<AtomicUsize>,
+    next_checkpoint_frames: AtomicUsize,
 }
 /// The read-only connections that serve reads while the writer keeps its own
 /// (#599). Four let the catalog scan, a history page and the settings,
@@ -555,6 +560,19 @@ fn busy(retries: i32) -> bool {
     }
     std::thread::sleep(Duration::from_millis(1));
     true
+}
+/// Records the WAL frame count SQLite reports after each commit.
+unsafe extern "C" fn wal_frames_hook(
+    user_data: *mut std::ffi::c_void,
+    _db: *mut rusqlite::ffi::sqlite3,
+    _db_name: *const std::ffi::c_char,
+    pages: std::ffi::c_int,
+) -> std::ffi::c_int {
+    // SAFETY: the storage keeps the pointed-to counter alive as long as the
+    // connection whose hook receives it.
+    let frames = unsafe { &*(user_data as *const AtomicUsize) };
+    frames.store(pages.max(0) as usize, Ordering::Relaxed);
+    rusqlite::ffi::SQLITE_OK
 }
 fn functions(connection: &Connection) -> Result<()> {
     connection
@@ -754,6 +772,14 @@ impl SqliteStorage {
             .map_err(storage)?;
         let _ = std::fs::remove_file(startup_note_path(&path));
         let readers = Readers::open(&path)?;
+        let wal_frames = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::as_ptr(&wal_frames) as *mut std::ffi::c_void;
+        // SAFETY: `counter` points to the `Arc<AtomicUsize>` moved into the
+        // storage below, which outlives this connection, and the callback only
+        // stores into it.
+        unsafe {
+            rusqlite::ffi::sqlite3_wal_hook(connection.handle(), Some(wal_frames_hook), counter);
+        }
         Ok(Arc::new(Self {
             connection: Mutex::new(Some(connection)),
             readers,
@@ -765,6 +791,8 @@ impl SqliteStorage {
             idle: tokio::sync::Notify::new(),
             path,
             upgraded_from,
+            wal_frames,
+            next_checkpoint_frames: AtomicUsize::new(CHECKPOINT_FRAMES),
         }))
     }
     /// Opens an existing database for one read pass of the Timeline export
@@ -807,6 +835,8 @@ impl SqliteStorage {
                 idle: tokio::sync::Notify::new(),
                 path,
                 upgraded_from: None,
+                wal_frames: Arc::new(AtomicUsize::new(0)),
+                next_checkpoint_frames: AtomicUsize::new(CHECKPOINT_FRAMES),
             }),
             format,
         ))
@@ -901,6 +931,9 @@ impl SqliteStorage {
             let mut connection = Connection::open(&path).map_err(storage)?;
             connection.busy_handler(Some(busy)).map_err(storage)?;
             connection
+                .pragma_update(None, "synchronous", "NORMAL")
+                .map_err(storage)?;
+            connection
                 .pragma_update(None, "wal_autocheckpoint", 0)
                 .map_err(storage)?;
             connection
@@ -973,7 +1006,8 @@ impl SqliteStorage {
     /// alone: a read snapshot, such as an export's, keeps the WAL growing
     /// until it ends, and the next call then copies and restarts it.
     pub(super) fn checkpoint(&self) {
-        if self.wal_bytes() < CHECKPOINT_BYTES {
+        let frames = self.wal_frames.load(Ordering::Relaxed);
+        if frames < self.next_checkpoint_frames.load(Ordering::Relaxed) {
             return;
         }
         let mut guard = self
@@ -983,8 +1017,55 @@ impl SqliteStorage {
         let Some(connection) = guard.as_mut() else {
             return;
         };
-        if let Err(error) = connection.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(())) {
-            tracing::error!(db_path = %self.path.display(), phase = "checkpoint", pid = std::process::id(), %error, "storage.transaction");
+        let passive = connection.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        });
+        match passive {
+            Ok((busy_flag, log, checkpointed)) => {
+                let log_frames = log.max(0);
+                let log = usize::try_from(log_frames).unwrap_or(usize::MAX);
+                if busy_flag != 0 || checkpointed != log_frames {
+                    self.next_checkpoint_frames
+                        .store(log.saturating_add(CHECKPOINT_FRAMES), Ordering::Relaxed);
+                    return;
+                }
+                self.next_checkpoint_frames
+                    .store(CHECKPOINT_FRAMES, Ordering::Relaxed);
+                self.wal_frames.store(0, Ordering::Relaxed);
+                if self.wal_bytes() > CHECKPOINT_BYTES {
+                    // A PASSIVE checkpoint leaves the physical WAL at its
+                    // high-water mark; restart and truncate it without waiting
+                    // on a reader that took a snapshot meanwhile.
+                    let truncated = (|| -> Result<()> {
+                        connection.busy_handler(None).map_err(storage)?;
+                        let result = connection
+                            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+                            .map(|_| ())
+                            .map_err(storage);
+                        let restored = connection.busy_handler(Some(busy)).map_err(storage);
+                        result?;
+                        restored
+                    })();
+                    if let Err(error) = truncated {
+                        tracing::debug!(
+                            db_path = %self.path.display(),
+                            phase = "checkpoint-truncate",
+                            pid = std::process::id(),
+                            %error,
+                            "storage.transaction"
+                        );
+                    }
+                }
+            }
+            Err(error) => {
+                self.next_checkpoint_frames
+                    .store(frames.saturating_add(CHECKPOINT_FRAMES), Ordering::Relaxed);
+                tracing::error!(db_path = %self.path.display(), phase = "checkpoint", pid = std::process::id(), %error, "storage.transaction");
+            }
         }
     }
     fn wal_bytes(&self) -> u64 {
@@ -1021,6 +1102,15 @@ impl SqliteStorage {
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
                 if let Some(connection) = guard.take() {
+                    // SAFETY: `connection` owns this hook; unregistering it
+                    // keeps the callback from firing while it closes or drops.
+                    unsafe {
+                        rusqlite::ffi::sqlite3_wal_hook(
+                            connection.handle(),
+                            None,
+                            std::ptr::null_mut(),
+                        );
+                    }
                     if let Ok(false) = connection.is_readonly("main")
                         && let Err(error) =
                             connection.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
@@ -1044,6 +1134,23 @@ impl SqliteStorage {
         })
         .await
         .map_err(storage)?
+    }
+}
+
+impl Drop for SqliteStorage {
+    fn drop(&mut self) {
+        let guard = self
+            .connection
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(connection) = guard.as_ref() {
+            // SAFETY: the hook was registered with this connection's handle;
+            // unregistering it before the field drops keeps it from firing
+            // against the already-released frame counter.
+            unsafe {
+                rusqlite::ffi::sqlite3_wal_hook(connection.handle(), None, std::ptr::null_mut());
+            }
+        }
     }
 }
 

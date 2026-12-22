@@ -592,6 +592,7 @@ impl Permission {
             rule.decision == CommandRuleDecision::Deny
                 && (command
                     .split(COMMAND_SEPARATORS)
+                    .flat_map(|segment| segment.split(['{', '}']))
                     .any(|segment| denies(rule, &segment.split_whitespace().collect::<Vec<_>>()))
                     || shell_words.iter().any(|words| {
                         denies(

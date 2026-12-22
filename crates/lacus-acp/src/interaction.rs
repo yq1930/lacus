@@ -33,10 +33,10 @@ pub(crate) async fn approval(
     let member = approval.call.name == MEMBER_APPROVAL_ALLOW;
     let detail_params = json!({"sessionId":approval.session_id,"branchId":approval.branch_id,"requestId":approval.request_id});
     let mut detail = if member {
-        Some(
-            rpc.typed::<MemberApprovalDetail>(MEMBER_APPROVAL_GET, detail_params.clone())
-                .await,
-        )
+        Some(tokio::select! {
+            () = stop.cancelled() => return None,
+            result = rpc.typed::<MemberApprovalDetail>(MEMBER_APPROVAL_GET, detail_params.clone()) => result,
+        })
     } else {
         None
     };
@@ -102,10 +102,10 @@ pub(crate) async fn approval(
         if !member || decision == "deny" {
             return Some(args(decision));
         }
-        detail = Some(
-            rpc.typed::<MemberApprovalDetail>(MEMBER_APPROVAL_GET, detail_params.clone())
-                .await,
-        );
+        detail = Some(tokio::select! {
+            () = stop.cancelled() => return None,
+            result = rpc.typed::<MemberApprovalDetail>(MEMBER_APPROVAL_GET, detail_params.clone()) => result,
+        });
         if matches!(detail, Some(Ok(MemberApprovalDetail::Pending { .. }))) {
             return Some(args("allow"));
         }

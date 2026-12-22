@@ -55,24 +55,40 @@ pub fn deny_candidates(words: &[&str]) -> Vec<Vec<String>> {
     candidates.push(words.iter().map(|word| (*word).to_owned()).collect());
     let unquoted: Vec<String> = words
         .iter()
-        .map(|word| word.replace(['\'', '"'], ""))
+        .map(|word| word.replace(['\'', '"', '\\'], ""))
         .filter(|word| !word.is_empty())
         .collect();
     candidates.push(unquoted.clone());
-    let Some(start) = unquoted.iter().position(|word| !is_assignment(word)) else {
+    let mut start = 0;
+    loop {
+        while unquoted.get(start).is_some_and(|word| is_assignment(word)) {
+            start += 1;
+        }
+        if unquoted
+            .get(start)
+            .is_some_and(|word| PREFIX_KEYWORDS.contains(&word.as_str()))
+        {
+            start += 1;
+            continue;
+        }
+        break;
+    }
+    let Some(first) = unquoted.get(start) else {
         return candidates;
     };
     let rest = &unquoted[start..];
     candidates.push(named(rest));
-    let Some(first) = rest.first() else {
-        return candidates;
-    };
     let program = first.rsplit('/').next().unwrap_or("");
     if WRAPPERS.contains(&program) {
         candidates.extend((1..rest.len()).map(|index| named(&rest[index..])));
     }
     candidates
 }
+
+/// POSIX shell prefix and control keywords that may stand before a command.
+const PREFIX_KEYWORDS: [&str; 11] = [
+    "!", "{", "}", "if", "then", "else", "elif", "do", "while", "until", "coproc",
+];
 
 /// `words` after the `count` words of a wrapper, when it leaves a command.
 fn tail(words: &[String], count: usize) -> Option<&[String]> {

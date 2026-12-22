@@ -19,8 +19,11 @@ use lacus_agent_types::{
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
+    future::Future,
     io::{ErrorKind, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
+    sync::{Arc, LazyLock},
+    task::{Context, Poll, Wake},
     time::{Duration, Instant},
 };
 use tokio_util::sync::CancellationToken;
@@ -49,6 +52,9 @@ pub(super) const PARSE_TIMEOUT: Duration = Duration::from_secs(60);
 /// PDF objects nest as deep as the file says, and a parser recursing through
 /// them must not overflow the stack of the process hosting every Session.
 pub(super) const PARSE_STACK_BYTES: usize = 64 * 1024 * 1024;
+/// How many document parsers may run at once, including abandoned ones.
+static PARSE_PERMITS: LazyLock<Arc<tokio::sync::Semaphore>> =
+    LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(4)));
 
 /// Known binary extensions, refused once the head shows the content is not an
 /// image.
@@ -1235,7 +1241,7 @@ fn read_pdf(
             json!({ "code": "pdf_too_large", "bytes": size, "limit": PDF_MAX_BYTES }),
         ));
     }
-    let bytes = match read_all(file, size, display, cancel)? {
+    let bytes = match read_all(file, PDF_MAX_BYTES, display, cancel)? {
         Ok(bytes) => bytes,
         Err(result) => return Ok(result),
     };
@@ -1294,20 +1300,43 @@ fn read_pdf(
 /// The whole file, read from its start.
 fn read_all(
     file: &mut std::fs::File,
-    size: u64,
+    max_bytes: u64,
     display: &str,
     cancel: &CancellationToken,
 ) -> Result<Result<Vec<u8>, ToolResult>, Cancelled> {
+    let metadata = match file.metadata() {
+        Ok(metadata) => metadata,
+        Err(error) => return Ok(Err(open_failure(&error, display))),
+    };
+    if !metadata.is_file() {
+        return Ok(Err(not_regular(display)));
+    }
+    let too_large = |bytes: u64| {
+        failed(
+            format!("{display} is too large for read: {bytes} bytes, limit is {max_bytes} bytes."),
+            json!({ "code": "file_too_large", "bytes": bytes, "limit": max_bytes }),
+        )
+    };
+    if metadata.len() > max_bytes {
+        return Ok(Err(too_large(metadata.len())));
+    }
     if let Err(error) = file.seek(SeekFrom::Start(0)) {
         return Ok(Err(open_failure(&error, display)));
     }
-    let mut bytes = Vec::with_capacity(size as usize);
+    let mut bytes =
+        Vec::with_capacity(usize::try_from(metadata.len().min(4 * 1024 * 1024)).unwrap_or(0));
     let mut chunk = vec![0; CHUNK_BYTES];
     loop {
         Cancelled::check(cancel)?;
         match file.read(&mut chunk) {
             Ok(0) => return Ok(Ok(bytes)),
-            Ok(read) => bytes.extend_from_slice(&chunk[..read]),
+            Ok(read) => {
+                let total = bytes.len().saturating_add(read);
+                if u64::try_from(total).unwrap_or(u64::MAX) > max_bytes {
+                    return Ok(Err(too_large(u64::try_from(total).unwrap_or(u64::MAX))));
+                }
+                bytes.extend_from_slice(&chunk[..read]);
+            }
             Err(error) if error.kind() == ErrorKind::Interrupted => {}
             Err(error) => return Ok(Err(open_failure(&error, display))),
         }
@@ -1316,18 +1345,31 @@ fn read_all(
 
 /// `parse` on a thread of its own, since malformed input can make a parser
 /// panic or run long; a read cancelled or timed out leaves that thread to
-/// finish on its own.
+/// finish on its own while it keeps one of the process's parse permits.
 fn off_thread<T: Send + 'static>(
     name: &str,
     parse: impl FnOnce() -> Result<T, String> + Send + 'static,
     cancel: &CancellationToken,
 ) -> Result<Result<T, String>, Cancelled> {
     let unreadable = || "the file could not be parsed".to_owned();
+    let permit = block_on(async {
+        let semaphore = Arc::clone(&PARSE_PERMITS);
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => None,
+            permit = semaphore.acquire_owned() => permit.ok(),
+        }
+    });
+    let Some(permit) = permit else {
+        return Err(Cancelled);
+    };
+    Cancelled::check(cancel)?;
     let (sender, receiver) = std::sync::mpsc::channel();
     let spawned = std::thread::Builder::new()
         .name(name.into())
         .stack_size(PARSE_STACK_BYTES)
         .spawn(move || {
+            let _permit = permit;
             let parsed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(parse));
             let _ = sender.send(parsed);
         });
@@ -1346,6 +1388,28 @@ fn off_thread<T: Send + 'static>(
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                 return Ok(Err("parsing it took too long".to_owned()));
             }
+        }
+    }
+}
+
+/// Polls one cancellation-aware permit future without a runtime context.
+fn block_on<F: Future>(future: F) -> F::Output {
+    struct ThreadWaker(std::thread::Thread);
+    impl Wake for ThreadWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.unpark();
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.unpark();
+        }
+    }
+    let mut future = std::pin::pin!(future);
+    let waker = std::task::Waker::from(Arc::new(ThreadWaker(std::thread::current())));
+    let mut context = Context::from_waker(&waker);
+    loop {
+        match future.as_mut().poll(&mut context) {
+            Poll::Ready(output) => return output,
+            Poll::Pending => std::thread::park(),
         }
     }
 }
@@ -1394,7 +1458,7 @@ fn read_office(
             json!({ "code": "office_too_large", "bytes": size, "limit": OFFICE_MAX_BYTES }),
         ));
     }
-    let bytes = match read_all(file, size, display, cancel)? {
+    let bytes = match read_all(file, OFFICE_MAX_BYTES, display, cancel)? {
         Ok(bytes) => bytes,
         Err(result) => return Ok(result),
     };

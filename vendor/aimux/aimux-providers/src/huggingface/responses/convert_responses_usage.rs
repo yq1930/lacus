@@ -36,13 +36,13 @@ pub(super) fn convert_usage(usage: Option<&Value>) -> Usage {
     Usage {
         input_tokens: aimux_core::types::InputTokenUsage {
             total: Some(input_tokens),
-            no_cache: Some(input_tokens - cached_tokens),
+            no_cache: Some(input_tokens.saturating_sub(cached_tokens)),
             cache_read: Some(cached_tokens),
             cache_write: None,
         },
         output_tokens: aimux_core::types::OutputTokenUsage {
             total: Some(output_tokens),
-            text: Some(output_tokens - reasoning_tokens),
+            text: Some(output_tokens.saturating_sub(reasoning_tokens)),
             reasoning: Some(reasoning_tokens),
         },
         // RFC-0015 P0-3: keep the raw provider usage payload.

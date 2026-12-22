@@ -142,9 +142,16 @@ impl MemberWorktrees {
     /// The branch and root of the member worktree `member` works in, while
     /// it exists.
     pub async fn describe(&self, member: &Path, leader: &Path) -> Option<(String, PathBuf)> {
-        let root = self.root_of(member, leader).await?;
-        let branch = branch(&root).await?;
+        let (branch, _, root) = self.checkout(member, leader).await?;
         Some((branch, root))
+    }
+
+    /// The branch or short detached commit, whether HEAD is detached, and
+    /// the root of the member worktree `member` works in, while it exists.
+    async fn checkout(&self, member: &Path, leader: &Path) -> Option<(String, bool, PathBuf)> {
+        let root = self.root_of(member, leader).await?;
+        let (branch, detached) = worktree_branch(&root).await?;
+        Some((branch, detached, root))
     }
 
     /// Makes the member worktree `member` worked in again when it was
@@ -207,7 +214,7 @@ impl MemberWorktrees {
     /// removed, with its branch. `None` when the member has no worktree of
     /// its own or it is gone.
     pub async fn settle(&self, member: &Path, leader: &Path) -> Option<Settled> {
-        let (branch, root) = self.describe(member, leader).await?;
+        let (branch, detached, root) = self.checkout(member, leader).await?;
         let unreadable = |error: String| Settled::Unreadable {
             root: root.clone(),
             branch: branch.clone(),
@@ -227,7 +234,14 @@ impl MemberWorktrees {
         count.args(["rev-list", "--count"]);
         count.arg(format!("{leader_head}..HEAD"));
         let commits = match run(count, GIT_TIMEOUT).await {
-            Ok(text) => text.trim().parse().unwrap_or(0),
+            Ok(text) => match text.trim().parse::<u64>() {
+                Ok(commits) => commits,
+                Err(error) => {
+                    return Some(unreadable(format!(
+                        "git rev-list returned an unreadable commit count: {error} ({text:?})"
+                    )));
+                }
+            },
             Err(error) => return Some(unreadable(error.to_string())),
         };
         if commits > 0 || uncommitted > 0 {
@@ -246,9 +260,13 @@ impl MemberWorktrees {
         if let Some(parent) = root.parent() {
             let _ = tokio::fs::remove_dir(parent).await;
         }
-        let mut delete = git(leader);
-        delete.args(["branch", "-d", "--", &branch]);
-        let branch_kept = run(delete, GIT_TIMEOUT).await.is_err();
+        let branch_kept = if detached {
+            false
+        } else {
+            let mut delete = git(leader);
+            delete.args(["branch", "-d", "--", &branch]);
+            run(delete, GIT_TIMEOUT).await.is_err()
+        };
         Some(Settled::Removed {
             branch,
             branch_kept,
@@ -435,4 +453,23 @@ async fn branch(dir: &Path) -> Option<String> {
         .ok()
         .map(|branch| branch.trim().to_owned())
         .filter(|branch| !branch.is_empty())
+}
+
+/// The branch checked out in `dir`, or the short HEAD commit with `true`
+/// when HEAD is detached.
+async fn worktree_branch(dir: &Path) -> Option<(String, bool)> {
+    if let Some(branch) = branch(dir).await {
+        return Some((branch, false));
+    }
+    if !tokio::fs::try_exists(dir).await.unwrap_or(false) {
+        return None;
+    }
+    let mut command = git(dir);
+    command.args(["rev-parse", "--short", "HEAD"]);
+    run(command, GIT_TIMEOUT)
+        .await
+        .ok()
+        .map(|head| head.trim().to_owned())
+        .filter(|head| !head.is_empty())
+        .map(|head| (head, true))
 }

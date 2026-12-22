@@ -961,12 +961,16 @@ impl TimelineTree {
             session_id: self.session_id.clone(),
             branch_id: id.into(),
         };
-        let mut offset = 0;
+        let lower = from.saturating_add(1);
+        let mut before = through;
         loop {
+            if before < lower {
+                return Ok(false);
+            }
             let query = TimelineQuery {
                 scope: TimelineQueryScope::Branch,
                 from_event: None,
-                from_sequence: None,
+                from_sequence: Some(before),
                 order_by: TimelineQueryOrderBy::Sequence,
                 direction: TimelineQueryDirection::Descending,
                 include_publishing: false,
@@ -975,12 +979,9 @@ impl TimelineTree {
                 event_id: None,
                 predicate: None,
                 limit: std::num::NonZeroU64::new(PAGE).expect("a page is nonzero"),
-                offset,
+                offset: 0,
             };
-            let page = self
-                .store
-                .query(&key, &query, from.saturating_add(1), through)
-                .await?;
+            let page = self.store.query(&key, &query, lower, before).await?;
             if page.events.is_empty() {
                 return Ok(false);
             }
@@ -995,7 +996,13 @@ impl TimelineTree {
             if (page.events.len() as u64) < PAGE {
                 return Ok(false);
             }
-            offset += PAGE;
+            let Some(last) = page.events.last() else {
+                return Ok(false);
+            };
+            if last.sequence <= lower {
+                return Ok(false);
+            }
+            before = last.sequence - 1;
         }
     }
     /// Whether the latest block under `key` in the context `parent` has built
@@ -1021,12 +1028,15 @@ impl TimelineTree {
                 session_id: self.session_id.clone(),
                 branch_id: line,
             };
-            let mut offset = 0;
+            let mut before = through;
             loop {
+                if before == 0 {
+                    break;
+                }
                 let query = TimelineQuery {
                     scope: TimelineQueryScope::Branch,
                     from_event: None,
-                    from_sequence: None,
+                    from_sequence: Some(before),
                     order_by: TimelineQueryOrderBy::Sequence,
                     direction: TimelineQueryDirection::Descending,
                     include_publishing: false,
@@ -1035,9 +1045,9 @@ impl TimelineTree {
                     event_id: None,
                     predicate: None,
                     limit: std::num::NonZeroU64::new(PAGE).expect("a page is nonzero"),
-                    offset,
+                    offset: 0,
                 };
-                let page = self.store.query(&target, &query, 1, through).await?;
+                let page = self.store.query(&target, &query, 1, before).await?;
                 if page.events.is_empty() {
                     break;
                 }
@@ -1062,7 +1072,13 @@ impl TimelineTree {
                 if (page.events.len() as u64) < PAGE {
                     break;
                 }
-                offset += PAGE;
+                let Some(last) = page.events.last() else {
+                    break;
+                };
+                if last.sequence <= 1 {
+                    break;
+                }
+                before = last.sequence - 1;
             }
         }
         Ok(false)

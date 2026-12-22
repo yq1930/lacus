@@ -254,7 +254,7 @@ pub(crate) fn convert(
                     break Some(Err(HostError::failed("Generated files are not supported")));
                 }
                 StreamPart::Source(_) => {
-                    break Some(Err(HostError::failed("Model source results are not supported")));
+                    tracing::debug!("ignoring model source result");
                 }
                 StreamPart::ResponseMetadata(_)
                 | StreamPart::Raw { .. }

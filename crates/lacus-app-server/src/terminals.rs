@@ -28,11 +28,10 @@ use std::{
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
-        mpsc::{self, TrySendError},
     },
     time::Duration,
 };
-use tokio::sync::{Notify, watch};
+use tokio::sync::{Notify, mpsc, mpsc::error::TrySendError, watch};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 const NAMESPACE: &str = "terminal";
@@ -222,7 +221,7 @@ struct Terminal {
     /// When the operator last typed in it, by [`Terminals::typed`]; 0 before.
     typed: AtomicU64,
     pty: tokio::sync::Mutex<PtyProcessTree>,
-    input: mpsc::SyncSender<Vec<u8>>,
+    input: mpsc::Sender<Vec<u8>>,
     output: Arc<Mutex<Output>>,
     changed: Arc<watch::Sender<()>>,
     closed: CancellationToken,
@@ -549,7 +548,7 @@ impl Terminals {
                 TrySendError::Full(_) => {
                     RpcError::app(-32000, "terminal_busy", "Terminal input buffer is full")
                 }
-                TrySendError::Disconnected(_) => failed("The terminal no longer takes input"),
+                TrySendError::Closed(_) => failed("The terminal no longer takes input"),
             })?;
         terminal.typed.store(
             self.typed.fetch_add(1, Ordering::Relaxed) + 1,
@@ -638,10 +637,10 @@ fn spawn_reader(
 
 /// Writes input in order on its own thread, so a shell that stops reading
 /// never blocks a call or the terminal's other operations.
-fn spawn_writer(mut writer: Box<dyn std::io::Write + Send>) -> mpsc::SyncSender<Vec<u8>> {
-    let (input, received) = mpsc::sync_channel::<Vec<u8>>(256);
+fn spawn_writer(mut writer: Box<dyn std::io::Write + Send>) -> mpsc::Sender<Vec<u8>> {
+    let (input, mut received) = mpsc::channel::<Vec<u8>>(256);
     std::thread::spawn(move || {
-        for bytes in received {
+        while let Some(bytes) = received.blocking_recv() {
             if writer
                 .write_all(&bytes)
                 .and_then(|()| writer.flush())
