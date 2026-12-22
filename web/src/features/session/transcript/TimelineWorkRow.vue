@@ -1,12 +1,14 @@
 <script setup lang="ts">
 import { computed, inject, ref, watch } from "vue"
-import { ChevronRight } from "lucide-vue-next"
+import { ChevronRight, FileText } from "lucide-vue-next"
 import { useI18n } from "vue-i18n"
 import type { TranslationKey } from "../../../i18n"
+import { useFilesStore } from "../../../stores/files"
 import { formatElapsedSeconds, formatToolDuration, TIMELINE_NOW } from "./timeline-time"
 import { resolveToolDisplay } from "./tool-display"
-import { editTotals, readPaths, thinkingTime, type ToolCategory, type WorkItem } from "./work"
+import { editStats, editTotals, readPaths, thinkingTime, type ToolCategory, type WorkItem } from "./work"
 import TimelineWorkItemView from "./TimelineWorkItem.vue"
+import { workspacePath } from "../../panes/changes/session-changes"
 
 /**
  * A work group reads as one summary line ("Thought for 12s · Read 3 files, ran 1 command +12 −3")
@@ -18,9 +20,13 @@ const props = defineProps<{
   items: WorkItem[]
   expanded: boolean
   itemExpanded: (item: WorkItem) => boolean
+  sessionId?: string
+  cwd?: string
+  filePane?: boolean
 }>()
-const emit = defineEmits<{ toggle: []; toggleItem: [item: WorkItem]; setItemsExpanded: [items: WorkItem[], value: boolean]; openImage: [src: string] }>()
+const emit = defineEmits<{ toggle: []; toggleItem: [item: WorkItem]; setItemsExpanded: [items: WorkItem[], value: boolean]; openImage: [src: string]; openFile: [path: string] }>()
 const { t, locale } = useI18n()
+const files = useFilesStore()
 const now = inject(TIMELINE_NOW, undefined)
 type WorkFilter = "all" | "edit" | "command" | "read" | "search" | "thinking" | "failed"
 const FILTER_KEYS: Record<WorkFilter, TranslationKey> = {
@@ -124,7 +130,7 @@ const distinctBuckets = computed(() => {
   const counts = bucketCounts.value
   return [counts.edit, counts.command, counts.read, counts.search, counts.thinking].filter((count) => count > 0).length + (counts.failed > 0 ? 1 : 0)
 })
-const showFilters = computed(() => props.expanded && props.items.length >= 5 && distinctBuckets.value >= 2)
+const showFilters = computed(() => props.expanded && (filter.value !== "all" || (props.items.length >= 3 && distinctBuckets.value >= 2)))
 const filterOptions = computed(() => {
   const counts = bucketCounts.value
   const options: Array<{ key: WorkFilter; count: number }> = [{ key: "all", count: props.items.length }]
@@ -157,6 +163,10 @@ function toggleAllItems(): void {
 }
 function jumpToFailed(): void {
   if (failed.value <= 0) return
+  if (props.expanded && filter.value === "failed") {
+    filter.value = "all"
+    return
+  }
   filter.value = "failed"
   if (!props.expanded) emit("toggle")
 }
@@ -176,6 +186,45 @@ const failedItems = computed<WorkItem[]>(() => {
   if (props.expanded) return []
   return props.items.filter((item) => item.kind === "tool" && item.status === "error").slice(0, 2)
 })
+
+type ChangedFile = { path: string; openPath: string; relativePath: string; name: string; added: number; removed: number }
+/** Successfully completed edits and writes in this group, summed per file. */
+const changedFiles = computed<ChangedFile[]>(() => {
+  const found = new Map<string, { path: string; added: number; removed: number }>()
+  for (const item of props.items) {
+    if (item.kind !== "tool" || item.status !== "complete") continue
+    const name = item.name.trim().toLowerCase()
+    if (name !== "edit" && name !== "write") continue
+    const declared = item.result?.filesWritten?.[0]
+    const raw = typeof declared === "string" && declared !== "" ? declared : typeof item.input.path === "string" ? item.input.path : ""
+    if (raw === "") continue
+    const stats = editStats(item)
+    const added = stats?.added ?? 0
+    const removed = stats?.removed ?? 0
+    const existing = found.get(raw)
+    if (existing !== undefined) {
+      existing.added += added
+      existing.removed += removed
+    } else {
+      found.set(raw, { path: raw, added, removed })
+    }
+  }
+  return [...found.values()].map((file) => {
+    const relativePath = workspacePath(file.path, props.cwd).replace(/^\.\//, "")
+    const base = props.cwd?.replace(/\/+$/, "")
+    const openPath = file.path.startsWith("/") || file.path.startsWith("~/") || base === undefined || base === "" ? file.path : `${base}/${file.path.replace(/^\.\//, "")}`
+    return { ...file, openPath, relativePath, name: relativePath.split("/").at(-1) ?? relativePath }
+  })
+})
+const canOpenFiles = computed(() => props.sessionId !== undefined && props.filePane === true && files.readable(props.sessionId))
+const filesExpanded = ref(false)
+const shownFiles = computed(() => filesExpanded.value ? changedFiles.value : changedFiles.value.slice(0, 4))
+const hiddenFiles = computed(() => Math.max(0, changedFiles.value.length - shownFiles.value.length))
+watch(() => [props.expanded, changedFiles.value.length] as const, () => { filesExpanded.value = false })
+function openChangedFile(file: ChangedFile): void {
+  if (!canOpenFiles.value) return
+  emit("openFile", file.openPath)
+}
 
 function toggleLive(item: WorkItem): void {
   emit("toggle")
@@ -201,6 +250,25 @@ function toggleLive(item: WorkItem): void {
           <span v-if="firstFailedName" class="timeline-work-failed-name">{{ firstFailedName }}</span>
           {{ t("work.failed", { count: failed }, failed) }}
         </button>
+      </div>
+      <div v-if="!expanded && changedFiles.length > 0" class="timeline-work-files" role="group" :aria-label="t('work.changedFiles')">
+        <template v-if="canOpenFiles">
+          <button v-for="file in shownFiles" :key="file.path" type="button" class="timeline-work-file" :title="file.relativePath" @click="openChangedFile(file)">
+            <FileText aria-hidden="true" />
+            <span class="timeline-work-file-name">{{ file.name }}</span>
+            <span v-if="file.added > 0" class="timeline-work-file-stat" data-tone="success">+{{ file.added }}</span>
+            <span v-if="file.removed > 0" class="timeline-work-file-stat" data-tone="danger">−{{ file.removed }}</span>
+          </button>
+        </template>
+        <template v-else>
+          <span v-for="file in shownFiles" :key="file.path" class="timeline-work-file is-static" :title="file.relativePath">
+            <FileText aria-hidden="true" />
+            <span class="timeline-work-file-name">{{ file.name }}</span>
+            <span v-if="file.added > 0" class="timeline-work-file-stat" data-tone="success">+{{ file.added }}</span>
+            <span v-if="file.removed > 0" class="timeline-work-file-stat" data-tone="danger">−{{ file.removed }}</span>
+          </span>
+        </template>
+        <button v-if="hiddenFiles > 0" type="button" class="timeline-work-file timeline-work-file-more" :aria-label="t('work.moreFiles', { count: hiddenFiles }, hiddenFiles)" :title="t('work.moreFiles', { count: hiddenFiles }, hiddenFiles)" @click="filesExpanded = true">+{{ hiddenFiles }}</button>
       </div>
       <div v-if="expanded && (showFilters || visibleItems.length >= 2)" class="timeline-work-group-bar">
         <div v-if="showFilters" class="timeline-work-filters" role="group" :aria-label="t('work.filterLabel')">

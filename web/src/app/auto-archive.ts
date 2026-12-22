@@ -71,18 +71,31 @@ export function useAutoArchive(shown: () => readonly (string | undefined)[]): vo
   /** Archives the Sessions in `cwd` and returns how many, or "later" while one of them runs or is shown. */
   async function archive(cwd: string, merged: boolean): Promise<number | "later"> {
     const own = sessions.summaries.filter((session) => session.cwd === cwd)
-    if (own.some((session) => session.running || shown().includes(session.sessionId))) return "later"
+    if (own.length === 0 || own.some((session) => session.running || shown().includes(session.sessionId))) return "later"
     const status = await git.status(cwd).catch(() => undefined)
+    if (unmounted || !enabled.value) return "later"
     if (status === undefined) return "later"
     if (status.changed > 0) return 0
+    // A Session may have started or appeared while git.status was in flight; never archive mid-run or shown work.
+    const known = new Set(own.map((session) => session.sessionId))
+    const latest = sessions.summaries.filter((session) => session.cwd === cwd)
+    if (latest.length === 0 || latest.some((session) => session.running || shown().includes(session.sessionId))) return "later"
+    if (latest.some((session) => !known.has(session.sessionId))) return "later"
     let archived = 0
-    for (const session of own) {
+    let allArchived = true
+    const archivedIds = new Set<string>()
+    for (const session of latest) {
+      if (unmounted || !enabled.value) return "later"
       try {
         await sessions.setArchived(session.sessionId, true)
         archived += 1
-      } catch { /* left for the operator */ }
+        archivedIds.add(session.sessionId)
+      } catch { allArchived = false /* left for the operator */ }
     }
-    if (merged && status.managed && status.root === cwd && archived === own.length) {
+    const after = sessions.summaries.filter((session) => session.cwd === cwd)
+    const noNewSession = after.every((session) => archivedIds.has(session.sessionId))
+    if (unmounted || !enabled.value) return "later"
+    if (merged && status.managed && status.root === cwd && allArchived && archived === latest.length && noNewSession && !after.some((session) => session.running || shown().includes(session.sessionId))) {
       try {
         await git.removeWorktree(cwd)
         sessions.forgetWorkspace(cwd)

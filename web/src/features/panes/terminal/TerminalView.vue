@@ -624,6 +624,7 @@ onMounted(async () => {
   const fontFamily = getComputedStyle(element).getPropertyValue("--font-mono").trim()
   // xterm measures its cell once; the web font has to be there first.
   await document.fonts.load(`${terminalFontSize()}px ${fontFamily}`).catch(() => [])
+  const stillActive = active
   if (disposed) return
   const fontSize = terminalFontSize()
   terminal = new Terminal({ fontFamily, fontSize, lineHeight: 1.2, cursorBlink: true, scrollback: 5000, theme: theme(element), allowProposedApi: true })
@@ -653,6 +654,7 @@ onMounted(async () => {
   terminal.onScroll((position) => { updateScroll(position) })
   terminal.onWriteParsed(() => { updateScroll() })
   updateScroll()
+  if (!stillActive) return
   fitSize()
   attachObservers()
   // The keys go to the terminal only where the operator moved to the panel, never to one the model showed.

@@ -181,7 +181,7 @@ async function locateActive(): Promise<void> {
     } else {
       const workspace = sessions.workspaces.find((item) => item.sessions.some((member) => member.sessionId === sessionId))
       const key = workspace?.cwd ?? session.cwd
-      if (key !== "" && !ui.isWorkspaceExpanded(key)) ui.toggleWorkspace(key)
+      if (!ui.isWorkspaceExpanded(key)) ui.toggleWorkspace(key)
     }
   }
   if (query.value !== "") search.value = ""

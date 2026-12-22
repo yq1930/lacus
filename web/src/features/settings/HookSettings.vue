@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue"
-import { Braces, Plus, X } from "lucide-vue-next"
+import { Braces, Check, Copy, Plus, Search, X } from "lucide-vue-next"
+import { copyText } from "../../clipboard"
 import ConfirmDialog from "../../components/ConfirmDialog.vue"
 import { useDialogImeGuard } from "../../components/dialog-ime"
 import UiSelect, { type UiSelectOption } from "../../components/UiSelect.vue"
@@ -39,6 +40,12 @@ const original = ref("")
 const text = ref("")
 const textOriginal = ref("")
 const dialogError = ref("")
+const search = ref("")
+const eventFilter = ref<HookEvent | "all">("all")
+const issueFilter = ref<"all" | "invalid" | "unsupported">("all")
+const sourceCopied = ref(false)
+let sourceCopiedTimer: ReturnType<typeof setTimeout> | undefined
+let unmounted = false
 const dirty = computed(() => (draft.value !== undefined && JSON.stringify(draft.value) !== original.value) || text.value !== textOriginal.value)
 bindSettingsDirty(dirty)
 const writable = computed(() => connection.supports("hooks.save"))
@@ -74,12 +81,53 @@ function currentProject(): string {
 }
 
 const order = (event: string) => { const at = HOOK_EVENTS.indexOf(event as HookEvent); return at < 0 ? HOOK_EVENTS.length : at }
-const rows = computed(() => catalog.value ? userRows(catalog.value.userDocument, catalog.value.hooks).sort((left, right) => order(left.event) - order(right.event)) : [])
+const health = computed(() => {
+  const hooks = catalog.value?.hooks ?? []
+  return {
+    total: hooks.length,
+    user: hooks.filter((entry) => entry.source === "user").length,
+    project: hooks.filter((entry) => entry.source === "project").length,
+    plugin: hooks.filter((entry) => entry.source.startsWith("plugin:")).length,
+    invalid: hooks.filter((entry) => entry.state === "invalid").length,
+    unsupported: hooks.filter((entry) => entry.state === "unsupported").length,
+  }
+})
+const eventFilters = computed(() => {
+  const counts = new Map<string, number>()
+  for (const entry of catalog.value?.hooks ?? []) counts.set(entry.event, (counts.get(entry.event) ?? 0) + 1)
+  return HOOK_EVENTS.flatMap((event) => {
+    const count = counts.get(event) ?? 0
+    return count > 0 ? [{ event, label: eventLabel(event), count }] : []
+  })
+})
+const query = computed(() => search.value.trim().toLocaleLowerCase())
+function matchesFilters(event: string, matcher: string | undefined, command: string | undefined, state: string): boolean {
+  if (eventFilter.value !== "all" && event !== eventFilter.value) return false
+  if (issueFilter.value !== "all" && state !== issueFilter.value) return false
+  const needle = query.value
+  if (needle === "") return true
+  return `${event}\n${eventLabel(event)}\n${matcher ?? ""}\n${command ?? ""}`.toLocaleLowerCase().includes(needle)
+}
+const hasFilters = computed(() => query.value !== "" || eventFilter.value !== "all" || issueFilter.value !== "all")
+function toggleIssueFilter(state: "invalid" | "unsupported"): void {
+  issueFilter.value = issueFilter.value === state ? "all" : state
+}
+watch(eventFilters, (options) => {
+  if (eventFilter.value !== "all" && !options.some((option) => option.event === eventFilter.value)) eventFilter.value = "all"
+})
+watch([() => health.value.invalid, () => health.value.unsupported], ([invalid, unsupported]) => {
+  if (issueFilter.value === "invalid" && invalid === 0) issueFilter.value = "all"
+  else if (issueFilter.value === "unsupported" && unsupported === 0) issueFilter.value = "all"
+})
+const allRows = computed(() => catalog.value ? userRows(catalog.value.userDocument, catalog.value.hooks).sort((left, right) => order(left.event) - order(right.event)) : [])
+const rows = computed(() => allRows.value.filter((row) => matchesFilters(row.event, row.matcher, row.command, row.state)))
 const project = computed(() => catalog.value?.sources.find((entry) => entry.source === "project"))
 const projectHooks = computed(() => listed("project"))
 const plugins = computed(() => catalog.value?.sources.filter((entry) => entry.source.startsWith("plugin:")) ?? [])
 function listed(name: string): HookEntry[] {
-  return (catalog.value?.hooks.filter((entry) => entry.source === name) ?? []).sort((left, right) => order(left.event) - order(right.event))
+  return (catalog.value?.hooks.filter((entry) => entry.source === name) ?? [])
+    .sort((left, right) => order(left.event) - order(right.event))
+    .filter((entry) => matchesFilters(entry.event, entry.matcher, entry.command, entry.state))
 }
 function stateLabel(state: string): string {
   return state === "unsupported" ? s("Never runs", "不会运行") : s("Has errors", "有误")
@@ -97,9 +145,10 @@ async function readCatalog(): Promise<void> {
   projectError.value = ""
   try {
     const found = await connection.client.call("hooks.catalog", target === "" ? {} : { cwd: target }, readHooksCatalog)
+    if (unmounted) return
     if (generation === readGeneration) catalog.value = found
   } catch (cause) {
-    if (generation !== readGeneration) return
+    if (unmounted || generation !== readGeneration) return
     if (target === "") throw cause
     // A folder Lacus cannot read as a project still leaves the user's hooks to show.
     projectError.value = messageFrom(cause)
@@ -107,12 +156,12 @@ async function readCatalog(): Promise<void> {
     try {
       found = await connection.client.call("hooks.catalog", {}, readHooksCatalog)
     } catch (fallbackCause) {
-      if (generation !== readGeneration) return
+      if (unmounted || generation !== readGeneration) return
       throw fallbackCause
     }
-    if (generation === readGeneration) catalog.value = found
+    if (!unmounted && generation === readGeneration) catalog.value = found
   } finally {
-    if (generation === readGeneration) projectLoading.value = false
+    if (!unmounted && generation === readGeneration) projectLoading.value = false
   }
 }
 
@@ -123,10 +172,11 @@ async function load(): Promise<void> {
   try {
     if (!connection.supports("hooks.catalog")) throw new Error(s("This server has no hooks.", "此服务器不支持钩子。"))
     if (!sessions.loaded) await sessions.refresh()
+    if (unmounted) return
     if (cwd.value === "") cwd.value = currentProject()
     await readCatalog()
-  } catch (cause) { error.value = messageFrom(cause) }
-  finally { busy.value = false }
+  } catch (cause) { if (!unmounted) error.value = messageFrom(cause) }
+  finally { if (!unmounted) busy.value = false }
 }
 
 /** Replaces the user's document with the revision the page read; a conflict reloads it. */
@@ -134,6 +184,7 @@ async function save(document: Record<string, unknown>): Promise<void> {
   const current = catalog.value
   if (!current) return
   await connection.client.call("hooks.save", { expectedRevision: current.userRevision, document }, readHooksRevision)
+  if (unmounted) return
   await readCatalog()
 }
 
@@ -145,6 +196,7 @@ async function run(task: () => Promise<void>, onError: (message: string) => void
     await task()
     return true
   } catch (cause) {
+    if (unmounted) return false
     // The catalog is read again below, so a conflict says so in the page's words.
     const conflict = cause instanceof RpcError && cause.appError === "hooks_conflict"
     onError(conflict
@@ -152,7 +204,7 @@ async function run(task: () => Promise<void>, onError: (message: string) => void
       : cause instanceof Error && cause.message === MOVED ? s(MOVED, "钩子已不在页面读取时的位置，请重新加载后再试。") : messageFrom(cause))
     await readCatalog().catch(() => undefined)
     return false
-  } finally { busy.value = false }
+  } finally { if (!unmounted) busy.value = false }
 }
 
 function open(row?: HookRow): void {
@@ -187,9 +239,9 @@ async function closeEditor(): Promise<void> {
 function placeNow(opened: HookRow): HookPlace | undefined {
   const same = (row: HookRow) => row.event === opened.event && row.matcher === opened.matcher && row.type === opened.type
     && row.command === opened.command && row.timeout === opened.timeout && row.onFailure === opened.onFailure && row.async === opened.async
-  const there = rows.value.find((row) => row.event === opened.event && row.group === opened.group && row.index === opened.index)
+  const there = allRows.value.find((row) => row.event === opened.event && row.group === opened.group && row.index === opened.index)
   if (there !== undefined && same(there)) return there
-  const found = rows.value.filter(same)
+  const found = allRows.value.filter(same)
   return found.length === 1 ? found[0] : undefined
 }
 async function saveDraft(): Promise<void> {
@@ -239,12 +291,14 @@ async function setProjectEnabled(enabled: boolean): Promise<void> {
 function openSource(): void {
   const document = catalog.value?.userDocument
   if (!document) return
+  clearSourceCopied()
   text.value = readableDocument(document)
   textOriginal.value = text.value
   dialogError.value = ""
   if (source.value && !source.value.open) source.value.showModal()
 }
 function finishSource(): void {
+  clearSourceCopied()
   text.value = ""
   textOriginal.value = ""
   source.value?.close()
@@ -270,6 +324,66 @@ async function saveSource(): Promise<void> {
   if (await run(() => save(document), (message) => { dialogError.value = message })) finishSource()
 }
 
+const sourceValid = computed(() => {
+  try {
+    JSON.parse(text.value)
+    return true
+  } catch {
+    return false
+  }
+})
+function clearSourceCopied(): void {
+  clearTimeout(sourceCopiedTimer)
+  sourceCopiedTimer = undefined
+  sourceCopied.value = false
+}
+async function copySource(): Promise<void> {
+  try {
+    await copyText(text.value)
+    if (unmounted) return
+    sourceCopied.value = true
+    clearTimeout(sourceCopiedTimer)
+    sourceCopiedTimer = setTimeout(() => {
+      sourceCopiedTimer = undefined
+      if (!unmounted) sourceCopied.value = false
+    }, 1500)
+  } catch {
+    if (!unmounted) dialogError.value = s("Clipboard access failed.", "复制失败。")
+  }
+}
+
+const PRESETS = computed<Array<{ key: string; label: string; hint: string; draft: HookDraft }>>(() => [
+  {
+    key: "format",
+    label: s("Format after edit", "编辑后格式化"),
+    hint: s("PostToolUse · Edit|Write", "PostToolUse · Edit|Write"),
+    draft: { event: "PostToolUse", matcher: "Edit|Write", command: "npx prettier --write \"$(jq -r '.tool_input.file_path // empty')\"", timeout: "", onFailure: "continue", async: false },
+  },
+  {
+    key: "tests",
+    label: s("Run tests on turn stop", "回合结束时跑测试"),
+    hint: s("Stop · block when tests fail", "Stop · 测试失败时拦下"),
+    draft: { event: "Stop", matcher: "", command: "npm test", timeout: "", onFailure: "block", async: false },
+  },
+  {
+    key: "guard",
+    label: s("Block dangerous shell commands", "拦截危险 Shell 命令"),
+    hint: s("PreToolUse · Bash · block on failure", "PreToolUse · Bash · 失败时拦下"),
+    draft: { event: "PreToolUse", matcher: "Bash", command: "sh -c 'case \"$(cat)\" in *\"rm -rf\"*) echo \"Blocked dangerous command\" >&2; exit 2;; esac'", timeout: "", onFailure: "block", async: false },
+  },
+  {
+    key: "notify",
+    label: s("Desktop alert when awaiting approval", "等待批准时桌面提醒"),
+    hint: s("Notification · run in background", "Notification · 后台运行"),
+    draft: { event: "Notification", matcher: "", command: "osascript -e 'display notification \"Lacus is waiting for approval\" with title \"Lacus\"'", timeout: "", onFailure: "continue", async: true },
+  },
+])
+function applyPreset(preset: { draft: HookDraft }): void {
+  if (busy.value) return
+  draft.value = { ...preset.draft }
+  dialogError.value = ""
+}
+
 watch(cwd, (next, before) => {
   if (next !== before && !busy.value) {
     error.value = ""
@@ -279,6 +393,8 @@ watch(cwd, (next, before) => {
 reloadSettingsOnReconnect(connection, load, dirty)
 onMounted(() => void load())
 onBeforeUnmount(() => {
+  unmounted = true
+  clearSourceCopied()
   if (editor.value?.open === true) editor.value.close()
   if (source.value?.open === true) source.value.close()
 })
@@ -287,9 +403,17 @@ onBeforeUnmount(() => {
 <template>
   <article class="settings-page">
     <ConfirmDialog ref="confirm" />
-    <header>
+    <header class="settings-sticky-top hook-header">
       <h2 data-route-heading tabindex="-1">{{ s('Hooks', '钩子') }}</h2>
       <p>{{ s('Run your own commands at set moments of the agent’s work: before and after a tool call, when you send a message, when a turn ends. A command gets the moment’s details as JSON on standard input.', '在 Agent 工作的固定时刻运行你自己的命令：调用工具前后、发出消息时、回合结束时。命令从标准输入收到这一刻的详情（JSON）。') }}</p>
+      <div v-if="catalog" class="hook-health-bar" role="group" :aria-label="s('Hook health summary', '钩子健康概览')">
+        <span class="hook-health-pill"><span>{{ s('Total', '总数') }}</span><strong>{{ health.total }}</strong></span>
+        <span class="hook-health-pill"><span>{{ s('User', '用户') }}</span><strong>{{ health.user }}</strong></span>
+        <span class="hook-health-pill"><span>{{ s('Project', '项目') }}</span><strong>{{ health.project }}</strong></span>
+        <span class="hook-health-pill"><span>{{ s('Plugins', '插件') }}</span><strong>{{ health.plugin }}</strong></span>
+        <button v-if="health.invalid > 0" type="button" class="hook-health-pill" data-tone="danger" :aria-pressed="issueFilter === 'invalid'" @click="toggleIssueFilter('invalid')"><span>{{ s('Has errors', '有误') }}</span><strong>{{ health.invalid }}</strong></button>
+        <button v-if="health.unsupported > 0" type="button" class="hook-health-pill" data-tone="warning" :aria-pressed="issueFilter === 'unsupported'" @click="toggleIssueFilter('unsupported')"><span>{{ s('Never runs', '不会运行') }}</span><strong>{{ health.unsupported }}</strong></button>
+      </div>
     </header>
     <GeneralSettingsStatus :busy="busy" :error="error" @reload="load" />
     <template v-if="catalog">
@@ -303,6 +427,17 @@ onBeforeUnmount(() => {
         </section>
       </div>
 
+      <div class="settings-list-toolbar hook-filter-toolbar">
+        <label class="ui-field-wrap hook-search">
+          <Search aria-hidden="true" />
+          <input v-model="search" class="ui-field" type="search" data-size="md" :placeholder="s('Search hooks', '搜索钩子')" :aria-label="s('Search hooks', '搜索钩子')">
+        </label>
+        <div class="hook-event-filters" role="group" :aria-label="s('Filter by event', '按事件筛选')">
+          <button type="button" class="ui-chip" :aria-pressed="eventFilter === 'all'" @click="eventFilter = 'all'">{{ s('All', '全部') }}<span class="ui-badge" data-size="sm">{{ health.total }}</span></button>
+          <button v-for="option in eventFilters" :key="option.event" type="button" class="ui-chip" :aria-pressed="eventFilter === option.event" @click="eventFilter = option.event">{{ option.label }}<span class="ui-badge" data-size="sm">{{ option.count }}</span></button>
+        </div>
+      </div>
+
       <div class="settings-list-toolbar">
         <h3>{{ s('Your hooks', '你的钩子') }}</h3>
         <div class="settings-inline-actions">
@@ -311,7 +446,7 @@ onBeforeUnmount(() => {
         </div>
       </div>
       <div class="settings-panel" :data-off="catalog.disableAllHooks || undefined">
-        <p v-if="rows.length === 0" class="settings-empty" role="status">{{ s('No hooks yet. Add one to check commands before they run, or to run the tests when a turn ends.', '还没有钩子。可以加一个：命令运行前先检查，或者回合结束时跑一遍测试。') }}</p>
+        <p v-if="rows.length === 0" class="settings-empty" role="status">{{ hasFilters ? s('No hooks match your filters.', '没有匹配筛选条件的钩子。') : s('No hooks yet. Add one to check commands before they run, or to run the tests when a turn ends.', '还没有钩子。可以加一个：命令运行前先检查，或者回合结束时跑一遍测试。') }}</p>
         <section v-for="row in rows" :key="`${row.event}:${row.group}:${row.index}`" class="settings-item">
           <button type="button" class="settings-item-main hook-open" :disabled="busy || row.state === 'unsupported' || !writable" @click="open(row)">
             <span class="settings-item-title">
@@ -347,7 +482,7 @@ onBeforeUnmount(() => {
           </section>
           <p v-if="project.state === 'invalid'" class="ui-banner settings-banner" data-tone="danger">{{ s('This file cannot be used, so none of its hooks run', '这个文件无法使用，其中的钩子都不会运行') }}：{{ project.message }}</p>
           <p v-else-if="project.state === 'missing'" class="settings-empty" role="status">{{ s('This project has no .lacus/hooks.json. Add one to the repository, written as your hooks are, to share hooks with everyone who works on it.', '这个项目还没有 .lacus/hooks.json。在仓库里新建这个文件（写法和你的钩子一样），就能和一起做这个项目的人共用钩子。') }}</p>
-          <p v-else-if="projectHooks.length === 0" class="settings-empty" role="status">{{ s('Its file has no hooks.', '文件里没有钩子。') }}</p>
+          <p v-else-if="projectHooks.length === 0" class="settings-empty" role="status">{{ hasFilters ? s('No hooks match your filters.', '没有匹配筛选条件的钩子。') : s('Its file has no hooks.', '文件里没有钩子。') }}</p>
           <section v-for="(entry, index) in projectHooks" :key="index" class="settings-item hook-listed" :data-off="!project.enabled || undefined">
             <div class="settings-item-main">
               <span class="settings-item-title">
@@ -396,6 +531,12 @@ onBeforeUnmount(() => {
           </div>
           <button class="ui-icon-button ui-dialog-close" type="button" data-variant="close" data-size="sm" :aria-label="s('Close', '关闭')" :disabled="busy" @click="closeEditor"><X aria-hidden="true" /></button>
         </header>
+        <div v-if="!editing" class="hook-presets" role="group" :aria-label="s('Quick presets', '快捷模板')">
+          <button v-for="preset in PRESETS" :key="preset.key" type="button" class="hook-preset" :disabled="busy" @click="applyPreset(preset)">
+            <strong>{{ preset.label }}</strong>
+            <small>{{ preset.hint }}</small>
+          </button>
+        </div>
         <form class="settings-form hook-form" @submit.prevent="saveDraft">
           <fieldset class="settings-fieldset" :disabled="busy">
             <label>
@@ -444,6 +585,12 @@ onBeforeUnmount(() => {
         <button class="ui-icon-button ui-dialog-close" type="button" data-variant="close" data-size="sm" :aria-label="s('Close', '关闭')" :disabled="busy" @click="closeSource"><X aria-hidden="true" /></button>
       </header>
       <form class="settings-form hook-form" @submit.prevent="saveSource">
+        <div class="hook-source-toolbar">
+          <span class="ui-badge" data-size="sm" :data-tone="sourceValid ? 'success' : 'danger'">{{ sourceValid ? s('Valid', '有效') : s('Syntax error', '语法错误') }}</span>
+          <button type="button" class="ui-button" data-variant="secondary" data-size="sm" @click="copySource">
+            <Check v-if="sourceCopied" class="hook-copied" aria-hidden="true" /><Copy v-else aria-hidden="true" />{{ sourceCopied ? s('Copied', '已复制') : s('Copy JSON', '复制 JSON') }}
+          </button>
+        </div>
         <textarea v-model="text" class="ui-field hook-mono hook-source" rows="18" spellcheck="false" :disabled="busy" :aria-label="s('Hooks JSON', '钩子 JSON')" />
         <p v-if="dialogError" class="ui-banner" data-tone="danger" role="alert">{{ dialogError }}</p>
         <footer class="ui-dialog-footer">

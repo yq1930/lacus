@@ -70,8 +70,8 @@ watch([() => ui.newSessionText, composer], ([request, panel]) => {
   ui.newSessionText = undefined
   void panel.insert(request.text)
 }, { flush: "post" })
-let active = true
-onBeforeUnmount(() => { active = false })
+let mounted = true
+onBeforeUnmount(() => { mounted = false })
 
 /** Files dragged in from Finder over this page, while the composer can take them. */
 const pageEl = ref<HTMLElement>()
@@ -83,7 +83,9 @@ function inPane(x: number, y: number): boolean {
 }
 
 async function attachDroppedPaths(paths: string[]): Promise<void> {
+  const startCwd = cwd.value
   const outcomes = await Promise.allSettled(paths.map((path) => readDroppedFile(path)))
+  if (!mounted || cwd.value !== startCwd) return
   const loaded = outcomes.flatMap((outcome) => outcome.status === "fulfilled" ? [outcome.value] : [])
   if (loaded.length > 0) composer.value?.attach(loaded)
   const failure = outcomes.find((outcome): outcome is PromiseRejectedResult => outcome.status === "rejected")
@@ -173,9 +175,14 @@ watch(cwd, async (dir) => {
   const model = await models.defaultFor(dir)
   if (cwd.value === dir) defaulted.value = model
 }, { immediate: true })
-watch([defaulted, () => models.providers, () => models.error], async ([model]) => {
+let fallbackSeq = 0
+watch([defaulted, () => models.providers, () => models.error], async ([model], _previous, onCleanup) => {
+  const seq = ++fallbackSeq
+  let stale = false
+  onCleanup(() => { stale = true })
   const dir = cwd.value
   const next = model !== undefined && models.unusable(model) ? await models.fallback(dir, model) : undefined
+  if (!mounted || stale || seq !== fallbackSeq) return
   if (defaulted.value === model && cwd.value === dir) substitute.value = next
 })
 const model = computed(() => picked.value ?? substitute.value ?? defaulted.value)
@@ -227,7 +234,7 @@ async function send(text: string, attachments: DraftAttachments): Promise<void> 
     sessionId = await start(record, chosen, text, attachments)
   }
   if (made.get(key) === record) made.delete(key)
-  if (active && cwd.value === chosen) await router.push({ name: "chat-session", params: { sessionId } })
+  if (mounted && cwd.value === chosen) await router.push({ name: "chat-session", params: { sessionId } })
 }
 
 /** Starts the Session `record` holds, or a new one, and sends the first message; answers the Session's id. */
@@ -265,7 +272,7 @@ async function start(record: Made, chosen: string, text: string, attachments: Dr
   } catch (cause) {
     // The message may be in the Session already: show it there, where the user can see whether it
     // arrived. The words stay in this page's draft with the note, for a send the user decides on.
-    if (cause instanceof SubmitUnconfirmed && active && cwd.value === chosen) {
+    if (cause instanceof SubmitUnconfirmed && mounted && cwd.value === chosen) {
       toast.push({ tone: "info", title: cause.message })
       await router.push({ name: "chat-session", params: { sessionId } })
     }

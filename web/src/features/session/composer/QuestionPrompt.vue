@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, useId, watch } from "vue"
 import { useI18n } from "vue-i18n"
+import { Check } from "lucide-vue-next"
 import ChatMarkdown from "../../../components/ChatMarkdown.vue"
 import type { AskQuestion, PendingQuestion, QuestionAnswer } from "../../../rpc/protocol"
 import { RpcError } from "../../../rpc/client"
@@ -67,6 +68,7 @@ watch(() => shown.value?.label, () => {
 /** When the pointer last went down on an option; keys that move through the options choose without moving on. */
 let pointedAt = Number.NEGATIVE_INFINITY
 let listening = false
+let unmounted = false
 
 function textFocus(): boolean {
   if (typeof document === "undefined") return false
@@ -100,14 +102,31 @@ function onKeydown(event: KeyboardEvent): void {
   if (event.isComposing || event.keyCode === 229) return
   if (typeof document !== "undefined" && document.querySelector("dialog[open]") !== null) return
   if (outsideCard(event.target)) return
+  if (busy.value || sent.value) return
   const primary = mac ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey
   if (primary && !event.altKey && !event.shiftKey && event.key === "Enter") {
     event.preventDefault()
     submit()
     return
   }
+  if (event.altKey && !event.metaKey && !event.ctrlKey && !event.shiftKey && (event.key === "ArrowLeft" || event.key === "ArrowRight")) {
+    if (total.value > 1 && !textFocus()) {
+      event.preventDefault()
+      moveStep(event.key === "ArrowLeft" ? -1 : 1)
+    }
+    return
+  }
   if (event.metaKey || event.ctrlKey || event.altKey) return
-  if (textFocus() || busy.value || sent.value) return
+  if (textFocus()) return
+  if (event.key === "Enter" && !event.shiftKey && !event.repeat) {
+    const target = event.target
+    const interactive = typeof Element !== "undefined" && target instanceof Element && target.closest("button, a, summary, [role='button']") !== null
+    if (!interactive && answered(current.value)) {
+      event.preventDefault()
+      submit()
+    }
+    return
+  }
   if (!/^[1-9]$/.test(event.key) || event.repeat) return
   const option = current.value.options[Number(event.key) - 1]
   if (option === undefined) return
@@ -150,9 +169,14 @@ watch(step, () => {
   })
 })
 onBeforeUnmount(() => {
+  unmounted = true
   detach()
   const { branchId, requestId, callId } = props.question
   if (chat.views[props.sessionId]?.questions.some((ask) => ask.branchId === branchId && ask.requestId === requestId && ask.callId === callId) !== true) drafts.forget(draftKey.value)
+})
+watch(draftKey, () => {
+  error.value = ""
+  busy.value = false
 })
 
 function typedAnswer(question: AskQuestion): string | undefined {
@@ -171,6 +195,7 @@ function point(): void {
 }
 
 function choose(question: AskQuestion, label: string): void {
+  if (busy.value || sent.value) return
   const chosen = selected.value[question.id] ?? []
   const pointed = performance.now() - pointedAt < 1000
   pointedAt = Number.NEGATIVE_INFINITY
@@ -182,20 +207,34 @@ function choose(question: AskQuestion, label: string): void {
 }
 
 function next(): void {
+  if (busy.value || sent.value) return
   if (!last.value && answered(current.value)) step.value += 1
 }
 
 function back(): void {
+  if (busy.value || sent.value) return
   if (step.value > 0) step.value -= 1
+}
+
+function goTo(index: number): void {
+  if (busy.value || sent.value) return
+  const next = Math.min(Math.max(0, index), total.value - 1)
+  if (next !== step.value) step.value = next
+}
+
+function moveStep(delta: 1 | -1): void {
+  goTo(step.value + delta)
 }
 
 /** Enter in the typed answer: on to the next question, or the answers from the last. */
 function submit(): void {
+  if (busy.value || sent.value) return
   if (last.value) void send(false)
   else next()
 }
 
 function typeAnswer(question: AskQuestion, text: string): void {
+  if (busy.value || sent.value) return
   typed.value[question.id] = text
   if (!question.multiSelect && text.trim() !== "") selected.value[question.id] = []
 }
@@ -209,16 +248,19 @@ function answers(): QuestionAnswer[] {
 
 async function send(decline: boolean): Promise<void> {
   const target = kept.value
+  const key = draftKey.value
   if (busy.value || target.sent || (!decline && !complete.value)) return
   busy.value = true
   error.value = ""
   try {
     await chat.answerQuestion(props.sessionId, props.question, decline ? undefined : answers())
-    target.sent = true
+    if (!unmounted && draftKey.value === key) target.sent = true
   } catch (cause) {
-    error.value = cause instanceof RpcError && cause.appError === "question_not_pending" ? t("question.notPending") : cause instanceof Error && cause.message ? cause.message : t("question.failed")
+    if (!unmounted && draftKey.value === key) {
+      error.value = cause instanceof RpcError && cause.appError === "question_not_pending" ? t("question.notPending") : cause instanceof Error && cause.message ? cause.message : t("question.failed")
+    }
   } finally {
-    busy.value = false
+    if (!unmounted && draftKey.value === key) busy.value = false
   }
 }
 </script>
@@ -229,6 +271,26 @@ async function send(decline: boolean): Promise<void> {
       <h2 :id="titleId" class="prompt-title"><span class="wordmark prompt-brand" role="img" aria-label="Lacus"></span>{{ total > 1 ? t("question.titleMany", { count: total }) : t("question.title") }}</h2>
       <span class="ui-badge" data-tone="warning">{{ badge }}</span>
     </header>
+
+    <nav v-if="total > 1" class="question-steps" role="tablist" :aria-label="t('question.steps')">
+      <button
+        v-for="(item, index) in question.questions"
+        :key="item.id"
+        type="button"
+        role="tab"
+        class="question-step"
+        :data-state="index === step ? 'active' : answered(item) ? 'answered' : 'unanswered'"
+        :aria-selected="index === step"
+        :aria-current="index === step ? 'step' : undefined"
+        :aria-label="t('question.goToStep', { index: index + 1 })"
+        :title="item.header || item.question"
+        :disabled="busy || sent"
+        @click="goTo(index)"
+      >
+        <Check v-if="answered(item)" class="question-step-check" aria-hidden="true" /><span v-else class="question-step-index">{{ index + 1 }}</span>
+        <span class="question-step-label">{{ item.header || item.question }}</span>
+      </button>
+    </nav>
 
     <form class="question-list" @submit.prevent="submit">
       <fieldset :key="current.id" class="question-item" :class="{ 'has-preview': previewed }" :disabled="busy || sent">
@@ -242,7 +304,8 @@ async function send(decline: boolean): Promise<void> {
             <label
               v-for="(option, index) in current.options"
               :key="option.label"
-              class="question-option"
+              class="question-option ui-choice"
+              data-card
               :data-shown="previewed && shown?.label === option.label ? '' : undefined"
               @pointerdown="point"
               @pointerenter="hovered = option.label"
@@ -294,6 +357,11 @@ async function send(decline: boolean): Promise<void> {
 
     <p v-if="error" class="prompt-error" role="alert">{{ error }}</p>
     <div class="prompt-buttons">
+      <span class="prompt-keys" aria-hidden="true">
+        <span><kbd class="ui-kbd">1-9</kbd>{{ t("question.keys.select") }}</span>
+        <span v-if="total > 1"><kbd class="ui-kbd">{{ mac ? "⌥" : "Alt" }}</kbd><kbd class="ui-kbd">←</kbd><kbd class="ui-kbd">→</kbd>{{ t("question.keys.steps") }}</span>
+        <span><kbd class="ui-kbd">{{ mac ? "⌘" : "Ctrl" }}</kbd><kbd class="ui-kbd">↵</kbd>{{ t("question.keys.submit") }}</span>
+      </span>
       <button type="button" class="ui-button" data-size="md" data-variant="ghost" :disabled="busy || sent" @click="send(true)">{{ t("question.decline") }}</button>
       <button v-if="step > 0" type="button" class="ui-button" data-size="md" data-variant="ghost" :disabled="busy || sent" @click="back">{{ t("question.back") }}</button>
       <button v-if="!last" type="button" class="ui-button" data-size="md" data-variant="primary" :disabled="busy || sent || !answered(current)" @click="next">{{ t("question.next") }}</button>
@@ -308,17 +376,17 @@ async function send(decline: boolean): Promise<void> {
 .question-item legend { margin-bottom: var(--space-2); font-size: var(--text-sm); font-weight: var(--weight-medium); }
 .question-header { margin-right: var(--space-2); color: var(--muted-foreground); }
 .question-hint { margin-left: var(--space-2); color: var(--muted-foreground); font-weight: var(--weight-regular); }
-.question-option { display: flex; align-items: flex-start; gap: var(--space-2); padding: var(--space-1) 0; font-size: var(--text-sm); cursor: pointer; }
+.question-option { font-size: var(--text-sm); }
 .question-option-key { flex: none; margin-left: auto; }
-.question-option-text { display: grid; min-width: 0; gap: 2px; }
+.question-option-text { display: grid; min-width: 0; flex: 1; gap: 2px; }
 .question-option-label { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
 .question-option-description { color: var(--muted-foreground); }
 .question-other { margin-top: var(--space-2); width: 100%; }
 .question-body { display: grid; gap: var(--space-3); }
 .question-choices { display: grid; min-width: 0; align-content: start; }
 .has-preview .question-body { grid-template-columns: minmax(0, 2fr) minmax(0, 3fr); align-items: start; }
-.has-preview .question-option { margin-inline: calc(-1 * var(--space-2)); padding-inline: var(--space-2); border-radius: var(--control-md-radius); }
-.has-preview .question-option[data-shown] { background: var(--muted); }
+.question-choices { gap: var(--space-1); }
+.has-preview .question-option[data-shown] { border-color: color-mix(in oklab, var(--primary) 45%, var(--border)); background: color-mix(in oklab, var(--primary-soft) 45%, var(--card)); }
 .question-preview { display: grid; min-width: 0; max-height: min(42vh, 360px); gap: var(--space-2); overflow: auto; overscroll-behavior: contain; padding: var(--space-3); border-radius: var(--radius-lg); background: var(--muted); }
 .question-preview-caption { margin: 0; overflow: hidden; color: var(--muted-foreground); font-size: var(--text-xs); text-overflow: ellipsis; white-space: nowrap; }
 .question-preview-stack { display: grid; min-width: 0; }

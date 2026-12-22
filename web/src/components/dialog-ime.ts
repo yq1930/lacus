@@ -2,6 +2,17 @@ import { ref } from "vue"
 
 const CANCEL_GRACE_MS = 50
 
+let lastCompositionEnd = 0
+
+/** Whether an input method composition ended within the cancel grace window. */
+export function recentlyComposing(): boolean {
+  return lastCompositionEnd > 0 && Date.now() - lastCompositionEnd < CANCEL_GRACE_MS
+}
+
+if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+  window.addEventListener("compositionend", () => { lastCompositionEnd = Date.now() }, true)
+}
+
 /**
  * Tracks IME composition in a dialog and guards its cancel event, so Escape
  * that ends a composition does not close the dialog or ask to discard.
@@ -17,16 +28,17 @@ export function useDialogImeGuard() {
   function onCompositionEnd(): void {
     composing.value = false
     endedAt = Date.now()
+    lastCompositionEnd = endedAt
   }
 
   function cancel(event: Event, close: () => void): void {
     event.preventDefault()
-    if (composing.value || (endedAt > 0 && Date.now() - endedAt < CANCEL_GRACE_MS)) {
+    if (composing.value || (endedAt > 0 && Date.now() - endedAt < CANCEL_GRACE_MS) || recentlyComposing()) {
       event.stopPropagation()
       return
     }
     close()
   }
 
-  return { composing, onCompositionStart, onCompositionEnd, cancel }
+  return { composing, onCompositionStart, onCompositionEnd, cancel, recentlyComposing }
 }

@@ -49,6 +49,8 @@ const packageSource = installSource()
 const dialogError = ref("")
 const copiedSkill = ref<string>()
 let copiedSkillTimer: ReturnType<typeof setTimeout> | undefined
+let mounted = true
+let previewSeq = 0
 const dirty = computed(() => sourceEdited(source) || sourceEdited(packageSource) || selection.value.length > 0)
 bindSettingsDirty(dirty)
 
@@ -73,7 +75,7 @@ const groups = computed(() => {
   ].filter((group) => group.skills.length > 0)
 })
 function scope(): Record<string, unknown> { return loadedCwd.value ? { cwd: loadedCwd.value } : {} }
-watch(source, () => { preview.value = undefined; selection.value = [] })
+watch(source, () => { ++previewSeq; preview.value = undefined; selection.value = [] })
 
 function clearCopiedSkill(): void {
   clearTimeout(copiedSkillTimer)
@@ -84,83 +86,113 @@ function clearCopiedSkill(): void {
 async function copySkill(skill: SkillEntry): Promise<void> {
   try {
     await copyText(`/${skill.name}`)
+    if (!mounted) return
     copiedSkill.value = skill.id
     clearTimeout(copiedSkillTimer)
     copiedSkillTimer = setTimeout(() => { copiedSkill.value = undefined }, 1500)
     toast.push({ tone: "success", title: s(`Copied /${skill.name}`, `已复制 /${skill.name}`) })
   } catch {
-    toast.push({ tone: "danger", title: s("Clipboard access failed.", "复制失败。") })
+    if (mounted) toast.push({ tone: "danger", title: s("Clipboard access failed.", "复制失败。") })
   }
 }
 
 async function loadInstallations(): Promise<void> {
-  if (!connection.supports("skills.installations")) return
-  try { installations.value = await connection.client.call("skills.installations", {}, readSkillInstallations); installationsError.value = "" }
-  catch (cause) { installationsError.value = messageFrom(cause) }
+  if (!mounted || !connection.supports("skills.installations")) return
+  try {
+    const next = await connection.client.call("skills.installations", {}, readSkillInstallations)
+    if (!mounted) return
+    installations.value = next
+    installationsError.value = ""
+  } catch (cause) { if (mounted) installationsError.value = messageFrom(cause) }
 }
 async function readPackages(): Promise<void> {
-  if (connection.supports("plugin.list")) packages.value = (await connection.client.call("plugin.list", {}, readPlugins)).filter((plugin) => plugin.candidates.some((candidate) => candidate.kinds.includes("skills")))
+  if (!mounted) return
+  if (connection.supports("plugin.list")) {
+    const result = await connection.client.call("plugin.list", {}, readPlugins)
+    if (!mounted) return
+    packages.value = result.filter((plugin) => plugin.candidates.some((candidate) => candidate.kinds.includes("skills")))
+  }
 }
 async function readCatalog(): Promise<void> {
-  catalog.value = await connection.client.call("skills.catalog", scope(), readSkills)
+  if (!mounted) return
+  const next = await connection.client.call("skills.catalog", scope(), readSkills)
+  if (!mounted) return
+  catalog.value = next
 }
 async function act(work: () => Promise<void>): Promise<void> {
   busy.value = true
   error.value = ""
-  try { await work() } catch (cause) { error.value = messageFrom(cause) } finally { busy.value = false }
+  try { await work() } catch (cause) { if (mounted) error.value = messageFrom(cause) } finally { if (mounted) busy.value = false }
 }
 async function load(refresh = false): Promise<void> {
-  if (busy.value) return
+  if (busy.value || !mounted) return
   await act(async () => {
     if (!connection.supports("skills.catalog")) throw new Error(s('Skills management is not available on this server.', '此服务器不支持技能管理。'))
     const nextCwd = cwd.value.trim()
     const params = nextCwd ? { cwd: nextCwd } : {}
     if (refresh) await connection.client.call("skills.refresh", params, readAck)
-    catalog.value = await connection.client.call("skills.catalog", params, readSkills)
+    if (!mounted) return
+    const next = await connection.client.call("skills.catalog", params, readSkills)
+    if (!mounted) return
+    catalog.value = next
     loadedCwd.value = nextCwd
     await readPackages()
+    if (!mounted) return
     await loadInstallations()
   })
 }
 async function toggle(skill: SkillEntry): Promise<void> {
-  if (busy.value) return
+  if (busy.value || !mounted) return
   await act(async () => {
     await connection.client.call("skills.set_enabled", { ...scope(), id: skill.id, enabled: !skill.enabled }, readAck)
+    if (!mounted) return
     await readCatalog()
   })
 }
 async function update(id: string): Promise<void> {
-  if (busy.value || !await ask(s(`Update ${id}?`, `更新「${id}」？`), { confirmLabel: s('Update', '更新'), detail: s('Its source is read again and the installed files are replaced.', '会重新读取它的来源，并替换已安装的文件。') })) return
+  if (busy.value || !mounted) return
+  if (!await ask(s(`Update ${id}?`, `更新「${id}」？`), { confirmLabel: s('Update', '更新'), detail: s('Its source is read again and the installed files are replaced.', '会重新读取它的来源，并替换已安装的文件。') })) return
+  if (!mounted || busy.value) return
   await act(async () => {
     const result = await connection.client.call("skills.update", { id }, readSkillInstall, SOURCE_TIMEOUT_MS)
+    if (!mounted) return
     toast.push(result.previous?.revision === result.installation.revision
       ? { tone: "info", title: s(`${id} is up to date`, `${id} 已是最新`) }
       : { tone: "success", title: s(`Updated ${id}`, `已更新 ${id}`), description: result.installation.revision.slice(0, 16) })
     await readCatalog()
+    if (!mounted) return
     await loadInstallations()
   })
 }
 async function remove(id: string): Promise<void> {
-  if (busy.value || !await ask(s(`Remove ${id}?`, `移除「${id}」？`), { confirmLabel: s('Remove', '移除'), detail: s('The skills it installed are deleted. Its source is not.', '会删除它安装的技能，来源本身不会删除。') })) return
+  if (busy.value || !mounted) return
+  if (!await ask(s(`Remove ${id}?`, `移除「${id}」？`), { confirmLabel: s('Remove', '移除'), detail: s('The skills it installed are deleted. Its source is not.', '会删除它安装的技能，来源本身不会删除。') })) return
+  if (!mounted || busy.value) return
   await act(async () => {
     await connection.client.call("skills.remove", { id }, readAck, SOURCE_TIMEOUT_MS)
+    if (!mounted) return
     toast.push({ tone: "success", title: s(`Removed ${id}`, `已移除 ${id}`) })
     await readCatalog()
+    if (!mounted) return
     await loadInstallations()
   })
 }
 async function runPackage(method: string, params: Record<string, unknown>): Promise<void> {
-  if (busy.value) return
+  if (busy.value || !mounted) return
   await act(async () => {
     await connection.client.call(method, params, readAck, SOURCE_TIMEOUT_MS)
+    if (!mounted) return
     await readPackages()
+    if (!mounted) return
     await connection.client.call("skills.refresh", scope(), readAck)
+    if (!mounted) return
     await readCatalog()
   })
 }
 const packageActions = pluginActions(s, ask, runPackage)
 
 function resetInstall(): void {
+  ++previewSeq
   clearSource(source)
   clearSource(packageSource)
   preview.value = undefined
@@ -179,62 +211,91 @@ function closeInstall(): void {
 }
 /** Closes the dialog after an installation and reads what it changed. */
 async function installed(refresh: () => Promise<void>): Promise<void> {
+  if (!mounted) return
   busy.value = false
   installDialog.value?.close()
   resetInstall()
+  if (!mounted) return
   await act(refresh)
 }
 async function loadPreview(): Promise<void> {
-  if (busy.value || !source.location.trim() || !connection.supports("skills.preview")) return
+  if (busy.value || !mounted || !source.location.trim() || !connection.supports("skills.preview")) return
+  const seq = ++previewSeq
   busy.value = true
   dialogError.value = ""
   try {
     const next = await connection.client.call("skills.preview", { ...scope(), source: sourceParams(source), ...idParams(source) }, readSkillPreview, SOURCE_TIMEOUT_MS)
+    if (!mounted || seq !== previewSeq) return
     preview.value = next
     const conflicted = new Set(next.conflicts.map((conflict) => conflict.path))
     selection.value = next.skills.filter((skill) => !conflicted.has(skill.path)).map((skill) => skill.path)
-  } catch (cause) { preview.value = undefined; selection.value = []; dialogError.value = messageFrom(cause) }
-  finally { busy.value = false }
+  } catch (cause) {
+    if (mounted && seq === previewSeq) { preview.value = undefined; selection.value = []; dialogError.value = messageFrom(cause) }
+  }
+  finally { if (mounted && seq === previewSeq) busy.value = false }
 }
 function toggleSelection(path: string): void {
   selection.value = selection.value.includes(path) ? selection.value.filter((value) => value !== path) : [...selection.value, path]
 }
 async function install(overwrite: boolean): Promise<void> {
   const picked = preview.value
-  if (busy.value || !picked || !selection.value.length) return
-  if (overwrite && !await ask(s('Replace the skills this installation installed?', '替换这次安装已有的技能？'), { confirmLabel: s('Replace', '替换'), detail: s('Files it no longer selects are deleted; the source is not affected.', '不再选中的文件会被删除，来源本身不受影响。') })) return
+  if (busy.value || !mounted || !picked || !selection.value.length) return
+  if (overwrite) {
+    if (!await ask(s('Replace the skills this installation installed?', '替换这次安装已有的技能？'), { confirmLabel: s('Replace', '替换'), detail: s('Files it no longer selects are deleted; the source is not affected.', '不再选中的文件会被删除，来源本身不受影响。') })) return
+    if (!mounted || busy.value || preview.value !== picked || selection.value.length === 0) return
+  }
   busy.value = true
   dialogError.value = ""
   try {
     const skills = picked.skills.filter((skill) => selection.value.includes(skill.path)).map((skill) => ({ path: skill.path, revision: skill.revision }))
     const result = await connection.client.call("skills.install", { source: sourceParams(source), ...idParams(source), skills, overwrite }, readSkillInstall, SOURCE_TIMEOUT_MS)
+    if (!mounted) return
     toast.push({ tone: "success", title: s(`Installed ${result.installation.skills.length} skill(s)`, `已安装 ${result.installation.skills.length} 个技能`), description: result.installation.id })
   } catch (cause) {
+    if (!mounted) return
     busy.value = false
     if (!overwrite && cause instanceof RpcError && cause.appError === "skills_install_exists") return install(true)
     dialogError.value = messageFrom(cause)
     return
   }
-  await installed(async () => { await readCatalog(); await readPackages(); await loadInstallations() })
+  if (!mounted) return
+  await installed(async () => {
+    await readCatalog()
+    if (!mounted) return
+    await readPackages()
+    if (!mounted) return
+    await loadInstallations()
+  })
 }
 async function installPackage(): Promise<void> {
-  if (busy.value || !packageSource.location.trim()) return
+  if (busy.value || !mounted || !packageSource.location.trim()) return
   busy.value = true
   dialogError.value = ""
   try {
     await connection.client.call("plugin.install", { source: sourceParams(packageSource), ...idParams(packageSource), enable: false }, readAck, SOURCE_TIMEOUT_MS)
+    if (!mounted) return
     toast.push({ tone: "success", title: s('Skill package installed', '技能包已安装'), description: sourceName(packageSource) })
   } catch (cause) {
+    if (!mounted) return
     dialogError.value = messageFrom(cause)
     busy.value = false
     return
   }
-  await installed(async () => { await readPackages(); await connection.client.call("skills.refresh", scope(), readAck); await readCatalog() })
+  if (!mounted) return
+  await installed(async () => {
+    await readPackages()
+    if (!mounted) return
+    await connection.client.call("skills.refresh", scope(), readAck)
+    if (!mounted) return
+    await readCatalog()
+  })
 }
 reloadSettingsOnReconnect(connection, () => load(), dirty)
 onMounted(() => load())
 onDeactivated(clearCopiedSkill)
 onBeforeUnmount(() => {
+  mounted = false
+  ++previewSeq
   clearCopiedSkill()
   installDialog.value?.close()
 })

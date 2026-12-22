@@ -23,6 +23,7 @@ import TurnDeliverables from "./TurnDeliverables.vue"
 import { groupRows, TRANSCRIPT_VIEW, type DisplayRow, type WorkItem } from "./work"
 import { SECRET_MASK, maskSecrets } from "../../../secret-mask"
 import { usePanesStore } from "../../../stores/panes"
+import { useFilesStore } from "../../../stores/files"
 import { useSessionsStore } from "../../../stores/sessions"
 import { usePreferencesStore } from "../../../stores/preferences"
 import { useToastStore } from "../../../stores/toast"
@@ -272,11 +273,13 @@ const expandedItems = ref<Record<string, boolean>>({ ...place?.items })
 const expandedSections = ref<Record<string, boolean>>({})
 provide(EXPANDED_SECTIONS, expandedSections)
 const panes = usePanesStore()
+const files = useFilesStore()
 const link = inject(LINK_CONTEXT, undefined)
 const detailAvailable = computed(() => props.sessionId !== undefined && (link?.value === undefined || link.value.filePane === true))
 const sessions = useSessionsStore()
 const view = computed(() => props.sessionId === undefined ? "normal" : panes.transcriptOf(props.sessionId))
 const shellCwd = computed(() => props.sessionId === undefined ? undefined : sessions.byId.get(props.sessionId)?.cwd)
+let unmounted = false
 provide(TRANSCRIPT_VIEW, view)
 const preferences = usePreferencesStore()
 const masking = computed(() => preferences.maskSecrets)
@@ -890,6 +893,23 @@ async function copyReply(key: string, text: string): Promise<void> {
     toast.push({ tone: "danger", title: t("chat.copyFailed") })
   }
 }
+/** Opens a changed file from a work group's chip in the file panel, where the pane may show it. */
+async function openWorkFile(path: string): Promise<void> {
+  const sessionId = props.sessionId
+  if (sessionId === undefined || !detailAvailable.value || !files.readable(sessionId)) return
+  try {
+    const opened = await files.open(sessionId, path, undefined, true)
+    if (unmounted || props.sessionId !== sessionId) return
+    if (!opened) {
+      toast.push({ tone: "danger", title: t("terminal.fileNotInWorkspace"), description: path })
+      return
+    }
+    panes.show(sessionId, "files")
+  } catch (cause) {
+    if (unmounted || props.sessionId !== sessionId) return
+    toast.push({ tone: "danger", title: t("chat.openFailed"), description: cause instanceof Error ? cause.message : String(cause) })
+  }
+}
 
 const speechAvailable = readAloudSupported()
 /** The turn summary whose reply is being read aloud. */
@@ -1240,6 +1260,7 @@ onDeactivated(() => {
   detachResize()
 })
 onBeforeUnmount(() => {
+  unmounted = true
   saveReadingPlace()
   releaseTransient()
   attached = false
@@ -1299,10 +1320,14 @@ onBeforeUnmount(() => {
               :items="entry.items"
               :expanded="expandedGroups[entry.key] === true"
               :item-expanded="itemExpanded"
+              :session-id="sessionId"
+              :cwd="shellCwd"
+              :file-pane="detailAvailable"
               @toggle="toggleGroup(entry.key, item.index)"
               @toggle-item="toggleItem"
               @set-items-expanded="setItemsExpanded"
               @open-image="imagePreview?.open($event)"
+              @open-file="openWorkFile"
             />
             <div v-else-if="entry.kind === 'chapter'" class="timeline-chapter">
               <h2 class="timeline-chapter-title"><span data-find>{{ shown(entry.title) }}</span></h2>

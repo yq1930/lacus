@@ -226,7 +226,7 @@
 .timeline-work-item-toggle:is(:hover, [aria-expanded="true"]):not(.is-static) .timeline-work-icon { color: currentcolor; }
 .timeline-work-item-toggle.is-error :is(.timeline-work-icon, .timeline-work-item-summary) { color: var(--danger); }
 /* The chevron follows the words, faint until the row is pointed at or open; a step with nothing to open has none. */
-.timeline-work-duration { flex: none; color: var(--muted-foreground); font-family: var(--font-mono); font-size: var(--text-xs); font-variant-numeric: tabular-nums; }
+.timeline-work-duration { flex: none; padding: 0 6px; border-radius: var(--radius-pill); background: var(--primary-soft); color: var(--primary-ink); font-family: var(--font-mono); font-size: var(--text-2xs); font-variant-numeric: tabular-nums; line-height: 1.7; white-space: nowrap; }
 .timeline-work-chevron { color: var(--muted-foreground); }
 :is(.timeline-work-group-toggle, .timeline-work-item-toggle):is(:hover, [aria-expanded="true"]) .timeline-work-chevron { color: currentcolor; }
 .timeline-work-item-toggle.is-static { cursor: default; }
@@ -234,7 +234,18 @@
 .timeline-work-stat[data-tone="success"] { color: var(--success); }
 .timeline-work-stat[data-tone="danger"] { color: var(--danger); }
 .timeline-work-failed { flex: none; color: var(--danger); font-size: var(--text-sm); }
-.timeline-work-concurrent { flex: none; color: var(--primary-ink); font-size: var(--text-xs); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.timeline-work-concurrent { flex: none; padding: 0 6px; border-radius: var(--radius-pill); background: var(--primary-soft); color: var(--primary-ink); font-size: var(--text-2xs); font-variant-numeric: tabular-nums; line-height: 1.7; white-space: nowrap; }
+.timeline-work-files { display: flex; min-width: 0; flex-wrap: wrap; align-items: center; gap: var(--space-1); padding: 2px 0 var(--space-1) 22px; }
+.timeline-work-file { display: inline-flex; min-width: 0; height: var(--control-xs); align-items: center; gap: 4px; padding: 0 7px; border: 1px solid color-mix(in oklab, var(--primary) 24%, var(--border)); border-radius: var(--radius-pill); background: color-mix(in oklab, var(--primary-soft) 45%, var(--card)); color: var(--primary-ink); font: inherit; font-size: var(--text-2xs); line-height: 1; cursor: pointer; transition: border-color var(--duration-hover) ease, background-color var(--duration-hover) ease; }
+button.timeline-work-file:hover { border-color: color-mix(in oklab, var(--primary) 55%, var(--border)); background: color-mix(in oklab, var(--primary-soft) 80%, var(--card)); }
+.timeline-work-file.is-static { cursor: default; }
+.timeline-work-file:focus-visible { outline: none; box-shadow: var(--focus-ring); }
+.timeline-work-file > svg { width: 11px; height: 11px; flex: none; color: var(--primary-ink); }
+.timeline-work-file-name { max-width: 160px; overflow: hidden; font-family: var(--font-mono); text-overflow: ellipsis; white-space: nowrap; }
+.timeline-work-file-stat { flex: none; font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+.timeline-work-file-stat[data-tone="success"] { color: var(--success); }
+.timeline-work-file-stat[data-tone="danger"] { color: var(--danger); }
+.timeline-work-file-more { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
 /* ANSI SGR tones in command output, mapped to the palette's status and ink tokens. */
 .ansi-tone[data-tone="danger"] { color: var(--danger); }
 .ansi-tone[data-tone="success"] { color: var(--success); }

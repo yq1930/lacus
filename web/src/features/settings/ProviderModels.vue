@@ -143,6 +143,8 @@ async function save(): Promise<void> {
     if (!existing || Object.keys(edit).length) {
       const updated = await mutate(existing ? "provider.models.edit" : "provider.models.create", existing ? { modelId: modelId.value, edit } : { model }, expectedVersion.value)
       expectedVersion.value = updated.version
+      const savedModel = (updated.models ?? []).find((entry) => entry.model.modelId === modelId.value)
+      if (savedModel !== undefined) original.value = savedModel
     }
     if (existing && props.provider.actions.includes("preferences.update")) {
       const patch: Record<string, unknown> = {}

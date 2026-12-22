@@ -656,8 +656,8 @@ function pressMain(event: PointerEvent): void {
         tabindex="0"
         @pointerdown.prevent="startResize"
         @dblclick="ui.setDetailWidth(420)"
-        @keydown.left.prevent="resizeBy(-16)"
-        @keydown.right.prevent="resizeBy(16)"
+        @keydown.left.prevent="resizeBy(16)"
+        @keydown.right.prevent="resizeBy(-16)"
       />
       <aside v-if="detailOpen && sessionId" class="detail-region" data-active="true" :aria-label="t('detail.panel')" @pointerdown="panes.focused = true" @focusin="panes.focused = true">
         <DetailPanel :session-id="sessionId" />

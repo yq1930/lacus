@@ -4,16 +4,17 @@ import { useI18n } from "vue-i18n"
 import { Search, X } from "lucide-vue-next"
 import { useUiStore } from "../stores/ui"
 import { SHORTCUT_GROUPS, SHORTCUT_HELP, keyCaps, keyText, shortcutContext, shortcutKeys, type ShortcutCommand, type ShortcutGroup } from "./shortcuts"
+import { useDialogImeGuard } from "../components/dialog-ime"
 
 /** Every keyboard shortcut of the app by group, filtered by what is typed. */
 const props = defineProps<{ command?: (command: ShortcutCommand, dry: boolean) => boolean }>()
 const { t } = useI18n()
 const ui = useUiStore()
+const ime = useDialogImeGuard()
 const id = useId()
 const dialog = ref<HTMLDialogElement>()
 const field = ref<HTMLInputElement>()
 const query = ref("")
-const composing = ref(false)
 const context = shortcutContext()
 type GroupFilter = ShortcutGroup | "all"
 const activeGroup = ref<GroupFilter>("all")
@@ -122,7 +123,7 @@ watch(() => ui.shortcutsOpen, async (open) => {
   if (open && !element.open) {
     query.value = ""
     activeGroup.value = "all"
-    composing.value = false
+    ime.composing.value = false
     element.showModal()
     field.value?.focus()
     void nextTick(() => { activeKey.value = executableRows.value[0]?.key })
@@ -157,8 +158,13 @@ function runRow(row: { executable: boolean; command?: ShortcutCommand }): void {
 }
 
 function onSearchKeydown(event: KeyboardEvent): void {
-  if (event.isComposing || event.keyCode === 229 || composing.value) {
+  if (event.isComposing || event.keyCode === 229 || ime.composing.value) {
     if (event.key === "Escape") event.preventDefault()
+    return
+  }
+  if (event.key === "Escape" && ime.recentlyComposing()) {
+    event.preventDefault()
+    event.stopPropagation()
     return
   }
   if (event.key === "ArrowDown" || event.key === "ArrowUp") {
@@ -183,15 +189,13 @@ function onSearchKeydown(event: KeyboardEvent): void {
 
 /** Esc while composing belongs to the input method; a query clears before the dialog closes. */
 function onCancel(event: Event): void {
-  if (composing.value || (event as Event & { isComposing?: boolean }).isComposing === true) {
-    event.preventDefault()
-    return
-  }
-  if (query.value !== "") {
+  if (!ime.composing.value && !ime.recentlyComposing() && query.value !== "" && (event as Event & { isComposing?: boolean }).isComposing !== true) {
     event.preventDefault()
     query.value = ""
     field.value?.focus()
+    return
   }
+  ime.cancel(event, () => dialog.value?.close())
 }
 
 /** A press on the backdrop, outside the dialog's box, closes it. */
@@ -204,14 +208,14 @@ function onClick(event: MouseEvent): void {
 </script>
 
 <template>
-  <dialog ref="dialog" class="ui-dialog shortcuts-dialog" data-size="md" :aria-labelledby="id" @cancel="onCancel" @close="ui.shortcutsOpen = false" @click="onClick">
+  <dialog ref="dialog" class="ui-dialog shortcuts-dialog" data-size="md" :aria-labelledby="id" @cancel="onCancel" @compositionstart="ime.onCompositionStart" @compositionend="ime.onCompositionEnd" @close="ui.shortcutsOpen = false" @click="onClick">
     <header class="ui-dialog-header">
       <h2 :id="id" class="ui-dialog-title">{{ t("shortcuts.title") }}</h2>
       <button type="button" class="ui-icon-button ui-dialog-close" data-variant="ghost" data-size="sm" :aria-label="t('common.close')" @click="dialog?.close()"><X aria-hidden="true" /></button>
     </header>
     <div class="ui-field-wrap shortcuts-search">
       <Search aria-hidden="true" />
-      <input ref="field" v-model="query" class="ui-field" data-size="md" type="search" :placeholder="t('shortcuts.search')" :aria-label="t('shortcuts.search')" @compositionstart="composing = true" @compositionend="composing = false" @keydown="onSearchKeydown">
+      <input ref="field" v-model="query" class="ui-field" data-size="md" type="search" :placeholder="t('shortcuts.search')" :aria-label="t('shortcuts.search')" @keydown="onSearchKeydown">
       <span class="ui-badge shortcuts-count" data-mono>{{ shownRows.length }}</span>
     </div>
     <div class="shortcuts-filters" role="group" :aria-label="t('shortcuts.filter')">

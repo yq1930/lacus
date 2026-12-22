@@ -33,6 +33,7 @@ const requestedOnce = ref<Record<Permission, boolean>>({ accessibility: false, s
 const restarting = ref(false)
 let mounted = false
 let refreshSeq = 0
+let activeRequest = false
 
 const permissions: { id: Permission; label: [string, string] }[] = [
   { id: "accessibility", label: ["Accessibility", "辅助功能"] },
@@ -46,7 +47,8 @@ async function readDesktopInfo(): Promise<DesktopPermissionInfo | undefined> {
 }
 
 async function load(): Promise<void> {
-  if (busy.value) return
+  if (busy.value || activeRequest) return
+  const seq = ++refreshSeq
   busy.value = true
   error.value = ""
   try {
@@ -56,14 +58,15 @@ async function load(): Promise<void> {
       connection.client.call("computer.status", {}, readComputerStatus),
       readDesktopInfo(),
     ])
+    if (!mounted || seq !== refreshSeq) return
     snapshot.value = next
     status.value = state
     desktopInfo.value = info
-  } catch (cause) { error.value = messageFrom(cause) }
-  finally { busy.value = false }
+  } catch (cause) { if (mounted && seq === refreshSeq) error.value = messageFrom(cause) }
+  finally { if (mounted) busy.value = false }
 }
 async function refreshPermissions(): Promise<void> {
-  if (!mounted || connection.phase !== "connected" || !status.value) return
+  if (!mounted || activeRequest || connection.phase !== "connected" || !status.value) return
   const seq = ++refreshSeq
   error.value = ""
   try {
@@ -133,16 +136,26 @@ const adHocGuidance = computed(() => {
 })
 
 async function request(permission: Permission): Promise<void> {
+  if (!mounted || activeRequest) return
+  const seq = ++refreshSeq
+  activeRequest = true
   error.value = ""
   requestedOnce.value[permission] = true
   try {
     if (canChooseWorkspace) {
-      desktopInfo.value = await requestComputerPermission(permission)
-      status.value = await connection.client.call("computer.status", {}, readComputerStatus)
+      const info = await requestComputerPermission(permission)
+      if (!mounted || seq !== refreshSeq) return
+      desktopInfo.value = info
+      const state = await connection.client.call("computer.status", {}, readComputerStatus)
+      if (!mounted || seq !== refreshSeq) return
+      status.value = state
     } else {
-      status.value = await connection.client.call("computer.request", { permission }, readComputerStatus)
+      const state = await connection.client.call("computer.request", { permission }, readComputerStatus)
+      if (!mounted || seq !== refreshSeq) return
+      status.value = state
     }
-  } catch (cause) { error.value = messageFrom(cause) }
+  } catch (cause) { if (mounted && seq === refreshSeq) error.value = messageFrom(cause) }
+  finally { activeRequest = false }
 }
 async function restartService(): Promise<void> {
   if (restarting.value) return

@@ -260,12 +260,7 @@ export function useSessionCommands(options: {
   const aside = computed({ get: () => shown.value.aside, set: (value) => { shown.value.aside = value } })
 
   /** `/btw QUESTION`: asks beside the work; the answer shows apart and never enters the conversation. */
-  async function btw(words: string): Promise<boolean> {
-    const question = words.trim()
-    if (question === "") {
-      toast.push({ tone: "info", title: t("aside.empty") })
-      return false
-    }
+  async function askAsideWords(question: string): Promise<boolean> {
     const slot = shown.value
     const id = ++asked
     slot.aside = { id, question }
@@ -277,6 +272,15 @@ export function useSessionCommands(options: {
       if (slot.aside?.id === id) slot.aside = { id, question, error: cause instanceof Error ? cause.message : String(cause) }
       return false
     }
+  }
+
+  async function btw(words: string): Promise<boolean> {
+    const question = words.trim()
+    if (question === "") {
+      toast.push({ tone: "info", title: t("aside.empty") })
+      return false
+    }
+    return askAsideWords(question)
   }
 
   /** `/status`: the main line's model, mode, context and workspace in one notice. */
@@ -343,5 +347,5 @@ export function useSessionCommands(options: {
     }
   }
 
-  return { commands, failure, forkAt, aside }
+  return { commands, failure, forkAt, aside, askAside: askAsideWords }
 }

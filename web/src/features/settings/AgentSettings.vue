@@ -120,6 +120,7 @@ function reset(): void {
   shellPath.value = shell.value?.executablePath ?? ""
 }
 async function load(): Promise<void> {
+  if (writing.value) return
   const seq = ++loadSeq
   loading.value = true
   error.value = ""
@@ -145,6 +146,7 @@ async function load(): Promise<void> {
 /** Writes the choice just made, as a choice in settings applies when made; a failed write shows why and reloads what the server holds. */
 async function apply(): Promise<void> {
   if (busy.value) return reset()
+  ++loadSeq
   writing.value = true
   error.value = ""
   let failure = ""
@@ -174,15 +176,21 @@ async function apply(): Promise<void> {
     if (shell.value && shellPath.value !== (shell.value.executablePath ?? "")) {
       shell.value = await connection.client.call("host.exec_shell.update", { expectedRevision: shell.value.revision, ...(shellPath.value ? { executablePath: shellPath.value } : {}) }, readExecShell)
     }
-  } catch (cause) { failure = messageFrom(cause) }
+  } catch (cause) {
+    if (!mounted) return
+    failure = messageFrom(cause)
+  }
   finally {
+    if (!mounted) return
     writing.value = false
     reset()
   }
-  if (!failure) return
+  if (!mounted || !failure) return
   // The write may have failed because the setting changed elsewhere, so show what is stored now.
   cwd.value = loadedCwd.value
+  if (!mounted) return
   await load()
+  if (!mounted) return
   error.value = failure
 }
 reloadSettingsOnReconnect(connection, load)
@@ -205,8 +213,8 @@ onBeforeUnmount(() => { mounted = false })
       <p id="agent-scope-note" class="ui-field-hint">{{ s('Leave blank to load the global default model.', '留空可加载全局默认模型。') }}</p>
       <div v-if="recentWorkspaces.length > 0 || cwd !== ''" class="agent-workspaces" role="group" :aria-label="s('Recent workspaces', '最近工作区')">
         <span class="agent-workspaces-label">{{ s('Recent workspaces', '最近工作区') }}</span>
-        <button v-if="cwd !== ''" type="button" class="ui-chip" :aria-pressed="cwd === ''" @click="pickWorkspace('')">{{ s('Global', '全局') }}</button>
-        <button v-for="workspace in recentWorkspaces" :key="workspace.cwd || 'scratch'" type="button" class="ui-chip" :aria-pressed="cwd === workspace.cwd" :title="workspace.cwd" @click="pickWorkspace(workspace.cwd)">{{ workspace.name }}</button>
+        <button v-if="cwd !== ''" type="button" class="ui-chip" :aria-pressed="cwd === ''" :disabled="busy" @click="pickWorkspace('')">{{ s('Global', '全局') }}</button>
+        <button v-for="workspace in recentWorkspaces" :key="workspace.cwd || 'scratch'" type="button" class="ui-chip" :aria-pressed="cwd === workspace.cwd" :title="workspace.cwd" :disabled="busy" @click="pickWorkspace(workspace.cwd)">{{ workspace.name }}</button>
       </div>
     </form>
     <GeneralSettingsStatus :busy="loading" :error="error" @reload="load" />

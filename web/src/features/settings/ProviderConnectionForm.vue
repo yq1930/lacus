@@ -42,6 +42,7 @@ const conflict = ref(false)
 const probed = ref<ModelEntry[]>()
 const baseline = ref("")
 const version = ref<number | null>(null)
+let mounted = true
 const accountOwned = computed(() => !!props.provider && props.provider.credentialAuthority !== "static")
 const authTypes = computed(() => props.drivers.find((d) => d.driverKind === driver.value)?.authTypes ?? [])
 const driverOptions = computed<UiSelectOption[]>(() => props.drivers.map((d) => ({ value: d.driverKind, label: d.driverKind })))
@@ -126,6 +127,7 @@ async function save(): Promise<void> {
     const entries: ModelEntry[] = requestedModels.map((modelId) => probed.value?.find((m) => m.modelId === modelId) ?? { modelId, displayName: modelId, status: "active", capabilities: { modalities: ["text"], toolCalling: true, streaming: true, structuredOutput: true, vision: false, audio: false, reasoning: false } })
       .map((entry) => ({ ...entry, capabilities: { ...entry.capabilities, contextWindow: entry.capabilities.contextWindow ?? Number(contextLimit.value), maxOutputTokens: entry.capabilities.maxOutputTokens ?? Number(outputLimit.value) } }))
     const result = await connection.client.call(p ? "provider.update" : "provider.create", p ? { providerId: p.providerId, expectedVersion: version.value, patch: patch() } : { providerId: id.value, displayName: name.value, enabled: enabled.value, connection: newConnection(), models: entries }, readManagementProvider)
+    if (!mounted) return
     key.value = ""
     accessKey.value = ""
     sessionToken.value = ""
@@ -133,11 +135,12 @@ async function save(): Promise<void> {
     dirty.value = false
     baseline.value = snapshot()
     emit("saved", result)
-    await useModelsStore().load()
+    await useModelsStore().load(true)
   } catch (cause) {
+    if (!mounted) return
     conflict.value = cause instanceof RpcError && cause.appError === "provider_conflict"
     error.value = conflict.value ? t("conflict") : messageFrom(cause)
-  } finally { saving.value = false }
+  } finally { if (mounted) saving.value = false }
 }
 function validateTimeout(): boolean {
   const timeoutValue = timeout.value.trim()
@@ -158,12 +161,20 @@ async function probe(): Promise<void> {
   saving.value = true
   error.value = ""
   try {
-    probed.value = await connection.client.call("provider.probe", { providerId: props.provider?.providerId ?? id.value, connection: props.provider ? patch() : newConnection() }, readProbe)
+    const result = await connection.client.call("provider.probe", { providerId: props.provider?.providerId ?? id.value, connection: props.provider ? patch() : newConnection() }, readProbe)
+    if (!mounted) return
+    probed.value = result
     if (!props.provider && models.value === "") models.value = probed.value.map((m) => m.modelId).join("\n")
-  } catch (cause) { error.value = messageFrom(cause) }
-  finally { saving.value = false }
+  } catch (cause) { if (mounted) error.value = messageFrom(cause) }
+  finally { if (mounted) saving.value = false }
 }
-onBeforeUnmount(() => { key.value = ""; accessKey.value = ""; sessionToken.value = ""; headers.value = [] })
+onBeforeUnmount(() => {
+  mounted = false
+  key.value = ""
+  accessKey.value = ""
+  sessionToken.value = ""
+  headers.value = []
+})
 </script>
 
 <template>

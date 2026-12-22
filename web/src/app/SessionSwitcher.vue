@@ -23,6 +23,7 @@ import { shortcutContext, type ShortcutCommand } from "./shortcuts"
 import { useMinuteClock } from "../features/session/transcript/minute-clock"
 import { formatRelativeTimeShort } from "../features/session/transcript/timeline-time"
 import { onStoredElsewhere } from "../stores/storage-sync"
+import { useDialogImeGuard } from "../components/dialog-ime"
 
 /**
  * ⌘K: the switcher and command palette. It finds Sessions, message text, folders and schedules, and
@@ -85,6 +86,7 @@ const git = useGitStore()
 const panes = usePanesStore()
 const toast = useToastStore()
 const ui = useUiStore()
+const ime = useDialogImeGuard()
 const desktop = canChooseWorkspace
 const mac = shortcutContext().mac
 const altKey = mac ? "⌥" : "Alt+"
@@ -97,7 +99,6 @@ const field = ref<HTMLInputElement>()
 const query = ref("")
 const category = ref<Category>("all")
 const activeKey = ref<string>()
-const composing = ref(false)
 const matches = ref<SessionSearchHit[]>([])
 const searchedFiles = ref<FileCandidate[]>([])
 const fileSearching = ref(false)
@@ -582,7 +583,7 @@ watch(() => ui.switcherOpen, async (open) => {
     query.value = ""
     category.value = "all"
     activeKey.value = undefined
-    composing.value = false
+    ime.composing.value = false
     element.showModal()
     field.value?.focus()
   } else if (!open && element.open) element.close()
@@ -692,7 +693,7 @@ function openWindow(row: Row): void {
 }
 
 function onKeydown(event: KeyboardEvent): void {
-  if (event.isComposing || event.keyCode === 229) {
+  if (event.isComposing || event.keyCode === 229 || ime.composing.value) {
     if (event.key === "Escape") event.stopPropagation()
     return
   }
@@ -717,6 +718,10 @@ function onKeydown(event: KeyboardEvent): void {
   }
   if (event.altKey) return
   if (event.key === "Escape") {
+    if (ime.recentlyComposing()) {
+      event.stopPropagation()
+      return
+    }
     event.preventDefault()
     dialog.value?.close()
   } else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
@@ -742,14 +747,14 @@ function onClick(event: MouseEvent): void {
 }
 
 function onCancel(event: Event): void {
-  if (composing.value) event.preventDefault()
+  ime.cancel(event, () => dialog.value?.close())
 }
 const stopStoredCommands = onStoredElsewhere(RECENT_COMMANDS_KEY, () => { recentCommandKeys.value = readRecentCommands() })
 onBeforeUnmount(stopStoredCommands)
 </script>
 
 <template>
-  <dialog ref="dialog" class="ui-dialog palette session-switcher" :aria-label="t('switcher.title')" @cancel="onCancel" @close="ui.switcherOpen = false" @click="onClick">
+  <dialog ref="dialog" class="ui-dialog palette session-switcher" :aria-label="t('switcher.title')" @cancel="onCancel" @compositionstart="ime.onCompositionStart" @compositionend="ime.onCompositionEnd" @close="ui.switcherOpen = false" @click="onClick">
     <header class="switcher-header">
       <div class="switcher-field">
         <input
@@ -766,8 +771,6 @@ onBeforeUnmount(stopStoredCommands)
           :placeholder="t('switcher.placeholder')"
           :aria-label="t('switcher.title')"
           @keydown="onKeydown"
-          @compositionstart="composing = true"
-          @compositionend="composing = false"
         >
         <button type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :aria-label="t('common.close')" @click="dialog?.close()"><X aria-hidden="true" /></button>
       </div>

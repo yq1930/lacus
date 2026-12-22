@@ -5,6 +5,7 @@ import { Check, LoaderCircle, X } from "lucide-vue-next"
 import { shortcutContext } from "../../app/shortcuts"
 import BrandMark from "../../components/BrandMark.vue"
 import UiSelect, { type UiSelectOption } from "../../components/UiSelect.vue"
+import { useDialogImeGuard } from "../../components/dialog-ime"
 import { closeQuickEntry, quickEntryReady } from "../../desktop"
 import type { ModelId } from "../../rpc/protocol"
 import { useModelsStore } from "../../stores/models"
@@ -22,6 +23,7 @@ import { folderModel, useStartSession } from "../session/start-session"
  * window, Esc puts the box away and keeps the draft for next time.
  */
 const { t } = useI18n()
+const ime = useDialogImeGuard()
 const sessions = useSessionsStore()
 const models = useModelsStore()
 const preferences = usePreferencesStore()
@@ -208,7 +210,8 @@ function onKeydown(event: KeyboardEvent): void {
 }
 
 function onWindowKeydown(event: KeyboardEvent): void {
-  if (event.key !== "Escape" || event.isComposing || event.keyCode === 229 || event.defaultPrevented || phase.value === "sending") return
+  if (event.key !== "Escape" || event.isComposing || event.keyCode === 229 || ime.composing.value || ime.recentlyComposing() || event.defaultPrevented || phase.value === "sending") return
+  if (typeof document !== "undefined" && document.querySelector("dialog[open]") !== null) return
   event.preventDefault()
   closeQuickEntry()
 }
@@ -269,6 +272,8 @@ onBeforeUnmount(() => { mounted = false })
             :aria-label="t('quick.placeholder')"
             :readonly="phase === 'sending'"
             @keydown="onKeydown"
+            @compositionstart="ime.onCompositionStart"
+            @compositionend="ime.onCompositionEnd"
           />
           <button v-if="draft !== '' && phase === 'idle'" type="button" class="ui-icon-button quick-entry-clear" data-variant="ghost" data-size="xs" :aria-label="t('quick.clearDraft')" v-tooltip="t('quick.clearDraft')" @click="clearDraft">
             <X aria-hidden="true" />

@@ -267,6 +267,7 @@ provide(WIDGET_PROMPT, (text: string) => { void composer.value?.insert(text) })
 const dropping = ref(false)
 const pageEl = ref<HTMLElement>()
 let unmounted = false
+const stoppingLocal = ref(false)
 
 function onDragEnter(event: DragEvent): void {
   if (composer.value === undefined || !carriesFiles(event)) return
@@ -340,7 +341,7 @@ const branchable = computed(() => connection.supports("session.branch_end") && v
 const canNewLine = computed(() => connection.supports("session.branch_create") && view.value?.status === "ready")
 watch(() => view.value?.status, (status) => { if (status === "ready") void models.load() }, { immediate: true })
 useModelFallback({ view: () => view.value, cwd: () => summary.value?.cwd })
-const { commands, failure, forkAt, aside } = useSessionCommands({
+const { commands, failure, forkAt, aside, askAside } = useSessionCommands({
   sessionId: () => props.sessionId,
   view,
   summary,
@@ -584,18 +585,28 @@ async function setPlanning(active: boolean): Promise<void> {
  * composer, as Claude Code's Esc puts them back, so none of them starts once the run has stopped.
  */
 async function stop(): Promise<void> {
+  if (stoppingLocal.value) return
+  stoppingLocal.value = true
   const sessionId = props.sessionId
-  const session = view.value
-  const queued = session?.methods.includes("session.input.withdraw") ? [...session.queued] : []
-  const withdrawn = await Promise.allSettled(queued.map((input) => chat.withdrawInput(sessionId, input.id, undefined)))
-  restoreQueued(drafts.get(`session:${sessionId}:main`), queued.filter((_, index) => {
-    const outcome = withdrawn[index]
-    return outcome?.status === "fulfilled" && outcome.value.status === "deleted"
-  }))
-  await chat.stop(sessionId, MAIN_BRANCH)
+  try {
+    const session = view.value
+    const queued = session?.methods.includes("session.input.withdraw") ? [...session.queued] : []
+    const withdrawn = await Promise.allSettled(queued.map((input) => chat.withdrawInput(sessionId, input.id, undefined)))
+    if (!unmounted && props.sessionId === sessionId) {
+      restoreQueued(drafts.get(`session:${sessionId}:main`), queued.filter((_, index) => {
+        const outcome = withdrawn[index]
+        return outcome?.status === "fulfilled" && outcome.value.status === "deleted"
+      }))
+    }
+    if (unmounted || props.sessionId !== sessionId) return
+    await chat.stop(sessionId, MAIN_BRANCH)
+  } finally {
+    if (!unmounted && props.sessionId === sessionId) stoppingLocal.value = false
+  }
 }
 
 function stopRun(): void {
+  if (stoppingLocal.value) return
   if (view.value?.running === true && !view.value.stopping) stop().catch(failure)
 }
 
@@ -611,6 +622,27 @@ watch(() => ui.turnNavRequest, (request) => {
   ui.turnNavRequest = undefined
   transcript.value?.jumpAdjacentTurn(request.direction)
 }, { flush: "sync" })
+
+watch(() => props.sessionId, () => { stoppingLocal.value = false })
+
+/** Puts the `/btw` answer into the composer, ready to send or edit. */
+function promoteAside(text: string): void {
+  ui.requestComposerInsert(props.sessionId, text)
+  void nextTick(() => composer.value?.focus())
+}
+
+/** Seeds a `/btw` follow-up in the composer and focuses it. */
+function followUpAside(): void {
+  ui.requestComposerInsert(props.sessionId, "/btw ")
+  void nextTick(() => composer.value?.focus())
+}
+
+/** Asks the side question again, replacing the failed card with a pending one. */
+function retryAside(): void {
+  const current = aside.value
+  if (current === undefined) return
+  void askAside(current.question)
+}
 
 const findKeys = shortcutText("findInSession")
 /** The header menu's find: after the menu has closed and handed the focus back to its trigger. */
@@ -728,7 +760,7 @@ async function setPermission(preset: PermissionPreset): Promise<void> {
           <h1 v-else data-route-heading tabindex="-1" :title="title">{{ title }}</h1>
           <SessionHeaderMeta v-if="!split && summary" part="heading" :session-id="sessionId" />
         </div>
-        <span v-if="view.sessionRunning" class="ui-badge session-running" data-tone="primary"><span class="status-dot" data-state="running" aria-hidden="true" />{{ t(view.stopping ? "status.stopping" : "status.running") }}<button v-if="prompted && view.running" type="button" class="session-stop" :aria-label="t('composer.stopResponse')" v-tooltip="t('composer.stopResponse')" :disabled="view.stopping" @click="stopRun"><Square fill="currentColor" aria-hidden="true" /></button></span>
+        <span v-if="view.sessionRunning" class="ui-badge session-running" data-tone="primary"><span class="status-dot" data-state="running" aria-hidden="true" />{{ t(view.stopping || stoppingLocal ? "status.stopping" : "status.running") }}<button v-if="prompted && view.running" type="button" class="session-stop" :aria-label="t('composer.stopResponse')" v-tooltip="t('composer.stopResponse')" :disabled="view.stopping || stoppingLocal" @click="stopRun"><Square fill="currentColor" aria-hidden="true" /></button></span>
         <div class="session-tools">
           <SessionHeaderMeta v-if="!split && summary" part="tools" :session-id="sessionId" @jump-error="jumpNextError" />
           <RowActionMenu v-if="!split && summary" :label="t('session.menu')">
@@ -789,7 +821,7 @@ async function setPermission(preset: PermissionPreset): Promise<void> {
     <div class="composer-dock">
       <QueuedInputs :session-id="sessionId" :items="view.queued" :running="view.running" :editable="view.methods.includes('session.input.edit')" />
       <div v-if="aside" class="composer-panel">
-        <SideQuestionCard v-bind="aside" @close="aside = undefined" />
+        <SideQuestionCard v-bind="aside" @close="aside = undefined" @promote="promoteAside" @follow-up="followUpAside" @retry="retryAside" />
       </div>
       <div v-if="approval" class="composer-panel prompt-dock">
         <ApprovalPrompt :key="JSON.stringify([approval.branchId, approval.requestId])" :session-id="sessionId" :request="approval" :keyboard="approvalKeyboard" :rules-available="rulesAvailable" :waiting="approvals.length" :upcoming="approvals.slice(1, 3)" @open-member="(requestId) => panes.openMember(sessionId, requestId)" />
@@ -803,7 +835,7 @@ async function setPermission(preset: PermissionPreset): Promise<void> {
       <div v-if="expandedDock" class="composer-panel dock-expanded">
         <GoalBar v-if="expandedDock === 'goal' && shownGoal" :session-id="sessionId" :goal="shownGoal" :writable="view.methods.includes('session.goal.set') && connection.phase === 'connected'" />
         <LoopBar v-else-if="expandedDock === 'loop' && view.loop" :session-id="sessionId" :loop="view.loop" :running="view.running" :writable="view.methods.includes('session.repeat.set') && connection.phase === 'connected'" />
-        <BudgetBar v-else-if="expandedDock === 'budget' && view.budget" :budget="view.budget" :running="view.running" :stopping="view.stopping" @stop="stopRun" />
+        <BudgetBar v-else-if="expandedDock === 'budget' && view.budget" :budget="view.budget" :running="view.running" :stopping="view.stopping || stoppingLocal" @stop="stopRun" />
         <TodoPanel v-else-if="expandedDock === 'todos' && view.todos.length" :session-id="sessionId" :todos="view.todos" />
         <MembersBar v-else-if="expandedDock === 'members' && membersWorking" :session-id="sessionId" @open="panes.openMember(sessionId, undefined)" />
       </div>
@@ -819,7 +851,7 @@ async function setPermission(preset: PermissionPreset): Promise<void> {
       ref="composer"
       :draft-key="`session:${sessionId}:main`"
       :running="view.running"
-      :stopping="view.stopping"
+      :stopping="view.stopping || stoppingLocal"
       :model="view.model"
       :send="send"
       :steer="steerAvailable ? steer : undefined"

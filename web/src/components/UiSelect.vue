@@ -259,6 +259,10 @@ function onMenuKey(event: KeyboardEvent): void {
     return
   }
   if (event.key === "Escape") {
+    if (ime.composing.value || ime.recentlyComposing()) {
+      event.stopPropagation()
+      return
+    }
     event.preventDefault()
     event.stopPropagation()
     close(true)

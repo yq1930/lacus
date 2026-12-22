@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from "vue"
+import { computed, onBeforeUnmount, ref, useId, watch } from "vue"
 import { useI18n } from "vue-i18n"
-import { RefreshCw } from "lucide-vue-next"
+import { Check, Copy, RefreshCw } from "lucide-vue-next"
+import { copyText } from "../../clipboard"
 import { MAIN_BRANCH, type UsagePrice, type UsageReport, type UsageTotals } from "../../rpc/protocol"
 import { useChatStore, type SessionMember } from "../../stores/chat"
 import { useConnectionStore } from "../../stores/connection"
@@ -23,6 +24,7 @@ const props = defineProps<{ sessionId: string }>()
 const { t, locale } = useI18n()
 const chat = useChatStore()
 const connection = useConnectionStore()
+const usageHeadingId = useId()
 
 const view = computed(() => chat.views[props.sessionId])
 const report = ref<UsageReport>()
@@ -31,6 +33,9 @@ const loading = ref(false)
 const prices = ref<Map<string, UsagePrice>>(new Map())
 let priceReading = 0
 let reportReading = 0
+let unmounted = false
+const copied = ref(false)
+let copiedTimer: ReturnType<typeof setTimeout> | undefined
 
 /** Reads the catalog's list prices when the server publishes them; no priced rows are shown without one. */
 async function loadPrices(): Promise<void> {
@@ -141,6 +146,63 @@ const savings = computed(() => {
   return current === undefined || sum === undefined ? undefined : money(cacheSavings(sum, current))
 })
 
+/** The four parts of the token total for the stacked composition bar and its legend. */
+const compositionParts = computed(() => {
+  const sum = totals.value
+  if (sum === undefined) return []
+  const read = sum.cacheReadTokens ?? 0
+  const write = sum.cacheWriteTokens ?? 0
+  const uncached = Math.max(0, sum.promptTokens - read - write)
+  const output = sum.completionTokens
+  const total = read + write + uncached + output
+  if (total <= 0) return []
+  return [
+    { key: "cacheRead", label: t("usage.cacheRead"), value: read, color: "var(--primary)" },
+    { key: "cacheWrite", label: t("usage.cacheWrite"), value: write, color: "color-mix(in oklab, var(--primary) 42%, var(--background))" },
+    { key: "uncachedPrompt", label: t("usage.uncachedPrompt"), value: uncached, color: "var(--warning)" },
+    { key: "output", label: t("usage.completion"), value: output, color: "var(--success)" },
+  ].map((part) => ({ ...part, share: part.value / total, percent: formatShare(part.value / total), tokens: formatTokens(part.value) }))
+})
+const composition = computed(() => compositionParts.value.filter((part) => part.value > 0))
+const compositionLabel = computed(() => t("usage.compositionLabel", { summary: composition.value.map((part) => `${part.label} ${part.percent}`).join(", ") }))
+
+function summaryText(): string | undefined {
+  const sum = totals.value
+  if (sum === undefined) return undefined
+  const lines = [
+    t("usage.session"),
+    counted.value > 0
+      ? t("usage.recordedWithMembers", { calls: sum.calls.toLocaleString(), count: counted.value }, counted.value)
+      : t("usage.recorded", { calls: sum.calls.toLocaleString() }),
+    `${t("stats.total")}: ${sum.totalTokens.toLocaleString()}`,
+    `${t("usage.prompt")}: ${sum.promptTokens.toLocaleString()}`,
+  ]
+  if (hit.value !== undefined) lines.push(`${t("usage.cacheHit")}: ${(sum.cacheReadTokens ?? 0).toLocaleString()} (${formatShare(hit.value)})`)
+  if (sum.cacheWriteTokens !== undefined) lines.push(`${t("usage.cacheWrite")}: ${sum.cacheWriteTokens.toLocaleString()}`)
+  lines.push(`${t("usage.completion")}: ${sum.completionTokens.toLocaleString()}`)
+  if (sum.reasoningTokens !== undefined) lines.push(`${t("usage.thinking")}: ${sum.reasoningTokens.toLocaleString()}`)
+  if (cost.value !== undefined) lines.push(`${t("usage.estimatedCost")}: ${cost.value}`)
+  if (savings.value !== undefined) lines.push(`${t("usage.cacheSavings")}: ${savings.value}`)
+  return lines.join("\n")
+}
+
+async function copySummary(): Promise<void> {
+  const text = summaryText()
+  if (text === undefined) return
+  try {
+    await copyText(text)
+    if (unmounted) return
+    copied.value = true
+    clearTimeout(copiedTimer)
+    copiedTimer = setTimeout(() => {
+      copiedTimer = undefined
+      if (!unmounted) copied.value = false
+    }, 1500)
+  } catch {
+    if (!unmounted) copied.value = false
+  }
+}
+
 /** The prompt tokens of the calls that reported cache reads, less what they read from cache. */
 function missed(totals: UsageTotals): number {
   const read = totals.cacheReadTokens
@@ -183,6 +245,9 @@ function moveTurn(event: KeyboardEvent, index: number): void {
 }
 
 onBeforeUnmount(() => {
+  unmounted = true
+  clearTimeout(copiedTimer)
+  copiedTimer = undefined
   ++priceReading
   ++reportReading
   ++memberReading
@@ -191,14 +256,29 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <section class="session-usage" :aria-labelledby="`${sessionId}-usage`">
+  <section class="session-usage" :aria-labelledby="usageHeadingId">
     <header class="usage-heading">
-      <h3 :id="`${sessionId}-usage`">{{ t("usage.session") }}</h3>
-      <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-busy="loading" :aria-label="t('usage.refresh')" v-tooltip="t('usage.refresh')" @click="load(); loadMembers()"><RefreshCw :class="{ 'is-spinning': loading }" aria-hidden="true" /></button>
+      <h3 :id="usageHeadingId">{{ t("usage.session") }}</h3>
+      <div class="usage-heading-actions">
+        <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :disabled="totals === undefined" :aria-label="t('usage.copySummary')" v-tooltip="t('usage.copySummary')" @click="copySummary"><Check v-if="copied" class="usage-copied" aria-hidden="true" /><Copy v-else aria-hidden="true" /></button>
+        <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-busy="loading" :aria-label="t('usage.refresh')" v-tooltip="t('usage.refresh')" @click="load(); loadMembers()"><RefreshCw :class="{ 'is-spinning': loading }" aria-hidden="true" /></button>
+      </div>
     </header>
     <p v-if="error" class="usage-note" role="alert">{{ error }}</p>
     <template v-else-if="report && totals">
       <p class="usage-total"><strong>{{ counted > 0 ? t("usage.recordedWithMembers", { calls: totals.calls.toLocaleString(), count: counted }, counted) : t("usage.recorded", { calls: totals.calls.toLocaleString() }) }}</strong><span>{{ formatTokens(totals.totalTokens) }}</span></p>
+      <figure v-if="composition.length > 0" class="usage-composition">
+        <div class="usage-composition-bar" role="img" :aria-label="compositionLabel">
+          <span v-for="part in composition" :key="part.key" class="usage-composition-seg" :style="{ width: `${part.share * 100}%`, background: part.color }" />
+        </div>
+        <figcaption class="usage-composition-legend">
+          <span v-for="part in compositionParts" :key="part.key" class="usage-legend-item">
+            <i :style="{ background: part.color }" aria-hidden="true" />
+            <span>{{ part.label }}</span>
+            <small>{{ part.tokens }} · {{ part.percent }}</small>
+          </span>
+        </figcaption>
+      </figure>
       <figure v-if="turnBars.bars.length > 1" class="usage-turns">
         <figcaption><span>{{ t("usage.turns", { count: turnBars.bars.length }) }}</span><small v-if="turnBars.top > 0">{{ t("usage.turnsTop", { tokens: formatTokens(turnBars.top) }) }}</small></figcaption>
         <div class="usage-turn-strip" role="list" :aria-label="t('usage.turns', { count: turnBars.bars.length })">
@@ -224,7 +304,7 @@ onBeforeUnmount(() => {
         <li><span>{{ t("usage.completion") }}</span><small>{{ formatTokens(totals.completionTokens) }}</small></li>
         <li v-if="totals.reasoningTokens !== undefined" class="is-part"><span>{{ t("usage.thinking") }}</span><small>{{ formatTokens(totals.reasoningTokens) }}</small></li>
         <li v-if="cost !== undefined"><span>{{ t("usage.estimatedCost") }}</span><small>{{ cost }}</small></li>
-        <li v-if="savings !== undefined" class="is-part"><span>{{ t("usage.cacheSavings") }}</span><small>{{ savings }}</small></li>
+        <li v-if="savings !== undefined" class="usage-saving"><span>{{ t("usage.cacheSavings") }}</span><span class="ui-badge" data-tone="primary" data-size="sm">{{ savings }}</span></li>
       </ul>
       <ul v-if="lines.length > 1 || members.length > 0" class="usage-rows usage-lines">
         <li v-for="line in lines" :key="line.branchId" :title="line.branchId"><span>{{ line.label }}</span><small>{{ formatTokens(line.totalTokens) }}</small></li>
@@ -244,6 +324,8 @@ onBeforeUnmount(() => {
 .session-usage { display: grid; gap: 2px; }
 .usage-heading { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); margin-bottom: var(--space-1); }
 .usage-heading h3 { margin: 0; font-size: var(--text-md); font-weight: var(--weight-medium); }
+.usage-heading-actions { display: inline-flex; align-items: center; gap: 1px; }
+.usage-copied { color: var(--success); }
 .usage-total { display: flex; align-items: baseline; justify-content: space-between; gap: var(--space-2); margin: 0 0 var(--space-2); font-size: var(--text-sm); }
 .usage-total strong { font-weight: var(--weight-regular); color: var(--fg-2); }
 .usage-total span { color: var(--muted-foreground); font-variant-numeric: tabular-nums; }
@@ -253,6 +335,16 @@ onBeforeUnmount(() => {
 .usage-rows li > span { overflow: hidden; color: var(--fg-2); text-overflow: ellipsis; white-space: nowrap; }
 .usage-rows small { color: var(--muted-foreground); font-size: var(--text-sm); font-variant-numeric: tabular-nums; text-align: right; }
 .usage-rows .is-part > span { padding-left: var(--space-3); color: var(--muted-foreground); }
+.usage-rows li.usage-saving { grid-template-columns: minmax(0, 1fr) auto; }
+.usage-rows li.usage-saving > span:first-child { padding-left: var(--space-3); color: var(--muted-foreground); }
+.usage-composition { display: grid; gap: var(--space-2); margin: 0 0 var(--space-3); }
+.usage-composition-bar { display: flex; height: 6px; overflow: hidden; border-radius: var(--radius-pill); background: var(--muted); }
+.usage-composition-seg { display: block; height: 100%; min-width: 0; }
+.usage-composition-legend { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 3px var(--space-3); }
+.usage-legend-item { display: flex; min-width: 0; align-items: baseline; gap: 5px; color: var(--muted-foreground); font-size: var(--text-2xs); }
+.usage-legend-item > i { width: 8px; height: 8px; flex: none; border-radius: 2px; }
+.usage-legend-item > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.usage-legend-item > small { margin-left: auto; flex: none; color: var(--foreground); font-family: var(--font-mono); font-size: var(--text-2xs); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .usage-turns { display: grid; gap: var(--space-1); margin: 0 0 var(--space-3); }
 .usage-turns figcaption { display: flex; justify-content: space-between; gap: var(--space-2); color: var(--muted-foreground); font-size: var(--text-xs); }
 .usage-turns figcaption small { font-size: inherit; font-variant-numeric: tabular-nums; white-space: nowrap; }

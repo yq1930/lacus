@@ -1,9 +1,13 @@
 <script setup lang="ts">
-import { computed } from "vue"
+import { computed, onBeforeUnmount, ref, useId, watch } from "vue"
+import { RouterLink } from "vue-router"
 import { useI18n } from "vue-i18n"
 import { Box, Copy, FileDiff, FileText, Files, Fingerprint, Folder, GitBranch, Laptop, SquareTerminal } from "lucide-vue-next"
 import { copyText } from "../../../clipboard"
+import type { UsagePrice } from "../../../rpc/protocol"
+import { readSessionStats } from "../../../rpc/read"
 import { useChatStore } from "../../../stores/chat"
+import { useConnectionStore } from "../../../stores/connection"
 import { useFilesStore } from "../../../stores/files"
 import { useGitStore } from "../../../stores/git"
 import { useModelsStore } from "../../../stores/models"
@@ -12,6 +16,7 @@ import { useSessionsStore, workspaceName } from "../../../stores/sessions"
 import { useToastStore } from "../../../stores/toast"
 import { useTerminalsStore } from "../../../stores/terminals"
 import { cacheHitRatio, formatShare, formatTokens } from "../../session/composer/usage-format"
+import { cacheSavings, costOf, modelKey } from "../../stats/stats"
 import { sessionChanges, workspacePath } from "../changes/session-changes"
 
 /**
@@ -20,8 +25,9 @@ import { sessionChanges, workspacePath } from "../changes/session-changes"
  * usage button at the foot of the sidebar.
  */
 const props = defineProps<{ sessionId: string }>()
-const { t } = useI18n()
+const { t, locale } = useI18n()
 const chat = useChatStore()
+const connection = useConnectionStore()
 const files = useFilesStore()
 const git = useGitStore()
 const models = useModelsStore()
@@ -29,6 +35,9 @@ const panes = usePanesStore()
 const sessions = useSessionsStore()
 const toast = useToastStore()
 const terminals = useTerminalsStore()
+const usageHeadingId = useId()
+let unmounted = false
+let priceReading = 0
 
 const view = computed(() => chat.views[props.sessionId])
 const summary = computed(() => sessions.byId.get(props.sessionId))
@@ -38,7 +47,7 @@ const place = computed(() => cwd.value === undefined ? undefined : git.places[cw
 const branch = computed(() => place.value?.root === undefined ? undefined : place.value.branch ?? t("git.detached"))
 const model = computed(() => {
   const id = view.value?.model ?? summary.value?.model
-  return id === undefined ? undefined : { name: models.nameOf(id), provider: models.providers?.find((provider) => provider.providerId === id.providerId)?.name }
+  return id === undefined ? undefined : { id, name: models.nameOf(id), provider: models.providers?.find((provider) => provider.providerId === id.providerId)?.name }
 })
 const contextUsage = computed(() => view.value?.contextUsage)
 const usageReport = computed(() => view.value?.usageReport)
@@ -48,19 +57,81 @@ const contextPercent = computed(() => {
   return Math.min(100, Math.max(0, usage.estimatedInputTokens / usage.contextWindow * 100))
 })
 const contextPercentLabel = computed(() => contextPercent.value === undefined ? "" : `${Math.round(contextPercent.value)}%`)
+const contextTone = computed<"primary" | "warning" | "danger">(() => {
+  if (contextPercent.value === undefined) return "primary"
+  return contextPercent.value >= 90 ? "danger" : contextPercent.value >= 75 ? "warning" : "primary"
+})
+const contextUsageLabel = computed(() => {
+  const usage = contextUsage.value
+  if (usage === undefined) return ""
+  return `${formatTokens(usage.estimatedInputTokens)} / ${formatTokens(usage.contextWindow)}`
+})
+const contextUsageTitle = computed(() => {
+  const usage = contextUsage.value
+  if (usage === undefined) return ""
+  return `${Math.round(usage.estimatedInputTokens).toLocaleString(locale.value)} / ${Math.round(usage.contextWindow).toLocaleString(locale.value)}`
+})
 const hasReport = computed(() => {
   const report = usageReport.value
   return report !== undefined && (report.calls > 0 || report.totalTokens > 0)
 })
 const hasUsage = computed(() => contextPercent.value !== undefined || hasReport.value)
+const sessionIdle = computed(() => {
+  const session = view.value
+  return session?.status === "ready" && !session.sessionRunning && !session.running && !session.stopping
+})
+const canCompact = computed(() => contextPercent.value !== undefined && contextPercent.value >= 75 && sessionIdle.value && view.value?.methods.includes("session.context.compact") === true)
+const compacting = ref(false)
+const prices = ref<Map<string, UsagePrice>>(new Map())
+const price = computed<UsagePrice | undefined>(() => {
+  const id = model.value?.id
+  return id === undefined ? undefined : prices.value.get(modelKey(id))
+})
+async function loadPrices(): Promise<void> {
+  if (typeof connection.supports !== "function" || !connection.supports("session.stats")) return
+  const client = connection.client
+  if (client === undefined || typeof client.call !== "function") return
+  const reading = ++priceReading
+  try {
+    const stats = await client.call("session.stats", {}, readSessionStats)
+    if (unmounted || reading !== priceReading) return
+    const next = new Map<string, UsagePrice>()
+    for (const entry of stats.models) if (entry.price !== undefined) next.set(modelKey(entry), entry.price)
+    prices.value = next
+  } catch { /* public pricing unavailable: cost and savings fall back where possible */ }
+}
+watch(() => props.sessionId, () => {
+  compacting.value = false
+  void loadPrices()
+}, { immediate: true })
+watch(() => connection.phase, (phase) => { if (phase === "connected") void loadPrices() })
 const cacheHit = computed(() => {
   const report = usageReport.value
   return report === undefined ? undefined : cacheHitRatio(report)
 })
+const cacheHitHighlight = computed(() => cacheHit.value !== undefined && cacheHit.value >= 0.6)
 const cacheHitLabel = computed(() => cacheHit.value === undefined ? "—" : formatShare(cacheHit.value))
 const totalTokensLabel = computed(() => {
   const report = usageReport.value
-  return report === undefined ? "" : formatTokens(report.totalTokens)
+  return report === undefined ? "—" : formatTokens(report.totalTokens)
+})
+const moneyFormat = computed(() => new Intl.NumberFormat(locale.value, { style: "currency", currency: "USD" }))
+function money(value: number): string {
+  if (!Number.isFinite(value) || value < 0) return "—"
+  const format = moneyFormat.value
+  return value > 0 && value < 0.01 ? `<${format.format(0.01)}` : format.format(value)
+}
+const costLabel = computed(() => {
+  const report = usageReport.value
+  const current = price.value
+  return report === undefined || current === undefined ? "—" : money(costOf(report, current))
+})
+const savingsLabel = computed(() => {
+  const report = usageReport.value
+  if (report === undefined) return "—"
+  const current = price.value
+  if (current !== undefined) return money(cacheSavings(report, current))
+  return report.cacheReadTokens === undefined ? "—" : formatTokens(report.cacheReadTokens)
 })
 const canFiles = computed(() => files.readable(props.sessionId))
 const canGit = computed(() => git.available && cwd.value !== undefined && place.value?.root !== undefined)
@@ -96,6 +167,32 @@ async function copyField(value: string | undefined, titleKey: "chat.pathCopied" 
     toast.push({ tone: "danger", title: t("chat.copyFailed") })
   }
 }
+
+async function compactContext(): Promise<void> {
+  if (compacting.value || !canCompact.value) return
+  const sessionId = props.sessionId
+  compacting.value = true
+  try {
+    const result = await chat.compact(sessionId)
+    if (unmounted || props.sessionId !== sessionId) return
+    toast.push({ tone: result.status === "completed" ? "success" : "info", title: t(result.status === "completed" ? "context.compacted" : "context.compactSkipped") })
+    if (view.value?.methods.includes("session.context.usage") === true) {
+      const reading = await chat.usage(sessionId)
+      if (unmounted || props.sessionId !== sessionId) return
+      if (view.value?.sessionId === sessionId) view.value.contextUsage = reading
+    }
+  } catch (cause) {
+    if (unmounted || props.sessionId !== sessionId) return
+    toast.push({ tone: "danger", title: t("context.compactFailed"), description: message(cause) })
+  } finally {
+    if (!unmounted && props.sessionId === sessionId) compacting.value = false
+  }
+}
+
+onBeforeUnmount(() => {
+  unmounted = true
+  ++priceReading
+})
 </script>
 
 <template>
@@ -118,20 +215,41 @@ async function copyField(value: string | undefined, titleKey: "chat.pathCopied" 
       <p v-if="model" class="details-row"><Box aria-hidden="true" /><span>{{ model.name }}</span><small v-if="model.provider">{{ model.provider }}</small></p>
     </section>
 
-    <section v-if="hasUsage" class="details-section" :aria-labelledby="`${sessionId}-usage`">
-      <header class="details-heading">
-        <h3 :id="`${sessionId}-usage`">{{ t("details.usage") }}</h3>
+    <section v-if="hasUsage" class="details-section" :aria-labelledby="usageHeadingId">
+      <header class="details-heading details-usage-heading">
+        <h3 :id="usageHeadingId">{{ t("details.usage") }}</h3>
+        <div class="details-heading-actions">
+          <button v-if="canCompact" type="button" class="ui-button details-compact" data-variant="secondary" data-size="xs" :disabled="compacting" :aria-busy="compacting" @click="compactContext">{{ t(compacting ? "context.compacting" : "details.compactContext") }}</button>
+          <RouterLink class="details-full-stats" :to="{ name: 'stats' }">{{ t("details.fullStats") }}</RouterLink>
+        </div>
       </header>
       <div class="details-usage">
         <template v-if="contextPercent !== undefined">
-          <div class="details-usage-bar" role="progressbar" :aria-label="t('composer.contextUsage')" aria-valuemin="0" aria-valuemax="100" :aria-valuenow="Math.round(contextPercent)">
-            <span :style="{ width: `${contextPercent}%` }" />
+          <div class="ui-progress details-usage-progress" :data-tone="contextTone" role="progressbar" :aria-label="t('composer.contextUsage')" aria-valuemin="0" aria-valuemax="100" :aria-valuenow="Math.round(contextPercent)">
+            <span :style="{ '--value': `${contextPercent}%` }" />
           </div>
-          <div class="details-usage-row"><span>{{ t("composer.contextUsage") }}</span><small>{{ contextPercentLabel }}</small></div>
+          <div class="details-usage-row">
+            <span>{{ t("composer.contextUsage") }}</span>
+            <span class="details-usage-numbers"><small :title="contextUsageTitle">{{ contextUsageLabel }}</small><small>{{ contextPercentLabel }}</small></span>
+          </div>
         </template>
         <div v-if="hasReport" class="details-usage-stats">
-          <span><small>{{ t("stats.hitRate") }}</small><strong>{{ cacheHitLabel }}</strong></span>
-          <span><small>{{ t("stats.total") }}</small><strong>{{ totalTokensLabel }}</strong></span>
+          <div class="details-usage-kpi" :data-highlight="cacheHitHighlight ? 'primary' : undefined">
+            <small>{{ t("stats.hitRate") }}</small>
+            <strong>{{ cacheHitLabel }}</strong>
+          </div>
+          <div class="details-usage-kpi">
+            <small>{{ t("stats.total") }}</small>
+            <strong>{{ totalTokensLabel }}</strong>
+          </div>
+          <div class="details-usage-kpi">
+            <small>{{ t("usage.estimatedCost") }}</small>
+            <strong>{{ costLabel }}</strong>
+          </div>
+          <div class="details-usage-kpi">
+            <small>{{ t("details.cacheSaved") }}</small>
+            <strong>{{ savingsLabel }}</strong>
+          </div>
         </div>
       </div>
     </section>
@@ -165,6 +283,12 @@ async function copyField(value: string | undefined, titleKey: "chat.pathCopied" 
 .details-section h3 { margin: 0 0 var(--space-2); font-size: var(--text-md); font-weight: var(--weight-medium); }
 .details-heading { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); }
 .details-heading h3 { margin-bottom: var(--space-1); }
+.details-heading-actions { display: inline-flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: var(--space-2); }
+.details-full-stats { color: var(--primary-ink); font-size: var(--text-xs); font-weight: var(--weight-medium); white-space: nowrap; }
+.details-full-stats:hover { text-decoration: underline; text-underline-offset: 3px; }
+.details-full-stats:focus-visible { border-radius: var(--control-xs-radius); box-shadow: var(--focus-ring); outline: none; }
+.details-compact[data-variant="secondary"] { border-color: color-mix(in oklab, var(--primary) 35%, var(--border)); background: var(--primary-soft); color: var(--primary-ink); }
+.details-compact[data-variant="secondary"]:hover:not(:disabled) { border-color: color-mix(in oklab, var(--primary) 55%, var(--border)); background: color-mix(in oklab, var(--primary) 16%, var(--card)); color: var(--primary-ink); }
 .details-row { display: flex; min-width: 0; min-height: var(--control-sm); align-items: center; gap: var(--space-3); margin: 0; padding: 0; color: var(--foreground); font: inherit; font-size: var(--text-md); }
 .details-row > svg { width: 16px; height: 16px; flex: none; color: var(--muted-foreground); }
 .details-row > span { min-width: 0; flex: none; max-width: 60%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -178,14 +302,19 @@ async function copyField(value: string | undefined, titleKey: "chat.pathCopied" 
 .details-branch-link:hover > span { color: var(--primary-ink); }
 .details-branch-link:focus-visible { outline: none; box-shadow: var(--focus-ring); border-radius: var(--control-xs-radius); }
 .details-usage { display: grid; gap: var(--space-2); }
-.details-usage-bar { height: 2px; overflow: hidden; border-radius: var(--radius-pill); background: color-mix(in oklab, var(--border) 75%, transparent); }
-.details-usage-bar > span { display: block; height: 100%; border-radius: inherit; background: var(--primary); transition: width var(--duration-hover) var(--ease-out); }
-.details-usage-row { display: flex; align-items: baseline; justify-content: space-between; gap: var(--space-2); color: var(--muted-foreground); font-size: var(--text-xs); }
-.details-usage-row small { color: var(--foreground); font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+.details-usage-progress { width: 100%; }
+.details-usage-progress[data-tone="primary"] > span { background: var(--primary); }
+.details-usage-row { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: var(--space-2); color: var(--muted-foreground); font-size: var(--text-xs); }
+.details-usage-numbers { display: inline-flex; align-items: baseline; gap: var(--space-2); }
+.details-usage-row small { color: var(--foreground); font-family: var(--font-mono); font-size: var(--text-2xs); font-variant-numeric: tabular-nums; }
+.details-usage-row .details-usage-numbers > small:first-child { color: var(--muted-foreground); }
 .details-usage-stats { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-2); }
-.details-usage-stats > span { display: grid; min-width: 0; gap: 1px; padding: var(--space-1) var(--space-2); border: 1px solid color-mix(in oklab, var(--border) 80%, transparent); border-radius: var(--control-sm-radius); background: var(--card); }
-.details-usage-stats small { color: var(--muted-foreground); font-size: var(--text-2xs); }
-.details-usage-stats strong { overflow: hidden; color: var(--foreground); font-family: var(--font-mono); font-size: var(--text-sm); font-weight: var(--weight-medium); font-variant-numeric: tabular-nums; text-overflow: ellipsis; white-space: nowrap; }
+.details-usage-kpi { display: grid; min-width: 0; gap: 1px; padding: var(--space-1) var(--space-2); border: 1px solid color-mix(in oklab, var(--border) 80%, transparent); border-radius: var(--control-sm-radius); background: var(--card); }
+.details-usage-kpi[data-highlight="primary"] { border-color: color-mix(in oklab, var(--primary) 32%, var(--border)); background: var(--primary-soft); }
+.details-usage-kpi[data-highlight="primary"] small { color: var(--primary-ink); }
+.details-usage-kpi[data-highlight="primary"] strong { color: var(--primary-ink); }
+.details-usage-kpi small { overflow: hidden; color: var(--muted-foreground); font-size: var(--text-2xs); text-overflow: ellipsis; white-space: nowrap; }
+.details-usage-kpi strong { overflow: hidden; color: var(--foreground); font-family: var(--font-mono); font-size: var(--text-sm); font-weight: var(--weight-medium); font-variant-numeric: tabular-nums; text-overflow: ellipsis; white-space: nowrap; }
 .details-shortcuts { display: flex; flex-wrap: wrap; gap: var(--space-1); }
 .details-shortcuts .ui-button { flex: 1 1 auto; justify-content: center; }
 .details-file { width: 100%; border: 0; border-radius: var(--control-sm-radius); background: transparent; cursor: pointer; text-align: left; }
@@ -196,6 +325,6 @@ async function copyField(value: string | undefined, titleKey: "chat.pathCopied" 
 .details-more { justify-self: start; margin-top: 2px; padding: 4px var(--space-1); border: 0; background: transparent; color: var(--muted-foreground); font-size: var(--text-sm); cursor: pointer; }
 .details-more:hover { color: var(--foreground); }
 @media (prefers-reduced-motion: reduce) {
-  .details-usage-bar > span { transition: none; }
+  .details-usage-progress > span { transition: none; }
 }
 </style>

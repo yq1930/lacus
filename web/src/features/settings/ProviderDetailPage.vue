@@ -35,16 +35,18 @@ const detail = computed(() => view.value?.providers.find((provider) => provider.
 const missing = computed(() => view.value && !detail.value ? view.value.errors.find((failure) => failure.providerId === providerId)?.message ?? t("unavailable") : "")
 const locked = computed(() => busy.value || dirty.value || connection.phase !== "connected")
 
-function updated(provider: ManagementProvider): void {
+async function updated(provider: ManagementProvider): Promise<void> {
   const providers = view.value?.providers
   if (!providers) return
   const index = providers.findIndex((p) => p.providerId === provider.providerId)
   if (index >= 0) providers[index] = provider
   else providers.push(provider)
+  if (!unmounted) await useModelsStore().load(true)
 }
-function saved(provider: ManagementProvider): void {
+async function saved(provider: ManagementProvider): Promise<void> {
   connectionDirty.value = false
-  updated(provider)
+  await updated(provider)
+  if (unmounted) return
   ++formKey.value
 }
 async function discard(): Promise<boolean> {
@@ -67,9 +69,9 @@ async function refresh(): Promise<void> {
   error.value = ""
   try {
     await connection.client.call("provider.refresh", { providerId }, readAck)
-    await Promise.all([load(), useModelsStore().load()])
-  } catch (cause) { error.value = messageFrom(cause) }
-  finally { busy.value = false }
+    if (!unmounted) await Promise.all([load(), useModelsStore().load(true)])
+  } catch (cause) { if (!unmounted) error.value = messageFrom(cause) }
+  finally { if (!unmounted) busy.value = false }
 }
 async function remove(logout = false): Promise<void> {
   const current = detail.value
@@ -82,9 +84,15 @@ async function remove(logout = false): Promise<void> {
   try {
     if (logout) await connection.client.call(`${namespace}.logout`, namespace === "account" ? { providerId } : {}, readAck)
     else await connection.client.call("provider.delete", { providerId, expectedVersion: current.version }, readAck)
-    await Promise.all([useModelsStore().load(), logout ? load() : router.push({ name: "settings-providers" })])
-  } catch (cause) { error.value = messageFrom(cause) }
-  finally { busy.value = false }
+    if (!unmounted) {
+      await useModelsStore().load(true)
+      if (!unmounted) {
+        if (logout) await load()
+        else await router.push({ name: "settings-providers" })
+      }
+    }
+  } catch (cause) { if (!unmounted) error.value = messageFrom(cause) }
+  finally { if (!unmounted) busy.value = false }
 }
 onBeforeUnmount(() => {
   unmounted = true

@@ -33,6 +33,13 @@ export function useSessionActions() {
     }
   }
 
+  /** Clears a disposed Session's split, unread and (on delete) remembered tabs. */
+  function cleanDisposed(sessionId: string, kind: "archive" | "delete"): void {
+    if (ui.splitSessionId === sessionId) ui.closeSplit()
+    ui.markRead(sessionId)
+    if (kind === "delete") ui.resetSessionTabs(sessionId)
+  }
+
   /** Archives or deletes `session` (a deletion is confirmed by the caller), leaving its page for a new Session in its workspace. */
   async function dispose(kind: "archive" | "delete", session: SessionSummary): Promise<void> {
     if (busy.value) return
@@ -45,6 +52,7 @@ export function useSessionActions() {
         ui.unpin(session.sessionId)
         ui.moveToSessionGroup(session.sessionId, undefined)
       }
+      cleanDisposed(session.sessionId, kind)
       if (ui.lastSessionId === session.sessionId) ui.lastSessionId = undefined
       if (route.params.sessionId === session.sessionId) await router.replace({ name: "chat-new", query: { cwd: session.cwd } })
     } catch (cause) {
@@ -70,6 +78,7 @@ export function useSessionActions() {
           ui.unpin(sessionId)
           ui.moveToSessionGroup(sessionId, undefined)
         }
+        if (kind !== "unarchive") cleanDisposed(sessionId, kind)
         if (kind !== "unarchive" && ui.lastSessionId === sessionId) ui.lastSessionId = undefined
       }
       const count = result.done.length

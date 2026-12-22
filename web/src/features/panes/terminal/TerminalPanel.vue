@@ -157,11 +157,16 @@ async function closeTerminal(terminalId: string): Promise<void> {
 }
 
 async function loadTerminals(sessionId: string): Promise<void> {
+  const seq = sessionSeq
   error.value = ""
   try {
     await terminals.load(sessionId)
   } catch (cause) {
-    if (sessionId === props.sessionId) error.value = message(cause)
+    if (seq === sessionSeq && sessionId === props.sessionId) error.value = message(cause)
+    return
+  }
+  if (!panelActive.value || seq !== sessionSeq || sessionId !== props.sessionId) {
+    needsReload = true
     return
   }
   if (sessionId !== props.sessionId || offered === sessionId) return
@@ -182,6 +187,7 @@ watch(() => props.sessionId, () => {
   error.value = ""
   opening.value = false
   reopening.value = false
+  cancelRename()
 })
 
 async function reopenTerminal(target?: TerminalSummary): Promise<void> {
@@ -279,6 +285,7 @@ onActivated(() => {
 })
 onDeactivated(() => {
   panelActive.value = false
+  cancelRename()
 })
 onBeforeUnmount(() => {
   panelActive.value = false
@@ -297,7 +304,7 @@ onBeforeUnmount(() => {
         <hr class="ui-menu-separator">
         <button type="button" class="ui-menu-item" :disabled="(menuTarget.cwd !== '' ? menuTarget.cwd : cwd) === undefined" @click="copyCwd(menuTarget)"><Copy aria-hidden="true" />{{ t("terminal.copyCwd") }}</button>
         <button type="button" class="ui-menu-item" :disabled="(menuTarget.cwd !== '' ? menuTarget.cwd : cwd) === undefined || opening || connection.phase !== 'connected'" @click="newTerminalHere(menuTarget)"><Plus aria-hidden="true" />{{ t("terminal.newSameDir") }}</button>
-        <button v-if="menuTarget.exited" type="button" class="ui-menu-item" :disabled="opening || connection.phase !== 'connected'" @click="reopenTerminal(menuTarget)"><RotateCcw aria-hidden="true" />{{ t("terminal.restart") }}</button>
+        <button v-if="menuTarget.exited" type="button" class="ui-menu-item" :disabled="opening || reopening || connection.phase !== 'connected'" @click="reopenTerminal(menuTarget)"><RotateCcw aria-hidden="true" />{{ t("terminal.restart") }}</button>
       </template>
     </RowActionMenu>
     <header class="panel-subtabs">
@@ -327,7 +334,7 @@ onBeforeUnmount(() => {
         </div>
       </div>
       <div class="panel-tab-actions">
-        <button v-if="activeTerminal?.exited" type="button" class="ui-button terminal-reopen" data-variant="secondary" data-size="xs" :disabled="opening || cwd === undefined || connection.phase !== 'connected'" @click="reopenTerminal()"><RotateCcw aria-hidden="true" />{{ t("terminal.reopen") }}</button>
+        <button v-if="activeTerminal?.exited" type="button" class="ui-button terminal-reopen" data-variant="secondary" data-size="xs" :disabled="opening || reopening || cwd === undefined || connection.phase !== 'connected'" @click="reopenTerminal()"><RotateCcw aria-hidden="true" />{{ t("terminal.reopen") }}</button>
         <button type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :aria-label="t('terminal.sendOutputToAi')" v-tooltip="t('terminal.sendOutputToAi')" @click="sendOutputToAi">
           <MessageSquarePlus aria-hidden="true" />
         </button>
