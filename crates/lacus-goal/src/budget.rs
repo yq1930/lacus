@@ -358,6 +358,12 @@ impl Budget {
         Some(start)
     }
 
+    /// Releases the `kind="start"` claim of `input` after its write failed, so
+    /// a later event can try it again.
+    pub fn release_start(&mut self, id: &str) {
+        self.starting.remove(id);
+    }
+
     /// Claims the decision owed for the turn that ended at `end`: the block
     /// to write, at most once, though other events arrive before it is
     /// consumed.
@@ -370,6 +376,12 @@ impl Budget {
         };
         self.decided.insert(at);
         Some(input)
+    }
+
+    /// Releases the decision claim for the turn end `end` after its write
+    /// failed, so a later event can try it again.
+    pub fn release_decision(&mut self, end: u64) {
+        self.decided.remove(&end);
     }
 }
 

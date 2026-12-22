@@ -320,7 +320,12 @@ struct ModeNote {
 
 impl ModeNote {
     async fn run(self, stop: CancellationToken) {
-        if !self.phase.activated().await || stop.is_cancelled() {
+        let active = tokio::select! {
+            biased;
+            _ = stop.cancelled() => return,
+            active = self.phase.activated() => active,
+        };
+        if !active {
             return;
         }
         let mut presets = self.state.subscribe();
@@ -548,49 +553,75 @@ impl Reviewer {
     /// The latest request of the user this branch adopted, and the model it
     /// adopted last.
     async fn context(&self) -> (Option<String>, Option<ModelId>) {
-        let mut query = page(TimelineQueryScope::Chain, CONTEXT_PAGE);
+        let mut configured = page(TimelineQueryScope::Chain, 1);
+        configured.direction = TimelineQueryDirection::Descending;
+        configured.include_publishing = true;
+        configured.kinds = vec!["context/configured".to_owned()];
+        let model = match self.timeline.query(configured).await {
+            Ok(reply) => reply.events.iter().find_map(|event| match &event.kind {
+                EventKind::ContextConfigured(configured) => Some(ModelId {
+                    provider_id: configured.settings.provider_id.clone(),
+                    model_id: configured.settings.model_id.clone(),
+                }),
+                _ => None,
+            }),
+            Err(_) => None,
+        };
+        let mut query = page(TimelineQueryScope::Chain, CONTEXT_PAGE + 2);
         query.direction = TimelineQueryDirection::Descending;
         query.include_publishing = true;
-        query.kinds = ["input/message", "input/applied", "context/configured"]
+        query.kinds = ["input/message", "input/applied"]
             .map(String::from)
             .to_vec();
-        let Ok(reply) = self.timeline.query(query).await else {
-            return (None, None);
-        };
-        let (mut request, mut model) = (None, None);
+        let mut request = None;
         let mut applied = HashSet::new();
-        for event in &reply.events {
-            match &event.kind {
-                EventKind::ContextConfigured(configured) if model.is_none() => {
-                    model = Some(ModelId {
-                        provider_id: configured.settings.provider_id.clone(),
-                        model_id: configured.settings.model_id.clone(),
-                    });
-                }
-                EventKind::InputApplied(data) => {
-                    applied.insert(data.input_id.clone());
-                }
-                EventKind::InputMessage(message)
-                    if request.is_none() && applied.contains(&event.id) =>
-                {
-                    if let Some(user) = &message.user {
-                        let text = user
-                            .content
-                            .iter()
-                            .filter_map(|block| match block {
-                                ContentBlock::Text { text, .. } => Some(text.as_str()),
-                                _ => None,
-                            })
-                            .collect::<Vec<_>>()
-                            .join("\n");
-                        request = Some(truncate(&text, REQUEST_CHARS));
-                    }
-                }
-                _ => {}
+        let mut cursor: Option<String> = None;
+        loop {
+            query.from_event = cursor.clone();
+            let Ok(reply) = self.timeline.query(query.clone()).await else {
+                break;
+            };
+            let mut events = reply.events.as_slice();
+            if let Some(boundary) = cursor.as_deref()
+                && events.first().is_some_and(|event| event.id == boundary)
+            {
+                events = &events[1..];
             }
-            if request.is_some() && model.is_some() {
+            let has_more = events.len() as u64 > CONTEXT_PAGE;
+            for event in &events[..events.len().min(CONTEXT_PAGE as usize)] {
+                match &event.kind {
+                    EventKind::InputApplied(data) => {
+                        applied.insert(data.input_id.clone());
+                    }
+                    EventKind::InputMessage(message)
+                        if request.is_none() && applied.contains(&event.id) =>
+                    {
+                        if let Some(user) = &message.user {
+                            let text = user
+                                .content
+                                .iter()
+                                .filter_map(|block| match block {
+                                    ContentBlock::Text { text } => Some(text.as_str()),
+                                    _ => None,
+                                })
+                                .collect::<Vec<_>>()
+                                .join("\n");
+                            request = Some(truncate(&text, REQUEST_CHARS));
+                        }
+                    }
+                    _ => {}
+                }
+                if request.is_some() {
+                    break;
+                }
+            }
+            if request.is_some() || !has_more {
                 break;
             }
+            let Some(last) = events.get(CONTEXT_PAGE as usize - 1) else {
+                break;
+            };
+            cursor = Some(last.id.clone());
         }
         (request, model)
     }

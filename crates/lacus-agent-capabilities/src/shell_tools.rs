@@ -4,12 +4,12 @@
 //! dispatches execution.
 
 use crate::{
-    host::{ToolDriver, ToolExecutionContext, ToolHost},
+    host::{HostError, ToolDriver, ToolExecutionContext, ToolHost},
     host_platform::{HostPlatform, ISOLATION_SUMMARY},
     shell_session::{CallContext, ShellSession},
     timeline_tree::TreeCommands,
 };
-use lacus_agent_runtime::{AgentBuilder, Names};
+use lacus_agent_runtime::{AgentBuilder, AgentError, CAPABILITY_RELOADING, Names};
 use lacus_agent_types::{ToolCall, ToolResult};
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
@@ -64,36 +64,70 @@ impl ToolDriver for ShellToolsDriver {
     ) -> crate::host::HostFuture<'_, ToolResult> {
         let tree = self.tree.clone();
         Box::pin(async move {
-            let branch = tree
-                .get(&context.branch_id)
-                .map_err(|e| crate::host::HostError::failed(e.to_string()))?;
-            let session = branch
-                .service::<ShellSession>()
-                .map_err(|e| crate::host::HostError::failed(e.to_string()))?;
+            let branch = tree.get(&context.branch_id).map_err(host_error)?;
+            let session = branch.service::<ShellSession>().map_err(host_error)?;
             let input = call.input;
-            let command = input
+            let Some(command) = input
                 .get("command")
                 .and_then(serde_json::Value::as_str)
-                .unwrap_or_default()
-                .to_owned();
+                .filter(|command| !command.trim().is_empty())
+                .map(str::to_owned)
+            else {
+                return Err(HostError::failed("command is required"));
+            };
             let run_in_background = input
                 .get("runInBackground")
                 .and_then(serde_json::Value::as_bool)
                 .unwrap_or(false);
-            let timeout_ms = input
-                .get("timeoutMs")
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or(300_000);
+            let timeout_ms = parse_timeout_ms(input.get("timeoutMs"));
             let call_context = CallContext {
                 turn_id: context.turn_id,
                 request_id: context.request_id,
                 call_id: call.id,
             };
+            let cancelled = cancel.clone();
             session
                 .run(command, call_context, timeout_ms, run_in_background, cancel)
                 .await
-                .map_err(|e| crate::host::HostError::failed(e.to_string()))
+                .map_err(|error| {
+                    if cancelled.is_cancelled()
+                        || error == "cancelled"
+                        || error == "shell session closed"
+                    {
+                        HostError::Cancelled(error)
+                    } else {
+                        HostError::failed(error)
+                    }
+                })
         })
+    }
+}
+
+fn host_error(error: AgentError) -> HostError {
+    match error {
+        AgentError::Reloading(_) => HostError::Cancelled(CAPABILITY_RELOADING.into()),
+        error => HostError::failed(error.to_string()),
+    }
+}
+
+fn parse_timeout_ms(value: Option<&serde_json::Value>) -> u64 {
+    const DEFAULT: u64 = 300_000;
+    let Some(value) = value else {
+        return DEFAULT;
+    };
+    if let Some(ms) = value.as_u64() {
+        return ms;
+    }
+    match value.as_f64() {
+        Some(number)
+            if number.is_finite()
+                && number >= 0.0
+                && number.fract() == 0.0
+                && number <= 9_007_199_254_740_991.0 =>
+        {
+            number as u64
+        }
+        _ => DEFAULT,
     }
 }
 

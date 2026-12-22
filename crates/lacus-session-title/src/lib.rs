@@ -268,6 +268,17 @@ struct State {
     failures: usize,
     no_text: bool,
 }
+/// Restores `generating` however an attempt leaves: early return, timeout,
+/// cancellation, or panic.
+struct Generating<'a>(&'a Mutex<State>);
+impl Drop for Generating<'_> {
+    fn drop(&mut self) {
+        self.0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .generating = false;
+    }
+}
 struct Owner {
     ctx: Ctx,
     id: String,
@@ -296,10 +307,17 @@ impl Owner {
         let mut entered = false;
         let result: Result<&str, ()> = async {
             let document = self.document().await;
-            if !self.current(epoch) || document.as_ref().is_ok_and(|d| !d.enabled) { return Ok("skipped"); }
+            if !self.current(epoch) || document.as_ref().is_ok_and(|d| !d.enabled) {
+                return Ok("skipped");
+            }
             let stored = self.store.metadata(&self.id).await;
-            if !self.current(epoch) { return Ok("skipped"); }
-            if stored.as_ref().is_ok_and(|metadata| metadata.title.is_some()) {
+            if !self.current(epoch) {
+                return Ok("skipped");
+            }
+            if stored
+                .as_ref()
+                .is_ok_and(|metadata| metadata.title.is_some())
+            {
                 self.state.lock().unwrap().titled = true;
                 return Ok("skipped");
             }
@@ -316,28 +334,39 @@ impl Owner {
                     "atLeast":through.is_none().then_some(sequence),
                 }]).into()).map_err(|_| ())?;
                 let mut page = settle(call).await.map_err(|_| ())?.json().map_err(|_| ())?;
-                if page["ok"] != true { return Err(()); }
+                if page["ok"] != true {
+                    return Err(());
+                }
                 let page = page.get_mut("value").ok_or(())?;
                 let head = page["through"].as_u64().ok_or(())?;
-                let events: Vec<AgentEvent> = serde_json::from_value(page["events"].take()).map_err(|_| ())?;
+                let events: Vec<AgentEvent> =
+                    serde_json::from_value(page["events"].take()).map_err(|_| ())?;
                 through = Some(head);
                 for event in &events {
                     match &event.kind {
                         EventKind::InputMessage(message) => {
                             if let Some(user) = &message.user {
                                 operator |= event.id == input_id;
-                                if first.is_none() { inputs.insert(event.id.clone(), user.clone()); }
+                                if first.is_none() {
+                                    inputs.insert(event.id.clone(), user.clone());
+                                }
                             }
-                        },
-                        EventKind::InputApplied(applied) if first.is_none() => first = inputs.remove(&applied.input_id),
-                        EventKind::ContextConfigured(configured) => model = Some(ModelId {
-                            provider_id: configured.settings.provider_id.clone(),
-                            model_id: configured.settings.model_id.clone(),
-                        }),
-                        _ => {},
+                        }
+                        EventKind::InputApplied(applied) if first.is_none() => {
+                            first = inputs.remove(&applied.input_id)
+                        }
+                        EventKind::ContextConfigured(configured) => {
+                            model = Some(ModelId {
+                                provider_id: configured.settings.provider_id.clone(),
+                                model_id: configured.settings.model_id.clone(),
+                            })
+                        }
+                        _ => {}
                     }
                 }
-                let Some(last) = events.last() else { break; };
+                let Some(last) = events.last() else {
+                    break;
+                };
                 after = Some(last.sequence);
                 if events.iter().any(|event| event.sequence >= sequence) {
                     trigger_seen = true;
@@ -347,19 +376,29 @@ impl Owner {
                     break;
                 }
             }
-            if !self.current(epoch) || !operator { return Ok("skipped"); }
-            let Some(first) = first else { return Ok("skipped"); };
+            if !self.current(epoch) || !operator {
+                return Ok("skipped");
+            }
+            let Some(first) = first else {
+                return Ok("skipped");
+            };
             {
                 let mut state = self.state.lock().unwrap();
-                if state.epoch != epoch || self.stop.is_cancelled() { return Ok("skipped"); }
+                if state.epoch != epoch || self.stop.is_cancelled() {
+                    return Ok("skipped");
+                }
                 state.epoch += 1;
                 state.generating = true;
             }
             entered = true;
+            let _generating = Generating(&self.state);
             let document = document?;
             let stored = stored.map_err(|_| ())?;
             // The operator's own words: a loaded Skill's block and the `$skill:` references stay out of the title.
-            let text = operator_words(&first.content).chars().take(2000).collect::<String>();
+            let text = operator_words(&first.content)
+                .chars()
+                .take(2000)
+                .collect::<String>();
             if text.trim_matches(space).is_empty() {
                 self.state.lock().unwrap().no_text = true;
                 return Ok("skipped");
@@ -369,20 +408,41 @@ impl Owner {
                 Some(model) => Some(model),
                 None => auxiliary_model_settings::configured(&self.settings, &cancel).await,
             };
-            let call = self.generate(explicit, model, &text, document.max_length, cancel.clone());
-            tokio::pin!(call);
-            let completed = tokio::select! {
-                result = &mut call => result,
-                _ = tokio::time::sleep(Duration::from_secs(30)) => {
-                    cancel.cancel(); let _ = call.await;
-                    Ok(fallback_title(&text, document.max_length))
-                },
-                _ = self.stop.cancelled() => { cancel.cancel(); let _ = call.await; return Ok("skipped"); },
+            let completed = {
+                let call =
+                    self.generate(explicit, model, &text, document.max_length, cancel.clone());
+                tokio::pin!(call);
+                tokio::select! {
+                    result = &mut call => result,
+                    _ = tokio::time::sleep(Duration::from_secs(30)) => {
+                        cancel.cancel();
+                        Ok(fallback_title(&text, document.max_length))
+                    },
+                    _ = self.stop.cancelled() => {
+                        cancel.cancel();
+                        return Ok("skipped");
+                    },
+                }
             };
-            if self.stop.is_cancelled() { return Ok("skipped"); }
+            if self.stop.is_cancelled() {
+                return Ok("skipped");
+            }
             let text = completed?;
-            if text.is_empty() { return Err(()); }
-            match self.store.set_title(&self.id, stored.revision, Some(Title { text, source: TitleSource::Auto })).await {
+            if text.is_empty() {
+                return Err(());
+            }
+            match self
+                .store
+                .set_title(
+                    &self.id,
+                    stored.revision,
+                    Some(Title {
+                        text,
+                        source: TitleSource::Auto,
+                    }),
+                )
+                .await
+            {
                 Ok(_) => {
                     self.state.lock().unwrap().titled = true;
                     Ok("completed")
@@ -390,13 +450,13 @@ impl Owner {
                 Err(MetadataError::Storage(_)) => Err(()),
                 Err(_) => Ok("discarded"),
             }
-        }.await;
-        if entered {
-            let mut state = self.state.lock().unwrap();
-            state.generating = false;
-            if result.is_err() && !self.stop.is_cancelled() {
-                state.failures += 1;
-            }
+        }
+        .await;
+        if entered && result.is_err() && !self.stop.is_cancelled() {
+            self.state
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .failures += 1;
         }
         if !self.stop.is_cancelled() && (entered || result.is_err()) {
             tracing::info!(target: "session_title", outcome = result.unwrap_or("failed"), duration_ms = started.elapsed().as_millis() as u64);

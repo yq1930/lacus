@@ -150,7 +150,19 @@ impl DynPlugin for GoalBranch {
             // once and before any decision: every decision waits for it.
             let resolve = owner.clone();
             owner.tasks.spawn(async move {
-                if resolve.phase.activated().await
+                struct Resolved<'a>(&'a watch::Sender<bool>);
+                impl Drop for Resolved<'_> {
+                    fn drop(&mut self) {
+                        self.0.send_replace(true);
+                    }
+                }
+                let _resolved = Resolved(&resolve.resolved);
+                let active = tokio::select! {
+                    biased;
+                    _ = resolve.stop.cancelled() => return,
+                    active = resolve.phase.activated() => active,
+                };
+                if active
                     && !resolve.stopped()
                     && let Ok(info) = resolve.tree.info(resolve.branch_id.clone())
                 {
@@ -167,7 +179,6 @@ impl DynPlugin for GoalBranch {
                         });
                     }
                 }
-                resolve.resolved.send_replace(true);
             });
             let rebuilding = owner.clone();
             let consuming = owner.clone();
@@ -257,7 +268,12 @@ impl Owner {
         let owner = self.clone();
         let phase = self.phase.clone();
         self.tasks.spawn(async move {
-            if phase.activated().await
+            let active = tokio::select! {
+                biased;
+                _ = owner.stop.cancelled() => false,
+                active = phase.activated() => active,
+            };
+            if active
                 && !owner.stopped()
                 && let Err(error) = work(owner.clone()).await
             {
@@ -888,7 +904,10 @@ impl Owner {
                     state.budget.take_start(&input)
                 };
                 if let Some(start) = start {
-                    owner.tree.input(owner.branch_id.clone(), start).await?;
+                    if let Err(error) = owner.tree.input(owner.branch_id.clone(), start).await {
+                        owner.state.lock().unwrap().budget.release_start(&input);
+                        return Err(error);
+                    }
                 }
                 Ok(())
             })
@@ -921,7 +940,10 @@ impl Owner {
                     state.budget.take_decision(&state.fold, end)
                 };
                 if let Some(input) = input {
-                    owner.tree.input(owner.branch_id.clone(), input).await?;
+                    if let Err(error) = owner.tree.input(owner.branch_id.clone(), input).await {
+                        owner.state.lock().unwrap().budget.release_decision(end);
+                        return Err(error);
+                    }
                 }
                 Ok(())
             })
@@ -953,7 +975,12 @@ impl Owner {
             self.task(format!("settle:{evaluation}"), move |owner| {
                 Box::pin(async move {
                     owner.resolved().await;
-                    if !owner.session.activated().await {
+                    let active = tokio::select! {
+                        biased;
+                        _ = owner.stop.cancelled() => return Ok(()),
+                        active = owner.session.activated() => active,
+                    };
+                    if !active {
                         return Ok(());
                     }
                     let skip = {

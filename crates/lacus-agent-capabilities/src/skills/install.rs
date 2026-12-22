@@ -21,11 +21,33 @@ const MAX_TREE_DEPTH: usize = 32;
 /// skipped. Symbolic links are never followed or installed.
 pub(crate) fn revision(skill_dir: &Path) -> Result<String, SkillsError> {
     let mut hasher = Sha256::new();
-    walk(skill_dir, skill_dir, &mut hasher)?;
+    let mut budget = CopyBudget::default();
+    let mut buffer = vec![0u8; CHUNK_BYTES];
+    walk(
+        skill_dir,
+        skill_dir,
+        0,
+        &mut budget,
+        &mut buffer,
+        &mut hasher,
+    )?;
     Ok(version(hasher.finalize()))
 }
 
-fn walk(root: &Path, dir: &Path, hasher: &mut Sha256) -> Result<(), SkillsError> {
+fn walk(
+    root: &Path,
+    dir: &Path,
+    depth: usize,
+    budget: &mut CopyBudget,
+    buffer: &mut [u8],
+    hasher: &mut Sha256,
+) -> Result<(), SkillsError> {
+    if depth > MAX_TREE_DEPTH {
+        return Err(SkillsError::SelectionInvalid(format!(
+            "{}: directory nesting exceeds {MAX_TREE_DEPTH} levels",
+            dir.display()
+        )));
+    }
     let mut names: Vec<_> = std::fs::read_dir(dir)
         .map_err(|error| unusable(dir, error))?
         .filter_map(|entry| entry.ok().map(|entry| entry.file_name()))
@@ -52,12 +74,19 @@ fn walk(root: &Path, dir: &Path, hasher: &mut Sha256) -> Result<(), SkillsError>
             hasher.update(b"d");
             hasher.update(relative.as_bytes());
             hasher.update([0]);
-            walk(root, &path, hasher)?;
+            walk(root, &path, depth + 1, &mut *budget, &mut *buffer, hasher)?;
         } else if meta.is_file() {
             hasher.update(b"f");
             hasher.update(relative.as_bytes());
             hasher.update([0]);
-            hash_file(&path, hasher)?;
+            budget.files += 1;
+            if budget.files > MAX_TREE_FILES {
+                return Err(SkillsError::SelectionInvalid(format!(
+                    "{}: more than {MAX_TREE_FILES} files are not digested",
+                    path.display()
+                )));
+            }
+            hash_file(&path, meta.len(), budget, buffer, hasher)?;
         } else {
             return Err(SkillsError::SelectionInvalid(format!(
                 "{}: only regular files are installed",
@@ -70,12 +99,29 @@ fn walk(root: &Path, dir: &Path, hasher: &mut Sha256) -> Result<(), SkillsError>
 
 /// Feeds `path` into `hasher` a chunk at a time, so memory does not follow the
 /// file's size.
-fn hash_file(path: &Path, hasher: &mut Sha256) -> Result<(), SkillsError> {
+fn hash_file(
+    path: &Path,
+    size: u64,
+    budget: &mut CopyBudget,
+    buffer: &mut [u8],
+    hasher: &mut Sha256,
+) -> Result<(), SkillsError> {
+    if size > MAX_FILE_BYTES {
+        return Err(SkillsError::SelectionInvalid(format!(
+            "{}: a file larger than {MAX_FILE_BYTES} bytes is not digested",
+            path.display()
+        )));
+    }
+    if budget.bytes.saturating_add(size) > MAX_TREE_BYTES {
+        return Err(SkillsError::SelectionInvalid(format!(
+            "{}: the Skill exceeds {MAX_TREE_BYTES} bytes",
+            path.display()
+        )));
+    }
     let mut file = std::fs::File::open(path).map_err(|error| unusable(path, error))?;
-    let mut buffer = vec![0u8; CHUNK_BYTES];
     let mut total = 0u64;
     loop {
-        let read = match file.read(&mut buffer) {
+        let read = match file.read(buffer) {
             Ok(0) => return Ok(()),
             Ok(read) => read,
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
@@ -85,6 +131,13 @@ fn hash_file(path: &Path, hasher: &mut Sha256) -> Result<(), SkillsError> {
         if total > MAX_FILE_BYTES {
             return Err(SkillsError::SelectionInvalid(format!(
                 "{}: a file larger than {MAX_FILE_BYTES} bytes is not digested",
+                path.display()
+            )));
+        }
+        budget.bytes = budget.bytes.saturating_add(read as u64);
+        if budget.bytes > MAX_TREE_BYTES {
+            return Err(SkillsError::SelectionInvalid(format!(
+                "{}: the Skill exceeds {MAX_TREE_BYTES} bytes",
                 path.display()
             )));
         }

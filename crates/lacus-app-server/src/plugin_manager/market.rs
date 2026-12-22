@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::{
     collections::BTreeSet,
+    io::Read,
     path::{Path, PathBuf},
 };
 
@@ -20,6 +21,7 @@ const RECORD_VERSION: u32 = 1;
 /// plugin, and how deep its skills or commands directories are searched.
 const COUNT_LIMIT: usize = 500;
 const SKILL_DEPTH: usize = 4;
+const MAX_MARKETPLACE_BYTES: u64 = 4 * 1024 * 1024;
 
 /// The marketplace methods of the `plugin` namespace (§3.8).
 pub(crate) const MARKET_METHODS: [&str; 4] = [
@@ -181,8 +183,23 @@ pub enum EntrySource {
 impl Catalog {
     pub fn read(dir: &Path) -> Result<Self, PluginError> {
         let path = dir.join(MARKET_FILE);
-        let bytes = std::fs::read(&path)
-            .map_err(|error| invalid_market(format!("{MARKET_FILE}: {error}")))?;
+        let unreadable = |reason: String| invalid_market(format!("{MARKET_FILE}: {reason}"));
+        let file = std::fs::File::open(&path).map_err(|error| unreadable(error.to_string()))?;
+        let metadata = file
+            .metadata()
+            .map_err(|error| unreadable(error.to_string()))?;
+        let too_large = || unreadable(format!("file is larger than {MAX_MARKETPLACE_BYTES} bytes"));
+        if metadata.len() > MAX_MARKETPLACE_BYTES {
+            return Err(too_large());
+        }
+        let mut bytes = Vec::new();
+        let mut limited = file.take(MAX_MARKETPLACE_BYTES + 1);
+        limited
+            .read_to_end(&mut bytes)
+            .map_err(|error| unreadable(error.to_string()))?;
+        if bytes.len() as u64 > MAX_MARKETPLACE_BYTES {
+            return Err(too_large());
+        }
         let value: Value = serde_json::from_slice(&bytes)
             .map_err(|error| invalid_market(format!("{MARKET_FILE}: {error}")))?;
         let text = |pointer: &str| {

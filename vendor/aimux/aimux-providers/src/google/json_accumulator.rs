@@ -86,6 +86,8 @@ pub struct GoogleJsonAccumulator {
     path_stack: Vec<StackEntry>,
     /// Whether a string value is currently "open" (willContinue was true).
     string_open: bool,
+    /// Path of the currently open string value, when `string_open` is true.
+    open_string_path: Option<Vec<Segment>>,
 }
 
 #[derive(Debug, Clone)]
@@ -147,13 +149,14 @@ impl GoogleJsonAccumulator {
 
             let existing = get_nested_value(&self.accumulated, &segments);
 
-            if let (Some(s), Some(existing_val)) = (&arg.string_value, existing) {
+            if self.string_open
+                && self.open_string_path.as_deref() == Some(segments.as_slice())
+                && let Some(s) = &arg.string_value
+                && let Some(Value::String(prev)) = &existing
+            {
                 // String continuation chunk.
                 let escaped = escape_json_string_inner(s);
-                let new_val = match existing_val {
-                    Value::String(prev) => Value::String(format!("{prev}{s}")),
-                    _ => Value::String(s.clone()),
-                };
+                let new_val = Value::String(format!("{prev}{s}"));
                 set_nested_value(&mut self.accumulated, &segments, new_val)?;
                 delta.push_str(&escaped);
                 continue;
@@ -180,10 +183,17 @@ impl GoogleJsonAccumulator {
     #[must_use]
     pub fn finalize(&self) -> FinalizeResult {
         let final_json = serde_json::to_string(&self.accumulated).unwrap_or_default();
-        let closing_delta = if final_json.len() >= self.json_text.len() {
-            final_json[self.json_text.len()..].to_string()
+        let closing_delta = if let Some(suffix) = final_json.strip_prefix(&self.json_text) {
+            suffix.to_owned()
         } else {
-            String::new()
+            let mut closing = String::new();
+            if self.string_open {
+                closing.push('"');
+            }
+            for entry in self.path_stack.iter().rev() {
+                closing.push(if entry.is_array { ']' } else { '}' });
+            }
+            closing
         };
         FinalizeResult {
             final_json,
@@ -215,6 +225,7 @@ impl GoogleJsonAccumulator {
         if self.string_open {
             fragment.push('"');
             self.string_open = false;
+            self.open_string_path = None;
         }
 
         fragment.push_str(self.ensure_root());
@@ -226,6 +237,9 @@ impl GoogleJsonAccumulator {
         fragment.push_str(&self.close_down_to(common_depth));
         fragment.push_str(&self.open_down_to(target_container, leaf));
         fragment.push_str(&self.emit_leaf(leaf, arg, value_json));
+        if self.string_open {
+            self.open_string_path = Some(target_segments.to_vec());
+        }
 
         fragment
     }

@@ -20,6 +20,7 @@ use crate::{
         truncate_preview_uncollapsed,
     },
 };
+use futures_util::FutureExt;
 use lacus_agent_runtime::{
     AgentBuilder, Names, SessionConfig, SessionHold, SessionIdentity, SessionLifecycle,
     SessionPhase,
@@ -32,6 +33,7 @@ use serde_json::{Value, json};
 use std::{
     collections::HashSet,
     io,
+    panic::AssertUnwindSafe,
     path::PathBuf,
     process::ExitStatus,
     sync::{Arc, Mutex},
@@ -303,120 +305,153 @@ impl ShellInput {
         progress: Progress,
         reply: oneshot::Sender<Result<Value, RpcError>>,
     ) {
-        let span = tracing::info_span!(
-            "shell.run",
-            session_id = %self.identity.session_id,
-            branch_id = %run.branch_id,
-            run_id = %run.run_id,
-            outcome = tracing::field::Empty,
-        );
-        let started = Instant::now();
-        let output = Arc::new(RunOutput::default());
-        let stop_pumps = CancellationToken::new();
-        let pumps = [
-            tokio::spawn(pump(tree.stdout(), output.clone(), stop_pumps.clone())),
-            tokio::spawn(pump(tree.stderr(), output.clone(), stop_pumps.clone())),
-        ];
-        let ending = async {
-            tokio::select! {
-                _ = self.generation.cancelled() => {}
-                _ = self.lifecycle.closing() => {}
-            }
-        };
-        tokio::pin!(ending);
-        let mut ticks = tokio::time::interval(PROGRESS_INTERVAL);
-        ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
-        let mut sent = None;
-        let end = loop {
-            tokio::select! {
-                biased;
-                status = tree.wait() => break End::Exited(status),
-                _ = &mut ending => break End::Interrupted,
-                _ = stop.cancelled() => break End::Stopped,
-                _ = ticks.tick() => if let Some(item) = output.take_progress() {
-                    progress.send(item);
-                    sent = Some(Instant::now());
-                },
-            }
-        };
-        let terminated = match end {
-            End::Exited(Ok(_)) => Ok(()),
-            _ => tree.terminate().await,
-        };
-        stop_pumps.cancel();
-        futures_util::future::join_all(pumps).await;
-        drop(tree);
-        if !self.ending()
-            && let Some(item) = output.take_progress()
-        {
-            if let Some(sent) = sent {
-                tokio::time::sleep_until(sent + PROGRESS_INTERVAL).await;
-            }
-            progress.send(item);
+        struct Guard<'a> {
+            shell: &'a ShellInput,
+            ended: &'a CancellationToken,
         }
-        let (result, outcome) = if self.ending() {
-            (Err(RpcError::interrupted()), "interrupted".to_owned())
-        } else {
-            let (status, exit, reason) = match (end, terminated) {
-                (End::Exited(Ok(status)), _) => ("completed", Some(status), None),
-                (End::Exited(Err(error)), _) => (
-                    "failed",
-                    None,
-                    Some(format!("Failed to wait for process: {error}")),
-                ),
-                (_, Err(error)) => (
-                    "failed",
-                    None,
-                    Some(format!("Command could not be terminated: {error}")),
-                ),
-                _ => ("stopped", None, None),
-            };
-            let code = exit.and_then(|status| status.code());
-            let signal = exit.and_then(signal_name);
-            let (output, truncated) = output.bounded();
-            let mut result = json!({
-                "runId": run.run_id,
-                "status": status,
-                "output": output,
-                "truncated": truncated,
-                "durationMs": started.elapsed().as_millis() as u64,
-            });
-            if let Some(code) = code {
-                result["exitCode"] = code.into();
+        impl Drop for Guard<'_> {
+            fn drop(&mut self) {
+                self.shell
+                    .registry
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .running = None;
+                self.ended.cancel();
             }
-            if let Some(signal) = &signal {
-                result["signal"] = signal.as_str().into();
-            }
-            if let Some(reason) = reason {
-                result["reason"] = reason.into();
-            }
-            let exit = code.map(|code| code.to_string()).or(signal);
-            if run.mode == Mode::Record {
-                result["recorded"] = match self
-                    .record(&run, status, exit.as_deref(), truncated, &output)
-                    .await
-                {
-                    Ok(sequence) => json!({ "sequence": sequence }),
-                    Err(error) => {
-                        let error = RpcError::from(error);
-                        let mut rejected = json!({ "message": error.message });
-                        if let Some(data) = error.data {
-                            rejected["appError"] = data.app_error.into();
-                        }
-                        json!({ "error": rejected })
-                    }
-                };
-            }
-            let outcome = match exit {
-                Some(exit) => format!("{status}:{exit}"),
-                None => status.to_owned(),
-            };
-            (Ok(result), outcome)
+        }
+        let _guard = Guard {
+            shell: &self,
+            ended: &ended,
         };
-        self.registry.lock().unwrap().running = None;
-        ended.cancel();
-        span.record("outcome", outcome.as_str());
-        let _ = reply.send(result);
+        let outcome = AssertUnwindSafe(async {
+            let span = tracing::info_span!(
+                "shell.run",
+                session_id = %self.identity.session_id,
+                branch_id = %run.branch_id,
+                run_id = %run.run_id,
+                outcome = tracing::field::Empty,
+            );
+            let started = Instant::now();
+            let output = Arc::new(RunOutput::default());
+            let stop_pumps = CancellationToken::new();
+            let pumps = [
+                tokio::spawn(pump(tree.stdout(), output.clone(), stop_pumps.clone())),
+                tokio::spawn(pump(tree.stderr(), output.clone(), stop_pumps.clone())),
+            ];
+            let ending = async {
+                tokio::select! {
+                    _ = self.generation.cancelled() => {}
+                    _ = self.lifecycle.closing() => {}
+                }
+            };
+            tokio::pin!(ending);
+            let mut ticks = tokio::time::interval(PROGRESS_INTERVAL);
+            ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
+            let mut sent = None;
+            let end = loop {
+                tokio::select! {
+                    biased;
+                    status = tree.wait() => break End::Exited(status),
+                    _ = &mut ending => break End::Interrupted,
+                    _ = stop.cancelled() => break End::Stopped,
+                    _ = ticks.tick() => if let Some(item) = output.take_progress() {
+                        progress.send(item);
+                        sent = Some(Instant::now());
+                    },
+                }
+            };
+            let terminated = match end {
+                End::Exited(Ok(_)) => Ok(()),
+                _ => tree.terminate().await,
+            };
+            stop_pumps.cancel();
+            futures_util::future::join_all(pumps).await;
+            drop(tree);
+            if !self.ending()
+                && let Some(item) = output.take_progress()
+            {
+                if let Some(sent) = sent {
+                    tokio::time::sleep_until(sent + PROGRESS_INTERVAL).await;
+                }
+                progress.send(item);
+            }
+            let (result, outcome) = if self.ending() {
+                (Err(RpcError::interrupted()), "interrupted".to_owned())
+            } else {
+                let (status, exit, reason) = match (end, terminated) {
+                    (End::Exited(Ok(status)), _) => ("completed", Some(status), None),
+                    (End::Exited(Err(error)), _) => (
+                        "failed",
+                        None,
+                        Some(format!("Failed to wait for process: {error}")),
+                    ),
+                    (_, Err(error)) => (
+                        "failed",
+                        None,
+                        Some(format!("Command could not be terminated: {error}")),
+                    ),
+                    _ => ("stopped", None, None),
+                };
+                let code = exit.and_then(|status| status.code());
+                let signal = exit.and_then(signal_name);
+                let (output, truncated) = output.bounded();
+                let mut result = json!({
+                    "runId": run.run_id,
+                    "status": status,
+                    "output": output,
+                    "truncated": truncated,
+                    "durationMs": started.elapsed().as_millis() as u64,
+                });
+                if let Some(code) = code {
+                    result["exitCode"] = code.into();
+                }
+                if let Some(signal) = &signal {
+                    result["signal"] = signal.as_str().into();
+                }
+                if let Some(reason) = reason {
+                    result["reason"] = reason.into();
+                }
+                let exit = code.map(|code| code.to_string()).or(signal);
+                if run.mode == Mode::Record {
+                    result["recorded"] = match self
+                        .record(&run, status, exit.as_deref(), truncated, &output)
+                        .await
+                    {
+                        Ok(sequence) => json!({ "sequence": sequence }),
+                        Err(error) => {
+                            let error = RpcError::from(error);
+                            let mut rejected = json!({ "message": error.message });
+                            if let Some(data) = error.data {
+                                rejected["appError"] = data.app_error.into();
+                            }
+                            json!({ "error": rejected })
+                        }
+                    };
+                }
+                let outcome = match exit {
+                    Some(exit) => format!("{status}:{exit}"),
+                    None => status.to_owned(),
+                };
+                (Ok(result), outcome)
+            };
+            span.record("outcome", outcome.as_str());
+            result
+        })
+        .catch_unwind()
+        .await;
+        let final_result = match outcome {
+            Ok(result) => result,
+            Err(panic) => {
+                let message = lacus_agent_runtime::panic_message(panic);
+                tracing::error!(run_id = %run.run_id, panic = %message, "shell run panicked");
+                Err(refused(
+                    "shell_run_failed",
+                    format!("Shell command failed: {message}"),
+                ))
+            }
+        };
+        drop(_guard);
+        let _ = reply.send(final_result);
     }
 
     /// Writes the run's result once, as the Append input of design A.3 on

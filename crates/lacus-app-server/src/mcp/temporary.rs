@@ -147,7 +147,12 @@ impl DynPlugin for TemporaryMcp {
             let (expires, wake, expiry_mutation) =
                 (bindings.clone(), changed.clone(), mutation.clone());
             tasks.spawn(async move {
-                if !lifecycle.activated().await { return; }
+                let active = tokio::select! {
+                    biased;
+                    () = stop.cancelled() => return,
+                    active = lifecycle.activated() => active,
+                };
+                if !active { return; }
                 loop {
                     let notified = wake.notified();
                     let deadline = expires.lock().unwrap().values().map(|b| *b.deadline.lock().unwrap()).min();
@@ -308,7 +313,12 @@ impl DynPlugin for BindingPlugin {
             );
             tasks.spawn(async move {
                 let operation = async {
-                    if !lifecycle.activated().await { return Err(failed()); }
+                    let active = tokio::select! {
+                        biased;
+                        () = stop.cancelled() => return Ok(()),
+                        active = lifecycle.activated() => active,
+                    };
+                    if !active { return Err(failed()); }
                     let mut watches: Vec<_> = connections.iter().map(|(_,connection)| (connection.subscribe(), connection.tool_changes())).collect();
                     let mut previous = None;
                     loop {

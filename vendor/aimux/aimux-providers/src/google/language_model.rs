@@ -643,6 +643,11 @@ impl GoogleLanguageModelStream {
         }
 
         if let Some(reason) = candidate.finish_reason.as_deref() {
+            if reason != "MAX_TOKENS" {
+                while !self.active_tool_calls.is_empty() {
+                    self.finish_streaming_tool_call(controller);
+                }
+            }
             self.final_finish_reason = Some(parse_finish_reason(reason, self.has_tool_calls));
             // The terminal chunk completes the turn; the HTTP body may stay
             // open (keep-alive, proxies), so finish here instead of waiting
@@ -858,6 +863,12 @@ impl GoogleLanguageModelStream {
         }
         if let Some(id) = self.reasoning_id.take() {
             controller.reasoning_end(id);
+        }
+        while let Some((call, _)) = self.active_tool_calls.pop() {
+            controller.enqueue(StreamPart::ToolInputEnd {
+                id: call.tool_call_id,
+                provider_metadata: None,
+            });
         }
 
         let provider_metadata = Some(self.namespace.metadata(serde_json::json!({

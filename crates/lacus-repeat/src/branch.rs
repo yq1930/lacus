@@ -287,7 +287,12 @@ impl Owner {
 
     /// Decides at each change and at each due time, while the branch lasts.
     async fn run(self: Arc<Self>) {
-        if !self.phase.activated().await {
+        let active = tokio::select! {
+            biased;
+            _ = self.stop.cancelled() => return,
+            active = self.phase.activated() => active,
+        };
+        if !active {
             return;
         }
         loop {

@@ -24,6 +24,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
+    io::Read,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
@@ -32,6 +33,7 @@ use tokio_util::sync::CancellationToken;
 const MAX_AGENTS: usize = 100;
 const MAX_FILES: usize = 1000;
 const MAX_DEPTH: usize = 10;
+const MAX_AGENT_FILE_BYTES: u64 = 1024 * 1024;
 const MAX_DESCRIPTION_CHARS: usize = 4000;
 const MAX_INSTRUCTIONS_CHARS: usize = 100_000;
 
@@ -302,10 +304,10 @@ impl Reader<'_> {
             return;
         }
         self.files += 1;
-        let bytes = match std::fs::read(path) {
+        let bytes = match read_agent_file(path) {
             Ok(bytes) => bytes,
-            Err(error) => {
-                self.issue(path, error.kind());
+            Err(reason) => {
+                self.issue(path, reason);
                 return;
             }
         };
@@ -387,6 +389,24 @@ impl Reader<'_> {
             file: path.to_owned(),
         });
     }
+}
+
+fn read_agent_file(path: &Path) -> Result<Vec<u8>, String> {
+    let file = std::fs::File::open(path).map_err(|error| error.kind().to_string())?;
+    let metadata = file.metadata().map_err(|error| error.kind().to_string())?;
+    let too_large = || format!("file is larger than {MAX_AGENT_FILE_BYTES} bytes");
+    if metadata.len() > MAX_AGENT_FILE_BYTES {
+        return Err(too_large());
+    }
+    let mut bytes = Vec::new();
+    let mut limited = file.take(MAX_AGENT_FILE_BYTES + 1);
+    limited
+        .read_to_end(&mut bytes)
+        .map_err(|error| error.kind().to_string())?;
+    if bytes.len() as u64 > MAX_AGENT_FILE_BYTES {
+        return Err(too_large());
+    }
+    Ok(bytes)
 }
 
 fn valid_segment(segment: &str) -> bool {

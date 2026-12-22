@@ -53,6 +53,12 @@ enum Arrival {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingArrival {
+    input_id: String,
+    arrival: Arrival,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WaitResult {
     Notification {
         task_ids: Vec<String>,
@@ -75,7 +81,7 @@ pub struct AlreadyWaiting;
 
 #[derive(Default)]
 struct State {
-    pending: VecDeque<Arrival>,
+    pending: VecDeque<PendingArrival>,
     waiting: bool,
     /// Between a dispatched `turn/start` and its `turn/end`.
     open: bool,
@@ -123,17 +129,29 @@ impl Wait {
             }
             EventKind::InputMessage(_) if !state.open => {}
             EventKind::InputMessage(data) => {
-                if let Some(task_id) = tagged(event, WAKE_TASK_TAG) {
-                    state
-                        .pending
-                        .push_back(Arrival::BackgroundTask(task_id.to_owned()));
+                let arrival = if let Some(task_id) = tagged(event, WAKE_TASK_TAG) {
+                    Arrival::BackgroundTask(task_id.to_owned())
                 } else if data.effective_mode() == InputMode::Steer {
-                    state.pending.push_back(Arrival::Steer);
+                    Arrival::Steer
                 } else {
                     return;
-                }
+                };
+                state.pending.push_back(PendingArrival {
+                    input_id: event.id.clone(),
+                    arrival,
+                });
                 drop(state);
                 self.arrived.notify_waiters();
+            }
+            EventKind::InputConsumed(data) => {
+                state
+                    .pending
+                    .retain(|entry| entry.input_id != data.input_id);
+            }
+            EventKind::InputDeleted(data) => {
+                state
+                    .pending
+                    .retain(|entry| entry.input_id != data.input_id);
             }
             _ => {}
         }
@@ -145,14 +163,14 @@ impl Wait {
         let index = state
             .pending
             .iter()
-            .position(|arrival| *arrival == Arrival::Steer)
+            .position(|entry| entry.arrival == Arrival::Steer)
             .or_else(|| {
-                state.pending.iter().position(|arrival| match arrival {
+                state.pending.iter().position(|entry| match &entry.arrival {
                     Arrival::BackgroundTask(id) => task_id.is_none_or(|task_id| task_id == id),
                     Arrival::Steer => false,
                 })
             })?;
-        state.pending.remove(index)
+        state.pending.remove(index).map(|entry| entry.arrival)
     }
 
     /// Waits for the next matching arrival, the timeout or `cancel`.
@@ -398,9 +416,15 @@ impl DynPlugin for WaitBranchPlugin {
                 .consume(
                     ctx,
                     "Wait".into(),
-                    ["input/message", "turn/start", "turn/end"]
-                        .map(String::from)
-                        .to_vec(),
+                    [
+                        "input/message",
+                        "input/consumed",
+                        "input/deleted",
+                        "turn/start",
+                        "turn/end",
+                    ]
+                    .map(String::from)
+                    .to_vec(),
                     Arc::new(move || {
                         let rebuild = rebuild.clone();
                         let timeline = timeline.clone();

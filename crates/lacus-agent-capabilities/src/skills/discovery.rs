@@ -6,6 +6,7 @@ use crate::frontmatter::{Frontmatter, Yaml, parse_frontmatter};
 use crate::skill_settings::{DefinedCommand, PluginSkills};
 use std::{
     collections::HashSet,
+    io::Read,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -13,6 +14,8 @@ use std::{
 const SKILL_FILENAME: &str = "SKILL.md";
 const MAX_SCAN_FILES: usize = 1000;
 const MAX_DEPTH: usize = 10;
+const MAX_SKILL_FILE_BYTES: u64 = 1024 * 1024;
+const COMPARE_CHUNK_BYTES: usize = 16 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum RootKind {
@@ -365,14 +368,66 @@ impl ClaudeScan<'_> {
         if !self.snapshot.skills.iter().any(|skill| skill.name == name) {
             return false;
         }
-        let Ok(candidate) = std::fs::read(file) else {
+        let Ok(metadata) = std::fs::metadata(file) else {
             return false;
         };
+        if !metadata.is_file() || metadata.len() > MAX_SKILL_FILE_BYTES {
+            return false;
+        }
+        let size = metadata.len();
         self.snapshot.skills.iter().any(|skill| {
             skill.name == name
-                && std::fs::read(&skill.file_path).is_ok_and(|bytes| bytes == candidate)
+                && std::fs::metadata(&skill.file_path)
+                    .is_ok_and(|other| other.is_file() && other.len() == size)
+                && same_file_content(file, &skill.file_path)
         })
     }
+}
+
+fn same_file_content(left: &Path, right: &Path) -> bool {
+    let (Ok(mut left), Ok(mut right)) = (std::fs::File::open(left), std::fs::File::open(right))
+    else {
+        return false;
+    };
+    let mut left_buffer = [0u8; COMPARE_CHUNK_BYTES];
+    let mut right_buffer = [0u8; COMPARE_CHUNK_BYTES];
+    let mut total = 0u64;
+    loop {
+        let left_read = match fill_chunk(&mut left, &mut left_buffer) {
+            Ok(read) => read,
+            Err(_) => return false,
+        };
+        let right_read = match fill_chunk(&mut right, &mut right_buffer) {
+            Ok(read) => read,
+            Err(_) => return false,
+        };
+        if left_read != right_read {
+            return false;
+        }
+        if left_read == 0 {
+            return true;
+        }
+        total = total.saturating_add(left_read as u64);
+        if total > MAX_SKILL_FILE_BYTES {
+            return false;
+        }
+        if left_buffer[..left_read] != right_buffer[..right_read] {
+            return false;
+        }
+    }
+}
+
+fn fill_chunk(file: &mut std::fs::File, buffer: &mut [u8]) -> std::io::Result<usize> {
+    let mut filled = 0;
+    while filled < buffer.len() {
+        match file.read(&mut buffer[filled..]) {
+            Ok(0) => break,
+            Ok(read) => filled += read,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(filled)
 }
 
 /// The id of a Skill or command under a scope's Claude Code directory.
@@ -873,10 +928,30 @@ struct ParsedSkillText {
 }
 
 fn read_skill_text(path: &Path) -> Result<String, SkillIssue> {
-    let bytes = std::fs::read(path).map_err(|error| SkillIssue::Unreadable {
+    let unreadable = |reason: String| SkillIssue::Unreadable {
         path: path.to_owned(),
-        reason: error.kind().to_string(),
-    })?;
+        reason,
+    };
+    let file = std::fs::File::open(path).map_err(|error| unreadable(error.kind().to_string()))?;
+    let metadata = file
+        .metadata()
+        .map_err(|error| unreadable(error.kind().to_string()))?;
+    let too_large = || {
+        unreadable(format!(
+            "a file larger than {MAX_SKILL_FILE_BYTES} bytes is not read"
+        ))
+    };
+    if metadata.len() > MAX_SKILL_FILE_BYTES {
+        return Err(too_large());
+    }
+    let mut bytes = Vec::new();
+    let mut limited = file.take(MAX_SKILL_FILE_BYTES + 1);
+    limited
+        .read_to_end(&mut bytes)
+        .map_err(|error| unreadable(error.kind().to_string()))?;
+    if bytes.len() as u64 > MAX_SKILL_FILE_BYTES {
+        return Err(too_large());
+    }
     String::from_utf8(bytes).map_err(|_| SkillIssue::InvalidManifest {
         path: path.to_owned(),
         reason: "not valid UTF-8".into(),

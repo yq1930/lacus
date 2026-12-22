@@ -610,7 +610,7 @@ async fn connect_tungstenite(
         _ = abort_future(&req.abort_signal) => {
             return Err(abort_error(&req.abort_signal));
         }
-        res = connect_with_timeout(http_req, proxy, connect_deadline.map(|d| d - tokio::time::Instant::now())) => match res {
+        res = connect_with_timeout(http_req, proxy, connect_deadline.map(|d| d.saturating_duration_since(tokio::time::Instant::now()))) => match res {
             Ok(v) => v,
             Err(ConnectError::Timeout) => {
                 return Err(AiMuxError::Timeout("websocket connect timed out".into()));

@@ -151,10 +151,21 @@ pub struct AgentLoop {
 }
 impl AgentLoop {
     fn publish(&self, slot: &Option<Turn>) {
+        let compaction = self.compaction.lock().unwrap();
+        self.publish_with(slot, &compaction);
+    }
+    fn publish_with(&self, slot: &Option<Turn>, compaction: &CompactionSlot) {
         let open = slot.as_ref().filter(|turn| turn.open);
         let phase = match slot {
             Some(turn) if turn.interrupted.is_some() => LoopPhase::Stopping,
             Some(turn) if turn.open => LoopPhase::Running,
+            _ if compaction.running() => {
+                if compaction.stop_reason.is_some() {
+                    LoopPhase::Stopping
+                } else {
+                    LoopPhase::Running
+                }
+            }
             _ => LoopPhase::Idle,
         };
         self.observable.set(LoopSnapshot {
@@ -1023,12 +1034,13 @@ impl AgentLoop {
                 }
                 *slot = None;
                 self.binding.retain_only(None);
-                self.publish(&slot);
                 let mut compaction = self.compaction.lock().unwrap();
                 if compaction.waiting() {
                     self.start_step(&mut compaction, None, event.sequence);
+                    self.publish_with(&slot, &compaction);
                     return Ok(());
                 }
+                self.publish_with(&slot, &compaction);
                 drop(compaction);
                 return self.try_start(&mut slot);
             }
@@ -1086,6 +1098,7 @@ impl AgentLoop {
                 {
                     let turn_id = slot.as_ref().map(|turn| turn.id.clone());
                     self.start_step(&mut compaction, turn_id, event.sequence);
+                    self.publish_with(&slot, &compaction);
                 }
                 return Ok(());
             }
@@ -1097,6 +1110,8 @@ impl AgentLoop {
                 else {
                     return Ok(());
                 };
+                compaction.stop_reason = None;
+                self.publish_with(&slot, &compaction);
                 drop(compaction);
                 if command.running.is_none() {
                     return Ok(());
