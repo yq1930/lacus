@@ -22,7 +22,7 @@ use std::{
     str::FromStr,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -52,6 +52,9 @@ pub struct QuickEntry {
     panel: AtomicBool,
     /// The box is being created, so a concurrent press does not build twice.
     building: AtomicBool,
+    /// Bumped when a window is created or discarded so stale timers and
+    /// ready calls from an older window cannot show its replacement.
+    generation: AtomicU64,
 }
 
 struct BuildingGuard<'a> {
@@ -109,8 +112,9 @@ pub fn on_shortcut(app: &AppHandle, _shortcut: &Shortcut, event: ShortcutEvent) 
         return;
     }
     let app = app.clone();
-    // Off the event handler: building a window waits on the main thread.
-    tauri::async_runtime::spawn(async move { toggle(&app) });
+    // Off the event handler and Tokio's async workers: building a window waits
+    // on the main thread and `make_panel` waits on a blocking channel.
+    tauri::async_runtime::spawn_blocking(move || toggle(&app));
 }
 
 /// Shows the box over the app in front, or puts it away when it is in front.
@@ -135,9 +139,11 @@ pub fn toggle(app: &AppHandle) {
         window::show(app);
         return;
     };
+    let generation = desktop.quick.generation.fetch_add(1, Ordering::AcqRel) + 1;
     url.set_fragment(None);
     url.set_query(None);
     url.set_path("/quick");
+    url.set_query(Some(&format!("quickGeneration={generation}")));
     desktop.quick.ready.store(false, Ordering::Release);
     desktop.quick.panel.store(false, Ordering::Release);
     let navigation = app.clone();
@@ -176,6 +182,15 @@ pub fn toggle(app: &AppHandle) {
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(READY_WAIT).await;
+        if app
+            .state::<Arc<Desktop>>()
+            .quick
+            .generation
+            .load(Ordering::Acquire)
+            != generation
+        {
+            return;
+        }
         // A page that never said it drew still shows, with whatever it has.
         if let Some(quick) = app.get_webview_window(LABEL)
             && !app
@@ -315,10 +330,11 @@ fn make_panel(app: &AppHandle, quick: &WebviewWindow) {
 /// Drops the box with the page of a service that stopped; the next press
 /// builds it again on the new one.
 pub fn discard(app: &AppHandle) {
-    app.state::<Arc<Desktop>>()
-        .quick
-        .panel
-        .store(false, Ordering::Release);
+    {
+        let desktop = app.state::<Arc<Desktop>>();
+        desktop.quick.generation.fetch_add(1, Ordering::AcqRel);
+        desktop.quick.panel.store(false, Ordering::Release);
+    }
     if let Some(quick) = app.get_webview_window(LABEL) {
         let _ = quick.destroy();
     }
@@ -358,22 +374,46 @@ pub async fn quick_entry_shortcut(
     if let Some(old) = previous {
         let _ = manager.unregister(old);
     }
-    let registered = match next {
-        Some(shortcut) => manager
-            .register(shortcut)
-            .map(|()| Some(shortcut))
-            .map_err(|error| error.to_string()),
-        None => Ok(None),
-    };
-    *desktop.quick.shortcut.lock().unwrap() = registered.clone().unwrap_or_default();
-    crate::menu_bar::refresh(&app);
-    registered.map(|_| ())
+    match next {
+        Some(shortcut) => match manager.register(shortcut) {
+            Ok(()) => {
+                *desktop.quick.shortcut.lock().unwrap() = Some(shortcut);
+                crate::menu_bar::refresh(&app);
+                Ok(())
+            }
+            Err(error) => {
+                let restored = previous.filter(|old| manager.register(*old).is_ok());
+                *desktop.quick.shortcut.lock().unwrap() = restored;
+                crate::menu_bar::refresh(&app);
+                Err(error.to_string())
+            }
+        },
+        None => {
+            *desktop.quick.shortcut.lock().unwrap() = None;
+            crate::menu_bar::refresh(&app);
+            Ok(())
+        }
+    }
+}
+
+/// The generation encoded in the quick window's URL when it was created.
+fn window_generation(window: &WebviewWindow) -> Option<u64> {
+    let url = window.url().ok()?;
+    url.query_pairs()
+        .find(|(key, _)| key == "quickGeneration")
+        .and_then(|(_, value)| value.parse().ok())
 }
 
 /// The box's page has drawn: a window waiting for it shows now.
 #[tauri::command]
 pub fn quick_entry_ready(app: AppHandle, window: WebviewWindow) -> Result<(), String> {
+    let current = app
+        .state::<Arc<Desktop>>()
+        .quick
+        .generation
+        .load(Ordering::Acquire);
     if is_quick(&app, &window)?
+        && window_generation(&window) == Some(current)
         && !app
             .state::<Arc<Desktop>>()
             .quick

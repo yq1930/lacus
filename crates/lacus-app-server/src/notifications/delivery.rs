@@ -59,6 +59,8 @@ impl Failure {
 const RATE_LIMITED: [i64; 4] = [45009, 130101, 9499, 11232];
 /// WeCom's limit for a text message is 2048 bytes.
 const WECOM_BYTES: usize = 2000;
+/// The most of a webhook's JSON reply the client reads.
+const REPLY_BYTES: usize = 64 * 1024;
 
 /// Posts `text` to `bot` once.
 pub(crate) async fn post(
@@ -97,7 +99,7 @@ pub(crate) async fn post(
             body
         }
     };
-    let response = client
+    let mut response = client
         .post(url)
         .json(&body)
         .send()
@@ -110,7 +112,18 @@ pub(crate) async fn post(
     if !status.is_success() {
         return Err(Failure::new(false, format!("HTTP {}", status.as_u16())));
     }
-    let reply: Value = response.json().await.unwrap_or(Value::Null);
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|error| Failure::new(true, error.without_url().to_string()))?
+    {
+        if bytes.len() + chunk.len() > REPLY_BYTES {
+            return Err(Failure::new(false, "the webhook reply is too large"));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    let reply: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
     accepted(&reply)
 }
 

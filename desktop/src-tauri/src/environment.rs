@@ -17,7 +17,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::mpsc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 /// Brackets the variables in the probe's output, so whatever rc files print
@@ -27,6 +27,8 @@ const DELIMITER: &str = "_LACUS_SHELL_ENV_DELIMITER_";
 const SHELL_TIMEOUT: Duration = Duration::from_secs(10);
 /// The most output a probe shell may print before the read stops.
 const MAX_SHELL_OUTPUT: usize = 1024 * 1024;
+/// How long reading the macOS system proxy may take.
+const PROXY_TIMEOUT: Duration = Duration::from_secs(3);
 /// Tried in order after the account's login shell.
 const FALLBACK_SHELLS: [&str; 3] = ["/bin/zsh", "/bin/bash", "/bin/sh"];
 /// Keeps oh-my-zsh update prompts and tmux autostart from blocking a read that
@@ -494,12 +496,65 @@ fn with_fallback_paths(path: Option<&OsString>, user_home: &Path) -> OsString {
 /// service's HTTP clients read the environment rather than the system
 /// settings.
 fn system_proxy() -> Vec<(&'static str, String)> {
-    match Command::new("/usr/sbin/scutil").arg("--proxy").output() {
-        Ok(output) if output.status.success() => {
-            proxy_env_of(&String::from_utf8_lossy(&output.stdout))
-        }
-        _ => Vec::new(),
+    let Some(output) = scutil_proxy() else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
     }
+    proxy_env_of(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// Runs `/usr/sbin/scutil --proxy` with a hard timeout, killing and reaping
+/// the child if it does not finish in time.
+fn scutil_proxy() -> Option<std::process::Output> {
+    let mut child = Command::new("/usr/sbin/scutil")
+        .arg("--proxy")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdout = child.stdout.take()?;
+    let (sender, receiver) = mpsc::channel();
+    let _reader = std::thread::spawn(move || {
+        let mut output = Vec::new();
+        let mut buffer = [0u8; 4096];
+        loop {
+            match stdout.read(&mut buffer) {
+                Ok(0) | Err(_) => break,
+                Ok(read) => {
+                    if output.len() < MAX_SHELL_OUTPUT {
+                        let take = (MAX_SHELL_OUTPUT - output.len()).min(read);
+                        output.extend_from_slice(&buffer[..take]);
+                    }
+                }
+            }
+        }
+        let _ = sender.send(output);
+    });
+    let deadline = Instant::now() + PROXY_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    let status = status?;
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let stdout = receiver.recv_timeout(remaining).ok()?;
+    Some(std::process::Output {
+        status,
+        stdout,
+        stderr: Vec::new(),
+    })
 }
 
 /// `scutil --proxy` is one `Key : Value` per line, with `ExceptionsList` as a

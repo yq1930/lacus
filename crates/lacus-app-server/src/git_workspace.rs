@@ -25,7 +25,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     process::Command,
 };
 use tokio_util::sync::CancellationToken;
@@ -55,6 +55,7 @@ const WORKTREE_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_PATHS: usize = 200;
 const MAX_CHANGED_FILES: usize = 500;
 const MAX_DIFF_BYTES: usize = 256 * 1024;
+const MAX_RUN_OUTPUT_BYTES: usize = 1024 * 1024;
 const MAX_COMMIT_MESSAGE_BYTES: usize = 64 * 1024;
 
 #[derive(Deserialize)]
@@ -198,16 +199,31 @@ pub(crate) fn git(cwd: &Path) -> Command {
 }
 
 /// The command's stdout, or why it failed: stderr, or the spawn error.
-pub(crate) async fn run(mut command: Command, limit: Duration) -> Result<String, Failure> {
-    match tokio::time::timeout(limit, command.output()).await {
-        Err(_) => Err(Failure::Failed("timed out".into())),
-        Ok(Err(error)) if error.kind() == std::io::ErrorKind::NotFound => Err(Failure::Missing),
-        Ok(Err(error)) => Err(Failure::Failed(error.to_string())),
-        Ok(Ok(output)) if output.status.success() => {
-            Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-        }
-        Ok(Ok(output)) => Err(Failure::Failed(
-            String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+pub(crate) async fn run(command: Command, limit: Duration) -> Result<String, Failure> {
+    run_inner(command, limit, None).await
+}
+
+async fn run_cancelled(
+    command: Command,
+    limit: Duration,
+    cancel: &CancellationToken,
+) -> Result<String, Failure> {
+    run_inner(command, limit, Some(cancel)).await
+}
+
+async fn run_inner(
+    command: Command,
+    limit: Duration,
+    cancel: Option<&CancellationToken>,
+) -> Result<String, Failure> {
+    let bounded = run_bounded_input(command, limit, MAX_RUN_OUTPUT_BYTES, None, cancel).await?;
+    if bounded.truncated {
+        return Ok(String::from_utf8_lossy(&bounded.stdout).into_owned());
+    }
+    match bounded.code {
+        Some(0) => Ok(String::from_utf8_lossy(&bounded.stdout).into_owned()),
+        _ => Err(Failure::Failed(
+            String::from_utf8_lossy(&bounded.stderr).trim().to_owned(),
         )),
     }
 }
@@ -237,8 +253,9 @@ async fn run_bounded(
     command: Command,
     limit: Duration,
     max_bytes: usize,
+    cancel: Option<&CancellationToken>,
 ) -> Result<Bounded, Failure> {
-    run_bounded_input(command, limit, max_bytes, None).await
+    run_bounded_input(command, limit, max_bytes, None, cancel).await
 }
 
 async fn run_bounded_input(
@@ -246,8 +263,12 @@ async fn run_bounded_input(
     limit: Duration,
     max_bytes: usize,
     input: Option<&[u8]>,
+    cancel: Option<&CancellationToken>,
 ) -> Result<Bounded, Failure> {
-    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
     if input.is_some() {
         command.stdin(Stdio::piped());
     } else {
@@ -347,13 +368,32 @@ async fn run_bounded_input(
             truncated,
         })
     };
-    match tokio::time::timeout(limit, operation).await {
-        Ok(result) => result,
-        Err(_) => {
+    let outcome = {
+        let mut operation = Box::pin(operation);
+        let cancelled = async {
+            match cancel {
+                Some(cancel) => cancel.cancelled().await,
+                None => std::future::pending::<()>().await,
+            }
+        };
+        tokio::select! {
+            biased;
+            () = cancelled => None,
+            result = tokio::time::timeout(limit, &mut operation) => Some(result),
+        }
+    };
+    match outcome {
+        None => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            Err(Failure::Failed("cancelled".into()))
+        }
+        Some(Err(_)) => {
             let _ = child.kill().await;
             let _ = child.wait().await;
             Err(Failure::Failed("timed out".into()))
         }
+        Some(Ok(result)) => result,
     }
 }
 
@@ -536,6 +576,168 @@ fn push_capped(files: &mut Vec<GitChangedFile>, file: GitChangedFile, truncated:
     }
 }
 
+struct StatusRecord {
+    x: char,
+    y: char,
+    path: String,
+    old_path: Option<String>,
+}
+
+/// Streams `git status --porcelain=v1 -z` records so a large tree cannot
+/// allocate its whole status output; a record past `MAX_CHANGED_FILES` marks
+/// the response truncated and stops the child.
+async fn read_status_records(
+    mut command: Command,
+    limit: Duration,
+    cancel: &CancellationToken,
+) -> Result<(Vec<StatusRecord>, bool), Failure> {
+    command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .stdin(Stdio::null())
+        .kill_on_drop(true);
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(Failure::Missing);
+        }
+        Err(error) => return Err(Failure::Failed(error.to_string())),
+    };
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let stderr_task = tokio::spawn(async move {
+        let mut collected = Vec::new();
+        if let Some(mut stderr) = stderr {
+            let mut buffer = [0u8; 8192];
+            loop {
+                match stderr.read(&mut buffer).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(read) => {
+                        if collected.len() < MAX_RUN_OUTPUT_BYTES {
+                            let take = (MAX_RUN_OUTPUT_BYTES - collected.len()).min(read);
+                            collected.extend_from_slice(&buffer[..take]);
+                        }
+                    }
+                }
+            }
+        }
+        collected
+    });
+    let operation = async {
+        let Some(stdout) = stdout else {
+            return Ok::<_, Failure>((Vec::new(), false));
+        };
+        let mut reader = BufReader::new(stdout);
+        let mut records = Vec::new();
+        let mut truncated = false;
+        let mut record = Vec::new();
+        loop {
+            record.clear();
+            let read = reader
+                .read_until(b'\0', &mut record)
+                .await
+                .map_err(|error| Failure::Failed(error.to_string()))?;
+            if read == 0 {
+                break;
+            }
+            if record.last() == Some(&b'\0') {
+                record.pop();
+            }
+            if record.is_empty() {
+                continue;
+            }
+            let raw = record.as_slice();
+            if raw.len() < 3 || raw[2] != b' ' {
+                continue;
+            }
+            let x = raw[0] as char;
+            let y = raw[1] as char;
+            let renamed = matches!(x, 'R' | 'C') || matches!(y, 'R' | 'C');
+            let path = String::from_utf8_lossy(&raw[3..]).into_owned();
+            let old_path = if renamed {
+                let mut old = Vec::new();
+                reader
+                    .read_until(b'\0', &mut old)
+                    .await
+                    .map_err(|error| Failure::Failed(error.to_string()))?;
+                if old.last() == Some(&b'\0') {
+                    old.pop();
+                }
+                (!old.is_empty()).then(|| String::from_utf8_lossy(&old).into_owned())
+            } else {
+                None
+            };
+            if x == '!' || y == '!' || ((x == '?' || y == '?') && !(x == '?' && y == '?')) {
+                continue;
+            }
+            if records.len() >= MAX_CHANGED_FILES {
+                truncated = true;
+                break;
+            }
+            records.push(StatusRecord {
+                x,
+                y,
+                path,
+                old_path,
+            });
+        }
+        Ok::<_, Failure>((records, truncated))
+    };
+    let outcome = {
+        let mut operation = Box::pin(operation);
+        let cancelled = async {
+            cancel.cancelled().await;
+        };
+        tokio::select! {
+            biased;
+            () = cancelled => None,
+            result = tokio::time::timeout(limit, &mut operation) => Some(result),
+        }
+    };
+    let (records, truncated) = match outcome {
+        None => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            let _ = stderr_task.await;
+            return Err(Failure::Failed("cancelled".into()));
+        }
+        Some(Err(_)) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            let _ = stderr_task.await;
+            return Err(Failure::Failed("timed out".into()));
+        }
+        Some(Ok(Err(error))) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            let _ = stderr_task.await;
+            return Err(error);
+        }
+        Some(Ok(Ok((records, truncated)))) => (records, truncated),
+    };
+    if truncated {
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        let _ = stderr_task.await;
+        return Ok((records, true));
+    }
+    let status = match child.wait().await {
+        Ok(status) => status,
+        Err(error) => {
+            let _ = stderr_task.await;
+            return Err(Failure::Failed(error.to_string()));
+        }
+    };
+    let stderr = stderr_task.await.unwrap_or_default();
+    if status.success() {
+        Ok((records, false))
+    } else {
+        Err(Failure::Failed(
+            String::from_utf8_lossy(&stderr).trim().to_owned(),
+        ))
+    }
+}
+
 /// Where a worktree on `branch` of the repository whose main worktree is
 /// `main` goes under `worktrees`: one directory per repository, named after
 /// it and a hash of its path, holding one directory per branch.
@@ -567,6 +769,10 @@ fn git_failed(failure: Failure) -> RpcError {
 }
 
 pub(crate) async fn place_root(path: &str) -> Place {
+    place_root_with_cancel(path, None).await
+}
+
+async fn place_root_with_cancel(path: &str, cancel: Option<&CancellationToken>) -> Place {
     let dir = Path::new(path);
     let mut place = Place {
         path: path.to_owned(),
@@ -584,7 +790,7 @@ pub(crate) async fn place_root(path: &str) -> Place {
         "--show-toplevel",
         "--git-common-dir",
     ]);
-    let Ok(found) = run(command, GIT_TIMEOUT).await else {
+    let Ok(found) = run_inner(command, GIT_TIMEOUT, cancel).await else {
         return place;
     };
     let mut lines = found.lines();
@@ -603,6 +809,10 @@ pub(crate) async fn place_root(path: &str) -> Place {
 }
 
 pub(crate) async fn place(path: &str) -> Place {
+    place_with_cancel(path, None).await
+}
+
+async fn place_with_cancel(path: &str, cancel: Option<&CancellationToken>) -> Place {
     let dir = Path::new(path);
     let mut place = Place {
         path: path.to_owned(),
@@ -621,7 +831,7 @@ pub(crate) async fn place(path: &str) -> Place {
         "--git-common-dir",
         "--git-dir",
     ]);
-    let Ok(found) = run(command, GIT_TIMEOUT).await else {
+    let Ok(found) = run_inner(command, GIT_TIMEOUT, cancel).await else {
         return place;
     };
     let mut lines = found.lines();
@@ -635,19 +845,23 @@ pub(crate) async fn place(path: &str) -> Place {
         _ => None,
     }
     .unwrap_or_else(|| PathBuf::from(root));
-    place.branch = branch_from_head(Path::new(git_dir), dir).await;
+    place.branch = branch_from_head(Path::new(git_dir), dir, cancel).await;
     place.root = Some(root.to_owned());
     place.main = Some(main.to_string_lossy().into_owned());
     place
 }
 
-async fn place_owned(path: String) -> Place {
-    place(&path).await
+async fn place_owned(path: String, cancel: Option<&CancellationToken>) -> Place {
+    place_with_cancel(&path, cancel).await
 }
 
 /// The branch from `git_dir/HEAD`; none for a detached HEAD. Falls back to
 /// `symbolic-ref` for a reftable repository or an unreadable HEAD.
-async fn branch_from_head(git_dir: &Path, dir: &Path) -> Option<String> {
+async fn branch_from_head(
+    git_dir: &Path,
+    dir: &Path,
+    cancel: Option<&CancellationToken>,
+) -> Option<String> {
     if let Ok(head) = tokio::fs::read_to_string(git_dir.join("HEAD")).await {
         let trimmed = head.trim();
         if let Some(branch) = trimmed
@@ -662,14 +876,14 @@ async fn branch_from_head(git_dir: &Path, dir: &Path) -> Option<String> {
             return None;
         }
     }
-    branch(dir).await
+    branch(dir, cancel).await
 }
 
 /// The branch checked out in `dir`; none on a detached HEAD.
-async fn branch(dir: &Path) -> Option<String> {
+async fn branch(dir: &Path, cancel: Option<&CancellationToken>) -> Option<String> {
     let mut command = git(dir);
     command.args(["symbolic-ref", "--short", "-q", "HEAD"]);
-    run(command, GIT_TIMEOUT)
+    run_inner(command, GIT_TIMEOUT, cancel)
         .await
         .ok()
         .map(|branch| branch.trim().to_owned())
@@ -683,16 +897,25 @@ struct GitWorkspace {
 }
 
 impl GitWorkspace {
-    async fn inspect(&self, request: InspectRequest) -> Result<Value, RpcError> {
+    async fn inspect(
+        &self,
+        request: InspectRequest,
+        cancel: &CancellationToken,
+    ) -> Result<Value, RpcError> {
         if request.paths.len() > MAX_PATHS {
             return Err(RpcError::invalid(format!(
                 "at most {MAX_PATHS} paths at a time"
             )));
         }
-        let places = futures_util::stream::iter(request.paths.iter().cloned().map(place_owned))
-            .buffered(8)
-            .collect::<Vec<_>>()
-            .await;
+        let places = futures_util::stream::iter(
+            request
+                .paths
+                .into_iter()
+                .map(|path| place_owned(path, Some(cancel))),
+        )
+        .buffered(8)
+        .collect::<Vec<_>>()
+        .await;
         reply(json!({ "places": places }))
     }
 
@@ -705,14 +928,20 @@ impl GitWorkspace {
             .is_ok_and(|worktrees| root.starts_with(worktrees))
     }
 
-    async fn status(&self, request: CwdRequest) -> Result<Value, RpcError> {
-        let found = place_root(&request.cwd).await;
+    async fn status(
+        &self,
+        request: CwdRequest,
+        cancel: &CancellationToken,
+    ) -> Result<Value, RpcError> {
+        let found = place_root_with_cancel(&request.cwd, Some(cancel)).await;
         let (Some(root), Some(main)) = (found.root, found.main) else {
             return Err(not_repository());
         };
         let mut command = git(Path::new(&request.cwd));
         command.args(["status", "--porcelain=v2", "--branch"]);
-        let status = run(command, GIT_TIMEOUT).await.map_err(git_failed)?;
+        let status = run_cancelled(command, GIT_TIMEOUT, cancel)
+            .await
+            .map_err(git_failed)?;
         let (mut upstream, mut ahead, mut behind, mut changed) = (None, 0u64, 0u64, 0u64);
         let mut branch_name = None;
         for line in status.lines() {
@@ -753,8 +982,12 @@ impl GitWorkspace {
         }))
     }
 
-    async fn changes(&self, request: CwdRequest) -> Result<Value, RpcError> {
-        let found = place(&request.cwd).await;
+    async fn changes(
+        &self,
+        request: CwdRequest,
+        cancel: &CancellationToken,
+    ) -> Result<Value, RpcError> {
+        let found = place_with_cancel(&request.cwd, Some(cancel)).await;
         let Some(root) = found.root else {
             return Err(not_repository());
         };
@@ -786,11 +1019,11 @@ impl GitWorkspace {
         ]);
         let staged_command = command;
         let (status, unstaged_stats, staged_stats) = tokio::join!(
-            run(status_command, GIT_TIMEOUT),
-            run(unstaged_command, GIT_TIMEOUT),
-            run(staged_command, GIT_TIMEOUT),
+            read_status_records(status_command, GIT_TIMEOUT, cancel),
+            run_cancelled(unstaged_command, GIT_TIMEOUT, cancel),
+            run_cancelled(staged_command, GIT_TIMEOUT, cancel),
         );
-        let status = status.map_err(git_failed)?;
+        let (records, status_truncated) = status.map_err(git_failed)?;
         let unstaged_stats = parse_numstat(&unstaged_stats.map_err(git_failed)?);
         let staged_stats = match staged_stats {
             Ok(output) => parse_numstat(&output),
@@ -799,28 +1032,14 @@ impl GitWorkspace {
         };
 
         let (mut staged, mut unstaged, mut untracked) = (Vec::new(), Vec::new(), Vec::new());
-        let mut truncated = false;
-        let mut fields = status.split('\0');
-        while let Some(entry) = fields.next() {
-            if entry.is_empty() {
-                continue;
-            }
-            let raw = entry.as_bytes();
-            if raw.len() < 3 || raw[2] != b' ' {
-                continue;
-            }
-            let x = raw[0] as char;
-            let y = raw[1] as char;
-            let path = entry[3..].to_owned();
-            let renamed = matches!(x, 'R' | 'C') || matches!(y, 'R' | 'C');
-            let old_path = if renamed {
-                fields
-                    .next()
-                    .filter(|old| !old.is_empty())
-                    .map(str::to_owned)
-            } else {
-                None
-            };
+        let mut truncated = status_truncated;
+        for StatusRecord {
+            x,
+            y,
+            path,
+            old_path,
+        } in records
+        {
             if x == '?' || y == '?' {
                 if x == '?' && y == '?' {
                     push_capped(
@@ -864,8 +1083,12 @@ impl GitWorkspace {
         }))
     }
 
-    async fn diff(&self, request: DiffRequest) -> Result<Value, RpcError> {
-        let found = place_root(&request.cwd).await;
+    async fn diff(
+        &self,
+        request: DiffRequest,
+        cancel: &CancellationToken,
+    ) -> Result<Value, RpcError> {
+        let found = place_root_with_cancel(&request.cwd, Some(cancel)).await;
         let Some(root) = found.root else {
             return Err(not_repository());
         };
@@ -883,7 +1106,7 @@ impl GitWorkspace {
                     "--",
                 ])
                 .arg(&relative);
-            run_bounded(command, GIT_TIMEOUT, MAX_DIFF_BYTES)
+            run_bounded(command, GIT_TIMEOUT, MAX_DIFF_BYTES, Some(cancel))
                 .await
                 .map_err(git_failed)?
         } else {
@@ -891,7 +1114,7 @@ impl GitWorkspace {
             command
                 .args(["-c", "core.quotepath=false", "diff", "--no-color", "--"])
                 .arg(&relative);
-            let tracked = run_bounded(command, GIT_TIMEOUT, MAX_DIFF_BYTES)
+            let tracked = run_bounded(command, GIT_TIMEOUT, MAX_DIFF_BYTES, Some(cancel))
                 .await
                 .map_err(git_failed)?;
             if tracked.stdout.is_empty() && !tracked.truncated && tracked.code == Some(0) {
@@ -899,7 +1122,9 @@ impl GitWorkspace {
                 command
                     .args(["ls-files", "--others", "--exclude-standard", "-z", "--"])
                     .arg(&relative);
-                let untracked = run(command, GIT_TIMEOUT).await.map_err(git_failed)?;
+                let untracked = run_cancelled(command, GIT_TIMEOUT, cancel)
+                    .await
+                    .map_err(git_failed)?;
                 if untracked.is_empty() {
                     tracked
                 } else {
@@ -915,7 +1140,7 @@ impl GitWorkspace {
                             "/dev/null",
                         ])
                         .arg(&relative);
-                    run_bounded(command, GIT_TIMEOUT, MAX_DIFF_BYTES)
+                    run_bounded(command, GIT_TIMEOUT, MAX_DIFF_BYTES, Some(cancel))
                         .await
                         .map_err(git_failed)?
                 }
@@ -1045,7 +1270,7 @@ impl GitWorkspace {
         let dir = Path::new(&root);
         let mut check = git(dir);
         check.args(["diff", "--cached", "--quiet"]);
-        let checked = run_bounded(check, GIT_TIMEOUT, 1024)
+        let checked = run_bounded(check, GIT_TIMEOUT, 1024, None)
             .await
             .map_err(git_failed)?;
         match checked.code {
@@ -1074,6 +1299,7 @@ impl GitWorkspace {
             COMMIT_TIMEOUT,
             MAX_DIFF_BYTES,
             Some(message.as_bytes()),
+            None,
         )
         .await
         .map_err(git_failed)?;
@@ -1189,12 +1415,16 @@ impl GitWorkspace {
         reply(json!({}))
     }
 
-    async fn log(&self, request: LogRequest) -> Result<Value, RpcError> {
+    async fn log(
+        &self,
+        request: LogRequest,
+        cancel: &CancellationToken,
+    ) -> Result<Value, RpcError> {
         let limit = request.limit.unwrap_or(15);
         if !(1..=50).contains(&limit) {
             return Err(RpcError::invalid("limit must be between 1 and 50"));
         }
-        let found = place_root(&request.cwd).await;
+        let found = place_root_with_cancel(&request.cwd, Some(cancel)).await;
         let Some(root) = found.root else {
             return Err(not_repository());
         };
@@ -1209,7 +1439,7 @@ impl GitWorkspace {
             "--date=iso-strict",
             "--format=%H%x1f%h%x1f%s%x1f%an%x1f%aI%x1e",
         ]);
-        let output = match run(command, GIT_TIMEOUT).await {
+        let output = match run_cancelled(command, GIT_TIMEOUT, cancel).await {
             Ok(output) => output,
             Err(Failure::Missing) => return Err(git_failed(Failure::Missing)),
             Err(Failure::Failed(message))
@@ -1248,7 +1478,11 @@ impl GitWorkspace {
         reply(json!({ "commits": commits }))
     }
 
-    async fn show(&self, request: ShowRequest) -> Result<Value, RpcError> {
+    async fn show(
+        &self,
+        request: ShowRequest,
+        cancel: &CancellationToken,
+    ) -> Result<Value, RpcError> {
         let commit = request.commit;
         if !(4..=64).contains(&commit.len())
             || !commit
@@ -1259,7 +1493,7 @@ impl GitWorkspace {
                 "commit must be 4 to 64 hexadecimal characters",
             ));
         }
-        let found = place_root(&request.cwd).await;
+        let found = place_root_with_cancel(&request.cwd, Some(cancel)).await;
         let Some(root) = found.root else {
             return Err(not_repository());
         };
@@ -1274,7 +1508,7 @@ impl GitWorkspace {
             &commit,
             "--",
         ]);
-        let bounded = run_bounded(command, GIT_TIMEOUT, MAX_DIFF_BYTES)
+        let bounded = run_bounded(command, GIT_TIMEOUT, MAX_DIFF_BYTES, Some(cancel))
             .await
             .map_err(git_failed)?;
         if !bounded.truncated && bounded.code != Some(0) {
@@ -1323,7 +1557,7 @@ impl GitWorkspace {
         let instance = gitlab::Instance::read(&self.settings, cancel).await?;
         let mut command = git(dir);
         command.args(["remote", "get-url", "origin"]);
-        let origin = run(command, GIT_TIMEOUT).await.ok()?;
+        let origin = run_cancelled(command, GIT_TIMEOUT, cancel).await.ok()?;
         let project = instance.project(&origin)?;
         Some((instance, project))
     }
@@ -1331,13 +1565,13 @@ impl GitWorkspace {
     async fn pull_request(
         &self,
         request: CwdRequest,
-        cancel: CancellationToken,
+        cancel: &CancellationToken,
     ) -> Result<Value, RpcError> {
-        if let Some((instance, project)) = self.gitlab(&request.cwd, &cancel).await {
-            let branch = branch(Path::new(&request.cwd)).await;
+        if let Some((instance, project)) = self.gitlab(&request.cwd, cancel).await {
+            let branch = branch(Path::new(&request.cwd), Some(cancel)).await;
             return reply(
                 instance
-                    .pull_request(&project, branch.as_deref(), &cancel)
+                    .pull_request(&project, branch.as_deref(), cancel)
                     .await,
             );
         }
@@ -1374,7 +1608,7 @@ impl GitWorkspace {
                 "message": message,
             }))
         };
-        let view = match run(command, GH_TIMEOUT).await {
+        let view = match run_cancelled(command, GH_TIMEOUT, cancel).await {
             Ok(view) => view,
             Err(Failure::Missing) => {
                 return unavailable("gh_missing", "GitHub CLI (gh) is not installed");
@@ -1427,17 +1661,17 @@ impl GitWorkspace {
     async fn pull_request_logs(
         &self,
         request: CwdRequest,
-        cancel: CancellationToken,
+        cancel: &CancellationToken,
     ) -> Result<Value, RpcError> {
-        let Some((instance, project)) = self.gitlab(&request.cwd, &cancel).await else {
+        let Some((instance, project)) = self.gitlab(&request.cwd, cancel).await else {
             return Err(RpcError::app(
                 -32000,
                 "gitlab_unconfigured",
                 "The directory's origin is not on the GitLab instance in Settings",
             ));
         };
-        let branch = branch(Path::new(&request.cwd)).await;
-        instance.logs(&project, branch.as_deref(), &cancel).await
+        let branch = branch(Path::new(&request.cwd), Some(cancel)).await;
+        instance.logs(&project, branch.as_deref(), cancel).await
     }
 
     async fn create_worktree(&self, request: CreateRequest) -> Result<Value, RpcError> {
@@ -1616,13 +1850,13 @@ impl DynPlugin for GitWorkspacePlugin {
                     let workspace = workspace.clone();
                     Box::pin(async move {
                         match method.as_str() {
-                            INSPECT => workspace.inspect(params(value)?).await,
-                            STATUS => workspace.status(params(value)?).await,
-                            CHANGES => workspace.changes(params(value)?).await,
-                            DIFF => workspace.diff(params(value)?).await,
-                            PULL_REQUEST => workspace.pull_request(params(value)?, cancel).await,
+                            INSPECT => workspace.inspect(params(value)?, &cancel).await,
+                            STATUS => workspace.status(params(value)?, &cancel).await,
+                            CHANGES => workspace.changes(params(value)?, &cancel).await,
+                            DIFF => workspace.diff(params(value)?, &cancel).await,
+                            PULL_REQUEST => workspace.pull_request(params(value)?, &cancel).await,
                             PULL_REQUEST_LOGS => {
-                                workspace.pull_request_logs(params(value)?, cancel).await
+                                workspace.pull_request_logs(params(value)?, &cancel).await
                             }
                             WORKTREE_CREATE => workspace.create_worktree(params(value)?).await,
                             WORKTREE_REMOVE => workspace.remove_worktree(params(value)?).await,
@@ -1630,8 +1864,8 @@ impl DynPlugin for GitWorkspacePlugin {
                             UNSTAGE => workspace.unstage(params(value)?).await,
                             COMMIT => workspace.commit(params(value)?).await,
                             DISCARD => workspace.discard(params(value)?).await,
-                            LOG => workspace.log(params(value)?).await,
-                            SHOW => workspace.show(params(value)?).await,
+                            LOG => workspace.log(params(value)?, &cancel).await,
+                            SHOW => workspace.show(params(value)?, &cancel).await,
                             _ => unreachable!("registered git method"),
                         }
                     })

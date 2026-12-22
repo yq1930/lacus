@@ -19,7 +19,7 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
 
 const PINS: &str = include_str!("../../../runtime/runtimes.json");
@@ -437,6 +437,40 @@ enum State {
     Provided(Option<Disposer>),
 }
 
+/// Leaves a terminal state when an acquisition task stops without recording
+/// one (a panic or a task abort) so the runtime cannot stay `acquiring`.
+struct AcquiringGuard {
+    service: Arc<RuntimeService>,
+    index: usize,
+    armed: bool,
+}
+impl AcquiringGuard {
+    fn new(service: Arc<RuntimeService>, index: usize) -> Self {
+        Self {
+            service,
+            index,
+            armed: true,
+        }
+    }
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+impl Drop for AcquiringGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let mut states = match self.service.states.lock() {
+            Ok(states) => states,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if matches!(states[self.index], State::Acquiring | State::Provided(None)) {
+            states[self.index] = State::Failed("runtime acquisition was interrupted".to_owned());
+        }
+    }
+}
+
 /// The process service of RuntimeManager: what other process parts (and the
 /// `runtime` methods) call.
 pub struct RuntimeService {
@@ -460,6 +494,13 @@ pub struct RuntimeService {
 impl RuntimeService {
     fn index(kind: Kind) -> usize {
         kind as usize
+    }
+    /// Keeps a background installation task, pruning finished ones first so
+    /// the list cannot grow without bound.
+    fn track_task(&self, task: tokio::task::JoinHandle<()>) {
+        let mut tasks = self.tasks.lock().unwrap();
+        tasks.retain(|task| !task.is_finished());
+        tasks.push(task);
     }
     /// Every runtime's status.
     pub fn list(&self) -> Vec<RuntimeEntry> {
@@ -573,17 +614,23 @@ impl RuntimeService {
             Step::Busy | Step::Keep => Ok(()),
             Step::Acquire => {
                 let task = tokio::spawn(async move {
+                    let mut guard = AcquiringGuard::new(service.clone(), index);
                     let state = service
                         .acquired(kind)
                         .await
                         .unwrap_or_else(|| State::Acquiring);
+                    let terminal = !matches!(&state, State::Acquiring);
                     service.states.lock().unwrap()[index] = state;
+                    if terminal {
+                        guard.disarm();
+                    }
                 });
-                self.tasks.lock().unwrap().push(task);
+                self.track_task(task);
                 Ok(())
             }
             Step::Restart(disposed, acquire) => {
                 let task = tokio::spawn(async move {
+                    let mut guard = AcquiringGuard::new(service.clone(), index);
                     if let Some(disposed) = disposed
                         && let Err(error) = disposed.dispose().await
                     {
@@ -597,9 +644,13 @@ impl RuntimeService {
                     } else {
                         service.provide(kind)
                     };
+                    let terminal = !matches!(&state, State::Acquiring | State::Provided(None));
                     service.states.lock().unwrap()[index] = state;
+                    if terminal {
+                        guard.disarm();
+                    }
                 });
-                self.tasks.lock().unwrap().push(task);
+                self.track_task(task);
                 Ok(())
             }
         }
@@ -776,6 +827,15 @@ fn sibling(path: &Path, suffix: &str) -> PathBuf {
 }
 
 const TIMEOUT: Duration = Duration::from_secs(60);
+/// Per-operation limits for the runtime's helper processes.
+const CHECK_SYSTEM_TIMEOUT: Duration = Duration::from_secs(15);
+const PACKAGES_TIMEOUT: Duration = Duration::from_secs(300);
+/// Bytes kept from each helper process stream for errors.
+const RUN_OUTPUT_LIMIT: usize = 64 * 1024;
+/// Hard caps for remotely fetched metadata, archives and extracted archives.
+const CHECKSUM_LIMIT: u64 = 1024 * 1024;
+const DOWNLOAD_LIMIT: u64 = 512 * 1024 * 1024;
+const UNPACK_LIMIT: u64 = 2 * 1024 * 1024 * 1024;
 /// A source that delivers less than `SLOW_BYTES` in a `SLOW_WINDOW` gives way
 /// to the next one (about 100 KiB/s).
 const SLOW_WINDOW: Duration = Duration::from_secs(20);
@@ -790,15 +850,38 @@ fn client() -> Result<reqwest::Client, String> {
 }
 
 async fn checksum(client: &reqwest::Client, archive: &Archive) -> Result<String, String> {
-    let text = client
+    let mut response = client
         .get(&archive.checksums)
         .send()
         .await
         .and_then(reqwest::Response::error_for_status)
-        .map_err(|e| format!("{}: {e}", archive.checksums))?
-        .text()
-        .await
         .map_err(|e| format!("{}: {e}", archive.checksums))?;
+    if response
+        .content_length()
+        .is_some_and(|length| length > CHECKSUM_LIMIT)
+    {
+        return Err(format!(
+            "{}: checksum file exceeds {} KiB",
+            archive.checksums,
+            CHECKSUM_LIMIT / 1024
+        ));
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|e| format!("{}: {e}", archive.checksums))?
+    {
+        if bytes.len() as u64 + chunk.len() as u64 > CHECKSUM_LIMIT {
+            return Err(format!(
+                "{}: checksum file exceeds {} KiB",
+                archive.checksums,
+                CHECKSUM_LIMIT / 1024
+            ));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    let text = String::from_utf8_lossy(&bytes);
     text.lines()
         .filter_map(|line| line.split_once(char::is_whitespace))
         .find(|(_, name)| name.trim().trim_start_matches('*') == archive.file)
@@ -898,22 +981,48 @@ async fn fetch(
         .await
         .and_then(reqwest::Response::error_for_status)
         .map_err(|e| e.to_string())?;
+    let result = fetch_body(&mut response, path, expected, hurry, report).await;
+    if !matches!(&result, Ok(true)) {
+        let _ = tokio::fs::remove_file(path).await;
+    }
+    result
+}
+
+async fn fetch_body(
+    response: &mut reqwest::Response,
+    path: &Path,
+    expected: &str,
+    hurry: bool,
+    report: &(dyn Fn(Progress) + Sync),
+) -> Result<bool, String> {
+    let total = response.content_length();
+    if total.is_some_and(|total| total > DOWNLOAD_LIMIT) {
+        return Err(format!(
+            "download exceeds the {} MiB limit",
+            DOWNLOAD_LIMIT / (1024 * 1024)
+        ));
+    }
     let mut out = tokio::fs::File::create(path)
         .await
         .map_err(|e| e.to_string())?;
     let mut hash = Sha256::new();
-    let total = response.content_length();
-    let mut received = 0;
+    let mut received = 0u64;
     report(Progress {
         step: "download",
         received: Some(received),
         total,
     });
-    let (mut since, mut recent) = (Instant::now(), 0);
+    let (mut since, mut recent) = (Instant::now(), 0u64);
     while let Some(chunk) = response.chunk().await.map_err(|e| e.to_string())? {
+        received += chunk.len() as u64;
+        if received > DOWNLOAD_LIMIT {
+            return Err(format!(
+                "download exceeds the {} MiB limit",
+                DOWNLOAD_LIMIT / (1024 * 1024)
+            ));
+        }
         hash.update(&chunk);
         out.write_all(&chunk).await.map_err(|e| e.to_string())?;
-        received += chunk.len() as u64;
         recent += chunk.len() as u64;
         report(Progress {
             step: "download",
@@ -923,7 +1032,6 @@ async fn fetch(
         if since.elapsed() >= SLOW_WINDOW {
             if hurry && recent < SLOW_BYTES {
                 drop(out);
-                let _ = tokio::fs::remove_file(path).await;
                 return Ok(false);
             }
             (since, recent) = (Instant::now(), 0);
@@ -933,12 +1041,35 @@ async fn fetch(
     drop(out);
     let actual = hex(&hash.finalize());
     if actual != expected {
-        let _ = tokio::fs::remove_file(path).await;
         return Err(format!(
             "SHA-256 {actual} does not match the published {expected}"
         ));
     }
     Ok(true)
+}
+
+fn copy_bounded<R: std::io::Read + ?Sized, W: std::io::Write + ?Sized>(
+    reader: &mut R,
+    writer: &mut W,
+    remaining: &mut u64,
+) -> Result<(), String> {
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = std::io::Read::read(reader, &mut buffer).map_err(|e| e.to_string())?;
+        if read == 0 {
+            break;
+        }
+        let read = read as u64;
+        if read > *remaining {
+            return Err(format!(
+                "archive exceeds the {} GiB extraction limit",
+                UNPACK_LIMIT >> 30
+            ));
+        }
+        std::io::Write::write_all(writer, &buffer[..read as usize]).map_err(|e| e.to_string())?;
+        *remaining -= read;
+    }
+    Ok(())
 }
 
 fn unpack(name: &str, archive: &Path, into: &Path) -> Result<(), String> {
@@ -952,8 +1083,9 @@ fn unpack(name: &str, archive: &Path, into: &Path) -> Result<(), String> {
         }
         Ok(path.components().skip(1).collect())
     };
+    let mut remaining = UNPACK_LIMIT;
     if name.ends_with(".zip") {
-        return unzip(archive, into, &inside);
+        return unzip(archive, into, &inside, &mut remaining);
     }
     let file = std::fs::File::open(archive).map_err(|e| e.to_string())?;
     let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(file));
@@ -974,8 +1106,15 @@ fn unpack(name: &str, archive: &Path, into: &Path) -> Result<(), String> {
                 std::fs::create_dir_all(&destination).map_err(|e| e.to_string())?
             }
             tar::EntryType::Regular | tar::EntryType::Continuous => {
+                let size = entry.header().size().map_err(|e| e.to_string())?;
+                if size > remaining {
+                    return Err(format!(
+                        "archive exceeds the {} GiB extraction limit",
+                        UNPACK_LIMIT >> 30
+                    ));
+                }
                 let mut out = std::fs::File::create(&destination).map_err(|e| e.to_string())?;
-                std::io::copy(&mut entry, &mut out).map_err(|e| e.to_string())?;
+                copy_bounded(&mut entry, &mut out, &mut remaining)?;
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
@@ -1007,13 +1146,14 @@ fn unpack(name: &str, archive: &Path, into: &Path) -> Result<(), String> {
                         return Err(format!("refusing link {}", path.display()));
                     }
                 }
-                if kind == tar::EntryType::Link {
-                    std::fs::copy(into.join(&resolved), &destination).map_err(|e| e.to_string())?;
+                if kind == tar::EntryType::Link || cfg!(windows) {
+                    let mut source =
+                        std::fs::File::open(into.join(&resolved)).map_err(|e| e.to_string())?;
+                    let mut out = std::fs::File::create(&destination).map_err(|e| e.to_string())?;
+                    copy_bounded(&mut source, &mut out, &mut remaining)?;
                 } else {
                     #[cfg(unix)]
                     std::os::unix::fs::symlink(&target, &destination).map_err(|e| e.to_string())?;
-                    #[cfg(windows)]
-                    std::fs::copy(into.join(&resolved), &destination).map_err(|e| e.to_string())?;
                 }
             }
             _ => {}
@@ -1026,6 +1166,7 @@ fn unzip(
     archive: &Path,
     into: &Path,
     inside: &dyn Fn(&Path) -> Result<PathBuf, String>,
+    remaining: &mut u64,
 ) -> Result<(), String> {
     let file = std::fs::File::open(archive).map_err(|e| e.to_string())?;
     let mut zip = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
@@ -1047,11 +1188,17 @@ fn unzip(
         if entry.is_dir() {
             std::fs::create_dir_all(&destination).map_err(|e| e.to_string())?;
         } else if entry.is_file() {
+            if entry.size() > *remaining {
+                return Err(format!(
+                    "archive exceeds the {} GiB extraction limit",
+                    UNPACK_LIMIT >> 30
+                ));
+            }
             if let Some(parent) = destination.parent() {
                 std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
             }
             let mut out = std::fs::File::create(&destination).map_err(|e| e.to_string())?;
-            std::io::copy(&mut entry, &mut out).map_err(|e| e.to_string())?;
+            copy_bounded(&mut entry, &mut out, remaining)?;
             #[cfg(unix)]
             if let Some(mode) = entry.unix_mode() {
                 use std::os::unix::fs::PermissionsExt;
@@ -1066,23 +1213,79 @@ fn unzip(
     Ok(())
 }
 
-async fn run(mut command: tokio::process::Command, what: &str) -> Result<String, String> {
-    let output = command
+async fn read_stream_capped(
+    mut stream: impl tokio::io::AsyncRead + Unpin,
+    limit: usize,
+) -> std::io::Result<Vec<u8>> {
+    let mut output = Vec::new();
+    let mut buffer = [0u8; 16 * 1024];
+    loop {
+        let read = stream.read(&mut buffer).await?;
+        if read == 0 {
+            break;
+        }
+        if output.len() < limit {
+            let take = (limit - output.len()).min(read);
+            output.extend_from_slice(&buffer[..take]);
+        }
+    }
+    Ok(output)
+}
+
+async fn run(
+    mut command: tokio::process::Command,
+    what: &str,
+    timeout: Duration,
+) -> Result<String, String> {
+    command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .output()
-        .await
+        .kill_on_drop(true);
+    let mut child = command.spawn().map_err(|e| format!("{what}: {e}"))?;
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| format!("{what}: no stdout"))?;
+    let mut stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| format!("{what}: no stderr"))?;
+    let operation = async {
+        let (stdout, stderr, status) = tokio::try_join!(
+            read_stream_capped(&mut stdout, RUN_OUTPUT_LIMIT),
+            read_stream_capped(&mut stderr, RUN_OUTPUT_LIMIT),
+            child.wait(),
+        )
         .map_err(|e| format!("{what}: {e}"))?;
-    if output.status.success() {
-        return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
+        Ok::<_, String>((stdout, stderr, status))
+    };
+    let outcome = {
+        let mut operation = Box::pin(operation);
+        tokio::time::timeout(timeout, &mut operation).await
+    };
+    let (stdout, stderr, status) = match outcome {
+        Ok(Ok(value)) => value,
+        Ok(Err(error)) => {
+            let _ = child.kill().await;
+            return Err(error);
+        }
+        Err(_) => {
+            let _ = child.kill().await;
+            return Err(format!(
+                "{what}: timed out after {} seconds",
+                timeout.as_secs()
+            ));
+        }
+    };
+    if status.success() {
+        return Ok(String::from_utf8_lossy(&stdout).into_owned());
     }
-    let text = String::from_utf8_lossy(&output.stderr);
+    let text = String::from_utf8_lossy(&stderr);
     let tail: Vec<&str> = text.lines().rev().take(5).collect();
     Err(format!(
         "{what}: {}: {}",
-        output.status,
+        status,
         tail.into_iter().rev().collect::<Vec<_>>().join(" | ")
     ))
 }
@@ -1111,7 +1314,7 @@ async fn check_system(kind: Kind, interpreter: &Path) -> Result<String, String> 
         return Err(format!("no {} interpreter on PATH", kind.name()));
     }
     let what = format!("{} {}", kind.name(), interpreter.display());
-    let version = run(command, &what).await?;
+    let version = run(command, &what, CHECK_SYSTEM_TIMEOUT).await?;
     let mut parts = version
         .trim()
         .trim_start_matches('v')
@@ -1185,7 +1388,7 @@ async fn npm_ci(plan: &Plan) -> Result<(), String> {
             ])
             .env("npm_config_cache", &cache)
             .current_dir(&partial);
-        match run(command, "npm ci").await {
+        match run(command, "npm ci", PACKAGES_TIMEOUT).await {
             Ok(_) => {
                 errors.clear();
                 break;
@@ -1240,7 +1443,7 @@ async fn pip_install(plan: &Plan) -> Result<(), String> {
                 "PIP_CONFIG_FILE",
                 if cfg!(windows) { "NUL" } else { "/dev/null" },
             );
-        match run(command, "pip install").await {
+        match run(command, "pip install", PACKAGES_TIMEOUT).await {
             Ok(_) => {
                 errors.clear();
                 break;

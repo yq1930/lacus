@@ -5,7 +5,10 @@
 //! the conversation's cached prefix. The answer goes back to the caller only;
 //! nothing enters the Timeline and the running turn is not touched.
 use crate::context_preparation::ContextPreparation;
-use crate::host::{HostError, ModelChunk, ModelHost, ModelStream, ProviderConnectionResolver};
+use crate::host::{
+    HostError, HostErrorKind, ModelChunk, ModelFailureFacts, ModelFailureOrigin, ModelHost,
+    ModelStream, ProviderConnectionResolver,
+};
 use crate::methods::{Interruption, MethodDecl, RpcError, SessionMethods, params};
 use crate::model_provider::{RetryScope, invoke_with_recovery, session_request};
 use crate::timeline_tree::TreeCommands;
@@ -242,6 +245,7 @@ async fn read_answer(
     cancel: CancellationToken,
 ) -> Result<String, HostError> {
     let mut text = String::new();
+    let mut saw_stop = false;
     loop {
         let chunk = tokio::select! {
             chunk = stream.next() => chunk,
@@ -252,11 +256,37 @@ async fn read_answer(
             }
         };
         match chunk {
-            None | Some(Ok(ModelChunk::MessageStop { .. })) => break,
+            None => {
+                if !saw_stop {
+                    return Err(HostError::Failed {
+                        message: "Model stream ended without a stop".into(),
+                        budget: None,
+                        kind: HostErrorKind::Other,
+                        model: Some(Box::new(ModelFailureFacts {
+                            origin: ModelFailureOrigin::StreamEvent,
+                            error_type: Some(ModelFailureFacts::TRUNCATED.to_owned()),
+                            message: None,
+                            request_id: None,
+                            transient: true,
+                            retry_after: None,
+                        })),
+                        presentation: None,
+                    });
+                }
+                break;
+            }
+            Some(Ok(ModelChunk::MessageStop { .. })) => {
+                saw_stop = true;
+            }
             Some(Ok(ModelChunk::Text(delta))) => text.push_str(&delta),
-            Some(Ok(ModelChunk::ToolStart { .. } | ModelChunk::ToolUse(_))) => break,
+            Some(Ok(ModelChunk::ToolStart { .. } | ModelChunk::ToolUse(_))) => {
+                saw_stop = true;
+            }
             Some(Ok(_)) => {}
             Some(Err(error)) => return Err(error),
+        }
+        if saw_stop {
+            break;
         }
     }
     Ok(text)

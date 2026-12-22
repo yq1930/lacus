@@ -287,10 +287,17 @@ impl Collaboration {
         {
             tools.push(AGENT_TOOL.into());
         }
-        let version = self
-            .index
-            .version_of(leader_id)
-            .ok_or_else(|| member_create_failed("leader protocol version is absent".into()))?;
+        let version = match self.index.version_of(leader_id) {
+            Some(version) => version,
+            None => {
+                if owned {
+                    self.index.release_owned(&host.agent_id).await;
+                }
+                return Err(member_create_failed(
+                    "leader protocol version is absent".into(),
+                ));
+            }
+        };
         let leader_cwd = PathBuf::from(&leader.config().cwd);
         let made = match isolation {
             Some(CollaborationIsolation::Worktree) => {
@@ -372,11 +379,24 @@ impl Collaboration {
         );
         self.watch(&leader_host.agent_id, leader);
         self.watch(&host.agent_id, session.clone());
-        let usage = self
-            .index
-            .acquire(session.id())
-            .await
-            .map_err(|_| Refusal::MemberClosed)?;
+        let usage = match self.index.acquire(session.id()).await {
+            Ok(usage) => usage,
+            Err(_) => {
+                self.directory
+                    .relations
+                    .lock()
+                    .unwrap()
+                    .remove(session.id());
+                if let Err(cleanup) = self.index.delete(session.id()).await {
+                    tracing::error!(%cleanup, "Member Session cleanup failed");
+                }
+                self.discard(made.as_ref(), &leader_cwd).await;
+                if owned {
+                    self.index.release_owned(&host.agent_id).await;
+                }
+                return Err(Refusal::MemberClosed.into());
+            }
+        };
         Ok(Peer {
             agent_id: host.agent_id.clone(),
             session,

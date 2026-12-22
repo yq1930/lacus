@@ -100,16 +100,26 @@ struct Status {
     running: Vec<Entry>,
 }
 
-/// What the item last showed; `None` while it is not in the menu bar.
+/// What the item last showed and the version of that state; `shown` is
+/// `None` while it is not in the menu bar.
+#[derive(Default)]
+struct TrayState {
+    version: u64,
+    shown: Option<Status>,
+}
+
 #[derive(Default)]
 pub struct MenuBar {
-    shown: Mutex<Option<Status>>,
+    state: Mutex<TrayState>,
+    /// One tray icon mutation at a time, so a late show and a hide cannot
+    /// interleave into a zombie icon.
+    mutate: Mutex<()>,
 }
 
 /// The main window reports whether the item shows and the Sessions it lists,
 /// most recent first.
 #[tauri::command]
-pub fn menu_bar_status(
+pub async fn menu_bar_status(
     app: AppHandle,
     window: WebviewWindow,
     shown: bool,
@@ -120,28 +130,39 @@ pub fn menu_bar_status(
         return Ok(());
     }
     let desktop = app.state::<Arc<Desktop>>().inner().clone();
+    let _mutation = desktop.menu_bar.mutate.lock().unwrap();
     if !shown {
-        if desktop.menu_bar.shown.lock().unwrap().take().is_some() {
-            let _ = app.remove_tray_by_id(ID);
+        {
+            let mut state = desktop.menu_bar.state.lock().unwrap();
+            state.version = state.version.wrapping_add(1);
+            state.shown = None;
         }
+        let _ = app.remove_tray_by_id(ID);
         return Ok(());
     }
     let status = Status {
         waiting: entries(waiting),
         running: entries(running),
     };
-    {
-        let mut last = desktop.menu_bar.shown.lock().unwrap();
-        if last.as_ref() == Some(&status) {
+    let version = {
+        let mut state = desktop.menu_bar.state.lock().unwrap();
+        if state.shown.as_ref() == Some(&status) {
             return Ok(());
         }
-        *last = Some(status.clone());
+        state.version = state.version.wrapping_add(1);
+        state.shown = Some(status.clone());
+        state.version
+    };
+    if let Err(error) = show(&app, &status, version) {
+        // The next report tries again unless a newer state superseded this one.
+        let mut state = desktop.menu_bar.state.lock().unwrap();
+        if state.version == version {
+            state.version = state.version.wrapping_add(1);
+            state.shown = None;
+        }
+        return Err(error.to_string());
     }
-    show(&app, &status).map_err(|error| {
-        // The next report tries again.
-        desktop.menu_bar.shown.lock().unwrap().take();
-        error.to_string()
-    })
+    Ok(())
 }
 
 /// The reported Sessions with a well-formed id, each a line fit for a menu:
@@ -189,19 +210,27 @@ fn title(text: &str) -> String {
 /// Draws the menu again with what it last showed, as when the quick entry
 /// shortcut it names changes.
 pub fn refresh(app: &AppHandle) {
-    let shown = app
-        .state::<Arc<Desktop>>()
-        .menu_bar
-        .shown
-        .lock()
-        .unwrap()
-        .clone();
-    if let Some(status) = shown {
-        let _ = show(app, &status);
+    let desktop = app.state::<Arc<Desktop>>().inner().clone();
+    let _mutation = desktop.menu_bar.mutate.lock().unwrap();
+    let (version, status) = {
+        let state = desktop.menu_bar.state.lock().unwrap();
+        (state.version, state.shown.clone())
+    };
+    if let Some(status) = status {
+        let _ = show(app, &status, version);
     }
 }
 
-fn show(app: &AppHandle, status: &Status) -> tauri::Result<()> {
+fn active(app: &AppHandle, version: u64) -> bool {
+    let desktop = app.state::<Arc<Desktop>>();
+    let state = desktop.menu_bar.state.lock().unwrap();
+    state.version == version && state.shown.is_some()
+}
+
+fn show(app: &AppHandle, status: &Status, version: u64) -> tauri::Result<()> {
+    if !active(app, version) {
+        return Ok(());
+    }
     let menu = menu(app, status)?;
     let count = status.waiting.len() + status.running.len();
     let label = (count > 0).then(|| count.to_string());
@@ -212,6 +241,12 @@ fn show(app: &AppHandle, status: &Status) -> tauri::Result<()> {
         tray.set_title(label)?;
         tray.set_tooltip(Some(tooltip))?;
         tray.set_menu(Some(menu))?;
+        if !active(app, version) {
+            let _ = app.remove_tray_by_id(ID);
+        }
+        return Ok(());
+    }
+    if !active(app, version) {
         return Ok(());
     }
     let mut builder = TrayIconBuilder::with_id(ID)
@@ -224,6 +259,9 @@ fn show(app: &AppHandle, status: &Status) -> tauri::Result<()> {
         builder = builder.title(label);
     }
     builder.build(app)?;
+    if !active(app, version) {
+        let _ = app.remove_tray_by_id(ID);
+    }
     Ok(())
 }
 
@@ -310,7 +348,7 @@ pub fn handle(app: &AppHandle, id: &str) {
         NEW_SESSION => window::page_command(app, "newSession"),
         QUICK_ENTRY => {
             let app = app.clone();
-            tauri::async_runtime::spawn(async move { quick::toggle(&app) });
+            tauri::async_runtime::spawn_blocking(move || quick::toggle(&app));
         }
         ALL_SESSIONS => navigate(app, "/sessions"),
         QUIT => quit::request(app, quit::Stop::Quit),

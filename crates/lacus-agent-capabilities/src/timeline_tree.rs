@@ -198,8 +198,9 @@ impl TreeCommands {
             .await
     }
     /// Queries one line's own facts, forwarding to its Timeline while open
-    /// and reading at the tree's fixed head after it ends. Chain scope is
-    /// invalid; an ended line has no publishing tail.
+    /// (where Chain scope reads the ancestors too) and reading at the tree's
+    /// fixed head after it ends. Chain scope is invalid for an ended line,
+    /// which has no publishing tail.
     pub async fn query(
         &self,
         id: String,
@@ -882,13 +883,15 @@ impl TimelineTree {
     }
     async fn query(&self, id: &str, query: TimelineQuery) -> Result<TimelineQueryReply> {
         query.validate()?;
+        if let Some(context) = self.owned_context(id) {
+            // An open line can be read over its chain like its own Timeline;
+            // ended lines below only keep their stored branch facts.
+            return context.timeline().query(query).await;
+        }
         if query.scope != TimelineQueryScope::Branch {
             return Err(AgentError::InvalidInput(
                 "a tree query reads one line's own facts".into(),
             ));
-        }
-        if let Some(context) = self.owned_context(id) {
-            return context.timeline().query(query).await;
         }
         let through = self
             .ended_head(id)

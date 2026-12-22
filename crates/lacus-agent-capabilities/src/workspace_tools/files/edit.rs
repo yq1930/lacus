@@ -33,6 +33,11 @@ pub(super) const EDIT_TARGET_MAX_BYTES: u64 = 536_870_888;
 const READ_CHUNK_BYTES: usize = 64 * 1024;
 /// Context lines around each change in the display diff.
 const EDIT_DIFF_CONTEXT: usize = 3;
+/// A file larger than this (before or after) gets no display diff, as in
+/// `write`.
+const EDIT_DIFF_SOURCE_MAX_BYTES: usize = 256 * 1024;
+/// Hard cap on a display diff's serialized text.
+const EDIT_DIFF_MAX_BYTES: usize = 64 * 1024;
 /// A longer file gets no closest-text hint on a refused edit.
 const CLOSEST_MAX_FILE_LINES: usize = 100_000;
 /// Lines the closest-text hint shows.
@@ -486,7 +491,11 @@ fn prepare(
     }
     let after = current;
     Cancelled::check(cancel)?;
-    let diff = unified_diff(&to_lf(&before), &to_lf(&after));
+    let diff = if before.len().max(after.len()) <= EDIT_DIFF_SOURCE_MAX_BYTES {
+        unified_diff(&to_lf(&before), &to_lf(&after))
+    } else {
+        String::new()
+    };
     let written = match codec::encode_text(&after, &binding) {
         Ok(bytes) => bytes,
         Err(error) => return done(error.into_result()),
@@ -1364,11 +1373,38 @@ fn nearest_eol(text: &str, start: usize, end: usize) -> Option<Eol> {
     Some(eol_at(bytes, chosen))
 }
 
+/// Appends one line to a capped diff, truncating it on a character boundary
+/// when it does not fit. Returns `false` once the cap is reached.
+fn append_diff_line(output: &mut String, line: &str) -> bool {
+    if output.len() >= EDIT_DIFF_MAX_BYTES {
+        return false;
+    }
+    let separator = usize::from(!output.is_empty());
+    if output.len() + separator + line.len() <= EDIT_DIFF_MAX_BYTES {
+        if separator == 1 {
+            output.push('\n');
+        }
+        output.push_str(line);
+        return true;
+    }
+    let mut remaining = EDIT_DIFF_MAX_BYTES - output.len();
+    if separator == 1 {
+        output.push('\n');
+        remaining -= 1;
+    }
+    let mut end = remaining.min(line.len());
+    while end > 0 && !line.is_char_boundary(end) {
+        end -= 1;
+    }
+    output.push_str(&line[..end]);
+    false
+}
+
 /// Display-only unified diff hunks in LF space.
 pub(super) fn unified_diff(before: &str, after: &str) -> String {
     let diff = similar::TextDiff::from_lines(before, after);
-    let mut lines = Vec::new();
-    for hunk in diff
+    let mut output = String::new();
+    'hunks: for hunk in diff
         .unified_diff()
         .context_radius(EDIT_DIFF_CONTEXT)
         .iter_hunks()
@@ -1381,11 +1417,14 @@ pub(super) fn unified_diff(before: &str, after: &str) -> String {
             let len = end - start;
             format!("{},{len}", if len == 0 { start } else { start + 1 })
         };
-        lines.push(format!(
+        let header = format!(
             "@@ -{} +{} @@",
             range(first.old_range().start, last.old_range().end),
             range(first.new_range().start, last.new_range().end),
-        ));
+        );
+        if !append_diff_line(&mut output, &header) {
+            break 'hunks;
+        }
         for change in hunk.iter_changes() {
             let sign = match change.tag() {
                 similar::ChangeTag::Delete => '-',
@@ -1393,11 +1432,11 @@ pub(super) fn unified_diff(before: &str, after: &str) -> String {
                 similar::ChangeTag::Equal => ' ',
             };
             let value = change.value();
-            lines.push(format!(
-                "{sign}{}",
-                value.strip_suffix('\n').unwrap_or(value)
-            ));
+            let line = format!("{sign}{}", value.strip_suffix('\n').unwrap_or(value));
+            if !append_diff_line(&mut output, &line) {
+                break 'hunks;
+            }
         }
     }
-    lines.join("\n")
+    output
 }

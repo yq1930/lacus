@@ -44,6 +44,28 @@ struct Instance {
     replace_claim: Option<String>,
 }
 
+/// Removes the reserved registration when `open` ends before installing the
+/// leaf's view, including when the caller's RPC is cancelled mid-start.
+struct ReserveGuard<'a> {
+    host: &'a UiHost,
+    ui_id: String,
+    armed: bool,
+}
+
+impl ReserveGuard<'_> {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ReserveGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.host.forget(&self.ui_id);
+        }
+    }
+}
+
 struct Leaf {
     token: [u8; 32],
     /// Its `Tui` has attached: it is no longer `starting`.
@@ -167,11 +189,16 @@ impl UiHost {
             replace.as_deref(),
             expected_generation,
         )?;
+        let mut guard = ReserveGuard {
+            host: self,
+            ui_id: peer.clone(),
+            armed: true,
+        };
         let ended = {
             let (host, ui_id) = (self.this.clone(), peer.clone());
             Box::new(move || {
                 if let Some(host) = host.upgrade() {
-                    host.remove(&ui_id);
+                    host.remove_if_generation(&ui_id, generation);
                 }
             })
         };
@@ -181,10 +208,7 @@ impl UiHost {
         };
         let view = match self.leaves.start(spec, ended).await {
             Ok(view) => view,
-            Err(error) => {
-                self.forget(&peer);
-                return Err(error);
-            }
+            Err(error) => return Err(error),
         };
         let unclaimed = {
             let mut instances = self.instances.lock().expect("ui registry");
@@ -200,11 +224,12 @@ impl UiHost {
             let _ = view.dispose().await;
             return Err(leaf_failed("the leaf ended during its start"));
         }
+        guard.disarm();
         let (host, ui_id) = (self.this.clone(), peer.clone());
         tokio::spawn(async move {
             tokio::time::sleep(START).await;
             if let Some(host) = host.upgrade() {
-                host.expire(&ui_id);
+                host.expire(&ui_id, generation);
             }
         });
         Ok(UiOpened {
@@ -257,23 +282,11 @@ impl UiHost {
     /// interface it replaces, returning it.
     fn forget(&self, ui_id: &str) -> Option<Instance> {
         let mut instances = self.instances.lock().expect("ui registry");
-        let instance = instances.remove(ui_id)?;
-        if let Some(old) = instance
-            .leaf
-            .as_ref()
-            .and_then(|leaf| leaf.replaces.as_deref())
-            .and_then(|old| instances.get_mut(old))
-            && old.replace_claim.as_deref() == Some(ui_id)
-        {
-            old.replace_claim = None;
-        }
-        Some(instance)
+        forget_locked(&mut instances, ui_id)
     }
 
-    /// The leaf's session ended: it is gone, and its `UiLeaf` with it.
-    fn remove(&self, ui_id: &str) {
-        let view = self
-            .forget(ui_id)
+    fn dispose(&self, instance: Option<Instance>) {
+        let view = instance
             .and_then(|instance| instance.leaf)
             .and_then(|leaf| leaf.view);
         if let Some(view) = view {
@@ -283,20 +296,39 @@ impl UiHost {
         }
     }
 
+    /// The leaf's session ended: it is gone, and its `UiLeaf` with it. A late
+    /// callback for an earlier registration cannot remove its replacement.
+    fn remove_if_generation(&self, ui_id: &str, generation: u64) {
+        let instance = {
+            let mut instances = self.instances.lock().expect("ui registry");
+            if instances
+                .get(ui_id)
+                .is_none_or(|instance| instance.generation != generation)
+            {
+                return;
+            }
+            forget_locked(&mut instances, ui_id)
+        };
+        self.dispose(instance);
+    }
+
     /// `START` passed since `ui.open` replied: a leaf that has not attached
-    /// is closed as for `ui.close`. It has no connection to notify.
-    fn expire(&self, ui_id: &str) {
-        let starting = self
-            .instances
-            .lock()
-            .expect("ui registry")
-            .get(ui_id)
-            .and_then(|instance| instance.leaf.as_ref())
-            .is_some_and(|leaf| !leaf.attached);
-        if starting {
-            tracing::warn!(ui_id, "the UI leaf did not attach in time");
-            self.remove(ui_id);
-        }
+    /// is closed as for `ui.close`. It has no connection to notify. The check
+    /// and removal share one lock so a replacement generation is never hit.
+    fn expire(&self, ui_id: &str, generation: u64) {
+        let instance = {
+            let mut instances = self.instances.lock().expect("ui registry");
+            let starting = instances.get(ui_id).is_some_and(|instance| {
+                instance.generation == generation
+                    && instance.leaf.as_ref().is_some_and(|leaf| !leaf.attached)
+            });
+            if !starting {
+                return;
+            }
+            forget_locked(&mut instances, ui_id)
+        };
+        tracing::warn!(ui_id, "the UI leaf did not attach in time");
+        self.dispose(instance);
     }
 
     /// Registers `connection` as an interface of the Session it is attached
@@ -583,6 +615,22 @@ impl UiHost {
                 instance.leaf.is_some()
             });
     }
+}
+
+/// Removes `ui_id` from `instances` and releases the claim its leaf holds on
+/// the interface it replaces.
+fn forget_locked(instances: &mut HashMap<String, Instance>, ui_id: &str) -> Option<Instance> {
+    let instance = instances.remove(ui_id)?;
+    if let Some(old) = instance
+        .leaf
+        .as_ref()
+        .and_then(|leaf| leaf.replaces.as_deref())
+        .and_then(|old| instances.get_mut(old))
+        && old.replace_claim.as_deref() == Some(ui_id)
+    {
+        old.replace_claim = None;
+    }
+    Some(instance)
 }
 
 /// Claims `old` for the replacement `by`, checking its Session and the

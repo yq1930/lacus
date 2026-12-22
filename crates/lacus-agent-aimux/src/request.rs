@@ -444,9 +444,9 @@ pub(crate) fn convert(
                     matches!(
                         part,
                         SystemPromptPart::Text {
+                            text,
                             cache_control: Some(_),
-                            ..
-                        }
+                        } if !text.is_empty()
                     )
                 })
                 .count();
@@ -473,7 +473,9 @@ pub(crate) fn convert(
                         "cache control is only supported by Anthropic",
                     ));
                 }
-                let provider_options = if let Some(control) = cache_control {
+                let provider_options = if text.is_empty() {
+                    None
+                } else if let Some(control) = cache_control {
                     Some(
                         provider_namespace("anthropic", json!({"cacheControl": control}))
                             .expect("a cache control value is an object"),

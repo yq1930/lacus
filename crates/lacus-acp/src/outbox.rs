@@ -9,10 +9,16 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
+/// Frames the transport already flushed before their caller reserved them
+/// (the request enqueue/flush race); bounded so stray unknown lines cannot
+/// grow memory without limit.
+const EARLY_FLUSHED_LIMIT: usize = 256;
+
 #[derive(Default)]
 struct Pending {
     bytes: usize,
     frames: HashMap<String, VecDeque<usize>>,
+    early_flushed: VecDeque<String>,
 }
 #[derive(Clone, Default)]
 pub(crate) struct Outbox {
@@ -38,37 +44,69 @@ fn key(value: &Value) -> String {
     }
 }
 impl Outbox {
-    fn reserve(&self, value: &Value) -> Result<(), Error> {
+    /// Accounts for a frame until `flushed` sees it. Returns whether bytes
+    /// were added; `false` means the transport had already flushed that key
+    /// before this caller reserved it.
+    fn reserve(&self, value: &Value) -> Result<bool, Error> {
         let size = serde_json::to_vec(value)
             .map_err(|_| Error::internal_error())?
             .len()
             + 1;
+        let frame_key = key(value);
         let mut pending = self.pending.lock().unwrap();
-        if self.failed.is_cancelled() || pending.bytes + size > super::FRAME_LIMIT {
+        if self.failed.is_cancelled() {
+            pending.early_flushed.clear();
+            return Err(overflow());
+        }
+        if frame_key.starts_with("request:")
+            && let Some(index) = pending
+                .early_flushed
+                .iter()
+                .position(|known| known == &frame_key)
+        {
+            pending.early_flushed.remove(index);
+            return Ok(false);
+        }
+        if pending.bytes + size > super::FRAME_LIMIT {
             self.failed.cancel();
+            pending.early_flushed.clear();
             return Err(overflow());
         }
         pending.bytes += size;
-        pending
-            .frames
-            .entry(key(value))
-            .or_default()
-            .push_back(size);
-        Ok(())
+        pending.frames.entry(frame_key).or_default().push_back(size);
+        Ok(true)
+    }
+    /// Drops the most recently reserved frame sharing `value`'s key after a
+    /// failed send, waking waiters when the outbox becomes empty.
+    fn rollback(&self, value: &Value) {
+        let frame_key = key(value);
+        let mut pending = self.pending.lock().unwrap();
+        if let Some(queue) = pending.frames.get_mut(&frame_key)
+            && let Some(size) = queue.pop_back()
+        {
+            if queue.is_empty() {
+                pending.frames.remove(&frame_key);
+            }
+            pending.bytes -= size;
+            if pending.bytes == 0 {
+                self.flushed.notify_waiters();
+            }
+        }
     }
     pub(crate) async fn failed(&self) {
         self.failed.cancelled().await;
     }
     pub(crate) async fn drained(&self) -> Result<(), Error> {
         loop {
-            let flushed = self.flushed.notified();
-            let empty = self.pending.lock().unwrap().bytes == 0;
-            if empty {
+            let notified = self.flushed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.pending.lock().unwrap().bytes == 0 {
                 return Ok(());
             }
             tokio::select! {
-                () = flushed=>{},
-                () = self.failed.cancelled()=>return Err(overflow()),
+                () = notified.as_mut() => {}
+                () = self.failed.cancelled() => return Err(overflow()),
             }
         }
     }
@@ -90,8 +128,15 @@ impl Outbox {
             }
             pending.bytes -= size;
             if pending.bytes == 0 {
-                self.flushed.notify_one();
+                self.flushed.notify_waiters();
             }
+        } else if key.starts_with("request:")
+            && !pending.early_flushed.iter().any(|known| known == &key)
+        {
+            if pending.early_flushed.len() >= EARLY_FLUSHED_LIMIT {
+                pending.early_flushed.pop_front();
+            }
+            pending.early_flushed.push_back(key);
         }
     }
     pub(crate) fn notify(
@@ -100,8 +145,24 @@ impl Outbox {
         method: &str,
         params: Value,
     ) -> Result<(), Error> {
-        self.reserve(&json!({"jsonrpc":"2.0","method":method,"params":params}))?;
-        cx.send_notification(UntypedMessage::new(method, params)?)
+        let frame = json!({"jsonrpc":"2.0","method":method,"params":params});
+        let reserved = self.reserve(&frame)?;
+        let message = match UntypedMessage::new(method, params) {
+            Ok(message) => message,
+            Err(error) => {
+                if reserved {
+                    self.rollback(&frame);
+                }
+                return Err(error);
+            }
+        };
+        if let Err(error) = cx.send_notification(message) {
+            if reserved {
+                self.rollback(&frame);
+            }
+            return Err(error);
+        }
+        Ok(())
     }
     pub(crate) async fn request(
         &self,
@@ -187,6 +248,12 @@ fn send(responder: Responder, result: Result<Value, Error>, outbox: &Outbox) -> 
         Ok(value) => json!({"jsonrpc":"2.0","id":responder.id(),"result":value}),
         Err(error) => json!({"jsonrpc":"2.0","id":responder.id(),"error":error}),
     };
-    outbox.reserve(&frame)?;
-    responder.respond_with_result(result)
+    let reserved = outbox.reserve(&frame)?;
+    if let Err(error) = responder.respond_with_result(result) {
+        if reserved {
+            outbox.rollback(&frame);
+        }
+        return Err(error);
+    }
+    Ok(())
 }

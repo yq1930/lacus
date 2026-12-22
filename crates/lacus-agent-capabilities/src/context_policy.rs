@@ -64,6 +64,9 @@ struct PruneState {
     checkpoint_id: Option<String>,
     pruned_calls: HashSet<String>,
     call_event_ids: HashMap<String, String>,
+    /// Tool-use ids whose `step/tool-use-start` is absent from the chain of
+    /// the current checkpoint epoch, so they are not scanned again.
+    missing_call_event_ids: HashSet<String>,
     /// The exact pruned messages by tool-use id for the current checkpoint
     /// epoch, so redisplaying the same result keeps one `Arc<Message>`.
     pruned_messages: HashMap<String, Arc<Message>>,
@@ -1495,6 +1498,7 @@ impl ContextPolicy {
             prune.checkpoint_id = view.checkpoint_id().map(str::to_owned);
             prune.pruned_calls.clear();
             prune.call_event_ids.clear();
+            prune.missing_call_event_ids.clear();
             prune.pruned_messages.clear();
         }
         if !recovery && recall && !prune.pruned_calls.is_empty() {
@@ -1520,9 +1524,10 @@ impl ContextPolicy {
         event_ids: &mut HashMap<String, String>,
         candidates: impl Iterator<Item = (&'a str, &'a TimelinePosition)>,
     ) -> Result<(), HostError> {
+        let known_missing = self.prune.lock().unwrap().missing_call_event_ids.clone();
         let mut missing = HashMap::new();
         for (tool_use_id, position) in candidates {
-            if !event_ids.contains_key(tool_use_id) {
+            if !event_ids.contains_key(tool_use_id) && !known_missing.contains(tool_use_id) {
                 missing
                     .entry(tool_use_id.to_owned())
                     .or_insert_with(|| position.clone());
@@ -1532,24 +1537,46 @@ impl ContextPolicy {
             return Ok(());
         }
         let mut fetched = HashMap::new();
-        let mut offset = 0;
         let cursor_seq = view.through;
+        let mut cursor: Option<String> = None;
         while !missing.is_empty() {
             check_cancel(cancel)?;
+            let page_size = if cursor.is_some() {
+                WINDOW_PAGE + 1
+            } else {
+                WINDOW_PAGE
+            };
             let mut query = newest_chain(
                 Some("step/tool-use-start"),
-                Some(cursor_seq),
+                if cursor.is_some() {
+                    None
+                } else {
+                    Some(cursor_seq)
+                },
                 None,
-                WINDOW_PAGE,
+                page_size,
             );
-            query.offset = offset;
+            query.from_event = cursor.clone();
             let page = self
                 .timeline
                 .query(query)
                 .await
                 .map_err(|error| HostError::failed(error.to_string()))?;
-            let short = (page.events.len() as u64) < WINDOW_PAGE;
-            for (event, event_position) in page.events.iter().zip(&page.positions) {
+            let boundary = cursor.as_deref().is_some_and(|boundary| {
+                page.events
+                    .first()
+                    .is_some_and(|event| event.id == boundary)
+            });
+            let returned = page.events.len() - usize::from(boundary);
+            let short = (returned as u64) < WINDOW_PAGE;
+            let mut last = None;
+            for (event, event_position) in page
+                .events
+                .iter()
+                .zip(&page.positions)
+                .skip(usize::from(boundary))
+            {
+                last = Some(event.id.clone());
                 let EventKind::ToolUseStart(data) = &event.kind else {
                     continue;
                 };
@@ -1570,10 +1597,17 @@ impl ContextPolicy {
             if short || missing.is_empty() {
                 break;
             }
-            offset += WINDOW_PAGE;
+            cursor = last;
         }
-        if !fetched.is_empty() {
-            self.prune.lock().unwrap().call_event_ids.extend(fetched);
+        if !fetched.is_empty() || !missing.is_empty() {
+            let mut prune = self.prune.lock().unwrap();
+            for id in fetched.keys() {
+                prune.missing_call_event_ids.remove(id);
+            }
+            prune.call_event_ids.extend(fetched);
+            if !missing.is_empty() {
+                prune.missing_call_event_ids.extend(missing.into_keys());
+            }
         }
         Ok(())
     }

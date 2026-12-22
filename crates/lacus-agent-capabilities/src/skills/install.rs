@@ -11,6 +11,11 @@ use std::{
 /// refused instead of being read, so previewing a source cannot allocate it.
 const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
 const CHUNK_BYTES: usize = 64 * 1024;
+/// Limits for copying one installed tree, so a Skill cannot fill the disk or
+/// recurse without bound.
+const MAX_TREE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_TREE_FILES: usize = 4096;
+const MAX_TREE_DEPTH: usize = 32;
 
 /// The directories and files of a Skill, in sorted order, with `.git`
 /// skipped. Symbolic links are never followed or installed.
@@ -134,9 +139,30 @@ pub fn selection_path(path: &str) -> Option<PathBuf> {
     (!out.as_os_str().is_empty()).then_some(out)
 }
 
+#[derive(Default)]
+struct CopyBudget {
+    bytes: u64,
+    files: usize,
+}
+
 /// Copies one Skill directory tree, refusing anything that is not a directory
 /// or a regular file.
 pub(crate) fn copy_tree(from: &Path, to: &Path) -> Result<(), SkillsError> {
+    copy_tree_at(from, to, 0, &mut CopyBudget::default())
+}
+
+fn copy_tree_at(
+    from: &Path,
+    to: &Path,
+    depth: usize,
+    budget: &mut CopyBudget,
+) -> Result<(), SkillsError> {
+    if depth > MAX_TREE_DEPTH {
+        return Err(SkillsError::SelectionInvalid(format!(
+            "{}: directory nesting exceeds {MAX_TREE_DEPTH} levels",
+            from.display()
+        )));
+    }
     std::fs::create_dir_all(to).map_err(|error| unusable(to, error))?;
     let mut names: Vec<_> = std::fs::read_dir(from)
         .map_err(|error| unusable(from, error))?
@@ -144,12 +170,36 @@ pub(crate) fn copy_tree(from: &Path, to: &Path) -> Result<(), SkillsError> {
         .collect();
     names.sort();
     for name in names {
+        if name == ".git" {
+            continue;
+        }
         let source = from.join(&name);
         let target = to.join(&name);
         let meta = std::fs::symlink_metadata(&source).map_err(|error| unusable(&source, error))?;
         if meta.is_dir() {
-            copy_tree(&source, &target)?;
+            copy_tree_at(&source, &target, depth + 1, budget)?;
         } else if meta.is_file() {
+            let size = meta.len();
+            if size > MAX_FILE_BYTES {
+                return Err(SkillsError::SelectionInvalid(format!(
+                    "{}: a file larger than {MAX_FILE_BYTES} bytes is not installed",
+                    source.display()
+                )));
+            }
+            budget.files += 1;
+            if budget.files > MAX_TREE_FILES {
+                return Err(SkillsError::SelectionInvalid(format!(
+                    "{}: more than {MAX_TREE_FILES} files are not installed",
+                    source.display()
+                )));
+            }
+            budget.bytes = budget.bytes.saturating_add(size);
+            if budget.bytes > MAX_TREE_BYTES {
+                return Err(SkillsError::SelectionInvalid(format!(
+                    "{}: the Skill exceeds {MAX_TREE_BYTES} bytes",
+                    source.display()
+                )));
+            }
             std::fs::copy(&source, &target).map_err(|error| unusable(&target, error))?;
         } else {
             return Err(SkillsError::SelectionInvalid(format!(

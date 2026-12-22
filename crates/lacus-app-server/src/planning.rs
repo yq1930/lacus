@@ -245,6 +245,9 @@ fn permission_error(error: PermissionUpdateError) -> RpcError {
 enum Decision {
     Approve,
     Revise(Option<String>),
+    /// Plan mode was left while the review was pending; the call ends without
+    /// a review decision.
+    Dismissed,
 }
 
 #[derive(Default)]
@@ -263,17 +266,47 @@ struct Planning {
     transitions: tokio::sync::Mutex<()>,
 }
 
+/// Removes this call's waiter when `exit()` is dropped before a decision.
+struct WaiterGuard<'a> {
+    waiters: &'a Mutex<Waiters>,
+    key: (String, String, String),
+    armed: bool,
+}
+
+impl WaiterGuard<'_> {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for WaiterGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut waiters = self
+                .waiters
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            waiters.table.remove(&self.key);
+        }
+    }
+}
+
 impl Planning {
     async fn plan_state(&self, branch: &str) -> Result<PlanState, AgentError> {
-        let mut offset = 0;
+        let mut cursor: Option<String> = None;
         loop {
+            let page_size = if cursor.is_some() {
+                PLAN_PAGE + 1
+            } else {
+                PLAN_PAGE
+            };
             let reply = self
                 .tree
                 .query(
                     branch.to_owned(),
                     TimelineQuery {
-                        scope: TimelineQueryScope::Branch,
-                        from_event: None,
+                        scope: TimelineQueryScope::Chain,
+                        from_event: cursor.clone(),
                         from_sequence: None,
                         order_by: TimelineQueryOrderBy::Sequence,
                         direction: TimelineQueryDirection::Descending,
@@ -282,12 +315,20 @@ impl Planning {
                         flags: Vec::new(),
                         event_id: None,
                         predicate: None,
-                        limit: NonZeroU64::new(PLAN_PAGE).expect("nonzero page"),
-                        offset,
+                        limit: NonZeroU64::new(page_size).expect("nonzero page"),
+                        offset: 0,
                     },
                 )
                 .await?;
-            for event in &reply.events {
+            let boundary = cursor.as_deref().is_some_and(|boundary| {
+                reply
+                    .events
+                    .first()
+                    .is_some_and(|event| event.id == boundary)
+            });
+            let events = reply.events.as_slice();
+            let events = if boundary { &events[1..] } else { events };
+            for event in events {
                 let EventKind::InputMessage(data) = &event.kind else {
                     continue;
                 };
@@ -298,10 +339,13 @@ impl Planning {
                     }
                 }
             }
-            if (reply.events.len() as u64) < PLAN_PAGE {
+            if (events.len() as u64) < PLAN_PAGE {
                 return Ok(PlanState::default());
             }
-            offset += PLAN_PAGE;
+            let Some(last) = events.last() else {
+                return Ok(PlanState::default());
+            };
+            cursor = Some(last.id.clone());
         }
     }
 
@@ -364,12 +408,34 @@ impl Planning {
             .get(branch)?
             .get::<PermissionState>()
             .is_some_and(|current| current.policy.preset == PermissionPreset::ReadOnly);
+        let mut restored = false;
         if let Some(restore) = state.restore
             && read_only
         {
             self.set_preset(branch, restore).await?;
+            restored = true;
         }
-        self.tree.input(branch.to_owned(), plan_off()).await?;
+        if let Err(error) = self.tree.input(branch.to_owned(), plan_off()).await {
+            if restored {
+                let _ = self.set_preset(branch, PermissionPreset::ReadOnly).await;
+            }
+            return Err(error.into());
+        }
+        let dismissed: Vec<oneshot::Sender<Decision>> = {
+            let mut waiters = self.waiters.lock().unwrap();
+            let keys: Vec<_> = waiters
+                .table
+                .keys()
+                .filter(|key| key.0.as_str() == branch)
+                .cloned()
+                .collect();
+            keys.into_iter()
+                .filter_map(|key| waiters.table.remove(&key))
+                .collect()
+        };
+        for waiter in dismissed {
+            let _ = waiter.send(Decision::Dismissed);
+        }
         Ok(true)
     }
 
@@ -436,6 +502,11 @@ impl Planning {
             }
             waiters.table.insert(key.clone(), sender);
         }
+        let mut guard = WaiterGuard {
+            waiters: &self.waiters,
+            key: key.clone(),
+            armed: true,
+        };
         let decision = tokio::select! {
             biased;
             decision = &mut decided => decision,
@@ -446,6 +517,7 @@ impl Planning {
                 decided.await
             }
         };
+        guard.disarm();
         match decision.map_err(|_| HostError::Cancelled(CAPABILITY_RELOADING.into()))? {
             Decision::Approve => {
                 self.leave(&branch)
@@ -470,6 +542,7 @@ impl Planning {
                     ..ToolResult::text(text)
                 })
             }
+            Decision::Dismissed => Ok(ToolResult::error(NOT_PLANNING)),
         }
     }
 

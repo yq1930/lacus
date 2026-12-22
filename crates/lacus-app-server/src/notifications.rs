@@ -273,8 +273,14 @@ impl Notifier {
     }
 
     /// Sends the test text to `channel`'s saved bot once, enabled or not.
-    async fn test(&self, channel: Channel) -> Result<(), RpcError> {
-        let document = self.document().await.ok_or_else(|| {
+    async fn test(&self, channel: Channel, cancel: &CancellationToken) -> Result<(), RpcError> {
+        let cancelled = || RpcError::service("cancelled", "The notification test was cancelled.");
+        let document = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(cancelled()),
+            document = self.document() => document,
+        }
+        .ok_or_else(|| {
             RpcError::app(
                 -32000,
                 "settings_unavailable",
@@ -289,9 +295,12 @@ impl Notifier {
                 "No webhook is saved for this channel.",
             ));
         }
-        post(&self.client, channel, bot, test_text(document.language))
-            .await
-            .map_err(|failure| RpcError::app(-32000, "delivery_failed", failure.reason))
+        let result = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(cancelled()),
+            result = post(&self.client, channel, bot, test_text(document.language)) => result,
+        };
+        result.map_err(|failure| RpcError::app(-32000, "delivery_failed", failure.reason))
     }
 
     /// A settled scheduled run, with the run Session's last reply. Skipped and
@@ -575,6 +584,7 @@ impl DynPlugin for NotificationsPlugin {
             let sessions = ctx.require_at(&self.sessions)?;
             let client = reqwest::Client::builder()
                 .timeout(Duration::from_secs(10))
+                .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .map_err(|error| rutis::Error::msg(error.to_string()))?;
             let notifier = Arc::new(Notifier {
@@ -614,14 +624,14 @@ impl DynPlugin for NotificationsPlugin {
                     true,
                     Interruption::Report,
                 )],
-                Arc::new(move |method, value, _, _| {
+                Arc::new(move |method, value, cancel, _| {
                     let notifier = tester.clone();
                     Box::pin(async move {
                         if method != "notifications.test" {
                             return Err(RpcError::invalid("Invalid notifications method"));
                         }
                         let request: TestParams = params(value)?;
-                        notifier.test(request.channel).await?;
+                        notifier.test(request.channel, &cancel).await?;
                         reply(json!({"delivered": true}))
                     })
                 }),
