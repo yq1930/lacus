@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { computed, nextTick, ref } from "vue"
+import { computed, nextTick, onBeforeUnmount, ref, watch } from "vue"
 import { useI18n } from "vue-i18n"
 import { Paperclip } from "lucide-vue-next"
+import { shortcutContext } from "../../../app/shortcuts"
 import type { QueuedInput } from "../../../rpc/protocol"
 import { useChatStore } from "../../../stores/chat"
 import { useToastStore } from "../../../stores/toast"
@@ -19,7 +20,9 @@ const kept = computed(() => drafts.keep(`session:${props.sessionId}:queue`, () =
 const draft = computed({ get: () => kept.value.editing, set: (value) => { kept.value.editing = value } })
 const editor = ref<HTMLTextAreaElement>()
 const notHeld = ref(false)
+const expandedId = ref<string>()
 let editButton: HTMLElement | undefined
+let unmounted = false
 const hasAttachments = computed(() => draft.value?.item.user.content.some((block) => block.type !== "text") === true)
 const unavailable = computed(() => notHeld.value || (draft.value !== undefined && !props.items.some((item) => item.id === draft.value?.item.id)))
 function textOf(item: QueuedInput): string {
@@ -31,6 +34,17 @@ function textOf(item: QueuedInput): string {
 function attachmentCount(item: QueuedInput): number {
   return item.user.content.filter((block) => block.type !== "text").length
 }
+function lineCount(value: string): number {
+  return value === "" ? 0 : value.split("\n").length
+}
+function itemMeta(item: QueuedInput): { lines: number; chars: number } {
+  const text = textOf(item)
+  return { lines: lineCount(text), chars: text.length }
+}
+function toggleExpanded(id: string): void {
+  expandedId.value = expandedId.value === id ? undefined : id
+}
+watch(() => props.sessionId, () => { expandedId.value = undefined })
 
 async function edit(item: QueuedInput, event: MouseEvent): Promise<void> {
   editButton = typeof HTMLElement !== "undefined" && event.currentTarget instanceof HTMLElement ? event.currentTarget : undefined
@@ -50,18 +64,50 @@ async function closeEditor(): Promise<void> {
 async function save(): Promise<void> {
   const editing = draft.value
   if (busy.value || unavailable.value || editing === undefined) return
-  const content = editing.item.user.content.filter((block) => block.type !== "text")
-  if (editing.text.trim() !== "") content.unshift({ type: "text", text: editing.text })
+  const content = contentOf(editing)
   if (content.length === 0) return
   busy.value = true
   try {
     const result = await chat.editQueuedInput(props.sessionId, editing.item.id, { content })
+    if (unmounted) return
     if (result.status === "edited") void closeEditor()
     else notHeld.value = true
   } catch (cause) {
+    if (unmounted) return
     toast.push({ tone: "danger", title: t("command.failed"), description: cause instanceof Error ? cause.message : String(cause) })
   } finally {
-    busy.value = false
+    if (!unmounted) busy.value = false
+  }
+}
+
+function contentOf(editing: { item: QueuedInput; text: string }): Array<Record<string, unknown>> {
+  const content = editing.item.user.content.filter((block) => block.type !== "text")
+  if (editing.text.trim() !== "") content.unshift({ type: "text", text: editing.text })
+  return content
+}
+
+async function saveAndSteer(): Promise<void> {
+  const editing = draft.value
+  if (busy.value || unavailable.value || editing === undefined || !props.running) return
+  const content = contentOf(editing)
+  if (content.length === 0) return
+  busy.value = true
+  try {
+    const result = await chat.withdrawInput(props.sessionId, editing.item.id, { content })
+    if (unmounted) return
+    if (result.status === "deleted") {
+      await closeEditor()
+      if (unmounted) return
+      toast.push({ tone: "success", title: t("queue.steerSaved") })
+    } else {
+      notHeld.value = true
+      toast.push({ tone: "info", title: t("queue.notHeld") })
+    }
+  } catch (cause) {
+    if (unmounted) return
+    toast.push({ tone: "danger", title: t("command.failed"), description: cause instanceof Error ? cause.message : String(cause) })
+  } finally {
+    if (!unmounted) busy.value = false
   }
 }
 
@@ -74,7 +120,8 @@ function editKeys(event: KeyboardEvent): void {
   } else if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
     event.preventDefault()
     event.stopPropagation()
-    void save()
+    if (props.running) void saveAndSteer()
+    else void save()
   }
 }
 
@@ -85,24 +132,77 @@ async function withdraw(item: QueuedInput, steer: boolean): Promise<void> {
   const sessionId = props.sessionId
   try {
     const result = await chat.withdrawInput(sessionId, item.id, steer ? item.user : undefined)
+    if (unmounted) return
     if (result.status === "notHeld") toast.push({ tone: "info", title: t("queue.notHeld") })
     else if (!steer) toast.push({ tone: "info", title: t("queue.removed"), action: { label: t("queue.putBack"), run: () => restoreQueued(drafts.get(`session:${sessionId}:main`), [item]) } })
   } catch (cause) {
+    if (unmounted) return
     toast.push({ tone: "danger", title: t("command.failed"), description: cause instanceof Error ? cause.message : String(cause) })
   } finally {
-    busy.value = false
+    if (!unmounted) busy.value = false
   }
 }
+
+async function withdrawAll(): Promise<void> {
+  if (busy.value || props.items.length < 2) return
+  busy.value = true
+  const sessionId = props.sessionId
+  const snapshot = [...props.items]
+  try {
+    const outcomes = await Promise.allSettled(snapshot.map((item) => chat.withdrawInput(sessionId, item.id, undefined)))
+    if (unmounted) return
+    const restored: QueuedInput[] = []
+    let started = 0
+    let failed = 0
+    outcomes.forEach((outcome, index) => {
+      const item = snapshot[index]!
+      if (outcome.status === "fulfilled" && outcome.value.status === "deleted") restored.push(item)
+      else if (outcome.status === "fulfilled" && outcome.value.status === "notHeld") started++
+      else failed++
+    })
+    if (restored.length > 0) restoreQueued(drafts.get(`session:${sessionId}:main`), restored)
+    if (started > 0) {
+      toast.push({
+        tone: "info",
+        title: t("queue.withdrawAllSkipped", { count: started }, started),
+        ...(restored.length > 0 ? { description: t("queue.withdrawAllRestored", { count: restored.length }, restored.length) } : {}),
+      })
+    } else if (restored.length > 0) {
+      toast.push({ tone: "info", title: t("queue.withdrawAllDone", { count: restored.length }, restored.length) })
+    }
+    if (failed > 0) toast.push({ tone: "danger", title: t("queue.withdrawAllFailed", { count: failed }, failed) })
+  } catch (cause) {
+    if (unmounted) return
+    toast.push({ tone: "danger", title: t("command.failed"), description: cause instanceof Error ? cause.message : String(cause) })
+  } finally {
+    if (!unmounted) busy.value = false
+  }
+}
+onBeforeUnmount(() => {
+  unmounted = true
+})
 </script>
 
 <template>
   <div v-if="items.length || draft" class="queued-dock">
     <section class="queued-inputs" :aria-label="t('queue.title')">
-      <h2 class="queued-title">{{ t("queue.title") }}</h2>
+      <div class="queued-title">
+        <span class="queued-title-label">{{ t("queue.title") }}</span>
+        <span v-if="items.length >= 2" class="ui-badge queued-count-pill" data-tone="primary" data-size="sm" data-mono>{{ items.length }}</span>
+        <button v-if="items.length >= 2" type="button" class="ui-button queued-withdraw-all" data-variant="ghost" data-size="xs" :disabled="busy" @click="withdrawAll">{{ t("queue.withdrawAll") }}</button>
+      </div>
       <ol class="queued-list">
-        <li v-for="(item, index) in items" :key="item.id" class="queued-item">
+        <li v-for="(item, index) in items" :key="item.id" class="queued-item" :data-expanded="expandedId === item.id || undefined">
           <span class="queued-index">{{ index + 1 }}</span>
-          <span class="queued-text">{{ item.text.trim() === "" ? t("message.image") : item.text }}</span>
+          <button
+            type="button"
+            class="queued-text"
+            :class="{ 'is-expanded': expandedId === item.id }"
+            :aria-expanded="expandedId === item.id"
+            :title="expandedId === item.id ? undefined : (item.text.trim() === '' ? t('message.image') : item.text)"
+            @click="toggleExpanded(item.id)"
+          >{{ item.text.trim() === "" ? t("message.image") : item.text }}</button>
+          <span v-if="expandedId === item.id" class="ui-badge queued-expand-meta" data-size="sm" data-mono>{{ t("queue.messageMeta", itemMeta(item)) }}</span>
           <span v-if="attachmentCount(item) > 0" class="ui-badge queue-attachments" data-size="sm" :title="t('queue.attachments', { count: attachmentCount(item) }, attachmentCount(item))"><Paperclip :size="11" aria-hidden="true" />{{ attachmentCount(item) }}</span>
           <span v-for="skill in item.skills" :key="skill" class="queued-skill">{{ t("message.skillLoaded", { name: skill }) }}</span>
           <button v-if="editable" type="button" class="ui-button" data-size="sm" data-variant="ghost" :disabled="busy || draft !== undefined" @click="edit(item, $event)">{{ t("queue.edit") }}</button>
@@ -115,6 +215,9 @@ async function withdraw(item: QueuedInput, steer: boolean): Promise<void> {
         <p v-if="unavailable && !busy" class="queue-edit-status" role="status">{{ t("queue.editUnavailable") }}</p>
         <div class="queue-edit-actions">
           <button type="button" class="ui-button" data-size="sm" data-variant="ghost" :disabled="busy" @click="closeEditor">{{ t("common.cancel") }}</button>
+          <button v-if="running" type="button" class="ui-button queue-steer-save" data-size="sm" data-variant="secondary" :disabled="busy || unavailable || (!draft.text.trim() && !hasAttachments)" @click="saveAndSteer">
+            {{ t("queue.saveAndSteer") }}<kbd class="ui-kbd">{{ shortcutContext().mac ? '⌘Enter' : 'Ctrl+Enter' }}</kbd>
+          </button>
           <button type="submit" class="ui-button" data-size="sm" data-variant="primary" :disabled="busy || unavailable || (!draft.text.trim() && !hasAttachments)">{{ t("common.save") }}</button>
         </div>
       </form>
@@ -124,15 +227,28 @@ async function withdraw(item: QueuedInput, steer: boolean): Promise<void> {
 
 <style scoped>
 .queued-inputs { display: grid; gap: var(--space-1); padding: var(--space-2) var(--space-3); border: 1px dashed var(--border); border-radius: var(--radius-lg); background: var(--muted); font-size: var(--text-sm); }
-.queued-title { margin: 0; color: var(--muted-foreground); font-size: var(--text-xs); font-weight: var(--weight-medium); }
+.queued-title { display: flex; min-width: 0; align-items: center; gap: var(--space-2); color: var(--muted-foreground); font-size: var(--text-xs); font-weight: var(--weight-medium); }
+.queued-title-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.queued-count-pill { flex: none; font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+.queued-withdraw-all { flex: none; margin-left: auto; color: var(--primary-ink); }
+.queued-withdraw-all:hover:not(:disabled) { background: var(--primary-soft); color: var(--primary-ink); }
 .queued-list { display: grid; gap: var(--space-1); margin: 0; padding: 0; list-style: none; }
 .queued-item { display: flex; min-width: 0; align-items: center; gap: var(--space-2); }
-.queued-index { color: var(--muted-foreground); font-variant-numeric: tabular-nums; }
-.queued-text { min-width: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.queued-item[data-expanded] { align-items: flex-start; }
+.queued-item[data-expanded] > .queued-index, .queued-item[data-expanded] > .ui-button, .queued-item[data-expanded] > .ui-badge { margin-top: 1px; }
+.queued-index { display: inline-flex; min-width: 18px; height: 18px; flex: none; align-items: center; justify-content: center; padding: 0 5px; border-radius: var(--radius-pill); background: var(--primary-soft); color: var(--primary-ink); font-family: var(--font-mono); font-size: var(--text-2xs); font-weight: var(--weight-medium); font-variant-numeric: tabular-nums; }
+.queued-text { min-width: 0; flex: 1; padding: 0; overflow: hidden; border: 0; border-radius: var(--control-xs-radius); background: transparent; color: inherit; font: inherit; text-align: left; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; }
+.queued-text:hover { color: var(--primary-ink); }
+.queued-text:focus-visible { outline: none; box-shadow: var(--focus-ring); }
+.queued-text.is-expanded { overflow: visible; text-overflow: clip; white-space: pre-wrap; overflow-wrap: anywhere; }
+.queued-expand-meta { flex: none; font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
 .queued-skill { color: var(--muted-foreground); font-size: var(--text-xs); white-space: nowrap; }
 .queue-attachments { gap: 2px; padding: 0 5px; font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
 .queue-editor { display: grid; gap: var(--space-2); margin-top: var(--space-1); }
 .queue-editor .ui-field { max-height: 180px; resize: vertical; }
 .queue-edit-actions { display: flex; justify-content: flex-end; gap: var(--space-2); }
+.ui-button.queue-steer-save[data-variant="secondary"] { gap: 6px; border-color: color-mix(in oklab, var(--primary) 45%, var(--border)); background: var(--primary-soft); color: var(--primary-ink); }
+.ui-button.queue-steer-save[data-variant="secondary"]:hover:not(:disabled) { border-color: var(--primary); background: color-mix(in oklab, var(--primary) 16%, var(--card)); color: var(--primary-ink); }
+.queue-steer-save .ui-kbd { height: 16px; min-width: 16px; padding: 0 4px; }
 .queue-edit-status { margin: 0; color: var(--muted-foreground); }
 </style>

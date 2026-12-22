@@ -3,7 +3,7 @@ import { computed, inject, nextTick, onBeforeUnmount, onDeactivated, ref, watch 
 import { useI18n } from "vue-i18n"
 import { ArrowDown, Check, Copy, EyeOff, LoaderCircle, Square, SquareTerminal, Terminal, WrapText, Wrench, X } from "lucide-vue-next"
 import { copyText } from "../../../clipboard"
-import { sendCommandToTerminal } from "../../../components/markdown-code"
+import { outputWrap, sendCommandToTerminal, toggleOutputWrap } from "../../../components/markdown-code"
 import { LINK_CONTEXT } from "../../../components/link-context"
 import type { ShellOutcome } from "../../../rpc/shell"
 import { usePanesStore } from "../../../stores/panes"
@@ -39,24 +39,6 @@ const outputCollapsed = ref(true)
 const copied = ref<"command" | "output">()
 const rerunning = ref(false)
 const following = ref(true)
-const WRAP_KEY = "lacus-web.output.wrap"
-function readWrap(): boolean {
-  try {
-    if (typeof localStorage === "undefined") return true
-    const value = localStorage.getItem(WRAP_KEY)
-    return value === null ? true : value !== "false"
-  } catch {
-    return true
-  }
-}
-const wrap = ref(readWrap())
-function toggleWrap(): void {
-  wrap.value = !wrap.value
-  try {
-    if (typeof localStorage !== "undefined") localStorage.setItem(WRAP_KEY, String(wrap.value))
-  } catch {
-  }
-}
 let copiedTimer: ReturnType<typeof setTimeout> | undefined
 
 const outputLines = computed(() => props.output === "" ? [] : props.output.replace(/\r\n?/g, "\n").split("\n"))
@@ -169,7 +151,7 @@ onDeactivated(clearTimers)
       <span v-if="running" class="shell-run-status" role="status"><LoaderCircle :size="13" class="is-spinning" aria-hidden="true" /><span class="sr-only">{{ t("shell.running") }}</span></span>
       <span v-else-if="status" class="shell-run-status" :data-tone="status.tone">{{ status.text }}</span>
       <div class="shell-run-actions">
-        <button type="button" class="ui-icon-button shell-run-wrap-toggle" data-variant="ghost" data-size="xs" :aria-pressed="wrap" :aria-label="t(wrap ? 'work.unwrapLines' : 'work.wrapLines')" v-tooltip="t(wrap ? 'work.unwrapLines' : 'work.wrapLines')" @click="toggleWrap">
+        <button type="button" class="ui-icon-button shell-run-wrap-toggle" data-variant="ghost" data-size="xs" :aria-pressed="outputWrap" :aria-label="t(outputWrap ? 'work.unwrapLines' : 'work.wrapLines')" v-tooltip="t(outputWrap ? 'work.unwrapLines' : 'work.wrapLines')" @click="toggleOutputWrap">
           <WrapText :size="12" aria-hidden="true" />
         </button>
         <button v-if="command !== ''" type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-label="t('shell.copyCommand')" v-tooltip="t('shell.copyCommand')" @click="copyCommand">
@@ -197,7 +179,7 @@ onDeactivated(clearTimers)
       </button>
     </div>
     <div v-if="output !== ''" class="shell-run-output-wrap">
-      <pre ref="pre" class="shell-run-output" :class="{ 'is-nowrap': !wrap }" data-find @scroll.passive="onOutputScroll"><template v-if="outputSpans"><span v-for="(span, index) in outputSpans" :key="index" class="ansi-tone" :data-tone="span.tone" :class="{ 'is-bold': span.bold, 'is-dim': span.dim }">{{ span.text }}</span></template><template v-else>{{ shownOutput }}</template></pre>
+      <pre ref="pre" class="shell-run-output" :class="{ 'is-nowrap': !outputWrap }" data-find @scroll.passive="onOutputScroll"><template v-if="outputSpans"><span v-for="(span, index) in outputSpans" :key="index" class="ansi-tone" :data-tone="span.tone" :class="{ 'is-bold': span.bold, 'is-dim': span.dim }">{{ span.text }}</span></template><template v-else>{{ shownOutput }}</template></pre>
       <button v-if="running && !following" type="button" class="shell-run-follow-pill" :aria-label="t('work.followOutput')" @click="followOutput">
         <ArrowDown :size="12" aria-hidden="true" />{{ t("work.followOutput") }}
       </button>

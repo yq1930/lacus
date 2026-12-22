@@ -358,7 +358,6 @@ export const useChatStore = defineStore("chat", () => {
         channel.live = true
       }
       flush(channel)
-      if (view.status !== "closed") void pumpHistory(channel)
     } catch (error) {
       if (!current()) return
       if (error instanceof RpcError && error.appError === "session_closed") view.status = "closed"
@@ -378,6 +377,8 @@ export const useChatStore = defineStore("chat", () => {
           if (channel.resyncPending) {
             channel.resyncPending = false
             void sync(channel)
+          } else if (view.status !== "closed") {
+            void pumpHistory(channel)
           }
         }
       }
@@ -612,7 +613,7 @@ export const useChatStore = defineStore("chat", () => {
 
   async function loadOlder(sessionId: string, through?: number): Promise<boolean> {
     const channel = channels.get(sessionId)
-    if (channel === undefined || channel.view.status !== "ready") return false
+    if (channel === undefined || channel.view.status !== "ready" || channel.syncing) return false
     const { history } = channel
     if (history === undefined || history.before <= 1 || (through !== undefined && through >= history.before)) return true
     if (channel.olderRequest !== undefined) {
@@ -631,6 +632,7 @@ export const useChatStore = defineStore("chat", () => {
   async function readOlder(channel: Channel, history: HistoryWindow, through?: number): Promise<boolean> {
     const { view, main } = channel
     const sessionId = view.sessionId
+    const seq = channel.syncSeq
     view.loadingOlder = true
     view.olderError = ""
     try {
@@ -662,7 +664,7 @@ export const useChatStore = defineStore("chat", () => {
           before = page.before >= before ? 1 : page.before
         }
       }
-      if (view.status !== "ready" || channels.get(sessionId) !== channel) return false
+      if (view.status !== "ready" || channel.syncing || channel.syncSeq !== seq || channels.get(sessionId) !== channel) return false
       const events = pages.reverse().flat().concat(history.events)
       const state = history.state.filter((event) => event.sequence < before)
       const projection = new Projection()
@@ -677,6 +679,7 @@ export const useChatStore = defineStore("chat", () => {
       flush(channel)
       return true
     } catch (cause) {
+      if (channel.syncing || channel.syncSeq !== seq) return false
       view.olderError = cause instanceof Error ? cause.message : String(cause)
       return false
     } finally {
@@ -784,16 +787,20 @@ export const useChatStore = defineStore("chat", () => {
 
   async function pumpHistory(channel: Channel): Promise<void> {
     if (channel.historyRunning || channel.syncing) return
+    const seq = channel.syncSeq
     channel.historyRunning = true
     try {
       while (channel.historyQueue.length > 0) {
+        if (channel.syncing || channel.syncSeq !== seq) return
         const branchId = channel.historyQueue.shift()!
         if (branchId === MAIN_BRANCH || !channel.branches.has(branchId)) continue
         await loadHistory(channel, branchId)
+        if (channel.syncing || channel.syncSeq !== seq) return
       }
     } finally {
       channel.historyRunning = false
-      flush(channel)
+      if (!channel.syncing && channel.syncSeq === seq) flush(channel)
+      else if (!channel.syncing && channel.historyQueue.length > 0) void pumpHistory(channel)
     }
   }
 

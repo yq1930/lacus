@@ -37,6 +37,7 @@ const usageError = ref("")
 const confirm = ref<InstanceType<typeof ConfirmDialog>>()
 let loadSeq = 0
 let batchesSeq = 0
+let unmounted = false
 const identity = computed(() => provider.value?.account?.state.identity)
 const signedIn = computed(() => provider.value?.account?.state.authenticated === true)
 const title = computed(() => identity.value?.name || identity.value?.email || t("account"))
@@ -54,6 +55,7 @@ function syncAccount(): void {
 }
 
 async function load(): Promise<void> {
+  if (unmounted) return
   let seq = ++loadSeq
   ++batchesSeq
   loading.value = true
@@ -62,7 +64,7 @@ async function load(): Promise<void> {
   usageError.value = ""
   try {
     const view = await connection.client.call("provider.management", {}, readManagement)
-    if (seq !== loadSeq) return
+    if (unmounted || seq !== loadSeq) return
     const next = view.providers.find((p) => p.credentialAuthority === "account")
     provider.value = next
     // The account watcher advances the generation when the provider identity changes; keep this load current.
@@ -72,63 +74,70 @@ async function load(): Promise<void> {
     if (next?.account?.state.authenticated) {
       const target = { providerId: next.providerId }
       await Promise.all([
-        connection.client.call("account.usage", target, readUsage).then((result) => { if (seq === loadSeq) usage.value = result }, (cause) => { if (seq === loadSeq) usageError.value = messageFrom(cause) }),
+        connection.client.call("account.usage", target, readUsage).then((result) => { if (!unmounted && seq === loadSeq) usage.value = result }, (cause) => { if (!unmounted && seq === loadSeq) usageError.value = messageFrom(cause) }),
         connection.client.call("account.referral", target, readReferral).then((result) => { if (seq === loadSeq) referral.value = result }, (cause) => {
-          if (seq === loadSeq && !(cause instanceof RpcError && cause.appError === "account_invalid_input")) referralError.value = messageFrom(cause)
+          if (!unmounted && seq === loadSeq && !(cause instanceof RpcError && cause.appError === "account_invalid_input")) referralError.value = messageFrom(cause)
         }),
       ])
-      if (seq !== loadSeq) return
+      if (unmounted || seq !== loadSeq) return
     }
     let accountFailure = view.errors.find((e) => e.providerId === next?.providerId)
     if (!next && view.errors.length) {
       const managed = await connection.client.call("account.providers", {}, readAccountProviders)
-      if (seq !== loadSeq) return
+      if (unmounted || seq !== loadSeq) return
       accountFailure = view.errors.find((e) => managed.some((p) => p.providerId === e.providerId))
     }
-    if (seq !== loadSeq) return
+    if (unmounted || seq !== loadSeq) return
     if (accountFailure) {
       error.value = accountFailure.message
       recoveryProvider.value = accountFailure.providerId
     }
-  } catch (cause) { if (seq === loadSeq) error.value = messageFrom(cause) }
-  finally { if (seq === loadSeq) loading.value = false }
+  } catch (cause) { if (!unmounted && seq === loadSeq) error.value = messageFrom(cause) }
+  finally { if (!unmounted && seq === loadSeq) loading.value = false }
 }
 async function recover(): Promise<void> {
-  if (!recoveryProvider.value || saving.value) return
+  if (unmounted || !recoveryProvider.value || saving.value) return
   const seq = ++loadSeq
   saving.value = true
   try {
     await connection.client.call("account.recover", { providerId: recoveryProvider.value }, readAck)
+    if (unmounted) return
     await Promise.all([load(), useModelsStore().load()])
+    if (unmounted) return
     syncAccount()
   } catch (cause) {
-    if (seq === loadSeq) {
+    if (!unmounted && seq === loadSeq) {
       error.value = messageFrom(cause)
       loading.value = false
     }
   }
-  finally { saving.value = false }
+  finally { if (!unmounted) saving.value = false }
 }
 async function logout(): Promise<void> {
   const current = provider.value
-  if (!current || saving.value || !await confirm.value?.open(t("signOutConfirm"), { confirmLabel: t("signOut") })) return
+  if (unmounted || !current || saving.value || !await confirm.value?.open(t("signOutConfirm"), { confirmLabel: t("signOut") })) return
+  if (unmounted || saving.value) return
   const seq = ++loadSeq
   saving.value = true
   try {
     await connection.client.call("account.logout", { providerId: current.providerId }, readAck)
+    if (unmounted) return
     pendingReset.value = undefined
     await Promise.all([load(), useModelsStore().load()])
+    if (unmounted) return
     syncAccount()
   } catch (cause) {
-    if (seq === loadSeq) {
+    if (!unmounted && seq === loadSeq) {
       error.value = messageFrom(cause)
       loading.value = false
     }
   }
-  finally { saving.value = false }
+  finally { if (!unmounted) saving.value = false }
 }
 async function onAuthFinished(): Promise<void> {
+  if (unmounted) return
   await load()
+  if (unmounted) return
   syncAccount()
 }
 async function copyInvite(): Promise<void> {
@@ -137,34 +146,39 @@ async function copyInvite(): Promise<void> {
   catch (cause) { referralError.value = messageFrom(cause) }
 }
 async function loadBatches(): Promise<void> {
-  if (!provider.value || connection.phase !== "connected") return
+  if (unmounted || !provider.value || connection.phase !== "connected") return
   const seq = ++batchesSeq
   const providerId = provider.value.providerId
   resetError.value = ""
   try {
     const next = await connection.client.call("account.reset_batches", { providerId }, readResetBatches)
+    if (unmounted) return
     if (seq === batchesSeq) batches.value = next
   } catch (cause) {
+    if (unmounted) return
     if (seq === batchesSeq) resetError.value = messageFrom(cause)
   }
 }
 async function applyReset(resetType: "window" | "monthly_full"): Promise<void> {
   const providerId = provider.value?.providerId
   const subscriptionId = usage.value?.subscriptionId
-  if (saving.value || providerId === undefined || subscriptionId === undefined || (pendingReset.value && pendingReset.value.resetType !== resetType)) return
+  if (unmounted || saving.value || providerId === undefined || subscriptionId === undefined || (pendingReset.value && pendingReset.value.resetType !== resetType)) return
   const prompt = resetType === "window" ? text("Use one credit to reset the current usage window?", "使用一次额度重置当前用量窗口？") : text("Use one credit to reset this month's full usage?", "使用一次额度重置本月全部用量？")
   if (!await confirm.value?.open(prompt, { confirmLabel: t("reset") })) return
-  if (saving.value || provider.value?.providerId !== providerId || usage.value?.subscriptionId !== subscriptionId) return
+  if (unmounted || saving.value || provider.value?.providerId !== providerId || usage.value?.subscriptionId !== subscriptionId) return
   saving.value = true
   resetError.value = ""
   pendingReset.value ??= { providerId, subscriptionId, resetType, idempotencyKey: crypto.randomUUID() }
   try {
     await connection.client.call("account.apply_reset", pendingReset.value, readAck)
+    if (unmounted) return
     pendingReset.value = undefined
     await load()
+    if (unmounted) return
     if (batchesOpen.value) await loadBatches()
-  } catch (cause) { resetError.value = `${messageFrom(cause)} ${text("Retry the same reset to safely check its result; no second credit will be consumed.", "请重试同一种重置以安全确认结果；不会重复消耗额度。")}` }
-  finally { saving.value = false }
+    if (unmounted) return
+  } catch (cause) { if (!unmounted) resetError.value = `${messageFrom(cause)} ${text("Retry the same reset to safely check its result; no second credit will be consumed.", "请重试同一种重置以安全确认结果；不会重复消耗额度。")}` }
+  finally { if (!unmounted) saving.value = false }
 }
 function safeFormatDate(iso: string | number | undefined, mode: "date" | "datetime"): string {
   if (iso === undefined) return ""
@@ -172,9 +186,10 @@ function safeFormatDate(iso: string | number | undefined, mode: "date" | "dateti
   if (Number.isNaN(date.getTime())) return ""
   return mode === "date" ? date.toLocaleDateString(locale.value) : date.toLocaleString(locale.value)
 }
-watch(() => connection.phase, (phase, before) => { if (phase === "connected" && before !== "connected") void load() })
+watch(() => connection.phase, (phase, before) => { if (!unmounted && phase === "connected" && before !== "connected") void load() })
 onMounted(load)
 onBeforeUnmount(() => {
+  unmounted = true
   ++loadSeq
   ++batchesSeq
 })

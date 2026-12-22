@@ -216,7 +216,7 @@ async function decide(approved: boolean): Promise<void> {
 .plan-body { max-height: 420px; margin-top: var(--space-3); overflow-y: auto; overscroll-behavior: contain; }
 .plan-toc + .plan-body { margin-top: var(--space-2); }
 .plan-body.is-expanded { max-height: min(75vh, 720px); }
-.plan-body :deep(.is-plan-heading-flash) { border-radius: var(--radius-sm); background-color: color-mix(in oklab, var(--primary) 22%, transparent); box-shadow: inset 3px 0 0 var(--primary); animation: plan-heading-flash 900ms var(--ease-out); }
+.plan-body :deep(.is-plan-heading-flash) { border-radius: var(--control-xs-radius); background-color: color-mix(in oklab, var(--primary) 22%, transparent); box-shadow: inset 3px 0 0 var(--primary); animation: plan-heading-flash 900ms var(--ease-out); }
 .plan-feedback { width: 100%; margin-top: var(--space-3); resize: vertical; }
 .plan-action { display: inline-flex; align-items: center; gap: var(--space-1); }
 @keyframes plan-heading-flash {

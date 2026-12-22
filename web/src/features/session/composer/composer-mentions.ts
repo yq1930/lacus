@@ -1,5 +1,5 @@
 import { computed, nextTick, onBeforeUnmount, onDeactivated, ref, watch, type ComputedRef, type Ref } from "vue"
-import { mentionTrigger, type MentionTrigger } from "../../../mentions"
+import { mentionTrigger, type FileMention, type MentionTrigger } from "../../../mentions"
 import type { FileCandidate } from "../../../rpc/protocol"
 import type { ComposerDraft } from "./composer-drafts"
 
@@ -10,6 +10,46 @@ export type MentionBadge = "open" | "changed"
 export type MentionCandidate = FileCandidate & { badge?: MentionBadge }
 export type MentionLineRange = { start: number; end: number }
 export type ParsedMentionQuery = { path: string; range?: MentionLineRange }
+
+const MENTION_CONTINUATION = /[\p{L}\p{N}_./~\\:-]/u
+
+/** Whole-word spans of an inserted mention label in the composer text. */
+export function mentionSpans(value: string, label: string): Array<{ start: number; end: number }> {
+  const spans: Array<{ start: number; end: number }> = []
+  if (label === "") return spans
+  let from = 0
+  while (from < value.length) {
+    const start = value.indexOf(label, from)
+    if (start === -1) break
+    const end = start + label.length
+    const before = start === 0 ? undefined : value[start - 1]
+    const after = value[end]
+    if ((before === undefined || !MENTION_CONTINUATION.test(before)) && (after === undefined || !MENTION_CONTINUATION.test(after))) {
+      spans.push({ start, end })
+    }
+    from = end
+  }
+  return spans
+}
+
+/** Removes each mention's whole-word label from the composer text, as removing its chip does. */
+export function stripMentionsFromText(text: string, mentions: readonly FileMention[]): string {
+  let next = text
+  for (const mention of mentions) {
+    const spans = mentionSpans(next, mention.label)
+    if (spans.length === 0) continue
+    let result = ""
+    let cursor = 0
+    for (const span of spans) {
+      result += next.slice(cursor, span.start)
+      cursor = span.end
+      if (next[cursor] === " ") cursor++
+    }
+    result += next.slice(cursor)
+    next = result.replace(/[ \t]+$/, "")
+  }
+  return next
+}
 
 /** Splits a trailing `:start` or `:start-end` line range off an `@` query, leaving other colons in the path. */
 export function parseMentionQuery(query: string): ParsedMentionQuery {

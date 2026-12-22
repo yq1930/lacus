@@ -150,14 +150,22 @@
 .chat-markdown .lacus-code-path { max-width: 240px; min-width: 0; border-color: color-mix(in oklab, var(--primary) 28%, transparent); background: var(--primary-soft); color: var(--primary-ink); }
 .chat-markdown .lacus-code-path-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .chat-markdown .lacus-code-path:hover:not(:disabled) { border-color: color-mix(in oklab, var(--primary) 48%, transparent); color: var(--primary-ink); }
+.chat-markdown .lacus-code-path.is-static { border-color: color-mix(in oklab, var(--border) 80%, transparent); background: var(--muted); color: var(--muted-foreground); cursor: default; }
+.chat-markdown .lacus-code-path.is-static:hover { border-color: color-mix(in oklab, var(--border) 80%, transparent); color: var(--muted-foreground); }
 
 /* Markdown tables: a hover/focus-visible utility bar above the table. */
 .chat-markdown .lacus-table-shell { position: relative; min-width: 0; margin-block: var(--ms-flow-table-y, 1em); }
 .chat-markdown .lacus-table-shell > .table-node-wrapper { margin-block: 0; }
-.chat-markdown .lacus-table-bar { display: flex; min-height: 22px; align-items: center; justify-content: flex-end; gap: 2px; margin-bottom: 4px; opacity: 0; transition: opacity var(--duration-hover) ease; }
+.chat-markdown .lacus-table-bar { display: flex; flex-wrap: wrap; row-gap: 4px; min-height: 22px; align-items: center; justify-content: flex-end; gap: 2px; margin-bottom: 4px; opacity: 0; transition: opacity var(--duration-hover) ease; }
 .chat-markdown .lacus-table-shell:hover .lacus-table-bar,
 .chat-markdown .lacus-table-shell:focus-within .lacus-table-bar { opacity: 1; }
 .chat-markdown .lacus-table-bar .ui-badge { margin-right: auto; }
+.chat-markdown .lacus-table-bar .lacus-table-filter { min-width: 0; flex: 0 1 180px; }
+.chat-markdown .lacus-table-bar .lacus-table-filter input { min-width: 0; width: 100%; }
+.chat-markdown .lacus-table-bar .lacus-table-filter-count { flex: none; margin-right: 0; font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+.chat-markdown .lacus-table-bar .ui-button > svg { flex: none; width: 12px; height: 12px; }
+.chat-markdown .lacus-table-shell[data-filtered] .lacus-table-bar { opacity: 1; }
+.chat-markdown .lacus-table-empty { margin: 0 0 var(--space-2); padding: var(--space-2) var(--space-3); border: 1px dashed var(--border); border-radius: var(--control-md-radius); color: var(--muted-foreground); font-size: var(--text-xs); }
 .chat-markdown .lacus-table-bar .ui-button { color: var(--primary-ink); }
 @media (hover: none) { .chat-markdown .lacus-table-bar { opacity: 1; } }
 @media (prefers-reduced-motion: reduce) { .chat-markdown .lacus-table-bar { transition: none; } }
@@ -165,6 +173,11 @@
 /* Mermaid diagrams: subtle top-right actions. */
 .chat-markdown .lacus-mermaid-shell { position: relative; min-width: 0; }
 .chat-markdown .lacus-mermaid-actions { position: absolute; z-index: 2; top: 6px; right: 6px; display: inline-flex; align-items: center; gap: 1px; padding: 2px; border: 1px solid var(--border); border-radius: var(--radius-pill); background: color-mix(in oklab, var(--card) 92%, transparent); box-shadow: var(--shadow-xs); opacity: 0; transition: opacity var(--duration-hover) ease; }
+.chat-markdown .lacus-mermaid-switch { height: 24px; padding: 1px; border-radius: var(--radius-pill); }
+.chat-markdown .lacus-mermaid-switch > button { height: 20px; padding: 0 7px; border-radius: var(--radius-pill); font-size: var(--text-2xs); }
+.chat-markdown .lacus-mermaid-switch > button[aria-pressed="true"] { background: var(--primary-soft); color: var(--primary-ink); }
+.chat-markdown .lacus-mermaid-source { max-height: min(60vh, 480px); margin: var(--ms-flow-diagram-y, 1em) 0; padding: var(--space-3); overflow: auto; overscroll-behavior: contain; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--muted); color: var(--foreground); font: var(--text-sm)/var(--leading-mono) var(--font-mono); white-space: pre; }
+.chat-markdown .lacus-mermaid-source > code { font-family: var(--font-mono); }
 .chat-markdown .lacus-mermaid-shell:hover .lacus-mermaid-actions,
 .chat-markdown .lacus-mermaid-shell:focus-within .lacus-mermaid-actions { opacity: 1; }
 @media (hover: none) { .chat-markdown .lacus-mermaid-actions { opacity: 1; } }
@@ -274,6 +287,9 @@
 .thinking-card-files { display: inline-flex; min-width: 0; flex-wrap: wrap; align-items: center; gap: var(--space-1); }
 .thinking-card-file { display: inline-flex; max-width: 220px; align-items: center; gap: 3px; overflow: hidden; padding: 0 6px; border-radius: var(--radius-pill); background: var(--primary-soft); color: var(--primary-ink); font-family: var(--font-mono); font-size: var(--text-2xs); line-height: 1.6; text-overflow: ellipsis; white-space: nowrap; }
 .thinking-card-file > svg { flex: none; width: 11px; height: 11px; }
+.thinking-card-file-btn { appearance: none; border: 1px solid transparent; cursor: pointer; transition: border-color var(--duration-hover) ease, background-color var(--duration-hover) ease, color var(--duration-hover) ease; }
+.thinking-card-file-btn:hover, .thinking-card-file-btn:focus-visible { border-color: var(--primary); background: color-mix(in oklab, var(--primary) 16%, var(--card)); color: var(--primary-ink); }
+.thinking-card-file-btn:focus-visible { outline: none; box-shadow: var(--focus-ring); }
 /* The live viewport under the header: newest lines at the bottom, five and a half lines tall,
    its top fading once earlier lines are cut off; scrolling up pauses the follow. */
 .thinking-preview-wrap { position: relative; margin: 0 0 var(--space-1) 22px; }
@@ -357,6 +373,11 @@ button.compaction-divider-label:hover { color: var(--foreground); }
 .processing-retry { color: var(--warning); }
 .processing-row:has(.processing-retry) > svg { color: var(--warning); }
 .processing-elapsed { font-family: var(--font-mono); font-size: var(--text-xs); font-variant-numeric: tabular-nums; }
+.turn-footer-cache { display: inline-flex; height: 18px; align-items: center; margin-left: var(--space-1); padding: 0 6px; border: 1px solid var(--border); border-radius: var(--radius-pill); background: var(--muted); color: var(--muted-foreground); font: var(--text-2xs)/1 var(--font-mono); font-variant-numeric: tabular-nums; white-space: nowrap; cursor: pointer; transition: border-color var(--duration-hover) ease, background-color var(--duration-hover) ease, color var(--duration-hover) ease; }
+.turn-footer-cache[data-tone="primary"] { border-color: color-mix(in oklab, var(--primary) 32%, var(--border)); background: var(--primary-soft); color: var(--primary-ink); }
+.turn-footer-cache:hover:not(:disabled) { border-color: var(--primary); }
+.turn-footer-cache:focus-visible { outline: none; box-shadow: var(--focus-ring); }
+.turn-footer-cache:disabled { cursor: default; }
 /* Details indent to the row's text edge (icon 14 + gap 8). */
 .timeline-work-item-details { padding: 0 0 var(--space-1) 22px; }
 .timeline-work-row.is-turn-summary { display: grid; grid-template-columns: minmax(24px, 1fr) auto minmax(24px, 1fr); align-items: center; gap: var(--space-2); }

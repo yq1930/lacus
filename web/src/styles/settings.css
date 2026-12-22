@@ -168,3 +168,23 @@ button.settings-row:focus-visible { outline: 2px solid var(--primary); outline-o
 .plugin-empty { display: grid; justify-items: center; gap: var(--space-4); }
 .plugin-empty p { margin: 0; }
 .plugin-empty-actions { justify-content: center; }
+
+/* MCP server health summary, tool cards and missing-env badges. */
+.mcp-health-bar { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); margin-bottom: var(--space-3); }
+.mcp-health-pill { display: inline-flex; align-items: center; gap: 5px; height: 24px; padding: 0 9px; border: 1px solid color-mix(in oklab, var(--primary) 22%, var(--border)); border-radius: var(--radius-pill); background: color-mix(in oklab, var(--primary-soft) 48%, var(--card)); color: var(--primary-ink); font: inherit; font-size: var(--text-xs); font-variant-numeric: tabular-nums; cursor: pointer; transition: border-color var(--duration-hover) ease, background-color var(--duration-hover) ease, color var(--duration-hover) ease; }
+.mcp-health-pill strong { font-family: var(--font-mono); font-size: var(--text-2xs); font-weight: var(--weight-medium); font-variant-numeric: tabular-nums; }
+.mcp-health-pill:hover { border-color: color-mix(in oklab, var(--primary) 42%, var(--border)); color: var(--primary-ink); }
+.mcp-health-pill:focus-visible { outline: none; box-shadow: var(--focus-ring); }
+.mcp-health-pill[data-tone="primary"] { border-color: color-mix(in oklab, var(--primary) 42%, var(--border)); background: var(--primary-soft); color: var(--primary-ink); }
+.mcp-server-missing { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1) var(--space-2); }
+.mcp-server-missing-label { color: color-mix(in oklab, var(--warning) 78%, var(--foreground)); font-size: var(--text-xs); font-weight: var(--weight-medium); }
+.mcp-missing-env { border: 1px solid color-mix(in oklab, var(--warning) 30%, var(--border)); background: var(--warning-soft); color: color-mix(in oklab, var(--warning) 80%, var(--foreground)); font-family: var(--font-mono); }
+.mcp-env-section { scroll-margin-top: 80px; }
+.mcp-tool-cards-head { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); margin: var(--space-2) 0; color: var(--muted-foreground); font-size: var(--text-xs); font-weight: var(--weight-medium); }
+.mcp-tool-count { flex: none; font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+.mcp-tool-cards { display: grid; gap: var(--space-2); margin: var(--space-2) 0; }
+.mcp-tool-card { display: grid; gap: var(--space-1); padding: var(--space-2) var(--space-3); border: 1px solid color-mix(in oklab, var(--primary) 16%, var(--border)); border-radius: var(--control-md-radius); background: color-mix(in oklab, var(--primary-soft) 45%, var(--card)); }
+.mcp-tool-card-head { display: flex; min-width: 0; align-items: center; justify-content: space-between; gap: var(--space-2); }
+.mcp-tool-name { min-width: 0; overflow: hidden; color: var(--primary-ink); font-family: var(--font-mono); font-size: var(--text-xs); font-weight: var(--weight-medium); text-overflow: ellipsis; white-space: nowrap; }
+.mcp-tool-desc { margin: 0; color: var(--muted-foreground); font-size: var(--text-xs); line-height: var(--leading-normal); overflow-wrap: anywhere; }
+.mcp-tool-copy { flex: none; color: var(--primary-ink); }

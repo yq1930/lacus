@@ -154,7 +154,7 @@ onBeforeUnmount(() => {
 .plan-toc-chip[data-depth="2"] { padding-left: var(--space-4); }
 .plan-toc-label { min-width: 0; max-width: 200px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .plan-body { min-width: 0; }
-.plan-body :deep(.is-plan-heading-flash) { border-radius: var(--radius-sm); background-color: color-mix(in oklab, var(--primary) 22%, transparent); box-shadow: inset 3px 0 0 var(--primary); animation: plan-heading-flash 900ms var(--ease-out); }
+.plan-body :deep(.is-plan-heading-flash) { border-radius: var(--control-xs-radius); background-color: color-mix(in oklab, var(--primary) 22%, transparent); box-shadow: inset 3px 0 0 var(--primary); animation: plan-heading-flash 900ms var(--ease-out); }
 .plan-progress { display: flex; flex: none; align-items: center; gap: var(--space-2); }
 .plan-progress .ui-progress { min-width: 0; flex: 1; }
 .plan-progress-count { flex: none; color: var(--muted-foreground); font-family: var(--font-mono); font-size: var(--text-xs); font-variant-numeric: tabular-nums; }

@@ -626,11 +626,6 @@ async function highlight(): Promise<void> {
 }
 
 watch(() => [props.lines, props.lang] as const, () => { void highlight() }, { immediate: true })
-onBeforeUnmount(() => {
-  ++highlightJob
-  clearTimeout(hunkFlashTimer)
-  clearTimeout(copiedHunkTimer)
-})
 
 function segments(index: number): RenderPart[] | undefined {
   const line = props.lines[index]
@@ -822,10 +817,25 @@ function detachMeasure(): void {
   if (measuringWindow && typeof window !== "undefined") window.removeEventListener("resize", measureWidth)
   measuringWindow = false
 }
+function clearTimers(): void {
+  clearTimeout(hunkFlashTimer)
+  hunkFlashTimer = undefined
+  clearTimeout(copiedHunkTimer)
+  copiedHunkTimer = undefined
+  activeHunk.value = undefined
+  copiedHunk.value = undefined
+}
 onMounted(attachMeasure)
 onActivated(attachMeasure)
-onDeactivated(detachMeasure)
-onBeforeUnmount(detachMeasure)
+onDeactivated(() => {
+  detachMeasure()
+  clearTimers()
+})
+onBeforeUnmount(() => {
+  ++highlightJob
+  detachMeasure()
+  clearTimers()
+})
 
 const narrow = computed(() => width.value !== undefined && width.value < SPLIT_MIN_WIDTH)
 const hasChanges = computed(() => props.lines.some((line) => line.omitted === undefined && (line.sign === "-" || line.sign === "+")))

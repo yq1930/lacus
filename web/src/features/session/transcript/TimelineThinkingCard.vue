@@ -4,8 +4,13 @@ import { ArrowDown, Brain, Check, ChevronDown, ChevronRight, ChevronUp, Copy, Fi
 import { useI18n } from "vue-i18n"
 import { copyText } from "../../../clipboard"
 import ChatMarkdown from "../../../components/ChatMarkdown.vue"
+import { LINK_CONTEXT } from "../../../components/link-context"
+import { fileLink } from "../../../mentions"
 import { useSecretMask } from "../../../secret-mask"
+import { useFilesStore } from "../../../stores/files"
+import { usePanesStore } from "../../../stores/panes"
 import { useToastStore } from "../../../stores/toast"
+import { useUiStore } from "../../../stores/ui"
 import { clearMatches, findTextRanges, paintMatches } from "./find"
 import { analyzeThinking, formatThinkingSize, type ThinkingSection } from "./thinking-summary"
 import { formatElapsedSeconds, TIMELINE_NOW } from "./timeline-time"
@@ -18,8 +23,52 @@ const emit = defineEmits<{ toggle: [] }>()
 const { t, locale } = useI18n()
 const now = inject(TIMELINE_NOW, undefined)
 const view = inject(TRANSCRIPT_VIEW, undefined)
+const link = inject(LINK_CONTEXT, undefined)
 const shown = useSecretMask()
 const toast = useToastStore()
+const filesStore = useFilesStore()
+const panesStore = usePanesStore()
+const uiStore = useUiStore()
+let unmounted = false
+const fileSession = computed(() => {
+  const context = link?.value
+  return context?.filePane === true && filesStore.readable(context.sessionId) ? context.sessionId : undefined
+})
+function mentionThinkingFile(path: string): void {
+  const context = link?.value
+  const sessionId = fileSession.value
+  if (context === undefined || sessionId === undefined) return
+  const base = (context.base ?? "").replace(/\/+$/, "")
+  const normalized = path.replace(/\\/g, "/")
+  const target = normalized.startsWith("/") || normalized.startsWith("~/")
+    ? normalized
+    : base !== "" ? `${base}/${normalized.replace(/^(\.\/)+/, "")}` : normalized
+  uiStore.requestComposerInsert(sessionId, fileLink(`@${path}`, target))
+}
+async function openThinkingFile(path: string): Promise<void> {
+  const sessionId = fileSession.value
+  if (sessionId === undefined) return
+  try {
+    const opened = await filesStore.open(sessionId, path)
+    if (unmounted || fileSession.value !== sessionId) return
+    if (!opened) {
+      toast.push({ tone: "danger", title: t("terminal.fileNotInWorkspace"), description: path })
+      return
+    }
+    panesStore.show(sessionId, "files")
+  } catch (cause) {
+    if (unmounted || fileSession.value !== sessionId) return
+    toast.push({ tone: "danger", title: t("chat.openFailed"), description: cause instanceof Error ? cause.message : String(cause) })
+  }
+}
+function onThinkingFileClick(path: string, event?: MouseEvent): void {
+  if (event?.altKey) {
+    event.preventDefault()
+    mentionThinkingFile(path)
+    return
+  }
+  void openThinkingFile(path)
+}
 
 const PREVIEW_CHARS = 4000
 const FOLLOW_THRESHOLD = 24
@@ -568,6 +617,7 @@ watch(isOpen, async (open) => {
 })
 
 onBeforeUnmount(() => {
+  unmounted = true
   clearTimeout(copiedTimer)
   clearTimeout(outlineTimer)
   clearTimeout(smoothPreviewTimer)
@@ -698,9 +748,21 @@ watch(() => props.item.id, () => {
         <span class="thinking-card-takeaway-text">{{ analysis.takeaway }}</span>
       </p>
       <span v-if="analysis.files.length > 0" class="thinking-card-files" :aria-label="t('work.thinkingFiles')">
-        <span v-for="file in analysis.files" :key="file" class="thinking-card-file" :title="file">
-          <FileText aria-hidden="true" />{{ file }}
-        </span>
+        <template v-for="file in analysis.files" :key="file">
+          <button
+            v-if="fileSession"
+            type="button"
+            class="thinking-card-file thinking-card-file-btn"
+            :title="t('work.thinkingFileHint')"
+            v-tooltip="{ text: t('work.thinkingFileHint'), keys: 'Alt' }"
+            @click="onThinkingFileClick(file, $event)"
+          >
+            <FileText aria-hidden="true" />{{ file }}
+          </button>
+          <span v-else class="thinking-card-file" :title="file">
+            <FileText aria-hidden="true" />{{ file }}
+          </span>
+        </template>
       </span>
     </div>
 

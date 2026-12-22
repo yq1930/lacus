@@ -792,7 +792,7 @@ async function setPermission(preset: PermissionPreset): Promise<void> {
         <SideQuestionCard v-bind="aside" @close="aside = undefined" />
       </div>
       <div v-if="approval" class="composer-panel prompt-dock">
-        <ApprovalPrompt :key="JSON.stringify([approval.branchId, approval.requestId])" :session-id="sessionId" :request="approval" :keyboard="approvalKeyboard" :rules-available="rulesAvailable" :waiting="approvals.length" @open-member="(requestId) => panes.openMember(sessionId, requestId)" />
+        <ApprovalPrompt :key="JSON.stringify([approval.branchId, approval.requestId])" :session-id="sessionId" :request="approval" :keyboard="approvalKeyboard" :rules-available="rulesAvailable" :waiting="approvals.length" :upcoming="approvals.slice(1, 3)" @open-member="(requestId) => panes.openMember(sessionId, requestId)" />
       </div>
       <div v-else-if="questions.length" class="composer-panel question-prompts prompt-dock">
         <QuestionPrompt v-for="(question, index) in questions" :key="JSON.stringify([question.branchId, question.requestId, question.callId])" :session-id="sessionId" :question="question" :keyboard="promptKeyboard && index === 0" />

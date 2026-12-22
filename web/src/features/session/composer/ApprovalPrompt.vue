@@ -9,7 +9,7 @@ const CONTINUOUS_KEY_GRACE_MS = 80
 <script setup lang="ts">
 import { computed, defineAsyncComponent, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, useId, watch } from "vue"
 import { useI18n } from "vue-i18n"
-import { Copy, Users } from "lucide-vue-next"
+import { Copy, Maximize2, Minimize2, Users } from "lucide-vue-next"
 import type { ApprovalDecision, ApprovalRequest, MemberApprovalDescriptor } from "../../../rpc/protocol"
 import { RpcError } from "../../../rpc/client"
 import { getActivePinia } from "pinia"
@@ -45,6 +45,8 @@ const props = defineProps<{
   rulesAvailable?: boolean
   /** Approvals waiting on the line, this one included; more than one shows this one's place. */
   waiting?: number
+  /** The next waiting approvals, oldest first, shown as a compact queue preview. */
+  upcoming?: readonly ApprovalRequest[]
 }>()
 const emit = defineEmits<{ openMember: [requestId: string] }>()
 const { t } = useI18n()
@@ -84,20 +86,29 @@ const alwaysLabel = computed(() => {
 const member = ref<MemberApprovalDescriptor>()
 const loading = ref(false)
 const retryable = ref(true)
+let unmounted = false
+let memberLoadSeq = 0
 async function loadMember(): Promise<boolean> {
+  const seq = ++memberLoadSeq
+  const request = props.request
   loading.value = true
   error.value = ""
   try {
-    const detail = await chat.memberApproval(props.sessionId, props.request)
-    if (detail.state === "ended") { await chat.respond(props.sessionId, props.request, "deny"); return false }
+    const detail = await chat.memberApproval(props.sessionId, request)
+    if (unmounted || seq !== memberLoadSeq || pending.value) return false
+    if (detail.state === "ended") { await chat.respond(props.sessionId, request, "deny"); return false }
+    if (unmounted || seq !== memberLoadSeq || pending.value) return false
     member.value = detail.descriptor
     return true
   } catch (cause) {
+    if (unmounted || seq !== memberLoadSeq) return false
     member.value = undefined
     retryable.value = !(cause instanceof RpcError && cause.code === -32601)
     error.value = cause instanceof Error ? cause.message : t("prompt.memberUnavailable")
     return false
-  } finally { loading.value = false }
+  } finally {
+    if (!unmounted && seq === memberLoadSeq) loading.value = false
+  }
 }
 const action = computed(() => member.value?.call ?? props.request.call)
 const input = computed(() => action.value.input)
@@ -139,6 +150,28 @@ const terminalTarget = computed(() => {
 })
 const edit = computed(() => name.value === "edit" ? diffLines(input.value, undefined) : [])
 const content = computed(() => name.value === "write" ? text("content") : undefined)
+const contentLineCount = computed(() => content.value === undefined ? 0 : content.value.split("\n").length)
+const longWrite = computed(() => content.value !== undefined && contentLineCount.value > 20)
+const writeExpanded = ref(false)
+const dangerRisk = computed(() => risk.value?.level === "danger")
+const approveKey = computed(() => dangerRisk.value ? "⇧Enter" : "1 / Enter")
+const approveShortcuts = computed(() => dangerRisk.value ? "Shift+Enter" : "1 Enter Y")
+const upcomingPreviews = computed(() => (props.upcoming ?? []).slice(0, 2).map((request) => {
+  const resolved = resolveToolDisplay(request.call.name, request.call.input)
+  const label = resolved.labelKey === "prompt.useTool" ? request.call.name : t(resolved.labelKey)
+  const primary = [request.call.input.command, request.call.input.path, request.call.input.pattern, request.call.input.query, request.call.input.url]
+    .find((value): value is string => typeof value === "string" && value.trim() !== "")?.trim()
+  return { key: `${request.branchId}:${request.requestId}`, label, ...(primary === undefined ? {} : { primary }) }
+}))
+watch(() => props.request.requestId, () => {
+  ++memberLoadSeq
+  member.value = undefined
+  loading.value = false
+  error.value = ""
+  retryable.value = true
+  writeExpanded.value = false
+  if (isMember.value) void loadMember()
+})
 /** The code or path the file panel's copy button puts on the clipboard. */
 const fileCopy = computed(() => content.value ?? text("newText") ?? text("patch") ?? text("path"))
 /** Input fields other than the ones a panel already shows; a `terminal_run` call's action is its title's, and its wait no one decides on. */
@@ -156,10 +189,11 @@ function markApproved(): void {
 
 async function respond(choice: Choice): Promise<void> {
   if (pending.value || (choice === "allow" && isMember.value && (loading.value || member.value === undefined))) return
+  if (choice === "allow" && isMember.value && !await loadMember()) return
+  if (pending.value) return
   pending.value = true
   error.value = ""
   try {
-    if (choice === "allow" && isMember.value && !await loadMember()) { pending.value = false; return }
     if (choice === "always") await chat.allowAlways(props.sessionId, props.request)
     else if (choice === "session") await chat.allowForSession(props.sessionId, props.request)
     else if (choice === "dir") await chat.allowForSession(props.sessionId, props.request, "dir")
@@ -255,6 +289,10 @@ function onKeydown(event: KeyboardEvent): void {
     feedback: !isMember.value,
   })
   if (decision === undefined) return
+  if (decision === "allow" && dangerRisk.value && !(event.shiftKey && event.key === "Enter")) {
+    event.preventDefault()
+    return
+  }
   event.preventDefault()
   if (decision === "feedback") {
     openFeedback()
@@ -294,6 +332,8 @@ function closeFeedback(): void {
   void nextTick(() => card.value?.focus({ preventScroll: true }))
 }
 onBeforeUnmount(() => {
+  unmounted = true
+  ++memberLoadSeq
   detach()
   if (feedback.value === undefined) drafts.forget(draftKey.value)
 })
@@ -301,7 +341,7 @@ watch(() => props.keyboard, () => props.keyboard === false ? detach() : attach()
 </script>
 
 <template>
-  <article ref="card" class="prompt-card" tabindex="-1" :aria-labelledby="titleId" data-inline-interaction-prompt>
+  <article ref="card" class="prompt-card" :data-risk="risk?.level" tabindex="-1" :aria-labelledby="titleId" data-inline-interaction-prompt>
     <header class="prompt-header">
       <div class="approval-title">
         <h2 :id="titleId" class="prompt-title"><Users v-if="isMember" class="prompt-member-icon" aria-hidden="true" /><span v-else class="wordmark prompt-brand" role="img" aria-label="Lacus"></span>{{ title }}</h2>
@@ -312,6 +352,7 @@ watch(() => props.keyboard, () => props.keyboard === false ? detach() : attach()
     <p v-if="isMember && !member" class="prompt-subtitle">{{ loading ? t("prompt.memberLoading") : t("prompt.memberUnavailable") }}</p>
     <p v-else-if="computerApp" class="prompt-subtitle">{{ t("prompt.computerApp", { app: computerApp }) }}</p>
     <p v-else-if="!isMember && reason" class="prompt-subtitle">{{ reason }}</p>
+    <p v-if="risk?.level === 'danger'" class="prompt-risk-banner" role="alert">{{ t(risk.reason) }}</p>
 
     <!-- A member's action shows as the member's own call would: its command, diff or input. -->
     <template v-if="!isMember || member">
@@ -324,14 +365,19 @@ watch(() => props.keyboard, () => props.keyboard === false ? detach() : attach()
         <Copy aria-hidden="true" />
       </button>
     </div>
-    <div v-else-if="display.renderer === 'file'" class="approval-panel">
+    <div v-else-if="display.renderer === 'file'" class="approval-panel" :class="{ 'is-long-write': longWrite, 'is-expanded': longWrite && writeExpanded }">
       <div class="approval-panel-header approval-file-header">
         <span class="approval-file-title">{{ text("path") ?? action.name }}</span>
+        <span v-if="longWrite" class="ui-badge approval-write-count" data-size="sm" data-mono>{{ t("prompt.writeLines", { count: contentLineCount }, contentLineCount) }}</span>
+        <button v-if="longWrite" type="button" class="ui-icon-button approval-write-toggle" data-variant="ghost" data-size="xs" :aria-label="t(writeExpanded ? 'prompt.collapseWrite' : 'prompt.expandWrite')" v-tooltip="t(writeExpanded ? 'prompt.collapseWrite' : 'prompt.expandWrite')" @click="writeExpanded = !writeExpanded">
+          <Minimize2 v-if="writeExpanded" aria-hidden="true" />
+          <Maximize2 v-else aria-hidden="true" />
+        </button>
         <button v-if="fileCopy" type="button" class="ui-icon-button approval-copy" data-variant="ghost" data-size="xs" :aria-label="t('prompt.copyCode')" v-tooltip="t('prompt.copyCode')" @click="copyAction(fileCopy)">
           <Copy aria-hidden="true" />
         </button>
       </div>
-      <DiffLines v-if="edit.length" :lines="edit" :lang="text('path') ? fileLanguage(text('path')!) : undefined" numbered />
+      <DiffLines v-if="edit.length" :lines="edit" :lang="text('path') ? fileLanguage(text('path')!) : undefined" numbered view-switch />
       <div v-else-if="content !== undefined" class="approval-panel-body">
         <div v-for="(line, index) in content.split('\n')" :key="index" class="approval-code-line"><span class="approval-line-number">{{ index + 1 }}</span>{{ line }}</div>
       </div>
@@ -365,7 +411,7 @@ watch(() => props.keyboard, () => props.keyboard === false ? detach() : attach()
       <button type="submit" class="ui-button" data-size="md" data-variant="secondary" :disabled="pending">{{ t("prompt.rejectWithFeedback") }}</button>
     </form>
     <div v-else class="approval-options" role="group" :aria-label="t('prompt.approvalOptions')">
-      <button type="button" class="ui-button approval-option" data-size="md" data-variant="primary" :aria-label="t('prompt.allowOnce')" :aria-keyshortcuts="keyboard !== false ? '1 Enter Y' : undefined" :data-key="keyboard !== false ? '1 / Enter' : undefined" :disabled="pending || (isMember && (loading || !member))" @click="respond('allow')">{{ t("prompt.allowOnce") }}</button>
+      <button type="button" class="ui-button approval-option" data-size="md" data-variant="primary" :aria-label="t('prompt.allowOnce')" :aria-keyshortcuts="keyboard !== false ? approveShortcuts : undefined" :data-key="keyboard !== false ? approveKey : undefined" :disabled="pending || (isMember && (loading || !member))" @click="respond('allow')">{{ t("prompt.allowOnce") }}</button>
       <button v-if="sessionGrant" type="button" class="ui-button approval-option" data-size="md" data-variant="ghost" :aria-keyshortcuts="keyboard !== false ? 'S' : undefined" :data-key="keyboard !== false ? 'S' : undefined" :disabled="pending" @click="respond('session')">{{ t("prompt.allowSession") }}</button>
       <button v-if="directoryGrant" type="button" class="ui-button approval-option" data-size="md" data-variant="ghost" :aria-keyshortcuts="keyboard !== false ? 'D' : undefined" :data-key="keyboard !== false ? 'D' : undefined" :disabled="pending" @click="respond('dir')">{{ t("prompt.allowSessionDir", { dir: directoryLabel }) }}</button>
       <button v-if="alwaysAllowed" type="button" class="ui-button approval-option" data-size="md" data-variant="ghost" :aria-keyshortcuts="keyboard !== false ? 'A' : undefined" :data-key="keyboard !== false ? 'A' : undefined" :disabled="pending" @click="respond('always')">{{ alwaysLabel }}</button>
@@ -373,6 +419,13 @@ watch(() => props.keyboard, () => props.keyboard === false ? detach() : attach()
       <button v-if="!isMember" type="button" class="ui-button approval-option" data-size="md" data-variant="ghost" :aria-keyshortcuts="keyboard !== false ? 'F' : undefined" :data-key="keyboard !== false ? 'F' : undefined" :disabled="pending" @click="openFeedback">{{ t("prompt.rejectAndSay") }}</button>
       <button v-if="isMember && member" type="button" class="ui-button approval-option" data-size="md" data-variant="ghost" @click="emit('openMember', member.delegationId)">{{ t("prompt.viewMember") }}</button>
       <button v-if="isMember && error && retryable" type="button" class="ui-button approval-option" data-size="md" data-variant="ghost" :disabled="loading" @click="loadMember()">{{ t("prompt.retry") }}</button>
+    </div>
+    <div v-if="(waiting ?? 1) > 1 && upcomingPreviews.length > 0" class="prompt-upcoming" role="status">
+      <span class="prompt-upcoming-label">{{ t("prompt.upcoming") }}</span>
+      <span v-for="item in upcomingPreviews" :key="item.key" class="prompt-upcoming-item">
+        <span class="prompt-upcoming-tool">{{ item.label }}</span><code v-if="item.primary" class="prompt-upcoming-primary">{{ item.primary }}</code>
+      </span>
+      <span v-if="(waiting ?? 1) - upcomingPreviews.length - 1 > 0" class="prompt-upcoming-more">+{{ (waiting ?? 1) - upcomingPreviews.length - 1 }}</span>
     </div>
   </article>
 </template>
@@ -393,4 +446,5 @@ watch(() => props.keyboard, () => props.keyboard === false ? detach() : attach()
 .approval-file-header { display: flex; align-items: center; gap: var(--space-1); }
 .approval-file-title { min-width: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .approval-file-header > .approval-copy { position: static; flex: none; }
+.approval-file-header > .approval-write-count, .approval-file-header > .approval-write-toggle { flex: none; }
 </style>

@@ -360,7 +360,7 @@ defineExpose({ open })
 .rewind-list-tools .ui-badge { min-width: 18px; height: 18px; padding: 0 5px; font-size: var(--text-2xs); }
 .rewind-messages { display: grid; gap: 2px; margin: 0 calc(-1 * var(--space-2)); }
 .rewind-message {
-  display: grid; width: 100%; gap: 2px; padding: var(--space-2); border: 0; border-radius: var(--radius-md);
+  display: grid; width: 100%; gap: 2px; padding: var(--space-2); border: 0; border-radius: var(--control-md-radius);
   background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer;
 }
 .rewind-message:hover { background: var(--accent); }

@@ -2,17 +2,18 @@
 import { computed, onMounted, ref, useId } from "vue"
 import { useI18n } from "vue-i18n"
 import { GitBranch } from "lucide-vue-next"
+import { useDialogImeGuard } from "../../../components/dialog-ime"
 import { useChatStore } from "../../../stores/chat"
 import { useUiStore } from "../../../stores/ui"
 
 const { t } = useI18n()
+const ime = useDialogImeGuard()
 const chat = useChatStore()
 const ui = useUiStore()
 const id = useId()
 const dialog = ref<HTMLDialogElement>()
 const error = ref("")
 const ending = ref(false)
-const composing = ref(false)
 const request = computed(() => ui.endingLine)
 
 onMounted(() => dialog.value?.showModal())
@@ -20,12 +21,6 @@ onMounted(() => dialog.value?.showModal())
 function close(): void {
   if (ending.value) return
   dialog.value?.close()
-}
-
-function onCancel(event: Event): void {
-  event.preventDefault()
-  if (ending.value || composing.value || (event as Event & { isComposing?: boolean }).isComposing === true) return
-  close()
 }
 
 async function end(): Promise<void> {
@@ -46,7 +41,7 @@ async function end(): Promise<void> {
 </script>
 
 <template>
-  <dialog ref="dialog" class="ui-dialog" :aria-labelledby="`${id}-title`" @compositionstart="composing = true" @compositionend="composing = false" @cancel.prevent="onCancel" @close="ui.closeEndLine()">
+  <dialog ref="dialog" class="ui-dialog" :aria-labelledby="`${id}-title`" @cancel="ime.cancel($event, close)" @compositionstart="ime.onCompositionStart" @compositionend="ime.onCompositionEnd" @close="ui.closeEndLine()">
     <div v-if="request">
       <header class="ui-dialog-header">
         <span class="ui-dialog-icon" data-tone="danger"><GitBranch :size="16" aria-hidden="true" /></span>

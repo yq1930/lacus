@@ -151,35 +151,46 @@ async function refresh(): Promise<void> {
 }
 
 async function install(): Promise<void> {
-  if (busy.value !== undefined) return
+  if (unmounted || busy.value !== undefined) return
   busy.value = "runtime"
   try {
-    runtime.value = await connection.client.call("runtime.install", { name: "node" }, readInstalledRuntime)
+    const installed = await connection.client.call("runtime.install", { name: "node" }, readInstalledRuntime)
+    if (unmounted) return
+    runtime.value = installed
   } catch (cause) {
+    if (unmounted) return
     toast.push({ tone: "danger", title: t("workflows.runtime.failed"), description: message(cause) })
   } finally {
+    if (unmounted) return
     busy.value = undefined
     await refresh()
+    if (unmounted) return
   }
 }
 
 async function setEnabled(definition: WorkflowDefinition, enabled: boolean): Promise<void> {
-  if (busy.value !== undefined) return
+  if (unmounted || busy.value !== undefined) return
+  const targetCwd = cwd.value
   busy.value = definition.name
   try {
     const current = await connection.client.call("settings.read", { source: "workflow", scope: "user" }, readWorkflowSettings)
+    if (unmounted) return
     await connection.client.call("settings.update", {
       source: "workflow",
       scope: "user",
       expectedRevision: current.revision,
-      document: withProjectEnabled(current.document, cwd.value, definition.name, enabled),
+      document: withProjectEnabled(current.document, targetCwd, definition.name, enabled),
     }, readAck)
+    if (unmounted) return
   } catch (cause) {
+    if (unmounted) return
     const changed = cause instanceof RpcError && cause.appError === "settings_conflict"
     toast.push({ tone: "danger", title: t("workflows.actionFailed"), description: changed ? t("workflows.changed") : message(cause) })
   } finally {
+    if (unmounted) return
     busy.value = undefined
     await refresh()
+    if (unmounted) return
   }
 }
 
@@ -213,7 +224,7 @@ onBeforeUnmount(() => {
     <header class="session-header" data-tauri-drag-region="deep">
       <button v-if="ui.shellMode === 'compact'" class="ui-icon-button session-nav" data-variant="ghost" data-size="md" type="button" :aria-label="t('sidebar.openMenu')" @click="ui.drawerOpen = true"><Menu aria-hidden="true" /></button>
       <h1>{{ t("workflows.title") }}</h1>
-      <UiSelect v-if="phase === 'ready' && workspaces.length > 0" v-model="cwd" :options="workspaceOptions" size="sm" class="workflows-workspace" :aria-label="t('workflows.workspace')" />
+      <UiSelect v-if="phase === 'ready' && workspaces.length > 0" v-model="cwd" :options="workspaceOptions" size="sm" class="workflows-workspace" :aria-label="t('workflows.workspace')" :disabled="busy !== undefined" />
     </header>
     <div class="workflows-body app-scroll-viewport">
       <p v-if="error" class="ui-banner" data-tone="danger" role="alert">{{ error }}</p>

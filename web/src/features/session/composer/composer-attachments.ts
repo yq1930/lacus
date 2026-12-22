@@ -153,6 +153,7 @@ export function useComposerAttachments(draft: ComputedRef<ComposerDraft>, option
     images, pastes, files, empty, onPaste, onDrop, choose, add: addFiles,
     removeImage: (id: number) => { images.value = images.value.filter((image) => image.id !== id) },
     removePaste: (id: number) => { pastes.value = pastes.value.filter((paste) => paste.id !== id) },
+    updatePaste: (id: number, text: string) => { pastes.value = pastes.value.map((paste) => paste.id === id ? { ...paste, text } : paste) },
     removeFile: (id: number) => { files.value = files.value.filter((file) => file.id !== id) },
   }
 }

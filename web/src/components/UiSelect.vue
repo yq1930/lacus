@@ -19,6 +19,7 @@ export type UiSelectEntry = UiSelectOption | UiSelectGroup
 import { computed, nextTick, onBeforeUnmount, onDeactivated, ref, useId } from "vue"
 import { useI18n } from "vue-i18n"
 import { Check, ChevronDown, Search } from "lucide-vue-next"
+import { useDialogImeGuard } from "./dialog-ime"
 
 defineOptions({ inheritAttrs: false })
 
@@ -77,7 +78,8 @@ const selected = computed(() => allOptions.value.find((option) => option.value =
 const triggerTitle = computed(() => props.title ?? selected.value?.label ?? props.placeholder)
 
 const query = ref("")
-const composing = ref(false)
+const ime = useDialogImeGuard()
+const composing = ime.composing
 const filtered = computed<UiSelectEntry[]>(() => {
   const needle = query.value.trim().toLocaleLowerCase()
   if (!showSearch.value || needle === "") return [...props.options]
@@ -171,7 +173,7 @@ async function open(): Promise<void> {
   left.value = Math.max(8, Math.min(alignedLeft, Math.max(8, viewportWidth - menuWidth - 8)))
   top.value = rect.bottom + 4
   query.value = ""
-  composing.value = false
+  ime.composing.value = false
   try {
     if (!element.open) {
       if (typeof element.showModal === "function") element.showModal()
@@ -221,13 +223,8 @@ function close(restoreFocus = false): void {
     }
   }
   expanded.value = false
-  composing.value = false
+  ime.composing.value = false
   if (restoreFocus && trigger.value && typeof trigger.value.focus === "function") trigger.value.focus()
-}
-
-function onCancel(): void {
-  if (composing.value) return
-  close(true)
 }
 
 function onClosed(): void {
@@ -348,14 +345,16 @@ onDeactivated(() => close())
       :style="menuStyle"
       :aria-label="ariaLabel"
       :aria-labelledby="ariaLabelledby"
-      @cancel.prevent="onCancel"
+      @cancel="ime.cancel($event, () => close(true))"
+      @compositionstart="ime.onCompositionStart"
+      @compositionend="ime.onCompositionEnd"
       @close="onClosed"
       @click="onDialogClick"
       @keydown="onMenuKey"
     >
       <label v-if="showSearch" class="ui-menu-search">
         <Search aria-hidden="true" />
-        <input ref="searchInput" v-model="query" type="text" spellcheck="false" autocomplete="off" :placeholder="searchLabel" :aria-label="searchLabel" @compositionstart="composing = true" @compositionend="composing = false">
+        <input ref="searchInput" v-model="query" type="text" spellcheck="false" autocomplete="off" :placeholder="searchLabel" :aria-label="searchLabel" @compositionstart="ime.onCompositionStart" @compositionend="ime.onCompositionEnd">
       </label>
       <div :id="listId" class="ui-select-list" role="listbox" :aria-label="ariaLabel" :aria-labelledby="ariaLabelledby">
         <template v-if="rows.length">

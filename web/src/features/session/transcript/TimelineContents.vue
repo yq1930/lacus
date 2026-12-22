@@ -2,6 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onDeactivated, ref } from "vue"
 import { useI18n } from "vue-i18n"
 import { CircleAlert, CircleX, FileDiff, Pin, Search, TableOfContents } from "lucide-vue-next"
+import { useDialogImeGuard } from "../../../components/dialog-ime"
 import { moveInMenu } from "../../../components/menu-keys"
 import { useSecretMask } from "../../../secret-mask"
 import type { RailMarker } from "../../../timeline-markers"
@@ -20,6 +21,7 @@ const MARGIN = 8
 const props = defineProps<{ entries: readonly RailMarker[]; pinned?: readonly number[]; current?: string }>()
 const emit = defineEmits<{ jump: [marker: RailMarker] }>()
 const { t } = useI18n()
+const ime = useDialogImeGuard()
 const shown = useSecretMask()
 const button = ref<HTMLButtonElement>()
 const dialog = ref<HTMLDialogElement>()
@@ -198,6 +200,9 @@ onDeactivated(close)
     class="timeline-contents ui-popover"
     :style="{ left: `${frame.left}px`, top: `${frame.top}px`, width: `${width}px` }"
     :aria-label="t('timeline.contents')"
+    @cancel="ime.cancel($event, close)"
+    @compositionstart="ime.onCompositionStart"
+    @compositionend="ime.onCompositionEnd"
     @close="onClosed"
     @click="onClick"
     @keydown="onKey"
@@ -209,7 +214,7 @@ onDeactivated(close)
       </div>
       <div v-if="showQuickFilter" class="ui-field-wrap timeline-contents-search">
         <Search aria-hidden="true" />
-        <input v-model="query" class="ui-field" data-size="xs" type="search" :placeholder="t('timeline.outlineFilter')" :aria-label="t('timeline.outlineFilter')" @keydown="onFilterKeydown">
+        <input v-model="query" class="ui-field" data-size="xs" type="search" :placeholder="t('timeline.outlineFilter')" :aria-label="t('timeline.outlineFilter')" @compositionstart="ime.onCompositionStart" @compositionend="ime.onCompositionEnd" @keydown="onFilterKeydown">
       </div>
     </div>
     <div v-if="latestError !== undefined" class="timeline-contents-error-bar">

@@ -1,11 +1,12 @@
 <script setup lang="ts">
-import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, provide, ref, watch, type ComponentPublicInstance } from "vue"
+import { computed, inject, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, provide, ref, watch, type ComponentPublicInstance } from "vue"
 import { useI18n } from "vue-i18n"
 import { useVirtualizer } from "@tanstack/vue-virtual"
 import { ArrowDown, Ban, Check, ChevronDown, ChevronRight, CircleCheck, CircleX, Copy, FileDiff, GitBranch, GitFork, LoaderCircle, Pin, Play, RotateCcw, Square, TextQuote, Volume2 } from "lucide-vue-next"
 import type { TimelineRow, TranscriptRows } from "../../../projection"
-import { MAIN_BRANCH, type ModelRetry, type RetryCause, type SessionChapter, type SessionPrompt } from "../../../rpc/protocol"
+import { MAIN_BRANCH, type ModelRetry, type RetryCause, type SessionChapter, type SessionPrompt, type UsageTotals } from "../../../rpc/protocol"
 import { copyText } from "../../../clipboard"
+import { LINK_CONTEXT } from "../../../components/link-context"
 import { replyWords } from "../../../reply-words"
 import ImagePreviewDialog from "../../../components/ImagePreviewDialog.vue"
 import MessageContextMenu from "./MessageContextMenu.vue"
@@ -31,7 +32,7 @@ import { readAloudSupported, speak, speakableText, stopSpeaking } from "./read-a
 import { formatElapsedSeconds, formatTimelineTimestamp, formatTurnTime, TIMELINE_NOW } from "./timeline-time"
 import { COMMAND_PLACE } from "./live-output"
 import { EXPANDED_SECTIONS, sectionStateKey } from "./tool-panel"
-import { usageSummary } from "../composer/usage-format"
+import { cacheHitRatio, formatShare, formatTokens, usageSummary } from "../composer/usage-format"
 import { purposeText } from "../../panes/lines/line-state"
 import { loopEndedWords } from "../loop-words"
 import { budgetNoticeWords } from "../budget-words"
@@ -271,6 +272,8 @@ const expandedItems = ref<Record<string, boolean>>({ ...place?.items })
 const expandedSections = ref<Record<string, boolean>>({})
 provide(EXPANDED_SECTIONS, expandedSections)
 const panes = usePanesStore()
+const link = inject(LINK_CONTEXT, undefined)
+const detailAvailable = computed(() => props.sessionId !== undefined && (link?.value === undefined || link.value.filePane === true))
 const sessions = useSessionsStore()
 const view = computed(() => props.sessionId === undefined ? "normal" : panes.transcriptOf(props.sessionId))
 const shellCwd = computed(() => props.sessionId === undefined ? undefined : sessions.byId.get(props.sessionId)?.cwd)
@@ -860,6 +863,20 @@ function turnTimeDetail(row: Extract<TimelineRow, { kind: "turn-summary" }>): st
   const when = row.durationMs === undefined ? time : `${time} · ${t("timeline.workedFor", { duration: formatElapsedSeconds(row.durationMs, locale.value) })}`
   return row.usage === undefined ? when : `${when}\n${usageSummary(t, row.usage)}`
 }
+function cachePillTone(usage: UsageTotals): "primary" | "muted" {
+  const hit = cacheHitRatio(usage)
+  return hit !== undefined && (usage.cacheReadTokens ?? 0) > 0 && hit >= 0.75 ? "primary" : "muted"
+}
+function cachePillText(usage: UsageTotals): string {
+  const hit = cacheHitRatio(usage)
+  if (hit !== undefined && (usage.cacheReadTokens ?? 0) > 0) return t("timeline.cacheHit", { share: formatShare(hit), tokens: formatTokens(usage.promptTokens) })
+  return t("timeline.cacheTokens", { tokens: formatTokens(usage.promptTokens) })
+}
+function openTurnDetails(): void {
+  const sessionId = props.sessionId
+  if (sessionId === undefined || !detailAvailable.value) return
+  panes.show(sessionId, "details")
+}
 
 const copiedTurn = ref<string>()
 let copiedTimer: ReturnType<typeof setTimeout> | undefined
@@ -1371,6 +1388,7 @@ onBeforeUnmount(() => {
                 </button>
                 <time class="turn-footer-time" :datetime="new Date(entry.row.at).toISOString()" v-tooltip="turnTimeDetail(entry.row)">{{ turnTime(entry.row.at) }}</time>
                 <span v-if="entry.row.durationMs !== undefined" class="turn-footer-duration">{{ workedFor(entry.row.durationMs) }}</span>
+                <button v-if="entry.row.usage !== undefined" type="button" class="turn-footer-cache" :data-tone="cachePillTone(entry.row.usage)" :disabled="!detailAvailable" v-tooltip="usageSummary(t, entry.row.usage)" @click="openTurnDetails">{{ cachePillText(entry.row.usage) }}</button>
               </span>
               <button v-if="fileChanges && entry.row.files > 0" type="button" class="timeline-turn-files" @click="emit('changes', entry.row.turnId)">
                 <FileDiff :size="14" aria-hidden="true" />

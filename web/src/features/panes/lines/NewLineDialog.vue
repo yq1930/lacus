@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, useId, watch } from "vue"
+import { computed, onBeforeUnmount, onMounted, ref, useId, watch } from "vue"
 import { useI18n } from "vue-i18n"
 import { GitBranch } from "lucide-vue-next"
+import { useDialogImeGuard } from "../../../components/dialog-ime"
 import { MAIN_BRANCH } from "../../../rpc/protocol"
 import { useChatStore } from "../../../stores/chat"
 import { usePanesStore } from "../../../stores/panes"
@@ -9,6 +10,7 @@ import { useUiStore } from "../../../stores/ui"
 import { lineName, shortId } from "./line-state"
 
 const { t } = useI18n()
+const ime = useDialogImeGuard()
 const chat = useChatStore()
 const ui = useUiStore()
 const id = useId()
@@ -16,8 +18,8 @@ const dialog = ref<HTMLDialogElement>()
 const prompt = ref("")
 const error = ref("")
 const creating = ref(false)
-const composing = ref(false)
 const request = computed(() => ui.newLine)
+let unmounted = false
 
 const parentName = computed(() => {
   const current = request.value
@@ -38,25 +40,20 @@ function reset(): void {
   prompt.value = request.value?.text ?? ""
   error.value = ""
   creating.value = false
-  composing.value = false
+  ime.composing.value = false
 }
 
 watch(request, reset, { immediate: true })
 onMounted(() => dialog.value?.showModal())
+onBeforeUnmount(() => { unmounted = true })
 
 function close(): void {
   if (creating.value) return
   dialog.value?.close()
 }
 
-function onCancel(event: Event): void {
-  event.preventDefault()
-  if (creating.value || composing.value || (event as Event & { isComposing?: boolean }).isComposing === true) return
-  close()
-}
-
 function onPromptKeydown(event: KeyboardEvent): void {
-  if (!(event.isComposing || event.keyCode === 229 || composing.value)) return
+  if (!(event.isComposing || event.keyCode === 229 || ime.composing.value)) return
   if (event.key === "Escape") event.preventDefault()
 }
 
@@ -72,10 +69,12 @@ async function create(): Promise<void> {
   error.value = ""
   try {
     const branchId = await chat.createLine(current.sessionId, current.parentBranchId, current.at, text)
+    if (unmounted) return
     usePanesStore().openLine(current.sessionId, branchId)
     creating.value = false
     close()
   } catch (cause) {
+    if (unmounted) return
     error.value = cause instanceof Error ? cause.message : String(cause)
   } finally {
     creating.value = false
@@ -84,7 +83,7 @@ async function create(): Promise<void> {
 </script>
 
 <template>
-  <dialog ref="dialog" class="ui-dialog" data-size="md" :aria-labelledby="`${id}-title`" @cancel.prevent="onCancel" @close="ui.closeNewLine()">
+  <dialog ref="dialog" class="ui-dialog" data-size="md" :aria-labelledby="`${id}-title`" @cancel="ime.cancel($event, close)" @compositionstart="ime.onCompositionStart" @compositionend="ime.onCompositionEnd" @close="ui.closeNewLine()">
     <form v-if="request" @submit.prevent="create">
       <header class="ui-dialog-header">
         <span class="ui-dialog-icon" data-tone="primary"><GitBranch :size="16" aria-hidden="true" /></span>
@@ -100,16 +99,16 @@ async function create(): Promise<void> {
         </button>
       </header>
 
-      <label class="new-line-label" for="new-line-prompt">{{ t("lines.promptLabel") }}</label>
+      <label class="new-line-label" :for="`${id}-prompt`">{{ t("lines.promptLabel") }}</label>
       <textarea
-        id="new-line-prompt"
+        :id="`${id}-prompt`"
         v-model="prompt"
         class="ui-field new-line-input"
         rows="4"
         :placeholder="t('lines.promptPlaceholder')"
         autofocus
-        @compositionstart="composing = true"
-        @compositionend="composing = false"
+        @compositionstart="ime.onCompositionStart"
+        @compositionend="ime.onCompositionEnd"
         @keydown="onPromptKeydown"
       />
 

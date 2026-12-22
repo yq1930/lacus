@@ -2,12 +2,14 @@
 import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, useId, watch } from "vue"
 import { useRoute, useRouter } from "vue-router"
 import { useI18n } from "vue-i18n"
-import { ArrowUp, CornerDownRight, Eraser, FileSearch, FileText, Folder, Gauge, History, Keyboard, Paperclip, Plus, Search, Square, SquareSlash, SquareTerminal, X } from "lucide-vue-next"
+import { ArrowUp, Check, Copy, CornerDownRight, Eraser, FileSearch, FileText, Folder, Gauge, History, Keyboard, Paperclip, Plus, Search, Square, SquareSlash, SquareTerminal, X } from "lucide-vue-next"
 import type { ContextUsage, DraftAttachments, FileCandidate, ModelId, PermissionPreset, PermissionPolicy, UsageReport } from "../../../rpc/protocol"
 import type { ShellMode } from "../../../rpc/shell"
 import { linkMentions, unlinkMentions, type FileMention } from "../../../mentions"
 import { parseTokenTarget } from "../../../budget"
 import { cacheHitRatio, formatShare, formatTokens } from "./usage-format"
+import { copyText } from "../../../clipboard"
+import { useDialogImeGuard } from "../../../components/dialog-ime"
 import { useModelsStore } from "../../../stores/models"
 import { useChatStore } from "../../../stores/chat"
 import { useConnectionStore } from "../../../stores/connection"
@@ -29,7 +31,7 @@ import { FILE_ACCEPT, useComposerAttachments } from "./composer-attachments"
 import { ARGUMENT_COMMANDS, COMMAND_ARGUMENTS, COMMAND_SKILLS, SETTINGS_COMMANDS, commandWords, highlightParts, promptCommand, readRecentCommands, rememberRecentCommand, skillMessage, useCommandMenu, type CommandEntry, type MenuEntry } from "./composer-commands"
 import { createComposerDraft, useComposerDrafts, type ComposerDraft } from "./composer-drafts"
 import { useHistoryRecall } from "./composer-history"
-import { parseMentionQuery, useMentionPicker } from "./composer-mentions"
+import { mentionSpans, parseMentionQuery, stripMentionsFromText, useMentionPicker } from "./composer-mentions"
 import { quoteInto } from "./quote"
 import { useOutputStyleCommand } from "./output-style-command"
 import { shortcutText, type ShortcutCommand } from "../../../app/shortcuts"
@@ -185,14 +187,20 @@ const error = computed({ get: () => draft.value.error, set: (value) => { draft.v
 const composing = ref(false)
 const focused = ref(false)
 const dismissed = ref(false)
-const { images, pastes, files, empty: noAttachments, onPaste, onDrop, choose: chooseFiles, add: addFiles, removeImage, removePaste, removeFile } = useComposerAttachments(draft, { enabled: () => props.attachments, storesPastes: () => props.storesPastes === true })
+const { images, pastes, files, empty: noAttachments, onPaste, onDrop, choose: chooseFiles, add: addFiles, removeImage, removePaste, updatePaste, removeFile } = useComposerAttachments(draft, { enabled: () => props.attachments, storesPastes: () => props.storesPastes === true })
 const imagePreview = ref<InstanceType<typeof ImagePreviewDialog>>()
 const previewId = ref<number>()
 const previewImage = computed(() => images.value.find((image) => image.id === previewId.value))
 watch(previewImage, (image) => { if (image === undefined) imagePreview.value?.close() })
 const pasteDialog = ref<HTMLDialogElement>()
+const pasteIme = useDialogImeGuard()
 const previewPasteId = ref<number>()
 const previewPaste = computed(() => pastes.value.find((paste) => paste.id === previewPasteId.value))
+const pasteMode = ref<"preview" | "edit">("preview")
+const pasteDraft = ref("")
+const pasteEditor = ref<HTMLTextAreaElement>()
+const pasteCopied = ref(false)
+let pasteCopiedTimer: ReturnType<typeof setTimeout> | undefined
 function lineCount(value: string): number {
   let lines = 1
   for (let index = 0; index < value.length; index++) {
@@ -269,24 +277,6 @@ async function compactContextNow(): Promise<void> {
   }
 }
 
-const MENTION_CONTINUATION = /[\p{L}\p{N}_./~\\:-]/u
-function mentionSpans(value: string, label: string): Array<{ start: number; end: number }> {
-  const spans: Array<{ start: number; end: number }> = []
-  if (label === "") return spans
-  let from = 0
-  while (from < value.length) {
-    const start = value.indexOf(label, from)
-    if (start === -1) break
-    const end = start + label.length
-    const before = start === 0 ? undefined : value[start - 1]
-    const after = value[end]
-    if ((before === undefined || !MENTION_CONTINUATION.test(before)) && (after === undefined || !MENTION_CONTINUATION.test(after))) {
-      spans.push({ start, end })
-    }
-    from = end
-  }
-  return spans
-}
 const activeMentions = computed(() => {
   const seen = new Set<string>()
   return draft.value.mentions.filter((mention) => {
@@ -352,10 +342,15 @@ function removeMention(mention: FileMention): void {
   }
   target.mentions = target.mentions.filter((item) => !(item.label === mention.label && item.path === mention.path))
 }
-const previewPasteMeta = computed(() => {
+const pasteBodyText = computed(() => {
   const paste = previewPaste.value
   if (paste === undefined) return undefined
-  return { lines: lineCount(paste.text), chars: paste.text.length }
+  return pasteMode.value === "edit" ? pasteDraft.value : paste.text
+})
+const previewPasteMeta = computed(() => {
+  const value = pasteBodyText.value
+  if (value === undefined) return undefined
+  return { lines: lineCount(value), chars: value.length, tokens: Math.ceil(estimateTextTokens(value)) }
 })
 watch(pastes, (list) => {
   if (previewPasteId.value !== undefined && !list.some((paste) => paste.id === previewPasteId.value)) closePaste()
@@ -369,6 +364,11 @@ function showImage(id: number): void {
 
 function showPaste(id: number): void {
   previewPasteId.value = id
+  pasteMode.value = "preview"
+  pasteDraft.value = pastes.value.find((paste) => paste.id === id)?.text ?? ""
+  pasteCopied.value = false
+  clearTimeout(pasteCopiedTimer)
+  pasteIme.composing.value = false
   const dialog = pasteDialog.value
   if (dialog !== undefined && dialog.open !== true) dialog.showModal()
 }
@@ -376,6 +376,10 @@ function showPaste(id: number): void {
 function closePaste(): void {
   if (pasteDialog.value?.open === true) pasteDialog.value.close()
   previewPasteId.value = undefined
+  pasteMode.value = "preview"
+  pasteDraft.value = ""
+  pasteCopied.value = false
+  clearTimeout(pasteCopiedTimer)
 }
 
 function onPasteBackdrop(event: MouseEvent): void {
@@ -387,6 +391,40 @@ function onPasteBackdrop(event: MouseEvent): void {
 
 function pasteClosed(): void {
   previewPasteId.value = undefined
+  pasteMode.value = "preview"
+  pasteDraft.value = ""
+  pasteCopied.value = false
+  clearTimeout(pasteCopiedTimer)
+}
+
+function setPasteMode(mode: "preview" | "edit"): void {
+  if (previewPaste.value === undefined) return
+  if (mode === "edit") {
+    pasteDraft.value = previewPaste.value.text
+    pasteMode.value = "edit"
+    void nextTick(() => pasteEditor.value?.focus())
+    return
+  }
+  pasteMode.value = "preview"
+}
+
+function savePasteEdit(paste: { id: number; text: string }): void {
+  if (pasteDraft.value.trim() === "") return
+  updatePaste(paste.id, pasteDraft.value)
+  closePaste()
+}
+
+async function copyPasteText(): Promise<void> {
+  const value = pasteBodyText.value
+  if (value === undefined || value === "") return
+  try {
+    await copyText(value)
+    pasteCopied.value = true
+    clearTimeout(pasteCopiedTimer)
+    pasteCopiedTimer = setTimeout(() => { pasteCopied.value = false }, 1500)
+  } catch (cause) {
+    toast.push({ tone: "danger", title: t("chat.copyFailed"), description: cause instanceof Error ? cause.message : String(cause) })
+  }
 }
 
 function deletePaste(paste: { id: number; text: string }): void {
@@ -828,6 +866,7 @@ onDeactivated(() => {
   if (historySearchOpen.value) closeHistorySearch(true, false)
   if (typeof document !== "undefined") document.removeEventListener("pointerdown", onHistoryOutsidePointer, true)
   if (pasteDialog.value?.open === true) closePaste()
+  clearTimeout(pasteCopiedTimer)
   if (usageDetails.value) usageDetails.value.open = false
   usageOpen.value = false
   usageShiftX.value = 0
@@ -835,6 +874,7 @@ onDeactivated(() => {
 })
 onBeforeUnmount(() => {
   closePaste()
+  clearTimeout(pasteCopiedTimer)
   if (usageDetails.value) usageDetails.value.open = false
   if (typeof window !== "undefined") window.removeEventListener?.("resize", onUsageResize)
 })
@@ -886,6 +926,8 @@ function clearAllAttachmentsWithUndo(): void {
   const count = attachmentTotal.value
   if (count < 3) return
   const snapshot = snapshotDraft(target)
+  const strippedText = stripMentionsFromText(target.text, activeMentions.value)
+  target.text = strippedText
   target.mentions = []
   target.images = []
   target.pastes = []
@@ -897,6 +939,16 @@ function clearAllAttachmentsWithUndo(): void {
     action: {
       label: t("common.undo"),
       run: () => {
+        if (target.text === strippedText) {
+          target.text = snapshot.text
+        } else if (snapshot.text !== "") {
+          const at = strippedText === "" ? -1 : target.text.indexOf(strippedText)
+          if (at !== -1) {
+            target.text = target.text.slice(0, at) + snapshot.text + target.text.slice(at + strippedText.length)
+          } else {
+            target.text = `${snapshot.text}${snapshot.text.endsWith("\n") || target.text.startsWith("\n") ? "" : "\n"}${target.text}`
+          }
+        }
         target.mentions = [...snapshot.mentions]
         target.images = [...snapshot.images]
         target.pastes = [...snapshot.pastes]
@@ -1454,7 +1506,7 @@ defineExpose({
             <X aria-hidden="true" />
           </button>
         </span>
-        <button v-if="attachmentTotal >= 3" type="button" class="ui-chip draft-clear-all" @click="clearAllAttachmentsWithUndo">
+        <button v-if="attachmentTotal >= 3" type="button" class="ui-chip draft-clear-all" :disabled="sending || draft.reading > 0" @click="clearAllAttachmentsWithUndo">
           <span class="draft-clear-count">{{ attachmentTotal }}</span>{{ t("composer.clearAll") }}
         </button>
       </div>
@@ -1629,7 +1681,7 @@ defineExpose({
               <SessionUsageReport v-if="usageOpen" :session-id="sessionId" />
             </div>
           </details>
-          <ComposerContextMenu v-if="contextShown && contextUsage" ref="contextMenu" :usage="contextUsage" :running="running" :actions="contextActions" />
+          <ComposerContextMenu v-if="contextShown && contextUsage" ref="contextMenu" :usage="contextUsage" :running="running" :actions="contextActions" :draft-tokens="draftTokens" />
           <button v-if="compactChipVisible" type="button" class="ui-chip composer-compact-chip" :disabled="compactingContext" :aria-busy="compactingContext" v-tooltip="t('context.compact')" @click.stop="compactContextNow">{{ t("composer.compactChip") }}</button>
           <button v-if="showStop" class="ui-icon-button" data-variant="contrast" data-size="sm" type="button" :aria-label="t('composer.stopResponse')" v-tooltip="t('composer.stopResponse')" :disabled="stopping" @click.stop="stop()">
             <Square fill="currentColor" aria-hidden="true" />
@@ -1649,21 +1701,28 @@ defineExpose({
     </div>
   </section>
   <ImagePreviewDialog ref="imagePreview" :label="t('composer.previewImage')" :alt="t('composer.imageAttachment')" @close="previewId = undefined" />
-  <dialog ref="pasteDialog" class="ui-dialog paste-preview" data-size="lg" :aria-labelledby="pasteDialogId" @cancel.prevent="closePaste" @close="pasteClosed" @click="onPasteBackdrop" @keydown.esc.stop>
+  <dialog ref="pasteDialog" class="ui-dialog paste-preview" data-size="lg" :aria-labelledby="pasteDialogId" @cancel="pasteIme.cancel($event, closePaste)" @compositionstart="pasteIme.onCompositionStart" @compositionend="pasteIme.onCompositionEnd" @close="pasteClosed" @click="onPasteBackdrop" @keydown.esc.stop>
     <header class="ui-dialog-header">
       <div>
         <h2 :id="pasteDialogId" class="ui-dialog-title">{{ t("composer.pastedTextPreview") }}</h2>
         <p v-if="previewPasteMeta" class="ui-dialog-description">{{ t("composer.pastePreviewMeta", previewPasteMeta) }}</p>
       </div>
+      <div v-if="previewPaste" class="ui-segmented paste-preview-modes" role="group" :aria-label="t('composer.pasteMode')">
+        <button type="button" :aria-pressed="pasteMode === 'preview'" @click="setPasteMode('preview')">{{ t("composer.pastePreview") }}</button>
+        <button type="button" :aria-pressed="pasteMode === 'edit'" @click="setPasteMode('edit')">{{ t("composer.pasteEdit") }}</button>
+      </div>
       <button type="button" class="ui-icon-button ui-dialog-close" data-variant="ghost" data-size="sm" :aria-label="t('common.close')" @click="closePaste"><X aria-hidden="true" /></button>
     </header>
     <div v-if="previewPaste" class="paste-preview-body">
-      <pre class="paste-preview-text" tabindex="0">{{ previewPaste.text }}</pre>
+      <textarea v-if="pasteMode === 'edit'" ref="pasteEditor" v-model="pasteDraft" class="ui-field paste-preview-editor" data-mono rows="12" spellcheck="false" :aria-label="t('composer.pasteEditLabel')" @compositionstart="pasteIme.onCompositionStart" @compositionend="pasteIme.onCompositionEnd" />
+      <pre v-else class="paste-preview-text" tabindex="0">{{ previewPaste.text }}</pre>
     </div>
     <footer class="ui-dialog-footer">
       <button v-if="previewPaste" type="button" class="ui-button paste-preview-delete" data-variant="danger-ghost" @click="deletePaste(previewPaste)">{{ t("composer.deletePaste") }}</button>
+      <button v-if="previewPaste" type="button" class="ui-button paste-preview-copy" data-variant="secondary" :disabled="pasteBodyText === ''" @click="copyPasteText"><Check v-if="pasteCopied" aria-hidden="true" /><Copy v-else aria-hidden="true" />{{ t(pasteCopied ? "common.copied" : "common.copy") }}</button>
       <button type="button" class="ui-button" data-variant="secondary" @click="closePaste">{{ t("common.close") }}</button>
-      <button v-if="previewPaste" type="button" class="ui-button" data-variant="primary" @click="expandPaste(previewPaste)">{{ t("composer.expandPaste") }}</button>
+      <button v-if="previewPaste && pasteMode === 'edit'" type="button" class="ui-button" data-variant="primary" :disabled="pasteDraft.trim() === ''" @click="savePasteEdit(previewPaste)">{{ t("common.save") }}</button>
+      <button v-else-if="previewPaste" type="button" class="ui-button" data-variant="primary" @click="expandPaste(previewPaste)">{{ t("composer.expandPaste") }}</button>
     </footer>
   </dialog>
   <WorkspaceFileDialog v-if="searchFiles" ref="fileDialog" :search="searchFiles" :root="dialogRoot" :show-reference-hint="false" @select="insertFile" @reference="referenceFile" />
@@ -1732,6 +1791,9 @@ defineExpose({
 .draft-paste-trigger:focus-visible { outline: none; box-shadow: var(--focus-ring); }
 .paste-preview-body { margin-top: var(--space-4); }
 .paste-preview-text { max-height: min(50dvh, 360px); margin: 0; padding: var(--space-3); overflow: auto; overscroll-behavior: contain; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--muted); color: var(--foreground); font: var(--text-sm)/var(--leading-mono) var(--font-mono); white-space: pre-wrap; overflow-wrap: anywhere; }
+.paste-preview-editor { display: block; width: 100%; max-height: min(50dvh, 360px); font-family: var(--font-mono); font-size: var(--text-sm); line-height: var(--leading-mono); resize: vertical; }
+.paste-preview-modes { flex: none; margin-left: auto; }
+.paste-preview-copy { gap: 5px; }
 .paste-preview-delete { margin-right: auto; }
 .composer-surface[data-shell] { border-color: color-mix(in oklab, var(--info) 55%, var(--border)); }
 .composer-shell-hint { display: flex; margin: 0; padding: var(--space-1) var(--space-1) 0; }

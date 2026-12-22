@@ -395,7 +395,7 @@ onMounted(() => {
 .archived-list { margin: 0; padding: 0; list-style: none; }
 .archived-row { display: flex; align-items: center; justify-content: space-between; gap: var(--space-4); padding: var(--space-3) 0; border-bottom: 1px solid var(--border); }
 .archived-row[data-selected] { background: color-mix(in oklab, var(--primary) 7%, transparent); }
-.archived-row[data-selecting] { cursor: pointer; padding-inline: var(--space-2); margin-inline: calc(-1 * var(--space-2)); border-radius: var(--radius-md); user-select: none; transition: background-color var(--duration-hover) ease; }
+.archived-row[data-selecting] { cursor: pointer; padding-inline: var(--space-2); margin-inline: calc(-1 * var(--space-2)); border-radius: var(--control-md-radius); user-select: none; transition: background-color var(--duration-hover) ease; }
 .archived-row[data-selecting]:not([data-locked]):not([data-selected]):hover { background: var(--hover); }
 .archived-row[data-selecting][data-locked] { cursor: not-allowed; }
 .archived-row[data-locked] .archived-row-body { opacity: .55; }

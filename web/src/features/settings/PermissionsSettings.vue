@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from "vue"
+import { computed, nextTick, onBeforeUnmount, onMounted, ref } from "vue"
 import { Plus, Search, Trash2 } from "lucide-vue-next"
 import ConfirmDialog from "../../components/ConfirmDialog.vue"
 import UiSelect, { type UiSelectOption } from "../../components/UiSelect.vue"
@@ -48,6 +48,8 @@ const sandboxBackend = ref<SandboxBackend>()
 const executionError = ref("")
 const ruleFilter = ref<RuleFilter>("all")
 const ruleSearch = ref("")
+const ruleInputs = new Map<number, HTMLInputElement>()
+let unmounted = false
 const dirty = computed(() => snapshot.value !== undefined && JSON.stringify(rules.value.map(storedRule)) !== JSON.stringify(snapshot.value.commandRules))
 bindSettingsDirty(dirty)
 const showRuleFilters = computed(() => rules.value.length >= 5)
@@ -65,9 +67,36 @@ function ruleFilterLabel(filter: RuleFilter): string {
 function templateExists(template: RuleTemplate): boolean {
   return rules.value.some((rule) => rule.command.trim() === template.command && rule.match === template.match && rule.decision === template.decision)
 }
+function setRuleInput(uid: number, element: unknown): void {
+  if (element === null || element === undefined) {
+    ruleInputs.delete(uid)
+    return
+  }
+  ruleInputs.set(uid, element as HTMLInputElement)
+}
+async function focusRuleInput(uid: number): Promise<void> {
+  await nextTick()
+  const input = ruleInputs.get(uid)
+  input?.focus()
+  input?.scrollIntoView?.({ block: "nearest" })
+}
+function ruleWouldBeFiltered(rule: EditableRule): boolean {
+  if (ruleFilter.value === "all" && ruleSearch.value.trim() === "") return false
+  const needle = ruleSearch.value.trim().toLocaleLowerCase()
+  return !((ruleFilter.value === "all" || rule.decision === ruleFilter.value)
+    && (needle === "" || rule.command.toLocaleLowerCase().includes(needle)))
+}
+function addRule(rule: EditableRule): void {
+  if (ruleWouldBeFiltered(rule)) {
+    ruleFilter.value = "all"
+    ruleSearch.value = ""
+  }
+  rules.value = [...rules.value, rule]
+  void focusRuleInput(rule._uid)
+}
 function addTemplate(template: RuleTemplate): void {
   if (busy.value || !connection.supports("permission.set_rules") || templateExists(template)) return
-  rules.value = [...rules.value, editableRule(template)]
+  addRule(editableRule(template))
 }
 function removeRule(rule: EditableRule): void {
   rules.value = rules.value.filter((item) => item._uid !== rule._uid)
@@ -117,77 +146,101 @@ const decisionOptions = computed<UiSelectOption[]>(() => [
 ])
 
 async function load(): Promise<void> {
-  if (busy.value) return
+  if (unmounted || busy.value) return
   if (dirty.value && !await confirm.value?.open(s('Discard unsaved command rules?', '放弃未保存的命令规则？'), { confirmLabel: s('Discard', '放弃') })) return
+  if (unmounted || busy.value) return
   busy.value = true
   error.value = ""
   saved.value = false
   try {
-    if (!connection.supports("permission.rules")) throw new Error(s('Command rules are not available on this server.', '此服务器不支持命令规则。'))
-    snapshot.value = await connection.client.call("permission.rules", {}, readRules)
-    rules.value = snapshot.value.commandRules.map(editableRule)
-  } catch (cause) { error.value = messageFrom(cause) }
-  try {
-    executionError.value = ""
-    if (connection.supports("settings.read")) {
-      execution.value = await connection.client.call("settings.read", { source: "execution", scope: "user" }, readExecutionSettings)
-      isolation.value = isolationOf(execution.value)
-    }
-    if (connection.supports("host.execution.backend")) {
-      sandboxBackend.value = await connection.client.call("host.execution.backend", {}, readSandboxBackend)
-    }
-  } catch (cause) { executionError.value = messageFrom(cause) }
-  busy.value = false
+    try {
+      if (!connection.supports("permission.rules")) throw new Error(s('Command rules are not available on this server.', '此服务器不支持命令规则。'))
+      const loaded = await connection.client.call("permission.rules", {}, readRules)
+      if (unmounted) return
+      snapshot.value = loaded
+      rules.value = loaded.commandRules.map(editableRule)
+    } catch (cause) { if (!unmounted) error.value = messageFrom(cause) }
+    if (unmounted) return
+    try {
+      executionError.value = ""
+      if (connection.supports("settings.read")) {
+        const read = await connection.client.call("settings.read", { source: "execution", scope: "user" }, readExecutionSettings)
+        if (unmounted) return
+        execution.value = read
+        isolation.value = isolationOf(read)
+      }
+      if (connection.supports("host.execution.backend")) {
+        const backend = await connection.client.call("host.execution.backend", {}, readSandboxBackend)
+        if (unmounted) return
+        sandboxBackend.value = backend
+      }
+    } catch (cause) { if (!unmounted) executionError.value = messageFrom(cause) }
+  } finally {
+    if (!unmounted) busy.value = false
+  }
 }
 
 async function save(): Promise<void> {
-  if (!snapshot.value || !dirty.value || busy.value) return
-  if (rules.value.some((rule) => !rule.command.trim() || /[;&|`()<>$\n\r]/.test(rule.command))) {
+  if (unmounted || !snapshot.value || !dirty.value || busy.value) return
+  const offending = rules.value.find((rule) => !rule.command.trim() || /[;&|`()<>$\n\r]/.test(rule.command))
+  if (offending !== undefined) {
+    if (showRuleFilters.value && !visibleRules.value.some((rule) => rule._uid === offending._uid)) {
+      ruleFilter.value = "all"
+      ruleSearch.value = ""
+    }
     error.value = s('Enter a simple command without shell separators, substitutions or redirection.', '请输入不含 Shell 分隔符、替换或重定向的简单命令。')
+    void focusRuleInput(offending._uid)
     return
   }
   if (rules.value.some((rule) => rule.decision === "allow") && !await confirm.value?.open(s('Save rules that allow commands without asking?', '保存允许免询问执行命令的规则？'), { confirmLabel: s('Save', '保存'), detail: s('Deny presets still take precedence.', '拒绝预设仍然优先。') })) return
-  if (busy.value) return
+  if (unmounted || busy.value) return
   busy.value = true
   error.value = ""
   saved.value = false
   try {
     const pending = rules.value.map(storedRule)
     const revision = await connection.client.call("permission.set_rules", { expectedRevision: snapshot.value.revision, commandRules: pending }, readRevision)
+    if (unmounted) return
     snapshot.value = { revision, commandRules: pending.map((rule) => ({ ...rule })) }
     saved.value = true
-  } catch (cause) { error.value = messageFrom(cause) }
-  finally { busy.value = false }
+  } catch (cause) { if (!unmounted) error.value = messageFrom(cause) }
+  finally { if (!unmounted) busy.value = false }
 }
 /** Writes the chosen isolation at once; a wider boundary asks first. Off keeps the stored network value, which is inert while off. */
 async function applyIsolation(next: Isolation): Promise<void> {
   const current = execution.value
-  if (!current || busy.value) return
+  if (unmounted || !current || busy.value) return
   const before = isolationOf(current)
   if (next === before) return
   if (REACH[next] > REACH[before] && !await confirm.value?.open(s('Run new commands with less isolation?', '让新命令以更少的隔离运行？'), { confirmLabel: s('Change', '更改'), detail: isolationNote(next) })) {
     isolation.value = before
     return
   }
-  if (busy.value || execution.value?.revision !== current.revision) {
-    isolation.value = execution.value ? isolationOf(execution.value) : before
+  if (unmounted || busy.value) return
+  if (unmounted || execution.value?.revision !== current.revision) {
+    if (!unmounted) isolation.value = execution.value ? isolationOf(execution.value) : before
     return
   }
   busy.value = true
   executionError.value = ""
   try {
-    execution.value = await connection.client.call("settings.update", {
+    const updated = await connection.client.call("settings.update", {
       source: "execution", scope: "user", expectedRevision: current.revision,
       document: { sandbox: next !== "off", network: next === "off" ? current.network : next === "network" },
     }, readExecutionSettings)
-  } catch (cause) { executionError.value = messageFrom(cause) }
+    if (unmounted) return
+    execution.value = updated
+  } catch (cause) { if (!unmounted) executionError.value = messageFrom(cause) }
   finally {
-    busy.value = false
-    if (execution.value) isolation.value = isolationOf(execution.value)
+    if (!unmounted) {
+      busy.value = false
+      if (execution.value) isolation.value = isolationOf(execution.value)
+    }
   }
 }
 reloadSettingsOnReconnect(connection, load, dirty)
 onMounted(load)
+onBeforeUnmount(() => { unmounted = true })
 </script>
 
 <template>
@@ -214,7 +267,7 @@ onMounted(load)
     <form v-if="snapshot" class="permissions-rules" @submit.prevent="save">
       <div class="permissions-rules-head">
         <h3 class="settings-section-title">{{ s('Command rules', '命令规则') }}</h3>
-        <button class="ui-button" type="button" data-size="sm" data-variant="secondary" :disabled="busy || !connection.supports('permission.set_rules')" @click="rules.push(editableRule({ command: '', match: 'prefix', decision: 'deny' }))"><Plus aria-hidden="true" />{{ s('Add rule', '添加规则') }}</button>
+        <button class="ui-button" type="button" data-size="sm" data-variant="secondary" :disabled="busy || !connection.supports('permission.set_rules')" @click="addRule(editableRule({ command: '', match: 'prefix', decision: 'deny' }))"><Plus aria-hidden="true" />{{ s('Add rule', '添加规则') }}</button>
       </div>
       <div class="permission-templates" role="group" :aria-label="s('Quick templates', '快速模板')">
         <span class="permission-templates-label">{{ s("Quick templates", "快速模板") }}</span>
@@ -242,7 +295,7 @@ onMounted(load)
       <fieldset class="settings-fieldset" :disabled="busy || !connection.supports('permission.set_rules')">
         <div v-if="rules.length" class="settings-panel">
           <div v-for="rule in visibleRules" :key="rule._uid" class="permissions-rule" :data-invalid="ruleProblem(rule) !== undefined || undefined">
-            <input v-model="rule.command" class="ui-field" data-size="md" data-mono spellcheck="false" :aria-label="s('Command', '命令')" placeholder="git status" required :aria-invalid="ruleProblem(rule) !== undefined || undefined">
+            <input :ref="(element) => setRuleInput(rule._uid, element)" v-model="rule.command" class="ui-field" data-size="md" data-mono spellcheck="false" :aria-label="s('Command', '命令')" placeholder="git status" required :aria-invalid="ruleProblem(rule) !== undefined || undefined">
             <UiSelect :model-value="rule.match" :options="matchOptions" size="md" :aria-label="s('Match', '匹配方式')" @update:model-value="rule.match = $event as CommandRule['match']" />
             <UiSelect :model-value="rule.decision" :options="decisionOptions" size="md" :aria-label="s('Decision', '决策')" @update:model-value="rule.decision = $event as CommandRule['decision']" />
             <button class="ui-icon-button" type="button" data-size="md" data-variant="danger-ghost" :aria-label="s('Remove rule', '移除规则')" v-tooltip="s('Remove', '移除')" @click="removeRule(rule)"><Trash2 aria-hidden="true" /></button>

@@ -20,7 +20,7 @@ import { useTerminalsStore } from "../../../stores/terminals"
 import { useUiStore } from "../../../stores/ui"
 import { localizeBackendText } from "../backend-text"
 import { useToastStore } from "../../../stores/toast"
-import { sendCommandToTerminal } from "../../../components/markdown-code"
+import { outputWrap, sendCommandToTerminal, toggleOutputWrap } from "../../../components/markdown-code"
 import TimelineThinkingCard from "./TimelineThinkingCard.vue"
 import { parseAnsi, stripAnsi, type AnsiSpan } from "./ansi"
 import { fileLanguage } from "../../panes/files/file-language"
@@ -276,24 +276,6 @@ watch(panelBox, () => {
 })
 watch(liveText, () => void follow())
 
-const WRAP_KEY = "lacus-web.output.wrap"
-function readWrap(): boolean {
-  try {
-    if (typeof localStorage === "undefined") return true
-    const value = localStorage.getItem(WRAP_KEY)
-    return value === null ? true : value !== "false"
-  } catch {
-    return true
-  }
-}
-const wrap = ref(readWrap())
-function toggleWrap(): void {
-  wrap.value = !wrap.value
-  try {
-    if (typeof localStorage !== "undefined") localStorage.setItem(WRAP_KEY, String(wrap.value))
-  } catch {
-  }
-}
 const PRETTY_JSON_MAX = 100_000
 const jsonSections = computed<Record<string, string>>(() => {
   const map: Record<string, string> = {}
@@ -528,12 +510,12 @@ async function copy(section: PanelSection): Promise<void> {
       </div>
 
       <div v-if="!live && expanded && hasDetails" class="timeline-work-item-details">
-        <div ref="panelBox" class="tool-panel" :class="{ 'is-full-height': panelFullHeight, 'is-nowrap': !wrap }" @scroll.passive="panelScrolled">
+        <div ref="panelBox" class="tool-panel" :class="{ 'is-full-height': panelFullHeight, 'is-nowrap': !outputWrap }" @scroll.passive="panelScrolled">
           <template v-for="(section, index) in sections" :key="section.id">
             <div class="tool-panel-label">
               <span :title="section.label">{{ section.label }}</span>
               <span class="tool-panel-label-actions">
-                <button v-if="index === 0" type="button" class="ui-icon-button tool-panel-wrap-toggle" data-variant="ghost" data-size="xs" :aria-pressed="wrap" :aria-label="t(wrap ? 'work.unwrapLines' : 'work.wrapLines')" v-tooltip="t(wrap ? 'work.unwrapLines' : 'work.wrapLines')" @click="toggleWrap">
+                <button v-if="index === 0" type="button" class="ui-icon-button tool-panel-wrap-toggle" data-variant="ghost" data-size="xs" :aria-pressed="outputWrap" :aria-label="t(outputWrap ? 'work.unwrapLines' : 'work.wrapLines')" v-tooltip="t(outputWrap ? 'work.unwrapLines' : 'work.wrapLines')" @click="toggleOutputWrap">
                   <WrapText :size="12" aria-hidden="true" />
                 </button>
                 <button v-if="jsonSections[section.id] !== undefined" type="button" class="ui-button tool-panel-json-toggle" data-variant="ghost" data-size="xs" :aria-pressed="jsonRaw[section.id] === true" :aria-label="t(jsonRaw[section.id] === true ? 'work.showPrettyJson' : 'work.showRawJson')" v-tooltip="t(jsonRaw[section.id] === true ? 'work.showPrettyJson' : 'work.showRawJson')" @click="toggleJson(section.id)">

@@ -57,6 +57,7 @@ export const useFilesStore = defineStore("files", () => {
   const expanded = ref<Record<string, string[]>>({})
   let seq = 0
   const fileVersion = new Map<string, number>()
+  const saveSeq = new Map<string, number>()
   const openSeq = new Map<string, number>()
   const folderSeq = new Map<string, number>()
   const restoring = new Set<string>()
@@ -88,6 +89,13 @@ export const useFilesStore = defineStore("files", () => {
     const key = fileKey(sessionId, path)
     const next = (fileVersion.get(key) ?? 0) + 1
     fileVersion.set(key, next)
+    return next
+  }
+
+  function bumpSaveSeq(sessionId: string, path: string): number {
+    const key = fileKey(sessionId, path)
+    const next = (saveSeq.get(key) ?? 0) + 1
+    saveSeq.set(key, next)
     return next
   }
 
@@ -185,6 +193,7 @@ export const useFilesStore = defineStore("files", () => {
   /** Closes a tab, activating its neighbour; its unsaved changes go with it. */
   function close(sessionId: string, path: string): void {
     bumpFileVersion(sessionId, path)
+    bumpSaveSeq(sessionId, path)
     const files = bySession.value[sessionId] ?? []
     const index = files.findIndex((file) => file.path === path)
     const rest = files.filter((file) => file.path !== path)
@@ -213,9 +222,10 @@ export const useFilesStore = defineStore("files", () => {
   /** Ends editing and drops the unsaved changes, reading the file again. */
   async function discard(sessionId: string, path: string): Promise<void> {
     bumpFileVersion(sessionId, path)
+    bumpSaveSeq(sessionId, path)
     update(sessionId, path, (file) => {
       const { draft: _, ...rest } = file
-      return { ...rest, editing: false, stale: false }
+      return { ...rest, editing: false, stale: false, saving: false }
     })
     await reload(sessionId, path)
   }
@@ -233,13 +243,16 @@ export const useFilesStore = defineStore("files", () => {
   async function save(sessionId: string, path: string, force = false): Promise<void> {
     const file = find(sessionId, path)
     if (file?.draft === undefined || file.view?.kind !== "text" || file.saving) return
-    const version = bumpFileVersion(sessionId, path)
+    const key = fileKey(sessionId, path)
+    const saveId = bumpSaveSeq(sessionId, path)
+    bumpFileVersion(sessionId, path)
     const text = file.draft
     const revision = force ? undefined : file.view.revision
     update(sessionId, path, (current) => ({ ...current, saving: true }))
     try {
       const saved = await useConnectionStore().client.call("session.files.save", { sessionId, path, text, ...(revision === undefined ? {} : { revision }) }, readSavedFile)
-      if (version !== fileVersionOf(sessionId, path)) return
+      if (saveSeq.get(key) !== saveId) return
+      bumpFileVersion(sessionId, path)
       update(sessionId, path, (current) => {
         if (current.view?.kind !== "text") return current
         const { draft: _, ...rest } = current
@@ -254,8 +267,12 @@ export const useFilesStore = defineStore("files", () => {
       })
     } catch (cause) {
       const changed = cause instanceof RpcError && cause.appError === "file_changed"
-      if (version === fileVersionOf(sessionId, path)) update(sessionId, path, (current) => ({ ...current, saving: false, stale: current.stale === true || changed }))
+      if (saveSeq.get(key) === saveId) update(sessionId, path, (current) => ({ ...current, saving: false, stale: current.stale === true || changed }))
       throw cause
+    } finally {
+      if (saveSeq.get(key) === saveId) {
+        update(sessionId, path, (current) => current.saving === true ? { ...current, saving: false } : current)
+      }
     }
   }
 

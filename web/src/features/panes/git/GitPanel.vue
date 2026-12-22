@@ -468,13 +468,19 @@ async function reloadAfterChange(): Promise<void> {
 }
 
 async function openFileAt(path: string, line?: number): Promise<void> {
+  const sessionId = props.sessionId
   const root = workingTree.value?.root ?? cwd.value
   if (root === undefined) return
   const absolute = path.startsWith("/") ? path : `${root.replace(/\/+$/, "")}/${path.replace(/^(\.\/)+/, "")}`
   try {
-    await files.open(props.sessionId, absolute, line === undefined ? undefined : { line }, true)
-    panes.show(props.sessionId, "files")
+    const opened = await files.open(sessionId, absolute, line === undefined ? undefined : { line }, true)
+    if (!opened) {
+      if (!unmounted && props.sessionId === sessionId) toast.push({ tone: "danger", title: t("terminal.fileNotInWorkspace"), description: path })
+      return
+    }
+    if (opened === true && !unmounted && props.sessionId === sessionId) panes.show(sessionId, "files")
   } catch (cause) {
+    if (unmounted || props.sessionId !== sessionId) return
     toast.push({ tone: "danger", title: t("chat.openFailed"), description: message(cause) })
   }
 }
@@ -587,17 +593,20 @@ async function stageAllAndCommit(): Promise<void> {
 }
 
 async function runStage(action: "stage" | "unstage", options: { paths?: string[]; all?: boolean }, key: string): Promise<void> {
+  const sessionId = props.sessionId
   const directory = cwd.value
+  const token = sessionGeneration
   if (directory === undefined || busy.value) return
   pending.value = key
   try {
     if (action === "stage") await git.stage(directory, options)
     else await git.unstage(directory, options)
+    if (!stillCurrent(sessionId, directory, token)) return
     await reloadAfterChange()
   } catch (cause) {
-    toast.push({ tone: "danger", title: t(action === "stage" ? "git.stageFailed" : "git.unstageFailed"), description: message(cause) })
+    if (stillCurrent(sessionId, directory, token)) toast.push({ tone: "danger", title: t(action === "stage" ? "git.stageFailed" : "git.unstageFailed"), description: message(cause) })
   } finally {
-    pending.value = undefined
+    if (stillCurrent(sessionId, directory, token)) pending.value = undefined
   }
 }
 
@@ -610,21 +619,24 @@ function unstageFile(file: GitChangedFile): void {
 }
 
 async function discardFile(group: TreeGroup, file: GitChangedFile): Promise<void> {
+  const sessionId = props.sessionId
   const directory = cwd.value
+  const token = sessionGeneration
   if (directory === undefined || busy.value || !git.discardAvailable || connection.phase !== "connected") return
   const untracked = group.key === "untracked"
   const prompt = t(untracked ? "git.discardUntrackedConfirm" : "git.discardUnstagedConfirm", { path: file.path })
   if (!await confirm.value?.open(prompt, { confirmLabel: t("git.discard"), variant: "danger" })) return
-  if (busy.value || connection.phase !== "connected" || cwd.value !== directory) return
+  if (!stillCurrent(sessionId, directory, token) || busy.value || connection.phase !== "connected") return
   pending.value = `discard:${file.path}`
   try {
     await git.discard(directory, { paths: [file.path], includeUntracked: untracked })
+    if (!stillCurrent(sessionId, directory, token)) return
     toast.push({ tone: "success", title: t("git.discarded"), description: file.path })
     await reloadAfterChange()
   } catch (cause) {
-    toast.push({ tone: "danger", title: t("git.discardFailed"), description: message(cause) })
+    if (stillCurrent(sessionId, directory, token)) toast.push({ tone: "danger", title: t("git.discardFailed"), description: message(cause) })
   } finally {
-    pending.value = undefined
+    if (stillCurrent(sessionId, directory, token)) pending.value = undefined
   }
 }
 

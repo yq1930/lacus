@@ -29,6 +29,8 @@ const props = defineProps<{
   /** A run is under way: its end reads the window again, and the Session cannot compact until then. */
   running: boolean
   actions?: ContextActions
+  /** The un-sent composer draft's estimated tokens, previewed as a striped delta on the bar. */
+  draftTokens?: number
 }>()
 const { t } = useI18n()
 const details = ref<HTMLDetailsElement>()
@@ -79,6 +81,8 @@ const COLORS: Record<ContextPartKind, string> = {
 }
 const size = computed(() => props.usage.contextWindow)
 const used = computed(() => props.usage.estimatedInputTokens)
+const draftTokens = computed(() => Math.max(0, props.draftTokens ?? 0))
+const projected = computed(() => used.value + draftTokens.value)
 const ratio = computed(() => size.value <= 0 ? 0 : Math.min(1, Math.max(0, used.value / size.value)))
 const percentText = computed(() => `${Math.round(ratio.value * 100)}%`)
 const reserve = computed(() => Math.max(0, size.value - props.usage.thresholdTokens))
@@ -98,6 +102,25 @@ const windowOptions = computed<UiSelectOption[]>(() => [
 ])
 /** Within a tenth of where auto-compaction starts. */
 const near = computed(() => props.usage.thresholdTokens > 0 && used.value >= props.usage.thresholdTokens * 0.9)
+const hasThreshold = computed(() => props.usage.thresholdTokens > 0)
+const projectedOver = computed(() => hasThreshold.value && projected.value >= props.usage.thresholdTokens)
+const projectedNear = computed(() => hasThreshold.value && projected.value >= props.usage.thresholdTokens * 0.9)
+const compactFirst = computed(() => draftTokens.value > 0 && projectedNear.value && props.actions?.compact !== undefined)
+const deltaStyle = computed(() => {
+  return {
+    width: shareWidth(draftTokens.value),
+    background: projectedOver.value
+      ? "repeating-linear-gradient(-45deg, color-mix(in oklab, var(--warning) 45%, transparent) 0 3px, transparent 3px 6px)"
+      : "repeating-linear-gradient(-45deg, color-mix(in oklab, var(--primary) 45%, transparent) 0 3px, transparent 3px 6px)",
+  }
+})
+const footerText = computed(() => {
+  if (draftTokens.value > 0 && hasThreshold.value) {
+    const headroom = Math.max(0, props.usage.thresholdTokens - projected.value)
+    return t("context.untilCompactProjected", { tokens: formatTokens(headroom) })
+  }
+  return near.value ? t("context.compactSoon") : t("context.untilCompact", { tokens: formatTokens(free.value) })
+})
 /** A dial filling with the window, a wedge in a thin circle so it never reads as a spinner; its numbers in the tooltip. */
 const label = computed(() => {
   const numbers = { used: formatTokens(used.value), size: formatTokens(size.value), percent: Math.round(ratio.value * 100) }
@@ -209,17 +232,21 @@ function dismiss(event: KeyboardEvent): void {
       <div class="context-bar" role="img" :aria-label="t('context.used', { percent: share(used) })">
         <span v-for="part in parts" :key="part.kind" :style="{ width: shareWidth(part.tokens), background: COLORS[part.kind] }" />
         <span v-if="parts.length === 0" :style="{ width: shareWidth(used), background: COLORS.messages }" />
+        <span v-if="draftTokens > 0" class="context-draft-delta" :style="deltaStyle" aria-hidden="true" />
       </div>
       <ul class="context-parts" :aria-label="t('context.title')">
         <li v-for="part in parts" :key="part.kind">
           <i :style="{ background: COLORS[part.kind] }" aria-hidden="true" /><span>{{ t(`context.part.${part.kind}`) }}</span><small>{{ formatTokens(part.tokens) }}</small><small>{{ share(part.tokens) }}</small>
         </li>
+        <li v-if="draftTokens > 0" class="context-draft-row" :data-tone="projectedOver ? 'warning' : 'primary'">
+          <i aria-hidden="true" /><span>{{ t("context.currentDraft", { tokens: formatTokens(draftTokens) }) }}</span><small>+{{ formatTokens(draftTokens) }}</small><small>{{ share(draftTokens) }}</small>
+        </li>
         <li class="is-quiet context-reserve"><i aria-hidden="true" /><span>{{ t("context.reserve") }}</span><small>{{ formatTokens(reserve) }}</small><small>{{ share(reserve) }}</small></li>
         <li class="is-quiet is-free"><i aria-hidden="true" /><span>{{ t("context.free") }}</span><small>{{ formatTokens(free) }}</small><small>{{ share(free) }}</small></li>
       </ul>
       <footer class="context-compact">
-        <span :data-near="near ? '' : undefined">{{ near ? t("context.compactSoon") : t("context.untilCompact", { tokens: formatTokens(free) }) }}</span>
-        <button v-if="actions?.compact" type="button" class="ui-button" data-variant="secondary" data-size="sm" :disabled="running || compacting" :aria-busy="compacting" @click="compact">{{ t(compacting ? "context.compacting" : "context.compact") }}</button>
+        <span :data-near="near || projectedNear ? '' : undefined" :data-tone="projectedOver ? 'warning' : undefined" :title="projectedOver ? t('context.projectedOverCompact') : undefined">{{ footerText }}</span>
+        <button v-if="actions?.compact" type="button" class="ui-button" data-variant="secondary" data-size="sm" :data-compact-first="compactFirst ? '' : undefined" :disabled="running || compacting" :aria-busy="compacting" @click="compact">{{ t(compacting ? "context.compacting" : compactFirst ? "context.compactFirst" : "context.compact") }}</button>
       </footer>
       <template v-if="actions?.setWindow">
         <div class="context-window">
@@ -251,16 +278,21 @@ function dismiss(event: KeyboardEvent): void {
 .context-bar { display: flex; height: 4px; overflow: hidden; border-radius: var(--radius-pill); background: var(--muted); margin-bottom: var(--space-3); }
 .context-bar > span { height: 100%; flex: none; }
 .context-bar > span + span { border-left: 1px solid var(--card); }
+.context-draft-delta { background-repeat: repeat; }
 .context-parts { display: grid; gap: 6px; margin: 0; padding: 0; list-style: none; }
 .context-parts li { display: grid; grid-template-columns: 10px minmax(0, 1fr) auto 3.4em; align-items: center; gap: var(--space-2); font-size: var(--text-sm); }
 .context-parts i { width: 10px; height: 10px; border-radius: 2px; }
 .context-parts li > span { overflow: hidden; color: var(--fg-2); text-overflow: ellipsis; white-space: nowrap; }
 .context-parts small { color: var(--muted-foreground); font-size: var(--text-sm); font-variant-numeric: tabular-nums; text-align: right; }
+.context-parts .context-draft-row i { background: repeating-linear-gradient(-45deg, color-mix(in oklab, var(--primary) 45%, transparent) 0 3px, transparent 3px 6px); }
+.context-parts .context-draft-row[data-tone="warning"] i { background: repeating-linear-gradient(-45deg, color-mix(in oklab, var(--warning) 45%, transparent) 0 3px, transparent 3px 6px); }
+.context-parts .context-draft-row[data-tone="warning"] > span { color: color-mix(in oklab, var(--warning) 78%, var(--foreground)); }
 .context-parts .context-reserve { margin-top: var(--space-2); }
 .context-parts .is-quiet i { background: var(--border-strong); }
 .context-parts .is-free i { background: transparent; box-shadow: inset 0 0 0 1px var(--border-strong); }
 .context-compact { display: flex; min-height: var(--control-sm); align-items: center; justify-content: space-between; gap: var(--space-2); margin-top: var(--space-3); padding-top: var(--space-3); border-top: 1px solid var(--border); color: var(--muted-foreground); font-size: var(--text-sm); }
 .context-compact > span[data-near] { color: var(--danger); }
+.context-compact > span[data-tone="warning"] { color: color-mix(in oklab, var(--warning) 78%, var(--foreground)); }
 .context-compact > .ui-button { flex: none; }
 .context-window { display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); margin-top: var(--space-2); color: var(--fg-2); font-size: var(--text-sm); }
 .context-window :deep(.ui-select) { width: auto; max-width: 62%; flex: none; }
