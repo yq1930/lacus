@@ -1,8 +1,8 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue"
-import { useRoute } from "vue-router"
+import { RouterLink, useRoute } from "vue-router"
 import { useI18n } from "vue-i18n"
-import { CalendarClock, History, Menu, Pencil, Play, Plus, Search, Trash2 } from "lucide-vue-next"
+import { CalendarClock, Copy, ExternalLink, History, LoaderCircle, Menu, Pencil, Play, Plus, Search, Trash2 } from "lucide-vue-next"
 import ConfirmDialog from "../../components/ConfirmDialog.vue"
 import RowActionMenu from "../../components/RowActionMenu.vue"
 import { readAck } from "../../rpc/read"
@@ -15,6 +15,7 @@ import ScheduleEditor from "./ScheduleEditor.vue"
 import ScheduleHistory from "./ScheduleHistory.vue"
 import { formFrom, formatWhen, weekdayName } from "./schedule-form"
 import { RUN_TONE, runDetail } from "./run-state"
+import { formatElapsedSeconds } from "../session/transcript/timeline-time"
 
 /** Scheduled tasks: prompts the Scheduler sends to a Session on their schedule (Scheduler A.3). */
 const { t, locale } = useI18n()
@@ -39,6 +40,8 @@ watch(foundJob, (id) => {
 const loaded = ref(false)
 const error = ref("")
 const busy = ref<string>()
+const runningNow = ref<string>()
+const now = ref(Date.now())
 const REFRESH_MS = 30_000
 /** While a run is under way its state changes within seconds. */
 const ACTIVE_REFRESH_MS = 3_000
@@ -56,6 +59,7 @@ function message(cause: unknown): string {
 async function load(): Promise<void> {
   if (unmounted || connection.phase !== "connected") return
   const request = ++generation
+  now.value = Date.now()
   try {
     const found = await connection.client.call("schedule.list", {}, readScheduleJobs)
     if (unmounted || request !== generation) return
@@ -114,16 +118,34 @@ const visibleJobs = computed(() => {
   }
 })
 
+const enabledCount = computed(() => jobs.value.filter((job) => job.enabled).length)
+const pausedCount = computed(() => jobs.value.filter((job) => !job.enabled).length)
+const failedCount = computed(() => jobs.value.filter(jobFailed).length)
+const nextTrigger = computed(() => {
+  const at = jobs.value
+    .filter((job) => job.enabled && job.nextWindow !== undefined)
+    .map((job) => new Date(job.nextWindow!).getTime())
+    .filter((time) => Number.isFinite(time) && time > now.value)
+    .sort((left, right) => left - right)[0]
+  return at === undefined ? undefined : { at, text: formatElapsedSeconds(at - now.value, locale.value) }
+})
+
+function toggleFailedFilter(): void {
+  jobFilter.value = jobFilter.value === "failed" ? "all" : "failed"
+}
+
 async function act(job: ScheduleJob, work: () => Promise<void>): Promise<void> {
-  if (busy.value !== undefined) return
+  if (unmounted || busy.value !== undefined || connection.phase !== "connected") return
   busy.value = job.id
   try {
     await work()
   } catch (cause) {
-    toast.push({ tone: "danger", title: t("schedules.actionFailed"), description: message(cause) })
+    if (!unmounted) toast.push({ tone: "danger", title: t("schedules.actionFailed"), description: message(cause) })
   } finally {
-    busy.value = undefined
-    await load()
+    if (!unmounted) {
+      busy.value = undefined
+      await load()
+    }
   }
 }
 
@@ -131,17 +153,29 @@ function toggle(job: ScheduleJob): Promise<void> {
   return act(job, async () => { await connection.client.call("schedule.set_enabled", { job_id: job.id, enabled: !job.enabled }, readSavedJob) })
 }
 
-function runNow(job: ScheduleJob): Promise<void> {
-  return act(job, async () => {
-    const run = await connection.client.call("schedule.run_now", { job_id: job.id }, readScheduleRun)
-    if (run.state === "skipped" || run.state === "missed") toast.push({ tone: "info", title: t("schedules.skipped"), description: runDetail(run, t) })
-    else toast.push({ tone: "success", title: t("schedules.started"), description: job.name })
-  })
+async function runNow(job: ScheduleJob): Promise<void> {
+  if (unmounted || busy.value !== undefined || connection.phase !== "connected") return
+  runningNow.value = job.id
+  try {
+    await act(job, async () => {
+      const run = await connection.client.call("schedule.run_now", { job_id: job.id }, readScheduleRun)
+      if (unmounted) return
+      if (run.state === "skipped" || run.state === "missed") toast.push({ tone: "info", title: t("schedules.skipped"), description: runDetail(run, t) })
+      else toast.push({ tone: "success", title: t("schedules.started"), description: job.name })
+    })
+  } finally {
+    if (runningNow.value === job.id) runningNow.value = undefined
+  }
 }
 
 async function remove(job: ScheduleJob): Promise<void> {
   if (!await confirm.value?.open(t("schedules.deleteConfirm", { name: job.name }), { confirmLabel: t("schedules.delete") })) return
+  if (unmounted || connection.phase !== "connected") return
   await act(job, async () => { await connection.client.call("schedule.delete", { job_id: job.id }, readAck) })
+}
+
+function clone(job: ScheduleJob): void {
+  void editor.value?.open(job, "", true)
 }
 
 /** A new task starts in the workspace of the Session last shown, unless that Session has no folder. */
@@ -151,7 +185,7 @@ function create(): void {
 }
 
 watch(() => connection.phase, (phase) => { if (phase === "connected") void load() }, { immediate: true })
-onMounted(() => { timer = setInterval(() => { void load() }, REFRESH_MS) })
+onMounted(() => { timer = setInterval(() => { now.value = Date.now(); void load() }, REFRESH_MS) })
 onBeforeUnmount(() => {
   unmounted = true
   clearInterval(timer)
@@ -175,6 +209,24 @@ onBeforeUnmount(() => {
         <button type="button" class="ui-button" data-variant="primary" data-size="sm" :disabled="connection.phase !== 'connected'" @click="create"><Plus aria-hidden="true" />{{ t("schedules.new") }}</button>
       </div>
       <template v-else>
+        <div v-if="jobs.length > 0" class="schedules-kpis" :aria-label="t('schedules.title')">
+          <div class="schedule-kpi">
+            <span class="schedule-kpi-label">{{ t("schedules.kpi.enabled") }}</span>
+            <strong class="schedule-kpi-value schedule-kpi-primary">{{ enabledCount }}</strong>
+          </div>
+          <div class="schedule-kpi">
+            <span class="schedule-kpi-label">{{ t("schedules.kpi.paused") }}</span>
+            <strong class="schedule-kpi-value schedule-kpi-paused">{{ pausedCount }}</strong>
+          </div>
+          <button type="button" class="schedule-kpi schedule-kpi-button" :aria-pressed="jobFilter === 'failed'" @click="toggleFailedFilter">
+            <span class="schedule-kpi-label">{{ t("schedules.kpi.failed") }}</span>
+            <strong class="schedule-kpi-value schedule-kpi-danger">{{ failedCount }}</strong>
+          </button>
+          <div class="schedule-kpi">
+            <span class="schedule-kpi-label">{{ t("schedules.kpi.next") }}</span>
+            <strong class="schedule-kpi-value schedule-kpi-next" :title="nextTrigger ? formatWhen(new Date(nextTrigger.at), locale) : undefined">{{ nextTrigger?.text ?? "—" }}</strong>
+          </div>
+        </div>
         <div v-if="jobs.length > 0" class="schedules-toolbar">
           <label class="ui-field-wrap schedules-search">
             <Search aria-hidden="true" />
@@ -204,12 +256,16 @@ onBeforeUnmount(() => {
             </span>
           </button>
           <div class="schedule-actions">
-            <button type="button" role="switch" class="ui-switch" :aria-checked="job.enabled" :aria-label="t('schedules.enabled')" v-tooltip="job.enabled ? t('schedules.pause') : t('schedules.resume')" :disabled="busy !== undefined" @click="toggle(job)" />
-            <button type="button" class="ui-button" data-variant="ghost" data-size="sm" :disabled="busy !== undefined || !job.enabled" @click="runNow(job)"><Play aria-hidden="true" />{{ t("schedules.runNow") }}</button>
+            <RouterLink v-if="job.lastRun?.sessionId" class="ui-button schedule-open-session" data-size="sm" data-variant="ghost" :to="{ name: 'chat-session', params: { sessionId: job.lastRun.sessionId } }" :aria-label="t('schedules.openLatestSession')" v-tooltip="t('schedules.openLatestSession')"><ExternalLink aria-hidden="true" /><span class="schedule-open-session-label">{{ t("schedules.openLatestSession") }}</span></RouterLink>
+            <button type="button" role="switch" class="ui-switch" :aria-checked="job.enabled" :aria-label="t('schedules.enabled')" v-tooltip="job.enabled ? t('schedules.pause') : t('schedules.resume')" :disabled="connection.phase !== 'connected' || busy !== undefined" @click="toggle(job)" />
+            <button type="button" class="ui-button" data-variant="ghost" data-size="sm" :disabled="connection.phase !== 'connected' || busy !== undefined || !job.enabled" :aria-busy="runningNow === job.id" @click="runNow(job)">
+              <LoaderCircle v-if="runningNow === job.id" class="is-spinning" aria-hidden="true" /><Play v-else aria-hidden="true" />{{ t("schedules.runNow") }}
+            </button>
             <RowActionMenu :label="t('schedules.more')">
               <button type="button" class="ui-menu-item" @click="editor?.open(job)"><Pencil aria-hidden="true" />{{ t("schedules.edit") }}</button>
               <button type="button" class="ui-menu-item" @click="history?.open(job)"><History aria-hidden="true" />{{ t("schedules.history") }}</button>
-              <button type="button" class="ui-menu-item" data-tone="danger" @click="remove(job)"><Trash2 aria-hidden="true" />{{ t("schedules.delete") }}</button>
+              <button type="button" class="ui-menu-item" :disabled="connection.phase !== 'connected' || busy !== undefined" @click="clone(job)"><Copy aria-hidden="true" />{{ t("schedules.clone") }}</button>
+              <button type="button" class="ui-menu-item" data-tone="danger" :disabled="connection.phase !== 'connected' || busy !== undefined" @click="remove(job)"><Trash2 aria-hidden="true" />{{ t("schedules.delete") }}</button>
             </RowActionMenu>
           </div>
         </li>
@@ -231,6 +287,23 @@ onBeforeUnmount(() => {
 .schedules-empty { display: grid; justify-items: center; gap: var(--space-3); margin-top: 12vh; color: var(--muted-foreground); font-size: var(--text-sm); }
 .schedules-empty p { margin: 0; }
 .schedules-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); margin-bottom: var(--space-4); }
+.schedules-kpis { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: var(--space-2); margin-bottom: var(--space-4); }
+.schedule-kpi { display: grid; gap: 2px; min-width: 0; padding: var(--space-3) var(--space-4); border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--card); color: inherit; font: inherit; text-align: left; }
+.schedule-kpi-button { cursor: pointer; transition: border-color var(--duration-hover) ease, background-color var(--duration-hover) ease; }
+.schedule-kpi-button:hover { border-color: var(--border-strong); background: var(--hover); }
+.schedule-kpi-button:focus-visible { outline: none; box-shadow: var(--focus-ring); }
+.schedule-kpi-button[aria-pressed="true"] { border-color: color-mix(in oklab, var(--danger) 42%, var(--border)); background: var(--danger-soft); }
+.schedule-kpi-label { overflow: hidden; color: var(--muted-foreground); font-size: var(--text-xs); font-weight: var(--weight-medium); text-overflow: ellipsis; white-space: nowrap; }
+.schedule-kpi-value { font-size: var(--text-subtitle); font-weight: var(--weight-semibold); font-variant-numeric: tabular-nums; line-height: var(--leading-tight); }
+.schedule-kpi-primary { color: var(--primary-ink); }
+.schedule-kpi-paused { color: var(--fg-2); }
+.schedule-kpi-danger { color: var(--danger); }
+.schedule-kpi-next { color: var(--primary-ink); font-size: var(--text-lg); }
+.schedule-open-session { flex: none; }
+@media (max-width: 720px) {
+  .schedules-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .schedule-open-session-label { display: none; }
+}
 .schedules-search { min-width: 180px; flex: 1 1 220px; max-width: 320px; }
 .schedules-filter { height: var(--control-sm); padding: 2px; }
 .schedules-filter > button { height: 22px; gap: 5px; padding: 0 var(--space-2); font-size: var(--text-xs); }

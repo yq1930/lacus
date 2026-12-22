@@ -2,6 +2,7 @@
 import { computed, ref, watch } from "vue"
 import { useI18n } from "vue-i18n"
 import { ChevronDown, Circle, CircleCheck, LoaderCircle, MessageSquarePlus } from "lucide-vue-next"
+import type { TranslationKey } from "../../../i18n"
 import type { TodoItem } from "../../../rpc/protocol"
 import { useUiStore } from "../../../stores/ui"
 
@@ -14,21 +15,33 @@ const props = defineProps<{ todos: TodoItem[]; sessionId?: string }>()
 const { t } = useI18n()
 const ui = useUiStore()
 const done = computed(() => props.todos.filter((todo) => todo.status === "completed").length)
+const percent = computed(() => props.todos.length === 0 ? 0 : Math.round(done.value / props.todos.length * 100))
+const complete = computed(() => props.todos.length > 0 && done.value === props.todos.length)
 const chosen = ref<boolean>()
 const expanded = computed(() => chosen.value ?? done.value < props.todos.length)
 const current = computed(() => props.todos.find((todo) => todo.status === "in_progress"))
 const filter = ref<TodoFilter>("all")
 const statuses = computed(() => new Set(props.todos.map((todo) => todo.status)))
 const showFilter = computed(() => props.todos.length >= 5 && statuses.value.size >= 2)
-const filterOptions = computed<{ value: TodoFilter; label: string }[]>(() => [
-  { value: "all", label: t("todo.all") },
-  { value: "in_progress", label: t("todo.inProgress") },
-  { value: "pending", label: t("todo.pending") },
-  { value: "completed", label: t("todo.completed") },
-])
+const counts = computed<Record<TodoFilter, number>>(() => ({
+  all: props.todos.length,
+  in_progress: props.todos.filter((todo) => todo.status === "in_progress").length,
+  pending: props.todos.filter((todo) => todo.status === "pending").length,
+  completed: done.value,
+}))
+const filterOptions = computed<{ value: TodoFilter; label: string; count: number }[]>(() => {
+  const labels: Record<TodoFilter, TranslationKey> = { all: "todo.all", in_progress: "todo.inProgress", pending: "todo.pending", completed: "todo.completed" }
+  return (["all", "in_progress", "pending", "completed"] as const)
+    .filter((value) => counts.value[value] > 0)
+    .map((value) => ({ value, label: t(labels[value]), count: counts.value[value] }))
+})
 const shownTodos = computed(() => filter.value === "all" ? props.todos : props.todos.filter((todo) => todo.status === filter.value))
 watch(() => props.todos, () => {
-  if (filter.value !== "all" && !props.todos.some((todo) => todo.status === filter.value)) filter.value = "all"
+  if (filter.value !== "all" && counts.value[filter.value] === 0) filter.value = "all"
+})
+watch(() => props.sessionId, () => {
+  chosen.value = undefined
+  filter.value = "all"
 })
 
 function askAbout(todo: TodoItem): void {
@@ -42,12 +55,16 @@ function askAbout(todo: TodoItem): void {
     <button type="button" class="todo-header" :aria-expanded="expanded" @click="chosen = !expanded">
       <span class="todo-title">{{ t("todo.title") }}</span>
       <span class="todo-count">{{ done }}/{{ todos.length }}</span>
+      <span class="ui-progress todo-progress" role="progressbar" :aria-label="t('todo.progress', { done, total: todos.length, percent })" aria-valuemin="0" aria-valuemax="100" :aria-valuenow="percent" :data-tone="complete ? 'success' : undefined">
+        <span :style="{ '--value': `${percent}%` }" />
+      </span>
+      <span class="ui-badge todo-percent" data-size="sm">{{ percent }}%</span>
       <span v-if="!expanded && current" class="todo-current">{{ current.content }}</span>
       <ChevronDown class="todo-chevron" :data-open="expanded ? '' : undefined" :size="14" aria-hidden="true" />
     </button>
     <template v-if="expanded">
       <div v-if="showFilter" class="ui-segmented todo-filter" role="group" :aria-label="t('todo.filter')">
-        <button v-for="option in filterOptions" :key="option.value" type="button" :aria-pressed="filter === option.value" @click="filter = option.value">{{ option.label }}</button>
+        <button v-for="option in filterOptions" :key="option.value" type="button" :aria-pressed="filter === option.value" @click="filter = option.value">{{ option.label }}<span class="ui-badge" data-size="sm">{{ option.count }}</span></button>
       </div>
       <ol class="todo-list">
         <li v-for="(todo, index) in shownTodos" :key="`${index}:${todo.content}`" class="todo-item" :data-status="todo.status">
@@ -55,7 +72,7 @@ function askAbout(todo: TodoItem): void {
           <LoaderCircle v-else-if="todo.status === 'in_progress'" :size="14" class="is-spinning" aria-hidden="true" />
           <Circle v-else :size="14" aria-hidden="true" />
           <span>{{ todo.content }}</span>
-          <button type="button" class="ui-icon-button todo-ask" data-variant="ghost" data-size="xs" :aria-label="t('todo.askAi')" v-tooltip="t('todo.askAi')" @click.stop="askAbout(todo)">
+          <button v-if="sessionId !== undefined" type="button" class="ui-icon-button todo-ask" data-variant="ghost" data-size="xs" :aria-label="t('todo.askAi')" v-tooltip="t('todo.askAi')" @click.stop="askAbout(todo)">
             <MessageSquarePlus aria-hidden="true" />
           </button>
         </li>
@@ -70,6 +87,10 @@ function askAbout(todo: TodoItem): void {
 .todo-header:focus-visible { outline: none; box-shadow: inset 0 0 0 2px var(--ring); }
 .todo-title { font-weight: var(--weight-medium); }
 .todo-count { color: var(--muted-foreground); font-variant-numeric: tabular-nums; }
+.todo-progress { width: 72px; flex: none; }
+.todo-progress > span { background: var(--primary); }
+.todo-progress[data-tone="success"] > span { background: var(--success); }
+.todo-percent { flex: none; }
 .todo-current { min-width: 0; overflow: hidden; color: var(--fg-2); text-overflow: ellipsis; white-space: nowrap; }
 .todo-chevron { flex: none; margin-left: auto; color: var(--muted-foreground); transition: transform var(--duration-fast, 120ms) ease; }
 .todo-chevron[data-open] { transform: rotate(180deg); }
@@ -86,4 +107,5 @@ function askAbout(todo: TodoItem): void {
 .todo-ask { flex: none; margin: -2px 0 -2px auto; opacity: 0; pointer-events: none; transition: opacity var(--duration-hover) ease; }
 .todo-item:is(:hover, :focus-within) .todo-ask, .todo-ask:focus-visible { opacity: 1; pointer-events: auto; }
 @media (hover: none) { .todo-ask { opacity: 1; pointer-events: auto; } }
+@media (prefers-reduced-motion: reduce) { .todo-progress > span, .todo-ask, .todo-chevron { transition: none; } }
 </style>

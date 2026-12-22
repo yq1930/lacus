@@ -66,6 +66,10 @@ watch([showFilter, statusCounts], ([show, counts]) => {
   else if (filter.value === "failed" && counts.failed === 0) filter.value = "all"
 })
 const selected = computed(() => tasks.value.find((task) => key(task) === selectedKey.value))
+const detailTask = computed(() => {
+  const current = selected.value
+  return current !== undefined && filteredTasks.value.some((task) => key(task) === key(current)) ? current : undefined
+})
 const detailOutput = computed(() => selected.value?.finish ? selected.value.finish.result.text : output.value)
 const outputSpans = computed(() => detailOutput.value === "" ? [] : parseAnsi(detailOutput.value))
 const outputQuery = ref("")
@@ -377,8 +381,8 @@ onBeforeUnmount(() => {
       </div>
       <div v-if="showFilter" class="ui-segmented task-filter" role="group" :aria-label="t('tasks.filter')">
         <button type="button" :aria-pressed="filter === 'all'" @click="filter = 'all'">{{ t("tasks.filterAll") }}</button>
-        <button type="button" :aria-pressed="filter === 'running'" @click="filter = 'running'">{{ t("tasks.filterRunning") }}</button>
-        <button type="button" :aria-pressed="filter === 'failed'" @click="filter = 'failed'">{{ t("tasks.filterFailed") }}</button>
+        <button v-if="statusCounts.running > 0" type="button" :aria-pressed="filter === 'running'" @click="filter = 'running'">{{ t("tasks.filterRunning") }}</button>
+        <button v-if="statusCounts.failed > 0" type="button" :aria-pressed="filter === 'failed'" @click="filter = 'failed'">{{ t("tasks.filterFailed") }}</button>
       </div>
     </header>
     <nav v-if="tasks.length" class="tasks-list" :aria-label="t('tasks.title')">
@@ -392,29 +396,30 @@ onBeforeUnmount(() => {
         </span>
       </button>
       <button v-if="filteredTasks.length > limit" type="button" class="ui-button" data-variant="ghost" data-size="sm" @click="limit += 50">{{ t("sidebar.showMore") }}</button>
+      <p v-if="filteredTasks.length === 0" class="panel-empty task-filter-empty">{{ t("tasks.noMatching") }}</p>
     </nav>
-    <section v-if="selected" class="task-detail" :aria-label="t('tasks.output')">
+    <section v-if="detailTask" class="task-detail" :aria-label="t('tasks.output')">
       <div class="task-toolbar">
-        <strong>{{ branchName(selected.branchId) }}</strong>
+        <strong>{{ branchName(detailTask.branchId) }}</strong>
         <span class="task-toolbar-status">
-          <span v-if="!selected.finish" class="status-dot task-running-dot" data-state="running" aria-hidden="true" />
-          <span>{{ t(`tasks.${selected.finish?.status ?? 'running'}`) }}</span>
-          <span class="task-elapsed" :title="t(selected.finish ? 'tasks.elapsed' : 'tasks.runningFor', { duration: elapsed(selected) })">{{ elapsed(selected) }}</span>
+          <span v-if="!detailTask.finish" class="status-dot task-running-dot" data-state="running" aria-hidden="true" />
+          <span>{{ t(`tasks.${detailTask.finish?.status ?? 'running'}`) }}</span>
+          <span class="task-elapsed" :title="t(detailTask.finish ? 'tasks.elapsed' : 'tasks.runningFor', { duration: elapsed(detailTask) })">{{ elapsed(detailTask) }}</span>
         </span>
         <span class="task-toolbar-actions">
           <button v-if="detailOutput" type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :disabled="copying" :aria-label="t('tasks.copyOutput')" v-tooltip="t('tasks.copyOutput')" @click="copyOutput"><Copy aria-hidden="true" /></button>
           <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :disabled="rerunning || !canRerun" :aria-label="t('tasks.rerun')" v-tooltip="t('tasks.rerun')" @click="rerun"><SquareTerminal aria-hidden="true" /></button>
           <button v-if="canAskAiFix" type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-label="t('work.askAiFix')" v-tooltip="t('work.askAiFix')" @click="askAiToFix"><Wrench aria-hidden="true" /></button>
-          <button v-if="!selected.finish && canRead" type="button" class="ui-button" data-variant="secondary" data-size="sm" :disabled="reading || connection.phase !== 'connected'" @click="retry"><RefreshCw aria-hidden="true" />{{ t("tasks.refresh") }}</button>
-          <button v-if="!selected.finish && canStop" type="button" class="ui-button" data-variant="danger" data-size="sm" :disabled="stopping || connection.phase !== 'connected'" @click="stop"><Square aria-hidden="true" />{{ t(stopping ? "tasks.stopping" : "tasks.stop") }}</button>
+          <button v-if="!detailTask.finish && canRead" type="button" class="ui-button" data-variant="secondary" data-size="sm" :disabled="reading || connection.phase !== 'connected'" @click="retry"><RefreshCw aria-hidden="true" />{{ t("tasks.refresh") }}</button>
+          <button v-if="!detailTask.finish && canStop" type="button" class="ui-button" data-variant="danger" data-size="sm" :disabled="stopping || connection.phase !== 'connected'" @click="stop"><Square aria-hidden="true" />{{ t(stopping ? "tasks.stopping" : "tasks.stop") }}</button>
         </span>
       </div>
       <div class="task-command-row">
-        <code class="task-command">{{ selected.label }}</code>
-        <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :disabled="selected.label.trim() === '' || copyingCommand" :aria-label="t('tasks.copyCommand')" v-tooltip="t('tasks.copyCommand')" @click="copyCommand"><Copy aria-hidden="true" /></button>
+        <code class="task-command">{{ detailTask.label }}</code>
+        <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :disabled="detailTask.label.trim() === '' || copyingCommand" :aria-label="t('tasks.copyCommand')" v-tooltip="t('tasks.copyCommand')" @click="copyCommand"><Copy aria-hidden="true" /></button>
       </div>
-      <p class="task-hint">{{ t(selected.finish ? "tasks.finalOutput" : "tasks.preview") }}</p>
-      <p v-if="!selected.finish && (!canRead || unavailable)" role="status">{{ t("tasks.unavailable") }}</p>
+      <p class="task-hint">{{ t(detailTask.finish ? "tasks.finalOutput" : "tasks.preview") }}</p>
+      <p v-if="!detailTask.finish && (!canRead || unavailable)" role="status">{{ t("tasks.unavailable") }}</p>
       <p v-if="outputError" class="ui-banner" data-tone="danger" role="alert">{{ outputError }}</p>
       <div v-if="detailOutput" class="task-output-wrap">
         <div class="task-search">
@@ -429,7 +434,7 @@ onBeforeUnmount(() => {
         <pre ref="outputBox" class="task-output" tabindex="0" :aria-label="t('tasks.output')" @scroll.passive="onOutputScroll"><template v-for="(segment, index) in outputSegments" :key="index"><mark v-if="segment.match !== undefined" class="task-output-match" :class="{ 'is-current': segment.match === outputMatchIndex }"><span v-if="segment.tone !== undefined || segment.bold || segment.dim" class="ansi-tone" :data-tone="segment.tone" :class="{ 'is-bold': segment.bold, 'is-dim': segment.dim }">{{ segment.text }}</span><template v-else>{{ segment.text }}</template></mark><span v-else class="ansi-tone" :data-tone="segment.tone" :class="{ 'is-bold': segment.bold, 'is-dim': segment.dim }">{{ segment.text }}</span></template></pre>
         <button v-if="!following" type="button" class="ui-button task-output-jump" data-variant="secondary" data-size="xs" :aria-label="t('terminal.backToBottom')" v-tooltip="t('terminal.backToBottom')" @click="scrollOutputToBottom"><ArrowDown :size="12" aria-hidden="true" />{{ t("terminal.backToBottom") }}</button>
       </div>
-      <p v-else role="status">{{ t(reading && !selected.finish ? "common.loading" : "tasks.noOutput") }}</p>
+      <p v-else role="status">{{ t(reading && !detailTask.finish ? "common.loading" : "tasks.noOutput") }}</p>
       <p v-if="stopError" class="ui-banner" data-tone="danger" role="alert">{{ stopError }}</p>
     </section>
     <ConfirmDialog ref="confirm" />
@@ -468,4 +473,5 @@ onBeforeUnmount(() => {
 .task-output-match { border-radius: 2px; background: var(--highlight); color: inherit; }
 .task-output-match.is-current { background: var(--highlight-current); color: var(--highlight-current-foreground); }
 .task-output-jump { position: absolute; right: var(--space-2); bottom: var(--space-2); border-radius: var(--radius-pill); box-shadow: var(--shadow-sm); }
+.task-filter-empty { padding: var(--space-3) var(--space-2); text-align: center; }
 </style>

@@ -72,10 +72,10 @@ export async function openSessionWindow(sessionId: string): Promise<void> {
  * the macOS save panel and answers where the file went, or undefined when the
  * user cancels; a browser downloads it and answers its name.
  */
-export async function saveFile(name: string, data: string | Blob): Promise<string | undefined> {
+export async function saveFile(name: string, data: string | Blob, mime?: string): Promise<string | undefined> {
   const tauri = shell
   if (tauri === undefined) {
-    const url = URL.createObjectURL(typeof data === "string" ? new Blob([data], { type: "text/markdown;charset=utf-8" }) : data)
+    const url = URL.createObjectURL(typeof data === "string" ? new Blob([data], { type: mime ?? mimeOf(name) }) : data)
     const link = document.createElement("a")
     link.href = url
     link.download = name
@@ -85,6 +85,15 @@ export async function saveFile(name: string, data: string | Blob): Promise<strin
   }
   const file = typeof data === "string" ? { text: data } : { base64: await base64Of(data) }
   return await tauri.core.invoke<string | null>("save_file", { name, ...file }) ?? undefined
+}
+
+/** The MIME type a browser download uses when the caller names none, from the file's extension. */
+function mimeOf(name: string): string {
+  const lower = name.toLowerCase()
+  if (lower.endsWith(".csv")) return "text/csv;charset=utf-8"
+  if (lower.endsWith(".json")) return "application/json;charset=utf-8"
+  if (lower.endsWith(".txt")) return "text/plain;charset=utf-8"
+  return "text/markdown;charset=utf-8"
 }
 
 async function base64Of(blob: Blob): Promise<string> {

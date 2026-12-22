@@ -1725,7 +1725,7 @@ defineExpose({
       <button v-else-if="previewPaste" type="button" class="ui-button" data-variant="primary" @click="expandPaste(previewPaste)">{{ t("composer.expandPaste") }}</button>
     </footer>
   </dialog>
-  <WorkspaceFileDialog v-if="searchFiles" ref="fileDialog" :search="searchFiles" :root="dialogRoot" :show-reference-hint="false" @select="insertFile" @reference="referenceFile" />
+  <WorkspaceFileDialog v-if="searchFiles" ref="fileDialog" :session-id="sessionId" :search="searchFiles" :root="dialogRoot" :show-reference-hint="false" @select="insertFile" @reference="referenceFile" />
 </template>
 
 <style scoped>

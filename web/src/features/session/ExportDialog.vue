@@ -37,6 +37,7 @@ const error = ref("")
 const saving = ref(false)
 let generation = 0
 let copiedTimer: ReturnType<typeof setTimeout> | undefined
+let unmounted = false
 
 /** The start of the file, enough to see what it holds. */
 const PREVIEW_CHARS = 4000
@@ -61,7 +62,8 @@ const markdown = computed(() => {
 })
 const charCount = computed(() => markdown.value?.length ?? 0)
 const turnCount = computed(() => rows.value === undefined ? 0 : transcriptTurnCount(rows.value, labels.value, options.value))
-const telemetry = computed(() => t("export.telemetry", { turns: turnCount.value, chars: charCount.value, size: (charCount.value / 1024).toFixed(1) }))
+const byteCount = computed(() => new TextEncoder().encode(markdown.value ?? "").byteLength)
+const telemetry = computed(() => t("export.telemetry", { turns: turnCount.value, chars: charCount.value, size: (byteCount.value / 1024).toFixed(1) }))
 const longPreview = computed(() => charCount.value > PREVIEW_CHARS)
 const preview = computed(() => {
   const content = markdown.value
@@ -81,7 +83,8 @@ function clearCopied(): void {
   copied.value = false
 }
 
-function close(): void {
+function close(force = false): void {
+  if (saving.value && !force) return
   ++generation
   clearCopied()
   dialog.value?.close()
@@ -106,8 +109,17 @@ function setFormat(next: ExportFormat): void {
 function onDialogClick(event: MouseEvent): void {
   const element = dialog.value
   if (element === undefined || event.target !== element) return
+  if (saving.value) return
   const box = element.getBoundingClientRect()
   if (event.clientX < box.left || event.clientX > box.right || event.clientY < box.top || event.clientY > box.bottom) close()
+}
+
+function onCancel(event: Event): void {
+  if (saving.value) {
+    event.preventDefault()
+    return
+  }
+  ime.cancel(event, close)
 }
 
 async function open(sessionId: string, sessionTitle: string, name = ""): Promise<void> {
@@ -162,25 +174,27 @@ async function save(): Promise<void> {
     const name = normalizedFileName()
     fileName.value = name
     const path = await saveFile(name, content)
+    if (unmounted) return
     if (path === undefined) return
     toast.push({ tone: "success", title: t("export.saved"), description: path })
-    if (request === generation) close()
+    if (request === generation) close(true)
   } catch (cause) {
-    toast.push({ tone: "danger", title: t("export.saveFailed"), description: cause instanceof Error ? cause.message : String(cause) })
+    if (!unmounted) toast.push({ tone: "danger", title: t("export.saveFailed"), description: cause instanceof Error ? cause.message : String(cause) })
   } finally {
-    if (request === generation) saving.value = false
+    saving.value = false
   }
 }
 
 onBeforeUnmount(() => {
+  unmounted = true
   clearCopied()
-  close()
+  close(true)
 })
 defineExpose({ open })
 </script>
 
 <template>
-  <dialog ref="dialog" class="ui-dialog" data-size="lg" :aria-labelledby="id" @cancel="ime.cancel($event, close)" @compositionstart="ime.onCompositionStart" @compositionend="ime.onCompositionEnd" @click="onDialogClick">
+  <dialog ref="dialog" class="ui-dialog" data-size="lg" :aria-labelledby="id" @cancel="onCancel" @compositionstart="ime.onCompositionStart" @compositionend="ime.onCompositionEnd" @click="onDialogClick">
     <header class="ui-dialog-header"><h2 :id="id" class="ui-dialog-title">{{ t("export.title") }}</h2></header>
     <div class="export-controls">
       <div class="export-format">
@@ -218,7 +232,7 @@ defineExpose({ open })
       <pre class="export-body export-preview">{{ preview }}</pre>
     </template>
     <footer class="ui-dialog-footer">
-      <button type="button" class="ui-button" data-variant="secondary" @click="close">{{ t("common.cancel") }}</button>
+      <button type="button" class="ui-button" data-variant="secondary" :disabled="saving" @click="close()">{{ t("common.cancel") }}</button>
       <button type="button" class="ui-button" data-variant="secondary" :disabled="markdown === undefined" @click="copy"><Check v-if="copied" aria-hidden="true" />{{ copied ? t("common.copied") : t("export.copy") }}</button>
       <button type="button" class="ui-button" data-variant="primary" :disabled="markdown === undefined || saving" @click="save">{{ t("export.save") }}</button>
     </footer>

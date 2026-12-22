@@ -1,9 +1,10 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from "vue"
 import { useI18n } from "vue-i18n"
-import { ChevronRight, Copy, RefreshCw, Search } from "lucide-vue-next"
+import { ChevronRight, Copy, Download, RefreshCw, Search } from "lucide-vue-next"
 import { copyText } from "../../clipboard"
 import ConfirmDialog from "../../components/ConfirmDialog.vue"
+import { saveFile } from "../../desktop"
 import { useSettingsText } from "../../i18n/settings-general"
 import { readModelRecording, readPing, type ModelRecording } from "../../rpc/general-settings"
 import { useConnectionStore } from "../../stores/connection"
@@ -18,6 +19,8 @@ const toast = useToastStore()
 const confirm = ref<InstanceType<typeof ConfirmDialog>>()
 const ping = ref<ReturnType<typeof readPing>>()
 const latency = ref<number>()
+const latencyHistory = ref<number[]>([])
+const namespace = ref("all")
 const busy = ref(false)
 const error = ref("")
 const search = ref("")
@@ -26,7 +29,34 @@ const recording = ref<ModelRecording>()
 const confirming = ref(false)
 let mounted = true
 let requestSeq = 0
-const features = computed(() => connection.hello?.features.filter((method) => method.toLocaleLowerCase().includes(search.value.toLocaleLowerCase())).sort() ?? [])
+const namespaceCounts = computed(() => {
+  const counts = new Map<string, number>()
+  for (const method of connection.hello?.features ?? []) {
+    const key = method.split(".")[0]
+    if (key !== undefined && key !== "") counts.set(key, (counts.get(key) ?? 0) + 1)
+  }
+  return counts
+})
+const namespaces = computed(() => [...namespaceCounts.value.keys()].sort())
+const features = computed(() => (connection.hello?.features ?? [])
+  .filter((method) => (namespace.value === "all" || method.split(".")[0] === namespace.value) && method.toLocaleLowerCase().includes(search.value.toLocaleLowerCase()))
+  .sort())
+const latencyTier = computed(() => {
+  const ms = latency.value
+  if (ms === undefined) return undefined
+  if (ms < 80) return { tone: "success", label: s("Fast", "快") }
+  if (ms < 300) return { tone: "warning", label: s("Moderate", "一般") }
+  return { tone: "danger", label: s("Slow", "慢") }
+})
+const sparkBars = computed(() => {
+  const history = latencyHistory.value
+  const max = Math.max(...history, 1)
+  return history.map((value) => ({
+    value,
+    height: Math.max(20, Math.round(value / max * 100)),
+    tone: value < 80 ? "primary" : value < 300 ? "warning" : "danger",
+  }))
+})
 const phase = computed(() => {
   switch (connection.phase) {
     case "connected": return { tone: "success", label: s("Connected", "已连接") }
@@ -52,6 +82,7 @@ async function refresh(): Promise<void> {
     if (!mounted || seq !== requestSeq) return
     ping.value = nextPing
     latency.value = Math.round(performance.now() - start)
+    latencyHistory.value = [...latencyHistory.value, latency.value].slice(-5)
     if (connection.supports("settings.read")) {
       const nextRecording = await connection.client.call("settings.read", { source: "model-log", scope: "user" }, readModelRecording)
       if (!mounted || seq !== requestSeq) return
@@ -128,6 +159,15 @@ async function copyReport(): Promise<void> {
     toast.push({ tone: "success", title: s("Diagnostic report copied", "已复制诊断报告") })
   } catch (cause) { toast.push({ tone: "danger", title: s("Copy failed", "复制失败"), description: messageFrom(cause) }) }
 }
+async function exportReport(): Promise<void> {
+  try {
+    const path = await saveFile("lacus-diagnostics.md", diagnosticsReport(), "text/markdown;charset=utf-8")
+    if (!mounted || path === undefined) return
+    toast.push({ tone: "success", title: s("Diagnostics exported", "已导出诊断报告"), description: path })
+  } catch (cause) {
+    if (mounted) toast.push({ tone: "danger", title: s("Export failed", "导出失败"), description: messageFrom(cause) })
+  }
+}
 reloadSettingsOnReconnect(connection, refresh)
 onMounted(refresh)
 onBeforeUnmount(() => { mounted = false })
@@ -146,6 +186,7 @@ onBeforeUnmount(() => { mounted = false })
       <h3 class="settings-section-title">{{ s('Connection', '连接') }}</h3>
       <div class="diagnostics-head-actions">
         <button class="ui-button" type="button" data-size="sm" data-variant="ghost" :disabled="busy" @click="copyReport"><Copy aria-hidden="true" />{{ s('Copy diagnostics report', '复制诊断报告') }}</button>
+        <button class="ui-button" type="button" data-size="sm" data-variant="ghost" :disabled="busy" @click="exportReport"><Download aria-hidden="true" />{{ s('Export diagnostics', '导出诊断报告') }}</button>
         <button class="ui-button" type="button" data-size="sm" data-variant="ghost" :disabled="busy" @click="refresh"><RefreshCw aria-hidden="true" />{{ s('Refresh', '刷新') }}</button>
       </div>
     </div>
@@ -163,7 +204,16 @@ onBeforeUnmount(() => { mounted = false })
       <template v-if="ping">
         <div><dt>{{ s('Sessions', '会话') }}</dt><dd>{{ ping.sessions }}</dd></div>
         <div><dt>{{ s('Connections', '连接数') }}</dt><dd>{{ ping.connections }}</dd></div>
-        <div><dt>{{ s('Round trip', '往返延迟') }}</dt><dd>{{ latency }} ms</dd></div>
+        <div>
+          <dt>{{ s('Round trip', '往返延迟') }}</dt>
+          <dd>
+            <span class="diagnostics-latency-value">{{ latency }} ms</span>
+            <span v-if="latencyTier" class="ui-badge" data-size="sm" :data-tone="latencyTier.tone">{{ latencyTier.label }}</span>
+            <span v-if="sparkBars.length" class="diagnostics-spark" role="img" :aria-label="s('Recent round trips', '最近往返延迟')">
+              <i v-for="(bar, index) in sparkBars" :key="index" :data-tone="bar.tone" :style="{ height: `${bar.height}%` }" :title="`${bar.value} ms`" />
+            </span>
+          </dd>
+        </div>
       </template>
     </dl>
 
@@ -204,6 +254,10 @@ onBeforeUnmount(() => { mounted = false })
       </button>
     </h3>
     <div v-if="methodsOpen" id="diagnostics-methods" class="settings-panel diagnostics-methods">
+      <div class="diagnostics-namespaces" role="group" :aria-label="s('Filter by namespace', '按命名空间筛选')">
+        <button type="button" class="ui-chip" :aria-pressed="namespace === 'all'" @click="namespace = 'all'">{{ s('All', '全部') }}<span class="diagnostics-chip-count">{{ connection.hello?.features.length ?? 0 }}</span></button>
+        <button v-for="name in namespaces" :key="name" type="button" class="ui-chip" :aria-pressed="namespace === name" @click="namespace = name">{{ name }}<span class="diagnostics-chip-count">{{ namespaceCounts.get(name) }}</span></button>
+      </div>
       <label class="ui-field-wrap">
         <Search aria-hidden="true" />
         <input v-model="search" class="ui-field" type="search" data-size="md" :placeholder="s('Filter methods', '筛选方法')" :aria-label="s('Filter methods', '筛选方法')">
@@ -225,6 +279,14 @@ onBeforeUnmount(() => { mounted = false })
 .diagnostics-facts > div + div { border-top: 1px solid var(--border); }
 .diagnostics-facts dt { color: var(--muted-foreground); font-size: var(--text-md); }
 .diagnostics-facts dd { display: flex; min-width: 0; align-items: center; gap: var(--space-1); margin: 0; font-size: var(--text-md); overflow-wrap: anywhere; }
+.diagnostics-latency-value { font-variant-numeric: tabular-nums; }
+.diagnostics-spark { display: inline-flex; height: 16px; align-items: flex-end; gap: 2px; margin-left: var(--space-1); }
+.diagnostics-spark > i { display: block; width: 4px; border-radius: var(--radius-pill); background: var(--primary); }
+.diagnostics-spark > i[data-tone="warning"] { background: var(--warning); }
+.diagnostics-spark > i[data-tone="danger"] { background: var(--danger); }
+.diagnostics-namespaces { display: flex; flex-wrap: wrap; gap: var(--space-1); }
+.diagnostics-chip-count { margin-left: 4px; color: var(--muted-foreground); font-variant-numeric: tabular-nums; }
+.diagnostics-namespaces .ui-chip[aria-pressed="true"] .diagnostics-chip-count { color: inherit; }
 .diagnostics-facts code, .diagnostics-command code { min-width: 0; font-size: var(--text-sm); overflow-wrap: anywhere; }
 .diagnostics-commands { display: grid; min-width: 0; gap: var(--space-1); justify-self: end; }
 .diagnostics-command { display: flex; min-width: 0; align-items: center; justify-content: flex-end; gap: var(--space-1); }

@@ -8,7 +8,7 @@ import type { Market, MarketPlugin } from "../../rpc/general-settings"
 import { categoryLabel } from "./market-source"
 
 /** The plugins of every added marketplace, to browse and install. */
-const props = defineProps<{ markets: Market[] | undefined; busy: boolean; installing: string | undefined; canInstall: boolean; canAdd: boolean; addingOfficial: boolean }>()
+const props = defineProps<{ markets: Market[] | undefined; loading?: boolean; busy: boolean; installing: string | undefined; canInstall: boolean; canAdd: boolean; addingOfficial: boolean }>()
 const emit = defineEmits<{ install: [market: string, plugin: string]; addOfficial: []; showMarkets: [] }>()
 const s = useSettingsText()
 const { locale } = useI18n()
@@ -56,16 +56,19 @@ function meta(entry: Entry): string[] {
   if (plugin.author !== undefined) parts.push(plugin.author)
   // Which marketplace a plugin is from only matters while all of them are listed.
   if (multiple.value && market.value === "") parts.push(entry.market)
-  if (plugin.components !== undefined) {
-    const components = plugin.components
-    if (components.skills > 0) parts.push(s(`${components.skills} skills`, `${components.skills} 个技能`))
-    if (components.commands > 0) parts.push(s(`${components.commands} commands`, `${components.commands} 个命令`))
-    if (components.agents > 0) parts.push(s(`${components.agents} subagents`, `${components.agents} 个子代理`))
-    if (components.mcp) parts.push("MCP")
-    if (components.hooks) parts.push(s("Hooks", "钩子"))
-    if (components.lsp) parts.push(s("Language servers", "语言服务器"))
-    if (components.code) parts.push(s("Code", "代码"))
-  }
+  return parts
+}
+function capabilities(plugin: MarketPlugin): string[] {
+  const components = plugin.components
+  if (components === undefined) return []
+  const parts: string[] = []
+  if (components.skills > 0) parts.push(s(`${components.skills} skills`, `${components.skills} 个技能`))
+  if (components.commands > 0) parts.push(s(`${components.commands} commands`, `${components.commands} 个命令`))
+  if (components.agents > 0) parts.push(s(`${components.agents} subagents`, `${components.agents} 个子代理`))
+  if (components.mcp) parts.push("MCP")
+  if (components.hooks) parts.push(s("Hooks", "钩子"))
+  if (components.lsp) parts.push(s("Language servers", "语言服务器"))
+  if (components.code) parts.push(s("Code", "代码"))
   return parts
 }
 function reasonTitle(plugin: MarketPlugin): string | undefined {
@@ -79,6 +82,12 @@ function reasonTitle(plugin: MarketPlugin): string | undefined {
 
 <template>
   <div>
+    <template v-if="loading && markets === undefined">
+      <div class="plugin-skeleton" role="status" :aria-label="s('Loading marketplaces…', '正在加载插件市场…')">
+        <div class="ui-skeleton plugin-skeleton-bar" />
+        <div v-for="index in 3" :key="index" class="ui-skeleton plugin-skeleton-card" />
+      </div>
+    </template>
     <template v-if="markets !== undefined">
       <div v-if="markets.length === 0" class="settings-panel settings-empty plugin-empty">
         <p role="status">{{ s('No plugin marketplaces yet. Add one to browse and install plugins here.', '还没有插件市场。添加一个市场后，就能在这里浏览并安装插件。') }}</p>
@@ -112,6 +121,9 @@ function reasonTitle(plugin: MarketPlugin): string | undefined {
               </h4>
               <p v-if="entry.plugin.description" class="settings-item-desc">{{ entry.plugin.description }}</p>
               <p v-if="meta(entry).length" class="settings-item-meta">{{ meta(entry).join(' · ') }}</p>
+              <div v-if="capabilities(entry.plugin).length" class="plugin-capabilities">
+                <span v-for="capability in capabilities(entry.plugin)" :key="capability" class="ui-chip plugin-capability">{{ capability }}</span>
+              </div>
             </div>
             <div class="settings-item-actions">
               <span v-if="entry.plugin.installed.length" class="ui-badge" data-tone="success">{{ s('Installed', '已安装') }}</span>

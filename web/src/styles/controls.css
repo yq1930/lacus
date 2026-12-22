@@ -415,6 +415,16 @@ input[type="number"].ui-field::-webkit-inner-spin-button, input[type="number"].u
 .ui-progress > span { width: 100%; background: linear-gradient(90deg, #0e93e9 0%, #0b80d6 55%, #0668bf 100%); clip-path: inset(0 calc(100% - var(--value, 0%)) 0 0 round var(--radius-pill)); transition: clip-path var(--duration-slow) var(--ease-out); }
 .ui-progress[data-tone="warning"] > span { background: var(--warning); }
 .ui-progress[data-tone="danger"] > span { background: var(--danger); }
+.ui-progress[data-tone="success"] > span { background: var(--success); }
+
+/* ---------- Skeleton placeholder: --muted with a quiet lake-blue shimmer ---------- */
+.ui-skeleton { position: relative; display: block; overflow: hidden; border-radius: var(--radius-lg); background: var(--muted); }
+.ui-skeleton::after {
+  content: ""; position: absolute; inset: 0; pointer-events: none;
+  background: linear-gradient(90deg, transparent 0%, var(--primary-soft) 50%, transparent 100%);
+  transform: translateX(-100%); animation: ui-skeleton-shimmer 1.5s ease-in-out infinite;
+}
+@keyframes ui-skeleton-shimmer { to { transform: translateX(100%); } }
 
 /* ---------- Toast (bottom-right stack, newest last; the store keeps at most 3) ---------- */
 .ui-toast-region {
@@ -470,4 +480,5 @@ input[type="number"].ui-field::-webkit-inner-spin-button, input[type="number"].u
   .ui-toast, .ui-toast-leave-active { transition: opacity var(--duration-popover) ease; }
   .ui-toast-move { transition: none; }
   @starting-style { .ui-popover, details[open] > .ui-popover, .ui-dialog[open], .ui-toast { transform: none; } }
+  .ui-skeleton::after { animation: none; display: none; }
 }

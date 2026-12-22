@@ -87,10 +87,10 @@ const CRON_PRESETS = [
 ] as const
 const valid = computed(() => name.value.trim() !== "" && prompt.value.trim() !== "" && cwd.value.trim() !== "" && spec.value !== undefined && maxRunMinutes.value >= 1)
 
-async function open(job?: ScheduleJob, folder = ""): Promise<void> {
+async function open(job?: ScheduleJob, folder = "", clone = false): Promise<void> {
   ++generation
-  editing.value = job
-  name.value = job?.name ?? ""
+  editing.value = clone ? undefined : job
+  name.value = job === undefined ? "" : clone ? t("schedules.copyName", { name: job.name }) : job.name
   prompt.value = job?.prompt ?? ""
   cwd.value = job?.cwd ?? folder
   form.value = formFrom(job?.schedule)

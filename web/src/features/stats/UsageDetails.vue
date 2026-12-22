@@ -3,7 +3,9 @@ import { computed, ref } from "vue"
 import { useI18n } from "vue-i18n"
 import { X } from "lucide-vue-next"
 import UiSelect, { type UiSelectEntry } from "../../components/UiSelect.vue"
+import { saveFile } from "../../desktop"
 import type { RequestUsage, SessionStats, UsagePrice } from "../../rpc/protocol"
+import { useToastStore } from "../../stores/toast"
 import { RANGES, cacheSavings, columns, compactNumber, dayNumber, groups, hitRate, modelKey, names, rangeStart, slots, speed, successRate, totals, type BreakdownRow, type Dimension, type Range, type Totals } from "./stats"
 import UsageBreakdown from "./UsageBreakdown.vue"
 import UsageCard from "./UsageCard.vue"
@@ -13,6 +15,7 @@ import UsageTrend from "./UsageTrend.vue"
 /** Model requests in a range ending today, optionally of one provider or model, by model or by provider. */
 const props = defineProps<{ stats: SessionStats; weekStart: number }>()
 const { t, locale } = useI18n()
+const toast = useToastStore()
 const range = ref<Range>("week")
 /** "", `p:<provider id>` or `m:<model key>`. */
 const filter = ref("")
@@ -202,6 +205,21 @@ const cacheInsight = computed(() => {
       : t("stats.cacheHits"),
   }
 })
+/** Prompt tokens read from cache against every prompt token: uncached input, cache reads and cache writes. */
+const cacheEfficiency = computed(() => {
+  const value = sum.value
+  const read = value.cacheReadTokens
+  const write = value.cacheWriteTokens
+  const input = Math.max(0, value.promptTokens - read - write)
+  const total = input + read + write
+  if (total <= 0) return undefined
+  return { rate: read / total, read, write, input, total }
+})
+const cacheEfficiencyLabel = computed(() => {
+  const cache = cacheSummary.value
+  if (cache === undefined) return undefined
+  return cache.priced ? t("stats.savedAmount", { amount: money(cache.savings) }) : t("stats.cacheHits")
+})
 
 function matches(row: RequestUsage): boolean {
   if (filter.value === "") return true
@@ -260,6 +278,10 @@ function sortFigures(value: Totals, share: number): Record<string, number | unde
 }
 
 function drillDown(key: string): void {
+  if (key === "") {
+    filter.value = ""
+    return
+  }
   filter.value = by.value === "model" ? `m:${key}` : `p:${key}`
 }
 
@@ -351,17 +373,15 @@ function csvReport(): string {
   return `${lines.join("\n")}\n`
 }
 
-function exportCsv(): void {
-  if (typeof document === "undefined" || typeof URL === "undefined" || typeof URL.createObjectURL !== "function") return
-  const blob = new Blob(["\uFEFF", csvReport()], { type: "text/csv;charset=utf-8" })
-  const url = URL.createObjectURL(blob)
-  const link = document.createElement("a")
-  link.href = url
-  link.download = `lacus-usage-${range.value}.csv`
-  document.body.appendChild(link)
-  link.click()
-  link.remove()
-  setTimeout(() => URL.revokeObjectURL(url), 1000)
+async function exportCsv(): Promise<void> {
+  const name = `lacus-usage-${range.value}.csv`
+  try {
+    const path = await saveFile(name, "\uFEFF" + csvReport(), "text/csv;charset=utf-8")
+    if (path === undefined) return
+    toast.push({ tone: "success", title: t("export.saved"), description: path })
+  } catch (cause) {
+    toast.push({ tone: "danger", title: t("export.saveFailed"), description: cause instanceof Error ? cause.message : String(cause) })
+  }
 }
 
 defineExpose({ markdownReport, csvReport, exportCsv })
@@ -387,6 +407,27 @@ defineExpose({ markdownReport, csvReport, exportCsv })
       </span>
     </div>
     <UsageTiles :tiles="tiles" />
+    <section v-if="cacheEfficiency" class="usage-cache-kpi" :aria-label="t('stats.cacheEfficiency')">
+      <div class="cache-kpi-main">
+        <div class="cache-kpi-heading">
+          <span class="cache-kpi-label">{{ t("stats.cacheEfficiency") }}</span>
+          <span class="cache-kpi-detail">{{ t("stats.cacheEfficiencyDetail", { rate: percent(cacheEfficiency.rate) }) }}</span>
+        </div>
+        <div class="cache-kpi-metric-row">
+          <strong class="cache-kpi-rate">{{ percent(cacheEfficiency.rate) }}</strong>
+          <span v-if="cacheEfficiencyLabel" class="ui-badge cache-kpi-saved" data-tone="primary" data-size="sm">{{ cacheEfficiencyLabel }}</span>
+        </div>
+        <div class="ui-progress cache-kpi-bar" data-size="md" role="progressbar" :aria-label="t('stats.cacheEfficiency')" aria-valuemin="0" aria-valuemax="100" :aria-valuenow="Math.round(cacheEfficiency.rate * 100)">
+          <span :style="{ '--value': `${Math.min(100, Math.max(0, cacheEfficiency.rate * 100))}%` }" />
+        </div>
+      </div>
+      <dl class="cache-kpi-facts">
+        <div><dt>{{ t("stats.cacheRead") }}</dt><dd>{{ compactNumber(cacheEfficiency.read, locale) }}</dd></div>
+        <div><dt>{{ t("stats.cacheWrite") }}</dt><dd>{{ compactNumber(cacheEfficiency.write, locale) }}</dd></div>
+        <div><dt>{{ t("stats.uncachedPrompt") }}</dt><dd>{{ compactNumber(cacheEfficiency.input, locale) }}</dd></div>
+        <div><dt>{{ t("stats.cacheSavings") }}</dt><dd class="cache-kpi-ink">{{ cacheSummary?.priced ? money(cacheSummary.savings) : compactNumber(cacheEfficiency.read, locale) }}</dd></div>
+      </dl>
+    </section>
     <div v-if="composition.length > 0" class="token-composition">
       <div class="token-composition-top">
         <div class="token-composition-bar" role="img" :aria-label="t('stats.tokenComposition')">
@@ -423,9 +464,9 @@ defineExpose({ markdownReport, csvReport, exportCsv })
 .details-filter-bar { display: flex; }
 .details-filter-chip { color: var(--primary-ink); border-color: color-mix(in oklab, var(--primary) 35%, var(--border)); background: var(--primary-soft); }
 .token-composition { display: grid; gap: var(--space-2); }
-.token-composition-top { display: flex; min-width: 0; align-items: center; gap: var(--space-2); }
+.token-composition-top { display: flex; min-width: 0; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
 .token-composition-bar { display: flex; height: 6px; gap: 2px; overflow: hidden; border-radius: var(--radius-pill); background: var(--muted); }
-.token-composition-top > .token-composition-bar { flex: 1; min-width: 0; }
+.token-composition-top > .token-composition-bar { flex: 1 1 140px; min-width: 140px; }
 .token-composition-segment { min-width: 2px; flex-basis: 0; }
 .token-cache-insight { flex: none; color: var(--primary-ink); background: var(--primary-soft); font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
 .token-composition-legend { display: flex; min-width: 0; flex-wrap: nowrap; align-items: center; gap: var(--space-3); margin: 0; padding: 0; overflow-x: auto; color: var(--muted-foreground); font-size: var(--text-xs); list-style: none; white-space: nowrap; scrollbar-width: thin; }
@@ -433,4 +474,21 @@ defineExpose({ markdownReport, csvReport, exportCsv })
 .token-composition-legend i { width: 7px; height: 7px; flex: none; border-radius: 50%; }
 .token-composition-legend strong { color: var(--foreground); font-family: var(--font-mono); font-size: var(--text-xs); font-variant-numeric: tabular-nums; font-weight: var(--weight-medium); }
 .details-empty { margin: 0; padding: var(--space-8) 0; color: var(--muted-foreground); font-size: var(--text-sm); text-align: center; }
+.usage-cache-kpi { display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr); gap: var(--space-4); padding: var(--space-4) var(--space-5); border: 1px solid color-mix(in oklab, var(--primary) 22%, var(--border)); border-radius: var(--radius-lg); background: linear-gradient(135deg, var(--primary-soft), transparent 72%), var(--card); }
+.cache-kpi-main { display: grid; gap: var(--space-2); align-content: start; min-width: 0; }
+.cache-kpi-heading { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--space-1) var(--space-2); }
+.cache-kpi-label { color: var(--foreground); font-size: var(--text-sm); font-weight: var(--weight-medium); }
+.cache-kpi-detail { color: var(--muted-foreground); font-size: var(--text-xs); font-variant-numeric: tabular-nums; }
+.cache-kpi-metric-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
+.cache-kpi-rate { color: var(--primary-ink); font-size: var(--text-title); font-weight: var(--weight-semibold); font-variant-numeric: tabular-nums; line-height: var(--leading-tight); }
+.cache-kpi-saved { font-variant-numeric: tabular-nums; }
+.cache-kpi-bar { width: 100%; }
+.cache-kpi-bar > span { background: var(--primary); }
+.cache-kpi-facts { display: grid; margin: 0; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-2) var(--space-4); align-content: center; }
+.cache-kpi-facts > div { display: grid; gap: 2px; min-width: 0; }
+.cache-kpi-facts dt { color: var(--muted-foreground); font-size: var(--text-xs); }
+.cache-kpi-facts dd { margin: 0; overflow: hidden; color: var(--foreground); font-size: var(--text-md); font-weight: var(--weight-medium); font-variant-numeric: tabular-nums; text-overflow: ellipsis; white-space: nowrap; }
+.cache-kpi-facts dd.cache-kpi-ink { color: var(--primary-ink); }
+@media (max-width: 560px) { .usage-cache-kpi { grid-template-columns: minmax(0, 1fr); } }
+@media (prefers-reduced-motion: reduce) { .cache-kpi-bar > span { transition: none; } }
 </style>

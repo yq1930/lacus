@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, watch } from "vue"
+import { computed, nextTick, ref, useId, watch } from "vue"
 import { useI18n } from "vue-i18n"
 import { Copy, Download, Menu } from "lucide-vue-next"
 import BrandMark from "../../components/BrandMark.vue"
@@ -39,6 +39,7 @@ const views: View[] = ["daily", "weekly", "cumulative"]
 const hasApp = computed(() => connection.supports("session.stats"))
 /** A build with an account provider has a plan to show, or to sign in for. */
 const hasPlan = computed(() => account.providerId !== undefined)
+const loading = ref(hasApp.value)
 const tabs = computed<Tab[]>(() => hasApp.value && hasPlan.value ? ["app", "plan"] : [])
 const tab = computed<Tab>(() => (selected.value === "plan" || !hasApp.value) && hasPlan.value ? "plan" : "app")
 /** Chinese calendars start the week on Monday. */
@@ -59,6 +60,11 @@ const weeks = computed(() => stats.value === undefined ? [] : weekly(stats.value
 const running = computed(() => stats.value === undefined ? [] : cumulative(stats.value.days, stats.value.today, weekStart.value))
 const dateFormat = computed(() => new Intl.DateTimeFormat(locale.value, { year: "numeric", month: "short", day: "numeric", timeZone: "UTC" }))
 let generation = 0
+const id = useId()
+
+function tabId(option: Tab): string {
+  return `${id}-tab-${option}`
+}
 
 function duration(ms: number | undefined): string {
   if (ms === undefined) return "—"
@@ -94,12 +100,13 @@ function onTabKey(event: KeyboardEvent): void {
   event.preventDefault()
   const list = event.currentTarget as HTMLElement
   select(next)
-  void nextTick(() => list.querySelector<HTMLElement>(`#stats-tab-${next}`)?.focus())
+  void nextTick(() => list.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]')?.focus())
 }
 
 async function load(): Promise<void> {
   if (connection.phase !== "connected" || !hasApp.value) return
   const request = ++generation
+  loading.value = true
   try {
     const value = await connection.client.call("session.stats", {}, readSessionStats)
     if (request !== generation) return
@@ -107,6 +114,8 @@ async function load(): Promise<void> {
     error.value = ""
   } catch (cause) {
     if (request === generation) error.value = cause instanceof Error && cause.message ? cause.message : String(cause)
+  } finally {
+    if (request === generation) loading.value = false
   }
 }
 
@@ -122,7 +131,7 @@ async function copyReport(): Promise<void> {
 }
 
 function exportCsv(): void {
-  details.value?.exportCsv()
+  void details.value?.exportCsv()
 }
 
 /** A window too narrow for a whole chart scrolls it, starting from the newest end. */
@@ -132,7 +141,10 @@ watch([view, stats, tab], async () => {
   if (element !== undefined) element.scrollLeft = element.scrollWidth
 }, { flush: "post" })
 watch(() => connection.phase, (phase) => {
-  if (phase !== "connected") return
+  if (phase !== "connected") {
+    if (phase === "unauthenticated" || phase === "version-mismatch") loading.value = false
+    return
+  }
   void load()
   if (!account.loaded) void account.refresh()
 }, { immediate: true })
@@ -161,9 +173,9 @@ watch(() => connection.phase, (phase) => {
         </div>
       </div>
       <div v-if="tabs.length > 1" class="ui-tabs" role="tablist" :aria-label="t('stats.title')" @keydown="onTabKey">
-        <button v-for="option in tabs" :id="`stats-tab-${option}`" :key="option" type="button" role="tab" aria-controls="stats-panel" :aria-selected="tab === option" :tabindex="tab === option ? 0 : -1" @click="select(option)">{{ t(`stats.${option}`) }}</button>
+        <button v-for="option in tabs" :id="tabId(option)" :key="option" type="button" role="tab" :aria-controls="`${id}-panel`" :aria-selected="tab === option" :tabindex="tab === option ? 0 : -1" @click="select(option)">{{ t(`stats.${option}`) }}</button>
       </div>
-      <div id="stats-panel" class="stats-panel" :role="tabs.length > 1 ? 'tabpanel' : undefined" :aria-labelledby="tabs.length > 1 ? `stats-tab-${tab}` : undefined">
+      <div :id="`${id}-panel`" class="stats-panel" :role="tabs.length > 1 ? 'tabpanel' : undefined" :aria-labelledby="tabs.length > 1 ? tabId(tab) : undefined">
         <PlanUsage v-if="tab === 'plan'" />
         <!-- Hidden rather than removed, so the range and filters outlast a look at the plan. -->
         <div v-show="tab === 'app'" class="stats-app">
@@ -193,6 +205,16 @@ watch(() => connection.phase, (phase) => {
             </UsageCard>
             <UsageDetails ref="details" :stats="stats" :week-start="weekStart" />
           </template>
+          <div v-else-if="loading && !error" class="stats-skeleton" role="status" :aria-label="t('common.loading')">
+            <div class="stats-skeleton-tiles">
+              <div v-for="index in 5" :key="index" class="stats-skeleton-tile">
+                <span class="ui-skeleton stats-skeleton-label" />
+                <span class="ui-skeleton stats-skeleton-value" />
+              </div>
+            </div>
+            <div class="ui-skeleton stats-skeleton-card" />
+            <div class="ui-skeleton stats-skeleton-card stats-skeleton-card-detail" />
+          </div>
         </div>
       </div>
     </div>
@@ -215,4 +237,11 @@ watch(() => connection.phase, (phase) => {
 .stats-body > .ui-tabs { margin-bottom: calc(-1 * var(--space-2)); }
 .stats-panel, .stats-app { display: grid; min-width: 0; gap: var(--space-6); }
 .stats-chart { overflow: auto hidden; }
+.stats-skeleton { display: grid; gap: var(--space-6); }
+.stats-skeleton-tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(128px, 1fr)); gap: var(--space-4); }
+.stats-skeleton-tile { display: grid; gap: var(--space-2); }
+.stats-skeleton-label { width: 60%; height: 12px; border-radius: var(--radius-pill); }
+.stats-skeleton-value { width: 80%; height: 28px; border-radius: var(--control-sm-radius); }
+.stats-skeleton-card { height: 260px; border-radius: var(--radius-lg); }
+.stats-skeleton-card-detail { height: 160px; }
 </style>

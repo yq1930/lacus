@@ -835,9 +835,9 @@ async function setPermission(preset: PermissionPreset): Promise<void> {
       <div v-if="expandedDock" class="composer-panel dock-expanded">
         <GoalBar v-if="expandedDock === 'goal' && shownGoal" :session-id="sessionId" :goal="shownGoal" :writable="view.methods.includes('session.goal.set') && connection.phase === 'connected'" />
         <LoopBar v-else-if="expandedDock === 'loop' && view.loop" :session-id="sessionId" :loop="view.loop" :running="view.running" :writable="view.methods.includes('session.repeat.set') && connection.phase === 'connected'" />
-        <BudgetBar v-else-if="expandedDock === 'budget' && view.budget" :budget="view.budget" :running="view.running" :stopping="view.stopping || stoppingLocal" @stop="stopRun" />
+        <BudgetBar v-else-if="expandedDock === 'budget' && view.budget" :session-id="sessionId" :budget="view.budget" :running="view.running" :stopping="view.stopping || stoppingLocal" @stop="stopRun" />
         <TodoPanel v-else-if="expandedDock === 'todos' && view.todos.length" :session-id="sessionId" :todos="view.todos" />
-        <MembersBar v-else-if="expandedDock === 'members' && membersWorking" :session-id="sessionId" @open="panes.openMember(sessionId, undefined)" />
+        <MembersBar v-else-if="expandedDock === 'members' && membersWorking" :session-id="sessionId" @open="(requestId) => panes.openMember(sessionId, requestId)" />
       </div>
       <div v-if="statusPills.length > 0" class="composer-dock-strip" role="group" :aria-label="t('composer.statusStrip')">
         <button v-for="pill in statusPills" :key="pill.id" type="button" class="ui-chip dock-pill" :aria-pressed="expandedDock === pill.id" :data-tone="pill.tone" v-tooltip="pill.label" @click="toggleDock(pill.id)">

@@ -141,6 +141,7 @@ async function showTerminal(sessionId: string, terminalId: string): Promise<void
   panes.show(sessionId, "terminal")
   try {
     await terminals.load(sessionId)
+    if (!(terminals.bySession[sessionId] ?? []).some((terminal) => terminal.terminalId === terminalId)) await terminals.reload(sessionId)
   } catch {
     return
   }

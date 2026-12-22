@@ -43,6 +43,7 @@ const dialogError = ref("")
 const search = ref("")
 type SourceFilter = "all" | "personal" | "files" | "plugin"
 const sourceFilter = ref<SourceFilter>("all")
+let mounted = true
 const dirty = computed(() => draft.value !== undefined && JSON.stringify(draft.value) !== original.value)
 bindSettingsDirty(dirty)
 const writable = computed(() => connection.supports("settings.edit"))
@@ -132,9 +133,11 @@ async function loadPluginAgents(): Promise<void> {
     return
   }
   try {
-    pluginAgents.value = await connection.client.call("agents.plugins", {}, readPluginAgents)
+    const next = await connection.client.call("agents.plugins", {}, readPluginAgents)
+    if (!mounted) return
+    pluginAgents.value = next
     pluginError.value = ""
-  } catch (cause) { pluginError.value = messageFrom(cause) }
+  } catch (cause) { if (mounted) pluginError.value = messageFrom(cause) }
 }
 
 async function loadFileAgents(): Promise<void> {
@@ -144,22 +147,25 @@ async function loadFileAgents(): Promise<void> {
     return
   }
   try {
-    fileAgents.value = await connection.client.call("agents.files", {}, readAgentFiles)
+    const next = await connection.client.call("agents.files", {}, readAgentFiles)
+    if (!mounted) return
+    fileAgents.value = next
     fileError.value = ""
-  } catch (cause) { fileError.value = messageFrom(cause) }
+  } catch (cause) { if (mounted) fileError.value = messageFrom(cause) }
 }
 
 async function load(): Promise<void> {
-  if (busy.value) return
+  if (!mounted || busy.value) return
   busy.value = true
   error.value = ""
   try {
     if (!connection.supports("settings.view")) throw new Error(s("This server has no subagents.", "此服务器不支持子代理。"))
     const [next] = await Promise.all([connection.client.call("settings.view", { source: "agents", scope: "user" }, readDefinedAgentsSettings), models.load(), loadPluginAgents(), loadFileAgents()])
+    if (!mounted) return
     snapshot.value = next
     if (models.error) error.value = models.error
-  } catch (cause) { error.value = messageFrom(cause) }
-  finally { busy.value = false }
+  } catch (cause) { if (mounted) error.value = messageFrom(cause) }
+  finally { if (mounted) busy.value = false }
 }
 
 function open(agent?: DefinedAgent): void {
@@ -179,10 +185,15 @@ function open(agent?: DefinedAgent): void {
 }
 
 function finishEditing(): void {
+  editor.value?.close()
+  onDialogClose()
+}
+
+function onDialogClose(): void {
   draft.value = undefined
   editing.value = ""
   original.value = ""
-  editor.value?.close()
+  dialogError.value = ""
 }
 
 async function closeEditor(): Promise<void> {
@@ -195,7 +206,8 @@ async function closeEditor(): Promise<void> {
 async function write(agents: DefinedAgent[]): Promise<void> {
   const current = snapshot.value
   if (!current) return
-  snapshot.value = await connection.client.call("settings.edit", { source: "agents", scope: "user", expectedRevision: current.revision, document: definedAgentsDocument(agents), clear: [] }, readDefinedAgentsSettings)
+  const next = await connection.client.call("settings.edit", { source: "agents", scope: "user", expectedRevision: current.revision, document: definedAgentsDocument(agents), clear: [] }, readDefinedAgentsSettings)
+  if (mounted) snapshot.value = next
 }
 
 async function save(): Promise<void> {
@@ -203,6 +215,20 @@ async function save(): Promise<void> {
   if (!current || !snapshot.value || busy.value) return
   dialogError.value = ""
   const name = current.name.trim()
+  if (name === "") {
+    dialogError.value = s("Enter a name.", "请填写名称。")
+    return
+  }
+  const description = current.description.trim()
+  if (description === "") {
+    dialogError.value = s("Describe when to use this subagent.", "请说明什么时候用这个子代理。")
+    return
+  }
+  const instructions = current.instructions.trim()
+  if (instructions === "") {
+    dialogError.value = s("Write the subagent's instructions.", "请填写子代理的说明。")
+    return
+  }
   if (name !== editing.value && snapshot.value.agents.some((agent) => agent.name === name)) {
     dialogError.value = s(`A subagent named “${name}” already exists.`, `已经有名为“${name}”的子代理。`)
     return
@@ -213,43 +239,56 @@ async function save(): Promise<void> {
     return
   }
   const fixed = parseModelKey(current.model)
-  const agent: DefinedAgent = { name, description: current.description.trim(), instructions: current.instructions.trim(), tools, model: fixed ? { providerId: fixed[0], modelId: fixed[1] } : undefined }
+  const agent: DefinedAgent = { name, description, instructions, tools, model: fixed ? { providerId: fixed[0], modelId: fixed[1] } : undefined }
   const others = snapshot.value.agents.filter((existing) => existing.name !== editing.value)
   busy.value = true
   let failed = false
   try {
     await write([...others, agent])
+    if (!mounted) return
     finishEditing()
   } catch (cause) {
+    if (!mounted) return
     dialogError.value = messageFrom(cause)
     failed = true
-  } finally { busy.value = false }
+  } finally { if (mounted) busy.value = false }
   // Reads the agents again once the page is free, so a later save starts from what is stored.
-  if (failed) await load()
+  if (failed && mounted) await load()
 }
 
 async function remove(name: string): Promise<void> {
   if (busy.value) return
+  const inDialog = editing.value === name
   if (await confirm.value?.open(s(`Delete the subagent “${name}”?`, `删除子代理“${name}”？`), { confirmLabel: s("Delete", "删除"), detail: s("Members already working keep their instructions.", "已经在干活的成员不受影响。") }) !== true) return
-  if (!snapshot.value || busy.value) return
+  if (!mounted || !snapshot.value || busy.value) return
   const rest = snapshot.value.agents.filter((agent) => agent.name !== name)
   busy.value = true
-  error.value = ""
+  if (inDialog) dialogError.value = ""
+  else error.value = ""
   let message = ""
   try {
     await write(rest)
+    if (!mounted) return
     if (editing.value === name) finishEditing()
   } catch (cause) { message = messageFrom(cause) }
-  finally { busy.value = false }
-  if (!message) return
+  finally { if (mounted) busy.value = false }
+  if (!message || !mounted) return
+  if (inDialog) {
+    dialogError.value = message
+    await load()
+    return
+  }
   // The read clears the page's error, so the failure is said after it unless the read failed too.
   await load()
-  if (!error.value) error.value = message
+  if (mounted && !error.value) error.value = message
 }
 
 reloadSettingsOnReconnect(connection, load, dirty)
 onMounted(() => void load())
-onBeforeUnmount(() => editor.value?.close())
+onBeforeUnmount(() => {
+  mounted = false
+  editor.value?.close()
+})
 </script>
 
 <template>
@@ -347,7 +386,7 @@ onBeforeUnmount(() => editor.value?.close())
       <p v-else-if="pluginAgents.length > 0" class="settings-panel settings-empty" role="status">{{ s('No matching subagents.', '没有匹配的子代理。') }}</p>
     </template>
 
-    <dialog ref="editor" class="ui-dialog" data-size="lg" aria-labelledby="subagent-editor-title" @cancel="ime.cancel($event, closeEditor)" @compositionstart="ime.onCompositionStart" @compositionend="ime.onCompositionEnd">
+    <dialog ref="editor" class="ui-dialog" data-size="lg" aria-labelledby="subagent-editor-title" @cancel="ime.cancel($event, closeEditor)" @close="onDialogClose" @compositionstart="ime.onCompositionStart" @compositionend="ime.onCompositionEnd">
       <template v-if="draft">
         <header class="ui-dialog-header">
           <div>

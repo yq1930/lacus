@@ -168,6 +168,11 @@ button.settings-row:focus-visible { outline: 2px solid var(--primary); outline-o
 .plugin-empty { display: grid; justify-items: center; gap: var(--space-4); }
 .plugin-empty p { margin: 0; }
 .plugin-empty-actions { justify-content: center; }
+.plugin-capabilities { display: flex; flex-wrap: wrap; gap: 4px; margin: 4px 0 0; }
+.plugin-capability { height: 20px; padding: 0 8px; border-color: color-mix(in oklab, var(--primary) 28%, var(--border)); background: var(--primary-soft); color: var(--primary-ink); font-size: var(--text-2xs); cursor: default; }
+.plugin-skeleton { display: grid; gap: var(--space-2); }
+.plugin-skeleton-bar { width: 180px; height: 32px; border-radius: var(--control-sm-radius); }
+.plugin-skeleton-card { height: 72px; border-radius: var(--radius-xl); }
 
 /* MCP server health summary, tool cards and missing-env badges. */
 .mcp-health-bar { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); margin-bottom: var(--space-3); }

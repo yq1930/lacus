@@ -28,6 +28,7 @@ function onClosed(): void {
 async function open(from?: MouseEvent | HTMLElement): Promise<void> {
   const element = dialog.value
   if (!element) return
+  if (!element.isConnected) return
   const event = typeof MouseEvent !== "undefined" && from instanceof MouseEvent ? from : undefined
   const anchor = event === undefined && from !== undefined && typeof (from as { getBoundingClientRect?: unknown }).getBoundingClientRect === "function"
     ? from as HTMLElement
@@ -46,7 +47,11 @@ async function open(from?: MouseEvent | HTMLElement): Promise<void> {
   expanded.value = true
   if (typeof window !== "undefined") window.addEventListener?.("resize", close)
   await nextTick()
-  const first = typeof element.querySelector === "function" ? element.querySelector<HTMLButtonElement>("button:not(:disabled)") : undefined
+  if (!element.open || !expanded.value || !element.isConnected) {
+    if (typeof window !== "undefined") window.removeEventListener?.("resize", close)
+    return
+  }
+  const first = typeof element.querySelector === "function" ? element.querySelector<HTMLElement>("button:not(:disabled), a[href]") : undefined
   const width = element.offsetWidth || 208
   const height = element.offsetHeight || 0
   if (side !== undefined) {

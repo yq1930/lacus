@@ -8,6 +8,7 @@ import { canChooseWorkspace, openWorkspacePath } from "../../../desktop"
 import { fileLink } from "../../../mentions"
 import type { DeliveredFile } from "../../../rpc/protocol"
 import { useSecretMask } from "../../../secret-mask"
+import { useChatStore } from "../../../stores/chat"
 import { useFilesStore } from "../../../stores/files"
 import { artifactTitle, fencedArtifacts, usePreviewsStore, type Artifact } from "../../../stores/previews"
 import { useToastStore } from "../../../stores/toast"
@@ -20,18 +21,40 @@ import { useUiStore } from "../../../stores/ui"
 const props = defineProps<{ files: readonly DeliveredFile[]; reply?: string }>()
 const { t } = useI18n()
 const link = inject(LINK_CONTEXT)
+const chat = useChatStore()
 const viewer = useFilesStore()
 const previews = usePreviewsStore()
 const toast = useToastStore()
 const ui = useUiStore()
 const mask = useSecretMask()
 const pending = ref<string>()
+const context = computed(() => link?.value)
 
 /** Where the Session has a detail panel to run them in; with secrets masked, as the reply shows them. */
 const artifacts = computed(() => link?.value?.filePane === true && props.reply !== undefined ? fencedArtifacts(mask.value(props.reply)) : [])
 
 function name(path: string): string {
   return path.split(/[/\\]/).at(-1) ?? path
+}
+
+function fileType(path: string): string {
+  const base = name(path)
+  const dot = base.lastIndexOf(".")
+  if (dot <= 0 || dot === base.length - 1) return t("timeline.fileType")
+  return base.slice(dot + 1).toUpperCase().slice(0, 6)
+}
+
+function previewKind(path: string): "html" | "svg" | undefined {
+  const lower = name(path).toLowerCase()
+  if (lower.endsWith(".svg")) return "svg"
+  if (lower.endsWith(".html") || lower.endsWith(".htm")) return "html"
+  return undefined
+}
+
+function absolute(path: string): string {
+  const context = link?.value
+  const base = (context?.base ?? "").replace(/\/+$/, "")
+  return /^[/~]|^[A-Za-z]:[\\/]/.test(path) || base === "" ? path : `${base}/${path}`
 }
 
 async function open(path: string, reveal = false): Promise<void> {
@@ -48,6 +71,25 @@ async function open(path: string, reveal = false): Promise<void> {
       await copyText(path)
       toast.push({ tone: "success", title: t("chat.pathCopied") })
     }
+  } catch (cause) {
+    toast.push({ tone: "danger", title: t("chat.openFailed"), description: String(cause) })
+  } finally {
+    pending.value = undefined
+  }
+}
+
+async function previewFile(path: string): Promise<void> {
+  const context = link?.value
+  const kind = previewKind(path)
+  if (context === undefined || kind === undefined || pending.value !== undefined) return
+  pending.value = path
+  try {
+    const view = await chat.readFile(context.sessionId, absolute(path))
+    if (view.kind !== "text" || view.text.trim() === "") {
+      toast.push({ tone: "info", title: t("chat.openFailed"), description: t("files.binary") })
+      return
+    }
+    previews.showArtifact(context.sessionId, { kind, code: view.text })
   } catch (cause) {
     toast.push({ tone: "danger", title: t("chat.openFailed"), description: String(cause) })
   } finally {
@@ -77,8 +119,7 @@ async function copyPath(path: string): Promise<void> {
 function reference(path: string): void {
   const context = link?.value
   if (context === undefined) return
-  const base = (context.base ?? "").replace(/\/+$/, "")
-  const target = /^[/~]|^[A-Za-z]:[\\/]/.test(path) || base === "" ? path : `${base}/${path}`
+  const target = absolute(path)
   ui.requestComposerInsert(context.sessionId, fileLink(`@${displayPath(path)}`, target))
 }
 </script>
@@ -89,9 +130,13 @@ function reference(path: string): void {
       <button type="button" class="ui-menu-item delivery-file" :title="file.path" :disabled="pending !== undefined" :aria-busy="pending === file.path" @click="open(file.path, $event.metaKey)">
         <File :size="17" aria-hidden="true" />
         <span class="delivery-text">
-          <strong>{{ name(file.path) }}</strong>
-          <small v-if="file.description">{{ file.description }}</small>
+          <span class="delivery-title-row"><strong>{{ name(file.path) }}</strong><span class="ui-badge delivery-type" data-size="sm" data-tone="primary" data-mono>{{ fileType(file.path) }}</span></span>
+          <small v-if="file.description" class="delivery-desc">{{ file.description }}</small>
+          <small class="delivery-path">{{ displayPath(file.path) }}</small>
         </span>
+      </button>
+      <button v-if="context?.filePane === true && previewKind(file.path) !== undefined" type="button" class="ui-icon-button delivery-preview" data-size="sm" data-variant="ghost" :disabled="pending !== undefined" :aria-label="t('files.preview')" v-tooltip="t('files.preview')" @click="previewFile(file.path)">
+        <AppWindow aria-hidden="true" />
       </button>
       <button v-if="canChooseWorkspace" type="button" class="ui-icon-button delivery-reveal" data-size="sm" data-variant="ghost" :aria-label="t('files.reveal')" v-tooltip="t('files.reveal')" :disabled="pending !== undefined" @click="open(file.path, true)">
         <FolderOpen aria-hidden="true" />
@@ -106,7 +151,7 @@ function reference(path: string): void {
         <Shapes v-if="artifact.kind === 'svg'" :size="17" aria-hidden="true" />
         <AppWindow v-else :size="17" aria-hidden="true" />
         <span class="delivery-text">
-          <strong>{{ artifactTitle(artifact) ?? t(artifact.kind === "svg" ? "preview.svg" : "preview.html") }}</strong>
+          <span class="delivery-title-row"><strong>{{ artifactTitle(artifact) ?? t(artifact.kind === "svg" ? "preview.svg" : "preview.html") }}</strong><span class="ui-badge delivery-type" data-size="sm" data-tone="primary" data-mono>{{ artifact.kind === "svg" ? "SVG" : "HTML" }}</span></span>
           <small>{{ t(artifact.kind === "svg" ? "timeline.artifactSvg" : "timeline.artifactHtml") }}</small>
         </span>
       </button>
@@ -120,11 +165,16 @@ function reference(path: string): void {
 .delivery-file { flex: 1; min-width: 0; height: auto; min-height: var(--control-md); align-items: center; text-align: left; }
 .delivery-file > svg { flex: none; color: var(--muted-foreground); }
 .delivery-text { display: grid; min-width: 0; }
-.delivery-text strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: var(--weight-medium); }
-.delivery-text small { overflow: hidden; color: var(--muted-foreground); text-overflow: ellipsis; white-space: nowrap; }
+.delivery-title-row { display: flex; min-width: 0; align-items: center; gap: var(--space-2); }
+.delivery-title-row strong { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: var(--weight-medium); }
+.delivery-type { flex: none; }
+.delivery-text small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.delivery-desc { color: var(--fg-2); }
+.delivery-path { color: var(--muted-foreground); font-family: var(--font-mono); font-size: var(--text-2xs); }
+.delivery-preview { flex: none; }
 .delivery-reveal { flex: none; }
-.delivery-actions { display: inline-flex; flex: none; align-items: center; gap: 1px; opacity: 0; transition: opacity var(--duration-hover) ease; }
-.delivery:is(:hover, :focus-within) .delivery-actions { opacity: 1; }
-@media (hover: none) { .delivery-actions { opacity: 1; } }
+.delivery-actions { display: inline-flex; flex: none; align-items: center; gap: 1px; opacity: 0; pointer-events: none; transition: opacity var(--duration-hover) ease; }
+.delivery:is(:hover, :focus-within) .delivery-actions { opacity: 1; pointer-events: auto; }
+@media (hover: none) { .delivery-actions { opacity: 1; pointer-events: auto; } }
 @media (prefers-reduced-motion: reduce) { .delivery-actions { transition: none; } }
 </style>

@@ -21,6 +21,7 @@ import { useToastStore } from "../../../stores/toast"
 const props = defineProps<{ text: string; skills?: string[]; images?: readonly ImageBlock[]; at: number; quotable: boolean; branchable: boolean; rewindable?: boolean; edit?: MessageEditing; editBlocked?: string; rowKey?: string; reveal?: boolean; loopRun?: number }>()
 const emit = defineEmits<{ quote: [text: string]; branch: [text: string]; rewind: []; openImage: [src: string] }>()
 const { t, locale } = useI18n()
+const toast = useToastStore()
 const shown = useSecretMask()
 const content = ref<HTMLElement>()
 const overflows = ref(false)
@@ -134,16 +135,24 @@ function cancelEdit(): void {
 
 async function sendEdit(): Promise<void> {
   const key = props.rowKey
-  if (!sendable.value || key === undefined || props.edit === undefined) return
+  const edit = props.edit
+  if (!sendable.value || key === undefined || edit === undefined) return
   sending.value = true
   failure.value = ""
   try {
-    await props.edit.send(key, { text: linkMentions(draft.value, mentions), images: kept.value }, restoreCode.value && restoreCount.value > 0)
-    editing.value = false
+    await edit.send(key, { text: linkMentions(draft.value, mentions), images: kept.value }, restoreCode.value && restoreCount.value > 0)
+    edit.parked.delete(key)
+    if (!unmounted) editing.value = false
   } catch (cause) {
-    failure.value = cause instanceof Error ? cause.message : String(cause)
+    const message = cause instanceof Error ? cause.message : String(cause)
+    if (unmounted) {
+      edit.parked.set(key, { draft: draft.value, mentions, images: kept.value, restoreCode: restoreCode.value, restoreCount: restoreCount.value })
+      toast.push({ tone: "danger", title: t("message.editFailed"), description: message })
+    } else {
+      failure.value = message
+    }
   } finally {
-    sending.value = false
+    if (!unmounted) sending.value = false
   }
 }
 
@@ -176,7 +185,7 @@ async function copy(): Promise<void> {
   try {
     await copyText(props.text)
   } catch {
-    if (!unmounted) useToastStore().push({ tone: "danger", title: t("chat.copyFailed") })
+    if (!unmounted) toast.push({ tone: "danger", title: t("chat.copyFailed") })
     return
   }
   if (unmounted) return

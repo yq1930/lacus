@@ -91,7 +91,10 @@ export const useTerminalsStore = defineStore("terminals", () => {
     bumpMutation(sessionId)
     const terminal = await connection.client.call("terminal.open", { owner: sessionId, cwd, cols: 80, rows: 24 }, readOpenedTerminal)
     bumpMutation(sessionId)
-    bySession.value = { ...bySession.value, [sessionId]: [...(bySession.value[sessionId] ?? []), terminal] }
+    const terminals = bySession.value[sessionId] ?? []
+    const existing = terminals.findIndex((item) => item.terminalId === terminal.terminalId)
+    const next = existing === -1 ? [...terminals, terminal] : terminals.map((item, index) => index === existing ? terminal : item)
+    bySession.value = { ...bySession.value, [sessionId]: next }
     activate(sessionId, terminal.terminalId)
   }
 

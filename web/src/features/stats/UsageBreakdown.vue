@@ -8,13 +8,13 @@ import type { BreakdownRow } from "./stats"
 const props = defineProps<{ rows: BreakdownRow[]; columns: { key: string; label: string }[]; heading: string; activeKey?: string }>()
 const emit = defineEmits<{ select: [key: string] }>()
 const { t } = useI18n()
-const SORTABLE = new Set(["tokens", "requests", "hitRate", "speed", "cost"])
+const SORTABLE = new Set(["tokens", "requests", "share", "hitRate", "successRate", "speed", "cost"])
 const sortKey = ref<string>()
 const sortDirection = ref<"asc" | "desc">("desc")
 const segments = computed(() => {
-  const list = props.rows.flatMap((row) => row.slot === undefined || row.share <= 0 ? [] : [{ key: row.key, slot: row.slot, share: row.share }])
+  const list = props.rows.flatMap((row) => row.slot === undefined || row.share <= 0 ? [] : [{ key: row.key, name: row.name, slot: row.slot, share: row.share }])
   const other = props.rows.reduce((sum, row) => row.slot === undefined ? sum + row.share : sum, 0)
-  return other > 0 ? [...list, { key: "", slot: 0, share: other }] : list
+  return other > 0 ? [...list, { key: "", name: t("stats.other"), slot: 0, share: other }] : list
 })
 const sortedRows = computed(() => {
   const key = sortKey.value
@@ -51,12 +51,26 @@ function ariaSort(key: string): "ascending" | "descending" | "none" | undefined 
   if (sortKey.value !== key) return "none"
   return sortDirection.value === "asc" ? "ascending" : "descending"
 }
+function selectKey(key: string): void {
+  if (key !== "") emit("select", props.activeKey === key ? "" : key)
+}
 </script>
 
 <template>
   <div class="usage-breakdown">
-    <div v-if="segments.length > 1" class="breakdown-share" aria-hidden="true">
-      <span v-for="segment in segments" :key="segment.key" :style="{ flexGrow: segment.share, background: `var(--series-${segment.slot})` }" />
+    <div v-if="segments.length > 1" class="breakdown-share" role="group" :aria-label="heading">
+      <button
+        v-for="segment in segments"
+        :key="segment.key"
+        type="button"
+        class="breakdown-share-segment"
+        :aria-pressed="segment.key !== '' && activeKey === segment.key"
+        :aria-label="segment.name"
+        :title="segment.name"
+        :disabled="segment.key === ''"
+        :style="{ flexGrow: segment.share, background: `var(--series-${segment.slot})` }"
+        @click="selectKey(segment.key)"
+      />
     </div>
     <div class="breakdown-scroll app-scroll-viewport">
       <table class="breakdown-table">
@@ -81,9 +95,9 @@ function ariaSort(key: string): "ascending" | "descending" | "none" | undefined 
           </tr>
         </thead>
         <tbody>
-          <tr v-for="row in sortedRows" :key="row.key" class="breakdown-row" :data-active="activeKey === row.key || undefined" @click="emit('select', row.key)">
+          <tr v-for="row in sortedRows" :key="row.key" class="breakdown-row" :data-active="activeKey === row.key || undefined" @click="selectKey(row.key)">
             <th scope="row">
-              <button type="button" class="breakdown-label breakdown-drill" :aria-pressed="activeKey === row.key" @click.stop="emit('select', row.key)">
+              <button type="button" class="breakdown-label breakdown-drill" :aria-pressed="activeKey === row.key" @click.stop="selectKey(row.key)">
                 <span class="breakdown-swatch" :style="{ background: `var(--series-${row.slot ?? 0})` }" aria-hidden="true" />
                 <span class="breakdown-name">
                   <span class="breakdown-title-row">
@@ -105,7 +119,10 @@ function ariaSort(key: string): "ascending" | "descending" | "none" | undefined 
 <style scoped>
 .usage-breakdown { display: grid; gap: var(--space-4); }
 .breakdown-share { display: flex; height: 8px; gap: 2px; overflow: hidden; border-radius: 4px; }
-.breakdown-share > span { min-width: 2px; flex-basis: 0; }
+.breakdown-share-segment { min-width: 2px; flex-basis: 0; padding: 0; border: 0; cursor: pointer; }
+.breakdown-share-segment:disabled { cursor: default; }
+.breakdown-share-segment:focus-visible { outline: none; box-shadow: inset 0 0 0 2px var(--ring); }
+.breakdown-share-segment[aria-pressed="true"] { box-shadow: inset 0 0 0 2px var(--primary-ink); }
 .breakdown-scroll { overflow-x: auto; }
 .breakdown-table { width: 100%; border-collapse: collapse; font-size: var(--text-sm); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .breakdown-table :is(th, td) { padding: var(--space-2) 0 var(--space-2) var(--space-4); border-bottom: 1px solid var(--border); text-align: right; }

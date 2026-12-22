@@ -1,11 +1,12 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from "vue"
+import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref } from "vue"
 import { useI18n } from "vue-i18n"
 import { ChevronDown, Repeat, Square } from "lucide-vue-next"
 import type { Loop } from "../../repeat"
 import { useChatStore } from "../../stores/chat"
 import { useToastStore } from "../../stores/toast"
 import { loopClock, loopNext, loopPace } from "./loop-words"
+import { loopDue } from "../../repeat"
 
 /**
  * The main line's `/loop` above the composer (Repeat §5): how it is timed, which
@@ -22,11 +23,30 @@ const pending = ref(false)
 // The next run's countdown moves on its own.
 const now = ref(Date.now())
 let clock: ReturnType<typeof setInterval> | undefined
-onMounted(() => { clock = setInterval(() => { now.value = Date.now() }, 15_000) })
-onBeforeUnmount(() => clearInterval(clock))
+function startClock(): void {
+  if (clock !== undefined) return
+  now.value = Date.now()
+  clock = setInterval(() => { now.value = Date.now() }, 15_000)
+}
+function stopClock(): void {
+  if (clock === undefined) return
+  clearInterval(clock)
+  clock = undefined
+}
+onMounted(startClock)
+onActivated(startClock)
+onDeactivated(stopClock)
+onBeforeUnmount(stopClock)
 
 const pace = computed(() => loopPace(props.loop, t))
 const next = computed(() => loopNext(props.loop, props.running, now.value, locale.value, t))
+const countdown = computed(() => {
+  const due = loopDue(props.loop)
+  if (due === undefined) return undefined
+  const total = props.loop.every !== undefined ? props.loop.every * 1000 : Math.max(1, due - props.loop.lastRunAt)
+  const remaining = Math.max(0, due - now.value)
+  return { remaining, percent: Math.min(100, Math.max(0, remaining / total * 100)) }
+})
 const hint = computed(() => props.loop.wake?.reason === undefined ? props.loop.prompt : `${props.loop.prompt}\n${t("loop.reason", { reason: props.loop.wake.reason })}`)
 
 async function stop(): Promise<void> {
@@ -62,11 +82,14 @@ async function stop(): Promise<void> {
       <p v-if="loop.wake?.reason" class="loop-note">{{ t("loop.reason", { reason: loop.wake.reason }) }}</p>
       <p class="loop-note">{{ t("loop.expires", { time: loopClock(loop.expiresAt, now, locale) }) }}</p>
     </div>
+    <div v-if="countdown" class="ui-progress loop-countdown" role="progressbar" :aria-label="t('loop.countdown')" aria-valuemin="0" aria-valuemax="100" :aria-valuenow="Math.round(countdown.percent)">
+      <span :style="{ '--value': `${countdown.percent}%` }" />
+    </div>
   </section>
 </template>
 
 <style scoped>
-.loop-bar { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--card); font-size: var(--text-sm); }
+.loop-bar { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; overflow: hidden; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--card); font-size: var(--text-sm); }
 .loop-summary { display: flex; align-items: center; gap: var(--space-2); min-width: 0; padding: var(--space-2) var(--space-3); border: 0; border-radius: var(--radius-lg); background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; }
 .loop-summary:focus-visible { outline: none; box-shadow: inset 0 0 0 2px var(--ring); }
 .loop-icon { flex: none; color: var(--accent-strong); }
@@ -80,4 +103,7 @@ async function stop(): Promise<void> {
 .loop-full { grid-column: 1 / -1; max-height: 30vh; padding: 0 var(--space-3) var(--space-3); overflow-y: auto; }
 .loop-full-prompt { margin: 0; color: var(--fg-2); line-height: 1.5; overflow-wrap: anywhere; white-space: pre-wrap; }
 .loop-note { margin: var(--space-1) 0 0; color: var(--muted-foreground); font-size: var(--text-xs); overflow-wrap: anywhere; }
+.loop-countdown { grid-column: 1 / -1; width: 100%; height: 3px; border-radius: 0; background: var(--primary-soft); }
+.loop-countdown > span { background: var(--primary); }
+@media (prefers-reduced-motion: reduce) { .loop-countdown > span, .loop-chevron { transition: none; } }
 </style>

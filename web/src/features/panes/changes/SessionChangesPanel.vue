@@ -84,6 +84,11 @@ let treeDirectory: string | undefined
 let loadedTreeRevision: number | undefined
 let panelActive = true
 let treeStale = false
+let unmounted = false
+
+function isAdded(status: string): boolean {
+  return status === "A" || status === "?"
+}
 
 function normalizeDirectory(path: string): string {
   return path.replace(/\\/g, "/").replace(/\/+$/, "")
@@ -112,8 +117,8 @@ const visibleTreeGroups = computed<TreeGroup[]>(() => {
       ...group,
       files: group.files.filter((row) => {
         if (hideReviewed.value && isTreeReviewed(row.key)) return false
-        if (quickFilter.value === "added" && row.file.status !== "A") return false
-        if (quickFilter.value === "modified" && (row.file.status === "A" || row.file.status === "D")) return false
+        if (quickFilter.value === "added" && !isAdded(row.file.status)) return false
+        if (quickFilter.value === "modified" && (isAdded(row.file.status) || row.file.status === "D")) return false
         if (quickFilter.value === "deleted" && row.file.status !== "D") return false
         if (quickFilter.value === "notes" && !treeHasNotes(row.key)) return false
         if (query === "") return true
@@ -130,7 +135,7 @@ const statusCounts = computed(() => {
   let deleted = 0
   for (const group of treeGroups.value) {
     for (const row of group.files) {
-      if (row.file.status === "A") added++
+      if (isAdded(row.file.status)) added++
       else if (row.file.status === "D") deleted++
       else modified++
     }
@@ -415,7 +420,7 @@ function applyTree(found: GitChanges): void {
 
 async function loadTree(): Promise<void> {
   const directory = cwd.value
-  if (directory === undefined || !git.changesAvailable) return
+  if (unmounted || directory === undefined || !git.changesAvailable) return
   if (!panelActive) {
     treeStale = true
     return
@@ -563,8 +568,9 @@ function jumpNextUnreviewed(afterKey?: string): void {
       activeChangeKey.value = undefined
       return
     }
-    if (fileFilter.value !== "") {
+    if (fileFilter.value !== "" || quickFilter.value !== "all") {
       fileFilter.value = ""
+      quickFilter.value = "all"
       lastJumpedKey = undefined
     }
     candidates = unreviewedSelections(visibleChangeSelections.value)
@@ -770,16 +776,17 @@ async function copyTreeDiff(row: TreeRow, staged: boolean): Promise<void> {
 
 async function runAction(action: "stage" | "unstage", options: { paths?: string[]; all?: boolean }, key: string): Promise<void> {
   const directory = cwd.value
-  if (directory === undefined || pending.value !== undefined || connection.phase !== "connected") return
+  if (unmounted || directory === undefined || pending.value !== undefined || connection.phase !== "connected") return
   pending.value = key
   try {
     if (action === "stage") await git.stage(directory, options)
     else await git.unstage(directory, options)
+    if (unmounted) return
     await loadTree()
   } catch (cause) {
-    toast.push({ tone: "danger", title: t(action === "stage" ? "git.stageFailed" : "git.unstageFailed"), description: errorMessage(cause) })
+    if (!unmounted) toast.push({ tone: "danger", title: t(action === "stage" ? "git.stageFailed" : "git.unstageFailed"), description: errorMessage(cause) })
   } finally {
-    pending.value = undefined
+    if (!unmounted) pending.value = undefined
   }
 }
 
@@ -823,6 +830,7 @@ onActivated(() => {
   void loadTree()
 })
 onBeforeUnmount(() => {
+  unmounted = true
   panelActive = false
   treeStale = false
   ++treeGeneration
@@ -953,16 +961,17 @@ const visiblePatch = computed(() => {
 async function stageReviewed(): Promise<void> {
   const directory = cwd.value
   const paths = reviewedUnstagedPaths.value
-  if (directory === undefined || paths.length === 0 || pending.value !== undefined || connection.phase !== "connected") return
+  if (unmounted || directory === undefined || paths.length === 0 || pending.value !== undefined || connection.phase !== "connected") return
   pending.value = "stage-reviewed"
   try {
     await git.stage(directory, { paths })
+    if (unmounted) return
     toast.push({ tone: "success", title: t("sessionChanges.stageReviewedDone", { count: paths.length }, paths.length) })
     if (panelActive && cwd.value === directory) await loadTree()
   } catch (cause) {
-    toast.push({ tone: "danger", title: t("git.stageFailed"), description: errorMessage(cause) })
+    if (!unmounted) toast.push({ tone: "danger", title: t("git.stageFailed"), description: errorMessage(cause) })
   } finally {
-    pending.value = undefined
+    if (!unmounted) pending.value = undefined
   }
 }
 

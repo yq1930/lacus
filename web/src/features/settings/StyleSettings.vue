@@ -34,6 +34,7 @@ const original = ref("")
 const dialogError = ref("")
 /** What a pasted Claude Code style file filled in. */
 const filled = ref("")
+let mounted = true
 const dirty = computed(() => draft.value !== undefined && JSON.stringify(draft.value) !== original.value)
 bindSettingsDirty(dirty)
 const writable = computed(() => connection.supports("settings.edit"))
@@ -59,7 +60,7 @@ function summary(style: OwnOutputStyle): string {
 }
 
 async function load(): Promise<void> {
-  if (busy.value) return
+  if (!mounted || busy.value) return
   busy.value = true
   error.value = ""
   try {
@@ -68,25 +69,28 @@ async function load(): Promise<void> {
       connection.client.call("settings.view", { source: "output-style", scope: "user" }, readOutputStyleSettings),
       connection.client.call("settings.view", { source: "output-styles", scope: "user" }, readOwnOutputStylesSettings),
     ])
+    if (!mounted) return
     choice.value = nextChoice
     own.value = nextOwn
     selected.value = nextChoice.style
-  } catch (cause) { error.value = messageFrom(cause) }
-  finally { busy.value = false }
+  } catch (cause) { if (mounted) error.value = messageFrom(cause) }
+  finally { if (mounted) busy.value = false }
 }
 
 /** Stores the choice, "" being the default style. */
 async function writeChoice(style: string): Promise<void> {
   const current = choice.value
   if (!current || current.style === style) return
-  choice.value = await connection.client.call("settings.edit", { source: "output-style", scope: "user", expectedRevision: current.revision, document: style ? { style } : {}, clear: [] }, readOutputStyleSettings)
+  const next = await connection.client.call("settings.edit", { source: "output-style", scope: "user", expectedRevision: current.revision, document: style ? { style } : {}, clear: [] }, readOutputStyleSettings)
+  if (mounted) choice.value = next
 }
 
 /** Stores the styles as given; the server checks them against the source's schema. */
 async function writeStyles(styles: OwnOutputStyle[]): Promise<void> {
   const current = own.value
   if (!current) return
-  own.value = await connection.client.call("settings.edit", { source: "output-styles", scope: "user", expectedRevision: current.revision, document: ownOutputStylesDocument(styles), clear: [] }, readOwnOutputStylesSettings)
+  const next = await connection.client.call("settings.edit", { source: "output-styles", scope: "user", expectedRevision: current.revision, document: ownOutputStylesDocument(styles), clear: [] }, readOwnOutputStylesSettings)
+  if (mounted) own.value = next
 }
 
 /** Reads both sources again after a write failed, so the next write starts from what is stored, then says why it failed unless the read failed too. */
@@ -96,16 +100,17 @@ async function reloadAfter(message: string): Promise<void> {
 }
 
 async function choose(): Promise<void> {
-  if (busy.value) return
+  if (!mounted || busy.value) return
   busy.value = true
   error.value = ""
   let message = ""
   try { await writeChoice(selected.value) }
   catch (cause) {
+    if (!mounted) return
     message = messageFrom(cause)
     selected.value = chosen.value
-  } finally { busy.value = false }
-  if (message) await reloadAfter(message)
+  } finally { if (mounted) busy.value = false }
+  if (message && mounted) await reloadAfter(message)
 }
 
 function open(style?: OwnOutputStyle): void {
@@ -118,11 +123,16 @@ function open(style?: OwnOutputStyle): void {
 }
 
 function finishEditing(): void {
+  editor.value?.close()
+  onDialogClose()
+}
+
+function onDialogClose(): void {
   draft.value = undefined
   editing.value = ""
   original.value = ""
+  dialogError.value = ""
   filled.value = ""
-  editor.value?.close()
 }
 
 async function closeEditor(): Promise<void> {
@@ -151,54 +161,72 @@ async function save(): Promise<void> {
   if (!current || !own.value || !choice.value || busy.value) return
   dialogError.value = ""
   const name = current.name.trim()
+  if (name === "") {
+    dialogError.value = s("Enter a name.", "请填写名称。")
+    return
+  }
+  const instructions = current.instructions.trim()
+  if (instructions === "") {
+    dialogError.value = s("Write the style's instructions.", "请填写指令。")
+    return
+  }
   if (name !== editing.value && own.value.styles.some((style) => style.name === name)) {
     dialogError.value = s(`A style named “${name}” already exists.`, `已经有名为“${name}”的风格。`)
     return
   }
-  const style: OwnOutputStyle = { name, description: current.description.trim(), instructions: current.instructions.trim() }
+  const style: OwnOutputStyle = { name, description: current.description.trim(), instructions }
   const others = own.value.styles.filter((existing) => existing.name !== editing.value)
   const useIt = current.use || editingChosen.value
   busy.value = true
   let failed = false
   try {
     await writeStyles([...others, style])
+    if (!mounted) return
     // The style is stored under its new name, so a retry after a failed choice edits it and still chooses it.
     editing.value = name
     current.use = useIt
     if (useIt) await writeChoice(ownValue(name))
+    if (!mounted) return
     finishEditing()
   } catch (cause) {
+    if (!mounted) return
     dialogError.value = messageFrom(cause)
     failed = true
-  } finally { busy.value = false }
-  if (failed) await load()
+  } finally { if (mounted) busy.value = false }
+  if (failed && mounted) await load()
 }
 
 async function remove(name: string): Promise<void> {
-  if (busy.value) return
+  if (!mounted || busy.value) return
   const inUse = chosen.value === ownValue(name)
   if (await confirm.value?.open(s(`Delete the style “${name}”?`, `删除风格“${name}”？`), { confirmLabel: s("Delete", "删除"), detail: inUse ? s("It is in use, so replies go back to the default style.", "它正在使用，删除后回复改回默认风格。") : undefined }) !== true) return
-  if (!own.value || busy.value) return
+  if (!mounted || !own.value || busy.value) return
   const inDialog = editing.value === name
   busy.value = true
-  error.value = ""
+  if (inDialog) dialogError.value = ""
+  else error.value = ""
   let message = ""
   try {
     await writeStyles(own.value.styles.filter((style) => style.name !== name))
+    if (!mounted) return
     if (inUse) await writeChoice("")
+    if (!mounted) return
     if (inDialog) finishEditing()
   } catch (cause) { message = messageFrom(cause) }
-  finally { busy.value = false }
-  if (!message) return
+  finally { if (mounted) busy.value = false }
+  if (!message || !mounted) return
   if (inDialog) {
     dialogError.value = message
     await load()
-  } else await reloadAfter(message)
+  } else if (mounted) await reloadAfter(message)
 }
 
 reloadSettingsOnReconnect(connection, load, dirty)
 onMounted(() => void load())
-onBeforeUnmount(() => editor.value?.close())
+onBeforeUnmount(() => {
+  mounted = false
+  editor.value?.close()
+})
 </script>
 
 <template>
@@ -245,7 +273,7 @@ onBeforeUnmount(() => editor.value?.close())
       </div>
     </template>
 
-    <dialog ref="editor" class="ui-dialog" data-size="lg" aria-labelledby="style-editor-title" @cancel="ime.cancel($event, closeEditor)" @compositionstart="ime.onCompositionStart" @compositionend="ime.onCompositionEnd">
+    <dialog ref="editor" class="ui-dialog" data-size="lg" aria-labelledby="style-editor-title" @cancel="ime.cancel($event, closeEditor)" @close="onDialogClose" @compositionstart="ime.onCompositionStart" @compositionend="ime.onCompositionEnd">
       <template v-if="draft">
         <header class="ui-dialog-header">
           <div>

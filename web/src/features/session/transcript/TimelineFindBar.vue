@@ -69,11 +69,16 @@ function onKey(event: KeyboardEvent): void {
   if (event.key === "Enter" || isStep(event)) {
     event.preventDefault()
     move(event.shiftKey)
-  } else if (event.key === "Escape") {
-    // Taken here, so the key does not also stop the run.
-    event.preventDefault()
-    emit("close")
   }
+}
+
+/** Escape anywhere in the bar closes it here, so a focused button's key does not bubble to the shell and stop the run. */
+function onBarKey(event: KeyboardEvent): void {
+  if (event.isComposing || event.keyCode === 229) return
+  if (event.key !== "Escape") return
+  event.preventDefault()
+  event.stopPropagation()
+  emit("close")
 }
 
 /**
@@ -115,7 +120,7 @@ onBeforeUnmount(detachWindowKey)
 </script>
 
 <template>
-  <div ref="root" class="timeline-find" role="search" :aria-label="t('find.label')" :data-empty="empty || undefined">
+  <div ref="root" class="timeline-find" role="search" :aria-label="t('find.label')" :data-empty="empty || undefined" @keydown="onBarKey">
     <div class="timeline-find-row">
       <Search :size="14" class="timeline-find-icon" aria-hidden="true" />
       <input

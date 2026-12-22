@@ -5,6 +5,7 @@ import { FileText, Folder, Search } from "lucide-vue-next"
 import type { TextMatch, TextSearch } from "../rpc/files"
 import type { FileCandidate } from "../rpc/protocol"
 import { useDialogImeGuard } from "./dialog-ime"
+import { useFilesStore } from "../stores/files"
 import { useGitStore } from "../stores/git"
 import { shortcutContext } from "../app/shortcuts"
 
@@ -20,6 +21,7 @@ const props = withDefaults(defineProps<{
   title?: string
   root?: string
   showReferenceHint?: boolean
+  sessionId?: string
 }>(), { showReferenceHint: true })
 const emit = defineEmits<{
   select: [file: FileCandidate, line?: number]
@@ -28,6 +30,7 @@ const emit = defineEmits<{
 }>()
 const { t } = useI18n()
 const ime = useDialogImeGuard()
+const files = useFilesStore()
 const git = useGitStore()
 const mac = shortcutContext().mac
 const referenceKeycap = mac ? "⌥↵" : "Alt+↵"
@@ -78,7 +81,26 @@ const groups = computed(() => {
   return [...byFile].map(([path, matches]) => ({ path, matches }))
 })
 const flatMatches = computed(() => groups.value.flatMap((group) => group.matches))
-const activeCount = computed(() => contents.value !== undefined ? flatMatches.value.length : candidates.value.length)
+/** Open files of the Session, the active one first then the most recently opened. */
+const recentFiles = computed<FileCandidate[]>(() => {
+  const sessionId = props.sessionId
+  if (sessionId === undefined) return []
+  const list = files.bySession[sessionId] ?? []
+  if (list.length === 0) return []
+  const active = files.active[sessionId]
+  const ordered = [...list].reverse()
+  const activeIndex = ordered.findIndex((file) => file.path === active)
+  if (activeIndex > 0) ordered.unshift(...ordered.splice(activeIndex, 1))
+  const root = (props.root ?? "").replace(/\/+$/, "")
+  return ordered.map((file) => ({
+    absolutePath: file.path,
+    relativePath: file.view?.relativePath ?? (root !== "" && file.path.startsWith(`${root}/`) ? file.path.slice(root.length + 1) : file.path),
+    dir: false,
+  }))
+})
+const showRecent = computed(() => searchMode.value === "name" && query.value.trim() === "")
+const recentCount = computed(() => showRecent.value ? recentFiles.value.length : 0)
+const activeCount = computed(() => contents.value !== undefined ? flatMatches.value.length : recentCount.value + candidates.value.length)
 const activeDescendant = computed(() => activeIndex.value >= 0 && activeIndex.value < activeCount.value ? optionId(activeIndex.value) : undefined)
 
 function optionId(index: number): string {
@@ -86,6 +108,39 @@ function optionId(index: number): string {
 }
 
 watch([candidates, found], () => { activeIndex.value = 0 })
+watch(activeCount, (count) => { if (activeIndex.value >= count) activeIndex.value = 0 })
+
+/** The candidate under the keyboard cursor, from the recent section or the search results. */
+function activeCandidate(): { candidate: FileCandidate; index: number } | undefined {
+  const index = activeIndex.value
+  if (index < recentCount.value) {
+    const candidate = recentFiles.value[index]
+    return candidate === undefined ? undefined : { candidate, index }
+  }
+  const candidate = candidates.value[index - recentCount.value]
+  return candidate === undefined ? undefined : { candidate, index: index - recentCount.value }
+}
+
+/** Split `path` around the query's matches, for highlighting the hit while keeping its characters. */
+function pathSegments(path: string): Array<{ text: string; hit: boolean }> {
+  const query = searchMode.value === "name" ? nameQuery.value.trim() : ""
+  if (query === "") return [{ text: path, hit: false }]
+  const lowerPath = path.toLowerCase()
+  const lowerQuery = query.toLowerCase()
+  const segments: Array<{ text: string; hit: boolean }> = []
+  let cursor = 0
+  while (cursor < path.length) {
+    const at = lowerPath.indexOf(lowerQuery, cursor)
+    if (at === -1) {
+      segments.push({ text: path.slice(cursor), hit: false })
+      break
+    }
+    if (at > cursor) segments.push({ text: path.slice(cursor, at), hit: false })
+    segments.push({ text: path.slice(at, at + query.length), hit: true })
+    cursor = at + query.length
+  }
+  return segments
+}
 
 function resetResults(): void {
   candidates.value = []
@@ -165,8 +220,8 @@ function onKeydown(event: KeyboardEvent): void {
       const match = flatMatches.value[activeIndex.value]
       if (match !== undefined) choose(match)
     } else {
-      const candidate = candidates.value[activeIndex.value]
-      if (candidate !== undefined) select(candidate, lineNumber.value)
+      const active = activeCandidate()
+      if (active !== undefined) select(active.candidate, lineNumber.value)
     }
   }
 }
@@ -240,6 +295,19 @@ function choose(match: TextMatch): void {
   emit("match", match)
   close()
 }
+function referenceCandidate(candidate: FileCandidate): void {
+  if (candidate.dir) return
+  emit("reference", {
+    relativePath: candidate.relativePath,
+    absolutePath: candidate.absolutePath,
+    ...(lineNumber.value === undefined ? {} : { line: lineNumber.value }),
+  })
+  close()
+}
+function referenceMatch(match: TextMatch): void {
+  emit("reference", { relativePath: match.path, line: match.line })
+  close()
+}
 function referenceActive(): void {
   if (contents.value !== undefined) {
     const match = flatMatches.value[activeIndex.value]
@@ -248,14 +316,8 @@ function referenceActive(): void {
     close()
     return
   }
-  const candidate = candidates.value[activeIndex.value]
-  if (candidate === undefined || candidate.dir) return
-  emit("reference", {
-    relativePath: candidate.relativePath,
-    absolutePath: candidate.absolutePath,
-    ...(lineNumber.value === undefined ? {} : { line: lineNumber.value }),
-  })
-  close()
+  const active = activeCandidate()
+  if (active !== undefined) referenceCandidate(active.candidate)
 }
 
 /** A matched line around its first match of the searched text, as the search's smart case finds it. */
@@ -282,6 +344,17 @@ defineExpose({ open, close })
     </div>
     <div class="file-search ui-field-wrap"><Search aria-hidden="true" /><input ref="field" v-model="query" class="ui-field" role="combobox" :aria-controls="`${id}-results`" aria-expanded="true" :placeholder="searchMode === 'content' ? t('files.searchContentsPlaceholder') : grep ? t('files.findPlaceholder') : t('composer.searchFiles')" :aria-label="searchMode === 'content' ? t('files.searchContentsPlaceholder') : t('composer.searchFiles')" :aria-activedescendant="activeDescendant" @keydown="onKeydown" /></div>
     <div :id="`${id}-results`" class="file-results" role="listbox">
+      <section v-if="showRecent && recentFiles.length > 0" class="recent-files" :aria-label="t('files.recentFiles')">
+        <h3 class="recent-files-title">{{ t("files.recentFiles") }}</h3>
+        <div v-for="(candidate, index) in recentFiles" :key="`recent:${candidate.absolutePath}`" class="file-option" role="presentation">
+          <button :id="optionId(index)" type="button" role="option" class="ui-menu-item" :aria-selected="index === activeIndex" :data-highlighted="index === activeIndex ? '' : undefined" @mouseenter="activeIndex = index" @click="select(candidate, lineNumber)">
+            <FileText aria-hidden="true" />
+            <span class="file-candidate-name"><template v-for="(segment, partIndex) in pathSegments(candidate.relativePath)" :key="partIndex"><mark v-if="segment.hit">{{ segment.text }}</mark><template v-else>{{ segment.text }}</template></template></span>
+            <span v-if="changeMark(candidate) !== undefined" class="ui-badge file-change-badge" data-size="sm" :data-tone="changeTone(candidate)" data-mono>{{ changeMark(candidate) }}</span>
+          </button>
+          <button v-if="showReferenceHint && index === activeIndex" type="button" class="ui-chip file-reference-button" :aria-label="t('files.reference')" v-tooltip="t('files.reference')" @mousedown.prevent @click.stop="referenceCandidate(candidate)">@</button>
+        </div>
+      </section>
       <p v-if="loading" role="status">{{ t("common.loading") }}</p>
       <p v-else-if="error" class="ui-banner" data-tone="danger" role="alert">{{ error }}</p>
       <template v-else-if="contents !== undefined">
@@ -289,21 +362,27 @@ defineExpose({ open, close })
         <p v-else-if="!groups.length" role="status">{{ t("files.noMatches") }}</p>
         <section v-for="group in groups" :key="group.path" class="match-group">
           <h3 class="match-file" :title="group.path">{{ group.path }}</h3>
-          <button v-for="match in group.matches" :id="optionId(match.index)" :key="`${match.line}:${match.column}`" type="button" role="option" class="ui-menu-item match-row" :aria-selected="match.index === activeIndex" :data-highlighted="match.index === activeIndex ? '' : undefined" @mouseenter="activeIndex = match.index" @click="choose(match)">
-            <span class="match-line">{{ match.line }}</span>
-            <span class="match-text">{{ match.parts.before }}<mark>{{ match.parts.hit }}</mark>{{ match.parts.after }}</span>
-          </button>
+          <div v-for="match in group.matches" :key="`${match.line}:${match.column}`" class="file-option" role="presentation">
+            <button :id="optionId(match.index)" type="button" role="option" class="ui-menu-item match-row" :aria-selected="match.index === activeIndex" :data-highlighted="match.index === activeIndex ? '' : undefined" @mouseenter="activeIndex = match.index" @click="choose(match)">
+              <span class="match-line">{{ match.line }}</span>
+              <span class="match-text">{{ match.parts.before }}<mark>{{ match.parts.hit }}</mark>{{ match.parts.after }}</span>
+            </button>
+            <button v-if="showReferenceHint && match.index === activeIndex" type="button" class="ui-chip file-reference-button" :aria-label="t('files.reference')" v-tooltip="t('files.reference')" @mousedown.prevent @click.stop="referenceMatch(match)">@</button>
+          </div>
         </section>
         <p v-if="found?.truncated" class="match-more">{{ t("files.moreMatches") }}</p>
       </template>
       <template v-else>
-        <p v-if="!candidates.length" role="status">{{ t("composer.noFiles") }}</p>
-        <button v-for="(candidate, index) in candidates" :id="optionId(index)" :key="candidate.absolutePath" type="button" role="option" class="ui-menu-item" :aria-selected="index === activeIndex" :data-highlighted="index === activeIndex ? '' : undefined" @mouseenter="activeIndex = index" @click="select(candidate, lineNumber)">
-          <Folder v-if="candidate.dir" aria-hidden="true" /><FileText v-else aria-hidden="true" />
-          <span class="file-candidate-name">{{ candidate.relativePath }}</span>
-          <span v-if="lineNumber !== undefined && !candidate.dir && index === activeIndex" class="ui-badge file-line-badge" data-size="sm" data-mono>:{{ lineNumber }}</span>
-          <span v-if="changeMark(candidate) !== undefined" class="ui-badge file-change-badge" data-size="sm" :data-tone="changeTone(candidate)" data-mono>{{ changeMark(candidate) }}</span>
-        </button>
+        <p v-if="!candidates.length && !(showRecent && recentFiles.length > 0)" role="status">{{ t("composer.noFiles") }}</p>
+        <div v-for="(candidate, index) in candidates" :key="candidate.absolutePath" class="file-option" role="presentation">
+          <button :id="optionId(recentCount + index)" type="button" role="option" class="ui-menu-item" :aria-selected="recentCount + index === activeIndex" :data-highlighted="recentCount + index === activeIndex ? '' : undefined" @mouseenter="activeIndex = recentCount + index" @click="select(candidate, lineNumber)">
+            <Folder v-if="candidate.dir" aria-hidden="true" /><FileText v-else aria-hidden="true" />
+            <span class="file-candidate-name"><template v-for="(segment, partIndex) in pathSegments(candidate.relativePath)" :key="partIndex"><mark v-if="segment.hit">{{ segment.text }}</mark><template v-else>{{ segment.text }}</template></template></span>
+            <span v-if="lineNumber !== undefined && !candidate.dir" class="ui-badge file-line-badge" data-size="sm" data-tone="primary" data-mono>:L{{ lineNumber }}</span>
+            <span v-if="changeMark(candidate) !== undefined" class="ui-badge file-change-badge" data-size="sm" :data-tone="changeTone(candidate)" data-mono>{{ changeMark(candidate) }}</span>
+          </button>
+          <button v-if="showReferenceHint && !candidate.dir && recentCount + index === activeIndex" type="button" class="ui-chip file-reference-button" :aria-label="t('files.reference')" v-tooltip="t('files.reference')" @mousedown.prevent @click.stop="referenceCandidate(candidate)">@</button>
+        </div>
       </template>
     </div>
     <footer class="ui-dialog-footer file-dialog-footer">
@@ -322,6 +401,12 @@ defineExpose({ open, close })
 .file-results .ui-menu-item span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--font-mono); }
 .file-results .ui-menu-item .file-candidate-name { min-width: 0; flex: 1; }
 .file-results .ui-menu-item .ui-badge { flex: none; min-width: 18px; padding: 0 5px; overflow: visible; }
+.file-option { display: flex; min-width: 0; align-items: center; gap: 2px; }
+.file-option > .ui-menu-item { min-width: 0; flex: 1; }
+.file-reference-button { flex: none; height: 22px; min-width: 22px; padding: 0 6px; font-family: var(--font-mono); }
+.recent-files { padding-bottom: var(--space-2); margin-bottom: var(--space-1); border-bottom: 1px solid var(--border); }
+.recent-files-title { margin: 0; padding: var(--space-1) var(--space-2); color: var(--muted-foreground); font-size: var(--text-xs); font-weight: var(--weight-medium); }
+.file-candidate-name mark { border-radius: 3px; background: var(--highlight); color: var(--foreground); }
 .file-dialog-footer { align-items: center; }
 .file-dialog-hint { display: inline-flex; align-items: center; gap: var(--space-1); margin-right: auto; color: var(--muted-foreground); font-size: var(--text-xs); }
 .match-group + .match-group { margin-top: var(--space-2); }
@@ -329,6 +414,6 @@ defineExpose({ open, close })
 .match-row { gap: var(--space-3); }
 .file-results .match-line { flex: none; min-width: 3ch; color: var(--muted-foreground); font-size: var(--text-xs); text-align: right; }
 .file-results .match-text { min-width: 0; flex: 1; }
-.match-text mark { border-radius: 2px; background: var(--highlight); color: inherit; }
+.match-text mark { border-radius: 3px; background: var(--highlight); color: var(--foreground); }
 .file-results .match-more { font-size: var(--text-xs); }
 </style>

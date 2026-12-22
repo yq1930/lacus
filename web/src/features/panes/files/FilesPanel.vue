@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from "vue"
 import { useI18n } from "vue-i18n"
-import { Copy, FileText, FolderSearch, MessageSquarePlus, PanelLeft, Save, Search, X } from "lucide-vue-next"
+import { ChevronDown, Copy, FileText, FolderSearch, MessageSquarePlus, PanelLeft, Save, Search, X } from "lucide-vue-next"
 import { copyText } from "../../../clipboard"
 import ConfirmDialog from "../../../components/ConfirmDialog.vue"
 import RowActionMenu from "../../../components/RowActionMenu.vue"
@@ -340,7 +340,7 @@ onBeforeUnmount(() => {
             :title="file.view?.relativePath ?? file.path"
             @click="files.activate(sessionId, file.path)"
             @dblclick="files.keepOpen(sessionId, file.path)"
-            @click.middle="close(file)"
+            @mousedown.middle.prevent @auxclick.middle.prevent="close(file)"
           >
             <FileText :size="14" aria-hidden="true" />
             <span class="panel-tab-title">{{ name(file.path) }}</span>
@@ -350,6 +350,19 @@ onBeforeUnmount(() => {
           <button type="button" class="panel-tab-close" :aria-label="t('files.close')" @click="close(file)"><X :size="12" aria-hidden="true" /></button>
         </div>
       </div>
+      <RowActionMenu v-if="list.length > 1" :label="t('files.tabSwitcher', { count: list.length })">
+        <template #trigger="{ open, expanded }">
+          <button type="button" class="ui-button files-tab-switcher" data-size="xs" data-variant="ghost" :aria-label="t('files.tabSwitcher', { count: list.length })" aria-haspopup="dialog" :aria-expanded="expanded" v-tooltip="t('files.tabSwitcher', { count: list.length })" @click.stop="open($event.currentTarget as HTMLElement)">
+            <FileText aria-hidden="true" /><span>{{ list.length }}</span><ChevronDown aria-hidden="true" />
+          </button>
+        </template>
+        <button v-for="file in list" :key="`switcher:${file.path}`" type="button" class="ui-menu-item" :aria-current="file.path === current?.path ? 'true' : undefined" @click="files.activate(sessionId, file.path)">
+          <FileText aria-hidden="true" />
+          <span>{{ name(file.path) }}</span>
+          <span v-if="folder(file)" class="ui-menu-meta">{{ folder(file) }}</span>
+          <span v-if="file.draft !== undefined" class="panel-tab-dirty" :aria-label="t('files.unsaved')" />
+        </button>
+      </RowActionMenu>
       <button v-if="dirtyCount >= 2" type="button" class="ui-button files-save-all" data-variant="primary" data-size="xs" :disabled="savingAll" :aria-busy="savingAll" @click="saveAll">
         <Save aria-hidden="true" />{{ t("files.saveAll", { count: dirtyCount }) }}
       </button>
@@ -365,7 +378,7 @@ onBeforeUnmount(() => {
       <FileViewer v-if="current" ref="viewer" :key="current.path" :session-id="sessionId" :file="current" @reveal-folder="revealFolder" />
       <p v-else-if="!listable" class="panel-empty">{{ t("files.empty") }}</p>
     </div>
-    <WorkspaceFileDialog v-if="searchable" ref="finder" :search="search" :grep="files.supports(sessionId, 'session.files.grep') ? (query) => files.grep(sessionId, query) : undefined" :title="t('files.find')" :root="root" @select="pick" @match="match" @reference="referenceFile" />
+    <WorkspaceFileDialog v-if="searchable" ref="finder" :session-id="sessionId" :search="search" :grep="files.supports(sessionId, 'session.files.grep') ? (query) => files.grep(sessionId, query) : undefined" :title="t('files.find')" :root="root" @select="pick" @match="match" @reference="referenceFile" />
   </div>
 </template>
 
@@ -377,6 +390,9 @@ onBeforeUnmount(() => {
 .files-tree { width: 100%; flex: 1; }
 .files-body[data-tree="true"][data-layout="side"]:has(.file-viewer) > .files-tree { width: clamp(180px, 30%, 280px); flex: none; border-right: 1px solid var(--border); }
 .files-body[data-layout="over"] > .files-tree { position: absolute; z-index: 3; inset: 0 auto 0 0; width: min(300px, 85%); border-right: 1px solid var(--border); box-shadow: var(--shadow-pop); }
-.panel-tab-dirty { width: 7px; height: 7px; flex: none; margin-left: 2px; border-radius: 50%; background: var(--foreground); opacity: .7; }
+.panel-tab-dirty { width: 7px; height: 7px; flex: none; margin-left: 2px; border-radius: 50%; background: var(--primary); box-shadow: 0 0 0 2px color-mix(in oklab, var(--primary) 18%, transparent); }
+.files-tab-switcher { flex: none; gap: 3px; padding: 0 6px; }
+.files-tab-switcher > span { font-variant-numeric: tabular-nums; }
+.files-tab-switcher > svg:last-child { width: 12px; height: 12px; }
 .files-save-all { flex: none; margin-right: var(--space-1); }
 </style>

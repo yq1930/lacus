@@ -33,6 +33,7 @@ const loading = ref(false)
 const busy = ref(false)
 const error = ref("")
 const notice = ref("")
+const selected = ref(new Set<string>())
 let sequence = 0
 
 const STATUS_KEYS = {
@@ -42,6 +43,8 @@ const STATUS_KEYS = {
 } as const satisfies Record<Exclude<FileChange["status"], "restorable">, TranslationKey>
 
 const restorable = computed(() => changes.value?.files.filter((file) => file.status === "restorable") ?? [])
+const selectedRestorable = computed(() => restorable.value.filter((file) => selected.value.has(file.path)))
+const allSelected = computed(() => restorable.value.length > 0 && selectedRestorable.value.length === restorable.value.length)
 
 function shown(path: string): string {
   const root = props.cwd?.replace(/[\\/]+$/, "")
@@ -50,8 +53,9 @@ function shown(path: string): string {
 
 async function openFile(path: string): Promise<void> {
   try {
-    await files.open(props.sessionId, path)
+    const opened = await files.open(props.sessionId, path)
     panes.open(props.sessionId, "files")
+    if (opened) close()
   } catch (cause) {
     toast.push({ tone: "danger", title: t("chat.openFailed"), description: cause instanceof Error ? cause.message : String(cause) })
   }
@@ -73,7 +77,11 @@ async function reload(): Promise<void> {
   const request = ++sequence
   try {
     const found = await props.load(turn)
-    if (request === sequence) { changes.value = found; error.value = "" }
+    if (request === sequence) {
+      changes.value = found
+      error.value = ""
+      selected.value = new Set(found.files.filter((file) => file.status === "restorable").map((file) => file.path))
+    }
   } catch (cause) {
     if (request === sequence) error.value = cause instanceof Error ? cause.message : String(cause)
   } finally {
@@ -101,15 +109,27 @@ function cancel(): void {
   if (!busy.value) close()
 }
 
+function togglePath(path: string): void {
+  const next = new Set(selected.value)
+  if (next.has(path)) next.delete(path)
+  else next.add(path)
+  selected.value = next
+}
+
+function toggleAll(): void {
+  selected.value = allSelected.value ? new Set() : new Set(restorable.value.map((file) => file.path))
+}
+
 async function undo(): Promise<void> {
   if (busy.value) return
   const turn = turnId.value
-  if (turn === undefined || restorable.value.length === 0) return
+  const paths = selectedRestorable.value.map((file) => file.path)
+  if (turn === undefined || paths.length === 0) return
   const req = sequence
   busy.value = true
   notice.value = ""
   try {
-    const result = await props.rewind(turn, restorable.value.map((file) => file.path))
+    const result = await props.rewind(turn, paths)
     if (req !== sequence) return
     const count = result.restored.length + result.removed.length
     if (count > 0) toast.push({ tone: "success", title: t("timeline.filesRewound", { count }, count) })
@@ -140,8 +160,13 @@ defineExpose({ open })
       <template v-else-if="changes">
         <p v-if="notice" class="ui-banner" data-tone="warning" role="alert">{{ notice }}</p>
         <p v-if="!changes.files.length" role="status">{{ t("changes.empty") }}</p>
-        <ul v-else class="changes-files">
+        <label v-if="restorable.length > 1" class="ui-choice changes-select-all">
+          <input class="ui-check" type="checkbox" :checked="allSelected" :indeterminate="selectedRestorable.length > 0 && !allSelected" :disabled="busy || changes?.ended !== true" @change="toggleAll">
+          <span>{{ t("changes.selectAllRestorable", { selected: selectedRestorable.length, total: restorable.length }) }}</span>
+        </label>
+        <ul v-if="changes.files.length" class="changes-files">
           <li v-for="file in changes.files" :key="file.path" class="changes-file">
+            <input v-if="file.status === 'restorable'" class="ui-check changes-file-check" type="checkbox" :checked="selected.has(file.path)" :disabled="busy || changes?.ended !== true" :aria-label="t('changes.selectFile', { path: shown(file.path) })" @change="togglePath(file.path)">
             <FilePlus v-if="file.change === 'created'" aria-hidden="true" />
             <FileText v-else aria-hidden="true" />
             <span class="changes-path" :title="file.path">{{ shown(file.path) }}</span>
@@ -167,10 +192,10 @@ defineExpose({ open })
         type="button"
         class="ui-button"
         data-variant="danger"
-        :disabled="busy || changes?.ended !== true"
+        :disabled="busy || changes?.ended !== true || selectedRestorable.length === 0"
         @click="undo"
       >
-        {{ t("changes.undo", { count: restorable.length }, restorable.length) }}
+        {{ t("changes.undo", { count: selectedRestorable.length }, selectedRestorable.length) }}
       </button>
     </footer>
   </dialog>
@@ -180,13 +205,16 @@ defineExpose({ open })
 .changes-body { display: grid; gap: var(--space-3); max-height: 60dvh; overflow: auto; padding: var(--space-3) var(--space-4); }
 .changes-body > p { margin: 0; color: var(--muted-foreground); }
 .changes-files { display: grid; gap: var(--space-1); margin: 0; padding: 0; list-style: none; }
+.changes-select-all { padding: 0 var(--space-1) var(--space-1); color: var(--fg-2); font-size: var(--text-sm); }
+.changes-file-check { flex: none; }
 .changes-file { display: flex; min-width: 0; align-items: center; gap: var(--space-2); font-size: var(--text-md); }
 .changes-file > svg { flex: none; width: 14px; height: 14px; color: var(--muted-foreground); }
 .changes-path { min-width: 0; flex: 1; overflow: hidden; font-family: var(--font-mono); font-size: var(--text-sm); text-overflow: ellipsis; white-space: nowrap; }
 .changes-file .ui-badge { flex: none; }
-.changes-file-actions { display: inline-flex; flex: none; align-items: center; gap: 1px; opacity: 0; transition: opacity var(--duration-hover) ease; }
-.changes-file:is(:hover, :focus-within) .changes-file-actions { opacity: 1; }
-@media (hover: none) { .changes-file-actions { opacity: 1; } }
+.changes-file-actions { display: inline-flex; flex: none; align-items: center; gap: 1px; opacity: 0; pointer-events: none; transition: opacity var(--duration-hover) ease; }
+.changes-file:is(:hover, :focus-within) .changes-file-actions { opacity: 1; pointer-events: auto; }
+@media (hover: none) { .changes-file-actions { opacity: 1; pointer-events: auto; } }
+@media (prefers-reduced-motion: reduce) { .changes-file-actions { transition: none; } }
 .changes-commands { display: grid; gap: var(--space-1); color: var(--muted-foreground); font-size: var(--text-sm); }
 .changes-commands p { margin: 0; }
 .changes-commands code { overflow: hidden; font-family: var(--font-mono); font-size: var(--text-xs); text-overflow: ellipsis; white-space: nowrap; }

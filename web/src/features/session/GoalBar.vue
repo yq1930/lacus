@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { computed, ref } from "vue"
 import { useI18n } from "vue-i18n"
-import { ChevronDown, Pause, Play, Target, X } from "lucide-vue-next"
+import { ChevronDown, Copy, Pause, Play, Target, X } from "lucide-vue-next"
+import { copyText } from "../../clipboard"
 import type { Goal, GoalCall } from "../../goal"
 import { useChatStore } from "../../stores/chat"
 import { useToastStore } from "../../stores/toast"
@@ -22,6 +23,15 @@ const pending = ref(false)
 const status = computed(() => goalStatusWords(props.goal.status, t))
 const tone = computed(() => props.goal.status.kind === "active" ? "primary" : props.goal.status.kind === "blocked" ? "warning" : undefined)
 
+async function copyGoal(): Promise<void> {
+  try {
+    await copyText(props.goal.objective)
+    toast.push({ tone: "success", title: t("goal.copied") })
+  } catch {
+    toast.push({ tone: "danger", title: t("chat.copyFailed") })
+  }
+}
+
 async function write(call: GoalCall): Promise<void> {
   if (pending.value) return
   pending.value = true
@@ -37,7 +47,7 @@ async function write(call: GoalCall): Promise<void> {
 
 <template>
   <section class="goal-bar" :data-status="goal.status.kind" :aria-label="t('goal.bar')">
-    <button type="button" class="goal-summary" :aria-expanded="expanded" :title="expanded ? undefined : goal.objective" @click="expanded = !expanded">
+    <button type="button" class="goal-summary" :aria-expanded="expanded" :title="expanded ? undefined : goal.objective" v-tooltip="expanded ? t('goal.collapse') : t('goal.expand')" @click="expanded = !expanded">
       <Target class="goal-icon" :size="14" aria-hidden="true" />
       <span class="goal-title">{{ t("goal.bar") }}</span>
       <span class="ui-badge" data-size="sm" :data-tone="tone">{{ status }}</span>
@@ -45,14 +55,15 @@ async function write(call: GoalCall): Promise<void> {
       <span v-if="!expanded" class="goal-objective">{{ goal.objective }}</span>
       <ChevronDown class="goal-chevron" :data-open="expanded ? '' : undefined" :size="14" aria-hidden="true" />
     </button>
-    <div v-if="writable" class="goal-actions">
-      <button v-if="goal.status.kind === 'active'" type="button" class="ui-button" data-size="xs" data-variant="ghost" :disabled="pending" @click="write('pause')">
+    <div class="goal-actions">
+      <button type="button" class="ui-icon-button" data-size="xs" data-variant="ghost" :aria-label="t('goal.copy')" v-tooltip="t('goal.copy')" @click="copyGoal"><Copy aria-hidden="true" /></button>
+      <button v-if="writable && goal.status.kind === 'active'" type="button" class="ui-button" data-size="xs" data-variant="ghost" :disabled="pending" @click="write('pause')">
         <Pause aria-hidden="true" />{{ t("goal.pause") }}
       </button>
-      <button v-else type="button" class="ui-button" data-size="xs" data-variant="ghost" :disabled="pending" @click="write('resume')">
+      <button v-else-if="writable" type="button" class="ui-button" data-size="xs" data-variant="ghost" :disabled="pending" @click="write('resume')">
         <Play aria-hidden="true" />{{ t("goal.continue") }}
       </button>
-      <button type="button" class="ui-button" data-size="xs" data-variant="ghost" :disabled="pending" :title="t('goal.clearHint')" @click="write('clear')">
+      <button v-if="writable" type="button" class="ui-button" data-size="xs" data-variant="ghost" :disabled="pending" :title="t('goal.clearHint')" @click="write('clear')">
         <X aria-hidden="true" />{{ t("goal.clear") }}
       </button>
     </div>
@@ -73,4 +84,5 @@ async function write(call: GoalCall): Promise<void> {
 .goal-chevron[data-open] { transform: rotate(180deg); }
 .goal-actions { display: flex; gap: var(--space-1); padding-right: var(--space-2); }
 .goal-full { grid-column: 1 / -1; max-height: 30vh; margin: 0; padding: 0 var(--space-3) var(--space-3); overflow-y: auto; color: var(--fg-2); line-height: 1.5; overflow-wrap: anywhere; white-space: pre-wrap; }
+@media (prefers-reduced-motion: reduce) { .goal-chevron { transition: none; } }
 </style>

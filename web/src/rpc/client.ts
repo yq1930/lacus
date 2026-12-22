@@ -116,7 +116,7 @@ export class RpcClient {
   /** Sends one request and decodes its result with `read`; `progress` receives the call's `management.progress` data until the reply. */
   call<T>(method: string, params: Record<string, unknown>, read: (value: unknown) => T, timeoutMs = REQUEST_TIMEOUT_MS, progress?: (data: unknown) => void): Promise<T> {
     const socket = this.socket
-    if (socket === undefined || socket.readyState !== WebSocket.OPEN) return Promise.reject(new ConnectionLost("Not connected", false))
+    if (socket === undefined || socket.readyState !== WebSocket.OPEN || (!this.handshaken && method !== "hello")) return Promise.reject(new ConnectionLost("Not connected", false))
     const id = this.nextId++
     return new Promise<unknown>((resolve, reject) => {
       const timer = setTimeout(() => {

@@ -43,6 +43,7 @@ export function useSubmenus<Kind extends string>(options: Options) {
       && options.left() + (element.offsetWidth || 0) + GAP + options.width > window.innerWidth - MARGIN
     submenu.value = kind
     await nextTick()
+    if (submenu.value !== kind || !element.isConnected || !element.open) return
     if (inline.value && typeof window !== "undefined" && typeof window.innerHeight === "number" && window.innerHeight > 0) {
       const clamped = Math.max(MARGIN, Math.min(options.top(), Math.max(MARGIN, window.innerHeight - (element.offsetHeight || 0) - MARGIN)))
       options.setTop?.(clamped)
@@ -87,6 +88,7 @@ export function useSubmenus<Kind extends string>(options: Options) {
   }
 
   function onKey(event: KeyboardEvent): void {
+    if (event.isComposing || event.keyCode === 229) return
     const target = event.target as HTMLElement
     const panel = target.closest<HTMLElement>("[data-panel]")
     const kind = target.dataset.submenu as Kind | undefined
@@ -102,10 +104,17 @@ export function useSubmenus<Kind extends string>(options: Options) {
     }
     const menu = options.menu.value
     if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key) || !menu) return
-    event.preventDefault()
     const list = items(panel ?? menu)
+    if (list.length === 0) return
+    event.preventDefault()
     const index = list.indexOf(target)
-    const next = list[event.key === "Home" ? 0 : event.key === "End" ? list.length - 1 : (index + (event.key === "ArrowDown" ? 1 : -1) + list.length) % list.length]
+    const next = event.key === "Home"
+      ? list[0]
+      : event.key === "End"
+        ? list[list.length - 1]
+        : index === -1
+          ? list[event.key === "ArrowDown" ? 0 : list.length - 1]
+          : list[(index + (event.key === "ArrowDown" ? 1 : -1) + list.length) % list.length]
     next?.focus()
     if (!panel && submenu.value !== undefined && next?.dataset.submenu !== submenu.value) closeSubmenu()
   }

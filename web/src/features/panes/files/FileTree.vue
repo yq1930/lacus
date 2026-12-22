@@ -1,10 +1,10 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, watch } from "vue"
+import { computed, nextTick, onBeforeUnmount, ref, watch } from "vue"
 import { useI18n } from "vue-i18n"
 import { AtSign, ChevronRight, ChevronsDownUp, Copy, FileDiff, FileText, Folder, FolderOpen, LoaderCircle, RefreshCw, Search } from "lucide-vue-next"
 import { copyText } from "../../../clipboard"
 import { fileLink } from "../../../mentions"
-import { useFilesStore } from "../../../stores/files"
+import { useFilesStore, type Folder as FolderState } from "../../../stores/files"
 import { useGitStore } from "../../../stores/git"
 import { useToastStore } from "../../../stores/toast"
 import { useUiStore } from "../../../stores/ui"
@@ -39,7 +39,7 @@ type ChangeMark = { kind: ChangeKind; label: string }
 type RowBase = { key: string; path: string; name: string; depth: number }
 type Row =
   | (RowBase & { kind: "file"; change?: ChangeMark })
-  | (RowBase & { kind: "folder"; open: boolean; folderChange?: ChangeKind })
+  | (RowBase & { kind: "folder"; open: boolean; folderChange?: ChangeKind; chain: string[] })
   | (RowBase & { kind: "loading" })
   | (RowBase & { kind: "error"; message: string })
   | (RowBase & { kind: "more" })
@@ -99,9 +99,28 @@ function fileRow(path: string, name: string, depth: number, changeMap: Readonly<
   return { key: path, path, name, depth, kind: "file", ...(status === undefined ? {} : { change: { kind: changeKind(status), label: changeLabel(status) } }) }
 }
 
-function folderRow(path: string, name: string, depth: number, open: boolean, foldersWithChanges: ReadonlyMap<string, ChangeKind>): Row {
+function folderRow(path: string, name: string, depth: number, open: boolean, foldersWithChanges: ReadonlyMap<string, ChangeKind>, chain: string[] = [path]): Row {
   const folderChange = foldersWithChanges.get(path)
-  return { key: path, path, name, depth, kind: "folder", open, ...(folderChange === undefined ? {} : { folderChange }) }
+  return { key: path, path, name, depth, kind: "folder", open, chain, ...(folderChange === undefined ? {} : { folderChange }) }
+}
+
+/** A loaded folder with one folder child compacts that chain into one row, as `a / b / c`. */
+function folderChain(folders: Record<string, FolderState>, path: string, name: string): { path: string; name: string; chain: string[] } {
+  const chain = [path]
+  let current = path
+  let label = name
+  for (;;) {
+    const listing = folders[current]?.listing
+    if (listing === undefined || listing.truncated || listing.entries.length !== 1) break
+    const only = listing.entries[0]
+    if (only === undefined || !only.dir || only.name === "") break
+    const child = `${current}/${only.name}`
+    if (chain.includes(child)) break
+    chain.push(child)
+    current = child
+    label = `${label} / ${only.name}`
+  }
+  return { path: current, name: label, chain }
 }
 
 function loadedRows(changeMap: Readonly<Record<string, string>> | undefined): Row[] {
@@ -126,8 +145,10 @@ function loadedRows(changeMap: Readonly<Record<string, string>> | undefined): Ro
         continue
       }
       const expanded = open.has(path)
-      found.push(folderRow(path, entry.name, depth, expanded, foldersWithChanges))
-      if (expanded) walk(path, depth + 1)
+      const combined = folderChain(folders, path, entry.name)
+      const chainOpen = expanded && combined.chain.every((folder) => open.has(folder))
+      found.push(folderRow(combined.path, combined.name, depth, chainOpen, foldersWithChanges, combined.chain))
+      if (chainOpen) walk(combined.path, depth + 1)
     }
     if (read.listing.truncated) found.push({ key: `${folder}\0more`, path: folder, name: "", depth, kind: "more" })
   }
@@ -265,8 +286,23 @@ function toggleFilter(): void {
     closeFilter()
     return
   }
-  filterOpen.value = true
-  void nextTick(() => filterInput.value?.focus())
+  openFilter()
+}
+function openFilter(): void {
+  if (!filterOpen.value) filterOpen.value = true
+  void nextTick(() => {
+    filterInput.value?.focus()
+    filterInput.value?.select()
+  })
+}
+function onTreeKeydown(event: KeyboardEvent): void {
+  if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return
+  if (event.key !== "/" || event.ctrlKey || event.metaKey || event.altKey) return
+  const target = event.target
+  if (typeof Element !== "undefined" && target instanceof Element && target.closest("input, textarea, select, [contenteditable='true']") !== null) return
+  event.preventDefault()
+  event.stopPropagation()
+  openFilter()
 }
 function toggleChangedOnly(): void {
   if (changedCount.value === 0) return
@@ -317,6 +353,8 @@ function onFilterKeydown(event: KeyboardEvent): void {
 
 const requestedChanges = new Set<string>()
 let revealSeq = 0
+let unmounted = false
+onBeforeUnmount(() => { unmounted = true })
 
 /** Reads Git changes on demand (again when `force`), silently leaving non-Git folders uncolored. */
 async function loadGitChanges(root: string, force = false): Promise<void> {
@@ -398,7 +436,7 @@ async function revealFolder(folder: string): Promise<void> {
   await nextTick()
   if (seq !== revealSeq || props.sessionId !== sessionId) return
   const rows = list.value === undefined ? [] : [...list.value.querySelectorAll<HTMLElement>(".file-tree-row")]
-  rows.find((row) => row.dataset.treeKey === cleaned)?.scrollIntoView?.({ block: "nearest" })
+  rows.find((row) => row.dataset.treeKey === cleaned || (row.dataset.treeChain !== undefined && row.dataset.treeChain.includes(JSON.stringify(cleaned))))?.scrollIntoView?.({ block: "nearest" })
 }
 
 async function refresh(): Promise<void> {
@@ -462,7 +500,42 @@ function toggleFolder(row: Extract<Row, { kind: "folder" }>): void {
     changedCollapsed.value = { ...changedCollapsed.value, [row.path]: changedCollapsed.value[row.path] !== true }
     return
   }
-  void files.toggleFolder(props.sessionId, row.path)
+  if (row.open) {
+    const remove = new Set(row.chain)
+    const open = files.expanded[props.sessionId] ?? []
+    files.expanded = { ...files.expanded, [props.sessionId]: open.filter((path) => !remove.has(path)) }
+    return
+  }
+  void expandFolderChain(row.chain, row.path)
+}
+
+/** Expands a compact chain and reads its folders, continuing through single-folder children so one click reveals the contents. */
+async function expandFolderChain(chain: readonly string[], deepest: string): Promise<void> {
+  const sessionId = props.sessionId
+  const opened = new Set(files.expanded[sessionId] ?? [])
+  for (const path of chain) opened.add(path)
+  files.expanded = { ...files.expanded, [sessionId]: [...opened] }
+  let current = deepest
+  for (let guard = 0; guard < 64; guard++) {
+    const latest = new Set(files.expanded[sessionId] ?? [])
+    if (!latest.has(current)) {
+      latest.add(current)
+      files.expanded = { ...files.expanded, [sessionId]: [...latest] }
+    }
+    if (files.folders[sessionId]?.[current]?.listing === undefined) {
+      await files.readFolder(sessionId, current)
+      if (unmounted || props.sessionId !== sessionId) return
+      const after = files.expanded[sessionId] ?? []
+      if (chain[0] !== undefined && !after.includes(chain[0])) return
+    }
+    const listing = files.folders[sessionId]?.[current]?.listing
+    if (listing === undefined || listing.truncated || listing.entries.length !== 1) break
+    const only = listing.entries[0]
+    if (only === undefined || !only.dir || only.name === "") break
+    const child = `${current}/${only.name}`
+    if (child.length > 4096) break
+    current = child
+  }
 }
 
 function onRowKeydown(event: KeyboardEvent, row: Row): void {
@@ -551,7 +624,7 @@ defineExpose({ revealFolder })
 </script>
 
 <template>
-  <nav class="file-tree" :aria-label="t('files.tree')">
+  <nav class="file-tree" :aria-label="t('files.tree')" @keydown="onTreeKeydown">
     <div class="file-tree-head">
       <span class="file-tree-root" :title="root">{{ workspaceName(root) }}</span>
       <button v-if="changedCount > 0" type="button" class="file-tree-changed-toggle" :aria-pressed="changedOnly" :aria-label="t('files.changedOnly')" v-tooltip="t('files.changedOnly')" @click="toggleChangedOnly">
@@ -591,6 +664,7 @@ defineExpose({ revealFolder })
             role="treeitem"
             class="file-tree-row"
             :data-tree-key="row.key"
+            :data-tree-chain="JSON.stringify(row.chain)"
             :aria-expanded="row.open"
             :tabindex="row.key === rovingKey ? 0 : -1"
             :title="row.path"
@@ -658,10 +732,11 @@ defineExpose({ revealFolder })
 .file-tree-list { min-height: 0; flex: 1; margin: 0; padding: var(--space-1) 0 var(--space-2); overflow: auto; list-style: none; }
 .file-tree-item { position: relative; display: flex; min-width: 0; align-items: center; }
 .file-tree-item:hover { background: var(--hover); }
-.file-tree-item[data-current] { background: var(--muted); }
+.file-tree-item[data-current] { border-radius: var(--control-sm-radius); background: var(--primary-soft); }
 .file-tree-row { display: flex; width: auto; min-width: 0; flex: 1 1 auto; height: 26px; align-items: center; gap: 6px; padding: 0 var(--space-2) 0 calc(var(--space-2) + var(--depth) * 14px); border: 0; background: transparent; color: var(--foreground); font: inherit; font-size: var(--text-sm); text-align: left; cursor: pointer; }
 .file-tree-row:focus-visible { outline: none; background: var(--hover); box-shadow: inset 0 0 0 2px var(--ring); }
 .file-tree-row[aria-current="true"] { font-weight: var(--weight-medium); }
+.file-tree-item[data-current] .file-tree-row, .file-tree-item[data-current] .file-tree-row > svg, .file-tree-item[data-current] .file-tree-name { color: var(--primary-ink); }
 .file-tree-row > svg { width: 14px; height: 14px; flex: none; color: var(--muted-foreground); }
 .file-tree-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .file-tree-name[data-change="modified"] { color: color-mix(in oklab, var(--warning) 62%, var(--foreground)); }

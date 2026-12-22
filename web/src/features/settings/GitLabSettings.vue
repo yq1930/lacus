@@ -26,6 +26,10 @@ const address = computed(() => url.value.trim())
 /** The saved token goes only to the address it was saved for. */
 const keepsToken = computed(() => snapshot.value?.tokenSet === true && address.value !== "" && origin(address.value) === origin(snapshot.value.url))
 const dirty = computed(() => snapshot.value !== undefined && (address.value !== snapshot.value.url || token.value !== ""))
+const configuredHost = computed(() => {
+  const saved = snapshot.value?.url ?? ""
+  return URL.canParse(saved) ? new URL(saved).host : ""
+})
 const problem = computed(() => {
   if (address.value === "") return token.value === "" ? "" : s("Enter the GitLab address.", "请填写 GitLab 地址。")
   return /^https?:\/\/[^/]/i.test(address.value) && URL.canParse(address.value) ? "" : s("Enter a complete URL, including http:// or https://.", "请填写完整的网址，包含 http:// 或 https://。")
@@ -46,23 +50,27 @@ async function load(): Promise<void> {
   saved.value = false
   try {
     if (!connection.supports("settings.view")) throw new Error(s("This server cannot change GitLab settings.", "此服务器不支持修改 GitLab 设置。"))
-    apply(await connection.client.call("settings.view", { source: "gitlab", scope: "user" }, readGitLabSettings))
-  } catch (cause) { error.value = messageFrom(cause) }
-  finally { busy.value = false }
+    const next = await connection.client.call("settings.view", { source: "gitlab", scope: "user" }, readGitLabSettings)
+    if (!mounted) return
+    apply(next)
+  } catch (cause) { if (mounted) error.value = messageFrom(cause) }
+  finally { if (mounted) busy.value = false }
 }
 async function save(): Promise<void> {
   const current = snapshot.value
-  if (!current || !dirty.value || problem.value !== "" || busy.value) return
+  if (!mounted || !current || !dirty.value || problem.value !== "" || busy.value) return
   busy.value = true
   error.value = ""
   saved.value = false
   try {
     const document = address.value === "" ? {} : { url: address.value, ...(token.value === "" ? {} : { token: token.value }) }
     const clear = current.tokenSet && token.value === "" && !keepsToken.value ? ["/token"] : []
-    apply(await connection.client.call("settings.edit", { source: "gitlab", scope: "user", expectedRevision: current.revision, document, clear }, readGitLabSettings))
+    const next = await connection.client.call("settings.edit", { source: "gitlab", scope: "user", expectedRevision: current.revision, document, clear }, readGitLabSettings)
+    if (!mounted) return
+    apply(next)
     saved.value = true
-  } catch (cause) { error.value = messageFrom(cause) }
-  finally { busy.value = false }
+  } catch (cause) { if (mounted) error.value = messageFrom(cause) }
+  finally { if (mounted) busy.value = false }
 }
 reloadSettingsOnReconnect(connection, load, dirty)
 onMounted(load)
@@ -80,16 +88,20 @@ onBeforeUnmount(() => {
     </header>
     <GeneralSettingsStatus :busy="busy" :error="error" :saved="saved && !dirty" @reload="load" />
     <form v-if="snapshot" class="settings-form" @submit.prevent="save">
-      <fieldset class="settings-fieldset" :disabled="busy || !connection.supports('settings.edit')">
+      <fieldset class="settings-fieldset" :disabled="busy || !connection.supports('settings.edit') || connection.phase !== 'connected'">
         <div class="settings-panel">
           <section class="settings-control-line" aria-labelledby="gitlab-url">
-            <div class="settings-control-label"><h3 id="gitlab-url">{{ s('Address', '地址') }}</h3></div>
+            <div class="settings-control-label">
+              <h3 id="gitlab-url">{{ s('Address', '地址') }}</h3>
+              <p v-if="configuredHost" class="gitlab-host-line"><span class="ui-badge" data-tone="primary" data-mono>{{ configuredHost }}</span></p>
+            </div>
             <input v-model="url" class="ui-field" data-size="md" type="url" spellcheck="false" autocomplete="off" aria-labelledby="gitlab-url" placeholder="https://gitlab.example.com">
           </section>
           <section class="settings-control-line" aria-labelledby="gitlab-token">
             <div class="settings-control-label">
               <h3 id="gitlab-token">{{ s('Personal access token', '个人访问令牌') }}</h3>
               <p v-if="keepsToken" id="gitlab-token-note">{{ s('Saved. Leave empty to keep it.', '已保存，留空则保持不变。') }}</p>
+              <p class="gitlab-scope-hint">{{ s('Requires the read_api scope.', '需要 read_api 权限。') }} <code class="ui-badge" data-size="sm" data-tone="primary" data-mono>read_api</code></p>
             </div>
             <input v-model="token" class="ui-field" data-size="md" type="password" autocomplete="new-password" spellcheck="false" aria-labelledby="gitlab-token" :aria-describedby="keepsToken ? 'gitlab-token-note' : undefined" :placeholder="keepsToken ? '••••••••' : ''">
           </section>
@@ -102,3 +114,7 @@ onBeforeUnmount(() => {
     </form>
   </article>
 </template>
+
+<style scoped>
+.gitlab-host-line, .gitlab-scope-hint { display: flex; align-items: center; gap: var(--space-2); margin: var(--space-1) 0 0; color: var(--muted-foreground); font-size: var(--text-xs); }
+</style>

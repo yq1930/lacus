@@ -25,14 +25,14 @@ const EVENTS: { id: NotificationEvent; label: Bilingual }[] = [
   { id: "scheduleEnded", label: ["Scheduled task results", "定时任务结果"] },
 ]
 
-type ChannelForm = { enabled: boolean; webhook: string; secret: string; forget: boolean }
+type ChannelForm = { enabled: boolean; webhook: string; secret: string; forget: boolean; clearSecret: boolean }
 const s = useSettingsText()
 const { locale } = useI18n()
 const connection = useConnectionStore()
 const prefs = usePreferencesStore()
 const confirm = ref<InstanceType<typeof ConfirmDialog>>()
 const snapshot = ref<NotificationSettings>()
-const form = reactive(Object.fromEntries(NOTIFICATION_CHANNELS.map((id) => [id, { enabled: false, webhook: "", secret: "", forget: false }])) as Record<NotificationChannel, ChannelForm>)
+const form = reactive(Object.fromEntries(NOTIFICATION_CHANNELS.map((id) => [id, { enabled: false, webhook: "", secret: "", forget: false, clearSecret: false }])) as Record<NotificationChannel, ChannelForm>)
 const events = reactive(Object.fromEntries(NOTIFICATION_EVENTS.map((id) => [id, true])) as Record<NotificationEvent, boolean>)
 const busy = ref(false)
 const error = ref("")
@@ -52,7 +52,7 @@ const editable = computed(() => connection.supports("settings.edit"))
 const dirty = computed(() => {
   const current = snapshot.value
   return current !== undefined && (
-    NOTIFICATION_CHANNELS.some((id) => form[id].enabled !== current.channels[id].enabled || form[id].webhook.trim() !== "" || form[id].secret.trim() !== "" || form[id].forget)
+    NOTIFICATION_CHANNELS.some((id) => form[id].enabled !== current.channels[id].enabled || form[id].webhook.trim() !== "" || form[id].secret.trim() !== "" || form[id].forget || form[id].clearSecret)
     || NOTIFICATION_EVENTS.some((id) => events[id] !== current.events[id])
   )
 })
@@ -60,7 +60,12 @@ function keepsWebhook(id: NotificationChannel): boolean {
   return snapshot.value?.channels[id].webhookSet === true && !form[id].forget
 }
 function keepsSecret(id: NotificationChannel): boolean {
-  return snapshot.value?.channels[id].secretSet === true && !form[id].forget
+  return snapshot.value?.channels[id].secretSet === true && !form[id].forget && !form[id].clearSecret
+}
+function channelStatus(id: NotificationChannel): { tone?: "success" | "primary"; label: string } {
+  if (form[id].enabled) return { tone: "success", label: s("Enabled", "已启用") }
+  if (snapshot.value?.channels[id].webhookSet === true && !form[id].forget) return { tone: "primary", label: s("Configured", "已配置") }
+  return { label: s("Not configured", "未配置") }
 }
 const problem = computed(() => {
   for (const { id, name } of CHANNELS) {
@@ -71,11 +76,11 @@ const problem = computed(() => {
   return ""
 })
 bindSettingsDirty(dirty)
-watch(() => NOTIFICATION_CHANNELS.map((id) => [form[id].enabled, form[id].webhook, form[id].secret, form[id].forget]), clearTest)
+watch(() => NOTIFICATION_CHANNELS.map((id) => [form[id].enabled, form[id].webhook, form[id].secret, form[id].forget, form[id].clearSecret]), clearTest)
 
 function apply(next: NotificationSettings): void {
   snapshot.value = next
-  for (const id of NOTIFICATION_CHANNELS) Object.assign(form[id], { enabled: next.channels[id].enabled, webhook: "", secret: "", forget: false })
+  for (const id of NOTIFICATION_CHANNELS) Object.assign(form[id], { enabled: next.channels[id].enabled, webhook: "", secret: "", forget: false, clearSecret: false })
   Object.assign(events, next.events)
   clearTest()
 }
@@ -89,13 +94,15 @@ async function load(): Promise<void> {
   clearTest()
   try {
     if (!connection.supports("settings.view") || !connection.supports("notifications.test")) throw new Error(s("This server cannot send notifications.", "此服务器不支持推送通知。"))
-    apply(await connection.client.call("settings.view", { source: "notifications", scope: "user" }, readNotificationSettings))
-  } catch (cause) { error.value = messageFrom(cause) }
-  finally { busy.value = false }
+    const next = await connection.client.call("settings.view", { source: "notifications", scope: "user" }, readNotificationSettings)
+    if (!mounted) return
+    apply(next)
+  } catch (cause) { if (mounted) error.value = messageFrom(cause) }
+  finally { if (mounted) busy.value = false }
 }
 async function save(): Promise<void> {
   const current = snapshot.value
-  if (!current || !dirty.value || problem.value !== "" || busy.value) return
+  if (!mounted || !current || !dirty.value || problem.value !== "" || busy.value || connection.phase !== "connected") return
   busy.value = true
   error.value = ""
   saved.value = false
@@ -103,29 +110,43 @@ async function save(): Promise<void> {
     const channels = Object.fromEntries(CHANNELS.map(({ id, secret }) => {
       const webhook = form[id].webhook.trim()
       // Removing a channel hides its secret field, so a secret typed before is not kept.
-      const typed = secret === undefined || form[id].forget ? "" : form[id].secret.trim()
+      const typed = secret === undefined || form[id].forget || form[id].clearSecret ? "" : form[id].secret.trim()
       return [id, { enabled: form[id].enabled, ...(webhook === "" ? {} : { webhook }), ...(typed === "" ? {} : { secret: typed }) }]
     }))
-    const clear = CHANNELS.flatMap(({ id, secret }) => !form[id].forget ? [] : [
-      ...(form[id].webhook.trim() === "" ? [`/channels/${id}/webhook`] : []),
-      ...(secret !== undefined ? [`/channels/${id}/secret`] : []),
-    ])
+    const clear = CHANNELS.flatMap(({ id, secret }) => {
+      const paths: string[] = []
+      if (form[id].forget && form[id].webhook.trim() === "") paths.push(`/channels/${id}/webhook`)
+      if (secret !== undefined && (form[id].forget || form[id].clearSecret)) paths.push(`/channels/${id}/secret`)
+      return paths
+    })
     const document = { ...current.document, channels, events: { ...events }, language: locale.value.startsWith("zh") ? "zh" : "en" }
-    apply(await connection.client.call("settings.edit", { source: "notifications", scope: "user", expectedRevision: current.revision, document, clear }, readNotificationSettings))
+    const next = await connection.client.call("settings.edit", { source: "notifications", scope: "user", expectedRevision: current.revision, document, clear }, readNotificationSettings)
+    if (!mounted) return
+    apply(next)
     saved.value = true
-  } catch (cause) { error.value = messageFrom(cause) }
-  finally { busy.value = false }
+  } catch (cause) { if (mounted) error.value = messageFrom(cause) }
+  finally { if (mounted) busy.value = false }
 }
 function forget(id: NotificationChannel): void {
   form[id].forget = !form[id].forget
   if (form[id].forget) {
     form[id].enabled = false
     form[id].secret = ""
+    form[id].clearSecret = false
   }
   clearTest()
 }
+function toggleClearSecret(id: NotificationChannel): void {
+  form[id].clearSecret = !form[id].clearSecret
+  if (form[id].clearSecret) form[id].secret = ""
+  clearTest()
+}
+function onSecretInput(id: NotificationChannel, event: Event): void {
+  const target = event.target as HTMLInputElement | null
+  if (target !== null && target.value.trim() !== "") form[id].clearSecret = false
+}
 async function test(id: NotificationChannel): Promise<void> {
-  if (testing.value !== undefined) return
+  if (testing.value !== undefined || connection.phase !== "connected") return
   const seq = ++testSeq
   testing.value = id
   delete tested[id]
@@ -137,7 +158,7 @@ async function test(id: NotificationChannel): Promise<void> {
     if (!mounted || seq !== testSeq) return
     const reason = cause instanceof RpcError && cause.appError === "delivery_failed" ? s(`Not delivered: ${cause.message}`, `发送失败：${cause.message}`) : messageFrom(cause)
     tested[id] = { ok: false, text: reason }
-  } finally { if (seq === testSeq) testing.value = undefined }
+  } finally { if (mounted && seq === testSeq) testing.value = undefined }
 }
 reloadSettingsOnReconnect(connection, load, dirty)
 onMounted(load)
@@ -184,7 +205,9 @@ onBeforeUnmount(() => {
       <fieldset class="settings-fieldset" :disabled="busy || !editable || connection.phase !== 'connected'">
         <div v-for="channel in CHANNELS" :key="channel.id" class="settings-panel">
           <section class="settings-control-line" data-control="switch" :aria-labelledby="`notify-${channel.id}`">
-            <div class="settings-control-label"><h3 :id="`notify-${channel.id}`">{{ s(...channel.name) }}</h3></div>
+            <div class="settings-control-label">
+              <h3 :id="`notify-${channel.id}`" class="notify-channel-title">{{ s(...channel.name) }}<span class="ui-badge" data-size="sm" :data-tone="channelStatus(channel.id).tone">{{ channelStatus(channel.id).label }}</span></h3>
+            </div>
             <div class="notify-channel-actions">
               <button
                 v-if="snapshot.channels[channel.id].webhookSet"
@@ -192,7 +215,7 @@ onBeforeUnmount(() => {
                 class="ui-button"
                 data-size="sm"
                 data-variant="ghost"
-                :disabled="dirty || testing !== undefined"
+                :disabled="dirty || testing !== undefined || connection.phase !== 'connected' || busy"
                 v-tooltip="dirty ? s('Save first', '请先保存') : undefined"
                 @click="test(channel.id)"
               >{{ testing === channel.id ? s('Sending…', '发送中…') : s('Send test message', '发送测试消息') }}</button>
@@ -213,9 +236,12 @@ onBeforeUnmount(() => {
             <section v-if="channel.secret && !form[channel.id].forget" class="settings-control-line" :aria-labelledby="`notify-${channel.id}-secret`">
               <div class="settings-control-label">
                 <h4 :id="`notify-${channel.id}-secret`">{{ s(...channel.secret) }}</h4>
-                <p v-if="keepsSecret(channel.id)">{{ s('Saved. Leave empty to keep it.', '已保存，留空则保持不变。') }}</p>
+                <p v-if="snapshot.channels[channel.id].secretSet" class="notify-saved">
+                  <span>{{ form[channel.id].clearSecret ? s('Cleared when you save.', '保存后清除。') : s('Saved. Leave empty to keep it.', '已保存，留空则保持不变。') }}</span>
+                  <button type="button" class="ui-button" data-size="xs" data-variant="ghost" @click="toggleClearSecret(channel.id)">{{ form[channel.id].clearSecret ? s('Undo', '撤销') : s('Clear signing secret', '清除签名密钥') }}</button>
+                </p>
               </div>
-              <input v-model="form[channel.id].secret" class="ui-field" data-size="md" type="password" autocomplete="off" spellcheck="false" :aria-labelledby="`notify-${channel.id}-secret`" :placeholder="keepsSecret(channel.id) ? '••••••••' : s('Optional', '可选')">
+              <input v-model="form[channel.id].secret" class="ui-field" data-size="md" type="password" autocomplete="off" spellcheck="false" :aria-labelledby="`notify-${channel.id}-secret`" :disabled="form[channel.id].clearSecret" :placeholder="keepsSecret(channel.id) ? '••••••••' : form[channel.id].clearSecret ? '' : s('Optional', '可选')" @input="onSecretInput(channel.id, $event)">
             </section>
           </template>
           <p v-if="tested[channel.id]" class="notify-test-result" :data-ok="tested[channel.id]!.ok || undefined" role="status">{{ tested[channel.id]!.text }}</p>
@@ -238,6 +264,7 @@ onBeforeUnmount(() => {
 
 <style scoped>
 .notify-channel-actions { display: inline-flex; align-items: center; gap: var(--space-3); }
+.notify-channel-title { display: inline-flex; align-items: center; gap: var(--space-2); }
 .notify-saved { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1) var(--space-2); }
 .notify-test-result { margin: 0; padding: var(--space-3) var(--space-5); border-top: 1px solid var(--border); color: var(--danger); font-size: var(--text-md); overflow-wrap: anywhere; }
 .notify-test-result[data-ok] { color: var(--success); }

@@ -1,11 +1,15 @@
 <script setup lang="ts">
 import { computed, inject, ref, watch } from "vue"
 import { useI18n } from "vue-i18n"
-import { Copy, LoaderCircle, SearchCheck, Wrench } from "lucide-vue-next"
+import { Copy, Crosshair, LoaderCircle, MessageSquarePlus, SearchCheck, Wrench } from "lucide-vue-next"
 import { copyText } from "../clipboard"
+import { LINK_CONTEXT } from "./link-context"
 import { QUICK_REPLY } from "../quick-replies"
 import { findingHref, findingWhere, parseFindings, type Finding, type Severity } from "../review-findings"
+import { useFilesStore } from "../stores/files"
+import { usePanesStore } from "../stores/panes"
 import { useToastStore } from "../stores/toast"
+import { useUiStore } from "../stores/ui"
 
 /**
  * A reply's ```findings block, which markstream hands here in place of its code
@@ -22,7 +26,12 @@ const props = defineProps<{ node: { code?: string; raw?: string; loading?: boole
 
 const { t } = useI18n()
 const toast = useToastStore()
+const files = useFilesStore()
+const panes = usePanesStore()
+const ui = useUiStore()
 const reply = inject(QUICK_REPLY, undefined)
+const link = inject(LINK_CONTEXT, undefined)
+const context = computed(() => link?.value)
 
 /** How a severity's badge reads: the two worst in the danger colour, critical filled. */
 const TONES: Record<Severity, string | undefined> = { critical: "danger", high: "danger", medium: "warning", low: undefined }
@@ -47,6 +56,9 @@ const severityCounts = computed(() => {
 const severityKeys = computed(() => SEVERITY_ORDER.filter((key) => (severityCounts.value[key] ?? 0) > 0))
 const showSeverityFilter = computed(() => (findings.value?.length ?? 0) >= 4 && severityKeys.value.length >= 2)
 const visibleFindings = computed(() => (findings.value ?? []).flatMap((finding, index) => activeSeverity.value === null || finding.severity === activeSeverity.value ? [{ finding, index }] : []))
+const visibleChosen = computed(() => visibleFindings.value.filter((item) => chosen.value.has(item.index)))
+const visibleIndexSet = computed(() => new Set(visibleFindings.value.map((item) => item.index)))
+const hiddenChosen = computed(() => (findings.value ?? []).reduce((count, _, index) => chosen.value.has(index) && !visibleIndexSet.value.has(index) ? count + 1 : count, 0))
 
 watch(() => findings.value?.map((finding) => finding.unsure).join(), () => {
   chosen.value = new Set((findings.value ?? []).flatMap((finding, index) => finding.unsure ? [] : [index]))
@@ -57,6 +69,16 @@ watch(severityKeys, (keys) => {
 watch(showSeverityFilter, (show) => { if (!show) activeSeverity.value = null })
 
 const all = computed(() => findings.value !== undefined && chosen.value.size === findings.value.length)
+const visibleAll = computed(() => visibleFindings.value.length > 0 && visibleChosen.value.length === visibleFindings.value.length)
+const visibleIndeterminate = computed(() => visibleChosen.value.length > 0 && !visibleAll.value)
+const copyTargets = computed(() => {
+  const list = findings.value ?? []
+  if (activeSeverity.value !== null) return (visibleChosen.value.length > 0 ? visibleChosen.value : visibleFindings.value).map((item) => item.finding)
+  return send.value !== undefined && chosen.value.size > 0 ? list.filter((_, index) => chosen.value.has(index)) : list
+})
+const copyLabel = computed(() => activeSeverity.value !== null
+  ? t("findings.copyChecklistCount", { count: copyTargets.value.length }, copyTargets.value.length)
+  : t("findings.copyChecklist"))
 
 function toggle(index: number): void {
   const next = new Set(chosen.value)
@@ -65,7 +87,10 @@ function toggle(index: number): void {
 }
 
 function toggleAll(): void {
-  chosen.value = all.value ? new Set() : new Set((findings.value ?? []).map((_, index) => index))
+  const next = new Set(chosen.value)
+  if (visibleAll.value) for (const item of visibleFindings.value) next.delete(item.index)
+  else for (const item of visibleFindings.value) next.add(item.index)
+  chosen.value = next
 }
 
 function toggleSeverity(key: Severity): void {
@@ -83,8 +108,8 @@ function checklist(list: readonly Finding[]): string {
 
 async function copyChecklist(): Promise<void> {
   const list = findings.value
-  if (list === undefined || list.length === 0 || copying.value) return
-  const picked = send.value !== undefined && chosen.value.size > 0 ? list.filter((_, index) => chosen.value.has(index)) : list
+  const picked = copyTargets.value
+  if (list === undefined || list.length === 0 || picked.length === 0 || copying.value) return
   copying.value = true
   try {
     await copyText(checklist(picked))
@@ -113,8 +138,8 @@ function request(picked: readonly Finding[], every: boolean): string {
 async function fix(): Promise<void> {
   const submit = send.value
   const list = findings.value
-  if (submit === undefined || list === undefined || sending.value || chosen.value.size === 0) return
-  const picked = list.filter((_, index) => chosen.value.has(index))
+  if (submit === undefined || list === undefined || sending.value || visibleChosen.value.length === 0) return
+  const picked = visibleChosen.value.map((item) => item.finding)
   sending.value = true
   try {
     await submit(request(picked, picked.length === list.length))
@@ -123,6 +148,27 @@ async function fix(): Promise<void> {
   } finally {
     sending.value = false
   }
+}
+
+/** Opens the finding's file at its lines, or inserts a focused follow-up in the composer when there is no file. */
+async function locate(item: { finding: Finding }): Promise<void> {
+  const current = context.value
+  const finding = item.finding
+  if (current === undefined) return
+  if (finding.file !== undefined) {
+    const base = current.base.replace(/\/+$/, "")
+    const path = /^[/~]|^[A-Za-z]:[\\/]/.test(finding.file) || base === "" ? finding.file : `${base}/${finding.file.replace(/^(\.\/)+/, "")}`
+    const lines = finding.line === undefined ? undefined : { line: finding.line, ...(finding.endLine === undefined ? {} : { endLine: finding.endLine }) }
+    try {
+      if (await files.open(current.sessionId, path, lines, true)) panes.show(current.sessionId, "files")
+    } catch (cause) {
+      toast.push({ tone: "danger", title: t("chat.openFailed"), description: cause instanceof Error ? cause.message : String(cause) })
+    }
+    return
+  }
+  const where = findingWhere(finding)
+  const title = where === undefined ? finding.title : `${finding.title} (${where})`
+  ui.requestComposerInsert(current.sessionId, t("findings.followUpText", { title }))
 }
 </script>
 
@@ -138,8 +184,8 @@ async function fix(): Promise<void> {
         v-if="send !== undefined && findings.length > 1"
         class="ui-check"
         type="checkbox"
-        :checked="all"
-        :indeterminate="chosen.size > 0 && !all"
+        :checked="visibleAll"
+        :indeterminate="visibleIndeterminate"
         :disabled="sending"
         :aria-label="t('findings.chooseAll')"
         @change="toggleAll"
@@ -147,10 +193,11 @@ async function fix(): Promise<void> {
       <SearchCheck v-else aria-hidden="true" />
       <span>{{ t("findings.label") }}</span>
       <span class="findings-count">{{ t("findings.count", { count: findings.length }, findings.length) }}</span>
-      <button type="button" class="ui-icon-button findings-copy" data-variant="ghost" data-size="xs" :disabled="copying" :aria-label="t('findings.copyChecklist')" v-tooltip="t('findings.copyChecklist')" @click="copyChecklist"><Copy aria-hidden="true" /></button>
+      <button type="button" class="ui-icon-button findings-copy" data-variant="ghost" data-size="xs" :disabled="copying" :aria-label="copyLabel" v-tooltip="copyLabel" @click="copyChecklist"><Copy aria-hidden="true" /></button>
     </header>
     <div v-if="showSeverityFilter" class="findings-filters" role="group" :aria-label="t('findings.filter')">
       <button v-for="key in severityKeys" :key="key" type="button" class="ui-chip" :aria-pressed="activeSeverity === key" @click="toggleSeverity(key)">
+        <span class="findings-severity-dot" :data-severity="key" aria-hidden="true" />
         {{ t(`findings.severity.${key}`) }}<span class="findings-filter-count">{{ severityCounts[key] }}</span>
       </button>
     </div>
@@ -166,11 +213,26 @@ async function fix(): Promise<void> {
           @change="toggle(item.index)"
         >
         <div class="finding-body">
-          <p class="finding-title">
-            <span v-if="item.finding.severity !== undefined" class="ui-badge finding-severity" data-size="sm" :data-tone="TONES[item.finding.severity]" :data-severity="item.finding.severity">{{ severity(item.finding) }}</span>
-            <span v-if="item.finding.unsure" class="ui-badge finding-unsure" data-size="sm">{{ t("findings.unsure") }}</span>
-            <span class="finding-title-text">{{ item.finding.title }}</span>
-          </p>
+          <div class="finding-head">
+            <p class="finding-title">
+              <span v-if="item.finding.severity !== undefined" class="ui-badge finding-severity" data-size="sm" :data-tone="TONES[item.finding.severity]" :data-severity="item.finding.severity">{{ severity(item.finding) }}</span>
+              <span v-if="item.finding.unsure" class="ui-badge finding-unsure" data-size="sm">{{ t("findings.unsure") }}</span>
+              <span class="finding-title-text">{{ item.finding.title }}</span>
+            </p>
+            <button
+              v-if="context?.sessionId !== undefined"
+              type="button"
+              class="ui-icon-button finding-quick"
+              data-variant="ghost"
+              data-size="xs"
+              :aria-label="item.finding.file !== undefined ? t('findings.locate') : t('findings.askFollowUp')"
+              v-tooltip="item.finding.file !== undefined ? t('findings.locate') : t('findings.askFollowUp')"
+              @click="locate(item)"
+            >
+              <Crosshair v-if="item.finding.file !== undefined" aria-hidden="true" />
+              <MessageSquarePlus v-else aria-hidden="true" />
+            </button>
+          </div>
           <a v-if="findingHref(item.finding) !== undefined" class="finding-where" :href="findingHref(item.finding)">{{ findingWhere(item.finding) }}</a>
           <span v-else-if="findingWhere(item.finding) !== undefined" class="finding-where">{{ findingWhere(item.finding) }}</span>
           <p v-if="item.finding.failure !== undefined" class="finding-note"><span class="finding-note-label">{{ t("findings.failure") }}</span>{{ item.finding.failure }}</p>
@@ -179,12 +241,13 @@ async function fix(): Promise<void> {
       </li>
     </ol>
     <footer v-if="send !== undefined" class="findings-actions">
-      <button type="button" class="ui-button" data-variant="primary" data-size="sm" :disabled="chosen.size === 0 || sending" :aria-busy="sending" @click="fix">
+      <button type="button" class="ui-button" data-variant="primary" data-size="sm" :disabled="visibleChosen.length === 0 || sending" :aria-busy="sending" @click="fix">
         <LoaderCircle v-if="sending" class="is-spinning" aria-hidden="true" />
         <Wrench v-else aria-hidden="true" />
-        {{ all ? t("findings.fixAll", { count: chosen.size }, chosen.size) : t("findings.fixChosen", { count: chosen.size }, chosen.size) }}
+        {{ all && hiddenChosen === 0 ? t("findings.fixAll", { count: visibleChosen.length }, visibleChosen.length) : t("findings.fixChosen", { count: visibleChosen.length }, visibleChosen.length) }}
       </button>
-      <span v-if="chosen.size === 0" class="findings-hint">{{ t("findings.noneChosen") }}</span>
+      <span v-if="hiddenChosen > 0" class="findings-hint">{{ t("findings.hiddenChosen", { count: hiddenChosen }, hiddenChosen) }}</span>
+      <span v-if="visibleChosen.length === 0" class="findings-hint">{{ t("findings.noneChosen") }}</span>
     </footer>
   </section>
 </template>
@@ -201,13 +264,22 @@ async function fix(): Promise<void> {
 .findings-filters { display: flex; flex-wrap: wrap; gap: var(--space-1); padding: var(--space-1) 0 var(--space-2); }
 .findings-filter-count { margin-left: 4px; color: var(--muted-foreground); font-variant-numeric: tabular-nums; }
 .findings-filters .ui-chip[aria-pressed="true"] .findings-filter-count { color: inherit; }
+.findings-filters .ui-chip[aria-pressed="true"] { border: 1px solid var(--primary); background: var(--primary-soft); color: var(--primary-ink); }
+.findings-severity-dot { width: 6px; height: 6px; flex: none; border-radius: 50%; background: var(--muted-foreground); }
+.findings-severity-dot[data-severity="critical"] { background: var(--danger); }
+.findings-severity-dot[data-severity="high"] { background: var(--warning); }
+.findings-severity-dot[data-severity="medium"] { background: var(--info); }
+.findings-severity-dot[data-severity="low"] { background: var(--muted-foreground); }
 .findings-list { margin: 0; padding: 0; list-style: none; }
 /* A ticked finding's box sits in a column of its own, so the title, location and notes line up beside it. */
 .finding { display: grid; grid-template-columns: minmax(0, 1fr); padding: var(--space-2) 0; border-top: 1px solid var(--border); }
 .finding[data-choosable] { grid-template-columns: auto minmax(0, 1fr); column-gap: var(--space-2); }
 .finding-check { margin-top: 3px; }
 .finding-body { display: grid; gap: 2px; min-width: 0; }
+.finding-head { display: flex; min-width: 0; align-items: flex-start; gap: var(--space-1); }
 .finding-title { margin: 0; color: var(--foreground); font-size: var(--text-sm); font-weight: var(--weight-medium); line-height: var(--leading-snug); overflow-wrap: anywhere; }
+.finding-head > .finding-title { min-width: 0; flex: 1; }
+.finding-quick { flex: none; margin-top: -2px; }
 .finding-title > .ui-badge { margin-right: 6px; vertical-align: 1px; }
 .finding-severity[data-severity="critical"] { background: var(--danger); color: var(--danger-foreground); }
 .finding-where { justify-self: start; max-width: 100%; color: var(--primary-ink); font: var(--text-xs)/var(--leading-snug) var(--font-mono); overflow-wrap: anywhere; text-decoration: none; }

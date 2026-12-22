@@ -507,6 +507,7 @@ function quoteLineToChat(): void {
 
 async function openFind(): Promise<void> {
   if (text.value === undefined || editing.value) return
+  if (fileMode.value !== "code") fileMode.value = "code"
   if (mode.value !== "source") mode.value = "source"
   findOpen.value = true
   await nextTick()
@@ -520,6 +521,10 @@ function closeFind(): void {
   findIndex.value = 0
   jumpLine.value = undefined
 }
+
+watch(fileMode, (current) => {
+  if (current === "diff" && findOpen.value) closeFind()
+})
 
 function stepFind(step: 1 | -1): void {
   const total = findMatches.value.length

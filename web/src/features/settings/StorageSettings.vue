@@ -173,7 +173,7 @@ async function reveal(path: string): Promise<void> {
 
 /** Removes the worktrees one after another, archiving the sessions still listed in them, then measures again. */
 async function removeWorktrees(list: readonly WorktreeView[], discard: boolean): Promise<void> {
-  if (working.value || busy.value || unmounted || list.length === 0) return
+  if (connection.phase !== "connected" || working.value || busy.value || unmounted || list.length === 0) return
   ++loadSeq
   working.value = true
   const failures: string[] = []
@@ -208,7 +208,7 @@ async function removeWorktrees(list: readonly WorktreeView[], discard: boolean):
 }
 
 async function removeOne(worktree: WorktreeView): Promise<void> {
-  if (working.value || busy.value || unmounted) return
+  if (connection.phase !== "connected" || working.value || busy.value || unmounted) return
   const ignored = s("Files Git ignores in it, such as .env files and build output, are deleted too.", "里面被 Git 忽略的文件（如 .env、构建产物）也会一起删除。")
   const archived = worktree.sessions.some((session) => !session.archived) ? s(" Its sessions are archived.", "其中的会话会被归档。") : ""
   const question = worktree.repository === undefined
@@ -217,7 +217,7 @@ async function removeOne(worktree: WorktreeView): Promise<void> {
       ? { title: s(`Discard the uncommitted changes and remove ${worktree.name}?`, `丢弃未提交的改动并移除 ${worktree.name}？`), confirmLabel: s("Discard and remove", "丢弃并移除"), detail: s(`The changes cannot be recovered; the branch is kept.${archived} ${ignored}`, `这些改动无法恢复，分支会保留。${archived}${ignored}`) }
       : { title: s(`Remove the worktree ${worktree.name}?`, `移除工作树 ${worktree.name}？`), confirmLabel: s("Remove", "移除"), detail: s(`The branch and its commits are kept.${archived} ${ignored}`, `分支和提交都会保留。${archived}${ignored}`) }
   if (!await confirm.value?.open(question.title, { confirmLabel: question.confirmLabel, detail: question.detail })) return
-  if (working.value || busy.value || unmounted) return
+  if (connection.phase !== "connected" || working.value || busy.value || unmounted) return
   await removeWorktrees([worktree], risky(worktree))
 }
 
@@ -235,11 +235,11 @@ async function runCleanup(): Promise<void> {
 
 async function removeOrphans(): Promise<void> {
   const list = orphans.value
-  if (working.value || busy.value || unmounted || list.length === 0) return
+  if (connection.phase !== "connected" || working.value || busy.value || unmounted || list.length === 0) return
   const one = list.length === 1
   const freed = orphanBytes.value
   if (!await confirm.value?.open(s(`Delete ${one ? "the folder" : `${list.length} folders`} of deleted chats?`, `删除 ${list.length} 个已删除会话留下的目录？`), { confirmLabel: s("Delete", "删除"), detail: s(`${one ? "Its chat is" : "Their chats are"} already deleted; the files in ${one ? "it" : "them"} (${formatBytes(freed)}) are deleted for good.`, `对应的会话已经删除，里面的文件（${formatBytes(freed)}）会被永久删除。`) })) return
-  if (working.value || busy.value || unmounted) return
+  if (connection.phase !== "connected" || working.value || busy.value || unmounted) return
   ++loadSeq
   working.value = true
   const failures: string[] = []
@@ -293,7 +293,7 @@ onBeforeUnmount(() => {
         <p v-if="usage.partial" class="storage-partial" role="status">{{ s('Measuring took too long, so some sizes count only part of their files.', '测量用时太长，有些大小只算了一部分文件。') }}</p>
         <div v-if="segments.length" class="storage-overview">
           <div class="storage-stack" role="img" :aria-label="s('Storage breakdown by part', '存储占用构成')">
-            <span v-for="segment in segments" :key="segment.part" class="storage-stack-segment" :style="{ inlineSize: `${Math.max(1, segment.percent)}%`, background: segment.series }" :title="`${segment.name} · ${segment.percent.toFixed(1)}%`" />
+            <span v-for="segment in segments" :key="segment.part" class="storage-stack-segment" :style="{ flex: `${segment.bytes} 1 0`, minWidth: '4px', background: segment.series }" :title="`${segment.name} · ${segment.percent.toFixed(1)}%`" />
           </div>
           <ul class="storage-stack-legend">
             <li v-for="segment in segments" :key="segment.part">
@@ -320,7 +320,7 @@ onBeforeUnmount(() => {
       <template v-if="usage">
         <div class="storage-head">
           <h3 class="settings-section-title">{{ s('Worktrees', '工作树') }}<span v-if="worktrees.length" class="ui-badge" data-size="sm">{{ worktrees.length }}</span></h3>
-          <button v-if="worktrees.length" class="ui-button" type="button" data-size="sm" data-variant="secondary" :disabled="working || busy" @click="openCleanup">{{ s('Clean up…', '清理…') }}</button>
+          <button v-if="worktrees.length" class="ui-button" type="button" data-size="sm" data-variant="secondary" :disabled="connection.phase !== 'connected' || working || busy" @click="openCleanup">{{ s('Clean up…', '清理…') }}</button>
         </div>
         <p class="storage-help">{{ worktrees.length
           ? s(`${formatBytes(worktreeBytes)} in all${idle ? `; ${idle} with no activity for 30 days` : ''}. Removing one keeps its branch and commits, and archives its sessions.`, `共 ${formatBytes(worktreeBytes)}${idle ? `，其中 ${idle} 个已 30 天没有活动` : ''}。移除后分支和提交都保留，其中的会话会被归档。`)
@@ -348,7 +348,7 @@ onBeforeUnmount(() => {
             <span class="storage-size">{{ formatBytes(worktree.bytes) }}</span>
             <div class="settings-item-actions">
               <button v-if="inDesktop" class="ui-icon-button" type="button" data-size="sm" data-variant="ghost" :aria-label="s(`Show ${worktree.name} in Finder`, `在访达中显示 ${worktree.name}`)" v-tooltip="s('Show in Finder', '在访达中显示')" @click="reveal(worktree.path)"><FolderOpen aria-hidden="true" /></button>
-              <button class="ui-button" type="button" data-size="sm" :data-variant="risky(worktree) ? 'danger-ghost' : 'secondary'" :disabled="working || worktree.running" v-tooltip="worktree.running ? s('Stop its session first', '先停止其中的会话') : undefined" @click="removeOne(worktree)">{{ worktree.repository === undefined ? s('Delete', '删除') : risky(worktree) ? s('Discard and remove', '丢弃并移除') : s('Remove', '移除') }}</button>
+              <button class="ui-button" type="button" data-size="sm" :data-variant="risky(worktree) ? 'danger-ghost' : 'secondary'" :disabled="connection.phase !== 'connected' || working || busy || worktree.running" v-tooltip="worktree.running ? s('Stop its session first', '先停止其中的会话') : undefined" @click="removeOne(worktree)">{{ worktree.repository === undefined ? s('Delete', '删除') : risky(worktree) ? s('Discard and remove', '丢弃并移除') : s('Remove', '移除') }}</button>
             </div>
           </li>
         </ul>
@@ -357,7 +357,7 @@ onBeforeUnmount(() => {
           <h3 class="settings-section-title">{{ s('Folders of chats without a folder', '无文件夹会话的目录') }}</h3>
           <div class="settings-panel storage-row">
             <p class="storage-row-text">{{ scratchSummary }}</p>
-            <button v-if="orphans.length" class="ui-button" type="button" data-size="sm" data-variant="danger-ghost" :disabled="working || busy" @click="removeOrphans">{{ s('Delete them', '删除这些目录') }}</button>
+            <button v-if="orphans.length" class="ui-button" type="button" data-size="sm" data-variant="danger-ghost" :disabled="connection.phase !== 'connected' || working || busy" @click="removeOrphans">{{ s('Delete them', '删除这些目录') }}</button>
           </div>
         </template>
 
@@ -414,7 +414,7 @@ onBeforeUnmount(() => {
       </div>
       <footer class="ui-dialog-footer">
         <button class="ui-button" data-variant="secondary" type="button" @click="cleanup?.close()">{{ s('Cancel', '取消') }}</button>
-        <button class="ui-button" data-variant="danger" type="button" :disabled="candidates.length === 0" @click="runCleanup">{{ s(`Remove ${candidates.length} ${candidates.length === 1 ? 'worktree' : 'worktrees'}`, `移除 ${candidates.length} 个工作树`) }}</button>
+        <button class="ui-button" data-variant="danger" type="button" :disabled="connection.phase !== 'connected' || working || busy || candidates.length === 0" @click="runCleanup">{{ s(`Remove ${candidates.length} ${candidates.length === 1 ? 'worktree' : 'worktrees'}`, `移除 ${candidates.length} 个工作树`) }}</button>
       </footer>
     </dialog>
   </article>
@@ -431,7 +431,7 @@ onBeforeUnmount(() => {
 .storage-partial { margin: var(--space-3) 0 0; color: color-mix(in oklab, var(--warning) 75%, var(--foreground)); font-size: var(--text-sm); }
 .storage-overview { display: grid; gap: var(--space-2); margin-top: var(--space-4); }
 .storage-stack { display: flex; height: 10px; overflow: hidden; border-radius: var(--radius-pill); background: var(--muted); }
-.storage-stack-segment { display: block; height: 100%; flex: none; }
+.storage-stack-segment { display: block; height: 100%; flex: 1 1 0; min-width: 4px; }
 .storage-stack-legend { display: flex; flex-wrap: wrap; gap: var(--space-1) var(--space-3); margin: 0; padding: 0; list-style: none; color: var(--muted-foreground); font-size: var(--text-xs); }
 .storage-stack-legend li { display: inline-flex; align-items: center; gap: 5px; }
 .storage-stack-dot { width: 8px; height: 8px; flex: none; border-radius: 50%; }

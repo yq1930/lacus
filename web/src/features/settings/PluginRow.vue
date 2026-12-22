@@ -41,7 +41,7 @@ function kindLabel(kind: string): string {
     default: return kind
   }
 }
-const kinds = computed(() => current.value?.kinds.map((kind) => kindLabel(kind)).join(s(", ", "、")))
+const kinds = computed(() => [...new Set(current.value?.kinds.map((kind) => kindLabel(kind)) ?? [])])
 </script>
 
 <template>
@@ -49,7 +49,10 @@ const kinds = computed(() => current.value?.kinds.map((kind) => kindLabel(kind))
     <span class="settings-status" :data-tone="state.tone" aria-hidden="true" />
     <div class="settings-item-main">
       <h4 :id="`plugin-${plugin.name}`" class="settings-item-title">{{ plugin.name }}<span v-if="plugin.locked" class="ui-badge" data-size="sm">{{ s('Locked', '已锁定') }}</span></h4>
-      <p class="settings-item-meta">{{ state.label }}<template v-if="kinds"> · {{ kinds }}</template><template v-if="current && !shippedCandidate(current.id) && current.id !== plugin.name"> · {{ current.id }}</template><template v-if="origin"> · {{ s(`From ${origin.market}`, `来自 ${origin.market}`) }}</template></p>
+      <p class="settings-item-meta">{{ state.label }}<template v-if="current && !shippedCandidate(current.id) && current.id !== plugin.name"> · {{ current.id }}</template><template v-if="origin"> · {{ s(`From ${origin.market}`, `来自 ${origin.market}`) }}</template></p>
+      <div v-if="kinds.length" class="plugin-capabilities" :aria-label="s('Capabilities', '能力')">
+        <span v-for="kind in kinds" :key="kind" class="ui-chip plugin-capability">{{ kind }}</span>
+      </div>
       <p v-if="plugin.error" class="ui-field-hint" data-tone="danger">{{ plugin.error }}</p>
       <p v-for="refusal in plugin.refused" :key="refusal.kind" class="ui-field-hint" data-tone="danger">{{ kindLabel(refusal.kind) }}{{ s(": ", "：") }}{{ refusal.error }}</p>
     </div>
@@ -60,24 +63,24 @@ const kinds = computed(() => current.value?.kinds.map((kind) => kindLabel(kind))
         class="ui-switch"
         :aria-checked="inUse"
         :aria-labelledby="`plugin-${plugin.name}`"
-        :disabled="busy || plugin.locked || !current || !connection.supports(inUse ? 'plugin.disable' : 'plugin.enable')"
+        :disabled="busy || connection.phase !== 'connected' || plugin.locked || !current || !connection.supports(inUse ? 'plugin.disable' : 'plugin.enable')"
         @click="emit('toggle')"
       />
       <RowActionMenu :label="s(`More actions for ${plugin.name}`, `${plugin.name} 的更多操作`)">
         <template v-if="plugin.candidates.length > 1">
           <p class="ui-menu-label">{{ s('Implementation', '实现') }}</p>
-          <button v-for="candidate in plugin.candidates" :key="candidate.id" type="button" class="ui-menu-item" role="menuitemradio" :aria-checked="candidate.id === plugin.use" :disabled="busy || plugin.locked || !connection.supports('plugin.enable')" @click="emit('use', candidate.id)">
+          <button v-for="candidate in plugin.candidates" :key="candidate.id" type="button" class="ui-menu-item" role="menuitemradio" :aria-checked="candidate.id === plugin.use" :disabled="busy || connection.phase !== 'connected' || plugin.locked || !connection.supports('plugin.enable')" @click="emit('use', candidate.id)">
             <span>{{ candidate.id }}</span><Check v-if="candidate.id === plugin.use" class="ui-menu-check" aria-hidden="true" />
           </button>
           <hr class="ui-menu-separator">
         </template>
-        <button type="button" class="ui-menu-item" :disabled="busy || !inUse || !connection.supports('plugin.reload')" @click="emit('reload')"><RefreshCw aria-hidden="true" />{{ s('Reload', '重新加载') }}</button>
-        <button v-for="candidate in installed.filter((item) => item.git)" :key="`update:${candidate.id}`" type="button" class="ui-menu-item" :disabled="busy || !connection.supports('plugin.update')" @click="emit('update', candidate.id)">
+        <button type="button" class="ui-menu-item" :disabled="busy || connection.phase !== 'connected' || !inUse || !connection.supports('plugin.reload')" @click="emit('reload')"><RefreshCw aria-hidden="true" />{{ s('Reload', '重新加载') }}</button>
+        <button v-for="candidate in installed.filter((item) => item.git)" :key="`update:${candidate.id}`" type="button" class="ui-menu-item" :disabled="busy || connection.phase !== 'connected' || !connection.supports('plugin.update')" @click="emit('update', candidate.id)">
           <Download aria-hidden="true" />{{ installed.length > 1 ? s(`Update ${candidate.id}`, `更新 ${candidate.id}`) : s('Check for updates', '检查更新') }}
         </button>
         <template v-if="installed.length">
           <hr class="ui-menu-separator">
-          <button v-for="candidate in installed" :key="`remove:${candidate.id}`" type="button" class="ui-menu-item" data-tone="danger" :disabled="busy || plugin.locked || !connection.supports('plugin.remove')" @click="emit('remove', candidate.id)">
+          <button v-for="candidate in installed" :key="`remove:${candidate.id}`" type="button" class="ui-menu-item" data-tone="danger" :disabled="busy || connection.phase !== 'connected' || plugin.locked || !connection.supports('plugin.remove')" @click="emit('remove', candidate.id)">
             <Trash2 aria-hidden="true" />{{ installed.length > 1 ? s(`Remove ${candidate.id}`, `移除 ${candidate.id}`) : s('Remove', '移除') }}
           </button>
         </template>

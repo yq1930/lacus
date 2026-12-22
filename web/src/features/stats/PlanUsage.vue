@@ -19,6 +19,7 @@ const text = useSettingsText()
 const account = useAccountStore()
 const connection = useConnectionStore()
 const usage = ref<AccountUsage>()
+const loading = ref(false)
 const error = ref("")
 const meters = computed(() => usage.value === undefined ? [] : usageMeters(usage.value, {
   credits: settingsText("credits"),
@@ -42,8 +43,10 @@ async function load(): Promise<void> {
   const request = ++generation
   if (connection.phase !== "connected" || providerId === undefined || account.name === undefined) {
     usage.value = undefined
+    loading.value = false
     return
   }
+  loading.value = true
   try {
     const value = await connection.client.call("account.usage", { providerId }, readUsage)
     if (request !== generation) return
@@ -51,6 +54,8 @@ async function load(): Promise<void> {
     error.value = ""
   } catch (cause) {
     if (request === generation) error.value = messageFrom(cause)
+  } finally {
+    if (request === generation) loading.value = false
   }
 }
 
@@ -63,6 +68,15 @@ watch([() => connection.phase, () => account.providerId, () => account.name], ()
     <div v-if="account.name === undefined" class="plan-sign-in">
       <p>{{ t("stats.planSignIn") }}</p>
       <RouterLink class="ui-button" data-variant="secondary" data-size="md" :to="{ name: 'settings-account' }">{{ settingsText("login") }}</RouterLink>
+    </div>
+    <div v-else-if="loading && !usage && !error" class="ui-card plan-skeleton" role="status" :aria-label="t('common.loading')">
+      <span class="ui-skeleton plan-skeleton-title" />
+      <div class="plan-skeleton-meters">
+        <div v-for="index in 3" :key="index" class="plan-skeleton-meter">
+          <span class="ui-skeleton plan-skeleton-line" />
+          <span class="ui-skeleton plan-skeleton-bar" />
+        </div>
+      </div>
     </div>
     <UsageCard v-else-if="usage" :title="usage.plan?.name ?? settingsText('plan')">
       <template v-if="usage.subscriptionUrl || usage.pricingUrl" #actions>
@@ -106,4 +120,10 @@ watch([() => connection.phase, () => account.providerId, () => account.name], ()
 .plan-links { display: flex; flex-wrap: wrap; gap: var(--space-2); }
 .plan-facts { margin: calc(-1 * var(--space-2)) 0 var(--space-5); color: var(--muted-foreground); font-size: var(--text-sm); }
 .plan-meters { display: grid; gap: var(--space-5); }
+.plan-skeleton { display: grid; gap: var(--space-5); }
+.plan-skeleton-title { width: 34%; height: 18px; border-radius: var(--radius-pill); }
+.plan-skeleton-meters { display: grid; gap: var(--space-4); }
+.plan-skeleton-meter { display: grid; gap: var(--space-2); }
+.plan-skeleton-line { width: 45%; height: 12px; border-radius: var(--radius-pill); }
+.plan-skeleton-bar { width: 100%; height: 6px; border-radius: var(--radius-pill); }
 </style>
