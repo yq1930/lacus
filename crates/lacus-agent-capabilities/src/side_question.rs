@@ -4,6 +4,7 @@
 //! model request is cloned with the question appended, so the provider reads
 //! the conversation's cached prefix. The answer goes back to the caller only;
 //! nothing enters the Timeline and the running turn is not touched.
+use crate::auxiliary_model::cap_side_max_tokens;
 use crate::context_preparation::ContextPreparation;
 use crate::host::{
     HostError, HostErrorKind, ModelChunk, ModelFailureFacts, ModelFailureOrigin, ModelHost,
@@ -56,6 +57,7 @@ pub fn side_request(
     question: &str,
 ) -> Arc<ModelRequest> {
     let mut request = request.clone();
+    cap_side_max_tokens(&mut request.config, 4096.0);
     let prefix_len = request.messages.len();
     let said = content
         .iter()

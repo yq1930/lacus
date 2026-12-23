@@ -4,6 +4,7 @@ mod stdio;
 
 use super::auth::{Credential, McpAuth, Refusal, credential_key};
 use super::config::{BearerAuth, McpServerSettings, RemoteTransport};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use futures_util::StreamExt;
 use lacus_agent_capabilities::host::SessionFilesHost;
 use lacus_agent_runtime::StateCell;
@@ -813,7 +814,9 @@ impl McpServer {
             .map_err(ViewFailure::error)?;
         let (structured_content, structured_text) =
             guard_oversized_content(&mut answer.content, answer.structured_content, target).await;
-        if let Some(text) = structured_text {
+        if let Some(text) = structured_text
+            && !duplicates_structured(&answer.content, structured_content.as_ref(), &text)
+        {
             answer.content.push(ContentBlock::Text { text });
         }
         Ok(ToolResult {
@@ -847,14 +850,17 @@ impl McpServer {
             for block in result.content {
                 content.push(match block {
                     rmcp::model::ContentBlock::Text(text) => ContentBlock::Text { text: text.text },
-                    rmcp::model::ContentBlock::Image(image) => ContentBlock::Image {
-                        source: ImageSource {
-                            source_type: ImageSourceType::Base64,
-                            media_type: image.mime_type,
-                            data: Some(image.data),
-                            url: None,
-                        },
-                    },
+                    rmcp::model::ContentBlock::Image(image) => {
+                        let (media_type, data) = scaled_image(image.mime_type, image.data);
+                        ContentBlock::Image {
+                            source: ImageSource {
+                                source_type: ImageSourceType::Base64,
+                                media_type,
+                                data: Some(data),
+                                url: None,
+                            },
+                        }
+                    }
                     other => ContentBlock::Text {
                         text: serde_json::to_string(&other).map_err(|error| {
                             ViewFailure::Unanswered(McpServerError::InvalidResponse(format!(
@@ -1317,6 +1323,9 @@ async fn guard_oversized_content(
     let structured = structured_content
         .as_ref()
         .map(|structured| serde_json::Value::Object(structured.clone()).to_string());
+    let structured_dup = structured
+        .as_deref()
+        .is_some_and(|text| duplicates_structured(content, structured_content.as_ref(), text));
     let bytes: usize = content
         .iter()
         .filter_map(|block| match block {
@@ -1324,9 +1333,15 @@ async fn guard_oversized_content(
             _ => None,
         })
         .sum::<usize>()
-        + structured.as_ref().map_or(0, String::len);
+        + structured
+            .as_ref()
+            .filter(|_| !structured_dup)
+            .map_or(0, String::len);
     if bytes <= MCP_INLINE_TEXT_MAX_BYTES {
-        return (structured_content, structured);
+        return (
+            structured_content,
+            (!structured_dup).then_some(structured).flatten(),
+        );
     }
     let mut full = content
         .iter()
@@ -1336,7 +1351,9 @@ async fn guard_oversized_content(
         })
         .collect::<Vec<_>>()
         .join("\n\n");
-    if let Some(structured) = &structured {
+    if let Some(structured) = &structured
+        && !structured_dup
+    {
         if !full.is_empty() {
             full.push_str("\n\n");
         }
@@ -1372,6 +1389,41 @@ async fn guard_oversized_content(
     }
     *content = replaced;
     (None, None)
+}
+
+/// Scales an MCP image result to the tool image limits, falling back to the
+/// original bytes when they cannot be decoded or scaled.
+fn scaled_image(mime_type: String, data: String) -> (String, String) {
+    let Ok(bytes) = STANDARD.decode(data.as_bytes()) else {
+        return (mime_type, data);
+    };
+    match lacus_agent_capabilities::images::scale_image(
+        std::io::Cursor::new(bytes),
+        lacus_agent_capabilities::images::TOOL_IMAGE_BASE64_BYTES,
+    ) {
+        Ok(scaled) => (scaled.media_type.to_owned(), STANDARD.encode(&scaled.bytes)),
+        Err(_) => (mime_type, data),
+    }
+}
+
+/// Whether an existing text block already carries the structured content
+/// verbatim, either as the same JSON value or as the same trimmed text.
+fn duplicates_structured(
+    content: &[ContentBlock],
+    structured_content: Option<&JsonObject>,
+    structured_text: &str,
+) -> bool {
+    let Some(structured) = structured_content else {
+        return false;
+    };
+    let expected = serde_json::Value::Object(structured.clone());
+    content.iter().any(|block| match block {
+        ContentBlock::Text { text } => {
+            serde_json::from_str::<serde_json::Value>(text).is_ok_and(|parsed| parsed == expected)
+                || text.trim() == structured_text.trim()
+        }
+        _ => false,
+    })
 }
 
 fn mcp_head_tail_preview(text: &str, limit: usize) -> String {

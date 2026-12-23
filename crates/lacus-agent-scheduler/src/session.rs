@@ -114,6 +114,9 @@ impl DynPlugin for SchedulerSession {
             let jobs = ctx.require_at(&self.jobs)?;
             let tools = ctx.require_at(&self.tools)?;
             let config = ctx.require_at(&self.config)?;
+            if config.collaboration_role == CollaborationRole::Member {
+                return Ok(Effect::Done);
+            }
             let identity = ctx.require_at(&self.identity)?;
             let closing = ctx.cancellation_token();
             ctx.require_at(&self.guide)?.register(

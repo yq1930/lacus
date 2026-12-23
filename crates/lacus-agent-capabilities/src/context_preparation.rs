@@ -415,6 +415,7 @@ pub struct ContextPreparation {
     errors: Mutex<Vec<AgentError>>,
     prepared: Mutex<Option<(String, u64, Arc<ModelRequest>)>>,
     host: Arc<PrepareContextHost>,
+    decorator: Option<Arc<ModelRequestDecoratorHost>>,
     policy: Option<Arc<ContextPolicy>>,
     history: Arc<HistoryRenderer>,
     timeline: Arc<Timeline>,
@@ -949,7 +950,8 @@ impl ContextPreparation {
                 })
                 .unwrap_or_else(|| "Operation cancelled".to_owned())
         };
-        match &self.policy {
+        let cancel_for_decorator = cancel.clone();
+        let prepared = match &self.policy {
             Some(policy) => {
                 let events = estimate_events(&self.timeline, Some(policy))
                     .await
@@ -964,7 +966,12 @@ impl ContextPreparation {
                     .await
             }
             None => Ok(request),
-        }
+        }?;
+        let prepared = match &self.decorator {
+            Some(decorator) => decorator.0.decorate(prepared, cancel_for_decorator).await?,
+            None => prepared,
+        };
+        Ok(prepared)
     }
 }
 
@@ -988,6 +995,7 @@ pub struct ContextPreparationPlugin {
     timeline: Key<Timeline>,
     dispatcher: Key<Dispatcher>,
     host: Key<PrepareContextHost>,
+    decorator: Option<Key<ModelRequestDecoratorHost>>,
     model_context: Key<ContextModelHost>,
     strategy: Key<CompactionStrategyHost>,
     history: Key<HistoryRenderer>,
@@ -1002,12 +1010,17 @@ impl ContextPreparationPlugin {
             .registered::<FileReads>()
             .then(|| names.key::<FileReads>())
             .transpose()?;
+        let decorator = names
+            .registered::<ModelRequestDecoratorHost>()
+            .then(|| names.key::<ModelRequestDecoratorHost>())
+            .transpose()?;
         Ok(Self {
             publisher: names.key()?,
             context: names.key()?,
             timeline: names.key()?,
             dispatcher: names.key()?,
             host: names.key()?,
+            decorator,
             model_context: names.key()?,
             strategy: names.key()?,
             history: names.key()?,
@@ -1040,6 +1053,7 @@ impl DynPlugin for ContextPreparationPlugin {
             let timeline = ctx.require_at(&self.timeline)?;
             let dispatcher = ctx.require_at(&self.dispatcher)?;
             let host = ctx.require_at(&self.host)?;
+            let decorator = self.decorator.as_ref().and_then(|key| ctx.get_at(key));
             let context = ctx.require_at(&self.model_context)?;
             let strategy = ctx.require_at(&self.strategy)?;
             let history = ctx.require_at(&self.history)?;
@@ -1070,6 +1084,7 @@ impl DynPlugin for ContextPreparationPlugin {
                 errors: Mutex::new(Vec::new()),
                 prepared: Mutex::new(None),
                 host,
+                decorator,
                 policy: ContextPolicy::bind(
                     &timeline,
                     &context,

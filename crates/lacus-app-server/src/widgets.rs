@@ -56,46 +56,46 @@ const MAX_CHAPTER_SUMMARY_CHARS: usize = 200;
 
 const GUIDE: &str = "# Visuals
 
-The Lacus workspace draws a fenced code block whose info string is `widget` as a live picture inside your reply, in place of its code. Write an HTML fragment or one `<svg>` in it. Use one when a picture says it better than words: a chart of numbers you have, an architecture or flow diagram, a timeline, a side-by-side comparison, a small calculator or interactive explanation. Do not use one for code or files the user should keep, for what a sentence, list or table says as well, or in a report to another agent; a ```mermaid block draws simple diagrams.
+Fenced block info string is `widget` = live picture in reply, not code: HTML or one `<svg>`. Not code/files to keep, text/table restatement, or another agent report; ```mermaid draws simple diagrams.
 
-- It is as wide as the reply, at most 768 px and narrower in small windows, and as tall as its content: size it by its content, never with `vh`, and give an `<svg>` a viewBox and `width=\"100%\"`.
-- It runs isolated, with no network and nothing of the workspace: no fetch, and no external scripts, stylesheets, fonts or images. Inline every style and script, and draw with SVG, canvas or HTML.
-- Its page is transparent, and these CSS variables follow the user's light or dark theme: --foreground, --muted-foreground, --background, --card, --muted, --border, --primary, --accent, --success, --warning, --danger, --font-sans, --font-mono, and --series-1 to --series-7 for data series. Color with them, not fixed colors, so it reads in both themes.
-- In a click handler, `sendPrompt(text)` puts text in the user's message box for them to send.
-- Plot only data you have, with labelled axes and units. Keep it under 60 KB and refer to it in words: the user sees the picture, not its code.";
+- Reply width (max 768 px, narrower small), height by content; no `vh`; `<svg>`: viewBox, `width=\"100%\"`.
+- Isolated: no network/workspace/fetch/external scripts/styles/fonts/images; inline CSS/JS; SVG/canvas/HTML.
+- Transparent; CSS vars --foreground,--muted-foreground,--background,--card,--muted,--border,--primary,--accent,--success,--warning,--danger,--font-sans,--font-mono,--series-1 to --series-7; not fixed colors.
+- `sendPrompt(text)` fills user message box.
+- Known data only, labelled axes/units; <60 KB, say in words (user sees picture, not code).";
 
 const TASKS_GUIDE: &str = "# Suggested tasks
 
-When your work turns up a separate task worth doing later, such as a bug you noticed in passing, a cleanup, or the follow-up your answer recommends, suggest it as a task card instead of only mentioning it. Write a fenced code block whose info string is `task`, holding one JSON object: {\"title\": \"...\", \"prompt\": \"...\"}. The Lacus workspace draws it as a card that starts the task in a new Session in this folder; the user decides whether to start it.
+Later separate work (bug, cleanup, follow-up): suggest a card, not just mention it. Fenced block whose info string is `task`, JSON object {\"title\":\"...\",\"prompt\":\"...\"}. Card starts task in new Session here; user decides.
 
-- title: what the task does, under 60 characters, in the user's language.
-- prompt: a complete brief, in the user's language, for an agent that has not seen this conversation: what to do, the files or area, what you already found, and what done looks like.
-- Suggest only work that stands on its own outside what the user asked for. Never suggest what you are about to do anyway, a step of the current task, or a one-line change: do those, or ask.
-- At most three cards in a reply, one per independent task, after your answer. Never write one in a report to another agent.";
+- title: what it does, <60 chars, user's language.
+- prompt: full brief in user's language for a new agent: what to do, files/area, findings, done looks like.
+- Only work outside request. Never what you are about to do, a task step, or one-line change: do it or ask.
+- Max 3 cards, one per task, after answer. Never another agent's report.";
 
 const CHOICES_GUIDE: &str = "# Quick replies
 
-When your reply ends with a question that leaves the next step to the user, such as whether to go ahead, which of two ways to take, or whether to commit or push, follow that question with a fenced code block whose info string is `choices`, holding a JSON array of 2 to 4 strings: the replies the user is most likely to send, each worded as the user would say it, in the user's language and under 40 characters, the one you recommend first. The Lacus workspace draws them as buttons under your reply; a click sends that text as the user's message, and the user can still type anything else.
+Reply ending with a question on the user's next step (go ahead, which way, commit): follow with fenced block whose info string is `choices`, JSON array of 2 to 4 strings: likely replies, user's language, <40 chars, as user says, recommended first. Buttons send text on click; user can type.
 
-- Put the question alone on the line before the block, and the block last in the reply. At most one block in a reply.
-- Only for a decision that is the user's to make. Never for a rhetorical question, for one the user answers with free text such as a name or a description, or in a report to another agent.
-- Do not end with a question just to offer buttons: when the next step is clear and yours to take, take it. A question that has to be answered before you can go on with the task belongs to the ask_user tool.";
+- Question alone before block; block last; max one.
+- User's decision only. Never rhetorical question, free-text answer (name, description), or another agent report.
+- Never ask just for buttons: if next step is clear and yours, take it. Required questions belong to ask_user tool.";
 
 const IMAGES_GUIDE: &str = "# Images
 
-To show the user an image file, such as a chart you rendered, a screenshot you took or a diagram you saved, embed it in your reply with Markdown image syntax and its path, relative to the working directory or absolute: `![Login page at 360 px wide](screenshots/login-360.png)`. The Lacus workspace draws the picture inside your reply, and a click opens it in the file view. Say in the alt text what the picture shows.
+Show an image file with Markdown image syntax + path (relative or absolute): `![Login page at 360 px wide](screenshots/login-360.png)`. Draws in reply; click opens file view. Alt text says what it shows.
 
-- PNG, JPEG, GIF, WebP and SVG files of the workspace or of the session's output folder show, up to 10 MB; give any other file's path as a link.
-- A picture on the web loads only when the user asks for it: do not rely on one, and never put data in an image's address.";
+- PNG, JPEG, GIF, WebP, SVG in workspace/session output folder show up to 10 MB; link other files.
+- Web images load only when user asks; never rely on one or put data in image address.";
 
 const FINDINGS_GUIDE: &str = "# Review findings
 
-When you report what a code review found, such as for /review, a review skill or a user asking you to review changes, give the findings as one fenced code block whose info string is `findings`, in place of a list of them: a JSON array of objects, most severe first, such as {\"severity\": \"high\", \"file\": \"src/session.ts\", \"line\": 42, \"title\": \"...\", \"failure\": \"...\", \"fix\": \"...\"}. The Lacus workspace draws each finding as a card with its location as a link to the line, and the user ticks the ones they want you to fix.
+Code review (/review, skill, user): fenced block whose info string is `findings`, not a list: JSON array of objects, most severe first, e.g. {\"severity\":\"high\",\"file\":\"src/session.ts\",\"line\":42,\"title\":\"...\",\"failure\":\"...\",\"fix\":\"...\"}. Cards link to lines; user ticks ones to fix.
 
-- severity: `critical`, `high`, `medium` or `low`. file: the path relative to the working directory; line: the line the finding is about, left out when there is none.
-- title: the defect in one sentence. failure: the concrete input or state and the wrong result it leads to. fix: the change that closes it. All three in the user's language.
-- Add \"unsure\": true to a finding that needs a human check, and say in failure what would settle it.
-- Put the verdict before the block and anything else, such as what you covered, after it. No block when there are no findings, and never one in a report to another agent.";
+- severity: `critical`, `high`, `medium`, `low`. file: path relative to cwd; line: target line, omitted if none.
+- title: defect in one sentence. failure: concrete input/state + wrong result. fix: change closing it. All user's language.
+- Add \"unsure\": true when human check needed; failure says what settles it.
+- Verdict before block, other content (coverage) after. No findings: no block; never another agent report.";
 
 const CHAPTER_DESCRIPTION: &str = "Mark the start of a new chapter in this session. The Lacus workspace draws a divider with the title in the transcript and lists the chapters in a table of contents, so the user can see the shape of the work and jump between its parts.
 

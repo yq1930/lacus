@@ -1505,6 +1505,11 @@ impl Connection {
         config.cwd = cwd.clone();
         let mut startup_admission = None;
         let preferences = params.model_preferences.unwrap_or_default();
+        let explicit_auto_compact_window = params
+            .startup
+            .as_ref()
+            .and_then(|startup| startup.auto_compact_window.as_ref())
+            .is_some();
         if !rpc.index.selects_models() && preferences != Default::default() {
             return Err(RpcError::invalid(
                 "Model preferences require the product provider",
@@ -1614,6 +1619,16 @@ impl Connection {
                 config: None,
                 metadata: None,
             };
+        }
+        if !explicit_auto_compact_window
+            && let Some(settings) = rpc.ctx.get::<crate::settings::SettingsService>()
+        {
+            let efficiency =
+                crate::model_efficiency_settings::configured(&settings, &rpc.unloading).await;
+            crate::model_efficiency_settings::apply_auto_compact_window(
+                &mut config.model,
+                efficiency.auto_compact_window,
+            );
         }
         if let Some(prompt) = params.system_prompt {
             config.system_prompt = prompt;

@@ -16,7 +16,11 @@ use lacus_agent_types::*;
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use serde_json::{Value, json};
-use std::{collections::HashMap, num::NonZeroU64, sync::Arc};
+use std::{
+    collections::{BTreeMap, HashMap},
+    num::NonZeroU64,
+    sync::Arc,
+};
 use tokio_util::sync::CancellationToken;
 
 pub const NAMESPACE: &str = "session.context";
@@ -181,6 +185,8 @@ async fn usage_report(tree: &TreeCommands, cancel: &CancellationToken) -> Result
     let mut session = Totals::default();
     let mut branches = Vec::new();
     let mut turns = Turns::default();
+    let mut models: HashMap<String, (String, String)> = HashMap::new();
+    let mut by_model: BTreeMap<(String, String), Totals> = BTreeMap::new();
     for info in tree.list() {
         let main = info.id == MAIN_BRANCH;
         let mut line = Totals::default();
@@ -199,7 +205,7 @@ async fn usage_report(tree: &TreeCommands, cancel: &CancellationToken) -> Result
                         from_sequence: Some(after + 1),
                         order_by: TimelineQueryOrderBy::Sequence,
                         direction: TimelineQueryDirection::Ascending,
-                        kinds: vec!["model/usage".into()],
+                        kinds: vec!["model/call".into(), "model/usage".into()],
                         flags: Vec::new(),
                         event_id: None,
                         predicate: None,
@@ -210,11 +216,29 @@ async fn usage_report(tree: &TreeCommands, cancel: &CancellationToken) -> Result
                 .await?;
             let page = read.events.len() as u64;
             for event in &read.events {
-                if let EventKind::ModelUsage(data) = &event.kind {
-                    line.add(&data.usage);
-                    if main {
-                        turns.add(&data.turn_id, event.create_at, &data.usage);
+                match &event.kind {
+                    EventKind::ModelCall(data) => {
+                        models.insert(
+                            data.request_id.clone(),
+                            (
+                                data.request.provider_id.clone(),
+                                data.request.model_id.clone(),
+                            ),
+                        );
                     }
+                    EventKind::ModelUsage(data) => {
+                        line.add(&data.usage);
+                        if main {
+                            turns.add(&data.turn_id, event.create_at, &data.usage);
+                        }
+                        if let Some((provider_id, model_id)) = models.get(&data.request_id) {
+                            by_model
+                                .entry((provider_id.clone(), model_id.clone()))
+                                .or_default()
+                                .add(&data.usage);
+                        }
+                    }
+                    _ => {}
                 }
                 after = event.sequence;
             }
@@ -231,10 +255,19 @@ async fn usage_report(tree: &TreeCommands, cancel: &CancellationToken) -> Result
             report: line.report(),
         });
     }
+    let by_model = by_model
+        .into_iter()
+        .map(|((provider_id, model_id), totals)| ModelUsage {
+            provider_id,
+            model_id,
+            report: totals.report(),
+        })
+        .collect();
     reply(SessionUsage {
         report: session.report(),
         branches,
         turns: turns.report(),
+        by_model,
     })
 }
 
@@ -337,6 +370,17 @@ struct SessionUsage {
     report: UsageReport,
     branches: Vec<BranchUsage>,
     turns: Vec<TurnUsage>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    by_model: Vec<ModelUsage>,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ModelUsage {
+    provider_id: String,
+    model_id: String,
+    #[serde(flatten)]
+    report: UsageReport,
 }
 
 #[derive(serde::Serialize)]

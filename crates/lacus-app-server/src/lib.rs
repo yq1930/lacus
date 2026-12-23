@@ -47,6 +47,7 @@ mod memory;
 pub mod methods;
 pub mod modality;
 pub mod model_catalog;
+pub mod model_efficiency_settings;
 pub mod model_log;
 mod notifications;
 mod outbound;
@@ -785,6 +786,11 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
             Ok(Box::new(settings_methods::SettingsMethodsPlugin::new(
                 names,
             )?))
+        })?);
+        rows.push(register_part(&mut builtins, builder.catalog(), |names| {
+            Ok(Box::new(
+                model_efficiency_settings::ModelEfficiencySettingsPlugin::new(names)?,
+            ))
         })?);
         rows.push(register_part(&mut builtins, builder.catalog(), |names| {
             Ok(Box::new(web::WebPlugin::new(names)?))

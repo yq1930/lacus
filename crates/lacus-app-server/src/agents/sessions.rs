@@ -392,6 +392,15 @@ impl AgentIndex {
                         metadata: None,
                     };
                 }
+                if let Some(settings) = &self.settings {
+                    let efficiency =
+                        crate::model_efficiency_settings::configured(settings, &self.stopping)
+                            .await;
+                    crate::model_efficiency_settings::apply_auto_compact_window(
+                        &mut config.model,
+                        efficiency.auto_compact_window,
+                    );
+                }
                 Ok((host, config, policy))
             })
             .await?;

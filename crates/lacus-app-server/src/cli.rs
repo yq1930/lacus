@@ -14,7 +14,7 @@ use lacus_agent_capabilities::{
     history::HistoryRenderer,
     host::{IdentityContext, PrepareContextHost},
     model_provider::ModelProviderPlugin,
-    summary_strategy::ProductSummaryStrategyConfig,
+    summary_strategy::{ProductSummaryStrategyConfig, TargetRule},
     workspace_tools::WorkspaceToolsConfig,
 };
 use lacus_agent_runtime::{AgentBuilder, AgentConfig};
@@ -495,6 +495,10 @@ pub fn run_with(
                     models.clone(),
                     ProductSummaryStrategyConfig {
                         cache_safe_fork: true,
+                        target: Some(TargetRule {
+                            output_share: 0.20,
+                            input_share: 0.03,
+                        }),
                         ..ProductSummaryStrategyConfig::default()
                     },
                 );
@@ -505,6 +509,10 @@ pub fn run_with(
                     Arc::new(ProductContextModel),
                     ProductSummaryStrategyConfig {
                         cache_safe_fork: true,
+                        target: Some(TargetRule {
+                            output_share: 0.20,
+                            input_share: 0.03,
+                        }),
                         ..ProductSummaryStrategyConfig::default()
                     },
                 );

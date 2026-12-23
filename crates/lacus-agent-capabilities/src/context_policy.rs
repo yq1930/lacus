@@ -51,6 +51,17 @@ const CUT_PAGE: u64 = 64;
 const WINDOW_PAGE: u64 = 256;
 const TOOL_RESULT_PRUNE_ABOVE: usize = 12 * 1024;
 const TOOL_RESULT_PRUNE_SECONDARY_ABOVE: usize = 4 * 1024;
+/// Superseded file reads are stale by definition, so a smaller result already
+/// earns a compact placeholder.
+const SUPERSEDED_READ_PRUNE_ABOVE: usize = 1024;
+/// Share of the threshold a soft pre-cliff prune starts at.
+const SOFT_PRUNE_START_SHARE: f64 = 0.72;
+/// Upper bound on the soft pre-cliff prune trigger.
+const SOFT_PRUNE_MAX_INPUT: f64 = 175_000.;
+/// The reclaim a soft pre-cliff prune must achieve before it is committed.
+const SOFT_PRUNE_MIN_SAVED_TOKENS: f64 = 4_000.;
+/// The smallest context window that pays for the 200K pricing cliff guard.
+const SOFT_PRUNE_MIN_WINDOW: f64 = 200_000.;
 /// Equivalent bytes of one image for tool-result pruning, matching the
 /// model estimate of about 1,600 tokens per image.
 const TOOL_RESULT_IMAGE_BYTES: usize = 6_400;
@@ -1064,13 +1075,11 @@ impl ContextPolicy {
                 .await?
         };
         check_cancel(&cancel)?;
-        let recall = recall_mounted(&view.prepared);
         self.apply_pruned(&mut view, source.recovery.is_some());
         let mut estimate = self.estimate(&view.prepared, model.as_ref(), &view.events)?;
         let mut ready = view.prepared.clone();
         let mut pruned_candidate: Option<PrunedCandidate> = None;
         if source.recovery.is_none()
-            && recall
             && estimate.input >= model.threshold_tokens()
             && let Some((pruned, newly_pruned, projected)) = self
                 .pruned_request(
@@ -1094,6 +1103,32 @@ impl ContextPolicy {
                         newly_pruned,
                         estimate: pruned_estimate,
                     });
+                }
+            }
+        }
+        if source.recovery.is_none() && estimate.input < model.threshold_tokens() {
+            let threshold = model.threshold_tokens();
+            let soft_prune_at = (threshold * SOFT_PRUNE_START_SHARE).min(SOFT_PRUNE_MAX_INPUT);
+            if model.context_window() >= SOFT_PRUNE_MIN_WINDOW
+                && estimate.input >= soft_prune_at
+                && soft_prune_at < threshold
+                && let Some((pruned, newly_pruned, _)) = self
+                    .pruned_request(
+                        &view,
+                        &source.turn_id,
+                        model.as_ref(),
+                        estimate.input,
+                        &cancel,
+                    )
+                    .await?
+            {
+                let pruned_estimate = self.estimate(&pruned, model.as_ref(), &view.events)?;
+                if !newly_pruned.is_empty()
+                    && (estimate.input - pruned_estimate.input) >= SOFT_PRUNE_MIN_SAVED_TOKENS
+                {
+                    self.commit_pruned(&view, newly_pruned);
+                    ready = pruned;
+                    estimate = pruned_estimate;
                 }
             }
         }
@@ -1239,9 +1274,11 @@ impl ContextPolicy {
         initial_input: f64,
         cancel: &CancellationToken,
     ) -> Result<Option<(Arc<ModelRequest>, Vec<(String, Arc<Message>)>, f64)>, HostError> {
-        if !recall_mounted(&view.prepared) {
-            return Ok(None);
-        }
+        let recall = recall_mounted(&view.prepared);
+        let superseded = self
+            .file_reads()
+            .map(|reads| reads.superseded_calls())
+            .unwrap_or_default();
         let appended = view.request.messages.len().saturating_sub(view.prefix_len);
         let Some(first) = view
             .prepared
@@ -1259,6 +1296,8 @@ impl ContextPolicy {
             .filter(|entry| {
                 tool_result_size(entry.content) > TOOL_RESULT_PRUNE_SECONDARY_ABOVE
                     || has_image(entry.content)
+                    || (superseded.contains(entry.tool_use_id)
+                        && tool_result_size(entry.content) > SUPERSEDED_READ_PRUNE_ABOVE)
             })
             .collect();
         if candidates.is_empty() {
@@ -1286,46 +1325,35 @@ impl ContextPolicy {
             tool_results[keep_from..].iter().copied().collect()
         };
         let threshold = model.threshold_tokens();
-        let stop_at = threshold * TOOL_RESULT_PRUNE_TARGET_SHARE;
+        let stop_at = if initial_input < threshold {
+            (threshold * TOOL_RESULT_PRUNE_TARGET_SHARE)
+                .min((initial_input - SOFT_PRUNE_MIN_SAVED_TOKENS).max(0.0))
+        } else {
+            threshold * TOOL_RESULT_PRUNE_TARGET_SHARE
+        };
         let mut projected = initial_input.max(model.count_tokens(&view.prepared));
         let mut working: Option<ModelRequest> = None;
         let mut newly_pruned = Vec::new();
-        let superseded = self
-            .file_reads()
-            .map(|reads| reads.superseded_calls())
-            .unwrap_or_default();
         if !superseded.is_empty() {
             let tier0: Vec<&ToolResultEntry<'_>> = candidates
                 .iter()
                 .filter(|entry| {
                     superseded.contains(entry.tool_use_id)
+                        && tool_result_size(entry.content) > SUPERSEDED_READ_PRUNE_ABOVE
                         && !already_pruned.contains(entry.tool_use_id)
                         && !recent.contains(&entry.index)
                 })
                 .collect();
             if !tier0.is_empty() {
-                self.resolve_call_event_ids(
-                    view,
-                    cancel,
-                    &mut event_ids,
-                    tier0
-                        .iter()
-                        .map(|entry| (entry.tool_use_id, entry.position)),
-                )
-                .await?;
                 for entry in &tier0 {
                     if newly_pruned.len() >= TOOL_RESULT_PRUNE_LIMIT || projected <= stop_at {
                         break;
                     }
                     check_cancel(cancel)?;
-                    let Some(event_id) = event_ids.get(entry.tool_use_id).cloned() else {
-                        continue;
-                    };
-                    if let Some(pruned) = prune_result(
+                    if let Some(pruned) = prune_superseded_result(
                         view,
                         model,
                         entry,
-                        &event_id,
                         &mut working,
                         &mut projected,
                         &pruned_messages,
@@ -1343,6 +1371,12 @@ impl ContextPolicy {
                         .map(|request| (Arc::new(request), newly_pruned, projected)));
                 }
             }
+        }
+        if !recall {
+            check_cancel(cancel)?;
+            return Ok(working
+                .filter(|_| !newly_pruned.is_empty())
+                .map(|request| (Arc::new(request), newly_pruned, projected)));
         }
         let page = self
             .timeline
@@ -1531,7 +1565,6 @@ impl ContextPolicy {
     /// Applies the monotonic pre-compaction pruning state to `view`, so every
     /// request built from the same history reuses the same cached prefix.
     pub(crate) fn apply_pruned(&self, view: &mut View, recovery: bool) {
-        let recall = recall_mounted(&view.prepared);
         let mut prune = self.prune.lock().unwrap();
         if prune.checkpoint_id.as_deref() != view.checkpoint_id() {
             prune.checkpoint_id = view.checkpoint_id().map(str::to_owned);
@@ -1540,7 +1573,7 @@ impl ContextPolicy {
             prune.missing_call_event_ids.clear();
             prune.pruned_messages.clear();
         }
-        if !recovery && recall && !prune.pruned_calls.is_empty() {
+        if !recovery && !prune.pruned_calls.is_empty() {
             let pruned = {
                 let PruneState {
                     pruned_calls,
@@ -3430,6 +3463,53 @@ fn prune_result(
     Some((entry.tool_use_id.to_owned(), replacement))
 }
 
+/// Replaces a superseded read with a concise placeholder that needs no recall
+/// lookup, since a newer read or edit of the same file supersedes it.
+fn prune_superseded_result(
+    view: &View,
+    model: &dyn ContextModel,
+    entry: &ToolResultEntry<'_>,
+    working: &mut Option<ModelRequest>,
+    projected: &mut f64,
+    pruned_messages: &HashMap<String, Arc<Message>>,
+) -> Option<(String, Arc<Message>)> {
+    if entry.message_index >= view.prepared.messages.len() {
+        return None;
+    }
+    let replacement = match pruned_messages.get(entry.tool_use_id) {
+        Some(message) => message.clone(),
+        None => {
+            let structured_content = (structured_size(entry.structured_content)
+                <= TOOL_RESULT_KEEP)
+                .then(|| entry.structured_content.clone())
+                .flatten();
+            let part = MessagePart::ToolResult {
+                tool_use_id: entry.tool_use_id.to_owned(),
+                content: ToolContent::Text(
+                    "[Superseded by later edit/read of this file; content omitted.]".to_owned(),
+                ),
+                structured_content,
+                is_error: entry.is_error,
+            };
+            Arc::new(Message {
+                role: Role::ToolResult,
+                content: MessageContent::Parts(vec![part]),
+            })
+        }
+    };
+    let original = message_request(view.history[entry.index].message.clone());
+    let pruned = message_request(replacement.clone());
+    let saved = model.count_tokens(&original) - model.count_tokens(&pruned);
+    const MIN_PRUNE_SAVED_TOKENS: f64 = 64.0;
+    if saved < MIN_PRUNE_SAVED_TOKENS {
+        return None;
+    }
+    let request = working.get_or_insert_with(|| view.prepared.as_ref().clone());
+    request.messages[entry.message_index] = replacement.clone();
+    *projected = (*projected - saved).max(0.0);
+    Some((entry.tool_use_id.to_owned(), replacement))
+}
+
 fn message_request(message: Arc<Message>) -> ModelRequest {
     ModelRequest {
         messages: vec![message],
@@ -3547,12 +3627,12 @@ fn apply_pruned_calls(
         if !pruned_calls.contains(tool_use_id) {
             continue;
         }
-        let Some(event_id) = call_event_ids.get(tool_use_id) else {
-            continue;
-        };
         let message = if let Some(message) = pruned_messages.get(tool_use_id) {
             message.clone()
         } else {
+            let Some(event_id) = call_event_ids.get(tool_use_id) else {
+                continue;
+            };
             let Some(part) = pruned_part(
                 tool_use_id,
                 content,

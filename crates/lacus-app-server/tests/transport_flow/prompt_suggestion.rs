@@ -738,9 +738,11 @@ async fn a_suggestion_reuses_the_turn_request_and_changes_nothing() {
         serialized(&suggestion.tools),
         serialized(&call.request.tools)
     );
+    let mut expected_config = call.request.config.clone().expect("the turn's config");
+    expected_config.max_tokens = Some(256.0);
     assert_eq!(
         serialized(&suggestion.config),
-        serialized(&call.request.config)
+        serialized(Some(expected_config))
     );
     let prefix = call.request.messages.len();
     assert_eq!(suggestion.messages.len(), prefix + 2);
@@ -1911,9 +1913,16 @@ async fn the_wire_prefix_is_the_turns_own_for_every_protocol() {
             serialized(&turn_wire.tools),
             "{kind}: tools"
         );
+        let mut expected_config = turn_wire.config.clone();
+        let limit_key = if kind == "anthropic" || kind == "openai-compatible" {
+            "maxTokens"
+        } else {
+            "maxOutputTokens"
+        };
+        expected_config[limit_key] = json!(256);
         assert_eq!(
             serialized(&suggestion.config),
-            serialized(&turn_wire.config),
+            serialized(&expected_config),
             "{kind}: configuration"
         );
         assert_eq!(

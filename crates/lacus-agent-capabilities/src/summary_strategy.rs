@@ -3,6 +3,7 @@
 //! the summarizer's reasoning and a target summary length — are strategy
 //! content (ContextCompaction §13).
 use crate::{
+    auxiliary_model::cap_side_max_tokens,
     history::{summary_message, truncate_middle},
     host::*,
     model_provider::{invoke_with_recovery, session_request},
@@ -426,7 +427,7 @@ impl SummaryStrategy {
     /// The instruction appended to a cache-safe fork request.
     fn fork_instruction(&self, target: Option<f64>) -> String {
         let mut instruction = String::from(
-            "Produce a concise, factual summary of this conversation up to this point so the session can continue without its earlier messages. Cover the user's goals and constraints, decisions made, files, paths, symbols, commands and error text verbatim, results of tool calls, and what remains to be done. Write the summary in the conversation's language. If the conversation already contains a <lacus-summary> block, merge it with the newer conversation into one summary.",
+            "Produce a concise, factual summary of this conversation up to this point so the session can continue without its earlier messages. The most recent turns at the end of the conversation will remain verbatim in context, so focus on earlier goals, decisions, files and results rather than repeating recent exchanges verbatim. Cover the user's goals and constraints, decisions made, files, paths, symbols, commands and error text verbatim, results of tool calls, and what remains to be done. Write the summary in the conversation's language. If the conversation already contains a <lacus-summary> block, merge it with the newer conversation into one summary.",
         );
         if let Some(target) = target {
             let template = self
@@ -446,6 +447,7 @@ impl SummaryStrategy {
     /// trailing instruction message and a fresh recording identity.
     fn fork_request(&self, input: &CompactionInput, target: Option<f64>) -> Arc<ModelRequest> {
         let mut request = (*input.request).clone();
+        cap_side_max_tokens(&mut request.config, 8192.0);
         let prefix_len = request.messages.len();
         request.messages.push(Arc::new(Message::text(
             Role::User,

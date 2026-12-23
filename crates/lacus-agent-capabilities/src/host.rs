@@ -142,6 +142,17 @@ pub trait PrepareModel: Send + Sync + 'static {
 }
 pub struct PrepareModelHost(pub Arc<dyn PrepareModel>);
 
+/// Optional decorator for final model requests before they are stored and
+/// invoked. The App Server may attach request metadata from user settings.
+pub trait DecorateModelRequest: Send + Sync + 'static {
+    fn decorate(
+        &self,
+        request: Arc<ModelRequest>,
+        cancel: CancellationToken,
+    ) -> HostFuture<'_, Arc<ModelRequest>>;
+}
+pub struct ModelRequestDecoratorHost(pub Arc<dyn DecorateModelRequest>);
+
 #[derive(Debug, Clone)]
 pub struct ContextSource {
     pub turn_id: String,

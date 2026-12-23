@@ -51,10 +51,18 @@ const BEDROCK_CACHE_BREAKPOINTS: usize = 4;
 /// instructions, so cache breakpoints stay on the cached prefix.
 const CACHE_PREFIX_MESSAGES_EXTENSION: &str = "cachePrefixMessages";
 
+/// Metadata extension selecting the prompt cache retention policy.
+const PROMPT_CACHE_RETENTION_EXTENSION: &str = "promptCacheRetention";
+
 /// The breakpoint this port marks on the System and the conversation tail: the
-/// API's five-minute lifetime, refreshed on each use.
-fn cache_breakpoint() -> SharedProviderOptions {
-    provider_namespace("anthropic", json!({"cacheControl": {"type": "ephemeral"}}))
+/// API's five-minute lifetime, or one hour when extended retention is enabled.
+fn cache_breakpoint(extended: bool) -> SharedProviderOptions {
+    let cache_control = if extended {
+        json!({"type": "ephemeral", "ttl": "1h"})
+    } else {
+        json!({"type": "ephemeral"})
+    };
+    provider_namespace("anthropic", json!({"cacheControl": cache_control}))
         .expect("a cache breakpoint is an object")
 }
 
@@ -420,13 +428,19 @@ pub(crate) fn convert(
     let mut tool_names = ToolNames::default();
     let mut prompt = Vec::new();
     let mut cache_breakpoints = 0;
+    let extended_cache_retention = request
+        .metadata
+        .as_ref()
+        .and_then(|metadata| metadata.extensions.get(PROMPT_CACHE_RETENTION_EXTENSION))
+        .and_then(Value::as_str)
+        == Some("extended");
     match request.system.as_deref() {
         Some(SystemPrompt::Text(text)) => {
             let provider_options = if text.is_empty() {
                 None
             } else {
                 match kind {
-                    ProviderKind::Anthropic => Some(cache_breakpoint()),
+                    ProviderKind::Anthropic => Some(cache_breakpoint(extended_cache_retention)),
                     ProviderKind::Bedrock => Some(bedrock_cache_point()),
                     _ => None,
                 }
@@ -482,7 +496,7 @@ pub(crate) fn convert(
                     )
                 } else if implicit && Some(index) == last_nonempty {
                     match kind {
-                        ProviderKind::Anthropic => Some(cache_breakpoint()),
+                        ProviderKind::Anthropic => Some(cache_breakpoint(extended_cache_retention)),
                         ProviderKind::Bedrock => Some(bedrock_cache_point()),
                         _ => None,
                     }
@@ -525,7 +539,7 @@ pub(crate) fn convert(
     {
         match kind {
             ProviderKind::Anthropic if cache_breakpoints < ANTHROPIC_CACHE_BREAKPOINTS => {
-                tool.provider_options = Some(cache_breakpoint());
+                tool.provider_options = Some(cache_breakpoint(extended_cache_retention));
                 cache_breakpoints += 1;
             }
             ProviderKind::Bedrock if cache_breakpoints < BEDROCK_CACHE_BREAKPOINTS => {
@@ -548,6 +562,7 @@ pub(crate) fn convert(
         .map(|prefix| prefix as usize)
         .filter(|&prefix| prefix <= request.messages.len());
     let mut cache_prefix_end = None;
+    let mut last_real_user_prompt_idx = None;
     for (index, source) in request.messages.iter().enumerate() {
         if cache_prefix_messages == Some(index) && cache_prefix_end.is_none() {
             if !following.is_empty() {
@@ -579,6 +594,9 @@ pub(crate) fn convert(
                 &mut following,
             )?,
         };
+        if source.role == Role::User && cache_prefix_messages.is_none_or(|prefix| index < prefix) {
+            last_real_user_prompt_idx = Some(prompt.len());
+        }
         if !matches!(
             &message,
             LanguageModelMessage::Assistant { content, .. } if content.is_empty()
@@ -681,6 +699,11 @@ pub(crate) fn convert(
             values
                 .entry("promptCacheKey")
                 .or_insert_with(|| json!(prompt_cache_key));
+            if namespace == "openai" && extended_cache_retention {
+                values
+                    .entry("promptCacheRetention")
+                    .or_insert_with(|| json!("24h"));
+            }
         }
     }
     // The OpenAI-compatible Chat model consumes the fields of its generic
@@ -762,6 +785,17 @@ pub(crate) fn convert(
     {
         strip_reasoning(&mut options.prompt, &mut cache_prefix_end, kind);
     }
+    if matches!(
+        kind,
+        ProviderKind::OpenaiCompatible | ProviderKind::OpenaiChat
+    ) && !reasoning_explicitly_disabled(kind, preset, &options)
+    {
+        strip_prior_turn_reasoning(
+            &mut options.prompt,
+            &mut cache_prefix_end,
+            last_real_user_prompt_idx,
+        );
+    }
     match kind {
         ProviderKind::Anthropic => {
             let (prefix, blocks) = match cache_prefix_end {
@@ -777,13 +811,16 @@ pub(crate) fn convert(
                     for index in blocks[blocks.len() - 2..].iter().copied() {
                         mark_message_cache_breakpoint(
                             &mut options.prompt[index],
-                            cache_breakpoint(),
+                            cache_breakpoint(false),
                         );
                     }
                 } else if cache_breakpoints < ANTHROPIC_CACHE_BREAKPOINTS
                     && let Some(&index) = blocks.last()
                 {
-                    mark_message_cache_breakpoint(&mut options.prompt[index], cache_breakpoint());
+                    mark_message_cache_breakpoint(
+                        &mut options.prompt[index],
+                        cache_breakpoint(false),
+                    );
                 }
             }
         }
@@ -1534,6 +1571,48 @@ fn strip_reasoning(
     }
     for _ in 0..dropped {
         warn_dropped(kind);
+    }
+}
+
+/// Drops historical reasoning parts from completed user turns on the
+/// OpenAI-compatible and OpenAI Chat protocols, keeping the active turn's
+/// reasoning (including its tool-call loop) intact.
+fn strip_prior_turn_reasoning(
+    prompt: &mut Vec<LanguageModelMessage>,
+    cache_prefix_end: &mut Option<usize>,
+    last_user_idx: Option<usize>,
+) {
+    let Some(last_user_idx) = last_user_idx else {
+        return;
+    };
+    if last_user_idx == 0 || last_user_idx >= prompt.len() {
+        return;
+    }
+    for message in &mut prompt[..last_user_idx] {
+        if let LanguageModelMessage::Assistant { content, .. } = message {
+            content.retain(|part| !matches!(part, AssistantPart::Reasoning(_)));
+        }
+    }
+    let original_end = *cache_prefix_end;
+    let mut removed_before_end = 0usize;
+    let mut index = 0usize;
+    prompt.retain(|message| {
+        let keep = index >= last_user_idx
+            || !matches!(
+                message,
+                LanguageModelMessage::Assistant { content, .. } if content.is_empty()
+            );
+        if !keep && original_end.is_some_and(|end| index < end) {
+            removed_before_end += 1;
+        }
+        index += 1;
+        keep
+    });
+    if let Some(end) = cache_prefix_end.as_mut() {
+        *end = end.saturating_sub(removed_before_end);
+        if *end == 0 {
+            *cache_prefix_end = None;
+        }
     }
 }
 

@@ -344,8 +344,13 @@ pub const WEB_MANAGEMENT_METHODS: &[&str] = &[
     "workflow.stop",
 ];
 
-pub const WEB_SETTINGS_SOURCES: &[&str] =
-    &["model-log", "execution", "workflow", "prompt-suggestion"];
+pub const WEB_SETTINGS_SOURCES: &[&str] = &[
+    "model-log",
+    "execution",
+    "workflow",
+    "prompt-suggestion",
+    "model-efficiency",
+];
 /// Sources the web entry reaches through `settings.view` and `settings.edit`,
 /// which never return a `writeOnly` member.
 pub const WEB_PROJECTED_SETTINGS_SOURCES: &[&str] = &[
@@ -361,6 +366,7 @@ pub const WEB_PROJECTED_SETTINGS_SOURCES: &[&str] = &[
     "output-style",
     "output-styles",
     "agents",
+    "model-efficiency",
 ];
 
 pub const LOCAL_EXECUTION_METHODS: [&str; 10] = [
@@ -742,6 +748,8 @@ pub struct RequestUsage {
     pub completion_tokens: u64,
     pub cache_read_tokens: u64,
     pub cache_write_tokens: u64,
+    #[serde(default)]
+    pub reasoning_tokens: u64,
     /// The prompt tokens of the requests whose provider reported cache reads:
     /// the whole `cacheReadTokens` is a share of.
     pub cache_prompt_tokens: u64,

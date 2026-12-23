@@ -64,6 +64,7 @@ struct Request {
     completion: u64,
     cache_read: u64,
     cache_write: u64,
+    reasoning: u64,
     cache_prompt: u64,
     end: Option<(i64, String)>,
 }
@@ -86,6 +87,7 @@ impl Request {
         self.prompt += prompt;
         self.completion += completion;
         self.cache_write += usage.cache_write_tokens.map_or(0, count);
+        self.reasoning += usage.reasoning_tokens.map_or(0, count);
         if let Some(read) = usage.cache_read_tokens {
             self.cache_read += count(read);
             self.cache_prompt += prompt;
@@ -114,6 +116,7 @@ impl Request {
         bucket.completion_tokens += self.completion;
         bucket.cache_read_tokens += self.cache_read;
         bucket.cache_write_tokens += self.cache_write;
+        bucket.reasoning_tokens += self.reasoning;
         bucket.cache_prompt_tokens += self.cache_prompt;
         if let (Some(call), Some((end, "completed"))) = (&self.call, end)
             && self.completion > 0

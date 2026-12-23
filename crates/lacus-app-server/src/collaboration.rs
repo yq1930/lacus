@@ -207,7 +207,8 @@ impl Collaboration {
         let startup = adopted
             .as_ref()
             .and_then(|model| model.metadata.as_ref())
-            .is_some_and(|metadata| metadata.startup.is_some());
+            .and_then(|metadata| metadata.startup.as_ref())
+            .is_some_and(|startup| startup.connection.is_some());
         let policy = match &self.settings {
             _ if startup => ModelPolicy::Inherit {},
             Some(settings) => {
@@ -286,6 +287,36 @@ impl Collaboration {
             && !tools.iter().any(|tool| tool == AGENT_TOOL)
         {
             tools.push(AGENT_TOOL.into());
+        }
+        let (auto_compact_window, subagent_effort) = match &self.settings {
+            Some(settings) => {
+                let efficiency =
+                    crate::model_efficiency_settings::configured(settings, &self.stop).await;
+                (efficiency.auto_compact_window, efficiency.subagent_effort)
+            }
+            None => (
+                None,
+                crate::model_efficiency_settings::SubagentEffort::StepDown,
+            ),
+        };
+        if config
+            .model
+            .metadata
+            .as_ref()
+            .and_then(|metadata| metadata.startup.as_ref())
+            .and_then(|startup| startup.auto_compact_window)
+            .is_none()
+        {
+            crate::model_efficiency_settings::apply_auto_compact_window(
+                &mut config.model,
+                auto_compact_window,
+            );
+        }
+        if !startup {
+            crate::model_efficiency_settings::apply_subagent_effort(
+                &mut config.model,
+                subagent_effort,
+            );
         }
         let version = match self.index.version_of(leader_id) {
             Some(version) => version,

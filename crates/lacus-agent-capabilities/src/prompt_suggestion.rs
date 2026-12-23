@@ -10,6 +10,7 @@
 //! The `prompt-suggestion` Settings source belongs to the App Server
 //! ([`PromptSuggestionSettingsHost`]); the part reads it at each decision and
 //! stays idle while it is off.
+use crate::auxiliary_model::cap_side_max_tokens;
 use crate::context_preparation::ContextPreparation;
 use crate::history::fold_output_parts;
 use crate::host::{
@@ -150,6 +151,7 @@ pub fn suggestion_request(
     instruction: &str,
 ) -> Arc<ModelRequest> {
     let mut request = (**request).clone();
+    cap_side_max_tokens(&mut request.config, 256.0);
     let prefix_len = request.messages.len();
     request.messages.push(Arc::new(Message {
         role: Role::Assistant,

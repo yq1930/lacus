@@ -84,6 +84,7 @@ fn register_names_in(catalog: &mut lacus_agent_runtime::names::ServiceCatalog) {
     register::<skills::SessionSkills>(catalog, session);
     register::<host::PrepareModelHost>(catalog, session);
     register::<host::PrepareContextHost>(catalog, session);
+    register::<host::ModelRequestDecoratorHost>(catalog, None);
     register::<host::ContextModelHost>(catalog, session);
     register::<host::CompactionStrategyHost>(catalog, session);
     register::<host::PromptHost>(catalog, session);

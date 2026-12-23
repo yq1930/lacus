@@ -54,7 +54,7 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 const REQUEST_CHARS: usize = 4000;
 /// A call whose input is longer is not reviewed: a cut call could hide its
 /// end from the review, so the user is asked instead.
-const CALL_CHARS: usize = 24_000;
+const CALL_CHARS: usize = 12_000;
 const REASON_CHARS: usize = 300;
 const CONTEXT_PAGE: u64 = 200;
 const RECORD_PAGE: u64 = 500;
@@ -521,7 +521,7 @@ impl ReviewAsk for Reviewer {
                             Role::User,
                             prompt(&self.workspace, user_request.as_deref(), &request),
                         )],
-                        max_output_tokens: None,
+                        max_output_tokens: Some(256),
                         session_id: Some(self.session_id.clone()),
                     },
                     token.clone(),

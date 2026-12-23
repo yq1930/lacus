@@ -1334,8 +1334,8 @@ async fn openai_chat_protocols_send_reasoning_models_the_rules_they_accept() {
         bodies[6]["messages"][0],
         json!({"role": "developer", "content": "system instructions"})
     );
-    // The second turn keeps the reasoning-model rules and replays the
-    // assistant's reasoning text with its tool call.
+    // The second turn keeps the reasoning-model rules but drops reasoning
+    // text from the completed earlier user turn.
     let body = &bodies[7];
     assert_eq!(body["model"], "gpt-5");
     assert_eq!(body["max_completion_tokens"], 4096);
@@ -1344,7 +1344,10 @@ async fn openai_chat_protocols_send_reasoning_models_the_rules_they_accept() {
         body["messages"][0],
         json!({"role": "developer", "content": "system instructions"})
     );
-    assert_eq!(body["messages"][2]["reasoning_content"], "plan", "{body}");
+    assert!(
+        body["messages"][2].get("reasoning_content").is_none(),
+        "{body}"
+    );
     assert_eq!(body["messages"][2]["tool_calls"][0]["id"], "call-1");
 }
 

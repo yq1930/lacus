@@ -35,7 +35,7 @@ const MAX_WAIT_MS: u64 = 25_000;
 /// New output is complete once the terminal has printed nothing for this long.
 const QUIET: Duration = Duration::from_millis(500);
 /// The bytes of output a read returns at most; the last ones are kept.
-const TEXT_LIMIT: usize = 40_000;
+const TEXT_LIMIT: usize = 20_000;
 
 const DESCRIPTION: &str = "Read the terminals the user has open beside this Session in the Lacus workspace (its Terminal tab), including dev servers the preview started. list names them; read returns one's recent output as plain text, as the terminal shows it. Use it when the user refers to something in a terminal, such as an error they just saw or whether a command they ran passed, or to see what a dev server printed. waitMs first waits for new output, such as a test run or a dev server reacting to an edit. To point the user at a terminal, link it as [its title](#terminal/ID).";
 /// How the description ends for a Session with `terminal_run` and for one without.
@@ -419,6 +419,7 @@ pub(super) fn read(
     let total = rendered.lines.len();
     let shown = &rendered.lines[total.saturating_sub(lines)..];
     let mut body = hide_secrets(&shown.join("\n"));
+    body = collapse_repeated_lines(&body);
     let mut cut = false;
     if body.len() > TEXT_LIMIT {
         let mut start = body.len() - TEXT_LIMIT;
@@ -478,4 +479,42 @@ pub(super) fn read(
         report.push_str(&notes.join("\n"));
     }
     report
+}
+
+/// Collapses runs of four or more identical consecutive non-empty lines to the
+/// first two lines followed by `... (repeated N more times)`.
+fn collapse_repeated_lines(text: &str) -> String {
+    if text.is_empty() {
+        return String::new();
+    }
+    let trailing_newline = text.ends_with('\n');
+    let mut lines: Vec<&str> = text.split('\n').collect();
+    if trailing_newline {
+        lines.pop();
+    }
+    let mut output: Vec<String> = Vec::with_capacity(lines.len());
+    let mut index = 0;
+    while index < lines.len() {
+        let line = lines[index];
+        let mut end = index + 1;
+        if !line.is_empty() {
+            while end < lines.len() && lines[end] == line {
+                end += 1;
+            }
+        }
+        let count = end - index;
+        if count >= 4 {
+            output.push(line.to_owned());
+            output.push(line.to_owned());
+            output.push(format!("... (repeated {} more times)", count - 2));
+        } else {
+            output.extend((0..count).map(|_| line.to_owned()));
+        }
+        index = end;
+    }
+    let mut collapsed = output.join("\n");
+    if trailing_newline {
+        collapsed.push('\n');
+    }
+    collapsed
 }

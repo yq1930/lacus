@@ -10,7 +10,7 @@ use lacus_agent_capabilities::{
     timeline_tree::TreeCommands,
     tool_registry::{ToolContribution, ToolHandler, ToolRegistry},
 };
-use lacus_agent_runtime::Names;
+use lacus_agent_runtime::{CollaborationRole, Names, SessionConfig};
 use lacus_agent_types::{ToolCall, ToolDefinition, ToolResult, ToolSource};
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
@@ -23,6 +23,7 @@ pub struct GoalSession {
     tools: Key<ToolRegistry>,
     methods: Key<SessionMethods>,
     guide: Key<GuideEntries>,
+    config: Key<SessionConfig>,
     texts: Arc<GoalTexts>,
 }
 
@@ -33,6 +34,7 @@ impl GoalSession {
             tools: names.key()?,
             methods: names.key()?,
             guide: names.key()?,
+            config: names.key()?,
             texts,
         })
     }
@@ -48,6 +50,7 @@ impl DynPlugin for GoalSession {
             self.tools.erase(),
             self.methods.erase(),
             self.guide.erase(),
+            self.config.erase(),
         ]
     }
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
@@ -56,40 +59,43 @@ impl DynPlugin for GoalSession {
             let tools = ctx.require_at(&self.tools)?;
             let methods = ctx.require_at(&self.methods)?;
             let guide = ctx.require_at(&self.guide)?;
-            guide.register(
-                ctx,
-                GuideScope::Session,
-                GuideEntry {
-                    markers: vec!["lacus-goal".into()],
-                    order: 55,
-                    text: text::ENTRY.into(),
-                },
-            )?;
-            guide.register(
-                ctx,
-                GuideScope::Session,
-                GuideEntry {
-                    markers: vec![crate::budget::ELEMENT.into()],
-                    order: 56,
-                    text: crate::budget::ENTRY.into(),
-                },
-            )?;
-            tools.register(
-                ctx,
-                ToolContribution {
-                    definition: ToolDefinition {
-                        name: "goal_update".into(),
-                        description: text::TOOL_DESCRIPTION.into(),
-                        input_schema: serde_json::from_value(text::tool_schema())
-                            .expect("the goal_update schema is valid"),
-                        source: ToolSource::Extension,
-                        risk: Some("session".into()),
-                        metadata: None,
-                        file_changes: None,
+            let config = ctx.require_at(&self.config)?;
+            if config.collaboration_role != CollaborationRole::Member {
+                guide.register(
+                    ctx,
+                    GuideScope::Session,
+                    GuideEntry {
+                        markers: vec!["lacus-goal".into()],
+                        order: 55,
+                        text: text::ENTRY.into(),
                     },
-                    handler: Arc::new(GoalUpdate { tree: tree.clone() }),
-                },
-            )?;
+                )?;
+                guide.register(
+                    ctx,
+                    GuideScope::Session,
+                    GuideEntry {
+                        markers: vec![crate::budget::ELEMENT.into()],
+                        order: 56,
+                        text: crate::budget::ENTRY.into(),
+                    },
+                )?;
+                tools.register(
+                    ctx,
+                    ToolContribution {
+                        definition: ToolDefinition {
+                            name: "goal_update".into(),
+                            description: text::TOOL_DESCRIPTION.into(),
+                            input_schema: serde_json::from_value(text::tool_schema())
+                                .expect("the goal_update schema is valid"),
+                            source: ToolSource::Extension,
+                            risk: Some("session".into()),
+                            metadata: None,
+                            file_changes: None,
+                        },
+                        handler: Arc::new(GoalUpdate { tree: tree.clone() }),
+                    },
+                )?;
+            }
             let owner = Arc::new(Owner {
                 tree,
                 texts: self.texts.clone(),

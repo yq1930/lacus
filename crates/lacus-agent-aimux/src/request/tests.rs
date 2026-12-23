@@ -218,7 +218,7 @@ async fn final_request_replays_multimodal_tool_history_and_only_model_readable_r
                 {"type": "image_url", "image_url": {"url": "data:image/png;base64,aGVsbG8="}},
                 {"type": "image_url", "image_url": {"url": "https://example.test/image.jpg"}}
             ]},
-            {"role": "assistant", "content": "searching", "reasoning_content": "plan", "tool_calls": [{"id": "call-1", "type": "function", "function": {"name": "notion-list-recent-pages_27e3aae889c3", "arguments": "{\"query\":\"recent\"}"}}]},
+            {"role": "assistant", "content": "searching", "tool_calls": [{"id": "call-1", "type": "function", "function": {"name": "notion-list-recent-pages_27e3aae889c3", "arguments": "{\"query\":\"recent\"}"}}]},
             {"role": "tool", "tool_call_id": "call-1", "content": "part 1\npart 2"},
             {"role": "user", "content": "continue"}
         ])
@@ -238,10 +238,10 @@ async fn final_request_replays_multimodal_tool_history_and_only_model_readable_r
     assert_eq!(body["top_p"], 0.0);
     assert_eq!(body["top_k"], 1.0);
     assert_eq!(body["stop"], json!([]));
-    // Both Chat models replay the reasoning text main replayed.
+    // Both Chat models drop reasoning from a completed earlier user turn.
     let compatible = convert(&request, &ProviderKind::OpenaiCompatible, None).unwrap();
     let body = send(compatible.options, "openai").await;
-    assert_eq!(body["messages"][3]["reasoning_content"], "plan");
+    assert!(body["messages"][3].get("reasoning_content").is_none());
     let body = send_chat(
         convert(&request, &ProviderKind::OpenaiChat, None)
             .unwrap()
@@ -249,7 +249,7 @@ async fn final_request_replays_multimodal_tool_history_and_only_model_readable_r
         "gpt-4o",
     )
     .await;
-    assert_eq!(body["messages"][3]["reasoning_content"], "plan");
+    assert!(body["messages"][3].get("reasoning_content").is_none());
     for local in [
         "metadata",
         "session_id",
@@ -832,10 +832,20 @@ fn stored_foreign_continuation_data_builds_as_if_absent() {
         .unwrap_or_else(|error| panic!("{kind:?}: {error}"));
         let content = replied(&prepared);
         assert_no_continuation_data(content);
-        assert!(
-            content.iter().any(is_reasoning),
-            "{kind:?} keeps unsigned thinking: {content:?}"
-        );
+        if matches!(
+            kind,
+            ProviderKind::OpenaiCompatible | ProviderKind::OpenaiChat
+        ) {
+            assert!(
+                !content.iter().any(is_reasoning),
+                "{kind:?} drops earlier-turn unsigned thinking: {content:?}"
+            );
+        } else {
+            assert!(
+                content.iter().any(is_reasoning),
+                "{kind:?} keeps unsigned thinking: {content:?}"
+            );
+        }
         assert_eq!(text_of(content), ["earlier answer"], "{kind:?}");
     }
     // The Responses protocol leaves a thinking part without its own data out.

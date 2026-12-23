@@ -194,7 +194,7 @@ fn quiet(
 /// The positive thinking budget the configuration still carries, from the
 /// generic reasoning field or the native Anthropic thinking configuration.
 /// Bedrock carries its thinking budget in `config.reasoning`.
-fn thinking_budget(config: &ModelConfig) -> Option<u64> {
+pub(crate) fn thinking_budget(config: &ModelConfig) -> Option<u64> {
     let positive = |value: Option<f64>| {
         value
             .filter(|budget| budget.is_finite() && *budget > 0.0)
@@ -215,6 +215,23 @@ fn thinking_budget(config: &ModelConfig) -> Option<u64> {
             .and_then(|thinking| thinking.budget_tokens),
     );
     generic.into_iter().chain(anthropic).max()
+}
+
+/// Bounds a side call's existing `maxTokens` allowance, keeping at least 256
+/// tokens for the answer above any thinking budget the configuration carries.
+pub(crate) fn cap_side_max_tokens(config: &mut Option<ModelConfig>, desired_cap: f64) {
+    let Some(config) = config.as_mut() else {
+        return;
+    };
+    let Some(current) = config.max_tokens else {
+        return;
+    };
+    let min_floor = thinking_budget(config).map_or(desired_cap, |budget| {
+        (budget as f64 + 256.0).max(desired_cap)
+    });
+    if current > min_floor {
+        config.max_tokens = Some(min_floor);
+    }
 }
 
 /// Records one finished call under `auxiliary.complete`: provider, model,
