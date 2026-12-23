@@ -120,6 +120,7 @@ fn register_names_in(catalog: &mut lacus_agent_runtime::names::ServiceCatalog) {
     register::<host::ModelHost>(catalog, None);
     register::<host::ProviderConnectionResolver>(catalog, None);
     register::<host::ModelSelectionHost>(catalog, None);
+    register::<host::AuxiliaryModelResolverHost>(catalog, None);
     register::<host::CredentialVariablesHost>(catalog, None);
     register::<host::SessionFilesHost>(catalog, None);
     register::<skill_settings::SkillSettingsHost>(catalog, None);

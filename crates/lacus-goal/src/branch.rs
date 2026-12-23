@@ -496,6 +496,7 @@ impl Owner {
         let reply = self
             .timeline
             .query(TimelineQuery {
+                omit_request_bodies: false,
                 kinds: vec!["branch/create".into()],
                 predicate: Some(TimelineQueryPredicate {
                     path: "source.operation_id".into(),
@@ -727,6 +728,7 @@ impl Owner {
             let page = self
                 .timeline
                 .query(TimelineQuery {
+                    omit_request_bodies: false,
                     kinds: vec!["step/model-start".into(), "step/text".into()],
                     predicate: Some(TimelineQueryPredicate {
                         path: "turn_id".into(),
@@ -1079,6 +1081,7 @@ fn read_page(
     include_publishing: bool,
 ) -> TimelineQuery {
     TimelineQuery {
+        omit_request_bodies: false,
         scope,
         from_event: None,
         from_sequence: from,

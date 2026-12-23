@@ -95,7 +95,10 @@ impl<T, V: Clone> WeakCache<T, V> {
 
 type ToolSchemaCache = WeakCache<Vec<ToolDefinition>, (usize, usize)>;
 type SystemPromptCache = WeakCache<SystemPrompt, (usize, usize)>;
-type MessageCache = WeakCache<Message, (usize, usize, f64)>;
+/// Serialized bytes of one message: text ASCII/non-ASCII, image count, and
+/// thinking ASCII/non-ASCII tracked apart so completed turns can omit it.
+type MessageBytes = (usize, usize, f64, usize, usize);
+type MessageCache = WeakCache<Message, MessageBytes>;
 
 /// Resolves window facts from the request alone; no service is needed.
 pub struct ProductContextModel;
@@ -192,11 +195,20 @@ impl ContextModel for WindowFacts {
             None => tally.add(&request.tools),
         }
         let mut images = 0.;
-        for message in &request.messages {
-            let (ascii, non_ascii, msg_images) = cached_message_bytes(message);
+        let last_user = request
+            .messages
+            .iter()
+            .rposition(|message| message.role == Role::User);
+        for (index, message) in request.messages.iter().enumerate() {
+            let (ascii, non_ascii, msg_images, thinking_ascii, thinking_non_ascii) =
+                cached_message_bytes(message);
             tally.ascii += ascii;
             tally.non_ascii += non_ascii;
             images += msg_images;
+            if last_user.is_none_or(|last| index >= last) {
+                tally.ascii += thinking_ascii;
+                tally.non_ascii += thinking_non_ascii;
+            }
         }
         tally.ascii as f64 / BYTES_PER_TOKEN
             + tally.non_ascii as f64 / NON_ASCII_BYTES_PER_TOKEN
@@ -251,13 +263,14 @@ fn cached_system_prompt_bytes(system: &Arc<SystemPrompt>) -> (usize, usize) {
     bytes
 }
 
-fn cached_message_bytes(message: &Arc<Message>) -> (usize, usize, f64) {
+fn cached_message_bytes(message: &Arc<Message>) -> MessageBytes {
     static CACHE: OnceLock<Mutex<MessageCache>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(WeakCache::new(MESSAGE_CACHE_LIMIT)));
     if let Some(counted) = cache.lock().unwrap().get(message) {
         return counted;
     }
     let mut tally = Tally::default();
+    let mut thinking = Tally::default();
     let mut images = 0.;
     match &message.content {
         MessageContent::Text(text) => tally.add_str(text),
@@ -265,7 +278,9 @@ fn cached_message_bytes(message: &Arc<Message>) -> (usize, usize, f64) {
             for part in parts {
                 match part {
                     MessagePart::Text { text, .. } => tally.add_str(text),
-                    MessagePart::Thinking { thinking, .. } => tally.add_str(thinking),
+                    MessagePart::Thinking {
+                        thinking: value, ..
+                    } => thinking.add_str(value),
                     MessagePart::ToolUse {
                         id, name, input, ..
                     } => {
@@ -296,7 +311,13 @@ fn cached_message_bytes(message: &Arc<Message>) -> (usize, usize, f64) {
             }
         }
     }
-    let counted = (tally.ascii, tally.non_ascii, images);
+    let counted = (
+        tally.ascii,
+        tally.non_ascii,
+        images,
+        thinking.ascii,
+        thinking.non_ascii,
+    );
     let mut entries = cache.lock().unwrap();
     if let Some(cached) = entries.get(message) {
         return cached;

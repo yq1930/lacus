@@ -78,6 +78,7 @@ pub(crate) struct TranscriptMessage {
 /// A main-branch read of the kinds a transcript scan reads, `limit` at a time.
 fn selection(limit: u64) -> TimelineQuery {
     TimelineQuery {
+        omit_request_bodies: false,
         scope: TimelineQueryScope::Branch,
         include_publishing: false,
         from_event: None,

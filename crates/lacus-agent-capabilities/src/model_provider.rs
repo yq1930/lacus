@@ -11,7 +11,7 @@ use crate::{
 use futures_util::FutureExt;
 use lacus_agent_runtime::{
     AgentError, CAPABILITY_RELOADING, Dispatcher, ModelProgress, Names, StateCell, Timeline,
-    TimelineIdentity, rebuild_facts,
+    TimelineIdentity, rebuild_facts_without_request_bodies,
 };
 use lacus_agent_types::*;
 use rutis::Ctx;
@@ -375,7 +375,7 @@ impl DynPlugin for ModelProviderPlugin {
                         let read = read.clone();
                         let timeline = read_timeline.clone();
                         Box::pin(async move {
-                            let reply = rebuild_facts(
+                            let reply = rebuild_facts_without_request_bodies(
                                 &timeline,
                                 &[
                                     "model/call",

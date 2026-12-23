@@ -11,7 +11,10 @@ use crate::{
     settings::{SettingsChanged, settings_changes},
     tool_registry::{ToolContribution, ToolHandler, ToolRegistry},
 };
-use lacus_agent_runtime::{BranchLifecycle, BranchPhase, Names, PartRegistry, PartScope, Timeline};
+use lacus_agent_runtime::{
+    BranchLifecycle, BranchPhase, CollaborationRole, Names, PartRegistry, PartScope, SessionConfig,
+    Timeline,
+};
 use lacus_agent_types::*;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use rutis::{Ctx, Error};
@@ -178,12 +181,14 @@ fn definition() -> ToolDefinition {
 struct SettingsTool {
     host: Key<ExecutionSettingsHost>,
     tools: Key<ToolRegistry>,
+    config: Key<SessionConfig>,
 }
 impl SettingsTool {
     fn new(names: &Names<'_>) -> rutis::Result<Self> {
         Ok(Self {
             host: names.key()?,
             tools: names.key()?,
+            config: names.key()?,
         })
     }
 }
@@ -192,12 +197,15 @@ impl DynPlugin for SettingsTool {
         SESSION_PART
     }
     fn injects(&self) -> Vec<TypeKey> {
-        vec![self.host.erase(), self.tools.erase()]
+        vec![self.host.erase(), self.tools.erase(), self.config.erase()]
     }
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let host = ctx.require_at(&self.host)?;
             let tools = ctx.require_at(&self.tools)?;
+            if ctx.require_at(&self.config)?.collaboration_role == CollaborationRole::Member {
+                return Ok(Effect::Done);
+            }
             tools.register(
                 ctx,
                 ToolContribution {

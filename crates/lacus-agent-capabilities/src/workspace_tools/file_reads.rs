@@ -563,6 +563,7 @@ impl FileReads {
             let reply = self
                 .timeline
                 .query(TimelineQuery {
+                    omit_request_bodies: false,
                     scope: TimelineQueryScope::Branch,
                     include_publishing: false,
                     from_event: None,

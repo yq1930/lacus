@@ -335,6 +335,7 @@ async fn read<R: std::ops::RangeBounds<u64> + Send>(
         Bound::Unbounded => None,
     };
     let mut query = TimelineQuery {
+        omit_request_bodies: false,
         scope,
         from_event: None,
         from_sequence: (start > 1).then_some(start),

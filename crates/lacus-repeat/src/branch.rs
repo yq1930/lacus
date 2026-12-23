@@ -376,6 +376,7 @@ impl Owner {
 /// One page of this branch's facts Repeat reads, oldest first from `from`.
 fn page(from: Option<u64>) -> TimelineQuery {
     TimelineQuery {
+        omit_request_bodies: false,
         scope: TimelineQueryScope::Branch,
         from_event: None,
         from_sequence: from,

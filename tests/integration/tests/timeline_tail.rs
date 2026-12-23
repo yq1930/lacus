@@ -222,6 +222,7 @@ impl DynPlugin for TailPart {
                 let published = timeline.sequence();
                 let reply = timeline
                     .query(TimelineQuery {
+                        omit_request_bodies: false,
                         scope: TimelineQueryScope::Branch,
                         include_publishing: true,
                         from_event: None,
@@ -359,6 +360,7 @@ fn draft(kind: EventKind, id: &str) -> EventDraft {
 /// Two facts of this branch, published or with the branch's committed tail.
 fn page(offset: u64, include_publishing: bool) -> TimelineQuery {
     TimelineQuery {
+        omit_request_bodies: false,
         scope: TimelineQueryScope::Branch,
         include_publishing,
         from_event: None,
@@ -416,6 +418,7 @@ async fn a_tail_page_continues_the_published_page_and_marks_the_end_short() {
     );
     let descending = timeline
         .query(TimelineQuery {
+            omit_request_bodies: false,
             direction: TimelineQueryDirection::Descending,
             offset: 2,
             ..page(0, true)
@@ -433,6 +436,7 @@ async fn a_tail_page_continues_the_published_page_and_marks_the_end_short() {
     );
     let started = timeline
         .query(TimelineQuery {
+            omit_request_bodies: false,
             from_sequence: Some(4),
             limit: std::num::NonZeroU64::new(2).expect("a limit"),
             ..page(0, true)
@@ -450,6 +454,7 @@ async fn a_tail_page_continues_the_published_page_and_marks_the_end_short() {
     );
     let from_tail_event = timeline
         .query(TimelineQuery {
+            omit_request_bodies: false,
             from_event: Some("5".into()),
             ..page(0, true)
         })
@@ -492,6 +497,7 @@ async fn one_selection_reads_to_either_bound() {
     let published = timeline.sequence();
     let committed = timeline.committed();
     let selection = TimelineQuery {
+        omit_request_bodies: false,
         limit: std::num::NonZeroU64::new(16).expect("a limit"),
         ..page(0, false)
     };
@@ -510,6 +516,7 @@ async fn one_selection_reads_to_either_bound() {
     );
     let at_committed = timeline
         .query(TimelineQuery {
+            omit_request_bodies: false,
             include_publishing: true,
             ..selection
         })

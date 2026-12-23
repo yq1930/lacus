@@ -174,8 +174,11 @@ impl DynPlugin for ProductSummaryStrategyPlugin {
                 },
             )?;
             let session_id = ctx.require_at(&self.identity)?.session_id.clone();
-            let strategy =
-                SummaryStrategy::new(host, resolver, self.config.clone()).for_session(session_id);
+            let auxiliary = ctx.get::<AuxiliaryModelHost>();
+            let auxiliary_model = ctx.get::<AuxiliaryModelResolverHost>();
+            let strategy = SummaryStrategy::new(host, resolver, self.config.clone())
+                .for_session(session_id)
+                .with_auxiliary(auxiliary, auxiliary_model);
             ctx.provide_at(
                 self.host.clone(),
                 Arc::new(CompactionStrategyHost(Some(Arc::new(strategy)))),
@@ -198,6 +201,11 @@ pub struct SummaryStrategy {
     system_prompt: Option<Arc<str>>,
     length_sentence: Option<LengthSentence>,
     cache_safe_fork: bool,
+    /// The process's auxiliary model operation, used only when an uncached
+    /// fallback transcript fold runs with an auxiliary model configured.
+    auxiliary: Option<Arc<AuxiliaryModelHost>>,
+    /// Resolves the configured `auxiliary-model`; absent in minimal assemblies.
+    auxiliary_model: Option<Arc<AuxiliaryModelResolverHost>>,
 }
 impl SummaryStrategy {
     /// The system prompt in use for a target: the factory's candidate or
@@ -378,6 +386,8 @@ impl SummaryStrategy {
             system_prompt: config.system_prompt,
             length_sentence: config.length_sentence,
             cache_safe_fork: config.cache_safe_fork,
+            auxiliary: None,
+            auxiliary_model: None,
         }
     }
     /// The strategy of one Session: its summarizer requests carry the
@@ -385,6 +395,16 @@ impl SummaryStrategy {
     /// request without one).
     pub fn for_session(mut self, session_id: impl Into<String>) -> Self {
         self.session_id = Some(session_id.into());
+        self
+    }
+    /// Binds the optional auxiliary model used for uncached fallback folds.
+    pub fn with_auxiliary(
+        mut self,
+        auxiliary: Option<Arc<AuxiliaryModelHost>>,
+        auxiliary_model: Option<Arc<AuxiliaryModelResolverHost>>,
+    ) -> Self {
+        self.auxiliary = auxiliary;
+        self.auxiliary_model = auxiliary_model;
         self
     }
 }
@@ -600,6 +620,12 @@ impl SummaryStrategy {
         cancel: &CancellationToken,
         system: &str,
     ) -> Result<Option<String>, HostError> {
+        if let Some(text) = self
+            .summarize_auxiliary(earlier, chunk, stats, cancel, system)
+            .await?
+        {
+            return Ok(Some(text));
+        }
         let request = Arc::new(summary_request(input, system, earlier, chunk));
         let request = match &self.session_id {
             Some(session_id) => session_request(&request, session_id),
@@ -639,6 +665,61 @@ impl SummaryStrategy {
             return Err(HostError::failed("The summarizer returned no text"));
         }
         Ok(Some(text))
+    }
+    /// Tries one uncached fallback chunk on the configured auxiliary model.
+    /// `None` keeps the main model path: no auxiliary model is configured or
+    /// the auxiliary call failed in a recoverable way.
+    async fn summarize_auxiliary(
+        &self,
+        earlier: Option<&str>,
+        chunk: &str,
+        stats: &mut Stats,
+        cancel: &CancellationToken,
+        system: &str,
+    ) -> Result<Option<String>, HostError> {
+        let (Some(auxiliary), Some(resolver)) = (&self.auxiliary, &self.auxiliary_model) else {
+            return Ok(None);
+        };
+        let model = match resolver.0.configured(cancel.clone()).await {
+            Ok(Some(model)) => model,
+            Ok(None) => return Ok(None),
+            Err(error) => {
+                crate::context_policy::check_cancel(cancel)?;
+                tracing::debug!(%error, "auxiliary model resolution failed; using the main model");
+                return Ok(None);
+            }
+        };
+        crate::context_policy::check_cancel(cancel)?;
+        let sent_before = stats.budget.sent.load(Ordering::SeqCst);
+        let max_allowed = (stats.calls + SUMMARY_RETRY_LIMIT).saturating_sub(stats.carried);
+        if sent_before >= max_allowed {
+            return Ok(None);
+        }
+        let request = AuxiliaryRequest {
+            system: Some(system.to_owned()),
+            messages: vec![Message::text(Role::User, summary_user_text(earlier, chunk))],
+            max_output_tokens: Some(4096),
+            session_id: self.session_id.clone(),
+        };
+        match auxiliary.0.complete(model, request, cancel.clone()).await {
+            Ok(reply) => {
+                stats.budget.sent.fetch_add(1, Ordering::SeqCst);
+                if let Some(usage) = reply.usage {
+                    add_usage(&mut stats.usage, usage);
+                }
+                if reply.stop_reason == ModelStopReason::MaxTokens || reply.text.trim().is_empty() {
+                    return Ok(None);
+                }
+                Ok(Some(reply.text))
+            }
+            Err(error) => {
+                if matches!(error.code, AuxiliaryErrorCode::Cancelled) && cancel.is_cancelled() {
+                    return Err(HostError::Cancelled(error.message));
+                }
+                tracing::debug!(%error, "auxiliary summary failed; using the main model");
+                Ok(None)
+            }
+        }
     }
 }
 
@@ -800,12 +881,7 @@ fn summary_request(
 ) -> ModelRequest {
     let mut config = input.request.config.clone().unwrap_or_default();
     config.max_tokens = Some(input.model.output_tokens());
-    let text = match earlier {
-        Some(earlier) => format!(
-            "<earlier-summary>\n{earlier}\n</earlier-summary>\n\n<transcript>\n{chunk}\n</transcript>"
-        ),
-        None => format!("<transcript>\n{chunk}\n</transcript>"),
-    };
+    let text = summary_user_text(earlier, chunk);
     let mut request = ModelRequest::new(
         &input.request.provider_id,
         &input.request.model_id,
@@ -828,6 +904,17 @@ fn summary_request(
             ..Default::default()
         });
     request
+}
+
+/// The user message of one summary chunk: the carried earlier summary, when
+/// present, followed by the transcript chunk.
+fn summary_user_text(earlier: Option<&str>, chunk: &str) -> String {
+    match earlier {
+        Some(earlier) => format!(
+            "<earlier-summary>\n{earlier}\n</earlier-summary>\n\n<transcript>\n{chunk}\n</transcript>"
+        ),
+        None => format!("<transcript>\n{chunk}\n</transcript>"),
+    }
 }
 
 /// Whether the whole summarizer request fits the model's input budget,

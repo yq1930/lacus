@@ -2,12 +2,16 @@
 //! instead of the Session's model ([AuxiliaryModel](../../docs/design/appserver/auxiliary-model.md)).
 //! The App Server owns the source; each consumer reads it when it runs.
 use crate::settings::{SettingsScope, SettingsService, SourceDeclaration};
+use lacus_agent_capabilities::host::{
+    AuxiliaryModelResolverHost, HostFuture, ResolveAuxiliaryModel,
+};
 use lacus_agent_runtime::Names;
 use lacus_agent_types::ModelId;
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use serde::Deserialize;
 use serde_json::json;
+use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
 pub const SOURCE: &str = "auxiliary-model";
@@ -34,6 +38,16 @@ pub struct AuxiliaryModelSettingsPlugin {
     settings: Key<SettingsService>,
 }
 
+struct SettingsAuxiliaryModel {
+    settings: Arc<SettingsService>,
+}
+
+impl ResolveAuxiliaryModel for SettingsAuxiliaryModel {
+    fn configured(&self, cancel: CancellationToken) -> HostFuture<'_, Option<ModelId>> {
+        Box::pin(async move { Ok(configured(&self.settings, &cancel).await) })
+    }
+}
+
 impl AuxiliaryModelSettingsPlugin {
     pub fn new(names: &Names<'_>) -> rutis::Result<Self> {
         Ok(Self {
@@ -51,7 +65,8 @@ impl DynPlugin for AuxiliaryModelSettingsPlugin {
     }
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
-            ctx.require_at(&self.settings)?.register_declared(
+            let settings = ctx.require_at(&self.settings)?;
+            settings.register_declared(
                 ctx,
                 SourceDeclaration {
                     source: SOURCE.into(),
@@ -75,6 +90,9 @@ impl DynPlugin for AuxiliaryModelSettingsPlugin {
                     user_only: Vec::new(),
                 },
             )?;
+            ctx.provide(AuxiliaryModelResolverHost(Arc::new(
+                SettingsAuxiliaryModel { settings },
+            )))?;
             Ok(Effect::Done)
         })
     }

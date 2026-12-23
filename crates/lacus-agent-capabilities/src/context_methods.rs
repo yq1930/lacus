@@ -106,6 +106,7 @@ async fn compact(branch: &Branch, cancel: &CancellationToken) -> Result<Value, R
         if head > after {
             let result = branch
                 .query(TimelineQuery {
+                    omit_request_bodies: false,
                     scope: TimelineQueryScope::Branch,
                     include_publishing: false,
                     from_event: None,
@@ -199,6 +200,7 @@ async fn usage_report(tree: &TreeCommands, cancel: &CancellationToken) -> Result
                 .query(
                     info.id.clone(),
                     TimelineQuery {
+                        omit_request_bodies: true,
                         scope: TimelineQueryScope::Branch,
                         include_publishing: false,
                         from_event: None,

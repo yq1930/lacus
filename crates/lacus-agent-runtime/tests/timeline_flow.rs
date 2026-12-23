@@ -991,6 +991,7 @@ fn branch_query(
     scope: lacus_agent_runtime::TimelineQueryScope,
 ) -> lacus_agent_runtime::TimelineQuery {
     lacus_agent_runtime::TimelineQuery {
+        omit_request_bodies: false,
         scope,
         include_publishing: false,
         from_event: None,
@@ -1091,6 +1092,7 @@ async fn paged(
     loop {
         let reply = timeline
             .query(lacus_agent_runtime::TimelineQuery {
+                omit_request_bodies: false,
                 direction,
                 limit: std::num::NonZeroU64::new(limit).unwrap(),
                 offset,
@@ -1189,6 +1191,7 @@ async fn a_query_pages_by_skipping_and_its_pages_compose_to_the_selection() {
 
     let spanning = timeline
         .query(lacus_agent_runtime::TimelineQuery {
+            omit_request_bodies: false,
             offset: 1,
             limit: std::num::NonZeroU64::new(5).unwrap(),
             ..branch_query(Branch)
@@ -1203,6 +1206,7 @@ async fn a_query_pages_by_skipping_and_its_pages_compose_to_the_selection() {
 
     let at_the_end = timeline
         .query(lacus_agent_runtime::TimelineQuery {
+            omit_request_bodies: false,
             offset: 7,
             ..branch_query(Branch)
         })
@@ -1214,6 +1218,7 @@ async fn a_query_pages_by_skipping_and_its_pages_compose_to_the_selection() {
     );
     let past_the_end = timeline
         .query(lacus_agent_runtime::TimelineQuery {
+            omit_request_bodies: false,
             offset: 99,
             ..branch_query(Branch)
         })
@@ -1233,6 +1238,7 @@ async fn a_descending_query_takes_the_newest_facts_in_descending_order() {
     let timeline = batched_timeline().await;
     let newest = timeline
         .query(lacus_agent_runtime::TimelineQuery {
+            omit_request_bodies: false,
             direction: Descending,
             limit: std::num::NonZeroU64::new(2).unwrap(),
             ..branch_query(Branch)
@@ -1257,6 +1263,7 @@ async fn a_descending_query_takes_the_newest_facts_in_descending_order() {
 
     let ascending = timeline
         .query(lacus_agent_runtime::TimelineQuery {
+            omit_request_bodies: false,
             direction: Ascending,
             ..branch_query(Branch)
         })
@@ -1342,6 +1349,7 @@ async fn a_query_selects_kinds_and_the_flags_it_names() {
 
     let by_kind = timeline
         .query(lacus_agent_runtime::TimelineQuery {
+            omit_request_bodies: false,
             kinds: vec!["input/message".into()],
             ..branch_query(Branch)
         })
@@ -1351,6 +1359,7 @@ async fn a_query_selects_kinds_and_the_flags_it_names() {
 
     let render = timeline
         .query(lacus_agent_runtime::TimelineQuery {
+            omit_request_bodies: false,
             flags: vec![lacus_agent_runtime::TimelineQueryFlag::Render],
             ..branch_query(Branch)
         })
@@ -1360,6 +1369,7 @@ async fn a_query_selects_kinds_and_the_flags_it_names() {
 
     let state = timeline
         .query(lacus_agent_runtime::TimelineQuery {
+            omit_request_bodies: false,
             flags: vec![lacus_agent_runtime::TimelineQueryFlag::State],
             ..branch_query(Branch)
         })
@@ -1369,6 +1379,7 @@ async fn a_query_selects_kinds_and_the_flags_it_names() {
 
     let union = timeline
         .query(lacus_agent_runtime::TimelineQuery {
+            omit_request_bodies: false,
             flags: vec![
                 lacus_agent_runtime::TimelineQueryFlag::Render,
                 lacus_agent_runtime::TimelineQueryFlag::State,
@@ -1388,6 +1399,7 @@ async fn a_query_selects_kinds_and_the_flags_it_names() {
 
     let unknown = timeline
         .query(lacus_agent_runtime::TimelineQuery {
+            omit_request_bodies: false,
             kinds: vec!["test/absent".into()],
             ..branch_query(Branch)
         })
@@ -1429,6 +1441,7 @@ async fn a_query_predicate_matches_one_dotted_path_and_an_unknown_path_matches_n
     timeline.append(marked("read", "read")).unwrap();
 
     let matching = |path: &str, value: serde_json::Value| lacus_agent_runtime::TimelineQuery {
+        omit_request_bodies: false,
         predicate: Some(TimelineQueryPredicate {
             path: path.into(),
             value,
@@ -1464,6 +1477,7 @@ async fn a_query_event_id_selects_one_fact_and_reports_its_branch() {
     let (_, child) = chain_created_at(3, 3, 1).await;
     let ancestor = child
         .query(lacus_agent_runtime::TimelineQuery {
+            omit_request_bodies: false,
             event_id: Some("main-2".into()),
             ..branch_query(Chain)
         })
@@ -1481,6 +1495,7 @@ async fn a_query_event_id_selects_one_fact_and_reports_its_branch() {
 
     let local = child
         .query(lacus_agent_runtime::TimelineQuery {
+            omit_request_bodies: false,
             event_id: Some("child-1".into()),
             ..branch_query(Chain)
         })
@@ -1491,6 +1506,7 @@ async fn a_query_event_id_selects_one_fact_and_reports_its_branch() {
 
     let absent = child
         .query(lacus_agent_runtime::TimelineQuery {
+            omit_request_bodies: false,
             event_id: Some("absent".into()),
             ..branch_query(Chain)
         })
@@ -1503,6 +1519,7 @@ async fn a_query_event_id_selects_one_fact_and_reports_its_branch() {
 
     let filtered = child
         .query(lacus_agent_runtime::TimelineQuery {
+            omit_request_bodies: false,
             event_id: Some("main-3".into()),
             kinds: vec!["input/message".into()],
             ..branch_query(Chain)
@@ -1516,6 +1533,7 @@ async fn a_query_event_id_selects_one_fact_and_reports_its_branch() {
 
     let skipped = child
         .query(lacus_agent_runtime::TimelineQuery {
+            omit_request_bodies: false,
             event_id: Some("main-2".into()),
             offset: 1,
             ..branch_query(Chain)
@@ -1551,6 +1569,7 @@ async fn a_chain_page_carries_its_offset_across_segments() {
 
     let spanning = child
         .query(lacus_agent_runtime::TimelineQuery {
+            omit_request_bodies: false,
             offset: 4,
             limit: std::num::NonZeroU64::new(3).unwrap(),
             ..branch_query(Chain)
@@ -1565,6 +1584,7 @@ async fn a_chain_page_carries_its_offset_across_segments() {
 
     let tail = child
         .query(lacus_agent_runtime::TimelineQuery {
+            omit_request_bodies: false,
             offset: 7,
             limit: std::num::NonZeroU64::new(3).unwrap(),
             ..branch_query(Chain)
@@ -1574,6 +1594,7 @@ async fn a_chain_page_carries_its_offset_across_segments() {
     assert_eq!(query_pairs(&tail), [("child", 3)]);
     let past = child
         .query(lacus_agent_runtime::TimelineQuery {
+            omit_request_bodies: false,
             offset: 8,
             ..branch_query(Chain)
         })
@@ -1600,6 +1621,7 @@ async fn a_descending_chain_page_starts_in_the_branch_and_continues_into_the_anc
     let (_, child) = chain_with_a_tall_ancestor(5, 3).await;
     let newest = child
         .query(lacus_agent_runtime::TimelineQuery {
+            omit_request_bodies: false,
             direction: Descending,
             limit: std::num::NonZeroU64::new(2).unwrap(),
             ..branch_query(Chain)
@@ -1614,6 +1636,7 @@ async fn a_descending_chain_page_starts_in_the_branch_and_continues_into_the_anc
 
     let spanning = child
         .query(lacus_agent_runtime::TimelineQuery {
+            omit_request_bodies: false,
             direction: Descending,
             offset: 2,
             limit: std::num::NonZeroU64::new(4).unwrap(),
@@ -1730,6 +1753,7 @@ fn the_query_crosses_languages_with_its_serde_shape() {
     use lacus_agent_runtime::{TimelineQueryPredicate, TimelineQueryScope};
 
     let query = lacus_agent_runtime::TimelineQuery {
+        omit_request_bodies: false,
         scope: TimelineQueryScope::Chain,
         include_publishing: false,
         from_event: None,

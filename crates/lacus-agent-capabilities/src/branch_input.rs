@@ -32,6 +32,7 @@ pub(crate) async fn latest_keyed_raw(timeline: &Timeline, key: &str) -> Result<O
     let mut before = None;
     loop {
         let query = TimelineQuery {
+            omit_request_bodies: false,
             scope: TimelineQueryScope::Branch,
             include_publishing: false,
             from_event: None,

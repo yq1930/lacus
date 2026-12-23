@@ -29,7 +29,7 @@ use std::{
 use tokio_util::sync::CancellationToken;
 
 const SEARCH_RESULT_BYTE_LIMIT: usize = 2 * 1024 * 1024;
-const GREP_INLINE_MAX_CHARS: usize = 30_000;
+const GREP_INLINE_MAX_CHARS: usize = 20_000;
 const GREP_OFFLOAD_PREVIEW_MAX_BYTES: usize = 6 * 1024;
 const GREP_PREVIEW_HEAD_BYTES: usize = 2 * 1024;
 const SEARCH_MAX_FILE_SIZE_BYTES: u64 = 10 * 1024 * 1024;
@@ -1292,6 +1292,11 @@ fn run_grep(
                         .split_once("\n\n")
                         .map_or(content.as_str(), |(heading, _)| heading);
                     let preview = grep_preview(&content, &path);
+                    if let Some(matches) = fields.remove("matches")
+                        && let Some(matches) = matches.as_array()
+                    {
+                        fields.insert("matchCount".into(), Value::from(matches.len()));
+                    }
                     fields.insert("offloaded".into(), Value::Bool(true));
                     fields.insert("outputPath".into(), Value::String(path.clone()));
                     format!(

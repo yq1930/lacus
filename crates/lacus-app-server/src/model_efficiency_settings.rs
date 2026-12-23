@@ -131,7 +131,8 @@ pub(crate) fn apply_subagent_effort(model: &mut ModelSelection, effort: Subagent
             .or_else(|| reasoning_config(&base, snapshot, protocol, "low").ok()),
         SubagentEffort::StepDown => {
             let current = adopted_preferences(&base, protocol)
-                .and_then(|preferences| preferences.reasoning_effort);
+                .and_then(|preferences| preferences.reasoning_effort)
+                .or_else(|| reasoning.default_effort().map(str::to_owned));
             current
                 .and_then(|current| step_down_effort(&current, reasoning))
                 .and_then(|effort| reasoning_config(&base, snapshot, protocol, &effort).ok())

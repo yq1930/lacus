@@ -941,6 +941,7 @@ impl Permission {
         let reply = self
             .timeline
             .query(TimelineQuery {
+                omit_request_bodies: false,
                 scope: TimelineQueryScope::Chain,
                 include_publishing: true,
                 from_event: None,

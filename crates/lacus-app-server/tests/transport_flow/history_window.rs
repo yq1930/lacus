@@ -362,6 +362,7 @@ async fn a_latest_turn_waiting_for_dispatch_survives_the_line_ending() {
         "the history call must remain pending behind dispatch"
     );
     let end_query = lacus_agent_runtime::TimelineQuery {
+        omit_request_bodies: false,
         scope: lacus_agent_runtime::TimelineQueryScope::Branch,
         include_publishing: false,
         from_event: None,

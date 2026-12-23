@@ -189,6 +189,7 @@ impl RecallTool {
         // Newest first and bounded at that head: the kinds the narrative
         // folds, over the whole chain.
         let mut query = TimelineQuery {
+            omit_request_bodies: false,
             scope: TimelineQueryScope::Chain,
             include_publishing: false,
             from_event: None,

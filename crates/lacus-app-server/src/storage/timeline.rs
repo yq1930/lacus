@@ -144,6 +144,15 @@ struct Round {
     /// round can load from the store.
     fresh: HashMap<String, Option<String>>,
 }
+/// The request bodies a query needs: callers reading only request identity
+/// fields let storage skip rebuilding messages, tools and system.
+fn request_bodies(query: &TimelineQuery) -> RequestBodies {
+    if query.omit_request_bodies {
+        RequestBodies::Unused
+    } else {
+        RequestBodies::Rebuild
+    }
+}
 impl SqliteTimelineStore {
     pub fn new(db: Arc<SqliteStorage>) -> Arc<Self> {
         Self::start(db, CONTENT_BUDGET, true, ROUND_WINDOW)
@@ -398,7 +407,7 @@ impl SqliteTimelineStore {
         let Some(sequence) = sequence else {
             return Ok(None);
         };
-        let mut reader = self.reader(RequestBodies::Rebuild);
+        let mut reader = self.reader(request_bodies(query));
         let record = read_range(&self.db, &mut reader, key, sequence..=sequence, false).await;
         self.finish(reader);
         Ok(record?
@@ -423,7 +432,7 @@ impl SqliteTimelineStore {
         let fetch = range.clone();
         let descending = query.direction == TimelineQueryDirection::Descending;
         let pre_skip = (query.event_id.is_none() && query.predicate.is_none()).then_some(skip);
-        let mut reader = self.reader(RequestBodies::Rebuild);
+        let mut reader = self.reader(request_bodies(query));
         let fetched = holds(
             &self.db,
             &mut reader,

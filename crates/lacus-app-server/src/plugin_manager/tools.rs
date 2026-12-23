@@ -7,7 +7,7 @@ use lacus_agent_capabilities::{
     host::{HostFuture, ToolExecutionContext},
     tool_registry::{ToolContribution, ToolHandler, ToolRegistry, definition},
 };
-use lacus_agent_runtime::{Names, SessionConfig};
+use lacus_agent_runtime::{CollaborationRole, Names, SessionConfig};
 use lacus_agent_types::{ToolCall, ToolResult, ToolSource};
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
@@ -382,6 +382,9 @@ impl DynPlugin for PluginTools {
         Box::pin(async move {
             let registry = ctx.require_at(&self.tools)?;
             let config = ctx.require_at(&self.config)?;
+            if config.collaboration_role == CollaborationRole::Member {
+                return Ok(Effect::Done);
+            }
             let mut definition = definition(
                 "plugin",
                 &format!("Manage Lacus plugins. {}", commands()),

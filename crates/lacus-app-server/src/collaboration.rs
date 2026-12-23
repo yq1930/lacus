@@ -1370,6 +1370,7 @@ impl CollaborationSession {
         };
         let reply = match timeline
             .query(TimelineQuery {
+                omit_request_bodies: false,
                 scope: TimelineQueryScope::Branch,
                 include_publishing: false,
                 from_event: None,
@@ -2614,6 +2615,7 @@ async fn read_page(
         .query(
             "main",
             TimelineQuery {
+                omit_request_bodies: false,
                 scope: TimelineQueryScope::Branch,
                 include_publishing: false,
                 from_event: None,
@@ -2653,6 +2655,7 @@ async fn read_events(
             session.query(
                 "main",
                 TimelineQuery {
+                    omit_request_bodies: false,
                     scope: TimelineQueryScope::Branch,
                     include_publishing: false,
                     from_event: None,
@@ -2692,6 +2695,7 @@ async fn read_tool_use_starts(
         return Ok(starts);
     }
     let mut query = TimelineQuery {
+        omit_request_bodies: false,
         scope: TimelineQueryScope::Branch,
         include_publishing: false,
         from_event: None,

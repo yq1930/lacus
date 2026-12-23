@@ -724,6 +724,7 @@ struct Blocks {
 
 fn page(scope: TimelineQueryScope, limit: u64) -> TimelineQuery {
     TimelineQuery {
+        omit_request_bodies: false,
         scope,
         from_event: None,
         from_sequence: None,

@@ -35,7 +35,7 @@ const DEFAULT_EXEC_TIMEOUT_MS: u64 = 300_000;
 const MIN_EXEC_TIMEOUT_MS: u64 = 1_000;
 const MAX_EXEC_TIMEOUT_MS: u64 = 3_600_000;
 /// Foreground output stays inline until this UTF-16 length is exceeded.
-const INLINE_OUTPUT_CHAR_LIMIT: usize = 30_000;
+const INLINE_OUTPUT_CHAR_LIMIT: usize = 20_000;
 /// Minimum new raw output between in-memory cleanups of inline output.
 const INLINE_CLEANUP_INTERVAL: u64 = 4096;
 const OUTPUT_PREVIEW_MAX_LINES: usize = 2_000;

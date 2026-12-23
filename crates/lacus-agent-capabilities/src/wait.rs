@@ -98,6 +98,7 @@ impl Wait {
     async fn rebuild(&self, timeline: &Timeline) -> lacus_agent_runtime::Result<u64> {
         let reply = timeline
             .query(TimelineQuery {
+                omit_request_bodies: false,
                 scope: TimelineQueryScope::Branch,
                 include_publishing: true,
                 from_event: None,

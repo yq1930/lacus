@@ -81,6 +81,9 @@ struct PruneState {
     /// The exact pruned messages by tool-use id for the current checkpoint
     /// epoch, so redisplaying the same result keeps one `Arc<Message>`.
     pruned_messages: HashMap<String, Arc<Message>>,
+    /// Whether the state was hydrated from the latest persisted `model/call`
+    /// in this process, so a restored session reuses its pruned prefix.
+    hydrated: bool,
 }
 
 pub(crate) struct ContextPolicy {
@@ -1029,6 +1032,7 @@ impl ContextPolicy {
                 let reply = self
                     .timeline
                     .query(TimelineQuery {
+                        omit_request_bodies: false,
                         scope: TimelineQueryScope::Branch,
                         include_publishing: true,
                         from_event: None,
@@ -1572,6 +1576,11 @@ impl ContextPolicy {
             prune.call_event_ids.clear();
             prune.missing_call_event_ids.clear();
             prune.pruned_messages.clear();
+            prune.hydrated = false;
+        }
+        if !prune.hydrated && prune.pruned_calls.is_empty() {
+            hydrate_pruned(view, &mut prune);
+            prune.hydrated = true;
         }
         if !recovery && !prune.pruned_calls.is_empty() {
             let pruned = {
@@ -2323,16 +2332,12 @@ fn same_request_metadata(left: Option<&RequestMetadata>, right: Option<&RequestM
 }
 
 fn same_extensions(left: &JsonObject, right: &JsonObject) -> bool {
-    left.iter()
-        .filter(|(key, _)| key.as_str() != "requestId")
-        .count()
-        == right
-            .iter()
-            .filter(|(key, _)| key.as_str() != "requestId")
-            .count()
+    let comparable = |key: &str| key != "requestId" && key != "promptCacheRetention";
+    left.iter().filter(|(key, _)| comparable(key)).count()
+        == right.iter().filter(|(key, _)| comparable(key)).count()
         && left
             .iter()
-            .filter(|(key, _)| key.as_str() != "requestId")
+            .filter(|(key, _)| comparable(key))
             .all(|(key, value)| right.get(key) == Some(value))
 }
 
@@ -3656,6 +3661,88 @@ fn apply_pruned_calls(
         }
     }
     request.map(Arc::new)
+}
+
+/// Rebuilds the pruning state of this checkpoint epoch from the latest
+/// persisted `model/call`: the stored request carries the exact pruned
+/// `Arc<Message>` blocks that were sent, so a restored session reproduces the
+/// same prefix without a new event or a database schema change.
+fn hydrate_pruned(view: &View, prune: &mut PruneState) {
+    let mut call = None;
+    for event in view.events.iter().rev() {
+        match &event.kind {
+            EventKind::ContextCompaction(data)
+                if matches!(data.outcome, ContextCompactionResult::Completed { .. }) =>
+            {
+                return;
+            }
+            EventKind::ModelCall(data) => {
+                call = Some(data);
+                break;
+            }
+            _ => {}
+        }
+    }
+    let Some(call) = call else {
+        return;
+    };
+    let mut history: HashMap<&str, &Message> = HashMap::new();
+    for entry in &view.history {
+        if entry.tool_context || entry.message.role != Role::ToolResult {
+            continue;
+        }
+        let MessageContent::Parts(parts) = &entry.message.content else {
+            continue;
+        };
+        let [MessagePart::ToolResult { tool_use_id, .. }] = parts.as_slice() else {
+            continue;
+        };
+        history.insert(tool_use_id.as_str(), entry.message.as_ref());
+    }
+    for message in &call.request.messages {
+        if message.role != Role::ToolResult {
+            continue;
+        }
+        let MessageContent::Parts(parts) = &message.content else {
+            continue;
+        };
+        let [
+            MessagePart::ToolResult {
+                tool_use_id,
+                content,
+                ..
+            },
+        ] = parts.as_slice()
+        else {
+            continue;
+        };
+        let Some(original) = history.get(tool_use_id.as_str()) else {
+            continue;
+        };
+        if original.content == message.content || !has_pruning_marker(content) {
+            continue;
+        }
+        prune.pruned_calls.insert(tool_use_id.clone());
+        prune
+            .pruned_messages
+            .insert(tool_use_id.clone(), message.clone());
+    }
+}
+
+fn has_pruning_marker(content: &ToolContent) -> bool {
+    const MARKERS: [&str; 3] = [
+        "Use recall with open=\"",
+        "[Superseded by later edit/read of this file; content omitted.]",
+        "[Image omitted from earlier tool result]",
+    ];
+    let marked = |text: &str| MARKERS.iter().any(|marker| text.contains(marker));
+    match content {
+        ToolContent::Text(text) => marked(text),
+        ToolContent::Blocks(blocks) => blocks.iter().any(|block| match block {
+            ContentBlock::Text { text } => marked(text),
+            ContentBlock::Image { .. } => false,
+        }),
+    }
 }
 
 pub(crate) fn check_cancel(cancel: &CancellationToken) -> Result<(), HostError> {

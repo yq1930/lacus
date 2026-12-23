@@ -14,8 +14,8 @@ use crate::auxiliary_model::cap_side_max_tokens;
 use crate::context_preparation::ContextPreparation;
 use crate::history::fold_output_parts;
 use crate::host::{
-    HostError, ModelChunk, ModelConnection, ModelHost, ModelStream, ProviderConnectionResolver,
-    ResolvedModelConnection,
+    AuxiliaryModelHost, AuxiliaryModelResolverHost, AuxiliaryRequest, HostError, ModelChunk,
+    ModelConnection, ModelHost, ModelStream, ProviderConnectionResolver, ResolvedModelConnection,
 };
 use crate::methods::{Interruption, MethodDecl, RpcError, SessionMethods, params, reply};
 use crate::model_provider::{RetryScope, invoke_with_recovery, session_request};
@@ -51,6 +51,9 @@ pub const NOTICE_SOURCE: &str = "PromptSuggestion";
 const DEADLINE: Duration = Duration::from_secs(30);
 const UNUSED_LIMIT: u32 = 20;
 const REQUEST_ID: &str = "requestId";
+/// The trailing turns and characters an auxiliary suggestion request carries.
+const AUXILIARY_TRANSCRIPT_TURNS: usize = 4;
+const AUXILIARY_TRANSCRIPT_CHARS: usize = 8_000;
 
 /// The `prompt-suggestion` document. The Settings boundary applies the
 /// defaults and the range before the part reads it, so both members are
@@ -294,15 +297,66 @@ pub fn last_user_text(request: &ModelRequest) -> Option<String> {
             return None;
         }
         match &message.content {
-            MessageContent::Text(text)
-                if text.starts_with("<lacus-state ") && text.ends_with("</lacus-state>") =>
-            {
-                None
-            }
+            MessageContent::Text(text) if is_runtime_state(text) => None,
             MessageContent::Text(text) => Some(text.clone()),
             MessageContent::Parts(parts) => part_text(parts),
         }
     })
+}
+
+fn is_runtime_state(text: &str) -> bool {
+    text.starts_with("<lacus-state ") && text.ends_with("</lacus-state>")
+}
+
+fn message_text(message: &Message) -> Option<String> {
+    let text = match &message.content {
+        MessageContent::Text(text) => text.clone(),
+        MessageContent::Parts(parts) => part_text(parts)?,
+    };
+    (!text.trim().is_empty()).then_some(text)
+}
+
+/// A compact trailing transcript of recent user/assistant text turns plus the
+/// completed turn's assistant output, capped so an auxiliary suggestion costs
+/// a few hundred tokens instead of the whole conversation.
+fn trailing_transcript(request: &ModelRequest, content: &[MessagePart]) -> String {
+    let mut turns: Vec<(Role, String)> = Vec::new();
+    for message in &request.messages {
+        if !matches!(message.role, Role::User | Role::Assistant) {
+            continue;
+        }
+        let Some(text) = message_text(message) else {
+            continue;
+        };
+        if message.role == Role::User && is_runtime_state(&text) {
+            continue;
+        }
+        turns.push((message.role.clone(), text));
+    }
+    if let Some(text) = part_text(content) {
+        turns.push((Role::Assistant, text));
+    }
+    let start = turns.len().saturating_sub(AUXILIARY_TRANSCRIPT_TURNS);
+    let mut transcript = turns[start..]
+        .iter()
+        .map(|(role, text)| {
+            let label = match role {
+                Role::User => "User",
+                Role::Assistant => "Assistant",
+                Role::ToolResult => "Tool result",
+            };
+            format!("{label}: {text}")
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let chars = transcript.chars().count();
+    if chars > AUXILIARY_TRANSCRIPT_CHARS {
+        transcript = transcript
+            .chars()
+            .skip(chars - AUXILIARY_TRANSCRIPT_CHARS)
+            .collect();
+    }
+    transcript
 }
 
 fn fold_streamed(state: &mut State, turn_id: &str, request_id: &str, kind: &EventKind) {
@@ -443,6 +497,8 @@ struct Hosts {
     model: Arc<ModelHost>,
     resolver: Option<Arc<ProviderConnectionResolver>>,
     settings: Option<Arc<PromptSuggestionSettingsHost>>,
+    auxiliary: Option<Arc<AuxiliaryModelHost>>,
+    auxiliary_model: Option<Arc<AuxiliaryModelResolverHost>>,
     tree: Arc<TreeCommands>,
 }
 
@@ -522,6 +578,8 @@ impl DynPlugin for PromptSuggestionPlugin {
                     model,
                     resolver,
                     settings,
+                    auxiliary: ctx.get::<AuxiliaryModelHost>(),
+                    auxiliary_model: ctx.get::<AuxiliaryModelResolverHost>(),
                     tree,
                 },
                 ctx: ctx.clone(),
@@ -1154,6 +1212,12 @@ impl Part {
         max_chars: u32,
         token: &CancellationToken,
     ) -> Result<String, &'static str> {
+        if let Some(text) = self
+            .generate_auxiliary(call, content, max_chars, token)
+            .await
+        {
+            return Ok(text);
+        }
         // The turn's request as its own call sent it, so the prefix it cached is read.
         let sent = session_request(&call.request, &self.session_id);
         let request = suggestion_request(&sent, content, &instruction(max_chars));
@@ -1182,6 +1246,50 @@ impl Part {
         .await
         .map_err(failed)?;
         Ok(text)
+    }
+
+    /// Tries the configured auxiliary model with a compact trailing
+    /// transcript; `None` falls back to the main model's cache-safe fork.
+    async fn generate_auxiliary(
+        &self,
+        call: &Call,
+        content: &[MessagePart],
+        max_chars: u32,
+        token: &CancellationToken,
+    ) -> Option<String> {
+        let (Some(auxiliary), Some(resolver)) =
+            (&self.hosts.auxiliary, &self.hosts.auxiliary_model)
+        else {
+            return None;
+        };
+        let model = resolver.0.configured(token.clone()).await.ok().flatten()?;
+        let transcript = trailing_transcript(&call.request, content);
+        if transcript.trim().is_empty() {
+            return None;
+        }
+        let request = AuxiliaryRequest {
+            system: None,
+            messages: vec![Message::text(
+                Role::User,
+                format!(
+                    "<conversation>\n{transcript}\n</conversation>\n\n{}",
+                    instruction(max_chars)
+                ),
+            )],
+            max_output_tokens: Some(128),
+            session_id: Some(self.session_id.clone()),
+        };
+        let reply = auxiliary
+            .0
+            .complete(model, request, token.clone())
+            .await
+            .ok()?;
+        validated(
+            &reply.text,
+            max_chars as usize,
+            last_user_text(&call.request).as_deref(),
+        )
+        .ok()
     }
 
     fn respond(&self, value: Value) -> Result<Value, RpcError> {

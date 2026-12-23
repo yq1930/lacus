@@ -173,10 +173,19 @@ pub struct TimelineQuery {
     /// How many matching events the read skips before the page.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub offset: u64,
+    /// Whether storage may skip rebuilding request bodies (`model/call`
+    /// messages, tools and system) for a reader that only uses their other
+    /// fields. Defaults to `false` so existing callers rebuild as before.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub omit_request_bodies: bool,
 }
 
 fn is_zero(value: &u64) -> bool {
     *value == 0
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl TimelineQuery {
@@ -256,6 +265,23 @@ const REBUILD_PAGE: u64 = 1024;
 /// from
 /// ([ADR 020 D3](../../../docs/adr/020-timeline-read-convergence.md#d3-replay-is-removed)).
 pub async fn rebuild_facts(timeline: &Timeline, kinds: &[&str]) -> Result<TimelineQueryReply> {
+    rebuild_facts_with(timeline, kinds, false).await
+}
+
+/// [`rebuild_facts`] for a reader that never touches request messages, tools
+/// or system: storage leaves each `model/call` request as its record holds it.
+pub async fn rebuild_facts_without_request_bodies(
+    timeline: &Timeline,
+    kinds: &[&str],
+) -> Result<TimelineQueryReply> {
+    rebuild_facts_with(timeline, kinds, true).await
+}
+
+async fn rebuild_facts_with(
+    timeline: &Timeline,
+    kinds: &[&str],
+    omit_request_bodies: bool,
+) -> Result<TimelineQueryReply> {
     let mut query = TimelineQuery {
         scope: TimelineQueryScope::Branch,
         from_event: None,
@@ -269,6 +295,7 @@ pub async fn rebuild_facts(timeline: &Timeline, kinds: &[&str]) -> Result<Timeli
         predicate: None,
         limit: NonZeroU64::new(REBUILD_PAGE).expect("a page keeps at least one fact"),
         offset: 0,
+        omit_request_bodies,
     };
     let mut events = Vec::new();
     let mut positions = Vec::new();

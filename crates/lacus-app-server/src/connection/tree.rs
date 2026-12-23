@@ -340,6 +340,7 @@ impl Connection {
                 .query(
                     branch.to_owned(),
                     TimelineQuery {
+                        omit_request_bodies: false,
                         scope: TimelineQueryScope::Branch,
                         include_publishing: false,
                         from_event: None,
@@ -523,6 +524,7 @@ async fn state_history(
             .query(
                 branch.to_owned(),
                 TimelineQuery {
+                    omit_request_bodies: false,
                     scope: TimelineQueryScope::Branch,
                     include_publishing: false,
                     from_event: None,
@@ -638,6 +640,7 @@ async fn chapters(
             .query(
                 branch.to_owned(),
                 TimelineQuery {
+                    omit_request_bodies: false,
                     scope: TimelineQueryScope::Branch,
                     include_publishing: false,
                     from_event: None,
@@ -722,6 +725,7 @@ async fn turn_window(
                 direction: TimelineQueryDirection,
                 from: Option<u64>,
                 event_id: Option<String>| TimelineQuery {
+        omit_request_bodies: false,
         scope: TimelineQueryScope::Branch,
         include_publishing: false,
         from_event: None,
@@ -985,6 +989,7 @@ async fn window_events(
         .query(
             branch,
             TimelineQuery {
+                omit_request_bodies: false,
                 scope: TimelineQueryScope::Branch,
                 include_publishing: false,
                 from_event: None,

@@ -18,7 +18,9 @@ use lacus_agent_capabilities::{
     methods::{Interruption, MethodDecl, RpcError, SessionMethods, params},
     tool_registry::{ToolContribution, ToolHandler, ToolRegistry, definition},
 };
-use lacus_agent_runtime::{AgentBuilder, CAPABILITY_RELOADING, Names, SessionConfig};
+use lacus_agent_runtime::{
+    AgentBuilder, CAPABILITY_RELOADING, CollaborationRole, Names, SessionConfig,
+};
 use lacus_agent_types::{ToolCall, ToolDefinition, ToolResult, ToolSource};
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
@@ -501,6 +503,7 @@ impl DynPlugin for QuestionsPlugin {
             let config = ctx.require_at(&self.config)?;
             let tools = ctx.require_at(&self.tools)?;
             let methods = ctx.require_at(&self.methods)?;
+            let member = config.collaboration_role == CollaborationRole::Member;
             let questions = Arc::new(Questions {
                 config,
                 waiters: Mutex::default(),
@@ -512,13 +515,15 @@ impl DynPlugin for QuestionsPlugin {
                 waiters.table.clear();
                 Ok(())
             })?;
-            tools.register(
-                ctx,
-                ToolContribution {
-                    definition: ask_user_definition(),
-                    handler: Arc::new(AskUser(questions.clone())),
-                },
-            )?;
+            if !member {
+                tools.register(
+                    ctx,
+                    ToolContribution {
+                        definition: ask_user_definition(),
+                        handler: Arc::new(AskUser(questions.clone())),
+                    },
+                )?;
+            }
             methods.register(
                 ctx,
                 NAMESPACE,

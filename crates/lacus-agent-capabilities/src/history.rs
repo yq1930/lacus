@@ -16,6 +16,7 @@ use std::{
 /// The read that selects one event and returns its chain position.
 pub(crate) fn chain_by_id(id: &str) -> TimelineQuery {
     TimelineQuery {
+        omit_request_bodies: false,
         scope: TimelineQueryScope::Chain,
         include_publishing: false,
         from_event: None,
@@ -42,6 +43,7 @@ pub(crate) fn newest_chain(
     limit: u64,
 ) -> TimelineQuery {
     TimelineQuery {
+        omit_request_bodies: false,
         scope: TimelineQueryScope::Chain,
         include_publishing: false,
         from_event: None,
@@ -66,6 +68,7 @@ pub(crate) fn rising_chain(
     limit: u64,
 ) -> TimelineQuery {
     TimelineQuery {
+        omit_request_bodies: false,
         scope: TimelineQueryScope::Chain,
         include_publishing: false,
         from_event: from_event.map(str::to_owned),
@@ -106,6 +109,7 @@ fn context_read(
     limit: u64,
 ) -> TimelineQuery {
     TimelineQuery {
+        omit_request_bodies: false,
         scope,
         include_publishing: false,
         from_event,
@@ -1732,6 +1736,7 @@ impl ContextReads<'_> {
         }
         let Some(compaction) = self
             .query(TimelineQuery {
+                omit_request_bodies: false,
                 scope: TimelineQueryScope::Branch,
                 include_publishing: false,
                 from_event: None,

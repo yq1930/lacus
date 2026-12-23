@@ -692,7 +692,7 @@ impl SessionState {
         url.set_fragment(None);
         let initial_url = url.as_str().to_owned();
         let start = parse_integer(args.get("start_char"), 0, 0, MAX_SAFE_INTEGER)? as usize;
-        let count = parse_integer(args.get("max_chars"), 20_000, 1_000, 50_000)? as usize;
+        let count = parse_integer(args.get("max_chars"), 12_000, 1_000, 50_000)? as usize;
         let mut config = NetworkConfig {
             allow_private_hosts: document.allow_private_hosts.clone(),
             proxy: web_proxy(document, &url)?,

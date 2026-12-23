@@ -15,7 +15,7 @@ use crate::{
 use futures_util::FutureExt;
 use lacus_agent_runtime::{
     AgentError, BranchLifecycle, BranchPhase, CAPABILITY_RELOADING, Dispatcher, Names, Timeline,
-    TimelineIdentity, TimelineQueryPredicate, rebuild_facts,
+    TimelineIdentity, TimelineQueryPredicate, rebuild_facts_without_request_bodies,
 };
 use lacus_agent_types::*;
 use rutis::Ctx;
@@ -904,6 +904,10 @@ impl ContextPreparation {
                     .await?
             }
         };
+        let request = match &self.decorator {
+            Some(decorator) => decorator.0.decorate(request, cancel.clone()).await?,
+            None => request,
+        };
         validate_capability_snapshot(&request)?;
         *self.prepared.lock().unwrap() =
             Some((source.turn_id.clone(), source.through, request.clone()));
@@ -950,7 +954,6 @@ impl ContextPreparation {
                 })
                 .unwrap_or_else(|| "Operation cancelled".to_owned())
         };
-        let cancel_for_decorator = cancel.clone();
         let prepared = match &self.policy {
             Some(policy) => {
                 let events = estimate_events(&self.timeline, Some(policy))
@@ -967,10 +970,6 @@ impl ContextPreparation {
             }
             None => Ok(request),
         }?;
-        let prepared = match &self.decorator {
-            Some(decorator) => decorator.0.decorate(prepared, cancel_for_decorator).await?,
-            None => prepared,
-        };
         Ok(prepared)
     }
 }
@@ -1141,7 +1140,7 @@ impl DynPlugin for ContextPreparationPlugin {
                         let read = read.clone();
                         let timeline = read_timeline.clone();
                         Box::pin(async move {
-                            let reply = rebuild_facts(
+                            let reply = rebuild_facts_without_request_bodies(
                                 &timeline,
                                 &[
                                     "context/prepare",

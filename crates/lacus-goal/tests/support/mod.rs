@@ -783,6 +783,7 @@ pub async fn branch_events<R: std::ops::RangeBounds<u64> + Send>(
             .query(
                 branch,
                 TimelineQuery {
+                    omit_request_bodies: false,
                     scope: TimelineQueryScope::Branch,
                     from_event: None,
                     from_sequence: (after > 0).then_some(after),

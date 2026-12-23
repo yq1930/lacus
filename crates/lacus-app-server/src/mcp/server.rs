@@ -812,6 +812,7 @@ impl McpServer {
             .call_result(name, arguments, cancel)
             .await
             .map_err(ViewFailure::error)?;
+        scale_result_images(&mut answer.content).await;
         let (structured_content, structured_text) =
             guard_oversized_content(&mut answer.content, answer.structured_content, target).await;
         if let Some(text) = structured_text
@@ -850,17 +851,14 @@ impl McpServer {
             for block in result.content {
                 content.push(match block {
                     rmcp::model::ContentBlock::Text(text) => ContentBlock::Text { text: text.text },
-                    rmcp::model::ContentBlock::Image(image) => {
-                        let (media_type, data) = scaled_image(image.mime_type, image.data);
-                        ContentBlock::Image {
-                            source: ImageSource {
-                                source_type: ImageSourceType::Base64,
-                                media_type,
-                                data: Some(data),
-                                url: None,
-                            },
-                        }
-                    }
+                    rmcp::model::ContentBlock::Image(image) => ContentBlock::Image {
+                        source: ImageSource {
+                            source_type: ImageSourceType::Base64,
+                            media_type: image.mime_type,
+                            data: Some(image.data),
+                            url: None,
+                        },
+                    },
                     other => ContentBlock::Text {
                         text: serde_json::to_string(&other).map_err(|error| {
                             ViewFailure::Unanswered(McpServerError::InvalidResponse(format!(
@@ -1404,6 +1402,34 @@ fn scaled_image(mime_type: String, data: String) -> (String, String) {
         Ok(scaled) => (scaled.media_type.to_owned(), STANDARD.encode(&scaled.bytes)),
         Err(_) => (mime_type, data),
     }
+}
+
+/// Scales the model-facing image blocks off the async worker threads; the
+/// widget path's `call_result` keeps the server's bytes untouched.
+async fn scale_result_images(content: &mut Vec<ContentBlock>) {
+    let mut kept = Vec::with_capacity(content.len());
+    for mut block in content.drain(..) {
+        let ContentBlock::Image { source } = &mut block else {
+            kept.push(block);
+            continue;
+        };
+        let Some(data) = source.data.take() else {
+            kept.push(block);
+            continue;
+        };
+        let media_type = std::mem::take(&mut source.media_type);
+        match tokio::task::spawn_blocking(move || scaled_image(media_type, data)).await {
+            Ok((media_type, data)) => {
+                source.media_type = media_type;
+                source.data = Some(data);
+                kept.push(block);
+            }
+            // Drop the image block whose bytes were lost to a failed worker
+            // rather than emitting an empty media type or payload.
+            Err(_) => {}
+        }
+    }
+    *content = kept;
 }
 
 /// Whether an existing text block already carries the structured content

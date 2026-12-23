@@ -323,6 +323,7 @@ async fn open_page(
 /// The facts after `after` a page asks for, up to `limit`.
 fn line_page(after: u64, limit: usize) -> TimelineQuery {
     TimelineQuery {
+        omit_request_bodies: false,
         scope: TimelineQueryScope::Branch,
         include_publishing: false,
         from_event: None,
@@ -396,6 +397,7 @@ impl TimelineTree {
             branch_id: branch.into(),
         };
         let query = TimelineQuery {
+            omit_request_bodies: false,
             scope: lacus_agent_runtime::TimelineQueryScope::Branch,
             include_publishing: false,
             from_event: None,
@@ -543,6 +545,7 @@ impl TimelineTree {
             branch_id: branch.into(),
         };
         let mut query = TimelineQuery {
+            omit_request_bodies: false,
             scope: TimelineQueryScope::Branch,
             include_publishing: false,
             from_event: None,
@@ -712,7 +715,7 @@ impl TimelineTree {
                         let mut from = 1;
                         loop {
                             let reply = tokio::select! {
-                                result = tokio::time::timeout(owner.factory.startup_timeout(), context.timeline().query(TimelineQuery {
+                                result = tokio::time::timeout(owner.factory.startup_timeout(), context.timeline().query(TimelineQuery { omit_request_bodies: false,
                                     scope: TimelineQueryScope::Branch,
                                     include_publishing: false,
                                     from_event: None,
@@ -902,6 +905,7 @@ impl TimelineTree {
         };
         let anchor = if let Some(event_id) = &query.from_event {
             let point = TimelineQuery {
+                omit_request_bodies: query.omit_request_bodies,
                 from_event: None,
                 event_id: Some(event_id.clone()),
                 kinds: Vec::new(),
@@ -968,6 +972,7 @@ impl TimelineTree {
                 return Ok(false);
             }
             let query = TimelineQuery {
+                omit_request_bodies: false,
                 scope: TimelineQueryScope::Branch,
                 from_event: None,
                 from_sequence: Some(before),
@@ -1034,6 +1039,7 @@ impl TimelineTree {
                     break;
                 }
                 let query = TimelineQuery {
+                    omit_request_bodies: false,
                     scope: TimelineQueryScope::Branch,
                     from_event: None,
                     from_sequence: Some(before),
@@ -1110,6 +1116,7 @@ impl TimelineTree {
         loop {
             let from = head.saturating_sub(window.saturating_sub(1)).max(1);
             let query = TimelineQuery {
+                omit_request_bodies: false,
                 scope: lacus_agent_runtime::TimelineQueryScope::Branch,
                 include_publishing: false,
                 from_event: None,
@@ -1147,6 +1154,7 @@ impl TimelineTree {
             branch_id: parent.into(),
         };
         let query = TimelineQuery {
+            omit_request_bodies: false,
             scope: lacus_agent_runtime::TimelineQueryScope::Branch,
             include_publishing: false,
             from_event: None,
@@ -2999,6 +3007,7 @@ impl BranchTool {
                 loop {
                     let reply = parent
                         .query(TimelineQuery {
+                            omit_request_bodies: false,
                             scope: TimelineQueryScope::Branch,
                             include_publishing: false,
                             from_event: None,

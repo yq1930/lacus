@@ -402,6 +402,7 @@ async fn ended_page(
 /// The facts after `after` a page asks for, up to `limit`.
 fn history_page_query(after: u64, limit: usize) -> lacus_agent_runtime::TimelineQuery {
     lacus_agent_runtime::TimelineQuery {
+        omit_request_bodies: false,
         scope: lacus_agent_runtime::TimelineQueryScope::Branch,
         include_publishing: false,
         from_event: None,
@@ -420,6 +421,7 @@ fn history_page_query(after: u64, limit: usize) -> lacus_agent_runtime::Timeline
 
 fn newest_history_query(top: u64, limit: usize) -> lacus_agent_runtime::TimelineQuery {
     lacus_agent_runtime::TimelineQuery {
+        omit_request_bodies: false,
         scope: lacus_agent_runtime::TimelineQueryScope::Branch,
         include_publishing: false,
         from_event: None,
@@ -1188,6 +1190,7 @@ impl AgentIndex {
         created_at: u64,
     ) -> lacus_agent_runtime::Result<(Option<String>, u64)> {
         let inputs = TimelineQuery {
+            omit_request_bodies: false,
             scope: TimelineQueryScope::Branch,
             include_publishing: false,
             from_event: None,
@@ -1287,6 +1290,7 @@ impl AgentIndex {
                 return Ok(None);
             }
             let query = |from_sequence: Option<u64>| TimelineQuery {
+                omit_request_bodies: false,
                 scope: TimelineQueryScope::Branch,
                 include_publishing: false,
                 from_event: None,

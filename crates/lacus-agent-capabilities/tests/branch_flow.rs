@@ -6114,6 +6114,7 @@ async fn a_host_lines_end_says_nothing_to_main() {
     let facts = local_events(&session, &host).await;
     let anchor = facts[facts.len() - 2].clone();
     let query = TimelineQuery {
+        omit_request_bodies: false,
         scope: TimelineQueryScope::Branch,
         include_publishing: true,
         from_event: Some(anchor.id.clone()),
@@ -6140,6 +6141,7 @@ async fn a_host_lines_end_says_nothing_to_main() {
         tree.query(
             host.clone(),
             TimelineQuery {
+                omit_request_bodies: false,
                 scope: TimelineQueryScope::Chain,
                 ..query.clone()
             }
@@ -6151,6 +6153,7 @@ async fn a_host_lines_end_says_nothing_to_main() {
         tree.query(
             host,
             TimelineQuery {
+                omit_request_bodies: false,
                 from_event: Some("missing".into()),
                 ..query
             }

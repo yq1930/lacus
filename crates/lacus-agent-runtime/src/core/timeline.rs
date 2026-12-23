@@ -314,6 +314,7 @@ impl Timeline {
         loop {
             let reply = self
                 .query(TimelineQuery {
+                    omit_request_bodies: false,
                     scope: TimelineQueryScope::Branch,
                     include_publishing: false,
                     from_event: None,
@@ -527,6 +528,7 @@ impl Timeline {
             branch_id: branch.into(),
         };
         let point = TimelineQuery {
+            omit_request_bodies: false,
             scope: TimelineQueryScope::Branch,
             from_event: None,
             from_sequence: None,
@@ -635,6 +637,7 @@ impl Timeline {
                         branch_id: branch.clone(),
                     };
                     let probe = TimelineQuery {
+                        omit_request_bodies: query.omit_request_bodies,
                         scope: TimelineQueryScope::Branch,
                         from_event: None,
                         from_sequence: None,
@@ -930,6 +933,7 @@ impl Timeline {
     #[service(skip)]
     async fn resume_position(&self, resume: &ResumePoint) -> Result<Option<TimelinePosition>> {
         let query = TimelineQuery {
+            omit_request_bodies: false,
             scope: TimelineQueryScope::Chain,
             include_publishing: false,
             from_event: Some(resume.event_id.clone()),

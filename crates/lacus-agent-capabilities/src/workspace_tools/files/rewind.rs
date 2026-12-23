@@ -360,6 +360,7 @@ fn turn_query(
     limit: u64,
 ) -> TimelineQuery {
     TimelineQuery {
+        omit_request_bodies: false,
         scope: TimelineQueryScope::Branch,
         from_event: None,
         from_sequence,

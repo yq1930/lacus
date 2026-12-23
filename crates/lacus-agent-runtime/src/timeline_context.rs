@@ -408,6 +408,7 @@ impl TimelineContext {
         }
         self.timeline
             .query(TimelineQuery {
+                omit_request_bodies: false,
                 scope: TimelineQueryScope::Branch,
                 include_publishing: false,
                 from_event: None,
@@ -437,6 +438,7 @@ impl TimelineContext {
     async fn committed_input(&self, sequence: u64) -> Result<Arc<AgentEvent>> {
         self.timeline
             .query(TimelineQuery {
+                omit_request_bodies: false,
                 scope: TimelineQueryScope::Branch,
                 include_publishing: true,
                 from_event: None,

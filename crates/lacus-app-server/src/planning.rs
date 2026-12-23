@@ -12,8 +12,8 @@ use lacus_agent_capabilities::{
     tool_registry::{ToolContribution, ToolHandler, ToolRegistry, definition},
 };
 use lacus_agent_runtime::{
-    AgentBuilder, AgentError, CAPABILITY_RELOADING, Feature, Names, SessionConfig, TimelineQuery,
-    TimelineQueryDirection, TimelineQueryOrderBy, TimelineQueryScope,
+    AgentBuilder, AgentError, CAPABILITY_RELOADING, CollaborationRole, Feature, Names,
+    SessionConfig, TimelineQuery, TimelineQueryDirection, TimelineQueryOrderBy, TimelineQueryScope,
 };
 use lacus_agent_types::{
     EventKind, InputBlock, InputMessageData, InputMode, PermissionPolicy, PermissionPreset,
@@ -305,6 +305,7 @@ impl Planning {
                 .query(
                     branch.to_owned(),
                     TimelineQuery {
+                        omit_request_bodies: false,
                         scope: TimelineQueryScope::Chain,
                         from_event: cursor.clone(),
                         from_sequence: None,
@@ -728,6 +729,7 @@ impl DynPlugin for PlanningPlugin {
             });
             let tools = ctx.require_at(&self.tools)?;
             let methods = ctx.require_at(&self.methods)?;
+            let member = planning.config.collaboration_role == CollaborationRole::Member;
             let owner = planning.clone();
             ctx.effect(move || async move {
                 let mut waiters = owner.waiters.lock().unwrap();
@@ -742,13 +744,15 @@ impl DynPlugin for PlanningPlugin {
                     handler: Arc::new(TodoWrite(planning.clone())),
                 },
             )?;
-            tools.register(
-                ctx,
-                ToolContribution {
-                    definition: exit_definition(),
-                    handler: Arc::new(ExitPlanMode(planning.clone())),
-                },
-            )?;
+            if !member {
+                tools.register(
+                    ctx,
+                    ToolContribution {
+                        definition: exit_definition(),
+                        handler: Arc::new(ExitPlanMode(planning.clone())),
+                    },
+                )?;
+            }
             methods.register(
                 ctx,
                 NAMESPACE,

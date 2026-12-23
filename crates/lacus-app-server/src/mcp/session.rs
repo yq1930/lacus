@@ -9,6 +9,7 @@ use super::{
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use lacus_agent_capabilities::{
     host::{HostError, HostFuture, SessionFilesHost, ToolExecutionContext, ToolHost},
+    timeline_tree::TreeCommands,
     tool_registry::{
         ToolContribution, ToolHandler, ToolProvider, ToolProviderChanged, ToolRegistry,
         ToolSourceSet, allowlist_matches, tool_provider_changes,
@@ -16,10 +17,11 @@ use lacus_agent_capabilities::{
 };
 use lacus_agent_runtime::{
     AgentBuilder, CollaborationRole, Names, PublicService, SESSION_GROUP, SessionConfig,
-    SessionIdentity, SessionLifecycle, SessionLoader, StateCell,
+    SessionIdentity, SessionLifecycle, SessionLoader, StateCell, TimelineQuery,
+    TimelineQueryDirection, TimelineQueryOrderBy, TimelineQueryScope,
 };
 use lacus_agent_types::{
-    ToolCall, ToolContent, ToolDefinition, ToolMetadata, ToolResult, ToolSource,
+    EventKind, ToolCall, ToolContent, ToolDefinition, ToolMetadata, ToolResult, ToolSource,
 };
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, InstanceId, Key, TypeKey};
 use rutis::{Ctx, Error};
@@ -897,11 +899,66 @@ fn resolve_activated(
 }
 
 fn mcp_defer_threshold() -> usize {
-    const DEFAULT: usize = 12;
+    const DEFAULT: usize = 6;
     std::env::var("LACUS_MCP_DEFER_THRESHOLD")
         .ok()
         .and_then(|value| value.trim().parse::<usize>().ok())
         .unwrap_or(DEFAULT)
+}
+
+/// Restores deferred MCP tools activated before an idle unload or restart
+/// from the branch's latest adopted configuration, so the next request keeps
+/// the same tool list and KV-cache prefix.
+async fn hydrate_activated(owner: &McpSession) {
+    let Some(tree) = owner.ctx.get::<TreeCommands>() else {
+        return;
+    };
+    let query = TimelineQuery {
+        omit_request_bodies: true,
+        scope: TimelineQueryScope::Branch,
+        from_event: None,
+        from_sequence: None,
+        order_by: TimelineQueryOrderBy::Sequence,
+        direction: TimelineQueryDirection::Descending,
+        include_publishing: true,
+        kinds: vec!["context/configured".into()],
+        flags: Vec::new(),
+        event_id: None,
+        predicate: None,
+        limit: std::num::NonZeroU64::MIN,
+        offset: 0,
+    };
+    let Ok(reply) = tree.query("main".into(), query).await else {
+        return;
+    };
+    let Some(event) = reply.events.first() else {
+        return;
+    };
+    let EventKind::ContextConfigured(data) = &event.kind else {
+        return;
+    };
+    let Some(tools) = &data.settings.tools else {
+        return;
+    };
+    let mut deferred = owner.deferred.lock().unwrap_or_else(|e| e.into_inner());
+    for tool in tools {
+        // Only MCP contributions (dynamic tools carrying MCP metadata) belong
+        // in the deferred activation set; built-ins such as read/write/exec
+        // must never pollute it.
+        if tool.source != ToolSource::Dynamic
+            || tool
+                .metadata
+                .as_ref()
+                .and_then(|metadata| metadata.mcp_server_id.as_ref())
+                .is_none()
+        {
+            continue;
+        }
+        if !deferred.activated.iter().any(|name| name == &tool.name) {
+            deferred.activated.push(tool.name.clone());
+        }
+    }
+    deferred.activated_fingerprint.clear();
 }
 
 fn tool_search_contribution(owner: Arc<McpSession>) -> Arc<ToolContribution> {
@@ -1151,6 +1208,7 @@ impl DynPlugin for McpSessionPlugin {
                     _ = owner.stopped.cancelled() => return,
                     published = session.activated() => if !published { return },
                 }
+                hydrate_activated(&owner).await;
                 let changes = Changes {
                     settings,
                     applied,

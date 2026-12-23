@@ -708,6 +708,14 @@ pub trait CompleteAuxiliary: Send + Sync + 'static {
 }
 pub struct AuxiliaryModelHost(pub Arc<dyn CompleteAuxiliary>);
 
+/// Resolves the user-configured auxiliary model (`auxiliary-model` Settings
+/// source). The App Server provides it where user settings live; assemblies
+/// without it keep auxiliary callers on their default model.
+pub trait ResolveAuxiliaryModel: Send + Sync + 'static {
+    fn configured(&self, cancel: CancellationToken) -> HostFuture<'_, Option<ModelId>>;
+}
+pub struct AuxiliaryModelResolverHost(pub Arc<dyn ResolveAuxiliaryModel>);
+
 pub trait ModelDriver: Send + Sync + 'static {
     fn invoke(
         &self,
