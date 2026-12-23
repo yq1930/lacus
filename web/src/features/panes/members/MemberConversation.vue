@@ -3,7 +3,7 @@ import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, 
 import { useI18n } from "vue-i18n"
 import { ChevronLeft, Copy, GitBranch, LoaderCircle, MessageSquarePlus, Square } from "lucide-vue-next"
 import { copyText } from "../../../clipboard"
-import { useChatStore, type SessionMember, type SessionView } from "../../../stores/chat"
+import { useChatStore, type SessionMember } from "../../../stores/chat"
 import { useModelsStore } from "../../../stores/models"
 import { useToastStore } from "../../../stores/toast"
 import { useUiStore } from "../../../stores/ui"
@@ -12,6 +12,7 @@ import { formatElapsedSeconds } from "../../session/transcript/timeline-time"
 import { formatTokens, formatUsd } from "../../session/composer/usage-format"
 import { reportCost } from "../../stats/stats"
 import { memberStatus, memberTask } from "./member-state"
+import { useMemberUsageReports } from "./member-usage"
 import { useMemberStop } from "./stop-members"
 
 /** One member's own Session, read-only: its transcript as it works, and a stop while it runs. */
@@ -31,32 +32,21 @@ const status = computed(() => memberStatus(props.member))
 const stopping = computed(() => props.member.sessionId !== undefined && stoppingIds.value.has(props.member.sessionId))
 const report = computed(() => props.member.finish?.text ?? "")
 const mainSessionId = computed(() => props.sessionId ?? props.member.sessionId)
+const memberUsage = useMemberUsageReports(() => [props.member], () => props.member.sessionId)
 const modelName = computed(() => {
-  const model = view.value?.model
+  const model = memberUsage.modelOf(props.member)
   return model === undefined ? undefined : models.nameOf(model)
 })
 const durationLabel = computed(() => props.member.finish === undefined ? undefined : formatElapsedSeconds(props.member.finish.at - props.member.startedAt, locale.value))
 const usageLabel = computed(() => {
-  const report = view.value?.usageReport
+  const report = memberUsage.reportOf(props.member)
   if (report === undefined || report.totalTokens <= 0) return undefined
   const tokens = formatTokens(report.totalTokens)
-  const cost = formatUsd(reportCost(report, (id) => models.priceOf(id), view.value?.model), locale.value)
+  const cost = formatUsd(reportCost(report, (id) => models.priceOf(id), memberUsage.modelOf(props.member)), locale.value)
   return cost === undefined ? tokens : `${tokens} · ${cost}`
 })
-let usageSeq = 0
-let usageMounted = true
-async function readUsage(sessionId: string | undefined, target: SessionView | undefined): Promise<void> {
-  if (sessionId === undefined || target === undefined || target.usageReport !== undefined || !target.methods.includes("session.usage.report")) return
-  const seq = ++usageSeq
-  try {
-    const result = await chat.usageReport(sessionId)
-    if (!usageMounted || seq !== usageSeq || view.value !== target || props.member.sessionId !== sessionId) return
-    target.usageReport = result
-  } catch { /* usage stays hidden when the server cannot report it */ }
-}
-watch([() => props.member.sessionId, view, () => view.value?.status, () => view.value?.methods.length] as const, () => {
+watch(() => props.member.sessionId, () => {
   if (models.available && models.providers === undefined) void models.load()
-  void readUsage(props.member.sessionId, view.value)
 }, { immediate: true })
 
 function stop(): void {
@@ -105,7 +95,6 @@ onMounted(attachKeys)
 onActivated(attachKeys)
 onDeactivated(detachKeys)
 onBeforeUnmount(detachKeys)
-onBeforeUnmount(() => { usageMounted = false; ++usageSeq })
 </script>
 
 <template>
@@ -151,6 +140,7 @@ onBeforeUnmount(() => { usageMounted = false; ++usageSeq })
       :empty="t('members.noActivity')"
       variant="panel"
       :session-id="member.sessionId"
+      :model="view.model"
     />
   </section>
 </template>

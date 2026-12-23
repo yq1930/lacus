@@ -7,7 +7,7 @@ import type { ContextUsage, DraftAttachments, FileCandidate, ModelId, Permission
 import type { ShellMode } from "../../../rpc/shell"
 import { linkMentions, unlinkMentions, type FileMention } from "../../../mentions"
 import { parseTokenTarget } from "../../../budget"
-import { cacheHitRatio, formatShare, formatTokens, formatUsd } from "./usage-format"
+import { cacheHitRatio, estimateTextTokens, formatShare, formatTokens, formatUsd } from "./usage-format"
 import { copyText } from "../../../clipboard"
 import { useDialogImeGuard } from "../../../components/dialog-ime"
 import { useModelsStore } from "../../../stores/models"
@@ -37,6 +37,7 @@ import { useOutputStyleCommand } from "./output-style-command"
 import { shortcutText, type ShortcutCommand } from "../../../app/shortcuts"
 import { sessionChanges, workspacePath } from "../../panes/changes/session-changes"
 import { reportCost } from "../../stats/stats"
+import { formatPriceNumber } from "./model-meta"
 
 /**
  * The Session commands the menu lists, each only when given. Errors are reported by the callee; one
@@ -216,25 +217,6 @@ function lineCount(value: string): number {
   return lines
 }
 
-function isCjkCode(code: number): boolean {
-  return (code >= 0x3400 && code <= 0x4dbf)
-    || (code >= 0x4e00 && code <= 0x9fff)
-    || (code >= 0x3040 && code <= 0x30ff)
-    || (code >= 0xac00 && code <= 0xd7af)
-    || (code >= 0xf900 && code <= 0xfaff)
-}
-
-function estimateTextTokens(value: string): number {
-  let cjk = 0
-  let other = 0
-  for (const char of value) {
-    const code = char.codePointAt(0) ?? 0
-    if (isCjkCode(code)) cjk++
-    else other++
-  }
-  return cjk / 1.5 + other / 4
-}
-
 function segmentLineCount(value: string): number {
   return value === "" ? 0 : lineCount(value)
 }
@@ -252,12 +234,38 @@ const draftTokens = computed(() => Math.ceil(
   estimateTextTokens(text.value)
   + pastes.value.reduce((sum, paste) => sum + estimateTextTokens(paste.text), 0)
   + files.value.reduce((sum, file) => sum + estimateTextTokens(file.text), 0)))
+const modelPrice = computed(() => props.model === undefined ? undefined : models.priceOf(props.model))
+const longContextThreshold = computed(() => props.model === undefined ? undefined : models.infoOf(props.model)?.longContextThreshold)
+const draftCrossesLongContext = computed(() => {
+  const threshold = longContextThreshold.value
+  if (threshold === undefined || threshold <= 0) return false
+  return (props.contextUsage?.estimatedInputTokens ?? 0) + draftTokens.value >= threshold
+})
+const draftCost = computed(() => {
+  const price = modelPrice.value
+  if (price === undefined || price.input <= 0 || draftTokens.value <= 0) return undefined
+  if (draftTokens.value < 4000 && !draftCrossesLongContext.value) return undefined
+  const cost = draftTokens.value * price.input / 1e6
+  return Number.isFinite(cost) && cost > 0 ? cost : undefined
+})
+const draftCostLabel = computed(() => draftCost.value === undefined ? undefined : formatUsd(draftCost.value, locale.value))
 const draftTokenHint = computed(() => t("composer.draftTokensHint", {
   chars: draftTextChars.value,
   lines: draftTextLines.value,
   attachments: draftAttachmentCount.value,
 }))
+const draftTokenHintText = computed(() => {
+  const base = draftTokenHint.value
+  const cost = draftCostLabel.value
+  const price = modelPrice.value
+  if (cost === undefined || price === undefined) return base
+  return `${base}\n${t("composer.draftCostHint", { cost, price: `$${formatPriceNumber(price.input)}` })}`
+})
+const draftTokensText = computed(() => draftCostLabel.value === undefined
+  ? t("composer.draftTokens", { tokens: formatTokens(draftTokens.value) })
+  : t("composer.draftTokensCost", { tokens: formatTokens(draftTokens.value), cost: draftCostLabel.value }))
 const draftTokenWarning = computed(() => {
+  if (draftCrossesLongContext.value) return true
   const usage = props.contextUsage
   return usage !== undefined && usage.thresholdTokens > 0 && usage.estimatedInputTokens + draftTokens.value >= usage.thresholdTokens * 0.9
 })
@@ -1707,14 +1715,14 @@ defineExpose({
           <button v-if="canClearDraft" type="button" class="ui-icon-button composer-clear-draft" data-variant="ghost" data-size="sm" :disabled="sending || draft.reading > 0" :aria-label="t('composer.clearDraft')" v-tooltip="t('composer.clearDraft')" @click="clearDraftWithUndo">
             <Eraser aria-hidden="true" />
           </button>
-          <span v-if="draftTextChars >= 400 || draftAttachmentCount > 0" class="ui-badge composer-draft-tokens" data-size="sm" data-mono :data-tone="draftTokenWarning ? 'warning' : undefined" v-tooltip="draftTokenHint">{{ t("composer.draftTokens", { tokens: draftTokens }) }}</span>
+          <span v-if="draftTextChars >= 400 || draftAttachmentCount > 0 || draftTokens >= 4000" class="ui-badge composer-draft-tokens" data-size="sm" data-mono :data-tone="draftTokenWarning ? 'warning' : undefined" v-tooltip="draftTokenHintText">{{ draftTokensText }}</span>
           <details v-if="usageSummary && sessionId" ref="usageDetails" class="composer-popover usage-menu" @toggle="onUsageToggle" @keydown.esc="dismissUsage">
             <summary class="ui-button usage-chip" data-variant="ghost" data-size="xs" aria-haspopup="dialog" :aria-label="usageSummary.text" :data-tone="usageSummary.lowCache ? 'warning' : undefined" v-tooltip="usageSummary.tooltip">{{ usageSummary.text }}</summary>
             <div ref="usageContent" class="composer-popover-content is-end ui-popover usage-popover" :style="usageContentStyle" data-width="lg" role="dialog" :aria-label="t('usage.session')">
               <SessionUsageReport v-if="usageOpen" :session-id="sessionId" />
             </div>
           </details>
-          <ComposerContextMenu v-if="contextShown && contextUsage" ref="contextMenu" :model="model" :usage="contextUsage" :running="running" :actions="contextActions" :draft-tokens="draftTokens" />
+          <ComposerContextMenu v-if="contextShown && contextUsage" ref="contextMenu" :model="model" :usage="contextUsage" :running="running" :actions="contextActions" :draft-tokens="draftTokens" :service-tier="serviceTier" :on-switch-tier="selectServiceTier === undefined ? undefined : (tier) => onServiceTier(tier)" />
           <button v-if="compactChipVisible" type="button" class="ui-chip composer-compact-chip" :disabled="compactingContext" :aria-busy="compactingContext" v-tooltip="t('context.compact')" @click.stop="compactContextNow">{{ t("composer.compactChip") }}</button>
           <button v-if="showStop" class="ui-icon-button" data-variant="contrast" data-size="sm" type="button" :aria-label="t('composer.stopResponse')" v-tooltip="t('composer.stopResponse')" :disabled="stopping" @click.stop="stop()">
             <Square fill="currentColor" aria-hidden="true" />

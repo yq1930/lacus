@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from "vue"
 import { useI18n } from "vue-i18n"
-import { Copy, Eraser, MessageSquarePlus, Pencil, Plus, RotateCcw, Search, SquareTerminal, X } from "lucide-vue-next"
+import { Copy, Eraser, MessageSquarePlus, Pencil, Plus, RotateCcw, Search, Sparkles, SquareTerminal, X } from "lucide-vue-next"
 import { withKeys } from "../../../app/shortcuts"
 import { copyText } from "../../../clipboard"
 import RowActionMenu from "../../../components/RowActionMenu.vue"
@@ -12,6 +12,7 @@ import { useSessionsStore } from "../../../stores/sessions"
 import { useTerminalsStore } from "../../../stores/terminals"
 import { useToastStore } from "../../../stores/toast"
 import { useUiStore } from "../../../stores/ui"
+import { stripAnsi } from "../../session/transcript/ansi"
 import TerminalView from "./TerminalView.vue"
 
 /** The detail panel's terminals of a Session: one tab per shell, each opened in its workspace. */
@@ -224,6 +225,18 @@ function sendOutputToAi(): void {
   ui.requestComposerInsert(props.sessionId, `${fence}text\n${output}\n${fence}`)
 }
 
+/** Sends the active terminal's latest output (ANSI stripped) to the composer with a diagnosis prompt. */
+function diagnoseOutput(): void {
+  const output = stripAnsi(recentOutput())
+  if (output.trim() === "") {
+    toast.push({ tone: "info", title: t("terminal.noOutput") })
+    return
+  }
+  const longest = Math.max(2, ...[...output.matchAll(/`+/g)].map((match) => match[0].length))
+  const fence = "`".repeat(longest + 1)
+  ui.requestComposerInsert(props.sessionId, t("terminal.diagnoseOutputPrompt", { output: `${fence}text\n${output}\n${fence}` }))
+}
+
 async function copyOutput(): Promise<void> {
   const output = recentOutput()
   if (output === "") {
@@ -335,6 +348,9 @@ onBeforeUnmount(() => {
       </div>
       <div class="panel-tab-actions">
         <button v-if="activeTerminal?.exited" type="button" class="ui-button terminal-reopen" data-variant="secondary" data-size="xs" :disabled="opening || reopening || cwd === undefined || connection.phase !== 'connected'" @click="reopenTerminal()"><RotateCcw aria-hidden="true" />{{ t("terminal.reopen") }}</button>
+        <button type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :disabled="active === undefined" :aria-label="t('terminal.diagnoseWithAi')" v-tooltip="t('terminal.diagnoseWithAi')" @click="diagnoseOutput">
+          <Sparkles aria-hidden="true" />
+        </button>
         <button type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :aria-label="t('terminal.sendOutputToAi')" v-tooltip="t('terminal.sendOutputToAi')" @click="sendOutputToAi">
           <MessageSquarePlus aria-hidden="true" />
         </button>

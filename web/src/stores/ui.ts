@@ -45,6 +45,9 @@ export type InterruptRequest = { pane: Pane; id: number }
 /** The transcript command for a pane: jump to the previous or next turn. */
 export type TurnNavRequest = { pane: Pane; direction: -1 | 1; id: number }
 
+/** Scroll the transcript of `sessionId` to one row, by its row key or event sequence. */
+export type TranscriptJumpRequest = { sessionId: string; key?: string; sequence?: number; id: number }
+
 /** A pane's composer as the command palette sees it: the built-in commands it offers now, and running one there. */
 export type PaneComposer = { commands: () => readonly { category: string; name: string }[]; run: (name: string) => void }
 
@@ -186,6 +189,8 @@ export const useUiStore = defineStore("ui", () => {
   const findRequest = ref<InterruptRequest>()
   /** ⌥⌘↑/↓: the pane whose transcript jumps to the previous or next turn. */
   const turnNavRequest = ref<TurnNavRequest>()
+  /** A panel asking the Session's transcript to jump to one of its rows. */
+  const transcriptJumpRequest = ref<TranscriptJumpRequest>()
   /** The composers on the page by pane, whose commands the command palette lists and runs. */
   const composers = shallowRef<Partial<Record<Pane, PaneComposer>>>({})
   const newSessionText = ref<NewSessionText>()
@@ -397,6 +402,10 @@ export const useUiStore = defineStore("ui", () => {
     turnNavRequest.value = { pane, direction, id: ++insertSeq }
   }
 
+  function requestTranscriptJump(sessionId: string, target: { key?: string; sequence?: number }): void {
+    transcriptJumpRequest.value = { sessionId, ...target, id: ++insertSeq }
+  }
+
   /** Puts `composer` in `pane`'s place; the function returned takes it out again, unless another took its place since. */
   function registerComposer(pane: Pane, composer: PaneComposer): () => void {
     composers.value = { ...composers.value, [pane]: composer }
@@ -458,7 +467,7 @@ export const useUiStore = defineStore("ui", () => {
     sidebarGroupBy, sidebarSortBy, workspaceOrder, sidebarItems, setSidebarItem, sidebarShowEmpty, sidebarShowMembers,
     sessionGroups, sessionGroupOf, moveToSessionGroup, createSessionGroup, renameSessionGroup, deleteSessionGroup,
     viewingSessionId, unread, viewSession, markUnread, setUnread, markRead, markAllRead, splitSessionId, splitAvailable, visibleSplitSessionId, activePane, openSplit, closeSplit,
-    reviewNotes, addReviewNote, removeReviewNote, clearReviewNotes, composerInsert, requestComposerInsert, composerMenu, requestComposerMenu, interruptRequest, requestInterrupt, findRequest, requestFind, turnNavRequest, requestTurnNav, shortcutsOpen, switcherOpen, statsTab,
+    reviewNotes, addReviewNote, removeReviewNote, clearReviewNotes, composerInsert, requestComposerInsert, composerMenu, requestComposerMenu, interruptRequest, requestInterrupt, findRequest, requestFind, turnNavRequest, requestTurnNav, transcriptJumpRequest, requestTranscriptJump, shortcutsOpen, switcherOpen, statsTab,
     composers, registerComposer, newSessionText, requestNewSessionText,
     approvalKeyboard,
     requestNewLine, closeNewLine, requestEndLine, closeEndLine, resetSessionTabs,

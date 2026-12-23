@@ -4,6 +4,7 @@ import { useConnectionStore } from "../../stores/connection"
 import { useModelsStore } from "../../stores/models"
 import { usePreferencesStore } from "../../stores/preferences"
 import { useSessionsStore } from "../../stores/sessions"
+import { serverManagesAutoCompact } from "../settings/model-efficiency"
 
 /** A Session to start and the message it starts with. */
 export type SessionStart = {
@@ -39,7 +40,7 @@ export function useStartSession(): (start: SessionStart) => Promise<string> {
       // A model gone since it was chosen: the folder's default instead.
       .catch((cause: unknown) => start.model === undefined ? Promise.reject(cause) : sessions.create(start.cwd, undefined, undefined, environment))
     if (start.title !== undefined) await sessions.rename(sessionId, start.title).catch(() => undefined)
-    if (preferences.autoCompactWindow > 0) await chat.setAutoCompact(sessionId, preferences.autoCompactWindow).catch(() => undefined)
+    if (!serverManagesAutoCompact() && preferences.autoCompactWindow > 0) await chat.setAutoCompact(sessionId, preferences.autoCompactWindow).catch(() => undefined)
     // The preset first: plan mode keeps the preset it replaces to restore on approval.
     // Without its mode the Session still runs, in the daemon's default.
     if (connection.supports("session.permission.get") && connection.supports("session.permission.update")) await chat.setPermission(sessionId, start.preset).catch(() => undefined)

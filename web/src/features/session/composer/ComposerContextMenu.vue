@@ -35,6 +35,10 @@ const props = defineProps<{
   actions?: ContextActions
   /** The un-sent composer draft's estimated tokens, previewed as a striped delta on the bar. */
   draftTokens?: number
+  /** The service tier in use; undefined is the model's default. */
+  serviceTier?: string
+  /** Switches the Session's service tier (for the one-click Flex cliff shortcut). */
+  onSwitchTier?: (tier: string) => Promise<void> | void
 }>()
 const { t } = useI18n()
 const models = useModelsStore()
@@ -44,6 +48,7 @@ const loading = ref(false)
 const compacting = ref(false)
 const saving = ref(false)
 const capping = ref(false)
+const switchingTier = ref(false)
 const error = ref("")
 const windowId = useId()
 const shiftX = ref(0)
@@ -95,6 +100,8 @@ const longContextTick = computed(() => {
 })
 /** Warns as the context approaches the long-context pricing cliff. */
 const crossingLongContext = computed(() => longContextTick.value !== undefined && used.value >= longContextTick.value * 0.8)
+const modelSupportsFlex = computed(() => props.model !== undefined && models.infoOf(props.model)?.serviceTiers?.includes("flex") === true)
+const canSwitchToFlex = computed(() => modelSupportsFlex.value && props.serviceTier !== "flex" && props.onSwitchTier !== undefined && !switchingTier.value)
 const cliffThresholdLabel = computed(() => longContextTick.value === undefined ? "" : formatTokens(longContextTick.value))
 const canCapBelowCliff = computed(() => {
   const threshold = longContextTick.value
@@ -235,6 +242,21 @@ async function capBelowCliff(): Promise<void> {
   }
 }
 
+/** Switches the Session to the model's Flex tier, which halves this model's input cost. */
+async function switchToFlex(): Promise<void> {
+  const run = props.onSwitchTier
+  if (!canSwitchToFlex.value || run === undefined) return
+  switchingTier.value = true
+  error.value = ""
+  try {
+    await run("flex")
+  } catch (cause) {
+    error.value = t("context.tierFailed", { message: message(cause) })
+  } finally {
+    switchingTier.value = false
+  }
+}
+
 /** Opening reads the window again; during a run the reading waits for its end. */
 async function onToggle(): Promise<void> {
   if (details.value?.open !== true) {
@@ -288,6 +310,7 @@ function dismiss(event: KeyboardEvent): void {
       </div>
       <div v-if="crossingLongContext" class="context-cliff" role="status">
         <p>{{ t("context.longContextPrice", { threshold: cliffThresholdLabel }) }}</p>
+        <button v-if="canSwitchToFlex" type="button" class="ui-button" data-variant="secondary" data-size="xs" :disabled="switchingTier" :aria-busy="switchingTier" @click="switchToFlex">{{ t("composer.serviceTierFlex") }}</button>
         <button v-if="canCapBelowCliff" type="button" class="ui-button" data-variant="secondary" data-size="xs" :disabled="capping || saving" :aria-busy="capping" @click="capBelowCliff">{{ t("context.capBelowCliff", { threshold: cliffThresholdLabel }) }}</button>
         <button v-else-if="actions?.compact" type="button" class="ui-button" data-variant="secondary" data-size="xs" :disabled="running || compacting" :aria-busy="compacting" @click="compact">{{ t(compacting ? "context.compacting" : "context.compact") }}</button>
       </div>

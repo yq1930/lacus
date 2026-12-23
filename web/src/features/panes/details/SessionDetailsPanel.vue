@@ -15,7 +15,7 @@ import { usePanesStore } from "../../../stores/panes"
 import { useSessionsStore, workspaceName } from "../../../stores/sessions"
 import { useToastStore } from "../../../stores/toast"
 import { useTerminalsStore } from "../../../stores/terminals"
-import { cacheHitRatio, formatShare, formatTokens } from "../../session/composer/usage-format"
+import { cacheHitRatio, formatShare, formatTokens, formatUsd } from "../../session/composer/usage-format"
 import { modelKey, reportCacheSavings, reportCost } from "../../stats/stats"
 import { sessionChanges, workspacePath } from "../changes/session-changes"
 
@@ -151,11 +151,9 @@ const totalTokensLabel = computed(() => {
   const report = usageReport.value
   return report === undefined ? "—" : formatTokens(report.totalTokens)
 })
-const moneyFormat = computed(() => new Intl.NumberFormat(locale.value, { style: "currency", currency: "USD" }))
 function money(value: number): string {
-  if (!Number.isFinite(value) || value < 0) return "—"
-  const format = moneyFormat.value
-  return value > 0 && value < 0.01 ? `<${format.format(0.01)}` : format.format(value)
+  if (!Number.isFinite(value) || value <= 0) return "—"
+  return formatUsd(value, locale.value) ?? "—"
 }
 const costLabel = computed(() => {
   const report = usageReport.value

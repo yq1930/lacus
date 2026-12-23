@@ -7,6 +7,7 @@ import { useAppearanceStore } from "../../stores/appearance"
 import { useConnectionStore } from "../../stores/connection"
 import { AUTO_COMPACT_WINDOWS, QUICK_ENTRY_DEFAULT, TRANSCRIPT_VIEWS, usePreferencesStore, type TranscriptView } from "../../stores/preferences"
 import { usePromptSuggestionStore } from "../../stores/prompt-suggestion"
+import { editModelEfficiency } from "./model-efficiency"
 
 /**
  * The settings pages and the browser's preferences as declarations, in the
@@ -146,7 +147,18 @@ export const SETTINGS: readonly Setting[] = [
     options: AUTO_COMPACT_WINDOWS.map((tokens) => ({ value: tokens, label: tokens === 0 ? ["Same as the model", "跟随模型"] as const : [`${tokens / 1000}K`, `${tokens / 1000}K`] as const })),
     available: () => useConnectionStore().supports("session.model.update"),
     get: () => usePreferencesStore().autoCompactWindow,
-    set: (value) => { if (AUTO_COMPACT_WINDOWS.includes(Number(value))) usePreferencesStore().autoCompactWindow = Number(value) },
+    set: (value) => {
+      const tokens = Number(value)
+      if (!AUTO_COMPACT_WINDOWS.includes(tokens)) return
+      const preferences = usePreferencesStore()
+      const previous = preferences.autoCompactWindow
+      preferences.autoCompactWindow = tokens
+      const connection = useConnectionStore()
+      if (!connection.supports("settings.view") || !connection.supports("settings.edit")) return
+      void editModelEfficiency({ autoCompactWindow: tokens }).catch(() => {
+        if (usePreferencesStore().autoCompactWindow === tokens) usePreferencesStore().autoCompactWindow = previous
+      })
+    },
   },
   {
     id: "prompt-suggestion", page: "general", control: "switch", label: ["Suggest the next message", "建议下一条消息"],

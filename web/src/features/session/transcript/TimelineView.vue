@@ -4,7 +4,7 @@ import { useI18n } from "vue-i18n"
 import { useVirtualizer } from "@tanstack/vue-virtual"
 import { ArrowDown, Ban, Check, ChevronDown, ChevronRight, CircleCheck, CircleX, Copy, FileDiff, GitBranch, GitFork, LoaderCircle, Pin, Play, RotateCcw, Square, TextQuote, Volume2 } from "lucide-vue-next"
 import type { TimelineRow, TranscriptRows } from "../../../projection"
-import { MAIN_BRANCH, type ModelRetry, type RetryCause, type SessionChapter, type SessionPrompt, type UsageTotals } from "../../../rpc/protocol"
+import { MAIN_BRANCH, type ModelId, type ModelRetry, type RetryCause, type SessionChapter, type SessionPrompt, type UsageTotals } from "../../../rpc/protocol"
 import { copyText } from "../../../clipboard"
 import { LINK_CONTEXT } from "../../../components/link-context"
 import { replyWords } from "../../../reply-words"
@@ -24,6 +24,7 @@ import { groupRows, TRANSCRIPT_VIEW, type DisplayRow, type WorkItem } from "./wo
 import { SECRET_MASK, maskSecrets } from "../../../secret-mask"
 import { usePanesStore } from "../../../stores/panes"
 import { useFilesStore } from "../../../stores/files"
+import { useModelsStore } from "../../../stores/models"
 import { useSessionsStore } from "../../../stores/sessions"
 import { usePreferencesStore } from "../../../stores/preferences"
 import { useToastStore } from "../../../stores/toast"
@@ -33,7 +34,9 @@ import { readAloudSupported, speak, speakableText, stopSpeaking } from "./read-a
 import { formatElapsedSeconds, formatTimelineTimestamp, formatTurnTime, TIMELINE_NOW } from "./timeline-time"
 import { COMMAND_PLACE } from "./live-output"
 import { EXPANDED_SECTIONS, sectionStateKey } from "./tool-panel"
-import { cacheHitRatio, formatShare, formatTokens, usageSummary } from "../composer/usage-format"
+import { compactionLabel as compactionDividerLabel, compactionTokenText } from "./find"
+import { cacheHitRatio, formatShare, formatTokens, formatUsd } from "../composer/usage-format"
+import { cacheSavings, costOf } from "../../stats/stats"
 import { purposeText } from "../../panes/lines/line-state"
 import { loopEndedWords } from "../loop-words"
 import { budgetNoticeWords } from "../budget-words"
@@ -83,6 +86,8 @@ const props = defineProps<{
   empty?: string
   variant?: "main" | "panel"
   sessionId?: string
+  /** The Session's current model, for estimating a turn's cost. */
+  model?: ModelId
   /** The line the transcript shows, the main line unless given. */
   branchId?: string
   prompts?: readonly SessionPrompt[]
@@ -275,6 +280,7 @@ const expandedCompactions = ref<Record<string, boolean>>({})
 provide(EXPANDED_SECTIONS, expandedSections)
 const panes = usePanesStore()
 const files = useFilesStore()
+const models = useModelsStore()
 const link = inject(LINK_CONTEXT, undefined)
 const detailAvailable = computed(() => props.sessionId !== undefined && (link?.value === undefined || link.value.filePane === true))
 const sessions = useSessionsStore()
@@ -496,8 +502,7 @@ function memberStatusTone(status: Extract<TimelineRow, { kind: "member-result" }
 type CompactionRow = Extract<TimelineRow, { kind: "compaction" }>
 
 function compactionTokens(row: CompactionRow): string | undefined {
-  if (row.beforeTokens === undefined || row.afterTokens === undefined) return undefined
-  return `${formatTokens(row.beforeTokens)} → ${formatTokens(row.afterTokens)}`
+  return compactionTokenText(row)
 }
 
 function compactionHasDetails(row: CompactionRow): boolean {
@@ -522,14 +527,7 @@ function compactionTriggerLabel(trigger: string): string {
 }
 
 function compactionLabel(row: CompactionRow): string {
-  if (row.state === "running") return t("timeline.compaction.running")
-  if (row.state === "completed") {
-    const tokens = compactionTokens(row)
-    return tokens === undefined ? t("timeline.compaction.completed") : t("timeline.compaction.completedTokens", { before: formatTokens(row.beforeTokens!), after: formatTokens(row.afterTokens!) })
-  }
-  if (row.state === "skipped") return t("timeline.compaction.skipped", { reason: row.reason ?? "" })
-  if (row.state === "failed") return row.error === undefined || row.error === "" ? t("timeline.compaction.failed") : t("timeline.compaction.failedReason", { error: row.error })
-  return t("timeline.compaction.cancelled")
+  return compactionDividerLabel(row, t)
 }
 
 function onBranch(row: TimelineRow, text: string): void {
@@ -649,8 +647,8 @@ function loadAllOlder(): void {
 }
 
 /** The rail's markers, one per message the main line took and per chapter marked on it; the rail lists them top to bottom. */
-const settledMarkers = computed(() => timelineMarkers(settled.value, t))
-const markers = computed(() => railMarkers(settledMarkers.value.concat(timelineMarkers(active.value, t).map((marker) => ({
+const settledMarkers = computed(() => timelineMarkers(settled.value, t, turnCostOf))
+const markers = computed(() => railMarkers(settledMarkers.value.concat(timelineMarkers(active.value, t, turnCostOf).map((marker) => ({
   ...marker, index: marker.index + settled.value.length,
 }))), props.prompts ?? [], props.chapterMarks ?? []))
 /** The messages whose turns are pinned as chapters; the rail marks them. */
@@ -758,6 +756,26 @@ function jumpToMessage(sequence: number): boolean {
   return false
 }
 
+/** Scrolls to the row with this key (or the work group holding that step), opening the group when folded. */
+function jumpToRowKey(key: string): boolean {
+  for (let index = 0; index < count.value; index++) {
+    const entry = rowAt(index)
+    if (entry.kind === "work") {
+      if (entry.key === key || entry.items.some((item) => item.id === key)) {
+        if (expandedGroups.value[entry.key] !== true) expandedGroups.value = { ...expandedGroups.value, [entry.key]: true }
+        jumpTo(index, "auto")
+        return true
+      }
+      continue
+    }
+    if (entry.key === key) {
+      jumpTo(index, "auto")
+      return true
+    }
+  }
+  return false
+}
+
 /** Jumps to the previous or next loaded turn, or loads the history back to it; false at the ends. */
 function jumpAdjacentTurn(direction: -1 | 1): boolean {
   const turns = markers.value.filter((marker) => marker.chapter !== true)
@@ -810,7 +828,7 @@ function jumpAdjacentTurn(direction: -1 | 1): boolean {
   void jumpToMarker(next)
   return true
 }
-defineExpose({ jumpToMessage, jumpToLatest, jumpAdjacentTurn, jumpToNextError, openFind, dismissFind })
+defineExpose({ jumpToMessage, jumpToRowKey, jumpToLatest, jumpAdjacentTurn, jumpToNextError, openFind, dismissFind })
 
 /** Jumps to a rail marker's message, loading the history back to it first when it is not loaded. */
 async function jumpToMarker(marker: RailMarker): Promise<void> {
@@ -912,7 +930,46 @@ function workedFor(durationMs: number): string {
 function turnTimeDetail(row: Extract<TimelineRow, { kind: "turn-summary" }>): string {
   const time = formatTimelineTimestamp(new Date(row.at), locale.value)
   const when = row.durationMs === undefined ? time : `${time} · ${t("timeline.workedFor", { duration: formatElapsedSeconds(row.durationMs, locale.value) })}`
-  return row.usage === undefined ? when : `${when}\n${usageSummary(t, row.usage)}`
+  return row.usage === undefined ? when : `${when}\n${turnUsageDetail(row)}`
+}
+const turnPrice = computed(() => props.model === undefined ? undefined : models.priceOf(props.model))
+function turnCostOf(usage: UsageTotals): number | undefined {
+  const price = turnPrice.value
+  return price === undefined ? undefined : costOf(usage, price)
+}
+function turnCostText(row: Extract<TimelineRow, { kind: "turn-summary" }>): string | undefined {
+  const usage = row.usage
+  if (usage === undefined) return undefined
+  const price = turnPrice.value
+  if (price === undefined) return undefined
+  const value = costOf(usage, price)
+  if (!Number.isFinite(value) || value <= 0) return undefined
+  return formatUsd(value, locale.value)
+}
+function turnThinkingText(row: Extract<TimelineRow, { kind: "turn-summary" }>): string | undefined {
+  const usage = row.usage
+  const reasoning = usage?.reasoningTokens
+  if (usage === undefined || reasoning === undefined || reasoning <= 0 || usage.completionTokens <= 0) return undefined
+  const share = reasoning / usage.completionTokens
+  if (share < 0.5) return undefined
+  return t("timeline.thinkingShare", { percent: `${Math.round(share * 100)}%` })
+}
+/** Structured token, thinking, cost and cache-saving breakdown for a turn's footer tooltip. */
+function turnUsageDetail(row: Extract<TimelineRow, { kind: "turn-summary" }>): string {
+  const usage = row.usage
+  if (usage === undefined) return turnTimeDetail(row)
+  const price = turnPrice.value
+  const cost = price === undefined ? undefined : formatUsd(costOf(usage, price), locale.value)
+  const saved = price === undefined ? undefined : cacheSavings(usage, price)
+  return [
+    `${t("usage.prompt")}: ${formatTokens(usage.promptTokens)}`,
+    `${t("usage.cacheRead")}: ${usage.cacheReadTokens === undefined ? "—" : formatTokens(usage.cacheReadTokens)}`,
+    `${t("usage.cacheWrite")}: ${usage.cacheWriteTokens === undefined ? "—" : formatTokens(usage.cacheWriteTokens)}`,
+    `${t("usage.completion")}: ${formatTokens(usage.completionTokens)}`,
+    `${t("usage.thinking")}: ${usage.reasoningTokens === undefined ? "—" : formatTokens(usage.reasoningTokens)}`,
+    `${t("usage.estimatedCost")}: ${cost ?? "—"}`,
+    `${t("usage.cacheSavings")}: ${saved !== undefined && saved > 0 ? formatUsd(saved, locale.value) ?? "—" : "—"}`,
+  ].join("\n")
 }
 function cachePillTone(usage: UsageTotals): "primary" | "muted" {
   const hit = cacheHitRatio(usage)
@@ -1228,6 +1285,7 @@ function detachGlobalListeners(): void {
 
 onMounted(() => {
   attached = true
+  if (models.available && models.providers === undefined) void models.load()
   startClock()
   startTicker()
   attachGlobalListeners()
@@ -1491,7 +1549,9 @@ onBeforeUnmount(() => {
                 </button>
                 <time class="turn-footer-time" :datetime="new Date(entry.row.at).toISOString()" v-tooltip="turnTimeDetail(entry.row)">{{ turnTime(entry.row.at) }}</time>
                 <span v-if="entry.row.durationMs !== undefined" class="turn-footer-duration">{{ workedFor(entry.row.durationMs) }}</span>
-                <button v-if="entry.row.usage !== undefined" type="button" class="turn-footer-cache" :data-tone="cachePillTone(entry.row.usage)" :disabled="!detailAvailable" v-tooltip="usageSummary(t, entry.row.usage)" @click="openTurnDetails">{{ cachePillText(entry.row.usage) }}</button>
+                <button v-if="entry.row.usage !== undefined" type="button" class="turn-footer-cache" :data-tone="cachePillTone(entry.row.usage)" :disabled="!detailAvailable" v-tooltip="turnUsageDetail(entry.row)" @click="openTurnDetails">{{ cachePillText(entry.row.usage) }}</button>
+                <span v-if="turnCostText(entry.row)" class="turn-footer-cost" v-tooltip="turnUsageDetail(entry.row)">{{ turnCostText(entry.row) }}</span>
+                <span v-if="turnThinkingText(entry.row)" class="turn-footer-thinking">{{ turnThinkingText(entry.row) }}</span>
               </span>
               <button v-if="fileChanges && entry.row.files > 0" type="button" class="timeline-turn-files" @click="emit('changes', entry.row.turnId)">
                 <FileDiff :size="14" aria-hidden="true" />
@@ -1618,6 +1678,8 @@ onBeforeUnmount(() => {
 .turn-footer-time { margin-left: var(--space-1); font-size: var(--text-xs); white-space: nowrap; }
 .turn-footer-duration { font-size: var(--text-xs); white-space: nowrap; }
 .turn-footer-duration::before { margin-right: var(--space-1); content: "·"; }
+.turn-footer-cost { color: var(--muted-foreground); font-family: var(--font-mono); font-size: var(--text-2xs); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.turn-footer-thinking { display: inline-flex; height: 18px; align-items: center; padding: 0 6px; border: 1px solid color-mix(in oklab, var(--border) 80%, transparent); border-radius: var(--radius-pill); background: color-mix(in oklab, var(--muted) 55%, transparent); color: var(--muted-foreground); font-size: var(--text-2xs); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .is-copied { color: var(--success); }
 .is-pinned { color: var(--primary); fill: currentColor; }
 .turn-next-steps { display: inline-flex; flex-wrap: wrap; gap: var(--space-2); }

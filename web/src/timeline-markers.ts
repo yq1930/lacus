@@ -6,7 +6,7 @@
  * others from `session.prompts`, which load when the rail jumps to them. It
  * appears from two markers on.
  */
-import type { SessionChapter, SessionPrompt } from "./rpc/protocol"
+import type { SessionChapter, SessionPrompt, UsageTotals } from "./rpc/protocol"
 import type { DisplayRow } from "./features/session/transcript/work"
 import { replyWords, type FindingsTranslate } from "./reply-words"
 import { messageWords } from "./skill-references"
@@ -26,6 +26,12 @@ export type TimelineMarker = {
   hasError?: true
   /** Files the turn's `edit` and `write` calls changed. */
   editedFiles?: number
+  /** Estimated cost of the turn's model calls, when its model has a price. */
+  cost?: number
+  /** How long the turn took, from its summary row. */
+  durationMs?: number
+  /** Files the turn's summary row reports changed. */
+  fileCount?: number
   /** A chapter the model marked: `prompt` is its title and `reply` its summary. */
   chapter?: true
 }
@@ -37,7 +43,11 @@ export function previewText(text: string): string {
   return text.replace(/\s+/g, " ").trim().slice(0, PREVIEW_CHARS)
 }
 
-export function timelineMarkers(display: readonly DisplayRow[], t: FindingsTranslate): TimelineMarker[] {
+export function timelineMarkers(
+  display: readonly DisplayRow[],
+  t: FindingsTranslate,
+  turnCost?: (usage: UsageTotals) => number | undefined,
+): TimelineMarker[] {
   const markers: TimelineMarker[] = []
   /** The latest message's marker: the first reply after it previews with it, a chapter between them or not. */
   let message: TimelineMarker | undefined
@@ -72,8 +82,16 @@ export function timelineMarkers(display: readonly DisplayRow[], t: FindingsTrans
       if (message !== undefined) message.hasError = true
       return
     }
-    if (row.kind === "turn-summary" && row.outcome === "failed") {
-      if (message !== undefined) message.hasError = true
+    if (row.kind === "turn-summary") {
+      if (message !== undefined) {
+        if (row.outcome === "failed") message.hasError = true
+        if (row.files > 0) message.fileCount = row.files
+        if (row.durationMs !== undefined) message.durationMs = row.durationMs
+        if (row.usage !== undefined && turnCost !== undefined) {
+          const cost = turnCost(row.usage)
+          if (cost !== undefined && Number.isFinite(cost)) message.cost = cost
+        }
+      }
       return
     }
     if (row.kind === "assistant" && message !== undefined && message.reply === undefined && row.text.trim() !== "") message.reply = previewText(replyWords(row.text, t))

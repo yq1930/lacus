@@ -182,6 +182,15 @@ export function sendCommandToTerminal(
 type MarkdownCodeBlockNode = CodeBlockNodeProps["node"]
 const COLLAPSE_MIN_LINES = 25
 const COLLAPSED_LINES = 8
+const AUTO_COLLAPSE_MIN_LINES = 45
+/** Blocks the reader expanded by hand stay open across remounts, keyed by language, position and text hash. */
+const manuallyExpandedBlocks = new Set<string>()
+
+function codeBlockKey(code: string, language: string): string {
+  let hash = 5381
+  for (let index = 0; index < code.length; index++) hash = ((hash << 5) + hash + code.charCodeAt(index)) | 0
+  return `${language}:${code.length}:${hash}`
+}
 
 type MarkdownTableCell = { raw?: string; children?: readonly unknown[]; align?: string }
 type MarkdownTableRow = { cells?: readonly MarkdownTableCell[] }
@@ -222,7 +231,6 @@ export function createMarkdownCodeBlock(nodeComponent: Component): Component {
       const ui = useUiStore()
       const files = useFilesStore()
       const sending = ref(false)
-      const collapsed = ref(false)
       const info = computed(() => String(props.node.language ?? "").trim())
       const language = computed(() => info.value.toLowerCase().split(/\s+/)[0] ?? "")
       const languageLabel = computed(() => language.value || (props.node.diff === true ? "diff" : "text"))
@@ -237,9 +245,58 @@ export function createMarkdownCodeBlock(nodeComponent: Component): Component {
       const lineCount = computed(() => codeLineCount(String(props.node.code ?? "")))
       const streaming = computed(() => typeof props.node.loading === "boolean" ? props.node.loading : props.loading === true)
       const collapsible = computed(() => lineCount.value >= COLLAPSE_MIN_LINES && !streaming.value)
+      const blockKey = computed(() => codeBlockKey(String(props.node.code ?? ""), `${String(props.node.language ?? "")}:${props.node.sourceMap?.startLine ?? ""}`))
+      const userExpanded = ref(manuallyExpandedBlocks.has(blockKey.value))
+      const collapsed = ref(false)
+      const autoCollapsed = ref(false)
+      function markExpanded(): void {
+        userExpanded.value = true
+        collapsed.value = false
+        autoCollapsed.value = false
+        manuallyExpandedBlocks.add(blockKey.value)
+      }
+      function toggleCollapsed(): void {
+        if (!collapsible.value) return
+        if (collapsed.value) {
+          markExpanded()
+          return
+        }
+        collapsed.value = true
+        autoCollapsed.value = false
+      }
+      /** Auto-collapses completed long blocks; never while streaming and never after the reader expanded one. */
+      function syncAutoCollapse(): void {
+        if (streaming.value) {
+          if (autoCollapsed.value) {
+            collapsed.value = false
+            autoCollapsed.value = false
+          }
+          return
+        }
+        if (userExpanded.value) {
+          if (autoCollapsed.value) {
+            collapsed.value = false
+            autoCollapsed.value = false
+          }
+          return
+        }
+        if (lineCount.value >= AUTO_COLLAPSE_MIN_LINES) {
+          collapsed.value = true
+          autoCollapsed.value = true
+        }
+      }
+      watch([streaming, lineCount, blockKey], () => {
+        userExpanded.value = manuallyExpandedBlocks.has(blockKey.value)
+        syncAutoCollapse()
+      }, { immediate: true })
       const wrapLabel = computed(() => t("markdown.wrapCode"))
       const collapseLabel = computed(() => t(collapsed.value ? "markdown.expandCode" : "markdown.collapseCode"))
-      watch(collapsible, (can) => { if (!can) collapsed.value = false })
+      watch(collapsible, (can) => {
+        if (!can) {
+          collapsed.value = false
+          autoCollapsed.value = false
+        }
+      })
 
       async function sendToTerminal(): Promise<void> {
         if (sending.value || !canSend.value) return
@@ -311,7 +368,7 @@ export function createMarkdownCodeBlock(nodeComponent: Component): Component {
             "aria-label": label,
             onClick: (event: MouseEvent) => {
               event.stopPropagation()
-              collapsed.value = !collapsed.value
+              toggleCollapsed()
             },
           }, [h(collapsed.value ? ChevronDown : ChevronUp, { "aria-hidden": "true" })]), [[vTooltip, label]]))
         }
@@ -333,11 +390,13 @@ export function createMarkdownCodeBlock(nodeComponent: Component): Component {
         }
         const meta = lineCount.value >= 2 ? t("markdown.lineCount", { count: lineCount.value }) : ""
         const collapsedNow = collapsible.value && collapsed.value
+        const autoCollapsedNow = collapsedNow && autoCollapsed.value && !streaming.value
         const path = filePath.value
         const openPathLabel = path === undefined ? "" : t("markdown.openFile", { path })
         const shell = h("div", {
           class: "lacus-code-shell",
           "data-collapsed": collapsedNow ? "" : undefined,
+          "data-auto-collapsed": autoCollapsedNow ? "" : undefined,
         }, [
           h(nodeComponent, { ...attrs, node: props.node, loading: props.loading, showCollapseButton: false }, {
             "header-left": () => h("div", { class: "lacus-code-header" }, [
@@ -364,9 +423,11 @@ export function createMarkdownCodeBlock(nodeComponent: Component): Component {
             class: "lacus-code-expand-bar",
             onClick: (event: MouseEvent) => {
               event.stopPropagation()
-              collapsed.value = false
+              markExpanded()
             },
-          }, t("markdown.expandRemainingLines", { count: Math.max(0, lineCount.value - COLLAPSED_LINES) }))] : []),
+          }, autoCollapsedNow
+            ? t("markdown.showAllLines", { count: lineCount.value })
+            : t("markdown.expandRemainingLines", { count: Math.max(0, lineCount.value - COLLAPSED_LINES) }))] : []),
         ])
         return shell
       }

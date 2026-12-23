@@ -1,12 +1,17 @@
 import { computed, type Component, type ComputedRef } from "vue"
 import { useI18n } from "vue-i18n"
 import { useRoute, type RouteLocationRaw } from "vue-router"
-import { AppWindow, ArrowLeftRight, Bell, Brain, Eye, FileDiff, FileSearch, Files, FolderOpen, Keyboard, Maximize2, PanelLeft, PanelRightClose, Paperclip, Plus, Settings, ShieldCheck, SlidersHorizontal, SquareSlash, SquareTerminal, TextSearch } from "lucide-vue-next"
+import { AppWindow, ArrowLeftRight, Bell, Brain, Eye, FileDiff, FileSearch, Files, FolderOpen, Gauge, Keyboard, Maximize2, PanelLeft, PanelRightClose, Paperclip, Plus, Settings, ShieldCheck, SlidersHorizontal, Sparkles, SquareSlash, SquareTerminal, TextSearch, Wrench } from "lucide-vue-next"
 import { canChooseWorkspace, openSessionWindow, openWorkspacePath } from "../desktop"
 import en, { type TranslationKey } from "../i18n/en"
 import { settingsMessages } from "../i18n/settings"
 import { useSettingsText } from "../i18n/settings-general"
 import { SETTINGS, SETTINGS_PAGES, type Bilingual, type SettingOption } from "../features/settings/registry"
+import { EFFICIENCY_PRESETS, editModelEfficiency, supportsModelEfficiency } from "../features/settings/model-efficiency"
+import { useChatStore } from "../stores/chat"
+import { useConnectionStore } from "../stores/connection"
+import { useModelsStore } from "../stores/models"
+import { usePromptSuggestionStore } from "../stores/prompt-suggestion"
 import { useToastStore } from "../stores/toast"
 import { useSessionsStore } from "../stores/sessions"
 import { useUiStore, type Pane } from "../stores/ui"
@@ -39,7 +44,7 @@ export type PaletteAction = {
   keepsDrawer?: boolean
 }
 
-export type ActionGroup = { id: "shell" | "commands" | "preferences" | "pages"; label: string; rows: PaletteAction[] }
+export type ActionGroup = { id: "shell" | "efficiency" | "commands" | "preferences" | "pages"; label: string; rows: PaletteAction[] }
 
 /** The shell commands the palette lists, in this order, each only where it does something. */
 const SHELL_COMMANDS: readonly { command: ShortcutCommand; icon: Component }[] = [
@@ -64,6 +69,16 @@ const SHELL_COMMANDS: readonly { command: ShortcutCommand; icon: Component }[] =
 ]
 
 const SHORTCUT_LABELS = new Map(SHORTCUT_HELP.flatMap((help) => "command" in help ? [[help.command, help.label] as const] : []))
+const EFFORT_LABELS: Record<string, TranslationKey> = {
+  none: "composer.effortNone", minimal: "composer.effortMinimal", low: "composer.effortLow",
+  medium: "composer.effortMedium", high: "composer.effortHigh", xhigh: "composer.effortXhigh",
+  max: "composer.effortMax", ultra: "composer.effortUltra",
+}
+const PRESET_LABELS: Record<"economy" | "balanced" | "max", TranslationKey> = {
+  economy: "switcher.presetEconomy",
+  balanced: "switcher.presetBalanced",
+  max: "switcher.presetMax",
+}
 
 /**
  * The palette's action groups for `pane`, the pane the operator is in. `command` runs a shell command
@@ -76,6 +91,10 @@ export function usePaletteActions(options: { pane: () => Pane; command: (command
   const ui = useUiStore()
   const route = useRoute()
   const sessions = useSessionsStore()
+  const chat = useChatStore()
+  const connection = useConnectionStore()
+  const models = useModelsStore()
+  const promptSuggestion = usePromptSuggestionStore()
   const keys = shortcutContext()
   const both = (text: Bilingual | undefined): string => text === undefined ? "" : `${text[0]} ${text[1]}`
   const optionLabel = (option: SettingOption): string => typeof option.label === "string" ? t(option.label) : s(option.label[0], option.label[1])
@@ -83,6 +102,16 @@ export function usePaletteActions(options: { pane: () => Pane; command: (command
   const announce = (title: string): void => { useToastStore().push({ tone: "info", title }) }
   const failed = (cause: unknown): void => {
     useToastStore().push({ tone: "danger", title: t("sidebar.actionFailed"), description: cause instanceof Error ? cause.message : String(cause) })
+  }
+  const effortName = (effort: string): string => {
+    const key = EFFORT_LABELS[effort]
+    return key === undefined ? effort : t(key)
+  }
+  const tierName = (tier: string): string => {
+    if (tier === "flex") return t("composer.serviceTierFlex")
+    if (tier === "standard" || tier === "default" || tier === "auto") return t("composer.serviceTierStandard")
+    if (tier === "priority") return t("composer.serviceTierPriority")
+    return tier
   }
 
   return computed(() => {
@@ -112,6 +141,92 @@ export function usePaletteActions(options: { pane: () => Pane; command: (command
       },
     ] : []
     const shell = [...shellCommands, ...desktop]
+
+    const session = routeSessionId === undefined ? undefined : chat.views[routeSessionId]
+    const efficiencyActions: PaletteAction[] = []
+    if (routeSessionId !== undefined) {
+      if (session?.status === "ready" && !session.running && !session.stopping && session.methods.includes("session.context.compact") && connection.phase === "connected") {
+        efficiencyActions.push({
+          key: "efficiency:compact", icon: Gauge, label: t("switcher.compactContext"),
+          aliases: "compact context compress summary /compact",
+          keywords: "context compact compression tokens",
+          run: () => {
+            void chat.compact(routeSessionId).then((result) => {
+              if (result.status === "completed") announce(t("command.compacted"))
+              else useToastStore().push({ tone: "info", title: t("command.compactSkipped"), description: result.reason })
+            }).catch(failed)
+          },
+        })
+      }
+      const model = session?.model
+      const efforts = session?.status === "ready" && model !== undefined && connection.supports("session.model.update")
+        ? models.infoOf(model)?.reasoningEfforts ?? []
+        : []
+      for (const effort of efforts) {
+        const label = effortName(effort)
+        efficiencyActions.push({
+          key: `efficiency:effort:${effort}`, icon: Brain,
+          label: t("switcher.effortOption", { effort: label }),
+          ...(session?.reasoningEffort === effort ? { current: true } : {}),
+          aliases: `effort reasoning effort ${effort} ${label} /effort`,
+          keywords: "reasoning effort thinking model",
+          run: () => {
+            void chat.setEffort(routeSessionId, effort)
+              .then(() => announce(t("switcher.optionSet", { setting: t("composer.reasoningEffort"), option: label })))
+              .catch(failed)
+          },
+        })
+      }
+      const advertisedTiers = session?.status === "ready" && model !== undefined && connection.supports("session.model.update")
+        ? models.infoOf(model)?.serviceTiers ?? []
+        : []
+      if (advertisedTiers.length > 0) {
+        const tiers: string[] = ["standard"]
+        for (const tier of advertisedTiers) {
+          const normalized = tier === "default" || tier === "auto" ? "standard" : tier
+          if (!tiers.includes(normalized)) tiers.push(normalized)
+        }
+        const currentTier = session?.serviceTier
+        for (const tier of tiers) {
+          const label = tierName(tier)
+          const active = tier === "standard"
+            ? currentTier === undefined || currentTier === "default" || currentTier === "auto" || currentTier === "standard"
+            : currentTier === tier
+          efficiencyActions.push({
+            key: `efficiency:tier:${tier}`, icon: Wrench,
+            label: t("switcher.serviceTierOption", { tier: label }),
+            ...(active ? { current: true } : {}),
+            aliases: `service tier ${tier} ${label} /tier`,
+            keywords: "service tier flex priority pricing",
+            run: () => {
+              void chat.setServiceTier(routeSessionId, tier === "standard" ? undefined : tier)
+                .then(() => announce(t("switcher.optionSet", { setting: t("composer.serviceTier"), option: label })))
+                .catch(failed)
+            },
+          })
+        }
+      }
+      if (supportsModelEfficiency()) {
+        for (const preset of ["economy", "balanced", "max"] as const) {
+          const label = t(PRESET_LABELS[preset])
+          efficiencyActions.push({
+            key: `efficiency:preset:${preset}`, icon: Sparkles,
+            label: t("switcher.efficiencyPresetOption", { preset: label }),
+            aliases: `efficiency preset ${preset} ${label} cache retention auto compact`,
+            keywords: "efficiency preset cost cache retention auto compact",
+            run: () => {
+              const target = EFFICIENCY_PRESETS[preset]
+              void editModelEfficiency(target).then(async () => {
+                announce(t("switcher.optionSet", { setting: t("switcher.efficiencyPreset"), option: label }))
+                if (promptSuggestion.setting !== undefined && promptSuggestion.setting.enabled !== target.suggestion) {
+                  await promptSuggestion.setEnabled(target.suggestion).catch(() => undefined)
+                }
+              }).catch(failed)
+            },
+          })
+        }
+      }
+    }
 
     const pane = options.pane()
     const commands = (ui.composers[pane]?.commands() ?? []).map(({ name }): PaletteAction => {
@@ -161,6 +276,7 @@ export function usePaletteActions(options: { pane: () => Pane; command: (command
 
     const groups: ActionGroup[] = [
       { id: "shell", label: t("switcher.quickActions"), rows: shell },
+      { id: "efficiency", label: t("switcher.efficiency"), rows: efficiencyActions },
       { id: "commands", label: t("switcher.commands"), rows: commands },
       { id: "preferences", label: t("switcher.preferences"), rows: preferences },
       { id: "pages", label: t("switcher.settingsPages"), rows: pages },

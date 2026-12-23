@@ -6,6 +6,7 @@ import { useDialogImeGuard } from "../../../components/dialog-ime"
 import { moveInMenu } from "../../../components/menu-keys"
 import { useSecretMask } from "../../../secret-mask"
 import type { RailMarker } from "../../../timeline-markers"
+import { formatUsd } from "../composer/usage-format"
 
 const WIDTH = 300
 const GAP = 8
@@ -20,7 +21,7 @@ const MARGIN = 8
  */
 const props = defineProps<{ entries: readonly RailMarker[]; pinned?: readonly number[]; current?: string }>()
 const emit = defineEmits<{ jump: [marker: RailMarker] }>()
-const { t } = useI18n()
+const { t, locale } = useI18n()
 const ime = useDialogImeGuard()
 const shown = useSecretMask()
 const button = ref<HTMLButtonElement>()
@@ -29,7 +30,7 @@ const menu = ref<HTMLElement>()
 const expanded = ref(false)
 const frame = ref({ left: 0, top: 0 })
 const width = ref(WIDTH)
-type ContentsMode = "turns" | "chapters" | "errors"
+type ContentsMode = "turns" | "chapters" | "errors" | "files"
 const mode = ref<ContentsMode>("turns")
 const query = ref("")
 const label = computed(() => t("timeline.contents"))
@@ -37,10 +38,18 @@ const pinnedSet = computed(() => new Set(props.pinned ?? []))
 const turns = computed(() => props.entries.filter((entry) => entry.chapter !== true))
 const chapters = computed(() => props.entries.filter((entry) => entry.chapter === true || pinnedSet.value.has(entry.sequence)))
 const errors = computed(() => turns.value.filter((entry) => entry.hasError === true))
+function fileCountOf(entry: RailMarker): number {
+  return entry.fileCount ?? entry.editedFiles ?? 0
+}
+const files = computed(() => turns.value.filter((entry) => fileCountOf(entry) > 0))
+function outlineCost(entry: RailMarker): string | undefined {
+  return entry.cost === undefined || entry.cost <= 0 ? undefined : formatUsd(entry.cost, locale.value)
+}
 const latestError = computed(() => errors.value.at(-1))
 const modes = computed(() => [
   { value: "turns" as const, label: t("timeline.outlineTurns") },
   ...(chapters.value.length > 0 ? [{ value: "chapters" as const, label: t("timeline.outlineChapters") }] : []),
+  ...(files.value.length > 0 ? [{ value: "files" as const, label: t("timeline.outlineFiles") }] : []),
   ...(errors.value.length > 0 ? [{ value: "errors" as const, label: t("timeline.outlineErrors") }] : []),
 ])
 const activeMode = computed<ContentsMode>(() => modes.value.some((entry) => entry.value === mode.value) ? mode.value : "turns")
@@ -49,7 +58,7 @@ const turnNumbers = computed(() => {
   turns.value.forEach((entry, index) => numbers.set(entry.key, index + 1))
   return numbers
 })
-const baseEntries = computed(() => activeMode.value === "chapters" ? chapters.value : activeMode.value === "errors" ? errors.value : turns.value)
+const baseEntries = computed(() => activeMode.value === "chapters" ? chapters.value : activeMode.value === "errors" ? errors.value : activeMode.value === "files" ? files.value : turns.value)
 const queryText = computed(() => query.value.trim().toLocaleLowerCase())
 const shownEntries = computed(() => {
   const wanted = queryText.value
@@ -244,9 +253,10 @@ onDeactivated(close)
           <span class="timeline-contents-title">{{ shown(entry.prompt) }}</span>
           <span v-if="entry.reply" class="timeline-contents-summary">{{ shown(entry.reply) }}</span>
           <span v-else-if="kindOf(entry) === 'pinned'" class="timeline-contents-summary">{{ t("timeline.pinnedChapter") }}</span>
-          <span v-if="activeMode !== 'chapters' && (entry.hasError === true || (entry.editedFiles ?? 0) > 0)" class="timeline-contents-badges">
-            <span v-if="(entry.editedFiles ?? 0) > 0" class="ui-badge" data-size="sm" data-tone="info" :title="t('timeline.outlineEdited', { count: entry.editedFiles ?? 0 }, entry.editedFiles ?? 0)">
-              <FileDiff aria-hidden="true" />{{ entry.editedFiles }}
+          <span v-if="activeMode !== 'chapters' && (entry.hasError === true || fileCountOf(entry) > 0 || outlineCost(entry) !== undefined)" class="timeline-contents-badges">
+            <span v-if="outlineCost(entry) !== undefined" class="ui-badge timeline-contents-cost" data-size="sm" data-mono :title="t('timeline.outlineCost')">{{ outlineCost(entry) }}</span>
+            <span v-if="fileCountOf(entry) > 0" class="ui-badge" data-size="sm" data-tone="info" data-mono :title="t('timeline.outlineEdited', { count: fileCountOf(entry) }, fileCountOf(entry))">
+              <FileDiff aria-hidden="true" />{{ fileCountOf(entry) }}
             </span>
             <span v-if="entry.hasError === true" class="ui-badge" data-size="sm" data-tone="danger" :title="t('timeline.outlineHasError')" :aria-label="t('timeline.outlineHasError')">
               <CircleX aria-hidden="true" />
@@ -292,4 +302,5 @@ onDeactivated(close)
 .timeline-contents-badges { display: inline-flex; align-items: center; gap: var(--space-1); margin-top: 2px; }
 .timeline-contents-badges .ui-badge { min-width: 18px; height: 18px; gap: 2px; padding: 0 5px; font-size: var(--text-2xs); }
 .timeline-contents-badges .ui-badge > svg { width: 10px; height: 10px; flex: none; }
+.timeline-contents-cost { color: var(--muted-foreground); font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
 </style>

@@ -332,26 +332,31 @@ function markdownReport(): string {
     `- ${t("stats.range")}: ${t(`stats.${range.value}`)}`,
     `- ${t("stats.filter")}: ${filterLabel.value || t("stats.allModels")}`,
     `- ${t("stats.tokens")}: ${compactNumber(sum.value.tokens, locale.value)}`,
+    `- ${t("stats.reasoningTokens")}: ${compactNumber(sum.value.reasoningTokens, locale.value)}`,
     `- ${t("stats.requests")}: ${integer.value.format(sum.value.requests)}`,
     `- ${t("stats.hitRate")}: ${percent(hitRate(sum.value))}`,
     `- ${t("stats.cacheSavings")}: ${cacheText}`,
     `- ${t("stats.cost")}: ${money(sum.value.cost)}`,
+    `- ${t("stats.effectivePrice")}: ${unitPrice(effectiveBlendedPrice.value)}`,
     "",
     `## ${t("stats.breakdown")}`,
     "",
-    `| ${[t("stats.model"), t("stats.provider"), t("stats.requests"), t("stats.tokens"), t("stats.share"), t("stats.hitRate"), t("stats.cost")].map(markdownCell).join(" | ")} |`,
-    `| ${["---", "---", "---:", "---:", "---:", "---:", "---:"].join(" | ")} |`,
+    `| ${[t("stats.model"), t("stats.provider"), t("stats.requests"), t("stats.tokens"), t("stats.reasoningTokens"), t("stats.share"), t("stats.hitRate"), t("stats.cost"), t("stats.effectivePrice")].map(markdownCell).join(" | ")} |`,
+    `| ${["---", "---", "---:", "---:", "---:", "---:", "---:", "---:", "---:"].join(" | ")} |`,
   ]
   for (const group of groups(rows.value, "model", prices.value, colors.value)) {
     const share = sum.value.tokens > 0 ? group.totals.tokens / sum.value.tokens : 0
+    const effective = group.totals.cost !== undefined && group.totals.tokens > 0 ? group.totals.cost / group.totals.tokens * 1e6 : undefined
     const cells = [
       modelName(group.key),
       providerName(group.providerId),
       integer.value.format(group.totals.requests),
       compactNumber(group.totals.tokens, locale.value),
+      compactNumber(group.totals.reasoningTokens, locale.value),
       percent(share),
       percent(hitRate(group.totals)),
       money(group.totals.cost),
+      unitPrice(effective),
     ]
     lines.push(`| ${cells.map(markdownCell).join(" | ")} |`)
   }
@@ -375,11 +380,13 @@ function csvReport(): string {
     ...(by.value === "model" && several ? [t("stats.provider")] : []),
     t("stats.requests"),
     t("stats.tokens"),
+    t("stats.reasoningTokens"),
     `${t("stats.share")} (%)`,
     `${t("stats.hitRate")} (%)`,
     `${t("stats.successRate")} (%)`,
     `${t("stats.speed")} (tok/s)`,
     `${t("stats.cost")} (USD)`,
+    `${t("stats.effectivePrice")} (USD)`,
   ]
   const lines = [header.map(csvCell).join(",")]
   for (const group of groups(rows.value, by.value, prices.value, colors.value)) {
@@ -387,16 +394,19 @@ function csvReport(): string {
     const hit = hitRate(group.totals)
     const success = successRate(group.totals)
     const rate = speed(group.totals)
+    const effective = group.totals.cost !== undefined && group.totals.tokens > 0 ? group.totals.cost / group.totals.tokens * 1e6 : undefined
     const cells: Array<string | number | undefined> = [
       label(group.key),
       ...(by.value === "model" && several ? [providerName(group.providerId)] : []),
       group.totals.requests,
       group.totals.tokens,
+      group.totals.reasoningTokens,
       rounded(share),
       hit === undefined ? undefined : rounded(hit * 100),
       success === undefined ? undefined : rounded(success * 100),
       rate === undefined ? undefined : rounded(rate),
       group.totals.cost === undefined ? undefined : rounded(group.totals.cost),
+      effective === undefined ? undefined : rounded(effective),
     ]
     lines.push(cells.map(csvCell).join(","))
   }

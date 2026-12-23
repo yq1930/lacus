@@ -7,6 +7,26 @@ export function formatTokens(tokens: number): string {
   return String(Math.floor(tokens))
 }
 
+function isCjkCode(code: number): boolean {
+  return (code >= 0x3400 && code <= 0x4dbf)
+    || (code >= 0x4e00 && code <= 0x9fff)
+    || (code >= 0x3040 && code <= 0x30ff)
+    || (code >= 0xac00 && code <= 0xd7af)
+    || (code >= 0xf900 && code <= 0xfaff)
+}
+
+/** A rough token count for mixed CJK and Latin text: CJK ~1.5 chars a token, other text ~4 chars a token. */
+export function estimateTextTokens(value: string): number {
+  let cjk = 0
+  let other = 0
+  for (const char of value) {
+    const code = char.codePointAt(0) ?? 0
+    if (isCjkCode(code)) cjk++
+    else other++
+  }
+  return cjk / 1.5 + other / 4
+}
+
 /** US dollars as a short price: `$0.18`, `< $0.01`, or undefined when not a valid cost. */
 export function formatUsd(value: number | undefined, locale = "en"): string | undefined {
   if (value === undefined || !Number.isFinite(value) || value < 0) return undefined

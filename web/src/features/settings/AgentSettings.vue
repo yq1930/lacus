@@ -13,6 +13,7 @@ import GeneralSettingsStatus from "./GeneralSettingsStatus.vue"
 import { messageFrom, reloadSettingsOnReconnect } from "./context"
 import { builtInStyles } from "./output-styles"
 import { formatModelPriceMeta } from "../session/composer/model-meta"
+import { EFFICIENCY_PRESETS, editModelEfficiency, type EfficiencyPreset as EfficiencyPresetKey } from "./model-efficiency"
 
 const s = useSettingsText()
 const connection = useConnectionStore()
@@ -84,7 +85,7 @@ const efficiencyOptions = computed<UiSelectOption[]>(() => [
   { value: "default", label: s("Standard · 5 minutes", "标准 · 5 分钟") },
   { value: "extended", label: s("Extended · Anthropic 1h / OpenAI 24h", "扩展保留 · Anthropic 1h / OpenAI 24h") },
 ])
-const efficiencyWindow = computed(() => efficiency.value?.autoCompactWindow ?? preferences.autoCompactWindow)
+const efficiencyWindow = computed(() => efficiency.value === undefined ? preferences.autoCompactWindow : efficiency.value.autoCompactWindow ?? 0)
 const efficiencyWindowOptions = computed<UiSelectOption[]>(() => {
   const options = AUTO_COMPACT_WINDOWS.map((tokens) => ({ value: String(tokens), label: tokens === 0 ? s("Follow model", "跟随模型") : `${tokens / 1000}K` }))
   const current = efficiencyWindow.value
@@ -97,20 +98,13 @@ const subagentEffortOptions = computed<UiSelectOption[]>(() => [
   { value: "none", label: s("Off when supported", "尽可能关闭") },
   { value: "inherit", label: s("Inherit main session", "继承主会话") },
 ])
-type EfficiencyPreset = "economy" | "balanced" | "max" | "custom"
-type EfficiencyPresetValues = { cacheRetention: CacheRetentionSetting; autoCompactWindow: number; subagentEffort: SubagentEffortSetting; suggestion: boolean }
-const EFFICIENCY_PRESETS: Record<Exclude<EfficiencyPreset, "custom">, EfficiencyPresetValues> = {
-  economy: { cacheRetention: "extended", autoCompactWindow: 160_000, subagentEffort: "low", suggestion: false },
-  balanced: { cacheRetention: "extended", autoCompactWindow: 200_000, subagentEffort: "step_down", suggestion: true },
-  max: { cacheRetention: "default", autoCompactWindow: 0, subagentEffort: "inherit", suggestion: true },
-}
+type EfficiencyPreset = EfficiencyPresetKey | "custom"
 const efficiencyPresetOptions = computed<Array<{ value: EfficiencyPreset; label: string }>>(() => [
   { value: "economy", label: s("Economy", "省钱优先") },
   { value: "balanced", label: s("Balanced", "均衡") },
   { value: "max", label: s("Max", "极致性能") },
   { value: "custom", label: s("Custom", "自定义") },
 ])
-const efficiencyTouched = ref(false)
 const currentEfficiencyPreset = computed<EfficiencyPreset>(() => {
   const current = efficiency.value
   if (current === undefined) return "custom"
@@ -210,6 +204,7 @@ async function load(): Promise<void> {
     style.value = nextStyle
     ownStyles.value = nextOwnStyles?.styles
     efficiency.value = nextEfficiency
+    if (nextEfficiency !== undefined) preferences.autoCompactWindow = nextEfficiency.autoCompactWindow ?? 0
     loadedCwd.value = path
     reset()
     loaded.value = true
@@ -228,19 +223,10 @@ function optionalLoad<T>(promise: Promise<T>, label: string): Promise<T | undefi
 async function writeEfficiency(patch: { cacheRetention?: CacheRetentionSetting; autoCompactWindow?: number; subagentEffort?: SubagentEffortSetting }): Promise<boolean> {
   const current = efficiency.value
   if (current === undefined) return false
-  const updated = await connection.client.call("settings.edit", {
-    source: "model-efficiency",
-    scope: "user",
-    expectedRevision: current.revision,
-    document: {
-      cacheRetention: patch.cacheRetention ?? current.cacheRetention,
-      autoCompactWindow: patch.autoCompactWindow !== undefined ? patch.autoCompactWindow : current.autoCompactWindow,
-      subagentEffort: patch.subagentEffort ?? current.subagentEffort,
-    },
-    clear: [],
-  }, readModelEfficiencySettings)
+  const updated = await editModelEfficiency(patch, current)
   if (!mounted) return false
   efficiency.value = updated
+  preferences.autoCompactWindow = updated.autoCompactWindow ?? 0
   return true
 }
 
@@ -259,33 +245,27 @@ async function runEfficiencyWrite(action: () => Promise<void>): Promise<void> {
 
 function chooseCacheRetention(value: string): void {
   if (value !== "default" && value !== "extended") return
-  efficiencyTouched.value = true
   void runEfficiencyWrite(async () => { await writeEfficiency({ cacheRetention: value }) })
 }
 
 function chooseEfficiencyWindow(value: string): void {
   const tokens = Number(value)
   if (!AUTO_COMPACT_WINDOWS.includes(tokens)) return
-  efficiencyTouched.value = true
   void runEfficiencyWrite(async () => {
-    if (!await writeEfficiency({ autoCompactWindow: tokens })) return
-    preferences.autoCompactWindow = tokens
+    await writeEfficiency({ autoCompactWindow: tokens })
   })
 }
 
 function chooseSubagentEffort(value: string): void {
   if (!["inherit", "step_down", "low", "none"].includes(value)) return
-  efficiencyTouched.value = true
   void runEfficiencyWrite(async () => { await writeEfficiency({ subagentEffort: value as SubagentEffortSetting }) })
 }
 
 function chooseEfficiencyPreset(preset: EfficiencyPreset): void {
   if (preset === "custom") return
-  efficiencyTouched.value = true
   const target = EFFICIENCY_PRESETS[preset]
   void runEfficiencyWrite(async () => {
     if (!await writeEfficiency(target)) return
-    preferences.autoCompactWindow = target.autoCompactWindow
     if (promptSuggestion.setting !== undefined && promptSuggestion.setting.enabled !== target.suggestion) {
       await promptSuggestion.setEnabled(target.suggestion)
     }
@@ -295,7 +275,6 @@ function chooseEfficiencyPreset(preset: EfficiencyPreset): void {
 async function togglePromptSuggestion(): Promise<void> {
   const current = promptSuggestion.setting
   if (current === undefined || promptSuggestion.saving) return
-  efficiencyTouched.value = true
   await promptSuggestion.setEnabled(!current.enabled)
 }
 
@@ -444,7 +423,7 @@ onBeforeUnmount(() => { mounted = false })
           <p>{{ s('One-click presets and cost controls for new sessions and subagents. Changes apply immediately.', '一键预设与成本控制，对新会话和子代理立即生效。') }}</p>
         </div>
         <div v-if="efficiency" class="ui-segmented efficiency-presets" role="group" :aria-label="s('Efficiency preset', '效率预设')">
-          <button v-for="option in efficiencyPresetOptions" :key="option.value" type="button" :aria-pressed="option.value === 'custom' ? efficiencyTouched && currentEfficiencyPreset === 'custom' : currentEfficiencyPreset === option.value" :disabled="efficiencyBusy || (option.value !== 'custom' && !connection.supports('settings.edit'))" @click="chooseEfficiencyPreset(option.value)">{{ option.label }}</button>
+          <button v-for="option in efficiencyPresetOptions" :key="option.value" type="button" :aria-pressed="currentEfficiencyPreset === option.value" :disabled="option.value === 'custom' || efficiencyBusy || !connection.supports('settings.edit')" @click="chooseEfficiencyPreset(option.value)">{{ option.label }}</button>
         </div>
       </div>
       <p v-if="efficiencyError" class="ui-banner efficiency-error" data-tone="danger" role="alert">{{ efficiencyError }}</p>
@@ -489,6 +468,7 @@ onBeforeUnmount(() => { mounted = false })
 .agent-workspaces-label { margin-right: var(--space-1); color: var(--muted-foreground); font-size: var(--text-xs); }
 .agent-cheapest-chip { margin-top: var(--space-2); border-color: color-mix(in oklab, var(--primary) 30%, var(--border)); background: var(--primary-soft); color: var(--primary-ink); }
 .efficiency-presets { flex: none; }
+.efficiency-presets > button[aria-pressed="true"]:disabled { opacity: 1; cursor: default; }
 .efficiency-error { margin: var(--space-3) var(--space-5); }
 .efficiency-warnings { margin-bottom: var(--space-4); }
 </style>

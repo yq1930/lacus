@@ -1,18 +1,22 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, useId, watch } from "vue"
 import { useI18n } from "vue-i18n"
-import { Check, Copy, RefreshCw } from "lucide-vue-next"
+import { Check, ChevronRight, Copy, RefreshCw } from "lucide-vue-next"
 import { copyText } from "../../clipboard"
 import { MAIN_BRANCH, type ModelId, type UsagePrice, type UsageReport, type UsageTotals } from "../../rpc/protocol"
+import type { ModelEfficiencySettings } from "../../rpc/general-settings"
 import { useChatStore, type SessionMember } from "../../stores/chat"
 import { useConnectionStore } from "../../stores/connection"
 import { useModelsStore } from "../../stores/models"
+import { useToastStore } from "../../stores/toast"
+import { useUiStore } from "../../stores/ui"
 import { readSessionStats } from "../../rpc/read"
-import { addUsage, cacheHitRatio, formatShare, formatTokens, usageSummary } from "../session/composer/usage-format"
+import { addUsage, cacheHitRatio, estimateTextTokens, formatShare, formatTokens, usageSummary } from "../session/composer/usage-format"
 import { formatTimelineTimestamp } from "../session/transcript/timeline-time"
 import { purposeText } from "../panes/lines/line-state"
 import { memberTask } from "../panes/members/member-state"
 import { modelKey, reportCacheSavings, reportCost } from "../stats/stats"
+import { editModelEfficiency, readModelEfficiency } from "../settings/model-efficiency"
 
 /**
  * The model calls a Session recorded (`session.usage.report`), with those of the team members it
@@ -26,6 +30,8 @@ const { t, locale } = useI18n()
 const chat = useChatStore()
 const connection = useConnectionStore()
 const models = useModelsStore()
+const toast = useToastStore()
+const ui = useUiStore()
 const usageHeadingId = useId()
 
 const view = computed(() => chat.views[props.sessionId])
@@ -199,6 +205,93 @@ const savings = computed(() => {
   return priced ? money(total) : undefined
 })
 
+/** Low cache reuse over enough calls unlocks the one-click extended retention card. */
+const cacheAdvisory = computed(() => {
+  const sum = totals.value
+  const rate = hit.value
+  if (sum === undefined || rate === undefined || sum.calls < 3 || rate >= 0.4) return undefined
+  if (!connection.supports("settings.view") || !connection.supports("settings.edit")) return undefined
+  return { share: formatShare(rate) }
+})
+const efficiency = ref<ModelEfficiencySettings>()
+const efficiencyLoading = ref(false)
+const efficiencySaving = ref(false)
+const efficiencyChecked = ref(false)
+const showExtendedCacheAdvisory = computed(() => cacheAdvisory.value !== undefined && efficiency.value !== undefined && efficiency.value.cacheRetention !== "extended")
+
+/** Reads the efficiency source lazily, only when the advisory condition is met. */
+async function loadEfficiency(): Promise<void> {
+  if (efficiencyLoading.value || efficiencyChecked.value || efficiency.value !== undefined) return
+  efficiencyChecked.value = true
+  efficiencyLoading.value = true
+  try {
+    efficiency.value = await readModelEfficiency()
+    if (unmounted) return
+  } catch {
+    efficiency.value = undefined
+  } finally {
+    efficiencyLoading.value = false
+  }
+}
+watch(cacheAdvisory, (advisory) => { if (advisory !== undefined) void loadEfficiency() }, { immediate: true })
+
+async function enableExtendedCache(): Promise<void> {
+  const current = efficiency.value
+  if (current === undefined || efficiencySaving.value) return
+  efficiencySaving.value = true
+  try {
+    const updated = await editModelEfficiency({ cacheRetention: "extended" }, current)
+    if (unmounted) return
+    efficiency.value = updated
+    toast.push({ tone: "success", title: t("usage.extendedCacheEnabled") })
+  } catch (cause) {
+    if (!unmounted) toast.push({ tone: "danger", title: t("sidebar.actionFailed"), description: message(cause) })
+  } finally {
+    if (!unmounted) efficiencySaving.value = false
+  }
+}
+
+type HeavyItem = { key: string; sequence?: number; label: string; tokens: number }
+
+function clipInline(text: string, max = 88): string {
+  const line = text.replace(/\s+/g, " ").trim()
+  if (line.length <= max) return line
+  return `${line.slice(0, max - 1).trimEnd()}…`
+}
+
+function heavyToolLabel(name: string, input: Record<string, unknown>): string {
+  for (const key of ["command", "cmd", "path", "file_path", "filePath", "pattern", "query", "url", "prompt", "description"]) {
+    const value = input[key]
+    if (typeof value === "string" && value.trim() !== "") return clipInline(`${name} · ${value}`)
+  }
+  const first = Object.values(input).find((value): value is string => typeof value === "string" && value.trim() !== "")
+  return first === undefined ? name : clipInline(`${name} · ${first}`)
+}
+
+/** The five heaviest loaded rows by estimated tokens: tool calls (output + arguments) and large messages. */
+const heavyItems = computed<HeavyItem[]>(() => {
+  const items: HeavyItem[] = []
+  for (const row of view.value?.rows ?? []) {
+    if (row.kind === "tool") {
+      let args = ""
+      try { args = JSON.stringify(row.input) } catch { args = "" }
+      const tokens = Math.ceil(estimateTextTokens(row.result?.text ?? "") + estimateTextTokens(args))
+      if (tokens < 500) continue
+      items.push({ key: row.key, ...(row.sequence === undefined ? {} : { sequence: row.sequence }), label: heavyToolLabel(row.name, row.input), tokens })
+    } else if (row.kind === "user") {
+      const tokens = Math.ceil(estimateTextTokens(row.text))
+      if (tokens < 500) continue
+      const preview = clipInline(row.text)
+      items.push({ key: row.key, sequence: row.sequence, label: preview === "" ? t("usage.heavyUser") : preview, tokens })
+    }
+  }
+  return items.sort((left, right) => right.tokens - left.tokens).slice(0, 5)
+})
+
+function jumpToHeavy(item: HeavyItem): void {
+  ui.requestTranscriptJump(props.sessionId, { key: item.key, ...(item.sequence === undefined ? {} : { sequence: item.sequence }) })
+}
+
 /** The four parts of the token total for the stacked composition bar and its legend. */
 const compositionParts = computed(() => {
   const sum = totals.value
@@ -359,6 +452,15 @@ onBeforeUnmount(() => {
         <li v-if="cost !== undefined"><span>{{ t("usage.estimatedCost") }}</span><small>{{ cost }}</small></li>
         <li v-if="savings !== undefined" class="usage-saving"><span>{{ t("usage.cacheSavings") }}</span><span class="ui-badge" data-tone="primary" data-size="sm">{{ savings }}</span></li>
       </ul>
+      <aside v-if="showExtendedCacheAdvisory && cacheAdvisory" class="usage-advisory" :aria-label="t('usage.extendedCacheTitle')">
+        <div class="usage-advisory-copy">
+          <strong>{{ t("usage.extendedCacheTitle") }}</strong>
+          <p>{{ t("usage.extendedCacheBody", { share: cacheAdvisory.share }) }}</p>
+        </div>
+        <button type="button" class="ui-button usage-advisory-action" data-variant="primary" data-size="xs" :disabled="efficiencySaving" :aria-busy="efficiencySaving" @click="enableExtendedCache">
+          {{ t(efficiencySaving ? "usage.enablingExtendedCache" : "usage.enableExtendedCache") }}
+        </button>
+      </aside>
       <ul v-if="lines.length > 1 || members.length > 0" class="usage-rows usage-lines">
         <li v-for="line in lines" :key="line.branchId" :title="line.branchId"><span>{{ line.label }}</span><small>{{ formatTokens(line.totalTokens) }}</small></li>
         <li v-if="members.length > 0" class="usage-group"><span>{{ t("members.title") }}</span></li>
@@ -368,6 +470,21 @@ onBeforeUnmount(() => {
           <small v-else v-tooltip="t('usage.memberUnread')">—</small>
         </li>
       </ul>
+      <details v-if="heavyItems.length > 0" class="usage-heavy">
+        <summary class="usage-heavy-summary">
+          <ChevronRight class="usage-heavy-chevron" aria-hidden="true" />
+          <span>{{ t("usage.heavyTitle") }}</span>
+          <small>{{ t("usage.heavyHint") }}</small>
+        </summary>
+        <ul class="usage-heavy-list">
+          <li v-for="item in heavyItems" :key="item.key">
+            <button type="button" class="usage-heavy-item" :title="item.label" @click="jumpToHeavy(item)">
+              <span class="usage-heavy-label">{{ item.label }}</span>
+              <span class="ui-badge usage-heavy-tokens" data-size="sm" data-mono>~{{ formatTokens(item.tokens) }}</span>
+            </button>
+          </li>
+        </ul>
+      </details>
     </template>
     <p v-else-if="!loading" class="usage-note">{{ t("usage.empty") }}</p>
   </section>
@@ -410,4 +527,23 @@ onBeforeUnmount(() => {
 .usage-lines { margin-top: var(--space-2); padding-top: 6px; border-top: 1px solid var(--border); }
 .usage-lines li > span { color: var(--muted-foreground); }
 .usage-lines .usage-group > span { color: var(--fg-2); }
+.usage-advisory { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-2); margin: var(--space-2) 0; padding: var(--space-2) var(--space-3); border: 1px solid color-mix(in oklab, var(--primary) 28%, var(--border)); border-radius: var(--control-sm-radius); background: linear-gradient(120deg, var(--primary-soft), transparent 80%), var(--card); }
+.usage-advisory-copy { display: grid; min-width: 0; flex: 1 1 180px; gap: 2px; }
+.usage-advisory-copy strong { color: var(--primary-ink); font-size: var(--text-sm); font-weight: var(--weight-medium); }
+.usage-advisory-copy p { margin: 0; color: var(--fg-2); font-size: var(--text-xs); line-height: var(--leading-snug); }
+.usage-advisory-action { flex: none; }
+.usage-heavy { margin-top: var(--space-2); padding-top: 6px; border-top: 1px solid var(--border); }
+.usage-heavy-summary { display: flex; min-width: 0; align-items: center; gap: var(--space-1); color: var(--fg-2); font-size: var(--text-xs); cursor: pointer; list-style: none; }
+.usage-heavy-summary::-webkit-details-marker { display: none; }
+.usage-heavy-chevron { width: 12px; height: 12px; flex: none; transition: transform var(--duration-hover) ease; }
+.usage-heavy[open] .usage-heavy-chevron { transform: rotate(90deg); }
+.usage-heavy-summary small { margin-left: auto; overflow: hidden; color: var(--muted-foreground); font-size: var(--text-2xs); text-overflow: ellipsis; white-space: nowrap; }
+.usage-heavy-summary:focus-visible { outline: none; box-shadow: var(--focus-ring); border-radius: var(--control-xs-radius); }
+.usage-heavy-list { display: grid; gap: 2px; margin: var(--space-1) 0 0; padding: 0; list-style: none; }
+.usage-heavy-item { display: flex; width: 100%; min-width: 0; align-items: center; gap: var(--space-2); padding: 5px var(--space-2); border: 0; border-radius: var(--control-xs-radius); background: transparent; color: var(--foreground); font: inherit; font-size: var(--text-xs); text-align: left; cursor: pointer; }
+.usage-heavy-item:hover { background: var(--hover); }
+.usage-heavy-item:focus-visible { outline: none; box-shadow: var(--focus-ring); }
+.usage-heavy-label { min-width: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.usage-heavy-tokens { flex: none; color: var(--primary-ink); background: var(--primary-soft); font-family: var(--font-mono); }
+@media (prefers-reduced-motion: reduce) { .usage-heavy-chevron { transition: none; } }
 </style>

@@ -13,6 +13,7 @@ import { useSessionState } from "../sidebar/session-state"
 import { canChooseWorkspace, classifyDroppedItems, readDroppedFile, type DesktopDropEvent } from "../../desktop"
 import { readSkills } from "../../rpc/general-settings"
 import { RpcError } from "../../rpc/client"
+import { serverManagesAutoCompact } from "../settings/model-efficiency"
 import { MAIN_BRANCH, type DraftAttachments, type ModelId, type PermissionPreset } from "../../rpc/protocol"
 import { useChatStore } from "../../stores/chat"
 import { SubmitUnconfirmed } from "../../stores/session-calls"
@@ -268,10 +269,12 @@ async function start(record: Made, chosen: string, text: string, attachments: Dr
     }
   }
   chat.open(sessionId)
-  // A window the model cannot take is left out: its own compacts earlier anyway. A Session made before
-  // goes back to its model's window when the setting was cleared meanwhile.
-  if (preferences.autoCompactWindow > 0) await chat.setAutoCompact(sessionId, preferences.autoCompactWindow).catch(() => undefined)
-  else if (earlier !== undefined) await chat.setAutoCompact(sessionId, "auto").catch(() => undefined)
+  // The server applies model-efficiency.autoCompactWindow on session.create; only an older server
+  // without that source falls back to the browser preference (and a Session made before resets to Auto).
+  if (!serverManagesAutoCompact()) {
+    if (preferences.autoCompactWindow > 0) await chat.setAutoCompact(sessionId, preferences.autoCompactWindow).catch(() => undefined)
+    else if (earlier !== undefined) await chat.setAutoCompact(sessionId, "auto").catch(() => undefined)
+  }
   // The preset first: plan mode keeps the preset it replaces to restore on approval.
   if (permissionControl.value !== undefined) await chat.setPermission(sessionId, preset.value)
   if (planning.value || (earlier !== undefined && connection.supports("session.plan.set"))) await chat.setPlanning(sessionId, planning.value)

@@ -185,6 +185,7 @@
 /* A long settled block stays expanded by default; folded, its code is clipped to about eight lines with a fade and a bottom prompt. */
 .chat-markdown .lacus-code-shell { position: relative; min-width: 0; }
 .chat-markdown .lacus-code-shell[data-collapsed] :is(.code-block-shell-content, .code-editor-layer) { max-height: 176px; overflow: hidden; mask-image: linear-gradient(180deg, #000 0%, #000 62%, transparent 100%); }
+.chat-markdown .lacus-code-shell[data-auto-collapsed] :is(.code-block-shell-content, .code-editor-layer) { max-height: calc(14 * var(--leading-mono) + 16px); }
 .chat-markdown > :first-child > .node-content > .lacus-code-shell > .code-block-container { margin-top: 0; }
 .chat-markdown > :last-child > .node-content > .lacus-code-shell > .code-block-container { margin-bottom: 0; }
 .chat-markdown .lacus-code-expand-bar {
@@ -317,6 +318,7 @@ button.timeline-work-file:hover { border-color: color-mix(in oklab, var(--primar
 .compaction-divider-label > svg.is-open { transform: rotate(90deg); }
 button.compaction-divider-label { min-height: 28px; cursor: pointer; }
 button.compaction-divider-label:hover { color: var(--foreground); }
+button.compaction-divider-label:focus-visible { outline: none; box-shadow: var(--focus-ring); }
 .compaction-divider-label > span.is-running { background: linear-gradient(90deg, currentcolor 0%, currentcolor 40%, var(--foreground) 50%, currentcolor 60%, currentcolor 100%); background-size: 200% 100%; background-clip: text; -webkit-background-clip: text; -webkit-text-fill-color: transparent; animation: timeline-work-shimmer 2s linear infinite; }
 /* Desktop: bounded, selectable plain text; newlines kept, no Markdown. */
 .compaction-panel { max-height: min(45vh, 480px); overflow-y: auto; margin-top: var(--space-2); padding: var(--space-3) var(--space-4); border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--muted); font-size: var(--text-md); }

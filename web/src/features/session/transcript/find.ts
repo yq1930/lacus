@@ -4,7 +4,8 @@
  * searched in the page to paint them. A match keeps the step it falls in, so the find bar can open
  * a folded work group or step to show it.
  */
-import type { Translate } from "../composer/usage-format"
+import type { TimelineRow } from "../../../projection"
+import { formatTokens, type Translate } from "../composer/usage-format"
 import { sectionText, toolPanel } from "./tool-panel"
 import type { DisplayRow } from "./work"
 
@@ -112,8 +113,30 @@ export function rowParts(entry: DisplayRow, context: FindContext): FindPart[] {
       ...(row.summary === undefined ? [] : part(shown(row.summary))),
     ]
     case "source-message": return part(shown(row.body))
+    case "compaction": return part(compactionLabel(row, context.t))
     default: return []
   }
+}
+
+/** Tokens a compaction changed; a single reported side stays visible rather than being dropped. */
+export function compactionTokenText(row: Extract<TimelineRow, { kind: "compaction" }>): string | undefined {
+  const before = row.beforeTokens === undefined ? undefined : formatTokens(row.beforeTokens)
+  const after = row.afterTokens === undefined ? undefined : formatTokens(row.afterTokens)
+  if (before !== undefined && after !== undefined) return `${before} → ${after}`
+  return before ?? (after === undefined ? undefined : `→ ${after}`)
+}
+
+/** The compaction divider's label, matching the text its `data-find` span shows. */
+export function compactionLabel(row: Extract<TimelineRow, { kind: "compaction" }>, t: Translate): string {
+  if (row.state === "running") return t("timeline.compaction.running")
+  if (row.state === "completed") {
+    return row.beforeTokens !== undefined && row.afterTokens !== undefined
+      ? t("timeline.compaction.completedTokens", { before: formatTokens(row.beforeTokens), after: formatTokens(row.afterTokens) })
+      : t("timeline.compaction.completed")
+  }
+  if (row.state === "skipped") return t("timeline.compaction.skipped", { reason: row.reason ?? "" })
+  if (row.state === "failed") return row.error === undefined || row.error === "" ? t("timeline.compaction.failed") : t("timeline.compaction.failedReason", { error: row.error })
+  return t("timeline.compaction.cancelled")
 }
 
 /**

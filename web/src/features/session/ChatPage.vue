@@ -623,6 +623,24 @@ watch(() => ui.turnNavRequest, (request) => {
   transcript.value?.jumpAdjacentTurn(request.direction)
 }, { flush: "sync" })
 
+// A panel's "jump to row" request scrolls this Session's transcript, loading older history when needed.
+watch(() => ui.transcriptJumpRequest, async (request) => {
+  if (request === undefined || request.sessionId !== props.sessionId) return
+  ui.transcriptJumpRequest = undefined
+  const sessionId = props.sessionId
+  await nextTick()
+  const timeline = transcript.value
+  if (timeline === undefined) return
+  if (request.key !== undefined && timeline.jumpToRowKey(request.key)) return
+  if (request.sequence === undefined || timeline.jumpToMessage(request.sequence)) return
+  const loaded = await chat.loadOlder(sessionId, request.sequence).catch(() => false)
+  await nextTick()
+  if (props.sessionId !== sessionId || timeline !== transcript.value) return
+  if (request.key !== undefined && timeline.jumpToRowKey(request.key)) return
+  if (loaded && timeline.jumpToMessage(request.sequence)) return
+  toast.push({ tone: "danger", title: t("timeline.messageUnavailable") })
+}, { flush: "post" })
+
 watch(() => props.sessionId, () => { stoppingLocal.value = false })
 
 /** Puts the `/btw` answer into the composer, ready to send or edit. */
@@ -790,6 +808,7 @@ async function setPermission(preset: PermissionPreset): Promise<void> {
       :interruptible="approval === undefined"
       :retry="view.retry"
       :session-id="sessionId"
+      :model="view.model"
       :quotable="!approval && questions.length === 0 && reviews.length === 0"
       :continuable-turn="connection.phase === 'connected' ? view.lastTurnEnd : undefined"
       :branchable="branchable && !approval && questions.length === 0 && reviews.length === 0"

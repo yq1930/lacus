@@ -92,23 +92,38 @@ const expensiveModel = computed(() => {
   if (entry === undefined || entry.price === undefined || entry.price.input < 2) return undefined
   return { name: entry.name, input: entry.price.input }
 })
+function cronFieldCount(field: string, min: number, max: number): number {
+  const values = new Set<number>()
+  for (const part of field.split(",")) {
+    const piece = part.trim()
+    if (piece === "") continue
+    const [rangePart = "", stepPart] = piece.split("/")
+    const step = stepPart === undefined ? 1 : Math.max(1, Math.floor(Number(stepPart) || 1))
+    let start: number
+    let end: number
+    if (rangePart === "*") {
+      start = min
+      end = max
+    } else if (rangePart.includes("-")) {
+      const [low, high] = rangePart.split("-")
+      start = Number(low)
+      end = Number(high)
+    } else {
+      start = Number(rangePart)
+      end = start
+    }
+    if (!Number.isFinite(start) || !Number.isFinite(end)) continue
+    const low = Math.max(min, Math.min(start, end))
+    const high = Math.min(max, Math.max(start, end))
+    for (let value = low; value <= high; value += step) values.add(value)
+  }
+  return values.size
+}
 function minuteFieldCount(field: string): number {
-  if (field === "*") return 60
-  const step = /^\*\/(\d+)$/.exec(field)
-  if (step !== null) return Math.max(1, Math.ceil(60 / Math.max(1, Number(step[1]))))
-  if (field.includes(",")) return Math.max(1, field.split(",").filter(Boolean).length)
-  const range = /^(\d+)-(\d+)$/.exec(field)
-  if (range !== null) return Math.max(1, Number(range[2]) - Number(range[1]) + 1)
-  return 1
+  return Math.max(1, cronFieldCount(field, 0, 59))
 }
 function hourFieldCount(field: string): number {
-  if (field === "*") return 24
-  const step = /^\*\/(\d+)$/.exec(field)
-  if (step !== null) return Math.max(1, Math.ceil(24 / Math.max(1, Number(step[1]))))
-  if (field.includes(",")) return Math.max(1, field.split(",").filter(Boolean).length)
-  const range = /^(\d+)-(\d+)$/.exec(field)
-  if (range !== null) return Math.max(1, Number(range[2]) - Number(range[1]) + 1)
-  return 1
+  return Math.max(1, cronFieldCount(field, 0, 23))
 }
 const highFrequency = computed(() => {
   if (form.value.frequency === "interval") {
@@ -118,7 +133,12 @@ const highFrequency = computed(() => {
   if (form.value.frequency === "cron") {
     const fields = form.value.cron.trim().split(/\s+/)
     if (fields.length !== 5) return false
-    return minuteFieldCount(fields[0]!) * hourFieldCount(fields[1]!) > 1
+    const runsPerActiveDay = minuteFieldCount(fields[0]!) * hourFieldCount(fields[1]!)
+    if (runsPerActiveDay < 12) return false
+    const domRestricted = fields[2] !== "*" && fields[2] !== "?"
+    const dowRestricted = fields[4] !== "*" && fields[4] !== "?"
+    const averagePerDay = domRestricted ? runsPerActiveDay / 30 : dowRestricted ? runsPerActiveDay / 7 : runsPerActiveDay
+    return averagePerDay >= 12
   }
   return false
 })

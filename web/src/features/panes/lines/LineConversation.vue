@@ -233,6 +233,7 @@ onBeforeUnmount(detachKeys)
         variant="panel"
         :session-id="sessionId"
         :branch-id="branchId"
+        :model="view.model"
         @changes="changesDialog?.open($event)"
         @branch="branchHere"
         @open-line="openLine"

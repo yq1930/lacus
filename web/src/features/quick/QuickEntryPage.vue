@@ -247,6 +247,7 @@ async function onOpened(): Promise<void> {
   remembered.value = newSessionPreset()
   if (!modes.value.includes(mode.value)) mode.value = remembered.value
   modelOverride = false
+  effort.value = undefined
   seedFolder()
   void sessions.refresh()
   void models.load().then(resolveModel)
@@ -308,7 +309,7 @@ onBeforeUnmount(() => { mounted = false })
     </div>
     <footer class="quick-entry-tray">
       <UiSelect
-        class="quick-entry-select"
+        class="quick-entry-select quick-entry-folder"
         size="sm"
         :model-value="cwd ?? ''"
         :options="folderOptions"
@@ -319,7 +320,7 @@ onBeforeUnmount(() => { mounted = false })
         @change="pickFolder"
       />
       <UiSelect
-        class="quick-entry-select"
+        class="quick-entry-select quick-entry-mode"
         size="sm"
         :model-value="mode"
         :options="modeOptions"
@@ -328,7 +329,7 @@ onBeforeUnmount(() => { mounted = false })
         @change="chooseMode($event as WorkMode)"
       />
       <UiSelect
-        class="quick-entry-select"
+        class="quick-entry-select quick-entry-model"
         size="sm"
         searchable
         :model-value="modelValue"
@@ -394,18 +395,22 @@ html[data-window="quick"], html[data-window="quick"] body { background: var(--ca
 .quick-entry-done-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .quick-entry-done-note { grid-column: 2; color: var(--muted-foreground); font-size: var(--text-sm); }
 .quick-entry-tray {
-  display: flex; min-width: 0; align-items: center; gap: var(--space-2); padding: var(--space-2) var(--space-3);
+  display: flex; min-width: 0; align-items: center; gap: var(--space-1); padding: var(--space-2) var(--space-3);
   border-top: 1px solid var(--border); background: color-mix(in oklab, var(--muted) 55%, var(--card));
 }
-.quick-entry-select { width: auto; max-width: 168px; flex: none; }
-.quick-entry-effort { max-width: 112px; }
+.quick-entry-select { width: auto; min-width: 0; max-width: 168px; flex: 0 1 auto; }
+.quick-entry-folder { max-width: 124px; }
+.quick-entry-mode { max-width: 96px; }
+.quick-entry-model { max-width: 136px; }
+.quick-entry-effort { max-width: 84px; }
 .quick-entry-failure { min-width: 0; overflow: hidden; color: var(--muted-foreground); font-size: var(--text-sm); text-overflow: ellipsis; white-space: nowrap; }
 .quick-entry-failure { color: var(--danger); }
-.quick-entry-keys { display: inline-flex; min-width: max-content; flex: 1 0 auto; align-items: center; justify-content: flex-end; gap: var(--space-3); color: var(--muted-foreground); font-size: var(--text-sm); white-space: nowrap; }
+.quick-entry-keys { display: inline-flex; min-width: max-content; flex: 1 0 auto; align-items: center; justify-content: flex-end; gap: var(--space-2); color: var(--muted-foreground); font-size: var(--text-sm); white-space: nowrap; }
 .quick-entry-keys > span { display: inline-flex; align-items: center; gap: 5px; }
 .quick-entry-keys .ui-button { flex: none; gap: 6px; }
 .quick-entry-keys .ui-kbd { height: 16px; min-width: 16px; padding: 0 4px; }
 .quick-entry-spinner { width: 14px; height: 14px; animation: quick-spin 1s linear infinite; }
 @keyframes quick-spin { to { transform: rotate(360deg); } }
+@media (max-width: 680px) { .quick-entry-esc { display: none; } }
 @media (prefers-reduced-motion: reduce) { .quick-entry-spinner { animation: none; } }
 </style>

@@ -164,7 +164,19 @@ const groups = computed(() => {
 })
 const efforts = computed(() => props.effortSelectable ? options.value.find(isCurrent)?.efforts ?? [] : [])
 const currentModel = computed(() => options.value.find(isCurrent)?.model)
-const serviceTiers = computed(() => props.serviceTierSelectable === true || props.effortSelectable || props.selectable ? currentModel.value?.serviceTiers ?? [] : [])
+const serviceTiers = computed(() => {
+  if (props.serviceTierSelectable !== true) return []
+  const advertised = currentModel.value?.serviceTiers ?? []
+  if (advertised.length === 0) return []
+  // "default" and "auto" both mean the model's standard tier; keep one Standard slot first so a
+  // model advertising only non-standard tiers can always switch back.
+  const tiers = ["standard"]
+  for (const tier of advertised) {
+    const normalized = tier === "default" || tier === "auto" ? "standard" : tier
+    if (!tiers.includes(normalized)) tiers.push(normalized)
+  }
+  return tiers
+})
 const tierBadge = computed(() => props.serviceTier === "flex" || props.serviceTier === "priority" ? tierLabel(props.serviceTier) : undefined)
 const priceLabels = computed<ModelPriceLabels>(() => ({
   input: t("modelMeta.input"),
@@ -196,21 +208,21 @@ function label(effort: string): string {
 
 function tierLabel(tier: string): string {
   if (tier === "flex") return t("composer.serviceTierFlex")
-  if (tier === "default" || tier === "auto") return t("composer.serviceTierStandard")
+  if (tier === "standard" || tier === "default" || tier === "auto") return t("composer.serviceTierStandard")
   if (tier === "priority") return t("composer.serviceTierPriority")
   return tier
 }
 
 function tierActive(tier: string): boolean {
   const current = props.serviceTier
-  if (tier === "default" || tier === "auto") return current === undefined || current === "default" || current === "auto"
+  if (tier === "standard" || tier === "default" || tier === "auto") return current === undefined || current === "default" || current === "auto" || current === "standard"
   return current === tier
 }
 
 function chooseServiceTier(tier: string): void {
   closeToTrigger()
   if (tierActive(tier)) return
-  emit("serviceTier", tier)
+  emit("serviceTier", tier === "standard" || tier === "default" || tier === "auto" ? undefined : tier)
 }
 
 function optionTitle(option: Option): string {

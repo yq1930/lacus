@@ -39,7 +39,11 @@ function slotValue(column: Column, slot: number): number {
   return (metric.value === "cost" ? column.costSlots : column.slots).get(slot) ?? 0
 }
 function formatMetricValue(value: number, compact = true): string {
-  if (metric.value === "cost") return compact ? compactMoneyFormat.value.format(value) : moneyFormat.value.format(value)
+  if (metric.value === "cost") {
+    if (value >= 1000) return compactMoneyFormat.value.format(value)
+    if (value > 0 && value < 0.01) return `<${moneyFormat.value.format(0.01)}`
+    return moneyFormat.value.format(value)
+  }
   if (metric.value === "hitRate") return `${percentFormat.value.format(value)}%`
   return compactNumber(value, locale.value)
 }
@@ -49,13 +53,17 @@ function columnDisplay(column: Column): string {
 }
 function axisFormat(value: number): string {
   if (metric.value === "hitRate") return `${Math.round(value)}%`
-  if (metric.value === "cost") return compactMoneyFormat.value.format(value)
+  if (metric.value === "cost") return value >= 1000 ? compactMoneyFormat.value.format(value) : moneyTickFormat.value.format(value)
   return compactNumber(value, locale.value)
 }
 const scale = computed(() => metric.value === "hitRate"
   ? [0, 25, 50, 75, 100]
   : ticks(Math.max(0, ...props.columns.map((column) => metricValue(column)))))
 const top = computed(() => scale.value[scale.value.length - 1] || 1)
+const moneyTickFormat = computed(() => new Intl.NumberFormat(locale.value, {
+  style: "currency", currency: "USD", currencyDisplay: "narrowSymbol",
+  maximumFractionDigits: top.value < 0.05 ? 3 : 2,
+}))
 const hourFormat = computed(() => new Intl.DateTimeFormat(locale.value, { hour: "2-digit", minute: "2-digit", hourCycle: "h23", timeZone: "UTC" }))
 const dayFormat = computed(() => new Intl.DateTimeFormat(locale.value, { month: "numeric", day: "numeric", timeZone: "UTC" }))
 const dateFormat = computed(() => new Intl.DateTimeFormat(locale.value, { year: "numeric", month: "short", day: "numeric", timeZone: "UTC" }))
@@ -157,7 +165,7 @@ function onKey(event: KeyboardEvent, index: number): void {
 <template>
   <div class="usage-trend">
     <div class="trend-readout">
-      <p class="trend-total"><span>{{ readout.label }}</span><strong>{{ readout.empty ? "—" : formatMetricValue(readout.value) }}</strong></p>
+      <p class="trend-total"><span>{{ readout.label }}</span><strong>{{ readout.empty ? "—" : formatMetricValue(readout.value, metric !== 'cost') }}</strong></p>
       <ul v-if="metric !== 'hitRate' && series.length > 1" class="trend-legend">
         <li v-for="item in readout.series" :key="item.slot">
           <span class="trend-swatch" :style="{ background: `var(--series-${item.slot})` }" aria-hidden="true" />
@@ -181,9 +189,9 @@ function onKey(event: KeyboardEvent, index: number): void {
           @click="togglePin(index)"
           @keydown="onKey($event, index)"
         >
-          <span v-if="metric === 'hitRate'">
+          <template v-if="metric === 'hitRate'">
             <span v-if="column.hitRate !== undefined" class="trend-hit-bar" :style="{ height: `${Math.min(100, Math.max(0, column.hitRate))}%` }" />
-          </span>
+          </template>
           <span v-else-if="metricValue(column) > 0" class="trend-stack" :style="{ height: `${metricValue(column) / top * 100}%` }">
             <template v-for="item in series" :key="item.slot">
               <span v-if="slotValue(column, item.slot)" class="trend-segment" :style="{ flexGrow: slotValue(column, item.slot), background: `var(--series-${item.slot})` }" />
@@ -222,8 +230,8 @@ function onKey(event: KeyboardEvent, index: number): void {
 .trend-stack { display: flex; width: min(24px, calc(100% - 2px)); flex-direction: column-reverse; overflow: hidden; border-radius: 4px 4px 0 0; transition: opacity var(--duration-hover) ease; }
 .trend-segment { min-height: 0; flex-basis: 0; box-sizing: border-box; }
 .trend-segment + .trend-segment { border-bottom: 2px solid var(--card); }
-.trend-hit-bar { display: block; width: min(24px, calc(100% - 2px)); border-radius: 4px 4px 0 0; background: var(--primary); transition: height var(--duration-hover) ease; }
-.trend-columns[data-active] > .trend-column:not([data-active]) > .trend-stack { opacity: .5; }
+.trend-hit-bar { display: block; width: min(24px, calc(100% - 2px)); border-radius: 4px 4px 0 0; background: var(--primary); transition: height var(--duration-hover) ease, opacity var(--duration-hover) ease; }
+.trend-columns[data-active] > .trend-column:not([data-active]) > :is(.trend-stack, .trend-hit-bar) { opacity: .5; }
 .trend-date { display: flex; min-width: 0; flex: 1; justify-content: center; white-space: nowrap; }
 .trend-date:first-child { justify-content: flex-start; }
 .trend-date:last-child { justify-content: flex-end; }
