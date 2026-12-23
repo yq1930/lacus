@@ -12,10 +12,12 @@ export type ContextActions = {
 <script setup lang="ts">
 import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, useId } from "vue"
 import { useI18n } from "vue-i18n"
+import { RouterLink } from "vue-router"
 import { RefreshCw } from "lucide-vue-next"
-import type { ContextPartKind, ContextUsage } from "../../../rpc/protocol"
+import type { ContextPartKind, ContextUsage, ModelId } from "../../../rpc/protocol"
 import { clampPopoverX } from "../../../components/popover-clamp"
 import UiSelect, { type UiSelectOption } from "../../../components/UiSelect.vue"
+import { useModelsStore } from "../../../stores/models"
 import { formatTokens } from "./usage-format"
 
 /**
@@ -25,6 +27,8 @@ import { formatTokens } from "./usage-format"
  * auto-compact threshold: the window the Session compacts against, the model's or a smaller one.
  */
 const props = defineProps<{
+  /** The Session's current model, whose long-context pricing threshold is guarded. */
+  model?: ModelId
   usage: ContextUsage
   /** A run is under way: its end reads the window again, and the Session cannot compact until then. */
   running: boolean
@@ -33,11 +37,13 @@ const props = defineProps<{
   draftTokens?: number
 }>()
 const { t } = useI18n()
+const models = useModelsStore()
 const details = ref<HTMLDetailsElement>()
 const content = ref<HTMLElement>()
 const loading = ref(false)
 const compacting = ref(false)
 const saving = ref(false)
+const capping = ref(false)
 const error = ref("")
 const windowId = useId()
 const shiftX = ref(0)
@@ -81,13 +87,36 @@ const COLORS: Record<ContextPartKind, string> = {
 }
 const size = computed(() => props.usage.contextWindow)
 const used = computed(() => props.usage.estimatedInputTokens)
+const longContextThreshold = computed(() => props.model === undefined ? undefined : models.infoOf(props.model)?.longContextThreshold)
+const thresholdTick = computed(() => props.usage.thresholdTokens > 0 && props.usage.thresholdTokens < size.value ? props.usage.thresholdTokens : undefined)
+const longContextTick = computed(() => {
+  const threshold = longContextThreshold.value
+  return threshold !== undefined && threshold > 0 && threshold < size.value ? threshold : undefined
+})
+/** Warns as the context approaches the long-context pricing cliff. */
+const crossingLongContext = computed(() => longContextTick.value !== undefined && used.value >= longContextTick.value * 0.8)
+const cliffThresholdLabel = computed(() => longContextTick.value === undefined ? "" : formatTokens(longContextTick.value))
+const canCapBelowCliff = computed(() => {
+  const threshold = longContextTick.value
+  if (threshold === undefined || props.actions?.setWindow === undefined) return false
+  const current = props.usage.autoCompactWindow
+  return current === undefined || current > threshold
+})
 const draftTokens = computed(() => Math.max(0, props.draftTokens ?? 0))
 const projected = computed(() => used.value + draftTokens.value)
 const ratio = computed(() => size.value <= 0 ? 0 : Math.min(1, Math.max(0, used.value / size.value)))
 const percentText = computed(() => `${Math.round(ratio.value * 100)}%`)
 const reserve = computed(() => Math.max(0, size.value - props.usage.thresholdTokens))
 const free = computed(() => Math.max(0, props.usage.thresholdTokens - used.value))
-const parts = computed(() => [...props.usage.parts].sort((left, right) => right.tokens - left.tokens))
+/** An actionable settings shortcut for context parts that eat a large share of the window. */
+function partAction(part: { kind: ContextPartKind; tokens: number }): { to: string; label: string } | undefined {
+  if (size.value <= 0) return undefined
+  const share = part.tokens / size.value
+  if (part.kind === "mcpTools" && share >= 0.10) return { to: "/settings/mcp", label: t("context.manageMcp") }
+  if (part.kind === "skills" && share >= 0.05) return { to: "/settings/skills", label: t("context.manageSkills") }
+  return undefined
+}
+const parts = computed(() => [...props.usage.parts].sort((left, right) => right.tokens - left.tokens).map((part) => ({ ...part, action: partAction(part) })))
 /** The model's window first, then the smaller ones; a window set elsewhere stays listed so the choice shows it. */
 const windowChoices = computed(() => {
   const current = props.usage.autoCompactWindow
@@ -144,6 +173,11 @@ function message(cause: unknown): string {
   return cause instanceof Error && cause.message ? cause.message : String(cause)
 }
 
+function close(): void {
+  shiftX.value = 0
+  if (details.value) details.value.open = false
+}
+
 async function refresh(): Promise<void> {
   const actions = props.actions
   if (actions === undefined || loading.value) return
@@ -182,6 +216,22 @@ async function chooseWindow(value: string): Promise<void> {
     } finally {
       saving.value = false
     }
+  }
+}
+
+/** Caps the auto-compact window at the long-context threshold so the session compacts before the price cliff. */
+async function capBelowCliff(): Promise<void> {
+  const threshold = longContextTick.value
+  const run = props.actions?.setWindow
+  if (threshold === undefined || run === undefined || capping.value || saving.value) return
+  capping.value = true
+  error.value = ""
+  try {
+    await run(threshold)
+  } catch (cause) {
+    error.value = t("context.windowFailed", { message: message(cause) })
+  } finally {
+    capping.value = false
   }
 }
 
@@ -233,10 +283,22 @@ function dismiss(event: KeyboardEvent): void {
         <span v-for="part in parts" :key="part.kind" :style="{ width: shareWidth(part.tokens), background: COLORS[part.kind] }" />
         <span v-if="parts.length === 0" :style="{ width: shareWidth(used), background: COLORS.messages }" />
         <span v-if="draftTokens > 0" class="context-draft-delta" :style="deltaStyle" aria-hidden="true" />
+        <span v-if="thresholdTick !== undefined" class="context-tick" data-kind="compact" :style="{ left: shareWidth(thresholdTick) }" aria-hidden="true" />
+        <span v-if="longContextTick !== undefined" class="context-tick" data-kind="long" :style="{ left: shareWidth(longContextTick) }" aria-hidden="true" />
+      </div>
+      <div v-if="crossingLongContext" class="context-cliff" role="status">
+        <p>{{ t("context.longContextPrice", { threshold: cliffThresholdLabel }) }}</p>
+        <button v-if="canCapBelowCliff" type="button" class="ui-button" data-variant="secondary" data-size="xs" :disabled="capping || saving" :aria-busy="capping" @click="capBelowCliff">{{ t("context.capBelowCliff", { threshold: cliffThresholdLabel }) }}</button>
+        <button v-else-if="actions?.compact" type="button" class="ui-button" data-variant="secondary" data-size="xs" :disabled="running || compacting" :aria-busy="compacting" @click="compact">{{ t(compacting ? "context.compacting" : "context.compact") }}</button>
       </div>
       <ul class="context-parts" :aria-label="t('context.title')">
         <li v-for="part in parts" :key="part.kind">
-          <i :style="{ background: COLORS[part.kind] }" aria-hidden="true" /><span>{{ t(`context.part.${part.kind}`) }}</span><small>{{ formatTokens(part.tokens) }}</small><small>{{ share(part.tokens) }}</small>
+          <i :style="{ background: COLORS[part.kind] }" aria-hidden="true" />
+          <span class="context-part-label">
+            <span class="context-part-name">{{ t(`context.part.${part.kind}`) }}</span>
+            <RouterLink v-if="part.action" class="context-part-action" :to="part.action.to" @click="close">{{ part.action.label }}</RouterLink>
+          </span>
+          <small>{{ formatTokens(part.tokens) }}</small><small>{{ share(part.tokens) }}</small>
         </li>
         <li v-if="draftTokens > 0" class="context-draft-row" :data-tone="projectedOver ? 'warning' : 'primary'">
           <i aria-hidden="true" /><span>{{ t("context.currentDraft", { tokens: formatTokens(draftTokens) }) }}</span><small>+{{ formatTokens(draftTokens) }}</small><small>{{ share(draftTokens) }}</small>
@@ -276,13 +338,24 @@ function dismiss(event: KeyboardEvent): void {
 .context-total strong { font-weight: var(--weight-medium); }
 .context-total span { color: var(--muted-foreground); font-size: var(--text-sm); font-variant-numeric: tabular-nums; }
 .context-bar { display: flex; height: 4px; overflow: hidden; border-radius: var(--radius-pill); background: var(--muted); margin-bottom: var(--space-3); }
+.context-bar { position: relative; }
 .context-bar > span { height: 100%; flex: none; }
 .context-bar > span + span { border-left: 1px solid var(--card); }
+.context-bar > .context-tick { position: absolute; top: 0; bottom: 0; width: 1px; height: auto; border: 0; background: color-mix(in oklab, var(--foreground) 55%, transparent); pointer-events: none; }
+.context-bar > .context-tick[data-kind="long"] { background: color-mix(in oklab, var(--warning) 85%, var(--foreground)); }
 .context-draft-delta { background-repeat: repeat; }
+.context-cliff { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); margin: 0 0 var(--space-3); padding: var(--space-2) var(--space-3); border: 1px solid color-mix(in oklab, var(--warning) 38%, var(--border)); border-radius: var(--control-sm-radius); background: color-mix(in oklab, var(--primary-soft) 55%, var(--card)); color: var(--fg-2); font-size: var(--text-xs); line-height: var(--leading-snug); }
+.context-cliff > p { min-width: 0; flex: 1 1 180px; margin: 0; }
+.context-cliff > .ui-button { flex: none; }
 .context-parts { display: grid; gap: 6px; margin: 0; padding: 0; list-style: none; }
 .context-parts li { display: grid; grid-template-columns: 10px minmax(0, 1fr) auto 3.4em; align-items: center; gap: var(--space-2); font-size: var(--text-sm); }
 .context-parts i { width: 10px; height: 10px; border-radius: 2px; }
 .context-parts li > span { overflow: hidden; color: var(--fg-2); text-overflow: ellipsis; white-space: nowrap; }
+.context-part-label { display: inline-flex; min-width: 0; align-items: baseline; gap: var(--space-2); }
+.context-part-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.context-part-action { flex: none; color: var(--primary-ink); font-size: var(--text-2xs); font-weight: var(--weight-medium); text-decoration: none; }
+.context-part-action:hover { text-decoration: underline; text-underline-offset: 2px; }
+.context-part-action:focus-visible { border-radius: var(--control-xs-radius); outline: none; box-shadow: var(--focus-ring); }
 .context-parts small { color: var(--muted-foreground); font-size: var(--text-sm); font-variant-numeric: tabular-nums; text-align: right; }
 .context-parts .context-draft-row i { background: repeating-linear-gradient(-45deg, color-mix(in oklab, var(--primary) 45%, transparent) 0 3px, transparent 3px 6px); }
 .context-parts .context-draft-row[data-tone="warning"] i { background: repeating-linear-gradient(-45deg, color-mix(in oklab, var(--warning) 45%, transparent) 0 3px, transparent 3px 6px); }

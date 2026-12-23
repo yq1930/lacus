@@ -1,20 +1,20 @@
 <script setup lang="ts">
 import { computed, ref, watch } from "vue"
 import { useI18n } from "vue-i18n"
-import { calendarDate, compactNumber, ticks, type Column, type Unit } from "./stats"
+import { calendarDate, compactNumber, ticks, type Column, type TrendMetric, type Unit } from "./stats"
 import UsageAxes from "./UsageAxes.vue"
 
 /**
  * Tokens a column, stacked by series from the bottom in `series` order; slot 0 is "Other".
  * The legend reads out the range, or the column under the pointer.
  */
-const props = defineProps<{ columns: Column[]; unit: Unit; series: { slot: number; name: string }[] }>()
+const props = withDefaults(defineProps<{ columns: Column[]; unit: Unit; series: { slot: number; name: string }[]; metric?: TrendMetric }>(), { metric: "tokens" })
 const { t, locale } = useI18n()
 const hovered = ref<number>()
 const focused = ref<number>()
 const pinned = ref<number>()
 const focusIndex = ref<number>()
-watch(() => [props.unit, props.columns.length, props.columns[0]?.start, props.columns[props.columns.length - 1]?.start], () => {
+watch(() => [props.unit, props.metric, props.columns.length, props.columns[0]?.start, props.columns[props.columns.length - 1]?.start], () => {
   hovered.value = undefined
   focused.value = undefined
   pinned.value = undefined
@@ -25,7 +25,36 @@ const activeIndex = computed(() => {
   const index = hovered.value ?? focused.value ?? pinned.value
   return index !== undefined && index >= 0 && index < props.columns.length ? index : undefined
 })
-const scale = computed(() => ticks(Math.max(0, ...props.columns.map((column) => column.tokens))))
+const metric = computed(() => props.metric)
+const moneyFormat = computed(() => new Intl.NumberFormat(locale.value, { style: "currency", currency: "USD", currencyDisplay: "narrowSymbol", maximumFractionDigits: 2 }))
+const compactMoneyFormat = computed(() => new Intl.NumberFormat(locale.value, { style: "currency", currency: "USD", currencyDisplay: "narrowSymbol", notation: "compact", maximumFractionDigits: 1 }))
+const percentFormat = computed(() => new Intl.NumberFormat(locale.value, { maximumFractionDigits: 1 }))
+const metricLabel = computed(() => t(`stats.metric.${metric.value}`))
+function metricValue(column: Column): number {
+  if (metric.value === "cost") return column.cost
+  if (metric.value === "hitRate") return column.hitRate ?? 0
+  return column.tokens
+}
+function slotValue(column: Column, slot: number): number {
+  return (metric.value === "cost" ? column.costSlots : column.slots).get(slot) ?? 0
+}
+function formatMetricValue(value: number, compact = true): string {
+  if (metric.value === "cost") return compact ? compactMoneyFormat.value.format(value) : moneyFormat.value.format(value)
+  if (metric.value === "hitRate") return `${percentFormat.value.format(value)}%`
+  return compactNumber(value, locale.value)
+}
+function columnDisplay(column: Column): string {
+  if (metric.value === "hitRate") return column.hitRate === undefined ? "—" : `${percentFormat.value.format(column.hitRate)}%`
+  return formatMetricValue(metricValue(column))
+}
+function axisFormat(value: number): string {
+  if (metric.value === "hitRate") return `${Math.round(value)}%`
+  if (metric.value === "cost") return compactMoneyFormat.value.format(value)
+  return compactNumber(value, locale.value)
+}
+const scale = computed(() => metric.value === "hitRate"
+  ? [0, 25, 50, 75, 100]
+  : ticks(Math.max(0, ...props.columns.map((column) => metricValue(column)))))
 const top = computed(() => scale.value[scale.value.length - 1] || 1)
 const hourFormat = computed(() => new Intl.DateTimeFormat(locale.value, { hour: "2-digit", minute: "2-digit", hourCycle: "h23", timeZone: "UTC" }))
 const dayFormat = computed(() => new Intl.DateTimeFormat(locale.value, { month: "numeric", day: "numeric", timeZone: "UTC" }))
@@ -33,10 +62,16 @@ const dateFormat = computed(() => new Intl.DateTimeFormat(locale.value, { year: 
 const readout = computed(() => {
   const column = activeIndex.value === undefined ? undefined : props.columns[activeIndex.value]
   const shown = column === undefined ? props.columns : [column]
+  const hitRead = shown.reduce((sum, item) => sum + item.cacheReadTokens, 0)
+  const hitBase = shown.reduce((sum, item) => sum + item.cachePromptTokens, 0)
   return {
     label: column === undefined ? t("stats.rangeTotal") : describe(column),
-    tokens: shown.reduce((sum, item) => sum + item.tokens, 0),
-    series: props.series.map((item) => ({ ...item, tokens: shown.reduce((sum, entry) => sum + (entry.slots.get(item.slot) ?? 0), 0) })),
+    value: metric.value === "hitRate" ? (hitBase > 0 ? hitRead / hitBase * 100 : 0) : shown.reduce((sum, item) => sum + metricValue(item), 0),
+    empty: metric.value === "hitRate" && hitBase <= 0,
+    series: props.series.map((item) => ({
+      ...item,
+      value: shown.reduce((sum, entry) => sum + (metric.value === "cost" || metric.value === "tokens" ? slotValue(entry, item.slot) : 0), 0),
+    })),
   }
 })
 const tabStop = computed(() => {
@@ -122,16 +157,16 @@ function onKey(event: KeyboardEvent, index: number): void {
 <template>
   <div class="usage-trend">
     <div class="trend-readout">
-      <p class="trend-total"><span>{{ readout.label }}</span><strong>{{ compactNumber(readout.tokens, locale) }}</strong></p>
-      <ul v-if="series.length > 1" class="trend-legend">
+      <p class="trend-total"><span>{{ readout.label }}</span><strong>{{ readout.empty ? "—" : formatMetricValue(readout.value) }}</strong></p>
+      <ul v-if="metric !== 'hitRate' && series.length > 1" class="trend-legend">
         <li v-for="item in readout.series" :key="item.slot">
           <span class="trend-swatch" :style="{ background: `var(--series-${item.slot})` }" aria-hidden="true" />
           <span class="trend-name">{{ item.name }}</span>
-          <span class="trend-value">{{ compactNumber(item.tokens, locale) }}</span>
+          <span class="trend-value">{{ formatMetricValue(item.value, false) }}</span>
         </li>
       </ul>
     </div>
-    <UsageAxes :ticks="scale">
+    <UsageAxes :ticks="scale" :format="axisFormat">
       <div ref="columnsElement" class="trend-columns" :data-active="activeIndex !== undefined || undefined" @mouseleave="hovered = undefined" @focusout="onColumnsFocusOut">
         <button
           v-for="(column, index) in columns"
@@ -140,15 +175,18 @@ function onKey(event: KeyboardEvent, index: number): void {
           class="trend-column"
           :data-active="activeIndex === index || undefined"
           :tabindex="tabIndex(index)"
-          :aria-label="describe(column)"
+          :aria-label="`${describe(column)} · ${metricLabel} ${columnDisplay(column)}`"
           @mouseenter="hovered = index"
           @focus="onFocus(index, $event)"
           @click="togglePin(index)"
           @keydown="onKey($event, index)"
         >
-          <span v-if="column.tokens > 0" class="trend-stack" :style="{ height: `${column.tokens / top * 100}%` }">
+          <span v-if="metric === 'hitRate'">
+            <span v-if="column.hitRate !== undefined" class="trend-hit-bar" :style="{ height: `${Math.min(100, Math.max(0, column.hitRate))}%` }" />
+          </span>
+          <span v-else-if="metricValue(column) > 0" class="trend-stack" :style="{ height: `${metricValue(column) / top * 100}%` }">
             <template v-for="item in series" :key="item.slot">
-              <span v-if="column.slots.get(item.slot)" class="trend-segment" :style="{ flexGrow: column.slots.get(item.slot), background: `var(--series-${item.slot})` }" />
+              <span v-if="slotValue(column, item.slot)" class="trend-segment" :style="{ flexGrow: slotValue(column, item.slot), background: `var(--series-${item.slot})` }" />
             </template>
           </span>
         </button>
@@ -161,7 +199,7 @@ function onKey(event: KeyboardEvent, index: number): void {
       <tbody>
         <tr v-for="column in columns" :key="column.start">
           <th scope="row">{{ describe(column) }}</th>
-          <td>{{ column.tokens }} tokens</td>
+          <td>{{ metricLabel }}: {{ columnDisplay(column) }}</td>
         </tr>
       </tbody>
     </table>
@@ -184,6 +222,7 @@ function onKey(event: KeyboardEvent, index: number): void {
 .trend-stack { display: flex; width: min(24px, calc(100% - 2px)); flex-direction: column-reverse; overflow: hidden; border-radius: 4px 4px 0 0; transition: opacity var(--duration-hover) ease; }
 .trend-segment { min-height: 0; flex-basis: 0; box-sizing: border-box; }
 .trend-segment + .trend-segment { border-bottom: 2px solid var(--card); }
+.trend-hit-bar { display: block; width: min(24px, calc(100% - 2px)); border-radius: 4px 4px 0 0; background: var(--primary); transition: height var(--duration-hover) ease; }
 .trend-columns[data-active] > .trend-column:not([data-active]) > .trend-stack { opacity: .5; }
 .trend-date { display: flex; min-width: 0; flex: 1; justify-content: center; white-space: nowrap; }
 .trend-date:first-child { justify-content: flex-start; }

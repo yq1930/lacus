@@ -12,7 +12,7 @@ const STORAGE_KEY = "lacus-web.preferences.v1"
 export const QUICK_ENTRY_DEFAULT = "Control+Alt+KeyL"
 
 /** The auto-compaction windows offered for new Sessions, in tokens; 0 follows the model. */
-export const AUTO_COMPACT_WINDOWS: readonly number[] = [0, 128_000, 256_000, 512_000]
+export const AUTO_COMPACT_WINDOWS: readonly number[] = [0, 64_000, 100_000, 128_000, 160_000, 200_000, 256_000, 400_000, 512_000]
 
 type Persisted = {
   transcriptView: TranscriptView

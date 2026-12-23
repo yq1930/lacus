@@ -26,12 +26,26 @@ const meters = computed(() => usage.value === undefined ? [] : usageMeters(usage
   hours: (n) => settingsText("windowHours", { n }),
   days: (n) => settingsText("windowDays", { n }),
 }))
+function validDate(value: string | undefined): Date | undefined {
+  if (value === undefined) return undefined
+  const date = new Date(value)
+  return Number.isNaN(date.getTime()) ? undefined : date
+}
+function formatDate(value: string | undefined): string | undefined {
+  const date = validDate(value)
+  return date === undefined ? undefined : date.toLocaleDateString(locale.value)
+}
+function formatDateTime(value: string | undefined): string | undefined {
+  const date = validDate(value)
+  return date === undefined ? undefined : date.toLocaleString(locale.value)
+}
 const facts = computed(() => {
   const plan = usage.value?.plan
   if (plan === undefined) return ""
+  const expires = formatDate(plan.expiresAt)
   return [
     plan.status === undefined ? undefined : planStatus(plan.status, text),
-    plan.expiresAt === undefined ? undefined : `${text("until", "到期")} ${new Date(plan.expiresAt).toLocaleDateString(locale.value)}`,
+    expires === undefined ? undefined : `${text("until", "到期")} ${expires}`,
     plan.priceAmount === undefined ? undefined : planPrice(plan, locale.value, text),
     plan.cancelAtPeriodEnd ? text("Cancels at the end of this term", "将在本期结束后取消") : undefined,
   ].filter((fact) => fact !== undefined).join(" · ")
@@ -106,7 +120,7 @@ watch([() => connection.phase, () => account.providerId, () => account.name], ()
           >
             <span :style="{ '--value': `${Math.min(100, Math.max(0, (meter.used / meter.total) * 100))}%` }" />
           </div>
-          <small v-if="meter.expires" class="settings-meta">{{ settingsText("expires") }}: {{ new Date(meter.expires).toLocaleString(locale) }}</small>
+          <small v-if="formatDateTime(meter.expires)" class="settings-meta">{{ settingsText("expires") }}: {{ formatDateTime(meter.expires) }}</small>
         </div>
       </div>
     </UsageCard>

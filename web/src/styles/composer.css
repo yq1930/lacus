@@ -125,6 +125,13 @@
 /* Narrow composer (phones): trigger-anchored panels ran off either edge (model
    picker is 400 wide). Anchor them to the composer surface / status bar instead
    and span its width. */
+@container composer (max-width: 640px) {
+  .composer-controls { row-gap: var(--space-1); flex-wrap: wrap; }
+  .composer-controls-start { min-width: 0; flex: 1 1 auto; }
+  .composer-controls-end { min-width: 0; flex: 1 1 auto; justify-content: flex-end; margin-left: 0; }
+  .composer-panel .composer-controls-end .usage-chip { max-width: 132px; }
+  .composer-panel .composer-controls-start .model-trigger { max-width: min(220px, 32vw); }
+}
 @container composer (max-width: 480px) {
   .composer-popover { position: static; }
   .composer-statusbar { flex-wrap: wrap; }

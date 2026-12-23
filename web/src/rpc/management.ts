@@ -1,4 +1,6 @@
 import { ProtocolError } from "./read"
+import type { UsagePrice } from "./protocol"
+import { readCatalogPricing } from "./model-pricing"
 
 type Json = Record<string, unknown>
 export type AccountIdentity = { issuer: string; subject: string; email?: string; name?: string }
@@ -7,7 +9,7 @@ export type StaticAuth = { type: string; headerName?: string; prefix?: string }
 export type ModelEntry = {
   modelId: string; displayName: string; status: string
   capabilities: { modalities: string[]; toolCalling: boolean; streaming: boolean; structuredOutput: boolean; vision: boolean; audio: boolean; reasoning: boolean; contextWindow?: number; maxOutputTokens?: number }
-  metadata?: { reasoning?: { supported: boolean; effortOptions?: string[] }; serviceTier?: { supported: boolean; options: string[] } }
+  metadata?: { reasoning?: { supported: boolean; effortOptions?: string[]; off?: boolean }; serviceTier?: { supported: boolean; options: string[] }; price?: UsagePrice; longContextThreshold?: number; serviceTiers?: string[] }
 }
 export type ManagementModel = {
   model: ModelEntry; source: string; enabled: boolean; endpoint: string | null; endpointOverride?: string; unavailableReason: string | null; missingLimits: string[]; actions: string[]
@@ -80,11 +82,15 @@ function mediaOperations(model: unknown): string[] {
 }
 export function readModelEntry(value: unknown): ModelEntry {
   const v = object(value), c = object(v.capabilities)
+  const pricing = readCatalogPricing(v.metadata)
   const metadata = optional(v.metadata, (item) => {
     const m = object(item)
     return {
-      reasoning: optional(m.reasoning, (item) => { const r = object(item); return { supported: boolean(r.supported), effortOptions: optional(r.effortOptions, (v) => list(v, string)) } }),
+      reasoning: optional(m.reasoning, (item) => { const r = object(item); return { supported: boolean(r.supported), effortOptions: optional(r.effortOptions, (v) => list(v, string)), ...(r.off === undefined || r.off === null ? {} : { off: true }) } }),
       serviceTier: optional(m.serviceTier, (item) => { const s = object(item); return { supported: boolean(s.supported), options: s.options === undefined ? [] : list(s.options, string) } }),
+      ...(pricing.price === undefined ? {} : { price: pricing.price }),
+      ...(pricing.longContextThreshold === undefined ? {} : { longContextThreshold: pricing.longContextThreshold }),
+      ...(pricing.serviceTiers === undefined ? {} : { serviceTiers: pricing.serviceTiers }),
     }
   })
   return { modelId: string(v.modelId), displayName: string(v.displayName), status: string(v.status), capabilities: {

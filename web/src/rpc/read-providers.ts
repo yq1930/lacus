@@ -1,6 +1,7 @@
 /** Readers for Provider replies: lists, catalogs and the global model selection. */
 import type { ModelId, ProviderCatalog, ProviderSummary } from "./protocol"
-import { fail, obj, arr, str, optStr, bool, modelId, type Json } from "./read-core"
+import { fail, obj, arr, str, optStr, num, bool, modelId, type Json } from "./read-core"
+import { readCatalogPricing } from "./model-pricing"
 
 export function readProviderList(value: unknown): ProviderSummary[] {
   const source = obj(value, "provider.list")
@@ -24,16 +25,19 @@ export function readAccountProviders(value: unknown): Pick<ProviderSummary, "pro
   })
 }
 
-/** `provider.catalog`: `{catalog: null}` when the provider has no catalog. */
+function optionalObject(value: unknown, at: string): Json | undefined {
+  return value === undefined || value === null ? undefined : obj(value, at)
+}
+
 /**
  * The reasoning effort values a catalog model accepts. Undefined unless the
  * model advertises reasoning preferences, as `/effort` requires (`configure.rs`).
  */
-function readReasoningEfforts(model: Json, at: string): string[] | undefined {
-  const metadata = model.metadata === undefined || model.metadata === null ? undefined : obj(model.metadata, `${at}.metadata`)
+function readReasoningEfforts(model: Json, metadata: Json | undefined, at: string): string[] | undefined {
   const reasoning = metadata?.reasoning === undefined || metadata.reasoning === null ? undefined : obj(metadata.reasoning, `${at}.metadata.reasoning`)
   if (reasoning === undefined || reasoning.supported !== true) return undefined
-  const capabilities = obj(model.capabilities, `${at}.capabilities`)
+  const capabilities = optionalObject(model.capabilities, `${at}.capabilities`)
+  if (capabilities === undefined) return undefined
   if (capabilities.reasoning !== true) return undefined
   const efforts = reasoning.effortOptions === undefined || reasoning.effortOptions === null
     ? []
@@ -45,6 +49,7 @@ function readReasoningEfforts(model: Json, at: string): string[] | undefined {
   return efforts
 }
 
+/** `provider.catalog`: `{catalog: null}` when the provider has no catalog. */
 export function readProviderCatalog(value: unknown): ProviderCatalog | undefined {
   const source = obj(value, "provider.catalog")
   if (source.catalog === null) return undefined
@@ -54,12 +59,22 @@ export function readProviderCatalog(value: unknown): ProviderCatalog | undefined
       const at = `provider.catalog.models[${index}]`
       const model = obj(item, at)
       const unavailableReason = optStr(model, "unavailableReason", at)
-      const reasoningEfforts = readReasoningEfforts(model, at)
+      const capabilities = optionalObject(model.capabilities, `${at}.capabilities`)
+      const metadata = optionalObject(model.metadata, `${at}.metadata`)
+      const reasoningEfforts = readReasoningEfforts(model, metadata, at)
+      const pricing = readCatalogPricing(metadata)
+      const contextWindow = capabilities?.contextWindow === undefined ? undefined : num(capabilities, "contextWindow", `${at}.capabilities`)
+      const maxOutputTokens = capabilities?.maxOutputTokens === undefined ? undefined : num(capabilities, "maxOutputTokens", `${at}.capabilities`)
       return {
         id: str(model, "id", at),
         name: str(model, "name", at),
         ...(unavailableReason === undefined ? {} : { unavailableReason }),
         ...(reasoningEfforts === undefined ? {} : { reasoningEfforts }),
+        ...(contextWindow === undefined ? {} : { contextWindow }),
+        ...(maxOutputTokens === undefined ? {} : { maxOutputTokens }),
+        ...(pricing.price === undefined ? {} : { price: pricing.price }),
+        ...(pricing.longContextThreshold === undefined ? {} : { longContextThreshold: pricing.longContextThreshold }),
+        ...(pricing.serviceTiers === undefined ? {} : { serviceTiers: pricing.serviceTiers }),
       }
     }),
     disabledModelIds: arr(catalog.disabledModelIds, "provider.catalog.disabledModelIds").map((id, index) => {

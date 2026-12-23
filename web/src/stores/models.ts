@@ -1,7 +1,7 @@
 import { computed, ref, shallowRef } from "vue"
 import { defineStore } from "pinia"
 import { readAccountProviders, readProviderCatalog, readProviderList, readProviderSelection } from "../rpc/read"
-import type { ModelId, ProviderModel } from "../rpc/protocol"
+import type { ModelId, ProviderModel, UsagePrice } from "../rpc/protocol"
 import { useConnectionStore } from "./connection"
 import { readDefaultSelection, readSelectedModel } from "../rpc/general-settings"
 
@@ -124,6 +124,37 @@ export const useModelsStore = defineStore("models", () => {
     return provider?.models.find((item) => item.id === model.modelId)?.name ?? model.modelId
   }
 
+  /** The catalog entry of `model`, when its provider and model are loaded. */
+  function infoOf(model: ModelId): ProviderModel | undefined {
+    const provider = providers.value?.find((item) => item.providerId === model.providerId)
+    return provider?.models.find((item) => item.id === model.modelId)
+  }
+
+  /** The catalog list price of `model`, in US dollars per million tokens. */
+  function priceOf(model: ModelId): UsagePrice | undefined {
+    return infoOf(model)?.price
+  }
+
+  /** The usable priced model with the lowest blended input + output price, tie-broken by ids. */
+  function cheapestModel(): { providerId: string; providerName: string; model: ProviderModel } | undefined {
+    let best: { providerId: string; providerName: string; model: ProviderModel; blend: number } | undefined
+    for (const provider of providers.value ?? []) {
+      for (const model of provider.models) {
+        const price = model.price
+        if (price === undefined) continue
+        const blend = price.input + price.output
+        const candidate = { providerId: provider.providerId, providerName: provider.name, model, blend }
+        if (best === undefined
+          || blend < best.blend
+          || (blend === best.blend && (candidate.providerId < best.providerId
+            || (candidate.providerId === best.providerId && candidate.model.id < best.model.id)))) {
+          best = candidate
+        }
+      }
+    }
+    return best === undefined ? undefined : { providerId: best.providerId, providerName: best.providerName, model: best.model }
+  }
+
   async function setGlobalDefault(model: ModelId): Promise<void> {
     const client = useConnectionStore().client
     const current = await client.call("provider.selection", {}, readDefaultSelection)
@@ -131,5 +162,5 @@ export const useModelsStore = defineStore("models", () => {
     await client.call("provider.select", { providerId: model.providerId, modelId: model.modelId, ...(current ? { expectedVersion: current.version } : {}) }, readSelectedModel)
   }
 
-  return { providers, error, available, load, defaultFor, usable, unusable, fallback, nameOf, setGlobalDefault }
+  return { providers, error, available, load, defaultFor, usable, unusable, fallback, nameOf, infoOf, priceOf, cheapestModel, setGlobalDefault }
 })

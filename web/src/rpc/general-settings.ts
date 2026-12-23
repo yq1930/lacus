@@ -464,6 +464,30 @@ export function readOutputStyleSettings(value: unknown): OutputStyleSettings {
   return { revision: string(source.revision), style: style === undefined || style === null ? "" : string(style) }
 }
 
+export type CacheRetentionSetting = "default" | "extended"
+export type SubagentEffortSetting = "inherit" | "step_down" | "low" | "none"
+/** The `model-efficiency` source: prompt cache retention, default auto-compaction window and subagent reasoning effort. */
+export type ModelEfficiencySettings = {
+  revision: string
+  cacheRetention: CacheRetentionSetting
+  autoCompactWindow: number | null
+  subagentEffort: SubagentEffortSetting
+}
+export function readModelEfficiencySettings(value: unknown): ModelEfficiencySettings {
+  const source = object(value)
+  const document = object(source.document)
+  const cacheRetention = document.cacheRetention === undefined || document.cacheRetention === null
+    ? "default"
+    : choice(document.cacheRetention, ["default", "extended"])
+  const autoCompactWindow = document.autoCompactWindow === undefined || document.autoCompactWindow === null
+    ? null
+    : number(document.autoCompactWindow)
+  const subagentEffort = document.subagentEffort === undefined || document.subagentEffort === null
+    ? "step_down"
+    : choice(document.subagentEffort, ["inherit", "step_down", "low", "none"])
+  return { revision: string(source.revision), cacheRetention, autoCompactWindow, subagentEffort }
+}
+
 /** How the output style names one of the user's own: this, then its name. */
 export const OWN_STYLE_PREFIX = "custom:"
 /** An output style the user wrote: a line on what it does, shown when choosing, and the instructions the agent follows. */

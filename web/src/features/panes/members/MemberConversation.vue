@@ -3,18 +3,23 @@ import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, 
 import { useI18n } from "vue-i18n"
 import { ChevronLeft, Copy, GitBranch, LoaderCircle, MessageSquarePlus, Square } from "lucide-vue-next"
 import { copyText } from "../../../clipboard"
-import { useChatStore, type SessionMember } from "../../../stores/chat"
+import { useChatStore, type SessionMember, type SessionView } from "../../../stores/chat"
+import { useModelsStore } from "../../../stores/models"
 import { useToastStore } from "../../../stores/toast"
 import { useUiStore } from "../../../stores/ui"
 import TimelineView from "../../session/transcript/TimelineView.vue"
+import { formatElapsedSeconds } from "../../session/transcript/timeline-time"
+import { formatTokens, formatUsd } from "../../session/composer/usage-format"
+import { reportCost } from "../../stats/stats"
 import { memberStatus, memberTask } from "./member-state"
 import { useMemberStop } from "./stop-members"
 
 /** One member's own Session, read-only: its transcript as it works, and a stop while it runs. */
 const props = defineProps<{ member: SessionMember; sessionId?: string }>()
 const emit = defineEmits<{ back: [] }>()
-const { t } = useI18n()
+const { t, locale } = useI18n()
 const chat = useChatStore()
+const models = useModelsStore()
 const toast = useToastStore()
 const ui = useUiStore()
 const root = ref<HTMLElement>()
@@ -26,6 +31,33 @@ const status = computed(() => memberStatus(props.member))
 const stopping = computed(() => props.member.sessionId !== undefined && stoppingIds.value.has(props.member.sessionId))
 const report = computed(() => props.member.finish?.text ?? "")
 const mainSessionId = computed(() => props.sessionId ?? props.member.sessionId)
+const modelName = computed(() => {
+  const model = view.value?.model
+  return model === undefined ? undefined : models.nameOf(model)
+})
+const durationLabel = computed(() => props.member.finish === undefined ? undefined : formatElapsedSeconds(props.member.finish.at - props.member.startedAt, locale.value))
+const usageLabel = computed(() => {
+  const report = view.value?.usageReport
+  if (report === undefined || report.totalTokens <= 0) return undefined
+  const tokens = formatTokens(report.totalTokens)
+  const cost = formatUsd(reportCost(report, (id) => models.priceOf(id), view.value?.model), locale.value)
+  return cost === undefined ? tokens : `${tokens} · ${cost}`
+})
+let usageSeq = 0
+let usageMounted = true
+async function readUsage(sessionId: string | undefined, target: SessionView | undefined): Promise<void> {
+  if (sessionId === undefined || target === undefined || target.usageReport !== undefined || !target.methods.includes("session.usage.report")) return
+  const seq = ++usageSeq
+  try {
+    const result = await chat.usageReport(sessionId)
+    if (!usageMounted || seq !== usageSeq || view.value !== target || props.member.sessionId !== sessionId) return
+    target.usageReport = result
+  } catch { /* usage stays hidden when the server cannot report it */ }
+}
+watch([() => props.member.sessionId, view, () => view.value?.status, () => view.value?.methods.length] as const, () => {
+  if (models.available && models.providers === undefined) void models.load()
+  void readUsage(props.member.sessionId, view.value)
+}, { immediate: true })
 
 function stop(): void {
   if (props.member.sessionId !== undefined) void stopOne(props.member.sessionId)
@@ -73,6 +105,7 @@ onMounted(attachKeys)
 onActivated(attachKeys)
 onDeactivated(detachKeys)
 onBeforeUnmount(detachKeys)
+onBeforeUnmount(() => { usageMounted = false; ++usageSeq })
 </script>
 
 <template>
@@ -82,6 +115,9 @@ onBeforeUnmount(detachKeys)
         <ChevronLeft aria-hidden="true" />
       </button>
       <strong>{{ memberTask(member) }}</strong>
+      <span v-if="modelName" class="ui-badge member-model" data-size="sm">{{ modelName }}</span>
+      <span v-if="usageLabel" class="member-usage">{{ usageLabel }}</span>
+      <span v-if="durationLabel" class="member-duration">{{ durationLabel }}</span>
       <span v-if="member.worktree" class="member-worktree" v-tooltip="t('members.worktreeHint')">
         <GitBranch :size="12" aria-hidden="true" />{{ t("members.worktree") }}
       </span>
@@ -128,5 +164,8 @@ onBeforeUnmount(detachKeys)
 .member-worktree { display: inline-flex; flex: none; align-items: center; gap: 3px; color: var(--muted-foreground); font-size: var(--text-xs); }
 .member-state[data-status="running"] { color: var(--primary-ink); }
 .member-state[data-status="failed"] { color: var(--danger); }
+.member-model { flex: none; max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--primary-ink); }
+.member-usage { flex: none; color: var(--muted-foreground); font-family: var(--font-mono); font-size: var(--text-2xs); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.member-duration { flex: none; color: var(--muted-foreground); font-size: var(--text-2xs); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .member-loading { display: flex; min-height: 0; flex: 1; align-items: center; justify-content: center; gap: var(--space-2); color: var(--muted-foreground); font-size: var(--text-sm); }
 </style>

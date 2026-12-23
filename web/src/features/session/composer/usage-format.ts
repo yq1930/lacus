@@ -7,6 +7,14 @@ export function formatTokens(tokens: number): string {
   return String(Math.floor(tokens))
 }
 
+/** US dollars as a short price: `$0.18`, `< $0.01`, or undefined when not a valid cost. */
+export function formatUsd(value: number | undefined, locale = "en"): string | undefined {
+  if (value === undefined || !Number.isFinite(value) || value < 0) return undefined
+  const format = new Intl.NumberFormat(locale, { style: "currency", currency: "USD", currencyDisplay: "narrowSymbol", maximumFractionDigits: 2 })
+  if (value > 0 && value < 0.01) return `<${format.format(0.01)}`
+  return format.format(value)
+}
+
 /** The cache read share of `totals`, over the prompts of the calls that reported cache reads; undefined when none did. */
 export function cacheHitRatio(totals: UsageTotals): number | undefined {
   const read = totals.cacheReadTokens

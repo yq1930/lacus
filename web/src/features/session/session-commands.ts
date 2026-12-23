@@ -57,6 +57,12 @@ export function useSessionCommands(options: {
     const entry = models.providers?.find((provider) => provider.providerId === model.providerId)?.models.find((candidate) => candidate.id === model.modelId)
     return entry?.reasoningEfforts
   })
+  /** The service tiers the main line's model accepts; undefined until the models are read or when it has none. */
+  const tierChoices = computed(() => {
+    const model = view.value?.model
+    if (model === undefined) return undefined
+    return models.infoOf(model)?.serviceTiers
+  })
   const commands = computed(() => {
     const session = view.value
     if (session?.status !== "ready") return undefined
@@ -67,6 +73,7 @@ export function useSessionCommands(options: {
       goal: session.methods.includes("session.goal.set") ? goal : undefined,
       loop: session.methods.includes("session.repeat.set") ? loop : undefined,
       effort: effortChoices.value !== undefined && effortChoices.value.length > 0 ? effort : undefined,
+      tier: tierChoices.value !== undefined && tierChoices.value.length > 0 && connection.supports("session.model.update") ? tier : undefined,
       review,
       rename: session.methods.includes("session.rename") ? rename : undefined,
       btw: session.methods.includes("session.btw.ask") ? btw : undefined,
@@ -219,6 +226,38 @@ export function useSessionCommands(options: {
     try {
       const outcome = await chat.setEffort(sessionId(), value)
       toast.push({ tone: "success", title: t("command.effortSet", { outcome, value }) })
+      return true
+    } catch (cause) {
+      failure(cause)
+      return false
+    }
+  }
+
+  /** `/tier` with no words shows the current tier and choices; `/tier VALUE` sets the main line's service tier. */
+  async function tier(words: string): Promise<boolean> {
+    const choices = tierChoices.value
+    const value = words.trim().toLowerCase()
+    if (choices === undefined || choices.length === 0) {
+      toast.push({ tone: "info", title: t("command.tierUnavailable") })
+      return false
+    }
+    if (value === "") {
+      const current = view.value?.serviceTier ?? t("status.defaultEffort")
+      toast.push({ tone: "info", title: t("command.tierCurrent", { tier: current, choices: choices.join(", ") }) })
+      return true
+    }
+    if (/\s/.test(value) || value.includes(",")) {
+      toast.push({ tone: "info", title: t("command.tierUsage") })
+      return false
+    }
+    if (value !== "default" && !choices.includes(value)) {
+      toast.push({ tone: "danger", title: t("command.tierUnknown", { choices: choices.join(", ") }) })
+      return false
+    }
+    const target = value === "default" && !choices.includes("default") ? undefined : value
+    try {
+      const outcome = await chat.setServiceTier(sessionId(), target)
+      toast.push({ tone: "success", title: t("command.tierSet", { outcome, value: target ?? t("status.defaultEffort") }) })
       return true
     } catch (cause) {
       failure(cause)

@@ -3,15 +3,16 @@ import { computed, onBeforeUnmount, ref, useId, watch } from "vue"
 import { useI18n } from "vue-i18n"
 import { Check, Copy, RefreshCw } from "lucide-vue-next"
 import { copyText } from "../../clipboard"
-import { MAIN_BRANCH, type UsagePrice, type UsageReport, type UsageTotals } from "../../rpc/protocol"
+import { MAIN_BRANCH, type ModelId, type UsagePrice, type UsageReport, type UsageTotals } from "../../rpc/protocol"
 import { useChatStore, type SessionMember } from "../../stores/chat"
 import { useConnectionStore } from "../../stores/connection"
+import { useModelsStore } from "../../stores/models"
 import { readSessionStats } from "../../rpc/read"
 import { addUsage, cacheHitRatio, formatShare, formatTokens, usageSummary } from "../session/composer/usage-format"
 import { formatTimelineTimestamp } from "../session/transcript/timeline-time"
 import { purposeText } from "../panes/lines/line-state"
 import { memberTask } from "../panes/members/member-state"
-import { cacheSavings, costOf, modelKey } from "../stats/stats"
+import { modelKey, reportCacheSavings, reportCost } from "../stats/stats"
 
 /**
  * The model calls a Session recorded (`session.usage.report`), with those of the team members it
@@ -24,6 +25,7 @@ const props = defineProps<{ sessionId: string }>()
 const { t, locale } = useI18n()
 const chat = useChatStore()
 const connection = useConnectionStore()
+const models = useModelsStore()
 const usageHeadingId = useId()
 
 const view = computed(() => chat.views[props.sessionId])
@@ -32,16 +34,25 @@ const error = ref("")
 const loading = ref(false)
 const prices = ref<Map<string, UsagePrice>>(new Map())
 let priceReading = 0
+let priceRequestKey = ""
 let reportReading = 0
 let unmounted = false
 const copied = ref(false)
 let copiedTimer: ReturnType<typeof setTimeout> | undefined
 
-/** Reads the catalog's list prices when the server publishes them; no priced rows are shown without one. */
+/** The catalog price first; the Session stats fallback map only for models it lacks. */
+function priceOf(id: ModelId): UsagePrice | undefined {
+  return models.priceOf(id) ?? prices.value.get(modelKey(id))
+}
+
+/** Reads the catalog's list prices only when a model actually used here lacks one. */
 async function loadPrices(): Promise<void> {
+  const key = missingCatalogPrices.value.map(modelKey).join("|")
+  if (key === "" || key === priceRequestKey) return
   if (typeof connection.supports !== "function" || !connection.supports("session.stats")) return
   const client = connection.client
   if (client === undefined || typeof client.call !== "function") return
+  priceRequestKey = key
   const reading = ++priceReading
   try {
     const stats = await client.call("session.stats", {}, readSessionStats)
@@ -49,10 +60,10 @@ async function loadPrices(): Promise<void> {
     const next = new Map<string, UsagePrice>()
     for (const model of stats.models) if (model.price !== undefined) next.set(modelKey(model), model.price)
     prices.value = next
-  } catch { /* public pricing unavailable: cost rows stay hidden */ }
+  } catch {
+    priceRequestKey = ""
+  }
 }
-watch(() => props.sessionId, () => { void loadPrices() }, { immediate: true })
-watch(() => connection.phase, (phase) => { if (phase === "connected") void loadPrices() })
 
 function message(cause: unknown): string {
   return cause instanceof Error && cause.message ? cause.message : String(cause)
@@ -114,6 +125,31 @@ watch(() => (view.value?.members ?? []).map((member) => `${member.sessionId ?? "
 const totals = computed<UsageTotals | undefined>(() => report.value === undefined ? undefined : members.value.reduce<UsageTotals>((sum, member) => member.report === undefined ? sum : addUsage(sum, member.report), report.value))
 const counted = computed(() => members.value.filter((member) => member.report !== undefined).length)
 
+/** The provider/model pairs a report actually used, from `byModel` or its fallback model. */
+function reportModels(data: UsageReport, fallback: ModelId | undefined): ModelId[] {
+  if (data.byModel !== undefined && data.byModel.length > 0) {
+    return [...new Map(data.byModel.map((slice) => [modelKey(slice), { providerId: slice.providerId, modelId: slice.modelId }])).values()]
+  }
+  return fallback === undefined ? [] : [fallback]
+}
+const usedModels = computed<ModelId[]>(() => {
+  const list: ModelId[] = []
+  if (report.value !== undefined) list.push(...reportModels(report.value, view.value?.model))
+  for (const member of members.value) {
+    if (member.report !== undefined) list.push(...reportModels(member.report, chat.views[member.sessionId]?.model))
+  }
+  return [...new Map(list.map((id) => [modelKey(id), id])).values()]
+})
+const missingCatalogPrices = computed(() => usedModels.value.filter((id) => models.priceOf(id) === undefined))
+watch([() => props.sessionId, () => connection.phase, () => models.providers, () => models.error, missingCatalogPrices], () => {
+  if (connection.phase !== "connected") return
+  if (models.available && models.providers === undefined && models.error === "") {
+    void models.load()
+    return
+  }
+  if (missingCatalogPrices.value.length > 0) void loadPrices()
+}, { immediate: true })
+
 const lines = computed(() => (report.value?.branches ?? []).map((branch) => {
   const line = view.value?.lines.find((item) => item.id === branch.branchId)
   const purpose = purposeText(t, line?.purpose ?? "")
@@ -122,11 +158,6 @@ const lines = computed(() => (report.value?.branches ?? []).map((branch) => {
 }))
 
 const hit = computed(() => totals.value === undefined ? undefined : cacheHitRatio(totals.value))
-const price = computed<UsagePrice | undefined>(() => {
-  const model = view.value?.model
-  if (model === undefined) return undefined
-  return prices.value.get(modelKey(model))
-})
 const moneyFormat = computed(() => new Intl.NumberFormat(locale.value, { style: "currency", currency: "USD" }))
 
 /** A positive cost under a cent shows as less than one; zero and NaN hide rather than show `$0.00`. */
@@ -136,14 +167,36 @@ function money(value: number): string | undefined {
   return value < 0.01 ? `<${format.format(0.01)}` : format.format(value)
 }
 const cost = computed(() => {
-  const current = price.value
-  const sum = totals.value
-  return current === undefined || sum === undefined ? undefined : money(costOf(sum, current))
+  const leader = report.value
+  if (leader === undefined) return undefined
+  let priced = false
+  let total = 0
+  const add = (value: number | undefined): void => {
+    if (value === undefined) return
+    priced = true
+    total += value
+  }
+  add(reportCost(leader, priceOf, view.value?.model))
+  for (const member of members.value) {
+    if (member.report !== undefined) add(reportCost(member.report, priceOf, chat.views[member.sessionId]?.model))
+  }
+  return priced ? money(total) : undefined
 })
 const savings = computed(() => {
-  const current = price.value
-  const sum = totals.value
-  return current === undefined || sum === undefined ? undefined : money(cacheSavings(sum, current))
+  const leader = report.value
+  if (leader === undefined) return undefined
+  let priced = false
+  let total = 0
+  const add = (value: number | undefined): void => {
+    if (value === undefined) return
+    priced = true
+    total += value
+  }
+  add(reportCacheSavings(leader, priceOf, view.value?.model))
+  for (const member of members.value) {
+    if (member.report !== undefined) add(reportCacheSavings(member.report, priceOf, chat.views[member.sessionId]?.model))
+  }
+  return priced ? money(total) : undefined
 })
 
 /** The four parts of the token total for the stacked composition bar and its legend. */

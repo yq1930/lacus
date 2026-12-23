@@ -271,6 +271,7 @@ const expandedGroups = ref<Record<string, boolean>>({ ...place?.groups })
 /** Items the reader opened or closed; the others follow the view. */
 const expandedItems = ref<Record<string, boolean>>({ ...place?.items })
 const expandedSections = ref<Record<string, boolean>>({})
+const expandedCompactions = ref<Record<string, boolean>>({})
 provide(EXPANDED_SECTIONS, expandedSections)
 const panes = usePanesStore()
 const files = useFilesStore()
@@ -389,6 +390,7 @@ watch(() => [props.sessionId, props.branchId] as const, () => {
   seenRowKeys.clear()
   unseenCount.value = 0
   lastAdjacentJump = undefined
+  expandedCompactions.value = {}
   clearQuoteCheck()
   hideQuotePill()
   noteSettledArrivals()
@@ -489,6 +491,45 @@ function memberStatusTone(status: Extract<TimelineRow, { kind: "member-result" }
   if (status === "completed") return "success"
   if (status === "failed") return "danger"
   return "warning"
+}
+
+type CompactionRow = Extract<TimelineRow, { kind: "compaction" }>
+
+function compactionTokens(row: CompactionRow): string | undefined {
+  if (row.beforeTokens === undefined || row.afterTokens === undefined) return undefined
+  return `${formatTokens(row.beforeTokens)} → ${formatTokens(row.afterTokens)}`
+}
+
+function compactionHasDetails(row: CompactionRow): boolean {
+  return compactionTokens(row) !== undefined
+    || row.strategy !== undefined
+    || row.trigger !== undefined
+    || row.reason !== undefined
+    || row.error !== undefined
+    || row.entriesReplaced !== undefined
+    || row.durationMs !== undefined
+}
+
+function toggleCompaction(key: string): void {
+  expandedCompactions.value = { ...expandedCompactions.value, [key]: expandedCompactions.value[key] !== true }
+}
+
+function compactionTriggerLabel(trigger: string): string {
+  if (trigger === "threshold") return t("timeline.compaction.trigger.threshold")
+  if (trigger === "manual") return t("timeline.compaction.trigger.manual")
+  if (trigger === "provider_output_budget_exhausted") return t("timeline.compaction.trigger.budget")
+  return trigger
+}
+
+function compactionLabel(row: CompactionRow): string {
+  if (row.state === "running") return t("timeline.compaction.running")
+  if (row.state === "completed") {
+    const tokens = compactionTokens(row)
+    return tokens === undefined ? t("timeline.compaction.completed") : t("timeline.compaction.completedTokens", { before: formatTokens(row.beforeTokens!), after: formatTokens(row.afterTokens!) })
+  }
+  if (row.state === "skipped") return t("timeline.compaction.skipped", { reason: row.reason ?? "" })
+  if (row.state === "failed") return row.error === undefined || row.error === "" ? t("timeline.compaction.failed") : t("timeline.compaction.failedReason", { error: row.error })
+  return t("timeline.compaction.cancelled")
 }
 
 function onBranch(row: TimelineRow, text: string): void {
@@ -1400,6 +1441,36 @@ onBeforeUnmount(() => {
               <span data-find>{{ t(entry.row.cause === "quit" ? "timeline.interruptedQuit" : "timeline.interruptedRestart") }}</span>
               <button v-if="!running && quotable && entry.row.turnEnd === continuableTurn" type="button" class="ui-button" data-variant="secondary" data-size="sm" @click="emit('retry')"><Play aria-hidden="true" />{{ t("timeline.continue") }}</button>
             </div>
+            <div v-else-if="entry.row.kind === 'compaction'" class="timeline-compaction" :data-state="entry.row.state">
+              <div class="compaction-divider-line">
+                <span aria-hidden="true" />
+                <component
+                  :is="compactionHasDetails(entry.row) ? 'button' : 'div'"
+                  class="compaction-divider-label"
+                  :type="compactionHasDetails(entry.row) ? 'button' : undefined"
+                  :aria-expanded="compactionHasDetails(entry.row) ? expandedCompactions[entry.row.key] === true : undefined"
+                  :aria-label="compactionLabel(entry.row)"
+                  @click="compactionHasDetails(entry.row) && toggleCompaction(entry.row.key)"
+                >
+                  <LoaderCircle v-if="entry.row.state === 'running'" :size="13" class="is-spinning" aria-hidden="true" />
+                  <CircleCheck v-else-if="entry.row.state === 'completed'" :size="13" class="is-compaction-ok" aria-hidden="true" />
+                  <CircleX v-else-if="entry.row.state === 'failed'" :size="13" class="is-warning" aria-hidden="true" />
+                  <Ban v-else :size="13" class="is-warning" aria-hidden="true" />
+                  <span :class="{ 'is-running': entry.row.state === 'running' }" data-find>{{ compactionLabel(entry.row) }}</span>
+                  <ChevronRight v-if="compactionHasDetails(entry.row)" :size="12" :class="{ 'is-open': expandedCompactions[entry.row.key] === true }" aria-hidden="true" />
+                </component>
+                <span aria-hidden="true" />
+              </div>
+              <div v-if="expandedCompactions[entry.row.key] === true && compactionHasDetails(entry.row)" class="compaction-panel">
+                <p v-if="compactionTokens(entry.row)" class="compaction-panel-code">{{ compactionTokens(entry.row) }}</p>
+                <p v-if="entry.row.strategy" class="compaction-panel-note">{{ t("timeline.compaction.strategy", { strategy: entry.row.strategy }) }}</p>
+                <p v-if="entry.row.trigger" class="compaction-panel-note">{{ t("timeline.compaction.trigger", { trigger: compactionTriggerLabel(entry.row.trigger) }) }}</p>
+                <p v-if="entry.row.entriesReplaced !== undefined" class="compaction-panel-note">{{ t("timeline.compaction.entries", { count: entry.row.entriesReplaced }) }}</p>
+                <p v-if="entry.row.durationMs !== undefined" class="compaction-panel-note">{{ t("timeline.compaction.duration", { duration: formatElapsedSeconds(entry.row.durationMs, locale) }) }}</p>
+                <p v-if="entry.row.reason" class="compaction-panel-text">{{ entry.row.reason }}</p>
+                <p v-if="entry.row.error" class="compaction-panel-text">{{ entry.row.error }}</p>
+              </div>
+            </div>
             <TimelineShellRun v-else-if="entry.row.kind === 'shell'" :command="shown(entry.row.command)" :output="shown(entry.row.output)" :outcome="entry.row" :session-id="sessionId" :cwd="shellCwd" />
             <div v-else-if="entry.row.kind === 'turn-summary'" class="turn-summary">
               <span v-for="footer in [footerOf(entry.row.key)]" :key="entry.row.key" class="turn-footer">
@@ -1542,6 +1613,7 @@ onBeforeUnmount(() => {
 .timeline-turn-files > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .timeline-find-anchor { position: relative; z-index: 3; height: 0; }
 .turn-summary { display: flex; min-width: 0; flex-wrap: wrap; align-items: center; gap: var(--space-1) var(--space-3); color: var(--muted-foreground); font-size: var(--text-sm); }
+.timeline-compaction .is-compaction-ok { color: var(--success); }
 .turn-footer { display: inline-flex; align-items: center; gap: var(--space-1); }
 .turn-footer-time { margin-left: var(--space-1); font-size: var(--text-xs); white-space: nowrap; }
 .turn-footer-duration { font-size: var(--text-xs); white-space: nowrap; }

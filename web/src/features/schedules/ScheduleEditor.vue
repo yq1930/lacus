@@ -11,6 +11,7 @@ import { useConnectionStore } from "../../stores/connection"
 import { useModelsStore } from "../../stores/models"
 import { useSessionsStore, workspaceName } from "../../stores/sessions"
 import { formFrom, specFrom, weekdayName, zoned, type Frequency, type ScheduleForm } from "./schedule-form"
+import { formatModelPriceMeta, formatPriceNumber } from "../session/composer/model-meta"
 
 /** Creates or edits a scheduled task; saving replaces its authority with the host's (Scheduler §3.3). */
 const emit = defineEmits<{ saved: [job: ScheduleJob] }>()
@@ -54,7 +55,10 @@ const policies = computed(() => OFFERED.includes(policy.value) ? OFFERED : [...O
 const spec = computed(() => specFrom(form.value))
 const workspaces = computed(() => sessions.folders.flatMap((workspace) => workspace.cwd || []))
 const weekdays = computed(() => [1, 2, 3, 4, 5, 6, 0].map((day) => ({ day, label: weekdayName(day, locale.value) })))
-const modelChoices = computed(() => (models.providers ?? []).map((provider) => ({ name: provider.name, models: provider.models.map((entry) => ({ key: `${provider.providerId}\n${entry.id}`, name: entry.name })) })))
+const modelChoices = computed(() => (models.providers ?? []).map((provider) => ({
+  name: provider.name,
+  models: provider.models.map((entry) => ({ key: `${provider.providerId}\n${entry.id}`, name: entry.name, model: entry })),
+})))
 const workspaceOptions = computed<UiSelectOption[]>(() => workspaces.value.map((path) => ({ value: path, label: workspaceName(path), description: path })))
 const frequencyOptions = computed<UiSelectOption[]>(() => (['daily', 'weekdays', 'weekly', 'interval', 'once', 'cron'] as const).map((frequency) => ({ value: frequency, label: t(`schedules.frequencies.${frequency}`) })))
 const weekdayOptions = computed<UiSelectOption[]>(() => weekdays.value.map((weekday) => ({ value: String(weekday.day), label: weekday.label })))
@@ -71,9 +75,61 @@ const modelOptions = computed<UiSelectEntry[]>(() => {
   }
   entries.push(...modelChoices.value.map((group) => ({
     label: group.name,
-    options: group.models.map((entry) => ({ value: entry.key, label: entry.name })),
+    options: group.models.map((entry) => {
+      const meta = formatModelPriceMeta(entry.model)
+      return { value: entry.key, label: entry.name, ...(meta === undefined ? {} : { meta }) }
+    }),
   })))
   return entries
+})
+const selectedModel = computed(() => {
+  if (model.value === "") return undefined
+  for (const group of modelChoices.value) for (const entry of group.models) if (entry.key === model.value) return entry.model
+  return undefined
+})
+const expensiveModel = computed(() => {
+  const entry = selectedModel.value
+  if (entry === undefined || entry.price === undefined || entry.price.input < 2) return undefined
+  return { name: entry.name, input: entry.price.input }
+})
+function minuteFieldCount(field: string): number {
+  if (field === "*") return 60
+  const step = /^\*\/(\d+)$/.exec(field)
+  if (step !== null) return Math.max(1, Math.ceil(60 / Math.max(1, Number(step[1]))))
+  if (field.includes(",")) return Math.max(1, field.split(",").filter(Boolean).length)
+  const range = /^(\d+)-(\d+)$/.exec(field)
+  if (range !== null) return Math.max(1, Number(range[2]) - Number(range[1]) + 1)
+  return 1
+}
+function hourFieldCount(field: string): number {
+  if (field === "*") return 24
+  const step = /^\*\/(\d+)$/.exec(field)
+  if (step !== null) return Math.max(1, Math.ceil(24 / Math.max(1, Number(step[1]))))
+  if (field.includes(",")) return Math.max(1, field.split(",").filter(Boolean).length)
+  const range = /^(\d+)-(\d+)$/.exec(field)
+  if (range !== null) return Math.max(1, Number(range[2]) - Number(range[1]) + 1)
+  return 1
+}
+const highFrequency = computed(() => {
+  if (form.value.frequency === "interval") {
+    const minutes = Math.round(form.value.interval) * (form.value.intervalUnit === "hours" ? 60 : 1)
+    return Number.isFinite(minutes) && minutes >= 1 && minutes <= 60
+  }
+  if (form.value.frequency === "cron") {
+    const fields = form.value.cron.trim().split(/\s+/)
+    if (fields.length !== 5) return false
+    return minuteFieldCount(fields[0]!) * hourFieldCount(fields[1]!) > 1
+  }
+  return false
+})
+const costTip = computed(() => {
+  if (!highFrequency.value) return undefined
+  const reuse = mode.value === "reuse"
+  const expensive = expensiveModel.value
+  if (reuse && expensive !== undefined) return t("schedules.costTipReuseExpensive", { model: expensive.name, price: formatPriceNumber(expensive.input) })
+  if (reuse) return t("schedules.costTipReuse")
+  if (expensive !== undefined) return t("schedules.costTipExpensive", { model: expensive.name, price: formatPriceNumber(expensive.input) })
+  return undefined
 })
 const modeOptions = computed<UiSelectOption[]>(() => [
   { value: "create", label: t("schedules.modes.create") },
@@ -212,6 +268,7 @@ defineExpose({ open })
           </label>
         </div>
         <p :id="`${id}-policy`" class="ui-field-hint">{{ t("schedules.approvalHint") }}</p>
+        <p v-if="costTip" class="schedule-cost-tip" role="status">{{ costTip }}</p>
         <div>
           <label class="ui-choice schedule-check"><input v-model="catchUp" class="ui-check" type="checkbox" :aria-describedby="`${id}-catch-up`" />{{ t("schedules.catchUp") }}</label>
           <p :id="`${id}-catch-up`" class="ui-field-hint schedule-check-hint">{{ t("schedules.catchUpHint") }}</p>
@@ -238,5 +295,6 @@ defineExpose({ open })
 .schedule-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-3); }
 .schedule-check { font-size: var(--text-sm); }
 .schedule-check-hint { margin: var(--space-1) 0 0 calc(16px + 10px); }
+.schedule-cost-tip { margin: 0; padding: var(--space-2) var(--space-3); border: 1px solid color-mix(in oklab, var(--warning) 36%, var(--border)); border-radius: var(--control-md-radius); background: color-mix(in oklab, var(--primary-soft) 55%, var(--card)); color: var(--fg-2); font-size: var(--text-xs); line-height: var(--leading-snug); }
 @media (max-width: 560px) { .schedule-grid { grid-template-columns: minmax(0, 1fr); } }
 </style>

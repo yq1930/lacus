@@ -8,7 +8,7 @@ import type { BreakdownRow } from "./stats"
 const props = defineProps<{ rows: BreakdownRow[]; columns: { key: string; label: string }[]; heading: string; activeKey?: string }>()
 const emit = defineEmits<{ select: [key: string] }>()
 const { t } = useI18n()
-const SORTABLE = new Set(["tokens", "requests", "share", "hitRate", "successRate", "speed", "cost"])
+const SORTABLE = new Set(["tokens", "requests", "share", "hitRate", "successRate", "speed", "cost", "effectivePrice"])
 const sortKey = ref<string>()
 const sortDirection = ref<"asc" | "desc">("desc")
 const segments = computed(() => {

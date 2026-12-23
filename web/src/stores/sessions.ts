@@ -154,11 +154,14 @@ export const useSessionsStore = defineStore("sessions", () => {
    * `model` overrides the directory's default. It starts in the environment of `environment`, by default
    * `cwd`'s: with that environment's variables and additional directories.
    */
-  async function create(cwd: string, model: ModelId | undefined, reasoningEffort?: string, environment = cwd): Promise<string> {
+  async function create(cwd: string, model: ModelId | undefined, reasoningEffort?: string, environment = cwd, serviceTier?: string): Promise<string> {
     const connection = useConnectionStore()
     const params: Record<string, unknown> = { cwd: cwd !== "" ? cwd : await connection.client.call("scratch.create", { name: datedName() }, (value) => str(obj(value, "scratch.create"), "path", "scratch.create")) }
     if (model !== undefined) params.model = { provider: model.providerId, modelId: model.modelId }
-    if (reasoningEffort !== undefined) params.modelPreferences = { reasoningEffort }
+    const modelPreferences: Record<string, string> = {}
+    if (reasoningEffort !== undefined) modelPreferences.reasoningEffort = reasoningEffort
+    if (serviceTier !== undefined && serviceTier !== "") modelPreferences.serviceTier = serviceTier
+    if (Object.keys(modelPreferences).length > 0) params.modelPreferences = modelPreferences
     const chosen = useEnvironmentsStore().forWorkspace(environment)
     if (chosen !== undefined && Object.keys(chosen.env).length > 0 && connection.supports("session.create.env")) params.env = chosen.env
     if (chosen !== undefined && chosen.additionalDirectories.length > 0 && connection.supports("session.create.additionalDirectories")) params.additionalDirectories = chosen.additionalDirectories

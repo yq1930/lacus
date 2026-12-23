@@ -2,19 +2,24 @@
 import { computed, onBeforeUnmount, onMounted, ref } from "vue"
 import { RouterLink } from "vue-router"
 import { useSettingsText } from "../../i18n/settings-general"
-import { OWN_STYLE_PREFIX, readAuxiliaryModelSettings, readDefaultSelection, readExecShell, readModelPolicy, readOutputStyleSettings, readOwnOutputStylesSettings, readReplyLanguageSettings, readRevision, readSelectedModel, type AuxiliaryModelSettings, type DefaultSelection, type ExecShellView, type ModelPolicyView, type OutputStyleSettings, type OwnOutputStyle, type ReplyLanguageSettings } from "../../rpc/general-settings"
+import { OWN_STYLE_PREFIX, readAuxiliaryModelSettings, readDefaultSelection, readExecShell, readModelEfficiencySettings, readModelPolicy, readOutputStyleSettings, readOwnOutputStylesSettings, readReplyLanguageSettings, readRevision, readSelectedModel, type AuxiliaryModelSettings, type CacheRetentionSetting, type DefaultSelection, type ExecShellView, type ModelEfficiencySettings, type ModelPolicyView, type OutputStyleSettings, type OwnOutputStyle, type ReplyLanguageSettings, type SubagentEffortSetting } from "../../rpc/general-settings"
 import { useConnectionStore } from "../../stores/connection"
 import { useModelsStore } from "../../stores/models"
+import { AUTO_COMPACT_WINDOWS, usePreferencesStore } from "../../stores/preferences"
+import { usePromptSuggestionStore } from "../../stores/prompt-suggestion"
 import { useSessionsStore } from "../../stores/sessions"
 import UiSelect, { type UiSelectEntry, type UiSelectGroup, type UiSelectOption } from "../../components/UiSelect.vue"
 import GeneralSettingsStatus from "./GeneralSettingsStatus.vue"
 import { messageFrom, reloadSettingsOnReconnect } from "./context"
 import { builtInStyles } from "./output-styles"
+import { formatModelPriceMeta } from "../session/composer/model-meta"
 
 const s = useSettingsText()
 const connection = useConnectionStore()
 const models = useModelsStore()
 const sessions = useSessionsStore()
+const preferences = usePreferencesStore()
+const promptSuggestion = usePromptSuggestionStore()
 const snapshot = ref<DefaultSelection>()
 const policy = ref<ModelPolicyView>()
 const memberModel = ref("agent")
@@ -58,13 +63,68 @@ const loading = ref(false)
 const writing = ref(false)
 const busy = computed(() => loading.value || writing.value)
 const error = ref("")
+const warnings = ref<string[]>([])
+const efficiency = ref<ModelEfficiencySettings>()
+const efficiencyError = ref("")
+const efficiencyWriting = ref(false)
 let loadSeq = 0
 let mounted = true
 const options = computed(() => models.providers?.flatMap((provider) => provider.models.map((model) => ({ key: JSON.stringify([provider.providerId, model.id]), providerId: provider.providerId, modelId: model.id, label: `${provider.name} / ${model.name}` }))) ?? [])
 const modelGroups = computed<UiSelectGroup[]>(() => (models.providers ?? []).flatMap((provider) => {
-  const models = provider.models.map((model) => ({ value: JSON.stringify([provider.providerId, model.id]), label: model.name }))
+  const models = provider.models.map((model) => {
+    const meta = formatModelPriceMeta(model)
+    return { value: JSON.stringify([provider.providerId, model.id]), label: model.name, ...(meta === undefined ? {} : { meta }) }
+  })
   return models.length === 0 ? [] : [{ label: provider.name, options: models }]
 }))
+const cheapest = computed(() => models.cheapestModel())
+const cheapestKey = computed(() => cheapest.value === undefined ? undefined : JSON.stringify([cheapest.value.providerId, cheapest.value.model.id]))
+const cheapestChipLabel = computed(() => cheapest.value === undefined ? "" : s(`Use cheapest model: ${cheapest.value.model.name}`, `一键选用最省模型：${cheapest.value.model.name}`))
+const efficiencyOptions = computed<UiSelectOption[]>(() => [
+  { value: "default", label: s("Standard · 5 minutes", "标准 · 5 分钟") },
+  { value: "extended", label: s("Extended · Anthropic 1h / OpenAI 24h", "扩展保留 · Anthropic 1h / OpenAI 24h") },
+])
+const efficiencyWindow = computed(() => efficiency.value?.autoCompactWindow ?? preferences.autoCompactWindow)
+const efficiencyWindowOptions = computed<UiSelectOption[]>(() => {
+  const options = AUTO_COMPACT_WINDOWS.map((tokens) => ({ value: String(tokens), label: tokens === 0 ? s("Follow model", "跟随模型") : `${tokens / 1000}K` }))
+  const current = efficiencyWindow.value
+  if (!AUTO_COMPACT_WINDOWS.includes(current)) options.push({ value: String(current), label: `${Math.round(current / 1000)}K` })
+  return options
+})
+const subagentEffortOptions = computed<UiSelectOption[]>(() => [
+  { value: "step_down", label: s("Step down one level (recommended)", "自动降一档（推荐）") },
+  { value: "low", label: s("Always low", "固定低强度") },
+  { value: "none", label: s("Off when supported", "尽可能关闭") },
+  { value: "inherit", label: s("Inherit main session", "继承主会话") },
+])
+type EfficiencyPreset = "economy" | "balanced" | "max" | "custom"
+type EfficiencyPresetValues = { cacheRetention: CacheRetentionSetting; autoCompactWindow: number; subagentEffort: SubagentEffortSetting; suggestion: boolean }
+const EFFICIENCY_PRESETS: Record<Exclude<EfficiencyPreset, "custom">, EfficiencyPresetValues> = {
+  economy: { cacheRetention: "extended", autoCompactWindow: 160_000, subagentEffort: "low", suggestion: false },
+  balanced: { cacheRetention: "extended", autoCompactWindow: 200_000, subagentEffort: "step_down", suggestion: true },
+  max: { cacheRetention: "default", autoCompactWindow: 0, subagentEffort: "inherit", suggestion: true },
+}
+const efficiencyPresetOptions = computed<Array<{ value: EfficiencyPreset; label: string }>>(() => [
+  { value: "economy", label: s("Economy", "省钱优先") },
+  { value: "balanced", label: s("Balanced", "均衡") },
+  { value: "max", label: s("Max", "极致性能") },
+  { value: "custom", label: s("Custom", "自定义") },
+])
+const efficiencyTouched = ref(false)
+const currentEfficiencyPreset = computed<EfficiencyPreset>(() => {
+  const current = efficiency.value
+  if (current === undefined) return "custom"
+  const suggestion = promptSuggestion.setting?.enabled
+  for (const key of ["economy", "balanced", "max"] as const) {
+    const preset = EFFICIENCY_PRESETS[key]
+    if (current.cacheRetention === preset.cacheRetention
+      && efficiencyWindow.value === preset.autoCompactWindow
+      && current.subagentEffort === preset.subagentEffort
+      && (suggestion === undefined || suggestion === preset.suggestion)) return key
+  }
+  return "custom"
+})
+const efficiencyBusy = computed(() => busy.value || efficiencyWriting.value || promptSuggestion.saving)
 const current = computed(() => snapshot.value ? JSON.stringify([snapshot.value.providerId, snapshot.value.modelId]) : "")
 const currentAuxiliary = computed(() => auxiliary.value?.model ? JSON.stringify([auxiliary.value.model.providerId, auxiliary.value.model.modelId]) : "")
 const currentPolicy = computed(() => policy.value?.policy.mode === "fixed" ? JSON.stringify([policy.value.policy.model.providerId, policy.value.policy.model.modelId]) : policy.value?.policy.mode ?? "agent")
@@ -124,10 +184,23 @@ async function load(): Promise<void> {
   const seq = ++loadSeq
   loading.value = true
   error.value = ""
+  warnings.value = []
+  efficiencyError.value = ""
   try {
     if (!connection.supports("provider.selection")) throw new Error(s('Default model selection is not available on this server.', '此服务器不支持默认模型选择。'))
     const path = cwd.value.trim()
-    const [next, nextPolicy, nextShell, nextAuxiliary, nextReply, nextStyle, nextOwnStyles] = await Promise.all([connection.client.call("provider.selection", path ? { cwd: path } : {}, readDefaultSelection), connection.supports("collaboration.model_policy") ? connection.client.call("collaboration.model_policy", {}, readModelPolicy) : undefined, connection.supports("host.exec_shell.get") ? connection.client.call("host.exec_shell.get", {}, readExecShell) : undefined, connection.supports("settings.view") ? connection.client.call("settings.view", { source: "auxiliary-model", scope: "user" }, readAuxiliaryModelSettings).catch(() => undefined) : undefined, connection.supports("settings.view") ? connection.client.call("settings.view", { source: "reply-language", scope: "user" }, readReplyLanguageSettings).catch(() => undefined) : undefined, connection.supports("settings.view") ? connection.client.call("settings.view", { source: "output-style", scope: "user" }, readOutputStyleSettings).catch(() => undefined) : undefined, connection.supports("settings.view") ? connection.client.call("settings.view", { source: "output-styles", scope: "user" }, readOwnOutputStylesSettings).catch(() => undefined) : undefined, models.load()])
+    const [next, nextPolicy, nextShell, nextAuxiliary, nextReply, nextStyle, nextOwnStyles, nextEfficiency] = await Promise.all([
+      connection.client.call("provider.selection", path ? { cwd: path } : {}, readDefaultSelection),
+      connection.supports("collaboration.model_policy") ? connection.client.call("collaboration.model_policy", {}, readModelPolicy) : undefined,
+      connection.supports("host.exec_shell.get") ? connection.client.call("host.exec_shell.get", {}, readExecShell) : undefined,
+      connection.supports("settings.view") ? optionalLoad(connection.client.call("settings.view", { source: "auxiliary-model", scope: "user" }, readAuxiliaryModelSettings), s("Auxiliary model", "辅助模型")) : undefined,
+      connection.supports("settings.view") ? optionalLoad(connection.client.call("settings.view", { source: "reply-language", scope: "user" }, readReplyLanguageSettings), s("Reply language", "回复语言")) : undefined,
+      connection.supports("settings.view") ? optionalLoad(connection.client.call("settings.view", { source: "output-style", scope: "user" }, readOutputStyleSettings), s("Output style", "回复风格")) : undefined,
+      connection.supports("settings.view") ? optionalLoad(connection.client.call("settings.view", { source: "output-styles", scope: "user" }, readOwnOutputStylesSettings), s("Your styles", "你的风格")) : undefined,
+      connection.supports("settings.view") ? optionalLoad(connection.client.call("settings.view", { source: "model-efficiency", scope: "user" }, readModelEfficiencySettings), s("Efficiency & Cost", "效率与成本")) : undefined,
+      promptSuggestion.load(),
+      models.load(),
+    ])
     if (!mounted || seq !== loadSeq) return
     snapshot.value = next
     policy.value = nextPolicy
@@ -136,6 +209,7 @@ async function load(): Promise<void> {
     reply.value = nextReply
     style.value = nextStyle
     ownStyles.value = nextOwnStyles?.styles
+    efficiency.value = nextEfficiency
     loadedCwd.value = path
     reset()
     loaded.value = true
@@ -143,6 +217,102 @@ async function load(): Promise<void> {
   } catch (cause) { if (mounted && seq === loadSeq) error.value = messageFrom(cause) }
   finally { if (mounted && seq === loadSeq) loading.value = false }
 }
+
+function optionalLoad<T>(promise: Promise<T>, label: string): Promise<T | undefined> {
+  return promise.catch((cause: unknown) => {
+    if (mounted) warnings.value = [...warnings.value, `${label}: ${messageFrom(cause)}`]
+    return undefined
+  })
+}
+
+async function writeEfficiency(patch: { cacheRetention?: CacheRetentionSetting; autoCompactWindow?: number; subagentEffort?: SubagentEffortSetting }): Promise<boolean> {
+  const current = efficiency.value
+  if (current === undefined) return false
+  const updated = await connection.client.call("settings.edit", {
+    source: "model-efficiency",
+    scope: "user",
+    expectedRevision: current.revision,
+    document: {
+      cacheRetention: patch.cacheRetention ?? current.cacheRetention,
+      autoCompactWindow: patch.autoCompactWindow !== undefined ? patch.autoCompactWindow : current.autoCompactWindow,
+      subagentEffort: patch.subagentEffort ?? current.subagentEffort,
+    },
+    clear: [],
+  }, readModelEfficiencySettings)
+  if (!mounted) return false
+  efficiency.value = updated
+  return true
+}
+
+async function runEfficiencyWrite(action: () => Promise<void>): Promise<void> {
+  if (efficiencyWriting.value || busy.value) return
+  efficiencyWriting.value = true
+  efficiencyError.value = ""
+  try {
+    await action()
+  } catch (cause) {
+    if (mounted) efficiencyError.value = messageFrom(cause)
+  } finally {
+    if (mounted) efficiencyWriting.value = false
+  }
+}
+
+function chooseCacheRetention(value: string): void {
+  if (value !== "default" && value !== "extended") return
+  efficiencyTouched.value = true
+  void runEfficiencyWrite(async () => { await writeEfficiency({ cacheRetention: value }) })
+}
+
+function chooseEfficiencyWindow(value: string): void {
+  const tokens = Number(value)
+  if (!AUTO_COMPACT_WINDOWS.includes(tokens)) return
+  efficiencyTouched.value = true
+  void runEfficiencyWrite(async () => {
+    if (!await writeEfficiency({ autoCompactWindow: tokens })) return
+    preferences.autoCompactWindow = tokens
+  })
+}
+
+function chooseSubagentEffort(value: string): void {
+  if (!["inherit", "step_down", "low", "none"].includes(value)) return
+  efficiencyTouched.value = true
+  void runEfficiencyWrite(async () => { await writeEfficiency({ subagentEffort: value as SubagentEffortSetting }) })
+}
+
+function chooseEfficiencyPreset(preset: EfficiencyPreset): void {
+  if (preset === "custom") return
+  efficiencyTouched.value = true
+  const target = EFFICIENCY_PRESETS[preset]
+  void runEfficiencyWrite(async () => {
+    if (!await writeEfficiency(target)) return
+    preferences.autoCompactWindow = target.autoCompactWindow
+    if (promptSuggestion.setting !== undefined && promptSuggestion.setting.enabled !== target.suggestion) {
+      await promptSuggestion.setEnabled(target.suggestion)
+    }
+  })
+}
+
+async function togglePromptSuggestion(): Promise<void> {
+  const current = promptSuggestion.setting
+  if (current === undefined || promptSuggestion.saving) return
+  efficiencyTouched.value = true
+  await promptSuggestion.setEnabled(!current.enabled)
+}
+
+async function useCheapestAuxiliary(): Promise<void> {
+  const target = cheapestKey.value
+  if (target === undefined || auxiliaryModel.value === target || busy.value) return
+  auxiliaryModel.value = target
+  await apply()
+}
+
+async function useCheapestMember(): Promise<void> {
+  const target = cheapestKey.value
+  if (target === undefined || memberModel.value === target || busy.value) return
+  memberModel.value = target
+  await apply()
+}
+
 /** Writes the choice just made, as a choice in settings applies when made; a failed write shows why and reloads what the server holds. */
 async function apply(): Promise<void> {
   if (busy.value) return reset()
@@ -218,6 +388,7 @@ onBeforeUnmount(() => { mounted = false })
       </div>
     </form>
     <GeneralSettingsStatus :busy="loading" :error="error" @reload="load" />
+    <p v-if="warnings.length > 0" class="ui-banner settings-banner efficiency-warnings" data-tone="warning" role="status">{{ warnings.join(" · ") }}</p>
     <div v-if="loaded" class="settings-panel">
       <section class="settings-control-line" aria-labelledby="agent-default-model">
         <div class="settings-control-label">
@@ -245,6 +416,7 @@ onBeforeUnmount(() => { mounted = false })
         <div class="settings-control-label">
           <h3 id="agent-subagent-policy">{{ s('Subagent models', '子代理模型') }}</h3>
           <p id="agent-subagent-note">{{ s('Applies globally to new native Collaboration members, including named agents.', '全局应用于新建的原生协作成员，包括命名代理。') }}</p>
+          <button v-if="cheapestKey !== undefined && memberModel !== cheapestKey" type="button" class="ui-chip agent-cheapest-chip" :disabled="busy || !connection.supports('collaboration.set_model_policy')" @click="useCheapestMember">{{ cheapestChipLabel }}</button>
         </div>
         <UiSelect v-model="memberModel" :options="memberModelOptions" size="md" searchable aria-labelledby="agent-subagent-policy" aria-describedby="agent-subagent-note" :disabled="busy || !connection.supports('collaboration.set_model_policy')" @change="apply" />
       </section>
@@ -252,6 +424,7 @@ onBeforeUnmount(() => { mounted = false })
         <div class="settings-control-label">
           <h3 id="agent-auxiliary-model">{{ s('Auxiliary model', '辅助模型') }}</h3>
           <p id="agent-auxiliary-note">{{ s('Session titles and auto review.', '用于会话标题和自动审批。') }}</p>
+          <button v-if="cheapestKey !== undefined && auxiliaryModel !== cheapestKey" type="button" class="ui-chip agent-cheapest-chip" :disabled="busy || !connection.supports('settings.edit')" @click="useCheapestAuxiliary">{{ cheapestChipLabel }}</button>
         </div>
         <UiSelect v-model="auxiliaryModel" :options="auxiliaryModelOptions" size="md" searchable aria-labelledby="agent-auxiliary-model" aria-describedby="agent-auxiliary-note" :disabled="busy || !connection.supports('settings.edit')" @change="apply" />
       </section>
@@ -264,10 +437,58 @@ onBeforeUnmount(() => { mounted = false })
         <UiSelect v-model="shellPath" :options="shellPathOptions" size="md" aria-labelledby="agent-command-shell" aria-describedby="agent-shell-note" :disabled="busy || !connection.supports('host.exec_shell.update')" @change="apply" />
       </section>
     </div>
+    <section v-if="loaded" class="settings-panel efficiency-panel" aria-labelledby="agent-efficiency">
+      <div class="settings-control-line efficiency-intro">
+        <div class="settings-control-label">
+          <h3 id="agent-efficiency">{{ s('Efficiency & Cost', '效率与成本') }}</h3>
+          <p>{{ s('One-click presets and cost controls for new sessions and subagents. Changes apply immediately.', '一键预设与成本控制，对新会话和子代理立即生效。') }}</p>
+        </div>
+        <div v-if="efficiency" class="ui-segmented efficiency-presets" role="group" :aria-label="s('Efficiency preset', '效率预设')">
+          <button v-for="option in efficiencyPresetOptions" :key="option.value" type="button" :aria-pressed="option.value === 'custom' ? efficiencyTouched && currentEfficiencyPreset === 'custom' : currentEfficiencyPreset === option.value" :disabled="efficiencyBusy || (option.value !== 'custom' && !connection.supports('settings.edit'))" @click="chooseEfficiencyPreset(option.value)">{{ option.label }}</button>
+        </div>
+      </div>
+      <p v-if="efficiencyError" class="ui-banner efficiency-error" data-tone="danger" role="alert">{{ efficiencyError }}</p>
+      <template v-if="efficiency">
+        <section class="settings-control-line" aria-labelledby="agent-cache-retention">
+          <div class="settings-control-label">
+            <h3 id="agent-cache-retention">{{ s('Prompt cache retention', 'Prompt 缓存保留') }}</h3>
+            <p>{{ s('Extended keeps prompt caches longer: Anthropic 1 hour and OpenAI 24 hours, instead of 5 minutes.', '扩展保留让 Prompt 缓存保存更久：Anthropic 1 小时、OpenAI 24 小时，而不是 5 分钟。') }}</p>
+          </div>
+          <UiSelect :model-value="efficiency.cacheRetention" :options="efficiencyOptions" size="md" aria-labelledby="agent-cache-retention" :disabled="efficiencyBusy || !connection.supports('settings.edit')" @change="chooseCacheRetention" />
+        </section>
+        <section class="settings-control-line" aria-labelledby="agent-auto-compact-window">
+          <div class="settings-control-label">
+            <h3 id="agent-auto-compact-window">{{ s('Default auto-compact window', '默认自动压缩窗口') }}</h3>
+            <p>{{ s('New sessions compact as if the model’s window were this size. A window the model cannot accept is ignored.', '新会话按这个大小提前压缩上下文；模型无法接受的窗口会自动忽略。') }}</p>
+          </div>
+          <UiSelect :model-value="String(efficiencyWindow)" :options="efficiencyWindowOptions" size="md" aria-labelledby="agent-auto-compact-window" :disabled="efficiencyBusy || !connection.supports('settings.edit')" @change="chooseEfficiencyWindow" />
+        </section>
+        <section class="settings-control-line" aria-labelledby="agent-subagent-effort">
+          <div class="settings-control-label">
+            <h3 id="agent-subagent-effort">{{ s('Subagent reasoning effort', '子代理思考强度') }}</h3>
+            <p>{{ s('Caps reasoning effort for new collaboration members so cheaper models are not run at the leader’s highest effort.', '限制新协作成员的思考强度，避免用最高强度跑便宜模型。') }}</p>
+          </div>
+          <UiSelect :model-value="efficiency.subagentEffort" :options="subagentEffortOptions" size="md" aria-labelledby="agent-subagent-effort" :disabled="efficiencyBusy || !connection.supports('settings.edit')" @change="chooseSubagentEffort" />
+        </section>
+      </template>
+      <section class="settings-control-line" data-control="switch" aria-labelledby="agent-prompt-suggestion">
+        <div class="settings-control-label">
+          <h3 id="agent-prompt-suggestion">{{ s('Suggest the next message', '下一条消息建议') }}</h3>
+          <p>{{ s('After a reply, the empty composer offers what you might send next. Turning it off saves one model request per turn.', '回复结束后，空输入框会显示下一条建议；关闭后每轮减少 1 次模型请求。') }}</p>
+          <p v-if="promptSuggestion.error" class="ui-field-hint" data-tone="danger" role="alert">{{ promptSuggestion.error }}</p>
+          <p v-if="promptSuggestion.setting === undefined" class="ui-field-hint">{{ s('This server does not expose the suggestion setting.', '此服务器未提供建议设置。') }}</p>
+        </div>
+        <button type="button" role="switch" class="ui-switch" :aria-checked="promptSuggestion.setting?.enabled === true" aria-labelledby="agent-prompt-suggestion" :disabled="efficiencyBusy || promptSuggestion.setting === undefined" @click="togglePromptSuggestion" />
+      </section>
+    </section>
   </article>
 </template>
 
 <style scoped>
 .agent-workspaces { display: flex; flex-basis: 100%; flex-wrap: wrap; align-items: center; gap: var(--space-1); }
 .agent-workspaces-label { margin-right: var(--space-1); color: var(--muted-foreground); font-size: var(--text-xs); }
+.agent-cheapest-chip { margin-top: var(--space-2); border-color: color-mix(in oklab, var(--primary) 30%, var(--border)); background: var(--primary-soft); color: var(--primary-ink); }
+.efficiency-presets { flex: none; }
+.efficiency-error { margin: var(--space-3) var(--space-5); }
+.efficiency-warnings { margin-bottom: var(--space-4); }
 </style>

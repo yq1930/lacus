@@ -1,4 +1,4 @@
-import type { RequestUsage, UsageDay, UsageModel, UsagePrice } from "../../rpc/protocol"
+import type { ModelId, RequestUsage, UsageDay, UsageModel, UsagePrice, UsageReport } from "../../rpc/protocol"
 
 const DAY_MS = 86_400_000
 /** The daily view covers a year in whole weeks, as a contribution calendar does. */
@@ -139,7 +139,7 @@ export function modelKey(row: { providerId: string; modelId: string }): string {
   return `${row.providerId}\u0001${row.modelId}`
 }
 
-const SUMS = ["requests", "completed", "failed", "tokens", "promptTokens", "completionTokens", "cacheReadTokens", "cacheWriteTokens", "cachePromptTokens", "outputTokens", "outputMs"] as const
+const SUMS = ["requests", "completed", "failed", "tokens", "promptTokens", "completionTokens", "cacheReadTokens", "cacheWriteTokens", "reasoningTokens", "cachePromptTokens", "outputTokens", "outputMs"] as const
 export type Sums = Record<(typeof SUMS)[number], number>
 /** `cost` sums the rows with a list price, and is absent when none has one. */
 export type Totals = Sums & { cost?: number }
@@ -165,6 +165,49 @@ export function costOf(usage: PricedTokens, price: UsagePrice): number {
 export function cacheSavings(usage: { cacheReadTokens?: number }, price: UsagePrice): number {
   const read = usage.cacheReadTokens ?? 0
   return read * Math.max(0, price.input - (price.cacheRead ?? price.input)) / 1e6
+}
+
+export type PricingLookup = (model: ModelId) => UsagePrice | undefined
+
+/**
+ * A report's estimated cost: each `byModel` slice at its own model's price,
+ * or the fallback model's price when an older server lists no slices.
+ */
+export function reportCost(report: UsageReport, priceOf: PricingLookup, fallback?: ModelId): number | undefined {
+  const slices = report.byModel ?? []
+  if (slices.length > 0) {
+    let priced = false
+    let total = 0
+    for (const slice of slices) {
+      const price = priceOf(slice)
+      if (price === undefined) continue
+      priced = true
+      total += costOf(slice, price)
+    }
+    return priced ? total : undefined
+  }
+  if (fallback === undefined) return undefined
+  const price = priceOf(fallback)
+  return price === undefined ? undefined : costOf(report, price)
+}
+
+/** What cache reads saved across a report, per model price when `byModel` lists them. */
+export function reportCacheSavings(report: UsageReport, priceOf: PricingLookup, fallback?: ModelId): number | undefined {
+  const slices = report.byModel ?? []
+  if (slices.length > 0) {
+    let priced = false
+    let total = 0
+    for (const slice of slices) {
+      const price = priceOf(slice)
+      if (price === undefined) continue
+      priced = true
+      total += cacheSavings(slice, price)
+    }
+    return priced ? total : undefined
+  }
+  if (fallback === undefined) return undefined
+  const price = priceOf(fallback)
+  return price === undefined ? undefined : cacheSavings(report, price)
 }
 
 function cost(row: Sums, price: UsagePrice): number {
@@ -252,24 +295,48 @@ export type BreakdownRow = {
 
 export type Unit = "hour" | "day" | "week"
 /** One column's tokens by color slot; slot 0 is "Other". */
-export type Column = { start: number; tokens: number; slots: Map<number, number> }
+export type TrendMetric = "tokens" | "cost" | "hitRate"
+/** One trend column: tokens and USD cost stacked by color slot, and its cache hit rate in percent. */
+export type Column = {
+  start: number
+  tokens: number
+  slots: Map<number, number>
+  cost: number
+  costSlots: Map<number, number>
+  cacheReadTokens: number
+  cachePromptTokens: number
+  hitRate?: number
+}
 
 /** Columns ending now: today's hours, the range's days, or for a long all-time range its weeks. */
-export function columns(range: Range, rows: RequestUsage[], hours: RequestUsage[], today: string, start: number, weekStart: number, by: Dimension, colors: Map<string, number>): { unit: Unit; columns: Column[] } {
+export function columns(range: Range, rows: RequestUsage[], hours: RequestUsage[], today: string, start: number, weekStart: number, by: Dimension, colors: Map<string, number>, prices?: Map<string, UsagePrice>): { unit: Unit; columns: Column[] } {
   const end = dayNumber(today)
   const unit: Unit = range === "today" ? "hour" : end - start + 1 > DAILY_MAX ? "week" : "day"
   const first = unit === "week" ? weekOf(start, weekStart) : unit === "hour" ? 0 : start
   const last = unit === "hour" ? 23 : end
   const step = unit === "week" ? 7 : 1
   const list: Column[] = []
-  for (let at = first; at <= last; at += step) list.push({ start: at, tokens: 0, slots: new Map() })
+  for (let at = first; at <= last; at += step) list.push({ start: at, tokens: 0, slots: new Map(), cost: 0, costSlots: new Map(), cacheReadTokens: 0, cachePromptTokens: 0 })
   for (const row of unit === "hour" ? hours : rows) {
     const index = unit === "hour" ? row.hour ?? 0 : Math.floor((dayNumber(row.date) - first) / step)
     const column = list[index]
-    if (column === undefined || row.tokens === 0) continue
+    if (column === undefined) continue
     const slot = colors.get(groupKey(row, by)) ?? 0
     column.tokens += row.tokens
-    column.slots.set(slot, (column.slots.get(slot) ?? 0) + row.tokens)
+    if (row.tokens > 0) column.slots.set(slot, (column.slots.get(slot) ?? 0) + row.tokens)
+    const price = prices?.get(modelKey(row))
+    if (price !== undefined) {
+      const cost = costOf(row, price)
+      column.cost += cost
+      if (cost > 0) column.costSlots.set(slot, (column.costSlots.get(slot) ?? 0) + cost)
+    }
+    column.cacheReadTokens += row.cacheReadTokens
+    column.cachePromptTokens += row.cachePromptTokens
+  }
+  for (const column of list) {
+    if (column.cachePromptTokens > 0) {
+      column.hitRate = Math.min(100, Math.max(0, column.cacheReadTokens / column.cachePromptTokens * 100))
+    }
   }
   return { unit, columns: list }
 }

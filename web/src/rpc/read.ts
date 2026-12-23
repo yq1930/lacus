@@ -98,6 +98,14 @@ export function readUsageReport(value: unknown): UsageReport {
   const source = obj(value, at)
   return {
     ...readUsageTotals(source, at),
+    byModel: source.byModel === undefined ? [] : arr(source.byModel, `${at}.byModel`).map((item, index) => {
+      const entry = obj(item, `${at}.byModel[${index}]`)
+      return {
+        providerId: str(entry, "providerId", `${at}.byModel[${index}]`),
+        modelId: str(entry, "modelId", `${at}.byModel[${index}]`),
+        ...readUsageTotals(entry, `${at}.byModel[${index}]`),
+      }
+    }),
     branches: arr(source.branches, `${at}.branches`).map((item, index) => ({
       branchId: str(obj(item, `${at}.branches[${index}]`), "branchId", `${at}.branches[${index}]`),
       ...readUsageTotals(obj(item, `${at}.branches[${index}]`), `${at}.branches[${index}]`),
@@ -201,6 +209,7 @@ function readRequestUsage(value: unknown, at: string): RequestUsage {
     completionTokens: num(source, "completionTokens", at),
     cacheReadTokens: num(source, "cacheReadTokens", at),
     cacheWriteTokens: num(source, "cacheWriteTokens", at),
+    reasoningTokens: source.reasoningTokens === undefined ? 0 : num(source, "reasoningTokens", at),
     cachePromptTokens: num(source, "cachePromptTokens", at),
     outputTokens: num(source, "outputTokens", at),
     outputMs: num(source, "outputMs", at),

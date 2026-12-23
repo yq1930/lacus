@@ -4,7 +4,7 @@ import { RouterLink } from "vue-router"
 import { useI18n } from "vue-i18n"
 import { Box, Copy, FileDiff, FileText, Files, Fingerprint, Folder, GitBranch, Laptop, SquareTerminal } from "lucide-vue-next"
 import { copyText } from "../../../clipboard"
-import type { UsagePrice } from "../../../rpc/protocol"
+import type { ModelId, UsagePrice } from "../../../rpc/protocol"
 import { readSessionStats } from "../../../rpc/read"
 import { useChatStore } from "../../../stores/chat"
 import { useConnectionStore } from "../../../stores/connection"
@@ -16,7 +16,7 @@ import { useSessionsStore, workspaceName } from "../../../stores/sessions"
 import { useToastStore } from "../../../stores/toast"
 import { useTerminalsStore } from "../../../stores/terminals"
 import { cacheHitRatio, formatShare, formatTokens } from "../../session/composer/usage-format"
-import { cacheSavings, costOf, modelKey } from "../../stats/stats"
+import { modelKey, reportCacheSavings, reportCost } from "../../stats/stats"
 import { sessionChanges, workspacePath } from "../changes/session-changes"
 
 /**
@@ -51,10 +51,17 @@ const model = computed(() => {
 })
 const contextUsage = computed(() => view.value?.contextUsage)
 const usageReport = computed(() => view.value?.usageReport)
+/** The window the meter warns and compacts against: the Session's threshold when it has one. */
+const effectiveLimit = computed(() => {
+  const usage = contextUsage.value
+  if (usage === undefined) return 0
+  return usage.thresholdTokens > 0 ? usage.thresholdTokens : usage.contextWindow
+})
 const contextPercent = computed(() => {
   const usage = contextUsage.value
-  if (usage === undefined || usage.contextWindow <= 0) return undefined
-  return Math.min(100, Math.max(0, usage.estimatedInputTokens / usage.contextWindow * 100))
+  const limit = effectiveLimit.value
+  if (usage === undefined || limit <= 0) return undefined
+  return Math.min(100, Math.max(0, usage.estimatedInputTokens / limit * 100))
 })
 const contextPercentLabel = computed(() => contextPercent.value === undefined ? "" : `${Math.round(contextPercent.value)}%`)
 const contextTone = computed<"primary" | "warning" | "danger">(() => {
@@ -64,12 +71,18 @@ const contextTone = computed<"primary" | "warning" | "danger">(() => {
 const contextUsageLabel = computed(() => {
   const usage = contextUsage.value
   if (usage === undefined) return ""
-  return `${formatTokens(usage.estimatedInputTokens)} / ${formatTokens(usage.contextWindow)}`
+  const base = `${formatTokens(usage.estimatedInputTokens)} / ${formatTokens(usage.contextWindow)}`
+  return usage.thresholdTokens > 0 && usage.thresholdTokens < usage.contextWindow
+    ? `${base} · ${t("details.compactAt", { threshold: formatTokens(usage.thresholdTokens) })}`
+    : base
 })
 const contextUsageTitle = computed(() => {
   const usage = contextUsage.value
   if (usage === undefined) return ""
-  return `${Math.round(usage.estimatedInputTokens).toLocaleString(locale.value)} / ${Math.round(usage.contextWindow).toLocaleString(locale.value)}`
+  const base = `${Math.round(usage.estimatedInputTokens).toLocaleString(locale.value)} / ${Math.round(usage.contextWindow).toLocaleString(locale.value)}`
+  return usage.thresholdTokens > 0 && usage.thresholdTokens < usage.contextWindow
+    ? `${base} · ${t("details.compactAt", { threshold: Math.round(usage.thresholdTokens).toLocaleString(locale.value) })}`
+    : base
 })
 const hasReport = computed(() => {
   const report = usageReport.value
@@ -83,14 +96,31 @@ const sessionIdle = computed(() => {
 const canCompact = computed(() => contextPercent.value !== undefined && contextPercent.value >= 75 && sessionIdle.value && view.value?.methods.includes("session.context.compact") === true)
 const compacting = ref(false)
 const prices = ref<Map<string, UsagePrice>>(new Map())
-const price = computed<UsagePrice | undefined>(() => {
+let priceRequestKey = ""
+
+/** The catalog price first; the Session stats fallback map only for models it lacks. */
+function priceOf(id: ModelId): UsagePrice | undefined {
+  return models.priceOf(id) ?? prices.value.get(modelKey(id))
+}
+
+/** The provider/model pairs the Session actually used, from `byModel` or its current model. */
+const usedModels = computed<ModelId[]>(() => {
+  const report = usageReport.value
+  if (report?.byModel !== undefined && report.byModel.length > 0) {
+    return [...new Map(report.byModel.map((slice) => [modelKey(slice), { providerId: slice.providerId, modelId: slice.modelId }])).values()]
+  }
   const id = model.value?.id
-  return id === undefined ? undefined : prices.value.get(modelKey(id))
+  return id === undefined ? [] : [id]
 })
+const missingCatalogPrices = computed(() => usedModels.value.filter((id) => models.priceOf(id) === undefined))
+
 async function loadPrices(): Promise<void> {
+  const key = missingCatalogPrices.value.map(modelKey).join("|")
+  if (key === "" || key === priceRequestKey) return
   if (typeof connection.supports !== "function" || !connection.supports("session.stats")) return
   const client = connection.client
   if (client === undefined || typeof client.call !== "function") return
+  priceRequestKey = key
   const reading = ++priceReading
   try {
     const stats = await client.call("session.stats", {}, readSessionStats)
@@ -98,13 +128,19 @@ async function loadPrices(): Promise<void> {
     const next = new Map<string, UsagePrice>()
     for (const entry of stats.models) if (entry.price !== undefined) next.set(modelKey(entry), entry.price)
     prices.value = next
-  } catch { /* public pricing unavailable: cost and savings fall back where possible */ }
+  } catch {
+    priceRequestKey = ""
+  }
 }
-watch(() => props.sessionId, () => {
-  compacting.value = false
-  void loadPrices()
+watch(() => props.sessionId, () => { compacting.value = false })
+watch([() => props.sessionId, () => connection.phase, () => models.providers, () => models.error, missingCatalogPrices], () => {
+  if (connection.phase !== "connected") return
+  if (models.available && models.providers === undefined && models.error === "") {
+    void models.load()
+    return
+  }
+  if (missingCatalogPrices.value.length > 0) void loadPrices()
 }, { immediate: true })
-watch(() => connection.phase, (phase) => { if (phase === "connected") void loadPrices() })
 const cacheHit = computed(() => {
   const report = usageReport.value
   return report === undefined ? undefined : cacheHitRatio(report)
@@ -123,14 +159,15 @@ function money(value: number): string {
 }
 const costLabel = computed(() => {
   const report = usageReport.value
-  const current = price.value
-  return report === undefined || current === undefined ? "—" : money(costOf(report, current))
+  if (report === undefined) return "—"
+  const value = reportCost(report, priceOf, model.value?.id)
+  return value === undefined ? "—" : money(value)
 })
 const savingsLabel = computed(() => {
   const report = usageReport.value
   if (report === undefined) return "—"
-  const current = price.value
-  if (current !== undefined) return money(cacheSavings(report, current))
+  const value = reportCacheSavings(report, priceOf, model.value?.id)
+  if (value !== undefined) return money(value)
   return report.cacheReadTokens === undefined ? "—" : formatTokens(report.cacheReadTokens)
 })
 const canFiles = computed(() => files.readable(props.sessionId))

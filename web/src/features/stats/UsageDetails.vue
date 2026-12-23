@@ -1,12 +1,13 @@
 <script setup lang="ts">
 import { computed, ref } from "vue"
 import { useI18n } from "vue-i18n"
+import { RouterLink } from "vue-router"
 import { X } from "lucide-vue-next"
 import UiSelect, { type UiSelectEntry } from "../../components/UiSelect.vue"
 import { saveFile } from "../../desktop"
 import type { RequestUsage, SessionStats, UsagePrice } from "../../rpc/protocol"
 import { useToastStore } from "../../stores/toast"
-import { RANGES, cacheSavings, columns, compactNumber, dayNumber, groups, hitRate, modelKey, names, rangeStart, slots, speed, successRate, totals, type BreakdownRow, type Dimension, type Range, type Totals } from "./stats"
+import { RANGES, cacheSavings, columns, compactNumber, dayNumber, groups, hitRate, modelKey, names, rangeStart, slots, speed, successRate, totals, type BreakdownRow, type Dimension, type Range, type Totals, type TrendMetric } from "./stats"
 import UsageBreakdown from "./UsageBreakdown.vue"
 import UsageCard from "./UsageCard.vue"
 import UsageTiles from "./UsageTiles.vue"
@@ -17,6 +18,8 @@ const props = defineProps<{ stats: SessionStats; weekStart: number }>()
 const { t, locale } = useI18n()
 const toast = useToastStore()
 const range = ref<Range>("week")
+const TREND_METRICS: readonly TrendMetric[] = ["tokens", "cost", "hitRate"]
+const trendMetric = ref<TrendMetric>("tokens")
 /** "", `p:<provider id>` or `m:<model key>`. */
 const filter = ref("")
 const by = ref<Dimension>("model")
@@ -36,7 +39,7 @@ const rows = computed(() => props.stats.requests.filter((row) => {
 const sum = computed(() => totals(rows.value, prices.value))
 /** Slots follow all-time tokens, so neither the range nor the filter repaints a series. */
 const colors = computed(() => slots(props.stats.requests, by.value))
-const trend = computed(() => columns(range.value, rows.value, props.stats.hours.filter(matches), props.stats.today, start.value, props.weekStart, by.value, colors.value))
+const trend = computed(() => columns(range.value, rows.value, props.stats.hours.filter(matches), props.stats.today, start.value, props.weekStart, by.value, colors.value, prices.value))
 const series = computed(() => {
   const present = new Set<number>()
   for (const column of trend.value.columns) for (const [slot, tokens] of column.slots) if (tokens > 0) present.add(slot)
@@ -78,6 +81,7 @@ const filterOptions = computed<UiSelectEntry[]>(() => [
 const integer = computed(() => new Intl.NumberFormat(locale.value))
 const percentFormat = computed(() => new Intl.NumberFormat(locale.value, { style: "percent", maximumFractionDigits: 1 }))
 const moneyFormat = computed(() => new Intl.NumberFormat(locale.value, { style: "currency", currency: "USD" }))
+const unitPriceFormat = computed(() => new Intl.NumberFormat(locale.value, { style: "currency", currency: "USD", currencyDisplay: "narrowSymbol", minimumFractionDigits: 2, maximumFractionDigits: 3 }))
 const cacheSummary = computed(() => {
   const read = sum.value.cacheReadTokens
   if (read <= 0) return undefined
@@ -131,6 +135,16 @@ const tiles = computed(() => {
     const unpriced = rows.value.some((row) => row.tokens > 0 && !prices.value.has(modelKey(row)))
     list.push({ key: "cost", label: t("stats.cost"), value: money(value.cost), title: t(unpriced ? "stats.costPartial" : "stats.costNote") })
   }
+  if (value.reasoningTokens > 0) {
+    const share = value.completionTokens > 0 ? value.reasoningTokens / value.completionTokens : 0
+    list.push({
+      key: "reasoning",
+      label: t("stats.reasoningTokens"),
+      value: compactNumber(value.reasoningTokens, locale.value),
+      detail: t("stats.reasoningShare", { percent: percentFormat.value.format(share) }),
+      title: t("stats.reasoningDetail", { tokens: integer.value.format(value.reasoningTokens), completion: integer.value.format(value.completionTokens) }),
+    })
+  }
   return list
 })
 const compositionAll = computed(() => {
@@ -168,6 +182,7 @@ const groupSavings = computed(() => {
 const breakdownColumns = computed(() => [
   ...(["requests", "tokens", "share", "hitRate", "successRate", "speed"] as const).map((key) => ({ key, label: t(`stats.${key}`) })),
   ...(prices.value.size > 0 ? [{ key: "cost", label: t("stats.cost") }] : []),
+  ...(prices.value.size > 0 ? [{ key: "effectivePrice", label: t("stats.effectivePrice") }] : []),
 ])
 const breakdown = computed<BreakdownRow[]>(() => {
   const several = new Set(rows.value.map((row) => row.providerId)).size > 1
@@ -204,6 +219,10 @@ const cacheInsight = computed(() => {
       ? t("stats.cacheSavingsDetail", { tokens, percent: percentFormat.value.format(cache.reduction) })
       : t("stats.cacheHits"),
   }
+})
+const effectiveBlendedPrice = computed(() => {
+  const value = sum.value
+  return value.cost !== undefined && value.tokens > 0 ? value.cost / value.tokens * 1e6 : undefined
 })
 /** Prompt tokens read from cache against every prompt token: uncached input, cache reads and cache writes. */
 const cacheEfficiency = computed(() => {
@@ -248,12 +267,20 @@ function money(value: number | undefined): string {
   return value > 0 && value < 0.01 ? `<${moneyFormat.value.format(0.01)}` : moneyFormat.value.format(value)
 }
 
+/** A cost per million tokens: `$0.42`, or `< $0.01` for a tiny effective price. */
+function unitPrice(value: number | undefined): string {
+  if (value === undefined) return "—"
+  if (value > 0 && value < 0.01) return `<${unitPriceFormat.value.format(0.01)}`
+  return unitPriceFormat.value.format(value)
+}
+
 function rate(value: number | undefined): string {
   if (value === undefined) return "—"
   return `${new Intl.NumberFormat(locale.value, { maximumFractionDigits: value < 10 ? 1 : 0 }).format(value)} tok/s`
 }
 
 function figures(value: Totals, share: number): Record<string, string> {
+  const effective = value.cost !== undefined && value.tokens > 0 ? value.cost / value.tokens * 1e6 : undefined
   return {
     requests: integer.value.format(value.requests),
     tokens: compactNumber(value.tokens, locale.value),
@@ -262,10 +289,12 @@ function figures(value: Totals, share: number): Record<string, string> {
     successRate: percent(successRate(value)),
     speed: rate(speed(value)),
     cost: money(value.cost),
+    effectivePrice: unitPrice(effective),
   }
 }
 
 function sortFigures(value: Totals, share: number): Record<string, number | undefined> {
+  const effective = value.cost !== undefined && value.tokens > 0 ? value.cost / value.tokens * 1e6 : undefined
   return {
     requests: value.requests,
     tokens: value.tokens,
@@ -274,6 +303,7 @@ function sortFigures(value: Totals, share: number): Record<string, number | unde
     successRate: successRate(value),
     speed: speed(value),
     cost: value.cost,
+    effectivePrice: effective,
   }
 }
 
@@ -407,6 +437,14 @@ defineExpose({ markdownReport, csvReport, exportCsv })
       </span>
     </div>
     <UsageTiles :tiles="tiles" />
+    <section v-if="sum.requests > 0" class="usage-efficiency-insight" :aria-label="t('stats.efficiencyInsight')">
+      <div class="efficiency-insight-main">
+        <span class="efficiency-insight-label">{{ t("stats.efficiencyInsight") }}</span>
+        <span v-if="cacheSummary?.priced" class="ui-badge efficiency-insight-badge" data-tone="primary" data-size="sm">{{ t("stats.cacheNetSavings", { amount: money(cacheSummary.savings) }) }}</span>
+        <span v-if="effectiveBlendedPrice !== undefined" class="ui-badge efficiency-insight-badge" data-tone="primary" data-size="sm">{{ t("stats.effectiveBlendedPrice", { price: unitPrice(effectiveBlendedPrice) }) }}</span>
+      </div>
+      <RouterLink class="ui-button" data-variant="secondary" data-size="sm" to="/settings/agent">{{ t("stats.tuneEfficiency") }}</RouterLink>
+    </section>
     <section v-if="cacheEfficiency" class="usage-cache-kpi" :aria-label="t('stats.cacheEfficiency')">
       <div class="cache-kpi-main">
         <div class="cache-kpi-heading">
@@ -446,7 +484,12 @@ defineExpose({ markdownReport, csvReport, exportCsv })
     <p v-if="sum.requests === 0" class="details-empty">{{ t("stats.noRequests") }}</p>
     <template v-else>
       <UsageCard :title="t('stats.trend')">
-        <UsageTrend :columns="trend.columns" :unit="trend.unit" :series="series" />
+        <template #actions>
+          <div class="ui-segmented trend-metric-switch" role="group" :aria-label="t('stats.trendMetric')">
+            <button v-for="option in TREND_METRICS" :key="option" type="button" :aria-pressed="trendMetric === option" @click="trendMetric = option">{{ t(`stats.metric.${option}`) }}</button>
+          </div>
+        </template>
+        <UsageTrend :columns="trend.columns" :unit="trend.unit" :series="series" :metric="trendMetric" />
       </UsageCard>
       <UsageCard :title="t('stats.breakdown')">
         <UsageBreakdown :rows="breakdown" :columns="breakdownColumns" :heading="t(`stats.${by}`)" :active-key="activeBreakdownKey" @select="drillDown" />
@@ -474,6 +517,12 @@ defineExpose({ markdownReport, csvReport, exportCsv })
 .token-composition-legend i { width: 7px; height: 7px; flex: none; border-radius: 50%; }
 .token-composition-legend strong { color: var(--foreground); font-family: var(--font-mono); font-size: var(--text-xs); font-variant-numeric: tabular-nums; font-weight: var(--weight-medium); }
 .details-empty { margin: 0; padding: var(--space-8) 0; color: var(--muted-foreground); font-size: var(--text-sm); text-align: center; }
+.usage-efficiency-insight { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-3); padding: var(--space-3) var(--space-4); border: 1px solid color-mix(in oklab, var(--primary) 26%, var(--border)); border-radius: var(--radius-lg); background: linear-gradient(120deg, var(--primary-soft), transparent 70%), var(--card); }
+.efficiency-insight-main { display: flex; min-width: 0; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
+.efficiency-insight-label { color: var(--primary-ink); font-size: var(--text-sm); font-weight: var(--weight-medium); }
+.efficiency-insight-badge { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+.trend-metric-switch { height: var(--control-sm); padding: 2px; }
+.trend-metric-switch > button { height: 22px; padding: 0 var(--space-2); font-size: var(--text-xs); }
 .usage-cache-kpi { display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr); gap: var(--space-4); padding: var(--space-4) var(--space-5); border: 1px solid color-mix(in oklab, var(--primary) 22%, var(--border)); border-radius: var(--radius-lg); background: linear-gradient(135deg, var(--primary-soft), transparent 72%), var(--card); }
 .cache-kpi-main { display: grid; gap: var(--space-2); align-content: start; min-width: 0; }
 .cache-kpi-heading { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--space-1) var(--space-2); }

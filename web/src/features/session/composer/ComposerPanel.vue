@@ -7,7 +7,7 @@ import type { ContextUsage, DraftAttachments, FileCandidate, ModelId, Permission
 import type { ShellMode } from "../../../rpc/shell"
 import { linkMentions, unlinkMentions, type FileMention } from "../../../mentions"
 import { parseTokenTarget } from "../../../budget"
-import { cacheHitRatio, formatShare, formatTokens } from "./usage-format"
+import { cacheHitRatio, formatShare, formatTokens, formatUsd } from "./usage-format"
 import { copyText } from "../../../clipboard"
 import { useDialogImeGuard } from "../../../components/dialog-ime"
 import { useModelsStore } from "../../../stores/models"
@@ -36,6 +36,7 @@ import { quoteInto } from "./quote"
 import { useOutputStyleCommand } from "./output-style-command"
 import { shortcutText, type ShortcutCommand } from "../../../app/shortcuts"
 import { sessionChanges, workspacePath } from "../../panes/changes/session-changes"
+import { reportCost } from "../../stats/stats"
 
 /**
  * The Session commands the menu lists, each only when given. Errors are reported by the callee; one
@@ -56,6 +57,8 @@ type SessionCommands = {
   loop?: (words: string) => CommandRun
   /** Receives the words after `/effort`; empty lists the choices. */
   effort?: (words: string) => CommandRun
+  /** Receives the words after `/tier`; empty shows the current tier and choices. */
+  tier?: (words: string) => CommandRun
   /** Receives the words after `/rename`, the new title; empty asks for one. */
   rename?: (words: string) => CommandRun
   /** Receives the words after `/btw`, a question asked beside the work. */
@@ -112,6 +115,9 @@ const props = withDefaults(defineProps<{
   selectModel: (model: ModelId) => Promise<void> | void
   reasoningEffort?: string
   selectEffort?: (effort: string | undefined) => Promise<void> | void
+  /** The service tier in use; undefined is the model's default. */
+  serviceTier?: string
+  selectServiceTier?: (tier: string | undefined) => Promise<void> | void
   /** The narrower line panel: no model menu, less vertical chrome. */
   variant?: "main" | "panel"
   placeholder?: string
@@ -128,7 +134,7 @@ const props = withDefaults(defineProps<{
   /** The message the Session suggests sending next; `accept` and `dismiss` hide it and report which. */
   suggestion?: { text: string; accept: () => void; dismiss: () => void }
 }>(), { attachments: true })
-const { t } = useI18n()
+const { t, locale } = useI18n()
 const route = useRoute()
 const router = useRouter()
 const ui = useUiStore()
@@ -167,6 +173,7 @@ const tokenTarget = computed(() => shellCommand.value === undefined ? parseToken
 const sending = computed({ get: () => draft.value.sending, set: (value) => { draft.value.sending = value } })
 const changingModel = ref(false)
 const changingEffort = ref(false)
+const changingServiceTier = ref(false)
 const changingMode = ref(false)
 /**
  * Auto, Accept edits and Plan, then Full access last, as Claude Code's bypass
@@ -744,6 +751,7 @@ function builtInCommands(): CommandEntry[] {
     { category: "session", name: "copy", available: props.sessionCommands?.copy !== undefined },
     { category: "session", name: "export", available: props.sessionCommands?.export !== undefined },
     { category: "model", name: "effort", available: props.sessionCommands?.effort !== undefined },
+    { category: "model", name: "tier", available: props.sessionCommands?.tier !== undefined },
     { category: "model", name: "permissions", available: props.permission !== undefined && props.variant !== "panel" },
     { category: "session", name: "lines", available: props.openLines !== undefined },
     { category: "session", name: "plan", available: props.planMode !== undefined },
@@ -834,7 +842,7 @@ async function acceptSuggestion(): Promise<void> {
   element?.focus()
   element?.setSelectionRange(text.value.length, text.value.length)
 }
-const canSend = computed(() => (shellCommand.value === undefined ? text.value.trim() !== "" || !noAttachments.value : shellCommand.value.command.trim() !== "" && props.shell?.busy !== true) && !sending.value && !draft.value.reading && !changingModel.value && !changingEffort.value && !changingMode.value)
+const canSend = computed(() => (shellCommand.value === undefined ? text.value.trim() !== "" || !noAttachments.value : shellCommand.value.command.trim() !== "" && props.shell?.busy !== true) && !sending.value && !draft.value.reading && !changingModel.value && !changingEffort.value && !changingServiceTier.value && !changingMode.value)
 /** A running turn can take a steer when the draft is a normal message and the caller offers `steer`. */
 const steered = computed(() => props.running && props.steer !== undefined && shellCommand.value === undefined && !commandMode.value)
 const showSteer = computed(() => steered.value && showSend.value)
@@ -849,7 +857,18 @@ const usageSummary = computed(() => {
   if (report === undefined || report.calls <= 0) return undefined
   const hit = cacheHitRatio(report)
   const tokens = formatTokens(report.totalTokens)
-  return { text: hit === undefined ? t("composer.usageChipTokens", { tokens }) : t("composer.usageChip", { share: formatShare(hit), tokens }) }
+  const cost = formatUsd(reportCost(report, (id) => models.priceOf(id), props.model), locale.value)
+  const lowCache = report.calls >= 3 && hit !== undefined && hit < 0.4
+  const text = cost === undefined
+    ? hit === undefined ? t("composer.usageChipTokens", { tokens }) : t("composer.usageChip", { share: formatShare(hit), tokens })
+    : hit === undefined
+      ? t("composer.usageChipTokensCost", { tokens, cost })
+      : t("composer.usageChipCost", { share: formatShare(hit), cost })
+  return {
+    text,
+    lowCache,
+    tooltip: lowCache ? t("composer.lowCacheHint") : t("usage.session"),
+  }
 })
 
 const usageDetails = ref<HTMLDetailsElement>()
@@ -1018,7 +1037,7 @@ async function submit(mode: "queue" | "steer" = "queue"): Promise<void> {
     await runCommand("branch")
     return
   }
-  for (const name of ["goal", "loop", "effort", "rename", "btw", "export", "retry"] as const) {
+  for (const name of ["goal", "loop", "effort", "tier", "rename", "btw", "export", "retry"] as const) {
     const handler = props.sessionCommands?.[name]
     const words = dismissed.value || handler === undefined ? undefined : commandWords(message, name)
     if (handler === undefined || words === undefined) continue
@@ -1095,7 +1114,7 @@ async function stop(): Promise<void> {
 }
 
 async function onModel(model: ModelId): Promise<void> {
-  if (changingModel.value || changingEffort.value) return
+  if (changingModel.value || changingEffort.value || changingServiceTier.value) return
   const target = draft.value
   changingModel.value = true
   target.error = ""
@@ -1109,7 +1128,7 @@ async function onModel(model: ModelId): Promise<void> {
 }
 
 async function onEffort(effort: string | undefined): Promise<void> {
-  if (!props.selectEffort || changingEffort.value || changingModel.value) return
+  if (!props.selectEffort || changingEffort.value || changingModel.value || changingServiceTier.value) return
   const target = draft.value
   changingEffort.value = true
   target.error = ""
@@ -1119,6 +1138,20 @@ async function onEffort(effort: string | undefined): Promise<void> {
     target.error = cause instanceof Error ? cause.message : String(cause)
   } finally {
     changingEffort.value = false
+  }
+}
+
+async function onServiceTier(tier: string | undefined): Promise<void> {
+  if (!props.selectServiceTier || changingServiceTier.value || changingModel.value || changingEffort.value) return
+  const target = draft.value
+  changingServiceTier.value = true
+  target.error = ""
+  try {
+    await props.selectServiceTier(tier)
+  } catch (cause) {
+    target.error = cause instanceof Error ? cause.message : String(cause)
+  } finally {
+    changingServiceTier.value = false
   }
 }
 
@@ -1665,7 +1698,7 @@ defineExpose({
             <button type="button" class="ui-menu-item" @click="ui.shortcutsOpen = true"><Keyboard aria-hidden="true" /><span>{{ t("composer.keyboardShortcuts") }}</span><kbd class="ui-kbd ui-menu-meta">{{ shortcutsKey }}</kbd></button>
           </RowActionMenu>
           <ComposerModeMenu v-if="workModes.length && variant !== 'panel'" ref="modeMenu" :modes="workModes" :current="workMode" :policy="permission?.policy" :disabled="changingMode" @select="onMode" />
-          <ComposerModelMenu v-if="variant !== 'panel'" ref="modelMenu" :model="model" :selectable="modelSelectable" :disabled="changingModel || changingEffort" :effort="reasoningEffort" :effort-selectable="selectEffort !== undefined" @select="onModel" @effort="onEffort" />
+          <ComposerModelMenu v-if="variant !== 'panel'" ref="modelMenu" :model="model" :selectable="modelSelectable" :disabled="changingModel || changingEffort || changingServiceTier" :effort="reasoningEffort" :effort-selectable="selectEffort !== undefined" :service-tier="serviceTier" :service-tier-selectable="selectServiceTier !== undefined" @select="onModel" @effort="onEffort" @service-tier="onServiceTier" />
           <button v-if="dedupedHistory.length > 0" type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :aria-label="t('composer.historySearch')" v-tooltip="{ text: t('composer.historySearch'), keys: 'Ctrl+R' }" @click="openHistorySearch">
             <History aria-hidden="true" />
           </button>
@@ -1676,12 +1709,12 @@ defineExpose({
           </button>
           <span v-if="draftTextChars >= 400 || draftAttachmentCount > 0" class="ui-badge composer-draft-tokens" data-size="sm" data-mono :data-tone="draftTokenWarning ? 'warning' : undefined" v-tooltip="draftTokenHint">{{ t("composer.draftTokens", { tokens: draftTokens }) }}</span>
           <details v-if="usageSummary && sessionId" ref="usageDetails" class="composer-popover usage-menu" @toggle="onUsageToggle" @keydown.esc="dismissUsage">
-            <summary class="ui-button usage-chip" data-variant="ghost" data-size="xs" aria-haspopup="dialog" :aria-label="usageSummary.text" v-tooltip="t('usage.session')">{{ usageSummary.text }}</summary>
+            <summary class="ui-button usage-chip" data-variant="ghost" data-size="xs" aria-haspopup="dialog" :aria-label="usageSummary.text" :data-tone="usageSummary.lowCache ? 'warning' : undefined" v-tooltip="usageSummary.tooltip">{{ usageSummary.text }}</summary>
             <div ref="usageContent" class="composer-popover-content is-end ui-popover usage-popover" :style="usageContentStyle" data-width="lg" role="dialog" :aria-label="t('usage.session')">
               <SessionUsageReport v-if="usageOpen" :session-id="sessionId" />
             </div>
           </details>
-          <ComposerContextMenu v-if="contextShown && contextUsage" ref="contextMenu" :usage="contextUsage" :running="running" :actions="contextActions" :draft-tokens="draftTokens" />
+          <ComposerContextMenu v-if="contextShown && contextUsage" ref="contextMenu" :model="model" :usage="contextUsage" :running="running" :actions="contextActions" :draft-tokens="draftTokens" />
           <button v-if="compactChipVisible" type="button" class="ui-chip composer-compact-chip" :disabled="compactingContext" :aria-busy="compactingContext" v-tooltip="t('context.compact')" @click.stop="compactContextNow">{{ t("composer.compactChip") }}</button>
           <button v-if="showStop" class="ui-icon-button" data-variant="contrast" data-size="sm" type="button" :aria-label="t('composer.stopResponse')" v-tooltip="t('composer.stopResponse')" :disabled="stopping" @click.stop="stop()">
             <Square fill="currentColor" aria-hidden="true" />
@@ -1756,6 +1789,7 @@ defineExpose({
 .command-argument { color: var(--muted-foreground); font-size: var(--text-xs); }
 .usage-menu { flex: none; }
 .usage-chip { min-width: 0; max-width: 220px; overflow: hidden; color: var(--muted-foreground); font-family: var(--font-mono); font-size: var(--text-xs); font-variant-numeric: tabular-nums; text-overflow: ellipsis; white-space: nowrap; }
+.usage-chip[data-tone="warning"] { color: color-mix(in oklab, var(--warning) 78%, var(--foreground)); }
 .usage-popover { display: grid; max-height: min(520px, 70dvh); overflow-y: auto; padding: var(--space-3) var(--space-4) var(--space-4); }
 .mention-item { display: flex; min-width: 0; align-items: center; }
 .mention-entry { display: flex; min-width: 0; align-items: center; border-radius: var(--control-md-radius); transition: background-color var(--duration-hover) ease; }

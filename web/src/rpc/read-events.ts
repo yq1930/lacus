@@ -1,6 +1,6 @@
 /** Readers for Session events and notifications, the facts the timeline folds. */
 import type { ApprovalRequest, AskCall, AutoReview, AskQuestion, PlanCall, MemberApprovalDetail, BranchSource, EventContent, ImageBlock, ModelRetry, Notification, QueueEditResult, RawBlock, RetryCause, SessionEvent, ToolResult, UserInput, WithdrawResult } from "./protocol"
-import { fail, obj, arr, str, optStr, num, bool, modelId, readPermissionPolicy, tokenCounts, type Json } from "./read-core"
+import { fail, obj, arr, str, optStr, num, finite, bool, modelId, readPermissionPolicy, tokenCounts, type Json } from "./read-core"
 import { keepToolImage } from "../tool-images"
 
 /** A user message's content blocks, kept as the server wrote them so a steer can resend them unchanged. */
@@ -296,7 +296,51 @@ function content(type: string, name: string, data: Json, at: string): EventConte
     case "context/configured": {
       const preferences = data.model_preferences === undefined ? undefined : obj(data.model_preferences, `${at}.model_preferences`)
       const reasoningEffort = preferences === undefined ? undefined : optStr(preferences, "reasoningEffort", `${at}.model_preferences`)
-      return { kind: "context-configured", model: { providerId: str(data, "provider_id", at), modelId: str(data, "model_id", at) }, ...(reasoningEffort === undefined ? {} : { reasoningEffort }) }
+      const serviceTier = preferences === undefined ? undefined : optStr(preferences, "serviceTier", `${at}.model_preferences`)
+      return {
+        kind: "context-configured",
+        model: { providerId: str(data, "provider_id", at), modelId: str(data, "model_id", at) },
+        ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
+        ...(serviceTier === undefined ? {} : { serviceTier }),
+      }
+    }
+    case "context/compaction-start": {
+      const trigger = optStr(data, "trigger", at)
+      const strategy = optStr(data, "strategy", at)
+      return {
+        kind: "compaction-start",
+        through: num(data, "through", at),
+        ...(trigger === undefined ? {} : { trigger }),
+        ...(strategy === undefined ? {} : { strategy }),
+      }
+    }
+    case "context/compaction": {
+      const status = str(data, "status", at)
+      if (status !== "completed" && status !== "skipped" && status !== "failed" && status !== "cancelled") fail(`${at}.status`, "a compaction outcome")
+      const start = data.start === undefined || data.start === null ? undefined : num(data, "start", at)
+      const strategy = optStr(data, "strategy", at)
+      const reason = optStr(data, "reason", at)
+      const error = optStr(data, "error", at)
+      const diagnostics = data.diagnostics === undefined || data.diagnostics === null ? undefined : obj(data.diagnostics, `${at}.diagnostics`)
+      const trigger = diagnostics === undefined ? undefined : optStr(diagnostics, "trigger", `${at}.diagnostics`)
+      const beforeTokens = diagnostics?.estimatedInputTokens === undefined ? undefined : finite(diagnostics, "estimatedInputTokens", `${at}.diagnostics`)
+      const afterTokens = diagnostics?.estimatedOutputTokens === undefined ? undefined : finite(diagnostics, "estimatedOutputTokens", `${at}.diagnostics`)
+      const entriesReplaced = diagnostics?.entriesReplaced === undefined ? undefined : num(diagnostics, "entriesReplaced", `${at}.diagnostics`)
+      const durationMs = diagnostics?.durationMs === undefined ? undefined : num(diagnostics, "durationMs", `${at}.diagnostics`)
+      return {
+        kind: "compaction",
+        through: num(data, "through", at),
+        status,
+        ...(start === undefined ? {} : { start }),
+        ...(strategy === undefined ? {} : { strategy }),
+        ...(trigger === undefined ? {} : { trigger }),
+        ...(reason === undefined ? {} : { reason }),
+        ...(error === undefined ? {} : { error }),
+        ...(beforeTokens === undefined ? {} : { beforeTokens }),
+        ...(afterTokens === undefined ? {} : { afterTokens }),
+        ...(entriesReplaced === undefined ? {} : { entriesReplaced }),
+        ...(durationMs === undefined ? {} : { durationMs }),
+      }
     }
     default:
       return { kind: "other" }

@@ -7,14 +7,18 @@ import UiSelect, { type UiSelectOption } from "../../components/UiSelect.vue"
 import { settingsMessages } from "../../i18n/settings"
 import { readManagement, type ManagementModel, type ManagementProvider } from "../../rpc/management"
 import { readAck } from "../../rpc/read"
+import type { ProviderModel } from "../../rpc/protocol"
 import { useConnectionStore } from "../../stores/connection"
 import { useModelsStore } from "../../stores/models"
+import { useSettingsText } from "../../i18n/settings-general"
+import { formatModelPriceMeta, formatModelPriceTooltip, type ModelPriceLabels } from "../session/composer/model-meta"
 import { messageFrom } from "./context"
 
 const props = defineProps<{ provider: ManagementProvider }>()
 const emit = defineEmits<{ updated: [provider: ManagementProvider] }>()
 const dirty = defineModel<boolean>("dirty", { default: false })
 const { t } = useI18n({ messages: settingsMessages })
+const s = useSettingsText()
 const connection = useConnectionStore()
 const query = ref("")
 const editing = ref(false)
@@ -36,8 +40,46 @@ const expectedVersion = ref<number | null>(null)
 const baseline = ref("")
 const confirm = ref<InstanceType<typeof ConfirmDialog>>()
 const models = computed(() => (props.provider.models ?? []).filter((m) => `${m.model.modelId} ${m.model.displayName}`.toLowerCase().includes(query.value.toLowerCase())))
-const allowedEfforts = computed(() => original.value?.model.metadata?.reasoning?.effortOptions ?? [])
+const allowedEfforts = computed(() => {
+  const list = [...(original.value?.model.metadata?.reasoning?.effortOptions ?? [])]
+  if (original.value?.model.metadata?.reasoning?.off === true && !list.includes("none")) list.push("none")
+  return list
+})
 const tiers = computed(() => original.value?.model.metadata?.serviceTier?.options ?? [])
+const priceLabels = computed<ModelPriceLabels>(() => ({
+  input: s("Input", "输入"),
+  output: s("Output", "输出"),
+  cacheRead: s("Cache read", "缓存读取"),
+  cacheWrite: s("Cache write", "缓存写入"),
+  contextWindow: s("Context window", "上下文窗口"),
+  longContext: s("Long-context pricing from", "长上下文计费起点"),
+  serviceTiers: s("Service tiers", "服务层级"),
+}))
+function priceModel(entry: ManagementModel["model"]): ProviderModel {
+  return {
+    id: entry.modelId,
+    name: entry.displayName,
+    contextWindow: entry.capabilities.contextWindow,
+    maxOutputTokens: entry.capabilities.maxOutputTokens,
+    price: entry.metadata?.price,
+    longContextThreshold: entry.metadata?.longContextThreshold,
+    serviceTiers: entry.metadata?.serviceTiers,
+  }
+}
+function priceMeta(entry: ManagementModel): string | undefined {
+  return formatModelPriceMeta(priceModel(entry.model))
+}
+function priceTooltip(entry: ManagementModel): string | undefined {
+  return formatModelPriceTooltip(priceModel(entry.model), priceLabels.value)
+}
+function effortBadge(entry: ManagementModel): string | undefined {
+  const value = props.provider.preferences[entry.model.modelId]?.reasoningEffort
+  return value === undefined || value === "" ? undefined : `${t("effort")}: ${value}`
+}
+function tierBadge(entry: ManagementModel): string | undefined {
+  const value = props.provider.preferences[entry.model.modelId]?.serviceTier
+  return value === undefined || value === "" ? undefined : `${t("tier")}: ${value}`
+}
 const endpointOptions = computed<UiSelectOption[]>(() => [
   { value: "", label: t("inherit") },
   ...["openai", "openai-response", "openai-response-compact", "anthropic", "gemini"].map((kind) => ({ value: kind, label: kind })),
@@ -190,7 +232,15 @@ async function save(): Promise<void> {
       <div class="provider-models">
         <div v-for="entry in models" :key="entry.model.modelId" class="settings-row">
           <button v-if="entry.actions.includes('set_enabled')" type="button" role="switch" class="ui-switch" :aria-checked="entry.enabled" :aria-label="`${t('enabled')} ${entry.model.displayName}`" :disabled="busy || connection.phase !== 'connected'" @click="toggle(entry)" />
-          <div class="settings-row-main"><strong>{{ entry.model.displayName }}</strong><small>{{ entry.model.modelId }}</small><small v-if="entry.unavailableReason">{{ reason(entry.unavailableReason) }}</small><small v-else>{{ entry.model.capabilities.contextWindow?.toLocaleString() ?? t('unknownLimits') }} · {{ entry.source }}</small></div>
+          <div class="settings-row-main">
+            <strong>{{ entry.model.displayName }}</strong><small>{{ entry.model.modelId }}</small>
+            <div v-if="priceMeta(entry) || effortBadge(entry) || tierBadge(entry)" class="provider-model-flags">
+              <small v-if="priceMeta(entry)" class="provider-model-price" :title="priceTooltip(entry)">{{ priceMeta(entry) }}</small>
+              <span v-if="effortBadge(entry)" class="ui-badge" data-size="sm">{{ effortBadge(entry) }}</span>
+              <span v-if="tierBadge(entry)" class="ui-badge" data-size="sm" data-tone="primary">{{ tierBadge(entry) }}</span>
+            </div>
+            <small v-if="entry.unavailableReason">{{ reason(entry.unavailableReason) }}</small><small v-else>{{ entry.model.capabilities.contextWindow?.toLocaleString() ?? t('unknownLimits') }} · {{ entry.source }}</small>
+          </div>
           <div class="settings-inline-actions"><button v-if="entry.actions.includes('edit')" class="ui-button" data-variant="ghost" data-size="sm" :disabled="busy" @click="open(entry)">{{ t("edit") }}</button><button v-if="entry.actions.includes('reset')" class="ui-button" data-variant="ghost" data-size="sm" :disabled="busy || connection.phase !== 'connected'" @click="remove(entry, true)">{{ t("reset") }}</button><button v-if="entry.actions.includes('delete')" class="ui-button" data-variant="danger-ghost" data-size="sm" :disabled="busy || connection.phase !== 'connected'" @click="remove(entry, false)">{{ t("remove") }}</button></div>
         </div>
       </div>
@@ -211,4 +261,6 @@ async function save(): Promise<void> {
 <style scoped>
 .models-note { margin: 0 0 var(--space-4); }
 .removed-models-title { margin: var(--space-6) 0 var(--space-2); font-size: var(--text-md); font-weight: var(--weight-medium); }
+.provider-model-flags { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
+.provider-model-price { color: var(--muted-foreground); font-family: var(--font-mono); font-size: var(--text-2xs); font-variant-numeric: tabular-nums; }
 </style>

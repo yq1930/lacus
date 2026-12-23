@@ -189,7 +189,11 @@ const model = computed(() => picked.value ?? substitute.value ?? defaulted.value
 /** Every provider was read and none offers a model, so a send could only fail. */
 const noModel = computed(() => models.available && models.providers !== undefined && models.error === "" && models.providers.length === 0)
 const reasoningEffort = ref<string>()
-watch([() => model.value?.providerId, () => model.value?.modelId], () => { reasoningEffort.value = undefined })
+const serviceTier = ref<string>()
+watch([() => model.value?.providerId, () => model.value?.modelId], () => {
+  reasoningEffort.value = undefined
+  serviceTier.value = undefined
+})
 
 function choose(dir: string): void {
   seeded = true
@@ -203,7 +207,7 @@ function choosePreset(next: PermissionPreset): void {
 }
 
 /** What a failed send made: its worktree's directory, and the Session it started with the model and effort it had. */
-type Made = { directory: string, session?: { id: string, model: string, effort: string | undefined } }
+type Made = { directory: string, session?: { id: string, model: string, effort: string | undefined, serviceTier: string | undefined } }
 /**
  * What failed sends already made, by folder and branch, for their retry: making the worktree again
  * would stop at the branch it took, and the Session again would leave the first one behind.
@@ -240,13 +244,13 @@ async function send(text: string, attachments: DraftAttachments): Promise<void> 
 /** Starts the Session `record` holds, or a new one, and sends the first message; answers the Session's id. */
 async function start(record: Made, chosen: string, text: string, attachments: DraftAttachments): Promise<string> {
   // A substitute is sent as shown: left out, the App Server would pick by its own order.
-  const selected = picked.value ?? substitute.value ?? (reasoningEffort.value === undefined ? undefined : model.value)
+  const selected = picked.value ?? substitute.value ?? (reasoningEffort.value === undefined && serviceTier.value === undefined ? undefined : model.value)
   const shape = JSON.stringify(selected === undefined ? null : [selected.providerId, selected.modelId])
   const earlier = record.session
   let sessionId: string
   if (earlier === undefined) {
-    sessionId = await sessions.create(record.directory, selected, reasoningEffort.value, chosen).catch((cause: unknown) => { throw modelFailure(cause) })
-    record.session = { id: sessionId, model: shape, effort: reasoningEffort.value }
+    sessionId = await sessions.create(record.directory, selected, reasoningEffort.value, chosen, serviceTier.value).catch((cause: unknown) => { throw modelFailure(cause) })
+    record.session = { id: sessionId, model: shape, effort: reasoningEffort.value, serviceTier: serviceTier.value }
   } else {
     // The Session made by the failed send takes what was chosen since.
     sessionId = earlier.id
@@ -257,6 +261,10 @@ async function start(record: Made, chosen: string, text: string, attachments: Dr
     if (earlier.effort !== reasoningEffort.value) {
       await chat.setEffort(sessionId, reasoningEffort.value)
       earlier.effort = reasoningEffort.value
+    }
+    if (earlier.serviceTier !== serviceTier.value) {
+      await chat.setServiceTier(sessionId, serviceTier.value)
+      earlier.serviceTier = serviceTier.value
     }
   }
   chat.open(sessionId)
@@ -335,7 +343,7 @@ function modelFailure(cause: unknown): unknown {
         </div>
       </div>
     </div>
-    <ComposerPanel ref="composer" :placeholder="t('composer.describeTask')" :draft-key="`new:${cwd}`" :running="false" :model="model" :model-selectable="true" :send="send" :stores-pastes="true" :select-model="(next) => { picked = next }" :reasoning-effort="reasoningEffort" :select-effort="(value) => { reasoningEffort = value }" :list-skills="listSkills" :permission="permissionControl" :plan-mode="{ active: planning, toggle: () => { planning = !planning } }">
+    <ComposerPanel ref="composer" :placeholder="t('composer.describeTask')" :draft-key="`new:${cwd}`" :running="false" :model="model" :model-selectable="true" :send="send" :stores-pastes="true" :select-model="(next) => { picked = next }" :reasoning-effort="reasoningEffort" :select-effort="(value) => { reasoningEffort = value }" :service-tier="serviceTier" :select-service-tier="(value) => { serviceTier = value }" :list-skills="listSkills" :permission="permissionControl" :plan-mode="{ active: planning, toggle: () => { planning = !planning } }">
       <template #status>
         <EnvironmentMenu :cwd="cwd" @select="choose" @create="environmentDialog?.open()" @edit="(folder) => environmentDialog?.open(folder)" @add-host="sshDialog?.open()" @edit-host="(host) => sshDialog?.open(host)" />
         <template v-if="inRepository">

@@ -111,6 +111,27 @@ const modelOptions = computed<UiSelectOption[]>(() => {
   }
   return list
 })
+const efforts = computed(() => model.value === undefined ? [] : models.infoOf(model.value)?.reasoningEfforts ?? [])
+const effort = ref<string>()
+const EFFORT_LABELS: Record<string, string> = {
+  none: "composer.effortNone", minimal: "composer.effortMinimal", low: "composer.effortLow",
+  medium: "composer.effortMedium", high: "composer.effortHigh", xhigh: "composer.effortXhigh",
+  max: "composer.effortMax", ultra: "composer.effortUltra",
+}
+function effortLabel(value: string): string {
+  const key = EFFORT_LABELS[value]
+  return key === undefined ? value : t(key)
+}
+const effortOptions = computed<UiSelectOption[]>(() => [
+  { value: "", label: t("composer.effortDefault") },
+  ...efforts.value.map((value) => ({ value, label: effortLabel(value) })),
+])
+function pickEffort(value: string): void {
+  effort.value = value === "" ? undefined : value
+}
+watch(() => model.value === undefined ? "" : `${model.value.providerId}\n${model.value.modelId}`, () => {
+  if (effort.value !== undefined && !efforts.value.includes(effort.value)) effort.value = undefined
+})
 function pickModel(value: string): void {
   if (value === "") return
   try {
@@ -165,6 +186,7 @@ async function send(open: boolean): Promise<void> {
     const sessionId = await start({
       cwd: dir,
       ...(model.value === undefined ? {} : { model: model.value }),
+      ...(effort.value === undefined ? {} : { effort: effort.value }),
       preset: chosen === "plan" ? newSessionPreset() : chosen,
       planning: chosen === "plan",
       text,
@@ -316,6 +338,16 @@ onBeforeUnmount(() => { mounted = false })
         :placeholder="t('composer.notConfigured')"
         @change="pickModel"
       />
+      <UiSelect
+        v-if="efforts.length > 0"
+        class="quick-entry-select quick-entry-effort"
+        size="sm"
+        :model-value="effort ?? ''"
+        :options="effortOptions"
+        :disabled="phase === 'sending'"
+        :aria-label="t('composer.reasoningEffort')"
+        @change="pickEffort"
+      />
       <span v-if="failure" class="quick-entry-failure" role="alert" :title="failure">{{ failure }}</span>
       <span class="quick-entry-keys">
         <template v-if="phase === 'sending'">
@@ -366,6 +398,7 @@ html[data-window="quick"], html[data-window="quick"] body { background: var(--ca
   border-top: 1px solid var(--border); background: color-mix(in oklab, var(--muted) 55%, var(--card));
 }
 .quick-entry-select { width: auto; max-width: 168px; flex: none; }
+.quick-entry-effort { max-width: 112px; }
 .quick-entry-failure { min-width: 0; overflow: hidden; color: var(--muted-foreground); font-size: var(--text-sm); text-overflow: ellipsis; white-space: nowrap; }
 .quick-entry-failure { color: var(--danger); }
 .quick-entry-keys { display: inline-flex; min-width: max-content; flex: 1 0 auto; align-items: center; justify-content: flex-end; gap: var(--space-3); color: var(--muted-foreground); font-size: var(--text-sm); white-space: nowrap; }

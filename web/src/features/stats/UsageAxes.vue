@@ -4,10 +4,10 @@ import { useI18n } from "vue-i18n"
 import { compactNumber } from "./stats"
 
 /** A token axis from zero to the last tick, its gridlines, the plot in the default slot and the dates under it. */
-const props = defineProps<{ ticks: number[] }>()
+const props = defineProps<{ ticks: number[]; format?: (value: number) => string }>()
 const { locale } = useI18n()
 const top = computed(() => props.ticks[props.ticks.length - 1] || 1)
-const labels = computed(() => props.ticks.map((tick) => compactNumber(tick, locale.value)))
+const labels = computed(() => props.ticks.map((tick) => props.format === undefined ? compactNumber(tick, locale.value) : props.format(tick)))
 /** The axis is as wide as its widest label, which is positioned out of flow. */
 const widest = computed(() => labels.value.reduce((wide, label) => label.length > wide.length ? label : wide, ""))
 </script>

@@ -4,13 +4,14 @@ import { useI18n } from "vue-i18n"
 import { RouterLink } from "vue-router"
 import { Check, ChevronDown, LoaderCircle, Pin, Search, Settings, Star, TriangleAlert } from "lucide-vue-next"
 import { adopt, onStoredElsewhere } from "../../../stores/storage-sync"
-import type { ModelId } from "../../../rpc/protocol"
+import type { ModelId, ProviderModel } from "../../../rpc/protocol"
 import { useModelsStore } from "../../../stores/models"
 import { useConnectionStore } from "../../../stores/connection"
 import { useToastStore } from "../../../stores/toast"
 import { withKeys } from "../../../app/shortcuts"
 import { moveInMenu } from "../../../components/menu-keys"
 import { clampPopoverX } from "../../../components/popover-clamp"
+import { formatModelPriceMeta, formatModelPriceTooltip, type ModelPriceLabels } from "./model-meta"
 
 /**
  * The model picker: the current provider's models, numbered for the keyboard,
@@ -19,7 +20,7 @@ import { clampPopoverX } from "../../../components/popover-clamp"
  * changed (no provider methods, or no `session.model.update` on this connection)
  * it only names the current model.
  */
-type Option = { providerId: string; providerName: string; modelId: string; name: string; efforts: string[] }
+type Option = { providerId: string; providerName: string; modelId: string; name: string; efforts: string[]; meta?: string; model: ProviderModel }
 type PinnedModel = { providerId: string; modelId: string }
 
 /** How many of the current provider's models the menu lists with number keys. */
@@ -63,8 +64,12 @@ const props = defineProps<{
   effort?: string
   /** False where the effort cannot be changed here. */
   effortSelectable: boolean
+  /** The service tier in use; undefined is the model's default. */
+  serviceTier?: string
+  /** False where the service tier cannot be changed here. */
+  serviceTierSelectable?: boolean
 }>()
-const emit = defineEmits<{ select: [model: ModelId]; effort: [effort: string | undefined] }>()
+const emit = defineEmits<{ select: [model: ModelId]; effort: [effort: string | undefined]; serviceTier: [tier: string | undefined] }>()
 const { t } = useI18n()
 const models = useModelsStore()
 const connection = useConnectionStore()
@@ -121,6 +126,8 @@ const options = computed<Option[]>(() => providers.value.flatMap((provider) => p
   modelId: model.id,
   name: model.name,
   efforts: model.reasoningEfforts ?? [],
+  ...(formatModelPriceMeta(model) === undefined ? {} : { meta: formatModelPriceMeta(model) }),
+  model,
 }))))
 const ownProvider = computed(() => providers.value.find((provider) => provider.providerId === props.model?.providerId) ?? providers.value[0])
 /** The current provider's first models, the current one always among them. */
@@ -156,6 +163,18 @@ const groups = computed(() => {
   return providerGroups(listed)
 })
 const efforts = computed(() => props.effortSelectable ? options.value.find(isCurrent)?.efforts ?? [] : [])
+const currentModel = computed(() => options.value.find(isCurrent)?.model)
+const serviceTiers = computed(() => props.serviceTierSelectable === true || props.effortSelectable || props.selectable ? currentModel.value?.serviceTiers ?? [] : [])
+const tierBadge = computed(() => props.serviceTier === "flex" || props.serviceTier === "priority" ? tierLabel(props.serviceTier) : undefined)
+const priceLabels = computed<ModelPriceLabels>(() => ({
+  input: t("modelMeta.input"),
+  output: t("modelMeta.output"),
+  cacheRead: t("modelMeta.cacheRead"),
+  cacheWrite: t("modelMeta.cacheWrite"),
+  contextWindow: t("modelMeta.contextWindow"),
+  longContext: t("modelMeta.longContext"),
+  serviceTiers: t("modelMeta.serviceTiers"),
+}))
 const triggerLabel = computed(() => props.model === undefined ? t("composer.notConfigured") : models.nameOf(props.model))
 /** The provider's name for its badge; a provider id is often a UUID. */
 const providerName = computed(() => providers.value.find((provider) => provider.providerId === props.model?.providerId)?.name ?? props.model?.providerId ?? "")
@@ -173,6 +192,31 @@ function isCurrent(option: Option): boolean {
 
 function label(effort: string): string {
   return EFFORT_LABELS[effort] ? t(EFFORT_LABELS[effort]!) : effort
+}
+
+function tierLabel(tier: string): string {
+  if (tier === "flex") return t("composer.serviceTierFlex")
+  if (tier === "default" || tier === "auto") return t("composer.serviceTierStandard")
+  if (tier === "priority") return t("composer.serviceTierPriority")
+  return tier
+}
+
+function tierActive(tier: string): boolean {
+  const current = props.serviceTier
+  if (tier === "default" || tier === "auto") return current === undefined || current === "default" || current === "auto"
+  return current === tier
+}
+
+function chooseServiceTier(tier: string): void {
+  closeToTrigger()
+  if (tierActive(tier)) return
+  emit("serviceTier", tier)
+}
+
+function optionTitle(option: Option): string {
+  const head = `${option.name} · ${option.providerName}`
+  const tooltip = formatModelPriceTooltip(option.model, priceLabels.value)
+  return tooltip === undefined ? head : `${head}\n${tooltip}`
 }
 
 function close(): void {
@@ -228,8 +272,8 @@ async function onToggle(): Promise<void> {
   shiftX.value = clampPopoverX(content.value)
   if (typeof matchMedia === "function" && matchMedia("(pointer: coarse)").matches) return
   if (typeof content.value?.querySelector !== "function") return
-  const selected = content.value.querySelector<HTMLElement>('[role="menuitemradio"][aria-checked="true"]')
-  const first = content.value.querySelector<HTMLElement>('[role="menuitemradio"]')
+  const selected = content.value.querySelector<HTMLElement>('[data-model-option][aria-checked="true"]')
+  const first = content.value.querySelector<HTMLElement>('[data-model-option]')
   const target = selected ?? first
   target?.focus()
 }
@@ -313,6 +357,7 @@ defineExpose({ open: () => {
     <summary class="ui-button model-trigger" data-variant="ghost" data-size="sm" aria-haspopup="menu" :aria-disabled="disabled || undefined" v-tooltip="withKeys(highestEffort ? t('composer.effortHighestWarning') : model ? `${triggerLabel} · ${providerName}` : t('composer.command.models'), 'openModelMenu')">
       <span class="model-trigger-label">{{ triggerLabel }}</span>
       <span v-if="effortLabel" class="ui-badge model-trigger-effort" data-size="sm" data-tone="primary"><TriangleAlert v-if="highestEffort" aria-hidden="true" />{{ effortLabel }}</span>
+      <span v-if="tierBadge" class="ui-badge model-trigger-tier" data-size="sm" data-tone="primary">{{ tierBadge }}</span>
     </summary>
     <div ref="content" class="composer-popover-content ui-popover model-content" :style="contentStyle" role="menu" :aria-label="t('composer.command.models')" @keydown="onKey">
       <p v-if="models.providers === undefined && !models.error" class="menu-empty"><LoaderCircle class="is-spinning" aria-hidden="true" />{{ t("composer.modelLoading") }}</p>
@@ -334,11 +379,13 @@ defineExpose({ open: () => {
                   type="button"
                   role="menuitemradio"
                   class="ui-menu-item model-option"
+                  data-model-option
                   :aria-checked="isCurrent(option)"
-                  :title="`${option.name} · ${option.providerName}`"
+                  :title="optionTitle(option)"
                   @click="select(option)"
                 >
                   <span class="model-name">{{ option.name }}</span>
+                  <span v-if="option.meta" class="model-option-meta">{{ option.meta }}</span>
                   <Check v-if="isCurrent(option)" class="ui-menu-check" aria-hidden="true" />
                 </button>
                 <button
@@ -367,12 +414,14 @@ defineExpose({ open: () => {
                   type="button"
                   role="menuitemradio"
                   class="ui-menu-item model-option"
+                  data-model-option
                   :aria-checked="isCurrent(option)"
-                  :title="`${option.name} · ${option.providerName}`"
+                  :title="optionTitle(option)"
                   :aria-keyshortcuts="String(index + 1)"
                   @click="select(option)"
                 >
                   <span class="model-name">{{ option.name }}</span>
+                  <span v-if="option.meta" class="model-option-meta">{{ option.meta }}</span>
                   <Check v-if="isCurrent(option)" class="ui-menu-check" aria-hidden="true" />
                   <kbd v-else class="ui-menu-meta">{{ index + 1 }}</kbd>
                 </button>
@@ -400,12 +449,14 @@ defineExpose({ open: () => {
                 type="button"
                 role="menuitemradio"
                 class="ui-menu-item model-option"
+                data-model-option
                 :aria-checked="isCurrent(option)"
-                :title="`${option.name} · ${option.providerName}`"
+                :title="optionTitle(option)"
                 :aria-keyshortcuts="pinnedOptions.length === 0 ? String(index + 1) : undefined"
                 @click="select(option)"
               >
                 <span class="model-name">{{ option.name }}</span>
+                <span v-if="option.meta" class="model-option-meta">{{ option.meta }}</span>
                 <Check v-if="isCurrent(option)" class="ui-menu-check" aria-hidden="true" />
                 <kbd v-else-if="pinnedOptions.length === 0" class="ui-menu-meta">{{ index + 1 }}</kbd>
               </button>
@@ -440,6 +491,19 @@ defineExpose({ open: () => {
               <p class="model-effort-hint">{{ t("composer.effortHint") }}</p>
             </div>
           </template>
+          <template v-if="serviceTiers.length">
+            <hr class="ui-menu-separator">
+            <div class="model-effort">
+              <p class="ui-menu-label model-effort-label">
+                <span>{{ t("composer.serviceTier") }}</span>
+              </p>
+              <div class="ui-segmented model-effort-control" role="group" :aria-label="t('composer.serviceTier')">
+                <button v-for="tier in serviceTiers" :key="tier" type="button" role="menuitemradio" :aria-checked="tierActive(tier)" @click="chooseServiceTier(tier)">
+                  {{ tierLabel(tier) }}
+                </button>
+              </div>
+            </div>
+          </template>
           <template v-if="others.length">
             <hr class="ui-menu-separator">
             <button
@@ -468,11 +532,13 @@ defineExpose({ open: () => {
                       type="button"
                       role="menuitemradio"
                       class="ui-menu-item model-option"
+                      data-model-option
                       :aria-checked="isCurrent(option)"
-                      :title="`${option.name} · ${option.providerName}`"
+                      :title="optionTitle(option)"
                       @click="select(option)"
                     >
                       <span class="model-name">{{ option.name }}</span>
+                      <span v-if="option.meta" class="model-option-meta">{{ option.meta }}</span>
                       <Check v-if="isCurrent(option)" class="ui-menu-check" aria-hidden="true" />
                     </button>
                     <button
@@ -510,8 +576,10 @@ defineExpose({ open: () => {
 .model-trigger-effort { flex: none; gap: 3px; }
 .model-trigger-effort > svg { width: 12px; height: 12px; }
 .model-trigger-effort > svg { color: color-mix(in oklab, var(--warning) 72%, var(--foreground)); }
+.model-trigger-tier { flex: none; }
 .model-menu[open] .model-trigger { background: var(--press); color: var(--foreground); }
-.model-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.model-name { min-width: 0; flex: 1 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.model-option-meta { flex: none; color: var(--muted-foreground); font-family: var(--font-mono); font-size: var(--text-2xs); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .model-content { display: flex; width: 248px; max-height: min(560px, calc(100dvh - 84px)); flex-direction: column; overflow-y: auto; overscroll-behavior: contain; border-radius: var(--radius-xl); padding: var(--space-1) var(--space-2); }
 .model-content .ui-menu-item { font-size: var(--text-base); }
 .model-content .ui-menu-check { color: var(--info); }

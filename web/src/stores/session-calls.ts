@@ -353,6 +353,15 @@ export function sessionCalls(deps: {
     return client().call("session.model.update", { sessionId, branchId: MAIN_BRANCH, modelPreferences: { reasoningEffort: effort ?? { action: "clear" } } }, readConfigurationOutcome)
   }
 
+  /** Sets the main line's service tier; `undefined` clears the Session's tier back to the model's default. */
+  async function setServiceTier(sessionId: string, serviceTier: string | undefined): Promise<string> {
+    return client().call("session.model.update", {
+      sessionId,
+      branchId: MAIN_BRANCH,
+      modelPreferences: { serviceTier: serviceTier === undefined || serviceTier === "" ? { action: "clear" } : serviceTier },
+    }, readConfigurationOutcome)
+  }
+
   /** Has the main line compact as if the model's window were `tokens` (`startup.autoCompactWindow`), keeping its model; `"auto"` follows the model's window again. */
   async function setAutoCompact(sessionId: string, tokens: number | "auto"): Promise<void> {
     await client().call("session.model.update", { sessionId, branchId: MAIN_BRANCH, startup: { autoCompactWindow: tokens } }, readModelUpdate)
@@ -368,5 +377,5 @@ export function sessionCalls(deps: {
     adoptModel(sessionId, result.model)
   }
 
-  return { submit, retry, stop, createLine, endLine, memberApproval, respond, allowAlways, allowForSession, answerQuestion, setPlanning, reviewPlan, sessionMethods, requestSuggestion, respondSuggestion, compact, askAside, writeGoal, writeLoop, usage, usageReport, fork, prompts, searchFiles, readFile, turnChanges, rewindTurn, withdrawInput, editQueuedInput, autoReviews, sessionPermission, setPermission, setEffort, setAutoCompact, setModel, taskOutput, callOutput, moveCall, stopTask }
+  return { submit, retry, stop, createLine, endLine, memberApproval, respond, allowAlways, allowForSession, answerQuestion, setPlanning, reviewPlan, sessionMethods, requestSuggestion, respondSuggestion, compact, askAside, writeGoal, writeLoop, usage, usageReport, fork, prompts, searchFiles, readFile, turnChanges, rewindTurn, withdrawInput, editQueuedInput, autoReviews, sessionPermission, setPermission, setEffort, setServiceTier, setAutoCompact, setModel, taskOutput, callOutput, moveCall, stopTask }
 }

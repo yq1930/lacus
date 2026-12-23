@@ -85,6 +85,7 @@ export type SessionView = {
   queued: readonly QueuedInput[]
   model: ModelId | undefined
   reasoningEffort: string | undefined
+  serviceTier: string | undefined
   /** Every line of the session, main first, in tree order. */
   lines: LineView[]
   /** Opened line transcripts, by branch id. */
@@ -252,6 +253,7 @@ export const useChatStore = defineStore("chat", () => {
       queued: [],
       model: stored?.model,
       reasoningEffort: undefined,
+      serviceTier: undefined,
       lines: [],
       branches: {},
       lastTurnEnd: undefined,
@@ -877,6 +879,7 @@ export const useChatStore = defineStore("chat", () => {
       view.sessionRunning = anyRunning(channel)
       view.model = channel.main.projection.model ?? useSessionsStore().byId.get(view.sessionId)?.model
       view.reasoningEffort = channel.main.projection.reasoningEffort
+      view.serviceTier = channel.main.projection.serviceTier
       view.lines = channel.lines.views()
       view.goal = channel.main.projection.goal
       view.loop = channel.main.projection.loop
@@ -982,6 +985,6 @@ export const useChatStore = defineStore("chat", () => {
     if (view !== undefined && branchId === MAIN_BRANCH) view.suggestion = undefined
     return calls.submit(...args)
   }
-  const { retry, stop, createLine, endLine, respond, allowAlways, allowForSession, answerQuestion, setPlanning, reviewPlan, compact, askAside, usage, usageReport, fork, prompts, writeGoal, writeLoop, setEffort, setAutoCompact, setPermission, withdrawInput, searchFiles, readFile, turnChanges, rewindTurn, memberApproval, setModel } = calls
-  return { views, open, reload, resync, receive, setPaneOpener, suggestAfter, takeSuggestion, ensureLine, retryLine, loadOlder, submit, retry, stop, createLine, endLine, respond, allowAlways, allowForSession, answerQuestion, setPlanning, reviewPlan, compact, askAside, usage, usageReport, fork, prompts, writeGoal, writeLoop, setEffort, setAutoCompact, setPermission, withdrawInput, searchFiles, readFile, turnChanges, rewindTurn, memberApproval, setModel, editQueuedInput: calls.editQueuedInput, taskOutput: calls.taskOutput, callOutput: calls.callOutput, moveCall: calls.moveCall, stopTask: calls.stopTask }
+  const { retry, stop, createLine, endLine, respond, allowAlways, allowForSession, answerQuestion, setPlanning, reviewPlan, compact, askAside, usage, usageReport, fork, prompts, writeGoal, writeLoop, setEffort, setServiceTier, setAutoCompact, setPermission, withdrawInput, searchFiles, readFile, turnChanges, rewindTurn, memberApproval, setModel } = calls
+  return { views, open, reload, resync, receive, setPaneOpener, suggestAfter, takeSuggestion, ensureLine, retryLine, loadOlder, submit, retry, stop, createLine, endLine, respond, allowAlways, allowForSession, answerQuestion, setPlanning, reviewPlan, compact, askAside, usage, usageReport, fork, prompts, writeGoal, writeLoop, setEffort, setServiceTier, setAutoCompact, setPermission, withdrawInput, searchFiles, readFile, turnChanges, rewindTurn, memberApproval, setModel, editQueuedInput: calls.editQueuedInput, taskOutput: calls.taskOutput, callOutput: calls.callOutput, moveCall: calls.moveCall, stopTask: calls.stopTask }
 })

@@ -7,11 +7,11 @@ export type MenuEntry = { category: string; name: string; description?: string; 
 export type CommandEntry = { category: string; name: string; available: boolean }
 
 /** The commands whose words follow them; choosing one in the menu fills `/name ` for them. */
-export const ARGUMENT_COMMANDS: readonly string[] = ["branch", "goal", "loop", "effort", "init", "review", "security-review", "deep-review", "rename", "btw"]
+export const ARGUMENT_COMMANDS: readonly string[] = ["branch", "goal", "loop", "effort", "tier", "init", "review", "security-review", "deep-review", "rename", "btw"]
 
 /** The words a built-in command takes, shown after its name in the menu. */
 export const COMMAND_ARGUMENTS: Readonly<Record<string, string>> = {
-  branch: "<prompt>", goal: "[args]", loop: "[interval] <prompt>", effort: "[args]", init: "[focus]", review: "[focus]",
+  branch: "<prompt>", goal: "[args]", loop: "[interval] <prompt>", effort: "[args]", tier: "[tier]", init: "[focus]", review: "[focus]",
   "security-review": "[focus]", "deep-review": "[focus]", rename: "[name]", btw: "<question>", export: "[file]",
   "output-style": "[style]", retry: "[model]",
 }

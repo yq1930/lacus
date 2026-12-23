@@ -62,6 +62,8 @@ export type RequestUsage = {
   date: string; hour?: number; providerId: string; modelId: string
   requests: number; completed: number; failed: number
   tokens: number; promptTokens: number; completionTokens: number; cacheReadTokens: number; cacheWriteTokens: number
+  /** Completion tokens spent on reasoning, across the requests. */
+  reasoningTokens: number
   /** The prompt tokens of the requests that reported cache reads. */
   cachePromptTokens: number
   /** Completion tokens of the completed requests that produced some, and the time from their calls to their output's end. */
@@ -95,6 +97,16 @@ export type ProviderModel = {
   unavailableReason?: string
   /** The reasoning effort values the model accepts, when it advertises reasoning preferences. */
   reasoningEfforts?: string[]
+  /** The model's context window in tokens, when declared. */
+  contextWindow?: number
+  /** The model's maximum output tokens, when declared. */
+  maxOutputTokens?: number
+  /** US dollars per million tokens, from the catalog's metadata pricing or raw cost. */
+  price?: UsagePrice
+  /** Input size from which the catalog charges a higher long-context price. */
+  longContextThreshold?: number
+  /** Service tier values the model accepts, when it advertises service tiers. */
+  serviceTiers?: string[]
 }
 
 export type ProviderCatalog = {
@@ -209,7 +221,10 @@ export type EventContent =
   | { kind: "tool-result"; requestId: string; results: Array<{ callId: string; result: ToolResult }> }
   | { kind: "model-end"; turnId: string; requestId: string; error?: string }
   | { kind: "usage"; turnId: string; usage: TokenCounts }
-  | { kind: "context-configured"; model: ModelId; reasoningEffort?: string }
+  | { kind: "context-configured"; model: ModelId; reasoningEffort?: string; serviceTier?: string }
+  /** Compaction started; a later `compaction` result settles it. */
+  | { kind: "compaction-start"; through: number; trigger?: string; strategy?: string }
+  | { kind: "compaction"; start?: number; through: number; status: "completed" | "skipped" | "failed" | "cancelled"; strategy?: string; trigger?: string; reason?: string; error?: string; beforeTokens?: number; afterTokens?: number; entriesReplaced?: number; durationMs?: number }
   | { kind: "exec-started"; taskId: string; callId: string; description: string }
   | { kind: "exec-ended"; taskId: string; status: ExecStatus; result: ToolResult }
   /** Work handed to a team member; `sessionId` when it goes to a member already on the team. */
@@ -366,8 +381,8 @@ export type UsageTotals = TokenCounts & { calls: number; cachePromptTokens?: num
 /** A turn of `main`, by when its first call reported. */
 export type TurnUsage = UsageTotals & { turnId: string; at: number }
 
-/** `session.usage.report`: the Session's totals, the lines that produced them, and `main`'s turns (empty from a service that does not list them). */
-export type UsageReport = UsageTotals & { branches: Array<{ branchId: string } & UsageTotals>; turns: TurnUsage[] }
+/** `session.usage.report`: the Session's totals, the lines that produced them, `main`'s turns (empty from a service that does not list them), and totals by the provider/model that made the calls. */
+export type UsageReport = UsageTotals & { branches: Array<{ branchId: string } & UsageTotals>; turns: TurnUsage[]; byModel?: Array<{ providerId: string; modelId: string } & UsageTotals> }
 
 export type MemberApprovalDescriptor = {
   delegationId: string

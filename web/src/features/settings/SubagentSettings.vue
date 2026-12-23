@@ -13,6 +13,7 @@ import { useModelsStore } from "../../stores/models"
 import { useToastStore } from "../../stores/toast"
 import GeneralSettingsStatus from "./GeneralSettingsStatus.vue"
 import { bindSettingsDirty, messageFrom, reloadSettingsOnReconnect } from "./context"
+import { formatModelPriceMeta } from "../session/composer/model-meta"
 
 /** All the tools a session has, the read-only ones, or the ones the user names. */
 type ToolChoice = "all" | "read" | "named"
@@ -83,7 +84,10 @@ async function copyPrompt(name: string, prompt: string): Promise<void> {
   }
 }
 
-const modelOptions = computed(() => models.providers?.flatMap((provider) => provider.models.map((model) => ({ key: modelKey({ providerId: provider.providerId, modelId: model.id }), label: `${provider.name} / ${model.name}` }))) ?? [])
+const modelOptions = computed(() => models.providers?.flatMap((provider) => provider.models.map((model) => {
+  const meta = formatModelPriceMeta(model)
+  return { key: modelKey({ providerId: provider.providerId, modelId: model.id }), label: `${provider.name} / ${model.name}`, ...(meta === undefined ? {} : { meta }) }
+})) ?? [])
 const toolOptions = computed<UiSelectOption[]>(() => [
   { value: "all", label: s('All tools, as the session has', '全部工具，和会话一样') },
   { value: "read", label: s('Read-only: read, glob, grep', '只读：read、glob、grep') },
@@ -94,7 +98,7 @@ const modelSelectOptions = computed<UiSelectOption[]>(() => [
   ...(draft.value?.model && !modelOptions.value.some((option) => option.key === draft.value?.model)
     ? [{ value: draft.value.model, label: s('Configured model unavailable', '已配置模型不可用'), disabled: true }]
     : []),
-  ...modelOptions.value.map((option) => ({ value: option.key, label: option.label })),
+  ...modelOptions.value.map((option) => ({ value: option.key, label: option.label, ...(option.meta === undefined ? {} : { meta: option.meta }) })),
 ])
 
 function modelKey(model: ModelId | undefined): string {

@@ -84,6 +84,8 @@ export type TimelineRow =
   | { kind: "files-rewound"; key: string; count: number }
   /** The branch's `/loop` ended: why, and the reason the model gave when it ended it. */
   | { kind: "loop-ended"; key: string; reason: LoopEnd; note?: string }
+  /** A context compaction started, completed, was skipped, failed or was cancelled. */
+  | { kind: "compaction"; key: string; state: "running" | "completed" | "skipped" | "failed" | "cancelled"; strategy?: string; trigger?: string; reason?: string; error?: string; beforeTokens?: number; afterTokens?: number; entriesReplaced?: number; durationMs?: number }
   /** A token target (`+500k`) started, continued the line, or ended (budget.ts). */
   | ({ kind: "budget"; key: string } & BudgetNotice)
   /** A member's result came back: the request it answers, by the task's first line, with its result summary, duration and worktree mark. */
@@ -124,12 +126,15 @@ export class Projection {
   /** The model the branch last adopted (`context/configured`). */
   model: ModelId | undefined
   reasoningEffort: string | undefined
+  serviceTier: string | undefined
   private answers = new Map<string, Stream>()
   private thoughts = new Map<string, Stream>()
   private requestStarts = new Map<string, number>()
   private answerParts = new Map<string, number>()
   private thoughtParts = new Map<string, number>()
   private tools = new Map<string, number>()
+  /** Compaction rows started but not settled yet, by the start event's sequence. */
+  private compactionRows = new Map<number, number>()
   /** Why the auto preset's review admitted or blocked a call, by call id; kept when older history rebuilds the projection. */
   autoReviews = new Map<string, ReviewMark>()
   /** The files `write` and `edit` changed in the turn under way. */
@@ -460,7 +465,42 @@ export class Projection {
       case "context-configured":
         this.model = content.model
         this.reasoningEffort = content.reasoningEffort
+        this.serviceTier = content.serviceTier
         break
+      case "compaction-start": {
+        if (!visible) break
+        const index = this.push({
+          kind: "compaction",
+          key: `compaction-${event.sequence}`,
+          state: "running",
+          ...(content.strategy === undefined ? {} : { strategy: content.strategy }),
+          ...(content.trigger === undefined ? {} : { trigger: content.trigger }),
+        })
+        this.compactionRows.set(event.sequence, index)
+        break
+      }
+      case "compaction": {
+        const start = content.start
+        const index = start === undefined ? undefined : this.compactionRows.get(start)
+        if (start !== undefined) this.compactionRows.delete(start)
+        const fields = {
+          state: content.status,
+          ...(content.strategy === undefined ? {} : { strategy: content.strategy }),
+          ...(content.trigger === undefined ? {} : { trigger: content.trigger }),
+          ...(content.reason === undefined ? {} : { reason: content.reason }),
+          ...(content.error === undefined ? {} : { error: content.error }),
+          ...(content.beforeTokens === undefined ? {} : { beforeTokens: content.beforeTokens }),
+          ...(content.afterTokens === undefined ? {} : { afterTokens: content.afterTokens }),
+          ...(content.entriesReplaced === undefined ? {} : { entriesReplaced: content.entriesReplaced }),
+          ...(content.durationMs === undefined ? {} : { durationMs: content.durationMs }),
+        }
+        if (index !== undefined && this.rows[index]?.kind === "compaction") {
+          this.update(index, fields)
+        } else if (visible) {
+          this.push({ kind: "compaction", key: `compaction-${event.sequence}`, ...fields })
+        }
+        break
+      }
       case "other":
         break
     }

@@ -5,10 +5,13 @@ import { Ban, CircleCheck, CircleX, Copy, GitBranch, LoaderCircle, MessageSquare
 import { copyText } from "../../../clipboard"
 import { useChatStore, type SessionMember } from "../../../stores/chat"
 import { useConnectionStore } from "../../../stores/connection"
+import { useModelsStore } from "../../../stores/models"
 import { usePanesStore } from "../../../stores/panes"
 import { useToastStore } from "../../../stores/toast"
 import { useUiStore } from "../../../stores/ui"
 import { formatElapsedSeconds } from "../../session/transcript/timeline-time"
+import { formatTokens, formatUsd } from "../../session/composer/usage-format"
+import { reportCost } from "../../stats/stats"
 import MemberConversation from "./MemberConversation.vue"
 import { memberStatus, memberTask } from "./member-state"
 import { useMemberStop } from "./stop-members"
@@ -18,6 +21,7 @@ const props = defineProps<{ sessionId: string }>()
 const { t, locale } = useI18n()
 const chat = useChatStore()
 const connection = useConnectionStore()
+const models = useModelsStore()
 const panes = usePanesStore()
 const toast = useToastStore()
 const ui = useUiStore()
@@ -196,6 +200,42 @@ function stopMember(member: SessionMember): void {
   if (member.sessionId === undefined) return
   void stopOne(member.sessionId)
 }
+
+function viewOf(member: SessionMember) {
+  return member.sessionId === undefined ? undefined : chat.views[member.sessionId]
+}
+
+function memberModelName(member: SessionMember): string | undefined {
+  const model = viewOf(member)?.model
+  return model === undefined ? undefined : models.nameOf(model)
+}
+
+function memberUsage(member: SessionMember): string | undefined {
+  const view = viewOf(member)
+  const report = view?.usageReport
+  if (report === undefined || report.totalTokens <= 0) return undefined
+  const tokens = formatTokens(report.totalTokens)
+  const cost = formatUsd(reportCost(report, (id) => models.priceOf(id), view?.model), locale.value)
+  return cost === undefined ? tokens : `${tokens} · ${cost}`
+}
+
+let usageMounted = true
+const usagePending = new Set<string>()
+onBeforeUnmount(() => { usageMounted = false })
+watch(() => [props.sessionId, members.value.map((member) => `${member.sessionId ?? ""}:${member.finish?.at ?? ""}`).join("|")] as const, () => {
+  if (models.available && models.providers === undefined) void models.load()
+  const owner = props.sessionId
+  for (const member of members.value) {
+    const sessionId = member.sessionId
+    if (sessionId === undefined || usagePending.has(sessionId)) continue
+    const view = chat.views[sessionId]
+    if (view === undefined || view.usageReport !== undefined || !view.methods.includes("session.usage.report")) continue
+    usagePending.add(sessionId)
+    void chat.usageReport(sessionId).then((report) => {
+      if (usageMounted && props.sessionId === owner && chat.views[sessionId] === view) view.usageReport = report
+    }).catch(() => undefined).finally(() => { usagePending.delete(sessionId) })
+  }
+}, { immediate: true })
 </script>
 
 <template>
@@ -242,9 +282,10 @@ function stopMember(member: SessionMember): void {
               <span class="member-task">{{ memberTask(member) || t("members.member") }}</span>
               <span v-if="activities.get(member.requestId)" class="member-activity">{{ activities.get(member.requestId) }}</span>
             </span>
+            <span v-if="memberModelName(member)" class="ui-badge member-model" data-size="sm">{{ memberModelName(member) }}</span>
             <span v-if="stepsOf(member) > 0" class="ui-badge member-steps" data-size="sm" data-mono>{{ t("members.toolSteps", { count: stepsOf(member) }, stepsOf(member)) }}</span>
             <GitBranch v-if="member.worktree" :size="13" class="member-worktree" role="img" :aria-label="t('members.worktree')" v-tooltip="t('members.worktreeHint')" />
-            <span class="member-meta">{{ t(`members.status.${memberStatus(member)}`) }} · {{ elapsed(member) }}</span>
+            <span class="member-meta">{{ t(`members.status.${memberStatus(member)}`) }} · {{ elapsed(member) }}<template v-if="memberUsage(member)"> · {{ memberUsage(member) }}</template></span>
           </button>
           <div v-if="member.finish !== undefined" class="member-actions">
             <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :disabled="summaryOf(member) === ''" :aria-label="t('members.copySummary')" v-tooltip="t('members.copySummary')" @click.stop="copySummary(member)">
@@ -300,7 +341,8 @@ function stopMember(member: SessionMember): void {
 .member-activity { min-width: 0; overflow: hidden; color: var(--muted-foreground); font-size: var(--text-xs); text-overflow: ellipsis; white-space: nowrap; }
 .member-worktree { flex: none; color: var(--muted-foreground); }
 .member-steps { flex: none; }
-.member-meta { flex: none; color: var(--muted-foreground); font-size: var(--text-xs); font-variant-numeric: tabular-nums; }
+.member-model { flex: none; max-width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--primary-ink); }
+.member-meta { min-width: 0; flex: 0 1 auto; overflow: hidden; color: var(--muted-foreground); font-size: var(--text-xs); font-variant-numeric: tabular-nums; text-overflow: ellipsis; white-space: nowrap; }
 .member-actions { display: flex; flex: none; align-items: center; gap: 1px; opacity: 0; transition: opacity var(--duration-hover) ease; }
 .member-item:is(:hover, :focus-within) .member-actions { opacity: 1; }
 @media (hover: none) { .member-actions { opacity: 1; } }
