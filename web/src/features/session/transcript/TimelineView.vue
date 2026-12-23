@@ -305,6 +305,13 @@ const settled = computed(() => groupRows(settledRows.value, view.value))
 const activeRows = computed(() => props.transcript?.active ?? props.rows ?? emptyRows)
 const active = computed(() => groupRows(activeRows.value, view.value))
 const count = computed(() => settled.value.length + active.value.length)
+/** The timeline's bottom row already shows the thinking line, so the processing row steps aside for it. */
+const thinkingVisibleAtBottom = computed(() => {
+  const entry = active.value.at(-1)
+  if (entry?.kind !== "work") return false
+  return entry.items.some((item) => item.kind === "thinking" && item.running)
+    && !entry.items.some((item) => item.kind === "tool" && item.status === "running")
+})
 /** The latest running step under way, so the processing row says what is happening after long output scrolls past. */
 const activeStatus = computed(() => {
   for (let groupIndex = active.value.length - 1; groupIndex >= 0; groupIndex--) {
@@ -1449,7 +1456,7 @@ onBeforeUnmount(() => {
           @dismiss="emit('dismissShell', run.runId)"
         />
       </div>
-      <div v-if="running" class="processing-row" role="status"><LoaderCircle :size="14" class="is-spinning" aria-hidden="true" /><span v-if="retryNote" class="processing-retry" v-tooltip="retryNote.message || undefined">{{ retryNote.reason }}</span><span v-else>{{ activeStatus }}</span><span class="processing-meta" aria-hidden="true"><template v-if="retryNote">{{ retryNote.wait }} · </template>{{ elapsed }}<template v-if="interruptible"> · {{ t("work.interruptHint") }}</template></span></div>
+      <div v-if="running && (retryNote !== undefined || !thinkingVisibleAtBottom)" class="processing-row" role="status"><LoaderCircle :size="14" class="is-spinning" aria-hidden="true" /><span v-if="retryNote" class="processing-retry" v-tooltip="retryNote.message || undefined">{{ retryNote.reason }}</span><span v-else class="processing-label">{{ activeStatus }}</span><span class="processing-meta" aria-hidden="true"><template v-if="retryNote">{{ retryNote.wait }} · </template>{{ elapsed }}<template v-if="interruptible"> · {{ t("work.interruptHint") }}</template></span></div>
     </div>
     <nav v-if="showRail" class="timeline-rail" :data-find="findOpen || undefined" :style="{ height: `${railHeight}px` }" :aria-label="t('timeline.rail')">
       <TimelineContents v-if="markers.length >= RAIL_MIN_MARKERS || contents.length > 0" :entries="markers" :pinned="pinnedSequences" :current="currentMarker" @jump="jumpToMarker" />

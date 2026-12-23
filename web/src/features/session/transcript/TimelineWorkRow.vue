@@ -176,10 +176,11 @@ function setFilter(next: WorkFilter): void {
 const isRunning = (item: WorkItem): boolean => item.kind === "thinking" ? item.running : item.status === "running"
 const running = computed(() => props.items.some(isRunning))
 const runningTools = computed(() => props.items.filter((item) => item.kind === "tool" && item.status === "running").length)
-/** Folded, a working group shows every step under way, so parallel calls stay visible. */
+/** Folded, a working group shows the running tool steps under way, so parallel calls stay visible;
+    a running thought already reads in the group line and is not repeated beneath it. */
 const liveItems = computed<WorkItem[]>(() => {
   if (props.expanded) return []
-  return props.items.filter(isRunning)
+  return props.items.filter((item) => item.kind === "tool" && item.status === "running")
 })
 /** Folded, up to two failed steps surface below the summary so a failure needs no extra click. */
 const failedItems = computed<WorkItem[]>(() => {
