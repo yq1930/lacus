@@ -17,6 +17,9 @@ export const useGitStore = defineStore("git", () => {
   const asking = new Set<string>()
   /** Each directory's changed files by workspace-relative path, refreshed whenever `changes(cwd)` succeeds. */
   const changedByRoot = ref<Record<string, Readonly<Record<string, string>>>>({})
+  /** Per-scope (staged vs unstaged/untracked) status maps so AM/MD/RM/CM diffs keep exact scope status. */
+  const stagedByRoot = ref<Record<string, Readonly<Record<string, string>>>>({})
+  const unstagedByRoot = ref<Record<string, Readonly<Record<string, string>>>>({})
   /** Bumped whenever a directory's changed files were invalidated by a Git write. */
   const changesRevision = ref<Record<string, number>>({})
   /** Latest `changes` request per normalized directory, so an older reply cannot overwrite a newer one. */
@@ -41,16 +44,21 @@ export const useGitStore = defineStore("git", () => {
 
   function rememberChanges(cwd: string, found: GitChanges): void {
     const map: Record<string, string> = {}
-    const add = (file: GitChangedFile): void => {
+    const stagedMap: Record<string, string> = {}
+    const unstagedMap: Record<string, string> = {}
+    const addTo = (target: Record<string, string>, file: GitChangedFile): void => {
       const path = relativeToCwd(found.root, cwd, file.path)
       if (path === undefined || path === "") return
-      const existing = map[path]
-      if (existing === undefined || (STATUS_PRIORITY[file.status] ?? 0) > (STATUS_PRIORITY[existing] ?? 0)) map[path] = file.status
+      const existing = target[path]
+      if (existing === undefined || (STATUS_PRIORITY[file.status] ?? 0) > (STATUS_PRIORITY[existing] ?? 0)) target[path] = file.status
     }
-    for (const file of found.staged) add(file)
-    for (const file of found.unstaged) add(file)
-    for (const file of found.untracked) add(file)
-    changedByRoot.value = { ...changedByRoot.value, [normalizeDir(cwd)]: map }
+    for (const file of found.staged) { addTo(map, file); addTo(stagedMap, file) }
+    for (const file of found.unstaged) { addTo(map, file); addTo(unstagedMap, file) }
+    for (const file of found.untracked) { addTo(map, file); addTo(unstagedMap, file) }
+    const key = normalizeDir(cwd)
+    changedByRoot.value = { ...changedByRoot.value, [key]: map }
+    stagedByRoot.value = { ...stagedByRoot.value, [key]: stagedMap }
+    unstagedByRoot.value = { ...unstagedByRoot.value, [key]: unstagedMap }
   }
 
   /** The changed files last read under `cwd`, keyed by `normalizeDir(cwd)`. */
@@ -58,12 +66,28 @@ export const useGitStore = defineStore("git", () => {
     return changedByRoot.value[normalizeDir(cwd)]
   }
 
+  /** Status of `relative` specifically in the staged or unstaged scope, avoiding AM/MD/RM collapse. */
+  function changeStatus(cwd: string, relative: string, staged: boolean): string | undefined {
+    const key = normalizeDir(cwd)
+    const scoped = staged ? stagedByRoot.value[key] : unstagedByRoot.value[key]
+    return scoped?.[relative]
+  }
+
   function invalidateChanges(cwd: string): void {
     const key = normalizeDir(cwd)
     changesRevision.value = { ...changesRevision.value, [key]: (changesRevision.value[key] ?? 0) + 1 }
-    if (changedByRoot.value[key] === undefined) return
-    const { [key]: _, ...rest } = changedByRoot.value
-    changedByRoot.value = rest
+    if (changedByRoot.value[key] !== undefined) {
+      const { [key]: _, ...rest } = changedByRoot.value
+      changedByRoot.value = rest
+    }
+    if (stagedByRoot.value[key] !== undefined) {
+      const { [key]: _, ...rest } = stagedByRoot.value
+      stagedByRoot.value = rest
+    }
+    if (unstagedByRoot.value[key] !== undefined) {
+      const { [key]: _, ...rest } = unstagedByRoot.value
+      unstagedByRoot.value = rest
+    }
   }
 
   /** Looks up the directories not known yet; one request for all of them. */
@@ -166,5 +190,5 @@ export const useGitStore = defineStore("git", () => {
     places.value = rest
   }
 
-  return { places, changedByRoot, changesRevision, changesFor, available, changesAvailable, discardAvailable, applyPatchAvailable, logAvailable, inspect, linkedMain, status, pullRequest, jobLogs, createWorktree, removeWorktree, changes, diff, stage, unstage, discard, applyPatch, commit, log, show }
+  return { places, changedByRoot, changesRevision, changesFor, changeStatus, available, changesAvailable, discardAvailable, applyPatchAvailable, logAvailable, inspect, linkedMain, status, pullRequest, jobLogs, createWorktree, removeWorktree, changes, diff, stage, unstage, discard, applyPatch, commit, log, show }
 })

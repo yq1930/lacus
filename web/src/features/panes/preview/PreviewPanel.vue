@@ -338,6 +338,13 @@ function detachFrameListener(): void {
   window.removeEventListener("message", onFrameMessage)
 }
 
+function requestArtifactHandshake(): void {
+  const { artifact, reload } = preview.value
+  const frame = artifactFrame.value?.contentWindow
+  if (artifact === undefined || delivered === reload || frame == null) return
+  frame.postMessage({ lacusArtifact: "ping" }, "*")
+}
+
 onMounted(attachFrameListener)
 onActivated(() => {
   attachFrameListener()
@@ -345,6 +352,7 @@ onActivated(() => {
   void nextTick(() => {
     attachSurfaceObserver()
     syncStageSize()
+    requestArtifactHandshake()
   })
 })
 onDeactivated(() => {
@@ -430,7 +438,7 @@ watch(() => shown.value?.logs, async () => {
       <BrowserView v-if="preview.browser" :key="sessionId" :session-id="sessionId" @page="browserUrl = $event" @hud="browserHud = $event" />
       <div v-else-if="preview.artifact || preview.url" ref="surface" class="preview-surface" :data-device="deviceMode === 'full' ? undefined : deviceMode">
         <div class="preview-device" :style="deviceStyle">
-          <iframe v-if="preview.artifact" ref="artifactFrame" :key="`artifact#${preview.reload}`" class="preview-frame" :src="ARTIFACT_PAGE" :title="t(`preview.${preview.artifact.kind}`)" sandbox="allow-scripts" />
+          <iframe v-if="preview.artifact" ref="artifactFrame" :key="`artifact#${preview.reload}`" class="preview-frame" :src="ARTIFACT_PAGE" :title="t(`preview.${preview.artifact.kind}`)" sandbox="allow-scripts" @load="requestArtifactHandshake" />
           <iframe v-else-if="preview.url" :key="`${preview.url}#${preview.reload}`" class="preview-frame" :src="preview.url" :title="t('preview.title')" sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-modals allow-downloads" />
         </div>
       </div>

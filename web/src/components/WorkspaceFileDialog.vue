@@ -191,7 +191,7 @@ function scrollActive(): void {
   })
 }
 function onKeydown(event: KeyboardEvent): void {
-  if (event.isComposing || event.keyCode === 229) {
+  if (event.isComposing || event.keyCode === 229 || ime.composing.value || ime.recentlyComposing()) {
     if (event.key === "Escape") event.stopPropagation()
     return
   }

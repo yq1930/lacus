@@ -27,14 +27,17 @@ const clearKey = ref(false)
 const accessKey = ref("")
 const sessionToken = ref("")
 const proxy = ref("")
-const timeout = ref("")
+const timeout = ref<string | number>("")
 const enabled = ref(true)
 const models = ref("")
 /** The limits the listed models get where they declare none; a model without them stays out of the model menu. */
 const CONTEXT_LIMIT = "128000"
 const OUTPUT_LIMIT = "8192"
-const contextLimit = ref(CONTEXT_LIMIT)
-const outputLimit = ref(OUTPUT_LIMIT)
+const contextLimit = ref<string | number>(CONTEXT_LIMIT)
+const outputLimit = ref<string | number>(OUTPUT_LIMIT)
+function numericText(value: string | number): string {
+  return String(value ?? "").trim()
+}
 const headers = ref<{ name: string; value: string; remove: boolean; existing: boolean }[]>([])
 const saving = ref(false)
 const error = ref("")
@@ -47,7 +50,7 @@ const accountOwned = computed(() => !!props.provider && props.provider.credentia
 const authTypes = computed(() => props.drivers.find((d) => d.driverKind === driver.value)?.authTypes ?? [])
 const driverOptions = computed<UiSelectOption[]>(() => props.drivers.map((d) => ({ value: d.driverKind, label: d.driverKind })))
 const authOptions = computed<UiSelectOption[]>(() => authTypes.value.map((kind) => ({ value: kind, label: kind })))
-function snapshot(): string { return JSON.stringify([id.value, name.value, driver.value, auth.value, authHeader.value, prefix.value, baseUrl.value, key.value, clearKey.value, accessKey.value, sessionToken.value, proxy.value, timeout.value, enabled.value, models.value, contextLimit.value, outputLimit.value, headers.value]) }
+function snapshot(): string { return JSON.stringify([id.value, name.value, driver.value, auth.value, authHeader.value, prefix.value, baseUrl.value, key.value, clearKey.value, accessKey.value, sessionToken.value, proxy.value, numericText(timeout.value), enabled.value, models.value, numericText(contextLimit.value), numericText(outputLimit.value), headers.value]) }
 function adopt(): void {
   const p = props.provider, c = p?.connection
   id.value = p?.providerId ?? crypto.randomUUID()
@@ -98,18 +101,20 @@ function patch(): Record<string, unknown> {
   }
   if (enabled.value !== p.enabled) changes.enabled = enabled.value
   const network: Record<string, unknown> = {}
+  const timeoutText = numericText(timeout.value)
   if (proxy.value !== (c?.proxyUrl ?? "")) network.proxy = proxy.value ? { action: "set", value: proxy.value } : { action: "clear" }
-  if (timeout.value !== (c?.timeoutMs?.toString() ?? "")) network.timeoutMs = timeout.value ? { action: "set", value: Number(timeout.value) } : { action: "clear" }
+  if (timeoutText !== (c?.timeoutMs?.toString() ?? "")) network.timeoutMs = timeoutText ? { action: "set", value: Number(timeoutText) } : { action: "clear" }
   if (Object.keys(network).length) changes.network = network
   return changes
 }
 function newConnection(): Record<string, unknown> {
+  const timeoutText = numericText(timeout.value)
   return {
     driverKind: driver.value, baseUrl: baseUrl.value,
     auth: { type: auth.value, ...(["api_key", "custom_header"].includes(auth.value) ? { headerName: authHeader.value } : {}), ...(auth.value === "api_key" ? { prefix: prefix.value } : {}) },
     ...(credential() ? { credential: credential() } : {}),
     headers: Object.fromEntries(headers.value.filter((h) => !h.remove && h.name && h.value).map((h) => [h.name, h.value])),
-    ...(proxy.value || timeout.value ? { network: { ...(proxy.value ? { proxy: proxy.value } : {}), ...(timeout.value ? { timeoutMs: Number(timeout.value) } : {}) } } : {}),
+    ...(proxy.value || timeoutText ? { network: { ...(proxy.value ? { proxy: proxy.value } : {}), ...(timeoutText ? { timeoutMs: Number(timeoutText) } : {}) } } : {}),
   }
 }
 async function save(): Promise<void> {
@@ -125,7 +130,7 @@ async function save(): Promise<void> {
     const p = props.provider
     const requestedModels = [...new Set(models.value.split(/[\n,]/).map((v) => v.trim()).filter(Boolean))]
     const entries: ModelEntry[] = requestedModels.map((modelId) => probed.value?.find((m) => m.modelId === modelId) ?? { modelId, displayName: modelId, status: "active", capabilities: { modalities: ["text"], toolCalling: true, streaming: true, structuredOutput: true, vision: false, audio: false, reasoning: false } })
-      .map((entry) => ({ ...entry, capabilities: { ...entry.capabilities, contextWindow: entry.capabilities.contextWindow ?? Number(contextLimit.value), maxOutputTokens: entry.capabilities.maxOutputTokens ?? Number(outputLimit.value) } }))
+      .map((entry) => ({ ...entry, capabilities: { ...entry.capabilities, contextWindow: entry.capabilities.contextWindow ?? Number(numericText(contextLimit.value)), maxOutputTokens: entry.capabilities.maxOutputTokens ?? Number(numericText(outputLimit.value)) } }))
     const result = await connection.client.call(p ? "provider.update" : "provider.create", p ? { providerId: p.providerId, expectedVersion: version.value, patch: patch() } : { providerId: id.value, displayName: name.value, enabled: enabled.value, connection: newConnection(), models: entries }, readManagementProvider)
     if (!mounted) return
     key.value = ""
@@ -143,7 +148,7 @@ async function save(): Promise<void> {
   } finally { if (mounted) saving.value = false }
 }
 function validateTimeout(): boolean {
-  const timeoutValue = timeout.value.trim()
+  const timeoutValue = numericText(timeout.value)
   const timeoutNumber = Number(timeoutValue)
   if (timeoutValue !== "" && (!/^\d+$/.test(timeoutValue) || !Number.isSafeInteger(timeoutNumber) || timeoutNumber <= 0)) {
     error.value = t("timeoutInvalid")

@@ -1419,7 +1419,7 @@ function popoverOpen(): boolean {
 function onKeydown(event: KeyboardEvent): void {
   if (event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "r") {
     event.preventDefault()
-    if (event.isComposing || composing.value || event.keyCode === 229) return
+    if (event.isComposing || composing.value || event.keyCode === 229 || pasteIme.recentlyComposing()) return
     if (dedupedHistory.value.length > 0) {
       event.stopPropagation()
       if (historySearchOpen.value) moveHistorySearch(1)
@@ -1427,7 +1427,7 @@ function onKeydown(event: KeyboardEvent): void {
     }
     return
   }
-  if (event.isComposing || composing.value || event.keyCode === 229) return
+  if (event.isComposing || composing.value || event.keyCode === 229 || pasteIme.recentlyComposing()) return
   if (historySearchOpen.value) {
     onHistorySearchKeydown(event)
     return

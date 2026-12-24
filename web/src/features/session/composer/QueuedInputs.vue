@@ -191,7 +191,6 @@ async function withdrawAll(): Promise<void> {
   const snapshot = [...props.items]
   try {
     const outcomes = await Promise.allSettled(snapshot.map((item) => chat.withdrawInput(sessionId, item.id, undefined)))
-    if (unmounted) return
     const restored: QueuedInput[] = []
     let started = 0
     let failed = 0
@@ -202,6 +201,7 @@ async function withdrawAll(): Promise<void> {
       else failed++
     })
     if (restored.length > 0) restoreQueued(drafts.get(`session:${sessionId}:main`), restored)
+    if (unmounted) return
     if (started > 0) {
       toast.push({
         tone: "info",

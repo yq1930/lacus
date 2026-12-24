@@ -257,7 +257,7 @@ function onTriggerKey(event: KeyboardEvent): void {
 }
 
 function onMenuKey(event: KeyboardEvent): void {
-  if (event.isComposing || event.keyCode === 229 || composing.value) {
+  if (event.isComposing || event.keyCode === 229 || composing.value || ime.composing.value || ime.recentlyComposing()) {
     if (event.key === "Escape") event.stopPropagation()
     return
   }

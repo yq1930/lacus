@@ -12,7 +12,12 @@
 // runs scripts and loads web resources but makes no requests and reaches nothing
 // of the workspace.
 addEventListener("message", function (event) {
-  if (event.source !== parent || !event.data || typeof event.data.html !== "string") return
+  if (event.source !== parent || !event.data) return
+  if (event.data.lacusArtifact === "ping") {
+    parent.postMessage({ lacusArtifact: "ready" }, "*")
+    return
+  }
+  if (typeof event.data.html !== "string") return
   document.open()
   document.write(event.data.html)
   document.close()

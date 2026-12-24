@@ -5,6 +5,7 @@ import { ChevronLeft, Copy, GitBranch, LoaderCircle, MessageSquarePlus, Square }
 import { copyText } from "../../../clipboard"
 import { useChatStore, type SessionMember } from "../../../stores/chat"
 import { useModelsStore } from "../../../stores/models"
+import { usePanesStore } from "../../../stores/panes"
 import { useToastStore } from "../../../stores/toast"
 import { useUiStore } from "../../../stores/ui"
 import TimelineView from "../../session/transcript/TimelineView.vue"
@@ -21,6 +22,7 @@ const emit = defineEmits<{ back: [] }>()
 const { t, locale } = useI18n()
 const chat = useChatStore()
 const models = useModelsStore()
+const panes = usePanesStore()
 const toast = useToastStore()
 const ui = useUiStore()
 const root = ref<HTMLElement>()
@@ -75,6 +77,8 @@ function onKeydown(event: KeyboardEvent): void {
   if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return
   if (root.value?.isConnected !== true) return
   if (typeof document !== "undefined" && typeof document.querySelector === "function" && document.querySelector("dialog[open]") !== null) return
+  const targetNode = typeof Node !== "undefined" && event.target instanceof Node ? event.target : null
+  if (!panes.focused && (targetNode === null || root.value.contains(targetNode) !== true)) return
   const target = event.target
   if (typeof HTMLElement !== "undefined" && target instanceof HTMLElement && (target.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName))) return
   event.preventDefault()

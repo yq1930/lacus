@@ -3,6 +3,7 @@ import { computed, nextTick, onBeforeUnmount, ref, watch } from "vue"
 import { useI18n } from "vue-i18n"
 import { Check, ChevronDown, Copy, GitBranch, Pencil, Quote, Repeat, Undo2, X } from "lucide-vue-next"
 import { copyText } from "../../../clipboard"
+import { recentlyComposing } from "../../../components/dialog-ime"
 import { linkMentions, unlinkMentions, type FileMention } from "../../../mentions"
 import type { ImageBlock } from "../../../rpc/protocol"
 import type { MessageEditing } from "../rewind"
@@ -158,7 +159,7 @@ async function sendEdit(): Promise<void> {
 
 /** Enter sends and Shift+Enter breaks the line, as in the composer; Escape leaves the edit. */
 function onEditKey(event: KeyboardEvent): void {
-  if (event.isComposing || event.keyCode === 229) return
+  if (event.isComposing || event.keyCode === 229 || recentlyComposing()) return
   if (event.key === "Escape") {
     event.preventDefault()
     event.stopPropagation()

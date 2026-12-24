@@ -15,7 +15,7 @@ import { useUiStore } from "../../../stores/ui"
 import { formatElapsedSeconds } from "../../session/transcript/timeline-time"
 import { formatTokens, formatUsd } from "../../session/composer/usage-format"
 import { reportCost } from "../../stats/stats"
-import { sessionChanges } from "../changes/session-changes"
+import { sessionChanges, workspacePath } from "../changes/session-changes"
 import MemberConversation from "./MemberConversation.vue"
 import { memberStatus, memberTask } from "./member-state"
 import { useMemberUsageReports } from "./member-usage"
@@ -276,7 +276,7 @@ const memberFiles = computed(() => {
     if (changes.length === 0) continue
     const list: TouchedFile[] = []
     for (const item of changes) {
-      const relative = normalizeTouched(item.path)
+      const relative = normalizeTouched(workspacePath(item.path, memberCwd ?? parentCwd.value))
       const name = relative.split("/").at(-1) ?? relative
       list.push({ path: item.path, relative, name })
       let set = owners.get(relative)
@@ -305,7 +305,11 @@ function isConflicted(relative: string): boolean {
 
 async function openMemberFile(path: string): Promise<void> {
   try {
-    await fileStore.open(props.sessionId, path)
+    const opened = await fileStore.open(props.sessionId, path)
+    if (!opened) {
+      toast.push({ tone: "danger", title: t("terminal.fileNotInWorkspace"), description: path })
+      return
+    }
     panes.open(props.sessionId, "files")
   } catch (cause) {
     toast.push({ tone: "danger", title: t("chat.openFailed"), description: cause instanceof Error ? cause.message : String(cause) })

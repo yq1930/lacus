@@ -152,17 +152,23 @@ async function loadGitDiff(): Promise<void> {
   }
 }
 
+const diffScopeStatus = computed(() => cwd.value === undefined || relativePath.value === undefined ? undefined : git.changeStatus(cwd.value, relativePath.value, diffStaged.value))
+
 const fileHunkActions = computed<readonly ("stage" | "unstage" | "discard")[]>(() => {
-  const status = gitStatus.value
+  const status = diffScopeStatus.value ?? gitStatus.value
   if (!git.applyPatchAvailable || diffBinary.value || diffTruncated.value || status === undefined || status === "?" || status === "R" || status === "C") return []
   return diffStaged.value ? ["unstage"] : ["stage", "discard"]
 })
 
 function hunkFilePatch(hunk: { header: string; patch: string }): string {
   const relative = relativePath.value ?? label.value
-  const status = gitStatus.value
-  const oldHeader = status === "A" || status === "?" ? "/dev/null" : `a/${relative}`
-  const newHeader = status === "D" ? "/dev/null" : `b/${relative}`
+  const status = diffScopeStatus.value ?? gitStatus.value
+  let oldHeader = status === "A" || status === "?" ? "/dev/null" : `a/${relative}`
+  let newHeader = status === "D" ? "/dev/null" : `b/${relative}`
+  for (const line of rawDiffText.value.split("\n")) {
+    if (line.startsWith("--- ")) oldHeader = line.slice(4)
+    else if (line.startsWith("+++ ")) { newHeader = line.slice(4); break }
+  }
   const body = hunk.patch.endsWith("\n") ? hunk.patch : `${hunk.patch}\n`
   return `--- ${oldHeader}\n+++ ${newHeader}\n${body}`
 }

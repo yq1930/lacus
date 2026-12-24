@@ -592,13 +592,11 @@ async function stop(): Promise<void> {
     const session = view.value
     const queued = session?.methods.includes("session.input.withdraw") ? [...session.queued] : []
     const withdrawn = await Promise.allSettled(queued.map((input) => chat.withdrawInput(sessionId, input.id, undefined)))
-    if (!unmounted && props.sessionId === sessionId) {
-      restoreQueued(drafts.get(`session:${sessionId}:main`), queued.filter((_, index) => {
-        const outcome = withdrawn[index]
-        return outcome?.status === "fulfilled" && outcome.value.status === "deleted"
-      }))
-    }
-    if (unmounted || props.sessionId !== sessionId) return
+    const deleted = queued.filter((_, index) => {
+      const outcome = withdrawn[index]
+      return outcome?.status === "fulfilled" && outcome.value.status === "deleted"
+    })
+    if (deleted.length > 0) restoreQueued(drafts.get(`session:${sessionId}:main`), deleted)
     await chat.stop(sessionId, MAIN_BRANCH)
   } finally {
     if (!unmounted && props.sessionId === sessionId) stoppingLocal.value = false

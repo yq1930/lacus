@@ -152,8 +152,8 @@ defineExpose({ open: () => {
       </template>
       <p v-if="cycles" class="work-mode-keys">{{ t("composer.mode.cycleKeys") }}</p>
     </div>
-    <ConfirmDialog ref="confirm" />
   </details>
+  <ConfirmDialog ref="confirm" />
 </template>
 
 <style scoped>

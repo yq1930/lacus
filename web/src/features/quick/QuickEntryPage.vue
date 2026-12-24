@@ -219,7 +219,7 @@ async function send(open: boolean): Promise<void> {
 }
 
 function onKeydown(event: KeyboardEvent): void {
-  if (event.isComposing || event.keyCode === 229) return
+  if (event.isComposing || event.keyCode === 229 || ime.composing.value || ime.recentlyComposing()) return
   if (event.key === "Tab" && event.shiftKey && !event.metaKey && !event.ctrlKey && !event.altKey) {
     if (modes.value.length > 1) {
       event.preventDefault()

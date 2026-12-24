@@ -25,8 +25,11 @@ const editing = ref(false)
 const original = ref<ManagementModel>()
 const modelId = ref("")
 const name = ref("")
-const context = ref("")
-const output = ref("")
+const context = ref<string | number>("")
+const output = ref<string | number>("")
+function numericText(value: string | number): string {
+  return String(value ?? "").trim()
+}
 const tools = ref(true)
 const vision = ref(false)
 const reasoning = ref(false)
@@ -94,7 +97,7 @@ const tierOptions = computed<UiSelectOption[]>(() => [
 ])
 /** The model lacks a limit, so saving the suggested ones is a change on its own. */
 const completing = computed(() => (original.value?.missingLimits.length ?? 0) > 0)
-function snapshot(): string { return JSON.stringify([modelId.value, name.value, context.value, output.value, tools.value, vision.value, reasoning.value, efforts.value, effort.value, tier.value, endpoint.value]) }
+function snapshot(): string { return JSON.stringify([modelId.value, name.value, numericText(context.value), numericText(output.value), tools.value, vision.value, reasoning.value, efforts.value, effort.value, tier.value, endpoint.value]) }
 watch(() => editing.value && snapshot() !== baseline.value, (value) => { dirty.value = value }, { flush: "sync" })
 function open(model?: ManagementModel): void {
   original.value = model
@@ -173,14 +176,16 @@ async function save(): Promise<void> {
     const existing = original.value
     const c = existing?.model.capabilities
     const edit: Record<string, unknown> = {}
+    const contextText = numericText(context.value)
+    const outputText = numericText(output.value)
     if (name.value !== existing?.model.displayName) edit.displayName = name.value
-    if (context.value !== (c?.contextWindow?.toString() ?? "") && context.value) edit.contextWindow = Number(context.value)
-    if (output.value !== (c?.maxOutputTokens?.toString() ?? "") && output.value) edit.maxOutputTokens = Number(output.value)
+    if (contextText !== (c?.contextWindow?.toString() ?? "") && contextText) edit.contextWindow = Number(contextText)
+    if (outputText !== (c?.maxOutputTokens?.toString() ?? "") && outputText) edit.maxOutputTokens = Number(outputText)
     if (tools.value !== c?.toolCalling) edit.toolCalling = tools.value
     if (vision.value !== c?.vision) edit.vision = vision.value
     if (reasoning.value !== c?.reasoning || efforts.value !== (existing?.model.metadata?.reasoning?.effortOptions ?? []).join(", ")) edit.reasoning = { supported: reasoning.value, effortOptions: efforts.value.split(",").map((s) => s.trim()).filter(Boolean) }
     if (endpoint.value !== (existing?.endpointOverride ?? "")) edit.endpoint = endpoint.value ? { action: "set", value: endpoint.value } : { action: "clear" }
-    const model = { modelId: modelId.value, displayName: name.value, status: "active", capabilities: { modalities: ["text"], toolCalling: tools.value, streaming: true, structuredOutput: true, vision: vision.value, audio: false, reasoning: reasoning.value, ...(context.value ? { contextWindow: Number(context.value) } : {}), ...(output.value ? { maxOutputTokens: Number(output.value) } : {}) }, ...(reasoning.value ? { metadata: { reasoning: { supported: true, effortOptions: efforts.value.split(",").map((s) => s.trim()).filter(Boolean) } } } : {}) }
+    const model = { modelId: modelId.value, displayName: name.value, status: "active", capabilities: { modalities: ["text"], toolCalling: tools.value, streaming: true, structuredOutput: true, vision: vision.value, audio: false, reasoning: reasoning.value, ...(contextText ? { contextWindow: Number(contextText) } : {}), ...(outputText ? { maxOutputTokens: Number(outputText) } : {}) }, ...(reasoning.value ? { metadata: { reasoning: { supported: true, effortOptions: efforts.value.split(",").map((s) => s.trim()).filter(Boolean) } } } : {}) }
     const currentPreferences = props.provider.preferences[modelId.value]
     if (!existing || Object.keys(edit).length) {
       const updated = await mutate(existing ? "provider.models.edit" : "provider.models.create", existing ? { modelId: modelId.value, edit } : { model }, expectedVersion.value)

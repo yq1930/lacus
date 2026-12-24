@@ -209,14 +209,20 @@ export const useFilesStore = defineStore("files", () => {
 
   /** The operator's text; the same text as the file leaves no draft. */
   function setDraft(sessionId: string, path: string, text: string): void {
+    let shouldReload = false
     update(sessionId, path, (file) => {
       const saved = file.view?.kind === "text" ? normalize(file.view.text) : undefined
       if (text === saved) {
         const { draft: _, ...rest } = file
+        if (file.stale) {
+          shouldReload = true
+          return rest
+        }
         return { ...rest, stale: false }
       }
       return { ...file, draft: text }
     })
+    if (shouldReload) void reload(sessionId, path)
   }
 
   /** Ends editing and drops the unsaved changes, reading the file again. */

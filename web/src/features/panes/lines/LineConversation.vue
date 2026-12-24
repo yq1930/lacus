@@ -151,6 +151,8 @@ function onKeydown(event: KeyboardEvent): void {
   if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return
   if (root.value?.isConnected !== true) return
   if (typeof document !== "undefined" && typeof document.querySelector === "function" && document.querySelector("dialog[open]") !== null) return
+  const targetNode = typeof Node !== "undefined" && event.target instanceof Node ? event.target : null
+  if (!panes.focused && (targetNode === null || root.value.contains(targetNode) !== true)) return
   const target = event.target as { tagName?: unknown; isContentEditable?: unknown } | null | undefined
   if (target !== null && typeof target === "object") {
     if (target.isContentEditable === true) return
