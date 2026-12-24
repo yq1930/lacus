@@ -69,7 +69,9 @@ const SOFT_PRUNE_MIN_WINDOW: f64 = 200_000.;
 const HOT_CLIFF_MIN_SAVED_TOKENS: f64 = 20_000.;
 const HOT_CLIFF_MIN_SAVED_SHARE: f64 = 0.15;
 const DEFAULT_CACHE_TTL_MS: u64 = 5 * 60 * 1_000;
+const OPENAI_GPT6_CACHE_TTL_MS: u64 = 30 * 60 * 1_000;
 const EXTENDED_CACHE_TTL_MS: u64 = 60 * 60 * 1_000;
+const OPENAI_24H_CACHE_TTL_MS: u64 = 24 * 60 * 60 * 1_000;
 /// Equivalent bytes of one image for tool-result pruning, matching the
 /// model estimate of about 1,600 tokens per image.
 const TOOL_RESULT_IMAGE_BYTES: usize = 6_400;
@@ -90,6 +92,10 @@ struct PruneState {
     /// The exact pruned messages by tool-use id for the current checkpoint
     /// epoch, so redisplaying the same result keeps one `Arc<Message>`.
     pruned_messages: HashMap<String, Arc<Message>>,
+    /// Cached pruned assistant `ToolUse` messages keyed by entry id and count
+    /// of pruned tool-use ids inside the message, preserving stable `Arc`
+    /// pointers across steps.
+    pruned_assistant_messages: HashMap<String, (usize, Arc<Message>)>,
     /// Whether the state was hydrated from the latest persisted `model/call`
     /// in this process, so a restored session reuses its pruned prefix.
     hydrated: bool,
@@ -1794,7 +1800,7 @@ impl ContextPolicy {
                     flags: Vec::new(),
                     event_id: None,
                     predicate: None,
-                    limit: NonZeroU64::MIN,
+                    limit: NonZeroU64::new(16).expect("non-zero fallback hydration page"),
                     offset: 0,
                 })
                 .await
@@ -1803,10 +1809,19 @@ impl ContextPolicy {
             sync_prune_checkpoint(&mut prune, view);
             if !prune.hydrated && prune.pruned_calls.is_empty() && prune.pruned_tool_uses.is_empty()
             {
-                if let Some(EventKind::ModelCall(data)) =
-                    reply.events.first().map(|event| &event.kind)
-                {
-                    hydrate_pruned_call(view, &mut prune, data);
+                for event in &reply.events {
+                    match &event.kind {
+                        EventKind::ContextCompaction(data)
+                            if matches!(data.outcome, ContextCompactionResult::Completed { .. }) =>
+                        {
+                            break;
+                        }
+                        EventKind::ModelCall(data) => {
+                            hydrate_pruned_call(view, &mut prune, data);
+                            break;
+                        }
+                        _ => {}
+                    }
                 }
                 prune.hydrated = true;
                 hydrated_now = true;
@@ -1822,6 +1837,7 @@ impl ContextPolicy {
                         pruned_tool_uses,
                         call_event_ids,
                         pruned_messages,
+                        pruned_assistant_messages,
                         ..
                     } = &mut *prune;
                     apply_pruned_calls(
@@ -1830,6 +1846,7 @@ impl ContextPolicy {
                         pruned_tool_uses,
                         call_event_ids,
                         pruned_messages,
+                        pruned_assistant_messages,
                     )
                 };
                 if let Some(pruned) = pruned {
@@ -2583,6 +2600,42 @@ fn same_request_metadata(left: Option<&RequestMetadata>, right: Option<&RequestM
     }
 }
 
+fn effective_cache_ttl_ms(request: &ModelRequest) -> u64 {
+    let extended = request
+        .metadata
+        .as_ref()
+        .and_then(|metadata| metadata.extensions.get("promptCacheRetention"))
+        .and_then(Value::as_str)
+        == Some("extended");
+    if !extended {
+        return DEFAULT_CACHE_TTL_MS;
+    }
+    let provider = request.provider_id.to_ascii_lowercase();
+    let model = request.model_id.to_ascii_lowercase();
+    let base_model = model.rsplit('/').next().unwrap_or(model.as_str());
+    if provider.contains("anthropic") || base_model.contains("claude") {
+        return EXTENDED_CACHE_TTL_MS;
+    }
+    if let Some(rest) = base_model.strip_prefix("gpt-") {
+        let major_digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if let Ok(major) = major_digits.parse::<u32>() {
+            let after_major = &rest[major_digits.len()..];
+            let is_nano = base_model.contains("nano");
+            let is_chat = base_model.contains("chat");
+            if major >= 6 {
+                return OPENAI_GPT6_CACHE_TTL_MS;
+            }
+            if (major == 5 && !is_chat && !is_nano)
+                || (major == 4 && after_major.starts_with(".1") && !is_nano)
+            {
+                return OPENAI_24H_CACHE_TTL_MS;
+            }
+            return DEFAULT_CACHE_TTL_MS;
+        }
+    }
+    DEFAULT_CACHE_TTL_MS
+}
+
 fn cache_is_cold(request: &ModelRequest, events: &[Arc<AgentEvent>]) -> bool {
     let Some(last_usage) = events
         .iter()
@@ -2591,17 +2644,7 @@ fn cache_is_cold(request: &ModelRequest, events: &[Arc<AgentEvent>]) -> bool {
     else {
         return false;
     };
-    let extended = request
-        .metadata
-        .as_ref()
-        .and_then(|metadata| metadata.extensions.get("promptCacheRetention"))
-        .and_then(Value::as_str)
-        == Some("extended");
-    let ttl_ms = if extended {
-        EXTENDED_CACHE_TTL_MS
-    } else {
-        DEFAULT_CACHE_TTL_MS
-    };
+    let ttl_ms = effective_cache_ttl_ms(request);
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
@@ -3938,6 +3981,7 @@ fn apply_pruned_calls(
     pruned_tool_uses: &HashSet<String>,
     call_event_ids: &HashMap<String, String>,
     pruned_messages: &mut HashMap<String, Arc<Message>>,
+    pruned_assistant_messages: &mut HashMap<String, (usize, Arc<Message>)>,
 ) -> Option<Arc<ModelRequest>> {
     let appended = view.request.messages.len().saturating_sub(view.prefix_len);
     let first = view
@@ -3951,11 +3995,35 @@ fn apply_pruned_calls(
             continue;
         }
         if entry.message.role == Role::Assistant && !pruned_tool_uses.is_empty() {
-            if let Some(replaced) = prune_assistant_tool_uses(&entry.message, pruned_tool_uses) {
-                let message_index = first + index;
-                let req = request.get_or_insert_with(|| view.prepared.as_ref().clone());
-                if message_index < req.messages.len() {
-                    req.messages[message_index] = Arc::new(replaced);
+            let matched = match &entry.message.content {
+                MessageContent::Parts(parts) => parts
+                    .iter()
+                    .filter(|part| {
+                        matches!(part, MessagePart::ToolUse { id, .. } if pruned_tool_uses.contains(id))
+                    })
+                    .count(),
+                _ => 0,
+            };
+            if matched > 0 {
+                let message = match pruned_assistant_messages.get(&entry.id) {
+                    Some((cached_count, cached_msg)) if *cached_count == matched => {
+                        Some(cached_msg.clone())
+                    }
+                    _ => prune_assistant_tool_uses(&entry.message, pruned_tool_uses).map(
+                        |replaced| {
+                            let arc = Arc::new(replaced);
+                            pruned_assistant_messages
+                                .insert(entry.id.clone(), (matched, arc.clone()));
+                            arc
+                        },
+                    ),
+                };
+                if let Some(message) = message {
+                    let message_index = first + index;
+                    let req = request.get_or_insert_with(|| view.prepared.as_ref().clone());
+                    if message_index < req.messages.len() {
+                        req.messages[message_index] = message;
+                    }
                 }
             }
             continue;
@@ -4023,6 +4091,7 @@ fn sync_prune_checkpoint(prune: &mut PruneState, view: &View) {
         prune.call_event_ids.clear();
         prune.missing_call_event_ids.clear();
         prune.pruned_messages.clear();
+        prune.pruned_assistant_messages.clear();
         prune.hydrated = false;
     }
 }

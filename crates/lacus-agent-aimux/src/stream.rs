@@ -306,30 +306,58 @@ fn reasoning_metadata(
 fn usage_chunk(usage: NativeUsage) -> Option<Usage> {
     let prompt_tokens = usage.input_tokens.total?;
     let completion_tokens = usage.output_tokens.total?;
-    // The Chat converter reads cache hits from `prompt_tokens_details`; a
-    // DeepSeek-shaped reply may report them only as `prompt_cache_hit_tokens`.
-    let cache_read = usage.input_tokens.cache_read.map(f64::from).or_else(|| {
-        usage
-            .raw
-            .as_ref()?
-            .get("prompt_cache_hit_tokens")?
-            .as_u64()
-            .map(|tokens| tokens as f64)
-    });
-    let cache_write = usage.input_tokens.cache_write.map(f64::from).or_else(|| {
-        usage
-            .raw
-            .as_ref()?
-            .get("cache_creation_input_tokens")?
-            .as_u64()
-            .map(|tokens| tokens as f64)
-    });
+    let raw = usage.raw.as_ref();
+    let raw_u64 = |key: &str| raw.and_then(|value| value.get(key)).and_then(Value::as_u64);
+    let details = raw
+        .and_then(|value| value.get("prompt_tokens_details"))
+        .and_then(Value::as_object);
+    let details_u64 = |key: &str| details.and_then(|obj| obj.get(key)).and_then(Value::as_u64);
+    let cache_creation = raw
+        .and_then(|value| value.get("cache_creation"))
+        .and_then(Value::as_object);
+    let ephemeral_5m = cache_creation
+        .and_then(|obj| obj.get("ephemeral_5m_input_tokens"))
+        .and_then(Value::as_u64);
+    let ephemeral_1h = cache_creation
+        .and_then(|obj| obj.get("ephemeral_1h_input_tokens"))
+        .and_then(Value::as_u64);
+    // Multi-provider fallback for OpenAI-compatible gateways (DeepSeek, Moonshot/Kimi,
+    // Alibaba/Qwen, Anthropic-compatible routers).
+    let cache_read = usage
+        .input_tokens
+        .cache_read
+        .map(f64::from)
+        .or_else(|| {
+            raw_u64("prompt_cache_hit_tokens")
+                .or_else(|| raw_u64("cached_tokens"))
+                .or_else(|| raw_u64("cache_read_input_tokens"))
+                .or_else(|| details_u64("cached_tokens"))
+                .map(|tokens| tokens as f64)
+        });
+    let cache_write = usage
+        .input_tokens
+        .cache_write
+        .map(f64::from)
+        .or_else(|| {
+            raw_u64("cache_creation_input_tokens")
+                .or_else(|| details_u64("cache_creation_input_tokens"))
+                .or_else(|| details_u64("cache_write_tokens"))
+                .or_else(|| match (ephemeral_5m, ephemeral_1h) {
+                    (None, None) => None,
+                    (a, b) => Some(a.unwrap_or(0) + b.unwrap_or(0)),
+                })
+                .map(|tokens| tokens as f64)
+        });
+    let cache_write_1h = ephemeral_1h
+        .filter(|&tokens| tokens > 0)
+        .map(|tokens| tokens as f64);
     Some(Usage {
         prompt_tokens: f64::from(prompt_tokens),
         completion_tokens: f64::from(completion_tokens),
         total_tokens: (u64::from(prompt_tokens) + u64::from(completion_tokens)) as f64,
         cache_read_tokens: cache_read,
         cache_write_tokens: cache_write,
+        cache_write_1h_tokens: cache_write_1h,
         reasoning_tokens: usage
             .output_tokens
             .reasoning

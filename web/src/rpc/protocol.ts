@@ -61,7 +61,7 @@ export type UsageDay = { date: string; tokens: number }
 export type RequestUsage = {
   date: string; hour?: number; providerId: string; modelId: string
   requests: number; completed: number; failed: number
-  tokens: number; promptTokens: number; completionTokens: number; cacheReadTokens: number; cacheWriteTokens: number
+  tokens: number; promptTokens: number; completionTokens: number; cacheReadTokens: number; cacheWriteTokens: number; cacheWrite1hTokens?: number
   /** Completion tokens spent on reasoning, across the requests. */
   reasoningTokens: number
   /** The prompt tokens of the requests that reported cache reads. */
@@ -70,7 +70,7 @@ export type RequestUsage = {
   outputTokens: number; outputMs: number
 }
 /** US dollars per million tokens. */
-export type UsagePrice = { input: number; output: number; cacheRead?: number; cacheWrite?: number }
+export type UsagePrice = { input: number; output: number; cacheRead?: number; cacheWrite?: number; cacheWrite1h?: number }
 export type UsageModel = { providerId: string; modelId: string; providerName?: string; modelName?: string; price?: UsagePrice }
 
 /** `session.prompts`: an operator message the main line took, by its `input/message` sequence, with the start of its text. */
@@ -371,6 +371,8 @@ export type TokenCounts = {
   totalTokens: number
   cacheReadTokens?: number
   cacheWriteTokens?: number
+  /** Share of `cacheWriteTokens` written at Anthropic's 1h (2.0x) TTL tier. */
+  cacheWrite1hTokens?: number
   /** The share of `completionTokens` spent thinking. */
   reasoningTokens?: number
 }

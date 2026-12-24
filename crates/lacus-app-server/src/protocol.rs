@@ -749,6 +749,8 @@ pub struct RequestUsage {
     pub completion_tokens: u64,
     pub cache_read_tokens: u64,
     pub cache_write_tokens: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub cache_write_1h_tokens: u64,
     #[serde(default)]
     pub reasoning_tokens: u64,
     /// The prompt tokens of the requests whose provider reported cache reads:
@@ -786,6 +788,12 @@ pub struct UsagePrice {
     pub cache_read: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cache_write: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_write_1h: Option<f64>,
+}
+
+fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
 }
 
 /// The workspaces a catalog read selects: one workspace, or any of a set.

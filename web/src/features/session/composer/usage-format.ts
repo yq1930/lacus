@@ -48,6 +48,7 @@ export function addUsage(a: UsageTotals, b: UsageTotals): UsageTotals {
   const cacheBase = (totals: UsageTotals) => totals.cacheReadTokens === undefined ? undefined : totals.cachePromptTokens ?? totals.promptTokens
   const cacheReadTokens = either(a.cacheReadTokens, b.cacheReadTokens)
   const cacheWriteTokens = either(a.cacheWriteTokens, b.cacheWriteTokens)
+  const cacheWrite1hTokens = either(a.cacheWrite1hTokens, b.cacheWrite1hTokens)
   const cachePromptTokens = either(cacheBase(a), cacheBase(b))
   const reasoningTokens = either(a.reasoningTokens, b.reasoningTokens)
   return {
@@ -57,6 +58,7 @@ export function addUsage(a: UsageTotals, b: UsageTotals): UsageTotals {
     totalTokens: a.totalTokens + b.totalTokens,
     ...(cacheReadTokens === undefined ? {} : { cacheReadTokens }),
     ...(cacheWriteTokens === undefined ? {} : { cacheWriteTokens }),
+    ...(cacheWrite1hTokens === undefined ? {} : { cacheWrite1hTokens }),
     ...(cachePromptTokens === undefined ? {} : { cachePromptTokens }),
     ...(reasoningTokens === undefined ? {} : { reasoningTokens }),
   }

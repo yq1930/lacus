@@ -46,7 +46,7 @@ export function finite(source: Json, key: string, at: string): number {
 
 /** A call's or a sum's token counts; an optional count stays absent when the source has none. */
 export function tokenCounts(source: Json, at: string): TokenCounts {
-  const optional = (key: "cacheReadTokens" | "cacheWriteTokens" | "reasoningTokens") =>
+  const optional = (key: "cacheReadTokens" | "cacheWriteTokens" | "cacheWrite1hTokens" | "reasoningTokens") =>
     source[key] === undefined ? {} : { [key]: finite(source, key, at) }
   return {
     promptTokens: finite(source, "promptTokens", at),
@@ -54,6 +54,7 @@ export function tokenCounts(source: Json, at: string): TokenCounts {
     totalTokens: finite(source, "totalTokens", at),
     ...optional("cacheReadTokens"),
     ...optional("cacheWriteTokens"),
+    ...optional("cacheWrite1hTokens"),
     ...optional("reasoningTokens"),
   }
 }

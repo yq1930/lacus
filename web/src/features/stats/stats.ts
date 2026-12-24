@@ -150,15 +150,20 @@ export type PricedTokens = {
   completionTokens: number
   cacheReadTokens?: number
   cacheWriteTokens?: number
+  cacheWrite1hTokens?: number
 }
 
 /** List price of a call's tokens; cache reads and writes without their own price count as prompt. */
 export function costOf(usage: PricedTokens, price: UsagePrice): number {
   const cacheRead = usage.cacheReadTokens ?? 0
   const cacheWrite = usage.cacheWriteTokens ?? 0
+  const cacheWrite1h = Math.min(cacheWrite, usage.cacheWrite1hTokens ?? 0)
+  const cacheWrite5m = Math.max(0, cacheWrite - cacheWrite1h)
   const uncached = Math.max(0, usage.promptTokens - cacheRead - cacheWrite)
+  const write5mPrice = price.cacheWrite ?? price.input
+  const write1hPrice = price.cacheWrite1h ?? (price.input * 2)
   return (uncached * price.input + cacheRead * (price.cacheRead ?? price.input)
-    + cacheWrite * (price.cacheWrite ?? price.input) + usage.completionTokens * price.output) / 1e6
+    + cacheWrite5m * write5mPrice + cacheWrite1h * write1hPrice + usage.completionTokens * price.output) / 1e6
 }
 
 /** What cache reads saved against paying the full input price. */
@@ -210,7 +215,7 @@ export function reportCacheSavings(report: UsageReport, priceOf: PricingLookup, 
   return price === undefined ? undefined : cacheSavings(report, price)
 }
 
-function cost(row: Sums, price: UsagePrice): number {
+function cost(row: PricedTokens, price: UsagePrice): number {
   return costOf(row, price)
 }
 

@@ -439,6 +439,13 @@ pub struct Usage {
         deserialize_with = "crate::optional_non_null"
     )]
     #[serde(serialize_with = "crate::finite_number::serialize_optional")]
+    pub cache_write_1h_tokens: Option<f64>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::optional_non_null"
+    )]
+    #[serde(serialize_with = "crate::finite_number::serialize_optional")]
     pub reasoning_tokens: Option<f64>,
     #[serde(
         default,

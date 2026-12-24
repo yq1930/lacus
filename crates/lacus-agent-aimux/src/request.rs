@@ -428,6 +428,7 @@ pub(crate) fn convert(
     let mut tool_names = ToolNames::default();
     let mut prompt = Vec::new();
     let mut cache_breakpoints = 0;
+    let mut system_has_implicit_breakpoint = false;
     let extended_cache_retention = request
         .metadata
         .as_ref()
@@ -440,7 +441,10 @@ pub(crate) fn convert(
                 None
             } else {
                 match kind {
-                    ProviderKind::Anthropic => Some(cache_breakpoint(extended_cache_retention)),
+                    ProviderKind::Anthropic => {
+                        system_has_implicit_breakpoint = true;
+                        Some(cache_breakpoint(extended_cache_retention))
+                    }
                     ProviderKind::Bedrock => Some(bedrock_cache_point()),
                     _ => None,
                 }
@@ -471,6 +475,9 @@ pub(crate) fn convert(
             let implicit = matches!(kind, ProviderKind::Anthropic | ProviderKind::Bedrock)
                 && explicit == 0
                 && last_nonempty.is_some();
+            if implicit && *kind == ProviderKind::Anthropic {
+                system_has_implicit_breakpoint = true;
+            }
             cache_breakpoints = explicit + usize::from(implicit);
             for (
                 index,
@@ -538,7 +545,15 @@ pub(crate) fn convert(
         && let Some(Tool::Function(tool)) = tools.last_mut()
     {
         match kind {
-            ProviderKind::Anthropic if cache_breakpoints < ANTHROPIC_CACHE_BREAKPOINTS => {
+            // In extended (1h) mode, when `system` already carries an implicit
+            // 1h breakpoint it covers the preceding `tools` prefix automatically
+            // (`tools -> system -> messages`). Reclaiming this slot lets the
+            // conversation keep `[turn_anchor(1h), penultimate(5m), tail(5m)]`,
+            // preventing >20-block parallel tool bursts from missing cache.
+            ProviderKind::Anthropic
+                if cache_breakpoints < ANTHROPIC_CACHE_BREAKPOINTS
+                    && !(extended_cache_retention && system_has_implicit_breakpoint) =>
+            {
                 tool.provider_options = Some(cache_breakpoint(extended_cache_retention));
                 cache_breakpoints += 1;
             }
@@ -595,7 +610,7 @@ pub(crate) fn convert(
             )?,
         };
         if source.role == Role::User
-            && !is_runtime_state_message(source)
+            && !is_runtime_injected_message(source)
             && cache_prefix_messages.is_none_or(|prefix| index < prefix)
         {
             last_real_user_prompt_idx = Some(prompt.len());
@@ -702,7 +717,10 @@ pub(crate) fn convert(
             values
                 .entry("promptCacheKey")
                 .or_insert_with(|| json!(prompt_cache_key));
-            if namespace == "openai" && extended_cache_retention {
+            if namespace == "openai"
+                && extended_cache_retention
+                && preset != Some("openai-codex")
+            {
                 let caps =
                     aimux_providers::openai::language_model_capabilities::get_model_capabilities(
                         &request.model_id,
@@ -710,7 +728,7 @@ pub(crate) fn convert(
                 if caps.supports_configuration_update {
                     values
                         .entry("promptCacheOptions")
-                        .or_insert_with(|| json!({ "mode": "explicit", "ttl": "30m" }));
+                        .or_insert_with(|| json!({ "mode": "implicit", "ttl": "30m" }));
                 } else if supports_openai_24h_cache_retention(&request.model_id) {
                     values
                         .entry("promptCacheRetention")
@@ -849,17 +867,25 @@ pub(crate) fn convert(
                                 .rev()
                                 .find(|&index| index < turn_start && index < tail)
                         });
+                        let penultimate = blocks[blocks.len() - 2];
                         if let Some(anchor) = turn_anchor {
                             mark_message_cache_breakpoint(
                                 &mut options.prompt[anchor],
                                 cache_breakpoint(true),
                             );
+                            if penultimate != anchor
+                                && cache_breakpoints + 3 <= ANTHROPIC_CACHE_BREAKPOINTS
+                            {
+                                mark_message_cache_breakpoint(
+                                    &mut options.prompt[penultimate],
+                                    cache_breakpoint(false),
+                                );
+                            }
                             mark_message_cache_breakpoint(
                                 &mut options.prompt[tail],
                                 cache_breakpoint(false),
                             );
                         } else {
-                            let penultimate = blocks[blocks.len() - 2];
                             mark_message_cache_breakpoint(
                                 &mut options.prompt[penultimate],
                                 cache_breakpoint(false),
@@ -1669,12 +1695,37 @@ fn strip_reasoning(
     }
 }
 
-fn is_runtime_state_message(source: &Message) -> bool {
-    matches!(
-        &source.content,
-        MessageContent::Text(text)
-            if text.starts_with("<lacus-state ") && text.ends_with("</lacus-state>")
-    )
+fn is_runtime_tag(text: &str) -> bool {
+    let trimmed = text.trim();
+    let Some(rest) = trimmed.strip_prefix("<lacus-") else {
+        return false;
+    };
+    let tag_len = rest
+        .bytes()
+        .take_while(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+        .count();
+    if tag_len == 0 {
+        return false;
+    }
+    let after = rest.as_bytes().get(tag_len).copied();
+    if !matches!(after, Some(b' ' | b'>' | b'\n' | b'\t')) {
+        return false;
+    }
+    let tag = &rest[..tag_len];
+    trimmed.ends_with(&format!("</lacus-{tag}>"))
+}
+
+fn is_runtime_injected_message(source: &Message) -> bool {
+    match &source.content {
+        MessageContent::Text(text) => is_runtime_tag(text),
+        MessageContent::Parts(parts) => {
+            !parts.is_empty()
+                && parts.iter().all(|part| match part {
+                    MessagePart::Text { text, .. } => is_runtime_tag(text),
+                    _ => false,
+                })
+        }
+    }
 }
 
 /// Drops historical reasoning parts from completed user turns on the

@@ -209,6 +209,7 @@ function readRequestUsage(value: unknown, at: string): RequestUsage {
     completionTokens: num(source, "completionTokens", at),
     cacheReadTokens: num(source, "cacheReadTokens", at),
     cacheWriteTokens: num(source, "cacheWriteTokens", at),
+    ...(source.cacheWrite1hTokens === undefined ? {} : { cacheWrite1hTokens: num(source, "cacheWrite1hTokens", at) }),
     reasoningTokens: source.reasoningTokens === undefined ? 0 : num(source, "reasoningTokens", at),
     cachePromptTokens: num(source, "cachePromptTokens", at),
     outputTokens: num(source, "outputTokens", at),
@@ -230,6 +231,7 @@ function readUsageModel(value: unknown, at: string): UsageModel {
         output: finite(price, "output", `${at}.price`),
         ...(price.cacheRead === undefined ? {} : { cacheRead: finite(price, "cacheRead", `${at}.price`) }),
         ...(price.cacheWrite === undefined ? {} : { cacheWrite: finite(price, "cacheWrite", `${at}.price`) }),
+        ...(price.cacheWrite1h === undefined ? {} : { cacheWrite1h: finite(price, "cacheWrite1h", `${at}.price`) }),
       },
     }),
   }

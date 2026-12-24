@@ -74,5 +74,6 @@ fn price(entry: &ModelEntry) -> Option<UsagePrice> {
             .or_else(|| listed("output"))?,
         cache_read: listed("cache_read"),
         cache_write: listed("cache_write"),
+        cache_write_1h: listed("cache_write_1h"),
     })
 }

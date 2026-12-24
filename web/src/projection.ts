@@ -723,7 +723,7 @@ function shown(stream: Stream): string {
 
 /** `sum` with one more call's tokens; an optional count stays absent until a call reports it. */
 export function addUsage(sum: UsageTotals | undefined, call: TokenCounts): UsageTotals {
-  const optional = (key: "cacheReadTokens" | "cacheWriteTokens" | "reasoningTokens") => {
+  const optional = (key: "cacheReadTokens" | "cacheWriteTokens" | "cacheWrite1hTokens" | "reasoningTokens") => {
     const left = sum?.[key]
     const right = call[key]
     return left === undefined && right === undefined ? {} : { [key]: (left ?? 0) + (right ?? 0) }
@@ -736,6 +736,7 @@ export function addUsage(sum: UsageTotals | undefined, call: TokenCounts): Usage
     totalTokens: (sum?.totalTokens ?? 0) + call.totalTokens,
     ...optional("cacheReadTokens"),
     ...optional("cacheWriteTokens"),
+    ...optional("cacheWrite1hTokens"),
     ...optional("reasoningTokens"),
     ...(cachePromptTokens === undefined ? {} : { cachePromptTokens }),
   }

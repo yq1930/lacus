@@ -334,6 +334,7 @@ impl Totals {
             total_tokens: usage.map_or(0., |usage| usage.total_tokens),
             cache_read_tokens: usage.and_then(|usage| usage.cache_read_tokens),
             cache_write_tokens: usage.and_then(|usage| usage.cache_write_tokens),
+            cache_write_1h_tokens: usage.and_then(|usage| usage.cache_write_1h_tokens),
             cache_prompt_tokens: self.cache_prompt_tokens,
             reasoning_tokens: usage.and_then(|usage| usage.reasoning_tokens),
         }
@@ -351,6 +352,8 @@ struct UsageReport {
     cache_read_tokens: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     cache_write_tokens: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cache_write_1h_tokens: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     cache_prompt_tokens: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
