@@ -203,7 +203,9 @@ watch(previewImage, (image) => { if (image === undefined) imagePreview.value?.cl
 const pasteDialog = ref<HTMLDialogElement>()
 const pasteIme = useDialogImeGuard()
 const previewPasteId = ref<number>()
+const previewFileId = ref<number>()
 const previewPaste = computed(() => pastes.value.find((paste) => paste.id === previewPasteId.value))
+const previewFile = computed(() => files.value.find((file) => file.id === previewFileId.value))
 const pasteMode = ref<"preview" | "edit">("preview")
 const pasteDraft = ref("")
 const pasteEditor = ref<HTMLTextAreaElement>()
@@ -359,17 +361,45 @@ function removeMention(mention: FileMention): void {
 }
 const pasteBodyText = computed(() => {
   const paste = previewPaste.value
-  if (paste === undefined) return undefined
-  return pasteMode.value === "edit" ? pasteDraft.value : paste.text
+  if (paste !== undefined) return pasteMode.value === "edit" ? pasteDraft.value : paste.text
+  return previewFile.value?.text
 })
 const previewPasteMeta = computed(() => {
   const value = pasteBodyText.value
   if (value === undefined) return undefined
   return { lines: lineCount(value), chars: value.length, tokens: Math.ceil(estimateTextTokens(value)) }
 })
+const previewLineCount = computed(() => pasteBodyText.value === undefined ? 0 : lineCount(pasteBodyText.value))
 watch(pastes, (list) => {
   if (previewPasteId.value !== undefined && !list.some((paste) => paste.id === previewPasteId.value)) closePaste()
 })
+watch(files, (list) => {
+  if (previewFileId.value !== undefined && !list.some((file) => file.id === previewFileId.value)) closePaste()
+})
+
+const CHIP_HEAVY_TOKENS = 4_000
+const CHIP_HEAVY_LINES = 100
+const chipCostFormat = computed(() => new Intl.NumberFormat(locale.value, {
+  style: "currency", currency: "USD", currencyDisplay: "narrowSymbol", minimumFractionDigits: 2, maximumFractionDigits: 4,
+}))
+const attachmentTokens = computed(() =>
+  pastes.value.reduce((sum, paste) => sum + Math.ceil(estimateTextTokens(paste.text)), 0)
+  + files.value.reduce((sum, file) => sum + Math.ceil(estimateTextTokens(file.text)), 0))
+type AttachmentEstimate = { tokens: number; warning: boolean; costLabel?: string }
+function chipEstimate(text: string): AttachmentEstimate {
+  const tokens = Math.ceil(estimateTextTokens(text))
+  if (tokens <= 0) return { tokens: 0, warning: false }
+  const threshold = longContextThreshold.value
+  const crosses = threshold !== undefined && threshold > 0
+    && (props.contextUsage?.estimatedInputTokens ?? 0) + Math.max(tokens, attachmentTokens.value) >= threshold
+  const warning = tokens >= CHIP_HEAVY_TOKENS || lineCount(text) > CHIP_HEAVY_LINES || crosses
+  const price = modelPrice.value
+  const input = price === undefined ? undefined : props.serviceTier === "flex" ? price.input * 0.5 : price.input
+  const cost = warning && input !== undefined && input > 0 ? tokens * input / 1e6 : undefined
+  return { tokens, warning, ...(cost === undefined || cost <= 0 ? {} : { costLabel: `≈${chipCostFormat.value.format(cost)}` }) }
+}
+const pasteChips = computed(() => pastes.value.map((paste) => ({ paste, ...chipEstimate(paste.text) })))
+const fileChips = computed(() => files.value.map((file) => ({ file, ...chipEstimate(file.text) })))
 
 function showImage(id: number): void {
   previewId.value = id
@@ -379,8 +409,21 @@ function showImage(id: number): void {
 
 function showPaste(id: number): void {
   previewPasteId.value = id
+  previewFileId.value = undefined
   pasteMode.value = "preview"
   pasteDraft.value = pastes.value.find((paste) => paste.id === id)?.text ?? ""
+  pasteCopied.value = false
+  clearTimeout(pasteCopiedTimer)
+  pasteIme.composing.value = false
+  const dialog = pasteDialog.value
+  if (dialog !== undefined && dialog.open !== true) dialog.showModal()
+}
+
+function showFile(id: number): void {
+  previewFileId.value = id
+  previewPasteId.value = undefined
+  pasteMode.value = "preview"
+  pasteDraft.value = ""
   pasteCopied.value = false
   clearTimeout(pasteCopiedTimer)
   pasteIme.composing.value = false
@@ -391,6 +434,7 @@ function showPaste(id: number): void {
 function closePaste(): void {
   if (pasteDialog.value?.open === true) pasteDialog.value.close()
   previewPasteId.value = undefined
+  previewFileId.value = undefined
   pasteMode.value = "preview"
   pasteDraft.value = ""
   pasteCopied.value = false
@@ -406,6 +450,7 @@ function onPasteBackdrop(event: MouseEvent): void {
 
 function pasteClosed(): void {
   previewPasteId.value = undefined
+  previewFileId.value = undefined
   pasteMode.value = "preview"
   pasteDraft.value = ""
   pasteCopied.value = false
@@ -427,6 +472,22 @@ function savePasteEdit(paste: { id: number; text: string }): void {
   if (pasteDraft.value.trim() === "") return
   updatePaste(paste.id, pasteDraft.value)
   closePaste()
+}
+
+/** Trims the previewed paste or text file down to its last lines, keeping the rest of the draft as it is. */
+function keepLastPreviewLines(count = 80): void {
+  const value = pasteBodyText.value
+  if (value === undefined) return
+  const lines = value.replace(/\r\n?/g, "\n").split("\n")
+  if (lines.length <= count) return
+  const kept = lines.slice(-count).join("\n")
+  const paste = previewPaste.value
+  if (paste !== undefined) {
+    updatePaste(paste.id, kept)
+    return
+  }
+  const file = previewFile.value
+  if (file !== undefined) files.value = files.value.map((item) => item.id === file.id ? { ...item, text: kept } : item)
 }
 
 async function copyPasteText(): Promise<void> {
@@ -924,6 +985,11 @@ function dismissUsage(event: KeyboardEvent): void {
   usageDetails.value.open = false
   usageDetails.value.querySelector("summary")?.focus()
 }
+function closeUsage(): void {
+  usageOpen.value = false
+  usageShiftX.value = 0
+  if (usageDetails.value) usageDetails.value.open = false
+}
 watch(() => props.sessionId, () => {
   usageOpen.value = false
   usageShiftX.value = 0
@@ -1158,6 +1224,19 @@ async function onServiceTier(tier: string | undefined): Promise<void> {
     await props.selectServiceTier(tier)
   } catch (cause) {
     target.error = cause instanceof Error ? cause.message : String(cause)
+  } finally {
+    changingServiceTier.value = false
+  }
+}
+
+/** The context menu reports tier failures beside its Flex shortcut, so let the error propagate. */
+async function onContextSwitchTier(tier: string): Promise<void> {
+  if (!props.selectServiceTier || changingServiceTier.value || changingModel.value || changingEffort.value) return
+  const target = draft.value
+  changingServiceTier.value = true
+  target.error = ""
+  try {
+    await props.selectServiceTier(tier)
   } finally {
     changingServiceTier.value = false
   }
@@ -1534,11 +1613,20 @@ defineExpose({
           </button>
           <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-label="t('composer.removeAttachment')" @click="removeImage(image.id)"><X aria-hidden="true" /></button>
         </span>
-        <span v-for="paste in pastes" :key="paste.id" class="draft-chip">
-          <button type="button" class="draft-paste-trigger" :aria-label="t('composer.previewPastedText', { lines: lineCount(paste.text) })" aria-haspopup="dialog" v-tooltip="t('composer.previewPastedText', { lines: lineCount(paste.text) })" @click="showPaste(paste.id)">{{ t("composer.pastedText", { lines: lineCount(paste.text) }) }}</button>
-          <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-label="t('composer.removeAttachment')" @click="removePaste(paste.id)"><X aria-hidden="true" /></button>
+        <span v-for="chip in pasteChips" :key="chip.paste.id" class="draft-chip" :data-warning="chip.warning || undefined" :title="chip.warning ? t('composer.heavyAttachment') : undefined">
+          <button type="button" class="draft-paste-trigger" :aria-label="t('composer.previewPastedText', { lines: lineCount(chip.paste.text) })" aria-haspopup="dialog" v-tooltip="t('composer.previewPastedText', { lines: lineCount(chip.paste.text) })" @click="showPaste(chip.paste.id)">{{ t("composer.pastedText", { lines: lineCount(chip.paste.text) }) }}</button>
+          <span v-if="chip.tokens > 0" class="draft-chip-meta">~{{ formatTokens(chip.tokens) }}</span>
+          <span v-if="chip.costLabel" class="draft-chip-cost">{{ chip.costLabel }}</span>
+          <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-label="t('composer.removeAttachment')" @click="removePaste(chip.paste.id)"><X aria-hidden="true" /></button>
         </span>
-        <span v-for="file in files" :key="file.id" class="draft-chip" :title="file.name"><FileText :size="14" aria-hidden="true" /><span class="draft-file-name">{{ file.name }}</span><button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-label="t('composer.removeFile', { name: file.name })" @click="removeFile(file.id)"><X aria-hidden="true" /></button></span>
+        <span v-for="chip in fileChips" :key="chip.file.id" class="draft-chip" :data-warning="chip.warning || undefined" :title="chip.warning ? t('composer.heavyAttachment') : chip.file.name">
+          <FileText :size="14" aria-hidden="true" />
+          <button v-if="chip.file.text !== ''" type="button" class="draft-file-trigger" :aria-label="t('composer.previewFileText', { name: chip.file.name, lines: lineCount(chip.file.text) })" aria-haspopup="dialog" v-tooltip="t('composer.previewFileText', { name: chip.file.name, lines: lineCount(chip.file.text) })" @click="showFile(chip.file.id)">{{ chip.file.name }}</button>
+          <span v-else class="draft-file-name">{{ chip.file.name }}</span>
+          <span v-if="chip.tokens > 0" class="draft-chip-meta">~{{ formatTokens(chip.tokens) }}</span>
+          <span v-if="chip.costLabel" class="draft-chip-cost">{{ chip.costLabel }}</span>
+          <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-label="t('composer.removeFile', { name: chip.file.name })" @click="removeFile(chip.file.id)"><X aria-hidden="true" /></button>
+        </span>
         <span v-for="mention in activeMentions" :key="`mention:${mention.label}:${mention.path}`" class="ui-chip draft-mention-chip" data-mono @click="openMention(mention)">
           <button type="button" class="draft-mention-open" :aria-label="t('composer.openMention', { path: mention.label })" v-tooltip="mention.path" @click.stop="openMention(mention)">
             <FileText :size="12" aria-hidden="true" />{{ mention.label }}
@@ -1719,10 +1807,10 @@ defineExpose({
           <details v-if="usageSummary && sessionId" ref="usageDetails" class="composer-popover usage-menu" @toggle="onUsageToggle" @keydown.esc="dismissUsage">
             <summary class="ui-button usage-chip" data-variant="ghost" data-size="xs" aria-haspopup="dialog" :aria-label="usageSummary.text" :data-tone="usageSummary.lowCache ? 'warning' : undefined" v-tooltip="usageSummary.tooltip">{{ usageSummary.text }}</summary>
             <div ref="usageContent" class="composer-popover-content is-end ui-popover usage-popover" :style="usageContentStyle" data-width="lg" role="dialog" :aria-label="t('usage.session')">
-              <SessionUsageReport v-if="usageOpen" :session-id="sessionId" />
+              <SessionUsageReport v-if="usageOpen" :session-id="sessionId" @jumped="closeUsage" />
             </div>
           </details>
-          <ComposerContextMenu v-if="contextShown && contextUsage" ref="contextMenu" :model="model" :usage="contextUsage" :running="running" :actions="contextActions" :draft-tokens="draftTokens" :service-tier="serviceTier" :on-switch-tier="selectServiceTier === undefined ? undefined : (tier) => onServiceTier(tier)" />
+          <ComposerContextMenu v-if="contextShown && contextUsage" ref="contextMenu" :model="model" :usage="contextUsage" :running="running" :actions="contextActions" :draft-tokens="draftTokens" :service-tier="serviceTier" :on-switch-tier="selectServiceTier === undefined ? undefined : onContextSwitchTier" />
           <button v-if="compactChipVisible" type="button" class="ui-chip composer-compact-chip" :disabled="compactingContext" :aria-busy="compactingContext" v-tooltip="t('context.compact')" @click.stop="compactContextNow">{{ t("composer.compactChip") }}</button>
           <button v-if="showStop" class="ui-icon-button" data-variant="contrast" data-size="sm" type="button" :aria-label="t('composer.stopResponse')" v-tooltip="t('composer.stopResponse')" :disabled="stopping" @click.stop="stop()">
             <Square fill="currentColor" aria-hidden="true" />
@@ -1745,7 +1833,7 @@ defineExpose({
   <dialog ref="pasteDialog" class="ui-dialog paste-preview" data-size="lg" :aria-labelledby="pasteDialogId" @cancel="pasteIme.cancel($event, closePaste)" @compositionstart="pasteIme.onCompositionStart" @compositionend="pasteIme.onCompositionEnd" @close="pasteClosed" @click="onPasteBackdrop" @keydown.esc.stop>
     <header class="ui-dialog-header">
       <div>
-        <h2 :id="pasteDialogId" class="ui-dialog-title">{{ t("composer.pastedTextPreview") }}</h2>
+        <h2 :id="pasteDialogId" class="ui-dialog-title">{{ previewFile ? previewFile.name : t("composer.pastedTextPreview") }}</h2>
         <p v-if="previewPasteMeta" class="ui-dialog-description">{{ t("composer.pastePreviewMeta", previewPasteMeta) }}</p>
       </div>
       <div v-if="previewPaste" class="ui-segmented paste-preview-modes" role="group" :aria-label="t('composer.pasteMode')">
@@ -1754,13 +1842,14 @@ defineExpose({
       </div>
       <button type="button" class="ui-icon-button ui-dialog-close" data-variant="ghost" data-size="sm" :aria-label="t('common.close')" @click="closePaste"><X aria-hidden="true" /></button>
     </header>
-    <div v-if="previewPaste" class="paste-preview-body">
+    <div v-if="previewPaste || previewFile" class="paste-preview-body">
       <textarea v-if="pasteMode === 'edit'" ref="pasteEditor" v-model="pasteDraft" class="ui-field paste-preview-editor" data-mono rows="12" spellcheck="false" :aria-label="t('composer.pasteEditLabel')" @compositionstart="pasteIme.onCompositionStart" @compositionend="pasteIme.onCompositionEnd" />
-      <pre v-else class="paste-preview-text" tabindex="0">{{ previewPaste.text }}</pre>
+      <pre v-else class="paste-preview-text" tabindex="0">{{ pasteBodyText }}</pre>
     </div>
     <footer class="ui-dialog-footer">
       <button v-if="previewPaste" type="button" class="ui-button paste-preview-delete" data-variant="danger-ghost" @click="deletePaste(previewPaste)">{{ t("composer.deletePaste") }}</button>
-      <button v-if="previewPaste" type="button" class="ui-button paste-preview-copy" data-variant="secondary" :disabled="pasteBodyText === ''" @click="copyPasteText"><Check v-if="pasteCopied" aria-hidden="true" /><Copy v-else aria-hidden="true" />{{ t(pasteCopied ? "common.copied" : "common.copy") }}</button>
+      <button v-if="(previewPaste || previewFile) && pasteMode !== 'edit' && previewLineCount > 100" type="button" class="ui-button paste-preview-trim" data-variant="secondary" @click="keepLastPreviewLines(80)">{{ t("composer.keepLastLines", { count: 80 }) }}</button>
+      <button v-if="previewPaste || previewFile" type="button" class="ui-button paste-preview-copy" data-variant="secondary" :disabled="!pasteBodyText" @click="copyPasteText"><Check v-if="pasteCopied" aria-hidden="true" /><Copy v-else aria-hidden="true" />{{ t(pasteCopied ? "common.copied" : "common.copy") }}</button>
       <button type="button" class="ui-button" data-variant="secondary" @click="closePaste">{{ t("common.close") }}</button>
       <button v-if="previewPaste && pasteMode === 'edit'" type="button" class="ui-button" data-variant="primary" :disabled="pasteDraft.trim() === ''" @click="savePasteEdit(previewPaste)">{{ t("common.save") }}</button>
       <button v-else-if="previewPaste" type="button" class="ui-button" data-variant="primary" @click="expandPaste(previewPaste)">{{ t("composer.expandPaste") }}</button>
@@ -1771,6 +1860,9 @@ defineExpose({
 
 <style scoped>
 .draft-file-name { max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.draft-file-trigger { min-width: 0; max-width: 220px; overflow: hidden; padding: 2px 4px; border: 0; border-radius: var(--control-xs-radius); background: none; color: inherit; font: inherit; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; }
+.draft-file-trigger:hover { color: var(--primary-ink); }
+.draft-file-trigger:focus-visible { outline: none; box-shadow: var(--focus-ring); }
 .attachment-status { padding: var(--space-2); color: var(--muted-foreground); font-size: var(--text-sm); }
 .composer-input { display: block; width: 100%; min-width: 0; flex: 1; min-height: 36px; max-height: 300px; resize: none; padding: 0; border: 0; background: transparent; color: var(--foreground); font: var(--text-base)/var(--leading-relaxed) var(--font-sans); outline: none; }
 .composer-input::placeholder { color: var(--muted-foreground); }
@@ -1814,6 +1906,10 @@ defineExpose({
 .mention-status { margin: 0; padding: var(--space-2) var(--space-3); color: var(--muted-foreground); font-size: var(--text-xs); }
 .draft-attachments { display: flex; flex-wrap: wrap; gap: var(--space-2); padding: var(--space-2) var(--space-3) 0; }
 .draft-chip { display: inline-flex; min-width: 0; align-items: center; gap: var(--space-1); padding: 2px var(--space-1) 2px var(--space-2); border: 1px solid var(--border); border-radius: var(--control-sm-radius); background: var(--muted); font-size: var(--text-xs); }
+.draft-chip[data-warning] { border-color: color-mix(in oklab, var(--warning) 45%, var(--border)); background: var(--warning-soft); }
+.draft-chip-meta { flex: none; color: var(--muted-foreground); font-family: var(--font-mono); font-size: var(--text-2xs); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.draft-chip-cost { flex: none; color: color-mix(in oklab, var(--warning) 72%, var(--foreground)); font-family: var(--font-mono); font-size: var(--text-2xs); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.draft-chip[data-warning] .draft-chip-meta { color: color-mix(in oklab, var(--warning) 72%, var(--foreground)); }
 .draft-mention-chip { max-width: min(100%, 320px); }
 .draft-mention-open { display: inline-flex; min-width: 0; align-items: center; gap: var(--space-1); padding: 0; border: 0; background: none; color: inherit; font: inherit; cursor: pointer; }
 .draft-mention-open:hover { color: var(--primary-ink); }
@@ -1836,6 +1932,7 @@ defineExpose({
 .paste-preview-editor { display: block; width: 100%; max-height: min(50dvh, 360px); font-family: var(--font-mono); font-size: var(--text-sm); line-height: var(--leading-mono); resize: vertical; }
 .paste-preview-modes { flex: none; margin-left: auto; }
 .paste-preview-copy { gap: 5px; }
+.paste-preview-trim { gap: 5px; }
 .paste-preview-delete { margin-right: auto; }
 .composer-surface[data-shell] { border-color: color-mix(in oklab, var(--info) 55%, var(--border)); }
 .composer-shell-hint { display: flex; margin: 0; padding: var(--space-1) var(--space-1) 0; }

@@ -1,8 +1,8 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from "vue"
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue"
 import { RouterLink } from "vue-router"
 import { useSettingsText } from "../../i18n/settings-general"
-import { OWN_STYLE_PREFIX, readAuxiliaryModelSettings, readDefaultSelection, readExecShell, readModelEfficiencySettings, readModelPolicy, readOutputStyleSettings, readOwnOutputStylesSettings, readReplyLanguageSettings, readRevision, readSelectedModel, type AuxiliaryModelSettings, type CacheRetentionSetting, type DefaultSelection, type ExecShellView, type ModelEfficiencySettings, type ModelPolicyView, type OutputStyleSettings, type OwnOutputStyle, type ReplyLanguageSettings, type SubagentEffortSetting } from "../../rpc/general-settings"
+import { OWN_STYLE_PREFIX, readAuxiliaryModelSettings, readDefaultSelection, readExecShell, readModelPolicy, readOutputStyleSettings, readOwnOutputStylesSettings, readReplyLanguageSettings, readRevision, readSelectedModel, type AuxiliaryModelSettings, type CacheRetentionSetting, type DefaultSelection, type ExecShellView, type ModelEfficiencySettings, type ModelPolicyView, type OutputStyleSettings, type OwnOutputStyle, type ReplyLanguageSettings, type SubagentEffortSetting } from "../../rpc/general-settings"
 import { useConnectionStore } from "../../stores/connection"
 import { useModelsStore } from "../../stores/models"
 import { AUTO_COMPACT_WINDOWS, usePreferencesStore } from "../../stores/preferences"
@@ -13,7 +13,7 @@ import GeneralSettingsStatus from "./GeneralSettingsStatus.vue"
 import { messageFrom, reloadSettingsOnReconnect } from "./context"
 import { builtInStyles } from "./output-styles"
 import { formatModelPriceMeta } from "../session/composer/model-meta"
-import { EFFICIENCY_PRESETS, editModelEfficiency, type EfficiencyPreset as EfficiencyPresetKey } from "./model-efficiency"
+import { EFFICIENCY_PRESETS, currentEfficiency, editModelEfficiency, readModelEfficiency, type EfficiencyPreset as EfficiencyPresetKey } from "./model-efficiency"
 
 const s = useSettingsText()
 const connection = useConnectionStore()
@@ -191,7 +191,7 @@ async function load(): Promise<void> {
       connection.supports("settings.view") ? optionalLoad(connection.client.call("settings.view", { source: "reply-language", scope: "user" }, readReplyLanguageSettings), s("Reply language", "回复语言")) : undefined,
       connection.supports("settings.view") ? optionalLoad(connection.client.call("settings.view", { source: "output-style", scope: "user" }, readOutputStyleSettings), s("Output style", "回复风格")) : undefined,
       connection.supports("settings.view") ? optionalLoad(connection.client.call("settings.view", { source: "output-styles", scope: "user" }, readOwnOutputStylesSettings), s("Your styles", "你的风格")) : undefined,
-      connection.supports("settings.view") ? optionalLoad(connection.client.call("settings.view", { source: "model-efficiency", scope: "user" }, readModelEfficiencySettings), s("Efficiency & Cost", "效率与成本")) : undefined,
+      connection.supports("settings.view") ? optionalLoad(readModelEfficiency(), s("Efficiency & Cost", "效率与成本")) : undefined,
       promptSuggestion.load(),
       models.load(),
     ])
@@ -229,6 +229,12 @@ async function writeEfficiency(patch: { cacheRetention?: CacheRetentionSetting; 
   preferences.autoCompactWindow = updated.autoCompactWindow ?? 0
   return true
 }
+
+watch(currentEfficiency, (next) => {
+  if (next === undefined) return
+  efficiency.value = next
+  preferences.autoCompactWindow = next.autoCompactWindow ?? 0
+})
 
 async function runEfficiencyWrite(action: () => Promise<void>): Promise<void> {
   if (efficiencyWriting.value || busy.value) return

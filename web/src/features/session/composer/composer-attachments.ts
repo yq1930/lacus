@@ -7,8 +7,9 @@ import { fitImage } from "./image-fit"
 /** The files the attachment button offers. */
 export const FILE_ACCEPT = "image/png,image/jpeg,image/webp,image/gif,application/pdf,.pdf,.docx,.docm,.xlsx,.xlsm,.pptx,.pptm,text/*,application/json,application/javascript,application/xml,.ts,.tsx,.jsx,.vue,.rs,.go,.py,.php,.sql,.md,.yaml,.yml,.toml,.ini,.sh,.css,.scss,.jsonc,.log,.diff,.patch,.svg"
 
-/** The limits of `crates/lacus-cli/src/attachments.rs`: a paste longer than this is stored as a Session attachment. */
-const INLINE_PASTE = 16 * 1024
+/** Pastes larger than this (bytes or lines) become Session attachments where the Session stores them. */
+const PASTE_BYTES = 4 * 1024
+const PASTE_LINES = 50
 const MAX_PASTE = 10 * 1024 * 1024
 const MAX_ATTACHMENTS = 20
 const IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"])
@@ -129,9 +130,12 @@ export function useComposerAttachments(draft: ComputedRef<ComposerDraft>, option
       return
     }
     const value = event.clipboardData?.getData("text/plain") ?? ""
-    if (options.storesPastes() && new TextEncoder().encode(value).length > INLINE_PASTE) {
-      event.preventDefault()
-      addPaste(value)
+    if (options.storesPastes()) {
+      const lines = value === "" ? 0 : (value.match(/\n/g)?.length ?? 0) + 1
+      if (new TextEncoder().encode(value).length > PASTE_BYTES || lines > PASTE_LINES) {
+        event.preventDefault()
+        addPaste(value)
+      }
     }
   }
 

@@ -110,7 +110,7 @@ function cronFieldCount(field: string, min: number, max: number): number {
       end = Number(high)
     } else {
       start = Number(rangePart)
-      end = start
+      end = stepPart === undefined ? start : max
     }
     if (!Number.isFinite(start) || !Number.isFinite(end)) continue
     const low = Math.max(min, Math.min(start, end))
@@ -134,10 +134,11 @@ const highFrequency = computed(() => {
     const fields = form.value.cron.trim().split(/\s+/)
     if (fields.length !== 5) return false
     const runsPerActiveDay = minuteFieldCount(fields[0]!) * hourFieldCount(fields[1]!)
-    if (runsPerActiveDay < 12) return false
     const domRestricted = fields[2] !== "*" && fields[2] !== "?"
     const dowRestricted = fields[4] !== "*" && fields[4] !== "?"
-    const averagePerDay = domRestricted ? runsPerActiveDay / 30 : dowRestricted ? runsPerActiveDay / 7 : runsPerActiveDay
+    const domCoverage = domRestricted ? Math.min(1, cronFieldCount(fields[2]!, 1, 31) / 30) : 1
+    const dowCoverage = dowRestricted ? Math.min(1, cronFieldCount(fields[4]!, 0, 6) / 7) : 1
+    const averagePerDay = runsPerActiveDay * domCoverage * dowCoverage
     return averagePerDay >= 12
   }
   return false

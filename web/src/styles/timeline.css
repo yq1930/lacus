@@ -264,21 +264,19 @@ button.timeline-work-file:hover { border-color: color-mix(in oklab, var(--primar
 /* A thought's disclosure: one quiet line that opens a borderless reading pane on a hairline rail;
    under way the line shimmers and the pane follows the newest words while it stays open. */
 .thinking-card { min-width: 0; color: var(--muted-foreground); }
-.thinking-card-header { display: inline-flex; width: fit-content; max-width: calc(100% + var(--space-2)); height: var(--control-sm); align-items: center; gap: var(--space-2); margin-left: calc(-1 * var(--space-2)); padding: 0 var(--space-2); border: 0; border-radius: var(--control-sm-radius); background: transparent; color: var(--muted-foreground); font: inherit; font-size: var(--text-md); font-weight: var(--weight-regular); text-align: left; cursor: pointer; transition: background-color var(--duration-hover) ease, color var(--duration-hover) ease; }
+.thinking-card-header { display: inline-flex; width: fit-content; max-width: calc(100% + var(--space-2)); height: var(--control-sm); align-items: center; gap: 6px; margin-left: calc(-1 * var(--space-2)); padding: 0 var(--space-2); border: 0; border-radius: var(--control-sm-radius); background: transparent; color: var(--muted-foreground); font: inherit; font-size: var(--text-md); font-weight: var(--weight-regular); text-align: left; cursor: pointer; transition: background-color var(--duration-hover) ease, color var(--duration-hover) ease; }
 .thinking-card-header:is(:hover, [aria-expanded="true"]):not(:disabled) { background: var(--hover); color: var(--foreground); }
 .thinking-card-header:disabled { cursor: default; }
 .thinking-card-header:focus-visible { outline: none; box-shadow: var(--focus-ring); }
-.thinking-card-icon { flex: 0 0 auto; color: var(--muted-foreground); }
-.thinking-card.is-running .thinking-card-icon { color: var(--primary); }
-.thinking-card:not(.is-running) .thinking-card-header:is(:hover, [aria-expanded="true"]):not(:disabled) .thinking-card-icon { color: currentcolor; }
 .thinking-card-title { min-width: 0; flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .thinking-card-header.is-running .thinking-card-title { background: linear-gradient(90deg, currentcolor 0%, currentcolor 40%, var(--foreground) 50%, currentcolor 60%, currentcolor 100%); background-size: 200% 100%; background-clip: text; -webkit-background-clip: text; -webkit-text-fill-color: transparent; animation: timeline-work-shimmer 2s linear infinite; font-variant-numeric: tabular-nums; }
 .thinking-card-chevron { flex: none; color: var(--muted-foreground); opacity: 0.65; transition: transform var(--duration-press) var(--ease-out), opacity var(--duration-hover) ease, color var(--duration-hover) ease; }
 .thinking-card-header:is(:hover, [aria-expanded="true"]):not(:disabled) .thinking-card-chevron { color: currentcolor; opacity: 1; }
 .thinking-card-chevron.is-expanded { transform: rotate(90deg); }
-.thinking-card-panel { position: relative; margin: var(--space-1) 0 var(--space-2) 6.5px; padding-left: 15px; border-left: 1.5px solid color-mix(in oklab, var(--border-strong) 75%, transparent); }
+.thinking-card-panel { position: relative; margin: var(--space-1) 0 var(--space-2) 2px; padding-left: 12px; border-left: 1.5px solid var(--border-strong); }
 .thinking-card.is-running .thinking-card-panel { border-left-color: color-mix(in oklab, var(--primary) 45%, var(--border)); }
-.thinking-card-body { max-height: min(45vh, 400px); padding: 2px 28px 2px 0; overflow-y: auto; overscroll-behavior: contain; color: var(--muted-foreground); font-size: var(--text-md); line-height: var(--leading-relaxed); overflow-wrap: anywhere; scrollbar-width: thin; }
+.thinking-card-body { max-height: min(55vh, 480px); padding: 2px 28px 2px 0; overflow-y: auto; overscroll-behavior: contain; color: var(--muted-foreground); font-size: var(--text-md); line-height: var(--leading-relaxed); overflow-wrap: anywhere; scrollbar-width: thin; }
+.thinking-card-body.is-streaming { max-height: min(34vh, 280px); }
 /* Thinking is Markdown as the answer is, its headings at body size and set close. */
 .thinking-card-body .chat-markdown { color: inherit; font-size: inherit; --ms-text-body: var(--text-md); --ms-text-h1: var(--text-md); --ms-text-h2: var(--text-md); --ms-text-h3: var(--text-md); }
 .thinking-card-body .chat-markdown .heading-node { margin-block: .9em .2em; }
@@ -384,6 +382,7 @@ button.event-row { width: 100%; border: 0; background: transparent; font: inheri
 @media (prefers-reduced-motion: reduce) {
   .timeline-work-group-toggle.is-running > .timeline-work-group-summary, .timeline-work-item-toggle.is-running .timeline-work-item-summary, .compaction-divider-label > span.is-running, .thinking-card-header.is-running .thinking-card-title, .processing-row > .processing-label { animation: none; }
   .thinking-card-header.is-running .thinking-card-title, .processing-row > .processing-label { background: none; color: var(--muted-foreground); -webkit-text-fill-color: currentcolor; }
+  .thinking-card-header, .thinking-card-chevron { transition: none; }
 }
 
 @media (pointer: coarse) {

@@ -1,10 +1,9 @@
 /**
- * The chat page's grouping of timeline rows: consecutive reasoning and tool
- * rows read as one work group ("Thought for 12s · 3 reads, 1 command") that
- * expands into its items; messages stand on their own. The thinking view
- * takes each thought out of its group, so only tool calls fold; the verbose
- * view gives every item a row of its own. A `mark_chapter` call is no work
- * item: it ends the group and stands as the chapter it marks.
+ * The chat page's grouping of timeline rows: consecutive tool calls read as
+ * one work group ("3 reads, 1 command") that expands into its items; thoughts
+ * and messages stand on their own at the same chronological level. The
+ * verbose view gives every item a row of its own. A `mark_chapter` call is no
+ * work item: it ends the group and stands as the chapter it marks.
  */
 import type { ReviewMark, TimelineRow } from "../../../projection"
 import type { ToolResult } from "../../../rpc/protocol"
@@ -73,7 +72,7 @@ export function groupRows(rows: readonly TimelineRow[], view: TranscriptView = "
     if (view === "verbose") flush()
     if (row.kind === "thinking") {
       if (row.text === "" && !row.streaming) continue
-      if (view === "thinking") flush()
+      flush()
       work.push({
         id: row.key,
         kind: "thinking",
@@ -82,7 +81,7 @@ export function groupRows(rows: readonly TimelineRow[], view: TranscriptView = "
         ...(row.startedAt === undefined ? {} : { startedAt: row.startedAt }),
         ...(row.elapsedMs === undefined ? {} : { durationMs: row.elapsedMs }),
       })
-      if (view === "thinking") flush()
+      flush()
     } else if (row.kind === "tool") {
       const chapter = chapterOf(row)
       if (chapter !== undefined) {

@@ -81,7 +81,7 @@ const entries = computed(() => catalog.value?.servers.filter((server) =>
   server.id.toLocaleLowerCase().includes(search.value.toLocaleLowerCase())
   && matchesHealth(server)
   && (stateFilter.value === "all" || (stateFilter.value === "enabled" ? server.enabled : server.unsetVariables.length > 0))) ?? [])
-const invalidEntries = computed(() => (stateFilter.value === "enabled" ? [] : catalog.value?.invalid ?? [])
+const invalidEntries = computed(() => (stateFilter.value === "enabled" || healthFilter.value !== "all" ? [] : catalog.value?.invalid ?? [])
   .filter((entry) => entry.id.toLocaleLowerCase().includes(search.value.toLocaleLowerCase())))
 const sourceOptions = computed<UiSelectOption[]>(() => [
   { value: "user", label: s("User", "用户") },

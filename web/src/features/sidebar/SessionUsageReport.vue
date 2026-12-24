@@ -26,6 +26,7 @@ import { editModelEfficiency, readModelEfficiency } from "../settings/model-effi
  * each line's tokens and each member's.
  */
 const props = defineProps<{ sessionId: string }>()
+const emit = defineEmits<{ jumped: [] }>()
 const { t, locale } = useI18n()
 const chat = useChatStore()
 const connection = useConnectionStore()
@@ -229,6 +230,7 @@ async function loadEfficiency(): Promise<void> {
     if (unmounted) return
   } catch {
     efficiency.value = undefined
+    efficiencyChecked.value = false
   } finally {
     efficiencyLoading.value = false
   }
@@ -283,6 +285,11 @@ const heavyItems = computed<HeavyItem[]>(() => {
       if (tokens < 500) continue
       const preview = clipInline(row.text)
       items.push({ key: row.key, sequence: row.sequence, label: preview === "" ? t("usage.heavyUser") : preview, tokens })
+    } else if (row.kind === "assistant") {
+      const tokens = Math.ceil(estimateTextTokens(row.text))
+      if (tokens < 500) continue
+      const preview = clipInline(row.text)
+      items.push({ key: row.key, ...(row.sequence === undefined ? {} : { sequence: row.sequence }), label: preview === "" ? t("usage.heavyAssistant") : preview, tokens })
     }
   }
   return items.sort((left, right) => right.tokens - left.tokens).slice(0, 5)
@@ -290,6 +297,7 @@ const heavyItems = computed<HeavyItem[]>(() => {
 
 function jumpToHeavy(item: HeavyItem): void {
   ui.requestTranscriptJump(props.sessionId, { key: item.key, ...(item.sequence === undefined ? {} : { sequence: item.sequence }) })
+  emit("jumped")
 }
 
 /** The four parts of the token total for the stacked composition bar and its legend. */

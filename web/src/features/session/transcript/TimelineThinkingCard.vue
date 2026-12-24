@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, inject, nextTick, onBeforeUnmount, onDeactivated, ref, watch } from "vue"
-import { ArrowDown, Brain, Check, ChevronRight, Copy, LoaderCircle } from "lucide-vue-next"
+import { ArrowDown, Check, ChevronRight, Copy } from "lucide-vue-next"
 import { useI18n } from "vue-i18n"
 import { copyText } from "../../../clipboard"
 import ChatMarkdown from "../../../components/ChatMarkdown.vue"
@@ -172,8 +172,6 @@ onDeactivated(() => {
       :disabled="!hasContent"
       @click="toggleOpen"
     >
-      <LoaderCircle v-if="item.running" :size="14" class="thinking-card-icon is-spinning" aria-hidden="true" />
-      <Brain v-else :size="14" class="thinking-card-icon" aria-hidden="true" />
       <span class="thinking-card-title">{{ thinkingTitle }}</span>
       <ChevronRight v-if="hasContent" :size="14" class="thinking-card-chevron" :class="{ 'is-expanded': isOpen }" aria-hidden="true" />
     </button>

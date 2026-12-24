@@ -101,7 +101,7 @@ const longContextTick = computed(() => {
 /** Warns as the context approaches the long-context pricing cliff. */
 const crossingLongContext = computed(() => longContextTick.value !== undefined && used.value >= longContextTick.value * 0.8)
 const modelSupportsFlex = computed(() => props.model !== undefined && models.infoOf(props.model)?.serviceTiers?.includes("flex") === true)
-const canSwitchToFlex = computed(() => modelSupportsFlex.value && props.serviceTier !== "flex" && props.onSwitchTier !== undefined && !switchingTier.value)
+const canSwitchToFlex = computed(() => modelSupportsFlex.value && props.serviceTier !== "flex" && props.onSwitchTier !== undefined)
 const cliffThresholdLabel = computed(() => longContextTick.value === undefined ? "" : formatTokens(longContextTick.value))
 const canCapBelowCliff = computed(() => {
   const threshold = longContextTick.value
@@ -245,7 +245,7 @@ async function capBelowCliff(): Promise<void> {
 /** Switches the Session to the model's Flex tier, which halves this model's input cost. */
 async function switchToFlex(): Promise<void> {
   const run = props.onSwitchTier
-  if (!canSwitchToFlex.value || run === undefined) return
+  if (!canSwitchToFlex.value || run === undefined || switchingTier.value) return
   switchingTier.value = true
   error.value = ""
   try {

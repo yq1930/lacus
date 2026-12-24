@@ -38,7 +38,7 @@ function metricValue(column: Column): number {
 function slotValue(column: Column, slot: number): number {
   return (metric.value === "cost" ? column.costSlots : column.slots).get(slot) ?? 0
 }
-function formatMetricValue(value: number, compact = true): string {
+function formatMetricValue(value: number): string {
   if (metric.value === "cost") {
     if (value >= 1000) return compactMoneyFormat.value.format(value)
     if (value > 0 && value < 0.01) return `<${moneyFormat.value.format(0.01)}`
@@ -60,9 +60,13 @@ const scale = computed(() => metric.value === "hitRate"
   ? [0, 25, 50, 75, 100]
   : ticks(Math.max(0, ...props.columns.map((column) => metricValue(column)))))
 const top = computed(() => scale.value[scale.value.length - 1] || 1)
+const moneyTickStep = computed(() => {
+  const values = scale.value
+  return values.length < 2 ? (values[0] ?? 0) : Math.abs(values[1]! - values[0]!)
+})
 const moneyTickFormat = computed(() => new Intl.NumberFormat(locale.value, {
   style: "currency", currency: "USD", currencyDisplay: "narrowSymbol",
-  maximumFractionDigits: top.value < 0.05 ? 3 : 2,
+  maximumFractionDigits: moneyTickStep.value < 0.005 ? 4 : moneyTickStep.value < 0.05 ? 3 : 2,
 }))
 const hourFormat = computed(() => new Intl.DateTimeFormat(locale.value, { hour: "2-digit", minute: "2-digit", hourCycle: "h23", timeZone: "UTC" }))
 const dayFormat = computed(() => new Intl.DateTimeFormat(locale.value, { month: "numeric", day: "numeric", timeZone: "UTC" }))
@@ -165,12 +169,12 @@ function onKey(event: KeyboardEvent, index: number): void {
 <template>
   <div class="usage-trend">
     <div class="trend-readout">
-      <p class="trend-total"><span>{{ readout.label }}</span><strong>{{ readout.empty ? "—" : formatMetricValue(readout.value, metric !== 'cost') }}</strong></p>
+      <p class="trend-total"><span>{{ readout.label }}</span><strong>{{ readout.empty ? "—" : formatMetricValue(readout.value) }}</strong></p>
       <ul v-if="metric !== 'hitRate' && series.length > 1" class="trend-legend">
         <li v-for="item in readout.series" :key="item.slot">
           <span class="trend-swatch" :style="{ background: `var(--series-${item.slot})` }" aria-hidden="true" />
           <span class="trend-name">{{ item.name }}</span>
-          <span class="trend-value">{{ formatMetricValue(item.value, false) }}</span>
+          <span class="trend-value">{{ formatMetricValue(item.value) }}</span>
         </li>
       </ul>
     </div>

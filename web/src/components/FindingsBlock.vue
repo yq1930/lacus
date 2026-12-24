@@ -44,7 +44,7 @@ const send = computed(() => reply?.value)
 const chosen = ref(new Set<number>())
 const sending = ref(false)
 const copying = ref(false)
-const activeSeverity = ref<Severity | null>(null)
+const activeSeverities = ref<Set<Severity>>(new Set())
 const SEVERITY_ORDER: readonly Severity[] = ["critical", "high", "medium", "low"]
 const severityCounts = computed(() => {
   const counts: Partial<Record<Severity, number>> = {}
@@ -55,7 +55,9 @@ const severityCounts = computed(() => {
 })
 const severityKeys = computed(() => SEVERITY_ORDER.filter((key) => (severityCounts.value[key] ?? 0) > 0))
 const showSeverityFilter = computed(() => (findings.value?.length ?? 0) >= 4 && severityKeys.value.length >= 2)
-const visibleFindings = computed(() => (findings.value ?? []).flatMap((finding, index) => activeSeverity.value === null || finding.severity === activeSeverity.value ? [{ finding, index }] : []))
+const showCriticalHigh = computed(() => (severityCounts.value.critical ?? 0) > 0 && (severityCounts.value.high ?? 0) > 0)
+const criticalHighActive = computed(() => activeSeverities.value.size === 2 && activeSeverities.value.has("critical") && activeSeverities.value.has("high"))
+const visibleFindings = computed(() => (findings.value ?? []).flatMap((finding, index) => activeSeverities.value.size === 0 || (finding.severity !== undefined && activeSeverities.value.has(finding.severity)) ? [{ finding, index }] : []))
 const visibleChosen = computed(() => visibleFindings.value.filter((item) => chosen.value.has(item.index)))
 const visibleIndexSet = computed(() => new Set(visibleFindings.value.map((item) => item.index)))
 const hiddenChosen = computed(() => (findings.value ?? []).reduce((count, _, index) => chosen.value.has(index) && !visibleIndexSet.value.has(index) ? count + 1 : count, 0))
@@ -64,19 +66,20 @@ watch(() => findings.value?.map((finding) => finding.unsure).join(), () => {
   chosen.value = new Set((findings.value ?? []).flatMap((finding, index) => finding.unsure ? [] : [index]))
 }, { immediate: true })
 watch(severityKeys, (keys) => {
-  if (activeSeverity.value !== null && !keys.includes(activeSeverity.value)) activeSeverity.value = null
+  const next = new Set([...activeSeverities.value].filter((key) => keys.includes(key)))
+  if (next.size !== activeSeverities.value.size) activeSeverities.value = next
 })
-watch(showSeverityFilter, (show) => { if (!show) activeSeverity.value = null })
+watch(showSeverityFilter, (show) => { if (!show) activeSeverities.value = new Set() })
 
 const all = computed(() => findings.value !== undefined && chosen.value.size === findings.value.length)
 const visibleAll = computed(() => visibleFindings.value.length > 0 && visibleChosen.value.length === visibleFindings.value.length)
 const visibleIndeterminate = computed(() => visibleChosen.value.length > 0 && !visibleAll.value)
 const copyTargets = computed(() => {
   const list = findings.value ?? []
-  if (activeSeverity.value !== null) return (visibleChosen.value.length > 0 ? visibleChosen.value : visibleFindings.value).map((item) => item.finding)
+  if (activeSeverities.value.size > 0) return (visibleChosen.value.length > 0 ? visibleChosen.value : visibleFindings.value).map((item) => item.finding)
   return send.value !== undefined && chosen.value.size > 0 ? list.filter((_, index) => chosen.value.has(index)) : list
 })
-const copyLabel = computed(() => activeSeverity.value !== null
+const copyLabel = computed(() => activeSeverities.value.size > 0
   ? t("findings.copyChecklistCount", { count: copyTargets.value.length }, copyTargets.value.length)
   : t("findings.copyChecklist"))
 
@@ -94,7 +97,18 @@ function toggleAll(): void {
 }
 
 function toggleSeverity(key: Severity): void {
-  activeSeverity.value = activeSeverity.value === key ? null : key
+  const next = new Set(activeSeverities.value)
+  if (next.has(key)) next.delete(key)
+  else next.add(key)
+  activeSeverities.value = next
+}
+
+function severityActive(key: Severity): boolean {
+  return activeSeverities.value.has(key)
+}
+
+function toggleCriticalHigh(): void {
+  activeSeverities.value = criticalHighActive.value ? new Set() : new Set<Severity>(["critical", "high"])
 }
 
 function checklist(list: readonly Finding[]): string {
@@ -161,6 +175,7 @@ async function locate(item: { finding: Finding }): Promise<void> {
     const lines = finding.line === undefined ? undefined : { line: finding.line, ...(finding.endLine === undefined ? {} : { endLine: finding.endLine }) }
     try {
       if (await files.open(current.sessionId, path, lines, true)) panes.show(current.sessionId, "files")
+      else toast.push({ tone: "danger", title: t("terminal.fileNotInWorkspace"), description: path })
     } catch (cause) {
       toast.push({ tone: "danger", title: t("chat.openFailed"), description: cause instanceof Error ? cause.message : String(cause) })
     }
@@ -196,7 +211,11 @@ async function locate(item: { finding: Finding }): Promise<void> {
       <button type="button" class="ui-icon-button findings-copy" data-variant="ghost" data-size="xs" :disabled="copying" :aria-label="copyLabel" v-tooltip="copyLabel" @click="copyChecklist"><Copy aria-hidden="true" /></button>
     </header>
     <div v-if="showSeverityFilter" class="findings-filters" role="group" :aria-label="t('findings.filter')">
-      <button v-for="key in severityKeys" :key="key" type="button" class="ui-chip" :aria-pressed="activeSeverity === key" @click="toggleSeverity(key)">
+      <button v-if="showCriticalHigh" type="button" class="ui-chip" :aria-pressed="criticalHighActive" @click="toggleCriticalHigh">
+        <span class="findings-severity-dot" data-severity="critical" aria-hidden="true" />
+        {{ t("findings.filterCriticalHigh") }}<span class="findings-filter-count">{{ (severityCounts.critical ?? 0) + (severityCounts.high ?? 0) }}</span>
+      </button>
+      <button v-for="key in severityKeys" :key="key" type="button" class="ui-chip" :aria-pressed="severityActive(key)" @click="toggleSeverity(key)">
         <span class="findings-severity-dot" :data-severity="key" aria-hidden="true" />
         {{ t(`findings.severity.${key}`) }}<span class="findings-filter-count">{{ severityCounts[key] }}</span>
       </button>
@@ -267,8 +286,8 @@ async function locate(item: { finding: Finding }): Promise<void> {
 .findings-filters .ui-chip[aria-pressed="true"] { border: 1px solid var(--primary); background: var(--primary-soft); color: var(--primary-ink); }
 .findings-severity-dot { width: 6px; height: 6px; flex: none; border-radius: 50%; background: var(--muted-foreground); }
 .findings-severity-dot[data-severity="critical"] { background: var(--danger); }
-.findings-severity-dot[data-severity="high"] { background: var(--warning); }
-.findings-severity-dot[data-severity="medium"] { background: var(--info); }
+.findings-severity-dot[data-severity="high"] { background: var(--danger); }
+.findings-severity-dot[data-severity="medium"] { background: var(--warning); }
 .findings-severity-dot[data-severity="low"] { background: var(--muted-foreground); }
 .findings-list { margin: 0; padding: 0; list-style: none; }
 /* A ticked finding's box sits in a column of its own, so the title, location and notes line up beside it. */

@@ -2,7 +2,7 @@
 import { computed, onBeforeUnmount, ref, watch } from "vue"
 import { RouterLink, useRoute } from "vue-router"
 import { useI18n } from "vue-i18n"
-import { LoaderCircle, Menu, Play, Search, Workflow } from "lucide-vue-next"
+import { LoaderCircle, Menu, Play, Search, Workflow, X } from "lucide-vue-next"
 import UiSelect, { type UiSelectOption } from "../../components/UiSelect.vue"
 import { RpcError } from "../../rpc/client"
 import { readPlugins } from "../../rpc/general-settings"
@@ -38,8 +38,12 @@ const runFilter = ref<"all" | "running" | "failed" | "completed">("all")
 const error = ref("")
 const busy = ref<string>()
 const workspaces = computed(() => sessions.folders.flatMap((workspace) => workspace.cwd || []))
-const workspaceOptions = computed<UiSelectOption[]>(() => workspaces.value.map((path) => ({ value: path, label: workspaceName(path) })))
 const cwd = ref(initialWorkspace())
+const workspaceOptions = computed<UiSelectOption[]>(() => {
+  const options = workspaces.value.map((path) => ({ value: path, label: workspaceName(path) }))
+  if (cwd.value !== "" && !workspaces.value.includes(cwd.value)) options.push({ value: cwd.value, label: workspaceName(cwd.value) })
+  return options
+})
 const reportSession = computed(() => typeof route.query.session === "string" ? sessions.byId.get(route.query.session) : undefined)
 const ordered = computed(() => [...runs.value].sort((a, b) => b.createdAt.localeCompare(a.createdAt)))
 const runQueryText = computed(() => runQuery.value.trim().toLocaleLowerCase())
@@ -203,6 +207,14 @@ function opened(runId: string): void {
   viewer.value?.open(runId)
 }
 
+function onRunQueryKeydown(event: KeyboardEvent): void {
+  if (event.key !== "Escape" || event.isComposing || event.keyCode === 229) return
+  if (runQuery.value === "") return
+  event.preventDefault()
+  event.stopPropagation()
+  runQuery.value = ""
+}
+
 watch(() => route.query.cwd, (value) => { if (typeof value === "string" && value !== "") cwd.value = value })
 watch(workspaces, (list) => {
   if (cwd.value === "" && list.length > 0) cwd.value = initialWorkspace()
@@ -224,7 +236,7 @@ onBeforeUnmount(() => {
     <header class="session-header" data-tauri-drag-region="deep">
       <button v-if="ui.shellMode === 'compact'" class="ui-icon-button session-nav" data-variant="ghost" data-size="md" type="button" :aria-label="t('sidebar.openMenu')" @click="ui.drawerOpen = true"><Menu aria-hidden="true" /></button>
       <h1>{{ t("workflows.title") }}</h1>
-      <UiSelect v-if="phase === 'ready' && workspaces.length > 0" v-model="cwd" :options="workspaceOptions" size="sm" class="workflows-workspace" :aria-label="t('workflows.workspace')" :disabled="busy !== undefined" />
+      <UiSelect v-if="phase === 'ready' && workspaceOptions.length > 0" v-model="cwd" :options="workspaceOptions" size="sm" class="workflows-workspace" :aria-label="t('workflows.workspace')" :disabled="busy !== undefined" />
     </header>
     <div class="workflows-body app-scroll-viewport">
       <p v-if="error" class="ui-banner" data-tone="danger" role="alert">{{ error }}</p>
@@ -287,10 +299,13 @@ onBeforeUnmount(() => {
         <section aria-labelledby="workflows-runs">
           <h2 id="workflows-runs" class="workflows-heading">{{ t("workflows.runs") }}</h2>
           <div v-if="ordered.length > 0" class="workflows-runs-toolbar">
-            <label class="ui-field-wrap workflows-run-search">
+            <div class="ui-field-wrap workflows-run-search">
               <Search aria-hidden="true" />
-              <input v-model="runQuery" class="ui-field" data-size="sm" type="search" :placeholder="t('workflows.searchRuns')" :aria-label="t('workflows.searchRuns')">
-            </label>
+              <input v-model="runQuery" class="ui-field" data-size="sm" type="search" :placeholder="t('workflows.searchRuns')" :aria-label="t('workflows.searchRuns')" @keydown="onRunQueryKeydown">
+              <button v-if="runQuery !== ''" type="button" class="ui-icon-button workflows-run-clear" data-variant="ghost" data-size="xs" :aria-label="t('sidebar.clearFilter')" v-tooltip="t('sidebar.clearFilter')" @click="runQuery = ''">
+                <X aria-hidden="true" />
+              </button>
+            </div>
             <div class="ui-segmented workflows-run-filter" role="group" :aria-label="t('workflows.runs')">
               <button v-for="option in runFilterOptions" :key="option.value" type="button" :aria-pressed="runFilter === option.value" @click="runFilter = option.value">
                 {{ option.label }}<span class="ui-badge" data-size="sm">{{ option.count }}</span>
@@ -338,6 +353,8 @@ onBeforeUnmount(() => {
 .workflows-heading { margin: 0 0 var(--space-3); font-size: var(--text-sm); font-weight: var(--weight-medium); }
 .workflows-runs-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); margin-bottom: var(--space-3); }
 .workflows-run-search { min-width: 180px; flex: 1 1 220px; max-width: 320px; }
+.workflows-run-search:has(> .workflows-run-clear) .ui-field { padding-right: 30px; }
+.workflows-run-clear { position: absolute; top: 50%; right: 3px; transform: translateY(-50%); color: var(--muted-foreground); }
 .workflows-run-filter { height: var(--control-sm); padding: 2px; }
 .workflows-run-filter > button { height: 22px; gap: 5px; padding: 0 var(--space-2); font-size: var(--text-xs); }
 .workflows-run-filter .ui-badge { min-width: 16px; height: 16px; padding: 0 4px; font-size: var(--text-2xs); }

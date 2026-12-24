@@ -1,8 +1,9 @@
 <script setup lang="ts">
 import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, ref, watch } from "vue"
 import { useI18n } from "vue-i18n"
-import { ChevronRight, Copy, FileCode, Keyboard, MessageSquare, Minus, Plus, RefreshCw, Search, Trash2, X } from "lucide-vue-next"
+import { ChevronRight, Copy, FileCode, Keyboard, MessageSquare, Minus, Plus, RefreshCw, Search, Sparkles, Trash2, X } from "lucide-vue-next"
 import { copyText } from "../../../clipboard"
+import { fileLink } from "../../../mentions"
 import { useChatStore } from "../../../stores/chat"
 import { useConnectionStore } from "../../../stores/connection"
 import { useFilesStore } from "../../../stores/files"
@@ -12,6 +13,7 @@ import { useSessionsStore } from "../../../stores/sessions"
 import { useToastStore } from "../../../stores/toast"
 import { useUiStore, type ReviewNote } from "../../../stores/ui"
 import DiffLines from "../../../components/DiffLines.vue"
+import ConfirmDialog from "../../../components/ConfirmDialog.vue"
 import { parseGitDiff, type GitChangedFile, type GitChanges, type GitDiff } from "../../../rpc/git"
 import type { DiffLine } from "../../session/transcript/tool-display"
 import FileContextMenu from "../files/FileContextMenu.vue"
@@ -36,6 +38,7 @@ const panes = usePanesStore()
 const sessions = useSessionsStore()
 const toast = useToastStore()
 const ui = useUiStore()
+const confirm = ref<InstanceType<typeof ConfirmDialog>>()
 
 const view = computed(() => chat.views[props.sessionId])
 const cwd = computed(() => sessions.byId.get(props.sessionId)?.cwd)
@@ -317,6 +320,102 @@ function fileLabel(file: GitChangedFile): string {
   return file.oldPath === undefined ? file.path : `${file.oldPath} → ${file.path}`
 }
 
+const PROMPT_DIFF_LIMIT = 12_000
+
+function clipPromptDiff(text: string): string {
+  return text.length <= PROMPT_DIFF_LIMIT ? text : `${text.slice(0, PROMPT_DIFF_LIMIT)}\n${t("diff.promptTruncated")}`
+}
+
+function mentionFor(path: string, base?: string): string {
+  const absolute = absolutePath(path, base)
+  return fileLink(`@${workspacePath(path, cwd.value)}`, absolute)
+}
+
+function hunkFilePatch(file: GitChangedFile, hunk: { header: string; patch: string }): string {
+  const oldHeader = file.status === "A" || file.status === "?" ? "/dev/null" : `a/${file.path}`
+  const newHeader = file.status === "D" ? "/dev/null" : `b/${file.path}`
+  const body = hunk.patch.endsWith("\n") ? hunk.patch : `${hunk.patch}\n`
+  return `--- ${oldHeader}\n+++ ${newHeader}\n${body}`
+}
+
+function hunkActionsFor(group: TreeGroup, row: TreeRow): ("stage" | "unstage" | "discard")[] {
+  if (!git.applyPatchAvailable || group.key === "untracked" || row.file.status === "?" || row.file.status === "R" || row.file.status === "C" || row.file.oldPath !== undefined || row.file.binary || row.diff?.diff?.truncated === true) return []
+  return group.staged ? ["unstage"] : ["stage", "discard"]
+}
+
+function askAiHunk(row: TreeRow, hunk: { header: string; patch: string }): void {
+  const base = tree.value?.root
+  ui.requestComposerInsert(props.sessionId, `${mentionFor(row.file.path, base)}\n${t("diff.askHunkPrompt")}\n\n\`\`\`diff\n${clipPromptDiff(hunkFilePatch(row.file, hunk))}\n\`\`\``)
+}
+
+function askAiReviewTurn(file: { path: string; edits: readonly FileEdit[] }): void {
+  const body = file.edits.map((edit) => unifiedHunks(edit.lines)).join("")
+  if (body.trim() === "") {
+    toast.push({ tone: "info", title: t("git.noDiff") })
+    return
+  }
+  const patch = `${unifiedHeader(file.path)}${body}`
+  ui.requestComposerInsert(props.sessionId, `${mentionFor(file.path)}\n${t("diff.askFileReviewPrompt")}\n\n\`\`\`diff\n${clipPromptDiff(patch)}\n\`\`\``)
+}
+
+async function askAiReviewTree(row: TreeRow, staged: boolean): Promise<void> {
+  const sessionId = props.sessionId
+  const directory = cwd.value
+  const base = tree.value?.root
+  if (directory === undefined) return
+  const cached = diffs.value[row.key]
+  let text = cached?.status === "loaded" ? cached.diff?.diff ?? "" : ""
+  if (text === "") {
+    try {
+      text = (await git.diff(directory, row.file.path, staged)).diff
+    } catch (cause) {
+      if (!unmounted && props.sessionId === sessionId) toast.push({ tone: "danger", title: errorMessage(cause) })
+      return
+    }
+    if (unmounted || props.sessionId !== sessionId || cwd.value !== directory) return
+  }
+  if (text.trim() === "") {
+    toast.push({ tone: "info", title: t("git.noDiff") })
+    return
+  }
+  ui.requestComposerInsert(sessionId, `${mentionFor(row.file.path, base)}\n${t("diff.askFileReviewPrompt")}\n\n\`\`\`diff\n${clipPromptDiff(text)}\n\`\`\``)
+}
+
+async function applyHunk(row: TreeRow, mode: "stage" | "unstage", hunk: { header: string; patch: string }): Promise<void> {
+  const sessionId = props.sessionId
+  const directory = cwd.value
+  if (unmounted || directory === undefined || !git.applyPatchAvailable || pending.value !== undefined || connection.phase !== "connected") return
+  pending.value = `hunk:${mode}:${row.file.path}`
+  try {
+    await git.applyPatch(directory, row.file.path, hunkFilePatch(row.file, hunk), mode)
+    if (unmounted || props.sessionId !== sessionId || cwd.value !== directory) return
+    await loadTree()
+  } catch (cause) {
+    if (!unmounted && props.sessionId === sessionId) toast.push({ tone: "danger", title: t(mode === "stage" ? "git.stageFailed" : "git.unstageFailed"), description: errorMessage(cause) })
+  } finally {
+    if (!unmounted && props.sessionId === sessionId) pending.value = undefined
+  }
+}
+
+async function discardHunk(row: TreeRow, hunk: { header: string; patch: string }): Promise<void> {
+  const sessionId = props.sessionId
+  const directory = cwd.value
+  if (unmounted || directory === undefined || !git.applyPatchAvailable || pending.value !== undefined || connection.phase !== "connected") return
+  if (!await confirm.value?.open(t("diff.discardHunkConfirm", { path: row.file.path }), { confirmLabel: t("git.discard"), variant: "danger" })) return
+  if (unmounted || props.sessionId !== sessionId || cwd.value !== directory || pending.value !== undefined || connection.phase !== "connected") return
+  pending.value = `hunk:discard:${row.file.path}`
+  try {
+    await git.applyPatch(directory, row.file.path, hunkFilePatch(row.file, hunk), "discard")
+    if (unmounted || props.sessionId !== sessionId || cwd.value !== directory) return
+    toast.push({ tone: "success", title: t("git.discarded"), description: row.file.path })
+    await loadTree()
+  } catch (cause) {
+    if (!unmounted && props.sessionId === sessionId) toast.push({ tone: "danger", title: t("git.discardFailed"), description: errorMessage(cause) })
+  } finally {
+    if (!unmounted && props.sessionId === sessionId) pending.value = undefined
+  }
+}
+
 function toggleAllFold(): void {
   const next = { ...folded.value }
   if (allFolded.value) for (const file of visibleFiles.value) next[file.path] = false
@@ -371,8 +470,9 @@ function absolutePath(path: string, base?: string): string {
 
 async function openInFiles(path: string, base?: string, line?: number): Promise<void> {
   try {
-    await filesStore.open(props.sessionId, absolutePath(path, base), line === undefined ? undefined : { line }, true)
-    panes.show(props.sessionId, "files")
+    const target = absolutePath(path, base)
+    if (await filesStore.open(props.sessionId, target, line === undefined ? undefined : { line }, true)) panes.show(props.sessionId, "files")
+    else toast.push({ tone: "danger", title: t("chat.openFailed"), description: target })
   } catch (cause) {
     toast.push({ tone: "danger", title: t("chat.openFailed"), description: errorMessage(cause) })
   }
@@ -415,7 +515,7 @@ function applyTree(found: GitChanges): void {
   }
   expanded.value = nextExpanded
   diffs.value = nextDiffs
-  for (const entry of reload) void loadDiff(diffKey(entry.staged, entry.path), entry.staged, entry.path)
+  if (reload.length > 0) void loadDiffsLimited(reload.map((entry) => () => loadDiff(diffKey(entry.staged, entry.path), entry.staged, entry.path)))
 }
 
 async function loadTree(): Promise<void> {
@@ -1063,6 +1163,9 @@ function showShortcutHint(): void {
             <button type="button" class="ui-icon-button changes-file-copy" data-variant="ghost" data-size="xs" :aria-label="t('sessionChanges.copyDiff')" v-tooltip="t('sessionChanges.copyDiff')" @click="copyTurnDiff(file)">
               <Copy aria-hidden="true" />
             </button>
+            <button type="button" class="ui-icon-button changes-file-copy" data-variant="ghost" data-size="xs" :aria-label="t('diff.askFileReview')" v-tooltip="t('diff.askFileReview')" @click="askAiReviewTurn(file)">
+              <Sparkles aria-hidden="true" />
+            </button>
             <label class="ui-choice changes-reviewed" v-tooltip="t('sessionChanges.reviewed')">
               <input class="ui-check" type="checkbox" :checked="isTurnReviewed(file.path)" :aria-label="t('sessionChanges.reviewed')" @change="toggleTurnReviewed(file, ($event.target as HTMLInputElement).checked)">
               <span>{{ t("sessionChanges.reviewed") }}</span>
@@ -1097,8 +1200,8 @@ function showShortcutHint(): void {
       </template>
       <template v-else>
         <p v-if="treeError" class="ui-banner" data-tone="danger" role="alert">{{ treeError }}</p>
-        <div v-if="!tree && treeLoading" class="changes-empty" role="status">{{ t("common.loading") }}</div>
-        <div v-else-if="!tree && !treeError" class="changes-empty" role="status">{{ t("common.loading") }}</div>
+        <div v-if="!tree && !treeError && treeLoading" class="changes-empty" role="status">{{ t("common.loading") }}</div>
+        <div v-else-if="!tree && !treeError" class="changes-empty" role="status">{{ connection.phase !== 'connected' ? t("page.reconnecting") : t("sessionChanges.empty") }}</div>
         <template v-else-if="tree">
           <p v-if="tree.truncated" class="ui-banner" data-tone="warning">{{ t("git.truncated") }}</p>
           <p v-if="treeGroups.length === 0" class="changes-empty">{{ t("git.clean") }}</p>
@@ -1125,6 +1228,9 @@ function showShortcutHint(): void {
                   </template>
                 </button>
                 <div class="changes-tree-actions">
+                  <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-label="t('diff.askFileReview')" v-tooltip="t('diff.askFileReview')" @click="askAiReviewTree(row, group.staged)">
+                    <Sparkles aria-hidden="true" />
+                  </button>
                   <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-label="t('sessionChanges.copyDiff')" v-tooltip="t('sessionChanges.copyDiff')" @click="copyTreeDiff(row, group.staged)">
                     <Copy aria-hidden="true" />
                   </button>
@@ -1158,8 +1264,15 @@ function showShortcutHint(): void {
                       jumpable
                       view-switch
                       :marked="treeMarked(row.key, row.diff?.lines ?? [])"
+                      :hunk-actions="hunkActionsFor(group, row)"
+                      :hunk-busy="pending !== undefined || connection.phase !== 'connected'"
+                      askable
                       @pick="pickTree(row, $event)"
                       @jump="openInFiles(row.file.path, tree?.root, $event)"
+                      @stage-hunk="applyHunk(row, 'stage', $event)"
+                      @unstage-hunk="applyHunk(row, 'unstage', $event)"
+                      @discard-hunk="discardHunk(row, $event)"
+                      @ask-hunk="askAiHunk(row, $event)"
                     >
                       <template #after="{ index: line }">
                         <form v-if="drafting?.key === treeNoteKey(row.key, line)" class="review-draft" @submit.prevent="saveNote">
@@ -1187,6 +1300,7 @@ function showShortcutHint(): void {
         </template>
       </template>
     </div>
+    <ConfirmDialog ref="confirm" />
     <FileContextMenu ref="fileMenu" :session-id="sessionId" />
     <footer v-if="notes.length" class="review-bar">
       <span>{{ t("review.count", { count: notes.length }, notes.length) }}</span>

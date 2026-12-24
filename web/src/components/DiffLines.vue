@@ -27,7 +27,7 @@ if (typeof window !== "undefined") {
 <script setup lang="ts">
 import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, shallowRef, watch } from "vue"
 import { useI18n } from "vue-i18n"
-import { ArrowDown, ArrowUp, Check, Copy } from "lucide-vue-next"
+import { ArrowDown, ArrowUp, Check, Copy, Minus, Plus, Sparkles, Trash2 } from "lucide-vue-next"
 import { copyText } from "../clipboard"
 import type { DiffLine } from "../features/session/transcript/tool-display"
 import { codeToTokens } from "../vendor/shiki-web"
@@ -50,8 +50,18 @@ const props = defineProps<{
   mode?: DiffMode
   viewSwitch?: boolean
   lang?: string
+  hunkActions?: readonly ("stage" | "unstage" | "discard")[]
+  hunkBusy?: boolean
+  askable?: boolean
 }>()
-const emit = defineEmits<{ pick: [index: number]; jump: [line: number] }>()
+const emit = defineEmits<{
+  pick: [index: number]
+  jump: [line: number]
+  "stage-hunk": [payload: { header: string; patch: string }]
+  "unstage-hunk": [payload: { header: string; patch: string }]
+  "discard-hunk": [payload: { header: string; patch: string }]
+  "ask-hunk": [payload: { header: string; patch: string }]
+}>()
 const { t } = useI18n()
 
 type JumpableDiffLine = DiffLine & { newLine?: number; oldLine?: number }
@@ -717,6 +727,23 @@ function hunkOfLine(index: number): DiffHunk | undefined {
   return at === undefined ? undefined : hunks.value[at]
 }
 
+function hunkAtLine(index: number): DiffHunk | undefined {
+  return hunkOfLine(index)
+}
+
+function hunkPayload(hunk: DiffHunk): { header: string; patch: string } {
+  return { header: hunk.header, patch: hunkPatch(hunk) }
+}
+
+function emitHunk(action: "stage" | "unstage" | "discard" | "ask", hunk: DiffHunk | undefined): void {
+  if (hunk === undefined) return
+  const payload = hunkPayload(hunk)
+  if (action === "stage") emit("stage-hunk", payload)
+  else if (action === "unstage") emit("unstage-hunk", payload)
+  else if (action === "discard") emit("discard-hunk", payload)
+  else emit("ask-hunk", payload)
+}
+
 function goToHunk(step: 1 | -1): void {
   const count = hunks.value.length
   if (count === 0) return
@@ -867,10 +894,24 @@ const layout = computed<DiffMode>(() => (
         >
           <code class="diff-hunk-range">{{ hunkRange(line.header) }}</code>
           <span v-if="line.context" class="ui-badge diff-hunk-context" data-size="sm" data-tone="primary" :title="line.context">{{ line.context }}</span>
-          <button type="button" class="ui-icon-button diff-hunk-copy" data-variant="ghost" data-size="xs" :aria-label="t('diff.copyHunk')" v-tooltip="t('diff.copyHunk')" @click="copyLineHunk(index)">
-            <Check v-if="copiedHunk === lineHunks[index]" aria-hidden="true" />
-            <Copy v-else aria-hidden="true" />
-          </button>
+          <div class="diff-hunk-actions">
+            <button v-if="hunkActions?.includes('stage')" type="button" class="ui-button diff-hunk-action" data-variant="ghost" data-size="xs" :disabled="hunkBusy" :aria-label="t('diff.stageHunk')" v-tooltip="t('diff.stageHunk')" @click="emitHunk('stage', hunkAtLine(index))">
+              <Plus aria-hidden="true" /><span>{{ t("diff.stageHunk") }}</span>
+            </button>
+            <button v-if="hunkActions?.includes('unstage')" type="button" class="ui-button diff-hunk-action" data-variant="ghost" data-size="xs" :disabled="hunkBusy" :aria-label="t('diff.unstageHunk')" v-tooltip="t('diff.unstageHunk')" @click="emitHunk('unstage', hunkAtLine(index))">
+              <Minus aria-hidden="true" /><span>{{ t("diff.unstageHunk") }}</span>
+            </button>
+            <button v-if="hunkActions?.includes('discard')" type="button" class="ui-button diff-hunk-action" data-variant="ghost" data-size="xs" :disabled="hunkBusy" :aria-label="t('diff.discardHunk')" v-tooltip="t('diff.discardHunk')" @click="emitHunk('discard', hunkAtLine(index))">
+              <Trash2 aria-hidden="true" /><span>{{ t("diff.discardHunk") }}</span>
+            </button>
+            <button v-if="askable" type="button" class="ui-button diff-hunk-action" data-variant="ghost" data-size="xs" :aria-label="t('diff.askHunk')" v-tooltip="t('diff.askHunk')" @click="emitHunk('ask', hunkAtLine(index))">
+              <Sparkles aria-hidden="true" /><span>{{ t("diff.askHunk") }}</span>
+            </button>
+            <button type="button" class="ui-icon-button diff-hunk-copy" data-variant="ghost" data-size="xs" :aria-label="t('diff.copyHunk')" v-tooltip="t('diff.copyHunk')" @click="copyLineHunk(index)">
+              <Check v-if="copiedHunk === lineHunks[index]" aria-hidden="true" />
+              <Copy v-else aria-hidden="true" />
+            </button>
+          </div>
         </div>
         <template v-else>
           <div
@@ -933,10 +974,24 @@ const layout = computed<DiffMode>(() => (
         >
           <code class="diff-hunk-range">{{ hunkRange(row.line.header ?? "") }}</code>
           <span v-if="row.line.context" class="ui-badge diff-hunk-context" data-size="sm" data-tone="primary" :title="row.line.context">{{ row.line.context }}</span>
-          <button type="button" class="ui-icon-button diff-hunk-copy" data-variant="ghost" data-size="xs" :aria-label="t('diff.copyHunk')" v-tooltip="t('diff.copyHunk')" @click="copyLineHunk(row.index)">
-            <Check v-if="copiedHunk === lineHunks[row.index]" aria-hidden="true" />
-            <Copy v-else aria-hidden="true" />
-          </button>
+          <div class="diff-hunk-actions">
+            <button v-if="hunkActions?.includes('stage')" type="button" class="ui-button diff-hunk-action" data-variant="ghost" data-size="xs" :disabled="hunkBusy" :aria-label="t('diff.stageHunk')" v-tooltip="t('diff.stageHunk')" @click="emitHunk('stage', hunkAtLine(row.index))">
+              <Plus aria-hidden="true" /><span>{{ t("diff.stageHunk") }}</span>
+            </button>
+            <button v-if="hunkActions?.includes('unstage')" type="button" class="ui-button diff-hunk-action" data-variant="ghost" data-size="xs" :disabled="hunkBusy" :aria-label="t('diff.unstageHunk')" v-tooltip="t('diff.unstageHunk')" @click="emitHunk('unstage', hunkAtLine(row.index))">
+              <Minus aria-hidden="true" /><span>{{ t("diff.unstageHunk") }}</span>
+            </button>
+            <button v-if="hunkActions?.includes('discard')" type="button" class="ui-button diff-hunk-action" data-variant="ghost" data-size="xs" :disabled="hunkBusy" :aria-label="t('diff.discardHunk')" v-tooltip="t('diff.discardHunk')" @click="emitHunk('discard', hunkAtLine(row.index))">
+              <Trash2 aria-hidden="true" /><span>{{ t("diff.discardHunk") }}</span>
+            </button>
+            <button v-if="askable" type="button" class="ui-button diff-hunk-action" data-variant="ghost" data-size="xs" :aria-label="t('diff.askHunk')" v-tooltip="t('diff.askHunk')" @click="emitHunk('ask', hunkAtLine(row.index))">
+              <Sparkles aria-hidden="true" /><span>{{ t("diff.askHunk") }}</span>
+            </button>
+            <button type="button" class="ui-icon-button diff-hunk-copy" data-variant="ghost" data-size="xs" :aria-label="t('diff.copyHunk')" v-tooltip="t('diff.copyHunk')" @click="copyLineHunk(row.index)">
+              <Check v-if="copiedHunk === lineHunks[row.index]" aria-hidden="true" />
+              <Copy v-else aria-hidden="true" />
+            </button>
+          </div>
         </div>
         <div v-else class="diff-split-row" :data-kind="row.kind">
           <div v-if="row.kind === 'omitted'" class="diff-line diff-split-omitted" data-omitted>
@@ -1012,10 +1067,14 @@ const layout = computed<DiffMode>(() => (
 .diff-hunk-nav { display: inline-flex; min-width: 0; align-items: center; gap: 2px; padding: 1px; border: 1px solid color-mix(in oklab, var(--primary) 26%, var(--border)); border-radius: var(--radius-pill); background: var(--primary-soft); }
 .diff-hunk-count { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
 .diff-view-switch { margin-left: auto; }
-.diff-hunk { display: flex; min-width: 0; align-items: center; gap: var(--space-2); padding: 3px var(--space-3); border-block: 1px solid var(--border); background: color-mix(in oklab, var(--muted) 72%, transparent); color: var(--muted-foreground); font: var(--text-xs)/var(--leading-normal) var(--font-mono); }
+.diff-hunk { display: flex; min-width: 0; flex-wrap: wrap; align-items: center; gap: 2px var(--space-2); padding: 3px var(--space-3); border-block: 1px solid var(--border); background: color-mix(in oklab, var(--muted) 72%, transparent); color: var(--muted-foreground); font: var(--text-xs)/var(--leading-normal) var(--font-mono); }
 .diff-hunk-range { min-width: 0; flex: none; color: var(--primary-ink); font: inherit; white-space: nowrap; }
 .diff-hunk-context { min-width: 0; max-width: 48%; overflow: hidden; text-overflow: ellipsis; }
-.diff-hunk-copy { flex: none; margin-left: auto; opacity: 0; transition: opacity var(--duration-hover) ease; }
+.diff-hunk-actions { display: inline-flex; flex: none; align-items: center; gap: 2px; margin-left: auto; }
+.diff-hunk-action { height: 20px; gap: 3px; padding: 0 6px; color: var(--primary-ink); font-family: var(--font-sans); font-size: var(--text-2xs); font-weight: var(--weight-medium); }
+.diff-hunk-action:hover:not(:disabled) { background: var(--primary-soft); color: var(--primary-ink); }
+.diff-hunk-action > svg { width: 11px; height: 11px; flex: none; }
+.diff-hunk-copy { flex: none; margin-left: 0; opacity: 0; transition: opacity var(--duration-hover) ease; }
 .diff-hunk:is(:hover, :focus-within) .diff-hunk-copy, .diff-hunk-copy:focus-visible { opacity: 1; }
 .diff-hunk[data-hunk-active] { background: var(--primary-soft); box-shadow: inset 3px 0 0 var(--primary); }
 .diff-line[data-hunk-active] { background-color: color-mix(in oklab, var(--primary) 12%, transparent); }

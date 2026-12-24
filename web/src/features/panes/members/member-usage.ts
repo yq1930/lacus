@@ -1,6 +1,7 @@
 import { computed, onBeforeUnmount, reactive, watch } from "vue"
 import type { ModelId, UsageReport } from "../../../rpc/protocol"
 import { useChatStore, type SessionMember } from "../../../stores/chat"
+import { useConnectionStore } from "../../../stores/connection"
 
 /**
  * The usage report of each member Session, keyed by `${sessionId}:${finish?.at ?? "live"}` so a
@@ -10,6 +11,7 @@ import { useChatStore, type SessionMember } from "../../../stores/chat"
  */
 export function useMemberUsageReports(members: () => readonly SessionMember[], owner: () => string | undefined) {
   const chat = useChatStore()
+  const connection = useConnectionStore()
   const reports = reactive(new Map<string, UsageReport>())
   const attempted = new Map<string, string>()
   const latest = new Map<string, number>()
@@ -58,7 +60,9 @@ export function useMemberUsageReports(members: () => readonly SessionMember[], o
         reports.set(key, report)
         const target = chat.views[sessionId]
         if (target !== undefined) target.usageReport = report
-      }).catch(() => undefined)
+      }).catch(() => {
+        if (latest.get(key) === token) attempted.delete(sessionId)
+      })
     }
   }
 
@@ -79,6 +83,7 @@ export function useMemberUsageReports(members: () => readonly SessionMember[], o
     refresh()
   }, { immediate: true })
   watch(stateSource, refresh)
+  watch(() => connection.phase, (phase) => { if (phase === "connected") refresh() })
   onBeforeUnmount(() => {
     mounted = false
     ++generation

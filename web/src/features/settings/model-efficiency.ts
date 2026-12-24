@@ -1,3 +1,4 @@
+import { ref } from "vue"
 import {
   readModelEfficiencySettings,
   type CacheRetentionSetting,
@@ -27,6 +28,16 @@ export type ModelEfficiencyPatch = {
   subagentEffort?: SubagentEffortSetting
 }
 
+/** The latest `model-efficiency` document every surface shares, so reads and writes agree on its revision. */
+export const currentEfficiency = ref<ModelEfficiencySettings>()
+let hydratePromise: Promise<void> | undefined
+
+function rememberEfficiency(value: ModelEfficiencySettings): ModelEfficiencySettings {
+  currentEfficiency.value = value
+  usePreferencesStore().autoCompactWindow = value.autoCompactWindow ?? 0
+  return value
+}
+
 /** Whether this server exposes the `model-efficiency` source and lets the client edit it. */
 export function supportsModelEfficiency(): boolean {
   const connection = useConnectionStore()
@@ -43,7 +54,19 @@ export function serverManagesAutoCompact(): boolean {
 
 /** Reads the `model-efficiency` source. */
 export async function readModelEfficiency(): Promise<ModelEfficiencySettings> {
-  return useConnectionStore().client.call("settings.view", { source: "model-efficiency", scope: "user" }, readModelEfficiencySettings)
+  const value = await useConnectionStore().client.call("settings.view", { source: "model-efficiency", scope: "user" }, readModelEfficiencySettings)
+  return rememberEfficiency(value)
+}
+
+/** Hydrates the shared document once on cold connect, so every surface starts from the same revision. */
+export function hydrateModelEfficiency(): Promise<void> {
+  if (!supportsModelEfficiency()) return Promise.resolve()
+  if (currentEfficiency.value !== undefined) return Promise.resolve()
+  if (hydratePromise !== undefined) return hydratePromise
+  hydratePromise = readModelEfficiency().then(() => undefined).catch(() => undefined).finally(() => {
+    hydratePromise = undefined
+  })
+  return hydratePromise
 }
 
 let writeQueue: Promise<unknown> = Promise.resolve()
@@ -55,7 +78,7 @@ let writeQueue: Promise<unknown> = Promise.resolve()
 export function editModelEfficiency(patch: ModelEfficiencyPatch, current?: ModelEfficiencySettings): Promise<ModelEfficiencySettings> {
   const connection = useConnectionStore()
   const run = writeQueue.then(async () => {
-    const base = current ?? await readModelEfficiency()
+    const base = currentEfficiency.value ?? current ?? await readModelEfficiency()
     const updated = await connection.client.call("settings.edit", {
       source: "model-efficiency",
       scope: "user",
@@ -67,8 +90,7 @@ export function editModelEfficiency(patch: ModelEfficiencyPatch, current?: Model
       },
       clear: [],
     }, readModelEfficiencySettings)
-    usePreferencesStore().autoCompactWindow = updated.autoCompactWindow ?? 0
-    return updated
+    return rememberEfficiency(updated)
   })
   writeQueue = run.catch(() => undefined)
   return run

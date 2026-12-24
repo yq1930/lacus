@@ -1,6 +1,6 @@
-import { computed, defineComponent, h, inject, ref, watch, withDirectives, type Component, type PropType } from "vue"
+import { computed, defineComponent, h, inject, onBeforeUnmount, ref, watch, withDirectives, type Component, type PropType } from "vue"
 import { useI18n } from "vue-i18n"
-import { AppWindow, ChevronDown, ChevronUp, Copy, Download, FileText, LoaderCircle, MessageSquarePlus, Search, SquareTerminal, WrapText } from "lucide-vue-next"
+import { AppWindow, ChevronDown, ChevronUp, Copy, Download, FileText, GitCompareArrows, LoaderCircle, MessageSquarePlus, Search, SquareTerminal, WrapText } from "lucide-vue-next"
 import type { CodeBlockNodeProps } from "markstream-vue"
 import { copyText } from "../clipboard"
 import { useFilesStore } from "../stores/files"
@@ -10,6 +10,8 @@ import { useTerminalsStore } from "../stores/terminals"
 import { useToastStore } from "../stores/toast"
 import { useUiStore } from "../stores/ui"
 import type { Translate } from "../features/session/composer/usage-format"
+import { useChatStore } from "../stores/chat"
+import CodeCompareDialog from "./CodeCompareDialog.vue"
 import { LINK_CONTEXT } from "./link-context"
 import { vTooltip } from "./tooltip"
 
@@ -185,6 +187,10 @@ const COLLAPSED_LINES = 8
 const AUTO_COLLAPSE_MIN_LINES = 45
 /** Blocks the reader expanded by hand stay open across remounts, keyed by language, position and text hash. */
 const manuallyExpandedBlocks = new Set<string>()
+/** Blocks the reader folded by hand stay folded across remounts. */
+const manuallyCollapsedBlocks = new Set<string>()
+/** Blocks seen live-streaming: settling them must not auto-collapse and yank the reader's place. */
+const seenStreamingBlocks = new Set<string>()
 
 function codeBlockKey(code: string, language: string): string {
   let hash = 5381
@@ -225,12 +231,16 @@ export function createMarkdownCodeBlock(nodeComponent: Component): Component {
     setup(props, { attrs }) {
       const { t } = useI18n()
       const link = inject(LINK_CONTEXT, undefined)
+      const chat = useChatStore()
       const panes = usePanesStore()
       const terminals = useTerminalsStore()
       const toast = useToastStore()
       const ui = useUiStore()
       const files = useFilesStore()
       const sending = ref(false)
+      const comparing = ref(false)
+      const compare = ref<{ snippet: string; localText: string; path: string; language?: string; sessionId: string }>()
+      let alive = true
       const info = computed(() => String(props.node.language ?? "").trim())
       const language = computed(() => info.value.toLowerCase().split(/\s+/)[0] ?? "")
       const languageLabel = computed(() => language.value || (props.node.diff === true ? "diff" : "text"))
@@ -242,6 +252,7 @@ export function createMarkdownCodeBlock(nodeComponent: Component): Component {
         const context = link?.value
         return context?.filePane === true && files.readable(context.sessionId)
       })
+      const canCompare = computed(() => props.node.diff !== true && filePath.value !== undefined && canOpenPath.value && String(props.node.code ?? "").trim() !== "")
       const lineCount = computed(() => codeLineCount(String(props.node.code ?? "")))
       const streaming = computed(() => typeof props.node.loading === "boolean" ? props.node.loading : props.loading === true)
       const collapsible = computed(() => lineCount.value >= COLLAPSE_MIN_LINES && !streaming.value)
@@ -253,6 +264,7 @@ export function createMarkdownCodeBlock(nodeComponent: Component): Component {
         userExpanded.value = true
         collapsed.value = false
         autoCollapsed.value = false
+        manuallyCollapsedBlocks.delete(blockKey.value)
         manuallyExpandedBlocks.add(blockKey.value)
       }
       function toggleCollapsed(): void {
@@ -263,6 +275,9 @@ export function createMarkdownCodeBlock(nodeComponent: Component): Component {
         }
         collapsed.value = true
         autoCollapsed.value = false
+        userExpanded.value = false
+        manuallyExpandedBlocks.delete(blockKey.value)
+        manuallyCollapsedBlocks.add(blockKey.value)
       }
       /** Auto-collapses completed long blocks; never while streaming and never after the reader expanded one. */
       function syncAutoCollapse(): void {
@@ -280,13 +295,23 @@ export function createMarkdownCodeBlock(nodeComponent: Component): Component {
           }
           return
         }
-        if (lineCount.value >= AUTO_COLLAPSE_MIN_LINES) {
+        if (lineCount.value >= AUTO_COLLAPSE_MIN_LINES && !seenStreamingBlocks.has(blockKey.value)) {
           collapsed.value = true
           autoCollapsed.value = true
         }
       }
-      watch([streaming, lineCount, blockKey], () => {
-        userExpanded.value = manuallyExpandedBlocks.has(blockKey.value)
+      watch([streaming, lineCount, blockKey], ([isStreaming], [wasStreaming]) => {
+        const key = blockKey.value
+        // Add both endpoints of a live stream, so a final delta that settles the block never auto-collapses it.
+        if (isStreaming || wasStreaming === true) seenStreamingBlocks.add(key)
+        userExpanded.value = manuallyExpandedBlocks.has(key)
+        const manualCollapsed = manuallyCollapsedBlocks.has(key)
+        if (manualCollapsed && collapsible.value) {
+          collapsed.value = true
+          autoCollapsed.value = false
+          return
+        }
+        if (manualCollapsed) manuallyCollapsedBlocks.delete(key)
         syncAutoCollapse()
       }, { immediate: true })
       const wrapLabel = computed(() => t("markdown.wrapCode"))
@@ -295,6 +320,7 @@ export function createMarkdownCodeBlock(nodeComponent: Component): Component {
         if (!can) {
           collapsed.value = false
           autoCollapsed.value = false
+          manuallyCollapsedBlocks.delete(blockKey.value)
         }
       })
 
@@ -327,6 +353,26 @@ export function createMarkdownCodeBlock(nodeComponent: Component): Component {
           toast.push({ tone: "danger", title: t("chat.openFailed"), description: cause instanceof Error ? cause.message : String(cause) })
         }
       }
+      async function compareWithLocal(): Promise<void> {
+        const context = link?.value
+        const path = filePath.value
+        if (!canCompare.value || context === undefined || path === undefined || comparing.value) return
+        comparing.value = true
+        try {
+          const view = await chat.readFile(context.sessionId, path)
+          if (!alive || link?.value?.sessionId !== context.sessionId || filePath.value !== path) return
+          if (view.kind !== "text") {
+            toast.push({ tone: "danger", title: t("chat.openFailed"), description: path })
+            return
+          }
+          compare.value = { snippet: String(props.node.code ?? ""), localText: view.text, path, language: language.value || "text", sessionId: context.sessionId }
+        } catch (cause) {
+          if (alive) toast.push({ tone: "danger", title: t("chat.openFailed"), description: cause instanceof Error ? cause.message : String(cause) })
+        } finally {
+          comparing.value = false
+        }
+      }
+      onBeforeUnmount(() => { alive = false })
 
       return () => {
         const actions = [
@@ -356,6 +402,22 @@ export function createMarkdownCodeBlock(nodeComponent: Component): Component {
               quoteCode()
             },
           }, [h(MessageSquarePlus, { "aria-hidden": "true" })]), [[vTooltip, quoteLabel]]))
+        }
+        if (canCompare.value) {
+          const compareLabel = t("markdown.compareLocal")
+          actions.push(withDirectives(h("button", {
+            type: "button",
+            class: "ui-icon-button lacus-code-action",
+            "data-variant": "ghost",
+            "data-size": "xs",
+            "aria-label": compareLabel,
+            "aria-busy": comparing.value ? "true" : undefined,
+            disabled: comparing.value,
+            onClick: (event: MouseEvent) => {
+              event.stopPropagation()
+              void compareWithLocal()
+            },
+          }, [h(comparing.value ? LoaderCircle : GitCompareArrows, { "aria-hidden": "true", ...(comparing.value ? { class: "is-spinning" } : {}) })]), [[vTooltip, compareLabel]]))
         }
         if (collapsible.value) {
           const label = collapseLabel.value
@@ -428,6 +490,14 @@ export function createMarkdownCodeBlock(nodeComponent: Component): Component {
           }, autoCollapsedNow
             ? t("markdown.showAllLines", { count: lineCount.value })
             : t("markdown.expandRemainingLines", { count: Math.max(0, lineCount.value - COLLAPSED_LINES) }))] : []),
+          ...(compare.value === undefined ? [] : [h(CodeCompareDialog, {
+            snippet: compare.value.snippet,
+            localText: compare.value.localText,
+            path: compare.value.path,
+            language: compare.value.language,
+            sessionId: compare.value.sessionId,
+            onClose: () => { compare.value = undefined },
+          })]),
         ])
         return shell
       }

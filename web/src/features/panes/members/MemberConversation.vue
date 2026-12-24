@@ -33,6 +33,7 @@ const stopping = computed(() => props.member.sessionId !== undefined && stopping
 const report = computed(() => props.member.finish?.text ?? "")
 const mainSessionId = computed(() => props.sessionId ?? props.member.sessionId)
 const memberUsage = useMemberUsageReports(() => [props.member], () => props.member.sessionId)
+const memberModel = computed(() => memberUsage.modelOf(props.member) ?? view.value?.model)
 const modelName = computed(() => {
   const model = memberUsage.modelOf(props.member)
   return model === undefined ? undefined : models.nameOf(model)
@@ -140,7 +141,7 @@ onBeforeUnmount(detachKeys)
       :empty="t('members.noActivity')"
       variant="panel"
       :session-id="member.sessionId"
-      :model="view.model"
+      :model="memberModel"
     />
   </section>
 </template>

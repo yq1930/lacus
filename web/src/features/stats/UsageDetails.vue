@@ -386,7 +386,7 @@ function csvReport(): string {
     `${t("stats.successRate")} (%)`,
     `${t("stats.speed")} (tok/s)`,
     `${t("stats.cost")} (USD)`,
-    `${t("stats.effectivePrice")} (USD)`,
+    `${t("stats.effectivePrice")} (USD/1M)`,
   ]
   const lines = [header.map(csvCell).join(",")]
   for (const group of groups(rows.value, by.value, prices.value, colors.value)) {

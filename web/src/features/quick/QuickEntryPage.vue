@@ -193,6 +193,8 @@ async function send(open: boolean): Promise<void> {
     })
     if (dir !== "") sessions.rememberWorkspace(dir)
     draft.value = ""
+    modelOverride = false
+    effort.value = undefined
     picked = false
     if (open) {
       phase.value = "idle"
@@ -246,8 +248,10 @@ async function onOpened(): Promise<void> {
   failure.value = ""
   remembered.value = newSessionPreset()
   if (!modes.value.includes(mode.value)) mode.value = remembered.value
-  modelOverride = false
-  effort.value = undefined
+  if (draft.value.trim() === "") {
+    modelOverride = false
+    effort.value = undefined
+  }
   seedFolder()
   void sessions.refresh()
   void models.load().then(resolveModel)
@@ -307,6 +311,7 @@ onBeforeUnmount(() => { mounted = false })
         </div>
       </div>
     </div>
+    <p v-if="failure" class="quick-entry-failure" role="alert">{{ failure }}</p>
     <footer class="quick-entry-tray">
       <UiSelect
         class="quick-entry-select quick-entry-folder"
@@ -349,7 +354,6 @@ onBeforeUnmount(() => { mounted = false })
         :aria-label="t('composer.reasoningEffort')"
         @change="pickEffort"
       />
-      <span v-if="failure" class="quick-entry-failure" role="alert" :title="failure">{{ failure }}</span>
       <span class="quick-entry-keys">
         <template v-if="phase === 'sending'">
           <span><LoaderCircle class="quick-entry-spinner" />{{ t("quick.starting") }}</span>
@@ -374,7 +378,7 @@ html[data-window="quick"], html[data-window="quick"] body { background: var(--ca
 </style>
 
 <style scoped>
-.quick-entry { display: grid; height: 100vh; grid-template-rows: minmax(0, 1fr) auto; background: var(--card); color: var(--card-foreground); }
+.quick-entry { display: grid; height: 100vh; grid-template-rows: minmax(0, 1fr) auto auto; background: var(--card); color: var(--card-foreground); }
 .quick-entry-body { display: flex; min-height: 0; align-items: flex-start; gap: var(--space-3); padding: 18px var(--space-4) var(--space-2); }
 .quick-entry-mark { width: 22px; height: 22px; flex: none; margin-top: 1px; }
 .quick-entry-input { display: flex; min-width: 0; min-height: 0; flex: 1; flex-direction: column; gap: var(--space-2); }
@@ -403,8 +407,7 @@ html[data-window="quick"], html[data-window="quick"] body { background: var(--ca
 .quick-entry-mode { max-width: 96px; }
 .quick-entry-model { max-width: 136px; }
 .quick-entry-effort { max-width: 84px; }
-.quick-entry-failure { min-width: 0; overflow: hidden; color: var(--muted-foreground); font-size: var(--text-sm); text-overflow: ellipsis; white-space: nowrap; }
-.quick-entry-failure { color: var(--danger); }
+.quick-entry-failure { margin: 0; padding: var(--space-2) var(--space-4); border-top: 1px solid color-mix(in oklab, var(--danger) 28%, var(--border)); background: color-mix(in oklab, var(--danger) 7%, var(--card)); color: var(--danger); font-size: var(--text-sm); line-height: var(--leading-snug); overflow-wrap: anywhere; white-space: normal; }
 .quick-entry-keys { display: inline-flex; min-width: max-content; flex: 1 0 auto; align-items: center; justify-content: flex-end; gap: var(--space-2); color: var(--muted-foreground); font-size: var(--text-sm); white-space: nowrap; }
 .quick-entry-keys > span { display: inline-flex; align-items: center; gap: 5px; }
 .quick-entry-keys .ui-button { flex: none; gap: 6px; }

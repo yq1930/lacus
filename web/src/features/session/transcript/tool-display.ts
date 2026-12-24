@@ -107,7 +107,7 @@ const DIFF_LCS_MAX_CELLS = 40_000
 const DIFF_CONTEXT_LINES = 3
 
 /** An exact line-level LCS diff with three lines of context around each change and folded runs between. */
-function lcsDiff(oldLines: readonly string[], newLines: readonly string[]): DiffLine[] {
+export function lcsDiff(oldLines: readonly string[], newLines: readonly string[]): DiffLine[] {
   const oldCount = oldLines.length
   const newCount = newLines.length
   const stride = newCount + 1

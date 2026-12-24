@@ -423,7 +423,10 @@ watch(view, () => {
 })
 
 function itemExpanded(item: WorkItem): boolean {
-  return expandedItems.value[item.id] ?? (view.value === "verbose" || (view.value === "thinking" && item.kind === "thinking"))
+  const manual = expandedItems.value[item.id]
+  if (manual !== undefined) return manual
+  if (item.kind === "thinking") return item.running || view.value === "thinking" || view.value === "verbose"
+  return view.value === "verbose"
 }
 
 function toggleItem(item: WorkItem): void {
@@ -761,8 +764,10 @@ function jumpToRowKey(key: string): boolean {
   for (let index = 0; index < count.value; index++) {
     const entry = rowAt(index)
     if (entry.kind === "work") {
-      if (entry.key === key || entry.items.some((item) => item.id === key)) {
+      const matching = entry.items.find((item) => item.id === key)
+      if (entry.key === key || matching !== undefined) {
         if (expandedGroups.value[entry.key] !== true) expandedGroups.value = { ...expandedGroups.value, [entry.key]: true }
+        if (matching?.kind === "tool") expandedItems.value = { ...expandedItems.value, [matching.id]: true }
         jumpTo(index, "auto")
         return true
       }
@@ -950,7 +955,7 @@ function turnThinkingText(row: Extract<TimelineRow, { kind: "turn-summary" }>): 
   const usage = row.usage
   const reasoning = usage?.reasoningTokens
   if (usage === undefined || reasoning === undefined || reasoning <= 0 || usage.completionTokens <= 0) return undefined
-  const share = reasoning / usage.completionTokens
+  const share = Math.min(1, reasoning / usage.completionTokens)
   if (share < 0.5) return undefined
   return t("timeline.thinkingShare", { percent: `${Math.round(share * 100)}%` })
 }
@@ -1551,7 +1556,7 @@ onBeforeUnmount(() => {
                 <span v-if="entry.row.durationMs !== undefined" class="turn-footer-duration">{{ workedFor(entry.row.durationMs) }}</span>
                 <button v-if="entry.row.usage !== undefined" type="button" class="turn-footer-cache" :data-tone="cachePillTone(entry.row.usage)" :disabled="!detailAvailable" v-tooltip="turnUsageDetail(entry.row)" @click="openTurnDetails">{{ cachePillText(entry.row.usage) }}</button>
                 <span v-if="turnCostText(entry.row)" class="turn-footer-cost" v-tooltip="turnUsageDetail(entry.row)">{{ turnCostText(entry.row) }}</span>
-                <span v-if="turnThinkingText(entry.row)" class="turn-footer-thinking">{{ turnThinkingText(entry.row) }}</span>
+                <span v-if="turnThinkingText(entry.row)" class="turn-footer-thinking" v-tooltip="turnUsageDetail(entry.row)">{{ turnThinkingText(entry.row) }}</span>
               </span>
               <button v-if="fileChanges && entry.row.files > 0" type="button" class="timeline-turn-files" @click="emit('changes', entry.row.turnId)">
                 <FileDiff :size="14" aria-hidden="true" />

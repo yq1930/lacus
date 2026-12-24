@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from "vue"
 import { useI18n } from "vue-i18n"
-import { Copy, Eraser, MessageSquarePlus, Pencil, Plus, RotateCcw, Search, Sparkles, SquareTerminal, X } from "lucide-vue-next"
+import { Copy, Eraser, MessageSquarePlus, Pencil, Plus, RotateCcw, Search, Sparkles, SquareTerminal, TriangleAlert, X } from "lucide-vue-next"
 import { withKeys } from "../../../app/shortcuts"
 import { copyText } from "../../../clipboard"
 import RowActionMenu from "../../../components/RowActionMenu.vue"
@@ -27,6 +27,17 @@ const ui = useUiStore()
 const list = computed(() => terminals.bySession[props.sessionId] ?? [])
 const active = computed(() => terminals.active[props.sessionId])
 const activeTerminal = computed(() => list.value.find((terminal) => terminal.terminalId === active.value))
+const exitedCode = computed(() => {
+  const terminal = activeTerminal.value
+  if (terminal === undefined || !terminal.exited) return undefined
+  return terminals.exitCodeOf(terminal.terminalId)
+})
+const exitDismissed = ref<string>()
+const exitBannerKey = computed(() => activeTerminal.value === undefined ? "" : `${activeTerminal.value.terminalId}:${exitedCode.value ?? ""}`)
+const exitBannerVisible = computed(() => exitedCode.value !== undefined && exitedCode.value !== 0 && exitDismissed.value !== exitBannerKey.value)
+function dismissExitBanner(): void {
+  exitDismissed.value = exitBannerKey.value
+}
 const cwd = computed(() => sessions.byId.get(props.sessionId)?.cwd)
 const panel = ref<HTMLElement>()
 const view = ref<InstanceType<typeof TerminalView>>()
@@ -185,6 +196,7 @@ watch(() => [props.sessionId, connection.phase === "connected"] as const, ([sess
 }, { immediate: true })
 watch(() => props.sessionId, () => {
   ++sessionSeq
+  exitDismissed.value = undefined
   error.value = ""
   opening.value = false
   reopening.value = false
@@ -215,7 +227,7 @@ function recentOutput(): string {
 }
 
 function sendOutputToAi(): void {
-  const output = recentOutput()
+  const output = stripAnsi(recentOutput())
   if (output === "") {
     toast.push({ tone: "info", title: t("terminal.noOutput") })
     return
@@ -225,9 +237,28 @@ function sendOutputToAi(): void {
   ui.requestComposerInsert(props.sessionId, `${fence}text\n${output}\n${fence}`)
 }
 
+const DIAGNOSE_LINES = 80
+const TRAILING_PROMPT = /^[^\s]*[$#%❯➜>]\s*$/
+const COMMAND_PROMPT = /^(?:[^\s]*[$#%❯➜]\s+\S|PS\s+[^>]+>\s+\S)/
+const ERROR_START = /(?:^|\b)(?:FAIL|ERROR|error\[|Traceback|Exception|panic:|FATAL)\b/
+
+/** Up to the last 80 non-empty lines, trimmed to the failing command or from the first error onward. */
+function diagnosisOutput(): string {
+  const raw = stripAnsi(view.value?.recentOutput(160) ?? "")
+  const lines = raw.split(/\r?\n/).map((line) => line.replace(/\r/g, "")).filter((line) => line.trim() !== "")
+  if (lines.length > 0 && TRAILING_PROMPT.test(lines[lines.length - 1]!)) lines.pop()
+  const tail = lines.slice(-DIAGNOSE_LINES)
+  for (let index = tail.length - 2; index >= 0; index--) {
+    if (COMMAND_PROMPT.test(tail[index]!)) return tail.slice(index).join("\n")
+  }
+  const errorIndex = tail.findIndex((line) => ERROR_START.test(line))
+  if (errorIndex >= 0) return tail.slice(Math.max(0, errorIndex - 3)).join("\n")
+  return tail.join("\n")
+}
+
 /** Sends the active terminal's latest output (ANSI stripped) to the composer with a diagnosis prompt. */
-function diagnoseOutput(): void {
-  const output = stripAnsi(recentOutput())
+function diagnoseWithAi(): void {
+  const output = diagnosisOutput()
   if (output.trim() === "") {
     toast.push({ tone: "info", title: t("terminal.noOutput") })
     return
@@ -348,7 +379,7 @@ onBeforeUnmount(() => {
       </div>
       <div class="panel-tab-actions">
         <button v-if="activeTerminal?.exited" type="button" class="ui-button terminal-reopen" data-variant="secondary" data-size="xs" :disabled="opening || reopening || cwd === undefined || connection.phase !== 'connected'" @click="reopenTerminal()"><RotateCcw aria-hidden="true" />{{ t("terminal.reopen") }}</button>
-        <button type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :disabled="active === undefined" :aria-label="t('terminal.diagnoseWithAi')" v-tooltip="t('terminal.diagnoseWithAi')" @click="diagnoseOutput">
+        <button type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :disabled="active === undefined" :aria-label="t('terminal.diagnoseWithAi')" v-tooltip="t('terminal.diagnoseWithAi')" @click="diagnoseWithAi">
           <Sparkles aria-hidden="true" />
         </button>
         <button type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :aria-label="t('terminal.sendOutputToAi')" v-tooltip="t('terminal.sendOutputToAi')" @click="sendOutputToAi">
@@ -373,6 +404,11 @@ onBeforeUnmount(() => {
     <div v-else-if="!opening" class="terminal-empty">
       <button type="button" class="ui-button" data-variant="secondary" data-size="sm" :disabled="cwd === undefined || connection.phase !== 'connected'" @click="openTerminal()"><Plus aria-hidden="true" />{{ t("terminal.new") }}</button>
     </div>
+    <div v-if="exitBannerVisible" class="terminal-exit-banner" role="status">
+      <span class="terminal-exit-text"><TriangleAlert :size="14" aria-hidden="true" />{{ t("terminal.exitAbnormal", { code: exitedCode }) }}</span>
+      <button type="button" class="ui-button terminal-exit-diagnose" data-variant="primary" data-size="xs" @click="diagnoseWithAi"><Sparkles aria-hidden="true" />{{ t("terminal.oneClickDiagnose") }}</button>
+      <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-label="t('common.close')" v-tooltip="t('common.close')" @click="dismissExitBanner"><X aria-hidden="true" /></button>
+    </div>
   </div>
 </template>
 
@@ -380,6 +416,10 @@ onBeforeUnmount(() => {
 .terminal-panel { display: flex; min-width: 0; min-height: 0; flex-direction: column; background: var(--background); }
 .terminal-error { margin: var(--space-2) var(--space-3) 0; }
 .terminal-empty { display: flex; flex: 1; align-items: center; justify-content: center; }
+.terminal-exit-banner { display: flex; min-width: 0; flex: none; align-items: center; gap: var(--space-2); margin: 0 var(--space-2) var(--space-2); padding: var(--space-2) var(--space-2) var(--space-2) var(--space-3); border: 1px solid color-mix(in oklab, var(--warning) 38%, var(--border)); border-radius: var(--control-md-radius); background: linear-gradient(120deg, var(--warning-soft), var(--primary-soft) 90%), var(--card); font-size: var(--text-sm); }
+.terminal-exit-text { display: inline-flex; min-width: 0; flex: 1; align-items: center; gap: var(--space-1); color: color-mix(in oklab, var(--warning) 72%, var(--foreground)); font-weight: var(--weight-medium); }
+.terminal-exit-text > svg { flex: none; }
+.terminal-exit-diagnose { flex: none; gap: 5px; }
 .terminal-tab-dot { width: 6px; height: 6px; flex: none; border-radius: 50%; background: var(--muted-foreground); }
 .terminal-tab-dot[data-state="running"] { background: var(--primary); }
 .terminal-tab-dot[data-state="success"] { background: var(--success); }

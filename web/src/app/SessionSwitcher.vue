@@ -9,6 +9,7 @@ import { useChatStore } from "../stores/chat"
 import { useConnectionStore } from "../stores/connection"
 import { useFilesStore } from "../stores/files"
 import { useGitStore } from "../stores/git"
+import { useModelsStore } from "../stores/models"
 import { usePanesStore } from "../stores/panes"
 import { useToastStore } from "../stores/toast"
 import { useUiStore, type Pane } from "../stores/ui"
@@ -22,6 +23,8 @@ import { usePaletteActions, type PaletteAction } from "./palette-actions"
 import { shortcutContext, type ShortcutCommand } from "./shortcuts"
 import { useMinuteClock } from "../features/session/transcript/minute-clock"
 import { formatRelativeTimeShort } from "../features/session/transcript/timeline-time"
+import { formatTokens, formatUsd } from "../features/session/composer/usage-format"
+import { sessionContextPressure, sessionEstimatedCost } from "../features/sidebar/session-metrics"
 import { onStoredElsewhere } from "../stores/storage-sync"
 import { useDialogImeGuard } from "../components/dialog-ime"
 
@@ -57,7 +60,7 @@ type Row = {
   keepsDrawer?: boolean
   fileEntry?: true
   altRun?: () => void
-  badges?: Array<{ label: string; tone?: "primary" | "success" | "warning" | "danger" }>
+  badges?: Array<{ label: string; tone?: "primary" | "success" | "warning" | "danger"; title?: string; mono?: boolean }>
 }
 
 const LIMIT = 50
@@ -75,7 +78,7 @@ function readRecentCommands(): string[] {
     return []
   }
 }
-const { t } = useI18n()
+const { t, locale } = useI18n()
 const route = useRoute()
 const router = useRouter()
 const sessions = useSessionsStore()
@@ -83,6 +86,7 @@ const chat = useChatStore()
 const connection = useConnectionStore()
 const filesStore = useFilesStore()
 const git = useGitStore()
+const models = useModelsStore()
 const panes = usePanesStore()
 const toast = useToastStore()
 const ui = useUiStore()
@@ -355,6 +359,14 @@ const newSessionRoute = computed<RouteLocationRaw>(() => {
 
 function sessionRow({ session, workspace }: { session: SessionSummary; workspace: string }, hit?: SessionSearchHit): Row {
   const branch = git.places[session.cwd]?.branch
+  const view = chat.views[session.sessionId]
+  const pressure = sessionContextPressure(view)
+  const cost = sessionEstimatedCost(view, (model) => models.priceOf(model))
+  const costLabel = cost !== undefined && cost >= 0.10 ? formatUsd(cost, locale.value) : undefined
+  const badges: NonNullable<Row["badges"]> = [
+    ...(pressure === undefined ? [] : [{ label: `${pressure.percent}%`, tone: pressure.tone, mono: true, title: `${formatTokens(pressure.used)} / ${formatTokens(pressure.limit)} (${pressure.percent}%)` }]),
+    ...(costLabel === undefined ? [] : [{ label: costLabel, mono: true, title: `${t("usage.estimatedCost")}: ${costLabel}` }]),
+  ]
   return {
     key: hit === undefined ? session.sessionId : `message:${session.sessionId}:${hit.sequence}`,
     icon: hit === undefined ? CodeXml : MessageSquare,
@@ -364,6 +376,7 @@ function sessionRow({ session, workspace }: { session: SessionSummary; workspace
     sessionId: session.sessionId,
     state: stateOf(session),
     ...(branch === undefined ? {} : { branch }),
+    ...(badges.length === 0 ? {} : { badges }),
     time: formatRelativeTimeShort(new Date(session.updatedAt), nowMs.value),
     to: { name: "chat-session", params: { sessionId: session.sessionId }, query: hit && { message: String(hit.sequence) } },
   }
@@ -580,6 +593,7 @@ watch(() => ui.switcherOpen, async (open) => {
   const element = dialog.value
   if (element === undefined) return
   if (open && !element.open) {
+    if (models.available && models.providers === undefined) void models.load()
     query.value = ""
     category.value = "all"
     activeKey.value = undefined
@@ -633,7 +647,7 @@ function go(row: Row): void {
   dialog.value?.close()
   if (!row.keepsDrawer) ui.drawerOpen = false
   if (row.run !== undefined) {
-    if (/^(?:shell|command|preference|page|desktop):/.test(row.key)) rememberCommand(row.key)
+    if (/^(?:shell|efficiency|command|preference|page|desktop):/.test(row.key)) rememberCommand(row.key)
     row.run()
   }
   else if (row.to !== undefined) void router.push(row.to)
@@ -826,7 +840,7 @@ onBeforeUnmount(stopStoredCommands)
               <span v-if="row.time !== undefined" class="switcher-time">{{ row.time }}</span>
             </span>
             <span v-if="row.badges !== undefined" class="switcher-badges">
-              <span v-for="(badge, index) in row.badges" :key="index" class="ui-badge" data-size="sm" :data-tone="badge.tone">{{ badge.label }}</span>
+              <span v-for="(badge, index) in row.badges" :key="index" class="ui-badge" data-size="sm" :data-tone="badge.tone" :data-mono="badge.mono || undefined" :title="badge.title">{{ badge.label }}</span>
             </span>
             <span v-if="row.meta !== undefined" :class="row.meta.startsWith('/') ? 'ui-menu-meta' : 'switcher-state'">{{ row.meta }}</span>
             <kbd v-if="row.keys !== undefined" class="ui-menu-meta switcher-keycap">{{ row.keys }}</kbd>

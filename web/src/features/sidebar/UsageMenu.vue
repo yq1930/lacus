@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from "vue"
-import { useRouter } from "vue-router"
+import { useRoute, useRouter } from "vue-router"
 import { useI18n } from "vue-i18n"
 import { ChevronRight, CircleGauge } from "lucide-vue-next"
 import { settingsMessages } from "../../i18n/settings"
@@ -28,6 +28,7 @@ const emit = defineEmits<{ navigate: [] }>()
 const { t } = useI18n()
 const { t: settingsText, locale } = useI18n({ messages: settingsMessages })
 const router = useRouter()
+const route = useRoute()
 const account = useAccountStore()
 const chat = useChatStore()
 const connection = useConnectionStore()
@@ -137,6 +138,16 @@ function onClosed(): void {
   shown.value = false
 }
 
+/** A Top-5 jump closes the popover and, from another page, opens the Session so the jump lands. */
+function onJumped(): void {
+  const sessionId = props.sessionId
+  close()
+  if (sessionId === undefined) return
+  if (route.name === "chat-session" && route.params.sessionId === sessionId) return
+  void router.push({ name: "chat-session", params: { sessionId } })
+  emit("navigate")
+}
+
 /** A click outside the popover lands on the dialog's backdrop. */
 function onClick(event: MouseEvent): void {
   const element = dialog.value
@@ -201,7 +212,7 @@ onBeforeUnmount(() => {
         </ul>
         <p v-else-if="planLoading" class="usage-popover-note">{{ settingsText("loading") }}</p>
       </template>
-      <SessionUsageReport v-if="sessionShown && sessionId" class="usage-popover-session" :data-divided="hasPlan || undefined" :session-id="sessionId" />
+      <SessionUsageReport v-if="sessionShown && sessionId" class="usage-popover-session" :data-divided="hasPlan || undefined" :session-id="sessionId" @jumped="onJumped" />
       <p v-else-if="!hasPlan" class="usage-popover-note">{{ t("usage.noSession") }}</p>
     </template>
   </dialog>

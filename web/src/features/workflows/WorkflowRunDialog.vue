@@ -109,7 +109,7 @@ defineExpose({ open })
 </template>
 
 <style scoped>
-.run-title { display: flex; align-items: center; gap: var(--space-2); }
+.run-title { display: flex; min-width: 0; flex: 1; align-items: center; gap: var(--space-2); }
 .run-title .ui-dialog-title { min-width: 0; overflow-wrap: anywhere; }
 .run-body { display: grid; max-height: min(64vh, 620px); gap: var(--space-4); margin-top: var(--space-3); overflow-y: auto; }
 .run-meta { display: flex; flex-wrap: wrap; gap: 2px var(--space-3); margin: 0; color: var(--muted-foreground); font-size: var(--text-xs); font-variant-numeric: tabular-nums; }

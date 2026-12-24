@@ -206,25 +206,28 @@ export function usePaletteActions(options: { pane: () => Pane; command: (command
           })
         }
       }
-      if (supportsModelEfficiency()) {
-        for (const preset of ["economy", "balanced", "max"] as const) {
-          const label = t(PRESET_LABELS[preset])
-          efficiencyActions.push({
-            key: `efficiency:preset:${preset}`, icon: Sparkles,
-            label: t("switcher.efficiencyPresetOption", { preset: label }),
-            aliases: `efficiency preset ${preset} ${label} cache retention auto compact`,
-            keywords: "efficiency preset cost cache retention auto compact",
-            run: () => {
-              const target = EFFICIENCY_PRESETS[preset]
-              void editModelEfficiency(target).then(async () => {
-                announce(t("switcher.optionSet", { setting: t("switcher.efficiencyPreset"), option: label }))
-                if (promptSuggestion.setting !== undefined && promptSuggestion.setting.enabled !== target.suggestion) {
-                  await promptSuggestion.setEnabled(target.suggestion).catch(() => undefined)
-                }
-              }).catch(failed)
-            },
-          })
-        }
+    }
+    if (supportsModelEfficiency()) {
+      for (const preset of ["economy", "balanced", "max"] as const) {
+        const label = t(PRESET_LABELS[preset])
+        efficiencyActions.push({
+          key: `efficiency:preset:${preset}`, icon: Sparkles,
+          label: t("switcher.efficiencyPresetOption", { preset: label }),
+          aliases: `efficiency preset ${preset} ${label} cache retention auto compact`,
+          keywords: "efficiency preset cost cache retention auto compact",
+          run: () => {
+            const target = EFFICIENCY_PRESETS[preset]
+            void (async () => {
+              await editModelEfficiency(target)
+              announce(t("switcher.optionSet", { setting: t("switcher.efficiencyPreset"), option: label }))
+              if (promptSuggestion.setting === undefined) await promptSuggestion.load()
+              if (promptSuggestion.setting !== undefined && promptSuggestion.setting.enabled !== target.suggestion) {
+                await promptSuggestion.setEnabled(target.suggestion)
+                if (promptSuggestion.error !== "") throw new Error(promptSuggestion.error)
+              }
+            })().catch(failed)
+          },
+        })
       }
     }
 

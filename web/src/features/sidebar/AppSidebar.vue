@@ -4,6 +4,7 @@ import { RouterLink, useRoute, useRouter, type RouteLocationRaw } from "vue-rout
 import { useI18n } from "vue-i18n"
 import { ArrowRight, CalendarClock, CheckCheck, ChevronsDownUp, ChevronsUpDown, Ellipsis, LocateFixed, PanelLeftClose, Plus, Puzzle, Search, SlidersHorizontal, X } from "lucide-vue-next"
 import { useConnectionStore } from "../../stores/connection"
+import { useChatStore } from "../../stores/chat"
 import RowActionMenu from "../../components/RowActionMenu.vue"
 import { shortcutText, withKeys } from "../../app/shortcuts"
 import AccountChip from "./AccountChip.vue"
@@ -27,6 +28,7 @@ import { useSessionActions, type SessionAction } from "./session-actions"
 import { useSessionState } from "./session-state"
 import { groupByDate, groupByState, sortSessions } from "./sidebar-list"
 import { useMinuteClock } from "../session/transcript/minute-clock"
+import { sessionContextRatio } from "./session-metrics"
 
 const emit = defineEmits<{ navigate: [] }>()
 const { t } = useI18n()
@@ -34,6 +36,7 @@ const route = useRoute()
 const router = useRouter()
 const sessions = useSessionsStore()
 const connection = useConnectionStore()
+const chat = useChatStore()
 const ui = useUiStore()
 const search = ref("")
 const filterOpen = ref(false)
@@ -80,20 +83,24 @@ const confirm = ref<InstanceType<typeof ConfirmDialog>>()
 const actions = useSessionActions()
 const busy = actions.busy
 const stateOf = useSessionState()
-const focusFilter = ref<"all" | "running" | "waiting" | "failed" | "unread">("all")
+const focusFilter = ref<"all" | "running" | "waiting" | "failed" | "unread" | "context">("all")
 const runningCount = computed(() => sessions.listed.filter((session) => stateOf(session) === "running").length)
 const waitingCount = computed(() => sessions.listed.filter((session) => stateOf(session) === "waiting").length)
 const failedCount = computed(() => sessions.listed.filter((session) => stateOf(session) === "failed").length)
 const unreadCount = computed(() => sessions.listed.filter((session) => stateOf(session) === "unread").length)
-const showFocusBar = computed(() => runningCount.value > 0 || waitingCount.value > 0 || failedCount.value > 0 || unreadCount.value > 0)
-watch([runningCount, waitingCount, failedCount, unreadCount], ([running, waiting, failed, unread]) => {
+const highContextCount = computed(() => sessions.listed.filter((session) => (sessionContextRatio(chat.views[session.sessionId]) ?? 0) >= 0.75).length)
+const showFocusBar = computed(() => runningCount.value > 0 || waitingCount.value > 0 || failedCount.value > 0 || unreadCount.value > 0 || highContextCount.value > 0)
+watch([runningCount, waitingCount, failedCount, unreadCount, highContextCount], ([running, waiting, failed, unread, highContext]) => {
   if (focusFilter.value === "running" && running === 0) focusFilter.value = "all"
   else if (focusFilter.value === "waiting" && waiting === 0) focusFilter.value = "all"
   else if (focusFilter.value === "failed" && failed === 0) focusFilter.value = "all"
   else if (focusFilter.value === "unread" && unread === 0) focusFilter.value = "all"
+  else if (focusFilter.value === "context" && highContext === 0) focusFilter.value = "all"
 })
 function focusMatches(session: SessionSummary): boolean {
-  return focusFilter.value === "all" || stateOf(session) === focusFilter.value
+  if (focusFilter.value === "all") return true
+  if (focusFilter.value === "context") return (sessionContextRatio(chat.views[session.sessionId]) ?? 0) >= 0.75
+  return stateOf(session) === focusFilter.value
 }
 function setAllWorkspacesExpanded(expanded: boolean): void {
   ui.setAllWorkspacesExpanded(sessions.workspaces.map((workspace) => workspace.cwd), expanded)
@@ -200,7 +207,7 @@ const query = computed(() => search.value.trim().toLocaleLowerCase())
 const titled = (session: SessionSummary) => [session.title, session.preview].some((value) => value?.toLocaleLowerCase().includes(query.value))
 const filterMatchCount = computed(() => {
   if (query.value === "") return 0
-  return sessions.listed.filter((session) => titled(session) || session.cwd.toLocaleLowerCase().includes(query.value)).length
+  return sessions.listed.filter((session) => focusMatches(session) && (titled(session) || session.cwd.toLocaleLowerCase().includes(query.value))).length
 })
 /** Pinned Sessions head the sidebar instead of sitting in their workspace. */
 const pinned = computed(() => ui.pinnedSessions
@@ -447,6 +454,7 @@ onBeforeUnmount(() => {
       <button v-if="waitingCount > 0" type="button" class="ui-chip sidebar-focus-pill" :aria-pressed="focusFilter === 'waiting'" @click="focusFilter = 'waiting'">{{ t("sidebar.focusWaiting", { count: waitingCount }) }}</button>
       <button v-if="failedCount > 0" type="button" class="ui-chip sidebar-focus-pill" :aria-pressed="focusFilter === 'failed'" @click="focusFilter = 'failed'">{{ t("sidebar.focusFailed", { count: failedCount }) }}</button>
       <button v-if="unreadCount > 0" type="button" class="ui-chip sidebar-focus-pill" :aria-pressed="focusFilter === 'unread'" @click="focusFilter = 'unread'">{{ t("sidebar.focusUnread", { count: unreadCount }) }}</button>
+      <button v-if="highContextCount > 0" type="button" class="ui-chip sidebar-focus-pill" :aria-pressed="focusFilter === 'context'" @click="focusFilter = 'context'">{{ t("sidebar.focusHighContext", { count: highContextCount }) }}</button>
       <button v-if="unreadCount > 0" type="button" class="ui-chip sidebar-focus-pill sidebar-mark-all-read" :aria-label="t('sidebar.markAllRead')" v-tooltip="t('sidebar.markAllRead')" @click="ui.markAllRead()"><CheckCheck aria-hidden="true" />{{ t("sidebar.markAllRead") }}</button>
       <button v-if="pendingSessions.length > 0" type="button" class="ui-button sidebar-next-pending" data-size="xs" data-variant="secondary" :disabled="nextPending === undefined" :aria-label="t('sidebar.nextPending')" v-tooltip="t('sidebar.nextPending')" @click="goNextPending">
         <ArrowRight aria-hidden="true" />{{ t("sidebar.nextPending") }}
@@ -529,7 +537,7 @@ onBeforeUnmount(() => {
 
     <footer class="sidebar-footer">
       <AccountChip @navigate="$emit('navigate')" />
-      <UsageMenu :session-id="activeSessionId" @navigate="$emit('navigate')" />
+      <UsageMenu :session-id="activeSessionId ?? ui.lastSessionId" @navigate="$emit('navigate')" />
     </footer>
   </aside>
   <WorkspaceOpenDialog ref="workspaceDialog" @select="openWorkspace" />

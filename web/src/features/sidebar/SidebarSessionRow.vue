@@ -14,6 +14,9 @@ import type { SessionAction } from "./session-actions"
 import { useMinuteClock } from "../session/transcript/minute-clock"
 import { formatRelativeTimeShort } from "../session/transcript/timeline-time"
 import { useComposerDrafts } from "../session/composer/composer-drafts"
+import { formatTokens, formatUsd } from "../session/composer/usage-format"
+import { useModelsStore } from "../../stores/models"
+import { sessionContextPressure, sessionEstimatedCost } from "./session-metrics"
 
 /**
  * A Session in the sidebar: as in Claude Code desktop, its title (and `workspace` where the list
@@ -23,13 +26,18 @@ import { useComposerDrafts } from "../session/composer/composer-drafts"
  */
 const props = defineProps<{ session: SessionSummary; workspace?: string; activeSessionId?: string; busy?: boolean; query?: string; located?: boolean }>()
 const emit = defineEmits<{ navigate: []; action: [kind: SessionAction, session: SessionSummary]; copy: [path: string] }>()
-const { t } = useI18n()
+const { t, locale } = useI18n()
 const stateOf = useSessionState()
 const drafts = useComposerDrafts()
 const menu = ref<InstanceType<typeof SessionRowMenu>>()
 const chat = useChatStore()
+const models = useModelsStore()
 const state = computed(() => stateOf(props.session))
 const view = computed(() => chat.views[props.session.sessionId])
+const pressure = computed(() => sessionContextPressure(view.value))
+const contextTitle = computed(() => pressure.value === undefined ? undefined : `${formatTokens(pressure.value.used)} / ${formatTokens(pressure.value.limit)} (${pressure.value.percent}%)`)
+const cost = computed(() => sessionEstimatedCost(view.value, (model) => models.priceOf(model)))
+const costLabel = computed(() => cost.value !== undefined && cost.value >= 0.10 ? formatUsd(cost.value, locale.value) : undefined)
 const hasDraft = computed(() => drafts.hasDraft(`session:${props.session.sessionId}:main`))
 const name = computed(() => sessionName(props.session))
 type TitleSegment = { text: string; hit: boolean }
@@ -106,6 +114,8 @@ const live = computed<{ text: string; tone: "warning" | "primary" } | undefined>
     >
       <strong><template v-for="(segment, index) in titleSegments" :key="index"><mark v-if="segment.hit" class="session-title-hit">{{ segment.text }}</mark><template v-else>{{ segment.text }}</template></template></strong>
       <span v-if="live" class="ui-badge session-live" data-size="sm" :data-tone="live.tone" :title="live.text"><span class="session-live-text">{{ live.text }}</span></span>
+      <span v-if="pressure" class="ui-badge session-context" data-size="sm" :data-tone="pressure.tone" :title="contextTitle" :aria-label="contextTitle">{{ pressure.percent }}%</span>
+      <span v-if="costLabel" class="ui-badge session-cost" data-size="sm" data-mono :title="`${t('usage.estimatedCost')}: ${costLabel}`">{{ costLabel }}</span>
       <span v-if="hasDraft && session.sessionId !== activeSessionId" class="session-draft" :title="t('sidebar.draft')">{{ t("sidebar.draft") }}</span>
       <span v-if="session.parentSessionId && (session.title ?? session.preview) !== undefined" class="session-member" :title="leader ? t('sidebar.memberOf', { name: leader }) : undefined">{{ t("sidebar.member") }}</span>
       <span v-if="branch" class="session-branch" :title="branch">{{ branch }}</span>
@@ -144,6 +154,7 @@ const live = computed<{ text: string; tone: "warning" | "primary" } | undefined>
 .session-branch { font-family: var(--font-mono); }
 .session-live { min-width: 0; max-width: 44%; flex: 0 1 auto; overflow: hidden; }
 .session-live-text { display: block; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.session-context, .session-cost { flex: none; font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
 .session-draft { flex: none; padding: 1px 6px; border: 1px solid color-mix(in oklab, var(--primary) 35%, var(--border)); border-radius: var(--radius-pill); background: var(--primary-soft); color: var(--primary-ink); font-size: var(--text-2xs); font-weight: var(--weight-medium); line-height: 16px; white-space: nowrap; }
 .session-workspace { min-width: 0; max-width: 112px; flex: none; overflow: hidden; color: var(--muted-foreground); font-size: var(--text-xs); font-weight: var(--weight-regular); text-overflow: ellipsis; white-space: nowrap; }
 .session-state { display: grid; width: 14px; height: 14px; flex: none; place-items: center; color: var(--muted-foreground); }

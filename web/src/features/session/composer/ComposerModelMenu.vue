@@ -2,7 +2,7 @@
 import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, useId, watch } from "vue"
 import { useI18n } from "vue-i18n"
 import { RouterLink } from "vue-router"
-import { Check, ChevronDown, LoaderCircle, Pin, Search, Settings, Star, TriangleAlert } from "lucide-vue-next"
+import { Check, ChevronDown, ChevronRight, LoaderCircle, Pin, Search, Settings, Star, TriangleAlert } from "lucide-vue-next"
 import { adopt, onStoredElsewhere } from "../../../stores/storage-sync"
 import type { ModelId, ProviderModel } from "../../../rpc/protocol"
 import { useModelsStore } from "../../../stores/models"
@@ -14,19 +14,25 @@ import { clampPopoverX } from "../../../components/popover-clamp"
 import { formatModelPriceMeta, formatModelPriceTooltip, type ModelPriceLabels } from "./model-meta"
 
 /**
- * The model picker: the current provider's models, numbered for the keyboard,
- * then the inline reasoning-effort control and the other providers' models under
- * More, then the default-model and settings actions. When the model cannot be
- * changed (no provider methods, or no `session.model.update` on this connection)
- * it only names the current model.
+ * The model picker, after Claude Code Desktop: two-line model rows, cascading
+ * Claude-style submenus for reasoning effort and service tier, then the other
+ * providers' models under More, then default-model and settings actions. When
+ * the model cannot be changed (no provider methods, or no
+ * `session.model.update` on this connection) it only names the current model.
  */
 type Option = { providerId: string; providerName: string; modelId: string; name: string; efforts: string[]; meta?: string; model: ProviderModel }
 type PinnedModel = { providerId: string; modelId: string }
+type SubmenuKind = "effort" | "tier"
+type SubmenuPlacement = "right" | "left" | "inline"
+type SubmenuAlign = "top" | "bottom"
 
 /** How many of the current provider's models the menu lists with number keys. */
 const PRIMARY = 9
 const PINNED_MAX = 5
 const PINNED_STORAGE_KEY = "lacus-web.composer.pinned-models.v1"
+const SUBMENU_CLOSE_DELAY = 120
+const SUBMENU_WIDTH = 268
+const SUBMENU_SPACE = 280
 const EFFORT_LABELS: Record<string, string> = {
   none: "composer.effortNone", minimal: "composer.effortMinimal", low: "composer.effortLow",
   medium: "composer.effortMedium", high: "composer.effortHigh", xhigh: "composer.effortXhigh",
@@ -83,8 +89,16 @@ const moreSearch = ref<HTMLInputElement>()
 const pinned = ref<PinnedModel[]>(readPinnedModels())
 const shiftX = ref(0)
 const contentStyle = computed(() => shiftX.value === 0 ? undefined : { translate: `${shiftX.value}px 0` })
+const openSubmenu = ref<SubmenuKind | null>(null)
+const submenuPlacement = ref<SubmenuPlacement>("right")
+const submenuAlign = ref<SubmenuAlign>("top")
+const effortRow = ref<HTMLButtonElement>()
+const tierRow = ref<HTMLButtonElement>()
+let submenuCloseTimer: ReturnType<typeof setTimeout> | undefined
+
 const onResize = () => {
   if (details.value?.open === true) shiftX.value = clampPopoverX(content.value)
+  updateSubmenuPlacement()
 }
 let resizeAttached = false
 const attachResize = () => {
@@ -106,6 +120,7 @@ onDeactivated(() => {
 let stopPinnedSync: (() => void) | undefined
 onBeforeUnmount(() => {
   detachResize()
+  clearSubmenuClose()
   stopPinnedSync?.()
 })
 
@@ -191,6 +206,8 @@ const triggerLabel = computed(() => props.model === undefined ? t("composer.notC
 /** The provider's name for its badge; a provider id is often a UUID. */
 const providerName = computed(() => providers.value.find((provider) => provider.providerId === props.model?.providerId)?.name ?? props.model?.providerId ?? "")
 const effortLabel = computed(() => props.effort === undefined ? undefined : label(props.effort))
+const effortValueLabel = computed(() => props.effort === undefined ? t("composer.effortDefault") : label(props.effort))
+const serviceTierValueLabel = computed(() => props.serviceTier === undefined ? t("composer.serviceTierStandard") : tierLabel(props.serviceTier))
 const highestEffort = computed(() => props.effort === "max" || props.effort === "ultra")
 
 // The trigger names the model from the catalog once it is loaded.
@@ -233,6 +250,8 @@ function optionTitle(option: Option): string {
 
 function close(): void {
   shiftX.value = 0
+  clearSubmenuClose()
+  openSubmenu.value = null
   if (details.value) details.value.open = false
 }
 
@@ -257,6 +276,115 @@ function togglePin(option: Option): void {
   pinned.value = [...pinned.value, { providerId: option.providerId, modelId: option.modelId }]
 }
 
+function clearSubmenuClose(): void {
+  clearTimeout(submenuCloseTimer)
+  submenuCloseTimer = undefined
+}
+
+function scheduleSubmenuClose(): void {
+  clearSubmenuClose()
+  submenuCloseTimer = setTimeout(() => {
+    submenuCloseTimer = undefined
+    openSubmenu.value = null
+  }, SUBMENU_CLOSE_DELAY)
+}
+
+function submenuHost(kind: SubmenuKind): HTMLElement | null {
+  return content.value?.querySelector<HTMLElement>(`.model-submenu-host[data-submenu="${kind}"]`) ?? null
+}
+
+function isInlineViewport(): boolean {
+  return typeof window !== "undefined" && typeof window.matchMedia === "function"
+    && window.matchMedia("(max-width: 640px), (pointer: coarse)").matches
+}
+
+function isCoarsePointer(): boolean {
+  return typeof window !== "undefined" && typeof window.matchMedia === "function" && window.matchMedia("(pointer: coarse)").matches
+}
+
+function updateSubmenuPlacement(): void {
+  if (openSubmenu.value === null) return
+  if (isInlineViewport()) {
+    submenuPlacement.value = "inline"
+    return
+  }
+  const host = submenuHost(openSubmenu.value)
+  if (host === null) {
+    submenuPlacement.value = "right"
+    return
+  }
+  const rect = host.getBoundingClientRect()
+  submenuPlacement.value = window.innerWidth - rect.right < SUBMENU_SPACE ? "left" : "right"
+  submenuAlign.value = window.innerHeight - rect.top < 280 && rect.bottom > 280 ? "bottom" : "top"
+}
+
+async function focusSubmenuOption(kind: SubmenuKind): Promise<void> {
+  await nextTick()
+  updateSubmenuPlacement()
+  const panel = content.value?.querySelector<HTMLElement>(`[data-submenu-panel="${kind}"]`)
+  if (panel === null || panel === undefined) return
+  const active = panel.querySelector<HTMLElement>('[role="menuitemradio"][aria-checked="true"]')
+  const first = panel.querySelector<HTMLElement>('[role="menuitemradio"]')
+  ;(active ?? first)?.focus()
+}
+
+async function showSubmenu(kind: SubmenuKind, focus: boolean): Promise<void> {
+  if (kind === "effort" && efforts.value.length === 0) return
+  if (kind === "tier" && serviceTiers.value.length === 0) return
+  clearSubmenuClose()
+  if (openSubmenu.value === kind) {
+    if (focus) await focusSubmenuOption(kind)
+    return
+  }
+  openSubmenu.value = kind
+  updateSubmenuPlacement()
+  if (focus) await focusSubmenuOption(kind)
+}
+
+function closeSubmenu(kind?: SubmenuKind, restoreFocus = false): void {
+  clearSubmenuClose()
+  const closing = kind ?? openSubmenu.value
+  openSubmenu.value = null
+  if (!restoreFocus || closing === null) return
+  const target = closing === "tier" ? tierRow.value : effortRow.value
+  void nextTick(() => target?.focus())
+}
+
+function toggleSubmenu(kind: SubmenuKind): void {
+  if (openSubmenu.value === kind) closeSubmenu(kind)
+  else void showSubmenu(kind, true)
+}
+
+function hoverSubmenu(kind: SubmenuKind): void {
+  if (isCoarsePointer()) return
+  clearSubmenuClose()
+  if (openSubmenu.value !== kind) void showSubmenu(kind, false)
+}
+
+function onSubmenuKey(event: KeyboardEvent, kind: SubmenuKind): void {
+  if (event.isComposing || event.keyCode === 229 || event.metaKey || event.ctrlKey || event.altKey) return
+  event.stopPropagation?.()
+  if (event.key === "Escape" || event.key === "ArrowLeft") {
+    event.preventDefault?.()
+    closeSubmenu(kind, true)
+    return
+  }
+  if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+    event.preventDefault?.()
+    const panel = event.currentTarget as HTMLElement
+    const items = Array.from(panel.querySelectorAll<HTMLElement>('[role="menuitemradio"]'))
+    if (items.length === 0) return
+    const index = items.indexOf(document.activeElement as HTMLElement)
+    const step = event.key === "ArrowDown" ? 1 : -1
+    items[(index + step + items.length) % items.length]?.focus()
+  }
+}
+
+watch(() => [efforts.value.length, serviceTiers.value.length] as const, () => {
+  if (openSubmenu.value === "effort" && efforts.value.length === 0) closeSubmenu("effort")
+  if (openSubmenu.value === "tier" && serviceTiers.value.length === 0) closeSubmenu("tier")
+})
+
 async function toggleMore(): Promise<void> {
   moreOpen.value = !moreOpen.value
   if (!moreOpen.value) return
@@ -275,6 +403,8 @@ function closeToTrigger(): void {
 async function onToggle(): Promise<void> {
   query.value = ""
   moreOpen.value = false
+  clearSubmenuClose()
+  openSubmenu.value = null
   if (details.value?.open !== true) {
     shiftX.value = 0
     return
@@ -312,12 +442,16 @@ async function makeDefault(): Promise<void> {
   finally { savingDefault.value = false }
 }
 
-/** Number keys pick a listed model; Escape closes the menu. */
+/** Number keys pick a listed model; ArrowRight opens a submenu; Escape backs out one layer at a time. */
 function onKey(event: KeyboardEvent, fromInput = false): void {
   if (event.defaultPrevented) return
   if (event.isComposing || event.keyCode === 229 || event.metaKey || event.ctrlKey || event.altKey) return
   if (event.key === "Escape") {
     event.preventDefault?.()
+    if (openSubmenu.value !== null) {
+      closeSubmenu(openSubmenu.value, true)
+      return
+    }
     if (query.value !== "") {
       query.value = ""
       return
@@ -325,6 +459,20 @@ function onKey(event: KeyboardEvent, fromInput = false): void {
     close()
     details.value?.querySelector("summary")?.focus()
     return
+  }
+  const target = event.target as HTMLElement | null
+  const rowKind = target?.closest?.<HTMLElement>("[data-submenu-row]")?.dataset.submenuRow as SubmenuKind | undefined
+  if (!fromInput && rowKind !== undefined) {
+    if (event.key === "ArrowRight" || event.key === "Enter") {
+      event.preventDefault?.()
+      void showSubmenu(rowKind, true)
+      return
+    }
+    if (event.key === "ArrowLeft") {
+      event.preventDefault?.()
+      if (openSubmenu.value !== null) closeSubmenu(openSubmenu.value)
+      return
+    }
   }
   const menu = content.value ?? event.currentTarget as HTMLElement | undefined
   if (menu !== undefined && typeof menu.querySelectorAll === "function" && moveInMenu(event, menu)) return
@@ -368,8 +516,10 @@ defineExpose({ open: () => {
   <details v-else ref="details" class="composer-popover model-menu" :class="{ 'is-disabled': disabled }" @toggle="onToggle">
     <summary class="ui-button model-trigger" data-variant="ghost" data-size="sm" aria-haspopup="menu" :aria-disabled="disabled || undefined" v-tooltip="withKeys(highestEffort ? t('composer.effortHighestWarning') : model ? `${triggerLabel} · ${providerName}` : t('composer.command.models'), 'openModelMenu')">
       <span class="model-trigger-label">{{ triggerLabel }}</span>
-      <span v-if="effortLabel" class="ui-badge model-trigger-effort" data-size="sm" data-tone="primary"><TriangleAlert v-if="highestEffort" aria-hidden="true" />{{ effortLabel }}</span>
-      <span v-if="tierBadge" class="ui-badge model-trigger-tier" data-size="sm" data-tone="primary">{{ tierBadge }}</span>
+      <span v-if="effortLabel" class="model-trigger-effort" :data-highest="highestEffort || undefined">
+        <TriangleAlert v-if="highestEffort" :size="12" aria-hidden="true" />{{ effortLabel }}
+      </span>
+      <span v-if="tierBadge" class="model-trigger-tier">{{ tierBadge }}</span>
     </summary>
     <div ref="content" class="composer-popover-content ui-popover model-content" :style="contentStyle" role="menu" :aria-label="t('composer.command.models')" @keydown="onKey">
       <p v-if="models.providers === undefined && !models.error" class="menu-empty"><LoaderCircle class="is-spinning" aria-hidden="true" />{{ t("composer.modelLoading") }}</p>
@@ -396,9 +546,11 @@ defineExpose({ open: () => {
                   :title="optionTitle(option)"
                   @click="select(option)"
                 >
-                  <span class="model-name">{{ option.name }}</span>
+                  <span class="model-option-head">
+                    <span class="model-name">{{ option.name }}</span>
+                    <Check v-if="isCurrent(option)" :size="15" class="model-option-check" aria-hidden="true" />
+                  </span>
                   <span v-if="option.meta" class="model-option-meta">{{ option.meta }}</span>
-                  <Check v-if="isCurrent(option)" class="ui-menu-check" aria-hidden="true" />
                 </button>
                 <button
                   type="button"
@@ -432,10 +584,12 @@ defineExpose({ open: () => {
                   :aria-keyshortcuts="String(index + 1)"
                   @click="select(option)"
                 >
-                  <span class="model-name">{{ option.name }}</span>
+                  <span class="model-option-head">
+                    <span class="model-name">{{ option.name }}</span>
+                    <Check v-if="isCurrent(option)" :size="15" class="model-option-check" aria-hidden="true" />
+                    <kbd v-else class="ui-menu-meta model-option-key">{{ index + 1 }}</kbd>
+                  </span>
                   <span v-if="option.meta" class="model-option-meta">{{ option.meta }}</span>
-                  <Check v-if="isCurrent(option)" class="ui-menu-check" aria-hidden="true" />
-                  <kbd v-else class="ui-menu-meta">{{ index + 1 }}</kbd>
                 </button>
                 <button
                   type="button"
@@ -467,10 +621,12 @@ defineExpose({ open: () => {
                 :aria-keyshortcuts="pinnedOptions.length === 0 ? String(index + 1) : undefined"
                 @click="select(option)"
               >
-                <span class="model-name">{{ option.name }}</span>
+                <span class="model-option-head">
+                  <span class="model-name">{{ option.name }}</span>
+                  <Check v-if="isCurrent(option)" :size="15" class="model-option-check" aria-hidden="true" />
+                  <kbd v-else-if="pinnedOptions.length === 0" class="ui-menu-meta model-option-key">{{ index + 1 }}</kbd>
+                </span>
                 <span v-if="option.meta" class="model-option-meta">{{ option.meta }}</span>
-                <Check v-if="isCurrent(option)" class="ui-menu-check" aria-hidden="true" />
-                <kbd v-else-if="pinnedOptions.length === 0" class="ui-menu-meta">{{ index + 1 }}</kbd>
               </button>
               <button
                 type="button"
@@ -489,30 +645,123 @@ defineExpose({ open: () => {
           </div>
           <template v-if="efforts.length">
             <hr class="ui-menu-separator">
-            <div class="model-effort">
-              <p class="ui-menu-label model-effort-label">
-                <span>{{ t("composer.reasoningEffort") }}</span>
-                <TriangleAlert v-if="highestEffort" aria-hidden="true" />
-              </p>
-              <div class="ui-segmented model-effort-control" role="group" :aria-label="t('composer.reasoningEffort')">
-                <button type="button" role="menuitemradio" :aria-checked="effort === undefined" @click="chooseEffort(undefined)">{{ t("composer.effortDefault") }}</button>
-                <button v-for="choice in efforts" :key="choice" type="button" role="menuitemradio" :aria-checked="effort === choice" v-tooltip="choice === 'max' || choice === 'ultra' ? t('composer.effortHighestWarning') : undefined" @click="chooseEffort(choice)">
-                  {{ label(choice) }}
-                </button>
+            <div
+              class="model-submenu-host"
+              data-submenu="effort"
+              @mouseenter="hoverSubmenu('effort')"
+              @mouseleave="scheduleSubmenuClose"
+            >
+              <button
+                ref="effortRow"
+                type="button"
+                role="menuitem"
+                class="ui-menu-item model-submenu-trigger"
+                data-submenu-row="effort"
+                aria-haspopup="menu"
+                :aria-expanded="openSubmenu === 'effort'"
+                :aria-controls="`${id}-effort-submenu`"
+                @click="toggleSubmenu('effort')"
+              >
+                <span class="model-submenu-label">{{ t("composer.reasoningEffort") }}</span>
+                <span class="model-submenu-value">{{ effortValueLabel }}</span>
+                <ChevronRight :size="14" class="model-submenu-chevron" :class="{ 'is-open': openSubmenu === 'effort' && submenuPlacement === 'inline' }" aria-hidden="true" />
+              </button>
+              <div
+                v-if="openSubmenu === 'effort'"
+                :id="`${id}-effort-submenu`"
+                class="model-submenu-panel"
+                data-submenu-panel="effort"
+                :data-placement="submenuPlacement"
+                :data-align="submenuAlign"
+                role="menu"
+                :aria-label="t('composer.reasoningEffort')"
+                :style="submenuPlacement === 'inline' ? undefined : { width: `${SUBMENU_WIDTH}px` }"
+                @mouseenter="clearSubmenuClose"
+                @keydown="onSubmenuKey($event, 'effort')"
+              >
+                <p class="model-submenu-hint">{{ t("composer.effortHint") }}</p>
+                <div class="model-submenu-list">
+                  <button
+                    type="button"
+                    role="menuitemradio"
+                    class="model-submenu-option"
+                    :aria-checked="effort === undefined"
+                    @click="chooseEffort(undefined)"
+                  >
+                    <span class="model-submenu-option-label">{{ t("composer.effortDefault") }}</span>
+                    <Check v-if="effort === undefined" :size="15" class="model-submenu-check" aria-hidden="true" />
+                  </button>
+                  <button
+                    v-for="choice in efforts"
+                    :key="choice"
+                    type="button"
+                    role="menuitemradio"
+                    class="model-submenu-option"
+                    :aria-checked="effort === choice"
+                    @click="chooseEffort(choice)"
+                  >
+                    <span class="model-submenu-option-label">{{ label(choice) }}</span>
+                    <span v-if="choice === 'medium'" class="model-submenu-badge" data-tone="neutral">{{ t("composer.effortRecommended") }}</span>
+                    <span v-else-if="choice === 'max' || choice === 'ultra'" class="model-submenu-badge" data-tone="warning">
+                      <TriangleAlert :size="11" aria-hidden="true" />{{ t("composer.effortUsageWarning") }}
+                    </span>
+                    <Check v-if="effort === choice" :size="15" class="model-submenu-check" aria-hidden="true" />
+                  </button>
+                </div>
               </div>
-              <p class="model-effort-hint">{{ t("composer.effortHint") }}</p>
             </div>
           </template>
           <template v-if="serviceTiers.length">
             <hr class="ui-menu-separator">
-            <div class="model-effort">
-              <p class="ui-menu-label model-effort-label">
-                <span>{{ t("composer.serviceTier") }}</span>
-              </p>
-              <div class="ui-segmented model-effort-control" role="group" :aria-label="t('composer.serviceTier')">
-                <button v-for="tier in serviceTiers" :key="tier" type="button" role="menuitemradio" :aria-checked="tierActive(tier)" @click="chooseServiceTier(tier)">
-                  {{ tierLabel(tier) }}
-                </button>
+            <div
+              class="model-submenu-host"
+              data-submenu="tier"
+              @mouseenter="hoverSubmenu('tier')"
+              @mouseleave="scheduleSubmenuClose"
+            >
+              <button
+                ref="tierRow"
+                type="button"
+                role="menuitem"
+                class="ui-menu-item model-submenu-trigger"
+                data-submenu-row="tier"
+                aria-haspopup="menu"
+                :aria-expanded="openSubmenu === 'tier'"
+                :aria-controls="`${id}-tier-submenu`"
+                @click="toggleSubmenu('tier')"
+              >
+                <span class="model-submenu-label">{{ t("composer.serviceTier") }}</span>
+                <span class="model-submenu-value">{{ serviceTierValueLabel }}</span>
+                <ChevronRight :size="14" class="model-submenu-chevron" :class="{ 'is-open': openSubmenu === 'tier' && submenuPlacement === 'inline' }" aria-hidden="true" />
+              </button>
+              <div
+                v-if="openSubmenu === 'tier'"
+                :id="`${id}-tier-submenu`"
+                class="model-submenu-panel"
+                data-submenu-panel="tier"
+                :data-placement="submenuPlacement"
+                :data-align="submenuAlign"
+                role="menu"
+                :aria-label="t('composer.serviceTier')"
+                :style="submenuPlacement === 'inline' ? undefined : { width: `${SUBMENU_WIDTH}px` }"
+                @mouseenter="clearSubmenuClose"
+                @keydown="onSubmenuKey($event, 'tier')"
+              >
+                <p class="model-submenu-hint">{{ t("composer.serviceTierHint") }}</p>
+                <div class="model-submenu-list">
+                  <button
+                    v-for="tier in serviceTiers"
+                    :key="tier"
+                    type="button"
+                    role="menuitemradio"
+                    class="model-submenu-option"
+                    :aria-checked="tierActive(tier)"
+                    @click="chooseServiceTier(tier)"
+                  >
+                    <span class="model-submenu-option-label">{{ tierLabel(tier) }}</span>
+                    <Check v-if="tierActive(tier)" :size="15" class="model-submenu-check" aria-hidden="true" />
+                  </button>
+                </div>
               </div>
             </div>
           </template>
@@ -549,9 +798,11 @@ defineExpose({ open: () => {
                       :title="optionTitle(option)"
                       @click="select(option)"
                     >
-                      <span class="model-name">{{ option.name }}</span>
+                      <span class="model-option-head">
+                        <span class="model-name">{{ option.name }}</span>
+                        <Check v-if="isCurrent(option)" :size="15" class="model-option-check" aria-hidden="true" />
+                      </span>
                       <span v-if="option.meta" class="model-option-meta">{{ option.meta }}</span>
-                      <Check v-if="isCurrent(option)" class="ui-menu-check" aria-hidden="true" />
                     </button>
                     <button
                       type="button"
@@ -585,36 +836,66 @@ defineExpose({ open: () => {
 <style scoped>
 .model-trigger { max-width: min(300px, 36vw); }
 .model-trigger-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.model-trigger-effort { flex: none; gap: 3px; }
-.model-trigger-effort > svg { width: 12px; height: 12px; }
-.model-trigger-effort > svg { color: color-mix(in oklab, var(--warning) 72%, var(--foreground)); }
-.model-trigger-tier { flex: none; }
+.model-trigger-effort { display: inline-flex; flex: none; align-items: center; gap: 3px; color: var(--muted-foreground); font-size: var(--text-xs); font-weight: var(--weight-regular); white-space: nowrap; }
+.model-trigger-effort[data-highest] { color: color-mix(in oklab, var(--warning) 72%, var(--foreground)); }
+.model-trigger-effort > svg { width: 12px; height: 12px; flex: none; color: color-mix(in oklab, var(--warning) 72%, var(--foreground)); }
+.model-trigger-tier { flex: none; color: var(--muted-foreground); font-size: var(--text-xs); white-space: nowrap; }
 .model-menu[open] .model-trigger { background: var(--press); color: var(--foreground); }
-.model-name { min-width: 0; flex: 1 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.model-option-meta { flex: none; color: var(--muted-foreground); font-family: var(--font-mono); font-size: var(--text-2xs); font-variant-numeric: tabular-nums; white-space: nowrap; }
-.model-content { display: flex; width: 248px; max-height: min(560px, calc(100dvh - 84px)); flex-direction: column; overflow-y: auto; overscroll-behavior: contain; border-radius: var(--radius-xl); padding: var(--space-1) var(--space-2); }
+.model-content { display: flex; width: min(320px, calc(100vw - 24px)); max-width: none; flex-direction: column; overflow: visible; border-radius: var(--radius-xl); padding: var(--space-2); }
 .model-content .ui-menu-item { font-size: var(--text-base); }
-.model-content .ui-menu-check { color: var(--info); }
-.model-list { display: flex; max-height: min(320px, 40dvh); flex-direction: column; gap: 2px; overflow-y: auto; }
+.model-content .ui-menu-check { color: var(--primary); }
+.model-list { display: flex; min-height: 0; max-height: min(320px, 40dvh); flex-direction: column; gap: 2px; overflow-y: auto; overscroll-behavior: contain; }
 .model-search { flex: none; }
-.model-row { display: flex; min-width: 0; align-items: center; gap: 1px; }
-.model-option { min-width: 0; flex: 1 1 auto; }
-.model-pin { flex: none; color: var(--muted-foreground); }
+.model-row { display: flex; min-width: 0; align-items: stretch; gap: 2px; }
+.model-option { display: flex; width: auto; min-width: 0; min-height: 44px; flex: 1 1 0; flex-direction: column; align-items: stretch; justify-content: center; gap: 2px; padding: 7px 10px; }
+.model-option-head { display: flex; min-width: 0; align-items: center; gap: var(--space-2); }
+.model-name { min-width: 0; flex: 1 1 auto; color: var(--foreground); font-weight: var(--weight-medium); overflow-wrap: anywhere; }
+.model-option-check { flex: none; margin-left: auto; color: var(--primary); }
+.model-option-key { flex: none; margin-left: auto; }
+.model-option-meta { display: block; min-width: 0; overflow: hidden; color: var(--muted-foreground); font-family: var(--font-mono); font-size: var(--text-xs); font-variant-numeric: tabular-nums; text-overflow: ellipsis; white-space: nowrap; }
+.model-pin { flex: none; align-self: center; color: var(--muted-foreground); opacity: 0; transition: opacity var(--duration-hover) ease, color var(--duration-hover) ease; }
+.model-row:is(:hover, :focus-within) .model-pin,
+.model-pin[aria-pressed="true"],
+.model-pin:focus-visible { opacity: 1; }
 .model-pin[aria-pressed="true"] { color: var(--primary-ink); }
 .model-pin:hover:not(:disabled) { color: var(--foreground); }
-.model-effort { display: grid; gap: var(--space-1); padding: var(--space-1) var(--space-2) var(--space-2); }
-.model-effort-label { display: flex; align-items: center; gap: var(--space-1); margin: 0; padding: 0; }
-.model-effort-label > svg { width: 12px; height: 12px; flex: none; color: color-mix(in oklab, var(--warning) 72%, var(--foreground)); }
-.model-effort-control { display: flex; width: 100%; height: auto; flex-wrap: wrap; gap: 2px; padding: 2px; }
-.model-effort-control > button { min-width: 0; height: var(--control-xs); flex: 1 1 auto; padding: 0 var(--space-2); font-size: var(--text-xs); white-space: nowrap; }
-.model-effort-hint { margin: 0; color: var(--muted-foreground); font-size: var(--text-xs); line-height: var(--leading-snug); }
+.model-submenu-host { position: relative; min-width: 0; }
+.model-submenu-trigger { justify-content: flex-start; }
+.model-submenu-label { min-width: 0; overflow: hidden; color: var(--foreground); font-size: var(--text-md); text-overflow: ellipsis; white-space: nowrap; }
+.model-submenu-value { flex: none; margin-left: auto; color: var(--muted-foreground); font-size: var(--text-xs); white-space: nowrap; }
+.model-submenu-chevron { width: 14px; height: 14px; flex: none; color: var(--muted-foreground); transition: transform var(--duration-press) var(--ease-out), color var(--duration-hover) ease; }
+.model-submenu-trigger:hover .model-submenu-chevron, .model-submenu-trigger[aria-expanded="true"] .model-submenu-chevron { color: currentcolor; }
+.model-submenu-chevron.is-open { transform: rotate(90deg); }
+.model-submenu-panel { position: absolute; top: calc(-1 * var(--space-2)); left: calc(100% + 14px); z-index: var(--z-popover); display: flex; width: 268px; flex-direction: column; padding: var(--space-3) var(--space-2); border: 1px solid var(--border); border-radius: var(--radius-xl); background: var(--card); color: var(--card-foreground); box-shadow: var(--shadow-pop); }
+.model-submenu-panel[data-placement="right"] { transform-origin: top left; }
+.model-submenu-panel[data-placement="left"] { right: calc(100% + 14px); left: auto; transform-origin: top right; }
+.model-submenu-panel[data-align="bottom"] { top: auto; bottom: calc(-1 * var(--space-2)); }
+.model-submenu-panel[data-placement="right"][data-align="bottom"] { transform-origin: bottom left; }
+.model-submenu-panel[data-placement="left"][data-align="bottom"] { transform-origin: bottom right; }
+.model-submenu-panel[data-placement="inline"] { position: static; width: auto; margin: var(--space-1) 0 var(--space-2); transform: none; }
+.model-submenu-panel::before { position: absolute; top: 0; bottom: 0; width: 14px; content: ""; }
+.model-submenu-panel[data-placement="right"]::before { left: -14px; }
+.model-submenu-panel[data-placement="left"]::before { right: -14px; }
+.model-submenu-panel[data-placement="inline"]::before { display: none; }
+.model-submenu-hint { margin: 0; padding: 0 var(--space-2) var(--space-2); color: var(--muted-foreground); font-size: var(--text-xs); line-height: var(--leading-snug); }
+.model-submenu-list { display: flex; flex-direction: column; gap: 1px; }
+.model-submenu-option { display: flex; width: 100%; min-width: 0; height: 34px; align-items: center; gap: var(--space-2); padding: 0 var(--space-2); border: 0; border-radius: var(--control-sm-radius); background: transparent; color: var(--foreground); font: inherit; font-size: var(--text-sm); text-align: left; cursor: pointer; outline: none; transition: background-color var(--duration-hover) ease; }
+.model-submenu-option:is(:hover, :focus-visible) { background: var(--hover); }
+.model-submenu-option:is([aria-checked="true"]) { font-weight: var(--weight-medium); }
+.model-submenu-option-label { min-width: 0; flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.model-submenu-badge { display: inline-flex; height: 18px; flex: none; align-items: center; gap: 3px; padding: 0 6px; border-radius: var(--radius-pill); font-size: var(--text-2xs); font-weight: var(--weight-medium); line-height: 1; white-space: nowrap; }
+.model-submenu-badge[data-tone="neutral"] { background: var(--muted); color: var(--muted-foreground); }
+.model-submenu-badge[data-tone="warning"] { background: var(--warning-soft); color: color-mix(in oklab, var(--warning) 72%, var(--foreground)); }
+.model-submenu-badge > svg { width: 11px; height: 11px; flex: none; }
+.model-submenu-check { width: 15px; height: 15px; flex: none; margin-left: auto; color: var(--primary); }
 .model-more-toggle > svg { width: 14px; height: 14px; margin-left: auto; transition: transform var(--duration-press) var(--ease-out); }
 .model-more-toggle > svg[data-open] { transform: rotate(180deg); }
 .model-more { display: flex; min-height: 0; max-height: min(280px, 38dvh); flex-direction: column; }
-.model-more-list { display: flex; min-height: 0; flex: 1; flex-direction: column; gap: 2px; overflow-y: auto; }
+.model-more-list { display: flex; min-height: 0; max-height: min(280px, 38dvh); flex: 1; flex-direction: column; gap: 2px; overflow-y: auto; overscroll-behavior: contain; }
 .model-actions a { color: inherit; text-decoration: none; }
+@media (hover: none) { .model-pin { opacity: 1; } }
 @media (prefers-reduced-motion: reduce) {
-  .model-more-chevron { transition: none; }
+  .model-more-chevron, .model-submenu-chevron { transition: none; }
 }
 @container composer (max-width: 480px) {
   .model-menu { position: static; }

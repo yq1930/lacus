@@ -7,6 +7,7 @@ import ConfirmDialog from "../../../components/ConfirmDialog.vue"
 import DiffLines from "../../../components/DiffLines.vue"
 import { sendCommandToTerminal } from "../../../components/markdown-code"
 import { copyText } from "../../../clipboard"
+import { fileLink } from "../../../mentions"
 import { MAIN_BRANCH } from "../../../rpc/protocol"
 import { parseGitDiff, parseMultiFileGitDiff, type GitChangedFile, type GitChanges, type GitCheckState, type GitCommitEntry, type GitCommitFileDiff, type GitCommitShow, type GitDiff, type GitPullRequestView, type GitStatus } from "../../../rpc/git"
 import type { DiffLine } from "../../session/transcript/tool-display"
@@ -287,6 +288,10 @@ function onCommitFilterKeydown(event: KeyboardEvent): void {
   }
 }
 
+function clearCommitFilter(): void {
+  commitFilter.value = ""
+}
+
 async function copyCommitPatch(entry: GitCommitEntry): Promise<void> {
   const sessionId = props.sessionId
   const directory = cwd.value
@@ -517,7 +522,7 @@ async function commit(): Promise<void> {
   } catch (cause) {
     if (stillCurrent(sessionId, directory, token)) toast.push({ tone: "danger", title: t("git.commitFailed"), description: message(cause) })
   } finally {
-    committing.value = false
+    if (stillCurrent(sessionId, directory, token)) committing.value = false
   }
 }
 
@@ -568,14 +573,13 @@ async function stageAllAndCommit(): Promise<void> {
   try {
     await git.stage(directory, { all: true })
   } catch (cause) {
-    committing.value = false
-    if (stillCurrent(sessionId, directory, token)) toast.push({ tone: "danger", title: t("git.stageFailed"), description: message(cause) })
+    if (stillCurrent(sessionId, directory, token)) {
+      committing.value = false
+      toast.push({ tone: "danger", title: t("git.stageFailed"), description: message(cause) })
+    }
     return
   }
-  if (!stillCurrent(sessionId, directory, token)) {
-    committing.value = false
-    return
-  }
+  if (!stillCurrent(sessionId, directory, token)) return
   try {
     const result = await git.commit(directory, text)
     if (!stillCurrent(sessionId, directory, token)) return
@@ -587,8 +591,10 @@ async function stageAllAndCommit(): Promise<void> {
   } catch (cause) {
     if (stillCurrent(sessionId, directory, token)) toast.push({ tone: "danger", title: t("git.commitFailed"), description: message(cause) })
   } finally {
-    committing.value = false
-    if (stillCurrent(sessionId, directory, token)) await reloadAfterChange()
+    if (stillCurrent(sessionId, directory, token)) {
+      committing.value = false
+      await reloadAfterChange()
+    }
   }
 }
 
@@ -815,6 +821,9 @@ watch(cwd, () => {
   pullRequest.value = undefined
   workingTree.value = undefined
   workingTreeError.value = ""
+  pending.value = undefined
+  committing.value = false
+  syncing.value = undefined
   commitMessage.value = ""
   treeFilter.value = ""
   drafting.value = undefined
@@ -825,7 +834,12 @@ watch(cwd, () => {
   ++diffGeneration
   void refresh()
 }, { immediate: true })
-watch(() => props.sessionId, () => { ++sessionGeneration }, { flush: "sync" })
+watch(() => props.sessionId, () => {
+  ++sessionGeneration
+  pending.value = undefined
+  committing.value = false
+  syncing.value = undefined
+}, { flush: "sync" })
 watch(treeFilterVisible, (shown) => { if (!shown) treeFilter.value = "" })
 watch(() => connection.phase, (phase) => {
   if (phase === "connected") void refresh()
@@ -859,6 +873,95 @@ function stopTimer(): void {
 }
 function stillCurrent(sessionId: string, directory: string | undefined, token: number): boolean {
   return !unmounted && token === sessionGeneration && props.sessionId === sessionId && cwd.value === directory
+}
+
+const PROMPT_DIFF_LIMIT = 12_000
+
+function mentionFor(path: string): string {
+  if (path.startsWith("/") || /^[A-Za-z]:[\\/]/.test(path)) return fileLink(`@${path}`, path)
+  const root = (workingTree.value?.root ?? cwd.value ?? "").replace(/\/+$/, "")
+  return fileLink(`@${path}`, root === "" ? path : `${root}/${path.replace(/^(\.\/)+/, "")}`)
+}
+
+function clipPromptDiff(text: string): string {
+  return text.length <= PROMPT_DIFF_LIMIT ? text : `${text.slice(0, PROMPT_DIFF_LIMIT)}\n${t("diff.promptTruncated")}`
+}
+
+function hunkFilePatch(row: TreeRow, hunk: { header: string; patch: string }): string {
+  const oldHeader = row.file.status === "A" || row.file.status === "?" ? "/dev/null" : `a/${row.file.path}`
+  const newHeader = row.file.status === "D" ? "/dev/null" : `b/${row.file.path}`
+  const body = hunk.patch.endsWith("\n") ? hunk.patch : `${hunk.patch}\n`
+  return `--- ${oldHeader}\n+++ ${newHeader}\n${body}`
+}
+
+function hunkActionsFor(group: TreeGroup, row: TreeRow): ("stage" | "unstage" | "discard")[] {
+  if (!git.applyPatchAvailable || group.key === "untracked" || row.file.status === "?" || row.file.status === "R" || row.file.status === "C" || row.file.oldPath !== undefined || row.file.binary || row.diff?.diff?.truncated === true) return []
+  return group.staged ? ["unstage"] : ["stage", "discard"]
+}
+
+function askAiHunk(row: TreeRow, hunk: { header: string; patch: string }): void {
+  const patch = hunkFilePatch(row, hunk)
+  ui.requestComposerInsert(props.sessionId, `${mentionFor(row.file.path)}\n${t("diff.askHunkPrompt")}\n\n\`\`\`diff\n${clipPromptDiff(patch)}\n\`\`\``)
+}
+
+async function askAiReviewFile(row: TreeRow, staged: boolean): Promise<void> {
+  const sessionId = props.sessionId
+  const directory = cwd.value
+  const token = sessionGeneration
+  if (directory === undefined) return
+  const cached = diffs.value[row.key]
+  let text = cached?.status === "loaded" ? cached.diff?.diff ?? "" : ""
+  if (text === "") {
+    try {
+      text = (await git.diff(directory, row.file.path, staged)).diff
+    } catch (cause) {
+      if (stillCurrent(sessionId, directory, token)) toast.push({ tone: "danger", title: message(cause) })
+      return
+    }
+    if (!stillCurrent(sessionId, directory, token)) return
+  }
+  if (text.trim() === "") {
+    toast.push({ tone: "info", title: t("git.noDiff") })
+    return
+  }
+  ui.requestComposerInsert(sessionId, `${mentionFor(row.file.path)}\n${t("diff.askFileReviewPrompt")}\n\n\`\`\`diff\n${clipPromptDiff(text)}\n\`\`\``)
+}
+
+async function applyHunk(row: TreeRow, mode: "stage" | "unstage", hunk: { header: string; patch: string }): Promise<void> {
+  const sessionId = props.sessionId
+  const directory = cwd.value
+  const token = sessionGeneration
+  if (!git.applyPatchAvailable || directory === undefined || busy.value || connection.phase !== "connected") return
+  pending.value = `hunk:${mode}:${row.file.path}`
+  try {
+    await git.applyPatch(directory, row.file.path, hunkFilePatch(row, hunk), mode)
+    if (!stillCurrent(sessionId, directory, token)) return
+    await reloadAfterChange()
+  } catch (cause) {
+    if (stillCurrent(sessionId, directory, token)) toast.push({ tone: "danger", title: t(mode === "stage" ? "git.stageFailed" : "git.unstageFailed"), description: message(cause) })
+  } finally {
+    if (stillCurrent(sessionId, directory, token)) pending.value = undefined
+  }
+}
+
+async function discardHunk(row: TreeRow, hunk: { header: string; patch: string }): Promise<void> {
+  const sessionId = props.sessionId
+  const directory = cwd.value
+  const token = sessionGeneration
+  if (!git.applyPatchAvailable || directory === undefined || busy.value || connection.phase !== "connected") return
+  if (!await confirm.value?.open(t("diff.discardHunkConfirm", { path: row.file.path }), { confirmLabel: t("git.discard"), variant: "danger" })) return
+  if (!stillCurrent(sessionId, directory, token) || busy.value || connection.phase !== "connected") return
+  pending.value = `hunk:discard:${row.file.path}`
+  try {
+    await git.applyPatch(directory, row.file.path, hunkFilePatch(row, hunk), "discard")
+    if (!stillCurrent(sessionId, directory, token)) return
+    toast.push({ tone: "success", title: t("git.discarded"), description: row.file.path })
+    await reloadAfterChange()
+  } catch (cause) {
+    if (stillCurrent(sessionId, directory, token)) toast.push({ tone: "danger", title: t("git.discardFailed"), description: message(cause) })
+  } finally {
+    if (stillCurrent(sessionId, directory, token)) pending.value = undefined
+  }
 }
 onMounted(startTimer)
 onActivated(() => {
@@ -1064,6 +1167,9 @@ async function removeWorktree(): Promise<void> {
                 </template>
               </button>
               <div class="git-file-actions">
+                <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-label="t('diff.askFileReview')" v-tooltip="t('diff.askFileReview')" @click="askAiReviewFile(row, group.staged)">
+                  <Sparkles aria-hidden="true" />
+                </button>
                 <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-label="t('sessionChanges.copyDiff')" v-tooltip="t('sessionChanges.copyDiff')" @click="copyTreeFileDiff(row, group.staged)">
                   <Copy aria-hidden="true" />
                 </button>
@@ -1096,8 +1202,15 @@ async function removeWorktree(): Promise<void> {
                     view-switch
                     :marked="marked(row.key, row.diff?.lines ?? [])"
                     :lang="fileLanguage(row.file.path)"
+                    :hunk-actions="hunkActionsFor(group, row)"
+                    :hunk-busy="busy || connection.phase !== 'connected'"
+                    askable
                     @pick="pick(row.key, row.file.path, row.diff?.lines ?? [], $event)"
                     @jump="openFileAt(row.file.path, $event)"
+                    @stage-hunk="applyHunk(row, 'stage', $event)"
+                    @unstage-hunk="applyHunk(row, 'unstage', $event)"
+                    @discard-hunk="discardHunk(row, $event)"
+                    @ask-hunk="askAiHunk(row, $event)"
                   >
                     <template #after="{ index: line }">
                       <form v-if="drafting?.key === noteKey(row.key, line)" class="review-draft" @submit.prevent="saveNote">
@@ -1143,6 +1256,9 @@ async function removeWorktree(): Promise<void> {
               <Search aria-hidden="true" />
               <input v-model="commitFilter" class="ui-field git-filter-input" type="search" spellcheck="false" :placeholder="t('git.searchCommits')" :aria-label="t('git.searchCommits')" @keydown="onCommitFilterKeydown" @compositionstart="commitFilterComposing = true" @compositionend="commitFilterComposing = false">
             </div>
+            <button v-if="commitFilter !== ''" type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-label="t('sidebar.clearFilter')" v-tooltip="t('sidebar.clearFilter')" @click="clearCommitFilter">
+              <X aria-hidden="true" />
+            </button>
           </div>
           <p v-if="filteredCommits.length === 0" class="git-note" role="status">{{ t("git.noMatchingCommits") }}</p>
           <ul v-else :id="historyListId" class="git-history-list">
@@ -1336,7 +1452,7 @@ async function removeWorktree(): Promise<void> {
 .git-history-toggle:focus-visible { outline: none; box-shadow: var(--focus-ring); border-radius: var(--control-sm-radius); }
 .git-history-chevron { margin-left: auto; color: var(--muted-foreground); transition: transform var(--duration-press) var(--ease-out); }
 .git-history-chevron.is-expanded { transform: rotate(90deg); }
-.git-history-search { display: flex; min-width: 0; align-items: center; }
+.git-history-search { display: flex; min-width: 0; align-items: center; gap: 2px; }
 .git-history-search .ui-field-wrap { min-width: 0; flex: 1; }
 .git-history-search .ui-field { padding-left: 28px; }
 .git-history-more { display: flex; justify-content: center; padding-top: var(--space-1); }
@@ -1370,6 +1486,6 @@ async function removeWorktree(): Promise<void> {
 .review-note { display: flex; align-items: flex-start; gap: var(--space-2); margin: var(--space-1) var(--space-3) var(--space-2); padding: var(--space-1) var(--space-2); border-radius: var(--control-sm-radius); background: color-mix(in oklab, var(--warning) 12%, transparent); font: var(--text-sm)/var(--leading-relaxed) var(--font-sans); white-space: pre-wrap; }
 .review-note > svg { flex: none; margin-top: 4px; color: var(--warning); }
 .review-note > span { min-width: 0; flex: 1; overflow-wrap: anywhere; }
-.review-bar { position: sticky; bottom: 0; z-index: 2; display: flex; flex: none; align-items: center; gap: var(--space-2); margin: 0 calc(-1 * var(--space-3)) calc(-1 * var(--space-3)); padding: var(--space-2) var(--space-3); border-top: 1px solid var(--border); background: var(--background); font-size: var(--text-sm); }
+.review-bar { position: sticky; bottom: calc(-1 * var(--space-3)); z-index: 2; display: flex; flex: none; align-items: center; gap: var(--space-2); margin: 0 calc(-1 * var(--space-3)) calc(-1 * var(--space-3)); padding: var(--space-2) var(--space-3); border-top: 1px solid var(--border); background: var(--background); font-size: var(--text-sm); }
 .review-bar > span { margin-right: auto; color: var(--muted-foreground); }
 </style>

@@ -12,6 +12,7 @@ export const useGitStore = defineStore("git", () => {
   const available = computed(() => connection.supports("git.inspect"))
   const changesAvailable = computed(() => connection.supports("git.changes"))
   const discardAvailable = computed(() => connection.supports("git.discard"))
+  const applyPatchAvailable = computed(() => connection.supports("git.applyPatch"))
   const logAvailable = computed(() => connection.supports("git.log") && connection.supports("git.show"))
   const asking = new Set<string>()
   /** Each directory's changed files by workspace-relative path, refreshed whenever `changes(cwd)` succeeds. */
@@ -129,6 +130,11 @@ export const useGitStore = defineStore("git", () => {
     invalidateChanges(cwd)
   }
 
+  async function applyPatch(cwd: string, path: string, patch: string, mode: "stage" | "unstage" | "discard"): Promise<void> {
+    await connection.client.call("git.applyPatch", { cwd, path, patch, mode }, readGitEmpty)
+    invalidateChanges(cwd)
+  }
+
   async function commit(cwd: string, message: string): Promise<GitCommitResult> {
     const result = await connection.client.call("git.commit", { cwd, message }, readGitCommit, 45_000)
     invalidateChanges(cwd)
@@ -160,5 +166,5 @@ export const useGitStore = defineStore("git", () => {
     places.value = rest
   }
 
-  return { places, changedByRoot, changesRevision, changesFor, available, changesAvailable, discardAvailable, logAvailable, inspect, linkedMain, status, pullRequest, jobLogs, createWorktree, removeWorktree, changes, diff, stage, unstage, discard, commit, log, show }
+  return { places, changedByRoot, changesRevision, changesFor, available, changesAvailable, discardAvailable, applyPatchAvailable, logAvailable, inspect, linkedMain, status, pullRequest, jobLogs, createWorktree, removeWorktree, changes, diff, stage, unstage, discard, applyPatch, commit, log, show }
 })
