@@ -242,7 +242,9 @@ impl SummaryStrategy {
         if self.cache_safe_fork
             && self.system_prompt.is_none()
             && !input.request.messages.is_empty()
-            && let Some(summary) = self.fork_summary(&input, target, stats, cancel).await?
+            && let Some(summary) = self
+                .fork_summary(&input, &cut.retain_from, target, stats, cancel)
+                .await?
         {
             let replacement = summary_message(&summary);
             stats.summary_chars = summary.chars().count();
@@ -445,10 +447,14 @@ impl CompactionStrategy for SummaryStrategy {
 
 impl SummaryStrategy {
     /// The instruction appended to a cache-safe fork request.
-    fn fork_instruction(&self, target: Option<f64>) -> String {
+    fn fork_instruction(&self, target: Option<f64>, retain_hint: Option<&str>) -> String {
         let mut instruction = String::from(
             "Produce a concise, factual summary of this conversation up to this point so the session can continue without its earlier messages. The most recent turns at the end of the conversation will remain verbatim in context, so focus on earlier goals, decisions, files and results rather than repeating recent exchanges verbatim. Cover the user's goals and constraints, decisions made, files, paths, symbols, commands and error text verbatim, results of tool calls, and what remains to be done. Write the summary in the conversation's language. If the conversation already contains a <lacus-summary> block, merge it with the newer conversation into one summary.",
         );
+        if let Some(hint) = retain_hint {
+            instruction.push(' ');
+            instruction.push_str(hint);
+        }
         if let Some(target) = target {
             let template = self
                 .length_sentence
@@ -465,13 +471,19 @@ impl SummaryStrategy {
 
     /// The cache-safe fork request: the line's own request verbatim, with one
     /// trailing instruction message and a fresh recording identity.
-    fn fork_request(&self, input: &CompactionInput, target: Option<f64>) -> Arc<ModelRequest> {
+    fn fork_request(
+        &self,
+        input: &CompactionInput,
+        retain_from: &str,
+        target: Option<f64>,
+    ) -> Arc<ModelRequest> {
         let mut request = (*input.request).clone();
-        cap_side_max_tokens(&mut request.config, 8192.0);
+        cap_side_max_tokens(&mut request, 8192.0);
         let prefix_len = request.messages.len();
+        let retain_hint = retain_boundary_hint(&input.history, retain_from);
         request.messages.push(Arc::new(Message::text(
             Role::User,
-            self.fork_instruction(target),
+            self.fork_instruction(target, retain_hint.as_deref()),
         )));
         let mut metadata = request.metadata.clone().unwrap_or_default();
         metadata.turn_id = metadata.turn_id.map(|turn| format!("{turn}/compact"));
@@ -497,14 +509,22 @@ impl SummaryStrategy {
     async fn fork_summary(
         &self,
         input: &CompactionInput,
+        retain_from: &str,
         target: Option<f64>,
         stats: &mut Stats,
         cancel: &CancellationToken,
     ) -> Result<Option<String>, HostError> {
-        let request = self.fork_request(input, target);
-        if input.model.count_tokens(&request)
-            > input.model.context_window() - input.model.output_tokens()
-        {
+        let request = self.fork_request(input, retain_from, target);
+        // Check against the fork's actual bounded output budget (<= 8192) rather
+        // than the full conversation output allowance so recovery compactions
+        // still reuse the warm KV prefix instead of falling back to uncached fold().
+        let fork_output = request
+            .config
+            .as_ref()
+            .and_then(|config| config.max_tokens)
+            .unwrap_or(8192.0)
+            .min(input.model.output_tokens());
+        if input.model.count_tokens(&request) > input.model.context_window() - fork_output {
             return Ok(None);
         }
         let resolved = match self
@@ -1078,6 +1098,32 @@ fn split_half(chunk: &str) -> (&str, &str) {
                 .unwrap_or(0);
             chunk.split_at(index)
         }
+    }
+}
+
+/// Builds a short boundary anchor naming where the retained tail starts so a
+/// cache-safe fork summary does not repeat messages that remain verbatim.
+fn retain_boundary_hint(history: &[crate::history::HistoryEntry], retain_from: &str) -> Option<String> {
+    let retain_idx = history.iter().position(|entry| entry.id == retain_from)?;
+    let retained_count = history.len().saturating_sub(retain_idx);
+    if retained_count == 0 {
+        return None;
+    }
+    let anchor_snippet = history[retain_idx..]
+        .iter()
+        .find_map(|entry| {
+            let rendered = render(&entry.message);
+            let line = rendered.lines().map(str::trim).find(|l| !l.is_empty())?;
+            let short: String = line.chars().take(100).collect();
+            (!short.is_empty()).then_some(short)
+        });
+    match anchor_snippet {
+        Some(snippet) => Some(format!(
+            "Specifically, the last {retained_count} message(s) starting at \"{snippet}\" will stay verbatim; stop summarizing before that point."
+        )),
+        None => Some(format!(
+            "Specifically, the last {retained_count} message(s) will stay verbatim; stop summarizing before that point."
+        )),
     }
 }
 

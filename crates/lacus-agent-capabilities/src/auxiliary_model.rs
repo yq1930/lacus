@@ -217,19 +217,26 @@ pub(crate) fn thinking_budget(config: &ModelConfig) -> Option<u64> {
     generic.into_iter().chain(anthropic).max()
 }
 
-/// Bounds a side call's existing `maxTokens` allowance, keeping at least 256
-/// tokens for the answer above any thinking budget the configuration carries.
-pub(crate) fn cap_side_max_tokens(config: &mut Option<ModelConfig>, desired_cap: f64) {
-    let Some(config) = config.as_mut() else {
-        return;
-    };
-    let Some(current) = config.max_tokens else {
-        return;
-    };
-    let min_floor = thinking_budget(config).map_or(desired_cap, |budget| {
+/// Bounds a side call's `maxTokens` allowance (including when omitted),
+/// keeping at least 256 tokens for the answer above any thinking budget and
+/// staying within the model's declared `max_output_tokens`.
+pub(crate) fn cap_side_max_tokens(request: &mut ModelRequest, desired_cap: f64) {
+    let model_max = request
+        .capability_snapshot
+        .as_ref()
+        .map(|snapshot| snapshot.capabilities.max_output_tokens as f64)
+        .filter(|&limit| limit > 0.0);
+    let config = request.config.get_or_insert_default();
+    let mut min_floor = thinking_budget(config).map_or(desired_cap, |budget| {
         (budget as f64 + 256.0).max(desired_cap)
     });
-    if current > min_floor {
+    if let Some(model_max) = model_max {
+        min_floor = min_floor.min(model_max);
+    }
+    if config
+        .max_tokens
+        .is_none_or(|current| current > min_floor)
+    {
         config.max_tokens = Some(min_floor);
     }
 }

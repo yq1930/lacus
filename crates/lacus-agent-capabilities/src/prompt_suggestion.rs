@@ -155,7 +155,7 @@ pub fn suggestion_request(
     instruction: &str,
 ) -> Arc<ModelRequest> {
     let mut request = (**request).clone();
-    cap_side_max_tokens(&mut request.config, 256.0);
+    cap_side_max_tokens(&mut request, 256.0);
     let prefix_len = request.messages.len();
     request.messages.push(Arc::new(Message {
         role: Role::Assistant,

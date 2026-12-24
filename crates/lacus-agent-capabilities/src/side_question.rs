@@ -57,7 +57,7 @@ pub fn side_request(
     question: &str,
 ) -> Arc<ModelRequest> {
     let mut request = request.clone();
-    cap_side_max_tokens(&mut request.config, 4096.0);
+    cap_side_max_tokens(&mut request, 4096.0);
     let prefix_len = request.messages.len();
     let said = content
         .iter()

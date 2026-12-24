@@ -2019,7 +2019,20 @@ fn has_repeated_lines(text: &str) -> bool {
 }
 
 fn needs_inline_cleanup(text: &str) -> bool {
-    needs_sanitizing(text) || has_repeated_lines(text)
+    needs_sanitizing(text) || has_repeated_lines(text) || has_build_or_test_noise(text)
+}
+
+fn has_build_or_test_noise(text: &str) -> bool {
+    text.len() >= 1_024
+        && (text.contains(" ... ok")
+            || text.contains("Compiling ")
+            || text.contains("Checking ")
+            || text.contains("✔ ")
+            || text.contains("✓ ")
+            || text.contains(" PASSED")
+            || text.contains("ok  \t")
+            || text.contains("--- PASS:")
+            || text.contains("PASS "))
 }
 
 /// The tail of `text` within `max` UTF-8 bytes, on a character boundary.
@@ -2252,6 +2265,35 @@ fn is_passing_test_line(line: &str) -> bool {
         || trimmed.starts_with("✓ ")
         || trimmed.starts_with("--- PASS:")
         || trimmed.starts_with("PASS ")
+        || trimmed.starts_with("ok  \t")
+        || trimmed.starts_with("ok \t")
+        || (trimmed.contains(" PASSED")
+            && !trimmed.contains("FAILED")
+            && !trimmed.contains("ERROR"))
+}
+
+fn truncate_inline_long_lines(text: &str) -> String {
+    const MAX_INLINE_LINE_BYTES: usize = 4_000;
+    if text
+        .split('\n')
+        .all(|line| line.len() <= MAX_INLINE_LINE_BYTES)
+    {
+        return text.to_owned();
+    }
+    text.split('\n')
+        .map(|line| {
+            if line.len() <= MAX_INLINE_LINE_BYTES {
+                return line.to_owned();
+            }
+            let omitted = line.len().saturating_sub(MAX_INLINE_LINE_BYTES);
+            let marker = format!(" [... {omitted} bytes omitted in long line ...] ");
+            let available = MAX_INLINE_LINE_BYTES.saturating_sub(marker.len());
+            let head = head_bytes(line, available / 2);
+            let tail = tail_bytes(line, available.saturating_sub(head.len()));
+            format!("{head}{marker}{tail}")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// A single minified/very long line must not crowd the rest of an offload
@@ -2340,7 +2382,8 @@ struct Capture {
 impl Capture {
     async fn clean_inline(&mut self) -> io::Result<()> {
         let (prefix, trailing) = split_incomplete_escape(&self.inline);
-        let mut candidate = collapse_repeated_lines(&sanitize(prefix));
+        let mut candidate =
+            compact_build_and_test_noise(&collapse_repeated_lines(&sanitize(prefix)));
         candidate.push_str(trailing);
         let candidate_units = candidate.encode_utf16().count();
         if candidate_units <= INLINE_OUTPUT_CHAR_LIMIT {
@@ -3228,7 +3271,9 @@ fn settled_content(settled: &Settled, note: Option<&str>) -> String {
             note,
         ),
         None => append_note(
-            &compact_build_and_test_noise(&collapse_repeated_lines(&sanitize(&settled.inline))),
+            &truncate_inline_long_lines(&compact_build_and_test_noise(&collapse_repeated_lines(
+                &sanitize(&settled.inline),
+            ))),
             note,
         ),
     }

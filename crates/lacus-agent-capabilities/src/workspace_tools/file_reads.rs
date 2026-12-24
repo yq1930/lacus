@@ -412,7 +412,11 @@ impl FileReads {
                     from_sequence: from_sequence.filter(|sequence| *sequence > 0),
                     order_by: TimelineQueryOrderBy::Sequence,
                     direction: TimelineQueryDirection::Ascending,
-                    kinds: vec!["step/tool-result".into(), "context/compaction".into()],
+                    kinds: vec![
+                        "step/tool-result".into(),
+                        "context/compaction".into(),
+                        "input/message".into(),
+                    ],
                     flags: Vec::new(),
                     event_id: None,
                     predicate: None,
@@ -427,8 +431,14 @@ impl FileReads {
             let mut last = None;
             for event in page.events {
                 last = Some(event.sequence);
-                if let EventKind::ToolResult(data) = &event.kind {
-                    collect_hydrated_records(event.sequence, data, &mut records);
+                match &event.kind {
+                    EventKind::ToolResult(data) => {
+                        collect_hydrated_records(event.sequence, data, &mut records);
+                    }
+                    EventKind::InputMessage(data) => {
+                        collect_hydrated_rewinds(event.sequence, data, &mut records);
+                    }
+                    _ => {}
                 }
             }
             if short {
@@ -481,6 +491,65 @@ impl FileReads {
     pub(crate) fn set(&self, path: PathBuf, text: TextFileBinding, established: u64) {
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         state.install_binding(path, text, established);
+    }
+    /// Removes bindings for rewound/deleted files and marks their prior read
+    /// windows' source calls as superseded so microcompaction can reclaim them.
+    pub(crate) fn invalidate_paths(&self, paths: &[PathBuf]) {
+        if paths.is_empty() {
+            return;
+        }
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        for path in paths {
+            if let Some(binding) = state.bindings.remove(path) {
+                for window in binding.windows {
+                    state.superseded_calls.extend(window.source_calls);
+                }
+            }
+        }
+    }
+    /// All read windows on `path` matching `raw_revision` and `encoding` that
+    /// are still in the uncompacted context, allowing incremental edits to
+    /// preserve and shift unaffected or covered line ranges.
+    pub(crate) async fn in_context_windows(
+        &self,
+        path: &Path,
+        raw_revision: &[u8; 32],
+        encoding: &TextEncoding,
+    ) -> Result<Vec<ReadWindow>, HostError> {
+        let windows: Vec<ReadWindow> = {
+            let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            let Some(binding) = state.bindings.get(path) else {
+                return Ok(Vec::new());
+            };
+            if binding.text.raw_revision != *raw_revision {
+                return Ok(Vec::new());
+            }
+            binding
+                .windows
+                .iter()
+                .filter(|window| same_encoding(&window.encoding, encoding))
+                .cloned()
+                .collect()
+        };
+        if windows.is_empty() {
+            return Ok(Vec::new());
+        }
+        let min_established = windows
+            .iter()
+            .map(|window| window.established)
+            .min()
+            .expect("a window exists");
+        let latest = self.latest_compaction_cut(min_established).await?;
+        Ok(windows
+            .into_iter()
+            .filter(|window| match latest {
+                None => true,
+                Some((compaction, cut)) => {
+                    compaction <= window.established
+                        || cut.is_none_or(|cut| cut <= window.established)
+                }
+            })
+            .collect())
     }
     /// The tool calls whose read results an overwrite has made stale.
     pub(crate) fn superseded_calls(&self) -> HashSet<String> {
@@ -852,6 +921,7 @@ enum HydratedOp {
     Read(HydratedRead),
     Edit(HydratedEdit),
     Write(HydratedWrite),
+    Rewind,
 }
 
 struct HydratedBinding {
@@ -883,6 +953,39 @@ struct HydratedWrite {
     lines: Option<u64>,
     text_chars: Option<u64>,
     bytes_written: Option<u64>,
+}
+
+fn collect_hydrated_rewinds(
+    sequence: u64,
+    data: &lacus_agent_types::InputMessageData,
+    records: &mut Vec<HydratedRecord>,
+) {
+    let open_tag = format!("<{}>", super::files::rewind::MARKER);
+    let close_tag = format!("</{}>", super::files::rewind::MARKER);
+    for block in &data.blocks {
+        let lacus_agent_types::InputBlock::Raw { text, .. } = block;
+        let Some(start) = text.find(&open_tag) else {
+            continue;
+        };
+        let body = &text[start + open_tag.len()..];
+        let Some(end) = body.find(&close_tag) else {
+            continue;
+        };
+        for line in body[..end].lines() {
+            let trimmed = line.trim();
+            let path = trimmed
+                .strip_prefix("restored ")
+                .or_else(|| trimmed.strip_prefix("removed "));
+            if let Some(path) = path.map(str::trim).filter(|p| !p.is_empty()) {
+                records.push(HydratedRecord {
+                    sequence,
+                    call_id: String::new(),
+                    path: path.to_owned(),
+                    op: HydratedOp::Rewind,
+                });
+            }
+        }
+    }
 }
 
 fn collect_hydrated_records(
@@ -1158,6 +1261,13 @@ fn apply_hydrated_records(
             continue;
         };
         match record.op {
+            HydratedOp::Rewind => {
+                if let Some(binding) = state.bindings.remove(&path) {
+                    for window in binding.windows {
+                        state.superseded_calls.extend(window.source_calls);
+                    }
+                }
+            }
             HydratedOp::Read(read) => {
                 let raw_revision = read.binding.raw_revision;
                 let encoding = read.binding.encoding.clone();

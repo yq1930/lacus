@@ -4,7 +4,6 @@ use super::super::file_reads::{
     Eol, FileReads, FileStat, ReadWindow, TextEncoding, TextFileBinding,
 };
 use super::codec;
-use super::read::READ_INLINE_MAX_CHARS;
 use super::write::{write_target, written_lines};
 use super::{
     Before, Cancelled, FileTools, NotRegular, blocking, cancelled, failed, field, hex,
@@ -287,48 +286,149 @@ pub(super) async fn run(
     .await?;
     let (result, published) = written.map_err(|Cancelled| cancelled())?;
     if let Some(published) = published {
-        let record_sources = if published.exact
-            && published.text_chars <= READ_INLINE_MAX_CHARS
-            && !matches!(published.binding.encoding, TextEncoding::Legacy { .. })
-        {
-            reads
-                .covered_sources(
-                    &path,
-                    &published.old_revision,
-                    &published.old_encoding,
-                    1,
-                    published.old_total_lines,
-                    published.old_total_lines,
-                )
-                .await?
-        } else {
-            None
-        };
+        let prior_windows = reads
+            .in_context_windows(&path, &published.old_revision, &published.old_encoding)
+            .await?;
         let raw_revision = published.binding.raw_revision;
         let encoding = published.binding.encoding.clone();
         let total_lines = published.total_lines;
+        let legacy = matches!(published.binding.encoding, TextEncoding::Legacy { .. });
         reads.set(path.clone(), published.binding, established);
-        if let Some(mut sources) = record_sources {
-            sources.push(call_id.to_owned());
-            sources.sort();
-            sources.dedup();
-            reads.record_window(
-                &path,
-                &raw_revision,
-                ReadWindow {
-                    offset: 1,
-                    limit: total_lines,
-                    encoding,
-                    established,
-                    source_calls: sources,
-                },
-            );
-            if let Some(stat) = published.stat {
-                reads.record_stat(&path, &raw_revision, stat, total_lines);
-            }
+        let shifted = shift_windows_after_edit(
+            prior_windows,
+            published.old_total_lines,
+            total_lines,
+            published.prefix_lines,
+            published.suffix_lines,
+            published.exact && !legacy,
+            call_id,
+            &encoding,
+        );
+        for window in shifted {
+            reads.record_window(&path, &raw_revision, window);
+        }
+        if let Some(stat) = published.stat {
+            reads.record_stat(&path, &raw_revision, stat, total_lines);
         }
     }
     Ok(result)
+}
+
+/// Computes the common unchanged leading/trailing line counts between `before`
+/// and `after` (both LF-normalized) so unaffected and covered `ReadWindow`s can
+/// be shifted across edits of any file size.
+fn unchanged_line_bounds(before_lf: &str, after_lf: &str) -> (u64, u64) {
+    let old_lines: Vec<&str> = before_lf.lines().collect();
+    let new_lines: Vec<&str> = after_lf.lines().collect();
+    let min_len = old_lines.len().min(new_lines.len());
+    let mut prefix = 0usize;
+    while prefix < min_len && old_lines[prefix] == new_lines[prefix] {
+        prefix += 1;
+    }
+    let remaining = (old_lines.len() - prefix).min(new_lines.len() - prefix);
+    let mut suffix = 0usize;
+    while suffix < remaining
+        && old_lines[old_lines.len() - 1 - suffix] == new_lines[new_lines.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+    (prefix as u64, suffix as u64)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn shift_windows_after_edit(
+    prior_windows: Vec<ReadWindow>,
+    old_total_lines: u64,
+    new_total_lines: u64,
+    prefix_lines: u64,
+    suffix_lines: u64,
+    preserve_covered_edit: bool,
+    call_id: &str,
+    encoding: &TextEncoding,
+) -> Vec<ReadWindow> {
+    if prior_windows.is_empty() {
+        return Vec::new();
+    }
+    if old_total_lines == 0 && new_total_lines == 0 {
+        return prior_windows;
+    }
+    let changed_start = prefix_lines.saturating_add(1);
+    let old_changed_end = old_total_lines.saturating_sub(suffix_lines).saturating_add(1);
+    let delta = new_total_lines as i128 - old_total_lines as i128;
+    let shift_pos = |line: u64| -> Option<u64> {
+        let shifted = line as i128 + delta;
+        u64::try_from(shifted).ok().filter(|&v| v >= 1)
+    };
+    let mut next = Vec::with_capacity(prior_windows.len());
+    for window in prior_windows {
+        if window.limit == 0 {
+            continue;
+        }
+        let w_start = window.offset;
+        let w_end = window.offset.saturating_add(window.limit);
+        if w_end <= changed_start {
+            // Strictly before the edited region: completely untouched.
+            next.push(ReadWindow {
+                encoding: encoding.clone(),
+                ..window
+            });
+        } else if w_start >= old_changed_end {
+            // Strictly after the edited region: untouched, shifted by delta.
+            if let (Some(new_start), Some(new_end)) = (shift_pos(w_start), shift_pos(w_end))
+                && new_end > new_start
+            {
+                next.push(ReadWindow {
+                    offset: new_start,
+                    limit: new_end - new_start,
+                    encoding: encoding.clone(),
+                    ..window
+                });
+            }
+        } else if preserve_covered_edit && w_start <= changed_start && w_end >= old_changed_end {
+            // Prior window completely covered the edited lines and the edit was exact:
+            // model has both the prior content and the exact edit diff in context.
+            if let Some(new_end) = shift_pos(w_end)
+                && new_end > w_start
+            {
+                let mut sources = window.source_calls;
+                sources.push(call_id.to_owned());
+                sources.sort();
+                sources.dedup();
+                next.push(ReadWindow {
+                    offset: w_start,
+                    limit: new_end - w_start,
+                    encoding: encoding.clone(),
+                    established: window.established,
+                    source_calls: sources,
+                });
+            }
+        } else {
+            // Partial overlap (or recovered edit): preserve only strictly untouched fragments.
+            if w_start < changed_start {
+                next.push(ReadWindow {
+                    offset: w_start,
+                    limit: changed_start - w_start,
+                    encoding: encoding.clone(),
+                    established: window.established,
+                    source_calls: window.source_calls.clone(),
+                });
+            }
+            if w_end > old_changed_end
+                && let (Some(new_start), Some(new_end)) =
+                    (shift_pos(old_changed_end), shift_pos(w_end))
+                && new_end > new_start
+            {
+                next.push(ReadWindow {
+                    offset: new_start,
+                    limit: new_end - new_start,
+                    encoding: encoding.clone(),
+                    established: window.established,
+                    source_calls: window.source_calls,
+                });
+            }
+        }
+    }
+    next
 }
 
 /// An `edit` whose replacement is computed, ready to publish.
@@ -345,6 +445,8 @@ struct Prepared {
     recovery: Option<Recovery>,
     diff: String,
     old_total_lines: u64,
+    prefix_lines: u64,
+    suffix_lines: u64,
 }
 
 struct Published {
@@ -353,7 +455,8 @@ struct Published {
     old_encoding: TextEncoding,
     old_total_lines: u64,
     total_lines: u64,
-    text_chars: usize,
+    prefix_lines: u64,
+    suffix_lines: u64,
     exact: bool,
     stat: Option<FileStat>,
 }
@@ -492,8 +595,11 @@ fn prepare(
     }
     let after = current;
     Cancelled::check(cancel)?;
+    let before_lf = to_lf(&before);
+    let after_lf = to_lf(&after);
+    let (prefix_lines, suffix_lines) = unchanged_line_bounds(&before_lf, &after_lf);
     let diff = if before.len().max(after.len()) <= EDIT_DIFF_SOURCE_MAX_BYTES {
-        unified_diff(&to_lf(&before), &to_lf(&after))
+        unified_diff(&before_lf, &after_lf)
     } else {
         String::new()
     };
@@ -513,6 +619,8 @@ fn prepare(
         recovery,
         diff,
         old_total_lines,
+        prefix_lines,
+        suffix_lines,
     }))
 }
 
@@ -534,6 +642,8 @@ fn publish(
         recovery,
         diff,
         old_total_lines,
+        prefix_lines,
+        suffix_lines,
         ..
     } = prepared;
     let old_revision = binding.raw_revision;
@@ -599,7 +709,8 @@ fn publish(
             old_encoding,
             old_total_lines,
             total_lines,
-            text_chars,
+            prefix_lines,
+            suffix_lines,
             exact,
             stat,
         }),
