@@ -58,7 +58,7 @@ provide(LINK_CONTEXT, computed(() => {
 const tabs = computed<Tab[]>(() => {
   const view = chat.views[props.sessionId]
   const cwd = sessions.byId.get(props.sessionId)?.cwd
-  const changed = changedFileCount(view?.rows ?? [], cwd)
+  const changed = changedFileCount(view?.structuralRows ?? view?.rows ?? [], cwd)
   const todos = view?.todos ?? []
   const running = view?.backgroundTasks.filter((task) => !task.finish).length ?? 0
   const members = view?.members ?? []

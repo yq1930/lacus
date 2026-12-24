@@ -34,8 +34,9 @@ const cwd = computed(() => sessions.byId.get(props.sessionId)?.cwd)
 watch(cwd, (path) => { if (path !== undefined) void git.inspect([path]) }, { immediate: true })
 
 const items = computed<PaneItem[]>(() => {
-  const changed = changedFileCount(view.value?.rows ?? [], cwd.value)
-  const hasPlan = view.value?.planning === true || (view.value?.todos.length ?? 0) > 0 || view.value?.rows.some((row) => row.kind === "tool" && row.name === "exit_plan_mode") === true
+  const structural = view.value?.structuralRows ?? view.value?.rows ?? []
+  const changed = changedFileCount(structural, cwd.value)
+  const hasPlan = view.value?.planning === true || (view.value?.todos.length ?? 0) > 0 || structural.some((row) => row.kind === "tool" && row.name === "exit_plan_mode") === true
   const tasks = view.value?.backgroundTasks.filter((task) => !task.finish).length ?? 0
   const members = view.value?.members ?? []
   const working = members.filter((member) => !member.finish).length

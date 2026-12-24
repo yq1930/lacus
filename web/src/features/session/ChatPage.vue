@@ -153,8 +153,9 @@ const rewindDialog = ref<InstanceType<typeof RewindDialog>>()
 const canFork = computed(() => connection.supports("session.fork"))
 const rewindable = computed(() => view.value?.status === "ready" && (canFork.value || fileChanges.value))
 /** The loaded main line's messages a rewind can go back before, oldest first: not one sent while a turn ran. */
-const rewindMessages = computed<RewindMessage[]>(() => (view.value?.rows ?? []).flatMap((row) => row.kind === "user" && row.midTurn !== true ? [{ key: row.key, text: row.text, images: row.images ?? [], at: row.at, cut: row.cut }] : []))
-const rewindTurns = computed<RewindTurn[]>(() => (view.value?.rows ?? []).flatMap((row) => row.kind === "turn-summary" ? [{ turnId: row.turnId, sequence: row.sequence, files: row.files }] : []))
+const structuralRows = computed(() => view.value?.structuralRows ?? view.value?.rows ?? [])
+const rewindMessages = computed<RewindMessage[]>(() => structuralRows.value.flatMap((row) => row.kind === "user" && row.midTurn !== true ? [{ key: row.key, text: row.text, images: row.images ?? [], at: row.at, cut: row.cut }] : []))
+const rewindTurns = computed<RewindTurn[]>(() => structuralRows.value.flatMap((row) => row.kind === "turn-summary" ? [{ turnId: row.turnId, sequence: row.sequence, files: row.files }] : []))
 /** Why nothing can be rewound now: the Session works or waits on the operator, or the daemon is out of reach. */
 const rewindUnavailable = computed(() => {
   const session = view.value

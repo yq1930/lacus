@@ -43,7 +43,7 @@ const confirm = ref<InstanceType<typeof ConfirmDialog>>()
 
 const view = computed(() => chat.views[props.sessionId])
 const cwd = computed(() => sessions.byId.get(props.sessionId)?.cwd)
-const files = computed(() => sessionChanges(view.value?.rows ?? [], cwd.value))
+const files = computed(() => sessionChanges(view.value?.structuralRows ?? view.value?.rows ?? [], cwd.value))
 const fileFilter = ref("")
 const filterQuery = computed(() => fileFilter.value.trim().toLowerCase())
 type QuickFilter = "all" | "added" | "modified" | "deleted" | "notes"

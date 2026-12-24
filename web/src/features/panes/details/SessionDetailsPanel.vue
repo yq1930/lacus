@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, useId, watch } from "vue"
+import { computed, onActivated, onBeforeUnmount, onDeactivated, ref, useId, watch } from "vue"
 import { RouterLink } from "vue-router"
 import { useI18n } from "vue-i18n"
 import { Box, Copy, FileDiff, FileText, Files, Fingerprint, Folder, GitBranch, Laptop, SquareTerminal } from "lucide-vue-next"
@@ -100,8 +100,15 @@ const sessionIdle = computed(() => {
 const canCompact = computed(() => contextPercent.value !== undefined && contextPercent.value >= 70 && sessionIdle.value && view.value?.methods.includes("session.context.compact") === true)
 const compacting = ref(false)
 const enablingCache = ref(false)
+const panelActive = ref(true)
+const frozenRows = ref<readonly import("../../../projection").TimelineRow[]>([])
+onActivated(() => { panelActive.value = true })
+onDeactivated(() => {
+  frozenRows.value = view.value?.structuralRows ?? view.value?.rows ?? []
+  panelActive.value = false
+})
 const breakdown = computed(() => computeContextBreakdown(
-  view.value?.rows ?? [],
+  panelActive.value ? (view.value?.structuralRows ?? view.value?.rows ?? []) : frozenRows.value,
   { user: t("usage.heavyUser"), assistant: t("usage.heavyAssistant"), thinking: t("usage.thinking") },
   3,
 ))
@@ -214,7 +221,7 @@ const canFiles = computed(() => files.readable(props.sessionId))
 const canGit = computed(() => git.available && cwd.value !== undefined && place.value?.root !== undefined)
 const canTerminal = computed(() => terminals.available)
 
-const changed = computed(() => sessionChanges(view.value?.rows ?? [], cwd.value))
+const changed = computed(() => sessionChanges(view.value?.structuralRows ?? view.value?.rows ?? [], cwd.value))
 const added = computed(() => changed.value.reduce((total, file) => total + file.added, 0))
 const removed = computed(() => changed.value.reduce((total, file) => total + file.removed, 0))
 const CHANGED_SHOWN = 5

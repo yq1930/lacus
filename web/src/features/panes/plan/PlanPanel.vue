@@ -24,7 +24,7 @@ const view = computed(() => chat.views[props.sessionId])
 const todos = computed(() => view.value?.todos ?? [])
 const plans = computed<PlanVersion[]>(() => {
   const found: PlanVersion[] = []
-  for (const row of view.value?.rows ?? []) {
+  for (const row of view.value?.structuralRows ?? view.value?.rows ?? []) {
     if (row?.kind !== "tool" || row.name !== "exit_plan_mode" || typeof row.input.plan !== "string") continue
     const state: PlanState = row.result === undefined ? "awaiting" : row.result.approved === true ? "approved" : "revised"
     found.push({ key: row.key, text: row.input.plan, state })

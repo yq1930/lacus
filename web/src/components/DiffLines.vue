@@ -538,11 +538,32 @@ const splitRows = computed(() => model.value.splitRows)
 type HighlightRun = { text: string; style?: Record<string, string> }
 type RenderPart = { text: string; changed: boolean; style?: Record<string, string> }
 const HIGHLIGHT_MAX_CHARS = 64 * 1024
+const HIGHLIGHT_CACHE_MAX = 256
+const LONG_DIFF_LINE_THRESHOLD = 200
+const highlightCache = new Map<string, HighlightRun[][]>()
 const highlighted = shallowRef<Map<number, HighlightRun[]>>()
 let highlightJob = 0
+let lastHighlightKey = ""
 
 function stripTrailingCr(text: string): string {
   return text.endsWith("\r") ? text.slice(0, -1) : text
+}
+
+function cachedTokens(key: string): HighlightRun[][] | undefined {
+  const hit = highlightCache.get(key)
+  if (hit === undefined) return undefined
+  highlightCache.delete(key)
+  highlightCache.set(key, hit)
+  return hit
+}
+
+function storeTokens(key: string, value: HighlightRun[][]): void {
+  if (highlightCache.has(key)) highlightCache.delete(key)
+  highlightCache.set(key, value)
+  if (highlightCache.size > HIGHLIGHT_CACHE_MAX) {
+    const oldest = highlightCache.keys().next().value
+    if (oldest !== undefined) highlightCache.delete(oldest)
+  }
 }
 
 async function highlightSide(
@@ -552,34 +573,59 @@ async function highlightSide(
   overwrite: boolean,
 ): Promise<boolean> {
   if (entries.length === 0) return true
-  const { tokens } = await codeToTokens(entries.map((entry) => entry.text).join("\n"), {
-    lang,
-    themes: { light: "vitesse-light", dark: "vitesse-dark" },
-    defaultColor: false,
-  })
-  if (tokens.length !== entries.length) return false
+  const code = entries.map((entry) => entry.text).join("\n")
+  const cacheKey = `${lang}\0${code}`
+  let tokenized = cachedTokens(cacheKey)
+  if (tokenized === undefined) {
+    const { tokens } = await codeToTokens(code, {
+      lang,
+      themes: { light: "vitesse-light", dark: "vitesse-dark" },
+      defaultColor: false,
+    })
+    if (tokens.length !== entries.length) return false
+    tokenized = tokens.map((lineTokens) => {
+      const runs: HighlightRun[] = []
+      for (const token of lineTokens) {
+        if (token.content === "") continue
+        const style = token.htmlStyle === undefined || Object.keys(token.htmlStyle).length === 0 ? undefined : token.htmlStyle as Record<string, string>
+        runs.push({ text: token.content, ...(style === undefined ? {} : { style }) })
+      }
+      return runs
+    })
+    storeTokens(cacheKey, tokenized)
+  }
+  if (tokenized.length !== entries.length) return false
   entries.forEach((entry, at) => {
     if (!overwrite && target.has(entry.index)) return
-    const runs: HighlightRun[] = []
-    for (const token of tokens[at] ?? []) {
-      if (token.content === "") continue
-      const style = token.htmlStyle === undefined || Object.keys(token.htmlStyle).length === 0 ? undefined : token.htmlStyle as Record<string, string>
-      runs.push({ text: token.content, ...(style === undefined ? {} : { style }) })
-    }
+    const runs = tokenized![at] ?? []
     if (runs.map((run) => run.text).join("") !== entry.text) return
     target.set(entry.index, runs)
   })
   return true
 }
 
+function diffContentKey(source: readonly DiffLine[], lang: string | undefined): string {
+  if (lang === undefined || source.length === 0) return ""
+  let key = `${lang}\0${source.length}`
+  for (let i = 0; i < source.length; i++) {
+    const line = source[i]!
+    if (line.omitted !== undefined || line.header !== undefined) continue
+    key += `\n${line.sign}${line.text}`
+  }
+  return key
+}
+
 async function highlight(): Promise<void> {
-  const request = ++highlightJob
   const lang = props.lang
   const source = props.lines
   if (lang === undefined || source.length === 0) {
+    lastHighlightKey = ""
     highlighted.value = undefined
     return
   }
+  const contentKey = diffContentKey(source, lang)
+  if (contentKey === lastHighlightKey && highlighted.value !== undefined) return
+  const request = ++highlightJob
   const oldEntries: Array<{ index: number; text: string }> = []
   const newEntries: Array<{ index: number; text: string }> = []
   let hasRemoved = false
@@ -629,9 +675,13 @@ async function highlight(): Promise<void> {
         return
       }
     }
+    lastHighlightKey = contentKey
     highlighted.value = next
   } catch {
-    if (request === highlightJob) highlighted.value = undefined
+    if (request === highlightJob) {
+      lastHighlightKey = ""
+      highlighted.value = undefined
+    }
   }
 }
 
@@ -884,7 +934,7 @@ const layout = computed<DiffMode>(() => (
         <button type="button" :aria-pressed="selectedMode === 'split'" @click="setMode('split')">{{ t("diff.split") }}</button>
       </div>
     </div>
-    <div v-if="layout === 'unified'" class="diff-lines" :data-numbered="numbered ? '' : undefined">
+    <div v-if="layout === 'unified'" class="diff-lines" :data-numbered="numbered ? '' : undefined" :data-long="lines.length > LONG_DIFF_LINE_THRESHOLD ? '' : undefined">
       <template v-for="(line, index) in lines" :key="index">
         <div
           v-if="line.header !== undefined"
@@ -964,7 +1014,7 @@ const layout = computed<DiffMode>(() => (
         </template>
       </template>
     </div>
-    <div v-else class="diff-lines diff-split" :data-numbered="numbered ? '' : undefined">
+    <div v-else class="diff-lines diff-split" :data-numbered="numbered ? '' : undefined" :data-long="lines.length > LONG_DIFF_LINE_THRESHOLD ? '' : undefined">
       <template v-for="row in splitRows" :key="row.key">
         <div
           v-if="row.kind === 'hunk'"
@@ -1083,6 +1133,9 @@ const layout = computed<DiffMode>(() => (
 .diff-toolbar .ui-segmented > button { height: 22px; padding: 0 var(--space-2); border-radius: var(--control-xs-radius); font-size: var(--text-xs); }
 .diff-toolbar .ui-segmented > button[aria-pressed="true"] { color: var(--primary-ink); }
 .diff-lines { padding: var(--space-2) 0; font: var(--text-sm)/var(--leading-mono) var(--font-mono); }
+.diff-lines[data-long] > .diff-line,
+.diff-lines[data-long] > .diff-hunk,
+.diff-lines[data-long] > .diff-split-row { content-visibility: auto; contain-intrinsic-size: auto none auto 20px; }
 .diff-line { display: grid; grid-template-columns: minmax(0, 1fr); padding: 0 var(--space-3); white-space: pre-wrap; overflow-wrap: anywhere; }
 .diff-lines[data-numbered] .diff-line { grid-template-columns: minmax(4.2ch, max-content) minmax(0, 1fr); }
 .diff-line-body { display: grid; min-width: 0; grid-template-columns: 1.8ch minmax(0, 1fr); white-space: pre-wrap; overflow-wrap: anywhere; }

@@ -45,10 +45,11 @@ const view = computed(() => chat.views[props.sessionId])
 const layout = computed(() => panes.of(props.sessionId))
 const transcriptView = computed(() => panes.transcriptOf(props.sessionId))
 const customTranscript = computed(() => transcriptView.value === "thinking" || transcriptView.value === "verbose")
-const changes = computed(() => sessionChanges(view.value?.rows ?? [], cwd.value === "" ? undefined : cwd.value))
+const structuralRows = computed(() => view.value?.structuralRows ?? view.value?.rows ?? [])
+const changes = computed(() => sessionChanges(structuralRows.value, cwd.value === "" ? undefined : cwd.value))
 const added = computed(() => changes.value.reduce((sum, file) => sum + file.added, 0))
 const removed = computed(() => changes.value.reduce((sum, file) => sum + file.removed, 0))
-const errorCount = computed(() => (view.value?.rows ?? []).reduce((count, row) => count + (row.kind === "error" || (row.kind === "tool" && row.result?.isError === true) ? 1 : 0), 0))
+const errorCount = computed(() => structuralRows.value.reduce((count, row) => count + (row.kind === "error" || (row.kind === "tool" && row.result?.isError === true) ? 1 : 0), 0))
 const branchCopied = ref(false)
 let branchCopyTimer: ReturnType<typeof setTimeout> | undefined
 

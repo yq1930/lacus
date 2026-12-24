@@ -116,6 +116,7 @@ export class Projection {
   private settledLength = 0
   private settledRows: readonly TimelineRow[] = []
   private transcriptView: TranscriptRows | undefined
+  private structuralRowsCache: readonly TimelineRow[] | undefined
   readonly backgroundTasks = new Map<string, BackgroundTask>()
   /** Work handed to team members, by request event id. */
   readonly members = new Map<string, MemberTask>()
@@ -364,7 +365,7 @@ export class Projection {
         const thought = this.openThinking(content.requestId)
         commit(thought, content.delta)
         const start = this.requestStarts.get(content.requestId)
-        this.update(thought.index, { text: shown(thought), ...(start === undefined ? {} : { elapsedMs: Math.max(0, event.createAt - start) }) })
+        this.update(thought.index, { text: shown(thought), ...(start === undefined ? {} : { elapsedMs: Math.max(0, event.createAt - start) }) }, true)
         break
       }
       case "text": {
@@ -372,8 +373,9 @@ export class Projection {
         this.closeThinking(content.requestId)
         const answer = this.openAnswer(content.requestId)
         const row = this.rows[answer.index]
+        const firstChunk = row?.kind === "assistant" && row.sequence === undefined
         commit(answer, content.delta)
-        this.update(answer.index, { text: shown(answer), ...(row?.kind === "assistant" && row.sequence === undefined ? { sequence: event.sequence } : {}) })
+        this.update(answer.index, { text: shown(answer), ...(firstChunk ? { sequence: event.sequence } : {}) }, !firstChunk)
         break
       }
       case "tool-use":
@@ -514,12 +516,12 @@ export class Projection {
     if (progress.thinking !== "") {
       const thought = this.openThinking(requestId)
       thought.progress = { text: progress.thinking, offset: progress.thinkingOffset }
-      this.update(thought.index, { text: shown(thought) })
+      this.update(thought.index, { text: shown(thought) }, true)
     }
     if (progress.text !== "") {
       const answer = this.openAnswer(requestId)
       answer.progress = { text: progress.text, offset: progress.textOffset }
-      this.update(answer.index, { text: shown(answer) })
+      this.update(answer.index, { text: shown(answer) }, true)
     }
   }
 
@@ -548,14 +550,21 @@ export class Projection {
 
   private push(row: TimelineRow): number {
     this.transcriptView = undefined
+    this.structuralRowsCache = undefined
     this.rows.push(row)
     return this.rows.length - 1
   }
 
-  private update(index: number, patch: Partial<TimelineRow>): void {
+  private update(index: number, patch: Partial<TimelineRow>, streamingOnly = false): void {
     this.transcriptView = undefined
+    if (!streamingOnly) this.structuralRowsCache = undefined
     this.rows[index] = { ...this.rows[index]!, ...patch } as TimelineRow
     if (index < this.settledLength) this.settledRows = []
+  }
+
+  /** Rows snapshot whose reference stays stable across streaming text/thinking deltas. */
+  structuralRows(): readonly TimelineRow[] {
+    return this.structuralRowsCache ??= this.rows.slice()
   }
 
   transcript(): TranscriptRows {

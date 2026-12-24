@@ -48,6 +48,8 @@ export type SessionView = {
   error: string
   /** The main line's transcript. */
   readonly rows: readonly TimelineRow[]
+  /** Snapshot whose reference changes only on structural events (tools, errors, turns, plans), staying stable during 60Hz text/thinking streaming. */
+  structuralRows: readonly TimelineRow[]
   transcript: TranscriptRows
   messageHistory: readonly string[]
   hasOlder: boolean
@@ -230,6 +232,7 @@ export const useChatStore = defineStore("chat", () => {
       status: "loading",
       error: "",
       get rows() { return this.transcript.rows },
+      structuralRows: [],
       transcript: { settled: [], active: [], rows: [] },
       messageHistory: [],
       hasOlder: false,
@@ -864,6 +867,8 @@ export const useChatStore = defineStore("chat", () => {
     const main = stateOf(channel, MAIN_BRANCH)
     if (dirty.transcript) {
       view.transcript = channel.main.projection.transcript()
+      const structural = channel.main.projection.structuralRows()
+      if (view.structuralRows !== structural) view.structuralRows = structural
       const messages = channel.main.projection.messageHistory
       if (view.messageHistory.length !== messages.length) view.messageHistory = messages.slice()
       view.retry = channel.main.progress?.retry

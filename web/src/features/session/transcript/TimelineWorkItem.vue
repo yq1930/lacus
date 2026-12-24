@@ -8,7 +8,7 @@ import DiffLines from "../../../components/DiffLines.vue"
 import { useSecretMask } from "../../../secret-mask"
 import { toolImage } from "../../../tool-images"
 import { resolveToolDisplay, type DiffLine } from "./tool-display"
-import { EXPANDED_SECTIONS, inputString as toolInput, MAX_PANEL_CHARS, sectionStateKey, toolPanel, type PanelSection } from "./tool-panel"
+import { EXPANDED_SECTIONS, hasToolDetails, inputString as toolInput, MAX_PANEL_CHARS, sectionStateKey, toolPanel, type PanelSection } from "./tool-panel"
 import { editStats, readPaths, type ToolCategory, type WorkItem } from "./work"
 import { COMMAND_PLACE, moveCommand, outputTail, useLiveOutput, type CommandSource } from "./live-output"
 import { formatElapsedSeconds, formatToolDuration, TIMELINE_NOW } from "./timeline-time"
@@ -216,15 +216,16 @@ function askAiToFix(): void {
   const sessionId = fileSession.value
   if (call === undefined || sessionId === undefined) return
   const toolLabel = call.primary ? `${call.name} (${shown.value(call.primary)})` : call.name
-  const outputSection = sections.value.find((section) => section.id === "output" || section.id === "live")
+  const currentSections = panel.value !== undefined ? sections.value : toolPanel(call, t).sections
+  const outputSection = currentSections.find((section) => section.id === "output" || section.id === "live")
   const rawOutput = outputSection?.rawCopy ?? outputSection?.copy ?? ""
   const tailLines = tailForAi(shown.value(rawOutput))
   ui.requestComposerInsert(sessionId, t("work.askAiFixPrompt", { tool: toolLabel, output: tailLines || "(no output)" }))
 }
 const images = computed(() => props.live ? [] : (tool.value?.result?.images ?? []).map((key) => ({ key, url: toolImage(key) })))
 const reviewReason = computed(() => tool.value?.review === undefined ? "" : localizeBackendText(t, tool.value.review.reason))
-/** The opened call's code panel: its sections and the diff, written file and answers they draw. */
-const panel = computed(() => tool.value === undefined ? undefined : toolPanel(tool.value, t))
+/** The opened call's code panel: deferred until expanded so collapsed rows skip diff/JSON work during streaming. */
+const panel = computed(() => (props.live || !props.expanded || tool.value === undefined) ? undefined : toolPanel(tool.value, t))
 const sections = computed<PanelSection[]>(() => {
   const own = panel.value?.sections ?? []
   const raw = liveRaw.value
@@ -329,7 +330,7 @@ const durationLabel = computed(() => {
   return formatToolDuration(duration, locale?.value ?? "en")
 })
 
-const hasDetails = computed(() => sections.value.length > 0)
+const hasDetails = computed(() => liveRaw.value !== "" || (tool.value !== undefined && hasToolDetails(tool.value)))
 /** A live running row can be clicked to unfold the group; a finished row only when it has details. */
 const interactive = computed(() => props.live ? running.value || hasDetails.value : hasDetails.value)
 const fullHeight = ref(false)

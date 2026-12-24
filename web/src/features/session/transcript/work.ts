@@ -63,6 +63,47 @@ function oneLine(value: unknown): string {
   return typeof value === "string" ? value.replace(/\s+/g, " ").trim() : ""
 }
 
+const workItemCache = new WeakMap<TimelineRow, WorkItem>()
+const editStatsCache = new WeakMap<WorkItem, { added: number; removed: number } | null>()
+
+function toThinkingItem(row: Extract<TimelineRow, { kind: "thinking" }>): WorkItem {
+  const cached = workItemCache.get(row)
+  if (cached !== undefined) return cached
+  const item: WorkItem = {
+    id: row.key,
+    kind: "thinking",
+    content: row.text,
+    running: row.streaming,
+    ...(row.startedAt === undefined ? {} : { startedAt: row.startedAt }),
+    ...(row.elapsedMs === undefined ? {} : { durationMs: row.elapsedMs }),
+  }
+  workItemCache.set(row, item)
+  return item
+}
+
+function toToolItem(row: Extract<TimelineRow, { kind: "tool" }>): WorkItem {
+  const cached = workItemCache.get(row)
+  if (cached !== undefined) return cached
+  const category = toolCategory(row.name, row.input)
+  const primary = toolPrimary(category, row.input, row.result)
+  const item: WorkItem = {
+    id: row.key,
+    kind: "tool",
+    callId: row.callId,
+    name: row.name,
+    category,
+    ...(primary === undefined ? {} : { primary }),
+    status: row.pending ? "running" : row.result?.isError === true ? "error" : "complete",
+    input: row.input,
+    ...(row.result === undefined ? {} : { result: row.result }),
+    ...(row.review === undefined ? {} : { review: row.review }),
+    ...(row.startedAt === undefined ? {} : { startedAt: row.startedAt }),
+    ...(row.durationMs === undefined ? {} : { durationMs: row.durationMs }),
+  }
+  workItemCache.set(row, item)
+  return item
+}
+
 export function groupRows(rows: readonly TimelineRow[], view: TranscriptView = "normal"): DisplayRow[] {
   const display: DisplayRow[] = []
   let work: WorkItem[] = []
@@ -75,14 +116,7 @@ export function groupRows(rows: readonly TimelineRow[], view: TranscriptView = "
     if (row.kind === "thinking") {
       if (row.text === "" && !row.streaming) continue
       if (view === "thinking") flush()
-      work.push({
-        id: row.key,
-        kind: "thinking",
-        content: row.text,
-        running: row.streaming,
-        ...(row.startedAt === undefined ? {} : { startedAt: row.startedAt }),
-        ...(row.elapsedMs === undefined ? {} : { durationMs: row.elapsedMs }),
-      })
+      work.push(toThinkingItem(row))
       if (view === "thinking") flush()
     } else if (row.kind === "tool") {
       const chapter = chapterOf(row)
@@ -91,22 +125,7 @@ export function groupRows(rows: readonly TimelineRow[], view: TranscriptView = "
         display.push(chapter)
         continue
       }
-      const category = toolCategory(row.name, row.input)
-      const primary = toolPrimary(category, row.input, row.result)
-      work.push({
-        id: row.key,
-        kind: "tool",
-        callId: row.callId,
-        name: row.name,
-        category,
-        ...(primary === undefined ? {} : { primary }),
-        status: row.pending ? "running" : row.result?.isError === true ? "error" : "complete",
-        input: row.input,
-        ...(row.result === undefined ? {} : { result: row.result }),
-        ...(row.review === undefined ? {} : { review: row.review }),
-        ...(row.startedAt === undefined ? {} : { startedAt: row.startedAt }),
-        ...(row.durationMs === undefined ? {} : { durationMs: row.durationMs }),
-      })
+      work.push(toToolItem(row))
     } else {
       flush()
       display.push({ key: row.key, kind: "row", row })
@@ -200,12 +219,22 @@ export function thoughtTail(content: string): string {
 /** An edit's or a write's `+N −N` line counts, from its diff or, for a new file, its lines. */
 export function editStats(item: WorkItem): { added: number; removed: number } | undefined {
   if (item.kind !== "tool") return undefined
+  const cached = editStatsCache.get(item)
+  if (cached !== undefined) return cached ?? undefined
   const name = item.name.trim().toLowerCase()
-  if (name !== "edit" && name !== "write") return undefined
+  if (name !== "edit" && name !== "write") {
+    editStatsCache.set(item, null)
+    return undefined
+  }
   const lines = name === "edit" || item.result?.diff !== undefined ? diffLines(item.input, item.result?.diff) : []
-  if (lines.length > 0) return { added: lines.filter((line) => line.sign === "+").length, removed: lines.filter((line) => line.sign === "-").length }
-  const content = name === "write" && typeof item.input.content === "string" ? item.input.content : ""
-  return content === "" ? undefined : { added: content.replace(/\n$/, "").split("\n").length, removed: 0 }
+  let result: { added: number; removed: number } | undefined
+  if (lines.length > 0) result = { added: lines.filter((line) => line.sign === "+").length, removed: lines.filter((line) => line.sign === "-").length }
+  else {
+    const content = name === "write" && typeof item.input.content === "string" ? item.input.content : ""
+    result = content === "" ? undefined : { added: content.replace(/\n$/, "").split("\n").length, removed: 0 }
+  }
+  editStatsCache.set(item, result ?? null)
+  return result
 }
 
 /** A group's line counts over its edits and writes that went through. */

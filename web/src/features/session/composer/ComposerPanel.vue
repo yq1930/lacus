@@ -529,7 +529,7 @@ const changedPathSet = computed(() => {
   const changed = gitStore?.changesFor?.(cwd)
   if (changed !== undefined) for (const path of Object.keys(changed)) set.add(path.replace(/^\.\//, ""))
   const view = chat.views[sessionId]
-  if (view !== undefined) for (const file of sessionChanges(view.rows, cwd)) set.add(workspacePath(file.path, cwd).replace(/^\.\//, ""))
+  if (view !== undefined) for (const file of sessionChanges(view.structuralRows ?? view.rows, cwd)) set.add(workspacePath(file.path, cwd).replace(/^\.\//, ""))
   return set
 })
 

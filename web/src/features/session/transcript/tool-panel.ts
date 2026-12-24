@@ -120,6 +120,33 @@ export function inputString(item: ToolItem, key: string): string | undefined {
   return typeof value === "string" && value !== "" ? value : undefined
 }
 
+/** O(1) check for whether `toolPanel(item, t)` would yield at least one section, avoiding diff/JSON work while collapsed. */
+export function hasToolDetails(item: ToolItem): boolean {
+  const display = resolveToolDisplay(item.name, item.input)
+  const hasOutput = (item.result?.text ?? "").trim() !== ""
+  const isError = item.status === "error"
+  switch (display.renderer) {
+    case "command":
+      return inputString(item, "command") !== undefined || hasOutput
+    case "search":
+      return inputString(item, "pattern") !== undefined || inputString(item, "path") !== undefined || hasOutput
+    case "question":
+      return (Array.isArray(item.input.questions) && item.input.questions.some((entry) => typeof entry === "object" && entry !== null && typeof (entry as Record<string, unknown>).question === "string")) || (isError && hasOutput)
+    case "file": {
+      const name = item.name.trim().toLowerCase()
+      if (name === "edit") {
+        if (item.result?.diff !== undefined && item.result.diff !== "") return true
+        if (typeof item.input.oldText === "string" || typeof item.input.newText === "string" || (Array.isArray(item.input.edits) && item.input.edits.length > 0)) return true
+      }
+      if (name === "write" && (item.result?.diff !== undefined || inputString(item, "content") !== undefined)) return true
+      if (display.labelKey === "tool.read" && hasOutput) return true
+      return isError && hasOutput
+    }
+    default:
+      return Object.keys(item.input).length > 0 || hasOutput
+  }
+}
+
 /**
  * The panel an opened tool call shows, as the step's details and the transcript's find both read it.
  * A denial or a blocked call reads in the interface's language; other output stays as the tool wrote it.
