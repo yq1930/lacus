@@ -1412,7 +1412,9 @@ async fn scale_result_images(content: &mut Vec<ContentBlock>) {
         let ContentBlock::Image { source } = &mut block else {
             return Some(block);
         };
-        let data = source.data.take()?;
+        let Some(data) = source.data.take() else {
+            return Some(block);
+        };
         let media_type = std::mem::take(&mut source.media_type);
         match tokio::task::spawn_blocking(move || scaled_image(media_type, data)).await {
             Ok((media_type, data)) => {

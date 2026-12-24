@@ -13,7 +13,7 @@ use lacus_agent_runtime::{
 use lacus_agent_types::*;
 use rutis::Ctx;
 use rutis::host::{CtxHost, Key};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
     num::NonZeroU64,
@@ -74,6 +74,7 @@ const KEEP_RECENT_TOOL_RESULTS: usize = 6;
 struct PruneState {
     checkpoint_id: Option<String>,
     pruned_calls: HashSet<String>,
+    pruned_tool_uses: HashSet<String>,
     call_event_ids: HashMap<String, String>,
     /// Tool-use ids whose `step/tool-use-start` is absent from the chain of
     /// the current checkpoint epoch, so they are not scanned again.
@@ -114,6 +115,7 @@ pub(crate) struct Estimate {
 struct PrunedCandidate {
     request: Arc<ModelRequest>,
     newly_pruned: Vec<(String, Arc<Message>)>,
+    newly_pruned_uses: Vec<String>,
     estimate: Estimate,
 }
 
@@ -1086,7 +1088,7 @@ impl ContextPolicy {
         let mut pruned_candidate: Option<PrunedCandidate> = None;
         if source.recovery.is_none()
             && estimate.input >= model.threshold_tokens()
-            && let Some((pruned, newly_pruned, projected)) = self
+            && let Some((pruned, newly_pruned, newly_pruned_uses, projected)) = self
                 .pruned_request(
                     &view,
                     &source.turn_id,
@@ -1097,15 +1099,16 @@ impl ContextPolicy {
                 .await?
         {
             let pruned_estimate = self.estimate(&pruned, model.as_ref(), &view.events)?;
-            if !newly_pruned.is_empty() {
+            if !newly_pruned.is_empty() || !newly_pruned_uses.is_empty() {
                 if pruned_estimate.input.max(projected) < model.threshold_tokens() {
-                    self.commit_pruned(&view, newly_pruned);
+                    self.commit_pruned(&view, newly_pruned, newly_pruned_uses);
                     ready = pruned;
                     estimate = pruned_estimate;
                 } else {
                     pruned_candidate = Some(PrunedCandidate {
                         request: pruned,
                         newly_pruned,
+                        newly_pruned_uses,
                         estimate: pruned_estimate,
                     });
                 }
@@ -1117,7 +1120,7 @@ impl ContextPolicy {
             if model.context_window() >= SOFT_PRUNE_MIN_WINDOW
                 && estimate.input >= soft_prune_at
                 && soft_prune_at < threshold
-                && let Some((pruned, newly_pruned, _)) = self
+                && let Some((pruned, newly_pruned, newly_pruned_uses, _)) = self
                     .pruned_request(
                         &view,
                         &source.turn_id,
@@ -1128,10 +1131,10 @@ impl ContextPolicy {
                     .await?
             {
                 let pruned_estimate = self.estimate(&pruned, model.as_ref(), &view.events)?;
-                if !newly_pruned.is_empty()
+                if (!newly_pruned.is_empty() || !newly_pruned_uses.is_empty())
                     && (estimate.input - pruned_estimate.input) >= SOFT_PRUNE_MIN_SAVED_TOKENS
                 {
-                    self.commit_pruned(&view, newly_pruned);
+                    self.commit_pruned(&view, newly_pruned, newly_pruned_uses);
                     ready = pruned;
                     estimate = pruned_estimate;
                 }
@@ -1143,7 +1146,7 @@ impl ContextPolicy {
             .is_some_and(|candidate| estimate.input > budget && candidate.estimate.input <= budget)
         {
             let candidate = pruned_candidate.take().expect("checked candidate");
-            self.commit_pruned(&view, candidate.newly_pruned);
+            self.commit_pruned(&view, candidate.newly_pruned, candidate.newly_pruned_uses);
             self.record_budget(source, &boundary, &candidate.estimate, model.as_ref())?;
             return Ok((candidate.request, candidate.estimate.input));
         }
@@ -1163,7 +1166,7 @@ impl ContextPolicy {
         }
         if !recovery && !self.regrown(&view, model.as_ref()).await? {
             if let Some(candidate) = pruned_candidate.take() {
-                self.commit_pruned(&view, candidate.newly_pruned);
+                self.commit_pruned(&view, candidate.newly_pruned, candidate.newly_pruned_uses);
                 ready = candidate.request;
                 estimate = candidate.estimate;
             }
@@ -1217,7 +1220,7 @@ impl ContextPolicy {
             ),
             _ => {
                 if let Some(candidate) = pruned_candidate.take() {
-                    self.commit_pruned(&view, candidate.newly_pruned);
+                    self.commit_pruned(&view, candidate.newly_pruned, candidate.newly_pruned_uses);
                     Ok((candidate.request, candidate.estimate.input))
                 } else {
                     Ok((ready, estimate.input))
@@ -1226,15 +1229,23 @@ impl ContextPolicy {
         }
     }
 
-    fn commit_pruned(&self, view: &View, newly_pruned: Vec<(String, Arc<Message>)>) {
+    fn commit_pruned(
+        &self,
+        view: &View,
+        newly_pruned: Vec<(String, Arc<Message>)>,
+        newly_pruned_uses: Vec<String>,
+    ) {
         let mut pruned_ids = Vec::new();
         {
-            let mut prune = self.prune.lock().unwrap();
+            let mut prune = self.prune.lock().unwrap_or_else(|error| error.into_inner());
             if prune.checkpoint_id.as_deref() == view.checkpoint_id() {
                 for (id, message) in newly_pruned {
                     prune.pruned_calls.insert(id.clone());
                     prune.pruned_messages.insert(id.clone(), message);
                     pruned_ids.push(id);
+                }
+                for id in newly_pruned_uses {
+                    prune.pruned_tool_uses.insert(id);
                 }
             }
         }
@@ -1278,7 +1289,15 @@ impl ContextPolicy {
         model: &dyn ContextModel,
         initial_input: f64,
         cancel: &CancellationToken,
-    ) -> Result<Option<(Arc<ModelRequest>, Vec<(String, Arc<Message>)>, f64)>, HostError> {
+    ) -> Result<
+        Option<(
+            Arc<ModelRequest>,
+            Vec<(String, Arc<Message>)>,
+            Vec<String>,
+            f64,
+        )>,
+        HostError,
+    > {
         let recall = recall_mounted(&view.prepared);
         let superseded = self
             .file_reads()
@@ -1305,18 +1324,30 @@ impl ContextPolicy {
                         && tool_result_size(entry.content) > SUPERSEDED_READ_PRUNE_ABOVE)
             })
             .collect();
-        if candidates.is_empty() {
-            return Ok(None);
-        }
         let branches = &view.context.branches;
-        let (mut already_pruned, mut event_ids, pruned_messages) = {
-            let prune = self.prune.lock().unwrap();
+        let (mut already_pruned, already_pruned_uses, mut event_ids, pruned_messages) = {
+            let prune = self.prune.lock().unwrap_or_else(|error| error.into_inner());
             (
                 prune.pruned_calls.clone(),
+                prune.pruned_tool_uses.clone(),
                 prune.call_event_ids.clone(),
                 prune.pruned_messages.clone(),
             )
         };
+        let has_heavy_tool_uses = view.history.iter().any(|entry| {
+            !entry.tool_context
+                && entry.message.role == Role::Assistant
+                && matches!(&entry.message.content, MessageContent::Parts(parts)
+                if parts.iter().any(|part| matches!(
+                    part,
+                    MessagePart::ToolUse { id, name, input, .. }
+                        if !already_pruned_uses.contains(id)
+                            && prune_tool_use_input(name, input).is_some()
+                )))
+        });
+        if candidates.is_empty() && !has_heavy_tool_uses {
+            return Ok(None);
+        }
         let recent: HashSet<usize> = {
             let tool_results: Vec<usize> = view
                 .history
@@ -1339,6 +1370,7 @@ impl ContextPolicy {
         let mut projected = initial_input.max(model.count_tokens(&view.prepared));
         let mut working: Option<ModelRequest> = None;
         let mut newly_pruned = Vec::new();
+        let mut newly_pruned_uses = Vec::new();
         if !superseded.is_empty() {
             let tier0: Vec<&ToolResultEntry<'_>> = candidates
                 .iter()
@@ -1371,17 +1403,27 @@ impl ContextPolicy {
                 }
                 if newly_pruned.len() >= TOOL_RESULT_PRUNE_LIMIT || projected <= stop_at {
                     check_cancel(cancel)?;
-                    return Ok(working
-                        .filter(|_| !newly_pruned.is_empty())
-                        .map(|request| (Arc::new(request), newly_pruned, projected)));
+                    return Ok(working.filter(|_| !newly_pruned.is_empty()).map(|request| {
+                        (
+                            Arc::new(request),
+                            newly_pruned,
+                            newly_pruned_uses,
+                            projected,
+                        )
+                    }));
                 }
             }
         }
-        if !recall {
+        if !recall && !has_heavy_tool_uses {
             check_cancel(cancel)?;
-            return Ok(working
-                .filter(|_| !newly_pruned.is_empty())
-                .map(|request| (Arc::new(request), newly_pruned, projected)));
+            return Ok(working.filter(|_| !newly_pruned.is_empty()).map(|request| {
+                (
+                    Arc::new(request),
+                    newly_pruned,
+                    newly_pruned_uses,
+                    projected,
+                )
+            }));
         }
         let page = self
             .timeline
@@ -1424,45 +1466,62 @@ impl ContextPolicy {
                 start
             }
         };
-        let large: Vec<&ToolResultEntry<'_>> = candidates
-            .iter()
-            .filter(|entry| {
-                (tool_result_size(entry.content) > TOOL_RESULT_PRUNE_ABOVE
-                    || has_image(entry.content))
-                    && earlier(branches, entry.position, &start)
-                    && !already_pruned.contains(entry.tool_use_id)
-            })
-            .collect();
+        let large: Vec<&ToolResultEntry<'_>> = if recall {
+            candidates
+                .iter()
+                .filter(|entry| {
+                    (tool_result_size(entry.content) > TOOL_RESULT_PRUNE_ABOVE
+                        || has_image(entry.content))
+                        && earlier(branches, entry.position, &start)
+                        && !already_pruned.contains(entry.tool_use_id)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let previous_start = page
             .positions
             .iter()
             .find(|position| earlier(branches, position, &start))
             .cloned();
-        let secondary: Vec<&ToolResultEntry<'_>> = match previous_start {
-            Some(previous_start) => candidates
+        let secondary: Vec<&ToolResultEntry<'_>> = if recall {
+            match previous_start {
+                Some(previous_start) => candidates
+                    .iter()
+                    .filter(|entry| {
+                        earlier(branches, entry.position, &previous_start)
+                            && tool_result_size(entry.content) > TOOL_RESULT_PRUNE_SECONDARY_ABOVE
+                            && !already_pruned.contains(entry.tool_use_id)
+                    })
+                    .collect(),
+                None => Vec::new(),
+            }
+        } else {
+            Vec::new()
+        };
+        let tertiary: Vec<&ToolResultEntry<'_>> = if recall {
+            candidates
                 .iter()
                 .filter(|entry| {
-                    earlier(branches, entry.position, &previous_start)
-                        && tool_result_size(entry.content) > TOOL_RESULT_PRUNE_SECONDARY_ABOVE
+                    (tool_result_size(entry.content) > TOOL_RESULT_PRUNE_ABOVE
+                        || has_image(entry.content))
+                        && !earlier(branches, entry.position, &start)
                         && !already_pruned.contains(entry.tool_use_id)
+                        && !recent.contains(&entry.index)
                 })
-                .collect(),
-            None => Vec::new(),
+                .collect()
+        } else {
+            Vec::new()
         };
-        let tertiary: Vec<&ToolResultEntry<'_>> = candidates
-            .iter()
-            .filter(|entry| {
-                (tool_result_size(entry.content) > TOOL_RESULT_PRUNE_ABOVE
-                    || has_image(entry.content))
-                    && !earlier(branches, entry.position, &start)
-                    && !already_pruned.contains(entry.tool_use_id)
-                    && !recent.contains(&entry.index)
-            })
-            .collect();
-        if large.is_empty() && secondary.is_empty() && tertiary.is_empty() {
-            return Ok(working
-                .filter(|_| !newly_pruned.is_empty())
-                .map(|request| (Arc::new(request), newly_pruned, projected)));
+        if large.is_empty() && secondary.is_empty() && tertiary.is_empty() && !has_heavy_tool_uses {
+            return Ok(working.filter(|_| !newly_pruned.is_empty()).map(|request| {
+                (
+                    Arc::new(request),
+                    newly_pruned,
+                    newly_pruned_uses,
+                    projected,
+                )
+            }));
         }
         self.resolve_call_event_ids(
             view,
@@ -1561,10 +1620,75 @@ impl ContextPolicy {
                 }
             }
         }
+        // Reclaim heavy `write`/`edit` tool-use inputs from strictly earlier
+        // turns once tool-result pruning alone has not reached the target.
+        if has_heavy_tool_uses
+            && projected > stop_at
+            && (newly_pruned.len() + newly_pruned_uses.len()) < TOOL_RESULT_PRUNE_LIMIT
+        {
+            for (index, entry) in view.history.iter().enumerate() {
+                if (newly_pruned.len() + newly_pruned_uses.len()) >= TOOL_RESULT_PRUNE_LIMIT
+                    || projected <= stop_at
+                {
+                    break;
+                }
+                if entry.tool_context
+                    || entry.message.role != Role::Assistant
+                    || !earlier(branches, &entry.position, &start)
+                {
+                    continue;
+                }
+                let message_index = first + index;
+                if message_index >= view.prepared.messages.len() {
+                    continue;
+                }
+                let current_message = working
+                    .as_ref()
+                    .map(|req| req.messages[message_index].clone())
+                    .unwrap_or_else(|| view.prepared.messages[message_index].clone());
+                let MessageContent::Parts(parts) = &current_message.content else {
+                    continue;
+                };
+                let mut candidate_ids = HashSet::new();
+                for part in parts {
+                    if let MessagePart::ToolUse {
+                        id, name, input, ..
+                    } = part
+                        && !already_pruned_uses.contains(id)
+                        && prune_tool_use_input(name, input).is_some()
+                    {
+                        candidate_ids.insert(id.clone());
+                    }
+                }
+                if candidate_ids.is_empty() {
+                    continue;
+                }
+                check_cancel(cancel)?;
+                if let Some(replaced) = prune_assistant_tool_uses(&current_message, &candidate_ids)
+                {
+                    let replacement = Arc::new(replaced);
+                    let saved = model.count_tokens(&message_request(current_message))
+                        - model.count_tokens(&message_request(replacement.clone()));
+                    if saved >= 64.0 {
+                        let req = working.get_or_insert_with(|| view.prepared.as_ref().clone());
+                        req.messages[message_index] = replacement;
+                        projected = (projected - saved).max(0.0);
+                        newly_pruned_uses.extend(candidate_ids);
+                    }
+                }
+            }
+        }
         check_cancel(cancel)?;
         Ok(working
-            .filter(|_| !newly_pruned.is_empty())
-            .map(|request| (Arc::new(request), newly_pruned, projected)))
+            .filter(|_| !newly_pruned.is_empty() || !newly_pruned_uses.is_empty())
+            .map(|request| {
+                (
+                    Arc::new(request),
+                    newly_pruned,
+                    newly_pruned_uses,
+                    projected,
+                )
+            }))
     }
 
     /// Applies the monotonic pre-compaction pruning state to `view`, so every
@@ -1578,20 +1702,33 @@ impl ContextPolicy {
             .events
             .iter()
             .any(|event| matches!(event.kind, EventKind::ModelCall(_)));
-        let has_tool_results = view
-            .history
-            .iter()
-            .any(|entry| !entry.tool_context && entry.message.role == Role::ToolResult);
-        let needs_fallback = {
+        let has_tool_results = view.history.iter().any(|entry| {
+            !entry.tool_context
+                && (entry.message.role == Role::ToolResult
+                    || matches!(
+                        (&entry.message.role, &entry.message.content),
+                        (Role::Assistant, MessageContent::Parts(parts))
+                            if parts.iter().any(|part| matches!(part, MessagePart::ToolUse { .. }))
+                    ))
+        });
+        let (needs_fallback, mut hydrated_now) = {
             let mut prune = self.prune.lock().unwrap_or_else(|error| error.into_inner());
             sync_prune_checkpoint(&mut prune, view);
-            if !prune.hydrated && prune.pruned_calls.is_empty() {
+            let mut hydrated_now = false;
+            if !prune.hydrated && prune.pruned_calls.is_empty() && prune.pruned_tool_uses.is_empty()
+            {
                 hydrate_pruned(view, &mut prune);
                 if has_call || !has_tool_results {
                     prune.hydrated = true;
+                    hydrated_now = true;
                 }
             }
-            !prune.hydrated && prune.pruned_calls.is_empty()
+            (
+                !prune.hydrated
+                    && prune.pruned_calls.is_empty()
+                    && prune.pruned_tool_uses.is_empty(),
+                hydrated_now,
+            )
         };
         if needs_fallback {
             // Some providers omit `model/usage`, and an interrupted turn may
@@ -1618,30 +1755,51 @@ impl ContextPolicy {
                 .map_err(|error| HostError::failed(error.to_string()))?;
             let mut prune = self.prune.lock().unwrap_or_else(|error| error.into_inner());
             sync_prune_checkpoint(&mut prune, view);
-            if !prune.hydrated && prune.pruned_calls.is_empty() {
+            if !prune.hydrated && prune.pruned_calls.is_empty() && prune.pruned_tool_uses.is_empty()
+            {
                 if let Some(EventKind::ModelCall(data)) =
                     reply.events.first().map(|event| &event.kind)
                 {
                     hydrate_pruned_call(view, &mut prune, data);
                 }
                 prune.hydrated = true;
+                hydrated_now = true;
             }
         }
-        let mut prune = self.prune.lock().unwrap_or_else(|error| error.into_inner());
-        sync_prune_checkpoint(&mut prune, view);
-        if !recovery && !prune.pruned_calls.is_empty() {
-            let pruned = {
-                let PruneState {
-                    pruned_calls,
-                    call_event_ids,
-                    pruned_messages,
-                    ..
-                } = &mut *prune;
-                apply_pruned_calls(view, pruned_calls, call_event_ids, pruned_messages)
-            };
-            if let Some(pruned) = pruned {
-                view.prepared = pruned;
+        let hydrated_calls = {
+            let mut prune = self.prune.lock().unwrap_or_else(|error| error.into_inner());
+            sync_prune_checkpoint(&mut prune, view);
+            if !recovery && (!prune.pruned_calls.is_empty() || !prune.pruned_tool_uses.is_empty()) {
+                let pruned = {
+                    let PruneState {
+                        pruned_calls,
+                        pruned_tool_uses,
+                        call_event_ids,
+                        pruned_messages,
+                        ..
+                    } = &mut *prune;
+                    apply_pruned_calls(
+                        view,
+                        pruned_calls,
+                        pruned_tool_uses,
+                        call_event_ids,
+                        pruned_messages,
+                    )
+                };
+                if let Some(pruned) = pruned {
+                    view.prepared = pruned;
+                }
             }
+            if hydrated_now && !prune.pruned_calls.is_empty() {
+                prune.pruned_calls.iter().cloned().collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            }
+        };
+        if !hydrated_calls.is_empty()
+            && let Some(reads) = self.file_reads()
+        {
+            reads.invalidate_calls(&hydrated_calls);
         }
         Ok(())
     }
@@ -3649,6 +3807,7 @@ fn pruned_part(
 fn apply_pruned_calls(
     view: &View,
     pruned_calls: &HashSet<String>,
+    pruned_tool_uses: &HashSet<String>,
     call_event_ids: &HashMap<String, String>,
     pruned_messages: &mut HashMap<String, Arc<Message>>,
 ) -> Option<Arc<ModelRequest>> {
@@ -3660,7 +3819,20 @@ fn apply_pruned_calls(
         .checked_sub(appended + view.history.len())?;
     let mut request: Option<ModelRequest> = None;
     for (index, entry) in view.history.iter().enumerate() {
-        if entry.tool_context || entry.message.role != Role::ToolResult {
+        if entry.tool_context {
+            continue;
+        }
+        if entry.message.role == Role::Assistant && !pruned_tool_uses.is_empty() {
+            if let Some(replaced) = prune_assistant_tool_uses(&entry.message, pruned_tool_uses) {
+                let message_index = first + index;
+                let req = request.get_or_insert_with(|| view.prepared.as_ref().clone());
+                if message_index < req.messages.len() {
+                    req.messages[message_index] = Arc::new(replaced);
+                }
+            }
+            continue;
+        }
+        if entry.message.role != Role::ToolResult {
             continue;
         }
         let MessageContent::Parts(parts) = &entry.message.content else {
@@ -3719,6 +3891,7 @@ fn sync_prune_checkpoint(prune: &mut PruneState, view: &View) {
     if prune.checkpoint_id.as_deref() != view.checkpoint_id() {
         prune.checkpoint_id = view.checkpoint_id().map(str::to_owned);
         prune.pruned_calls.clear();
+        prune.pruned_tool_uses.clear();
         prune.call_event_ids.clear();
         prune.missing_call_event_ids.clear();
         prune.pruned_messages.clear();
@@ -3754,25 +3927,51 @@ fn hydrate_pruned_call(
     call: &lacus_agent_types::ModelCallData,
 ) {
     let mut history: HashMap<&str, &Message> = HashMap::new();
+    let mut history_uses: HashMap<&str, &JsonObject> = HashMap::new();
     for entry in &view.history {
-        if entry.tool_context || entry.message.role != Role::ToolResult {
+        if entry.tool_context {
             continue;
         }
         let MessageContent::Parts(parts) = &entry.message.content else {
             continue;
         };
-        let [MessagePart::ToolResult { tool_use_id, .. }] = parts.as_slice() else {
-            continue;
-        };
-        history.insert(tool_use_id.as_str(), entry.message.as_ref());
+        match entry.message.role {
+            Role::ToolResult => {
+                if let [MessagePart::ToolResult { tool_use_id, .. }] = parts.as_slice() {
+                    history.insert(tool_use_id.as_str(), entry.message.as_ref());
+                }
+            }
+            Role::Assistant => {
+                for part in parts {
+                    if let MessagePart::ToolUse { id, input, .. } = part {
+                        history_uses.insert(id.as_str(), input);
+                    }
+                }
+            }
+            _ => {}
+        }
     }
     for message in &call.request.messages {
-        if message.role != Role::ToolResult {
-            continue;
-        }
         let MessageContent::Parts(parts) = &message.content else {
             continue;
         };
+        if message.role == Role::Assistant {
+            for part in parts {
+                if let MessagePart::ToolUse {
+                    id, name, input, ..
+                } = part
+                    && let Some(original) = history_uses.get(id.as_str())
+                    && *original != input
+                    && has_tool_use_pruning_marker(name, input)
+                {
+                    prune.pruned_tool_uses.insert(id.clone());
+                }
+            }
+            continue;
+        }
+        if message.role != Role::ToolResult {
+            continue;
+        }
         let [
             MessagePart::ToolResult {
                 tool_use_id,
@@ -3793,6 +3992,170 @@ fn hydrate_pruned_call(
         prune
             .pruned_messages
             .insert(tool_use_id.clone(), message.clone());
+    }
+}
+
+const WRITE_TOOL_USE_PRUNE_ABOVE: usize = 4_096;
+const EDIT_TOOL_USE_PRUNE_ABOVE: usize = 6_144;
+const EDIT_FIELD_PRUNE_ABOVE: usize = 256;
+
+fn prune_tool_use_input(name: &str, input: &JsonObject) -> Option<JsonObject> {
+    match name {
+        "write" => {
+            let content = input.get("content").and_then(Value::as_str)?;
+            if content.len() <= WRITE_TOOL_USE_PRUNE_ABOVE {
+                return None;
+            }
+            let path = input
+                .get("path")
+                .and_then(Value::as_str)
+                .unwrap_or("<file>");
+            let lines = content.split('\n').count();
+            let mut next = input.clone();
+            next.insert(
+                "content".into(),
+                Value::String(format!(
+                    "[Content omitted ({} chars, {lines} lines); written to {path}. Use read or recall.]",
+                    content.len()
+                )),
+            );
+            Some(next)
+        }
+        "edit" => {
+            let total = edit_input_payload_len(input);
+            if total <= EDIT_TOOL_USE_PRUNE_ABOVE {
+                return None;
+            }
+            let mut next = input.clone();
+            let mut changed = false;
+            for key in ["oldText", "newText"] {
+                if let Some(text) = next.get(key).and_then(Value::as_str)
+                    && text.len() > EDIT_FIELD_PRUNE_ABOVE
+                {
+                    let lines = text.split('\n').count();
+                    next.insert(
+                        key.into(),
+                        Value::String(format!("[Omitted ({} chars, {lines} lines)]", text.len())),
+                    );
+                    changed = true;
+                }
+            }
+            if let Some(Value::Array(edits)) = next.get_mut("edits") {
+                for item in edits.iter_mut() {
+                    let Some(obj) = item.as_object_mut() else {
+                        continue;
+                    };
+                    for key in ["oldText", "newText"] {
+                        if let Some(text) = obj.get(key).and_then(Value::as_str)
+                            && text.len() > EDIT_FIELD_PRUNE_ABOVE
+                        {
+                            let lines = text.split('\n').count();
+                            obj.insert(
+                                key.into(),
+                                Value::String(format!(
+                                    "[Omitted ({} chars, {lines} lines)]",
+                                    text.len()
+                                )),
+                            );
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            changed.then_some(next)
+        }
+        _ => None,
+    }
+}
+
+fn edit_input_payload_len(input: &JsonObject) -> usize {
+    let mut total = 0usize;
+    for key in ["oldText", "newText"] {
+        if let Some(text) = input.get(key).and_then(Value::as_str) {
+            total += text.len();
+        }
+    }
+    if let Some(Value::Array(edits)) = input.get("edits") {
+        for item in edits {
+            if let Some(obj) = item.as_object() {
+                for key in ["oldText", "newText"] {
+                    if let Some(text) = obj.get(key).and_then(Value::as_str) {
+                        total += text.len();
+                    }
+                }
+            }
+        }
+    }
+    total
+}
+
+fn prune_assistant_tool_uses(message: &Message, pruned_ids: &HashSet<String>) -> Option<Message> {
+    let MessageContent::Parts(parts) = &message.content else {
+        return None;
+    };
+    let mut changed = false;
+    let next_parts: Vec<MessagePart> = parts
+        .iter()
+        .map(|part| match part {
+            MessagePart::ToolUse {
+                id,
+                name,
+                input,
+                provider_metadata,
+                start_time,
+            } if pruned_ids.contains(id) => {
+                if let Some(next_input) = prune_tool_use_input(name, input) {
+                    changed = true;
+                    MessagePart::ToolUse {
+                        id: id.clone(),
+                        name: name.clone(),
+                        input: next_input,
+                        provider_metadata: provider_metadata.clone(),
+                        start_time: start_time.clone(),
+                    }
+                } else {
+                    part.clone()
+                }
+            }
+            _ => part.clone(),
+        })
+        .collect();
+    changed.then_some(Message {
+        role: Role::Assistant,
+        content: MessageContent::Parts(next_parts),
+    })
+}
+
+fn has_tool_use_pruning_marker(name: &str, input: &JsonObject) -> bool {
+    match name {
+        "write" => input
+            .get("content")
+            .and_then(Value::as_str)
+            .is_some_and(|text| text.starts_with("[Content omitted (")),
+        "edit" => {
+            let direct = ["oldText", "newText"].iter().any(|key| {
+                input
+                    .get(*key)
+                    .and_then(Value::as_str)
+                    .is_some_and(|text| text.starts_with("[Omitted ("))
+            });
+            let nested = input
+                .get("edits")
+                .and_then(Value::as_array)
+                .is_some_and(|edits| {
+                    edits.iter().any(|item| {
+                        item.as_object().is_some_and(|obj| {
+                            ["oldText", "newText"].iter().any(|key| {
+                                obj.get(*key)
+                                    .and_then(Value::as_str)
+                                    .is_some_and(|text| text.starts_with("[Omitted ("))
+                            })
+                        })
+                    })
+                });
+            direct || nested
+        }
+        _ => false,
     }
 }
 

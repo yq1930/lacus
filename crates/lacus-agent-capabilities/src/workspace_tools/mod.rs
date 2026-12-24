@@ -29,8 +29,25 @@ use lacus_agent_runtime::{
 use lacus_agent_types::*;
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
+
+/// Optional Session hook implemented by the LSP plugin to attach fresh errors
+/// from an already-running language server after `edit` or `write` succeeds.
+pub trait PostEditDiagnostics: Send + Sync {
+    fn check<'a>(
+        &'a self,
+        path: &'a Path,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'a, Option<String>>;
+}
+
+/// Type-erased wrapper stored in the Session `Ctx`.
+#[derive(Clone)]
+pub struct PostEditDiagnosticsHook(pub Arc<dyn PostEditDiagnostics>);
 
 /// Host tools this capability provides.
 pub const TOOL_NAMES: [&str; 8] = [
@@ -147,7 +164,30 @@ impl WorkspaceTools {
                 files::present::run(&self.files, &call.input, combined.clone()).await
             } else if FileTools::handles(&call.name) {
                 let reads = branch.service::<FileReads>().map_err(host_error)?;
-                self.files.execute(&call, &reads, combined.clone()).await
+                let mut result = self.files.execute(&call, &reads, combined.clone()).await?;
+                if matches!(call.name.as_str(), "edit" | "write")
+                    && result.is_error != Some(true)
+                    && let Some(hook) = self.ctx.get::<PostEditDiagnosticsHook>()
+                    && let Some(raw_path) = result
+                        .structured_content
+                        .as_ref()
+                        .and_then(|fields| fields.get("path"))
+                        .and_then(serde_json::Value::as_str)
+                {
+                    let target = if Path::new(raw_path).is_absolute() {
+                        PathBuf::from(raw_path)
+                    } else {
+                        self.cwd.join(raw_path)
+                    };
+                    let check_summary: Option<String> =
+                        hook.0.check(&target, combined.clone()).await;
+                    if let Some(summary) = check_summary
+                        && let ToolContent::Text(text) = &mut result.content
+                    {
+                        text.push_str(&summary);
+                    }
+                }
+                Ok(result)
             } else {
                 Ok(ToolResult::error(format!("Unknown tool: {}", call.name)))
             }

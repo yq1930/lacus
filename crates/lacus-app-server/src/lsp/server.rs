@@ -64,6 +64,16 @@ pub(super) enum Answer {
     Hover(Option<String>),
     DocumentSymbols(Vec<Symbol>),
     Diagnostics(Vec<Diagnostic>),
+    DiagnosticsPending,
+    WorkspaceSymbols(Vec<WorkspaceSymbol>),
+}
+
+/// A workspace-wide symbol returned by `workspace/symbol`.
+pub(super) struct WorkspaceSymbol {
+    pub name: String,
+    pub kind: u64,
+    pub uri: String,
+    pub line: u64,
 }
 
 /// The start of a result range, zero-based as the server sent it.
@@ -83,11 +93,18 @@ pub(super) struct Symbol {
 }
 
 /// One diagnostic reduced to its position, severity and message.
+#[derive(Clone)]
 pub(super) struct Diagnostic {
     pub line: u64,
     pub character: u64,
     pub severity: &'static str,
     pub message: String,
+}
+
+struct CachedDiagnostics {
+    revision: u64,
+    version: Option<u64>,
+    items: Vec<Diagnostic>,
 }
 
 #[derive(Clone, Default)]
@@ -171,8 +188,8 @@ pub(super) struct Server {
     documents: tokio::sync::Mutex<HashMap<String, OpenDoc>>,
     in_flight: Mutex<HashMap<String, usize>>,
     document_clock: AtomicU64,
-    /// Latest pushed `textDocument/publishDiagnostics` per URI.
-    diagnostics: Mutex<HashMap<String, (u64, Vec<Diagnostic>)>>,
+    /// Latest pushed `textDocument/publishDiagnostics` per normalized URI key.
+    diagnostics: Mutex<HashMap<String, CachedDiagnostics>>,
     diagnostics_clock: AtomicU64,
     diagnostics_changed: watch::Sender<u64>,
     /// Queries hold a read guard; `retire` waits with the write guard.
@@ -280,7 +297,7 @@ impl Server {
                 operation.name()
             )));
         }
-        let (_doc_guard, _) = self.sync_document(query, deadline, cancel).await?;
+        let (_doc_guard, _, _) = self.sync_document(query, deadline, cancel).await?;
         let document = json!({ "uri": query.uri });
         let mut params = json!({ "textDocument": document });
         if operation.needs_position() {
@@ -313,9 +330,9 @@ impl Server {
         }
     }
 
-    /// Current diagnostics for the query's document: pushed notifications
-    /// when the server sent them, else a pull diagnostic request when the
-    /// server declares `diagnosticProvider`.
+    /// Current diagnostics for the query's document: pulls directly when the
+    /// server declares `diagnosticProvider`, otherwise waits for a fresh
+    /// `textDocument/publishDiagnostics` matching the document's version.
     pub async fn diagnostics(
         &self,
         query: &Query<'_>,
@@ -331,21 +348,45 @@ impl Server {
             () = cancel.cancelled() => return Err(LspError::cancelled()),
         };
         let initialized = self.ready(deadline, cancel).await?;
+        let key = diagnostics_key(query.uri);
         let mut changed = self.diagnostics_changed.subscribe();
-        let before_uri_rev = self.cached_diagnostics_rev(query.uri);
-        let (_doc_guard, doc_changed) = self.sync_document(query, deadline, cancel).await?;
-        if !doc_changed && let Some(diagnostics) = self.cached_diagnostics(query.uri) {
+        let before_uri_rev = self.cached_diagnostics_rev(&key);
+        let (_doc_guard, doc_changed, doc_version) =
+            self.sync_document(query, deadline, cancel).await?;
+        if !doc_changed && let Some(diagnostics) = self.cached_diagnostics(&key) {
             return Ok(Answer::Diagnostics(diagnostics));
         }
-        // An edited document necessarily has stale cached diagnostics until
-        // the server publishes or answers for the new content, so wait for a
-        // fresh push for this URI within a bounded window.
-        let wait_until = (Instant::now() + Duration::from_millis(400)).min(deadline);
+        let supports_pull = !matches!(
+            initialized.capabilities.get("diagnosticProvider"),
+            None | Some(Value::Null | Value::Bool(false))
+        );
+        if supports_pull {
+            let outcome = self
+                .exchange(
+                    "textDocument/diagnostic",
+                    json!({ "textDocument": { "uri": query.uri } }),
+                    deadline,
+                    cancel,
+                )
+                .await?;
+            let diagnostics = if outcome.get("kind").and_then(Value::as_str) == Some("unchanged") {
+                self.cached_diagnostics(&key).unwrap_or_default()
+            } else {
+                let parsed = report_diagnostics(&outcome).ok_or_else(|| {
+                    LspError::failed(format!("{id} sent a malformed diagnostics result."))
+                })?;
+                self.store_diagnostics(key.clone(), Some(doc_version), parsed.clone());
+                parsed
+            };
+            return Ok(Answer::Diagnostics(diagnostics));
+        }
+        // Push-only servers publish asynchronously after didOpen/didChange.
+        // Wait for a fresh notification whose version is at least `doc_version`
+        // so an in-flight stale push from a previous revision never wins.
+        let wait_until = (Instant::now() + Duration::from_millis(1_200)).min(deadline);
         let mut before = *changed.borrow();
         loop {
-            if self.cached_diagnostics_rev(query.uri) > before_uri_rev
-                && let Some(diagnostics) = self.cached_diagnostics(query.uri)
-            {
+            if let Some(diagnostics) = self.fresh_diagnostics(&key, before_uri_rev, doc_version) {
                 return Ok(Answer::Diagnostics(diagnostics));
             }
             if Instant::now() >= wait_until {
@@ -362,60 +403,107 @@ impl Server {
             };
             before = *revision;
         }
-        let supports_pull = !matches!(
-            initialized.capabilities.get("diagnosticProvider"),
+        if doc_changed {
+            return Ok(Answer::DiagnosticsPending);
+        }
+        Ok(Answer::Diagnostics(
+            self.cached_diagnostics(&key).unwrap_or_default(),
+        ))
+    }
+
+    /// Queries `workspace/symbol` across this already-running server.
+    pub async fn workspace_symbols(
+        &self,
+        query: &str,
+        deadline: Instant,
+        cancel: &CancellationToken,
+    ) -> Result<Answer, LspError> {
+        let id = &self.launch.id;
+        let _turn = tokio::select! {
+            turn = self.turn.read() => turn,
+            () = sleep_until(deadline) => {
+                return Err(LspError::timeout(format!("{id} is still busy with an earlier query.")));
+            }
+            () = cancel.cancelled() => return Err(LspError::cancelled()),
+        };
+        let initialized = self.ready(deadline, cancel).await?;
+        let supported = !matches!(
+            initialized.capabilities.get("workspaceSymbolProvider"),
             None | Some(Value::Null | Value::Bool(false))
         );
-        if !supports_pull {
-            let diagnostics = if doc_changed {
-                Vec::new()
-            } else {
-                self.cached_diagnostics(query.uri).unwrap_or_default()
-            };
-            return Ok(Answer::Diagnostics(diagnostics));
+        if !supported {
+            return Err(LspError::unavailable(format!(
+                "{id} does not advertise workspaceSymbol."
+            )));
         }
         let outcome = self
             .exchange(
-                "textDocument/diagnostic",
-                json!({ "textDocument": { "uri": query.uri } }),
+                "workspace/symbol",
+                json!({ "query": query }),
                 deadline,
                 cancel,
             )
             .await?;
-        let diagnostics = if outcome.get("kind").and_then(Value::as_str) == Some("unchanged") {
-            self.cached_diagnostics(query.uri).unwrap_or_default()
-        } else {
-            report_diagnostics(&outcome).ok_or_else(|| {
-                LspError::failed(format!("{id} sent a malformed diagnostics result."))
-            })?
-        };
-        Ok(Answer::Diagnostics(diagnostics))
+        let parsed = parse_workspace_symbols(outcome).ok_or_else(|| {
+            LspError::failed(format!("{id} sent a malformed workspaceSymbol result."))
+        })?;
+        Ok(Answer::WorkspaceSymbols(parsed))
     }
 
-    fn cached_diagnostics(&self, uri: &str) -> Option<Vec<Diagnostic>> {
+    fn store_diagnostics(&self, key: String, version: Option<u64>, items: Vec<Diagnostic>) {
+        let revision = self.diagnostics_clock.fetch_add(1, Ordering::Relaxed) + 1;
+        self.diagnostics
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(
+                key,
+                CachedDiagnostics {
+                    revision,
+                    version,
+                    items,
+                },
+            );
+        self.diagnostics_changed
+            .send_modify(|revision| *revision = revision.wrapping_add(1));
+    }
+
+    fn cached_diagnostics(&self, key: &str) -> Option<Vec<Diagnostic>> {
         let diagnostics = self
             .diagnostics
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        diagnostics.get(uri).map(|(_, items)| {
-            items
-                .iter()
-                .map(|item| Diagnostic {
-                    line: item.line,
-                    character: item.character,
-                    severity: item.severity,
-                    message: item.message.clone(),
-                })
-                .collect()
-        })
+        diagnostics.get(key).map(|entry| entry.items.clone())
     }
 
-    fn cached_diagnostics_rev(&self, uri: &str) -> u64 {
+    fn fresh_diagnostics(
+        &self,
+        key: &str,
+        after_rev: u64,
+        min_doc_version: u64,
+    ) -> Option<Vec<Diagnostic>> {
         let diagnostics = self
             .diagnostics
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        diagnostics.get(uri).map_or(0, |(revision, _)| *revision)
+        let entry = diagnostics.get(key)?;
+        if entry.revision <= after_rev {
+            return None;
+        }
+        if entry
+            .version
+            .is_some_and(|version| version < min_doc_version)
+        {
+            return None;
+        }
+        Some(entry.items.clone())
+    }
+
+    fn cached_diagnostics_rev(&self, key: &str) -> u64 {
+        let diagnostics = self
+            .diagnostics
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        diagnostics.get(key).map_or(0, |entry| entry.revision)
     }
 
     async fn sync_document(
@@ -423,7 +511,7 @@ impl Server {
         query: &Query<'_>,
         deadline: Instant,
         cancel: &CancellationToken,
-    ) -> Result<(DocGuard<'_>, bool), LspError> {
+    ) -> Result<(DocGuard<'_>, bool, u64), LspError> {
         let hash: [u8; 32] = Sha256::digest(query.text.as_bytes()).into();
         let mut documents = tokio::select! {
             biased;
@@ -448,7 +536,7 @@ impl Server {
         if let Some(document) = documents.get_mut(query.uri) {
             document.last_used = last_used;
             if document.hash == hash {
-                return Ok((guard, false));
+                return Ok((guard, false, u64::try_from(document.version).unwrap_or(0)));
             }
             let version = document
                 .version
@@ -466,7 +554,7 @@ impl Server {
             .map_err(|fault| self.failure(fault))?;
             document.version = version;
             document.hash = hash;
-            return Ok((guard, true));
+            return Ok((guard, true, u64::try_from(version).unwrap_or(0)));
         }
         if documents.len() >= MAX_OPEN_DOCS {
             let oldest = {
@@ -508,7 +596,7 @@ impl Server {
                 last_used,
             },
         );
-        Ok((guard, true))
+        Ok((guard, true, 1))
     }
 
     /// Asks the server to shut down and exit, then stops the process if it
@@ -787,16 +875,13 @@ impl Server {
                 let items = params
                     .and_then(|params| params.get("diagnostics"))
                     .and_then(Value::as_array);
+                let version = params
+                    .and_then(|params| params.get("version"))
+                    .and_then(Value::as_u64);
                 if let (Some(uri), Some(items)) = (uri, items) {
                     let diagnostics: Vec<Diagnostic> =
                         items.iter().filter_map(parse_diagnostic).collect();
-                    let revision = self.diagnostics_clock.fetch_add(1, Ordering::Relaxed) + 1;
-                    self.diagnostics
-                        .lock()
-                        .unwrap_or_else(|error| error.into_inner())
-                        .insert(uri.to_owned(), (revision, diagnostics));
-                    self.diagnostics_changed
-                        .send_modify(|revision| *revision = revision.wrapping_add(1));
+                    self.store_diagnostics(diagnostics_key(uri), version, diagnostics);
                 }
             }
             (None, Some(id)) => {
@@ -987,6 +1072,7 @@ fn client_capabilities() -> Value {
             "documentSymbol": { "hierarchicalDocumentSymbolSupport": true },
             "diagnostic": { "dynamicRegistration": false, "relatedDocumentSupport": false },
         },
+        "workspace": { "symbol": { "dynamicRegistration": false } },
         "experimental": { "serverStatusNotification": true },
     })
 }
@@ -1053,6 +1139,43 @@ fn parse_diagnostic(item: &Value) -> Option<Diagnostic> {
 fn report_diagnostics(payload: &Value) -> Option<Vec<Diagnostic>> {
     let items = payload.get("items")?.as_array()?;
     items.iter().map(parse_diagnostic).collect()
+}
+
+fn parse_workspace_symbols(payload: Value) -> Option<Vec<WorkspaceSymbol>> {
+    match payload {
+        Value::Null => Some(Vec::new()),
+        Value::Array(items) => items.iter().map(parse_workspace_symbol).collect(),
+        _ => None,
+    }
+}
+
+fn parse_workspace_symbol(item: &Value) -> Option<WorkspaceSymbol> {
+    let name = item.get("name")?.as_str()?.to_owned();
+    let kind = item.get("kind")?.as_u64()?;
+    let location = item.get("location")?;
+    let uri = location.get("uri")?.as_str()?.to_owned();
+    let line = location
+        .pointer("/range/start/line")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    Some(WorkspaceSymbol {
+        name,
+        kind,
+        uri,
+        line,
+    })
+}
+
+/// Normalizes a file URI to a canonical string key so percent-encoding case
+/// differences (`%E4` from Rust's `url` vs `%e4` from `vscode-uri` servers)
+/// always match for CJK and space-containing workspace paths.
+fn diagnostics_key(uri: &str) -> String {
+    if let Ok(parsed) = Url::parse(uri)
+        && let Ok(path) = parsed.to_file_path()
+    {
+        return path.to_string_lossy().into_owned();
+    }
+    uri.to_owned()
 }
 
 /// `Location`, `Location[]` or `LocationLink[]`; a link's target is its

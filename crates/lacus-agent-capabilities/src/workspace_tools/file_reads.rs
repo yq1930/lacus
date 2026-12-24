@@ -187,6 +187,7 @@ pub(crate) enum WriteBinding {
 struct State {
     bindings: HashMap<PathBuf, Binding>,
     superseded_calls: HashSet<String>,
+    pruned_calls: HashSet<String>,
     compaction_checked_seq: u64,
     latest_compaction: Option<(u64, Option<u64>)>,
     hydrated: bool,
@@ -255,6 +256,7 @@ impl FileReads {
             state: Mutex::new(State {
                 bindings: HashMap::new(),
                 superseded_calls: HashSet::new(),
+                pruned_calls: HashSet::new(),
                 compaction_checked_seq: 0,
                 latest_compaction: None,
                 hydrated: false,
@@ -505,6 +507,7 @@ impl FileReads {
         let ids: HashSet<&str> = call_ids.iter().map(String::as_str).collect();
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         for call_id in call_ids {
+            state.pruned_calls.insert(call_id.clone());
             state.superseded_calls.remove(call_id);
         }
         for binding in state.bindings.values_mut() {
@@ -861,9 +864,9 @@ struct HydratedBinding {
 struct HydratedRead {
     binding: TextFileBinding,
     lines: u64,
-    offset: u64,
-    shown_lines: u64,
-    offloaded: bool,
+    /// Present only when the persisted result carried explicit `offset` and
+    /// `shownLines` and was neither offloaded nor an unchanged stub.
+    window: Option<(u64, u64)>,
 }
 
 struct HydratedEdit {
@@ -895,6 +898,10 @@ fn collect_hydrated_records(
             continue;
         };
         if let Some(files) = fields.get("files").and_then(Value::as_array) {
+            let batch_offloaded = fields
+                .get("offloaded")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             for file in files {
                 let Some(fields) = file.as_object() else {
                     continue;
@@ -905,7 +912,7 @@ fn collect_hydrated_records(
                 let Some(path) = fields.get("path").and_then(Value::as_str) else {
                     continue;
                 };
-                let Some(read) = parse_hydrated_read(fields) else {
+                let Some(read) = parse_hydrated_read(fields, batch_offloaded) else {
                     continue;
                 };
                 records.push(HydratedRecord {
@@ -940,7 +947,7 @@ fn collect_hydrated_records(
                 path: path.to_owned(),
                 op: HydratedOp::Write(write),
             });
-        } else if let Some(read) = parse_hydrated_read(fields) {
+        } else if let Some(read) = parse_hydrated_read(fields, false) {
             records.push(HydratedRecord {
                 sequence,
                 call_id: item.call_id.clone(),
@@ -951,19 +958,27 @@ fn collect_hydrated_records(
     }
 }
 
-fn parse_hydrated_read(fields: &JsonObject) -> Option<HydratedRead> {
+fn parse_hydrated_read(fields: &JsonObject, parent_offloaded: bool) -> Option<HydratedRead> {
     let revision = parse_revision(fields.get("revision")?.as_str()?)?;
     let binding = parse_hydrated_binding(fields)?;
     let lines = fields.get("lines").and_then(Value::as_u64)?;
-    let offset = fields.get("offset").and_then(Value::as_u64).unwrap_or(1);
-    let shown_lines = fields
-        .get("shownLines")
-        .and_then(Value::as_u64)
-        .unwrap_or(lines);
-    let offloaded = fields
-        .get("offloaded")
+    let offloaded = parent_offloaded
+        || fields
+            .get("offloaded")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+    let unchanged = fields
+        .get("unchanged")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let window = if offloaded || unchanged {
+        None
+    } else {
+        fields
+            .get("offset")
+            .and_then(Value::as_u64)
+            .zip(fields.get("shownLines").and_then(Value::as_u64))
+    };
     Some(HydratedRead {
         binding: TextFileBinding {
             raw_revision: revision,
@@ -973,9 +988,7 @@ fn parse_hydrated_read(fields: &JsonObject) -> Option<HydratedRead> {
             eol: binding.eol,
         },
         lines,
-        offset,
-        shown_lines,
-        offloaded,
+        window,
     })
 }
 
@@ -1152,13 +1165,16 @@ fn apply_hydrated_records(
                 if let Some(binding) = state.bindings.get_mut(&path) {
                     binding.total_lines = Some(read.lines);
                 }
-                if !read.offloaded && (read.shown_lines > 0 || read.lines == 0) {
+                if !state.pruned_calls.contains(&record.call_id)
+                    && let Some((offset, shown_lines)) = read.window
+                    && (shown_lines > 0 || read.lines == 0)
+                {
                     state.add_window(
                         &path,
                         &raw_revision,
                         ReadWindow {
-                            offset: read.offset,
-                            limit: read.shown_lines,
+                            offset,
+                            limit: shown_lines,
                             encoding,
                             established: record.sequence,
                             source_calls: vec![record.call_id],
@@ -1227,7 +1243,12 @@ fn apply_hydrated_records(
                 {
                     binding.total_lines = Some(lines);
                 }
-                if let Some((old_lines, sources)) = record_sources {
+                if !state.pruned_calls.contains(&record.call_id)
+                    && let Some((old_lines, sources)) = record_sources
+                    && !sources
+                        .iter()
+                        .any(|source| state.pruned_calls.contains(source))
+                {
                     state.add_window(
                         &path,
                         &edit.revision,
@@ -1281,7 +1302,10 @@ fn apply_hydrated_records(
                 {
                     binding.total_lines = Some(lines);
                 }
-                if inline && let Some(lines) = write.lines {
+                if inline
+                    && !state.pruned_calls.contains(&record.call_id)
+                    && let Some(lines) = write.lines
+                {
                     state.add_window(
                         &path,
                         &write.revision,

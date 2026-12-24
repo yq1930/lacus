@@ -2103,11 +2103,13 @@ pub fn format_offload_preview(
         format!("... ({omitted} bytes omitted; full output saved to {output_path}) ...")
     };
     if total_bytes <= tail.len() as u64 {
-        let full = truncate_preview_long_lines(&collapse_repeated_lines(&sanitize(tail)));
+        let full = truncate_preview_long_lines(&compact_build_and_test_noise(
+            &collapse_repeated_lines(&sanitize(tail)),
+        ));
         if full.len() <= max {
             return full;
         }
-        let head_part = head_lines(&full, OFFLOAD_HEAD_BYTES).trim_end_matches('\n');
+        let head_part = focused_head_lines(&full, OFFLOAD_HEAD_BYTES).trim_end_matches('\n');
         let reserve = marker(full.len() as u64).len() + 2;
         let tail_budget = max.saturating_sub(head_part.len() + reserve);
         let tail_part = tail_lines(&full, tail_budget);
@@ -2119,9 +2121,13 @@ pub fn format_offload_preview(
         let omitted = total_bytes.saturating_sub(shown as u64);
         return assemble_offload_preview(head_part, tail_part, &marker(omitted));
     }
-    let head_sanitized = truncate_preview_long_lines(&collapse_repeated_lines(&sanitize(head)));
-    let tail_sanitized = truncate_preview_long_lines(&collapse_repeated_lines(&sanitize(tail)));
-    let head_part = head_lines(&head_sanitized, OFFLOAD_HEAD_BYTES).trim_end_matches('\n');
+    let head_sanitized = truncate_preview_long_lines(&compact_build_and_test_noise(
+        &collapse_repeated_lines(&sanitize(head)),
+    ));
+    let tail_sanitized = truncate_preview_long_lines(&compact_build_and_test_noise(
+        &collapse_repeated_lines(&sanitize(tail)),
+    ));
+    let head_part = focused_head_lines(&head_sanitized, OFFLOAD_HEAD_BYTES).trim_end_matches('\n');
     let reserve = marker(total_bytes).len() + 2;
     let tail_budget = max.saturating_sub(head_part.len() + reserve);
     let tail_part = tail_lines(&tail_sanitized, tail_budget);
@@ -2129,6 +2135,123 @@ pub fn format_offload_preview(
     let shown = head_part.len() as u64 + tail_part.len() as u64;
     let omitted = total_bytes.saturating_sub(shown);
     assemble_offload_preview(head_part, tail_part, &marker(omitted))
+}
+
+/// Picks a failure-focused window when the head starts with low-signal output
+/// and a clear error/failure appears later in the same buffer; otherwise falls
+/// back to the standard leading lines.
+fn focused_head_lines(text: &str, max: usize) -> &str {
+    if text.len() <= max {
+        return text;
+    }
+    let plain_head = head_lines(text, max);
+    if contains_failure_signal(plain_head) {
+        return plain_head;
+    }
+    let mut offset = 0usize;
+    let mut line_starts = Vec::new();
+    for line in text.split('\n') {
+        line_starts.push(offset);
+        if contains_failure_signal(line) {
+            let context_start = line_starts[line_starts.len().saturating_sub(3)];
+            return head_lines(&text[context_start..], max);
+        }
+        offset += line.len() + 1;
+    }
+    plain_head
+}
+
+fn contains_failure_signal(text: &str) -> bool {
+    text.contains("error[")
+        || text.contains("error:")
+        || text.contains("FAIL")
+        || text.contains("FAILED")
+        || text.contains("panicked at")
+        || text.contains("Traceback (most recent")
+        || text.contains("AssertionError")
+}
+
+/// Compacts high-volume build progress (`Compiling`/`Checking`/`Downloading`)
+/// and long runs of passing test lines while keeping every warning, error,
+/// failure, stack trace, and summary line intact.
+pub(crate) fn compact_build_and_test_noise(text: &str) -> String {
+    if text.len() < 1_024 {
+        return text.to_owned();
+    }
+    let trailing_newline = text.ends_with('\n');
+    let mut lines: Vec<&str> = text.split('\n').collect();
+    if trailing_newline {
+        lines.pop();
+    }
+    let mut out: Vec<String> = Vec::with_capacity(lines.len());
+    let mut index = 0usize;
+    while index < lines.len() {
+        if is_build_progress_line(lines[index]) {
+            let start = index;
+            while index < lines.len() && is_build_progress_line(lines[index]) {
+                index += 1;
+            }
+            let count = index - start;
+            if count >= 4 {
+                out.push(lines[start].to_owned());
+                out.push(format!("... ({} build progress lines omitted)", count - 2));
+                out.push(lines[index - 1].to_owned());
+            } else {
+                out.extend(lines[start..index].iter().map(|line| (*line).to_owned()));
+            }
+            continue;
+        }
+        if is_passing_test_line(lines[index]) {
+            let start = index;
+            while index < lines.len() && is_passing_test_line(lines[index]) {
+                index += 1;
+            }
+            let count = index - start;
+            if count > 15 {
+                for line in &lines[start..start + 3] {
+                    out.push((*line).to_owned());
+                }
+                out.push(format!("... ({} passing tests omitted)", count - 5));
+                for line in &lines[index - 2..index] {
+                    out.push((*line).to_owned());
+                }
+            } else {
+                out.extend(lines[start..index].iter().map(|line| (*line).to_owned()));
+            }
+            continue;
+        }
+        out.push(lines[index].to_owned());
+        index += 1;
+    }
+    let mut result = out.join("\n");
+    if trailing_newline {
+        result.push('\n');
+    }
+    result
+}
+
+fn is_build_progress_line(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    const PREFIXES: &[&str] = &[
+        "Compiling ",
+        "Checking ",
+        "Downloading ",
+        "Downloaded ",
+        "Fresh ",
+        "Locking ",
+        "Updating ",
+        "Fetching ",
+    ];
+    PREFIXES.iter().any(|prefix| trimmed.starts_with(prefix))
+}
+
+fn is_passing_test_line(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    (trimmed.starts_with("test ") && trimmed.ends_with(" ... ok"))
+        || trimmed.starts_with("✔ ")
+        || trimmed.starts_with("✓ ")
+        || trimmed.starts_with("--- PASS:")
+        || trimmed.starts_with("PASS ")
 }
 
 /// A single minified/very long line must not crowd the rest of an offload
@@ -3104,7 +3227,10 @@ fn settled_content(settled: &Settled, note: Option<&str>) -> String {
             &settled.preview,
             note,
         ),
-        None => append_note(&collapse_repeated_lines(&sanitize(&settled.inline)), note),
+        None => append_note(
+            &compact_build_and_test_noise(&collapse_repeated_lines(&sanitize(&settled.inline))),
+            note,
+        ),
     }
 }
 

@@ -949,6 +949,24 @@ fn glob_targets_lockfile(glob: &str) -> bool {
     LOCKFILES.iter().any(|file| matcher.is_match(file))
 }
 
+fn is_test_or_fixture_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.split(['/', '\\']).any(|segment| {
+        matches!(
+            segment,
+            "test" | "tests" | "__tests__" | "spec" | "specs" | "fixtures" | "__snapshots__"
+        ) || segment.ends_with(".test.ts")
+            || segment.ends_with(".test.tsx")
+            || segment.ends_with(".test.js")
+            || segment.ends_with(".test.mjs")
+            || segment.ends_with(".spec.ts")
+            || segment.ends_with(".spec.js")
+            || segment.ends_with("_test.rs")
+            || segment.ends_with("_test.go")
+            || segment.starts_with("test_")
+    })
+}
+
 fn glob_targets_dir(glob: &str, dir: &str) -> bool {
     let glob = glob.to_ascii_lowercase();
     let dir = dir.to_ascii_lowercase();
@@ -1260,7 +1278,12 @@ fn run_grep(
             let mut outcomes = outcomes
                 .into_inner()
                 .unwrap_or_else(|error| error.into_inner());
-            outcomes.sort_by(|left, right| left.file().cmp(right.file()));
+            outcomes.sort_by(|left, right| {
+                let left_file = left.file();
+                let right_file = right.file();
+                (is_test_or_fixture_path(left_file), left_file)
+                    .cmp(&(is_test_or_fixture_path(right_file), right_file))
+            });
             for mut outcome in outcomes {
                 outcome
                     .matches

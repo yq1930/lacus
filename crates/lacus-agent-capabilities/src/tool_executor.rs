@@ -371,39 +371,54 @@ impl DynPlugin for ToolExecutorPlugin {
                                                     concurrent[index] = allowed;
                                                 }
                                             }
-                                            for (index, call) in batch.calls.iter().enumerate() {
-                                                if read_only[index] || concurrent[index] {
-                                                    continue;
-                                                }
-                                                let Ok(tool) = runtime
-                                                    .binding
-                                                    .handler(&batch.request_id, &call.name)
-                                                else {
-                                                    continue;
-                                                };
-                                                if !tool.handler.is_concurrent_call(call) {
-                                                    continue;
-                                                }
-                                                let risk = tool
-                                                    .handler
-                                                    .risk(call)
-                                                    .or(tool.definition.risk.as_deref());
-                                                if risk == Some("write_filesystem") {
-                                                    continue;
-                                                }
-                                                let approval_call = ApprovalCallData {
-                                                    name: call.name.clone(),
-                                                    input: call.input.clone(),
-                                                };
-                                                if runtime
-                                                    .approval
-                                                    .would_allow(
-                                                        &approval_call,
-                                                        risk,
-                                                        &runtime.cancel,
-                                                    )
+                                            let concurrent_checks: Vec<_> = batch
+                                                .calls
+                                                .iter()
+                                                .enumerate()
+                                                .filter_map(|(index, call)| {
+                                                    if read_only[index] || concurrent[index] {
+                                                        return None;
+                                                    }
+                                                    let tool = runtime
+                                                        .binding
+                                                        .handler(&batch.request_id, &call.name)
+                                                        .ok()?;
+                                                    if !tool.handler.is_concurrent_call(call) {
+                                                        return None;
+                                                    }
+                                                    let risk = tool
+                                                        .handler
+                                                        .risk(call)
+                                                        .or(tool.definition.risk.as_deref())
+                                                        .map(str::to_owned);
+                                                    if risk.as_deref() == Some("write_filesystem") {
+                                                        return None;
+                                                    }
+                                                    let approval_call = ApprovalCallData {
+                                                        name: call.name.clone(),
+                                                        input: call.input.clone(),
+                                                    };
+                                                    let approval = &runtime.approval;
+                                                    let cancel = &runtime.cancel;
+                                                    Some(async move {
+                                                        (
+                                                            index,
+                                                            approval
+                                                                .would_allow(
+                                                                    &approval_call,
+                                                                    risk.as_deref(),
+                                                                    cancel,
+                                                                )
+                                                                .await,
+                                                        )
+                                                    })
+                                                })
+                                                .collect();
+                                            for (index, allowed) in
+                                                futures_util::future::join_all(concurrent_checks)
                                                     .await
-                                                {
+                                            {
+                                                if allowed {
                                                     concurrent[index] = true;
                                                 }
                                             }
@@ -722,7 +737,7 @@ fn is_concurrent_read(binding: &ToolBinding, request_id: &str, call: &ToolCall) 
             );
         }
         if tool.handler.is_read_only_call(call) {
-            return false;
+            return true;
         }
     }
     matches!(call.name.as_str(), "read" | "glob" | "grep")

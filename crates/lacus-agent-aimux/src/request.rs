@@ -594,7 +594,10 @@ pub(crate) fn convert(
                 &mut following,
             )?,
         };
-        if source.role == Role::User && cache_prefix_messages.is_none_or(|prefix| index < prefix) {
+        if source.role == Role::User
+            && !is_runtime_state_message(source)
+            && cache_prefix_messages.is_none_or(|prefix| index < prefix)
+        {
             last_real_user_prompt_idx = Some(prompt.len());
         }
         if !matches!(
@@ -808,12 +811,20 @@ pub(crate) fn convert(
             let tail_is_cacheable = prefix.last().is_some_and(is_cacheable_message);
             if (tail_is_cacheable || cache_prefix_end.is_some()) && !blocks.is_empty() {
                 if blocks.len() >= 2 && cache_breakpoints + 2 <= ANTHROPIC_CACHE_BREAKPOINTS {
-                    for index in blocks[blocks.len() - 2..].iter().copied() {
-                        mark_message_cache_breakpoint(
-                            &mut options.prompt[index],
-                            cache_breakpoint(false),
-                        );
-                    }
+                    // When extended retention is enabled, anchor the penultimate
+                    // stable conversation block at 1h while keeping the rapidly
+                    // changing tool-loop tail at 5m, honoring Anthropic's rule
+                    // that longer TTL breakpoints must precede shorter ones.
+                    let penultimate = blocks[blocks.len() - 2];
+                    let tail = blocks[blocks.len() - 1];
+                    mark_message_cache_breakpoint(
+                        &mut options.prompt[penultimate],
+                        cache_breakpoint(extended_cache_retention),
+                    );
+                    mark_message_cache_breakpoint(
+                        &mut options.prompt[tail],
+                        cache_breakpoint(false),
+                    );
                 } else if cache_breakpoints < ANTHROPIC_CACHE_BREAKPOINTS
                     && let Some(&index) = blocks.last()
                 {
@@ -1572,6 +1583,14 @@ fn strip_reasoning(
     for _ in 0..dropped {
         warn_dropped(kind);
     }
+}
+
+fn is_runtime_state_message(source: &Message) -> bool {
+    matches!(
+        &source.content,
+        MessageContent::Text(text)
+            if text.starts_with("<lacus-state ") && text.ends_with("</lacus-state>")
+    )
 }
 
 /// Drops historical reasoning parts from completed user turns on the

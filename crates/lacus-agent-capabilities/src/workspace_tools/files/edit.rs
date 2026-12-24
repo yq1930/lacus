@@ -1098,45 +1098,42 @@ fn is_cjk(c: char) -> bool {
     )
 }
 
-/// Words of a line for fuzzy matching: ASCII/alphanumeric words plus CJK
-/// characters and adjacent bigrams so a Chinese comment or string is never
-/// collapsed into one unmatchable token.
-fn words(line: &str) -> Vec<String> {
-    fn flush_word(word: &mut String, words: &mut Vec<String>) {
-        if !word.is_empty() {
-            words.push(std::mem::take(word));
-        }
-    }
-    fn flush_cjk(run: &mut Vec<char>, words: &mut Vec<String>) {
-        if run.is_empty() {
-            return;
-        }
-        for c in run.iter() {
-            words.push(c.to_string());
-        }
-        for pair in run.windows(2) {
-            words.push(pair.iter().collect());
-        }
-        run.clear();
-    }
-    let mut words = Vec::new();
-    let mut word = String::new();
-    let mut cjk = Vec::new();
-    for c in line.chars() {
+/// Streams fuzzy-matching tokens of a line without heap allocation: ASCII
+/// alphanumeric/underscore slices directly, plus CJK single chars and
+/// adjacent bigrams via an 8-byte stack buffer.
+fn visit_words(line: &str, mut visit: impl FnMut(&str)) {
+    let mut word_start: Option<usize> = None;
+    let mut prev_cjk: Option<char> = None;
+    let mut pair_buf = [0u8; 8];
+    let mut char_buf = [0u8; 4];
+    for (byte_index, c) in line.char_indices() {
         if is_cjk(c) {
-            flush_word(&mut word, &mut words);
-            cjk.push(c);
+            if let Some(start) = word_start.take() {
+                visit(&line[start..byte_index]);
+            }
+            let single = c.encode_utf8(&mut char_buf);
+            visit(single);
+            if let Some(prev) = prev_cjk {
+                let first_len = prev.encode_utf8(&mut pair_buf[..4]).len();
+                let second_len = c.encode_utf8(&mut pair_buf[first_len..]).len();
+                if let Ok(pair) = std::str::from_utf8(&pair_buf[..first_len + second_len]) {
+                    visit(pair);
+                }
+            }
+            prev_cjk = Some(c);
         } else if c.is_alphanumeric() || c == '_' {
-            flush_cjk(&mut cjk, &mut words);
-            word.push(c);
+            prev_cjk = None;
+            word_start.get_or_insert(byte_index);
         } else {
-            flush_word(&mut word, &mut words);
-            flush_cjk(&mut cjk, &mut words);
+            prev_cjk = None;
+            if let Some(start) = word_start.take() {
+                visit(&line[start..byte_index]);
+            }
         }
     }
-    flush_word(&mut word, &mut words);
-    flush_cjk(&mut cjk, &mut words);
-    words
+    if let Some(start) = word_start {
+        visit(&line[start..]);
+    }
 }
 
 /// The lines around the file block sharing the most words with `oldText`.
@@ -1150,8 +1147,13 @@ fn closest_lines(lf_file: &str, lf_old: &str) -> Option<String> {
         .iter()
         .enumerate()
         .filter_map(|(index, line)| {
-            let words: HashSet<String> = words(line).into_iter().collect();
-            (!words.is_empty()).then_some((index, words))
+            let mut set = HashSet::new();
+            visit_words(line, |token| {
+                if !set.contains(token) {
+                    set.insert(token.to_owned());
+                }
+            });
+            (!set.is_empty()).then_some((index, set))
         })
         .collect();
     if anchors.is_empty() {
@@ -1187,36 +1189,84 @@ fn closest_lines(lf_file: &str, lf_old: &str) -> Option<String> {
     ))
 }
 
-fn shared_words(line: &str, wanted: &HashSet<String>) -> usize {
-    words(line)
-        .into_iter()
-        .collect::<HashSet<_>>()
-        .intersection(wanted)
-        .count()
+fn shared_words_indexed(
+    line: &str,
+    indexed: &std::collections::HashMap<&str, usize>,
+    seen: &mut Vec<bool>,
+) -> usize {
+    seen.clear();
+    seen.resize(indexed.len(), false);
+    let mut score = 0usize;
+    visit_words(line, |token| {
+        if let Some(&slot) = indexed.get(token)
+            && !seen[slot]
+        {
+            seen[slot] = true;
+            score += 1;
+        }
+    });
+    score
 }
 
 fn closest_window_start(lines: &[&str], anchors: &[(usize, HashSet<String>)]) -> Option<usize> {
+    // Map each distinct token across the top-3 anchors to a compact slot id so
+    // the file scan visits every line once with zero per-line heap allocations.
+    let mut token_ids: std::collections::HashMap<&str, (usize, u8)> =
+        std::collections::HashMap::new();
+    let mut anchor_maps: Vec<(usize, std::collections::HashMap<&str, usize>)> =
+        Vec::with_capacity(anchors.len());
+    for (anchor_pos, (anchor_index, anchor_words)) in anchors.iter().enumerate() {
+        let bit = 1u8 << anchor_pos;
+        let mut map = std::collections::HashMap::with_capacity(anchor_words.len());
+        for (slot, word) in anchor_words.iter().enumerate() {
+            map.insert(word.as_str(), slot);
+            let next_id = token_ids.len();
+            let entry = token_ids.entry(word.as_str()).or_insert((next_id, 0));
+            entry.1 |= bit;
+        }
+        anchor_maps.push((*anchor_index, map));
+    }
+    let mut seen = vec![0u32; token_ids.len()];
+    let mut generation = 0u32;
     let mut candidates: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
-    for (anchor_index, anchor_words) in anchors {
-        for (line_index, line) in lines.iter().enumerate() {
-            let score = shared_words(line, anchor_words);
+    for (line_index, line) in lines.iter().enumerate() {
+        generation = generation.wrapping_add(1);
+        if generation == 0 {
+            seen.fill(0);
+            generation = 1;
+        }
+        let mut scores = [0usize; 3];
+        visit_words(line, |token| {
+            if let Some(&(id, mask)) = token_ids.get(token)
+                && seen[id] != generation
+            {
+                seen[id] = generation;
+                for (pos, score) in scores.iter_mut().enumerate().take(anchors.len()) {
+                    if (mask & (1u8 << pos)) != 0 {
+                        *score += 1;
+                    }
+                }
+            }
+        });
+        for (pos, (anchor_index, _)) in anchor_maps.iter().enumerate() {
+            let score = scores[pos];
             if score == 0 {
                 continue;
             }
             let start = line_index.saturating_sub(*anchor_index);
-            let entry = candidates.entry(start).or_default();
-            *entry += score;
+            *candidates.entry(start).or_default() += score;
         }
     }
     let mut starts: Vec<(usize, usize)> = candidates.into_iter().collect();
     starts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     starts.truncate(CLOSEST_CANDIDATE_LIMIT);
+    let mut scratch = Vec::new();
     let mut best: Option<(usize, usize)> = None;
     for (start, _) in starts {
         let mut score = 0usize;
-        for (anchor_index, anchor_words) in anchors {
+        for (anchor_index, map) in &anchor_maps {
             if let Some(file_line) = lines.get(start + *anchor_index) {
-                score += shared_words(file_line, anchor_words);
+                score += shared_words_indexed(file_line, map, &mut scratch);
             }
         }
         match best {
@@ -1226,10 +1276,10 @@ fn closest_window_start(lines: &[&str], anchors: &[(usize, HashSet<String>)]) ->
         }
     }
     let (score, start) = best?;
-    let anchored = anchors.iter().any(|(anchor_index, anchor_words)| {
-        lines
-            .get(start + *anchor_index)
-            .is_some_and(|line| shared_words(line, anchor_words) * 2 >= anchor_words.len().max(1))
+    let anchored = anchor_maps.iter().any(|(anchor_index, map)| {
+        lines.get(start + *anchor_index).is_some_and(|line| {
+            shared_words_indexed(line, map, &mut scratch) * 2 >= map.len().max(1)
+        })
     });
     let total: usize = anchors.iter().map(|(_, words)| words.len()).sum();
     if !anchored && score * 2 < total {

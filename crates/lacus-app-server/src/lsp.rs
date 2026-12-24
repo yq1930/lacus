@@ -8,6 +8,7 @@ use crate::settings::{
 use lacus_agent_capabilities::{
     host::{HostFuture, ToolExecutionContext},
     tool_registry::{ToolContribution, ToolHandler, ToolRegistry},
+    workspace_tools::{PostEditDiagnostics, PostEditDiagnosticsHook},
 };
 use lacus_agent_runtime::{Names, PartRegistry, PartScope, SessionConfig};
 use lacus_agent_types::{ToolCall, ToolContent, ToolDefinition, ToolResult, ToolSource};
@@ -15,7 +16,7 @@ use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use server::{Answer, Diagnostic, Launch, Location, Query, Server, Symbol};
+use server::{Answer, Diagnostic, Launch, Location, Query, Server, Symbol, WorkspaceSymbol};
 use std::{
     collections::{BTreeMap, HashMap},
     path::{Path, PathBuf},
@@ -34,7 +35,7 @@ const MAX_DIAGNOSTICS: usize = 100;
 const MAX_RESULT_CHARS: usize = 16_000;
 const MAX_DOCUMENT_BYTES: u64 = 4 * 1024 * 1024;
 
-const DESCRIPTION: &str = "Ask the workspace's language server about the code in a file: goToDefinition, findReferences (includes the declaration), goToImplementation or hover need a 1-based line and UTF-16 character; documentSymbol returns a compact outline of the file; diagnostics returns current errors and warnings. Returns path:line:character locations, hover text, a symbol outline or L<line>:<character> diagnostics.";
+const DESCRIPTION: &str = "Ask the workspace's language server about the code: goToDefinition, findReferences (includes the declaration), goToImplementation or hover need path plus 1-based line and UTF-16 character; documentSymbol returns a compact outline of a file; diagnostics returns current errors and warnings; workspaceSymbol searches symbols across the workspace by query (path optional to pick a server).";
 
 /// The `lsp` document: language servers by id. An entry replaces the
 /// built-in server with its id, and claims its extensions from every
@@ -559,16 +560,18 @@ enum Operation {
     Hover,
     DocumentSymbol,
     Diagnostics,
+    WorkspaceSymbol,
 }
 
 impl Operation {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::GoToDefinition,
         Self::FindReferences,
         Self::GoToImplementation,
         Self::Hover,
         Self::DocumentSymbol,
         Self::Diagnostics,
+        Self::WorkspaceSymbol,
     ];
     fn name(self) -> &'static str {
         match self {
@@ -578,6 +581,7 @@ impl Operation {
             Self::Hover => "hover",
             Self::DocumentSymbol => "documentSymbol",
             Self::Diagnostics => "diagnostics",
+            Self::WorkspaceSymbol => "workspaceSymbol",
         }
     }
     fn method(self) -> &'static str {
@@ -588,6 +592,7 @@ impl Operation {
             Self::Hover => "textDocument/hover",
             Self::DocumentSymbol => "textDocument/documentSymbol",
             Self::Diagnostics => "textDocument/diagnostic",
+            Self::WorkspaceSymbol => "workspace/symbol",
         }
     }
     fn capability(self) -> &'static str {
@@ -598,27 +603,31 @@ impl Operation {
             Self::Hover => "hoverProvider",
             Self::DocumentSymbol => "documentSymbolProvider",
             Self::Diagnostics => "diagnosticProvider",
+            Self::WorkspaceSymbol => "workspaceSymbolProvider",
         }
     }
     fn needs_position(self) -> bool {
-        !matches!(self, Self::DocumentSymbol | Self::Diagnostics)
+        !matches!(
+            self,
+            Self::DocumentSymbol | Self::Diagnostics | Self::WorkspaceSymbol
+        )
     }
 }
 
 /// The model's arguments with their 1-based coordinates.
 struct Request {
     operation: Operation,
-    path: String,
+    path: Option<String>,
+    query: Option<String>,
     line: u64,
     character: u64,
 }
 
 impl Request {
     fn parse(input: &Map<String, Value>) -> Result<Self, LspError> {
-        if let Some(name) = input
-            .keys()
-            .find(|name| !["operation", "path", "line", "character"].contains(&name.as_str()))
-        {
+        if let Some(name) = input.keys().find(|name| {
+            !["operation", "path", "line", "character", "query"].contains(&name.as_str())
+        }) {
             return Err(LspError::invalid(format!("Unknown parameter {name}.")));
         }
         let operation = input
@@ -627,14 +636,37 @@ impl Request {
             .and_then(|name| Operation::ALL.into_iter().find(|op| op.name() == name))
             .ok_or_else(|| {
                 LspError::invalid(
-                    "operation must be goToDefinition, findReferences, goToImplementation, hover, documentSymbol or diagnostics.",
+                    "operation must be goToDefinition, findReferences, goToImplementation, hover, documentSymbol, diagnostics or workspaceSymbol.",
                 )
             })?;
-        let path = input
-            .get("path")
-            .and_then(Value::as_str)
-            .filter(|path| !path.trim().is_empty())
-            .ok_or_else(|| LspError::invalid("path must be a non-empty string."))?;
+        let path = match input.get("path") {
+            None | Some(Value::Null) => None,
+            Some(value) => Some(
+                value
+                    .as_str()
+                    .filter(|path| !path.trim().is_empty())
+                    .ok_or_else(|| LspError::invalid("path must be a non-empty string."))?
+                    .to_owned(),
+            ),
+        };
+        let query = match input.get("query") {
+            None | Some(Value::Null) => None,
+            Some(value) => Some(
+                value
+                    .as_str()
+                    .ok_or_else(|| LspError::invalid("query must be a string."))?
+                    .to_owned(),
+            ),
+        };
+        if operation == Operation::WorkspaceSymbol {
+            if query.as_deref().is_none_or(|q| q.trim().is_empty()) {
+                return Err(LspError::invalid(
+                    "query must be a non-empty string for workspaceSymbol.",
+                ));
+            }
+        } else if path.is_none() {
+            return Err(LspError::invalid("path must be a non-empty string."));
+        }
         let coordinate = |name: &str| -> Result<Option<u64>, LspError> {
             match input.get(name) {
                 None | Some(Value::Null) => Ok(None),
@@ -658,7 +690,8 @@ impl Request {
         };
         Ok(Self {
             operation,
-            path: path.to_owned(),
+            path,
+            query,
             line,
             character,
         })
@@ -788,6 +821,7 @@ impl DynPlugin for LspSessionPlugin {
                 cleanup.close().await;
                 Ok(())
             })?;
+            ctx.provide_as(Arc::new(PostEditDiagnosticsHook(state.clone())))?;
             tools.register(
                 ctx,
                 ToolContribution {
@@ -914,13 +948,71 @@ impl SessionState {
                 self.cwd
             ))
         })?;
-        let file = tokio::fs::canonicalize(root.join(&request.path))
+        if request.operation == Operation::WorkspaceSymbol {
+            let query_text = request.query.as_deref().unwrap_or_default().trim();
+            let server = if let Some(req_path) = request.path.as_deref() {
+                let file = tokio::fs::canonicalize(root.join(req_path))
+                    .await
+                    .map_err(|_| LspError::invalid(format!("{req_path} does not exist.")))?;
+                if !file.starts_with(&root) {
+                    return Err(LspError::invalid(format!(
+                        "{req_path} is outside the Session workspace {}.",
+                        root.display()
+                    )));
+                }
+                let extension = file
+                    .extension()
+                    .map(|extension| format!(".{}", extension.to_string_lossy().to_lowercase()))
+                    .unwrap_or_default();
+                let Some((id, config)) = select(document, &plugins.document, &extension)? else {
+                    return Err(LspError::unavailable(format!(
+                        "No language server is configured or detected for {req_path}."
+                    )));
+                };
+                self.server(Launch {
+                    id,
+                    command: config.command,
+                    args: config.args,
+                    env: config.env,
+                    initialization_options: config.initialization_options,
+                    root: root.clone(),
+                })?
+            } else {
+                let warm = {
+                    let mut servers = self
+                        .servers
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner());
+                    let active = servers
+                        .values_mut()
+                        .filter(|slot| !slot.server.failed())
+                        .max_by_key(|slot| slot.last_used);
+                    if let Some(slot) = active {
+                        slot.last_used = Instant::now();
+                        Some(slot.server.clone())
+                    } else {
+                        None
+                    }
+                };
+                warm.ok_or_else(|| {
+                    LspError::unavailable(
+                        "No running language server yet; pass a representative file path to start the right server for workspaceSymbol.",
+                    )
+                })?
+            };
+            let answer = server.workspace_symbols(query_text, deadline, stop).await?;
+            return Ok(render(answer, &root, server.health()));
+        }
+        let req_path = request
+            .path
+            .as_deref()
+            .ok_or_else(|| LspError::invalid("path must be a non-empty string."))?;
+        let file = tokio::fs::canonicalize(root.join(req_path))
             .await
-            .map_err(|_| LspError::invalid(format!("{} does not exist.", request.path)))?;
+            .map_err(|_| LspError::invalid(format!("{req_path} does not exist.")))?;
         if !file.starts_with(&root) {
             return Err(LspError::invalid(format!(
-                "{} is outside the Session workspace {}.",
-                request.path,
+                "{req_path} is outside the Session workspace {}.",
                 root.display()
             )));
         }
@@ -930,15 +1022,12 @@ impl SessionState {
             .unwrap_or_default();
         let Some((id, config)) = select(document, &plugins.document, &extension)? else {
             return Err(LspError::unavailable(if extension.is_empty() {
-                format!(
-                    "No language server is configured or detected for {}.",
-                    request.path
-                )
+                format!("No language server is configured or detected for {req_path}.")
             } else {
                 format!("No language server is configured or detected for {extension} files.")
             }));
         };
-        let text = read_text(&file, &request.path).await?;
+        let text = read_text(&file, req_path).await?;
         let position = if request.operation.needs_position() {
             position(&text, request.line, request.character)?
         } else {
@@ -1031,6 +1120,91 @@ impl SessionState {
         Ok(server)
     }
 
+    async fn warm_post_edit_errors(&self, path: &Path, stop: &CancellationToken) -> Option<String> {
+        const POST_EDIT_TIMEOUT: Duration = Duration::from_millis(500);
+        const MAX_POST_EDIT_ERRORS: usize = 10;
+        let has_warm = !self
+            .servers
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .is_empty();
+        if !has_warm {
+            return None;
+        }
+        let root = tokio::fs::canonicalize(&self.cwd).await.ok()?;
+        let file = tokio::fs::canonicalize(path).await.ok()?;
+        if !file.starts_with(&root) {
+            return None;
+        }
+        let extension = file
+            .extension()
+            .map(|extension| format!(".{}", extension.to_string_lossy().to_lowercase()))?;
+        let snapshot = self
+            .settings
+            .read_declared("lsp", SettingsScope::User, stop)
+            .await
+            .ok()?;
+        let plugins = self
+            .settings
+            .read::<LspPlugins>(SettingsScope::User, stop)
+            .await
+            .ok()?;
+        let document: LspDocument = serde_json::from_value(snapshot.document).ok()?;
+        let (id, config) = select(document, &plugins.document, &extension).ok()??;
+        let server = {
+            let mut servers = self
+                .servers
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let slot = servers.get_mut(&id)?;
+            if slot.server.failed() {
+                return None;
+            }
+            slot.last_used = Instant::now();
+            slot.server.clone()
+        };
+        let text = read_text(&file, &file.to_string_lossy()).await.ok()?;
+        let uri = Url::from_file_path(&file).ok()?;
+        let language = config.extension_to_language.get(&extension)?;
+        let query = Query {
+            operation: Operation::Diagnostics,
+            uri: uri.as_str(),
+            language,
+            text: &text,
+            position: (0, 0),
+        };
+        let deadline = Instant::now() + POST_EDIT_TIMEOUT;
+        let Answer::Diagnostics(diagnostics) =
+            server.diagnostics(&query, deadline, stop).await.ok()?
+        else {
+            return None;
+        };
+        let errors: Vec<&Diagnostic> = diagnostics
+            .iter()
+            .filter(|item| item.severity == "error")
+            .collect();
+        if errors.is_empty() {
+            return None;
+        }
+        let mut lines: Vec<String> = errors
+            .iter()
+            .take(MAX_POST_EDIT_ERRORS)
+            .map(|item| {
+                let message = item.message.lines().next().unwrap_or_default().trim();
+                format!(
+                    "L{}:{} [error] {message}",
+                    item.line + 1,
+                    item.character + 1
+                )
+            })
+            .collect();
+        let omitted = errors.len().saturating_sub(MAX_POST_EDIT_ERRORS);
+        if omitted > 0 {
+            lines.push(format!("… {omitted} more errors omitted."));
+        }
+        Some(format!("\n\nLSP errors after edit:\n{}", lines.join("\n")))
+    }
+
     async fn close(&self) {
         self.closing.cancel();
         self.inflight.close();
@@ -1043,6 +1217,16 @@ impl SessionState {
             .map(|(_, slot)| slot.server)
             .collect();
         futures_util::future::join_all(servers.iter().map(|server| server.shutdown())).await;
+    }
+}
+
+impl PostEditDiagnostics for SessionState {
+    fn check<'a>(
+        &'a self,
+        path: &'a Path,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'a, Option<String>> {
+        Box::pin(async move { self.warm_post_edit_errors(path, &cancel).await })
     }
 }
 
@@ -1074,6 +1258,15 @@ fn render(answer: Answer, root: &Path, health: Option<String>) -> String {
             ("No diagnostics.".to_owned(), true)
         }
         Answer::Diagnostics(diagnostics) => (diagnostic_listing(&diagnostics), false),
+        Answer::DiagnosticsPending => (
+            "Diagnostics pending — language server is still analyzing the updated file; retry shortly."
+                .to_owned(),
+            true,
+        ),
+        Answer::WorkspaceSymbols(symbols) if symbols.is_empty() => {
+            ("No matching workspace symbols.".to_owned(), true)
+        }
+        Answer::WorkspaceSymbols(symbols) => (workspace_symbol_listing(&symbols, root), false),
     };
     let text = match health {
         Some(health) if empty => format!("{text}\n{health}"),
@@ -1157,6 +1350,39 @@ fn symbol_kind(kind: u64) -> &'static str {
     }
 }
 
+fn workspace_symbol_listing(symbols: &[WorkspaceSymbol], root: &Path) -> String {
+    let mut lines: Vec<String> = symbols
+        .iter()
+        .take(MAX_SYMBOLS)
+        .map(|symbol| {
+            let path = Url::parse(&symbol.uri)
+                .ok()
+                .and_then(|url| url.to_file_path().ok())
+                .map(|path| {
+                    path.strip_prefix(root)
+                        .unwrap_or(&path)
+                        .to_string_lossy()
+                        .replace('\\', "/")
+                })
+                .unwrap_or_else(|| symbol.uri.clone());
+            format!(
+                "{} {} — {}:L{}",
+                symbol_kind(symbol.kind),
+                symbol.name,
+                path,
+                symbol.line + 1
+            )
+        })
+        .collect();
+    let omitted = symbols.len().saturating_sub(MAX_SYMBOLS);
+    if omitted > 0 {
+        lines.push(format!(
+            "… {omitted} more symbols omitted (limit {MAX_SYMBOLS})."
+        ));
+    }
+    lines.join("\n")
+}
+
 fn diagnostic_listing(diagnostics: &[Diagnostic]) -> String {
     let mut lines: Vec<String> = diagnostics
         .iter()
@@ -1231,7 +1457,7 @@ fn error_result(error: &LspError) -> ToolResult {
 fn input_schema() -> Value {
     json!({
         "type": "object",
-        "required": ["operation", "path"],
+        "required": ["operation"],
         "additionalProperties": false,
         "properties": {
             "operation": {
@@ -1242,10 +1468,20 @@ fn input_schema() -> Value {
                     "goToImplementation",
                     "hover",
                     "documentSymbol",
-                    "diagnostics"
+                    "diagnostics",
+                    "workspaceSymbol"
                 ]
             },
-            "path": { "type": "string", "minLength": 1 },
+            "path": {
+                "type": "string",
+                "minLength": 1,
+                "description": "File path; required for all operations except workspaceSymbol (optional hint to pick a server)."
+            },
+            "query": {
+                "type": "string",
+                "minLength": 1,
+                "description": "Symbol search query; required for workspaceSymbol."
+            },
             "line": {
                 "type": "integer",
                 "minimum": 1,

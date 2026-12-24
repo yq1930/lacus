@@ -500,6 +500,7 @@ async fn run_one(
                     .min(lines);
                 end.saturating_sub(offset).saturating_add(1)
             },
+            "unchanged": true,
         });
         return Ok((succeeded(stub, structured), None));
     }
@@ -546,9 +547,12 @@ async fn run_one(
             if let Some(stat) = stat {
                 reads.record_stat(&path, &revision, stat, total_lines);
             }
+            let mut structured = result.structured_content.clone().unwrap_or_default();
+            structured.insert("unchanged".into(), Value::Bool(true));
             return Ok((
                 ToolResult {
                     content: ToolContent::Text(stub),
+                    structured_content: Some(structured),
                     ..result
                 },
                 None,
@@ -606,6 +610,11 @@ async fn offload(
     let path = write_offload(tools, call_id, content).await?;
     let output_path = path.to_string_lossy().into_owned();
     let preview = offload_preview(content, &output_path);
+    let outline = if too_long_lines {
+        None
+    } else {
+        compact_source_outline(content)
+    };
     let mut structured = result.structured_content.clone().unwrap_or_default();
     structured.insert("offloaded".into(), Value::Bool(true));
     structured.insert("outputPath".into(), Value::String(output_path.clone()));
@@ -614,14 +623,95 @@ async fn offload(
     } else {
         "Read output too large"
     };
+    let outline_section = outline
+        .map(|text| format!("\n\nOutline (jump directly with offset/limit):\n{text}"))
+        .unwrap_or_default();
     Ok(ToolResult {
         content: ToolContent::Text(format!(
-            "{heading} ({} bytes). Full output: {output_path}\n\nPreview:\n{preview}",
+            "{heading} ({} bytes). Full output: {output_path}{outline_section}\n\nPreview:\n{preview}",
             content.len()
         )),
         structured_content: Some(structured),
         ..result
     })
+}
+
+/// Fast, dependency-free symbol outline for offloaded source files so the
+/// model can jump directly to the target function/type with `offset`/`limit`.
+fn compact_source_outline(content: &str) -> Option<String> {
+    const MAX_OUTLINE_ITEMS: usize = 40;
+    const MAX_LINE_CHARS: usize = 100;
+    let mut items = Vec::new();
+    let mut total = 0usize;
+    for raw_line in content.split('\n') {
+        let (line_no, code) = match raw_line.split_once('\t') {
+            Some((num, rest)) if !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit()) => {
+                (num, rest)
+            }
+            _ => continue,
+        };
+        let trimmed = code.trim_start();
+        let indent = code.len().saturating_sub(trimmed.len());
+        if indent > 8 || trimmed.is_empty() || trimmed.starts_with("//") || trimmed.starts_with('#')
+        {
+            continue;
+        }
+        if !looks_like_symbol_declaration(trimmed) {
+            continue;
+        }
+        total += 1;
+        if items.len() < MAX_OUTLINE_ITEMS {
+            let summary = trimmed.split('{').next().unwrap_or(trimmed).trim_end();
+            let clipped: String = summary.chars().take(MAX_LINE_CHARS).collect();
+            items.push(format!("L{line_no}: {clipped}"));
+        }
+    }
+    if items.len() < 3 {
+        return None;
+    }
+    if total > items.len() {
+        items.push(format!("… ({} more declarations)", total - items.len()));
+    }
+    Some(items.join("\n"))
+}
+
+fn looks_like_symbol_declaration(trimmed: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "pub fn ",
+        "pub async fn ",
+        "pub(crate) fn ",
+        "pub(crate) async fn ",
+        "pub(super) fn ",
+        "pub(super) async fn ",
+        "async fn ",
+        "fn ",
+        "pub struct ",
+        "pub(crate) struct ",
+        "struct ",
+        "pub enum ",
+        "pub(crate) enum ",
+        "enum ",
+        "pub trait ",
+        "trait ",
+        "impl ",
+        "impl<",
+        "export function ",
+        "export async function ",
+        "export default function ",
+        "export class ",
+        "export interface ",
+        "export type ",
+        "export const ",
+        "function ",
+        "async function ",
+        "class ",
+        "interface ",
+        "def ",
+        "async def ",
+        "func ",
+        "type ",
+    ];
+    PREFIXES.iter().any(|prefix| trimmed.starts_with(prefix))
 }
 
 /// A single minified/very long line (or only a few such lines) can blow up

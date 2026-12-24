@@ -560,7 +560,7 @@ fn validate_patch_targets(patch: &str, target: &str) -> Result<(), RpcError> {
         if let Some(rest) = line.strip_prefix("--- ") {
             saw_header = true;
             if !patch_token_is_null(rest) {
-                if !patch_file_path_matches(rest, target) {
+                if !patch_file_path_matches(rest, "a/", target) {
                     return Err(invalid(format!("patch may only modify {target}")));
                 }
                 saw_target = true;
@@ -570,7 +570,7 @@ fn validate_patch_targets(patch: &str, target: &str) -> Result<(), RpcError> {
         if let Some(rest) = line.strip_prefix("+++ ") {
             saw_header = true;
             if !patch_token_is_null(rest) {
-                if !patch_file_path_matches(rest, target) {
+                if !patch_file_path_matches(rest, "b/", target) {
                     return Err(invalid(format!("patch may only modify {target}")));
                 }
                 saw_target = true;
@@ -631,16 +631,26 @@ fn hunk_range_count(range: &str) -> Option<usize> {
     Some(count)
 }
 
-fn patch_file_path_matches(raw: &str, target: &str) -> bool {
+fn patch_file_path_matches(raw: &str, prefix: &str, target: &str) -> bool {
     let token = raw.split('\t').next().unwrap_or(raw).trim();
     if token == "/dev/null" {
         return true;
     }
-    let token = token.trim_matches('"');
-    let path = token
-        .strip_prefix("a/")
-        .or_else(|| token.strip_prefix("b/"))
-        .unwrap_or(token);
+    let unquoted = if let Some(inner) = token.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        // Reject C-escaped quoted paths (`\"`, octal escapes, etc.) so git apply
+        // cannot decode a different repository path than the validated target.
+        if inner.contains('\\') {
+            return false;
+        }
+        inner
+    } else if token.contains('"') {
+        return false;
+    } else {
+        token
+    };
+    let Some(path) = unquoted.strip_prefix(prefix) else {
+        return false;
+    };
     path == target
 }
 
@@ -1461,16 +1471,31 @@ impl GitWorkspace {
         validate_patch_targets(&request.patch, &relative_text)?;
         let dir = Path::new(&root);
         let args: &[&str] = match request.mode {
-            ApplyPatchMode::Stage => &["apply", "--unidiff-zero", "--cached", "--recount", "-"],
+            ApplyPatchMode::Stage => &[
+                "apply",
+                "-p1",
+                "--unidiff-zero",
+                "--cached",
+                "--recount",
+                "-",
+            ],
             ApplyPatchMode::Unstage => &[
                 "apply",
+                "-p1",
                 "--unidiff-zero",
                 "--cached",
                 "--reverse",
                 "--recount",
                 "-",
             ],
-            ApplyPatchMode::Discard => &["apply", "--unidiff-zero", "--reverse", "--recount", "-"],
+            ApplyPatchMode::Discard => &[
+                "apply",
+                "-p1",
+                "--unidiff-zero",
+                "--reverse",
+                "--recount",
+                "-",
+            ],
         };
         let mut command = git(dir);
         command.args(["-c", "core.quotepath=false"]);
