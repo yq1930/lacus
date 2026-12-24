@@ -140,6 +140,10 @@ impl SettingsHandler {
     }
 }
 impl ToolHandler for SettingsHandler {
+    fn is_read_only_hint(&self) -> bool {
+        true
+    }
+
     fn execute(
         &self,
         call: ToolCall,

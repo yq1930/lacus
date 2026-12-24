@@ -339,6 +339,27 @@ impl Server {
         deadline: Instant,
         cancel: &CancellationToken,
     ) -> Result<Answer, LspError> {
+        self.diagnostics_inner(query, deadline, cancel, true).await
+    }
+
+    /// Best-effort diagnostics (e.g. post-edit hooks): on timeout, cancels the
+    /// pull request without tearing down a warm, healthy language server.
+    pub async fn diagnostics_best_effort(
+        &self,
+        query: &Query<'_>,
+        deadline: Instant,
+        cancel: &CancellationToken,
+    ) -> Result<Answer, LspError> {
+        self.diagnostics_inner(query, deadline, cancel, false).await
+    }
+
+    async fn diagnostics_inner(
+        &self,
+        query: &Query<'_>,
+        deadline: Instant,
+        cancel: &CancellationToken,
+        stop_on_cancel_timeout: bool,
+    ) -> Result<Answer, LspError> {
         let id = &self.launch.id;
         let _turn = tokio::select! {
             turn = self.turn.read() => turn,
@@ -362,11 +383,12 @@ impl Server {
         );
         if supports_pull {
             let outcome = self
-                .exchange(
+                .exchange_inner(
                     "textDocument/diagnostic",
                     json!({ "textDocument": { "uri": query.uri } }),
                     deadline,
                     cancel,
+                    stop_on_cancel_timeout,
                 )
                 .await?;
             let diagnostics = if outcome.get("kind").and_then(Value::as_str) == Some("unchanged") {
@@ -730,6 +752,18 @@ impl Server {
         deadline: Instant,
         cancel: &CancellationToken,
     ) -> Result<Value, LspError> {
+        self.exchange_inner(method, params, deadline, cancel, true)
+            .await
+    }
+
+    async fn exchange_inner(
+        &self,
+        method: &str,
+        params: Value,
+        deadline: Instant,
+        cancel: &CancellationToken,
+        stop_on_cancel_timeout: bool,
+    ) -> Result<Value, LspError> {
         let (request, mut reply) = self
             .request(method, params, Some(deadline))
             .await
@@ -745,12 +779,24 @@ impl Server {
             }
             () = cancel.cancelled() => LspError::cancelled(),
         };
+        // Use a fresh cancel grace window rather than the already-expired query
+        // deadline; otherwise `send` sees `limit == 0` and immediately kills a
+        // warm language server on every timed-out request.
+        let cancel_deadline = Instant::now() + CANCEL_GRACE;
         let _ = self
-            .notify_before("$/cancelRequest", json!({ "id": request }), Some(deadline))
+            .notify_before(
+                "$/cancelRequest",
+                json!({ "id": request }),
+                Some(cancel_deadline),
+            )
             .await;
-        if timeout(CANCEL_GRACE, reply).await.is_err() {
+        if stop_on_cancel_timeout {
+            if timeout(CANCEL_GRACE, reply).await.is_err() {
+                self.pending.lock().unwrap().remove(&request);
+                self.stop("stopped answering a cancelled request");
+            }
+        } else {
             self.pending.lock().unwrap().remove(&request);
-            self.stop("stopped answering a cancelled request");
         }
         Err(stopped)
     }

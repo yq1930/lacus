@@ -428,40 +428,12 @@ impl DynPlugin for ToolExecutorPlugin {
                                         let mut errors = Vec::new();
                                         let mut index = 0;
                                         while index < count {
-                                            if concurrent[index] {
-                                                let mut end = index + 1;
-                                                while end < count && concurrent[end] {
-                                                    end += 1;
-                                                }
-                                                let limit =
-                                                    if (index..end).all(|at| read_only[at]) {
-                                                        16
-                                                    } else {
-                                                        8
-                                                    };
-                                                let segment: Vec<_> = (index..end)
-                                                    .map(|at| {
-                                                        (at, batch.calls[at].clone())
-                                                    })
-                                                    .collect();
-                                                let settled = futures_util::stream::iter(
-                                                    segment.into_iter().map(|(at, call)| {
-                                                        run_call(runtime.clone(), at, call, false)
-                                                    }),
-                                                )
-                                                .buffer_unordered(limit)
-                                                .collect::<Vec<_>>()
-                                                .await;
-                                                for (at, result, failures) in settled {
-                                                    ordered[at] = Some(result);
-                                                    errors.extend(failures);
-                                                }
-                                                index = end;
-                                            } else if let Some(segment) =
-                                                concurrent_edit_write_segment(
+                                            if let Some((segment, limit)) =
+                                                concurrent_execution_wave(
                                                     &runtime,
                                                     &batch.calls[index..],
                                                     &read_only[index..],
+                                                    &concurrent[index..],
                                                     workspace.as_deref(),
                                                     home.as_deref(),
                                                 )
@@ -480,7 +452,7 @@ impl DynPlugin for ToolExecutorPlugin {
                                                             )
                                                         }),
                                                 )
-                                                .buffer_unordered(8)
+                                                .buffer_unordered(limit)
                                                 .collect::<Vec<_>>()
                                                 .await;
                                                 for (call_index, result, failures) in settled {
@@ -633,60 +605,162 @@ fn fallback_write_target(
     crate::workspace_tools::files::canonical_prefix(candidate).ok()
 }
 
-/// Returns a maximal leading prefix (length >= 2) of contiguous `edit`/`write`
-/// calls whose resolved targets are distinct and already allowed without user
-/// interaction, so they can run concurrently without overlapping writes or
-/// simultaneous approval prompts.
-async fn concurrent_edit_write_segment(
+/// Collects a maximal leading dependency-safe concurrent wave (length >= 2)
+/// combining approved read-only calls and disjoint, pre-approved `edit`/`write`
+/// calls. Workspace-wide scans (`glob`, `grep`, `lsp`) never overlap with
+/// filesystem writes, and `read` never overlaps with a write to the same path.
+async fn concurrent_execution_wave(
     runtime: &CallRuntime,
     calls: &[ToolCall],
     read_only: &[bool],
+    concurrent: &[bool],
     workspace: Option<&Path>,
     home: Option<&Path>,
-) -> Option<Vec<(usize, ToolCall, bool)>> {
-    if calls.len() < 2 || read_only[0] || !matches!(calls[0].name.as_str(), "edit" | "write") {
+) -> Option<(Vec<(usize, ToolCall, bool)>, usize)> {
+    if calls.len() < 2 {
         return None;
+    }
+    enum Candidate {
+        Read {
+            offset: usize,
+            call: ToolCall,
+            read_only: bool,
+        },
+        Write {
+            offset: usize,
+            call: ToolCall,
+            tool: Arc<crate::tool_registry::ToolContribution>,
+            already_resolved: bool,
+            risk: Option<String>,
+        },
     }
     let mut candidates = Vec::new();
     for (offset, call) in calls.iter().enumerate() {
-        if read_only[offset] || !matches!(call.name.as_str(), "edit" | "write") {
+        if concurrent[offset] {
+            candidates.push(Candidate::Read {
+                offset,
+                call: call.clone(),
+                read_only: read_only[offset],
+            });
+        } else if !read_only[offset] && matches!(call.name.as_str(), "edit" | "write") {
+            let Ok(tool) = runtime.binding.handler(&runtime.request_id, &call.name) else {
+                break;
+            };
+            let risk = tool
+                .handler
+                .risk(call)
+                .or(tool.definition.risk.as_deref())
+                .map(str::to_owned);
+            let already_resolved = risk.as_deref() == Some("write_filesystem");
+            candidates.push(Candidate::Write {
+                offset,
+                call: call.clone(),
+                tool,
+                already_resolved,
+                risk,
+            });
+        } else {
             break;
         }
-        let Ok(tool) = runtime.binding.handler(&runtime.request_id, &call.name) else {
-            break;
-        };
-        let risk = tool
-            .handler
-            .risk(call)
-            .or(tool.definition.risk.as_deref())
-            .map(str::to_owned);
-        let already_resolved = risk.as_deref() == Some("write_filesystem");
-        candidates.push((offset, call.clone(), tool, already_resolved, risk));
+    }
+    if candidates.len() < 2 {
+        return None;
     }
     let workspace = workspace.map(Path::to_path_buf);
     let home = home.map(Path::to_path_buf);
-    let prepared = futures_util::future::join_all(candidates.into_iter().map(
-        |(offset, call, tool, already_resolved, risk)| {
-            let workspace = workspace.clone();
-            let home = home.clone();
-            let cancel = runtime.cancel.clone();
-            let approval = runtime.approval.clone();
-            async move {
-                let resolved = if already_resolved {
-                    tool.handler
-                        .resolve_write(call, cancel.clone())
-                        .await
-                        .ok()?
-                } else {
-                    call
-                };
-                let raw_path = resolved
-                    .input
-                    .get("path")
-                    .and_then(serde_json::Value::as_str)?
-                    .to_owned();
-                let target =
-                    if already_resolved && let Some(target) = resolved_write_target(&resolved) {
+    enum Prepared {
+        Read {
+            offset: usize,
+            call: ToolCall,
+            read_only: bool,
+            path_key: Option<PathBuf>,
+            workspace_scan: bool,
+        },
+        Write {
+            offset: usize,
+            call: ToolCall,
+            already_resolved: bool,
+            path_key: PathBuf,
+            allowed: bool,
+        },
+    }
+    let prepared = futures_util::future::join_all(candidates.into_iter().map(|candidate| {
+        let workspace = workspace.clone();
+        let home = home.clone();
+        let cancel = runtime.cancel.clone();
+        let approval = runtime.approval.clone();
+        async move {
+            match candidate {
+                Candidate::Read {
+                    offset,
+                    call,
+                    read_only,
+                } => {
+                    if call.name == "read" {
+                        let raw_path = call
+                            .input
+                            .get("path")
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_owned);
+                        let resolved = if let Some(raw_path) = raw_path {
+                            tokio::task::spawn_blocking(move || {
+                                fallback_write_target(
+                                    &raw_path,
+                                    workspace.as_deref(),
+                                    home.as_deref(),
+                                )
+                            })
+                            .await
+                            .ok()
+                            .flatten()
+                        } else {
+                            None
+                        };
+                        let path_key = resolved
+                            .as_deref()
+                            .map(crate::workspace_tools::files::normalized_write_key);
+                        Some(Prepared::Read {
+                            offset,
+                            call,
+                            read_only,
+                            workspace_scan: path_key.is_none(),
+                            path_key,
+                        })
+                    } else {
+                        let workspace_scan =
+                            matches!(call.name.as_str(), "glob" | "grep" | "lsp");
+                        Some(Prepared::Read {
+                            offset,
+                            call,
+                            read_only,
+                            path_key: None,
+                            workspace_scan,
+                        })
+                    }
+                }
+                Candidate::Write {
+                    offset,
+                    call,
+                    tool,
+                    already_resolved,
+                    risk,
+                } => {
+                    let resolved = if already_resolved {
+                        tool.handler
+                            .resolve_write(call, cancel.clone())
+                            .await
+                            .ok()?
+                    } else {
+                        call
+                    };
+                    let raw_path = resolved
+                        .input
+                        .get("path")
+                        .and_then(serde_json::Value::as_str)?
+                        .to_owned();
+                    let target = if already_resolved
+                        && let Some(target) = resolved_write_target(&resolved)
+                    {
                         target
                     } else {
                         tokio::task::spawn_blocking(move || {
@@ -695,33 +769,84 @@ async fn concurrent_edit_write_segment(
                         .await
                         .ok()??
                     };
-                let approval_call = ApprovalCallData {
-                    name: resolved.name.clone(),
-                    input: resolved.input.clone(),
-                };
-                let allowed = approval
-                    .would_allow(&approval_call, risk.as_deref(), &cancel)
-                    .await;
-                Some((offset, resolved, already_resolved, target, allowed))
+                    let approval_call = ApprovalCallData {
+                        name: resolved.name.clone(),
+                        input: resolved.input.clone(),
+                    };
+                    let allowed = approval
+                        .would_allow(&approval_call, risk.as_deref(), &cancel)
+                        .await;
+                    Some(Prepared::Write {
+                        offset,
+                        call: resolved,
+                        already_resolved,
+                        path_key: crate::workspace_tools::files::normalized_write_key(&target),
+                        allowed,
+                    })
+                }
             }
-        },
-    ))
+        }
+    }))
     .await;
-    let mut targets = HashSet::new();
+
+    let mut read_paths = HashSet::new();
+    let mut written_paths = HashSet::new();
+    let mut has_workspace_scan = false;
+    let mut all_read_only = true;
     let mut segment = Vec::new();
     for entry in prepared {
-        let Some((offset, resolved, already_resolved, target, allowed)) = entry else {
+        let Some(item) = entry else {
             break;
         };
-        if !targets.insert(crate::workspace_tools::files::normalized_write_key(&target)) {
-            break;
+        match item {
+            Prepared::Read {
+                offset,
+                call,
+                read_only,
+                path_key,
+                workspace_scan,
+            } => {
+                if workspace_scan && !written_paths.is_empty() {
+                    break;
+                }
+                if let Some(ref key) = path_key
+                    && written_paths.contains(key)
+                {
+                    break;
+                }
+                if workspace_scan {
+                    has_workspace_scan = true;
+                }
+                if let Some(key) = path_key {
+                    read_paths.insert(key);
+                }
+                all_read_only &= read_only;
+                segment.push((offset, call, false));
+            }
+            Prepared::Write {
+                offset,
+                call,
+                already_resolved,
+                path_key,
+                allowed,
+            } => {
+                if !allowed
+                    || has_workspace_scan
+                    || read_paths.contains(&path_key)
+                    || !written_paths.insert(path_key)
+                {
+                    break;
+                }
+                all_read_only = false;
+                segment.push((offset, call, already_resolved));
+            }
         }
-        if !allowed {
-            break;
-        }
-        segment.push((offset, resolved, already_resolved));
     }
-    (segment.len() >= 2).then_some(segment)
+    if segment.len() < 2 {
+        return None;
+    }
+    let limit = if all_read_only { 16 } else { 8 };
+    Some((segment, limit))
 }
 
 fn is_concurrent_read(binding: &ToolBinding, request_id: &str, call: &ToolCall) -> bool {
@@ -730,13 +855,20 @@ fn is_concurrent_read(binding: &ToolBinding, request_id: &str, call: &ToolCall) 
     }
     if let Ok(tool) = binding.handler(request_id, &call.name) {
         let risk = tool.handler.risk(call).or(tool.definition.risk.as_deref());
-        if let Some(risk) = risk {
-            return matches!(
-                risk,
-                "read_filesystem" | "read_workspace" | "read_network" | "read_state" | "read_only"
-            );
+        if matches!(risk, Some("write_filesystem" | "execute_process")) {
+            return false;
         }
-        if tool.handler.is_read_only_call(call) {
+        if matches!(
+            risk,
+            Some(
+                "read_filesystem"
+                    | "read_workspace"
+                    | "read_network"
+                    | "read_state"
+                    | "read_only"
+            )
+        ) || tool.handler.is_read_only_call(call)
+        {
             return true;
         }
     }

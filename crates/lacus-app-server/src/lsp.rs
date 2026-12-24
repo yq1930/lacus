@@ -860,6 +860,7 @@ impl ToolHandler for LspToolHandler {
 struct ServerSlot {
     server: Arc<Server>,
     last_used: Instant,
+    extensions: std::collections::HashSet<String>,
 }
 
 /// A Session's servers, one per server id, started at their first call,
@@ -969,14 +970,19 @@ impl SessionState {
                         "No language server is configured or detected for {req_path}."
                     )));
                 };
-                self.server(Launch {
-                    id,
-                    command: config.command,
-                    args: config.args,
-                    env: config.env,
-                    initialization_options: config.initialization_options,
-                    root: root.clone(),
-                })?
+                let extensions: std::collections::HashSet<String> =
+                    config.extension_to_language.keys().cloned().collect();
+                self.server(
+                    Launch {
+                        id,
+                        command: config.command,
+                        args: config.args,
+                        env: config.env,
+                        initialization_options: config.initialization_options,
+                        root: root.clone(),
+                    },
+                    extensions,
+                )?
             } else {
                 let warm = {
                     let mut servers = self
@@ -1033,14 +1039,19 @@ impl SessionState {
         } else {
             (0, 0)
         };
-        let server = self.server(Launch {
-            id,
-            command: config.command,
-            args: config.args,
-            env: config.env,
-            initialization_options: config.initialization_options,
-            root: root.clone(),
-        })?;
+        let extensions: std::collections::HashSet<String> =
+            config.extension_to_language.keys().cloned().collect();
+        let server = self.server(
+            Launch {
+                id,
+                command: config.command,
+                args: config.args,
+                env: config.env,
+                initialization_options: config.initialization_options,
+                root: root.clone(),
+            },
+            extensions,
+        )?;
         let uri = Url::from_file_path(&file).expect("a canonical path is absolute");
         let query = Query {
             operation: request.operation,
@@ -1053,7 +1064,11 @@ impl SessionState {
         Ok(render(answer, &root, server.health()))
     }
 
-    fn server(&self, launch: Launch) -> Result<Arc<Server>, LspError> {
+    fn server(
+        &self,
+        launch: Launch,
+        extensions: std::collections::HashSet<String>,
+    ) -> Result<Arc<Server>, LspError> {
         let mut servers = self
             .servers
             .lock()
@@ -1063,6 +1078,7 @@ impl SessionState {
             && !slot.server.failed()
         {
             slot.last_used = Instant::now();
+            slot.extensions = extensions;
             return Ok(slot.server.clone());
         }
         if let Some(stale) = servers.remove(&launch.id) {
@@ -1075,6 +1091,7 @@ impl SessionState {
             ServerSlot {
                 server: server.clone(),
                 last_used: Instant::now(),
+                extensions,
             },
         );
         let watched = server.clone();
@@ -1123,12 +1140,16 @@ impl SessionState {
     async fn warm_post_edit_errors(&self, path: &Path, stop: &CancellationToken) -> Option<String> {
         const POST_EDIT_TIMEOUT: Duration = Duration::from_millis(500);
         const MAX_POST_EDIT_ERRORS: usize = 10;
-        let has_warm = !self
+        let extension = path
+            .extension()
+            .map(|extension| format!(".{}", extension.to_string_lossy().to_lowercase()))?;
+        let has_matching_warm = self
             .servers
             .lock()
             .unwrap_or_else(|error| error.into_inner())
-            .is_empty();
-        if !has_warm {
+            .values()
+            .any(|slot| !slot.server.failed() && slot.extensions.contains(&extension));
+        if !has_matching_warm {
             return None;
         }
         let root = tokio::fs::canonicalize(&self.cwd).await.ok()?;
@@ -1136,9 +1157,6 @@ impl SessionState {
         if !file.starts_with(&root) {
             return None;
         }
-        let extension = file
-            .extension()
-            .map(|extension| format!(".{}", extension.to_string_lossy().to_lowercase()))?;
         let snapshot = self
             .settings
             .read_declared("lsp", SettingsScope::User, stop)
@@ -1174,8 +1192,10 @@ impl SessionState {
             position: (0, 0),
         };
         let deadline = Instant::now() + POST_EDIT_TIMEOUT;
-        let Answer::Diagnostics(diagnostics) =
-            server.diagnostics(&query, deadline, stop).await.ok()?
+        let Answer::Diagnostics(diagnostics) = server
+            .diagnostics_best_effort(&query, deadline, stop)
+            .await
+            .ok()?
         else {
             return None;
         };
