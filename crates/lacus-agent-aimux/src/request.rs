@@ -703,9 +703,19 @@ pub(crate) fn convert(
                 .entry("promptCacheKey")
                 .or_insert_with(|| json!(prompt_cache_key));
             if namespace == "openai" && extended_cache_retention {
-                values
-                    .entry("promptCacheRetention")
-                    .or_insert_with(|| json!("24h"));
+                let caps =
+                    aimux_providers::openai::language_model_capabilities::get_model_capabilities(
+                        &request.model_id,
+                    );
+                if caps.supports_configuration_update {
+                    values
+                        .entry("promptCacheOptions")
+                        .or_insert_with(|| json!({ "mode": "explicit", "ttl": "30m" }));
+                } else if supports_openai_24h_cache_retention(&request.model_id) {
+                    values
+                        .entry("promptCacheRetention")
+                        .or_insert_with(|| json!("24h"));
+                }
             }
         }
     }
@@ -763,7 +773,12 @@ pub(crate) fn convert(
             .and_then(Value::as_str)
             .is_some_and(|kind| matches!(kind, "enabled" | "adaptive"))
     {
-        strip_reasoning(&mut options.prompt, &mut cache_prefix_end, kind);
+        strip_reasoning(
+            &mut options.prompt,
+            &mut cache_prefix_end,
+            &mut last_real_user_prompt_idx,
+            kind,
+        );
     }
     if *kind == ProviderKind::Bedrock
         && options
@@ -776,7 +791,12 @@ pub(crate) fn convert(
             .and_then(Value::as_str)
             != Some("enabled")
     {
-        strip_reasoning(&mut options.prompt, &mut cache_prefix_end, kind);
+        strip_reasoning(
+            &mut options.prompt,
+            &mut cache_prefix_end,
+            &mut last_real_user_prompt_idx,
+            kind,
+        );
     }
     if matches!(
         kind,
@@ -786,7 +806,12 @@ pub(crate) fn convert(
             | ProviderKind::Gemini
     ) && reasoning_explicitly_disabled(kind, preset, &options)
     {
-        strip_reasoning(&mut options.prompt, &mut cache_prefix_end, kind);
+        strip_reasoning(
+            &mut options.prompt,
+            &mut cache_prefix_end,
+            &mut last_real_user_prompt_idx,
+            kind,
+        );
     }
     if matches!(
         kind,
@@ -811,20 +836,50 @@ pub(crate) fn convert(
             let tail_is_cacheable = prefix.last().is_some_and(is_cacheable_message);
             if (tail_is_cacheable || cache_prefix_end.is_some()) && !blocks.is_empty() {
                 if blocks.len() >= 2 && cache_breakpoints + 2 <= ANTHROPIC_CACHE_BREAKPOINTS {
-                    // When extended retention is enabled, anchor the penultimate
-                    // stable conversation block at 1h while keeping the rapidly
-                    // changing tool-loop tail at 5m, honoring Anthropic's rule
-                    // that longer TTL breakpoints must precede shorter ones.
-                    let penultimate = blocks[blocks.len() - 2];
                     let tail = blocks[blocks.len() - 1];
-                    mark_message_cache_breakpoint(
-                        &mut options.prompt[penultimate],
-                        cache_breakpoint(extended_cache_retention),
-                    );
-                    mark_message_cache_breakpoint(
-                        &mut options.prompt[tail],
-                        cache_breakpoint(false),
-                    );
+                    if extended_cache_retention {
+                        // Anchor the 1h breakpoint at the last stable block
+                        // strictly before the current user turn so multi-step
+                        // tool loops never promote every intermediate tool
+                        // step from 5m (1.25x) to 1h (2.0x = 3.25x total).
+                        let turn_anchor = last_real_user_prompt_idx.and_then(|turn_start| {
+                            blocks
+                                .iter()
+                                .copied()
+                                .rev()
+                                .find(|&index| index < turn_start && index < tail)
+                        });
+                        if let Some(anchor) = turn_anchor {
+                            mark_message_cache_breakpoint(
+                                &mut options.prompt[anchor],
+                                cache_breakpoint(true),
+                            );
+                            mark_message_cache_breakpoint(
+                                &mut options.prompt[tail],
+                                cache_breakpoint(false),
+                            );
+                        } else {
+                            let penultimate = blocks[blocks.len() - 2];
+                            mark_message_cache_breakpoint(
+                                &mut options.prompt[penultimate],
+                                cache_breakpoint(false),
+                            );
+                            mark_message_cache_breakpoint(
+                                &mut options.prompt[tail],
+                                cache_breakpoint(false),
+                            );
+                        }
+                    } else {
+                        let penultimate = blocks[blocks.len() - 2];
+                        mark_message_cache_breakpoint(
+                            &mut options.prompt[penultimate],
+                            cache_breakpoint(false),
+                        );
+                        mark_message_cache_breakpoint(
+                            &mut options.prompt[tail],
+                            cache_breakpoint(false),
+                        );
+                    }
                 } else if cache_breakpoints < ANTHROPIC_CACHE_BREAKPOINTS
                     && let Some(&index) = blocks.last()
                 {
@@ -1545,9 +1600,28 @@ fn reasoning_explicitly_disabled(
     }
 }
 
+fn supports_openai_24h_cache_retention(model_id: &str) -> bool {
+    let Some(version) =
+        aimux_providers::openai::language_model_capabilities::get_gpt_version(model_id)
+    else {
+        return false;
+    };
+    let is_chat = version
+        .variant
+        .as_deref()
+        .is_some_and(|v| v.starts_with("chat"));
+    let is_nano = version
+        .variant
+        .as_deref()
+        .is_some_and(|v| v.starts_with("nano"));
+    (version.major == 4 && version.minor == Some(1) && !is_nano)
+        || (version.major == 5 && !is_chat && !is_nano)
+}
+
 fn strip_reasoning(
     prompt: &mut Vec<LanguageModelMessage>,
     cache_prefix_end: &mut Option<usize>,
+    last_user_idx: &mut Option<usize>,
     kind: &ProviderKind,
 ) {
     let mut dropped = 0;
@@ -1561,15 +1635,22 @@ fn strip_reasoning(
         }
     }
     let original_end = *cache_prefix_end;
+    let original_user = *last_user_idx;
     let mut removed_before_end = 0usize;
+    let mut removed_before_user = 0usize;
     let mut index = 0;
     prompt.retain(|message| {
         let keep = !matches!(
             message,
             LanguageModelMessage::Assistant { content, .. } if content.is_empty()
         );
-        if !keep && original_end.is_some_and(|end| index < end) {
-            removed_before_end += 1;
+        if !keep {
+            if original_end.is_some_and(|end| index < end) {
+                removed_before_end += 1;
+            }
+            if original_user.is_some_and(|user| index < user) {
+                removed_before_user += 1;
+            }
         }
         index += 1;
         keep
@@ -1579,6 +1660,9 @@ fn strip_reasoning(
         if *end == 0 {
             *cache_prefix_end = None;
         }
+    }
+    if let Some(user) = last_user_idx.as_mut() {
+        *user = user.saturating_sub(removed_before_user);
     }
     for _ in 0..dropped {
         warn_dropped(kind);

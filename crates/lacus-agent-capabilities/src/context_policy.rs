@@ -54,14 +54,22 @@ const TOOL_RESULT_PRUNE_SECONDARY_ABOVE: usize = 4 * 1024;
 /// Superseded file reads are stale by definition, so a smaller result already
 /// earns a compact placeholder.
 const SUPERSEDED_READ_PRUNE_ABOVE: usize = 1024;
-/// Share of the threshold a soft pre-cliff prune starts at.
-const SOFT_PRUNE_START_SHARE: f64 = 0.72;
-/// Upper bound on the soft pre-cliff prune trigger.
+/// Share of the threshold at which an already-cold cache can prune stale tool
+/// results without paying any KV cache invalidation cost.
+const COLD_CACHE_PRUNE_START_SHARE: f64 = 0.50;
+/// Input level near the 200K tiered-pricing cliff where hot-cache pruning is
+/// justified on windows larger than 200K.
 const SOFT_PRUNE_MAX_INPUT: f64 = 175_000.;
-/// The reclaim a soft pre-cliff prune must achieve before it is committed.
+/// Minimum reclaim required for cold-cache microcompaction.
 const SOFT_PRUNE_MIN_SAVED_TOKENS: f64 = 4_000.;
-/// The smallest context window that pays for the 200K pricing cliff guard.
+/// Context windows strictly above 200K can cross the 200K tiered pricing cliff.
 const SOFT_PRUNE_MIN_WINDOW: f64 = 200_000.;
+/// Minimum reclaim required before invalidating a still-hot KV cache near the
+/// 200K cliff, avoiding repeated 4K churn that costs far more to rewrite.
+const HOT_CLIFF_MIN_SAVED_TOKENS: f64 = 20_000.;
+const HOT_CLIFF_MIN_SAVED_SHARE: f64 = 0.15;
+const DEFAULT_CACHE_TTL_MS: u64 = 5 * 60 * 1_000;
+const EXTENDED_CACHE_TTL_MS: u64 = 60 * 60 * 1_000;
 /// Equivalent bytes of one image for tool-result pruning, matching the
 /// model estimate of about 1,600 tokens per image.
 const TOOL_RESULT_IMAGE_BYTES: usize = 6_400;
@@ -1094,6 +1102,7 @@ impl ContextPolicy {
                     &source.turn_id,
                     model.as_ref(),
                     estimate.input,
+                    0.0,
                     &cancel,
                 )
                 .await?
@@ -1116,24 +1125,43 @@ impl ContextPolicy {
         }
         if source.recovery.is_none() && estimate.input < model.threshold_tokens() {
             let threshold = model.threshold_tokens();
-            let soft_prune_at = (threshold * SOFT_PRUNE_START_SHARE).min(SOFT_PRUNE_MAX_INPUT);
-            if model.context_window() >= SOFT_PRUNE_MIN_WINDOW
-                && estimate.input >= soft_prune_at
-                && soft_prune_at < threshold
+            let cache_cold = cache_is_cold(&view.prepared, &view.events);
+            let (eligible, min_saved) = if cache_cold {
+                let cold_start = threshold * COLD_CACHE_PRUNE_START_SHARE;
+                (
+                    estimate.input >= cold_start && cold_start < threshold,
+                    SOFT_PRUNE_MIN_SAVED_TOKENS,
+                )
+            } else {
+                let hot_eligible = model.context_window() > SOFT_PRUNE_MIN_WINDOW
+                    && estimate.input >= SOFT_PRUNE_MAX_INPUT
+                    && SOFT_PRUNE_MAX_INPUT < threshold;
+                let hot_min_saved =
+                    HOT_CLIFF_MIN_SAVED_TOKENS.max(estimate.input * HOT_CLIFF_MIN_SAVED_SHARE);
+                (hot_eligible, hot_min_saved)
+            };
+            if eligible
                 && let Some((pruned, newly_pruned, newly_pruned_uses, _)) = self
                     .pruned_request(
                         &view,
                         &source.turn_id,
                         model.as_ref(),
                         estimate.input,
+                        min_saved,
                         &cancel,
                     )
                     .await?
             {
-                let pruned_estimate = self.estimate(&pruned, model.as_ref(), &view.events)?;
+                // Measure net token savings on the same FullEstimate basis so
+                // ProviderBaseline vs FullEstimate drift never causes false
+                // cache invalidations or suppresses real reclaim.
+                let before_tokens = model.count_tokens(&view.prepared);
+                let after_tokens = model.count_tokens(&pruned);
+                let saved_tokens = (before_tokens - after_tokens).max(0.0);
                 if (!newly_pruned.is_empty() || !newly_pruned_uses.is_empty())
-                    && (estimate.input - pruned_estimate.input) >= SOFT_PRUNE_MIN_SAVED_TOKENS
+                    && saved_tokens >= min_saved
                 {
+                    let pruned_estimate = self.estimate(&pruned, model.as_ref(), &view.events)?;
                     self.commit_pruned(&view, newly_pruned, newly_pruned_uses);
                     ready = pruned;
                     estimate = pruned_estimate;
@@ -1288,6 +1316,7 @@ impl ContextPolicy {
         turn_id: &str,
         model: &dyn ContextModel,
         initial_input: f64,
+        target_reclaim: f64,
         cancel: &CancellationToken,
     ) -> Result<
         Option<(
@@ -1362,8 +1391,8 @@ impl ContextPolicy {
         };
         let threshold = model.threshold_tokens();
         let stop_at = if initial_input < threshold {
-            (threshold * TOOL_RESULT_PRUNE_TARGET_SHARE)
-                .min((initial_input - SOFT_PRUNE_MIN_SAVED_TOKENS).max(0.0))
+            let reclaim = target_reclaim.max(SOFT_PRUNE_MIN_SAVED_TOKENS);
+            (threshold * TOOL_RESULT_PRUNE_TARGET_SHARE).min((initial_input - reclaim).max(0.0))
         } else {
             threshold * TOOL_RESULT_PRUNE_TARGET_SHARE
         };
@@ -2535,6 +2564,32 @@ fn same_request_metadata(left: Option<&RequestMetadata>, right: Option<&RequestM
         }
         _ => false,
     }
+}
+
+fn cache_is_cold(request: &ModelRequest, events: &[Arc<AgentEvent>]) -> bool {
+    let Some(last_usage) = events
+        .iter()
+        .rev()
+        .find(|event| matches!(event.kind, EventKind::ModelUsage(_)))
+    else {
+        return false;
+    };
+    let extended = request
+        .metadata
+        .as_ref()
+        .and_then(|metadata| metadata.extensions.get("promptCacheRetention"))
+        .and_then(Value::as_str)
+        == Some("extended");
+    let ttl_ms = if extended {
+        EXTENDED_CACHE_TTL_MS
+    } else {
+        DEFAULT_CACHE_TTL_MS
+    };
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    now_ms.saturating_sub(last_usage.create_at) >= ttl_ms
 }
 
 fn same_extensions(left: &JsonObject, right: &JsonObject) -> bool {
