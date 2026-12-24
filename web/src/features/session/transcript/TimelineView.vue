@@ -729,6 +729,8 @@ const jumpTarget = ref<number>()
 let jumpTimer: ReturnType<typeof setTimeout> | undefined
 let jumpFrame: number | undefined
 let endFrame: number | undefined
+/** Guard window for programmatic scroll-to-end updates so tall streaming blocks don't drop auto-follow. */
+let autoScrollingUntil = 0
 /** Last turn row index jumped to by `jumpAdjacentTurn` and scroll position at that moment. */
 let lastAdjacentJump: { index: number; scrollTop: number } | undefined
 
@@ -737,7 +739,7 @@ function cancelEndFrame(): void {
   endFrame = undefined
 }
 
-/** Batches streaming scroll-to-end work into one frame, so a burst of deltas scrolls once. */
+/** Batches streaming scroll-to-end work into one frame, applying synchronously before paint. */
 function scheduleToEnd(): void {
   if (typeof requestAnimationFrame !== "function") {
     void toEnd()
@@ -746,14 +748,20 @@ function scheduleToEnd(): void {
   if (endFrame !== undefined) return
   endFrame = requestAnimationFrame(() => {
     endFrame = undefined
-    void toEnd()
+    if (!following.value) return
+    const element = viewport.value
+    if (element === undefined) return
+    autoScrollingUntil = performance.now() + 120
+    element.scrollTop = element.scrollHeight
   })
 }
 
 /** Scrolls the message at `index` into the middle of the view and marks it for a moment. */
 function jumpTo(index: number, behavior: "smooth" | "auto" = "auto"): void {
   lastAdjacentJump = undefined
+  settle()
   following.value = false
+  autoScrollingUntil = 0
   cancelEndFrame()
   virtualizer.value.scrollToIndex(index, { align: "center", behavior })
   jumpTarget.value = index
@@ -1162,9 +1170,11 @@ function onScroll(): void {
   const up = pressing ? top < lastTop : handMove !== undefined && performance.now() - handMove.at < 500 ? handMove.up : undefined
   const resizing = lastHeight !== undefined && lastHeight !== element.clientHeight
   lastHeight = element.clientHeight
+  const autoScrolling = endFrame !== undefined || performance.now() < autoScrollingUntil
   if (distance <= 1) following.value = true
-  else if (up === undefined ? distance > FOLLOW_THRESHOLD_PX && !resizing : up) {
+  else if (up === undefined ? distance > FOLLOW_THRESHOLD_PX && !resizing && !autoScrolling : up) {
     following.value = false
+    autoScrollingUntil = 0
     cancelEndFrame()
   }
   else if (up === false && distance <= FOLLOW_THRESHOLD_PX) following.value = true
@@ -1179,6 +1189,7 @@ function moved(up: boolean): void {
   settle()
   handMove = { up, at: performance.now() }
   if (up) {
+    autoScrollingUntil = 0
     cancelEndFrame()
     if ((viewport.value?.scrollTop ?? 0) > 0) following.value = false
   }
@@ -1224,7 +1235,10 @@ async function toEnd(): Promise<void> {
   await nextTick()
   if (!following.value) return
   const element = viewport.value
-  if (element !== undefined) element.scrollTop = element.scrollHeight
+  if (element !== undefined) {
+    autoScrollingUntil = performance.now() + 120
+    element.scrollTop = element.scrollHeight
+  }
 }
 
 function jumpToLatest(): void {
@@ -1238,7 +1252,9 @@ function jumpToLatest(): void {
 watch([count, totalSize, () => active.value.at(-1) ?? settled.value.at(-1), () => props.running, () => props.shellRuns?.length, () => props.shellRuns?.at(-1)?.output.length], () => {
   if (returning !== undefined) returnToPlace()
   else if (following.value) scheduleToEnd()
-  void nextTick(loadOlderNearTop)
+  if (props.loadOlder !== undefined && (!following.value || lastHeight === undefined || totalSize.value <= lastHeight + 1)) {
+    void nextTick(loadOlderNearTop)
+  }
 })
 
 /**
@@ -1269,6 +1285,7 @@ function settle(): void {
 
 // The cards and the queue below the view change its height without a scroll: keep the end in view.
 const resized = new ResizeObserver(() => {
+  if (viewport.value !== undefined) lastHeight = viewport.value.clientHeight
   if (returning === undefined && following.value) scheduleToEnd()
   void nextTick(loadOlderNearTop)
 })
@@ -1362,6 +1379,7 @@ onActivated(() => {
   if (props.running) startTicker()
   attachResize()
   void nextTick(() => {
+    if (jumpTarget.value !== undefined) return
     if (following.value) {
       void toEnd()
       return

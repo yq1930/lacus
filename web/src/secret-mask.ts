@@ -21,6 +21,9 @@ const RULES: readonly Rule[] = [
   { pattern: /\b[A-Za-z0-9_.-]*?(?:password|passwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|credentials?)[A-Za-z0-9_-]*["']?\s*(?::=|[:=])\s*(["'`]?)([^\s"'`,;&<>(){}[\]]+)/dgi, group: 2, assignment: true },
 ]
 
+/** Fast pre-check covering all secret patterns so normal prose/code skips running all 12 rules. */
+const LIKELY_SECRET = /-----BEGIN |sk-|gh[pousr]_|github_pat_|glpat-|AKIA|ASIA|xox[abposr]-|AIza|eyJ|bearer\s|:\/\/[^\s:/@]+:|password|passwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|credentials?/i
+
 /**
  * `text` with each secret masked: keys and tokens of known formats, values
  * assigned to names such as `password`, `token` or `api_key`, passwords in
@@ -28,6 +31,7 @@ const RULES: readonly Rule[] = [
  * first 8; every other character but whitespace becomes `fill`.
  */
 export function maskSecrets(text: string, fill = "*"): string {
+  if (text === "" || !LIKELY_SECRET.test(text)) return text
   const found: [number, number][] = []
   for (const rule of RULES) {
     for (const match of text.matchAll(rule.pattern)) {

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, provide, ref, watch, type Component } from "vue"
+import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, provide, ref, watch, type Component } from "vue"
 import { RouterLink, useRoute, useRouter } from "vue-router"
 import { useI18n } from "vue-i18n"
 import { ArrowLeftRight, Download, Gauge, ListChecks, Menu, PanelRight, Paperclip, Repeat, RotateCcw, Square, Target, TextSearch, Users, X } from "lucide-vue-next"
@@ -53,8 +53,11 @@ import { usePanesStore } from "../../stores/panes"
 import { useUiStore, type Pane } from "../../stores/ui"
 import { classifyDroppedItems, readDroppedFile, type DesktopDropEvent } from "../../desktop"
 
+defineOptions({ name: "ChatPage" })
+
 /** A Session's transcript and composer; `pane` is "split" for the one shown beside the routed Session. */
 const props = defineProps<{ sessionId: string; pane?: Pane; message?: unknown }>()
+const active = ref(true)
 const { t } = useI18n()
 const models = useModelsStore()
 const chat = useChatStore()
@@ -84,17 +87,28 @@ const messageTarget = computed(() => {
   const sequence = Number(value)
   if (Number.isSafeInteger(sequence) && sequence > 0) return sequence
 })
-watch([messageTarget, () => view.value?.status, transcript], async ([sequence, status, timeline], _, onCleanup) => {
-  if (sequence === undefined || status !== "ready" || timeline === undefined) return
+watch([active, messageTarget, () => view.value?.status, transcript], async ([isActive, sequence, status, timeline], _, onCleanup) => {
+  if (!isActive || sequence === undefined || status !== "ready" || timeline === undefined) return
   let stale = false
   onCleanup(() => { stale = true })
-  if (timeline.jumpToMessage(sequence)) return
+  const clearQuery = () => {
+    if (route.name === "chat-session" && route.params.sessionId === props.sessionId && route.query.message !== undefined) {
+      const { message: _, ...rest } = route.query
+      void router.replace({ query: rest })
+    }
+  }
+  if (timeline.jumpToMessage(sequence)) {
+    clearQuery()
+    return
+  }
   const loaded = await chat.loadOlder(props.sessionId, sequence)
   await nextTick()
-  if (!stale && (!loaded || !timeline.jumpToMessage(sequence))) {
+  if (stale) return
+  if (!loaded || !timeline.jumpToMessage(sequence)) {
     toast.push({ tone: "danger", title: t("timeline.messageUnavailable") })
   }
-}, { flush: "post" })
+  clearQuery()
+}, { flush: "post", immediate: true })
 /** Every message main took and every chapter marked on it, for the transcript rail and its contents; none where the daemon does not list them. */
 const listed = ref<{ sessionId: string; prompts: readonly SessionPrompt[]; chapters: readonly SessionChapter[] }>()
 const prompts = computed(() => listed.value?.sessionId === props.sessionId ? listed.value.prompts : [])
@@ -254,10 +268,10 @@ const approvalKeyboard = computed(() => split.value === (ui.activePane === "spli
 /** Whether main's question and plan cards may take focus: the pane is active and main shows, by the approvals' rule. */
 const promptKeyboard = computed(() => split.value === (ui.activePane === "split") && ui.approvalKeyboard(props.sessionId, MAIN_BRANCH, [{ branchId: MAIN_BRANCH }]))
 const composer = ref<InstanceType<typeof ComposerPanel>>()
-watch(prompted, (active, wasActive) => {
-  if (!wasActive || active || split.value !== (ui.activePane === "split")) return
+watch(prompted, (isPrompted, wasPrompted) => {
+  if (!active.value || !wasPrompted || isPrompted || split.value !== (ui.activePane === "split")) return
   void nextTick(() => {
-    if (typeof document === "undefined" || document.querySelector?.("dialog[open]") !== null) return
+    if (!active.value || typeof document === "undefined" || document.querySelector?.("dialog[open]") !== null) return
     const current = document.activeElement
     if (current === null || current === document.body) composer.value?.focus()
   })
@@ -329,10 +343,45 @@ function onNativeDragDrop(event: Event): void {
   composer.value.focus()
 }
 
-onMounted(() => { if (typeof window !== "undefined") window.addEventListener?.("lacus:drag-drop", onNativeDragDrop) })
+let nativeDropAttached = false
+function attachNativeDrop(): void {
+  if (nativeDropAttached || typeof window === "undefined") return
+  nativeDropAttached = true
+  window.addEventListener?.("lacus:drag-drop", onNativeDragDrop)
+}
+function detachNativeDrop(): void {
+  if (!nativeDropAttached || typeof window === "undefined") return
+  nativeDropAttached = false
+  window.removeEventListener?.("lacus:drag-drop", onNativeDragDrop)
+}
+
+onMounted(() => {
+  active.value = true
+  attachNativeDrop()
+})
+onActivated(() => {
+  active.value = true
+  attachNativeDrop()
+  attachComposer()
+  if (view.value?.status === "ready" && !view.value.running && view.value.methods.includes("session.context.usage")) {
+    void readContext().catch(() => {})
+  }
+  if (view.value?.status === "ready" && usageReportAvailable.value) {
+    void readUsageReport()
+  }
+})
+onDeactivated(() => {
+  active.value = false
+  dropping.value = false
+  detachNativeDrop()
+  detachComposer()
+})
 onBeforeUnmount(() => {
+  active.value = false
   unmounted = true
-  if (typeof window !== "undefined") window.removeEventListener?.("lacus:drag-drop", onNativeDragDrop)
+  dropping.value = false
+  detachNativeDrop()
+  detachComposer()
 })
 const contextUsage = ref<ContextUsage>()
 watch(contextUsage, (reading) => {
@@ -391,15 +440,24 @@ watch(() => ui.composerInsert, (request) => {
 // A shortcut opens a menu of the composer in the pane the operator is in; within the key press,
 // which a file chooser needs.
 watch(() => ui.composerMenu, (request) => {
-  if (request === undefined || request.pane !== (props.pane ?? "main")) return
+  if (!active.value || request === undefined || request.pane !== (props.pane ?? "main")) return
   ui.composerMenu = undefined
   composer.value?.openMenu(request.menu)
 }, { flush: "sync" })
 // The command palette lists and runs the `/` commands of the composer in the pane it was opened from.
-onBeforeUnmount(ui.registerComposer(props.pane ?? "main", {
-  commands: () => composer.value?.paletteCommands() ?? [],
-  run: (name) => composer.value?.runFromPalette(name),
-}))
+let unregisterComposer: (() => void) | undefined
+function attachComposer(): void {
+  if (unregisterComposer !== undefined) return
+  unregisterComposer = ui.registerComposer(props.pane ?? "main", {
+    commands: () => composer.value?.paletteCommands() ?? [],
+    run: (name) => composer.value?.runFromPalette(name),
+  })
+}
+function detachComposer(): void {
+  unregisterComposer?.()
+  unregisterComposer = undefined
+}
+attachComposer()
 
 const listSkills = computed(() => {
   const cwd = summary.value?.cwd
@@ -492,7 +550,7 @@ const contextActions = computed<ContextActions | undefined>(() => {
 // when the draft is empty and nothing else waits for the user (PromptSuggestion §4.2).
 watch(() => [props.sessionId, view.value?.completedTurn] as const, ([sessionId, turnId], [shownBefore]) => {
   const session = view.value
-  if (turnId === undefined || sessionId !== shownBefore || session === undefined || !session.methods.includes("session.suggestion.request")) return
+  if (!active.value || turnId === undefined || sessionId !== shownBefore || session === undefined || !session.methods.includes("session.suggestion.request")) return
   if (session.approvals.length > 0 || session.questions.length > 0 || session.reviews.length > 0 || session.goal?.status.kind === "active" || session.loop !== undefined) return
   const draft = drafts.get(`session:${sessionId}:main`)
   if (draft.text !== "" || draft.images.length > 0 || draft.pastes.length > 0 || draft.files.length > 0) return
@@ -611,13 +669,13 @@ function stopRun(): void {
 
 // ⌘F, which AppShell hands to the pane the operator is in: the transcript's find bar.
 watch(() => ui.findRequest, (request) => {
-  if (request === undefined || request.pane !== (props.pane ?? "main")) return
+  if (!active.value || request === undefined || request.pane !== (props.pane ?? "main")) return
   ui.findRequest = undefined
   void transcript.value?.openFind()
 }, { flush: "sync" })
 
 watch(() => ui.turnNavRequest, (request) => {
-  if (request === undefined || request.pane !== (props.pane ?? "main")) return
+  if (!active.value || request === undefined || request.pane !== (props.pane ?? "main")) return
   ui.turnNavRequest = undefined
   transcript.value?.jumpAdjacentTurn(request.direction)
 }, { flush: "sync" })
@@ -679,7 +737,7 @@ function exportFromMenu(): void {
 // find bar closes first, so the key does not also stop the run; an approval prompt keeps Escape for
 // its rejection.
 watch(() => ui.interruptRequest, (request) => {
-  if (request === undefined || request.pane !== (props.pane ?? "main")) return
+  if (!active.value || request === undefined || request.pane !== (props.pane ?? "main")) return
   ui.interruptRequest = undefined
   if (transcript.value?.dismissFind() === true) return
   if (approval.value === undefined) stopRun()

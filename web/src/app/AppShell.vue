@@ -635,7 +635,11 @@ function pressMain(event: PointerEvent): void {
           <div><p>{{ t("brand.product") }} {{ connection.hello?.serverVersion }}</p><strong>{{ pageTitle }}</strong></div>
         </header>
         <p v-if="connection.phase === 'reconnecting'" class="reconnect-banner" role="status">{{ t("page.reconnecting") }}</p>
-        <RouterView :key="settingsRoute ? 'settings' : route.fullPath" />
+        <RouterView v-slot="{ Component, route: current }">
+          <KeepAlive :max="4" include="ChatPage">
+            <component :is="Component" :key="current.name === 'chat-session' ? `chat:${String(current.params.sessionId)}` : (settingsRoute ? 'settings' : current.fullPath)" />
+          </KeepAlive>
+        </RouterView>
       </main>
 
       <div

@@ -100,7 +100,48 @@ const codeBlockOptions = computed(() => ({
 }))
 const MarkdownRender = shallowRef(renderer)
 const mask = useSecretMask()
-const masked = computed(() => mask.value(props.content, HIDDEN))
+/** True when a completed paragraph boundary can safely be masked once without straddling a multi-line secret. */
+function safeMaskSplit(prefix: string): boolean {
+  return !prefix.includes("-----BEGIN ")
+    && !/\bbearer\s*$/i.test(prefix)
+    && !/[:=]\s*["'`]?$/.test(prefix.trimEnd())
+}
+let maskCache: { fn: (text: string, fill?: string) => string; rawPrefix: string; maskedPrefix: string } | undefined
+const masked = computed(() => {
+  const fn = mask.value
+  const content = props.content
+  if (props.final || content.length < 512) {
+    maskCache = undefined
+    return fn(content, HIDDEN)
+  }
+  if (maskCache !== undefined && maskCache.fn === fn && content.startsWith(maskCache.rawPrefix)) {
+    const tail = content.slice(maskCache.rawPrefix.length)
+    const boundary = tail.lastIndexOf("\n\n")
+    if (boundary > 0) {
+      const committed = tail.slice(0, boundary + 2)
+      if (safeMaskSplit(committed)) {
+        maskCache = {
+          fn,
+          rawPrefix: maskCache.rawPrefix + committed,
+          maskedPrefix: maskCache.maskedPrefix + fn(committed, HIDDEN),
+        }
+        return maskCache.maskedPrefix + fn(tail.slice(boundary + 2), HIDDEN)
+      }
+    }
+    return maskCache.maskedPrefix + fn(tail, HIDDEN)
+  }
+  const boundary = content.lastIndexOf("\n\n")
+  if (boundary > 0) {
+    const rawPrefix = content.slice(0, boundary + 2)
+    if (safeMaskSplit(rawPrefix)) {
+      const maskedPrefix = fn(rawPrefix, HIDDEN)
+      maskCache = { fn, rawPrefix, maskedPrefix }
+      return maskedPrefix + fn(content.slice(boundary + 2), HIDDEN)
+    }
+  }
+  maskCache = undefined
+  return fn(content, HIDDEN)
+})
 const hiding = computed(() => masked.value !== props.content)
 /** GitHub's `> [!NOTE]` alerts become admonitions; while a mask is in effect its stand-in goes back to `*`. */
 const parseOptions = computed<ParseOptions>(() => {

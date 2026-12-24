@@ -45,27 +45,108 @@ function imageNode(codeBlock: Component): FunctionalComponent<ImageNodeProps> {
 
 type ParserCall = { id: string, action: string, payload: { code: string, theme: "light" | "dark" } }
 
+const MERMAID_STREAM_DEBOUNCE_MS = 180
+const MERMAID_STREAM_MAX_WAIT_MS = 400
+const MERMAID_RECENT_TTL_MS = 3000
+
 /**
  * markstream checks a diagram's syntax in a parser worker while it streams, and when the reply
  * completes with no worker set it draws "No worker instance set" where the diagram belongs. This
  * stands in for that worker on the main thread, where markstream's own fallback parses too, with
  * the mermaid already loaded for drawing. It answers `canParse`; it declines `findPrefix`, and
- * markstream falls back to its own guess at the longest drawable prefix.
+ * markstream falls back to its own guess at the longest drawable prefix. Rapid streaming updates
+ * of the same diagram are coalesced so `mermaid.parse` does not run on every token.
  */
 function inlineMermaidParser(): Worker {
+  type PendingEntry = { call: ParserCall; timer: ReturnType<typeof setTimeout>; queuedAt: number }
+  const pending: PendingEntry[] = []
+  const recent: Array<{ code: string; theme: string; at: number }> = []
+  const reply = (data: { id: string; ok: true; result: boolean } | { id: string; ok: false; error: string }) => {
+    parser.onmessage?.({ data } as MessageEvent)
+  }
+  const run = (call: ParserCall) => {
+    void canParse(call.action, call.payload)
+      .then(
+        result => ({ id: call.id, ok: true as const, result }),
+        (error: unknown) => ({ id: call.id, ok: false as const, error: error instanceof Error ? error.message : String(error) }),
+      )
+      .then(reply)
+  }
+  const isStreamingContinuation = (prev: string, next: string): boolean => {
+    if (next.startsWith(prev)) return true
+    if (prev.length >= 16 && next.startsWith(prev.slice(0, prev.length - 4))) return true
+    return false
+  }
+  const recordRecent = (code: string, theme: string, now: number) => {
+    for (let index = recent.length - 1; index >= 0; index -= 1) {
+      if (now - recent[index]!.at > MERMAID_RECENT_TTL_MS) recent.splice(index, 1)
+    }
+    const existing = recent.find((entry) => entry.theme === theme && isStreamingContinuation(entry.code, code))
+    if (existing !== undefined) {
+      existing.code = code
+      existing.at = now
+    } else {
+      recent.push({ code, theme, at: now })
+      if (recent.length > 16) recent.shift()
+    }
+  }
   const parser = {
     onmessage: null as ((event: MessageEvent) => void) | null,
     onerror: null,
     onmessageerror: null,
-    postMessage({ id, action, payload }: ParserCall): void {
-      void canParse(action, payload)
-        .then(
-          result => ({ id, ok: true, result }),
-          (error: unknown) => ({ id, ok: false, error: error instanceof Error ? error.message : String(error) }),
-        )
-        .then(data => parser.onmessage?.({ data } as MessageEvent))
+    postMessage(call: ParserCall): void {
+      if (call.action !== "canParse") {
+        run(call)
+        return
+      }
+      const now = Date.now()
+      const { code, theme } = call.payload
+      const matchIndex = pending.findIndex((entry) => entry.call.payload.theme === theme && isStreamingContinuation(entry.call.payload.code, code))
+      if (matchIndex !== -1) {
+        const prev = pending[matchIndex]!
+        clearTimeout(prev.timer)
+        pending.splice(matchIndex, 1)
+        reply({ id: prev.call.id, ok: false, error: "superseded" })
+        recordRecent(code, theme, now)
+        const waited = now - prev.queuedAt
+        if (waited >= MERMAID_STREAM_MAX_WAIT_MS) {
+          run(call)
+          return
+        }
+        const delay = Math.min(MERMAID_STREAM_DEBOUNCE_MS, MERMAID_STREAM_MAX_WAIT_MS - waited)
+        const entry: PendingEntry = {
+          call,
+          queuedAt: prev.queuedAt,
+          timer: setTimeout(() => {
+            const idx = pending.indexOf(entry)
+            if (idx !== -1) pending.splice(idx, 1)
+            run(entry.call)
+          }, delay),
+        }
+        pending.push(entry)
+        return
+      }
+      const continuing = recent.some((entry) => now - entry.at <= MERMAID_RECENT_TTL_MS && entry.theme === theme && isStreamingContinuation(entry.code, code))
+      recordRecent(code, theme, now)
+      if (!continuing) {
+        run(call)
+        return
+      }
+      const entry: PendingEntry = {
+        call,
+        queuedAt: now,
+        timer: setTimeout(() => {
+          const idx = pending.indexOf(entry)
+          if (idx !== -1) pending.splice(idx, 1)
+          run(entry.call)
+        }, MERMAID_STREAM_DEBOUNCE_MS),
+      }
+      pending.push(entry)
     },
-    terminate(): void {},
+    terminate(): void {
+      for (const entry of pending.splice(0)) clearTimeout(entry.timer)
+      recent.length = 0
+    },
   }
   return parser as unknown as Worker
 }
