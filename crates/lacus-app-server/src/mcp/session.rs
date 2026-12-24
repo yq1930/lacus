@@ -21,7 +21,8 @@ use lacus_agent_runtime::{
     TimelineQueryDirection, TimelineQueryOrderBy, TimelineQueryScope,
 };
 use lacus_agent_types::{
-    EventKind, ToolCall, ToolContent, ToolDefinition, ToolMetadata, ToolResult, ToolSource,
+    EventKind, JsonSchema, SchemaType, ToolCall, ToolContent, ToolDefinition, ToolMetadata,
+    ToolResult, ToolSource,
 };
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, InstanceId, Key, TypeKey};
 use rutis::{Ctx, Error};
@@ -732,6 +733,7 @@ impl McpSession {
                 .as_deref()
                 .unwrap_or(&[])
                 .join(", ");
+            let params = format_tool_params(&definition.input_schema);
             output.push_str(&format!(
                 "- {} (server: {}, original: {})\n  description: {}\n  required: {}\n",
                 tool.name,
@@ -748,6 +750,9 @@ impl McpSession {
                     &required
                 }
             ));
+            if !params.is_empty() {
+                output.push_str(&format!("  params: {params}\n"));
+            }
         }
         output.push_str(
             "\nThese tools are loaded into this session and are immediately callable on the next turn.",
@@ -774,15 +779,20 @@ impl ToolProvider for Sources {
             return entries.into_iter().map(|(_, set)| set).collect();
         }
         let mut deferred = self.0.deferred.lock().unwrap();
+        let settled = self.settled();
         if !deferred.deferred_active {
             let total_eligible: usize = entries
                 .iter()
                 .map(|(_, set)| eligible_tool_count(self.0.allowed_tools.as_deref(), set))
                 .sum();
             if total_eligible <= self.0.defer_threshold {
-                for (id, set) in &entries {
-                    if !set.tools.is_empty() {
-                        deferred.inline_servers.insert(id.clone());
+                // Only lock servers into `inline_servers` once initial warmup has
+                // settled, preventing async connection-race prefix churn across restarts.
+                if settled {
+                    for (id, set) in &entries {
+                        if !set.tools.is_empty() {
+                            deferred.inline_servers.insert(id.clone());
+                        }
                     }
                 }
                 return entries.into_iter().map(|(_, set)| set).collect();
@@ -855,6 +865,76 @@ impl ToolProvider for Sources {
             Ok(())
         })
     }
+}
+
+fn format_tool_params(schema: &JsonSchema) -> String {
+    const MAX_PARAMS: usize = 12;
+    let Some(properties) = schema.properties.as_ref() else {
+        return String::new();
+    };
+    if properties.is_empty() {
+        return String::new();
+    }
+    let required: HashSet<&str> = schema
+        .required
+        .as_deref()
+        .unwrap_or(&[])
+        .iter()
+        .map(String::as_str)
+        .collect();
+    let mut ordered: Vec<(&String, &JsonSchema, bool)> = properties
+        .iter()
+        .map(|(name, prop)| (name, prop, required.contains(name.as_str())))
+        .collect();
+    ordered.sort_by(|left, right| right.2.cmp(&left.2).then_with(|| left.0.cmp(right.0)));
+    let total = ordered.len();
+    let mut parts: Vec<String> = ordered
+        .into_iter()
+        .take(MAX_PARAMS)
+        .map(|(name, prop, is_req)| {
+            format!(
+                "{name}{}: {}",
+                if is_req { "*" } else { "?" },
+                compact_schema_type(prop)
+            )
+        })
+        .collect();
+    if total > MAX_PARAMS {
+        parts.push(format!("(+{} more)", total - MAX_PARAMS));
+    }
+    parts.join(", ")
+}
+
+fn compact_schema_type(schema: &JsonSchema) -> String {
+    let base = match schema.schema_type {
+        Some(SchemaType::String) => "string".to_owned(),
+        Some(SchemaType::Integer) => "integer".to_owned(),
+        Some(SchemaType::Number) => "number".to_owned(),
+        Some(SchemaType::Boolean) => "boolean".to_owned(),
+        Some(SchemaType::Object) => "object".to_owned(),
+        Some(SchemaType::Null) => "null".to_owned(),
+        Some(SchemaType::Array) => {
+            if let Some(items) = schema.items.as_deref() {
+                format!("{}[]", compact_schema_type(items))
+            } else {
+                "array".to_owned()
+            }
+        }
+        None => "any".to_owned(),
+    };
+    let Some(enums) = schema.enum_values.as_ref().filter(|vals| !vals.is_empty()) else {
+        return base;
+    };
+    let shown: Vec<String> = enums
+        .iter()
+        .take(5)
+        .map(|val| match val {
+            serde_json::Value::String(s) => s.chars().take(20).collect(),
+            other => other.to_string().chars().take(20).collect(),
+        })
+        .collect();
+    let suffix = if enums.len() > 5 { "|…" } else { "" };
+    format!("{base}({}{suffix})", shown.join("|"))
 }
 
 fn allowed_tool(
@@ -969,6 +1049,9 @@ async fn hydrate_activated(owner: &McpSession) {
             }
         }
         deferred.inline_servers.extend(inline_ids);
+        if has_search {
+            deferred.deferred_active = true;
+        }
         if !tool_sources.is_empty() && !has_search {
             // This branch's adopted configuration had no deferred search source,
             // so every MCP tool was inline; hydrating `activated` would duplicate them.

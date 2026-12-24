@@ -1338,15 +1338,20 @@ impl AgentLoop {
         Ok(())
     }
 }
-const LOOP_GUARD_WINDOW: usize = 12;
+const LOOP_GUARD_WINDOW: usize = 16;
 const LOOP_GUARD_HINT_FAILURES: usize = 2;
+const LOOP_GUARD_TARGET_HINT_FAILURES: usize = 3;
 const LOOP_GUARD_STOP_FAILURES: usize = 4;
+const LOOP_GUARD_HARD_STOP_FAILURES: usize = 6;
 const LOOP_GUARD_REPEATS: usize = 3;
+const LOOP_GUARD_OSCILLATION_REPEATS: usize = 4;
 const LOOP_ERROR_HEAD_CHARS: usize = 160;
+const LOOP_TARGET_KEY_CHARS: usize = 120;
 
 /// The recent tool calls of one branch's running loop, used to append a
 /// correction hint to a tool result when the model repeats the same failing
-/// or unchanged call instead of changing approach.
+/// or unchanged call (either consecutively or in an oscillating cycle) instead
+/// of changing approach.
 #[derive(Default)]
 pub(crate) struct LoopGuard {
     recent: VecDeque<LoopRecord>,
@@ -1355,6 +1360,7 @@ pub(crate) struct LoopGuard {
 struct LoopRecord {
     tool: String,
     args: String,
+    target_key: String,
     is_error: bool,
     error_head: String,
     output: String,
@@ -1371,6 +1377,7 @@ impl LoopGuard {
                 continue;
             };
             let args = hash_text(&canonical_args(&call.input));
+            let target_key = extract_target_key(&call.input);
             let is_error = item.result.is_error == Some(true);
             let error_head = if is_error {
                 normalized_error_head(&result_text(&item.result.content))
@@ -1379,7 +1386,7 @@ impl LoopGuard {
             };
             let output =
                 hash_text(&serde_json::to_string(&item.result.content).unwrap_or_default());
-            let failures = if is_error {
+            let consec_failures = if is_error {
                 1 + self
                     .recent
                     .iter()
@@ -1394,7 +1401,36 @@ impl LoopGuard {
             } else {
                 0
             };
-            let repeats = 1 + self
+            let window_exact_failures = if is_error {
+                1 + self
+                    .recent
+                    .iter()
+                    .filter(|record| {
+                        record.tool == call.name
+                            && record.args == args
+                            && record.is_error
+                            && record.error_head == error_head
+                    })
+                    .count()
+            } else {
+                0
+            };
+            let window_target_failures =
+                if is_error && !target_key.is_empty() && !error_head.is_empty() {
+                    1 + self
+                        .recent
+                        .iter()
+                        .filter(|record| {
+                            record.tool == call.name
+                                && record.target_key == target_key
+                                && record.is_error
+                                && record.error_head == error_head
+                        })
+                        .count()
+                } else {
+                    0
+                };
+            let consec_repeats = 1 + self
                 .recent
                 .iter()
                 .rev()
@@ -1402,17 +1438,59 @@ impl LoopGuard {
                     record.tool == call.name && record.args == args && record.output == output
                 })
                 .count();
-            let note = if failures >= LOOP_GUARD_STOP_FAILURES {
+            let window_repeats = if !is_error {
+                1 + self
+                    .recent
+                    .iter()
+                    .filter(|record| {
+                        record.tool == call.name
+                            && record.args == args
+                            && !record.is_error
+                            && record.output == output
+                    })
+                    .count()
+            } else {
+                0
+            };
+            let exact_failures = consec_failures.max(window_exact_failures);
+            let note = if exact_failures >= LOOP_GUARD_HARD_STOP_FAILURES
+                || window_target_failures >= LOOP_GUARD_HARD_STOP_FAILURES
+            {
+                let count = exact_failures.max(window_target_failures);
                 Some(format!(
-                    "[LOOP_GUARD] The same tool call has failed {failures} times consecutively with no progress. Stop repeating it immediately; change your approach or explain the blocker to the user."
+                    "[LOOP_GUARD] Critical: `{}` has failed {count} times in the last {LOOP_GUARD_WINDOW} calls with the same error and no progress. Do NOT call this tool again; stop retrying immediately and explain the blocker to the user.",
+                    call.name
                 ))
-            } else if !is_error && repeats >= LOOP_GUARD_REPEATS {
+            } else if consec_failures >= LOOP_GUARD_STOP_FAILURES {
                 Some(format!(
-                    "[LOOP_GUARD] The same tool call returned identical output {repeats} times. Stop repeating it immediately; change your approach or explain the blocker to the user."
+                    "[LOOP_GUARD] The same tool call has failed {consec_failures} times consecutively with no progress. Stop repeating it immediately; change your approach or explain the blocker to the user."
                 ))
-            } else if failures >= LOOP_GUARD_HINT_FAILURES {
+            } else if window_exact_failures >= LOOP_GUARD_STOP_FAILURES {
                 Some(format!(
-                    "[Hint] The same tool call has failed {failures} times with the same error. Check the arguments or try a different approach instead of repeating it."
+                    "[LOOP_GUARD] The same tool call (`{}`) has failed {window_exact_failures} times across an oscillating cycle in the last {LOOP_GUARD_WINDOW} calls with no progress. Break the cycle immediately; change your approach or explain the blocker to the user.",
+                    call.name
+                ))
+            } else if window_target_failures >= LOOP_GUARD_STOP_FAILURES {
+                Some(format!(
+                    "[LOOP_GUARD] `{}` on `{target_key}` has failed {window_target_failures} times with the same error. Stop retrying minor argument tweaks; re-inspect the target state or explain the blocker to the user.",
+                    call.name
+                ))
+            } else if !is_error
+                && (consec_repeats >= LOOP_GUARD_REPEATS
+                    || window_repeats >= LOOP_GUARD_OSCILLATION_REPEATS)
+            {
+                let count = consec_repeats.max(window_repeats);
+                Some(format!(
+                    "[LOOP_GUARD] The same tool call returned identical output {count} times. Stop repeating it immediately; change your approach or explain the blocker to the user."
+                ))
+            } else if exact_failures >= LOOP_GUARD_HINT_FAILURES {
+                Some(format!(
+                    "[Hint] The same tool call has failed {exact_failures} times with the same error. Check the arguments or try a different approach instead of repeating it."
+                ))
+            } else if window_target_failures >= LOOP_GUARD_TARGET_HINT_FAILURES {
+                Some(format!(
+                    "[Hint] `{}` on `{target_key}` has failed {window_target_failures} times with the same error. Re-read the current file or precondition instead of repeating similar edits.",
+                    call.name
                 ))
             } else {
                 None
@@ -1423,6 +1501,7 @@ impl LoopGuard {
             self.recent.push_back(LoopRecord {
                 tool: call.name.clone(),
                 args,
+                target_key,
                 is_error,
                 error_head,
                 output,
@@ -1432,6 +1511,27 @@ impl LoopGuard {
             }
         }
     }
+}
+
+fn extract_target_key(input: &JsonObject) -> String {
+    const KEYS: &[&str] = &[
+        "path",
+        "file_path",
+        "filePath",
+        "url",
+        "command",
+        "cmd",
+        "query",
+    ];
+    for key in KEYS {
+        if let Some(value) = input.get(*key).and_then(|v| v.as_str()) {
+            let trimmed = value.trim();
+            if !trimmed.is_empty() {
+                return trimmed.chars().take(LOOP_TARGET_KEY_CHARS).collect();
+            }
+        }
+    }
+    String::new()
 }
 
 fn canonical_args(input: &JsonObject) -> String {

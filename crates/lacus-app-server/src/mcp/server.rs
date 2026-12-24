@@ -53,6 +53,8 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 pub(super) const DIAGNOSTIC_BYTES: usize = 4 * 1024;
 const MCP_INLINE_TEXT_MAX_BYTES: usize = 30 * 1024;
 const MCP_OFFLOAD_PREVIEW_MAX_BYTES: usize = 8 * 1024;
+const MCP_MAX_RESULT_IMAGES: usize = 4;
+const MCP_MAX_RESULT_IMAGE_TOTAL_BYTES: usize = 4 * 1024 * 1024;
 
 pub(super) fn bounded_diagnostic(mut message: String) -> String {
     message.truncate(message.floor_char_boundary(DIAGNOSTIC_BYTES));
@@ -1404,11 +1406,28 @@ fn scaled_image(mime_type: String, data: String) -> (String, String) {
     }
 }
 
-/// Scales the model-facing image blocks off the async worker threads; the
-/// widget path's `call_result` keeps the server's bytes untouched.
+/// Scales the model-facing image blocks off the async worker threads and
+/// enforces per-result image count and total payload limits so screenshot-heavy
+/// MCP servers cannot blow up context. The widget path's `call_result` keeps
+/// the server's bytes untouched.
 async fn scale_result_images(content: &mut Vec<ContentBlock>) {
     let blocks = std::mem::take(content);
-    let scaled = futures_util::stream::iter(blocks.into_iter().map(|mut block| async move {
+    let mut kept_for_scale = Vec::with_capacity(blocks.len());
+    let mut seen_images: usize = 0;
+    let mut omitted_images: usize = 0;
+    let mut omitted_bytes: usize = 0;
+    for block in blocks {
+        if let ContentBlock::Image { ref source } = block {
+            seen_images += 1;
+            if seen_images > MCP_MAX_RESULT_IMAGES {
+                omitted_images += 1;
+                omitted_bytes += source.data.as_ref().map_or(0, String::len);
+                continue;
+            }
+        }
+        kept_for_scale.push(block);
+    }
+    let scaled = futures_util::stream::iter(kept_for_scale.into_iter().map(|mut block| async move {
         let ContentBlock::Image { source } = &mut block else {
             return Some(block);
         };
@@ -1430,7 +1449,29 @@ async fn scale_result_images(content: &mut Vec<ContentBlock>) {
     .buffered(4)
     .collect::<Vec<Option<ContentBlock>>>()
     .await;
-    *content = scaled.into_iter().flatten().collect();
+    let mut total_image_bytes: usize = 0;
+    let mut result = Vec::with_capacity(scaled.len() + 1);
+    for block in scaled.into_iter().flatten() {
+        if let ContentBlock::Image { ref source } = block {
+            let bytes = source.data.as_ref().map_or(0, String::len);
+            if total_image_bytes.saturating_add(bytes) > MCP_MAX_RESULT_IMAGE_TOTAL_BYTES {
+                omitted_images += 1;
+                omitted_bytes += bytes;
+                continue;
+            }
+            total_image_bytes += bytes;
+        }
+        result.push(block);
+    }
+    if omitted_images > 0 {
+        result.push(ContentBlock::Text {
+            text: format!(
+                "[Omitted {omitted_images} additional MCP image block(s) ({omitted_bytes} bytes) to stay within the per-tool image limit (max {MCP_MAX_RESULT_IMAGES} images / {} MiB). Narrow your query or inspect fewer items at once.]",
+                MCP_MAX_RESULT_IMAGE_TOTAL_BYTES / (1024 * 1024)
+            ),
+        });
+    }
+    *content = result;
 }
 
 /// Whether an existing text block already carries the structured content
