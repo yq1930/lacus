@@ -621,7 +621,7 @@ impl SummaryStrategy {
         system: &str,
     ) -> Result<Option<String>, HostError> {
         if let Some(text) = self
-            .summarize_auxiliary(earlier, chunk, stats, cancel, system)
+            .summarize_auxiliary(input, earlier, chunk, stats, cancel, system)
             .await?
         {
             return Ok(Some(text));
@@ -671,6 +671,7 @@ impl SummaryStrategy {
     /// the auxiliary call failed in a recoverable way.
     async fn summarize_auxiliary(
         &self,
+        input: &CompactionInput,
         earlier: Option<&str>,
         chunk: &str,
         stats: &mut Stats,
@@ -680,6 +681,18 @@ impl SummaryStrategy {
         let (Some(auxiliary), Some(resolver)) = (&self.auxiliary, &self.auxiliary_model) else {
             return Ok(None);
         };
+        // A small-window auxiliary model would only waste a round trip on a
+        // chunk far beyond its input budget; fold it on the main model.
+        let estimated = input
+            .model
+            .count_tokens(&summary_request(input, system, earlier, chunk));
+        if estimated > AUXILIARY_SUMMARY_TOKEN_CEILING {
+            tracing::debug!(
+                estimated,
+                "chunk exceeds the auxiliary summary ceiling; using the main model"
+            );
+            return Ok(None);
+        }
         let model = match resolver.0.configured(cancel.clone()).await {
             Ok(Some(model)) => model,
             Ok(None) => return Ok(None),
@@ -780,6 +793,10 @@ struct Stats {
 /// What one compaction may send beyond its chunks (ContextCompaction §5.2,
 /// provisional).
 const SUMMARY_RETRY_LIMIT: u64 = 8;
+/// Largest estimated summary chunk sent to the auxiliary model; bigger
+/// chunks go straight to the main model so a small-window helper model does
+/// not fail an avoidable round trip.
+const AUXILIARY_SUMMARY_TOKEN_CEILING: f64 = 64_000.;
 
 /// The requests one compaction has sent and may still send: the chunk count
 /// so far plus [`SUMMARY_RETRY_LIMIT`].

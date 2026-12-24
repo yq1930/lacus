@@ -15,7 +15,7 @@ use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use server::{Answer, Launch, Location, Query, Server};
+use server::{Answer, Diagnostic, Launch, Location, Query, Server, Symbol};
 use std::{
     collections::{BTreeMap, HashMap},
     path::{Path, PathBuf},
@@ -27,11 +27,14 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use url::Url;
 
 const CALL_TIMEOUT: Duration = Duration::from_secs(60);
+const IDLE_CLOSE: Duration = Duration::from_secs(10 * 60);
 const MAX_LOCATIONS: usize = 100;
+const MAX_SYMBOLS: usize = 200;
+const MAX_DIAGNOSTICS: usize = 100;
 const MAX_RESULT_CHARS: usize = 16_000;
 const MAX_DOCUMENT_BYTES: u64 = 4 * 1024 * 1024;
 
-const DESCRIPTION: &str = "Ask the workspace's language server about the symbol at a position: goToDefinition, findReferences (includes the declaration), goToImplementation or hover. line and character are 1-based; character counts UTF-16 code units. Returns path:line:character locations or hover text.";
+const DESCRIPTION: &str = "Ask the workspace's language server about the code in a file: goToDefinition, findReferences (includes the declaration), goToImplementation or hover need a 1-based line and UTF-16 character; documentSymbol returns a compact outline of the file; diagnostics returns current errors and warnings. Returns path:line:character locations, hover text, a symbol outline or L<line>:<character> diagnostics.";
 
 /// The `lsp` document: language servers by id. An entry replaces the
 /// built-in server with its id, and claims its extensions from every
@@ -554,14 +557,18 @@ enum Operation {
     FindReferences,
     GoToImplementation,
     Hover,
+    DocumentSymbol,
+    Diagnostics,
 }
 
 impl Operation {
-    const ALL: [Self; 4] = [
+    const ALL: [Self; 6] = [
         Self::GoToDefinition,
         Self::FindReferences,
         Self::GoToImplementation,
         Self::Hover,
+        Self::DocumentSymbol,
+        Self::Diagnostics,
     ];
     fn name(self) -> &'static str {
         match self {
@@ -569,6 +576,8 @@ impl Operation {
             Self::FindReferences => "findReferences",
             Self::GoToImplementation => "goToImplementation",
             Self::Hover => "hover",
+            Self::DocumentSymbol => "documentSymbol",
+            Self::Diagnostics => "diagnostics",
         }
     }
     fn method(self) -> &'static str {
@@ -577,6 +586,8 @@ impl Operation {
             Self::FindReferences => "textDocument/references",
             Self::GoToImplementation => "textDocument/implementation",
             Self::Hover => "textDocument/hover",
+            Self::DocumentSymbol => "textDocument/documentSymbol",
+            Self::Diagnostics => "textDocument/diagnostic",
         }
     }
     fn capability(self) -> &'static str {
@@ -585,7 +596,12 @@ impl Operation {
             Self::FindReferences => "referencesProvider",
             Self::GoToImplementation => "implementationProvider",
             Self::Hover => "hoverProvider",
+            Self::DocumentSymbol => "documentSymbolProvider",
+            Self::Diagnostics => "diagnosticProvider",
         }
+    }
+    fn needs_position(self) -> bool {
+        !matches!(self, Self::DocumentSymbol | Self::Diagnostics)
     }
 }
 
@@ -611,7 +627,7 @@ impl Request {
             .and_then(|name| Operation::ALL.into_iter().find(|op| op.name() == name))
             .ok_or_else(|| {
                 LspError::invalid(
-                    "operation must be goToDefinition, findReferences, goToImplementation or hover.",
+                    "operation must be goToDefinition, findReferences, goToImplementation, hover, documentSymbol or diagnostics.",
                 )
             })?;
         let path = input
@@ -619,17 +635,32 @@ impl Request {
             .and_then(Value::as_str)
             .filter(|path| !path.trim().is_empty())
             .ok_or_else(|| LspError::invalid("path must be a non-empty string."))?;
-        let coordinate = |name: &str| {
-            input
-                .get(name)
-                .and_then(one_based)
-                .ok_or_else(|| LspError::invalid(format!("{name} must be a positive integer.")))
+        let coordinate = |name: &str| -> Result<Option<u64>, LspError> {
+            match input.get(name) {
+                None | Some(Value::Null) => Ok(None),
+                Some(value) => one_based(value).map(Some).ok_or_else(|| {
+                    LspError::invalid(format!("{name} must be a positive integer."))
+                }),
+            }
+        };
+        let (line, character) = if operation.needs_position() {
+            (
+                coordinate("line")?
+                    .ok_or_else(|| LspError::invalid("line must be a positive integer."))?,
+                coordinate("character")?
+                    .ok_or_else(|| LspError::invalid("character must be a positive integer."))?,
+            )
+        } else {
+            (
+                coordinate("line")?.unwrap_or(0),
+                coordinate("character")?.unwrap_or(0),
+            )
         };
         Ok(Self {
             operation,
             path: path.to_owned(),
-            line: coordinate("line")?,
-            character: coordinate("character")?,
+            line,
+            character,
         })
     }
 }
@@ -748,7 +779,7 @@ impl DynPlugin for LspSessionPlugin {
             let state = Arc::new(SessionState {
                 settings,
                 cwd: config.cwd.clone(),
-                servers: Mutex::default(),
+                servers: Arc::default(),
                 closing: CancellationToken::new(),
                 inflight: TaskTracker::new(),
             });
@@ -792,12 +823,18 @@ impl ToolHandler for LspToolHandler {
     }
 }
 
-/// A Session's servers, one per server id, started at their first call and
-/// stopped when this part unloads.
+struct ServerSlot {
+    server: Arc<Server>,
+    last_used: Instant,
+}
+
+/// A Session's servers, one per server id, started at their first call,
+/// retired after [`IDLE_CLOSE`] without use, and stopped when this part
+/// unloads.
 struct SessionState {
     settings: Arc<SettingsService>,
     cwd: String,
-    servers: Mutex<HashMap<String, Arc<Server>>>,
+    servers: Arc<Mutex<HashMap<String, ServerSlot>>>,
     closing: CancellationToken,
     inflight: TaskTracker,
 }
@@ -902,7 +939,11 @@ impl SessionState {
             }));
         };
         let text = read_text(&file, &request.path).await?;
-        let position = position(&text, request.line, request.character)?;
+        let position = if request.operation.needs_position() {
+            position(&text, request.line, request.character)?
+        } else {
+            (0, 0)
+        };
         let server = self.server(Launch {
             id,
             command: config.command,
@@ -912,35 +953,81 @@ impl SessionState {
             root: root.clone(),
         })?;
         let uri = Url::from_file_path(&file).expect("a canonical path is absolute");
-        let answer = server
-            .query(
-                &Query {
-                    operation: request.operation,
-                    uri: uri.as_str(),
-                    language: &config.extension_to_language[&extension],
-                    text: &text,
-                    position,
-                },
-                deadline,
-                stop,
-            )
-            .await?;
+        let query = Query {
+            operation: request.operation,
+            uri: uri.as_str(),
+            language: &config.extension_to_language[&extension],
+            text: &text,
+            position,
+        };
+        let answer = server.query_or_diagnostics(&query, deadline, stop).await?;
         Ok(render(answer, &root, server.health()))
     }
 
     fn server(&self, launch: Launch) -> Result<Arc<Server>, LspError> {
-        let mut servers = self.servers.lock().unwrap();
-        if let Some(server) = servers.get(&launch.id)
-            && server.launch == launch
-            && !server.failed()
+        let mut servers = self
+            .servers
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(slot) = servers.get_mut(&launch.id)
+            && slot.server.launch == launch
+            && !slot.server.failed()
         {
-            return Ok(server.clone());
+            slot.last_used = Instant::now();
+            return Ok(slot.server.clone());
         }
         if let Some(stale) = servers.remove(&launch.id) {
-            self.inflight.spawn(async move { stale.retire().await });
+            self.inflight
+                .spawn(async move { stale.server.retire().await });
         }
         let server = Server::start(launch)?;
-        servers.insert(server.launch.id.clone(), server.clone());
+        servers.insert(
+            server.launch.id.clone(),
+            ServerSlot {
+                server: server.clone(),
+                last_used: Instant::now(),
+            },
+        );
+        let watched = server.clone();
+        let servers = self.servers.clone();
+        let closing = self.closing.clone();
+        let server_id = server.launch.id.clone();
+        self.inflight.spawn(async move {
+            loop {
+                let wait = {
+                    let servers = servers.lock().unwrap_or_else(|error| error.into_inner());
+                    let Some(slot) = servers.get(&server_id) else {
+                        return;
+                    };
+                    if !Arc::ptr_eq(&slot.server, &watched) {
+                        return;
+                    }
+                    IDLE_CLOSE.saturating_sub(slot.last_used.elapsed())
+                };
+                if !wait.is_zero() {
+                    tokio::select! {
+                        () = tokio::time::sleep(wait) => {}
+                        () = closing.cancelled() => return,
+                    }
+                }
+                let stale = {
+                    let mut servers = servers.lock().unwrap_or_else(|error| error.into_inner());
+                    match servers.get(&server_id) {
+                        Some(slot)
+                            if Arc::ptr_eq(&slot.server, &watched)
+                                && slot.last_used.elapsed() >= IDLE_CLOSE =>
+                        {
+                            servers.remove(&server_id).map(|slot| slot.server)
+                        }
+                        _ => None,
+                    }
+                };
+                if let Some(stale) = stale {
+                    stale.retire().await;
+                    return;
+                }
+            }
+        });
         Ok(server)
     }
 
@@ -951,9 +1038,9 @@ impl SessionState {
         let servers: Vec<_> = self
             .servers
             .lock()
-            .unwrap()
+            .unwrap_or_else(|error| error.into_inner())
             .drain()
-            .map(|(_, server)| server)
+            .map(|(_, slot)| slot.server)
             .collect();
         futures_util::future::join_all(servers.iter().map(|server| server.shutdown())).await;
     }
@@ -981,6 +1068,12 @@ fn render(answer: Answer, root: &Path, health: Option<String>) -> String {
         Answer::Hover(None) => ("No hover information.".to_owned(), true),
         Answer::Locations(locations) if locations.is_empty() => ("No results.".to_owned(), true),
         Answer::Locations(locations) => (listing(&locations, root), false),
+        Answer::DocumentSymbols(symbols) if symbols.is_empty() => ("No symbols.".to_owned(), true),
+        Answer::DocumentSymbols(symbols) => (symbol_listing(&symbols), false),
+        Answer::Diagnostics(diagnostics) if diagnostics.is_empty() => {
+            ("No diagnostics.".to_owned(), true)
+        }
+        Answer::Diagnostics(diagnostics) => (diagnostic_listing(&diagnostics), false),
     };
     let text = match health {
         Some(health) if empty => format!("{text}\n{health}"),
@@ -996,6 +1089,95 @@ fn render(answer: Answer, root: &Path, health: Option<String>) -> String {
         .collect();
     kept.push_str(&notice);
     kept
+}
+
+fn symbol_listing(symbols: &[Symbol]) -> String {
+    let mut lines = Vec::new();
+    let mut omitted = 0usize;
+    collect_symbols(symbols, 0, &mut lines, &mut omitted);
+    if omitted > 0 {
+        lines.push(format!(
+            "… {omitted} more symbols omitted (limit {MAX_SYMBOLS})."
+        ));
+    }
+    lines.join("\n")
+}
+
+fn collect_symbols(symbols: &[Symbol], depth: usize, lines: &mut Vec<String>, omitted: &mut usize) {
+    for symbol in symbols {
+        if lines.len() >= MAX_SYMBOLS {
+            *omitted += count_symbols(symbol);
+            continue;
+        }
+        lines.push(format!(
+            "{}{} {} (L{}-{})",
+            "  ".repeat(depth),
+            symbol_kind(symbol.kind),
+            symbol.name,
+            symbol.start_line + 1,
+            symbol.end_line + 1
+        ));
+        collect_symbols(&symbol.children, depth + 1, lines, omitted);
+    }
+}
+
+fn count_symbols(symbol: &Symbol) -> usize {
+    1 + symbol.children.iter().map(count_symbols).sum::<usize>()
+}
+
+fn symbol_kind(kind: u64) -> &'static str {
+    match kind {
+        1 => "file",
+        2 => "module",
+        3 => "namespace",
+        4 => "package",
+        5 => "class",
+        6 => "method",
+        7 => "property",
+        8 => "field",
+        9 => "constructor",
+        10 => "enum",
+        11 => "interface",
+        12 => "fn",
+        13 => "var",
+        14 => "const",
+        15 => "string",
+        16 => "number",
+        17 => "bool",
+        18 => "array",
+        19 => "object",
+        20 => "key",
+        21 => "null",
+        22 => "variant",
+        23 => "struct",
+        24 => "event",
+        25 => "operator",
+        26 => "type_param",
+        _ => "symbol",
+    }
+}
+
+fn diagnostic_listing(diagnostics: &[Diagnostic]) -> String {
+    let mut lines: Vec<String> = diagnostics
+        .iter()
+        .take(MAX_DIAGNOSTICS)
+        .map(|diagnostic| {
+            let message = diagnostic.message.lines().next().unwrap_or_default().trim();
+            format!(
+                "L{}:{} [{}] {message}",
+                diagnostic.line + 1,
+                diagnostic.character + 1,
+                diagnostic.severity
+            )
+        })
+        .collect();
+    let omitted = diagnostics.len().saturating_sub(MAX_DIAGNOSTICS);
+    if omitted > 0 {
+        lines.push(format!(
+            "… {omitted} more diagnostics omitted (limit {MAX_DIAGNOSTICS})."
+        ));
+    }
+    lines.join("\n")
 }
 
 /// `path:line:character` per location, 1-based, grouped by file in the
@@ -1049,16 +1231,31 @@ fn error_result(error: &LspError) -> ToolResult {
 fn input_schema() -> Value {
     json!({
         "type": "object",
-        "required": ["operation", "path", "line", "character"],
+        "required": ["operation", "path"],
         "additionalProperties": false,
         "properties": {
             "operation": {
                 "type": "string",
-                "enum": ["goToDefinition", "findReferences", "goToImplementation", "hover"]
+                "enum": [
+                    "goToDefinition",
+                    "findReferences",
+                    "goToImplementation",
+                    "hover",
+                    "documentSymbol",
+                    "diagnostics"
+                ]
             },
             "path": { "type": "string", "minLength": 1 },
-            "line": { "type": "integer", "minimum": 1 },
-            "character": { "type": "integer", "minimum": 1 }
+            "line": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "1-based line; required for position operations."
+            },
+            "character": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "1-based UTF-16 character; required for position operations."
+            }
         }
     })
 }

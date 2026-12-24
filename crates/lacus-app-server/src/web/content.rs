@@ -253,7 +253,14 @@ fn convert_html(html: &str, url: &Url) -> Converted {
     }
     let cleaned = strip_noise_elements(html);
     let root = extract_tag_inner(&cleaned, "main")
-        .or_else(|| extract_tag_inner(&cleaned, "article"))
+        .or_else(|| {
+            let articles = extract_tag_inners(&cleaned, "article");
+            match articles.len() {
+                0 => None,
+                1 => articles.into_iter().next(),
+                _ => Some(articles.join("\n\n")),
+            }
+        })
         .or_else(|| extract_tag_inner(&cleaned, "body"))
         .unwrap_or(cleaned);
     let markdown = html_fragment_to_markdown(&root, &base);
@@ -360,13 +367,23 @@ fn is_void_tag(name: &str) -> bool {
 }
 
 fn extract_tag_inner(html: &str, tag: &str) -> Option<String> {
+    extract_tag_inners(html, tag).into_iter().next()
+}
+
+/// The inner HTML of every top-level `tag` element, in document order.
+fn extract_tag_inners(html: &str, tag: &str) -> Vec<String> {
     let mut index = 0;
     let mut depth = 0usize;
     let mut content_start = 0usize;
+    let mut matched = Vec::new();
     while index < html.len() {
-        let relative = html[index..].find('<')?;
+        let Some(relative) = html[index..].find('<') else {
+            break;
+        };
         let start = index + relative;
-        let end = find_tag_end(html, start)?;
+        let Some(end) = find_tag_end(html, start) else {
+            break;
+        };
         let raw = &html[start + 1..end - 1];
         let trimmed = raw.trim();
         if trimmed.starts_with('!') || trimmed.starts_with('?') {
@@ -382,7 +399,7 @@ fn extract_tag_inner(html: &str, tag: &str) -> Option<String> {
                 if depth > 0 {
                     depth -= 1;
                     if depth == 0 {
-                        return Some(html[content_start..start].to_owned());
+                        matched.push(html[content_start..start].to_owned());
                     }
                 }
             } else if !parsed.self_closing {
@@ -394,7 +411,7 @@ fn extract_tag_inner(html: &str, tag: &str) -> Option<String> {
         }
         index = end;
     }
-    None
+    matched
 }
 
 fn extract_base_href(html: &str) -> Option<String> {
@@ -502,6 +519,8 @@ fn strip_noise_pass(html: &str, skip_optional: bool) -> String {
         let aria_hidden = extract_attr(tag.attrs, "aria-hidden")
             .is_some_and(|value| value.trim().eq_ignore_ascii_case("true"));
         let hidden = has_attr(tag.attrs, "hidden");
+        let style_hidden =
+            extract_attr(tag.attrs, "style").is_some_and(|style| style_hides(&style));
         let skip_tag = matches!(
             tag.name.as_str(),
             "script"
@@ -520,6 +539,7 @@ fn strip_noise_pass(html: &str, skip_optional: bool) -> String {
             || role_optional
             || aria_hidden
             || hidden
+            || style_hidden
             || is_void_noise;
         if skip_tag {
             if !is_void_noise && !tag.self_closing && !is_void_tag(&tag.name) {
@@ -533,6 +553,26 @@ fn strip_noise_pass(html: &str, skip_optional: bool) -> String {
         index = end;
     }
     out
+}
+
+/// Whether an inline style hides the element (`display:none` or
+/// `visibility:hidden`), case- and whitespace-insensitively.
+fn style_hides(style: &str) -> bool {
+    style.split(';').any(|declaration| {
+        let Some((name, value)) = declaration.split_once(':') else {
+            return false;
+        };
+        let name = name.trim();
+        let value = value.trim();
+        let lower = value.to_ascii_lowercase();
+        let value = if lower.ends_with("!important") {
+            value[..value.len() - 10].trim()
+        } else {
+            value
+        };
+        (name.eq_ignore_ascii_case("display") && value.eq_ignore_ascii_case("none"))
+            || (name.eq_ignore_ascii_case("visibility") && value.eq_ignore_ascii_case("hidden"))
+    })
 }
 
 fn skip_noise_element(html: &str, index: usize, name: &str) -> usize {
@@ -737,11 +777,12 @@ fn html_fragment_to_markdown(html: &str, base: &Url) -> String {
                     }
                     (false, "a") => {
                         let resolved = extract_attr(tag.attrs, "href").and_then(|href| {
-                            let target = base.join(&href).ok()?;
+                            let mut target = base.join(&href).ok()?;
                             if matches!(target.scheme(), "http" | "https")
                                 && target.username().is_empty()
                                 && target.password().is_none()
                             {
+                                strip_tracking_params(&mut target);
                                 Some(target.to_string())
                             } else {
                                 None
@@ -790,6 +831,34 @@ fn html_fragment_to_markdown(html: &str, base: &Url) -> String {
     }
 
     normalize_markdown(&out)
+}
+
+fn strip_tracking_params(url: &mut Url) {
+    if !url.query_pairs().any(|(name, _)| is_tracking_param(&name)) {
+        return;
+    }
+    let kept: Vec<(String, String)> = url
+        .query_pairs()
+        .filter(|(name, _)| !is_tracking_param(name))
+        .map(|(name, value)| (name.into_owned(), value.into_owned()))
+        .collect();
+    if kept.is_empty() {
+        url.set_query(None);
+    } else {
+        let query = url::form_urlencoded::Serializer::new(String::new())
+            .extend_pairs(kept)
+            .finish();
+        url.set_query(Some(&query));
+    }
+}
+
+fn is_tracking_param(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name.starts_with("utm_")
+        || matches!(
+            name.as_str(),
+            "fbclid" | "gclid" | "mc_cid" | "mc_eid" | "ref_src"
+        )
 }
 
 fn element_range(html: &str, from: usize, name: &str) -> Option<(usize, usize, usize)> {

@@ -37,6 +37,7 @@ const CHANGES: &str = "git.changes";
 const DIFF: &str = "git.diff";
 const STAGE: &str = "git.stage";
 const UNSTAGE: &str = "git.unstage";
+const APPLY_PATCH: &str = "git.applyPatch";
 const COMMIT: &str = "git.commit";
 const DISCARD: &str = "git.discard";
 const LOG: &str = "git.log";
@@ -57,6 +58,7 @@ const MAX_CHANGED_FILES: usize = 500;
 const MAX_DIFF_BYTES: usize = 256 * 1024;
 const MAX_RUN_OUTPUT_BYTES: usize = 1024 * 1024;
 const MAX_COMMIT_MESSAGE_BYTES: usize = 64 * 1024;
+const MAX_APPLY_PATCH_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -106,6 +108,23 @@ struct DiscardRequest {
     all: bool,
     #[serde(default)]
     include_untracked: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ApplyPatchRequest {
+    cwd: String,
+    path: String,
+    patch: String,
+    mode: ApplyPatchMode,
+}
+
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+enum ApplyPatchMode {
+    Stage,
+    Unstage,
+    Discard,
 }
 
 #[derive(Deserialize)]
@@ -473,6 +492,171 @@ async fn validate_repo_path(root: &str, path: &str) -> Result<PathBuf, RpcError>
     tokio::task::spawn_blocking(move || validate_repo_path_blocking(&root, &path))
         .await
         .map_err(|error| RpcError::app(-32000, "git_failed", error.to_string()))?
+}
+
+/// A single-file unified diff may only name `target` in every file header.
+fn validate_patch_targets(patch: &str, target: &str) -> Result<(), RpcError> {
+    let invalid = |message: String| RpcError::invalid(message);
+    let mut old_remaining = 0usize;
+    let mut new_remaining = 0usize;
+    let mut in_hunk = false;
+    let mut saw_header = false;
+    let mut saw_target = false;
+    for line in patch.lines() {
+        if line.starts_with("@@") {
+            let (old, new) = parse_hunk_counts(line)
+                .ok_or_else(|| invalid("patch contains a malformed hunk header".into()))?;
+            old_remaining = old;
+            new_remaining = new;
+            in_hunk = old > 0 || new > 0;
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("diff --git ") {
+            saw_header = true;
+            in_hunk = false;
+            old_remaining = 0;
+            new_remaining = 0;
+            if !diff_header_matches(rest, target) {
+                return Err(invalid(format!("patch may only modify {target}")));
+            }
+            saw_target = true;
+            continue;
+        }
+        if in_hunk {
+            match line.as_bytes().first().copied() {
+                None => {
+                    old_remaining = old_remaining.saturating_sub(1);
+                    new_remaining = new_remaining.saturating_sub(1);
+                }
+                Some(b' ') => {
+                    old_remaining = old_remaining.saturating_sub(1);
+                    new_remaining = new_remaining.saturating_sub(1);
+                }
+                Some(b'-') => old_remaining = old_remaining.saturating_sub(1),
+                Some(b'+') => new_remaining = new_remaining.saturating_sub(1),
+                Some(b'\\') => {}
+                Some(_) => {
+                    in_hunk = false;
+                }
+            }
+            if in_hunk {
+                if old_remaining == 0 && new_remaining == 0 {
+                    in_hunk = false;
+                }
+                continue;
+            }
+        }
+        if !in_hunk {
+            let first = line.as_bytes().first().copied();
+            if matches!(first, Some(b' ') | Some(b'+') | Some(b'-') | Some(b'\\'))
+                && !line.starts_with("--- ")
+                && !line.starts_with("+++ ")
+            {
+                // A hunk whose header undercounts its lines (tolerated by
+                // `--recount`) continues here.
+                continue;
+            }
+        }
+        if let Some(rest) = line.strip_prefix("--- ") {
+            saw_header = true;
+            if !patch_token_is_null(rest) {
+                if !patch_file_path_matches(rest, target) {
+                    return Err(invalid(format!("patch may only modify {target}")));
+                }
+                saw_target = true;
+            }
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("+++ ") {
+            saw_header = true;
+            if !patch_token_is_null(rest) {
+                if !patch_file_path_matches(rest, target) {
+                    return Err(invalid(format!("patch may only modify {target}")));
+                }
+                saw_target = true;
+            }
+            continue;
+        }
+        if line.is_empty()
+            || line.starts_with('\\')
+            || line.starts_with("index ")
+            || line.starts_with("old mode ")
+            || line.starts_with("new mode ")
+            || line.starts_with("deleted file mode ")
+            || line.starts_with("new file mode ")
+            || line.starts_with("similarity index ")
+            || line.starts_with("dissimilarity index ")
+        {
+            continue;
+        }
+        if let Some(rest) = line
+            .strip_prefix("rename from ")
+            .or_else(|| line.strip_prefix("rename to "))
+            .or_else(|| line.strip_prefix("copy from "))
+            .or_else(|| line.strip_prefix("copy to "))
+        {
+            saw_header = true;
+            if rest.trim().trim_matches('"') != target {
+                return Err(invalid(format!("patch may only modify {target}")));
+            }
+            saw_target = true;
+            continue;
+        }
+        if line.starts_with("Binary files ") || line == "GIT binary patch" {
+            return Err(invalid("binary patches are not supported".into()));
+        }
+        return Err(invalid("patch contains an unsupported header".into()));
+    }
+    if !saw_header || !saw_target {
+        return Err(invalid(format!("patch does not target {target}")));
+    }
+    Ok(())
+}
+
+fn parse_hunk_counts(line: &str) -> Option<(usize, usize)> {
+    let rest = line.strip_prefix("@@ ")?;
+    let end = rest.find(" @@")?;
+    let mut parts = rest[..end].split_whitespace();
+    let old = parts.next()?.strip_prefix('-')?;
+    let new = parts.next()?.strip_prefix('+')?;
+    Some((hunk_range_count(old)?, hunk_range_count(new)?))
+}
+
+fn hunk_range_count(range: &str) -> Option<usize> {
+    let (start, count) = match range.split_once(',') {
+        Some((start, count)) => (start, count.parse::<usize>().ok()?),
+        None => (range, 1),
+    };
+    start.parse::<u64>().ok()?;
+    Some(count)
+}
+
+fn patch_file_path_matches(raw: &str, target: &str) -> bool {
+    let token = raw.split('\t').next().unwrap_or(raw).trim();
+    if token == "/dev/null" {
+        return true;
+    }
+    let token = token.trim_matches('"');
+    let path = token
+        .strip_prefix("a/")
+        .or_else(|| token.strip_prefix("b/"))
+        .unwrap_or(token);
+    path == target
+}
+
+fn patch_token_is_null(raw: &str) -> bool {
+    raw.split('\t')
+        .next()
+        .unwrap_or(raw)
+        .trim()
+        .trim_matches('"')
+        == "/dev/null"
+}
+
+fn diff_header_matches(rest: &str, target: &str) -> bool {
+    let rest = rest.trim();
+    let (a, b) = (format!("a/{target}"), format!("b/{target}"));
+    rest == format!("{a} {b}") || rest == format!("\"{a}\" \"{b}\"")
 }
 
 async fn validate_paths(root: &str, paths: &[String]) -> Result<Vec<PathBuf>, RpcError> {
@@ -1252,6 +1436,69 @@ impl GitWorkspace {
         reply(json!({}))
     }
 
+    async fn apply_patch(
+        &self,
+        request: ApplyPatchRequest,
+        cancel: &CancellationToken,
+    ) -> Result<Value, RpcError> {
+        let found = place_root_with_cancel(&request.cwd, Some(cancel)).await;
+        let Some(root) = found.root else {
+            return Err(not_repository());
+        };
+        let relative = validate_repo_path(&root, &request.path).await?;
+        if request.patch.is_empty() {
+            return Err(RpcError::invalid("patch must not be empty"));
+        }
+        if request.patch.len() > MAX_APPLY_PATCH_BYTES {
+            return Err(RpcError::invalid(format!(
+                "patch exceeds {MAX_APPLY_PATCH_BYTES} bytes"
+            )));
+        }
+        if request.patch.contains('\0') {
+            return Err(RpcError::invalid("patch must not contain NUL"));
+        }
+        let relative_text = relative.to_string_lossy().replace('\\', "/");
+        validate_patch_targets(&request.patch, &relative_text)?;
+        let dir = Path::new(&root);
+        let args: &[&str] = match request.mode {
+            ApplyPatchMode::Stage => &["apply", "--unidiff-zero", "--cached", "--recount", "-"],
+            ApplyPatchMode::Unstage => &[
+                "apply",
+                "--unidiff-zero",
+                "--cached",
+                "--reverse",
+                "--recount",
+                "-",
+            ],
+            ApplyPatchMode::Discard => &["apply", "--unidiff-zero", "--reverse", "--recount", "-"],
+        };
+        let mut command = git(dir);
+        command.args(["-c", "core.quotepath=false"]);
+        command.args(args);
+        let mut input = request.patch;
+        if !input.ends_with('\n') {
+            input.push('\n');
+        }
+        let result = run_bounded_input(
+            command,
+            GIT_TIMEOUT,
+            MAX_RUN_OUTPUT_BYTES,
+            Some(input.as_bytes()),
+            Some(cancel),
+        )
+        .await
+        .map_err(git_failed)?;
+        if result.truncated || result.code != Some(0) {
+            let detail = String::from_utf8_lossy(&result.stderr).trim().to_owned();
+            return Err(git_failed(Failure::Failed(if detail.is_empty() {
+                "git apply failed".to_owned()
+            } else {
+                detail
+            })));
+        }
+        reply(json!({ "ok": true }))
+    }
+
     async fn commit(&self, request: CommitRequest) -> Result<Value, RpcError> {
         let message = request.message;
         if message.trim().is_empty() {
@@ -1841,6 +2088,7 @@ impl DynPlugin for GitWorkspacePlugin {
                     MethodDecl::new(WORKTREE_REMOVE, true, Interruption::Drain),
                     MethodDecl::new(STAGE, true, Interruption::Drain),
                     MethodDecl::new(UNSTAGE, true, Interruption::Drain),
+                    MethodDecl::new(APPLY_PATCH, true, Interruption::Drain),
                     MethodDecl::new(COMMIT, true, Interruption::Drain),
                     MethodDecl::new(DISCARD, true, Interruption::Drain),
                     MethodDecl::new(LOG, false, Interruption::Report),
@@ -1862,6 +2110,7 @@ impl DynPlugin for GitWorkspacePlugin {
                             WORKTREE_REMOVE => workspace.remove_worktree(params(value)?).await,
                             STAGE => workspace.stage(params(value)?).await,
                             UNSTAGE => workspace.unstage(params(value)?).await,
+                            APPLY_PATCH => workspace.apply_patch(params(value)?, &cancel).await,
                             COMMIT => workspace.commit(params(value)?).await,
                             DISCARD => workspace.discard(params(value)?).await,
                             LOG => workspace.log(params(value)?, &cancel).await,

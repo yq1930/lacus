@@ -9,7 +9,7 @@ use crate::{
 use futures_util::FutureExt;
 use lacus_agent_runtime::{
     AgentError, CAPABILITY_RELOADING, Dispatcher, LoopPhase, LoopSnapshot, LoopState, Names,
-    Result, StateCell, Timeline, TimelineIdentity, rebuild_facts,
+    Result, StateCell, Timeline, TimelineIdentity, rebuild_facts_without_request_bodies,
 };
 use lacus_agent_types::*;
 use rutis::Ctx;
@@ -429,7 +429,10 @@ impl AgentLoop {
         };
         view.request = within_output(view.request.clone(), model.as_ref());
         view.prepared = within_output(view.prepared.clone(), model.as_ref());
-        policy.apply_pruned(&mut view, false);
+        policy
+            .apply_pruned(&mut view, false)
+            .await
+            .map_err(|error| AgentError::fault("Loop", error.to_string()))?;
         let estimate = policy
             .estimate(&view.prepared, model.as_ref(), view.events())
             .map_err(|error| AgentError::fault("Loop", error.to_string()))?;
@@ -1594,7 +1597,7 @@ impl DynPlugin for LoopPlugin {
                         let read = read.clone();
                         let timeline = read_timeline.clone();
                         Box::pin(async move {
-                            let reply = rebuild_facts(
+                            let reply = rebuild_facts_without_request_bodies(
                                 &timeline,
                                 &[
                                     "input/applied",

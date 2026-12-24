@@ -5,15 +5,16 @@
 //! Overwriting an existing file requires a binding from this branch whose
 //! operation is still in the model's context (#524).
 
-use super::files::requested_encoding_matches;
+use super::files::{requested_encoding_matches, resolve_path};
 use crate::{history::chain_by_id, host::HostError};
 use lacus_agent_runtime::{
     Names, Timeline, TimelineQuery, TimelineQueryDirection, TimelineQueryOrderBy,
-    TimelineQueryScope,
+    TimelineQueryPredicate, TimelineQueryScope,
 };
-use lacus_agent_types::{ContextCompactionResult, EventKind};
+use lacus_agent_types::{ContextCompactionResult, EventKind, JsonObject, ToolResultData};
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
+use serde_json::Value;
 use std::{
     collections::{HashMap, HashSet},
     num::NonZeroU64,
@@ -23,6 +24,11 @@ use std::{
 
 /// How many compaction facts one page of the check reads.
 const COMPACTION_PAGE: u64 = 8;
+/// Events one page of the idle hydration scan keeps.
+const HYDRATE_PAGE: u64 = 256;
+/// Matches `read`'s inline threshold: an edit or write records a full-file
+/// read window only while its text stayed inline.
+const HYDRATE_INLINE_MAX_CHARS: u64 = 30_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TextEncoding {
@@ -183,12 +189,63 @@ struct State {
     superseded_calls: HashSet<String>,
     compaction_checked_seq: u64,
     latest_compaction: Option<(u64, Option<u64>)>,
+    hydrated: bool,
+}
+
+impl State {
+    /// Installs a binding, carrying windows and stats over only while the raw
+    /// revision is unchanged; otherwise the replaced windows' calls become
+    /// superseded.
+    fn install_binding(&mut self, path: PathBuf, text: TextFileBinding, established: u64) {
+        let previous = self.bindings.remove(&path);
+        let (windows, stat, total_lines) = match previous {
+            Some(binding) if binding.text.raw_revision == text.raw_revision => {
+                (binding.windows, binding.stat, binding.total_lines)
+            }
+            Some(binding) => {
+                for window in binding.windows {
+                    self.superseded_calls.extend(window.source_calls);
+                }
+                (Vec::new(), None, None)
+            }
+            None => (Vec::new(), None, None),
+        };
+        self.bindings.insert(
+            path,
+            Binding {
+                text,
+                established,
+                windows,
+                stat,
+                total_lines,
+            },
+        );
+    }
+
+    /// Adds a read window to the binding when its revision still matches.
+    fn add_window(&mut self, path: &Path, raw_revision: &[u8; 32], window: ReadWindow) {
+        let Some(binding) = self.bindings.get_mut(path) else {
+            return;
+        };
+        if binding.text.raw_revision != *raw_revision {
+            return;
+        }
+        let sources = window.source_calls.clone();
+        binding.windows.push(window);
+        if binding.windows.len() > 64 {
+            binding.windows.remove(0);
+        }
+        for source in sources {
+            self.superseded_calls.remove(&source);
+        }
+    }
 }
 
 /// Bindings keyed by canonical path; lives as long as the branch instance.
 pub struct FileReads {
     timeline: Arc<Timeline>,
     state: Mutex<State>,
+    hydration: tokio::sync::Mutex<()>,
 }
 
 impl FileReads {
@@ -200,15 +257,197 @@ impl FileReads {
                 superseded_calls: HashSet::new(),
                 compaction_checked_seq: 0,
                 latest_compaction: None,
+                hydrated: false,
             }),
+            hydration: tokio::sync::Mutex::new(()),
         }
+    }
+    /// Restores this branch's bindings, windows and superseded calls from the
+    /// persisted file tool results of the current compaction epoch once, when
+    /// the in-memory state is empty after an idle unload or restart.
+    pub(crate) async fn hydrate(&self, cwd: &Path, home: &Path) -> Result<(), HostError> {
+        if self
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .hydrated
+        {
+            return Ok(());
+        }
+        let _guard = self.hydration.lock().await;
+        {
+            let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            if state.hydrated {
+                return Ok(());
+            }
+            if !state.bindings.is_empty() || !state.superseded_calls.is_empty() {
+                state.hydrated = true;
+                return Ok(());
+            }
+        }
+        let (records, latest_compaction, checked) = match self.scan_hydration().await {
+            Ok(scanned) => scanned,
+            Err(error) => {
+                tracing::debug!(%error, "file read hydration skipped an unreadable timeline");
+                self.state
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .hydrated = true;
+                return Ok(());
+            }
+        };
+        let mut paths = Vec::new();
+        let mut seen = HashSet::new();
+        for record in &records {
+            if seen.insert(record.path.clone()) {
+                paths.push(record.path.clone());
+            }
+        }
+        let cwd = cwd.to_path_buf();
+        let home = home.to_path_buf();
+        let resolved = tokio::task::spawn_blocking(move || {
+            let mut resolved = HashMap::new();
+            for path in paths {
+                if let Ok(target) = resolve_path(&cwd, &home, &path) {
+                    resolved.insert(path, target);
+                }
+            }
+            resolved
+        })
+        .await
+        .map_err(|error| HostError::failed(format!("file read hydration task failed: {error}")))?;
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        if state.hydrated {
+            return Ok(());
+        }
+        if state.bindings.is_empty() && state.superseded_calls.is_empty() {
+            apply_hydrated_records(&mut state, records, &resolved);
+            if checked > state.compaction_checked_seq {
+                state.compaction_checked_seq = checked;
+            }
+            if let Some((compaction, cut)) = latest_compaction
+                && state
+                    .latest_compaction
+                    .as_ref()
+                    .is_none_or(|(current, _)| *current < compaction)
+            {
+                state.latest_compaction = Some((compaction, cut));
+            }
+        }
+        state.hydrated = true;
+        Ok(())
+    }
+    async fn scan_hydration(
+        &self,
+    ) -> Result<(Vec<HydratedRecord>, Option<(u64, Option<u64>)>, u64), HostError> {
+        let compaction = self
+            .timeline
+            .query(TimelineQuery {
+                omit_request_bodies: true,
+                scope: TimelineQueryScope::Branch,
+                include_publishing: false,
+                from_event: None,
+                from_sequence: None,
+                order_by: TimelineQueryOrderBy::Sequence,
+                direction: TimelineQueryDirection::Descending,
+                kinds: vec!["context/compaction".into()],
+                flags: Vec::new(),
+                event_id: None,
+                predicate: Some(TimelineQueryPredicate {
+                    path: "status".into(),
+                    value: serde_json::json!("completed"),
+                }),
+                limit: NonZeroU64::MIN,
+                offset: 0,
+            })
+            .await
+            .map_err(|error| {
+                HostError::failed(format!("Failed to read the branch timeline: {error}"))
+            })?;
+        let mut latest_compaction = None;
+        let mut cutoff = None;
+        if let Some(event) = compaction.events.first()
+            && let EventKind::ContextCompaction(data) = &event.kind
+            && let ContextCompactionResult::Completed { retain_from, .. } = &data.outcome
+        {
+            let cut = self
+                .timeline
+                .query(TimelineQuery {
+                    omit_request_bodies: true,
+                    scope: TimelineQueryScope::Branch,
+                    include_publishing: false,
+                    from_event: None,
+                    from_sequence: None,
+                    order_by: TimelineQueryOrderBy::Sequence,
+                    direction: TimelineQueryDirection::Ascending,
+                    kinds: Vec::new(),
+                    flags: Vec::new(),
+                    event_id: Some(retain_from.clone()),
+                    predicate: None,
+                    limit: NonZeroU64::MIN,
+                    offset: 0,
+                })
+                .await
+                .map_err(|error| {
+                    HostError::failed(format!("Failed to read the branch timeline: {error}"))
+                })?
+                .positions
+                .first()
+                .map(|position| position.sequence);
+            latest_compaction = Some((event.sequence, cut));
+            cutoff = cut.or(Some(event.sequence));
+        }
+        let mut records = Vec::new();
+        let mut from_sequence = cutoff;
+        loop {
+            let page = self
+                .timeline
+                .query(TimelineQuery {
+                    omit_request_bodies: true,
+                    scope: TimelineQueryScope::Branch,
+                    include_publishing: false,
+                    from_event: None,
+                    from_sequence: from_sequence.filter(|sequence| *sequence > 0),
+                    order_by: TimelineQueryOrderBy::Sequence,
+                    direction: TimelineQueryDirection::Ascending,
+                    kinds: vec!["step/tool-result".into(), "context/compaction".into()],
+                    flags: Vec::new(),
+                    event_id: None,
+                    predicate: None,
+                    limit: NonZeroU64::new(HYDRATE_PAGE).expect("a page keeps at least one event"),
+                    offset: 0,
+                })
+                .await
+                .map_err(|error| {
+                    HostError::failed(format!("Failed to read the branch timeline: {error}"))
+                })?;
+            let short = (page.events.len() as u64) < HYDRATE_PAGE;
+            let mut last = None;
+            for event in page.events {
+                last = Some(event.sequence);
+                if let EventKind::ToolResult(data) = &event.kind {
+                    collect_hydrated_records(event.sequence, data, &mut records);
+                }
+            }
+            if short {
+                break;
+            }
+            let Some(last) = last else {
+                break;
+            };
+            let Some(next) = last.checked_add(1) else {
+                break;
+            };
+            from_sequence = Some(next);
+        }
+        Ok((records, latest_compaction, self.timeline.committed()))
     }
     /// The binding `edit` may use: it checks the model's `oldText` against the
     /// file itself, so a compaction does not take it away (#524).
     pub(crate) fn get(&self, path: &Path) -> Option<TextFileBinding> {
         self.state
             .lock()
-            .unwrap()
+            .unwrap_or_else(|error| error.into_inner())
             .bindings
             .get(path)
             .map(|binding| binding.text.clone())
@@ -221,7 +460,14 @@ impl FileReads {
     /// The binding `write` may use: only while the operation that established
     /// it is still in the model's context.
     pub(crate) async fn write_binding(&self, path: &Path) -> Result<WriteBinding, HostError> {
-        let Some(binding) = self.state.lock().unwrap().bindings.get(path).cloned() else {
+        let Some(binding) = self
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .bindings
+            .get(path)
+            .cloned()
+        else {
             return Ok(WriteBinding::None);
         };
         Ok(if self.in_context(binding.established).await? {
@@ -231,34 +477,12 @@ impl FileReads {
         })
     }
     pub(crate) fn set(&self, path: PathBuf, text: TextFileBinding, established: u64) {
-        let mut state = self.state.lock().unwrap();
-        let previous = state.bindings.remove(&path);
-        let (windows, stat, total_lines) = match previous {
-            Some(binding) if binding.text.raw_revision == text.raw_revision => {
-                (binding.windows, binding.stat, binding.total_lines)
-            }
-            Some(binding) => {
-                for window in binding.windows {
-                    state.superseded_calls.extend(window.source_calls);
-                }
-                (Vec::new(), None, None)
-            }
-            None => (Vec::new(), None, None),
-        };
-        state.bindings.insert(
-            path,
-            Binding {
-                text,
-                established,
-                windows,
-                stat,
-                total_lines,
-            },
-        );
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        state.install_binding(path, text, established);
     }
     /// The tool calls whose read results an overwrite has made stale.
     pub(crate) fn superseded_calls(&self) -> HashSet<String> {
-        let state = self.state.lock().unwrap();
+        let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         let live: HashSet<&str> = state
             .bindings
             .values()
@@ -279,7 +503,7 @@ impl FileReads {
             return;
         }
         let ids: HashSet<&str> = call_ids.iter().map(String::as_str).collect();
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         for call_id in call_ids {
             state.superseded_calls.remove(call_id);
         }
@@ -295,21 +519,8 @@ impl FileReads {
     /// Records a text read window when the binding still has the same raw
     /// revision.
     pub(crate) fn record_window(&self, path: &Path, raw_revision: &[u8; 32], window: ReadWindow) {
-        let mut state = self.state.lock().unwrap();
-        let Some(binding) = state.bindings.get_mut(path) else {
-            return;
-        };
-        if binding.text.raw_revision != *raw_revision {
-            return;
-        }
-        let sources = window.source_calls.clone();
-        binding.windows.push(window);
-        if binding.windows.len() > 64 {
-            binding.windows.remove(0);
-        }
-        for source in sources {
-            state.superseded_calls.remove(&source);
-        }
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        state.add_window(path, raw_revision, window);
     }
     /// Records the metadata and line count of a successful text read while the
     /// binding still has the same raw revision.
@@ -320,7 +531,7 @@ impl FileReads {
         stat: FileStat,
         total_lines: u64,
     ) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         let Some(binding) = state.bindings.get_mut(path) else {
             return;
         };
@@ -344,7 +555,7 @@ impl FileReads {
             return Ok(None);
         }
         let Some((binding, total_lines)) = ({
-            let state = self.state.lock().unwrap();
+            let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
             match state.bindings.get(path) {
                 Some(binding)
                     if binding.stat.as_ref() == Some(stat) && binding.total_lines.is_some() =>
@@ -411,7 +622,7 @@ impl FileReads {
         total_lines: u64,
     ) -> Result<Option<Vec<String>>, HostError> {
         let windows: Vec<ReadWindow> = {
-            let state = self.state.lock().unwrap();
+            let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
             let Some(binding) = state.bindings.get(path) else {
                 return Ok(None);
             };
@@ -507,7 +718,7 @@ impl FileReads {
             return Ok(None);
         }
         let checked = {
-            let state = self.state.lock().unwrap();
+            let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
             if now <= state.compaction_checked_seq {
                 return Ok(state
                     .latest_compaction
@@ -522,7 +733,7 @@ impl FileReads {
             }
             None => None,
         };
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         if now > state.compaction_checked_seq {
             state.compaction_checked_seq = now;
         }
@@ -624,6 +835,467 @@ fn same_encoding(left: &TextEncoding, right: &TextEncoding) -> bool {
             },
         ) => std::ptr::eq(*left, *right),
         _ => left == right,
+    }
+}
+
+struct HydratedRecord {
+    sequence: u64,
+    call_id: String,
+    path: String,
+    op: HydratedOp,
+}
+
+enum HydratedOp {
+    Read(HydratedRead),
+    Edit(HydratedEdit),
+    Write(HydratedWrite),
+}
+
+struct HydratedBinding {
+    encoding: TextEncoding,
+    encoding_source: EncodingSource,
+    bom: Bom,
+    eol: Eol,
+}
+
+struct HydratedRead {
+    binding: TextFileBinding,
+    lines: u64,
+    offset: u64,
+    shown_lines: u64,
+    offloaded: bool,
+}
+
+struct HydratedEdit {
+    revision: [u8; 32],
+    binding: Option<HydratedBinding>,
+    lines: Option<u64>,
+    text_chars: Option<u64>,
+    exact: bool,
+}
+
+struct HydratedWrite {
+    revision: [u8; 32],
+    binding: Option<HydratedBinding>,
+    lines: Option<u64>,
+    text_chars: Option<u64>,
+    bytes_written: Option<u64>,
+}
+
+fn collect_hydrated_records(
+    sequence: u64,
+    data: &ToolResultData,
+    records: &mut Vec<HydratedRecord>,
+) {
+    for item in &data.results {
+        if item.result.is_error == Some(true) {
+            continue;
+        }
+        let Some(fields) = item.result.structured_content.as_ref() else {
+            continue;
+        };
+        if let Some(files) = fields.get("files").and_then(Value::as_array) {
+            for file in files {
+                let Some(fields) = file.as_object() else {
+                    continue;
+                };
+                if fields.get("isError").and_then(Value::as_bool) == Some(true) {
+                    continue;
+                }
+                let Some(path) = fields.get("path").and_then(Value::as_str) else {
+                    continue;
+                };
+                let Some(read) = parse_hydrated_read(fields) else {
+                    continue;
+                };
+                records.push(HydratedRecord {
+                    sequence,
+                    call_id: item.call_id.clone(),
+                    path: path.to_owned(),
+                    op: HydratedOp::Read(read),
+                });
+            }
+            continue;
+        }
+        let Some(path) = fields.get("path").and_then(Value::as_str) else {
+            continue;
+        };
+        if fields.contains_key("replacementCount") {
+            let Some(edit) = parse_hydrated_edit(fields) else {
+                continue;
+            };
+            records.push(HydratedRecord {
+                sequence,
+                call_id: item.call_id.clone(),
+                path: path.to_owned(),
+                op: HydratedOp::Edit(edit),
+            });
+        } else if fields.contains_key("bytesWritten") {
+            let Some(write) = parse_hydrated_write(fields) else {
+                continue;
+            };
+            records.push(HydratedRecord {
+                sequence,
+                call_id: item.call_id.clone(),
+                path: path.to_owned(),
+                op: HydratedOp::Write(write),
+            });
+        } else if let Some(read) = parse_hydrated_read(fields) {
+            records.push(HydratedRecord {
+                sequence,
+                call_id: item.call_id.clone(),
+                path: path.to_owned(),
+                op: HydratedOp::Read(read),
+            });
+        }
+    }
+}
+
+fn parse_hydrated_read(fields: &JsonObject) -> Option<HydratedRead> {
+    let revision = parse_revision(fields.get("revision")?.as_str()?)?;
+    let binding = parse_hydrated_binding(fields)?;
+    let lines = fields.get("lines").and_then(Value::as_u64)?;
+    let offset = fields.get("offset").and_then(Value::as_u64).unwrap_or(1);
+    let shown_lines = fields
+        .get("shownLines")
+        .and_then(Value::as_u64)
+        .unwrap_or(lines);
+    let offloaded = fields
+        .get("offloaded")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    Some(HydratedRead {
+        binding: TextFileBinding {
+            raw_revision: revision,
+            encoding: binding.encoding,
+            encoding_source: binding.encoding_source,
+            bom: binding.bom,
+            eol: binding.eol,
+        },
+        lines,
+        offset,
+        shown_lines,
+        offloaded,
+    })
+}
+
+fn parse_hydrated_edit(fields: &JsonObject) -> Option<HydratedEdit> {
+    let revision = parse_revision(fields.get("revision")?.as_str()?)?;
+    Some(HydratedEdit {
+        revision,
+        binding: parse_hydrated_binding(fields),
+        lines: fields.get("lines").and_then(Value::as_u64),
+        text_chars: fields.get("textChars").and_then(Value::as_u64),
+        exact: !fields.contains_key("recovery"),
+    })
+}
+
+fn parse_hydrated_write(fields: &JsonObject) -> Option<HydratedWrite> {
+    let revision = parse_revision(fields.get("revision")?.as_str()?)?;
+    Some(HydratedWrite {
+        revision,
+        binding: parse_hydrated_binding(fields),
+        lines: fields.get("lines").and_then(Value::as_u64),
+        text_chars: fields.get("textChars").and_then(Value::as_u64),
+        bytes_written: fields.get("bytesWritten").and_then(Value::as_u64),
+    })
+}
+
+fn parse_hydrated_binding(fields: &JsonObject) -> Option<HydratedBinding> {
+    let encoding = parse_encoding(fields.get("encoding")?)?;
+    let encoding_source = match fields.get("encodingSource")?.as_str()? {
+        "bom" => EncodingSource::Bom,
+        "user" => EncodingSource::User,
+        "utf8-policy" => EncodingSource::Utf8Policy,
+        _ => return None,
+    };
+    let bom = match fields.get("bom")?.as_str()? {
+        "none" => Bom::None,
+        "utf8" => Bom::Utf8,
+        "utf16le" => Bom::Utf16Le,
+        "utf16be" => Bom::Utf16Be,
+        _ => return None,
+    };
+    let eol = match fields.get("eol")?.as_str()? {
+        "none" => Eol::None,
+        "lf" => Eol::Lf,
+        "crlf" => Eol::Crlf,
+        "mixed" => Eol::Mixed,
+        _ => return None,
+    };
+    Some(HydratedBinding {
+        encoding,
+        encoding_source,
+        bom,
+        eol,
+    })
+}
+
+fn parse_encoding(value: &Value) -> Option<TextEncoding> {
+    let fields = value.as_object()?;
+    match fields.get("kind")?.as_str()? {
+        "utf8" => Some(TextEncoding::Utf8),
+        "utf16le" => Some(TextEncoding::Utf16Le),
+        "utf16be" => Some(TextEncoding::Utf16Be),
+        "legacy" => {
+            let name = fields.get("name")?.as_str()?.to_lowercase();
+            let canonical: String = name.chars().filter(char::is_ascii_alphanumeric).collect();
+            let encoding = match canonical.as_str() {
+                "cp936" => Some(encoding_rs::GBK),
+                "cp932" => Some(encoding_rs::SHIFT_JIS),
+                "cp949" => Some(encoding_rs::EUC_KR),
+                "cp950" => Some(encoding_rs::BIG5),
+                _ => encoding_rs::Encoding::for_label(name.as_bytes()),
+            }?;
+            Some(TextEncoding::Legacy { name, encoding })
+        }
+        _ => None,
+    }
+}
+
+fn parse_revision(value: &str) -> Option<[u8; 32]> {
+    let bytes = value.as_bytes();
+    if bytes.len() != 64 {
+        return None;
+    }
+    let digit = |byte: u8| match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    };
+    let mut revision = [0u8; 32];
+    for (index, slot) in revision.iter_mut().enumerate() {
+        *slot = (digit(bytes[index * 2])? << 4) | digit(bytes[index * 2 + 1])?;
+    }
+    Some(revision)
+}
+
+fn covered_sources_in_binding(
+    binding: &Binding,
+    encoding: &TextEncoding,
+    offset: u64,
+    limit: u64,
+    total_lines: u64,
+) -> Option<Vec<String>> {
+    let windows: Vec<&ReadWindow> = binding
+        .windows
+        .iter()
+        .filter(|window| same_encoding(&window.encoding, encoding))
+        .collect();
+    if windows.is_empty() {
+        return None;
+    }
+    if total_lines == 0 {
+        if offset != 1 {
+            return None;
+        }
+        let mut calls = Vec::new();
+        for window in windows {
+            if window.offset == 1 && window.limit == 0 {
+                calls.extend(window.source_calls.iter().cloned());
+            }
+        }
+        if calls.is_empty() {
+            return None;
+        }
+        calls.sort();
+        calls.dedup();
+        return Some(calls);
+    }
+    let mut intervals: Vec<(u64, u64, &ReadWindow)> = windows
+        .into_iter()
+        .map(|window| {
+            (
+                window.offset,
+                window.offset.saturating_add(window.limit),
+                window,
+            )
+        })
+        .collect();
+    intervals.sort_unstable_by_key(|(start, stop, _)| (*start, *stop));
+    let end = offset.saturating_add(limit);
+    let mut cursor = offset;
+    let mut calls = Vec::new();
+    for (start, stop, window) in intervals {
+        if stop <= cursor {
+            continue;
+        }
+        if start > cursor {
+            return None;
+        }
+        cursor = cursor.max(stop);
+        calls.extend(window.source_calls.iter().cloned());
+        if cursor >= end {
+            calls.sort();
+            calls.dedup();
+            return Some(calls);
+        }
+    }
+    None
+}
+
+fn apply_hydrated_records(
+    state: &mut State,
+    records: Vec<HydratedRecord>,
+    resolved: &HashMap<String, PathBuf>,
+) {
+    for record in records {
+        let Some(path) = resolved.get(&record.path).cloned() else {
+            continue;
+        };
+        match record.op {
+            HydratedOp::Read(read) => {
+                let raw_revision = read.binding.raw_revision;
+                let encoding = read.binding.encoding.clone();
+                state.install_binding(path.clone(), read.binding, record.sequence);
+                if let Some(binding) = state.bindings.get_mut(&path) {
+                    binding.total_lines = Some(read.lines);
+                }
+                if !read.offloaded && (read.shown_lines > 0 || read.lines == 0) {
+                    state.add_window(
+                        &path,
+                        &raw_revision,
+                        ReadWindow {
+                            offset: read.offset,
+                            limit: read.shown_lines,
+                            encoding,
+                            established: record.sequence,
+                            source_calls: vec![record.call_id],
+                        },
+                    );
+                }
+            }
+            HydratedOp::Edit(edit) => {
+                let previous = state.bindings.get(&path).cloned();
+                let fallback = previous.as_ref().map(|binding| &binding.text);
+                let encoding = edit
+                    .binding
+                    .as_ref()
+                    .map(|binding| binding.encoding.clone())
+                    .or_else(|| fallback.map(|binding| binding.encoding.clone()))
+                    .unwrap_or(TextEncoding::Utf8);
+                let encoding_source = edit
+                    .binding
+                    .as_ref()
+                    .map(|binding| binding.encoding_source)
+                    .or_else(|| fallback.map(|binding| binding.encoding_source))
+                    .unwrap_or(EncodingSource::Utf8Policy);
+                let bom = edit
+                    .binding
+                    .as_ref()
+                    .map(|binding| binding.bom)
+                    .or_else(|| fallback.map(|binding| binding.bom))
+                    .unwrap_or(Bom::None);
+                let eol = edit
+                    .binding
+                    .as_ref()
+                    .map(|binding| binding.eol)
+                    .or_else(|| fallback.map(|binding| binding.eol))
+                    .unwrap_or(Eol::None);
+                let record_sources = if edit.exact
+                    && edit
+                        .text_chars
+                        .is_none_or(|chars| chars <= HYDRATE_INLINE_MAX_CHARS)
+                    && !matches!(encoding, TextEncoding::Legacy { .. })
+                    && let Some(previous) = &previous
+                    && let Some(old_lines) = previous.total_lines
+                    && let Some(mut sources) = covered_sources_in_binding(
+                        previous,
+                        &previous.text.encoding,
+                        1,
+                        old_lines,
+                        old_lines,
+                    ) {
+                    sources.push(record.call_id.clone());
+                    sources.sort();
+                    sources.dedup();
+                    Some((old_lines, sources))
+                } else {
+                    None
+                };
+                let binding = TextFileBinding {
+                    raw_revision: edit.revision,
+                    encoding: encoding.clone(),
+                    encoding_source,
+                    bom,
+                    eol,
+                };
+                state.install_binding(path.clone(), binding, record.sequence);
+                if let Some(lines) = edit.lines
+                    && let Some(binding) = state.bindings.get_mut(&path)
+                {
+                    binding.total_lines = Some(lines);
+                }
+                if let Some((old_lines, sources)) = record_sources {
+                    state.add_window(
+                        &path,
+                        &edit.revision,
+                        ReadWindow {
+                            offset: 1,
+                            limit: edit.lines.unwrap_or(old_lines),
+                            encoding,
+                            established: record.sequence,
+                            source_calls: sources,
+                        },
+                    );
+                }
+            }
+            HydratedOp::Write(write) => {
+                let encoding = write
+                    .binding
+                    .as_ref()
+                    .map(|binding| binding.encoding.clone())
+                    .unwrap_or(TextEncoding::Utf8);
+                let encoding_source = write
+                    .binding
+                    .as_ref()
+                    .map(|binding| binding.encoding_source)
+                    .unwrap_or(EncodingSource::Utf8Policy);
+                let bom = write
+                    .binding
+                    .as_ref()
+                    .map(|binding| binding.bom)
+                    .unwrap_or(Bom::None);
+                let eol = write
+                    .binding
+                    .as_ref()
+                    .map(|binding| binding.eol)
+                    .unwrap_or(Eol::None);
+                let inline = match write.text_chars {
+                    Some(chars) => chars <= HYDRATE_INLINE_MAX_CHARS,
+                    None => write
+                        .bytes_written
+                        .is_none_or(|bytes| bytes <= HYDRATE_INLINE_MAX_CHARS),
+                };
+                let binding = TextFileBinding {
+                    raw_revision: write.revision,
+                    encoding: encoding.clone(),
+                    encoding_source,
+                    bom,
+                    eol,
+                };
+                state.install_binding(path.clone(), binding, record.sequence);
+                if let Some(lines) = write.lines
+                    && let Some(binding) = state.bindings.get_mut(&path)
+                {
+                    binding.total_lines = Some(lines);
+                }
+                if inline && let Some(lines) = write.lines {
+                    state.add_window(
+                        &path,
+                        &write.revision,
+                        ReadWindow {
+                            offset: 1,
+                            limit: lines,
+                            encoding,
+                            established: record.sequence,
+                            source_calls: vec![record.call_id],
+                        },
+                    );
+                }
+            }
+        }
     }
 }
 

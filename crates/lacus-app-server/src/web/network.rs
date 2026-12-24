@@ -24,6 +24,8 @@ pub const DOWNLOAD_LIMIT: usize = 5 * 1024 * 1024;
 const MAX_WIRE_BYTES: usize = DOWNLOAD_LIMIT * 2;
 const ERROR_BODY_LIMIT: usize = 4 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const RETRY_BACKOFF_DEFAULT_MS: u64 = 500;
+const RETRY_BACKOFF_MAX_MS: u64 = 3_000;
 
 struct AbortOnDrop(tokio::task::JoinHandle<()>);
 impl Drop for AbortOnDrop {
@@ -710,6 +712,7 @@ pub struct Response {
     pub location: Option<String>,
     pub body: Vec<u8>,
     pub download_limited: bool,
+    pub retry_after_ms: Option<u64>,
 }
 
 struct CappedBuffer {
@@ -957,6 +960,70 @@ async fn send(
     diagnostics: &mut Vec<Diagnostic>,
     headers: &HashMap<String, String>,
 ) -> Result<Response, WebError> {
+    let first = send_once(
+        method.clone(),
+        url,
+        body.clone(),
+        config,
+        cancel,
+        diagnostics,
+        headers,
+    )
+    .await;
+    let retry_ms = match &first {
+        Ok(response) if transient_status(response.status) => Some(
+            response
+                .retry_after_ms
+                .unwrap_or(RETRY_BACKOFF_DEFAULT_MS)
+                .min(RETRY_BACKOFF_MAX_MS),
+        ),
+        Err(error) if transport_reset(error) => Some(RETRY_BACKOFF_DEFAULT_MS),
+        _ => None,
+    };
+    let Some(retry_ms) = retry_ms else {
+        return first;
+    };
+    if cancel.is_cancelled() {
+        return Err(WebError::new("cancelled", "Call cancelled."));
+    }
+    tokio::select! {
+        _ = cancel.cancelled() => return Err(WebError::new("cancelled", "Call cancelled.")),
+        () = tokio::time::sleep(Duration::from_millis(retry_ms)) => {}
+    }
+    send_once(method, url, body, config, cancel, diagnostics, headers).await
+}
+
+fn transient_status(status: u16) -> bool {
+    matches!(status, 429 | 502 | 503 | 504)
+}
+
+fn transport_reset(error: &WebError) -> bool {
+    error.code == "connect_failed" && error.message == "The connection failed."
+}
+
+fn parse_retry_after_ms(value: &str) -> Option<u64> {
+    let value = value.trim();
+    if value.is_empty() {
+        return None;
+    }
+    if let Ok(seconds) = value.parse::<u64>() {
+        return Some(seconds.saturating_mul(1000));
+    }
+    value.parse::<f64>().ok().and_then(|seconds| {
+        (seconds.is_finite() && seconds >= 0.0)
+            .then(|| (seconds * 1000.0).round().min(u64::MAX as f64) as u64)
+    })
+}
+
+async fn send_once(
+    method: http::Method,
+    url: &Url,
+    body: Bytes,
+    config: &NetworkConfig,
+    cancel: &CancellationToken,
+    diagnostics: &mut Vec<Diagnostic>,
+    headers: &HashMap<String, String>,
+) -> Result<Response, WebError> {
     let host = hostname(url);
     let policy = Policy::new(&host, &config.allow_private_hosts, diagnostics)?;
     let port = url
@@ -1116,6 +1183,11 @@ async fn send(
             .and_then(|v| v.to_str().ok())
             .map(str::to_owned);
         let success = (200..300).contains(&status);
+        let retry_after_ms = response
+            .headers()
+            .get(http::header::RETRY_AFTER)
+            .and_then(|value| value.to_str().ok())
+            .and_then(parse_retry_after_ms);
         let limit = if success {
             DOWNLOAD_LIMIT
         } else {
@@ -1192,6 +1264,7 @@ async fn send(
             location,
             body,
             download_limited,
+            retry_after_ms,
         })
     }
     .await

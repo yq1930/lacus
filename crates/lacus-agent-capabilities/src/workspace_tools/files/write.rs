@@ -69,6 +69,7 @@ pub(super) async fn run(
         Err(message) => return Ok(invalid_input(message)),
     };
     let _lock = tools.locks.lock(&path, &cancel).await?;
+    reads.hydrate(&tools.cwd, &tools.home).await?;
     let binding = reads.write_binding(&path).await?;
     let (display, content, target, stop) = (
         display.clone(),
@@ -291,22 +292,31 @@ fn publish(
         record_published(&mut result, before, &raw_revision);
         return done(result);
     }
-    let mut structured =
-        json!({ "path": display, "bytesWritten": bytes.len(), "revision": hex(&raw_revision) });
-    if let Some(diff) = diff {
-        structured["diff"] = json!(diff);
-    }
-    let result = wrote(format!("Wrote {display}"), structured, &display, before);
-    let total_lines = written_lines(&text);
-    let text_chars = js_len(&text);
-    let stat = std::fs::metadata(path)
-        .ok()
-        .and_then(|metadata| FileStat::from_metadata(&metadata));
     let binding = TextFileBinding {
         raw_revision,
         eol: codec::detect_eol(&text),
         ..binding
     };
+    let total_lines = written_lines(&text);
+    let text_chars = js_len(&text);
+    let mut structured = json!({
+        "path": display,
+        "bytesWritten": bytes.len(),
+        "revision": hex(&raw_revision),
+        "encoding": codec::encoding_json(&binding.encoding),
+        "encodingSource": codec::source_str(binding.encoding_source),
+        "bom": codec::bom_str(binding.bom),
+        "eol": codec::eol_str(binding.eol),
+        "lines": total_lines,
+        "textChars": text_chars,
+    });
+    if let Some(diff) = diff {
+        structured["diff"] = json!(diff);
+    }
+    let result = wrote(format!("Wrote {display}"), structured, &display, before);
+    let stat = std::fs::metadata(path)
+        .ok()
+        .and_then(|metadata| FileStat::from_metadata(&metadata));
     Ok((
         result,
         Some(Published {

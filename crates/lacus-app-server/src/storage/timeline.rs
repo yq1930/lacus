@@ -3076,7 +3076,7 @@ impl TimelineStore for SqliteTimelineStore {
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             let key = key.clone();
-            let mut reader = self.reader(RequestBodies::Rebuild);
+            let mut reader = self.reader(RequestBodies::Unused);
             let sequence = snapshot.sequence;
             holds_writing(&self.db, &mut reader, None, move |connection, reader, rows: &mut Option<Rows>| {
                 let rows = match rows {

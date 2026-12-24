@@ -883,7 +883,7 @@ impl ContextPreparation {
         let cached = self
             .prepared
             .lock()
-            .unwrap()
+            .unwrap_or_else(|error| error.into_inner())
             .as_ref()
             .filter(|(turn, through, _)| turn == &source.turn_id && *through == source.through)
             .map(|(_, _, request)| request.clone());
@@ -904,13 +904,16 @@ impl ContextPreparation {
                     .await?
             }
         };
+        *self
+            .prepared
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) =
+            Some((source.turn_id.clone(), source.through, request.clone()));
         let request = match &self.decorator {
             Some(decorator) => decorator.0.decorate(request, cancel.clone()).await?,
             None => request,
         };
         validate_capability_snapshot(&request)?;
-        *self.prepared.lock().unwrap() =
-            Some((source.turn_id.clone(), source.through, request.clone()));
         let streamed = match self.history.take_stream(
             &self.identity.session_id,
             &self.identity.branch_id,

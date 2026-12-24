@@ -2103,7 +2103,7 @@ pub fn format_offload_preview(
         format!("... ({omitted} bytes omitted; full output saved to {output_path}) ...")
     };
     if total_bytes <= tail.len() as u64 {
-        let full = collapse_repeated_lines(&sanitize(tail));
+        let full = truncate_preview_long_lines(&collapse_repeated_lines(&sanitize(tail)));
         if full.len() <= max {
             return full;
         }
@@ -2119,8 +2119,8 @@ pub fn format_offload_preview(
         let omitted = total_bytes.saturating_sub(shown as u64);
         return assemble_offload_preview(head_part, tail_part, &marker(omitted));
     }
-    let head_sanitized = collapse_repeated_lines(&sanitize(head));
-    let tail_sanitized = collapse_repeated_lines(&sanitize(tail));
+    let head_sanitized = truncate_preview_long_lines(&collapse_repeated_lines(&sanitize(head)));
+    let tail_sanitized = truncate_preview_long_lines(&collapse_repeated_lines(&sanitize(tail)));
     let head_part = head_lines(&head_sanitized, OFFLOAD_HEAD_BYTES).trim_end_matches('\n');
     let reserve = marker(total_bytes).len() + 2;
     let tail_budget = max.saturating_sub(head_part.len() + reserve);
@@ -2129,6 +2129,30 @@ pub fn format_offload_preview(
     let shown = head_part.len() as u64 + tail_part.len() as u64;
     let omitted = total_bytes.saturating_sub(shown);
     assemble_offload_preview(head_part, tail_part, &marker(omitted))
+}
+
+/// A single minified/very long line must not crowd the rest of an offload
+/// preview out of the head/tail budget: cut each such line in the middle.
+fn truncate_preview_long_lines(text: &str) -> String {
+    const MAX_LINE_BYTES: usize = 2_000;
+    if text.split('\n').all(|line| line.len() <= MAX_LINE_BYTES) {
+        return text.to_owned();
+    }
+    let truncated = text
+        .split('\n')
+        .map(|line| {
+            if line.len() <= MAX_LINE_BYTES {
+                return line.to_owned();
+            }
+            let marker = "[...]";
+            let available = MAX_LINE_BYTES.saturating_sub(marker.len());
+            let head = head_bytes(line, available / 2);
+            let tail = tail_bytes(line, available.saturating_sub(head.len()));
+            format!("{head}{marker}{tail}")
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    truncated
 }
 
 fn assemble_offload_preview(head_part: &str, tail_part: &str, marker: &str) -> String {

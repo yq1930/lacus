@@ -62,6 +62,8 @@ pub(super) struct Query<'a> {
 pub(super) enum Answer {
     Locations(Vec<Location>),
     Hover(Option<String>),
+    DocumentSymbols(Vec<Symbol>),
+    Diagnostics(Vec<Diagnostic>),
 }
 
 /// The start of a result range, zero-based as the server sent it.
@@ -69,6 +71,23 @@ pub(super) struct Location {
     pub uri: String,
     pub line: u64,
     pub character: u64,
+}
+
+/// A document symbol reduced to what the compact outline prints.
+pub(super) struct Symbol {
+    pub name: String,
+    pub kind: u64,
+    pub start_line: u64,
+    pub end_line: u64,
+    pub children: Vec<Symbol>,
+}
+
+/// One diagnostic reduced to its position, severity and message.
+pub(super) struct Diagnostic {
+    pub line: u64,
+    pub character: u64,
+    pub severity: &'static str,
+    pub message: String,
 }
 
 #[derive(Clone, Default)]
@@ -152,6 +171,10 @@ pub(super) struct Server {
     documents: tokio::sync::Mutex<HashMap<String, OpenDoc>>,
     in_flight: Mutex<HashMap<String, usize>>,
     document_clock: AtomicU64,
+    /// Latest pushed `textDocument/publishDiagnostics` per URI.
+    diagnostics: Mutex<HashMap<String, (u64, Vec<Diagnostic>)>>,
+    diagnostics_clock: AtomicU64,
+    diagnostics_changed: watch::Sender<u64>,
     /// Queries hold a read guard; `retire` waits with the write guard.
     turn: tokio::sync::RwLock<()>,
     tasks: TaskTracker,
@@ -204,6 +227,9 @@ impl Server {
             documents: tokio::sync::Mutex::new(HashMap::new()),
             in_flight: Mutex::default(),
             document_clock: AtomicU64::new(0),
+            diagnostics: Mutex::default(),
+            diagnostics_clock: AtomicU64::new(0),
+            diagnostics_changed: watch::Sender::new(0),
             turn: tokio::sync::RwLock::new(()),
             tasks: TaskTracker::new(),
         });
@@ -254,12 +280,12 @@ impl Server {
                 operation.name()
             )));
         }
-        let _doc_guard = self.sync_document(query, deadline, cancel).await?;
+        let (_doc_guard, _) = self.sync_document(query, deadline, cancel).await?;
         let document = json!({ "uri": query.uri });
-        let mut params = json!({
-            "textDocument": document,
-            "position": { "line": query.position.0, "character": query.position.1 },
-        });
+        let mut params = json!({ "textDocument": document });
+        if operation.needs_position() {
+            params["position"] = json!({ "line": query.position.0, "character": query.position.1 });
+        }
         if operation == Operation::FindReferences {
             params["context"] = json!({ "includeDeclaration": true });
         }
@@ -274,12 +300,130 @@ impl Server {
         })
     }
 
+    pub async fn query_or_diagnostics(
+        &self,
+        query: &Query<'_>,
+        deadline: Instant,
+        cancel: &CancellationToken,
+    ) -> Result<Answer, LspError> {
+        if query.operation == Operation::Diagnostics {
+            self.diagnostics(query, deadline, cancel).await
+        } else {
+            self.query(query, deadline, cancel).await
+        }
+    }
+
+    /// Current diagnostics for the query's document: pushed notifications
+    /// when the server sent them, else a pull diagnostic request when the
+    /// server declares `diagnosticProvider`.
+    pub async fn diagnostics(
+        &self,
+        query: &Query<'_>,
+        deadline: Instant,
+        cancel: &CancellationToken,
+    ) -> Result<Answer, LspError> {
+        let id = &self.launch.id;
+        let _turn = tokio::select! {
+            turn = self.turn.read() => turn,
+            () = sleep_until(deadline) => {
+                return Err(LspError::timeout(format!("{id} is still busy with an earlier query.")));
+            }
+            () = cancel.cancelled() => return Err(LspError::cancelled()),
+        };
+        let initialized = self.ready(deadline, cancel).await?;
+        let mut changed = self.diagnostics_changed.subscribe();
+        let before_uri_rev = self.cached_diagnostics_rev(query.uri);
+        let (_doc_guard, doc_changed) = self.sync_document(query, deadline, cancel).await?;
+        if !doc_changed && let Some(diagnostics) = self.cached_diagnostics(query.uri) {
+            return Ok(Answer::Diagnostics(diagnostics));
+        }
+        // An edited document necessarily has stale cached diagnostics until
+        // the server publishes or answers for the new content, so wait for a
+        // fresh push for this URI within a bounded window.
+        let wait_until = (Instant::now() + Duration::from_millis(400)).min(deadline);
+        let mut before = *changed.borrow();
+        loop {
+            if self.cached_diagnostics_rev(query.uri) > before_uri_rev
+                && let Some(diagnostics) = self.cached_diagnostics(query.uri)
+            {
+                return Ok(Answer::Diagnostics(diagnostics));
+            }
+            if Instant::now() >= wait_until {
+                break;
+            }
+            let waited = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Err(LspError::cancelled()),
+                waited = changed.wait_for(|revision| *revision != before) => waited,
+                () = sleep_until(wait_until) => break,
+            };
+            let Ok(revision) = waited else {
+                break;
+            };
+            before = *revision;
+        }
+        let supports_pull = !matches!(
+            initialized.capabilities.get("diagnosticProvider"),
+            None | Some(Value::Null | Value::Bool(false))
+        );
+        if !supports_pull {
+            let diagnostics = if doc_changed {
+                Vec::new()
+            } else {
+                self.cached_diagnostics(query.uri).unwrap_or_default()
+            };
+            return Ok(Answer::Diagnostics(diagnostics));
+        }
+        let outcome = self
+            .exchange(
+                "textDocument/diagnostic",
+                json!({ "textDocument": { "uri": query.uri } }),
+                deadline,
+                cancel,
+            )
+            .await?;
+        let diagnostics = if outcome.get("kind").and_then(Value::as_str) == Some("unchanged") {
+            self.cached_diagnostics(query.uri).unwrap_or_default()
+        } else {
+            report_diagnostics(&outcome).ok_or_else(|| {
+                LspError::failed(format!("{id} sent a malformed diagnostics result."))
+            })?
+        };
+        Ok(Answer::Diagnostics(diagnostics))
+    }
+
+    fn cached_diagnostics(&self, uri: &str) -> Option<Vec<Diagnostic>> {
+        let diagnostics = self
+            .diagnostics
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        diagnostics.get(uri).map(|(_, items)| {
+            items
+                .iter()
+                .map(|item| Diagnostic {
+                    line: item.line,
+                    character: item.character,
+                    severity: item.severity,
+                    message: item.message.clone(),
+                })
+                .collect()
+        })
+    }
+
+    fn cached_diagnostics_rev(&self, uri: &str) -> u64 {
+        let diagnostics = self
+            .diagnostics
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        diagnostics.get(uri).map_or(0, |(revision, _)| *revision)
+    }
+
     async fn sync_document(
         &self,
         query: &Query<'_>,
         deadline: Instant,
         cancel: &CancellationToken,
-    ) -> Result<DocGuard<'_>, LspError> {
+    ) -> Result<(DocGuard<'_>, bool), LspError> {
         let hash: [u8; 32] = Sha256::digest(query.text.as_bytes()).into();
         let mut documents = tokio::select! {
             biased;
@@ -304,7 +448,7 @@ impl Server {
         if let Some(document) = documents.get_mut(query.uri) {
             document.last_used = last_used;
             if document.hash == hash {
-                return Ok(guard);
+                return Ok((guard, false));
             }
             let version = document
                 .version
@@ -322,7 +466,7 @@ impl Server {
             .map_err(|fault| self.failure(fault))?;
             document.version = version;
             document.hash = hash;
-            return Ok(guard);
+            return Ok((guard, true));
         }
         if documents.len() >= MAX_OPEN_DOCS {
             let oldest = {
@@ -364,7 +508,7 @@ impl Server {
                 last_used,
             },
         );
-        Ok(guard)
+        Ok((guard, true))
     }
 
     /// Asks the server to shut down and exit, then stops the process if it
@@ -635,6 +779,26 @@ impl Server {
                 };
                 self.state.send_modify(|state| state.report = Some(report));
             }
+            (Some("textDocument/publishDiagnostics"), None) => {
+                let params = message.get("params");
+                let uri = params
+                    .and_then(|params| params.get("uri"))
+                    .and_then(Value::as_str);
+                let items = params
+                    .and_then(|params| params.get("diagnostics"))
+                    .and_then(Value::as_array);
+                if let (Some(uri), Some(items)) = (uri, items) {
+                    let diagnostics: Vec<Diagnostic> =
+                        items.iter().filter_map(parse_diagnostic).collect();
+                    let revision = self.diagnostics_clock.fetch_add(1, Ordering::Relaxed) + 1;
+                    self.diagnostics
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .insert(uri.to_owned(), (revision, diagnostics));
+                    self.diagnostics_changed
+                        .send_modify(|revision| *revision = revision.wrapping_add(1));
+                }
+            }
             (None, Some(id)) => {
                 let Some(sender) = id
                     .as_u64()
@@ -820,6 +984,8 @@ fn client_capabilities() -> Value {
             "definition": { "linkSupport": true },
             "implementation": { "linkSupport": true },
             "references": {},
+            "documentSymbol": { "hierarchicalDocumentSymbolSupport": true },
+            "diagnostic": { "dynamicRegistration": false, "relatedDocumentSupport": false },
         },
         "experimental": { "serverStatusNotification": true },
     })
@@ -828,8 +994,65 @@ fn client_capabilities() -> Value {
 fn normalize(operation: Operation, payload: Value) -> Option<Answer> {
     match operation {
         Operation::Hover => hover(&payload).map(Answer::Hover),
+        Operation::DocumentSymbol => symbols(payload).map(Answer::DocumentSymbols),
         _ => locations(payload).map(Answer::Locations),
     }
+}
+
+fn symbols(payload: Value) -> Option<Vec<Symbol>> {
+    match payload {
+        Value::Null => Some(Vec::new()),
+        Value::Array(items) => items.iter().map(parse_symbol).collect(),
+        item => parse_symbol(&item).map(|symbol| vec![symbol]),
+    }
+}
+
+fn parse_symbol(item: &Value) -> Option<Symbol> {
+    let name = item.get("name")?.as_str()?.to_owned();
+    let kind = item.get("kind")?.as_u64()?;
+    let range = item
+        .get("range")
+        .or_else(|| item.pointer("/location/range"))?;
+    let start_line = range.pointer("/start/line")?.as_u64()?;
+    let end_line = range.pointer("/end/line")?.as_u64()?;
+    let children = match item.get("children") {
+        Some(Value::Array(children)) => children
+            .iter()
+            .map(parse_symbol)
+            .collect::<Option<Vec<_>>>()?,
+        _ => Vec::new(),
+    };
+    Some(Symbol {
+        name,
+        kind,
+        start_line,
+        end_line,
+        children,
+    })
+}
+
+fn parse_diagnostic(item: &Value) -> Option<Diagnostic> {
+    let range = item.get("range")?;
+    let line = range.pointer("/start/line")?.as_u64()?;
+    let character = range.pointer("/start/character")?.as_u64()?;
+    let severity = match item.get("severity").and_then(Value::as_u64) {
+        Some(2) => "warning",
+        Some(3) => "info",
+        Some(4) => "hint",
+        _ => "error",
+    };
+    let message = item.get("message")?.as_str()?.to_owned();
+    Some(Diagnostic {
+        line,
+        character,
+        severity,
+        message,
+    })
+}
+
+fn report_diagnostics(payload: &Value) -> Option<Vec<Diagnostic>> {
+    let items = payload.get("items")?.as_array()?;
+    items.iter().map(parse_diagnostic).collect()
 }
 
 /// `Location`, `Location[]` or `LocationLink[]`; a link's target is its

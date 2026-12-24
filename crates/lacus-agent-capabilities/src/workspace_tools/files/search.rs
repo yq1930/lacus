@@ -48,6 +48,31 @@ const GREP_MAX_CONTEXT_LINE_LENGTH: usize = 300;
 const GREP_MAX_REGEX_LENGTH: usize = 512;
 const GREP_MAX_NESTING_DEPTH: usize = 32;
 const EXCLUDED_DIRS: [&str; 7] = [".git", ".svn", ".hg", ".bzr", ".jj", ".sl", "node_modules"];
+const BUILD_DIRS: [&str; 8] = [
+    "target",
+    "dist",
+    "build",
+    ".next",
+    "__pycache__",
+    ".venv",
+    ".turbo",
+    ".cache",
+];
+const LOCKFILES: [&str; 13] = [
+    "package-lock.json",
+    "pnpm-lock.yaml",
+    "yarn.lock",
+    "cargo.lock",
+    "bun.lock",
+    "bun.lockb",
+    "uv.lock",
+    "poetry.lock",
+    "go.sum",
+    "gemfile.lock",
+    "composer.lock",
+    "flake.lock",
+    "podfile.lock",
+];
 
 pub(super) fn glob_definition() -> Value {
     json!({
@@ -364,19 +389,39 @@ fn walk_builder(
         .as_deref()
         .is_some_and(|glob| glob.contains(".map"));
     let explicit_lock = explicit.as_deref().is_some_and(glob_targets_lockfile);
+    let explicit_bundle = explicit
+        .as_deref()
+        .is_some_and(|glob| glob.contains(".bundle.") || glob.contains("bundle.js"));
     if !explicit_min {
         overrides.add("!*.min.js").map_err(backend)?;
     }
-    for (pattern, explicit) in [
-        ("!package-lock.json", explicit_lock),
-        ("!pnpm-lock.yaml", explicit_lock),
-        ("!yarn.lock", explicit_lock),
-        ("!Cargo.lock", explicit_lock),
-        ("!*.min.css", explicit_min),
-        ("!*.map", explicit_map),
-    ] {
+    if !explicit_bundle {
+        overrides.add("!*.bundle.js").map_err(backend)?;
+    }
+    for (pattern, explicit) in [("!*.min.css", explicit_min), ("!*.map", explicit_map)] {
         if !explicit {
             overrides.add(pattern).map_err(backend)?;
+        }
+    }
+    if !explicit_lock {
+        for name in LOCKFILES {
+            let actual = match name {
+                "cargo.lock" => "Cargo.lock",
+                "gemfile.lock" => "Gemfile.lock",
+                "podfile.lock" => "Podfile.lock",
+                other => other,
+            };
+            overrides.add(&format!("!{actual}")).map_err(backend)?;
+        }
+    }
+    if !root.ancestors().any(|dir| dir.join(".git").exists()) {
+        for dir in BUILD_DIRS {
+            let explicit = first.is_some_and(|(glob, _)| glob_targets_dir(glob, dir));
+            if explicit {
+                continue;
+            }
+            overrides.add(&format!("!{dir}")).map_err(backend)?;
+            overrides.add(&format!("!{dir}/**")).map_err(backend)?;
         }
     }
     let mut builder = WalkBuilder::new(root);
@@ -877,18 +922,20 @@ struct SkippedFile {
 }
 
 fn glob_targets_lockfile(glob: &str) -> bool {
-    const LOCKFILE_MARKERS: [&str; 6] = [
+    const LOCKFILE_MARKERS: [&str; 7] = [
         ".lock",
         "-lock.",
         "lock.yaml",
         "lock.json",
         "package-lock",
         "pnpm-lock",
+        "go.sum",
     ];
+    let glob = glob.to_ascii_lowercase();
     if LOCKFILE_MARKERS.iter().any(|marker| glob.contains(marker)) {
         return true;
     }
-    let name = glob.rsplit('/').next().unwrap_or(glob);
+    let name = glob.rsplit('/').next().unwrap_or(&glob);
     if !name.contains(['*', '?', '[', '{']) {
         return false;
     }
@@ -899,13 +946,14 @@ fn glob_targets_lockfile(glob: &str) -> bool {
     let Ok(matcher) = globset::Glob::new(name).map(|compiled| compiled.compile_matcher()) else {
         return false;
     };
-    const LOCKFILES: [&str; 4] = [
-        "package-lock.json",
-        "pnpm-lock.yaml",
-        "yarn.lock",
-        "cargo.lock",
-    ];
     LOCKFILES.iter().any(|file| matcher.is_match(file))
+}
+
+fn glob_targets_dir(glob: &str, dir: &str) -> bool {
+    let glob = glob.to_ascii_lowercase();
+    let dir = dir.to_ascii_lowercase();
+    glob.split(['/', '\\'])
+        .any(|part| part == dir || part.trim_matches('*') == dir)
 }
 
 fn json_len<T: Serialize>(value: &T) -> usize {
@@ -1125,10 +1173,7 @@ fn run_grep(
             let stopped = AtomicBool::new(false);
             let collected_bytes = AtomicUsize::new(0);
             let budget_truncated = AtomicBool::new(false);
-            let files_cap = match request.mode {
-                OutputMode::Files => request.limit.saturating_mul(200).max(4_000),
-                OutputMode::Content => request.limit.saturating_mul(100).max(2_000),
-            };
+            let files_cap = request.limit.saturating_mul(10).clamp(500, 5_000);
             let matched_files = AtomicUsize::new(0);
             builder.build_parallel().run(|| {
                 let mut worker = FileSearch {
@@ -1296,6 +1341,11 @@ fn run_grep(
                         && let Some(matches) = matches.as_array()
                     {
                         fields.insert("matchCount".into(), Value::from(matches.len()));
+                    }
+                    if let Some(files) = fields.remove("files")
+                        && let Some(files) = files.as_array()
+                    {
+                        fields.insert("fileCount".into(), Value::from(files.len()));
                     }
                     fields.insert("offloaded".into(), Value::Bool(true));
                     fields.insert("outputPath".into(), Value::String(path.clone()));

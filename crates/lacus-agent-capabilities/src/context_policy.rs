@@ -1079,7 +1079,8 @@ impl ContextPolicy {
                 .await?
         };
         check_cancel(&cancel)?;
-        self.apply_pruned(&mut view, source.recovery.is_some());
+        self.apply_pruned(&mut view, source.recovery.is_some())
+            .await?;
         let mut estimate = self.estimate(&view.prepared, model.as_ref(), &view.events)?;
         let mut ready = view.prepared.clone();
         let mut pruned_candidate: Option<PrunedCandidate> = None;
@@ -1568,20 +1569,66 @@ impl ContextPolicy {
 
     /// Applies the monotonic pre-compaction pruning state to `view`, so every
     /// request built from the same history reuses the same cached prefix.
-    pub(crate) fn apply_pruned(&self, view: &mut View, recovery: bool) {
-        let mut prune = self.prune.lock().unwrap();
-        if prune.checkpoint_id.as_deref() != view.checkpoint_id() {
-            prune.checkpoint_id = view.checkpoint_id().map(str::to_owned);
-            prune.pruned_calls.clear();
-            prune.call_event_ids.clear();
-            prune.missing_call_event_ids.clear();
-            prune.pruned_messages.clear();
-            prune.hydrated = false;
+    pub(crate) async fn apply_pruned(
+        &self,
+        view: &mut View,
+        recovery: bool,
+    ) -> Result<(), HostError> {
+        let has_call = view
+            .events
+            .iter()
+            .any(|event| matches!(event.kind, EventKind::ModelCall(_)));
+        let has_tool_results = view
+            .history
+            .iter()
+            .any(|entry| !entry.tool_context && entry.message.role == Role::ToolResult);
+        let needs_fallback = {
+            let mut prune = self.prune.lock().unwrap_or_else(|error| error.into_inner());
+            sync_prune_checkpoint(&mut prune, view);
+            if !prune.hydrated && prune.pruned_calls.is_empty() {
+                hydrate_pruned(view, &mut prune);
+                if has_call || !has_tool_results {
+                    prune.hydrated = true;
+                }
+            }
+            !prune.hydrated && prune.pruned_calls.is_empty()
+        };
+        if needs_fallback {
+            // Some providers omit `model/usage`, and an interrupted turn may
+            // not have written it yet; read the newest call or compaction
+            // directly so hydrated pruning still survives an idle unload.
+            let reply = self
+                .timeline
+                .query(TimelineQuery {
+                    omit_request_bodies: false,
+                    scope: TimelineQueryScope::Chain,
+                    include_publishing: false,
+                    from_event: None,
+                    from_sequence: None,
+                    order_by: TimelineQueryOrderBy::Sequence,
+                    direction: TimelineQueryDirection::Descending,
+                    kinds: vec!["model/call".into(), "context/compaction".into()],
+                    flags: Vec::new(),
+                    event_id: None,
+                    predicate: None,
+                    limit: NonZeroU64::MIN,
+                    offset: 0,
+                })
+                .await
+                .map_err(|error| HostError::failed(error.to_string()))?;
+            let mut prune = self.prune.lock().unwrap_or_else(|error| error.into_inner());
+            sync_prune_checkpoint(&mut prune, view);
+            if !prune.hydrated && prune.pruned_calls.is_empty() {
+                if let Some(EventKind::ModelCall(data)) =
+                    reply.events.first().map(|event| &event.kind)
+                {
+                    hydrate_pruned_call(view, &mut prune, data);
+                }
+                prune.hydrated = true;
+            }
         }
-        if !prune.hydrated && prune.pruned_calls.is_empty() {
-            hydrate_pruned(view, &mut prune);
-            prune.hydrated = true;
-        }
+        let mut prune = self.prune.lock().unwrap_or_else(|error| error.into_inner());
+        sync_prune_checkpoint(&mut prune, view);
         if !recovery && !prune.pruned_calls.is_empty() {
             let pruned = {
                 let PruneState {
@@ -1596,6 +1643,7 @@ impl ContextPolicy {
                 view.prepared = pruned;
             }
         }
+        Ok(())
     }
 
     async fn resolve_call_event_ids<'a>(
@@ -3667,6 +3715,17 @@ fn apply_pruned_calls(
 /// persisted `model/call`: the stored request carries the exact pruned
 /// `Arc<Message>` blocks that were sent, so a restored session reproduces the
 /// same prefix without a new event or a database schema change.
+fn sync_prune_checkpoint(prune: &mut PruneState, view: &View) {
+    if prune.checkpoint_id.as_deref() != view.checkpoint_id() {
+        prune.checkpoint_id = view.checkpoint_id().map(str::to_owned);
+        prune.pruned_calls.clear();
+        prune.call_event_ids.clear();
+        prune.missing_call_event_ids.clear();
+        prune.pruned_messages.clear();
+        prune.hydrated = false;
+    }
+}
+
 fn hydrate_pruned(view: &View, prune: &mut PruneState) {
     let mut call = None;
     for event in view.events.iter().rev() {
@@ -3686,6 +3745,14 @@ fn hydrate_pruned(view: &View, prune: &mut PruneState) {
     let Some(call) = call else {
         return;
     };
+    hydrate_pruned_call(view, prune, call);
+}
+
+fn hydrate_pruned_call(
+    view: &View,
+    prune: &mut PruneState,
+    call: &lacus_agent_types::ModelCallData,
+) {
     let mut history: HashMap<&str, &Message> = HashMap::new();
     for entry in &view.history {
         if entry.tool_context || entry.message.role != Role::ToolResult {

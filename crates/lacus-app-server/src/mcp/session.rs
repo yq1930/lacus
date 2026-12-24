@@ -802,6 +802,7 @@ impl ToolProvider for Sources {
         }));
         let activated = resolve_activated(
             &entries,
+            &deferred.inline_servers,
             &deferred.activated,
             self.0.allowed_tools.as_deref(),
         );
@@ -881,13 +882,17 @@ fn source_version(set: &ToolSourceSet) -> uuid::Uuid {
 
 fn resolve_activated(
     entries: &[(String, Arc<ToolSourceSet>)],
+    inline_servers: &BTreeSet<String>,
     activated: &[String],
     allowed_tools: Option<&[String]>,
 ) -> Vec<(Arc<ToolContribution>, uuid::Uuid)> {
     activated
         .iter()
         .filter_map(|name| {
-            entries.iter().find_map(|(_, set)| {
+            entries.iter().find_map(|(id, set)| {
+                if inline_servers.contains(id) {
+                    return None;
+                }
                 set.tools
                     .iter()
                     .find(|tool| tool.definition.name == *name)
@@ -941,17 +946,37 @@ async fn hydrate_activated(owner: &McpSession) {
         return;
     };
     let mut deferred = owner.deferred.lock().unwrap_or_else(|e| e.into_inner());
+    let tool_sources = &data.settings.tool_sources;
+    let mut has_search = false;
+    let mut inline_ids = BTreeSet::new();
+    for source in tool_sources {
+        if source.key == "mcp:search" {
+            has_search = true;
+        } else if let Some(server) = source.key.strip_prefix("mcp:") {
+            if !server.is_empty() && server != "~activated" {
+                inline_ids.insert(server.to_owned());
+            }
+        }
+    }
+    deferred.inline_servers.extend(inline_ids);
+    if !tool_sources.is_empty() && !has_search {
+        // The adopted configuration had no deferred search source, so every
+        // MCP tool was inline; hydrating `activated` would duplicate them.
+        deferred.activated_fingerprint.clear();
+        return;
+    }
     for tool in tools {
         // Only MCP contributions (dynamic tools carrying MCP metadata) belong
         // in the deferred activation set; built-ins such as read/write/exec
         // must never pollute it.
-        if tool.source != ToolSource::Dynamic
-            || tool
-                .metadata
-                .as_ref()
-                .and_then(|metadata| metadata.mcp_server_id.as_ref())
-                .is_none()
-        {
+        let Some(server) = tool
+            .metadata
+            .as_ref()
+            .and_then(|metadata| metadata.mcp_server_id.as_deref())
+        else {
+            continue;
+        };
+        if tool.source != ToolSource::Dynamic || deferred.inline_servers.contains(server) {
             continue;
         }
         if !deferred.activated.iter().any(|name| name == &tool.name) {

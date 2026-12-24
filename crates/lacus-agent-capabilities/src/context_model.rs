@@ -195,10 +195,11 @@ impl ContextModel for WindowFacts {
             None => tally.add(&request.tools),
         }
         let mut images = 0.;
-        let last_user = request
-            .messages
-            .iter()
-            .rposition(|message| message.role == Role::User);
+        let last_user = request.messages.iter().rposition(|message| {
+            message.role == Role::User
+                && !matches!(&message.content, MessageContent::Text(text)
+                        if text.starts_with("<lacus-state ") && text.ends_with("</lacus-state>"))
+        });
         for (index, message) in request.messages.iter().enumerate() {
             let (ascii, non_ascii, msg_images, thinking_ascii, thinking_non_ascii) =
                 cached_message_bytes(message);

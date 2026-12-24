@@ -203,6 +203,7 @@ pub(super) async fn run(
         Ok(input) => input,
         Err(result) => return Ok(result),
     };
+    reads.hydrate(&tools.cwd, &tools.home).await?;
     let established = reads.established();
     let total_chars: usize = input
         .ops
@@ -553,10 +554,23 @@ fn publish(
         record_published(&mut result, before, &raw_revision);
         return Ok((result, None));
     }
+    let binding = TextFileBinding {
+        raw_revision,
+        eol: codec::detect_eol(&after),
+        ..binding
+    };
+    let total_lines = written_lines(&after);
+    let text_chars = js_len(&after);
     let mut structured = json!({
         "path": display,
         "replacementCount": count,
         "revision": hex(&raw_revision),
+        "encoding": codec::encoding_json(&binding.encoding),
+        "encodingSource": codec::source_str(binding.encoding_source),
+        "bom": codec::bom_str(binding.bom),
+        "eol": codec::eol_str(binding.eol),
+        "lines": total_lines,
+        "textChars": text_chars,
         "diff": diff,
     });
     if let Some(edits_applied) = edits_applied {
@@ -574,13 +588,6 @@ fn publish(
         &display,
         before,
     );
-    let binding = TextFileBinding {
-        raw_revision,
-        eol: codec::detect_eol(&after),
-        ..binding
-    };
-    let total_lines = written_lines(&after);
-    let text_chars = js_len(&after);
     let stat = std::fs::metadata(path)
         .ok()
         .and_then(|metadata| FileStat::from_metadata(&metadata));
@@ -1075,9 +1082,61 @@ fn not_found(lf_file: &str, lf_old: &str) -> ToolResult {
     failed(message, json!({ "code": "oldtext_not_found" }))
 }
 
-fn words(line: &str) -> impl Iterator<Item = &str> {
-    line.split(|c: char| !c.is_alphanumeric() && c != '_')
-        .filter(|word| !word.is_empty())
+fn is_cjk(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x1100..=0x11FF
+            | 0x3040..=0x30FF
+            | 0x3130..=0x318F
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xAC00..=0xD7AF
+            | 0xF900..=0xFAFF
+            | 0x20000..=0x2A6DF
+            | 0x2A700..=0x2EBEF
+            | 0x2F800..=0x2FA1F
+    )
+}
+
+/// Words of a line for fuzzy matching: ASCII/alphanumeric words plus CJK
+/// characters and adjacent bigrams so a Chinese comment or string is never
+/// collapsed into one unmatchable token.
+fn words(line: &str) -> Vec<String> {
+    fn flush_word(word: &mut String, words: &mut Vec<String>) {
+        if !word.is_empty() {
+            words.push(std::mem::take(word));
+        }
+    }
+    fn flush_cjk(run: &mut Vec<char>, words: &mut Vec<String>) {
+        if run.is_empty() {
+            return;
+        }
+        for c in run.iter() {
+            words.push(c.to_string());
+        }
+        for pair in run.windows(2) {
+            words.push(pair.iter().collect());
+        }
+        run.clear();
+    }
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut cjk = Vec::new();
+    for c in line.chars() {
+        if is_cjk(c) {
+            flush_word(&mut word, &mut words);
+            cjk.push(c);
+        } else if c.is_alphanumeric() || c == '_' {
+            flush_cjk(&mut cjk, &mut words);
+            word.push(c);
+        } else {
+            flush_word(&mut word, &mut words);
+            flush_cjk(&mut cjk, &mut words);
+        }
+    }
+    flush_word(&mut word, &mut words);
+    flush_cjk(&mut cjk, &mut words);
+    words
 }
 
 /// The lines around the file block sharing the most words with `oldText`.
@@ -1087,27 +1146,26 @@ fn closest_lines(lf_file: &str, lf_old: &str) -> Option<String> {
         return None;
     }
     let old_lines: Vec<&str> = lf_old.trim_end_matches('\n').split('\n').collect();
-    let (anchor_index, anchor) = old_lines
+    let mut anchors: Vec<(usize, HashSet<String>)> = old_lines
         .iter()
         .enumerate()
-        .max_by_key(|(index, line)| (words(line).count(), std::cmp::Reverse(*index)))?;
-    let anchor_words: HashSet<&str> = words(anchor).collect();
-    if anchor_words.is_empty() {
+        .filter_map(|(index, line)| {
+            let words: HashSet<String> = words(line).into_iter().collect();
+            (!words.is_empty()).then_some((index, words))
+        })
+        .collect();
+    if anchors.is_empty() {
         return None;
     }
-    let start = if old_lines.len() >= 2 {
-        closest_window_start(&lines, &old_lines, anchor_index, &anchor_words)?
-    } else {
-        let (best, score) = lines
-            .iter()
-            .enumerate()
-            .map(|(index, line)| (index, shared_words(line, &anchor_words)))
-            .max_by_key(|(index, score)| (*score, std::cmp::Reverse(*index)))?;
-        if score * 2 < anchor_words.len() {
-            return None;
-        }
-        best.saturating_sub(anchor_index)
-    };
+    anchors.sort_by(|left, right| {
+        right
+            .1
+            .len()
+            .cmp(&left.1.len())
+            .then_with(|| left.0.cmp(&right.0))
+    });
+    anchors.truncate(3);
+    let start = closest_window_start(&lines, &anchors)?;
     let block_end = (start + old_lines.len()).min(lines.len());
     let context_start = start.saturating_sub(CLOSEST_CONTEXT_LINES);
     let context_end = (block_end + CLOSEST_CONTEXT_LINES).min(lines.len());
@@ -1122,34 +1180,33 @@ fn closest_lines(lf_file: &str, lf_old: &str) -> Option<String> {
         })
         .collect::<Vec<_>>()
         .join("\n");
+    let difference = first_difference_hint(&lines, start, &old_lines).unwrap_or_default();
     Some(format!(
-        "The closest text is at line {}; derive oldText from it:\n{shown}",
+        "The closest text is at line {}; derive oldText from it:\n{shown}{difference}",
         start + 1
     ))
 }
 
-fn shared_words(line: &str, wanted: &HashSet<&str>) -> usize {
+fn shared_words(line: &str, wanted: &HashSet<String>) -> usize {
     words(line)
+        .into_iter()
         .collect::<HashSet<_>>()
         .intersection(wanted)
         .count()
 }
 
-fn closest_window_start(
-    lines: &[&str],
-    old_lines: &[&str],
-    anchor_index: usize,
-    anchor_words: &HashSet<&str>,
-) -> Option<usize> {
+fn closest_window_start(lines: &[&str], anchors: &[(usize, HashSet<String>)]) -> Option<usize> {
     let mut candidates: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
-    for (line_index, line) in lines.iter().enumerate() {
-        let score = shared_words(line, anchor_words);
-        if score == 0 {
-            continue;
+    for (anchor_index, anchor_words) in anchors {
+        for (line_index, line) in lines.iter().enumerate() {
+            let score = shared_words(line, anchor_words);
+            if score == 0 {
+                continue;
+            }
+            let start = line_index.saturating_sub(*anchor_index);
+            let entry = candidates.entry(start).or_default();
+            *entry += score;
         }
-        let start = line_index.saturating_sub(anchor_index);
-        let entry = candidates.entry(start).or_default();
-        *entry = (*entry).max(score);
     }
     let mut starts: Vec<(usize, usize)> = candidates.into_iter().collect();
     starts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
@@ -1157,14 +1214,9 @@ fn closest_window_start(
     let mut best: Option<(usize, usize)> = None;
     for (start, _) in starts {
         let mut score = 0usize;
-        for (offset, old_line) in old_lines.iter().enumerate() {
-            let old_words: HashSet<&str> = words(old_line).collect();
-            if old_words.is_empty() {
-                continue;
-            }
-            if let Some(file_line) = lines.get(start + offset) {
-                let file_words: HashSet<&str> = words(file_line).collect();
-                score += old_words.intersection(&file_words).count();
+        for (anchor_index, anchor_words) in anchors {
+            if let Some(file_line) = lines.get(start + *anchor_index) {
+                score += shared_words(file_line, anchor_words);
             }
         }
         match best {
@@ -1174,10 +1226,57 @@ fn closest_window_start(
         }
     }
     let (score, start) = best?;
-    if score * 2 < anchor_words.len() {
+    let anchored = anchors.iter().any(|(anchor_index, anchor_words)| {
+        lines
+            .get(start + *anchor_index)
+            .is_some_and(|line| shared_words(line, anchor_words) * 2 >= anchor_words.len().max(1))
+    });
+    let total: usize = anchors.iter().map(|(_, words)| words.len()).sum();
+    if !anchored && score * 2 < total {
         return None;
     }
     Some(start)
+}
+
+fn first_difference_hint(lines: &[&str], start: usize, old_lines: &[&str]) -> Option<String> {
+    let (offset, expected, actual) =
+        old_lines
+            .iter()
+            .enumerate()
+            .find_map(|(offset, expected)| {
+                let actual = lines.get(start + offset).copied().unwrap_or("");
+                (*expected != actual).then_some((offset, *expected, actual))
+            })?;
+    let line_number = start + offset + 1;
+    let (expected_indent, actual_indent) = (leading_indent(expected), leading_indent(actual));
+    let note = if expected_indent == actual_indent {
+        ""
+    } else if expected_indent.contains('\t') != actual_indent.contains('\t') {
+        " (tabs vs spaces)"
+    } else {
+        " (indentation shift)"
+    };
+    let preview = |line: &str| {
+        let line: String = line.chars().take(CLOSEST_MAX_LINE_CHARS).collect();
+        if line.is_empty() {
+            "<empty line>".to_owned()
+        } else {
+            line
+        }
+    };
+    let actual = if actual.is_empty() && lines.get(start + offset).is_none() {
+        "<end of file>".to_owned()
+    } else {
+        preview(actual)
+    };
+    Some(format!(
+        "\nFirst difference at line {line_number}{note}:\n- expected (line {line_number}): {}\n+ actual (line {line_number}): {actual}",
+        preview(expected)
+    ))
+}
+
+fn leading_indent(line: &str) -> &str {
+    &line[..line.len() - line.trim_start().len()]
 }
 
 /// Smart quotes, Unicode dashes and special spaces map to ASCII one char to

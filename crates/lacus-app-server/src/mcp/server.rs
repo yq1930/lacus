@@ -1407,29 +1407,28 @@ fn scaled_image(mime_type: String, data: String) -> (String, String) {
 /// Scales the model-facing image blocks off the async worker threads; the
 /// widget path's `call_result` keeps the server's bytes untouched.
 async fn scale_result_images(content: &mut Vec<ContentBlock>) {
-    let mut kept = Vec::with_capacity(content.len());
-    for mut block in content.drain(..) {
+    let blocks = std::mem::take(content);
+    let scaled = futures_util::stream::iter(blocks.into_iter().map(|mut block| async move {
         let ContentBlock::Image { source } = &mut block else {
-            kept.push(block);
-            continue;
+            return Some(block);
         };
-        let Some(data) = source.data.take() else {
-            kept.push(block);
-            continue;
-        };
+        let data = source.data.take()?;
         let media_type = std::mem::take(&mut source.media_type);
         match tokio::task::spawn_blocking(move || scaled_image(media_type, data)).await {
             Ok((media_type, data)) => {
                 source.media_type = media_type;
                 source.data = Some(data);
-                kept.push(block);
+                Some(block)
             }
             // Drop the image block whose bytes were lost to a failed worker
             // rather than emitting an empty media type or payload.
-            Err(_) => {}
+            Err(_) => None,
         }
-    }
-    *content = kept;
+    }))
+    .buffered(4)
+    .collect::<Vec<Option<ContentBlock>>>()
+    .await;
+    *content = scaled.into_iter().flatten().collect();
 }
 
 /// Whether an existing text block already carries the structured content

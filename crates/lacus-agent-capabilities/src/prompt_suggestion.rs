@@ -14,8 +14,9 @@ use crate::auxiliary_model::cap_side_max_tokens;
 use crate::context_preparation::ContextPreparation;
 use crate::history::fold_output_parts;
 use crate::host::{
-    AuxiliaryModelHost, AuxiliaryModelResolverHost, AuxiliaryRequest, HostError, ModelChunk,
-    ModelConnection, ModelHost, ModelStream, ProviderConnectionResolver, ResolvedModelConnection,
+    AuxiliaryErrorCode, AuxiliaryModelHost, AuxiliaryModelResolverHost, AuxiliaryRequest,
+    HostError, ModelChunk, ModelConnection, ModelHost, ModelStream, ProviderConnectionResolver,
+    ResolvedModelConnection,
 };
 use crate::methods::{Interruption, MethodDecl, RpcError, SessionMethods, params, reply};
 use crate::model_provider::{RetryScope, invoke_with_recovery, session_request};
@@ -1212,11 +1213,13 @@ impl Part {
         max_chars: u32,
         token: &CancellationToken,
     ) -> Result<String, &'static str> {
-        if let Some(text) = self
+        match self
             .generate_auxiliary(call, content, max_chars, token)
             .await
         {
-            return Ok(text);
+            AuxiliaryOutcome::Replied(text) => return Ok(text),
+            AuxiliaryOutcome::Cancelled => return Err("cancelled"),
+            AuxiliaryOutcome::Unused => {}
         }
         // The turn's request as its own call sent it, so the prefix it cached is read.
         let sent = session_request(&call.request, &self.session_id);
@@ -1249,23 +1252,35 @@ impl Part {
     }
 
     /// Tries the configured auxiliary model with a compact trailing
-    /// transcript; `None` falls back to the main model's cache-safe fork.
+    /// transcript; only `Unused` falls back to the main model's cache-safe
+    /// fork. A reply is returned unvalidated so the caller applies the offer
+    /// rules once, and a `<none>` or refused reply clears without a second
+    /// main-model call.
     async fn generate_auxiliary(
         &self,
         call: &Call,
         content: &[MessagePart],
         max_chars: u32,
         token: &CancellationToken,
-    ) -> Option<String> {
+    ) -> AuxiliaryOutcome {
         let (Some(auxiliary), Some(resolver)) =
             (&self.hosts.auxiliary, &self.hosts.auxiliary_model)
         else {
-            return None;
+            return AuxiliaryOutcome::Unused;
         };
-        let model = resolver.0.configured(token.clone()).await.ok().flatten()?;
+        if token.is_cancelled() {
+            return AuxiliaryOutcome::Cancelled;
+        }
+        let model = match resolver.0.configured(token.clone()).await {
+            Ok(Some(model)) => model,
+            Ok(None) => return AuxiliaryOutcome::Unused,
+            Err(HostError::Cancelled(_)) => return AuxiliaryOutcome::Cancelled,
+            Err(_) if token.is_cancelled() => return AuxiliaryOutcome::Cancelled,
+            Err(_) => return AuxiliaryOutcome::Unused,
+        };
         let transcript = trailing_transcript(&call.request, content);
         if transcript.trim().is_empty() {
-            return None;
+            return AuxiliaryOutcome::Unused;
         }
         let request = AuxiliaryRequest {
             system: None,
@@ -1279,17 +1294,17 @@ impl Part {
             max_output_tokens: Some(128),
             session_id: Some(self.session_id.clone()),
         };
-        let reply = auxiliary
-            .0
-            .complete(model, request, token.clone())
-            .await
-            .ok()?;
-        validated(
-            &reply.text,
-            max_chars as usize,
-            last_user_text(&call.request).as_deref(),
-        )
-        .ok()
+        let reply = match auxiliary.0.complete(model, request, token.clone()).await {
+            Ok(reply) => reply,
+            Err(error) if error.code == AuxiliaryErrorCode::Cancelled || token.is_cancelled() => {
+                return AuxiliaryOutcome::Cancelled;
+            }
+            Err(_) => return AuxiliaryOutcome::Unused,
+        };
+        if token.is_cancelled() {
+            return AuxiliaryOutcome::Cancelled;
+        }
+        AuxiliaryOutcome::Replied(reply.text)
     }
 
     fn respond(&self, value: Value) -> Result<Value, RpcError> {
@@ -1335,6 +1350,12 @@ impl Part {
 
 fn failed(_: HostError) -> &'static str {
     "failed"
+}
+
+enum AuxiliaryOutcome {
+    Unused,
+    Replied(String),
+    Cancelled,
 }
 
 async fn read_line_host(

@@ -146,15 +146,17 @@ pub fn reply(value: impl Serialize) -> Result<Value, RpcError> {
 }
 
 /// The name grammar of namespaces and methods (A.1): dot-separated segments
-/// `[a-z][a-z0-9_]*`, at most 128 bytes.
+/// `[a-z][a-z0-9_]*`, at most 128 bytes. The built-in `git.applyPatch`
+/// method predates the camelCase spelling and is accepted verbatim.
 pub fn valid_name(name: &str) -> bool {
-    name.len() <= 128
-        && name.split('.').all(|part| {
-            part.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
-                && part
-                    .bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
-        })
+    name == "git.applyPatch"
+        || name.len() <= 128
+            && name.split('.').all(|part| {
+                part.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
+                    && part
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+            })
 }
 
 /// Whether `name` equals `namespace` or lies inside it.

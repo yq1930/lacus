@@ -187,6 +187,7 @@ pub(super) async fn run(
     reads: &FileReads,
     cancel: CancellationToken,
 ) -> Result<ToolResult, HostError> {
+    reads.hydrate(&tools.cwd, &tools.home).await?;
     let Some(paths) = field(input, "paths") else {
         return match parse(input) {
             Ok(input) => {
@@ -490,6 +491,15 @@ async fn run_one(
             "eol": codec::eol_str(binding.eol),
             "kind": "text",
             "lines": total_lines,
+            "offset": offset,
+            "shownLines": if lines == 0 {
+                0
+            } else {
+                let end = offset
+                    .saturating_add(limit.saturating_sub(1))
+                    .min(lines);
+                end.saturating_sub(offset).saturating_add(1)
+            },
         });
         return Ok((succeeded(stub, structured), None));
     }
@@ -586,7 +596,11 @@ async fn offload(
     let ToolContent::Text(content) = &result.content else {
         return Ok(result);
     };
-    if result.is_error == Some(true) || js_len(content) <= READ_INLINE_MAX_CHARS {
+    if result.is_error == Some(true) {
+        return Ok(result);
+    }
+    let too_long_lines = minified_or_very_long_lines(content);
+    if js_len(content) <= READ_INLINE_MAX_CHARS && !too_long_lines {
         return Ok(result);
     }
     let path = write_offload(tools, call_id, content).await?;
@@ -595,14 +609,39 @@ async fn offload(
     let mut structured = result.structured_content.clone().unwrap_or_default();
     structured.insert("offloaded".into(), Value::Bool(true));
     structured.insert("outputPath".into(), Value::String(output_path.clone()));
+    let heading = if too_long_lines {
+        "Read output contains minified or very long lines"
+    } else {
+        "Read output too large"
+    };
     Ok(ToolResult {
         content: ToolContent::Text(format!(
-            "Read output too large ({} bytes). Full output: {output_path}\n\nPreview:\n{preview}",
+            "{heading} ({} bytes). Full output: {output_path}\n\nPreview:\n{preview}",
             content.len()
         )),
         structured_content: Some(structured),
         ..result
     })
+}
+
+/// A single minified/very long line (or only a few such lines) can blow up
+/// the model context even while the whole result stays under the normal
+/// inline limit; offload it early with a preview instead.
+fn minified_or_very_long_lines(content: &str) -> bool {
+    const MINIFIED_OFFLOAD_MIN_CHARS: usize = 8_000;
+    const MINIFIED_LINE_CHARS: usize = 4_000;
+    let total = js_len(content);
+    if total <= MINIFIED_OFFLOAD_MIN_CHARS {
+        return false;
+    }
+    let mut lines = 0usize;
+    let mut max_chars = 0usize;
+    for line in content.split('\n') {
+        lines += 1;
+        max_chars = max_chars.max(js_len(line));
+    }
+    let average = total / lines.max(1);
+    max_chars > MINIFIED_LINE_CHARS || (lines <= 3 && average > MINIFIED_LINE_CHARS)
 }
 
 fn offload_preview(content: &str, output_path: &str) -> String {
@@ -825,9 +864,11 @@ fn read_text(
         "encodingSource": codec::source_str(binding.encoding_source),
         "bom": codec::bom_str(binding.bom),
         "eol": codec::eol_str(binding.eol),
+        "offset": input.offset,
     });
     if !text.has_content {
         structured["lines"] = json!(0);
+        structured["shownLines"] = json!(0);
         return Ok((
             succeeded("", structured),
             Some(ReadOutcome {
@@ -845,6 +886,7 @@ fn read_text(
     structured["kind"] = json!("text");
     structured["lines"] = json!(total_lines);
     let (content, shown_lines) = render_window(&text.window, input, total_lines);
+    structured["shownLines"] = json!(shown_lines);
     Ok((
         succeeded(content, structured),
         Some(ReadOutcome {

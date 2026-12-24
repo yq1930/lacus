@@ -989,7 +989,7 @@ async fn window_events(
         .query(
             branch,
             TimelineQuery {
-                omit_request_bodies: false,
+                omit_request_bodies: true,
                 scope: TimelineQueryScope::Branch,
                 include_publishing: false,
                 from_event: None,

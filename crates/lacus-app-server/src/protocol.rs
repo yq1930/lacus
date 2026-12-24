@@ -283,6 +283,7 @@ pub const WEB_MANAGEMENT_METHODS: &[&str] = &[
     "git.diff",
     "git.stage",
     "git.unstage",
+    "git.applyPatch",
     "git.commit",
     "git.discard",
     "git.log",

@@ -203,7 +203,21 @@ impl DecorateModelRequest for Decorator {
                 .cache_retention
                 == CacheRetention::Extended;
             if !extended {
-                return Ok(request);
+                let Some(metadata) = request.metadata.as_ref() else {
+                    return Ok(request);
+                };
+                if !metadata
+                    .extensions
+                    .contains_key(PROMPT_CACHE_RETENTION_EXTENSION)
+                {
+                    return Ok(request);
+                }
+                let mut metadata = metadata.clone();
+                metadata.extensions.remove(PROMPT_CACHE_RETENTION_EXTENSION);
+                return Ok(Arc::new(ModelRequest {
+                    metadata: Some(metadata),
+                    ..(*request).clone()
+                }));
             }
             let mut metadata = request.metadata.clone().unwrap_or_default();
             metadata
