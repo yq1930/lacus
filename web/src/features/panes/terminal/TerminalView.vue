@@ -24,7 +24,7 @@ import { searchTerminalBuffer, type TerminalSearchMatch } from "./terminal-searc
  * One server terminal drawn by xterm.js: it replays the output the server
  * kept, then long-polls `terminal.read`, and sends keystrokes and its size.
  */
-const props = defineProps<{ terminalId: string; sessionId: string }>()
+const props = withDefaults(defineProps<{ terminalId: string; sessionId: string; visible?: boolean }>(), { visible: true })
 const emit = defineEmits<{ exited: [terminalId: string, exitCode?: number]; gone: [terminalId: string]; restart: [] }>()
 const { t } = useI18n()
 const connection = useConnectionStore()
@@ -643,23 +643,46 @@ onMounted(async () => {
   terminal.onWriteParsed(() => { updateScroll() })
   updateScroll()
   if (!stillActive) return
-  fitSize()
-  attachObservers()
-  // The keys go to the terminal only where the operator moved to the panel, never to one the model showed.
-  if (findOpen.value) findInput.value?.focus()
-  else if (panes.focused) terminal.focus()
-  if (findOpen.value && findTerm.value !== "") runSearch()
+  if (props.visible) {
+    fitSize()
+    attachObservers()
+    // The keys go to the terminal only where the operator moved to the panel, never to one the model showed.
+    if (findOpen.value) findInput.value?.focus()
+    else if (panes.focused) terminal.focus()
+    if (findOpen.value && findTerm.value !== "") runSearch()
+  }
   void pump()
+})
+
+watch(() => props.visible, (visible) => {
+  if (disposed || !active || terminal === undefined) return
+  if (!visible) {
+    detachObservers()
+    cancelAnimationFrame(frame)
+    frame = 0
+    return
+  }
+  terminal.options.theme = theme(host.value)
+  attachObservers()
+  void nextTick(() => {
+    if (disposed || !active || !props.visible || terminal === undefined) return
+    fitSize()
+    if (findOpen.value) findInput.value?.focus()
+    else if (panes.focused) terminal.focus()
+    if (findOpen.value && findTerm.value !== "") runSearch()
+  })
 })
 
 onActivated(() => {
   active = true
-  attachObservers()
-  const element = host.value
-  if (terminal !== undefined) terminal.options.theme = theme(element)
-  fitSize()
-  if (findOpen.value) findInput.value?.focus()
-  else if (panes.focused) terminal?.focus()
+  if (props.visible) {
+    attachObservers()
+    const element = host.value
+    if (terminal !== undefined) terminal.options.theme = theme(element)
+    fitSize()
+    if (findOpen.value) findInput.value?.focus()
+    else if (panes.focused) terminal?.focus()
+  }
   if (!disposed && !exited && terminal !== undefined) void pump()
 })
 

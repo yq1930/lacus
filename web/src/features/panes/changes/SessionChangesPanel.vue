@@ -18,6 +18,7 @@ import { parseGitDiff, type GitChangedFile, type GitChanges, type GitDiff } from
 import type { DiffLine } from "../../session/transcript/tool-display"
 import FileContextMenu from "../files/FileContextMenu.vue"
 import { fileLanguage } from "../files/file-language"
+import { runStageBatched } from "../git/stage-batch"
 import { sessionChanges, workspacePath, type FileEdit } from "./session-changes"
 
 /**
@@ -131,6 +132,7 @@ const visibleTreeGroups = computed<TreeGroup[]>(() => {
     .filter((group) => group.files.length > 0)
 })
 const visibleTreeRows = computed(() => visibleTreeGroups.value.flatMap((group) => group.files))
+const treeFiltered = computed(() => filterQuery.value !== "" || quickFilter.value !== "all" || hideReviewed.value)
 const filterVisible = computed(() => mode.value === "turn" ? files.value.length >= 4 : treeCount.value >= 4)
 const statusCounts = computed(() => {
   let added = 0
@@ -879,8 +881,15 @@ async function runAction(action: "stage" | "unstage", options: { paths?: string[
   if (unmounted || directory === undefined || pending.value !== undefined || connection.phase !== "connected") return
   pending.value = key
   try {
-    if (action === "stage") await git.stage(directory, options)
-    else await git.unstage(directory, options)
+    const apply = (opts: { paths?: string[]; all?: boolean }) => action === "stage" ? git.stage(directory, opts) : git.unstage(directory, opts)
+    if (options.paths !== undefined && options.paths.length > 0) {
+      await runStageBatched(options.paths, async (batch) => {
+        if (unmounted || cwd.value !== directory) return
+        await apply({ paths: batch })
+      })
+    } else {
+      await apply(options)
+    }
     if (unmounted) return
     await loadTree()
   } catch (cause) {
@@ -899,7 +908,10 @@ function unstageFile(file: GitChangedFile): void {
 }
 
 function groupAction(group: TreeGroup): void {
-  void runAction(group.action, { all: true }, `${group.action}:all`)
+  const paths = group.files.map((row) => row.file.path)
+  if (paths.length === 0) return
+  const useAll = group.key === "staged" && !treeFiltered.value && tree.value?.truncated === true
+  void runAction(group.action, useAll ? { all: true } : { paths }, `${group.action}:${group.key}`)
 }
 
 watch(treeModeAvailable, (available) => { if (!available && mode.value === "tree") mode.value = "turn" })
@@ -1213,7 +1225,7 @@ function showShortcutHint(): void {
           <section v-for="group in visibleTreeGroups" :key="group.key" class="changes-group">
             <header class="changes-group-header">
               <span class="changes-group-title">{{ group.title }}<span class="ui-badge" data-size="sm">{{ group.files.length }}</span></span>
-              <button type="button" class="ui-button" data-variant="ghost" data-size="xs" :disabled="pending !== undefined || connection.phase !== 'connected'" @click="groupAction(group)">{{ group.action === "stage" ? t("git.stageAll") : t("git.unstageAll") }}</button>
+              <button type="button" class="ui-button" data-variant="ghost" data-size="xs" :disabled="pending !== undefined || connection.phase !== 'connected'" v-tooltip="treeFiltered ? `${group.action === 'stage' ? t('git.stageAll') : t('git.unstageAll')} (${group.files.length})` : undefined" @click="groupAction(group)">{{ group.action === "stage" ? t("git.stageAll") : t("git.unstageAll") }}<template v-if="treeFiltered"> ({{ group.files.length }})</template></button>
             </header>
             <div v-for="row in group.files" :key="row.key" class="changes-tree-file" :data-tree-key="row.key" :data-active="activeChangeKey === treeKey(row.key) ? '' : undefined">
               <div class="changes-tree-row">

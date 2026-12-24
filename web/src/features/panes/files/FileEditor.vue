@@ -10,7 +10,7 @@ import { codeToTokens } from "../../../vendor/shiki-web"
  * highlighted again once typing pauses.
  */
 type CaretInfo = { line: number; column: number; selectedChars: number; selectedLines: number; indent: string }
-const props = defineProps<{ text: string; lang?: string; wrap: boolean; label?: string }>()
+const props = defineProps<{ text: string; lang?: string; wrap: boolean; label?: string; findMatches?: readonly number[]; currentFindLine?: number }>()
 const emit = defineEmits<{ "update:text": [text: string]; save: []; select: []; cancel: []; caret: [caret: CaretInfo] }>()
 const { t } = useI18n()
 const layer = ref<HTMLElement>()
@@ -25,9 +25,18 @@ let highlightedKey: string | undefined
 let active = true
 
 const lines = computed(() => props.text.split("\n"))
+const matchSet = computed(() => props.findMatches !== undefined && props.findMatches.length > 0 ? new Set(props.findMatches) : undefined)
 const html = computed(() => {
   const known = highlighted.value
-  return lines.value.map((line, index) => `<div class="file-line" data-n="${index + 1}"><span class="file-text">${known.get(line) ?? escapeHtml(line)}</span></div>`).join("")
+  const matched = matchSet.value
+  const current = props.currentFindLine
+  return lines.value.map((line, index) => {
+    const n = index + 1
+    const classes = n === current
+      ? (matched?.has(n) ? "file-line is-find-match is-find-current" : "file-line is-find-current")
+      : (matched?.has(n) ? "file-line is-find-match" : "file-line")
+    return `<div class="${classes}" data-n="${n}"><span class="file-text">${known.get(line) ?? escapeHtml(line)}</span></div>`
+  }).join("")
 })
 /** One indent: a tab where the file indents with tabs, else its narrowest indent of spaces. */
 const indent = computed(() => {
@@ -241,6 +250,13 @@ function selection(): { line: number; endLine: number; text: string } | undefine
   return { line, endLine, text }
 }
 
+/** Scrolls `line` into view without moving keyboard focus (used while stepping find results). */
+function scrollToLine(line: number): void {
+  if (!Number.isFinite(line)) return
+  const target = Math.min(Math.max(1, Math.round(line)), Math.max(1, lines.value.length))
+  layer.value?.querySelector<HTMLElement>(`.file-line[data-n="${target}"]`)?.scrollIntoView?.({ block: "center", inline: "nearest" })
+}
+
 /** Puts the caret at the start of `line` and scrolls it into view. */
 function focusLine(line: number): void {
   const element = field.value
@@ -259,7 +275,7 @@ function collapse(): void {
   if (element !== undefined) element.setSelectionRange(element.selectionEnd, element.selectionEnd)
 }
 
-defineExpose({ selection, focusLine, collapse })
+defineExpose({ selection, focusLine, scrollToLine, collapse })
 
 onMounted(() => { reportCaret() })
 </script>

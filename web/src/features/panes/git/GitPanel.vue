@@ -23,6 +23,7 @@ import { useUiStore, type ReviewNote } from "../../../stores/ui"
 import { notePullRequest } from "../../../app/auto-archive"
 import { autoFixOn, failedChecks, setAutoFix, useCiFix } from "../../../app/auto-fix"
 import { fileLanguage } from "../files/file-language"
+import { runStageBatched } from "./stage-batch"
 
 /**
  * The detail panel's Git view of a Session's directory: its branch and how
@@ -605,8 +606,15 @@ async function runStage(action: "stage" | "unstage", options: { paths?: string[]
   if (directory === undefined || busy.value) return
   pending.value = key
   try {
-    if (action === "stage") await git.stage(directory, options)
-    else await git.unstage(directory, options)
+    const apply = (opts: { paths?: string[]; all?: boolean }) => action === "stage" ? git.stage(directory, opts) : git.unstage(directory, opts)
+    if (options.paths !== undefined && options.paths.length > 0) {
+      await runStageBatched(options.paths, async (batch) => {
+        if (!stillCurrent(sessionId, directory, token)) return
+        await apply({ paths: batch })
+      })
+    } else {
+      await apply(options)
+    }
     if (!stillCurrent(sessionId, directory, token)) return
     await reloadAfterChange()
   } catch (cause) {
@@ -647,7 +655,10 @@ async function discardFile(group: TreeGroup, file: GitChangedFile): Promise<void
 }
 
 function groupAction(group: TreeGroup): void {
-  void runStage(group.action, { all: true }, `${group.action}:all`)
+  const paths = group.files.map((row) => row.file.path)
+  if (paths.length === 0) return
+  const useAll = group.key === "staged" && treeFilterQuery.value === "" && workingTree.value?.truncated === true
+  void runStage(group.action, useAll ? { all: true } : { paths }, `${group.action}:${group.key}`)
 }
 
 async function loadDiff(key: string, staged: boolean, path: string): Promise<void> {
@@ -1152,7 +1163,7 @@ async function removeWorktree(): Promise<void> {
         <section v-for="group in visibleTreeGroups" :key="group.key" class="git-group">
           <header class="git-group-header">
             <h4>{{ group.title }}<span class="ui-badge" data-size="sm">{{ group.files.length }}</span></h4>
-            <button type="button" class="ui-button" data-variant="ghost" data-size="xs" :disabled="busy || connection.phase !== 'connected'" @click="groupAction(group)">{{ group.action === "stage" ? t("git.stageAll") : t("git.unstageAll") }}</button>
+            <button type="button" class="ui-button" data-variant="ghost" data-size="xs" :disabled="busy || connection.phase !== 'connected'" v-tooltip="treeFilterQuery !== '' ? `${group.action === 'stage' ? t('git.stageAll') : t('git.unstageAll')} (${group.files.length})` : undefined" @click="groupAction(group)">{{ group.action === "stage" ? t("git.stageAll") : t("git.unstageAll") }}<template v-if="treeFilterQuery !== ''"> ({{ group.files.length }})</template></button>
           </header>
           <div v-for="row in group.files" :key="row.key" class="git-file">
             <div class="git-file-row">

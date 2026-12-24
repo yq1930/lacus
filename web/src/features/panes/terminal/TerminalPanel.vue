@@ -40,7 +40,14 @@ function dismissExitBanner(): void {
 }
 const cwd = computed(() => sessions.byId.get(props.sessionId)?.cwd)
 const panel = ref<HTMLElement>()
-const view = ref<InstanceType<typeof TerminalView>>()
+const views = new Map<string, InstanceType<typeof TerminalView>>()
+function bindView(terminalId: string, instance: unknown): void {
+  if (instance !== null && instance !== undefined) views.set(terminalId, instance as InstanceType<typeof TerminalView>)
+  else views.delete(terminalId)
+}
+function activeView(): InstanceType<typeof TerminalView> | undefined {
+  return active.value === undefined ? undefined : views.get(active.value)
+}
 const tabMenu = ref<InstanceType<typeof RowActionMenu>>()
 const menuTarget = ref<TerminalSummary>()
 const opening = ref(false)
@@ -143,8 +150,8 @@ async function takeCommand(): Promise<void> {
     if (next !== undefined) terminals.activate(props.sessionId, next.terminalId)
   } else if (command === "findInTerminal" || command === "focusTerminal") {
     await nextTick()
-    if (command === "findInTerminal") view.value?.openFind()
-    else view.value?.focus()
+    if (command === "findInTerminal") activeView()?.openFind()
+    else activeView()?.focus()
   } else if (command === "closeTerminal") {
     const current = activeTerminal.value
     if (current !== undefined) await closeTerminal(current.terminalId)
@@ -223,7 +230,7 @@ async function reopenTerminal(target?: TerminalSummary): Promise<void> {
 }
 
 function recentOutput(): string {
-  return view.value?.recentOutput(40) ?? ""
+  return activeView()?.recentOutput(40) ?? ""
 }
 
 function sendOutputToAi(): void {
@@ -244,7 +251,7 @@ const ERROR_START = /(?:^|\b)(?:FAIL|ERROR|error\[|Traceback|Exception|panic:|FA
 
 /** Up to the last 80 non-empty lines, trimmed to the failing command or from the first error onward. */
 function diagnosisOutput(): string {
-  const raw = stripAnsi(view.value?.recentOutput(160) ?? "")
+  const raw = stripAnsi(activeView()?.recentOutput(160) ?? "")
   const lines = raw.split(/\r?\n/).map((line) => line.replace(/\r/g, "")).filter((line) => line.trim() !== "")
   if (lines.length > 0 && TRAILING_PROMPT.test(lines[lines.length - 1]!)) lines.pop()
   const tail = lines.slice(-DIAGNOSE_LINES)
@@ -388,10 +395,10 @@ onBeforeUnmount(() => {
         <button type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :disabled="active === undefined" :aria-label="t('terminal.copyOutput')" v-tooltip="t('terminal.copyOutput')" @click="copyOutput">
           <Copy aria-hidden="true" />
         </button>
-        <button type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :disabled="active === undefined" :aria-label="t('terminal.search')" v-tooltip="withKeys(t('terminal.search'), 'findInSession')" @click="view?.openFind()">
+        <button type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :disabled="active === undefined" :aria-label="t('terminal.search')" v-tooltip="withKeys(t('terminal.search'), 'findInSession')" @click="activeView()?.openFind()">
           <Search aria-hidden="true" />
         </button>
-        <button type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :disabled="active === undefined" :aria-label="t('terminal.clear')" v-tooltip="t('terminal.clear')" @click="view?.clear()">
+        <button type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :disabled="active === undefined" :aria-label="t('terminal.clear')" v-tooltip="t('terminal.clear')" @click="activeView()?.clear()">
           <Eraser aria-hidden="true" />
         </button>
         <button type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :disabled="opening || cwd === undefined || connection.phase !== 'connected'" :aria-label="t('terminal.new')" v-tooltip="t('terminal.new')" @click="openTerminal()">
@@ -400,7 +407,20 @@ onBeforeUnmount(() => {
       </div>
     </header>
     <p v-if="error" class="ui-banner terminal-error" data-tone="danger" role="alert">{{ error }}</p>
-    <TerminalView v-if="active" ref="view" :key="active" :terminal-id="active" :session-id="sessionId" @exited="onTerminalExited" @gone="terminals.forget(sessionId, $event)" @restart="reopenTerminal()" />
+    <template v-if="list.length > 0">
+      <TerminalView
+        v-for="terminal in list"
+        :key="terminal.terminalId"
+        v-show="terminal.terminalId === active"
+        :ref="(el) => bindView(terminal.terminalId, el)"
+        :terminal-id="terminal.terminalId"
+        :session-id="sessionId"
+        :visible="terminal.terminalId === active"
+        @exited="onTerminalExited"
+        @gone="terminals.forget(sessionId, $event)"
+        @restart="reopenTerminal()"
+      />
+    </template>
     <div v-else-if="!opening" class="terminal-empty">
       <button type="button" class="ui-button" data-variant="secondary" data-size="sm" :disabled="cwd === undefined || connection.phase !== 'connected'" @click="openTerminal()"><Plus aria-hidden="true" />{{ t("terminal.new") }}</button>
     </div>

@@ -312,8 +312,10 @@ const outlineList = ref<HTMLElement>()
 const outlineRoot = ref<HTMLElement>()
 const outlineTrigger = ref<HTMLButtonElement>()
 const outlineId = useId()
-const symbols = computed(() => text.value === undefined ? [] : extractSymbols(text.value, props.file.path))
-const outlineAvailable = computed(() => symbols.value.length >= 2 && !editing.value)
+const activeText = computed(() => editing.value ? editorText.value : text.value)
+const searchLines = computed(() => editing.value ? editorText.value.split("\n") : lines.value)
+const symbols = computed(() => activeText.value === undefined ? [] : extractSymbols(activeText.value, props.file.path))
+const outlineAvailable = computed(() => symbols.value.length >= 2 && (editing.value ? draftView.value === "edit" : fileMode.value === "code"))
 const filteredSymbols = computed(() => {
   const query = outlineQuery.value.trim().toLowerCase()
   if (query === "") return symbols.value
@@ -321,7 +323,7 @@ const filteredSymbols = computed(() => {
 })
 watch(outlineQuery, () => { outlineIndex.value = 0 })
 watch(filteredSymbols, (list) => { if (outlineIndex.value >= list.length) outlineIndex.value = Math.max(0, list.length - 1) })
-watch(editing, (now) => { if (now) closeOutline() })
+watch(outlineAvailable, (available) => { if (!available) closeOutline() })
 
 function closeOutline(): void {
   outlineOpen.value = false
@@ -343,6 +345,11 @@ async function toggleOutline(): Promise<void> {
 
 function jumpToSymbol(symbol: FileSymbol): void {
   closeOutline()
+  if (editing.value) {
+    if (draftView.value !== "edit") draftView.value = "edit"
+    void nextTick(() => editor.value?.focusLine(symbol.line))
+    return
+  }
   if (fileMode.value !== "code") fileMode.value = "code"
   if (mode.value !== "source") mode.value = "source"
   void nextTick(() => {
@@ -395,7 +402,7 @@ const findIndex = ref(0)
 const findInput = ref<HTMLInputElement>()
 const jumpLine = ref<number>()
 const jumpSeq = ref(0)
-const canFind = computed(() => text.value !== undefined && mode.value === "source" && !editing.value)
+const canFind = computed(() => activeText.value !== undefined && (editing.value ? draftView.value === "edit" : mode.value === "source" && fileMode.value === "code"))
 function lineJumpNumber(query: string): number | undefined {
   const match = /^:([1-9]\d*)$/.exec(query.trim())
   if (match === null) return undefined
@@ -416,19 +423,20 @@ const findResult = computed<{ matches: number[]; invalid: boolean }>(() => {
     return { matches: [], invalid: true }
   }
   return {
-    matches: lines.value.flatMap((line, index) => pattern.test(line) ? [index + 1] : []),
+    matches: searchLines.value.flatMap((line, index) => pattern.test(line) ? [index + 1] : []),
     invalid: false,
   }
 })
 const findMatches = computed(() => findResult.value.matches)
 const findInvalid = computed(() => findResult.value.invalid)
 const findError = computed(() => findInvalid.value ? t("files.findInvalidRegex") : "")
+const currentFindLine = computed(() => !findOpen.value ? undefined : jumpLine.value ?? findMatches.value[findIndex.value])
 const findMatchPosition = computed(() => ({
   current: findMatches.value.length === 0 ? 0 : Math.min(findIndex.value + 1, findMatches.value.length),
   total: findMatches.value.length,
 }))
 const findCount = computed(() => {
-  if (lineJumpTarget.value !== undefined) return lines.value.length === 0 ? "" : `:${lineJumpTarget.value} / ${lines.value.length}`
+  if (lineJumpTarget.value !== undefined) return searchLines.value.length === 0 ? "" : `:${lineJumpTarget.value} / ${searchLines.value.length}`
   if (findQuery.value === "" || findInvalid.value) return ""
   return t("files.findCount", findMatchPosition.value)
 })
@@ -500,7 +508,15 @@ watch([html, () => props.file.target?.seq, () => codeJump.value?.seq, mode, file
   scroller.value.scrollTop = Math.max(0, row.offsetTop - (scroller.value.clientHeight - row.offsetHeight) / 2)
 }, { immediate: true, flush: "post" })
 
-watch([html, findOpen, findMatches, findIndex, jumpLine, jumpSeq], (now, before) => {
+watch([html, findOpen, findMatches, findIndex, jumpLine, jumpSeq, editing], (now, before) => {
+  if (editing.value) {
+    const moved = now[1] !== before[1] || now[2] !== before[2] || now[3] !== before[3] || now[4] !== before[4] || now[5] !== before[5]
+    const targetLine = currentFindLine.value
+    if (moved && findOpen.value && targetLine !== undefined) {
+      void nextTick(() => editor.value?.scrollToLine(targetLine))
+    }
+    return
+  }
   const container = code.value
   if (container === undefined) return
   for (const row of container.querySelectorAll(".is-find-match, .is-find-current")) row.classList.remove("is-find-match", "is-find-current")
@@ -574,9 +590,13 @@ function quoteLineToChat(): void {
 }
 
 async function openFind(): Promise<void> {
-  if (text.value === undefined || editing.value) return
-  if (fileMode.value !== "code") fileMode.value = "code"
-  if (mode.value !== "source") mode.value = "source"
+  if (activeText.value === undefined) return
+  if (editing.value) {
+    if (draftView.value !== "edit") draftView.value = "edit"
+  } else {
+    if (fileMode.value !== "code") fileMode.value = "code"
+    if (mode.value !== "source") mode.value = "source"
+  }
   findOpen.value = true
   await nextTick()
   findInput.value?.focus()
@@ -584,10 +604,12 @@ async function openFind(): Promise<void> {
 }
 
 function closeFind(): void {
+  const restoreLine = editing.value ? currentFindLine.value : undefined
   findOpen.value = false
   findQuery.value = ""
   findIndex.value = 0
   jumpLine.value = undefined
+  if (restoreLine !== undefined) void nextTick(() => editor.value?.focusLine(restoreLine))
 }
 
 watch(fileMode, (current) => {
@@ -620,9 +642,10 @@ function onFindKeydown(event: KeyboardEvent): void {
     event.preventDefault()
     const requested = lineJumpNumber(findQuery.value)
     if (requested !== undefined) {
-      if (requested >= 1 && requested <= lines.value.length) {
+      if (requested >= 1 && requested <= searchLines.value.length) {
         jumpLine.value = requested
         jumpSeq.value++
+        if (editing.value) void nextTick(() => editor.value?.focusLine(requested))
       }
       return
     }
@@ -1051,6 +1074,9 @@ defineExpose({ openFind })
           <button v-if="text !== undefined" type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :aria-label="t('files.wrap')" :aria-pressed="files.wrap" v-tooltip="t('files.wrap')" @click="files.wrap = !files.wrap">
             <WrapText aria-hidden="true" />
           </button>
+          <button v-if="activeText !== undefined && draftView === 'edit'" type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :aria-label="t('files.findInFile')" v-tooltip="withKeys(t('files.findInFile'), 'findInSession')" @click="openFind">
+            <Search aria-hidden="true" />
+          </button>
           <button type="button" class="ui-button" data-variant="primary" data-size="sm" :disabled="!dirty || file.saving" v-tooltip="t('files.saveShortcut', { key: saveKey })" @click="save()">
             <Check aria-hidden="true" />{{ t(file.saving ? "files.saving" : "files.save") }}
           </button>
@@ -1092,7 +1118,7 @@ defineExpose({ openFind })
         </button>
       </div>
     </div>
-    <div v-if="findOpen" class="file-find" role="search" :aria-label="t('files.findInFile')" :data-empty="(lineJumpTarget !== undefined ? lineJumpTarget > lines.length : findQuery !== '' && findMatches.length === 0 && !findInvalid) ? '' : undefined">
+    <div v-if="findOpen" class="file-find" role="search" :aria-label="t('files.findInFile')" :data-empty="(lineJumpTarget !== undefined ? lineJumpTarget > searchLines.length : findQuery !== '' && findMatches.length === 0 && !findInvalid) ? '' : undefined">
       <div class="file-find-row">
         <Search :size="14" class="file-find-icon" aria-hidden="true" />
         <input ref="findInput" v-model="findQuery" class="file-find-input" type="text" :placeholder="t('files.findInFile')" :aria-label="t('files.findInFile')" :aria-invalid="findInvalid ? 'true' : undefined" autocomplete="off" autocapitalize="off" spellcheck="false" @keydown="onFindKeydown">
@@ -1129,7 +1155,7 @@ defineExpose({ openFind })
     <div ref="scroller" class="file-body" @scroll.passive="onBodyScroll" @mousedown="onBodyMousedown" @mouseup="!editing && readSelection()" @click="onBodyClick">
       <div v-if="view?.kind === 'image'" class="file-image" @contextmenu="imageMenu?.open($event, fileName)"><img :src="`data:${view.mime};base64,${view.data}`" :alt="label" /></div>
       <p v-else-if="view?.kind === 'binary'" class="file-empty">{{ t("files.binary") }}</p>
-      <FileEditor v-else-if="editing && draftView === 'edit'" ref="editor" :text="editorText" :lang="languageLabel" :wrap="files.wrap" :label="label" @update:text="files.setDraft(sessionId, file.path, $event)" @save="save()" @select="readSelection" @cancel="!dirty && files.finish(sessionId, file.path)" @caret="onCaret" />
+      <FileEditor v-else-if="editing && draftView === 'edit'" ref="editor" :text="editorText" :lang="languageLabel" :wrap="files.wrap" :label="label" :find-matches="findOpen ? findMatches : undefined" :current-find-line="currentFindLine" @update:text="files.setDraft(sessionId, file.path, $event)" @save="save()" @select="readSelection" @cancel="!dirty && files.finish(sessionId, file.path)" @caret="onCaret" />
       <div v-else-if="editing" class="file-draft-diff">
         <div class="file-draft-diff-head">
           <span class="file-draft-diff-title">{{ t("files.draftDiff") }}</span>
