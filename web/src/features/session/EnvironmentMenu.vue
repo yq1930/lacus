@@ -6,6 +6,7 @@ import { canChooseWorkspace, remoteHost, type SshHost } from "../../desktop"
 import { useSessionsStore, workspaceName, type Workspace } from "../../stores/sessions"
 import { useSshHostsStore } from "../../stores/ssh-hosts"
 import { clampPopoverX } from "../../components/popover-clamp"
+import { moveInMenu } from "../../components/menu-keys"
 
 /**
  * The environments a new Session can start in, opened from the composer as Claude Code lists
@@ -230,6 +231,33 @@ function closeMore(): void {
   moreOpen.value = false
   if (typeof content.value?.querySelector === "function") content.value.querySelector<HTMLElement>(".environment-more-row")?.focus()
 }
+
+function onMenuKey(event: KeyboardEvent): void {
+  if (event.isComposing || event.keyCode === 229 || event.defaultPrevented) return
+  const menu = content.value
+  if (menu === undefined || typeof menu.querySelectorAll !== "function") return
+  const field = search.value
+  const items = [...menu.querySelectorAll<HTMLElement>('[role^="menuitem"]')].filter((item) => item.closest('[role="menu"]') === menu && !item.matches(":disabled"))
+  if (event.target === field) {
+    if (event.key === "ArrowDown" && items.length > 0) {
+      event.preventDefault()
+      items[0]?.focus()
+    } else if (event.key === "ArrowUp" && items.length > 0) {
+      event.preventDefault()
+      items[items.length - 1]?.focus()
+    }
+    return
+  }
+  if (event.key === "ArrowUp" && field !== undefined && items.length > 0 && items[0] === event.target) {
+    event.preventDefault()
+    field.focus()
+    return
+  }
+  if (moveInMenu(event, menu)) return
+  if (field !== undefined && event.key.length === 1 && event.key !== " " && !event.metaKey && !event.ctrlKey && !event.altKey) {
+    field.focus()
+  }
+}
 </script>
 
 <template>
@@ -243,7 +271,7 @@ function closeMore(): void {
       <span class="environment-trigger-label">{{ label }}</span>
       <ChevronDown class="environment-chevron" aria-hidden="true" />
     </summary>
-    <div ref="content" class="composer-popover-content ui-popover environment-content" role="menu" :aria-label="t('newThread.selectEnvironment')" :data-side="variant === 'card' ? cardPlacement?.side : undefined" :style="variant === 'card' ? cardStyle : contentStyle">
+    <div ref="content" class="composer-popover-content ui-popover environment-content" role="menu" :aria-label="t('newThread.selectEnvironment')" :data-side="variant === 'card' ? cardPlacement?.side : undefined" :style="variant === 'card' ? cardStyle : contentStyle" @keydown="onMenuKey">
       <label class="ui-menu-search">
         <Search aria-hidden="true" />
         <input ref="search" v-model="query" type="text" spellcheck="false" autocapitalize="off" :placeholder="t('environment.search')" :aria-label="t('environment.search')" @input="keepSubmenu(); moreOpen = false" @keydown.enter="chooseFirst">

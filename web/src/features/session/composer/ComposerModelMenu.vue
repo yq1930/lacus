@@ -420,6 +420,13 @@ async function toggleMore(): Promise<void> {
   moreOpen.value = !moreOpen.value
   if (!moreOpen.value) return
   await nextTick()
+  if (showSearch.value) {
+    const firstMore = content.value?.querySelector<HTMLElement>(".model-more-list [data-model-option]")
+    if (firstMore) {
+      firstMore.focus()
+      return
+    }
+  }
   moreSearch.value?.focus()
 }
 
@@ -513,6 +520,14 @@ function onKey(event: KeyboardEvent, fromInput = false): void {
     }
   }
   const menu = content.value ?? event.currentTarget as HTMLElement | undefined
+  if (!fromInput && showSearch.value && moreSearch.value !== undefined && event.key === "ArrowUp" && menu !== undefined && typeof menu.querySelectorAll === "function") {
+    const items = [...menu.querySelectorAll<HTMLElement>('[role^="menuitem"]')].filter((item) => item.closest('[role="menu"]') === menu && !item.matches(":disabled"))
+    if (items.length > 0 && items[0] === event.target) {
+      event.preventDefault?.()
+      moreSearch.value.focus()
+      return
+    }
+  }
   if (menu !== undefined && typeof menu.querySelectorAll === "function" && moveInMenu(event, menu)) return
   if (fromInput || (typeof HTMLInputElement !== "undefined" && event.target instanceof HTMLInputElement)) {
     if (event.key === "Enter") {
@@ -525,15 +540,23 @@ function onKey(event: KeyboardEvent, fromInput = false): void {
     return
   }
   const number = Number(event.key)
-  if (!Number.isInteger(number) || number < 1 || query.value.trim() !== "") return
-  if (number <= pinnedOptions.value.length) {
-    event.preventDefault?.()
-    select(pinnedOptions.value[number - 1]!)
-    return
+  if (Number.isInteger(number) && number >= 1 && query.value.trim() === "") {
+    if (number <= pinnedOptions.value.length) {
+      event.preventDefault?.()
+      select(pinnedOptions.value[number - 1]!)
+      return
+    }
+    if (pinnedOptions.value.length === 0 && number <= primary.value.length) {
+      event.preventDefault?.()
+      select(primary.value[number - 1]!)
+      return
+    }
   }
-  if (pinnedOptions.value.length === 0 && number <= primary.value.length) {
+  // Type-to-filter while focus is on a menu item (mirrors RetryMenu).
+  if (showSearch.value && moreSearch.value !== undefined && event.key.length === 1 && event.key !== " ") {
     event.preventDefault?.()
-    select(primary.value[number - 1]!)
+    if (event.key !== "/") query.value += event.key
+    moreSearch.value.focus()
   }
 }
 

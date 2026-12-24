@@ -66,6 +66,7 @@ const tabs = computed<Tab[]>(() => {
   const lines = view?.lines.filter((line) => line.id !== MAIN_BRANCH) ?? []
   const linesBusy = lines.some((line) => line.state.kind === "working" || view?.approvals.some((request) => request.branchId === line.id))
   const dirtyCount = (files.bySession[props.sessionId] ?? []).filter((file) => file.draft !== undefined).length
+  const gitCount = cwd !== undefined ? Object.keys(git.changesFor(cwd) ?? {}).length : 0
   return [
     { view: "details", icon: List, label: t("details.title") },
     { view: "changes", icon: FileDiff, label: t("sessionChanges.title"), command: "toggleDiff", ...(changed > 0 ? { badge: changed } : {}) },
@@ -75,7 +76,7 @@ const tabs = computed<Tab[]>(() => {
     { view: "tasks", icon: Activity, label: t("tasks.title"), ...(running > 0 ? { badge: running, tone: "primary" as const } : {}) },
     ...(members.length > 0 ? [{ view: "members" as const, icon: Users, label: t("members.title"), ...(working > 0 ? { badge: working, tone: "primary" as const } : {}) }] : []),
     ...(terminals.available ? [{ view: "terminal" as const, icon: SquareTerminal, label: t("terminal.title"), command: "toggleTerminal" as const }] : []),
-    ...(git.available && cwd !== undefined && git.places[cwd]?.root !== undefined ? [{ view: "git" as const, icon: GitPullRequest, label: t("git.tab") }] : []),
+    ...(git.available && cwd !== undefined && git.places[cwd]?.root !== undefined ? [{ view: "git" as const, icon: GitPullRequest, label: t("git.tab"), command: "toggleGit" as const, ...(gitCount > 0 ? { badge: gitCount } : {}) }] : []),
     ...(connection.supports("session.branch_end") ? [{ view: "lines" as const, icon: GitBranch, label: t("lines.title"), ...(lines.length > 0 ? { badge: lines.length, ...(linesBusy ? { tone: "warning" as const } : {}) } : {}) }] : []),
   ]
 })

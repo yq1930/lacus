@@ -41,6 +41,7 @@ const items = computed<PaneItem[]>(() => {
   const working = members.filter((member) => !member.finish).length
   const lines = view.value?.lines.filter((line) => line.id !== MAIN_BRANCH) ?? []
   const linesBusy = lines.some((line) => line.state.kind === "working" || view.value?.approvals.some((request) => request.branchId === line.id))
+  const gitCount = cwd.value !== undefined ? Object.keys(git.changesFor(cwd.value) ?? {}).length : 0
   return [
     { view: "details", icon: List, label: t("details.title") },
     ...(changed > 0 || view.value?.hasOlder || shown("changes") ? [{ view: "changes" as const, icon: FileDiff, label: t("sessionChanges.title"), command: "toggleDiff" as const, ...(changed > 0 ? { count: changed } : {}) }] : []),
@@ -50,7 +51,7 @@ const items = computed<PaneItem[]>(() => {
     ...(hasPlan || shown("plan") ? [{ view: "plan" as const, icon: ListChecks, label: t("plan.panel") }] : []),
     { view: "tasks", icon: Activity, label: t("tasks.title"), ...(tasks > 0 ? { count: tasks, tone: "primary" as const } : {}) },
     ...(members.length > 0 || shown("members") ? [{ view: "members" as const, icon: Users, label: t("members.title"), ...(working > 0 ? { count: working, tone: "primary" as const } : {}) }] : []),
-    ...(git.available && cwd.value !== undefined && git.places[cwd.value]?.root !== undefined ? [{ view: "git" as const, icon: GitPullRequest, label: t("git.tab") }] : []),
+    ...(git.available && cwd.value !== undefined && git.places[cwd.value]?.root !== undefined ? [{ view: "git" as const, icon: GitPullRequest, label: t("git.tab"), command: "toggleGit" as const, ...(gitCount > 0 ? { count: gitCount } : {}) }] : []),
     ...(connection.supports("session.branch_end") ? [{ view: "lines" as const, icon: GitBranch, label: t("lines.title"), ...(lines.length > 0 ? { count: lines.length, ...(linesBusy ? { tone: "warning" as const } : {}) } : {}) }] : []),
   ]
 })

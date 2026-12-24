@@ -4,6 +4,7 @@ import { useI18n } from "vue-i18n"
 import { ArrowLeft, ChevronRight, Copy, FilePlus, FileText, FolderOpen, Search } from "lucide-vue-next"
 import { copyText } from "../../clipboard"
 import { useDialogImeGuard } from "../../components/dialog-ime"
+import { isBackdropClick } from "../../components/dialog-backdrop"
 import type { TranslationKey } from "../../i18n"
 import { MAIN_BRANCH, type FileChange, type TurnChanges } from "../../rpc/protocol"
 import { useChatStore } from "../../stores/chat"
@@ -158,8 +159,12 @@ function turnNumber(message: RewindMessage): number {
 
 async function openFile(path: string): Promise<void> {
   try {
-    await fileStore.open(props.sessionId, path)
-    panes.open(props.sessionId, "files")
+    if (await fileStore.open(props.sessionId, path)) {
+      panes.open(props.sessionId, "files")
+      close()
+    } else {
+      toast.push({ tone: "danger", title: t("terminal.fileNotInWorkspace"), description: path })
+    }
   } catch (cause) {
     toast.push({ tone: "danger", title: t("chat.openFailed"), description: messageOf(cause) })
   }
@@ -295,7 +300,7 @@ defineExpose({ open })
 </script>
 
 <template>
-  <dialog ref="dialog" class="ui-dialog rewind-dialog" data-size="lg" :aria-labelledby="id" @cancel="ime.cancel($event, cancel)" @compositionstart="ime.onCompositionStart" @compositionend="ime.onCompositionEnd" @close="close">
+  <dialog ref="dialog" class="ui-dialog rewind-dialog" data-size="lg" :aria-labelledby="id" @cancel="ime.cancel($event, cancel)" @compositionstart="ime.onCompositionStart" @compositionend="ime.onCompositionEnd" @close="close" @click="(event) => { if (!busy && isBackdropClick(dialog, event)) close() }">
     <header class="ui-dialog-header">
       <div>
         <h2 :id="id" class="ui-dialog-title">{{ t(target ? "rewind.title" : "rewind.pickTitle") }}</h2>

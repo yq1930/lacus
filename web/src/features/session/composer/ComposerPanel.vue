@@ -1161,9 +1161,16 @@ async function submit(mode: "queue" | "steer" = "queue"): Promise<void> {
       const sentImages = target.images
       const sentPastes = target.pastes
       const sentFiles = target.files
-      if (new TextEncoder().encode(JSON.stringify({ text: linkMentions(outgoing, sentMentions), images: sentImages.map((image) => image.block) })).length > 14 * 1024 * 1024) throw new Error(t("composer.messageTooLarge"))
+      const outgoingText = linkMentions(outgoing, sentMentions)
+      const payload = {
+        text: outgoingText,
+        images: sentImages.map((image) => image.block),
+        pastes: sentPastes.map((paste) => paste.text),
+        ...(sentFiles.length ? { files: sentFiles.map(({ id: _id, ...file }) => file) } : {}),
+      }
+      if (new TextEncoder().encode(JSON.stringify(payload)).length > 14 * 1024 * 1024) throw new Error(t("composer.messageTooLarge"))
       const sender = mode === "steer" && props.running && props.steer !== undefined ? props.steer : props.send
-      await sender(linkMentions(outgoing, sentMentions), { images: sentImages.map((image) => image.block), pastes: sentPastes.map((paste) => paste.text), ...(sentFiles.length ? { files: sentFiles.map(({ id: _id, ...file }) => file) } : {}) })
+      await sender(outgoingText, { images: payload.images, pastes: payload.pastes, ...(payload.files ? { files: payload.files } : {}) })
       target.mentions = target.mentions.filter((mention) => !sentMentions.includes(mention))
       target.images = target.images.filter((image) => !sentImages.includes(image))
       target.pastes = target.pastes.filter((paste) => !sentPastes.includes(paste))

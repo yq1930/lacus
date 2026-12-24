@@ -10,7 +10,7 @@ import type { TranslationKey } from "../i18n"
 export type ShortcutCommand =
   | "showShortcuts" | "toggleSidebar" | "newSession" | "searchSessions" | "nextAttentionSession" | "openSettings" | "cycleTranscriptMode"
   | "prevTurn" | "nextTurn"
-  | "toggleDiff" | "toggleFiles" | "togglePreview" | "toggleTerminal" | "closePane" | "toggleExpandPane"
+  | "toggleDiff" | "toggleFiles" | "togglePreview" | "toggleTerminal" | "toggleGit" | "closePane" | "toggleExpandPane"
   | "newTerminal" | "nextTerminal" | "prevTerminal" | "toggleFileList" | "goToFile"
   | "openModeMenu" | "openModelMenu" | "attachFiles" | "switchPane" | "findInSession" | "moveToBackground"
 
@@ -51,6 +51,7 @@ export const SHORTCUTS: readonly Binding[] = [
   { command: "togglePreview", key: "cmd+alt+p", code: "KeyP", matchBy: "char", when: "browser" },
   { command: "toggleTerminal", key: "cmd+j", code: "KeyJ", matchBy: "char", when: "desktop", mac: true },
   { command: "toggleTerminal", key: "ctrl+`", code: "Backquote" },
+  { command: "toggleGit", key: "ctrl+shift+g", code: "KeyG", matchBy: "char" },
   { command: "closePane", key: "cmd+\\", code: "Backslash" },
   { command: "toggleExpandPane", key: "cmd+shift+\\", code: "Backslash" },
   { command: "switchPane", key: "cmd+alt+\\", code: "Backslash" },
@@ -166,6 +167,7 @@ export const SHORTCUT_HELP: readonly ShortcutHelp[] = [
   { group: "panes", label: "shortcuts.toggleFiles", command: "toggleFiles" },
   { group: "panes", label: "shortcuts.togglePreview", command: "togglePreview" },
   { group: "panes", label: "shortcuts.toggleTerminal", command: "toggleTerminal" },
+  { group: "panes", label: "shortcuts.toggleGit", command: "toggleGit" },
   { group: "panes", label: "shortcuts.newTerminal", command: "newTerminal" },
   { group: "panes", label: "shortcuts.nextTerminal", command: "nextTerminal" },
   { group: "panes", label: "shortcuts.prevTerminal", command: "prevTerminal" },

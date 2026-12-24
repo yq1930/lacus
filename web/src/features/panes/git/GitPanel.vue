@@ -22,6 +22,7 @@ import { useTerminalsStore } from "../../../stores/terminals"
 import { useUiStore, type ReviewNote } from "../../../stores/ui"
 import { notePullRequest } from "../../../app/auto-archive"
 import { autoFixOn, failedChecks, setAutoFix, useCiFix } from "../../../app/auto-fix"
+import { useComposerDrafts } from "../../session/composer/composer-drafts"
 import { fileLanguage } from "../files/file-language"
 import { runStageBatched } from "./stage-batch"
 
@@ -41,6 +42,7 @@ const sessions = useSessionsStore()
 const toast = useToastStore()
 const ui = useUiStore()
 const panes = usePanesStore()
+const drafts = useComposerDrafts()
 const terminals = useTerminalsStore()
 const confirm = ref<InstanceType<typeof ConfirmDialog>>()
 const status = ref<GitStatus>()
@@ -58,7 +60,22 @@ const workingTreeError = ref("")
 const treeFilter = ref("")
 const treeFilterQuery = computed(() => treeFilter.value.trim().toLowerCase())
 const syncing = ref<"push" | "pull" | undefined>()
-const commitMessage = ref("")
+const fallbackCommitDraft = ref("")
+const commitMessage = computed<string>({
+  get() {
+    const directory = cwd.value
+    if (directory === undefined) return fallbackCommitDraft.value
+    return drafts.keep(`git:${normalizeDirectory(directory)}:commit`, () => ({ text: "" })).text
+  },
+  set(value: string) {
+    const directory = cwd.value
+    if (directory === undefined) {
+      fallbackCommitDraft.value = value
+      return
+    }
+    drafts.keep(`git:${normalizeDirectory(directory)}:commit`, () => ({ text: "" })).text = value
+  },
+})
 const commitInput = ref<HTMLTextAreaElement>()
 const committing = ref(false)
 const pending = ref<string>()
@@ -835,7 +852,6 @@ watch(cwd, () => {
   pending.value = undefined
   committing.value = false
   syncing.value = undefined
-  commitMessage.value = ""
   treeFilter.value = ""
   drafting.value = undefined
   draftText.value = ""

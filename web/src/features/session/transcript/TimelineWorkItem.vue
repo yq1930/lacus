@@ -255,12 +255,14 @@ function displaySection(section: PanelSection): string {
   return sectionExpanded(section) && section.rawCopy !== undefined ? section.rawCopy : section.copy
 }
 const panelBox = ref<HTMLElement | null>(null)
+/** Whether the command currently has live streaming output (foreground or backgrounded). */
+const hasLiveStream = computed(() => commandSource.value !== undefined && liveText.value !== "")
 /** An opened panel shows the end of the live output and follows it, until the reader scrolls up from the end. */
 const following = ref(true)
 async function follow(): Promise<void> {
   await nextTick()
   const box = panelBox.value
-  if (box !== null && following.value && liveText.value !== "") box.scrollTop = box.scrollHeight
+  if (box !== null && following.value && hasLiveStream.value) box.scrollTop = box.scrollHeight
 }
 function panelScrolled(): void {
   const box = panelBox.value
@@ -590,7 +592,7 @@ async function copy(section: PanelSection): Promise<void> {
             <pre v-else class="tool-panel-pre" :class="{ 'is-error': isError && section.id === 'output' }" data-find><template v-if="isFilterOpen(section) && filteredSections[section.id]?.preText !== undefined"><template v-if="filteredSections[section.id]!.preText !== ''">{{ filteredSections[section.id]!.preText }}</template><span v-else class="tool-panel-filter-empty">{{ t("work.filterEmpty") }}</span></template><template v-else-if="jsonSections[section.id] !== undefined && jsonRaw[section.id] !== true">{{ shown(jsonSections[section.id]!) }}</template><template v-else v-for="(spans, spansIndex) in [preSpans(section)]" :key="spansIndex"><template v-if="spans !== undefined"><span v-for="(span, piece) in spans" :key="piece" class="ansi-tone" :data-tone="span.tone" :class="{ 'is-bold': span.bold, 'is-dim': span.dim }">{{ span.text }}</span></template><template v-else>{{ shown(displaySection(section)) }}</template></template></pre>
           </template>
         </div>
-        <button v-if="running && !following" type="button" class="work-follow-pill" :aria-label="t('work.followOutput')" @click="jumpToOutputBottom">
+        <button v-if="hasLiveStream && !following" type="button" class="work-follow-pill" :aria-label="t('work.followOutput')" @click="jumpToOutputBottom">
           <ArrowDown :size="12" aria-hidden="true" />{{ t("work.followOutput") }}
         </button>
       </div>

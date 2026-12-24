@@ -1446,6 +1446,7 @@ const zhCN: Messages = {
   "shortcuts.deny": "拒绝权限请求",
   "shortcuts.toggleChanges": "显示或隐藏变更",
   "shortcuts.toggleFiles": "显示或隐藏文件",
+  "shortcuts.toggleGit": "显示或隐藏 Git",
   "shortcuts.togglePreview": "显示或隐藏预览",
   "shortcuts.toggleTerminal": "显示或隐藏终端",
   "shortcuts.newTerminal": "新建终端",

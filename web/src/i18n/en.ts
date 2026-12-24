@@ -1444,6 +1444,7 @@ const en = {
   "shortcuts.deny": "Deny a permission request",
   "shortcuts.toggleChanges": "Toggle changes",
   "shortcuts.toggleFiles": "Toggle files",
+  "shortcuts.toggleGit": "Toggle Git",
   "shortcuts.togglePreview": "Toggle preview",
   "shortcuts.toggleTerminal": "Toggle terminal",
   "shortcuts.newTerminal": "New terminal",

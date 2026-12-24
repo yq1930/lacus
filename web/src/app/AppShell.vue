@@ -17,6 +17,7 @@ import { settingsMessages } from "../i18n/settings"
 import { useConnectionStore } from "../stores/connection"
 import { useEnvironmentsStore } from "../stores/environments"
 import { useFilesStore } from "../stores/files"
+import { useGitStore } from "../stores/git"
 import { usePanesStore, type DetailView, type PaneCommand } from "../stores/panes"
 import { sessionName, useSessionsStore, workspaceName } from "../stores/sessions"
 import { useTerminalsStore } from "../stores/terminals"
@@ -42,6 +43,7 @@ const { t: settingsText } = useI18n({ messages: settingsMessages })
 const connection = useConnectionStore()
 const sessions = useSessionsStore()
 const ui = useUiStore()
+const git = useGitStore()
 const terminals = useTerminalsStore()
 const files = useFilesStore()
 const panes = usePanesStore()
@@ -153,7 +155,12 @@ function cycleTranscript(dry = false): boolean {
 function togglePane(view: DetailView, dry = false): boolean {
   const id = sessionId.value
   if (route.name !== "chat-session" || id === undefined) return false
-  if ((view === "files" && !files.readable(id)) || (view === "terminal" && !terminals.available)) return false
+  const cwd = sessions.byId.get(id)?.cwd
+  if (
+    (view === "files" && !files.readable(id))
+    || (view === "terminal" && !terminals.available)
+    || (view === "git" && !(git.available && cwd !== undefined && git.places[cwd]?.root !== undefined))
+  ) return false
   if (!dry) panes.toggle(id, view)
   return true
 }
@@ -267,6 +274,7 @@ const commands: Record<ShortcutCommand, (dry?: boolean) => boolean> = {
   toggleFiles: (dry) => togglePane("files", dry),
   togglePreview: (dry) => togglePane("preview", dry),
   toggleTerminal: (dry) => togglePane("terminal", dry),
+  toggleGit: (dry) => togglePane("git", dry),
   closePane,
   toggleExpandPane: (dry) => {
     if (!detailOpen.value || sessionId.value === undefined) return false

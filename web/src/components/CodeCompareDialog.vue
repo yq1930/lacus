@@ -3,6 +3,7 @@ import { computed, onBeforeUnmount, onMounted, ref, useId } from "vue"
 import { useI18n } from "vue-i18n"
 import { Check, Copy, FileCode, GitCompareArrows, Sparkles, X } from "lucide-vue-next"
 import { copyText } from "../clipboard"
+import { isBackdropClick } from "./dialog-backdrop"
 import { fileLink } from "../mentions"
 import type { DiffLine } from "../features/session/transcript/tool-display"
 import { lcsDiff } from "../features/session/transcript/tool-display"
@@ -207,7 +208,7 @@ onBeforeUnmount(() => {
     :aria-labelledby="titleId"
     @cancel.prevent="close"
     @close="close"
-    @click="(event) => { if (event.target === dialog) close() }"
+    @click="(event) => { if (isBackdropClick(dialog, event)) close() }"
   >
     <header class="ui-dialog-header">
       <span class="ui-dialog-icon" data-tone="primary" aria-hidden="true"><GitCompareArrows /></span>
