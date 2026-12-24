@@ -417,12 +417,14 @@ defineExpose({ open })
 .rewind-search { min-width: 160px; flex: 1 1 200px; }
 .rewind-search .ui-field { padding-left: 30px; font-size: var(--text-sm); }
 .rewind-search > svg { width: 14px; height: 14px; left: 9px; }
-.rewind-list-tools .ui-chip { gap: 5px; padding-right: 4px; }
+.rewind-list-tools .ui-chip { gap: 5px; }
+.rewind-list-tools .ui-chip:has(> .ui-badge) { padding-right: 4px; }
 .rewind-list-tools .ui-badge { min-width: 18px; height: 18px; padding: 0 5px; font-size: var(--text-2xs); }
 .rewind-messages { display: grid; gap: 2px; margin: 0 calc(-1 * var(--space-2)); }
 .rewind-message {
   display: grid; width: 100%; gap: 2px; padding: var(--space-2); border: 0; border-radius: var(--control-md-radius);
   background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer;
+  transition: background-color var(--duration-hover) ease;
 }
 .rewind-message:hover { background: var(--accent); }
 /* Drawn inside the row, which the scrolling body would clip outside it. */
@@ -469,10 +471,14 @@ defineExpose({ open })
 .rewind-file-actions { display: inline-flex; flex: none; align-items: center; gap: 1px; opacity: 0; transition: opacity var(--duration-hover) ease; }
 .rewind-file:is(:hover, :focus-within) .rewind-file-actions { opacity: 1; }
 @media (hover: none) { .rewind-file-actions { opacity: 1; } }
-.rewind-file-diff { max-height: 240px; overflow: auto; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--card); }
+.rewind-file-diff { max-height: 240px; overflow: auto; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--card); animation: ui-reveal-in var(--duration-hover) var(--ease-out) both; }
 .rewind-commands { display: grid; gap: var(--space-1); color: var(--muted-foreground); font-size: var(--text-sm); }
 .rewind-commands p { margin: 0; }
 .rewind-commands code { overflow: hidden; font-family: var(--font-mono); font-size: var(--text-xs); text-overflow: ellipsis; white-space: nowrap; }
 .rewind-note { color: var(--muted-foreground); font-size: var(--text-sm); }
 .rewind-back { margin-right: auto; }
+@media (prefers-reduced-motion: reduce) {
+  .rewind-message, .rewind-scope, .rewind-preview-toggle > svg, .rewind-file-actions { transition: none; }
+  .rewind-file-diff { animation: none; }
+}
 </style>

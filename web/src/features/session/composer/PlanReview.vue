@@ -207,13 +207,14 @@ async function decide(approved: boolean): Promise<void> {
 .plan-header-actions { display: inline-flex; flex: none; align-items: center; gap: var(--space-1); }
 .plan-toc { display: flex; min-width: 0; max-width: 100%; align-items: center; gap: var(--space-1); margin-top: var(--space-3); overflow-x: auto; overscroll-behavior: contain; padding-bottom: 2px; scrollbar-width: none; white-space: nowrap; }
 .plan-toc::-webkit-scrollbar { display: none; }
-.plan-toc-pill { display: inline-flex; min-width: 0; height: 24px; flex: none; align-items: center; padding: 0 var(--space-2); border: 1px solid var(--border); border-radius: var(--radius-pill); background: var(--background); color: var(--muted-foreground); font: inherit; font-size: var(--text-xs); cursor: pointer; }
+.plan-toc-pill { display: inline-flex; min-width: 0; height: 24px; flex: none; align-items: center; justify-content: center; padding: 0 var(--space-2); border: 1px solid var(--border); border-radius: var(--radius-pill); background: var(--background); color: var(--muted-foreground); font: inherit; font-size: var(--text-xs); line-height: 1.2; cursor: pointer; transition: background-color var(--duration-hover) ease, border-color var(--duration-hover) ease, color var(--duration-hover) ease, transform var(--duration-press) var(--ease-out); }
 .plan-toc-pill:hover { background: var(--hover); color: var(--foreground); }
+.plan-toc-pill:active { transform: scale(.97); }
 .plan-toc-pill:focus-visible { outline: none; box-shadow: var(--focus-ring); }
 .plan-toc-pill[data-depth="1"] { padding-left: var(--space-3); }
 .plan-toc-pill[data-depth="2"] { padding-left: var(--space-4); }
 .plan-toc-label { min-width: 0; max-width: 200px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.plan-body { max-height: 420px; margin-top: var(--space-3); overflow-y: auto; overscroll-behavior: contain; }
+.plan-body { max-height: 420px; margin-top: var(--space-3); overflow-y: auto; overscroll-behavior: contain; transition: max-height var(--duration-slow) var(--ease-out); }
 .plan-toc + .plan-body { margin-top: var(--space-2); }
 .plan-body.is-expanded { max-height: min(75vh, 720px); }
 .plan-body :deep(.is-plan-heading-flash) { border-radius: var(--control-xs-radius); background-color: color-mix(in oklab, var(--primary) 22%, transparent); box-shadow: inset 3px 0 0 var(--primary); animation: plan-heading-flash 900ms var(--ease-out); }
@@ -225,5 +226,7 @@ async function decide(approved: boolean): Promise<void> {
 }
 @media (prefers-reduced-motion: reduce) {
   .plan-body :deep(.is-plan-heading-flash) { animation: none; }
+  .plan-toc-pill, .plan-body { transition: none; }
+  .plan-toc-pill:active { transform: none; }
 }
 </style>

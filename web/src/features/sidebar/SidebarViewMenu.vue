@@ -247,10 +247,14 @@ onBeforeUnmount(close)
 .view-trigger[data-active] { color: var(--primary-ink); }
 /* The submenus sit beside the menu but inside its dialog, the only part of the page a modal dialog leaves clickable. */
 .view-menu { position: fixed; width: 220px; max-width: calc(100vw - 16px); margin: 0; overflow: visible; transform-origin: top left; }
+.view-menu[data-side="right"] { --popover-enter-x: -5px; --popover-enter-y: 0; }
 .view-menu[data-inline-open] { max-height: calc(100dvh - 16px); overflow-y: auto; overscroll-behavior: contain; }
 .view-menu[data-side="below"] { transform-origin: top right; }
 .view-menu::backdrop { background: transparent; }
 .view-menu-value { flex: none; color: var(--muted-foreground); font-size: var(--text-sm); white-space: nowrap; }
-.view-submenu { position: absolute; left: calc(100% + 4px); width: 168px; max-height: calc(100dvh - 16px); overflow-y: auto; overscroll-behavior: contain; transform-origin: top left; }
-.view-submenu[data-inline] { position: static; width: auto; margin: 0 0 var(--space-1) var(--space-5); border: 0; box-shadow: none; padding: 0; }
+.view-submenu { position: absolute; left: calc(100% + 4px); width: 168px; max-height: calc(100dvh - 16px); overflow-y: auto; overscroll-behavior: contain; transform-origin: top left; --popover-enter-x: -5px; --popover-enter-y: 0; }
+.view-submenu[data-inline] { position: static; width: auto; margin: 0 0 var(--space-1) var(--space-5); border: 0; box-shadow: none; padding: 0; --popover-enter-x: 0; --popover-enter-y: -4px; animation: ui-reveal-in var(--duration-hover) var(--ease-out) both; }
+@media (prefers-reduced-motion: reduce) {
+  .view-submenu[data-inline] { animation: none; }
+}
 </style>

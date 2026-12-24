@@ -249,6 +249,4 @@ onBeforeUnmount(() => {
 .compare-identical, .compare-added, .compare-removed { flex: none; align-self: center; }
 .compare-body { max-height: min(60vh, 560px); margin-top: var(--space-4); overflow: auto; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--background); }
 .compare-empty { margin: 0; padding: var(--space-6) var(--space-4); color: var(--muted-foreground); font-size: var(--text-sm); text-align: center; }
-.ui-dialog-footer .ui-button { display: inline-flex; align-items: center; gap: var(--space-1); }
-.ui-dialog-footer .ui-button > svg { width: 14px; height: 14px; flex: none; }
 </style>

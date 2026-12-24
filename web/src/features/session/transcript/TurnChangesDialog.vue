@@ -292,13 +292,16 @@ defineExpose({ open })
 .changes-diff-counts { display: inline-flex; flex: none; gap: 4px; font-family: var(--font-mono); font-size: var(--text-2xs); font-variant-numeric: tabular-nums; }
 .changes-diff-counts .is-added { color: var(--success); }
 .changes-diff-counts .is-removed { color: var(--danger); }
-.changes-preview-diff { max-height: 240px; overflow: auto; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--background); }
+.changes-preview-diff { max-height: 240px; overflow: auto; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--background); animation: ui-reveal-in var(--duration-hover) var(--ease-out) both; }
 .changes-path { min-width: 0; flex: 1; overflow: hidden; font-family: var(--font-mono); font-size: var(--text-sm); text-overflow: ellipsis; white-space: nowrap; }
 .changes-file .ui-badge { flex: none; }
 .changes-file-actions { display: inline-flex; flex: none; align-items: center; gap: 1px; opacity: 0; pointer-events: none; transition: opacity var(--duration-hover) ease; }
 .changes-file:is(:hover, :focus-within) .changes-file-actions { opacity: 1; pointer-events: auto; }
 @media (hover: none) { .changes-file-actions { opacity: 1; pointer-events: auto; } }
-@media (prefers-reduced-motion: reduce) { .changes-file-actions { transition: none; } }
+@media (prefers-reduced-motion: reduce) {
+  .changes-file-actions, .changes-preview-chevron { transition: none; }
+  .changes-preview-diff { animation: none; }
+}
 .changes-commands { display: grid; gap: var(--space-1); color: var(--muted-foreground); font-size: var(--text-sm); }
 .changes-commands p { margin: 0; }
 .changes-commands code { overflow: hidden; font-family: var(--font-mono); font-size: var(--text-xs); text-overflow: ellipsis; white-space: nowrap; }

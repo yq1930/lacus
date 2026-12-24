@@ -1629,7 +1629,7 @@ defineExpose({
         </span>
         <span v-for="mention in activeMentions" :key="`mention:${mention.label}:${mention.path}`" class="ui-chip draft-mention-chip" data-mono @click="openMention(mention)">
           <button type="button" class="draft-mention-open" :aria-label="t('composer.openMention', { path: mention.label })" v-tooltip="mention.path" @click.stop="openMention(mention)">
-            <FileText :size="12" aria-hidden="true" />{{ mention.label }}
+            <FileText :size="12" aria-hidden="true" /><span class="draft-mention-label">{{ mention.label }}</span>
           </button>
           <button type="button" class="ui-chip-remove" :aria-label="t('composer.removeMention', { name: mention.label })" v-tooltip="t('composer.removeMention', { name: mention.label })" @click.stop="removeMention(mention)">
             <X aria-hidden="true" />
@@ -1805,7 +1805,7 @@ defineExpose({
           <span v-if="draftTextChars >= 400 || draftAttachmentCount > 0 || draftTokens >= 4000" class="ui-badge composer-draft-tokens" data-size="sm" data-mono :data-tone="draftTokenWarning ? 'warning' : undefined" v-tooltip="draftTokenHintText">{{ draftTokensText }}</span>
           <div v-if="(usageSummary && sessionId) || (contextShown && contextUsage) || compactChipVisible" class="composer-telemetry">
             <details v-if="usageSummary && sessionId" ref="usageDetails" class="composer-popover usage-menu" @toggle="onUsageToggle" @keydown.esc="dismissUsage">
-              <summary class="ui-button usage-chip" data-variant="ghost" data-size="xs" aria-haspopup="dialog" :aria-label="usageSummary.text" :data-tone="usageSummary.lowCache ? 'warning' : undefined" v-tooltip="usageSummary.tooltip">{{ usageSummary.text }}</summary>
+              <summary class="ui-button usage-chip" data-variant="ghost" data-size="xs" aria-haspopup="dialog" :aria-label="usageSummary.text" :data-tone="usageSummary.lowCache ? 'warning' : undefined" v-tooltip="usageSummary.tooltip"><span class="usage-chip-text">{{ usageSummary.text }}</span></summary>
               <div ref="usageContent" class="composer-popover-content is-end ui-popover usage-popover" :style="usageContentStyle" data-width="lg" role="dialog" :aria-label="t('usage.session')">
                 <SessionUsageReport v-if="usageOpen" :session-id="sessionId" @jumped="closeUsage" />
               </div>
@@ -1863,7 +1863,7 @@ defineExpose({
 
 <style scoped>
 .draft-file-name { max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.draft-file-trigger { min-width: 0; max-width: 220px; overflow: hidden; padding: 2px 4px; border: 0; border-radius: var(--control-xs-radius); background: none; color: inherit; font: inherit; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; }
+.draft-file-trigger { display: inline-flex; min-width: 0; max-width: 220px; align-items: center; overflow: hidden; padding: 2px 4px; border: 0; border-radius: var(--control-xs-radius); background: none; color: inherit; font: inherit; line-height: 1.2; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; transition: color var(--duration-hover) ease; }
 .draft-file-trigger:hover { color: var(--primary-ink); }
 .draft-file-trigger:focus-visible { outline: none; box-shadow: var(--focus-ring); }
 .attachment-status { padding: var(--space-2); color: var(--muted-foreground); font-size: var(--text-sm); }
@@ -1874,7 +1874,8 @@ defineExpose({
 .composer-input[data-offer] { overflow: hidden; white-space: nowrap; }
 .composer-input[data-offer]::placeholder { color: transparent; }
 .composer-offer { position: absolute; inset: 0; overflow: hidden; color: var(--muted-foreground); font: var(--text-base)/var(--leading-normal) var(--font-sans); white-space: nowrap; text-overflow: ellipsis; pointer-events: none; }
-.composer-suggestion-key { display: inline-flex; flex: none; align-self: center; padding: 0; border: 0; border-radius: var(--control-xs-radius); background: none; cursor: pointer; }
+.composer-suggestion-key { display: inline-flex; flex: none; align-self: center; padding: 0; border: 0; border-radius: var(--control-xs-radius); background: none; cursor: pointer; transition: transform var(--duration-press) var(--ease-out); }
+.composer-suggestion-key:active { transform: scale(.96); }
 .composer-suggestion-key:focus-visible { box-shadow: var(--focus-ring); }
 .composer-add { border-radius: var(--radius-pill); color: var(--muted-foreground); }
 .composer-add > svg { width: 16px; height: 16px; }
@@ -1895,7 +1896,8 @@ defineExpose({
 .command-category, .command-name, .command-description { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .command-argument { color: var(--muted-foreground); font-size: var(--text-xs); }
 .usage-menu { flex: none; }
-.usage-chip { min-width: 0; max-width: 220px; padding-inline: 6px; overflow: hidden; border-radius: var(--radius-pill); color: var(--muted-foreground); font-family: var(--font-mono); font-size: var(--text-xs); font-weight: var(--weight-regular); font-variant-numeric: tabular-nums; text-overflow: ellipsis; white-space: nowrap; }
+.usage-chip { min-width: 0; max-width: 220px; padding-inline: 6px; border-radius: var(--radius-pill); color: var(--muted-foreground); font-family: var(--font-mono); font-size: var(--text-xs); font-weight: var(--weight-regular); font-variant-numeric: tabular-nums; }
+.usage-chip-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .usage-chip[data-tone="warning"] { color: color-mix(in oklab, var(--warning) 78%, var(--foreground)); }
 .usage-popover { display: grid; max-height: min(520px, 70dvh); overflow-y: auto; padding: var(--space-3) var(--space-4) var(--space-4); }
 .mention-item { display: flex; min-width: 0; align-items: center; }
@@ -1912,16 +1914,16 @@ defineExpose({
 .mention-badge { flex: none; margin-left: var(--space-1); }
 .mention-status { margin: 0; padding: var(--space-2) var(--space-3); color: var(--muted-foreground); font-size: var(--text-xs); }
 .draft-attachments { display: flex; flex-wrap: wrap; gap: var(--space-2); padding: 0 2px var(--space-1); }
-.draft-chip { display: inline-flex; min-width: 0; align-items: center; gap: var(--space-1); padding: 2px var(--space-1) 2px var(--space-2); border: 1px solid var(--border); border-radius: var(--control-sm-radius); background: var(--muted); font-size: var(--text-xs); }
+.draft-chip { display: inline-flex; min-width: 0; align-items: center; gap: var(--space-1); padding: 2px var(--space-1) 2px var(--space-2); border: 1px solid var(--border); border-radius: var(--control-sm-radius); background: var(--muted); font-size: var(--text-xs); line-height: 1.2; animation: ui-rise-in var(--duration-fast) var(--ease-spring) both; }
 .draft-chip[data-warning] { border-color: color-mix(in oklab, var(--warning) 45%, var(--border)); background: var(--warning-soft); }
 .draft-chip-meta { flex: none; color: var(--muted-foreground); font-family: var(--font-mono); font-size: var(--text-2xs); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .draft-chip-cost { flex: none; color: color-mix(in oklab, var(--warning) 72%, var(--foreground)); font-family: var(--font-mono); font-size: var(--text-2xs); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .draft-chip[data-warning] .draft-chip-meta { color: color-mix(in oklab, var(--warning) 72%, var(--foreground)); }
 .draft-mention-chip { max-width: min(100%, 320px); }
-.draft-mention-open { display: inline-flex; min-width: 0; align-items: center; gap: var(--space-1); padding: 0; border: 0; background: none; color: inherit; font: inherit; cursor: pointer; }
+.draft-mention-open { display: inline-flex; min-width: 0; align-items: center; gap: var(--space-1); padding: 0; border: 0; background: none; color: inherit; font: inherit; line-height: 1.2; cursor: pointer; transition: color var(--duration-hover) ease; }
 .draft-mention-open:hover { color: var(--primary-ink); }
 .draft-mention-open:focus-visible { outline: none; box-shadow: var(--focus-ring); }
-.draft-mention-chip .draft-mention-open { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.draft-mention-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .composer-draft-tokens { flex: none; border: 1px solid color-mix(in oklab, var(--primary) 24%, var(--border)); background: color-mix(in oklab, var(--primary) 6%, var(--card)); color: var(--muted-foreground); }
 .composer-draft-tokens[data-tone="warning"] { border-color: color-mix(in oklab, var(--warning) 40%, var(--border)); background: var(--warning-soft); color: color-mix(in oklab, var(--warning) 72%, var(--foreground)); }
 .composer-clear-draft { flex: none; color: var(--muted-foreground); }
@@ -1931,7 +1933,7 @@ defineExpose({
 .draft-thumb { width: 36px; height: 36px; border-radius: var(--control-xs-radius); object-fit: cover; }
 .draft-thumb-trigger { display: grid; flex: none; padding: 0; border: 0; border-radius: var(--control-xs-radius); background: none; cursor: zoom-in; }
 .draft-thumb-trigger:focus-visible { box-shadow: var(--focus-ring); }
-.draft-paste-trigger { min-width: 0; padding: 2px 4px; border: 0; border-radius: var(--control-xs-radius); background: none; color: inherit; font: inherit; cursor: pointer; }
+.draft-paste-trigger { display: inline-flex; min-width: 0; align-items: center; padding: 2px 4px; border: 0; border-radius: var(--control-xs-radius); background: none; color: inherit; font: inherit; line-height: 1.2; cursor: pointer; transition: color var(--duration-hover) ease; }
 .draft-paste-trigger:hover { color: var(--primary-ink); }
 .draft-paste-trigger:focus-visible { outline: none; box-shadow: var(--focus-ring); }
 .paste-preview-body { margin-top: var(--space-4); }
@@ -1955,6 +1957,11 @@ defineExpose({
 @container composer (max-width: 480px) {
   .command-item { grid-template-columns: auto minmax(0, 1fr) auto; }
   .command-category { display: none; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .draft-chip { animation: none; }
+  .composer-suggestion-key, .draft-file-trigger, .draft-mention-open, .draft-paste-trigger { transition: none; }
+  .composer-suggestion-key:active { transform: none; }
 }
 
 </style>

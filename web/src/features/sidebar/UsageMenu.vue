@@ -228,7 +228,7 @@ onBeforeUnmount(() => {
 .usage-popover::backdrop { background: transparent; }
 .usage-popover-heading { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); margin-bottom: var(--space-3); }
 .usage-popover-heading h2 { min-width: 0; margin: 0; overflow: hidden; font-size: var(--text-md); font-weight: var(--weight-medium); text-overflow: ellipsis; white-space: nowrap; }
-.usage-view-all { display: inline-flex; flex: none; align-items: center; gap: 2px; padding: 2px var(--space-1); border: 0; border-radius: var(--control-xs-radius); background: transparent; color: var(--muted-foreground); font: inherit; font-size: var(--text-sm); cursor: pointer; }
+.usage-view-all { display: inline-flex; flex: none; align-items: center; gap: 2px; padding: 2px var(--space-1); border: 0; border-radius: var(--control-xs-radius); background: transparent; color: var(--muted-foreground); font: inherit; font-size: var(--text-sm); line-height: 1.2; cursor: pointer; transition: color var(--duration-hover) ease; }
 .usage-view-all:hover { color: var(--foreground); }
 .usage-view-all:focus-visible { outline: none; box-shadow: var(--focus-ring); }
 .usage-view-all > svg { width: 14px; height: 14px; }
@@ -239,6 +239,9 @@ onBeforeUnmount(() => {
 .usage-meter-row > small { flex: none; color: var(--muted-foreground); font-size: var(--text-xs); }
 .usage-meter-row > strong { flex: none; margin-left: auto; font-weight: var(--weight-medium); font-variant-numeric: tabular-nums; }
 .usage-meter-bar { height: 4px; margin-top: 6px; overflow: hidden; border-radius: var(--radius-pill); background: var(--muted); }
-.usage-meter-bar > span { display: block; height: 100%; border-radius: inherit; background: var(--primary); }
+.usage-meter-bar > span { display: block; height: 100%; border-radius: inherit; background: var(--primary); transition: width var(--duration-slow) var(--ease-out); }
 .usage-popover-session[data-divided] { margin-top: var(--space-4); padding-top: var(--space-3); border-top: 1px solid var(--border); }
+@media (prefers-reduced-motion: reduce) {
+  .usage-view-all, .usage-meter-bar > span { transition: none; }
+}
 </style>

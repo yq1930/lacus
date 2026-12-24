@@ -547,7 +547,7 @@ watch(() => shown.value?.logs, async () => {
 .preview-home { min-height: 0; flex: 1; overflow: auto; padding: var(--space-4); }
 .preview-heading { margin: 0 0 var(--space-3); color: var(--muted-foreground); font-size: var(--text-xs); font-weight: var(--weight-medium); }
 .preview-servers { display: grid; gap: var(--space-2); margin: 0; padding: 0; list-style: none; }
-.preview-server { display: flex; align-items: center; gap: var(--space-2); padding: var(--space-2) var(--space-2) var(--space-2) var(--space-3); border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--card); }
+.preview-server { display: flex; align-items: center; gap: var(--space-2); padding: var(--space-2) var(--space-2) var(--space-2) var(--space-3); border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--card); transition: border-color var(--duration-hover) ease, background-color var(--duration-hover) ease; }
 .preview-server-main { display: grid; min-width: 0; flex: 1; gap: 2px; }
 .preview-server-main strong { display: inline-flex; align-items: center; gap: 6px; font-size: var(--text-sm); font-weight: var(--weight-medium); }
 .preview-server-main small { overflow: hidden; color: var(--muted-foreground); font-family: var(--font-mono); font-size: var(--text-xs); text-overflow: ellipsis; white-space: nowrap; }
@@ -557,8 +557,8 @@ watch(() => shown.value?.logs, async () => {
 .preview-empty { display: grid; justify-items: start; gap: var(--space-3); color: var(--muted-foreground); font-size: var(--text-sm); }
 .preview-empty > p { margin: 0; }
 .preview-log-toggle { position: relative; }
-.preview-log-badge { position: absolute; top: -3px; right: -3px; min-width: 15px; height: 15px; padding: 0 3px; font-size: var(--text-2xs); }
-.preview-diag { display: flex; min-width: 0; flex: none; flex-wrap: wrap; align-items: center; gap: var(--space-1) var(--space-2); padding: var(--space-1) var(--space-2); border-top: 1px solid var(--border); background: var(--background); }
+.preview-log-badge { position: absolute; top: -3px; right: -3px; min-width: 16px; height: 16px; padding: 0 3px; font-size: var(--text-2xs); }
+.preview-diag { display: flex; min-width: 0; flex: none; flex-wrap: wrap; align-items: center; gap: var(--space-1) var(--space-2); padding: var(--space-1) var(--space-2); border-top: 1px solid var(--border); background: var(--background); animation: ui-reveal-in var(--duration-hover) var(--ease-out) both; }
 .preview-log-filter { height: var(--control-sm); padding: 2px; border-radius: var(--control-sm-radius); }
 .preview-log-filter > button { height: 22px; gap: 4px; padding: 0 var(--space-2); border-radius: var(--control-xs-radius); font-size: var(--text-xs); }
 .preview-log-filter > button[aria-pressed="true"] { color: var(--primary-ink); }
@@ -574,6 +574,7 @@ watch(() => shown.value?.logs, async () => {
   .preview-browser-url { flex: 1 1 100%; }
 }
 @media (prefers-reduced-motion: reduce) {
-  .preview-viewport-switch > button { transition: none; }
+  .preview-viewport-switch > button, .preview-server { transition: none; }
+  .preview-diag { animation: none; }
 }
 </style>

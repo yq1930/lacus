@@ -270,7 +270,7 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
-.queued-inputs { display: grid; gap: var(--space-1); padding: var(--space-2) var(--space-3); border: 1px dashed var(--border); border-radius: var(--radius-lg); background: var(--muted); font-size: var(--text-sm); }
+.queued-inputs { display: grid; gap: var(--space-1); padding: var(--space-2) var(--space-3); border: 1px dashed var(--border); border-radius: var(--radius-lg); background: var(--muted); font-size: var(--text-sm); animation: ui-rise-in var(--duration-popover) var(--ease-spring) both; }
 .queued-title { display: flex; min-width: 0; align-items: center; gap: var(--space-2); color: var(--muted-foreground); font-size: var(--text-xs); font-weight: var(--weight-medium); }
 .queued-title-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .queued-count-pill { flex: none; font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
@@ -281,8 +281,8 @@ onBeforeUnmount(() => {
 .queued-item { display: flex; min-width: 0; align-items: center; gap: var(--space-2); }
 .queued-item[data-expanded] { align-items: flex-start; }
 .queued-item[data-expanded] > .queued-index, .queued-item[data-expanded] > .ui-button, .queued-item[data-expanded] > .ui-badge { margin-top: 1px; }
-.queued-index { display: inline-flex; min-width: 18px; height: 18px; flex: none; align-items: center; justify-content: center; padding: 0 5px; border-radius: var(--radius-pill); background: var(--primary-soft); color: var(--primary-ink); font-family: var(--font-mono); font-size: var(--text-2xs); font-weight: var(--weight-medium); font-variant-numeric: tabular-nums; }
-.queued-text { min-width: 0; flex: 1; padding: 0; overflow: hidden; border: 0; border-radius: var(--control-xs-radius); background: transparent; color: inherit; font: inherit; text-align: left; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; }
+.queued-index { display: inline-flex; min-width: 18px; height: 18px; flex: none; align-items: center; justify-content: center; padding: 0 5px; border-radius: var(--radius-pill); background: var(--primary-soft); color: var(--primary-ink); font-family: var(--font-mono); font-size: var(--text-2xs); font-weight: var(--weight-medium); font-variant-numeric: tabular-nums; line-height: 1.15; }
+.queued-text { min-width: 0; flex: 1; padding: 0; overflow: hidden; border: 0; border-radius: var(--control-xs-radius); background: transparent; color: inherit; font: inherit; line-height: var(--leading-snug); text-align: left; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; transition: color var(--duration-hover) ease; }
 .queued-text:hover { color: var(--primary-ink); }
 .queued-text:focus-visible { outline: none; box-shadow: var(--focus-ring); }
 .queued-text.is-expanded { overflow: visible; text-overflow: clip; white-space: pre-wrap; overflow-wrap: anywhere; }
@@ -296,4 +296,8 @@ onBeforeUnmount(() => {
 .ui-button.queue-steer-save[data-variant="secondary"]:hover:not(:disabled) { border-color: var(--primary); background: color-mix(in oklab, var(--primary) 16%, var(--card)); color: var(--primary-ink); }
 .queue-steer-save .ui-kbd { height: 16px; min-width: 16px; padding: 0 4px; }
 .queue-edit-status { margin: 0; color: var(--muted-foreground); }
+@media (prefers-reduced-motion: reduce) {
+  .queued-inputs { animation: none; }
+  .queued-text { transition: none; }
+}
 </style>

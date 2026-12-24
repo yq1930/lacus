@@ -281,7 +281,7 @@ async function locate(item: { finding: Finding }): Promise<void> {
 .findings-count { color: var(--muted-foreground); font-weight: var(--weight-regular); }
 .findings-copy { margin-left: auto; }
 .findings-filters { display: flex; flex-wrap: wrap; gap: var(--space-1); padding: var(--space-1) 0 var(--space-2); }
-.findings-filter-count { margin-left: 4px; color: var(--muted-foreground); font-variant-numeric: tabular-nums; }
+.findings-filter-count { color: var(--muted-foreground); font-variant-numeric: tabular-nums; }
 .findings-filters .ui-chip[aria-pressed="true"] .findings-filter-count { color: inherit; }
 .findings-filters .ui-chip[aria-pressed="true"] { border: 1px solid var(--primary); background: var(--primary-soft); color: var(--primary-ink); }
 .findings-severity-dot { width: 6px; height: 6px; flex: none; border-radius: 50%; background: var(--muted-foreground); }
@@ -299,7 +299,7 @@ async function locate(item: { finding: Finding }): Promise<void> {
 .finding-title { margin: 0; color: var(--foreground); font-size: var(--text-sm); font-weight: var(--weight-medium); line-height: var(--leading-snug); overflow-wrap: anywhere; }
 .finding-head > .finding-title { min-width: 0; flex: 1; }
 .finding-quick { flex: none; margin-top: -2px; }
-.finding-title > .ui-badge { margin-right: 6px; vertical-align: 1px; }
+.finding-title > .ui-badge { margin-right: 6px; vertical-align: middle; }
 .finding-severity[data-severity="critical"] { background: var(--danger); color: var(--danger-foreground); }
 .finding-where { justify-self: start; max-width: 100%; color: var(--primary-ink); font: var(--text-xs)/var(--leading-snug) var(--font-mono); overflow-wrap: anywhere; text-decoration: none; }
 a.finding-where:hover { text-decoration: underline; }

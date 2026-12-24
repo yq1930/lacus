@@ -720,17 +720,18 @@ defineExpose({ revealFolder })
 .file-tree { display: flex; min-width: 0; min-height: 0; flex-direction: column; background: var(--background); }
 .file-tree-head { display: flex; height: 36px; flex: none; align-items: center; gap: var(--space-1); padding: 0 var(--space-2) 0 var(--space-3); border-bottom: 1px solid var(--border); }
 .file-tree-root { min-width: 0; flex: 1; overflow: hidden; color: var(--muted-foreground); font-size: var(--text-xs); font-weight: var(--weight-medium); text-overflow: ellipsis; white-space: nowrap; }
-.file-tree-changed-toggle { display: inline-flex; height: 24px; flex: none; align-items: center; gap: 3px; padding: 0 4px; border: 1px solid color-mix(in oklab, var(--border) 85%, transparent); border-radius: var(--control-xs-radius); background: transparent; color: var(--muted-foreground); cursor: pointer; transition: border-color var(--duration-hover) ease, background-color var(--duration-hover) ease, color var(--duration-hover) ease; }
+.file-tree-changed-toggle { display: inline-flex; height: 24px; flex: none; align-items: center; justify-content: center; gap: 3px; padding: 0 4px; border: 1px solid color-mix(in oklab, var(--border) 85%, transparent); border-radius: var(--control-xs-radius); background: transparent; color: var(--muted-foreground); line-height: 1.2; cursor: pointer; transition: border-color var(--duration-hover) ease, background-color var(--duration-hover) ease, color var(--duration-hover) ease, transform var(--duration-press) var(--ease-out); }
 .file-tree-changed-toggle:hover { border-color: color-mix(in oklab, var(--primary) 35%, var(--border)); background: var(--hover); color: var(--foreground); }
+.file-tree-changed-toggle:active { transform: scale(.97); }
 .file-tree-changed-toggle[aria-pressed="true"] { border-color: color-mix(in oklab, var(--primary) 45%, var(--border)); background: var(--primary-soft); color: var(--primary-ink); }
 .file-tree-changed-toggle:focus-visible { outline: none; box-shadow: var(--focus-ring); }
 .file-tree-changed-toggle > svg { width: 13px; height: 13px; flex: none; }
 .file-tree-changed-toggle > .ui-badge { min-width: 16px; height: 16px; padding: 0 4px; }
-.file-tree-filter { flex: none; padding: var(--space-1) var(--space-2); border-bottom: 1px solid var(--border); background: var(--background); }
+.file-tree-filter { flex: none; padding: var(--space-1) var(--space-2); border-bottom: 1px solid var(--border); background: var(--background); animation: ui-reveal-in var(--duration-fast) var(--ease-out) both; }
 .file-tree-filter .ui-field-wrap { min-width: 0; }
 .file-tree-filter .ui-field { height: var(--control-sm); font-size: var(--text-xs); }
 .file-tree-list { min-height: 0; flex: 1; margin: 0; padding: var(--space-1) 0 var(--space-2); overflow: auto; list-style: none; }
-.file-tree-item { position: relative; display: flex; min-width: 0; align-items: center; }
+.file-tree-item { position: relative; display: flex; min-width: 0; align-items: center; transition: background-color var(--duration-hover) ease; }
 .file-tree-item:hover { background: var(--hover); }
 .file-tree-item[data-current] { border-radius: var(--control-sm-radius); background: var(--primary-soft); }
 .file-tree-row { display: flex; width: auto; min-width: 0; flex: 1 1 auto; height: 26px; align-items: center; gap: 6px; padding: 0 var(--space-2) 0 calc(var(--space-2) + var(--depth) * 14px); border: 0; background: transparent; color: var(--foreground); font: inherit; font-size: var(--text-sm); text-align: left; cursor: pointer; }
@@ -763,7 +764,8 @@ defineExpose({ revealFolder })
 .file-tree-note > svg { width: 12px; height: 12px; }
 .file-tree-empty { padding: var(--space-4) var(--space-3); color: var(--muted-foreground); font-size: var(--text-xs); text-align: center; }
 @media (prefers-reduced-motion: reduce) {
-  .file-tree-chevron { transition: none; }
-  .file-tree-item:is(:hover, :focus-within) .file-tree-actions { animation: none; }
+  .file-tree-chevron, .file-tree-item, .file-tree-changed-toggle { transition: none; }
+  .file-tree-changed-toggle:active { transform: none; }
+  .file-tree-filter, .file-tree-item:is(:hover, :focus-within) .file-tree-actions { animation: none; }
 }
 </style>

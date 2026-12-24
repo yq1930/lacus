@@ -182,10 +182,11 @@ function onKeydown(event: KeyboardEvent): void {
 .lines-tabs { display: flex; min-width: 0; height: 40px; flex: none; align-items: center; gap: var(--space-1); padding: 0 var(--space-2) 0 var(--space-3); border-bottom: 1px solid var(--border); }
 .lines-tablist { display: flex; min-width: 0; flex: 1; align-items: center; gap: 2px; overflow-x: auto; scrollbar-width: none; }
 .lines-tablist::-webkit-scrollbar { display: none; }
-.lines-tab-wrap { display: flex; min-width: 0; align-items: center; border-radius: var(--control-sm-radius); }
+.lines-tab-wrap { display: flex; min-width: 0; align-items: center; border-radius: var(--control-sm-radius); transition: background-color var(--duration-hover) ease; }
 .lines-tab-wrap.is-active, .lines-tab.is-active { background: var(--hover); }
-.lines-tab { display: flex; min-width: 0; height: 28px; align-items: center; gap: 6px; padding: 0 var(--space-1) 0 var(--space-2); border: 0; border-radius: var(--control-sm-radius); background: transparent; color: var(--muted-foreground); font: inherit; font-size: var(--text-sm); white-space: nowrap; cursor: pointer; }
-.lines-tab.is-active { color: var(--foreground); }
+.lines-tab { display: flex; min-width: 0; height: 28px; align-items: center; justify-content: center; gap: 6px; padding: 0 var(--space-2); border: 0; border-radius: var(--control-sm-radius); background: transparent; color: var(--muted-foreground); font: inherit; font-size: var(--text-sm); line-height: 1.2; white-space: nowrap; cursor: pointer; transition: background-color var(--duration-hover) ease, color var(--duration-hover) ease; }
+.lines-tab-wrap > .lines-tab { padding-right: var(--space-1); }
+.lines-tab:hover, .lines-tab.is-active { color: var(--foreground); }
 .lines-tab:focus-visible, .lines-tab-close:focus-visible { outline: none; box-shadow: inset 0 0 0 2px var(--ring); }
 .lines-tab > svg { flex: none; color: var(--muted-foreground); }
 .lines-tab > svg.is-running { color: var(--primary); }
@@ -194,9 +195,12 @@ function onKeydown(event: KeyboardEvent): void {
 .lines-tab-dot { width: 6px; height: 6px; flex: none; border-radius: 50%; background: var(--warning); }
 .lines-tab-dot[data-tone="primary"] { background: var(--primary); }
 .lines-tab-dot[data-tone="danger"] { background: var(--danger); }
-.lines-tab-close { display: grid; width: 22px; height: 22px; flex: none; place-items: center; margin-right: 3px; border: 0; border-radius: var(--control-xs-radius); background: transparent; color: var(--muted-foreground); cursor: pointer; }
+.lines-tab-close { display: grid; width: 22px; height: 22px; flex: none; place-items: center; margin-right: 3px; border: 0; border-radius: var(--control-xs-radius); background: transparent; color: var(--muted-foreground); cursor: pointer; transition: background-color var(--duration-hover) ease, color var(--duration-hover) ease; }
 .lines-tab-close:hover { background: var(--hover); color: var(--foreground); }
 .lines-tab-actions { display: flex; flex: none; align-items: center; gap: 1px; }
 .lines-body { display: flex; min-width: 0; min-height: 0; flex: 1; flex-direction: column; }
 .lines-loading { display: flex; flex: 1; align-items: center; justify-content: center; color: var(--muted-foreground); font-size: var(--text-sm); }
+@media (prefers-reduced-motion: reduce) {
+  .lines-tab-wrap, .lines-tab, .lines-tab-close { transition: none; }
+}
 </style>

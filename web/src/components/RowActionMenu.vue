@@ -143,6 +143,6 @@ defineExpose({ open })
 <style scoped>
 .row-action-menu { position: fixed; width: 208px; max-width: calc(100vw - 16px); max-height: calc(100dvh - 16px); margin: 0; padding: var(--space-1); overflow-y: auto; overscroll-behavior: contain; }
 .row-action-menu::backdrop { background: transparent; }
-.row-action-menu[data-side="right"] { transform-origin: top left; }
+.row-action-menu[data-side="right"] { transform-origin: top left; --popover-enter-x: -5px; --popover-enter-y: 0; }
 .row-action-menu[data-placement="top"] { transform-origin: bottom; --popover-enter-y: 4px; }
 </style>

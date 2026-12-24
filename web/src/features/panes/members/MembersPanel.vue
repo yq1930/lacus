@@ -492,14 +492,15 @@ function isAwaitingApproval(member: SessionMember): boolean {
 .member-awaiting { display: inline-flex; flex: none; align-items: center; gap: 3px; }
 .member-files { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; padding: 0 var(--space-2) var(--space-2) 28px; }
 .member-file-chip {
-  display: inline-flex; max-width: 180px; align-items: center; gap: 4px; padding: 2px 7px;
+  display: inline-flex; height: 20px; max-width: 180px; align-items: center; justify-content: center; gap: 4px; padding: 0 7px;
   border: 1px solid var(--border); border-radius: var(--radius-pill); background: var(--card);
-  color: var(--muted-foreground); font-family: var(--font-mono); font-size: var(--text-2xs); cursor: pointer;
-  transition: border-color var(--duration-hover) ease, color var(--duration-hover) ease, background-color var(--duration-hover) ease;
+  color: var(--muted-foreground); font-family: var(--font-mono); font-size: var(--text-2xs); line-height: 1.15; cursor: pointer;
+  transition: border-color var(--duration-hover) ease, color var(--duration-hover) ease, background-color var(--duration-hover) ease, transform var(--duration-press) var(--ease-out);
 }
 .member-file-chip > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .member-file-chip > svg { flex: none; }
 .member-file-chip:hover { border-color: var(--primary); background: var(--primary-soft); color: var(--primary-ink); }
+.member-file-chip:active { transform: scale(.97); }
 .member-file-chip:focus-visible { outline: none; box-shadow: var(--focus-ring); }
 .member-file-chip[data-conflict] {
   border-color: color-mix(in oklab, var(--warning) 55%, var(--border));
@@ -507,7 +508,7 @@ function isAwaitingApproval(member: SessionMember): boolean {
   color: var(--warning-ink, var(--warning));
 }
 .member-file-chip[data-conflict]:hover { border-color: var(--warning); background: color-mix(in oklab, var(--warning) 20%, var(--card)); }
-.member-row { display: flex; min-width: 0; flex: 1 1 auto; align-items: center; gap: var(--space-2); padding: var(--space-2); border: 0; border-radius: var(--control-md-radius); background: transparent; color: var(--foreground); font: inherit; font-size: var(--text-sm); text-align: left; cursor: pointer; }
+.member-row { display: flex; min-width: 0; flex: 1 1 auto; align-items: center; gap: var(--space-2); padding: var(--space-2); border: 0; border-radius: var(--control-md-radius); background: transparent; color: var(--foreground); font: inherit; font-size: var(--text-sm); text-align: left; cursor: pointer; transition: background-color var(--duration-hover) ease; }
 .member-row:hover { background: var(--hover); }
 .member-row:focus-visible { outline: none; box-shadow: inset 0 0 0 2px var(--ring); }
 .member-icon { flex: none; color: var(--muted-foreground); }
@@ -523,7 +524,10 @@ function isAwaitingApproval(member: SessionMember): boolean {
 .member-actions { display: flex; flex: none; align-items: center; gap: 1px; opacity: 0; transition: opacity var(--duration-hover) ease; }
 .member-item:is(:hover, :focus-within) .member-actions { opacity: 1; }
 @media (hover: none) { .member-actions { opacity: 1; } }
-@media (prefers-reduced-motion: reduce) { .member-actions { transition: none; } }
+@media (prefers-reduced-motion: reduce) {
+  .member-actions, .member-row, .member-file-chip { transition: none; }
+  .member-file-chip:active { transform: none; }
+}
 .member-stop { flex: none; margin-right: var(--space-1); }
 .members-empty { margin: 0; padding: var(--space-6) var(--space-4); color: var(--muted-foreground); font-size: var(--text-sm); text-align: center; }
 </style>

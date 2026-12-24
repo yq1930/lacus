@@ -91,8 +91,8 @@ const rollup = computed(() => {
 .workspace-row { position: relative; cursor: pointer; user-select: none; }
 .group-chevron { width: 14px; height: 14px; flex: none; color: var(--muted-foreground); transition: transform var(--duration-press) var(--ease-out); }
 .group-chevron[data-open="true"] { transform: rotate(90deg); }
-.group-rollup { display: inline-flex; flex: none; align-items: center; gap: 3px; margin-left: auto; }
-.group-rollup-badge { gap: 3px; height: 17px; padding: 0 4px; font-family: var(--font-mono); font-size: var(--text-2xs); font-variant-numeric: tabular-nums; }
+.group-rollup { display: inline-flex; flex: none; align-items: center; gap: 3px; margin-left: auto; transition: opacity var(--duration-hover) ease; }
+.group-rollup-badge { gap: 3px; height: 18px; padding: 0 4px; font-family: var(--font-mono); font-size: var(--text-2xs); font-variant-numeric: tabular-nums; }
 .group-rollup-badge > svg { width: 9px; height: 9px; }
 .workspace-row:is(:hover, :focus-within) .group-rollup { opacity: 0; }
 .workspace-row:is(:hover, :focus-within) .workspace-toggle { background: var(--hover); }
@@ -102,6 +102,6 @@ const rollup = computed(() => {
   .group-row-actions { position: static; padding-left: 0; border-radius: 0; background: none; opacity: 1; pointer-events: auto; }
 }
 @media (prefers-reduced-motion: reduce) {
-  .group-chevron { transition: none; }
+  .group-chevron, .group-rollup, .group-row-actions { transition: none; }
 }
 </style>

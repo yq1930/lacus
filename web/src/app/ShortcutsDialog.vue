@@ -254,14 +254,15 @@ function onClick(event: MouseEvent): void {
 </template>
 
 <style scoped>
-/* A fixed height keeps the dialog in place while the list filters. */
-.shortcuts-dialog[open] { display: flex; height: min(640px, calc(100dvh - var(--space-8))); flex-direction: column; }
+/* A fixed height keeps the dialog in place while filtering and during exit transition. */
+.shortcuts-dialog { height: min(640px, calc(100dvh - var(--space-8))); flex-direction: column; }
+.shortcuts-dialog[open] { display: flex; }
 .shortcuts-search { margin-top: var(--space-4); }
 .shortcuts-search .ui-field { padding-right: 44px; }
 .shortcuts-count { position: absolute; right: var(--space-2); pointer-events: none; font-variant-numeric: tabular-nums; }
 .shortcuts-filters { display: flex; gap: var(--space-1); margin-top: var(--space-2); overflow-x: auto; scrollbar-width: none; }
 .shortcuts-filters::-webkit-scrollbar { display: none; }
-.shortcuts-filters .ui-chip { gap: 5px; padding-right: 4px; }
+.shortcuts-filters .ui-chip:has(> .ui-badge) { gap: 5px; padding-right: 4px; }
 .shortcuts-filters .ui-badge { min-width: 18px; height: 18px; padding: 0 5px; font-size: var(--text-2xs); }
 .shortcuts-body { min-height: 0; flex: 1; overflow-y: auto; margin: var(--space-3) calc(-1 * var(--space-5)) calc(-1 * var(--space-5)); padding: 0 var(--space-5) var(--space-5); }
 .shortcuts-group + .shortcuts-group { margin-top: var(--space-4); }

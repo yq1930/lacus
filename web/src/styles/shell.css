@@ -40,7 +40,7 @@
 /* Title row: the window controls' 52px band, holding the collapse button and the open-in chooser. */
 .sidebar-titlebar { display: flex; height: 52px; flex: none; align-items: center; gap: var(--space-2); padding: 0 var(--space-3); }
 .sidebar-nav { display: grid; gap: 2px; padding: 0 var(--space-2) var(--space-3); }
-.sidebar-new, .sidebar-item { display: flex; width: 100%; min-width: 0; height: var(--control-sm); align-items: center; gap: var(--space-2); padding: 0 var(--space-3); border: 0; border-radius: var(--control-md-radius); background: transparent; color: inherit; font: inherit; font-size: var(--text-base); font-weight: var(--weight-regular); text-align: left; text-decoration: none; cursor: pointer; }
+.sidebar-new, .sidebar-item { display: flex; width: 100%; min-width: 0; height: var(--control-sm); align-items: center; gap: var(--space-2); padding: 0 var(--space-3); border: 0; border-radius: var(--control-md-radius); background: transparent; color: inherit; font: inherit; font-size: var(--text-base); font-weight: var(--weight-regular); line-height: 1.3; text-align: left; text-decoration: none; cursor: pointer; }
 .sidebar-new { height: var(--control-md); margin-bottom: 4px; font-weight: var(--weight-medium); }
 .sidebar-new:hover { background: var(--hover); }
 .sidebar-new[data-active="true"] { background: var(--press); }
@@ -69,15 +69,15 @@
 .workspace-group { margin-bottom: var(--space-1); }
 .workspace-row { display: flex; align-items: center; }
 /* Project row (sm 28 · r8): its name at 14px in, then a chevron that turns when the group opens. */
-.workspace-toggle { display: flex; min-width: 0; height: var(--control-sm); flex: 1; align-items: center; gap: 6px; padding: 0 var(--space-2) 0 14px; border: 0; border-radius: var(--control-sm-radius); background: transparent; text-align: left; cursor: pointer; }
+.workspace-toggle { display: flex; min-width: 0; height: var(--control-sm); flex: 1; align-items: center; gap: 6px; padding: 0 var(--space-2) 0 14px; border: 0; border-radius: var(--control-sm-radius); background: transparent; line-height: 1.3; text-align: left; cursor: pointer; }
 .workspace-toggle:hover { background: var(--hover); }
 .workspace-toggle:active { background: var(--press); }
 .workspace-toggle strong { min-width: 0; overflow: hidden; color: var(--fg-2); font-size: var(--text-base); font-weight: var(--weight-regular); text-overflow: ellipsis; white-space: nowrap; }
 /* A project's sessions sit 14px further in, the title at 28; pinned and flat lists keep the project's line. */
-.session-list { margin: 0; padding: 0 0 var(--space-1) 14px; list-style: none; }
-.session-list:is(.pinned-sessions, .flat-sessions) { padding-left: 0; }
+.session-list { margin: 0; padding: 0 0 var(--space-1) 14px; list-style: none; animation: ui-reveal-in var(--duration-hover) var(--ease-out) both; }
+.session-list:is(.pinned-sessions, .flat-sessions) { padding-left: 0; animation: none; }
 /* Sidebar session rows (sm 28 · r8): the title gives its room first, then the state mark and the row's actions. */
-.session-list .session-open { display: flex; width: 100%; min-height: var(--control-sm); align-items: center; gap: var(--space-1); padding: 0 var(--space-2) 0 14px; border: 0; border-radius: var(--control-sm-radius); background: transparent; color: inherit; font: inherit; text-align: left; text-decoration: none; }
+.session-list .session-open { display: flex; width: 100%; min-height: var(--control-sm); align-items: center; gap: var(--space-1); padding: 0 var(--space-2) 0 14px; border: 0; border-radius: var(--control-sm-radius); background: transparent; color: inherit; font: inherit; line-height: 1.3; text-align: left; text-decoration: none; }
 .session-list strong { min-width: 0; flex: 1; overflow: hidden; font-size: var(--text-base); font-weight: var(--weight-regular); text-overflow: ellipsis; white-space: nowrap; }
 .session-list .session-open:hover, .session-list .session-row:is(:hover, :focus-within) .session-open:not([data-open="true"]) { background: var(--hover); }
 .session-list .session-open[data-open="true"] { background: var(--card); box-shadow: var(--shadow-xs); }
@@ -139,7 +139,7 @@
 .app-shell:has(.detail-resizer[data-resizing="true"]) { cursor: col-resize; user-select: none; }
 .app-shell:has(.detail-resizer[data-resizing="true"]) iframe { pointer-events: none; }
 .detail-region { display: none; min-width: 0; min-height: 0; grid-column: 3; grid-row: 1; overflow: hidden; border-left: 1px solid var(--border); background: var(--background); }
-.detail-region[data-active="true"] { display: block; }
+.detail-region[data-active="true"] { display: block; animation: ui-pane-in var(--duration-popover) var(--ease-spring) both; }
 .base-placeholder { overflow: hidden; }
 
 .auth-page { display: grid; width: min(680px, calc(100% - 40px)); min-height: 100dvh; margin: auto; align-content: center; justify-items: start; }
@@ -158,12 +158,25 @@
 .auth-form-row .ui-field { flex: 1; min-width: 0; }
 .auth-form-error { margin: 0; color: var(--danger); font-size: var(--text-sm); }
 
-.drawer-content { position: fixed; inset: 0 auto 0 0; width: min(88vw, 340px); max-width: none; height: 100dvh; max-height: none; margin: 0; padding: 0; border: 0; background: transparent; color: inherit; outline: none; opacity: 0; transform: translateX(-18px); transition: opacity var(--duration-popover) var(--ease-out), transform var(--duration-popover) var(--ease-out), display var(--duration-popover) allow-discrete; }
+.drawer-content {
+  position: fixed; inset: 0 auto 0 0; width: min(88vw, 340px); max-width: none; height: 100dvh; max-height: none; margin: 0; padding: 0; border: 0; background: transparent; color: inherit; outline: none;
+  opacity: 0; transform: translateX(-24px);
+  transition-property: opacity, transform, display, overlay;
+  transition-duration: var(--duration-popover);
+  transition-timing-function: var(--ease-spring);
+  transition-behavior: allow-discrete;
+}
 .drawer-content[open] { opacity: 1; transform: none; }
-.drawer-content::backdrop { background: rgb(2 7 19 / 55%); opacity: 0; transition: opacity var(--duration-popover) var(--ease-out), display var(--duration-popover) allow-discrete; }
+.drawer-content::backdrop {
+  background: rgb(2 7 19 / 55%); opacity: 0;
+  transition-property: opacity, display, overlay;
+  transition-duration: var(--duration-popover);
+  transition-timing-function: var(--ease-out);
+  transition-behavior: allow-discrete;
+}
 .drawer-content[open]::backdrop { opacity: 1; }
 @starting-style {
-  .drawer-content[open] { opacity: 0; transform: translateX(-18px); }
+  .drawer-content[open] { opacity: 0; transform: translateX(-24px); }
   .drawer-content[open]::backdrop { opacity: 0; }
 }
 /* Opened or closed from the keyboard (⌘B, Esc): no slide — keyboard actions never animate. */
@@ -203,29 +216,21 @@
      the same slow opacity pulse the spinner uses. */
   .status-dot[data-state="running"], .status-dot[data-state="stopping"] { animation: spinner-pulse 1.8s ease-in-out infinite !important; }
   :where(
+    .sidebar-new, .sidebar-item, .account-chip,
     .workspace-toggle,
     .session-open, .settings-back,
-    .settings-nav nav a,
-    .image-remove
+    .settings-nav nav a, button.settings-row
   ):active:not(:disabled) { transform: none; }
   .drawer-content, .drawer-content[open] {
     transform: none;
-    transition: opacity var(--duration-press) ease-out, display var(--duration-press) allow-discrete;
+    transition-property: opacity, display, overlay;
+    transition-duration: var(--duration-fast);
+    transition-timing-function: ease-out;
+    transition-behavior: allow-discrete;
   }
-  /* Popover entrances keep only the opacity fade. */
-  .composer-popover[open] > .composer-popover-content,
-  .goal-chip[open] > .goal-popover, .todo-chip[open] > .todo-popover { transition: opacity var(--duration-press) ease-out; }
-  /* Grow, meter and progress fills are movement: they snap to their end state
-     (colors may still fade). !important so the global rules also override the
-     scoped component styles that declare these transitions. */
-  .workflow-progress-fill { transition: none !important; }
-  .detail-resizer::after { transition: none; }
-  /* Switch thumbs and disclosure chevrons are movement too: the thumb snaps,
-     chevrons rotate instantly (background/color fades stay). !important so the
-     rule also overrides the scoped component styles that declare them. */
-  :is(.reveal-more > svg, .timeline-work-group-toggle svg, .timeline-work-item-toggle svg, .ask-toggle svg, .workspace-chevron, .user-bubble-expand svg) { transition: none !important; }
-  /* The timeline chevrons also fade color; keep that, drop the rotation. */
+  .detail-region[data-active="true"], .split-region, .session-list { animation: none; }
+  .detail-resizer::after, .split-resizer::after { transition: none; }
+  :is(.reveal-more > svg, .timeline-work-group-toggle svg, .timeline-work-item-toggle svg, .workspace-chevron, .user-bubble-expand svg, .settings-fold-icon, .compaction-divider-label > svg) { transition: none !important; }
   .timeline-work-group-toggle svg, .timeline-work-item-toggle svg { transition: color var(--duration-press) ease !important; }
-  /* The skip link appears instantly instead of sliding in. */
   .skip-link { transition: none; }
 }

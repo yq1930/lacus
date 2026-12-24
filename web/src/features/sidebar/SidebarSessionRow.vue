@@ -118,7 +118,7 @@ const live = computed<{ text: string; tone: "warning" | "primary" } | undefined>
       <span v-if="costLabel" class="ui-badge session-cost" data-size="sm" data-mono :title="`${t('usage.estimatedCost')}: ${costLabel}`">{{ costLabel }}</span>
       <span v-if="hasDraft && session.sessionId !== activeSessionId" class="session-draft" :title="t('sidebar.draft')">{{ t("sidebar.draft") }}</span>
       <span v-if="session.parentSessionId && (session.title ?? session.preview) !== undefined" class="session-member" :title="leader ? t('sidebar.memberOf', { name: leader }) : undefined">{{ t("sidebar.member") }}</span>
-      <span v-if="branch" class="session-branch" :title="branch">{{ branch }}</span>
+      <span v-if="branch" class="session-branch" :title="branch"><span class="session-branch-text">{{ branch }}</span></span>
       <span v-if="workspace" class="session-workspace">{{ workspace }}</span>
       <span v-if="state !== 'idle'" class="sr-only">, {{ t(`sidebar.state.${state}`) }}</span>
       <span class="session-state" aria-hidden="true">
@@ -147,15 +147,17 @@ const live = computed<{ text: string; tone: "warning" | "primary" } | undefined>
 }
 @media (prefers-reduced-motion: reduce) {
   .session-row[data-located] { animation: none; background: color-mix(in oklab, var(--primary) 16%, var(--sidebar)); box-shadow: inset 0 0 0 2px color-mix(in oklab, var(--primary) 55%, transparent); }
+  .session-time, .session-actions { transition: none; }
 }
 :global(.dark .session-row[data-waiting="true"]) { --_action-bg: color-mix(in oklab, var(--warning) 10%, var(--sidebar)); }
 .session-row .session-open { flex: 1; min-width: 0; }
-.session-branch, .session-member { display: inline-block; max-width: 96px; flex: none; overflow: hidden; padding: 1px 6px; border: 1px solid color-mix(in oklab, var(--border) 85%, transparent); border-radius: var(--radius-pill); background: color-mix(in oklab, var(--sidebar-foreground) 5%, transparent); color: var(--muted-foreground); font-size: var(--text-2xs); font-weight: var(--weight-regular); line-height: 16px; text-overflow: ellipsis; white-space: nowrap; }
+.session-branch, .session-member { display: inline-flex; height: 18px; max-width: 96px; flex: none; align-items: center; justify-content: center; overflow: hidden; padding: 0 6px; border: 1px solid color-mix(in oklab, var(--border) 85%, transparent); border-radius: var(--radius-pill); background: color-mix(in oklab, var(--sidebar-foreground) 5%, transparent); color: var(--muted-foreground); font-size: var(--text-2xs); font-weight: var(--weight-regular); line-height: 1.15; white-space: nowrap; }
 .session-branch { font-family: var(--font-mono); }
+.session-branch-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .session-live { min-width: 0; max-width: 44%; flex: 0 1 auto; overflow: hidden; }
 .session-live-text { display: block; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .session-context, .session-cost { flex: none; font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
-.session-draft { flex: none; padding: 1px 6px; border: 1px solid color-mix(in oklab, var(--primary) 35%, var(--border)); border-radius: var(--radius-pill); background: var(--primary-soft); color: var(--primary-ink); font-size: var(--text-2xs); font-weight: var(--weight-medium); line-height: 16px; white-space: nowrap; }
+.session-draft { display: inline-flex; height: 18px; flex: none; align-items: center; justify-content: center; padding: 0 6px; border: 1px solid color-mix(in oklab, var(--primary) 35%, var(--border)); border-radius: var(--radius-pill); background: var(--primary-soft); color: var(--primary-ink); font-size: var(--text-2xs); font-weight: var(--weight-medium); line-height: 1.15; white-space: nowrap; }
 .session-workspace { min-width: 0; max-width: 112px; flex: none; overflow: hidden; color: var(--muted-foreground); font-size: var(--text-xs); font-weight: var(--weight-regular); text-overflow: ellipsis; white-space: nowrap; }
 .session-state { display: grid; width: 14px; height: 14px; flex: none; place-items: center; color: var(--muted-foreground); }
 .session-spinner { color: var(--primary); }

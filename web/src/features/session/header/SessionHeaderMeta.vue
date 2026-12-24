@@ -121,8 +121,9 @@ function cycleTranscript(): void { panes.cycleTranscript(props.sessionId) }
 .session-workspace-label { display: inline-flex; min-width: 0; max-width: 150px; align-items: center; gap: 5px; overflow: hidden; color: var(--muted-foreground); font-size: var(--text-xs); white-space: nowrap; }
 .session-workspace-label > svg { width: 12px; height: 12px; flex: none; }
 .session-workspace-label > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-.session-meta-pill { display: inline-flex; height: 22px; min-width: 0; flex: none; align-items: center; gap: 5px; padding: 0 var(--space-2); border: 1px solid color-mix(in oklab, var(--border) 85%, transparent); border-radius: var(--radius-pill); background: color-mix(in oklab, var(--muted) 55%, transparent); color: var(--muted-foreground); font: inherit; font-size: var(--text-2xs); font-weight: var(--weight-medium); line-height: 1; white-space: nowrap; cursor: pointer; outline: none; transition: border-color var(--duration-hover) ease, background-color var(--duration-hover) ease, color var(--duration-hover) ease; }
+.session-meta-pill { display: inline-flex; height: 22px; min-width: 0; flex: none; align-items: center; justify-content: center; gap: 5px; padding: 0 var(--space-2); border: 1px solid color-mix(in oklab, var(--border) 85%, transparent); border-radius: var(--radius-pill); background: color-mix(in oklab, var(--muted) 55%, transparent); color: var(--muted-foreground); font: inherit; font-size: var(--text-2xs); font-weight: var(--weight-medium); line-height: 1.15; text-align: center; white-space: nowrap; cursor: pointer; outline: none; transition: border-color var(--duration-hover) ease, background-color var(--duration-hover) ease, color var(--duration-hover) ease, transform var(--duration-press) var(--ease-out); }
 .session-meta-pill:hover { border-color: color-mix(in oklab, var(--primary) 40%, var(--border)); background: color-mix(in oklab, var(--primary) 8%, var(--card)); color: var(--foreground); }
+.session-meta-pill:active { transform: scale(.97); }
 .session-meta-pill:focus-visible { outline: none; box-shadow: var(--focus-ring); }
 .session-meta-pill > svg { width: 12px; height: 12px; flex: none; }
 .session-meta-pill > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
@@ -130,7 +131,7 @@ function cycleTranscript(): void { panes.cycleTranscript(props.sessionId) }
 .session-branch-pill > .session-branch-name { max-width: 120px; font-family: var(--font-mono); }
 .session-branch-copy { flex: none; width: 20px; height: 20px; color: var(--muted-foreground); }
 .session-branch-copy > svg { width: 12px; height: 12px; }
-.session-branch-pill > .session-worktree-badge { display: inline-flex; min-width: 0; max-width: none; height: 16px; flex: none; align-items: center; overflow: visible; padding: 0 5px; border-radius: var(--radius-pill); font-family: var(--font-sans); font-size: var(--text-2xs); font-weight: var(--weight-medium); line-height: 1; text-overflow: clip; }
+.session-branch-pill > .session-worktree-badge { display: inline-flex; min-width: 0; max-width: none; height: 16px; flex: none; align-items: center; justify-content: center; overflow: visible; padding: 0 5px; border-radius: var(--radius-pill); font-family: var(--font-sans); font-size: var(--text-2xs); font-weight: var(--weight-medium); line-height: 1.15; text-overflow: clip; }
 .session-transcript-pill { border-color: color-mix(in oklab, var(--primary) 25%, var(--border)); background: color-mix(in oklab, var(--primary) 9%, transparent); color: var(--primary-ink); }
 .session-meta-pill[aria-pressed="true"] { border-color: color-mix(in oklab, var(--primary) 45%, var(--border)); background: var(--primary-soft); color: var(--primary-ink); }
 .session-error-pill { border-color: color-mix(in oklab, var(--danger) 32%, var(--border)); background: var(--danger-soft); color: color-mix(in oklab, var(--danger) 80%, var(--foreground)); }
@@ -147,5 +148,9 @@ function cycleTranscript(): void { panes.cycleTranscript(props.sessionId) }
 }
 @container session-header (max-width: 460px) {
   .session-heading-meta { display: none; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .session-meta-pill { transition: none; }
+  .session-meta-pill:active { transform: none; }
 }
 </style>

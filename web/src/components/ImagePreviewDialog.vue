@@ -34,7 +34,6 @@ function onClick(event: MouseEvent): void {
 }
 
 function closed(): void {
-  src.value = undefined
   emit("close")
 }
 

@@ -61,11 +61,11 @@
 .settings-panel > .settings-row:focus-visible { outline-offset: -2px; }
 .settings-fieldset { display: grid; min-width: 0; gap: var(--space-4); margin: 0; padding: 0; border: 0; }
 .settings-page .settings-section-title { display: flex; min-width: 0; align-items: center; gap: var(--space-2); margin: var(--space-6) 0 var(--space-2); padding-inline: var(--space-1); color: var(--fg-2); font-size: var(--text-md); font-weight: var(--weight-medium); }
-.settings-fold { display: inline-flex; align-items: center; gap: var(--space-2); margin-inline: calc(-1 * var(--space-1)); padding: 2px var(--space-1); border: 0; border-radius: var(--control-xs-radius); background: transparent; color: inherit; font: inherit; cursor: pointer; }
+.settings-fold { display: inline-flex; align-items: center; gap: var(--space-2); margin-inline: calc(-1 * var(--space-1)); padding: 2px var(--space-1); border: 0; border-radius: var(--control-xs-radius); background: transparent; color: inherit; font: inherit; line-height: 1.3; cursor: pointer; transition: color var(--duration-hover) ease, background-color var(--duration-hover) ease; }
 .settings-fold:hover:not(:disabled) { color: var(--foreground); }
 .settings-fold:focus-visible { outline: 2px solid var(--ring); outline-offset: 1px; }
 .settings-fold:disabled { cursor: default; }
-.settings-fold-icon { width: 14px; height: 14px; flex: none; color: var(--muted-foreground); transition: transform var(--duration-hover) ease; }
+.settings-fold-icon { width: 14px; height: 14px; flex: none; color: var(--muted-foreground); transition: transform var(--duration-press) var(--ease-out); }
 .settings-fold[aria-expanded="true"] .settings-fold-icon { transform: rotate(90deg); }
 .settings-item { display: flex; min-width: 0; align-items: center; gap: var(--space-3); padding: var(--space-3) var(--space-5); }
 .settings-item + .settings-item { border-top: 1px solid var(--border); }
@@ -81,7 +81,8 @@
 .settings-card > :last-child { margin-bottom: 0; }
 .settings-form { display: grid; min-width: 0; gap: var(--space-4); }
 .settings-form > :is(h3, p, .settings-card, .settings-panel, .settings-list-toolbar) { margin: 0; }
-.settings-page .ui-button { justify-self: start; max-width: 100%; min-height: var(--_h); height: auto; padding-block: 6px; white-space: normal; text-align: center; overflow-wrap: anywhere; }
+.settings-page .ui-button:not([data-variant="link"]) { justify-self: start; max-width: 100%; min-height: var(--_h); height: auto; padding-block: 6px; line-height: var(--leading-snug); white-space: normal; text-align: center; overflow-wrap: anywhere; }
+.settings-page .ui-button[data-size="xs"]:not([data-variant="link"]) { padding-block: 3px; line-height: 1.2; }
 .settings-page > .ui-button { margin-bottom: var(--space-6); }
 .settings-form label:not(.ui-choice):not(.settings-check) { display: grid; gap: var(--space-2); font-size: var(--text-md); }
 .settings-form label > span, .settings-label { font-weight: var(--weight-medium); }
@@ -176,9 +177,10 @@ button.settings-row:focus-visible { outline: 2px solid var(--primary); outline-o
 
 /* MCP server health summary, tool cards and missing-env badges. */
 .mcp-health-bar { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); margin-bottom: var(--space-3); }
-.mcp-health-pill { display: inline-flex; align-items: center; gap: 5px; height: 24px; padding: 0 9px; border: 1px solid color-mix(in oklab, var(--primary) 22%, var(--border)); border-radius: var(--radius-pill); background: color-mix(in oklab, var(--primary-soft) 48%, var(--card)); color: var(--primary-ink); font: inherit; font-size: var(--text-xs); font-variant-numeric: tabular-nums; cursor: pointer; transition: border-color var(--duration-hover) ease, background-color var(--duration-hover) ease, color var(--duration-hover) ease; }
+.mcp-health-pill, .ui-badge.mcp-health-pill { display: inline-flex; align-items: center; justify-content: center; gap: 5px; height: 24px; padding: 0 9px; border: 1px solid color-mix(in oklab, var(--primary) 22%, var(--border)); border-radius: var(--radius-pill); background: color-mix(in oklab, var(--primary-soft) 48%, var(--card)); color: var(--primary-ink); font-family: inherit; font-size: var(--text-xs); font-weight: var(--weight-medium); line-height: 1.2; font-variant-numeric: tabular-nums; cursor: pointer; transition: border-color var(--duration-hover) ease, background-color var(--duration-hover) ease, color var(--duration-hover) ease, transform var(--duration-press) var(--ease-out); }
 .mcp-health-pill strong { font-family: var(--font-mono); font-size: var(--text-2xs); font-weight: var(--weight-medium); font-variant-numeric: tabular-nums; }
 .mcp-health-pill:hover { border-color: color-mix(in oklab, var(--primary) 42%, var(--border)); color: var(--primary-ink); }
+.mcp-health-pill:active { transform: scale(.97); }
 .mcp-health-pill:focus-visible { outline: none; box-shadow: var(--focus-ring); }
 .mcp-health-pill[data-tone="primary"] { border-color: color-mix(in oklab, var(--primary) 42%, var(--border)); background: var(--primary-soft); color: var(--primary-ink); }
 .mcp-server-missing { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1) var(--space-2); }
@@ -196,11 +198,11 @@ button.settings-row:focus-visible { outline: 2px solid var(--primary); outline-o
 
 /* Memory workbench: KPI pills, search/type filters and preview. */
 .memory-kpis { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); margin-bottom: var(--space-3); }
-.memory-kpi { display: inline-flex; align-items: center; gap: 5px; height: 24px; padding: 0 9px; border: 1px solid color-mix(in oklab, var(--primary) 22%, var(--border)); border-radius: var(--radius-pill); background: color-mix(in oklab, var(--primary-soft) 48%, var(--card)); color: var(--primary-ink); font-size: var(--text-xs); font-variant-numeric: tabular-nums; }
+.memory-kpi { display: inline-flex; align-items: center; justify-content: center; gap: 5px; height: 24px; padding: 0 9px; border: 1px solid color-mix(in oklab, var(--primary) 22%, var(--border)); border-radius: var(--radius-pill); background: color-mix(in oklab, var(--primary-soft) 48%, var(--card)); color: var(--primary-ink); font-size: var(--text-xs); line-height: 1.2; font-variant-numeric: tabular-nums; }
 .memory-kpi strong { font-family: var(--font-mono); font-size: var(--text-2xs); font-weight: var(--weight-medium); font-variant-numeric: tabular-nums; }
 .memory-toolbar { align-items: flex-start; }
 .memory-type-filters, .hook-event-filters { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1); }
-.memory-type-filters .ui-chip, .hook-event-filters .ui-chip { gap: 5px; padding-right: 4px; }
+.memory-type-filters .ui-chip:has(> .ui-badge), .hook-event-filters .ui-chip:has(> .ui-badge) { gap: 5px; padding-right: 4px; }
 .memory-type-filters .ui-badge, .hook-event-filters .ui-badge { min-width: 18px; height: 18px; padding: 0 5px; font-size: var(--text-2xs); }
 .memory-empty-state { display: grid; justify-items: center; gap: var(--space-3); }
 .memory-empty-state p { margin: 0; color: var(--muted-foreground); }
@@ -208,9 +210,10 @@ button.settings-row:focus-visible { outline: 2px solid var(--primary); outline-o
 /* Hooks workbench: sticky header with health pills, filter toolbar, quick presets and JSON tools. */
 .settings-page > header.hook-header { margin: calc(-1 * var(--space-3)) calc(-1 * var(--settings-page-pad-x)) var(--space-5); padding: var(--space-3) var(--settings-page-pad-x) var(--space-4); border-bottom: 1px solid var(--border); }
 .hook-health-bar { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1) var(--space-2); margin-top: var(--space-3); }
-.hook-health-pill { display: inline-flex; align-items: center; gap: 5px; height: 24px; padding: 0 9px; border: 1px solid color-mix(in oklab, var(--primary) 22%, var(--border)); border-radius: var(--radius-pill); background: color-mix(in oklab, var(--primary-soft) 48%, var(--card)); color: var(--primary-ink); font: inherit; font-size: var(--text-xs); font-variant-numeric: tabular-nums; }
-button.hook-health-pill { cursor: pointer; transition: border-color var(--duration-hover) ease, background-color var(--duration-hover) ease, color var(--duration-hover) ease; }
+.hook-health-pill { display: inline-flex; align-items: center; justify-content: center; gap: 5px; height: 24px; padding: 0 9px; border: 1px solid color-mix(in oklab, var(--primary) 22%, var(--border)); border-radius: var(--radius-pill); background: color-mix(in oklab, var(--primary-soft) 48%, var(--card)); color: var(--primary-ink); font-family: inherit; font-size: var(--text-xs); font-weight: var(--weight-medium); line-height: 1.2; font-variant-numeric: tabular-nums; }
+button.hook-health-pill { cursor: pointer; transition: border-color var(--duration-hover) ease, background-color var(--duration-hover) ease, color var(--duration-hover) ease, transform var(--duration-press) var(--ease-out); }
 button.hook-health-pill:hover { border-color: color-mix(in oklab, var(--primary) 42%, var(--border)); }
+button.hook-health-pill:active { transform: scale(.97); }
 .hook-health-pill strong { font-family: var(--font-mono); font-size: var(--text-2xs); font-weight: var(--weight-medium); font-variant-numeric: tabular-nums; }
 .hook-health-pill:focus-visible { outline: none; box-shadow: var(--focus-ring); }
 button.hook-health-pill[data-tone="warning"] { border-color: color-mix(in oklab, var(--warning) 34%, var(--border)); background: var(--warning-soft); color: color-mix(in oklab, var(--warning) 80%, var(--foreground)); }
@@ -220,8 +223,9 @@ button.hook-health-pill[data-tone="danger"][aria-pressed="true"] { border-color:
 .hook-filter-toolbar { align-items: flex-start; }
 .hook-filter-toolbar .hook-search { flex: 1 1 220px; max-width: 320px; }
 .hook-presets { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-2); margin-top: var(--space-4); }
-.hook-preset { display: grid; min-width: 0; gap: 2px; padding: var(--space-2) var(--space-3); border: 1px solid color-mix(in oklab, var(--primary) 24%, var(--border)); border-radius: var(--control-md-radius); background: color-mix(in oklab, var(--primary-soft) 45%, var(--card)); color: var(--primary-ink); font: inherit; text-align: left; cursor: pointer; transition: border-color var(--duration-hover) ease, background-color var(--duration-hover) ease; }
+.hook-preset { display: grid; min-width: 0; gap: 2px; padding: var(--space-2) var(--space-3); border: 1px solid color-mix(in oklab, var(--primary) 24%, var(--border)); border-radius: var(--control-md-radius); background: color-mix(in oklab, var(--primary-soft) 45%, var(--card)); color: var(--primary-ink); font: inherit; text-align: left; cursor: pointer; transition: border-color var(--duration-hover) ease, background-color var(--duration-hover) ease, transform var(--duration-press) var(--ease-out); }
 .hook-preset:hover:not(:disabled) { border-color: color-mix(in oklab, var(--primary) 52%, var(--border)); background: color-mix(in oklab, var(--primary-soft) 75%, var(--card)); }
+.hook-preset:active:not(:disabled) { transform: scale(.985); }
 .hook-preset:focus-visible { outline: none; box-shadow: var(--focus-ring); }
 .hook-preset:disabled { opacity: .45; cursor: not-allowed; }
 .hook-preset strong { overflow: hidden; font-size: var(--text-sm); font-weight: var(--weight-medium); text-overflow: ellipsis; white-space: nowrap; }

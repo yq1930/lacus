@@ -643,11 +643,17 @@ async function copy(section: PanelSection): Promise<void> {
 .tool-panel-line-number { color: var(--muted-foreground); text-align: right; user-select: none; }
 .tool-panel-line { color: color-mix(in oklab, var(--foreground) 80%, transparent); white-space: pre-wrap; overflow-wrap: anywhere; }
 .tool-panel-line.is-omitted { color: var(--muted-foreground); font-style: italic; }
-.tool-panel-filter { display: flex; align-items: center; gap: var(--space-1); padding: var(--space-1) var(--space-2); border-bottom: 1px solid var(--border); background: var(--card); }
+.tool-panel-filter { display: flex; align-items: center; gap: var(--space-1); padding: var(--space-1) var(--space-2); border-bottom: 1px solid var(--border); background: var(--card); animation: ui-reveal-in var(--duration-fast) var(--ease-out) both; }
 .tool-panel-filter > .ui-field-wrap { min-width: 0; flex: 1; }
 .tool-panel-filter-count { flex: none; color: var(--muted-foreground); font-family: var(--font-mono); font-size: var(--text-2xs); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .tool-panel-filter-empty { grid-column: 1 / -1; color: var(--muted-foreground); font-size: var(--text-xs); }
-.work-follow-pill { position: absolute; right: var(--space-2); bottom: var(--space-2); z-index: 2; display: inline-flex; align-items: center; gap: 4px; padding: 2px 9px; border: 1px solid color-mix(in oklab, var(--primary) 35%, var(--border)); border-radius: var(--radius-pill); background: var(--card); color: var(--primary-ink); font: inherit; font-size: var(--text-2xs); font-weight: var(--weight-medium); line-height: 1.6; cursor: pointer; box-shadow: var(--shadow-xs); }
+.work-follow-pill { position: absolute; right: var(--space-2); bottom: var(--space-2); z-index: 2; display: inline-flex; height: 22px; align-items: center; justify-content: center; gap: 4px; padding: 0 9px; border: 1px solid color-mix(in oklab, var(--primary) 35%, var(--border)); border-radius: var(--radius-pill); background: var(--card); color: var(--primary-ink); font: inherit; font-size: var(--text-2xs); font-weight: var(--weight-medium); line-height: 1.15; white-space: nowrap; cursor: pointer; box-shadow: var(--shadow-xs); animation: ui-rise-in var(--duration-fast) var(--ease-spring) both; transition: border-color var(--duration-hover) ease, background-color var(--duration-hover) ease, transform var(--duration-press) var(--ease-out); }
 .work-follow-pill:hover { border-color: var(--primary); background: var(--primary-soft); }
+.work-follow-pill:active { transform: scale(.96); }
 .work-follow-pill:focus-visible { outline: none; box-shadow: var(--focus-ring); }
+@media (prefers-reduced-motion: reduce) {
+  .timeline-work-open, .work-follow-pill { transition: none; }
+  .work-follow-pill:active { transform: none; }
+  .tool-panel-filter, .work-follow-pill { animation: none; }
+}
 </style>

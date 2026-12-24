@@ -1644,7 +1644,7 @@ onBeforeUnmount(() => {
 
 <style scoped>
 .timeline-older-anchor { position: relative; z-index: 3; height: 0; }
-.timeline-older { position: absolute; top: var(--space-2); left: 50%; display: inline-flex; align-items: center; gap: var(--space-2); margin: 0; padding: var(--space-1) var(--space-2) var(--space-1) var(--space-3); border: 1px solid var(--border); border-radius: var(--radius-pill); background: var(--card); box-shadow: var(--shadow-pop); color: var(--muted-foreground); font-size: var(--text-sm); white-space: nowrap; transform: translateX(-50%); }
+.timeline-older { position: absolute; top: var(--space-2); left: 50%; display: inline-flex; align-items: center; gap: var(--space-2); margin: 0; padding: var(--space-1) var(--space-2) var(--space-1) var(--space-3); border: 1px solid var(--border); border-radius: var(--radius-pill); background: var(--card); box-shadow: var(--shadow-pop); color: var(--muted-foreground); font-size: var(--text-sm); white-space: nowrap; transform: translateX(-50%); animation: ui-reveal-in var(--duration-fast) var(--ease-out) both; }
 .timeline-older:has(> svg) { padding-right: var(--space-3); }
 .timeline-older > svg { width: 14px; height: 14px; flex: none; }
 /* The find bar holds the top right corner: the note goes below it. */
@@ -1655,7 +1655,7 @@ onBeforeUnmount(() => {
 .timeline-rail { position: absolute; top: 50%; right: var(--space-3); z-index: 2; width: 26px; max-height: calc(100% - 128px); transform: translateY(-50%); }
 /* The find bar holds the top right corner: move the rail down and shorten it so its contents button and top ticks clear the bar. */
 .timeline-rail[data-find] { top: calc(50% + 28px); max-height: calc(100% - 176px); }
-.timeline-marker { position: absolute; right: 0; left: auto; width: 12px; height: 2px; padding: 0; border: 0; border-radius: 1px; background: var(--muted-foreground); opacity: 0.4; cursor: pointer; }
+.timeline-marker { position: absolute; right: 0; left: auto; width: 12px; height: 2px; padding: 0; border: 0; border-radius: 1px; background: var(--muted-foreground); opacity: 0.4; cursor: pointer; transition: width var(--duration-hover) var(--ease-out), opacity var(--duration-hover) ease, background-color var(--duration-hover) ease; }
 .timeline-marker::before { position: absolute; inset: -5px -4px; content: ""; }
 .timeline-marker[data-current] { width: 16px; opacity: 0.9; }
 .timeline-marker[data-chapter] { background: var(--primary); opacity: 0.9; }
@@ -1664,15 +1664,16 @@ onBeforeUnmount(() => {
 .timeline-marker[data-kind="chapter"][data-current] { width: 20px; opacity: 0.9; }
 .timeline-marker:hover, .timeline-marker:focus-visible { width: 20px; background: var(--foreground); opacity: 1; }
 .timeline-marker[data-kind="chapter"]:is(:hover, :focus-visible) { width: 24px; }
-.timeline-marker-card { position: absolute; top: -10px; right: 20px; left: auto; display: none; width: 280px; max-width: min(280px, calc(100vw - 80px)); max-height: 160px; overflow: hidden; padding: var(--space-2) var(--space-3); border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--card); box-shadow: var(--shadow-sm); font-size: var(--text-xs); text-align: left; pointer-events: none; }
+.timeline-marker-card { position: absolute; top: -10px; right: 20px; left: auto; display: none; width: 280px; max-width: min(280px, calc(100vw - 80px)); max-height: 160px; overflow: hidden; padding: var(--space-2) var(--space-3); border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--card); box-shadow: var(--shadow-sm); font-size: var(--text-xs); text-align: left; pointer-events: none; transform-origin: right center; --popover-enter-x: 6px; --popover-enter-y: 0; }
 .timeline-marker[data-align="bottom"] .timeline-marker-card { top: auto; bottom: -10px; }
-.timeline-marker:hover .timeline-marker-card, .timeline-marker:focus-visible .timeline-marker-card { display: grid; gap: var(--space-1); }
+.timeline-marker:hover .timeline-marker-card, .timeline-marker:focus-visible .timeline-marker-card { display: grid; gap: var(--space-1); animation: ui-popover-in var(--duration-fast) var(--ease-spring) both; }
 .timeline-marker-prompt { display: -webkit-box; overflow: hidden; -webkit-line-clamp: 3; -webkit-box-orient: vertical; color: var(--foreground); }
 .timeline-marker-reply { display: -webkit-box; overflow: hidden; -webkit-line-clamp: 2; -webkit-box-orient: vertical; color: var(--muted-foreground); }
 .timeline-marker-eyebrow { color: var(--muted-foreground); font-size: var(--text-2xs); font-weight: var(--weight-medium); letter-spacing: 0.04em; text-transform: uppercase; }
 .timeline-marker[data-kind="chapter"] .timeline-marker-prompt { font-weight: var(--weight-medium); }
-.timeline-turn-files { display: inline-flex; width: auto; max-width: 100%; height: var(--control-sm); flex: none; align-items: center; gap: 6px; padding: 0 var(--space-2); border: 1px solid color-mix(in oklab, var(--border) 80%, transparent); border-radius: var(--radius-pill); background: color-mix(in oklab, var(--muted) 55%, transparent); color: var(--muted-foreground); font: inherit; font-size: var(--text-sm); cursor: pointer; transition: background-color var(--duration-hover) ease, border-color var(--duration-hover) ease, color var(--duration-hover) ease; }
+.timeline-turn-files { display: inline-flex; width: auto; max-width: 100%; height: var(--control-sm); flex: none; align-items: center; justify-content: center; gap: 6px; padding: 0 var(--space-2); border: 1px solid color-mix(in oklab, var(--border) 80%, transparent); border-radius: var(--radius-pill); background: color-mix(in oklab, var(--muted) 55%, transparent); color: var(--muted-foreground); font: inherit; font-size: var(--text-sm); line-height: 1.2; cursor: pointer; transition: background-color var(--duration-hover) ease, border-color var(--duration-hover) ease, color var(--duration-hover) ease, transform var(--duration-press) var(--ease-out); }
 .timeline-turn-files:hover { border-color: var(--border-strong); background: var(--hover); color: var(--foreground); }
+.timeline-turn-files:active { transform: scale(.97); }
 .timeline-turn-files:focus-visible { outline: none; box-shadow: var(--focus-ring); }
 .timeline-turn-files > svg { flex: none; }
 .timeline-turn-files > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -1684,12 +1685,12 @@ onBeforeUnmount(() => {
 .turn-footer-duration { font-size: var(--text-xs); white-space: nowrap; }
 .turn-footer-duration::before { margin-right: var(--space-1); content: "·"; }
 .turn-footer-cost { color: var(--muted-foreground); font-family: var(--font-mono); font-size: var(--text-2xs); font-variant-numeric: tabular-nums; white-space: nowrap; }
-.turn-footer-thinking { display: inline-flex; height: 18px; align-items: center; padding: 0 6px; border: 1px solid color-mix(in oklab, var(--border) 80%, transparent); border-radius: var(--radius-pill); background: color-mix(in oklab, var(--muted) 55%, transparent); color: var(--muted-foreground); font-size: var(--text-2xs); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.turn-footer-thinking { display: inline-flex; height: 18px; align-items: center; justify-content: center; padding: 0 6px; border: 1px solid color-mix(in oklab, var(--border) 80%, transparent); border-radius: var(--radius-pill); background: color-mix(in oklab, var(--muted) 55%, transparent); color: var(--muted-foreground); font-size: var(--text-2xs); font-variant-numeric: tabular-nums; line-height: 1.15; white-space: nowrap; }
 .is-copied { color: var(--success); }
 .is-pinned { color: var(--primary); fill: currentColor; }
 .turn-next-steps { display: inline-flex; flex-wrap: wrap; gap: var(--space-2); }
 .virtual-timeline-row.is-jump-target :deep(.user-bubble) { box-shadow: var(--focus-ring); transition: box-shadow var(--duration-popover) var(--ease-out); }
-.virtual-timeline-row.is-jump-target :deep(.timeline-row[data-role="assistant"]) { box-shadow: var(--focus-ring); border-radius: var(--radius-lg); }
+.virtual-timeline-row.is-jump-target :deep(.timeline-row[data-role="assistant"]) { box-shadow: var(--focus-ring); border-radius: var(--radius-lg); transition: box-shadow var(--duration-popover) var(--ease-out); }
 
 .jump-latest-enter-active, .jump-latest-leave-active { transition: opacity var(--duration-hover) var(--ease-out), transform var(--duration-hover) var(--ease-out); }
 .jump-latest-enter-from, .jump-latest-leave-to { opacity: 0; transform: translateY(4px); }
@@ -1703,8 +1704,9 @@ onBeforeUnmount(() => {
 .jump-latest-pill.is-unread[data-variant] { border-color: color-mix(in oklab, var(--primary) 45%, var(--border)); background: color-mix(in oklab, var(--primary) 12%, var(--card)); color: var(--primary-ink); }
 .jump-latest-pill.is-unread[data-variant]:hover:not(:disabled) { border-color: var(--primary); background: color-mix(in oklab, var(--primary) 16%, var(--card)); }
 @media (prefers-reduced-motion: reduce) {
-  .jump-latest-enter-active, .jump-latest-leave-active { transition: none; }
-  .quote-pill-enter-active, .quote-pill-leave-active { transition: none; }
+  .jump-latest-enter-active, .jump-latest-leave-active, .quote-pill-enter-active, .quote-pill-leave-active, .timeline-marker, .timeline-turn-files { transition: none; }
+  .timeline-turn-files:active { transform: none; }
+  .timeline-older, .timeline-marker:hover .timeline-marker-card, .timeline-marker:focus-visible .timeline-marker-card { animation: none; }
 }
 .error-heading { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
 .error-heading > :is(span, strong) { flex: 1 1 16rem; min-width: 0; }

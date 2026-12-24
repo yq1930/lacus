@@ -5,8 +5,9 @@
 .app-shell[data-mode="compact"] .detail-region { position: fixed; inset: 0; z-index: var(--z-dialog); width: 100%; border-left: 0; }
 .timeline-shell[data-variant="panel"] .timeline { --timeline-inset-top: var(--space-4); padding: var(--timeline-inset-top) var(--space-3) var(--space-3); }
 .timeline-shell[data-variant="panel"] .timeline > :not(.sr-only) { width: 100%; }
-.timeline-line-marker { display: flex; width: 100%; min-width: 0; align-items: center; gap: var(--space-2); padding: var(--space-2) var(--space-3); border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--card); color: var(--foreground); font: inherit; font-size: var(--text-md); text-align: left; cursor: pointer; }
-.timeline-line-marker:hover:not(:disabled) { background: var(--hover); }
+.timeline-line-marker { display: flex; width: 100%; min-width: 0; align-items: center; gap: var(--space-2); padding: var(--space-2) var(--space-3); border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--card); color: var(--foreground); font: inherit; font-size: var(--text-md); text-align: left; cursor: pointer; transition: border-color var(--duration-hover) ease, background-color var(--duration-hover) ease, transform var(--duration-press) var(--ease-out); }
+.timeline-line-marker:hover:not(:disabled) { border-color: var(--border-strong); background: var(--hover); }
+.timeline-line-marker:active:not(:disabled) { transform: scale(.99); }
 .timeline-line-marker:disabled { cursor: default; opacity: .7; }
 .timeline-line-marker > svg { flex: none; color: var(--primary); }
 .timeline-line-name { min-width: 0; overflow: hidden; font-weight: var(--weight-medium); text-overflow: ellipsis; white-space: nowrap; }
@@ -24,8 +25,9 @@
   .app-shell:not([data-mode="compact"]) .content-region[data-detail-expanded="true"] > .detail-region { width: 100%; min-width: 0; border-left: 0; box-shadow: none; }
 }
 .timeline-line-notice > span:last-child { min-width: 0; overflow-wrap: anywhere; }
-.timeline-member-result { display: flex; width: 100%; min-width: 0; flex-direction: column; align-items: stretch; gap: 6px; padding: var(--space-2) var(--space-3); border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--card); color: var(--foreground); font: inherit; font-size: var(--text-sm); text-align: left; cursor: pointer; transition: border-color var(--duration-hover) ease, background-color var(--duration-hover) ease, box-shadow var(--duration-hover) ease; }
+.timeline-member-result { display: flex; width: 100%; min-width: 0; flex-direction: column; align-items: stretch; gap: 6px; padding: var(--space-2) var(--space-3); border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--card); color: var(--foreground); font: inherit; font-size: var(--text-sm); text-align: left; cursor: pointer; transition: border-color var(--duration-hover) ease, background-color var(--duration-hover) ease, box-shadow var(--duration-hover) ease, transform var(--duration-press) var(--ease-out); }
 .timeline-member-result:hover { border-color: color-mix(in oklab, var(--primary) 45%, var(--border)); background: color-mix(in oklab, var(--primary) 5%, var(--card)); }
+.timeline-member-result:active { transform: scale(.99); }
 .timeline-member-result:focus-visible { outline: none; border-color: var(--primary); box-shadow: var(--focus-ring); }
 .timeline-member-head { display: flex; min-width: 0; align-items: center; gap: var(--space-2); }
 .timeline-member-state { display: inline-flex; flex: none; align-items: center; color: var(--muted-foreground); }
@@ -39,4 +41,7 @@
 .timeline-member-open { display: inline-flex; flex: none; align-items: center; gap: 2px; color: var(--primary-ink); font-size: var(--text-xs); white-space: nowrap; }
 .timeline-member-result:hover .timeline-member-open { color: var(--primary-ink); }
 .timeline-member-summary { display: -webkit-box; overflow: hidden; -webkit-line-clamp: 2; -webkit-box-orient: vertical; color: var(--muted-foreground); font-size: var(--text-sm); line-height: var(--leading-snug); overflow-wrap: anywhere; }
-@media (prefers-reduced-motion: reduce) { .timeline-member-result { transition: none; } }
+@media (prefers-reduced-motion: reduce) {
+  .timeline-line-marker, .timeline-member-result { transition: none; }
+  .timeline-line-marker:active:not(:disabled), .timeline-member-result:active { transform: none; }
+}

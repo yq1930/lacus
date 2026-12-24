@@ -269,6 +269,5 @@ onBeforeUnmount(() => {
 .account-login-mark { width: 28px; height: 28px; }
 .account-login-heading h3, .settings-list-toolbar h3 { margin: 0; }
 .account-refreshing { animation: spin 1s linear infinite; }
-@keyframes spin { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) { .account-refreshing { animation: none; } }
 </style>

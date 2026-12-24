@@ -449,7 +449,7 @@ onBeforeUnmount(() => {
 .memory-open:focus-visible { border-radius: var(--control-md-radius); box-shadow: var(--focus-ring); outline: none; }
 .memory-project-title :deep(.ui-select) { width: auto; max-width: 60%; margin-left: auto; }
 .memory-content { min-height: 240px; font-family: var(--font-mono); font-size: var(--text-sm); resize: vertical; }
-.memory-preview { min-height: 240px; height: auto; overflow-y: auto; padding: var(--space-3); line-height: var(--leading-normal); }
+.memory-preview { min-height: 240px; height: auto; overflow-y: auto; padding: var(--space-3); line-height: var(--leading-normal); animation: ui-reveal-in var(--duration-fast) var(--ease-out) both; }
 .memory-preview-empty { margin: 0; color: var(--muted-foreground); font-size: var(--text-sm); }
 .memory-delete { margin-right: auto; }
 .memory-header { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: var(--space-3); margin: calc(-1 * var(--space-3)) calc(-1 * var(--settings-page-pad-x)) var(--space-5); padding: var(--space-3) var(--settings-page-pad-x) var(--space-4); border-bottom: 1px solid var(--border); }
@@ -465,7 +465,10 @@ onBeforeUnmount(() => {
 .memory-content-field { display: grid; min-width: 0; gap: var(--space-2); }
 .memory-content-head { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); font-size: var(--text-md); font-weight: var(--weight-medium); }
 .memory-content-head > span:first-child { font-weight: var(--weight-medium); }
-.memory-content-mode { height: var(--control-xs); padding: 2px; }
-.memory-content-mode > button { height: 18px; padding: 0 var(--space-2); font-size: var(--text-xs); }
+.memory-content-mode { height: var(--control-sm); padding: 2px; border-radius: var(--control-sm-radius); }
+.memory-content-mode > button { height: 22px; padding: 0 var(--space-2); border-radius: var(--control-xs-radius); font-size: var(--text-xs); }
 .memory-content-head .memory-counter { margin-left: auto; font-weight: var(--weight-regular); }
+@media (prefers-reduced-motion: reduce) {
+  .memory-preview { animation: none; }
+}
 </style>

@@ -3,7 +3,7 @@
 .inline-prompt { padding-bottom: var(--space-2); }
 .question-prompts { display: grid; gap: var(--space-3); max-height: 60dvh; overflow-y: auto; }
 /* Permission card (spec v1): r12, p14, shadow-xs; the Lacus wordmark opens its 13/500 title, an Awaiting badge ends it. */
-.prompt-card { padding: 14px; /* spec v1, off-grid by design */ border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--card); box-shadow: var(--shadow-xs); }
+.prompt-card { padding: 14px; /* spec v1, off-grid by design */ border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--card); box-shadow: var(--shadow-xs); animation: ui-rise-in var(--duration-popover) var(--ease-spring) both; }
 .prompt-card[data-risk="warning"] { border-top: 2px solid var(--warning); background: color-mix(in oklab, var(--warning-soft) 55%, var(--card)); }
 .prompt-card[data-risk="danger"] { border-top: 2px solid var(--danger); }
 .prompt-risk-banner { display: flex; min-width: 0; align-items: center; gap: var(--space-2); margin: var(--space-2) 0 0; padding: var(--space-1) var(--space-2); overflow: hidden; border: 1px solid color-mix(in oklab, var(--danger) 32%, var(--border)); border-radius: var(--control-xs-radius); background: var(--danger-soft); color: color-mix(in oklab, var(--danger) 82%, var(--foreground)); font-size: var(--text-xs); font-weight: var(--weight-medium); line-height: var(--leading-snug); text-overflow: ellipsis; white-space: nowrap; }
@@ -17,7 +17,7 @@
 /* The command under approval: a muted r8 mono block, no section label. */
 .approval-command { max-height: 240px; margin-top: var(--space-3); overflow: auto; padding: var(--space-2) var(--space-3); border-radius: var(--control-md-radius); background: var(--muted); font: var(--text-sm)/var(--leading-mono) var(--font-mono); white-space: pre-wrap; overflow-wrap: anywhere; }
 .approval-panel { max-height: 240px; margin-top: var(--space-3); overflow: auto; isolation: isolate; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--card); }
-.approval-panel.is-long-write { max-height: 13rem; }
+.approval-panel.is-long-write { max-height: 13rem; transition: max-height var(--duration-slow) var(--ease-out); }
 .approval-panel.is-long-write.is-expanded { max-height: min(60vh, 560px); }
 .approval-write-count { flex: none; }
 .approval-write-toggle { flex: none; }
@@ -53,8 +53,9 @@
 .prompt-keys .ui-kbd { min-width: 0; height: 18px; padding: 0 4px; }
 /* Question prompt multi-step navigation: Lake Blue active, success-checked answered, muted unanswered. */
 .question-steps { display: flex; gap: var(--space-1); margin-top: var(--space-3); overflow-x: auto; padding-bottom: 2px; scrollbar-width: thin; }
-.question-step { display: inline-flex; min-width: 0; height: var(--control-xs); flex: 0 1 auto; align-items: center; gap: 5px; padding: 0 9px; border: 1px solid var(--border); border-radius: var(--radius-pill); background: var(--muted); color: var(--muted-foreground); font: inherit; font-size: var(--text-xs); font-weight: var(--weight-medium); cursor: pointer; transition: border-color var(--duration-hover) ease, background-color var(--duration-hover) ease, color var(--duration-hover) ease; }
+.question-step { display: inline-flex; min-width: 0; height: var(--control-xs); flex: 0 1 auto; align-items: center; justify-content: center; gap: 5px; padding: 0 9px; border: 1px solid var(--border); border-radius: var(--radius-pill); background: var(--muted); color: var(--muted-foreground); font: inherit; font-size: var(--text-xs); font-weight: var(--weight-medium); line-height: 1.2; text-align: center; white-space: nowrap; cursor: pointer; transition: border-color var(--duration-hover) ease, background-color var(--duration-hover) ease, color var(--duration-hover) ease, transform var(--duration-press) var(--ease-out); }
 .question-step:hover:not(:disabled) { color: var(--foreground); }
+.question-step:active:not(:disabled) { transform: scale(.97); }
 .question-step[data-state="active"] { border-color: var(--primary); background: var(--primary-soft); color: var(--primary-ink); }
 .question-step[data-state="answered"] { border-color: color-mix(in oklab, var(--primary) 28%, var(--border)); background: color-mix(in oklab, var(--primary-soft) 45%, var(--card)); color: var(--fg-2); }
 .question-step:focus-visible { outline: none; box-shadow: var(--focus-ring); }
@@ -75,7 +76,7 @@
 .composer-dock:empty, .composer-dock:not(:has(> *)) { display: none; }
 .composer-dock > * { width: min(100%, var(--content-chat)); margin-inline: auto; }
 .composer-dock .composer-panel { position: static; z-index: auto; padding: 0; background: transparent; }
-.composer-dock-strip { display: flex; min-width: 0; flex-wrap: wrap; align-items: center; gap: var(--space-1); padding-bottom: var(--space-1); }
+.composer-dock-strip { display: flex; min-width: 0; flex-wrap: wrap; align-items: center; gap: var(--space-1); padding-bottom: var(--space-1); animation: ui-rise-in var(--duration-fast) var(--ease-spring) both; }
 .dock-pill[data-tone="primary"] { border-color: color-mix(in oklab, var(--primary) 35%, var(--border)); color: var(--primary-ink); }
 .dock-pill[data-tone="warning"] { border-color: color-mix(in oklab, var(--warning) 40%, var(--border)); color: var(--warning); }
 .dock-pill-count { color: var(--muted-foreground); font-family: var(--font-mono); font-size: var(--text-2xs); font-variant-numeric: tabular-nums; }
@@ -172,5 +173,7 @@
   .composer-panel .composer-popover > .composer-popover-content { right: 0; left: 0; width: auto; max-width: none; transform-origin: bottom center; }
 }
 @media (prefers-reduced-motion: reduce) {
-  .composer-surface { transition: none; }
+  .prompt-card, .composer-dock-strip { animation: none; }
+  .composer-surface, .approval-panel.is-long-write, .question-step { transition: none; }
+  .question-step:active:not(:disabled) { transform: none; }
 }

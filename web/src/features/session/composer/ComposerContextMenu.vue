@@ -350,7 +350,7 @@ function dismiss(event: KeyboardEvent): void {
 .context-dial { width: auto; gap: 4px; padding: 0 6px; border-radius: var(--radius-pill); color: var(--muted-foreground); }
 .context-dial svg { width: 15px; height: 15px; fill: none; }
 .context-dial .context-track { stroke: var(--border-strong); stroke-width: 1; }
-.context-dial .context-fill { stroke: currentColor; stroke-width: 5.5; }
+.context-dial .context-fill { stroke: currentColor; stroke-width: 5.5; transition: stroke-dasharray var(--duration-slow) var(--ease-out), stroke var(--duration-hover) ease; }
 .context-dial[data-near] .context-fill { stroke: var(--danger); }
 .context-dial-percent { font-family: var(--font-mono); font-size: var(--text-xs); font-weight: var(--weight-regular); font-variant-numeric: tabular-nums; }
 .context-dial[data-near] .context-dial-percent { color: var(--danger); }
@@ -363,6 +363,7 @@ function dismiss(event: KeyboardEvent): void {
 .context-bar { display: flex; height: 4px; overflow: hidden; border-radius: var(--radius-pill); background: var(--muted); margin-bottom: var(--space-3); }
 .context-bar { position: relative; }
 .context-bar > span { height: 100%; flex: none; }
+.context-bar > span:not(.context-tick) { transition: width var(--duration-slow) var(--ease-out); }
 .context-bar > span + span { border-left: 1px solid var(--card); }
 .context-bar > .context-tick { position: absolute; top: 0; bottom: 0; width: 1px; height: auto; border: 0; background: color-mix(in oklab, var(--foreground) 55%, transparent); pointer-events: none; }
 .context-bar > .context-tick[data-kind="long"] { background: color-mix(in oklab, var(--warning) 85%, var(--foreground)); }
@@ -394,4 +395,7 @@ function dismiss(event: KeyboardEvent): void {
 .context-window :deep(.ui-select) { width: auto; max-width: 62%; flex: none; }
 .context-window-note { margin: var(--space-1) 0 0; color: var(--muted-foreground); font-size: var(--text-xs); }
 .context-note { margin: var(--space-2) 0 0; color: var(--muted-foreground); font-size: var(--text-xs); }
+@media (prefers-reduced-motion: reduce) {
+  .context-dial .context-fill, .context-bar > span:not(.context-tick) { transition: none; }
+}
 </style>

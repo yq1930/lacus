@@ -97,6 +97,6 @@ watch(() => route.hash, async (hash) => {
   100% { background: transparent; box-shadow: none; }
 }
 .setting-options { min-height: var(--control-md); height: auto; max-width: 100%; flex-wrap: wrap; gap: 3px; }
-.setting-options > button { display: inline-flex; min-height: 27px; align-items: center; gap: var(--space-1); }
+.setting-options > button { display: inline-flex; min-height: 28px; align-items: center; justify-content: center; gap: var(--space-1); line-height: 1.2; }
 .setting-options > button[aria-pressed="true"] { color: var(--primary-ink); }
 </style>

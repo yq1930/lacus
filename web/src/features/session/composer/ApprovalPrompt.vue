@@ -484,8 +484,8 @@ watch(() => props.keyboard, () => props.keyboard === false ? detach() : attach()
 .approval-title { display: flex; min-width: 0; flex: 1; align-items: center; gap: var(--space-2); }
 .approval-title > .prompt-title { flex: 0 1 auto; }
 .approval-options { display: grid; gap: var(--space-1); margin-top: var(--space-4); }
-.approval-option { min-width: 0; justify-content: space-between; text-align: left; overflow-wrap: anywhere; }
-.approval-option[data-key]::before { order: 1; content: attr(data-key); font: var(--text-xs) var(--font-mono); opacity: .82; }
+.approval-option { height: auto; min-height: var(--control-md); min-width: 0; justify-content: space-between; padding-block: 6px; line-height: var(--leading-snug); text-align: left; white-space: normal; overflow-wrap: anywhere; }
+.approval-option[data-key]::before { order: 1; flex: none; align-self: center; content: attr(data-key); font: var(--text-xs)/1.2 var(--font-mono); white-space: nowrap; opacity: .82; }
 .prompt-feedback { display: flex; gap: var(--space-2); align-items: center; }
 .prompt-feedback > .ui-field { min-width: 0; flex: 1; }
 /* Where the Lacus wordmark opens the title, a member card opens with the members icon, on the same baseline. */

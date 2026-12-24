@@ -219,7 +219,7 @@ onDeactivated(close)
     <div class="timeline-contents-controls">
       <p class="timeline-contents-heading" aria-hidden="true">{{ t("timeline.contents") }}</p>
       <div class="ui-segmented timeline-contents-filter" role="group" :aria-label="t('timeline.contents')">
-        <button v-for="item in modes" :key="item.value" type="button" :aria-pressed="activeMode === item.value" @click="mode = item.value">{{ item.label }}</button>
+        <button v-for="item in modes" :key="item.value" type="button" :aria-pressed="activeMode === item.value" @click="mode = item.value"><span class="timeline-contents-filter-label">{{ item.label }}</span></button>
       </div>
       <div v-if="showQuickFilter" class="ui-field-wrap timeline-contents-search">
         <Search aria-hidden="true" />
@@ -270,17 +270,18 @@ onDeactivated(close)
 
 <style scoped>
 .timeline-contents-trigger { position: absolute; right: -2px; bottom: calc(100% + var(--space-3)); left: auto; }
-.timeline-turn-progress { position: absolute; right: -2px; bottom: calc(100% + var(--space-3) + 28px); display: inline-flex; height: 20px; align-items: center; padding: 0 6px; border: 1px solid var(--border); border-radius: var(--radius-pill); background: var(--card); color: var(--muted-foreground); font-family: var(--font-mono); font-size: var(--text-2xs); font-variant-numeric: tabular-nums; white-space: nowrap; pointer-events: none; }
+.timeline-turn-progress { position: absolute; right: -2px; bottom: calc(100% + var(--space-3) + 28px); display: inline-flex; height: 20px; align-items: center; justify-content: center; padding: 0 6px; border: 1px solid var(--border); border-radius: var(--radius-pill); background: var(--card); color: var(--muted-foreground); font-family: var(--font-mono); font-size: var(--text-2xs); font-variant-numeric: tabular-nums; line-height: 1.15; white-space: nowrap; pointer-events: none; }
 .timeline-contents-trigger[aria-expanded="true"] { background: var(--hover); color: var(--foreground); }
-.timeline-contents { position: fixed; max-width: calc(100vw - 16px); max-height: min(60vh, 480px); margin: 0; padding: var(--space-1); overflow-y: auto; }
+.timeline-contents { position: fixed; max-width: calc(100vw - 16px); max-height: min(60vh, 480px); margin: 0; padding: var(--space-1); overflow-y: auto; transform-origin: top right; --popover-enter-x: 6px; --popover-enter-y: 0; }
 .timeline-contents::backdrop { background: transparent; }
 .timeline-contents-controls { display: grid; gap: var(--space-1); padding: var(--space-2) var(--space-2) var(--space-1); }
 .timeline-contents-heading { margin: 0; color: var(--muted-foreground); font-size: var(--text-xs); font-weight: var(--weight-medium); }
 .timeline-contents-filter { width: 100%; height: var(--control-sm); padding: 2px; border-radius: var(--control-sm-radius); }
-.timeline-contents-filter > button { min-width: 0; flex: 1; height: 22px; padding: 0 var(--space-2); overflow: hidden; border-radius: var(--control-xs-radius); font-size: var(--text-xs); text-overflow: ellipsis; white-space: nowrap; }
+.timeline-contents-filter > button { min-width: 0; flex: 1; height: 22px; padding: 0 var(--space-2); border-radius: var(--control-xs-radius); font-size: var(--text-xs); }
+.timeline-contents-filter-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .timeline-contents-search { width: 100%; }
 .timeline-contents-error-bar { padding: 0 var(--space-2) var(--space-1); }
-.timeline-contents-error-pill { display: inline-flex; width: 100%; min-width: 0; align-items: center; gap: var(--space-2); padding: 4px 10px; border: 1px solid color-mix(in oklab, var(--danger) 32%, var(--border)); border-radius: var(--radius-pill); background: var(--danger-soft); color: color-mix(in oklab, var(--danger) 80%, var(--foreground)); font: inherit; font-size: var(--text-xs); font-weight: var(--weight-medium); text-align: left; cursor: pointer; }
+.timeline-contents-error-pill { display: inline-flex; width: 100%; min-width: 0; align-items: center; gap: var(--space-2); padding: 4px 10px; border: 1px solid color-mix(in oklab, var(--danger) 32%, var(--border)); border-radius: var(--radius-pill); background: var(--danger-soft); color: color-mix(in oklab, var(--danger) 80%, var(--foreground)); font: inherit; font-size: var(--text-xs); font-weight: var(--weight-medium); line-height: 1.25; text-align: left; cursor: pointer; transition: border-color var(--duration-hover) ease, background-color var(--duration-hover) ease; }
 .timeline-contents-error-pill:hover { border-color: color-mix(in oklab, var(--danger) 48%, var(--border)); background: color-mix(in oklab, var(--danger) 14%, var(--card)); }
 .timeline-contents-error-pill:focus-visible { outline: none; box-shadow: var(--focus-ring); }
 .timeline-contents-error-pill > svg { width: 12px; height: 12px; flex: none; }
@@ -303,4 +304,7 @@ onDeactivated(close)
 .timeline-contents-badges .ui-badge { min-width: 18px; height: 18px; gap: 2px; padding: 0 5px; font-size: var(--text-2xs); }
 .timeline-contents-badges .ui-badge > svg { width: 10px; height: 10px; flex: none; }
 .timeline-contents-cost { color: var(--muted-foreground); font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+@media (prefers-reduced-motion: reduce) {
+  .timeline-contents-item, .timeline-contents-error-pill { transition: none; }
+}
 </style>

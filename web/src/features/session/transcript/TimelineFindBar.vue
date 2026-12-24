@@ -165,7 +165,7 @@ onBeforeUnmount(detachWindowKey)
 </template>
 
 <style scoped>
-.timeline-find { position: absolute; top: var(--space-2); right: calc(var(--space-4) + 6px); z-index: calc(var(--z-sticky) + 1); display: grid; width: min(380px, calc(100% - var(--space-8))); border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--card); box-shadow: var(--shadow-pop); font-size: var(--text-sm); }
+.timeline-find { position: absolute; top: var(--space-2); right: calc(var(--space-4) + 6px); z-index: calc(var(--z-sticky) + 1); display: grid; width: min(380px, calc(100% - var(--space-8))); border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--card); box-shadow: var(--shadow-pop); font-size: var(--text-sm); animation: ui-reveal-in var(--duration-fast) var(--ease-spring) both; transition: border-color var(--duration-hover) ease; }
 .timeline-find:focus-within { border-color: color-mix(in oklab, var(--ring) 60%, var(--border)); }
 .timeline-find-row { display: flex; min-width: 0; align-items: center; gap: 2px; padding: 3px 4px 3px var(--space-3); }
 .timeline-find-icon { flex: none; margin-right: var(--space-2); color: var(--muted-foreground); }
@@ -173,12 +173,15 @@ onBeforeUnmount(detachWindowKey)
 .timeline-find-input::placeholder { color: var(--muted-foreground); }
 .timeline-find-clear { flex: none; color: var(--muted-foreground); }
 .timeline-find-scopes { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; padding: var(--space-1) var(--space-3) var(--space-2); border-top: 1px solid var(--border); }
-.timeline-find-scope { height: 20px; padding: 0 8px; font-size: var(--text-2xs); }
+.timeline-find-scope { height: 22px; padding: 0 8px; font-size: var(--text-2xs); }
 .timeline-find-count { flex: none; margin-inline: var(--space-1) var(--space-1); color: var(--muted-foreground); font-size: var(--text-xs); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .timeline-find[data-empty] .timeline-find-count { color: var(--danger); }
 .timeline-find .ui-icon-button[aria-pressed="true"] { background: var(--primary-soft); color: var(--primary-ink); }
 .timeline-find-older { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1) var(--space-2); margin: 0; padding: var(--space-1) var(--space-3) var(--space-2); border-top: 1px solid var(--border); color: var(--muted-foreground); font-size: var(--text-xs); }
-.timeline-find-load { display: inline-flex; align-items: center; gap: var(--space-1); padding: 0; border: 0; background: none; color: var(--primary-ink); font: inherit; cursor: pointer; }
+.timeline-find-load { display: inline-flex; align-items: center; gap: var(--space-1); padding: 0; border: 0; background: none; color: var(--primary-ink); font: inherit; line-height: 1.2; cursor: pointer; }
 .timeline-find-load:hover:not(:disabled) { text-decoration: underline; }
 .timeline-find-load:disabled { color: var(--muted-foreground); cursor: default; }
+@media (prefers-reduced-motion: reduce) {
+  .timeline-find { animation: none; transition: none; }
+}
 </style>

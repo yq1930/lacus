@@ -133,13 +133,16 @@ function toggleReveal(): void {
 .workspace-chevron[data-open="true"] { transform: rotate(90deg); }
 .workspace-row:is(:hover, :focus-within) .workspace-toggle { background: var(--hover); }
 .workspace-toggle > strong { flex: 1 1 auto; }
-.workspace-rollup { display: inline-flex; flex: none; align-items: center; gap: 3px; margin-left: auto; }
-.workspace-rollup-badge { gap: 3px; height: 17px; padding: 0 4px; font-family: var(--font-mono); font-size: var(--text-2xs); font-variant-numeric: tabular-nums; }
+.workspace-rollup { display: inline-flex; flex: none; align-items: center; gap: 3px; margin-left: auto; transition: opacity var(--duration-hover) ease; }
+.workspace-rollup-badge { gap: 3px; height: 18px; padding: 0 4px; font-family: var(--font-mono); font-size: var(--text-2xs); font-variant-numeric: tabular-nums; }
 .workspace-rollup-badge > svg { width: 9px; height: 9px; }
 .workspace-row:is(:hover, :focus-within) .workspace-rollup { opacity: 0; }
 .workspace-row-actions { position: absolute; top: 0; right: var(--space-1); bottom: 0; z-index: 1; display: flex; align-items: center; gap: 1px; padding-left: var(--space-4); border-radius: 0 var(--control-sm-radius) var(--control-sm-radius) 0; background: linear-gradient(to right, transparent, color-mix(in oklab, var(--sidebar-foreground) 5%, var(--sidebar)) 16px, color-mix(in oklab, var(--sidebar-foreground) 5%, var(--sidebar))); opacity: 0; pointer-events: none; transition: opacity var(--duration-hover) ease; }
 .workspace-row:is(:hover, :focus-within) .workspace-row-actions, .workspace-row-actions:has([aria-expanded="true"]) { opacity: 1; pointer-events: auto; }
 @media (hover: none) {
   .workspace-row-actions { position: static; padding-left: 0; border-radius: 0; background: none; opacity: 1; pointer-events: auto; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .workspace-chevron, .workspace-rollup, .workspace-row-actions { transition: none; }
 }
 </style>

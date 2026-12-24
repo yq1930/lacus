@@ -905,16 +905,24 @@ async function setPermission(preset: PermissionPreset): Promise<void> {
 </template>
 
 <style scoped>
-.chat-drop-zone { position: absolute; z-index: var(--z-popover); inset: 0; display: grid; place-items: center; background: color-mix(in oklab, var(--background) 70%, transparent); }
+.dock-expanded { animation: ui-rise-in var(--duration-popover) var(--ease-spring) both; }
+@keyframes chat-drop-in { from { opacity: 0; } }
+.chat-drop-zone { position: absolute; z-index: var(--z-popover); inset: 0; display: grid; place-items: center; background: color-mix(in oklab, var(--background) 70%, transparent); animation: chat-drop-in var(--duration-fast) var(--ease-out) both; }
 .chat-drop-zone::before { position: absolute; inset: var(--space-3); border: 1.5px dashed var(--primary); border-radius: var(--radius-xl); background: var(--primary-soft); content: ""; pointer-events: none; }
-.chat-drop-label { position: relative; display: inline-flex; align-items: center; gap: var(--space-2); font-size: var(--text-md); font-weight: var(--weight-medium); pointer-events: none; }
+.chat-drop-label { position: relative; display: inline-flex; align-items: center; gap: var(--space-2); font-size: var(--text-md); font-weight: var(--weight-medium); pointer-events: none; animation: ui-rise-in var(--duration-fast) var(--ease-spring) both; }
 .chat-drop-label svg { width: 18px; height: 18px; color: var(--primary); }
 .session-running { gap: 6px; }
 .session-running > .status-dot { border: 0; }
-.session-stop { display: inline-grid; width: 16px; height: 16px; margin-right: -4px; padding: 0; place-items: center; border: 0; border-radius: var(--radius-pill); background: transparent; color: inherit; cursor: pointer; }
+.session-stop { display: inline-grid; width: 16px; height: 16px; margin-right: -4px; padding: 0; place-items: center; border: 0; border-radius: var(--radius-pill); background: transparent; color: inherit; cursor: pointer; transition: background-color var(--duration-hover) ease, transform var(--duration-press) var(--ease-out); }
 .session-stop:hover { background: color-mix(in oklab, currentColor 16%, transparent); }
+.session-stop:active:not(:disabled) { transform: scale(.92); }
 .session-stop:focus-visible { outline: none; box-shadow: var(--focus-ring); }
 .session-stop:disabled { opacity: .5; cursor: default; }
 .session-stop > svg { width: 8px; height: 8px; }
 .session-tools { display: flex; flex: none; align-items: center; gap: var(--space-1); }
+@media (prefers-reduced-motion: reduce) {
+  .dock-expanded, .chat-drop-zone, .chat-drop-label { animation: none; }
+  .session-stop { transition: none; }
+  .session-stop:active:not(:disabled) { transform: none; }
+}
 </style>

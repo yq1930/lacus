@@ -116,10 +116,10 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
-.aside-card { border: 1px solid color-mix(in oklab, var(--primary) 24%, var(--border)); border-radius: var(--radius-lg); background: var(--card); font-size: var(--text-sm); }
+.aside-card { border: 1px solid color-mix(in oklab, var(--primary) 24%, var(--border)); border-radius: var(--radius-lg); background: var(--card); font-size: var(--text-sm); animation: ui-rise-in var(--duration-popover) var(--ease-spring) both; }
 .aside-header { display: flex; align-items: center; gap: var(--space-2); padding: var(--space-2) var(--space-2) 0 var(--space-3); }
 .aside-tag { flex: none; font-family: var(--font-mono); }
-.aside-question { min-width: 0; flex: 1; overflow: hidden; padding: 0; border: 0; background: transparent; color: var(--foreground); font: inherit; font-weight: var(--weight-medium); text-align: left; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; }
+.aside-question { min-width: 0; flex: 1; overflow: hidden; padding: 0; border: 0; background: transparent; color: var(--foreground); font: inherit; font-weight: var(--weight-medium); line-height: var(--leading-snug); text-align: left; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; transition: color var(--duration-hover) ease; }
 .aside-question[data-expanded] { overflow: visible; text-overflow: clip; white-space: normal; overflow-wrap: anywhere; }
 .aside-question:focus-visible { border-radius: var(--control-xs-radius); box-shadow: var(--focus-ring); outline: none; }
 .aside-actions { display: inline-flex; flex: none; align-items: center; gap: 1px; }
@@ -129,4 +129,8 @@ onBeforeUnmount(() => {
 .aside-pending { display: flex; align-items: center; gap: var(--space-2); margin: 0; color: var(--muted-foreground); }
 .aside-error-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-2); }
 .aside-error { flex: 1 1 180px; margin: 0; color: var(--danger); overflow-wrap: anywhere; }
+@media (prefers-reduced-motion: reduce) {
+  .aside-card { animation: none; }
+  .aside-question { transition: none; }
+}
 </style>

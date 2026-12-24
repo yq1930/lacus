@@ -1345,7 +1345,7 @@ function showShortcutHint(): void {
 .changes-stat { flex: none; font-family: var(--font-mono); font-size: var(--text-xs); font-variant-numeric: tabular-nums; }
 .changes-stat[data-tone="success"] { color: var(--success); }
 .changes-stat[data-tone="danger"] { color: var(--danger); }
-.changes-file-body { border-top: 1px solid var(--border); overflow-x: auto; }
+.changes-file-body { border-top: 1px solid var(--border); overflow-x: auto; animation: ui-reveal-in var(--duration-fast) var(--ease-out) both; }
 .changes-separator { margin: 0; border: 0; border-top: 1px dashed var(--border); }
 .changes-hidden { margin: 0; padding: 0 var(--space-3) var(--space-2); color: var(--muted-foreground); font-size: var(--text-xs); }
 .review-draft { display: grid; gap: var(--space-2); margin: var(--space-1) var(--space-3) var(--space-2); font-family: var(--font-sans); }
@@ -1368,7 +1368,7 @@ function showShortcutHint(): void {
 .changes-status { min-width: 18px; padding: 0 4px; font-family: var(--font-mono); }
 .changes-tree-actions { display: flex; flex: none; align-items: center; gap: 1px; padding-right: var(--space-1); }
 .changes-tree-actions .changes-reviewed { margin-right: var(--space-1); }
-.changes-tree-diff { border-top: 1px solid var(--border); overflow-x: auto; }
+.changes-tree-diff { border-top: 1px solid var(--border); overflow-x: auto; animation: ui-reveal-in var(--duration-fast) var(--ease-out) both; }
 .changes-tree-note { margin: 0; padding: var(--space-2) var(--space-3); color: var(--muted-foreground); font-size: var(--text-xs); overflow-wrap: anywhere; }
 @container (max-width: 420px) {
   .changes-filter { max-width: none; flex: 1 1 100%; }
@@ -1376,6 +1376,7 @@ function showShortcutHint(): void {
   .changes-reviewed > span { display: none; }
 }
 @media (prefers-reduced-motion: reduce) {
-  .changes-review-progress > span, .changes-file, .changes-tree-file { transition: none; }
+  .changes-review-progress > span, .changes-file, .changes-tree-file, .changes-file-toggle > svg, .changes-tree-toggle > svg { transition: none; }
+  .changes-file-body, .changes-tree-diff { animation: none; }
 }
 </style>

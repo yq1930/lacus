@@ -1209,8 +1209,8 @@ defineExpose({ openFind })
 .file-crumb-track { display: flex; flex: none; align-items: center; gap: 2px; }
 .file-crumb-more { position: absolute; top: 0; bottom: 0; left: 0; z-index: 1; display: inline-flex; align-items: center; padding: 0 4px; background: var(--background); color: var(--muted-foreground); }
 .file-crumb-sep { flex: none; color: var(--muted-foreground); opacity: .65; }
-.file-crumb-dir, .file-crumb-file { display: inline-flex; height: var(--control-xs); align-items: center; padding: 0 4px; border: 0; border-radius: var(--control-xs-radius); background: transparent; color: var(--muted-foreground); font: inherit; white-space: nowrap; }
-.file-crumb-dir { cursor: pointer; }
+.file-crumb-dir, .file-crumb-file { display: inline-flex; height: var(--control-xs); align-items: center; padding: 0 4px; border: 0; border-radius: var(--control-xs-radius); background: transparent; color: var(--muted-foreground); font: inherit; line-height: 1.2; white-space: nowrap; }
+.file-crumb-dir { cursor: pointer; transition: background-color var(--duration-hover) ease, color var(--duration-hover) ease; }
 .file-crumb-dir:hover { background: var(--hover); color: var(--foreground); }
 .file-crumb-dir:focus-visible { outline: none; box-shadow: var(--focus-ring); }
 .file-outline { display: flex; align-items: center; }
@@ -1231,7 +1231,7 @@ defineExpose({ openFind })
 .file-image > img { max-width: 100%; height: auto; }
 .file-empty { display: grid; min-height: 100%; place-items: center; margin: 0; color: var(--muted-foreground); font-size: var(--text-sm); }
 .file-preview { padding: var(--space-3) var(--space-4); }
-.file-add-selection { position: absolute; z-index: 2; display: inline-flex; align-items: center; gap: var(--space-1); padding: var(--space-1); border: 1px solid var(--border); border-radius: var(--control-md-radius); background: var(--card); box-shadow: var(--shadow-sm); }
+.file-add-selection { position: absolute; z-index: 2; display: inline-flex; align-items: center; gap: var(--space-1); padding: var(--space-1); border: 1px solid var(--border); border-radius: var(--control-md-radius); background: var(--card); box-shadow: var(--shadow-sm); animation: ui-rise-in var(--duration-fast) var(--ease-spring) both; }
 .file-mode-switch { height: var(--control-sm); padding: 2px; border-radius: var(--control-sm-radius); }
 .file-mode-switch > button { height: 22px; gap: 5px; padding: 0 var(--space-2); border-radius: var(--control-xs-radius); font-size: var(--text-xs); }
 .file-mode-switch > button[aria-pressed="true"] { color: var(--primary-ink); }
@@ -1248,7 +1248,7 @@ defineExpose({ openFind })
 .file-draft-diff-title { color: var(--muted-foreground); font-size: var(--text-xs); font-weight: var(--weight-medium); }
 .file-draft-diff-count { flex: none; }
 .file-draft-revert { margin-left: auto; flex: none; }
-.file-find { flex: none; border-bottom: 1px solid var(--border); font-size: var(--text-sm); }
+.file-find { flex: none; border-bottom: 1px solid var(--border); font-size: var(--text-sm); animation: ui-reveal-in var(--duration-fast) var(--ease-out) both; }
 .file-find:focus-within { border-color: color-mix(in oklab, var(--ring) 60%, var(--border)); }
 .file-find-row { display: flex; min-width: 0; align-items: center; gap: 2px; padding: 3px var(--space-2) 3px var(--space-3); }
 .file-find-icon { flex: none; margin-right: var(--space-1); color: var(--muted-foreground); }
@@ -1269,7 +1269,7 @@ defineExpose({ openFind })
 :global(.dark .file-body .file-line.is-outline-target) { --line-bg: color-mix(in oklab, var(--primary) 24%, var(--background)); box-shadow: inset 2px 0 0 var(--primary); }
 :global(.dark .file-body .file-line.is-outline-target::before) { box-shadow: inset 2px 0 0 var(--primary); }
 .file-status { display: flex; min-width: 0; height: 26px; flex: none; align-items: center; gap: var(--space-2); overflow: hidden; padding: 0 var(--space-3); border-top: 1px solid var(--border); background: var(--background); color: var(--muted-foreground); font-family: var(--font-mono); font-size: var(--text-2xs); font-variant-numeric: tabular-nums; white-space: nowrap; }
-.file-status-position { flex: none; height: 20px; padding: 0 var(--space-1); border: 0; border-radius: var(--control-xs-radius); background: transparent; color: var(--foreground); font: inherit; font-variant-numeric: tabular-nums; cursor: pointer; }
+.file-status-position { display: inline-flex; flex: none; height: 20px; align-items: center; justify-content: center; padding: 0 var(--space-1); border: 0; border-radius: var(--control-xs-radius); background: transparent; color: var(--foreground); font: inherit; font-variant-numeric: tabular-nums; line-height: 1.2; cursor: pointer; transition: background-color var(--duration-hover) ease; }
 .file-status-position:hover { background: var(--hover); }
 .file-status-position:focus-visible { outline: none; box-shadow: inset 0 0 0 2px var(--ring); }
 .file-status-input { width: 7ch; height: 20px; flex: none; padding: 0 4px; border: 1px solid var(--border); border-radius: var(--control-xs-radius); background: var(--muted); color: var(--foreground); font: inherit; font-variant-numeric: tabular-nums; outline: none; }
@@ -1291,4 +1291,8 @@ defineExpose({ openFind })
   --checker-b: color-mix(in oklab, var(--foreground) 13%, var(--background));
 }
 .file-image.is-svg > img { background: transparent; }
+@media (prefers-reduced-motion: reduce) {
+  .file-add-selection, .file-find { animation: none; }
+  .file-crumb-dir, .file-status-position { transition: none; }
+}
 </style>

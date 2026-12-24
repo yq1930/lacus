@@ -285,13 +285,13 @@ onBeforeUnmount(() => { mounted = false })
 .diagnostics-spark > i[data-tone="warning"] { background: var(--warning); }
 .diagnostics-spark > i[data-tone="danger"] { background: var(--danger); }
 .diagnostics-namespaces { display: flex; flex-wrap: wrap; gap: var(--space-1); }
-.diagnostics-chip-count { margin-left: 4px; color: var(--muted-foreground); font-variant-numeric: tabular-nums; }
+.diagnostics-chip-count { color: var(--muted-foreground); font-variant-numeric: tabular-nums; }
 .diagnostics-namespaces .ui-chip[aria-pressed="true"] .diagnostics-chip-count { color: inherit; }
 .diagnostics-facts code, .diagnostics-command code { min-width: 0; font-size: var(--text-sm); overflow-wrap: anywhere; }
 .diagnostics-commands { display: grid; min-width: 0; gap: var(--space-1); justify-self: end; }
 .diagnostics-command { display: flex; min-width: 0; align-items: center; justify-content: flex-end; gap: var(--space-1); }
 .diagnostics-command code { padding: 2px var(--space-2); border-radius: var(--control-xs-radius); background: var(--muted); }
-.diagnostics-methods { display: grid; gap: var(--space-3); padding: var(--space-4) var(--space-5); }
+.diagnostics-methods { display: grid; gap: var(--space-3); padding: var(--space-4) var(--space-5); animation: ui-reveal-in var(--duration-hover) var(--ease-out) both; }
 .diagnostics-methods > .ui-field-wrap { max-width: 320px; }
 .diagnostics-method-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: var(--space-1) var(--space-3); margin: 0; padding: 0; list-style: none; font-size: var(--text-sm); }
 .diagnostics-method-list code { overflow-wrap: anywhere; }
@@ -301,5 +301,8 @@ onBeforeUnmount(() => { mounted = false })
 }
 @media (max-width: 719.98px) {
   .diagnostics-facts > div { padding-inline: var(--space-3); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .diagnostics-methods { animation: none; }
 }
 </style>

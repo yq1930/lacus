@@ -45,9 +45,12 @@
   --ui-scale: calc(var(--ui-font-size) / 14);
   /* Motion */
   --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --ease-spring: cubic-bezier(0.22, 1, 0.36, 1);
+  --duration-fast: 120ms;
   --duration-press: 140ms;
   --duration-hover: 160ms;
   --duration-popover: 180ms;
+  --duration-normal: 200ms;
   --duration-slow: 300ms; /* grow/meter/progress fills */
   /* Fonts — the system's, as Claude Code's system font setting: SF Pro and SF Mono on the Mac.
      Neither has CJK glyphs: Chinese falls through to the shared CJK list, which mono repeats
@@ -258,10 +261,10 @@ button, a { -webkit-tap-highlight-color: transparent; }
 a { color: inherit; text-decoration: none; }
 code { font-family: var(--font-mono); }
 :where(
-  .workspace-toggle,
+  .sidebar-new, .sidebar-item, .account-chip,
+  .workspace-toggle, .workspace-chooser a,
   .session-open, .settings-back,
-  .settings-nav nav a,
-  .image-remove
+  .settings-nav nav a, button.settings-row
 ) {
   transition:
     background-color var(--duration-hover) ease,
@@ -272,12 +275,12 @@ code { font-family: var(--font-mono); }
     transform var(--duration-press) var(--ease-out);
 }
 :where(
+  .sidebar-new, .sidebar-item, .account-chip,
   .workspace-toggle,
   .session-open, .settings-back,
-  .settings-nav nav a,
-  .image-remove
+  .settings-nav nav a, button.settings-row
 ):active:not(:disabled) {
-  transform: scale(.98);
+  transform: scale(.985);
 }
 :focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
 /* Route headings take focus only so screen readers announce the new page; they are not controls. */

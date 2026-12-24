@@ -80,25 +80,29 @@ function place(target: HTMLElement, node: HTMLElement): void {
   const above = anchor.top - GAP - box.height
   const below = anchor.bottom + GAP
   let top: number
+  let placedAbove = true
   if (typeof window.innerHeight === "number" && window.innerHeight > 0) {
     const fitsAbove = above >= VIEWPORT_MARGIN
     const fitsBelow = below + box.height <= window.innerHeight - VIEWPORT_MARGIN
-    if (fitsAbove) top = above
-    else if (fitsBelow) top = below
+    if (fitsAbove) { top = above; placedAbove = true }
+    else if (fitsBelow) { top = below; placedAbove = false }
     else {
       const aboveSpace = anchor.top - GAP - VIEWPORT_MARGIN
       const belowSpace = window.innerHeight - VIEWPORT_MARGIN - below
-      top = aboveSpace >= belowSpace ? above : below
+      placedAbove = aboveSpace >= belowSpace
+      top = placedAbove ? above : below
     }
     const maxTop = Math.max(VIEWPORT_MARGIN, window.innerHeight - VIEWPORT_MARGIN - box.height)
     top = Math.min(Math.max(top, VIEWPORT_MARGIN), maxTop)
   } else {
-    top = above >= VIEWPORT_MARGIN ? above : below
+    placedAbove = above >= VIEWPORT_MARGIN
+    top = placedAbove ? above : below
   }
   const centered = anchor.left + anchor.width / 2 - box.width / 2
   const left = typeof window.innerWidth === "number" && window.innerWidth > 0
     ? Math.max(VIEWPORT_MARGIN, Math.min(centered, Math.max(VIEWPORT_MARGIN, window.innerWidth - VIEWPORT_MARGIN - box.width)))
     : Math.max(VIEWPORT_MARGIN, centered)
+  node.setAttribute("data-side", placedAbove ? "top" : "bottom")
   node.style.left = `${Math.round(left)}px`
   node.style.top = `${Math.round(top)}px`
 }

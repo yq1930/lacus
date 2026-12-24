@@ -352,7 +352,7 @@ function closeMore(): void {
 .environment-option { position: relative; display: flex; min-width: 0; }
 .environment-option > .ui-menu-item { min-width: 0; flex: 1; }
 .environment-option:is(:hover, :focus-within) > .ui-menu-item { padding-right: calc(var(--control-xs) + var(--space-2)); }
-.environment-edit { position: absolute; top: 50%; right: var(--space-1); opacity: 0; transform: translateY(-50%); }
+.environment-edit { position: absolute; top: 50%; right: var(--space-1); opacity: 0; transform: translateY(-50%); transition: opacity var(--duration-hover) ease; }
 .environment-option:is(:hover, :focus-within) .environment-edit { opacity: 1; }
 .environment-option:is(:hover, :focus-within) :is(.ui-menu-check, .environment-host-state) { visibility: hidden; }
 .environment-host-state { width: 14px; height: 14px; flex: none; margin-left: auto; color: var(--muted-foreground); }
@@ -362,7 +362,11 @@ function closeMore(): void {
 /* With the submenu inside it, the menu scrolls rather than run off the window. */
 .environment-content:has(.environment-more-panel[data-side="inline"]) { max-height: calc(100dvh - 84px); overflow-y: auto; }
 /* Beside the menu the submenu is in <body>, placed in the window, so no pane clips it. */
-.environment-more-panel { position: fixed; display: flex; width: 260px; flex-direction: column; gap: 2px; overflow-y: auto; border-radius: var(--radius-xl); padding: var(--space-1) var(--space-2); transform-origin: bottom left; --popover-enter-y: 0px; }
-.environment-more-panel[data-side="left"] { transform-origin: bottom right; }
-.environment-more-panel[data-side="inline"] { position: static; width: auto; max-height: 220px; margin: 2px 0 var(--space-1) var(--space-3); border: 0; box-shadow: none; padding: 0; }
+.environment-more-panel { position: fixed; display: flex; width: 260px; flex-direction: column; gap: 2px; overflow-y: auto; border-radius: var(--radius-xl); padding: var(--space-1) var(--space-2); transform-origin: bottom left; --popover-enter-x: -5px; --popover-enter-y: 0; }
+.environment-more-panel[data-side="left"] { transform-origin: bottom right; --popover-enter-x: 5px; --popover-enter-y: 0; }
+.environment-more-panel[data-side="inline"] { position: static; width: auto; max-height: 220px; margin: 2px 0 var(--space-1) var(--space-3); border: 0; box-shadow: none; padding: 0; --popover-enter-x: 0; --popover-enter-y: -4px; animation: ui-reveal-in var(--duration-hover) var(--ease-out) both; }
+@media (prefers-reduced-motion: reduce) {
+  .environment-chevron, .environment-edit { transition: none; }
+  .environment-more-panel[data-side="inline"] { animation: none; }
+}
 </style>

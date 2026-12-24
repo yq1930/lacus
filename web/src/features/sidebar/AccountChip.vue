@@ -218,19 +218,23 @@ onBeforeUnmount(close)
 </template>
 
 <style scoped>
-.account-chip { display: flex; width: 100%; min-width: 0; height: var(--control-md); align-items: center; gap: var(--space-2); padding: 0 var(--space-2); border: 0; border-radius: var(--control-md-radius); background: transparent; color: inherit; font: inherit; font-size: var(--text-base); text-align: left; cursor: pointer; }
+.account-chip { display: flex; width: 100%; min-width: 0; height: var(--control-md); align-items: center; gap: var(--space-2); padding: 0 var(--space-2); border: 0; border-radius: var(--control-md-radius); background: transparent; color: inherit; font: inherit; font-size: var(--text-base); line-height: 1.3; text-align: left; cursor: pointer; }
 .account-chip:is(:hover, [aria-expanded="true"]) { background: var(--hover); }
 .account-chip:focus-visible { outline: none; box-shadow: inset 0 0 0 2px var(--ring); }
 .account-avatar { width: 20px; height: 20px; flex: none; }
 .account-name { min-width: 0; overflow: hidden; font-weight: var(--weight-medium); text-overflow: ellipsis; white-space: nowrap; }
 .account-plan { flex: none; margin-left: calc(-1 * var(--space-1)); color: var(--muted-foreground); font-size: var(--text-sm); white-space: nowrap; }
 /* The chevron; the avatar is an svg too. */
-.account-chip > svg:not(.account-avatar) { width: 14px; height: 14px; flex: none; margin-left: auto; color: var(--muted-foreground); }
+.account-chip > svg:not(.account-avatar) { width: 14px; height: 14px; flex: none; margin-left: auto; color: var(--muted-foreground); transition: transform var(--duration-press) var(--ease-out); }
+.account-chip[aria-expanded="true"] > svg:not(.account-avatar) { transform: rotate(180deg); }
 /* The submenus sit beside the menu but inside its dialog, the only part of the page a modal dialog leaves clickable. */
 .account-menu { position: fixed; max-width: calc(100vw - 16px); margin: 0; overflow: visible; transform-origin: bottom left; --popover-enter-y: 4px; }
 .account-menu[data-inline-open] { max-height: calc(100dvh - 16px); overflow-y: auto; overscroll-behavior: contain; }
 .account-menu::backdrop { background: transparent; }
 .account-menu-email { margin: 0; padding: 6px var(--space-2) var(--space-1); overflow: hidden; color: var(--muted-foreground); font-size: var(--text-sm); text-overflow: ellipsis; white-space: nowrap; }
-.account-submenu { position: absolute; left: calc(100% + 4px); width: 200px; max-height: calc(100dvh - 16px); overflow-y: auto; overscroll-behavior: contain; transform-origin: top left; }
-.account-submenu[data-inline] { position: static; width: auto; margin: 0 0 var(--space-1) var(--space-5); border: 0; box-shadow: none; padding: 0; }
+.account-submenu { position: absolute; left: calc(100% + 4px); width: 200px; max-height: calc(100dvh - 16px); overflow-y: auto; overscroll-behavior: contain; transform-origin: top left; --popover-enter-x: -5px; --popover-enter-y: 0; }
+.account-submenu[data-inline] { position: static; width: auto; margin: 0 0 var(--space-1) var(--space-5); border: 0; box-shadow: none; padding: 0; --popover-enter-x: 0; --popover-enter-y: -4px; }
+@media (prefers-reduced-motion: reduce) {
+  .account-chip > svg:not(.account-avatar) { transition: none; }
+}
 </style>

@@ -1396,8 +1396,9 @@ async function removeWorktree(): Promise<void> {
 .git-facts code, .git-refs { min-width: 0; overflow: hidden; font-family: var(--font-mono); font-size: var(--text-xs); text-overflow: ellipsis; white-space: nowrap; }
 .git-ahead { display: inline-flex; flex: none; align-items: center; gap: 4px; color: var(--muted-foreground); font-family: var(--font-mono); font-size: var(--text-xs); font-variant-numeric: tabular-nums; }
 .git-ahead-zero { color: var(--muted-foreground); }
-.git-sync-chip { display: inline-flex; height: 20px; align-items: center; padding: 0 7px; border: 1px solid color-mix(in oklab, var(--primary) 42%, var(--border)); border-radius: var(--radius-pill); background: color-mix(in oklab, var(--primary) 10%, var(--card)); color: var(--primary-ink); font-family: var(--font-mono); font-size: var(--text-xs); font-variant-numeric: tabular-nums; cursor: pointer; transition: border-color var(--duration-hover) ease, background-color var(--duration-hover) ease; }
+.git-sync-chip { display: inline-flex; height: 20px; align-items: center; justify-content: center; padding: 0 7px; border: 1px solid color-mix(in oklab, var(--primary) 42%, var(--border)); border-radius: var(--radius-pill); background: color-mix(in oklab, var(--primary) 10%, var(--card)); color: var(--primary-ink); font-family: var(--font-mono); font-size: var(--text-xs); font-variant-numeric: tabular-nums; line-height: 1.15; cursor: pointer; transition: border-color var(--duration-hover) ease, background-color var(--duration-hover) ease, transform var(--duration-press) var(--ease-out); }
 .git-sync-chip:hover:not(:disabled) { border-color: var(--primary); background: color-mix(in oklab, var(--primary) 16%, var(--card)); }
+.git-sync-chip:active:not(:disabled) { transform: scale(.97); }
 .git-sync-chip:focus-visible { outline: none; box-shadow: var(--focus-ring); }
 .git-sync-chip:disabled { opacity: .55; cursor: default; }
 .git-note { margin: 0; color: var(--muted-foreground); }
@@ -1446,7 +1447,7 @@ async function removeWorktree(): Promise<void> {
 .git-stat[data-tone="success"] { color: var(--success); }
 .git-stat[data-tone="danger"] { color: var(--danger); }
 .git-file-actions { display: flex; flex: none; align-items: center; gap: 1px; padding-right: var(--space-1); }
-.git-diff { border-top: 1px solid var(--border); overflow-x: auto; }
+.git-diff { border-top: 1px solid var(--border); overflow-x: auto; animation: ui-reveal-in var(--duration-fast) var(--ease-out) both; }
 .git-diff-note { margin: 0; padding: var(--space-2) var(--space-3); color: var(--muted-foreground); font-size: var(--text-xs); overflow-wrap: anywhere; }
 .git-history-toggle { width: 100%; padding: 0; border: 0; background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer; }
 .git-history-toggle:focus-visible { outline: none; box-shadow: var(--focus-ring); border-radius: var(--control-sm-radius); }
@@ -1456,9 +1457,9 @@ async function removeWorktree(): Promise<void> {
 .git-history-search .ui-field-wrap { min-width: 0; flex: 1; }
 .git-history-search .ui-field { padding-left: 28px; }
 .git-history-more { display: flex; justify-content: center; padding-top: var(--space-1); }
-.git-history-list { display: grid; gap: var(--space-1); margin: 0; padding: 0; list-style: none; }
+.git-history-list { display: grid; gap: var(--space-1); margin: 0; padding: 0; list-style: none; animation: ui-reveal-in var(--duration-hover) var(--ease-out) both; }
 .git-commit-item { min-width: 0; overflow: hidden; border: 1px solid var(--border); border-radius: var(--control-sm-radius); background: var(--background); }
-.git-commit-row { display: flex; min-width: 0; align-items: flex-start; gap: var(--space-1); padding: var(--space-1) var(--space-2); cursor: pointer; }
+.git-commit-row { display: flex; min-width: 0; align-items: flex-start; gap: var(--space-1); padding: var(--space-1) var(--space-2); cursor: pointer; transition: background-color var(--duration-hover) ease; }
 .git-commit-row:hover { background: var(--hover); }
 .git-commit-actions { display: inline-flex; flex: none; align-items: center; align-self: center; gap: 1px; }
 .git-commit-action { opacity: 0; pointer-events: none; transition: opacity var(--duration-hover) ease; }
@@ -1488,4 +1489,9 @@ async function removeWorktree(): Promise<void> {
 .review-note > span { min-width: 0; flex: 1; overflow-wrap: anywhere; }
 .review-bar { position: sticky; bottom: calc(-1 * var(--space-3)); z-index: 2; display: flex; flex: none; align-items: center; gap: var(--space-2); margin: 0 calc(-1 * var(--space-3)) calc(-1 * var(--space-3)); padding: var(--space-2) var(--space-3); border-top: 1px solid var(--border); background: var(--background); font-size: var(--text-sm); }
 .review-bar > span { margin-right: auto; color: var(--muted-foreground); }
+@media (prefers-reduced-motion: reduce) {
+  .git-sync-chip, .git-file-toggle > svg, .git-history-chevron, .git-commit-row, .git-commit-action, .git-commit-toggle > svg { transition: none; }
+  .git-sync-chip:active:not(:disabled) { transform: none; }
+  .git-diff, .git-history-list { animation: none; }
+}
 </style>

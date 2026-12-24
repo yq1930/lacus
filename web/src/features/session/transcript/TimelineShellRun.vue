@@ -205,9 +205,14 @@ onDeactivated(clearTimers)
 .shell-run-output { max-height: 320px; margin: 0; padding: var(--space-2) var(--space-3); overflow: auto; border-top: 1px solid var(--border); background: var(--muted); font: var(--text-xs)/var(--leading-relaxed) var(--font-mono); white-space: pre-wrap; overflow-wrap: anywhere; }
 .shell-run-output.is-nowrap { white-space: pre; overflow-wrap: normal; }
 .shell-run-output-bar + .shell-run-output-wrap .shell-run-output { border-top: 0; }
-.shell-run-follow-pill { position: absolute; right: var(--space-2); bottom: var(--space-2); z-index: 1; display: inline-flex; align-items: center; gap: 4px; padding: 2px 9px; border: 1px solid color-mix(in oklab, var(--primary) 35%, var(--border)); border-radius: var(--radius-pill); background: var(--card); color: var(--primary-ink); font: inherit; font-size: var(--text-2xs); font-weight: var(--weight-medium); line-height: 1.6; cursor: pointer; box-shadow: var(--shadow-xs); }
+.shell-run-follow-pill { position: absolute; right: var(--space-2); bottom: var(--space-2); z-index: 1; display: inline-flex; height: 22px; align-items: center; justify-content: center; gap: 4px; padding: 0 9px; border: 1px solid color-mix(in oklab, var(--primary) 35%, var(--border)); border-radius: var(--radius-pill); background: var(--card); color: var(--primary-ink); font: inherit; font-size: var(--text-2xs); font-weight: var(--weight-medium); line-height: 1.15; white-space: nowrap; cursor: pointer; box-shadow: var(--shadow-xs); animation: ui-rise-in var(--duration-fast) var(--ease-spring) both; transition: border-color var(--duration-hover) ease, background-color var(--duration-hover) ease, transform var(--duration-press) var(--ease-out); }
 .shell-run-follow-pill:hover { border-color: var(--primary); background: var(--primary-soft); }
+.shell-run-follow-pill:active { transform: scale(.96); }
 .shell-run-follow-pill:focus-visible { outline: none; box-shadow: var(--focus-ring); }
 .shell-run-note { margin: 0; padding: var(--space-1) var(--space-3) var(--space-2); color: var(--muted-foreground); font-size: var(--text-xs); }
 .shell-run-note[data-tone="danger"] { color: var(--danger); }
+@media (prefers-reduced-motion: reduce) {
+  .shell-run-follow-pill { animation: none; transition: none; }
+  .shell-run-follow-pill:active { transform: none; }
+}
 </style>

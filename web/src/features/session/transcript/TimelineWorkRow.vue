@@ -313,11 +313,17 @@ function toggleLive(item: WorkItem): void {
 <style scoped>
 .timeline-work-group-head { display: flex; min-width: 0; align-items: center; gap: var(--space-1); }
 .timeline-work-group-head > .timeline-work-group-toggle { flex: 1 1 auto; min-width: 0; width: auto; margin-left: 0; }
-.timeline-work-failed-btn { flex: none; padding: 0 6px; border: 0; border-radius: var(--radius-pill); background: transparent; font: inherit; cursor: pointer; }
-.timeline-work-failed-name { margin-right: 4px; font-family: var(--font-mono); font-size: var(--text-xs); }
+.timeline-work-failed-btn { display: inline-flex; height: 22px; flex: none; align-items: center; justify-content: center; gap: 4px; padding: 0 7px; border: 0; border-radius: var(--radius-pill); background: transparent; font: inherit; line-height: 1.2; white-space: nowrap; cursor: pointer; transition: background-color var(--duration-hover) ease, transform var(--duration-press) var(--ease-out); }
+.timeline-work-failed-name { font-family: var(--font-mono); font-size: var(--text-xs); }
 .timeline-work-failed-btn:hover { background: color-mix(in oklab, var(--danger) 12%, transparent); }
+.timeline-work-failed-btn:active { transform: scale(.97); }
 .timeline-work-failed-btn[aria-pressed="true"] { background: color-mix(in oklab, var(--danger) 18%, transparent); font-weight: var(--weight-medium); }
 .timeline-work-failed-btn:focus-visible { outline: none; box-shadow: var(--focus-ring); }
-.timeline-work-group-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: var(--space-1); padding: 0 var(--space-1); }
+.timeline-work-group-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: var(--space-1); padding: 0 var(--space-1); animation: ui-reveal-in var(--duration-fast) var(--ease-out) both; }
 .timeline-work-filters { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1); margin-right: auto; }
+@media (prefers-reduced-motion: reduce) {
+  .timeline-work-failed-btn { transition: none; }
+  .timeline-work-failed-btn:active { transform: none; }
+  .timeline-work-group-bar { animation: none; }
+}
 </style>
