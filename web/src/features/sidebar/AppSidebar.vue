@@ -28,7 +28,7 @@ import { useSessionActions, type SessionAction } from "./session-actions"
 import { useSessionState } from "./session-state"
 import { groupByDate, groupByState, sortSessions } from "./sidebar-list"
 import { useMinuteClock } from "../session/transcript/minute-clock"
-import { sessionContextRatio } from "./session-metrics"
+import { sessionContextPressure } from "./session-metrics"
 
 const emit = defineEmits<{ navigate: [] }>()
 const { t } = useI18n()
@@ -88,7 +88,7 @@ const runningCount = computed(() => sessions.listed.filter((session) => stateOf(
 const waitingCount = computed(() => sessions.listed.filter((session) => stateOf(session) === "waiting").length)
 const failedCount = computed(() => sessions.listed.filter((session) => stateOf(session) === "failed").length)
 const unreadCount = computed(() => sessions.listed.filter((session) => stateOf(session) === "unread").length)
-const highContextCount = computed(() => sessions.listed.filter((session) => (sessionContextRatio(chat.views[session.sessionId]) ?? 0) >= 0.75).length)
+const highContextCount = computed(() => sessions.listed.filter((session) => sessionContextPressure(chat.views[session.sessionId]) !== undefined).length)
 const showFocusBar = computed(() => runningCount.value > 0 || waitingCount.value > 0 || failedCount.value > 0 || unreadCount.value > 0 || highContextCount.value > 0)
 watch([runningCount, waitingCount, failedCount, unreadCount, highContextCount], ([running, waiting, failed, unread, highContext]) => {
   if (focusFilter.value === "running" && running === 0) focusFilter.value = "all"
@@ -99,7 +99,7 @@ watch([runningCount, waitingCount, failedCount, unreadCount, highContextCount], 
 })
 function focusMatches(session: SessionSummary): boolean {
   if (focusFilter.value === "all") return true
-  if (focusFilter.value === "context") return (sessionContextRatio(chat.views[session.sessionId]) ?? 0) >= 0.75
+  if (focusFilter.value === "context") return sessionContextPressure(chat.views[session.sessionId]) !== undefined
   return stateOf(session) === focusFilter.value
 }
 function setAllWorkspacesExpanded(expanded: boolean): void {

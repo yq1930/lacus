@@ -1,13 +1,14 @@
 <script setup lang="ts">
 import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, provide, ref, shallowRef, useId, watch } from "vue"
 import { useI18n } from "vue-i18n"
-import { AtSign, CaseSensitive, Check, ChevronDown, ChevronUp, Code, Copy, ExternalLink, Eye, FolderOpen, ListTree, MessageSquarePlus, Pencil, RefreshCw, Regex, Search, Undo2, WrapText, X } from "lucide-vue-next"
+import { AtSign, CaseSensitive, Check, ChevronDown, ChevronUp, Code, Copy, ExternalLink, Eye, FolderOpen, ListTree, MessageSquarePlus, Pencil, RefreshCw, Regex, Search, Sparkles, Undo2, WrapText, X } from "lucide-vue-next"
 import { codeToTokens } from "../../../vendor/shiki-web"
 import { copyText } from "../../../clipboard"
 import ConfirmDialog from "../../../components/ConfirmDialog.vue"
 import { canChooseWorkspace, openWorkspacePath } from "../../../desktop"
 import { keyText, shortcutContext, withKeys } from "../../../app/shortcuts"
 import { normalize, useFilesStore, type OpenFile } from "../../../stores/files"
+import { useConnectionStore } from "../../../stores/connection"
 import { useGitStore } from "../../../stores/git"
 import { usePanesStore } from "../../../stores/panes"
 import { useSessionsStore } from "../../../stores/sessions"
@@ -34,6 +35,7 @@ const props = defineProps<{ sessionId: string; file: OpenFile }>()
 const emit = defineEmits<{ revealFolder: [folder: string] }>()
 const { t } = useI18n()
 const files = useFilesStore()
+const connection = useConnectionStore()
 const git = useGitStore()
 const panes = usePanesStore()
 const sessions = useSessionsStore()
@@ -107,12 +109,16 @@ const gitChanges = computed(() => cwd.value === undefined ? undefined : git.chan
 const gitStatus = computed(() => relativePath.value === undefined || gitChanges.value === undefined ? undefined : gitChanges.value[relativePath.value])
 const diffAvailable = computed(() => git.changesAvailable && view.value?.kind === "text" && text.value !== undefined && cwd.value !== undefined && relativePath.value !== undefined && gitStatus.value !== undefined)
 const fileMode = ref<"code" | "diff">("code")
+const diffStaged = ref(false)
 const diffLines = ref<DiffLine[]>()
+const rawDiffText = ref("")
 const diffLoading = ref(false)
 const diffError = ref("")
 const diffTruncated = ref(false)
 const diffBinary = ref(false)
+const hunkBusy = ref(false)
 let diffSeq = 0
+let unmounted = false
 const changesRevision = computed(() => {
   const root = cwd.value
   return root === undefined ? 0 : git.changesRevision[root.replace(/\\/g, "/").replace(/\/+$/, "")] ?? 0
@@ -128,20 +134,81 @@ async function loadGitDiff(): Promise<void> {
   diffLoading.value = true
   diffError.value = ""
   try {
-    const found = await git.diff(root, relative)
-    if (request !== diffSeq) return
+    const found = await git.diff(root, relative, diffStaged.value)
+    if (request !== diffSeq || unmounted) return
     diffBinary.value = found.binary
     diffTruncated.value = found.truncated
+    rawDiffText.value = found.diff
     diffLines.value = parseGitDiff(found.diff)
   } catch (cause) {
-    if (request !== diffSeq) return
+    if (request !== diffSeq || unmounted) return
     diffError.value = failure(cause)
+    rawDiffText.value = ""
     diffLines.value = undefined
     diffBinary.value = false
     diffTruncated.value = false
   } finally {
-    if (request === diffSeq) diffLoading.value = false
+    if (request === diffSeq && !unmounted) diffLoading.value = false
   }
+}
+
+const fileHunkActions = computed<readonly ("stage" | "unstage" | "discard")[]>(() => {
+  const status = gitStatus.value
+  if (!git.applyPatchAvailable || diffBinary.value || diffTruncated.value || status === undefined || status === "?" || status === "R" || status === "C") return []
+  return diffStaged.value ? ["unstage"] : ["stage", "discard"]
+})
+
+function hunkFilePatch(hunk: { header: string; patch: string }): string {
+  const relative = relativePath.value ?? label.value
+  const status = gitStatus.value
+  const oldHeader = status === "A" || status === "?" ? "/dev/null" : `a/${relative}`
+  const newHeader = status === "D" ? "/dev/null" : `b/${relative}`
+  const body = hunk.patch.endsWith("\n") ? hunk.patch : `${hunk.patch}\n`
+  return `--- ${oldHeader}\n+++ ${newHeader}\n${body}`
+}
+
+async function applyFileHunk(modeAction: "stage" | "unstage" | "discard", hunk: { header: string; patch: string }): Promise<void> {
+  const root = cwd.value
+  const relative = relativePath.value
+  if (root === undefined || relative === undefined || !git.applyPatchAvailable || hunkBusy.value || connection.phase !== "connected") return
+  if (modeAction === "discard") {
+    const ok = await confirm.value?.open(t("diff.discardHunkConfirm"), { confirmLabel: t("git.discard"), variant: "danger" })
+    if (!ok || unmounted || cwd.value !== root || relativePath.value !== relative || hunkBusy.value) return
+  }
+  hunkBusy.value = true
+  try {
+    await git.applyPatch(root, relative, hunkFilePatch(hunk), modeAction)
+    if (unmounted) return
+    if (modeAction === "discard") {
+      toast.push({ tone: "success", title: t("git.discarded"), description: relative })
+      await files.reload(props.sessionId, props.file.path)
+    }
+    await git.changes(root).catch(() => undefined)
+    if (!unmounted && fileMode.value === "diff") await loadGitDiff()
+  } catch (cause) {
+    if (!unmounted) {
+      const titleKey = modeAction === "stage" ? "git.stageFailed" : modeAction === "unstage" ? "git.unstageFailed" : "git.discardFailed"
+      toast.push({ tone: "danger", title: t(titleKey), description: failure(cause) })
+    }
+  } finally {
+    if (!unmounted) hunkBusy.value = false
+  }
+}
+
+function askAiHunk(hunk: { header: string; patch: string }): void {
+  const patch = hunkFilePatch(hunk)
+  const clipped = patch.length <= 12_000 ? patch : `${patch.slice(0, 12_000)}\n${t("diff.promptTruncated")}`
+  ui.requestComposerInsert(props.sessionId, `${fileLink(`@${label.value}`, props.file.path)}\n${t("diff.askHunkPrompt")}\n\n\`\`\`diff\n${clipped}\n\`\`\``)
+}
+
+function askAiReviewFileDiff(): void {
+  const textDiff = rawDiffText.value
+  if (textDiff.trim() === "") {
+    toast.push({ tone: "info", title: t("git.noDiff") })
+    return
+  }
+  const clipped = textDiff.length <= 12_000 ? textDiff : `${textDiff.slice(0, 12_000)}\n${t("diff.promptTruncated")}`
+  ui.requestComposerInsert(props.sessionId, `${fileLink(`@${label.value}`, props.file.path)}\n${t("diff.askFileReviewPrompt")}\n\n\`\`\`diff\n${clipped}\n\`\`\``)
 }
 
 function showCode(): void {
@@ -276,6 +343,7 @@ async function toggleOutline(): Promise<void> {
 
 function jumpToSymbol(symbol: FileSymbol): void {
   closeOutline()
+  if (fileMode.value !== "code") fileMode.value = "code"
   if (mode.value !== "source") mode.value = "source"
   void nextTick(() => {
     const container = code.value
@@ -711,10 +779,22 @@ async function copyLineReference(): Promise<void> {
   }
 }
 
+watch([fileMode, draftView, mode], () => {
+  selected.value = undefined
+})
+
 function addToMessage(): void {
   const found = selected.value
   if (found === undefined) return
   ui.requestComposerInsert(props.sessionId, selectionQuote({ path: props.file.path, label: label.value, line: found.line, endLine: found.endLine, text: found.text, lang: fileLanguage(props.file.path) }))
+  clearSelectionUI()
+}
+
+function askAiSelection(): void {
+  const found = selected.value
+  if (found === undefined) return
+  const quoted = selectionQuote({ path: props.file.path, label: label.value, line: found.line, endLine: found.endLine, text: found.text, lang: fileLanguage(props.file.path) })
+  ui.requestComposerInsert(props.sessionId, `${t("files.askSelectionPrompt")}\n\n${quoted}`)
   clearSelectionUI()
 }
 
@@ -866,11 +946,12 @@ onDeactivated(() => {
   crumbObserver = undefined
 })
 onBeforeUnmount(() => {
+  unmounted = true
   detachListeners()
   crumbObserver?.disconnect()
   crumbObserver = undefined
 })
-watch([fileMode, changesRevision, relativePath, cwd, gitChanges, editing], () => {
+watch([fileMode, diffStaged, changesRevision, relativePath, cwd, gitChanges, editing], () => {
   if (editing.value) {
     fileMode.value = "code"
     return
@@ -889,7 +970,9 @@ watch([cwd, () => git.changesAvailable], ([root, available]) => {
 watch(() => props.file.target?.seq, () => { codeJump.value = undefined })
 watch(() => props.file.path, () => {
   fileMode.value = "code"
+  diffStaged.value = false
   codeJump.value = undefined
+  rawDiffText.value = ""
   diffLines.value = undefined
   diffError.value = ""
   diffBinary.value = false
@@ -953,6 +1036,13 @@ defineExpose({ openFind })
           <button type="button" :aria-pressed="fileMode === 'code'" @click="showCode">{{ t("files.code") }}</button>
           <button type="button" :aria-pressed="fileMode === 'diff'" @click="showDiff"><span class="file-diff-dot" :data-status="gitStatus" aria-hidden="true" />{{ t("files.diff") }}</button>
         </div>
+        <div v-if="fileMode === 'diff' && !editing" class="ui-segmented file-diff-scope" role="group" :aria-label="t('files.diffScope')">
+          <button type="button" :aria-pressed="!diffStaged" @click="diffStaged = false">{{ t("git.unstaged") }}</button>
+          <button type="button" :aria-pressed="diffStaged" @click="diffStaged = true">{{ t("git.staged") }}</button>
+        </div>
+        <button v-if="fileMode === 'diff' && !editing && diffLines && diffLines.length > 0" type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :aria-label="t('diff.askFileReview')" v-tooltip="t('diff.askFileReview')" @click="askAiReviewFileDiff">
+          <Sparkles aria-hidden="true" />
+        </button>
         <template v-if="editing">
           <div v-if="dirty" class="ui-segmented file-draft-switch" role="group" :aria-label="t('files.draftDiff')">
             <button type="button" :aria-pressed="draftView === 'edit'" @click="draftView = 'edit'">{{ t("files.edit") }}</button>
@@ -1046,7 +1136,7 @@ defineExpose({ openFind })
           <span class="ui-badge file-draft-diff-count" data-size="sm" data-tone="primary" data-mono>+{{ draftStats.added }} / -{{ draftStats.removed }}</span>
           <button type="button" class="ui-button file-draft-revert" data-variant="secondary" data-size="xs" :disabled="file.saving" @click="discardChanges"><Undo2 aria-hidden="true" />{{ t("files.revertDraft") }}</button>
         </div>
-        <DiffLines v-if="draftDiff && draftDiff.length > 0" :lines="draftDiff" numbered :lang="languageLabel" />
+        <DiffLines v-if="draftDiff && draftDiff.length > 0" :lines="draftDiff" numbered view-switch :lang="languageLabel" />
         <p v-else class="file-empty">{{ t("git.noDiff") }}</p>
       </div>
       <div v-else-if="fileMode === 'diff'" class="file-diff">
@@ -1055,7 +1145,21 @@ defineExpose({ openFind })
         <p v-else-if="diffBinary" class="file-empty">{{ t("git.binaryFile") }}</p>
         <p v-else-if="diffLines === undefined || diffLines.length === 0" class="file-empty">{{ t("git.noDiff") }}</p>
         <template v-else>
-          <DiffLines :lines="diffLines" numbered jumpable :lang="languageLabel" @jump="jumpToCodeLine" />
+          <DiffLines
+            :lines="diffLines"
+            numbered
+            jumpable
+            view-switch
+            askable
+            :lang="languageLabel"
+            :hunk-actions="fileHunkActions"
+            :hunk-busy="hunkBusy || connection.phase !== 'connected'"
+            @jump="jumpToCodeLine"
+            @stage-hunk="applyFileHunk('stage', $event)"
+            @unstage-hunk="applyFileHunk('unstage', $event)"
+            @discard-hunk="applyFileHunk('discard', $event)"
+            @ask-hunk="askAiHunk($event)"
+          />
           <p v-if="diffTruncated" class="ui-banner file-banner" data-tone="warning">{{ t("git.diffTruncated") }}</p>
         </template>
       </div>
@@ -1068,6 +1172,9 @@ defineExpose({ openFind })
         </button>
         <button type="button" class="ui-button" data-variant="secondary" data-size="sm" :aria-label="t('files.pasteCode')" v-tooltip="t('files.pasteCode')" @click="addToMessage">
           <MessageSquarePlus aria-hidden="true" />{{ t("files.pasteCode") }}
+        </button>
+        <button type="button" class="ui-button file-selection-ai" data-variant="secondary" data-size="sm" :aria-label="t('files.askSelection')" v-tooltip="t('files.askSelection')" @click="askAiSelection">
+          <Sparkles aria-hidden="true" />{{ t("files.askSelection") }}
         </button>
         <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-label="t('files.copyLineRef')" v-tooltip="t('files.copyLineRef')" @click="copyLineReference">
           <Copy aria-hidden="true" />

@@ -1,7 +1,7 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, ref, useId } from "vue"
+import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, ref, useId } from "vue"
 import { useI18n } from "vue-i18n"
-import { ArrowLeft, Copy, FilePlus, FileText, FolderOpen, Search } from "lucide-vue-next"
+import { ArrowLeft, ChevronRight, Copy, FilePlus, FileText, FolderOpen, Search } from "lucide-vue-next"
 import { copyText } from "../../clipboard"
 import { useDialogImeGuard } from "../../components/dialog-ime"
 import type { TranslationKey } from "../../i18n"
@@ -10,9 +10,14 @@ import { useChatStore } from "../../stores/chat"
 import { useFilesStore } from "../../stores/files"
 import { usePanesStore } from "../../stores/panes"
 import { useToastStore } from "../../stores/toast"
+import { sessionChanges } from "../panes/changes/session-changes"
+import { fileLanguage } from "../panes/files/file-language"
 import { rewindCommands, rewindFiles, turnsSince, type RewindMessage, type RewindScope, type RewindTurn } from "./rewind"
 import { formatTimelineTimestamp } from "./transcript/timeline-time"
+import type { DiffLine } from "./transcript/tool-display"
 import { useRewind } from "./use-rewind"
+
+const DiffLines = defineAsyncComponent(() => import("../../components/DiffLines.vue"))
 
 /**
  * Rewind, as Claude Code's (file-rewind.md §11): back to before a message of the main line, its
@@ -53,8 +58,41 @@ const busy = ref(false)
 const error = ref("")
 const search = ref("")
 const withChangesOnly = ref(false)
+const expandedFiles = ref(new Set<string>())
 let request = 0
 let unmounted = false
+
+type PreviewDiff = { lines: DiffLine[]; added: number; removed: number }
+
+function normalizePath(path: string): string {
+  return shown(path).replace(/\\/g, "/").replace(/^(?:\.\/)+/, "")
+}
+
+/** Line-level diffs accumulated after the chosen rewind cut so operators can inspect before reverting. */
+const previewDiffs = computed<Map<string, PreviewDiff>>(() => {
+  const result = new Map<string, PreviewDiff>()
+  const message = target.value
+  const rows = chat.views[props.sessionId]?.rows
+  if (message === undefined || rows === undefined || rows.length === 0) return result
+  const sinceRows = rows.filter((row) => row.kind === "tool" && (row.sequence === undefined || row.sequence > message.cut))
+  for (const item of sessionChanges(sinceRows, props.cwd)) {
+    const lines = item.edits.flatMap((edit) => edit.lines)
+    if (lines.length === 0) continue
+    result.set(normalizePath(item.path), { lines, added: item.added, removed: item.removed })
+  }
+  return result
+})
+
+function previewFor(path: string): PreviewDiff | undefined {
+  return previewDiffs.value.get(normalizePath(path))
+}
+
+function togglePreview(path: string): void {
+  const next = new Set(expandedFiles.value)
+  if (next.has(path)) next.delete(path)
+  else next.add(path)
+  expandedFiles.value = next
+}
 
 const STATUS_KEYS = {
   restored: "changes.status.restored",
@@ -155,6 +193,7 @@ function open(message?: RewindMessage): void {
 /** Shows what going back before `message` would do: the files changed since, read now. */
 function choose(message: RewindMessage): void {
   target.value = message
+  expandedFiles.value = new Set()
   error.value = ""
   const turns = props.canRestore ? turnsSince(props.turns, message) : []
   const current = ++request
@@ -307,16 +346,38 @@ defineExpose({ open })
           <section v-if="canRestore" class="rewind-files" :aria-label="t('rewind.files', { count: files.length })">
             <p class="rewind-files-title">{{ files.length ? t("rewind.files", { count: files.length }) : t("rewind.noFiles") }}</p>
             <ul v-if="files.length" class="rewind-file-list">
-              <li v-for="file in files" :key="file.path" class="rewind-file" :data-kept="file.status !== 'restorable' || scope === 'conversation' ? '' : undefined">
-                <FilePlus v-if="file.created" aria-hidden="true" />
-                <FileText v-else aria-hidden="true" />
-                <span class="rewind-path" :title="file.path">{{ shown(file.path) }}</span>
-                <span v-if="file.created" class="ui-badge" data-size="sm">{{ t("changes.created") }}</span>
-                <span v-if="file.status !== 'restorable'" class="ui-badge" data-size="sm" :data-tone="file.status === 'restored' ? 'success' : 'warning'">{{ t(STATUS_KEYS[file.status]) }}</span>
-                <span class="rewind-file-actions">
-                  <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-label="t('files.open')" v-tooltip="t('files.open')" @click="openFile(file.path)"><FolderOpen aria-hidden="true" /></button>
-                  <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-label="t('files.copyRelativePath')" v-tooltip="t('files.copyRelativePath')" @click="copyPath(file.path)"><Copy aria-hidden="true" /></button>
-                </span>
+              <li v-for="file in files" :key="file.path" class="rewind-file-entry" :data-kept="file.status !== 'restorable' || scope === 'conversation' ? '' : undefined">
+                <div class="rewind-file">
+                  <button
+                    v-if="previewFor(file.path)"
+                    type="button"
+                    class="ui-icon-button rewind-preview-toggle"
+                    data-variant="ghost"
+                    data-size="xs"
+                    :aria-expanded="expandedFiles.has(file.path)"
+                    :aria-label="t('changes.previewDiff')"
+                    v-tooltip="t('changes.previewDiff')"
+                    @click="togglePreview(file.path)"
+                  >
+                    <ChevronRight :class="{ 'is-open': expandedFiles.has(file.path) }" aria-hidden="true" />
+                  </button>
+                  <FilePlus v-if="file.created" aria-hidden="true" />
+                  <FileText v-else aria-hidden="true" />
+                  <span class="rewind-path" :title="file.path">{{ shown(file.path) }}</span>
+                  <span v-if="previewFor(file.path)" class="rewind-diff-counts" aria-hidden="true">
+                    <span v-if="previewFor(file.path)!.added > 0" class="is-added">+{{ previewFor(file.path)!.added }}</span>
+                    <span v-if="previewFor(file.path)!.removed > 0" class="is-removed">−{{ previewFor(file.path)!.removed }}</span>
+                  </span>
+                  <span v-if="file.created" class="ui-badge" data-size="sm">{{ t("changes.created") }}</span>
+                  <span v-if="file.status !== 'restorable'" class="ui-badge" data-size="sm" :data-tone="file.status === 'restored' ? 'success' : 'warning'">{{ t(STATUS_KEYS[file.status]) }}</span>
+                  <span class="rewind-file-actions">
+                    <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-label="t('files.open')" v-tooltip="t('files.open')" @click="openFile(file.path)"><FolderOpen aria-hidden="true" /></button>
+                    <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-label="t('files.copyRelativePath')" v-tooltip="t('files.copyRelativePath')" @click="copyPath(file.path)"><Copy aria-hidden="true" /></button>
+                  </span>
+                </div>
+                <div v-if="expandedFiles.has(file.path) && previewFor(file.path)" class="rewind-file-diff">
+                  <DiffLines :lines="previewFor(file.path)!.lines" :lang="fileLanguage(file.path)" numbered view-switch />
+                </div>
               </li>
             </ul>
             <div v-if="commands.length" class="rewind-commands">
@@ -393,14 +454,22 @@ defineExpose({ open })
 .rewind-files { display: grid; gap: var(--space-2); }
 .rewind-files-title { margin: 0; color: var(--muted-foreground); font-size: var(--text-sm); }
 .rewind-file-list { display: grid; gap: var(--space-1); margin: 0; padding: 0; list-style: none; }
+.rewind-file-entry { display: grid; gap: var(--space-1); }
 .rewind-file { display: flex; min-width: 0; align-items: center; gap: var(--space-2); }
 .rewind-file > svg { flex: none; width: 14px; height: 14px; color: var(--muted-foreground); }
-.rewind-file[data-kept] .rewind-path { color: var(--muted-foreground); }
+.rewind-file-entry[data-kept] .rewind-path { color: var(--muted-foreground); }
+.rewind-preview-toggle { flex: none; margin-left: -4px; }
+.rewind-preview-toggle > svg { transition: transform var(--duration-hover) ease; }
+.rewind-preview-toggle > svg.is-open { transform: rotate(90deg); }
 .rewind-path { min-width: 0; flex: 1; overflow: hidden; font-family: var(--font-mono); font-size: var(--text-sm); text-overflow: ellipsis; white-space: nowrap; }
+.rewind-diff-counts { display: inline-flex; flex: none; align-items: center; gap: 4px; font-family: var(--font-mono); font-size: var(--text-2xs); font-variant-numeric: tabular-nums; }
+.rewind-diff-counts > .is-added { color: var(--success); }
+.rewind-diff-counts > .is-removed { color: var(--danger); }
 .rewind-file .ui-badge { flex: none; }
 .rewind-file-actions { display: inline-flex; flex: none; align-items: center; gap: 1px; opacity: 0; transition: opacity var(--duration-hover) ease; }
 .rewind-file:is(:hover, :focus-within) .rewind-file-actions { opacity: 1; }
 @media (hover: none) { .rewind-file-actions { opacity: 1; } }
+.rewind-file-diff { max-height: 240px; overflow: auto; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--card); }
 .rewind-commands { display: grid; gap: var(--space-1); color: var(--muted-foreground); font-size: var(--text-sm); }
 .rewind-commands p { margin: 0; }
 .rewind-commands code { overflow: hidden; font-family: var(--font-mono); font-size: var(--text-xs); text-overflow: ellipsis; white-space: nowrap; }

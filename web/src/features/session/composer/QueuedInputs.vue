@@ -143,6 +143,47 @@ async function withdraw(item: QueuedInput, steer: boolean): Promise<void> {
   }
 }
 
+async function mergeAll(): Promise<void> {
+  if (busy.value || !props.editable || props.items.length < 2) return
+  const snapshot = [...props.items]
+  const first = snapshot[0]!
+  const rest = snapshot.slice(1)
+  const texts = snapshot.map((item) => textOf(item).trim()).filter((value) => value !== "")
+  const attachments = snapshot.flatMap((item) => item.user.content.filter((block) => block.type !== "text"))
+  const content: Array<Record<string, unknown>> = [
+    ...(texts.length > 0 ? [{ type: "text", text: texts.join("\n\n") }] : []),
+    ...attachments,
+  ]
+  if (content.length === 0) return
+  busy.value = true
+  const sessionId = props.sessionId
+  try {
+    const edited = await chat.editQueuedInput(sessionId, first.id, { content })
+    if (unmounted) return
+    if (edited.status !== "edited") {
+      toast.push({ tone: "info", title: t("queue.notHeld") })
+      return
+    }
+    const outcomes = await Promise.allSettled(rest.map((item) => chat.withdrawInput(sessionId, item.id, undefined)))
+    if (unmounted) return
+    let removed = 0
+    for (const outcome of outcomes) {
+      if (outcome.status === "fulfilled" && outcome.value.status === "deleted") removed++
+    }
+    const remaining = rest.length - removed
+    if (remaining === 0) {
+      toast.push({ tone: "success", title: t("queue.merged", { count: snapshot.length }) })
+    } else {
+      toast.push({ tone: "info", title: t("queue.mergePartial", { merged: removed + 1, remaining }) })
+    }
+  } catch (cause) {
+    if (unmounted) return
+    toast.push({ tone: "danger", title: t("command.failed"), description: cause instanceof Error ? cause.message : String(cause) })
+  } finally {
+    if (!unmounted) busy.value = false
+  }
+}
+
 async function withdrawAll(): Promise<void> {
   if (busy.value || props.items.length < 2) return
   busy.value = true
@@ -189,7 +230,10 @@ onBeforeUnmount(() => {
       <div class="queued-title">
         <span class="queued-title-label">{{ t("queue.title") }}</span>
         <span v-if="items.length >= 2" class="ui-badge queued-count-pill" data-tone="primary" data-size="sm" data-mono>{{ items.length }}</span>
-        <button v-if="items.length >= 2" type="button" class="ui-button queued-withdraw-all" data-variant="ghost" data-size="xs" :disabled="busy" @click="withdrawAll">{{ t("queue.withdrawAll") }}</button>
+        <div v-if="items.length >= 2" class="queued-title-actions">
+          <button v-if="editable" type="button" class="ui-button queued-merge-all" data-variant="ghost" data-size="xs" :disabled="busy || draft !== undefined" @click="mergeAll">{{ t("queue.mergeAll") }}</button>
+          <button type="button" class="ui-button queued-withdraw-all" data-variant="ghost" data-size="xs" :disabled="busy" @click="withdrawAll">{{ t("queue.withdrawAll") }}</button>
+        </div>
       </div>
       <ol class="queued-list">
         <li v-for="(item, index) in items" :key="item.id" class="queued-item" :data-expanded="expandedId === item.id || undefined">
@@ -230,8 +274,9 @@ onBeforeUnmount(() => {
 .queued-title { display: flex; min-width: 0; align-items: center; gap: var(--space-2); color: var(--muted-foreground); font-size: var(--text-xs); font-weight: var(--weight-medium); }
 .queued-title-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .queued-count-pill { flex: none; font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
-.queued-withdraw-all { flex: none; margin-left: auto; color: var(--primary-ink); }
-.queued-withdraw-all:hover:not(:disabled) { background: var(--primary-soft); color: var(--primary-ink); }
+.queued-title-actions { display: inline-flex; flex: none; align-items: center; gap: 2px; margin-left: auto; }
+.queued-merge-all, .queued-withdraw-all { flex: none; color: var(--primary-ink); }
+.queued-merge-all:hover:not(:disabled), .queued-withdraw-all:hover:not(:disabled) { background: var(--primary-soft); color: var(--primary-ink); }
 .queued-list { display: grid; gap: var(--space-1); margin: 0; padding: 0; list-style: none; }
 .queued-item { display: flex; min-width: 0; align-items: center; gap: var(--space-2); }
 .queued-item[data-expanded] { align-items: flex-start; }

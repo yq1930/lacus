@@ -326,8 +326,8 @@ async function saveSource(): Promise<void> {
 
 const sourceValid = computed(() => {
   try {
-    JSON.parse(text.value)
-    return true
+    const document = pastedDocument(text.value)
+    return shapeProblem(document, s) === undefined
   } catch {
     return false
   }

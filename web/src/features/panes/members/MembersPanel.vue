@@ -1,17 +1,21 @@
 <script setup lang="ts">
-import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from "vue"
+import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, reactive, ref, watch } from "vue"
 import { useI18n } from "vue-i18n"
-import { Ban, CircleCheck, CircleX, Copy, GitBranch, LoaderCircle, MessageSquarePlus, Search, Square } from "lucide-vue-next"
+import { AlertTriangle, Ban, CircleCheck, CircleX, Copy, FileCode2, GitBranch, LoaderCircle, MessageSquarePlus, Search, ShieldAlert, Square } from "lucide-vue-next"
 import { copyText } from "../../../clipboard"
+import type { MemberApprovalDescriptor } from "../../../rpc/protocol"
 import { useChatStore, type SessionMember } from "../../../stores/chat"
 import { useConnectionStore } from "../../../stores/connection"
+import { useFilesStore } from "../../../stores/files"
 import { useModelsStore } from "../../../stores/models"
 import { usePanesStore } from "../../../stores/panes"
+import { useSessionsStore } from "../../../stores/sessions"
 import { useToastStore } from "../../../stores/toast"
 import { useUiStore } from "../../../stores/ui"
 import { formatElapsedSeconds } from "../../session/transcript/timeline-time"
 import { formatTokens, formatUsd } from "../../session/composer/usage-format"
 import { reportCost } from "../../stats/stats"
+import { sessionChanges } from "../changes/session-changes"
 import MemberConversation from "./MemberConversation.vue"
 import { memberStatus, memberTask } from "./member-state"
 import { useMemberUsageReports } from "./member-usage"
@@ -22,8 +26,10 @@ const props = defineProps<{ sessionId: string }>()
 const { t, locale } = useI18n()
 const chat = useChatStore()
 const connection = useConnectionStore()
+const fileStore = useFilesStore()
 const models = useModelsStore()
 const panes = usePanesStore()
+const sessions = useSessionsStore()
 const toast = useToastStore()
 const ui = useUiStore()
 
@@ -224,13 +230,156 @@ const memberUsageReports = useMemberUsageReports(() => members.value, () => prop
 watch(() => [props.sessionId, members.value.length], () => {
   if (models.available && models.providers === undefined) void models.load()
 }, { immediate: true })
+
+/** Aggregate tokens and estimated cost across all distinct member sessions in this run. */
+const totalMemberUsage = computed<string | undefined>(() => {
+  let tokens = 0
+  let cost = 0
+  let hasCost = false
+  const seen = new Set<string>()
+  for (const member of members.value) {
+    const key = member.sessionId ?? member.requestId
+    if (seen.has(key)) continue
+    seen.add(key)
+    const report = memberUsageReports.reportOf(member)
+    if (report === undefined || report.totalTokens <= 0) continue
+    tokens += report.totalTokens
+    const view = viewOf(member)
+    const sliceCost = reportCost(report, (id) => models.priceOf(id), view?.model ?? memberUsageReports.modelOf(member))
+    if (sliceCost !== undefined) {
+      cost += sliceCost
+      hasCost = true
+    }
+  }
+  if (tokens <= 0) return undefined
+  const formattedTokens = formatTokens(tokens)
+  const formattedCost = hasCost ? formatUsd(cost, locale.value) : undefined
+  return formattedCost === undefined ? formattedTokens : `${formattedTokens} · ${formattedCost}`
+})
+
+type TouchedFile = { path: string; relative: string; name: string }
+const parentCwd = computed(() => sessions.byId.get(props.sessionId)?.cwd)
+
+function normalizeTouched(path: string): string {
+  return path.replace(/\\/g, "/").replace(/^(?:\.\/)+/, "")
+}
+
+/** Files each member modified (from its loaded transcript), plus cross-member conflict detection. */
+const memberFiles = computed(() => {
+  const byMember = new Map<string, TouchedFile[]>()
+  const owners = new Map<string, Set<string>>()
+  for (const member of members.value) {
+    const view = viewOf(member)
+    if (view === undefined || view.rows.length === 0) continue
+    const memberCwd = member.sessionId === undefined ? undefined : sessions.byId.get(member.sessionId)?.cwd
+    const changes = sessionChanges(view.rows, memberCwd ?? parentCwd.value)
+    if (changes.length === 0) continue
+    const list: TouchedFile[] = []
+    for (const item of changes) {
+      const relative = normalizeTouched(item.path)
+      const name = relative.split("/").at(-1) ?? relative
+      list.push({ path: item.path, relative, name })
+      let set = owners.get(relative)
+      if (set === undefined) {
+        set = new Set()
+        owners.set(relative, set)
+      }
+      set.add(member.requestId)
+    }
+    byMember.set(member.requestId, list)
+  }
+  const conflicts = new Set<string>()
+  for (const [relative, set] of owners) {
+    if (set.size >= 2) conflicts.add(relative)
+  }
+  return { byMember, conflicts }
+})
+
+function filesOf(member: SessionMember): TouchedFile[] {
+  return memberFiles.value.byMember.get(member.requestId) ?? []
+}
+
+function isConflicted(relative: string): boolean {
+  return memberFiles.value.conflicts.has(relative)
+}
+
+async function openMemberFile(path: string): Promise<void> {
+  try {
+    await fileStore.open(props.sessionId, path)
+    panes.open(props.sessionId, "files")
+  } catch (cause) {
+    toast.push({ tone: "danger", title: t("chat.openFailed"), description: cause instanceof Error ? cause.message : String(cause) })
+  }
+}
+
+/** Pending member approvals forwarded to the parent session, resolved lazily so waiting members stand out. */
+const approvalDescriptors = reactive(new Map<string, MemberApprovalDescriptor>())
+const approvalFetching = new Set<string>()
+let approvalSeq = 0
+let unmounted = false
+
+const parentMemberApprovals = computed(() =>
+  (chat.views[props.sessionId]?.approvals ?? []).filter((approval) => approval.call.name === "member_approval_allow"),
+)
+
+watch([() => props.sessionId, parentMemberApprovals], ([sessionId, list], [prevSession]) => {
+  if (sessionId !== prevSession) {
+    ++approvalSeq
+    approvalDescriptors.clear()
+    approvalFetching.clear()
+  }
+  const activeKeys = new Set(list.map((approval) => `${approval.branchId}:${approval.requestId}`))
+  for (const key of [...approvalDescriptors.keys()]) {
+    if (!activeKeys.has(key)) approvalDescriptors.delete(key)
+  }
+  if (typeof chat.memberApproval !== "function") return
+  const currentSeq = approvalSeq
+  for (const approval of list) {
+    const key = `${approval.branchId}:${approval.requestId}`
+    if (approvalDescriptors.has(key) || approvalFetching.has(key)) continue
+    approvalFetching.add(key)
+    void chat.memberApproval(sessionId, approval).then((detail) => {
+      if (unmounted || currentSeq !== approvalSeq) return
+      if (detail.state === "pending") approvalDescriptors.set(key, detail.descriptor)
+    }).catch(() => undefined).finally(() => {
+      approvalFetching.delete(key)
+    })
+  }
+}, { immediate: true })
+
+onBeforeUnmount(() => {
+  unmounted = true
+  ++approvalSeq
+})
+
+const awaitingApprovalIds = computed(() => {
+  const waiting = new Set<string>()
+  for (const member of members.value) {
+    if (member.finish !== undefined) continue
+    if ((viewOf(member)?.approvals.length ?? 0) > 0) waiting.add(member.requestId)
+  }
+  for (const descriptor of approvalDescriptors.values()) {
+    waiting.add(descriptor.delegationId)
+    for (const member of members.value) {
+      if (member.sessionId === descriptor.member.sessionId) waiting.add(member.requestId)
+    }
+  }
+  return waiting
+})
+
+function isAwaitingApproval(member: SessionMember): boolean {
+  return member.finish === undefined && awaitingApprovalIds.value.has(member.requestId)
+}
 </script>
 
 <template>
   <MemberConversation v-if="selected" :key="selected.requestId" :member="selected" :session-id="sessionId" @back="panes.openMember(sessionId, undefined)" />
   <div v-else-if="members.length" class="member-pane">
     <div class="member-progress">
-      <span class="member-progress-text">{{ t("members.progressSummary", { done: doneCount, total: members.length, steps: totalSteps }) }}</span>
+      <div class="member-progress-head">
+        <span class="member-progress-text">{{ t("members.progressSummary", { done: doneCount, total: members.length, steps: totalSteps }) }}</span>
+        <span v-if="totalMemberUsage" class="ui-badge member-total-usage" data-size="sm" data-mono>{{ t("members.totalUsage", { usage: totalMemberUsage }) }}</span>
+      </div>
       <div class="ui-progress" role="progressbar" :aria-label="t('members.progressSummary', { done: doneCount, total: members.length, steps: totalSteps })" :aria-valuenow="doneCount" aria-valuemin="0" :aria-valuemax="members.length">
         <span :style="{ '--value': `${progressPercent}%` }" />
       </div>
@@ -259,7 +408,7 @@ watch(() => [props.sessionId, members.value.length], () => {
       <input v-model="search" class="ui-field" data-size="sm" type="search" spellcheck="false" :placeholder="t('members.searchPlaceholder')" :aria-label="t('members.searchPlaceholder')">
     </div>
     <ul class="member-list" :aria-label="t('members.title')">
-      <li v-for="member in filteredMembers" :key="member.requestId">
+      <li v-for="member in filteredMembers" :key="member.requestId" class="member-entry" :data-awaiting-approval="isAwaitingApproval(member) || undefined">
         <div class="member-item">
           <button type="button" class="member-row" @click="panes.openMember(sessionId, member.requestId)">
             <LoaderCircle v-if="memberStatus(member) === 'running'" :size="14" class="is-spinning member-icon" data-status="running" aria-hidden="true" />
@@ -270,6 +419,7 @@ watch(() => [props.sessionId, members.value.length], () => {
               <span class="member-task">{{ memberTask(member) || t("members.member") }}</span>
               <span v-if="activities.get(member.requestId)" class="member-activity">{{ activities.get(member.requestId) }}</span>
             </span>
+            <span v-if="isAwaitingApproval(member)" class="ui-badge member-awaiting" data-size="sm" data-tone="warning"><ShieldAlert :size="11" aria-hidden="true" />{{ t("members.awaitingApproval") }}</span>
             <span v-if="memberModelName(member)" class="ui-badge member-model" data-size="sm">{{ memberModelName(member) }}</span>
             <span v-if="stepsOf(member) > 0" class="ui-badge member-steps" data-size="sm" data-mono>{{ t("members.toolSteps", { count: stepsOf(member) }, stepsOf(member)) }}</span>
             <GitBranch v-if="member.worktree" :size="13" class="member-worktree" role="img" :aria-label="t('members.worktree')" v-tooltip="t('members.worktreeHint')" />
@@ -298,6 +448,23 @@ watch(() => [props.sessionId, members.value.length], () => {
             <Square v-else aria-hidden="true" />
           </button>
         </div>
+        <div v-if="filesOf(member).length > 0" class="member-files">
+          <button
+            v-for="file in filesOf(member).slice(0, 4)"
+            :key="file.relative"
+            type="button"
+            class="member-file-chip"
+            :data-conflict="isConflicted(file.relative) || undefined"
+            :title="isConflicted(file.relative) ? `${file.relative} — ${t('members.conflictFile')}` : file.relative"
+            v-tooltip="isConflicted(file.relative) ? t('members.conflictFile') : file.relative"
+            @click="openMemberFile(file.path)"
+          >
+            <AlertTriangle v-if="isConflicted(file.relative)" :size="11" aria-hidden="true" />
+            <FileCode2 v-else :size="11" aria-hidden="true" />
+            <span>{{ file.name }}</span>
+          </button>
+          <span v-if="filesOf(member).length > 4" class="ui-badge" data-size="sm" data-mono>+{{ filesOf(member).length - 4 }}</span>
+        </div>
       </li>
     </ul>
   </div>
@@ -307,7 +474,9 @@ watch(() => [props.sessionId, members.value.length], () => {
 <style scoped>
 .member-pane { display: flex; min-height: 0; flex: 1; flex-direction: column; }
 .member-progress { display: grid; flex: none; gap: var(--space-1); padding: var(--space-2) var(--space-4) 0; }
+.member-progress-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-2); }
 .member-progress-text { color: var(--muted-foreground); font-size: var(--text-xs); font-variant-numeric: tabular-nums; }
+.member-total-usage { flex: none; }
 .member-progress .ui-progress { width: 100%; }
 .member-summary { display: flex; flex: none; flex-wrap: wrap; align-items: center; gap: var(--space-2); padding: var(--space-2) var(--space-2) 0 var(--space-4); color: var(--muted-foreground); font-size: var(--text-xs); font-variant-numeric: tabular-nums; }
 .member-status-summary { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1); margin-right: auto; }
@@ -317,7 +486,27 @@ watch(() => [props.sessionId, members.value.length], () => {
 .member-search > svg { width: 14px; height: 14px; left: 9px; }
 .member-working-count { flex: none; }
 .member-list { display: flex; min-height: 0; flex: 1; flex-direction: column; gap: 2px; margin: 0; padding: var(--space-2); overflow-y: auto; list-style: none; }
+.member-entry { display: grid; gap: 2px; border-radius: var(--control-md-radius); }
+.member-entry[data-awaiting-approval] { background: color-mix(in oklab, var(--warning) 8%, transparent); box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--warning) 35%, transparent); }
 .member-item { display: flex; min-width: 0; align-items: center; border-radius: var(--control-md-radius); }
+.member-awaiting { display: inline-flex; flex: none; align-items: center; gap: 3px; }
+.member-files { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; padding: 0 var(--space-2) var(--space-2) 28px; }
+.member-file-chip {
+  display: inline-flex; max-width: 180px; align-items: center; gap: 4px; padding: 2px 7px;
+  border: 1px solid var(--border); border-radius: var(--radius-pill); background: var(--card);
+  color: var(--muted-foreground); font-family: var(--font-mono); font-size: var(--text-2xs); cursor: pointer;
+  transition: border-color var(--duration-hover) ease, color var(--duration-hover) ease, background-color var(--duration-hover) ease;
+}
+.member-file-chip > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.member-file-chip > svg { flex: none; }
+.member-file-chip:hover { border-color: var(--primary); background: var(--primary-soft); color: var(--primary-ink); }
+.member-file-chip:focus-visible { outline: none; box-shadow: var(--focus-ring); }
+.member-file-chip[data-conflict] {
+  border-color: color-mix(in oklab, var(--warning) 55%, var(--border));
+  background: color-mix(in oklab, var(--warning) 12%, var(--card));
+  color: var(--warning-ink, var(--warning));
+}
+.member-file-chip[data-conflict]:hover { border-color: var(--warning); background: color-mix(in oklab, var(--warning) 20%, var(--card)); }
 .member-row { display: flex; min-width: 0; flex: 1 1 auto; align-items: center; gap: var(--space-2); padding: var(--space-2); border: 0; border-radius: var(--control-md-radius); background: transparent; color: var(--foreground); font: inherit; font-size: var(--text-sm); text-align: left; cursor: pointer; }
 .member-row:hover { background: var(--hover); }
 .member-row:focus-visible { outline: none; box-shadow: inset 0 0 0 2px var(--ring); }

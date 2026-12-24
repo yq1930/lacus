@@ -15,7 +15,10 @@ import { usePanesStore } from "../../../stores/panes"
 import { useSessionsStore, workspaceName } from "../../../stores/sessions"
 import { useToastStore } from "../../../stores/toast"
 import { useTerminalsStore } from "../../../stores/terminals"
+import { useUiStore } from "../../../stores/ui"
 import { cacheHitRatio, formatShare, formatTokens, formatUsd } from "../../session/composer/usage-format"
+import { computeContextBreakdown, type HeavyContextItem } from "../../sidebar/context-breakdown"
+import { currentEfficiency, editModelEfficiency, supportsModelEfficiency } from "../../settings/model-efficiency"
 import { modelKey, reportCacheSavings, reportCost } from "../../stats/stats"
 import { sessionChanges, workspacePath } from "../changes/session-changes"
 
@@ -35,6 +38,7 @@ const panes = usePanesStore()
 const sessions = useSessionsStore()
 const toast = useToastStore()
 const terminals = useTerminalsStore()
+const ui = useUiStore()
 const usageHeadingId = useId()
 let unmounted = false
 let priceReading = 0
@@ -93,8 +97,46 @@ const sessionIdle = computed(() => {
   const session = view.value
   return session?.status === "ready" && !session.sessionRunning && !session.running && !session.stopping
 })
-const canCompact = computed(() => contextPercent.value !== undefined && contextPercent.value >= 75 && sessionIdle.value && view.value?.methods.includes("session.context.compact") === true)
+const canCompact = computed(() => contextPercent.value !== undefined && contextPercent.value >= 70 && sessionIdle.value && view.value?.methods.includes("session.context.compact") === true)
 const compacting = ref(false)
+const enablingCache = ref(false)
+const breakdown = computed(() => computeContextBreakdown(
+  view.value?.rows ?? [],
+  { user: t("usage.heavyUser"), assistant: t("usage.heavyAssistant"), thinking: t("usage.thinking") },
+  3,
+))
+const compositionSegments = computed(() => {
+  const { conversation, tools, thinking, total } = breakdown.value
+  if (total <= 0) return []
+  return [
+    { key: "conversation", label: t("details.compositionConversation"), tokens: conversation, share: conversation / total * 100 },
+    { key: "tools", label: t("details.compositionTools"), tokens: tools, share: tools / total * 100 },
+    { key: "thinking", label: t("details.compositionThinking"), tokens: thinking, share: thinking / total * 100 },
+  ].filter((segment) => segment.tokens > 0)
+})
+const showCacheSuggestion = computed(() => {
+  const report = usageReport.value
+  const rate = cacheHit.value
+  if (report === undefined || rate === undefined || report.calls < 3 || rate >= 0.4) return false
+  return supportsModelEfficiency() && currentEfficiency.value?.cacheRetention !== "extended"
+})
+
+function jumpToHeavy(item: HeavyContextItem): void {
+  ui.requestTranscriptJump(props.sessionId, { key: item.key, ...(item.sequence === undefined ? {} : { sequence: item.sequence }) })
+}
+
+async function enableExtendedCache(): Promise<void> {
+  if (enablingCache.value || !supportsModelEfficiency()) return
+  enablingCache.value = true
+  try {
+    await editModelEfficiency({ cacheRetention: "extended" })
+    if (!unmounted) toast.push({ tone: "success", title: t("usage.extendedCacheEnabled") })
+  } catch (cause) {
+    if (!unmounted) toast.push({ tone: "danger", title: t("sidebar.actionFailed"), description: message(cause) })
+  } finally {
+    if (!unmounted) enablingCache.value = false
+  }
+}
 const prices = ref<Map<string, UsagePrice>>(new Map())
 let priceRequestKey = ""
 
@@ -268,6 +310,43 @@ onBeforeUnmount(() => {
             <span class="details-usage-numbers"><small :title="contextUsageTitle">{{ contextUsageLabel }}</small><small>{{ contextPercentLabel }}</small></span>
           </div>
         </template>
+        <div v-if="compositionSegments.length > 0" class="details-composition">
+          <div class="details-composition-bar" role="img" :aria-label="t('details.contextComposition')">
+            <span
+              v-for="segment in compositionSegments"
+              :key="segment.key"
+              class="details-composition-seg"
+              :data-kind="segment.key"
+              :style="{ width: `${Math.max(segment.share, 2)}%` }"
+              v-tooltip="`${segment.label}: ${formatTokens(segment.tokens)} (${Math.round(segment.share)}%)`"
+            />
+          </div>
+          <div class="details-composition-legend">
+            <span v-for="segment in compositionSegments" :key="segment.key" class="details-composition-item">
+              <i class="details-composition-dot" :data-kind="segment.key" aria-hidden="true" />
+              <span>{{ segment.label }}</span>
+              <small>{{ Math.round(segment.share) }}%</small>
+            </span>
+          </div>
+        </div>
+        <div v-if="breakdown.heavy.length > 0" class="details-heavy">
+          <span class="details-heavy-title">{{ t("details.topHeavyTitle") }}</span>
+          <button
+            v-for="item in breakdown.heavy"
+            :key="item.key"
+            type="button"
+            class="details-heavy-row"
+            :title="item.label"
+            @click="jumpToHeavy(item)"
+          >
+            <span class="details-heavy-label">{{ item.label }}</span>
+            <span class="details-heavy-tokens">{{ formatTokens(item.tokens) }}</span>
+          </button>
+        </div>
+        <div v-if="showCacheSuggestion" class="details-cache-tip">
+          <span>{{ t("details.lowCacheTip", { share: cacheHitLabel }) }}</span>
+          <button type="button" class="ui-button" data-variant="secondary" data-size="xs" :disabled="enablingCache" :aria-busy="enablingCache" @click="enableExtendedCache">{{ t("usage.enableExtendedCache") }}</button>
+        </div>
         <div v-if="hasReport" class="details-usage-stats">
           <div class="details-usage-kpi" :data-highlight="cacheHitHighlight ? 'primary' : undefined">
             <small>{{ t("stats.hitRate") }}</small>
@@ -339,6 +418,24 @@ onBeforeUnmount(() => {
 .details-usage { display: grid; gap: var(--space-2); }
 .details-usage-progress { width: 100%; }
 .details-usage-progress[data-tone="primary"] > span { background: var(--primary); }
+.details-composition { display: grid; gap: 5px; }
+.details-composition-bar { display: flex; height: 6px; width: 100%; overflow: hidden; border-radius: var(--radius-pill); background: var(--muted); gap: 1px; }
+.details-composition-seg { height: 100%; min-width: 3px; }
+.details-composition-seg[data-kind="conversation"], .details-composition-dot[data-kind="conversation"] { background: var(--primary); }
+.details-composition-seg[data-kind="tools"], .details-composition-dot[data-kind="tools"] { background: var(--series-2); }
+.details-composition-seg[data-kind="thinking"], .details-composition-dot[data-kind="thinking"] { background: color-mix(in oklab, var(--muted-foreground) 65%, transparent); }
+.details-composition-legend { display: flex; flex-wrap: wrap; gap: 4px var(--space-3); color: var(--muted-foreground); font-size: var(--text-2xs); }
+.details-composition-item { display: inline-flex; align-items: center; gap: 4px; }
+.details-composition-dot { width: 6px; height: 6px; border-radius: 50%; flex: none; }
+.details-composition-item small { color: var(--foreground); font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+.details-heavy { display: grid; gap: 2px; padding-top: 2px; }
+.details-heavy-title { color: var(--muted-foreground); font-size: var(--text-2xs); font-weight: var(--weight-medium); }
+.details-heavy-row { display: flex; min-width: 0; align-items: center; gap: var(--space-2); padding: 4px 6px; border: 0; border-radius: var(--control-xs-radius); background: transparent; color: var(--foreground); font: inherit; font-size: var(--text-xs); text-align: left; cursor: pointer; }
+.details-heavy-row:hover { background: var(--hover); color: var(--primary-ink); }
+.details-heavy-row:focus-visible { outline: none; box-shadow: var(--focus-ring); }
+.details-heavy-label { min-width: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.details-heavy-tokens { flex: none; color: var(--muted-foreground); font-family: var(--font-mono); font-size: var(--text-2xs); font-variant-numeric: tabular-nums; }
+.details-cache-tip { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-2); padding: var(--space-2); border: 1px solid color-mix(in oklab, var(--primary) 30%, var(--border)); border-radius: var(--control-sm-radius); background: var(--primary-soft); color: var(--primary-ink); font-size: var(--text-xs); }
 .details-usage-row { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: var(--space-2); color: var(--muted-foreground); font-size: var(--text-xs); }
 .details-usage-numbers { display: inline-flex; align-items: baseline; gap: var(--space-2); }
 .details-usage-row small { color: var(--foreground); font-family: var(--font-mono); font-size: var(--text-2xs); font-variant-numeric: tabular-nums; }

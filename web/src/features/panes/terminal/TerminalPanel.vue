@@ -382,10 +382,10 @@ onBeforeUnmount(() => {
         <button type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :disabled="active === undefined" :aria-label="t('terminal.diagnoseWithAi')" v-tooltip="t('terminal.diagnoseWithAi')" @click="diagnoseWithAi">
           <Sparkles aria-hidden="true" />
         </button>
-        <button type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :aria-label="t('terminal.sendOutputToAi')" v-tooltip="t('terminal.sendOutputToAi')" @click="sendOutputToAi">
+        <button type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :disabled="active === undefined" :aria-label="t('terminal.sendOutputToAi')" v-tooltip="t('terminal.sendOutputToAi')" @click="sendOutputToAi">
           <MessageSquarePlus aria-hidden="true" />
         </button>
-        <button type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :aria-label="t('terminal.copyOutput')" v-tooltip="t('terminal.copyOutput')" @click="copyOutput">
+        <button type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :disabled="active === undefined" :aria-label="t('terminal.copyOutput')" v-tooltip="t('terminal.copyOutput')" @click="copyOutput">
           <Copy aria-hidden="true" />
         </button>
         <button type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :disabled="active === undefined" :aria-label="t('terminal.search')" v-tooltip="withKeys(t('terminal.search'), 'findInSession')" @click="view?.openFind()">

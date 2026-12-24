@@ -85,6 +85,9 @@ const analysis = computed<{ diff: DiffLine[]; oldLines: string[]; newLines: stri
   const section = alignedSection(localLines, snippetLines)
   const oldLines = section === undefined ? localLines : localLines.slice(section.start, section.end)
   const offset = section === undefined ? 1 : section.start + 1
+  if (equalLines(oldLines, snippetLines)) {
+    return { diff: [], oldLines, newLines: snippetLines, offset, identical: true, added: 0, removed: 0 }
+  }
   let diff: DiffLine[]
   if (oldLines.length * snippetLines.length > MAX_LCS_CELLS || oldLines.length > 4000 || snippetLines.length > 4000) {
     const oldShown = oldLines.slice(0, MAX_PATCH_LINES)
@@ -98,14 +101,19 @@ const analysis = computed<{ diff: DiffLine[]; oldLines: string[]; newLines: stri
   } else {
     diff = lcsDiff(oldLines, snippetLines)
   }
+  const added = diff.filter((line) => line.sign === "+").length
+  const removed = diff.filter((line) => line.sign === "-").length
+  if (added === 0 && removed === 0) {
+    return { diff: [], oldLines, newLines: snippetLines, offset, identical: true, added: 0, removed: 0 }
+  }
   return {
     diff,
     oldLines,
     newLines: snippetLines,
     offset,
     identical: false,
-    added: diff.filter((line) => line.sign === "+").length,
-    removed: diff.filter((line) => line.sign === "-").length,
+    added,
+    removed,
   }
 })
 

@@ -16,7 +16,7 @@ import { formatTimelineTimestamp } from "../session/transcript/timeline-time"
 import { purposeText } from "../panes/lines/line-state"
 import { memberTask } from "../panes/members/member-state"
 import { modelKey, reportCacheSavings, reportCost } from "../stats/stats"
-import { editModelEfficiency, readModelEfficiency } from "../settings/model-efficiency"
+import { currentEfficiency, editModelEfficiency, readModelEfficiency } from "../settings/model-efficiency"
 
 /**
  * The model calls a Session recorded (`session.usage.report`), with those of the team members it
@@ -214,11 +214,17 @@ const cacheAdvisory = computed(() => {
   if (!connection.supports("settings.view") || !connection.supports("settings.edit")) return undefined
   return { share: formatShare(rate) }
 })
-const efficiency = ref<ModelEfficiencySettings>()
+const efficiency = ref<ModelEfficiencySettings | undefined>(currentEfficiency.value)
 const efficiencyLoading = ref(false)
 const efficiencySaving = ref(false)
-const efficiencyChecked = ref(false)
+const efficiencyChecked = ref(currentEfficiency.value !== undefined)
 const showExtendedCacheAdvisory = computed(() => cacheAdvisory.value !== undefined && efficiency.value !== undefined && efficiency.value.cacheRetention !== "extended")
+
+watch(currentEfficiency, (next) => {
+  if (next === undefined) return
+  efficiency.value = next
+  efficiencyChecked.value = true
+})
 
 /** Reads the efficiency source lazily, only when the advisory condition is met. */
 async function loadEfficiency(): Promise<void> {

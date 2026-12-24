@@ -1,14 +1,19 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onDeactivated, ref, useId } from "vue"
 import { useI18n } from "vue-i18n"
-import { Copy, FilePlus, FileText, FolderOpen } from "lucide-vue-next"
+import { ChevronRight, Copy, FilePlus, FileText, FolderOpen } from "lucide-vue-next"
 import { copyText } from "../../../clipboard"
+import DiffLines from "../../../components/DiffLines.vue"
 import type { TranslationKey } from "../../../i18n"
 import { RpcError } from "../../../rpc/client"
 import type { FileChange, RewindResult, TurnChanges } from "../../../rpc/protocol"
+import { useChatStore } from "../../../stores/chat"
 import { useFilesStore } from "../../../stores/files"
 import { usePanesStore } from "../../../stores/panes"
 import { useToastStore } from "../../../stores/toast"
+import { sessionChanges } from "../../panes/changes/session-changes"
+import { fileLanguage } from "../../panes/files/file-language"
+import type { DiffLine } from "./tool-display"
 
 /**
  * A turn's `write` and `edit` changes and their undo (docs/design/file-rewind.md):
@@ -22,6 +27,7 @@ const props = defineProps<{
   cwd?: string
 }>()
 const { t } = useI18n()
+const chat = useChatStore()
 const files = useFilesStore()
 const panes = usePanesStore()
 const toast = useToastStore()
@@ -34,7 +40,54 @@ const busy = ref(false)
 const error = ref("")
 const notice = ref("")
 const selected = ref(new Set<string>())
+const expanded = ref(new Set<string>())
 let sequence = 0
+
+type PreviewDiff = { lines: DiffLine[]; added: number; removed: number }
+
+function normalizePath(path: string): string {
+  return shown(path).replace(/\\/g, "/").replace(/^(?:\.\/)+/, "")
+}
+
+/** Extracts line-level diffs from the turn's recorded edit/write tool rows so operators can review before undoing. */
+const previewDiffs = computed<Map<string, PreviewDiff>>(() => {
+  const result = new Map<string, PreviewDiff>()
+  const rows = chat.views[props.sessionId]?.rows
+  if (rows === undefined || rows.length === 0) return result
+  const targetTurn = turnId.value
+  let slice = rows
+  if (targetTurn !== undefined) {
+    const endIndex = rows.findIndex((row) => row.kind === "turn-summary" && row.turnId === targetTurn)
+    if (endIndex >= 0) {
+      let startIndex = 0
+      for (let index = endIndex - 1; index >= 0; index--) {
+        if (rows[index]!.kind === "turn-summary") {
+          startIndex = index + 1
+          break
+        }
+      }
+      slice = rows.slice(startIndex, endIndex)
+    }
+  }
+  const list = sessionChanges(slice, props.cwd)
+  for (const item of list) {
+    const lines = item.edits.flatMap((edit) => edit.lines)
+    if (lines.length === 0) continue
+    result.set(normalizePath(item.path), { lines, added: item.added, removed: item.removed })
+  }
+  return result
+})
+
+function previewFor(path: string): PreviewDiff | undefined {
+  return previewDiffs.value.get(normalizePath(path))
+}
+
+function togglePreview(path: string): void {
+  const next = new Set(expanded.value)
+  if (next.has(path)) next.delete(path)
+  else next.add(path)
+  expanded.value = next
+}
 
 const STATUS_KEYS = {
   restored: "changes.status.restored",
@@ -92,6 +145,7 @@ async function reload(): Promise<void> {
 function open(turn: string): void {
   turnId.value = turn
   changes.value = undefined
+  expanded.value = new Set()
   error.value = ""
   notice.value = ""
   loading.value = true
@@ -165,17 +219,39 @@ defineExpose({ open })
           <span>{{ t("changes.selectAllRestorable", { selected: selectedRestorable.length, total: restorable.length }) }}</span>
         </label>
         <ul v-if="changes.files.length" class="changes-files">
-          <li v-for="file in changes.files" :key="file.path" class="changes-file">
-            <input v-if="file.status === 'restorable'" class="ui-check changes-file-check" type="checkbox" :checked="selected.has(file.path)" :disabled="busy || changes?.ended !== true" :aria-label="t('changes.selectFile', { path: shown(file.path) })" @change="togglePath(file.path)">
-            <FilePlus v-if="file.change === 'created'" aria-hidden="true" />
-            <FileText v-else aria-hidden="true" />
-            <span class="changes-path" :title="file.path">{{ shown(file.path) }}</span>
-            <span v-if="file.change === 'created'" class="ui-badge" data-size="sm">{{ t("changes.created") }}</span>
-            <span v-if="file.status !== 'restorable'" class="ui-badge" data-size="sm" :data-tone="file.status === 'restored' ? 'success' : 'warning'">{{ t(STATUS_KEYS[file.status]) }}</span>
-            <span class="changes-file-actions">
-              <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-label="t('files.open')" v-tooltip="t('files.open')" @click="openFile(file.path)"><FolderOpen aria-hidden="true" /></button>
-              <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-label="t('files.copyRelativePath')" v-tooltip="t('files.copyRelativePath')" @click="copyPath(file.path)"><Copy aria-hidden="true" /></button>
-            </span>
+          <li v-for="file in changes.files" :key="file.path" class="changes-file-entry">
+            <div class="changes-file">
+              <input v-if="file.status === 'restorable'" class="ui-check changes-file-check" type="checkbox" :checked="selected.has(file.path)" :disabled="busy || changes?.ended !== true" :aria-label="t('changes.selectFile', { path: shown(file.path) })" @change="togglePath(file.path)">
+              <button
+                v-if="previewFor(file.path)"
+                type="button"
+                class="ui-icon-button changes-preview-toggle"
+                data-variant="ghost"
+                data-size="xs"
+                :aria-expanded="expanded.has(file.path)"
+                :aria-label="t('changes.previewDiff')"
+                v-tooltip="t('changes.previewDiff')"
+                @click="togglePreview(file.path)"
+              >
+                <ChevronRight class="changes-preview-chevron" :class="{ 'is-open': expanded.has(file.path) }" aria-hidden="true" />
+              </button>
+              <FilePlus v-if="file.change === 'created'" aria-hidden="true" />
+              <FileText v-else aria-hidden="true" />
+              <span class="changes-path" :title="file.path">{{ shown(file.path) }}</span>
+              <span v-if="previewFor(file.path)" class="changes-diff-counts" aria-hidden="true">
+                <span class="is-added">+{{ previewFor(file.path)!.added }}</span>
+                <span class="is-removed">−{{ previewFor(file.path)!.removed }}</span>
+              </span>
+              <span v-if="file.change === 'created'" class="ui-badge" data-size="sm">{{ t("changes.created") }}</span>
+              <span v-if="file.status !== 'restorable'" class="ui-badge" data-size="sm" :data-tone="file.status === 'restored' ? 'success' : 'warning'">{{ t(STATUS_KEYS[file.status]) }}</span>
+              <span class="changes-file-actions">
+                <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-label="t('files.open')" v-tooltip="t('files.open')" @click="openFile(file.path)"><FolderOpen aria-hidden="true" /></button>
+                <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-label="t('files.copyRelativePath')" v-tooltip="t('files.copyRelativePath')" @click="copyPath(file.path)"><Copy aria-hidden="true" /></button>
+              </span>
+            </div>
+            <div v-if="expanded.has(file.path) && previewFor(file.path)" class="changes-preview-diff">
+              <DiffLines :lines="previewFor(file.path)!.lines" numbered :lang="fileLanguage(file.path)" />
+            </div>
           </li>
         </ul>
         <div v-if="changes.commands.length" class="changes-commands">
@@ -207,8 +283,16 @@ defineExpose({ open })
 .changes-files { display: grid; gap: var(--space-1); margin: 0; padding: 0; list-style: none; }
 .changes-select-all { padding: 0 var(--space-1) var(--space-1); color: var(--fg-2); font-size: var(--text-sm); }
 .changes-file-check { flex: none; }
+.changes-file-entry { display: grid; gap: var(--space-1); }
 .changes-file { display: flex; min-width: 0; align-items: center; gap: var(--space-2); font-size: var(--text-md); }
 .changes-file > svg { flex: none; width: 14px; height: 14px; color: var(--muted-foreground); }
+.changes-preview-toggle { flex: none; color: var(--muted-foreground); }
+.changes-preview-chevron { transition: transform var(--duration-press) var(--ease-out); }
+.changes-preview-chevron.is-open { transform: rotate(90deg); }
+.changes-diff-counts { display: inline-flex; flex: none; gap: 4px; font-family: var(--font-mono); font-size: var(--text-2xs); font-variant-numeric: tabular-nums; }
+.changes-diff-counts .is-added { color: var(--success); }
+.changes-diff-counts .is-removed { color: var(--danger); }
+.changes-preview-diff { max-height: 240px; overflow: auto; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--background); }
 .changes-path { min-width: 0; flex: 1; overflow: hidden; font-family: var(--font-mono); font-size: var(--text-sm); text-overflow: ellipsis; white-space: nowrap; }
 .changes-file .ui-badge { flex: none; }
 .changes-file-actions { display: inline-flex; flex: none; align-items: center; gap: 1px; opacity: 0; pointer-events: none; transition: opacity var(--duration-hover) ease; }

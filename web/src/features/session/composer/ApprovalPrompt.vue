@@ -150,8 +150,43 @@ const terminalTarget = computed(() => {
 })
 const edit = computed(() => name.value === "edit" ? diffLines(input.value, undefined) : [])
 const content = computed(() => name.value === "write" ? text("content") : undefined)
+const writePath = computed(() => name.value === "write" ? text("path") : undefined)
+const existingWriteContent = ref<string>()
+const writeView = ref<"diff" | "full">("diff")
+let writeReadSeq = 0
+
+async function loadExistingWriteFile(): Promise<void> {
+  const seq = ++writeReadSeq
+  existingWriteContent.value = undefined
+  const path = writePath.value
+  if (path === undefined || content.value === undefined || typeof chat.readFile !== "function") return
+  try {
+    const view = await chat.readFile(props.sessionId, path)
+    if (unmounted || seq !== writeReadSeq) return
+    if (view.kind === "text" && !view.truncated) existingWriteContent.value = view.text
+  } catch {
+    // New file or unreadable target: fall back cleanly to full-content preview.
+  }
+}
+
+const writeDiff = computed(() => {
+  const next = content.value
+  const existing = existingWriteContent.value
+  if (next === undefined || existing === undefined || existing === next) return []
+  return diffLines({ oldText: existing, newText: next }, undefined)
+})
+const writeDiffStats = computed(() => {
+  let added = 0
+  let removed = 0
+  for (const line of writeDiff.value) {
+    if (line.sign === "+") added++
+    else if (line.sign === "-") removed++
+  }
+  return { added, removed }
+})
+const showingWriteDiff = computed(() => writeDiff.value.length > 0 && writeView.value === "diff")
 const contentLineCount = computed(() => content.value === undefined ? 0 : content.value.split("\n").length)
-const longWrite = computed(() => content.value !== undefined && contentLineCount.value > 20)
+const longWrite = computed(() => !showingWriteDiff.value && content.value !== undefined && contentLineCount.value > 20)
 const writeExpanded = ref(false)
 const dangerRisk = computed(() => risk.value?.level === "danger")
 const approveKey = computed(() => dangerRisk.value ? "⇧Enter" : "1 / Enter")
@@ -170,8 +205,13 @@ watch(() => props.request.requestId, () => {
   error.value = ""
   retryable.value = true
   writeExpanded.value = false
+  writeView.value = "diff"
   if (isMember.value) void loadMember()
 })
+watch(() => [props.sessionId, props.request.requestId, writePath.value, content.value] as const, () => {
+  writeView.value = "diff"
+  void loadExistingWriteFile()
+}, { immediate: true })
 /** The code or path the file panel's copy button puts on the clipboard. */
 const fileCopy = computed(() => content.value ?? text("newText") ?? text("patch") ?? text("path"))
 /** Input fields other than the ones a panel already shows; a `terminal_run` call's action is its title's, and its wait no one decides on. */
@@ -334,6 +374,7 @@ function closeFeedback(): void {
 onBeforeUnmount(() => {
   unmounted = true
   ++memberLoadSeq
+  ++writeReadSeq
   detach()
   if (feedback.value === undefined) drafts.forget(draftKey.value)
 })
@@ -368,6 +409,14 @@ watch(() => props.keyboard, () => props.keyboard === false ? detach() : attach()
     <div v-else-if="display.renderer === 'file'" class="approval-panel" :class="{ 'is-long-write': longWrite, 'is-expanded': longWrite && writeExpanded }">
       <div class="approval-panel-header approval-file-header">
         <span class="approval-file-title">{{ text("path") ?? action.name }}</span>
+        <span v-if="writeDiff.length > 0" class="approval-diff-counts" aria-hidden="true">
+          <span v-if="writeDiffStats.added > 0" class="is-added">+{{ writeDiffStats.added }}</span>
+          <span v-if="writeDiffStats.removed > 0" class="is-removed">−{{ writeDiffStats.removed }}</span>
+        </span>
+        <div v-if="writeDiff.length > 0" class="ui-segmented approval-write-mode" role="group" :aria-label="t('files.viewMode')">
+          <button type="button" :aria-pressed="writeView === 'diff'" @click="writeView = 'diff'">{{ t("prompt.writeDiff") }}</button>
+          <button type="button" :aria-pressed="writeView === 'full'" @click="writeView = 'full'">{{ t("prompt.writeFull") }}</button>
+        </div>
         <span v-if="longWrite" class="ui-badge approval-write-count" data-size="sm" data-mono>{{ t("prompt.writeLines", { count: contentLineCount }, contentLineCount) }}</span>
         <button v-if="longWrite" type="button" class="ui-icon-button approval-write-toggle" data-variant="ghost" data-size="xs" :aria-label="t(writeExpanded ? 'prompt.collapseWrite' : 'prompt.expandWrite')" v-tooltip="t(writeExpanded ? 'prompt.collapseWrite' : 'prompt.expandWrite')" @click="writeExpanded = !writeExpanded">
           <Minimize2 v-if="writeExpanded" aria-hidden="true" />
@@ -378,6 +427,7 @@ watch(() => props.keyboard, () => props.keyboard === false ? detach() : attach()
         </button>
       </div>
       <DiffLines v-if="edit.length" :lines="edit" :lang="text('path') ? fileLanguage(text('path')!) : undefined" numbered view-switch />
+      <DiffLines v-else-if="showingWriteDiff" :lines="writeDiff" :lang="text('path') ? fileLanguage(text('path')!) : undefined" numbered view-switch />
       <div v-else-if="content !== undefined" class="approval-panel-body">
         <div v-for="(line, index) in content.split('\n')" :key="index" class="approval-code-line"><span class="approval-line-number">{{ index + 1 }}</span>{{ line }}</div>
       </div>
@@ -446,5 +496,8 @@ watch(() => props.keyboard, () => props.keyboard === false ? detach() : attach()
 .approval-file-header { display: flex; align-items: center; gap: var(--space-1); }
 .approval-file-title { min-width: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .approval-file-header > .approval-copy { position: static; flex: none; }
-.approval-file-header > .approval-write-count, .approval-file-header > .approval-write-toggle { flex: none; }
+.approval-file-header > .approval-write-count, .approval-file-header > .approval-write-toggle, .approval-file-header > .approval-write-mode { flex: none; }
+.approval-diff-counts { display: inline-flex; flex: none; align-items: center; gap: 4px; font-family: var(--font-mono); font-size: var(--text-2xs); font-variant-numeric: tabular-nums; }
+.approval-diff-counts > .is-added { color: var(--success); }
+.approval-diff-counts > .is-removed { color: var(--danger); }
 </style>

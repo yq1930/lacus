@@ -92,7 +92,19 @@ const expensiveModel = computed(() => {
   if (entry === undefined || entry.price === undefined || entry.price.input < 2) return undefined
   return { name: entry.name, input: entry.price.input }
 })
-function cronFieldCount(field: string, min: number, max: number): number {
+const DOW_NAMES: Record<string, number> = {
+  SUN: 0, MON: 1, TUE: 2, WED: 3, THU: 4, FRI: 5, SAT: 6,
+}
+
+function parseCronToken(token: string, dow: boolean): number {
+  const cleaned = token.trim().toUpperCase()
+  if (dow && cleaned in DOW_NAMES) return DOW_NAMES[cleaned]!
+  const parsed = Number(cleaned)
+  if (dow && parsed === 7) return 0
+  return parsed
+}
+
+function cronFieldCount(field: string, min: number, max: number, dow = false): number {
   const values = new Set<number>()
   for (const part of field.split(",")) {
     const piece = part.trim()
@@ -106,13 +118,18 @@ function cronFieldCount(field: string, min: number, max: number): number {
       end = max
     } else if (rangePart.includes("-")) {
       const [low, high] = rangePart.split("-")
-      start = Number(low)
-      end = Number(high)
+      start = parseCronToken(low ?? "", dow)
+      end = parseCronToken(high ?? "", dow)
     } else {
-      start = Number(rangePart)
+      start = parseCronToken(rangePart, dow)
       end = stepPart === undefined ? start : max
     }
     if (!Number.isFinite(start) || !Number.isFinite(end)) continue
+    if (dow && start > end) {
+      for (let value = start; value <= max; value += step) values.add(value)
+      for (let value = min; value <= end; value += step) values.add(value)
+      continue
+    }
     const low = Math.max(min, Math.min(start, end))
     const high = Math.min(max, Math.max(start, end))
     for (let value = low; value <= high; value += step) values.add(value)
@@ -136,8 +153,10 @@ const highFrequency = computed(() => {
     const runsPerActiveDay = minuteFieldCount(fields[0]!) * hourFieldCount(fields[1]!)
     const domRestricted = fields[2] !== "*" && fields[2] !== "?"
     const dowRestricted = fields[4] !== "*" && fields[4] !== "?"
-    const domCoverage = domRestricted ? Math.min(1, cronFieldCount(fields[2]!, 1, 31) / 30) : 1
-    const dowCoverage = dowRestricted ? Math.min(1, cronFieldCount(fields[4]!, 0, 6) / 7) : 1
+    const domParsed = domRestricted ? cronFieldCount(fields[2]!, 1, 31) : 0
+    const dowParsed = dowRestricted ? cronFieldCount(fields[4]!, 0, 6, true) : 0
+    const domCoverage = domRestricted && domParsed > 0 ? Math.min(1, domParsed / 30) : 1
+    const dowCoverage = dowRestricted && dowParsed > 0 ? Math.min(1, dowParsed / 7) : 1
     const averagePerDay = runsPerActiveDay * domCoverage * dowCoverage
     return averagePerDay >= 12
   }

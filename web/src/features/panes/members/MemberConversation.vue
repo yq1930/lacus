@@ -129,6 +129,12 @@ onBeforeUnmount(detachKeys)
       <LoaderCircle :size="16" class="is-spinning" aria-hidden="true" />
       <span>{{ view ? t("common.loading") : t("members.starting") }}</span>
     </div>
+    <div v-else-if="view.status === 'failed'" class="member-error" role="alert">
+      <p class="ui-banner" data-tone="danger">{{ view.error || t("chat.openFailed") }}</p>
+      <button type="button" class="ui-button" data-variant="secondary" data-size="sm" @click="chat.reload(view.sessionId)">
+        {{ t("chat.retryLoad") }}
+      </button>
+    </div>
     <TimelineView
       v-else
       :transcript="view.transcript"
@@ -159,4 +165,5 @@ onBeforeUnmount(detachKeys)
 .member-usage { flex: none; color: var(--muted-foreground); font-family: var(--font-mono); font-size: var(--text-2xs); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .member-duration { flex: none; color: var(--muted-foreground); font-size: var(--text-2xs); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .member-loading { display: flex; min-height: 0; flex: 1; align-items: center; justify-content: center; gap: var(--space-2); color: var(--muted-foreground); font-size: var(--text-sm); }
+.member-error { display: flex; min-height: 0; flex: 1; flex-direction: column; align-items: center; justify-content: center; gap: var(--space-3); padding: var(--space-4); }
 </style>

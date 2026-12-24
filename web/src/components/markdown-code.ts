@@ -190,7 +190,17 @@ const manuallyExpandedBlocks = new Set<string>()
 /** Blocks the reader folded by hand stay folded across remounts. */
 const manuallyCollapsedBlocks = new Set<string>()
 /** Blocks seen live-streaming: settling them must not auto-collapse and yank the reader's place. */
+const MAX_SEEN_STREAMING_BLOCKS = 500
 const seenStreamingBlocks = new Set<string>()
+
+function rememberStreamingBlock(key: string): void {
+  seenStreamingBlocks.delete(key)
+  seenStreamingBlocks.add(key)
+  if (seenStreamingBlocks.size > MAX_SEEN_STREAMING_BLOCKS) {
+    const oldest = seenStreamingBlocks.values().next().value
+    if (oldest !== undefined) seenStreamingBlocks.delete(oldest)
+  }
+}
 
 function codeBlockKey(code: string, language: string): string {
   let hash = 5381
@@ -260,6 +270,7 @@ export function createMarkdownCodeBlock(nodeComponent: Component): Component {
       const userExpanded = ref(manuallyExpandedBlocks.has(blockKey.value))
       const collapsed = ref(false)
       const autoCollapsed = ref(false)
+      let everStreamed = streaming.value
       function markExpanded(): void {
         userExpanded.value = true
         collapsed.value = false
@@ -295,15 +306,19 @@ export function createMarkdownCodeBlock(nodeComponent: Component): Component {
           }
           return
         }
-        if (lineCount.value >= AUTO_COLLAPSE_MIN_LINES && !seenStreamingBlocks.has(blockKey.value)) {
+        if (lineCount.value >= AUTO_COLLAPSE_MIN_LINES && !everStreamed && !seenStreamingBlocks.has(blockKey.value)) {
           collapsed.value = true
           autoCollapsed.value = true
         }
       }
       watch([streaming, lineCount, blockKey], ([isStreaming], [wasStreaming]) => {
         const key = blockKey.value
-        // Add both endpoints of a live stream, so a final delta that settles the block never auto-collapses it.
-        if (isStreaming || wasStreaming === true) seenStreamingBlocks.add(key)
+        if (isStreaming) {
+          everStreamed = true
+        } else if (wasStreaming === true || everStreamed) {
+          // Record only the settled key once streaming finishes so intermediate deltas never grow the set.
+          rememberStreamingBlock(key)
+        }
         userExpanded.value = manuallyExpandedBlocks.has(key)
         const manualCollapsed = manuallyCollapsedBlocks.has(key)
         if (manualCollapsed && collapsible.value) {

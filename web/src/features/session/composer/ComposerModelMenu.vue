@@ -95,6 +95,7 @@ const submenuAlign = ref<SubmenuAlign>("top")
 const effortRow = ref<HTMLButtonElement>()
 const tierRow = ref<HTMLButtonElement>()
 let submenuCloseTimer: ReturnType<typeof setTimeout> | undefined
+let openedByHover = false
 
 const onResize = () => {
   if (details.value?.open === true) shiftX.value = clampPopoverX(content.value)
@@ -251,6 +252,7 @@ function optionTitle(option: Option): string {
 function close(): void {
   shiftX.value = 0
   clearSubmenuClose()
+  openedByHover = false
   openSubmenu.value = null
   if (details.value) details.value.open = false
 }
@@ -285,6 +287,7 @@ function scheduleSubmenuClose(): void {
   clearSubmenuClose()
   submenuCloseTimer = setTimeout(() => {
     submenuCloseTimer = undefined
+    openedByHover = false
     openSubmenu.value = null
   }, SUBMENU_CLOSE_DELAY)
 }
@@ -306,16 +309,31 @@ function updateSubmenuPlacement(): void {
   if (openSubmenu.value === null) return
   if (isInlineViewport()) {
     submenuPlacement.value = "inline"
+    submenuAlign.value = "top"
     return
   }
   const host = submenuHost(openSubmenu.value)
   if (host === null) {
     submenuPlacement.value = "right"
+    submenuAlign.value = "top"
     return
   }
   const rect = host.getBoundingClientRect()
-  submenuPlacement.value = window.innerWidth - rect.right < SUBMENU_SPACE ? "left" : "right"
-  submenuAlign.value = window.innerHeight - rect.top < 280 && rect.bottom > 280 ? "bottom" : "top"
+  const scope = content.value?.closest<HTMLElement>(".chat-page, .split-region, .new-session-page")
+  const scopeRect = scope?.getBoundingClientRect()
+  const leftEdge = Math.max(0, scopeRect ? scopeRect.left : 0)
+  const rightEdge = Math.min(window.innerWidth, scopeRect ? scopeRect.right : window.innerWidth)
+  const rightSpace = rightEdge - rect.right
+  const leftSpace = rect.left - leftEdge
+  if (rightSpace >= SUBMENU_SPACE) submenuPlacement.value = "right"
+  else if (leftSpace >= SUBMENU_SPACE) submenuPlacement.value = "left"
+  else submenuPlacement.value = "inline"
+  const panelHeight = 360
+  submenuAlign.value = submenuPlacement.value !== "inline"
+    && window.innerHeight - rect.top < panelHeight
+    && rect.bottom > panelHeight
+    ? "bottom"
+    : "top"
 }
 
 async function focusSubmenuOption(kind: SubmenuKind): Promise<void> {
@@ -343,6 +361,7 @@ async function showSubmenu(kind: SubmenuKind, focus: boolean): Promise<void> {
 
 function closeSubmenu(kind?: SubmenuKind, restoreFocus = false): void {
   clearSubmenuClose()
+  openedByHover = false
   const closing = kind ?? openSubmenu.value
   openSubmenu.value = null
   if (!restoreFocus || closing === null) return
@@ -351,14 +370,26 @@ function closeSubmenu(kind?: SubmenuKind, restoreFocus = false): void {
 }
 
 function toggleSubmenu(kind: SubmenuKind): void {
-  if (openSubmenu.value === kind) closeSubmenu(kind)
-  else void showSubmenu(kind, true)
+  if (openSubmenu.value === kind) {
+    if (openedByHover && submenuPlacement.value !== "inline") {
+      openedByHover = false
+      void focusSubmenuOption(kind)
+    } else {
+      closeSubmenu(kind)
+    }
+    return
+  }
+  openedByHover = false
+  void showSubmenu(kind, true)
 }
 
 function hoverSubmenu(kind: SubmenuKind): void {
   if (isCoarsePointer()) return
   clearSubmenuClose()
-  if (openSubmenu.value !== kind) void showSubmenu(kind, false)
+  if (openSubmenu.value !== kind) {
+    openedByHover = true
+    void showSubmenu(kind, false)
+  }
 }
 
 function onSubmenuKey(event: KeyboardEvent, kind: SubmenuKind): void {
@@ -404,13 +435,20 @@ async function onToggle(): Promise<void> {
   query.value = ""
   moreOpen.value = false
   clearSubmenuClose()
+  openedByHover = false
   openSubmenu.value = null
+  if (props.disabled) {
+    if (details.value) details.value.open = false
+    shiftX.value = 0
+    return
+  }
   if (details.value?.open !== true) {
     shiftX.value = 0
     return
   }
   if (models.providers === undefined) await models.load()
   await nextTick()
+  if (details.value?.open !== true) return
   shiftX.value = clampPopoverX(content.value)
   if (typeof matchMedia === "function" && matchMedia("(pointer: coarse)").matches) return
   if (typeof content.value?.querySelector !== "function") return
@@ -514,14 +552,14 @@ defineExpose({ open: () => {
     <span class="model-trigger-label">{{ triggerLabel }}</span>
   </span>
   <details v-else ref="details" class="composer-popover model-menu" :class="{ 'is-disabled': disabled }" @toggle="onToggle">
-    <summary class="ui-button model-trigger" data-variant="ghost" data-size="sm" aria-haspopup="menu" :aria-disabled="disabled || undefined" v-tooltip="withKeys(highestEffort ? t('composer.effortHighestWarning') : model ? `${triggerLabel} · ${providerName}` : t('composer.command.models'), 'openModelMenu')">
+    <summary class="ui-button model-trigger" data-variant="ghost" data-size="sm" aria-haspopup="menu" :tabindex="disabled ? -1 : undefined" :aria-disabled="disabled || undefined" v-tooltip="withKeys(highestEffort ? t('composer.effortHighestWarning') : model ? `${triggerLabel} · ${providerName}` : t('composer.command.models'), 'openModelMenu')">
       <span class="model-trigger-label">{{ triggerLabel }}</span>
       <span v-if="effortLabel" class="model-trigger-effort" :data-highest="highestEffort || undefined">
         <TriangleAlert v-if="highestEffort" :size="12" aria-hidden="true" />{{ effortLabel }}
       </span>
       <span v-if="tierBadge" class="model-trigger-tier">{{ tierBadge }}</span>
     </summary>
-    <div ref="content" class="composer-popover-content ui-popover model-content" :style="contentStyle" role="menu" :aria-label="t('composer.command.models')" @keydown="onKey">
+    <div ref="content" class="composer-popover-content ui-popover model-content" :data-more-open="moreOpen || undefined" :style="contentStyle" role="menu" :aria-label="t('composer.command.models')" @keydown="onKey">
       <p v-if="models.providers === undefined && !models.error" class="menu-empty"><LoaderCircle class="is-spinning" aria-hidden="true" />{{ t("composer.modelLoading") }}</p>
       <p v-else-if="models.error && providers.length === 0" class="menu-empty">
         <button type="button" class="ui-button" data-variant="danger-ghost" data-size="sm" @click="models.load()">{{ t("composer.modelLoadRetry") }}</button>
@@ -866,7 +904,7 @@ defineExpose({ open: () => {
 .model-submenu-chevron { width: 14px; height: 14px; flex: none; color: var(--muted-foreground); transition: transform var(--duration-press) var(--ease-out), color var(--duration-hover) ease; }
 .model-submenu-trigger:hover .model-submenu-chevron, .model-submenu-trigger[aria-expanded="true"] .model-submenu-chevron { color: currentcolor; }
 .model-submenu-chevron.is-open { transform: rotate(90deg); }
-.model-submenu-panel { position: absolute; top: calc(-1 * var(--space-2)); left: calc(100% + 14px); z-index: var(--z-popover); display: flex; width: 268px; flex-direction: column; padding: var(--space-3) var(--space-2); border: 1px solid var(--border); border-radius: var(--radius-xl); background: var(--card); color: var(--card-foreground); box-shadow: var(--shadow-pop); }
+.model-submenu-panel { position: absolute; top: calc(-1 * var(--space-2)); left: calc(100% + 14px); z-index: var(--z-popover); display: flex; width: 268px; max-height: min(360px, calc(100dvh - 32px)); flex-direction: column; overflow-y: auto; overscroll-behavior: contain; padding: var(--space-3) var(--space-2); border: 1px solid var(--border); border-radius: var(--radius-xl); background: var(--card); color: var(--card-foreground); box-shadow: var(--shadow-pop); }
 .model-submenu-panel[data-placement="right"] { transform-origin: top left; }
 .model-submenu-panel[data-placement="left"] { right: calc(100% + 14px); left: auto; transform-origin: top right; }
 .model-submenu-panel[data-align="bottom"] { top: auto; bottom: calc(-1 * var(--space-2)); }
@@ -892,6 +930,10 @@ defineExpose({ open: () => {
 .model-more-toggle > svg[data-open] { transform: rotate(180deg); }
 .model-more { display: flex; min-height: 0; max-height: min(280px, 38dvh); flex-direction: column; }
 .model-more-list { display: flex; min-height: 0; max-height: min(280px, 38dvh); flex: 1; flex-direction: column; gap: 2px; overflow-y: auto; overscroll-behavior: contain; }
+.model-content[data-more-open] .model-pinned { max-height: min(120px, 16dvh); }
+.model-content[data-more-open] .model-list:not(.model-pinned) { max-height: min(160px, 20dvh); }
+.model-content[data-more-open] .model-more,
+.model-content[data-more-open] .model-more-list { max-height: min(220px, 26dvh); }
 .model-actions a { color: inherit; text-decoration: none; }
 @media (hover: none) { .model-pin { opacity: 1; } }
 @media (prefers-reduced-motion: reduce) {
