@@ -673,7 +673,7 @@ async fn concurrent_execution_wave(
             offset: usize,
             call: ToolCall,
             read_only: bool,
-            path_key: Option<PathBuf>,
+            path_keys: Vec<(PathBuf, (u64, u64))>,
             workspace_scan: bool,
         },
         Write {
@@ -697,18 +697,20 @@ async fn concurrent_execution_wave(
                     read_only,
                 } => {
                     if call.name == "read" {
-                        let raw_path = call
-                            .input
-                            .get("path")
-                            .and_then(serde_json::Value::as_str)
-                            .map(str::to_owned);
-                        let resolved = if let Some(raw_path) = raw_path {
+                        let raw_paths = read_raw_paths(&call);
+                        let range = read_line_range(&call);
+                        let resolved = if let Some(raw_paths) = raw_paths {
                             tokio::task::spawn_blocking(move || {
-                                fallback_write_target(
-                                    &raw_path,
-                                    workspace.as_deref(),
-                                    home.as_deref(),
-                                )
+                                raw_paths
+                                    .into_iter()
+                                    .map(|raw_path| {
+                                        fallback_write_target(
+                                            &raw_path,
+                                            workspace.as_deref(),
+                                            home.as_deref(),
+                                        )
+                                    })
+                                    .collect::<Option<Vec<_>>>()
                             })
                             .await
                             .ok()
@@ -716,24 +718,40 @@ async fn concurrent_execution_wave(
                         } else {
                             None
                         };
-                        let path_key = resolved
-                            .as_deref()
-                            .map(crate::workspace_tools::files::normalized_write_key);
+                        let path_keys: Vec<(PathBuf, (u64, u64))> = resolved
+                            .unwrap_or_default()
+                            .iter()
+                            .map(|path| {
+                                (
+                                    crate::workspace_tools::files::normalized_write_key(path),
+                                    range,
+                                )
+                            })
+                            .collect();
                         Some(Prepared::Read {
                             offset,
                             call,
                             read_only,
-                            workspace_scan: path_key.is_none(),
-                            path_key,
+                            workspace_scan: path_keys.is_empty(),
+                            path_keys,
                         })
                     } else {
-                        let workspace_scan =
-                            matches!(call.name.as_str(), "glob" | "grep" | "lsp");
+                        let workspace_scan = !matches!(
+                            call.name.as_str(),
+                            "web_fetch"
+                                | "web_search"
+                                | "recall"
+                                | "sessions"
+                                | "terminal"
+                                | "settings"
+                                | "tool_search"
+                                | "wait"
+                        );
                         Some(Prepared::Read {
                             offset,
                             call,
                             read_only,
-                            path_key: None,
+                            path_keys: Vec::new(),
                             workspace_scan,
                         })
                     }
@@ -790,6 +808,8 @@ async fn concurrent_execution_wave(
     .await;
 
     let mut read_paths = HashSet::new();
+    let mut read_ranges: std::collections::HashMap<PathBuf, Vec<(u64, u64)>> =
+        std::collections::HashMap::new();
     let mut written_paths = HashSet::new();
     let mut has_workspace_scan = false;
     let mut all_read_only = true;
@@ -803,21 +823,33 @@ async fn concurrent_execution_wave(
                 offset,
                 call,
                 read_only,
-                path_key,
+                path_keys,
                 workspace_scan,
             } => {
                 if workspace_scan && !written_paths.is_empty() {
                     break;
                 }
-                if let Some(ref key) = path_key
-                    && written_paths.contains(key)
+                if path_keys.iter().any(|(key, _)| written_paths.contains(key)) {
+                    break;
+                }
+                if call.name == "read"
+                    && path_keys.iter().any(|(key, (start, end))| {
+                        read_ranges.get(key).is_some_and(|ranges| {
+                            ranges
+                                .iter()
+                                .any(|&(existing_start, existing_end)| {
+                                    *start <= existing_end && existing_start <= *end
+                                })
+                        })
+                    })
                 {
                     break;
                 }
                 if workspace_scan {
                     has_workspace_scan = true;
                 }
-                if let Some(key) = path_key {
+                for (key, range) in path_keys {
+                    read_ranges.entry(key.clone()).or_default().push(range);
                     read_paths.insert(key);
                 }
                 all_read_only &= read_only;
@@ -847,6 +879,38 @@ async fn concurrent_execution_wave(
     }
     let limit = if all_read_only { 16 } else { 8 };
     Some((segment, limit))
+}
+
+fn read_raw_paths(call: &ToolCall) -> Option<Vec<String>> {
+    if let Some(path) = call.input.get("path").and_then(serde_json::Value::as_str) {
+        return Some(vec![path.to_owned()]);
+    }
+    let paths = call.input.get("paths")?.as_array()?;
+    if paths.is_empty() {
+        return None;
+    }
+    paths
+        .iter()
+        .map(|item| item.as_str().map(str::to_owned))
+        .collect()
+}
+
+fn read_line_range(call: &ToolCall) -> (u64, u64) {
+    let parse_pos = |key: &str| -> Option<u64> {
+        let value = call.input.get(key)?;
+        let n = match value {
+            serde_json::Value::Number(n) => n.as_f64()?,
+            serde_json::Value::String(s) => s.trim().parse::<f64>().ok()?,
+            _ => return None,
+        };
+        (n.fract() == 0.0 && n >= 1.0 && n <= u64::MAX as f64).then_some(n as u64)
+    };
+    let start = parse_pos("offset").unwrap_or(1);
+    let end = match parse_pos("limit") {
+        Some(limit) => start.saturating_add(limit).saturating_sub(1),
+        None => u64::MAX,
+    };
+    (start, end)
 }
 
 fn is_concurrent_read(binding: &ToolBinding, request_id: &str, call: &ToolCall) -> bool {

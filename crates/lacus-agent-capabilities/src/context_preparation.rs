@@ -413,7 +413,15 @@ pub struct ContextPreparation {
     state: Mutex<PreparationState>,
     tasks: TaskTracker,
     errors: Mutex<Vec<AgentError>>,
-    prepared: Mutex<Option<(String, u64, Arc<ModelRequest>)>>,
+    prepared: Mutex<
+        Option<(
+            String,
+            u64,
+            Option<ModelConfig>,
+            Option<RequestMetadata>,
+            Arc<ModelRequest>,
+        )>,
+    >,
     host: Arc<PrepareContextHost>,
     decorator: Option<Arc<ModelRequestDecoratorHost>>,
     policy: Option<Arc<ContextPolicy>>,
@@ -885,8 +893,13 @@ impl ContextPreparation {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .as_ref()
-            .filter(|(turn, through, _)| turn == &source.turn_id && *through == source.through)
-            .map(|(_, _, request)| request.clone());
+            .filter(|(turn, through, config, metadata, _)| {
+                turn == &source.turn_id
+                    && *through == source.through
+                    && config == &source.request.config
+                    && metadata == &source.request.metadata
+            })
+            .map(|(_, _, _, _, request)| request.clone());
         let request = match cached {
             Some(request) => request,
             None => {
@@ -907,8 +920,13 @@ impl ContextPreparation {
         *self
             .prepared
             .lock()
-            .unwrap_or_else(|error| error.into_inner()) =
-            Some((source.turn_id.clone(), source.through, request.clone()));
+            .unwrap_or_else(|error| error.into_inner()) = Some((
+            source.turn_id.clone(),
+            source.through,
+            source.request.config.clone(),
+            source.request.metadata.clone(),
+            request.clone(),
+        ));
         let request = match &self.decorator {
             Some(decorator) => decorator.0.decorate(request, cancel.clone()).await?,
             None => request,

@@ -1,5 +1,8 @@
 use crate::{
-    context_policy::{CompactionStep, ContextPolicy, configured_request, within_output},
+    context_policy::{
+        CompactionStep, ContextPolicy, MAX_TOKENS_ESCALATED_METADATA, configured_request,
+        within_output,
+    },
     context_preparation::ContextPreparation,
     history::HistoryRenderer,
     host::{CompactionStrategyHost, ContextModelHost, HostError, PrepareModelHost},
@@ -37,6 +40,8 @@ struct Request {
     preparation: Option<CancellationToken>,
     /// Calls of this request in the order they started (`step/tool-use-start`).
     started: Vec<String>,
+    /// Whether this request committed visible text (`step/text`).
+    has_text: bool,
     /// A steer was consumed while this Loop still owned the request, before
     /// its `context/prepare`: it ends Cancelled instead of being handed over.
     replaced: bool,
@@ -508,6 +513,7 @@ impl AgentLoop {
             source,
             preparation: None,
             started: Vec::new(),
+            has_text: false,
             replaced: false,
         });
         Ok(())
@@ -594,12 +600,18 @@ impl AgentLoop {
                                 source: None,
                                 preparation: None,
                                 started: Vec::new(),
+                                has_text: false,
                                 replaced: false,
                             });
                         }
                         EventKind::ContextPrepare(data) => {
                             if let Some(request) = turn.request.as_mut() {
                                 request.source = Some(data.clone());
+                            }
+                        }
+                        EventKind::Text(_) => {
+                            if let Some(request) = turn.request.as_mut() {
+                                request.has_text = true;
                             }
                         }
                         EventKind::ToolUseStart(data) => {
@@ -1147,6 +1159,7 @@ impl AgentLoop {
             .ok_or_else(|| AgentError::fault("Loop", "step outside a request"))?;
         let (turn_id, request_id) = match &event.kind {
             EventKind::ModelStart(d) => (&d.turn_id, &d.request_id),
+            EventKind::Text(d) => (&d.turn_id, &d.request_id),
             EventKind::ToolUseStart(d) => (&d.turn_id, &d.request_id),
             EventKind::ToolUse(d) => (&d.turn_id, &d.request_id),
             EventKind::ModelOutputEnd(d) => (&d.turn_id, &d.request_id),
@@ -1189,6 +1202,9 @@ impl AgentLoop {
                     request.source.clone(),
                 ));
             }
+            EventKind::Text(_) if request.stage == Stage::Model => {
+                request.has_text = true;
+            }
             EventKind::ToolUseStart(data) if request.stage == Stage::Model => {
                 request.started.push(data.call_id.clone())
             }
@@ -1214,17 +1230,22 @@ impl AgentLoop {
                             self.next_model(turn, Some(source), event.sequence)?;
                         } else if self.policy.is_some()
                             && request.calls.is_empty()
+                            && request.started.is_empty()
+                            && !request.has_text
                             && turn.max_tokens_retries < MAX_TOKENS_ESCALATION_RETRIES
                             && presentation
                                 .as_ref()
                                 .is_some_and(|info| info.reason == "max_tokens")
                             && let Some(mut source) = request.source.clone()
-                            && let Some(next_max) = escalated_max_tokens(&source.request)
+                            && let Some(next_max) =
+                                escalated_max_tokens(&source.request, turn.max_tokens_retries)
                         {
-                            Arc::make_mut(&mut source.request)
-                                .config
+                            let req = Arc::make_mut(&mut source.request);
+                            req.config.get_or_insert_default().max_tokens = Some(next_max);
+                            req.metadata
                                 .get_or_insert_default()
-                                .max_tokens = Some(next_max);
+                                .extensions
+                                .insert(MAX_TOKENS_ESCALATED_METADATA.into(), serde_json::json!(true));
                             turn.max_tokens_retries += 1;
                             self.next_model(turn, Some(source), event.sequence)?;
                         } else {
@@ -1442,7 +1463,7 @@ fn canonical_value(value: &serde_json::Value) -> String {
     }
 }
 
-fn escalated_max_tokens(request: &ModelRequest) -> Option<f64> {
+fn escalated_max_tokens(request: &ModelRequest, prior_retries: u8) -> Option<f64> {
     let snapshot = request.capability_snapshot.as_ref()?;
     let max_output = snapshot.capabilities.max_output_tokens as f64;
     let context_window = snapshot.capabilities.context_window as f64;
@@ -1453,7 +1474,16 @@ fn escalated_max_tokens(request: &ModelRequest) -> Option<f64> {
     if ceiling <= 0.0 {
         return None;
     }
-    match request.config.as_ref().and_then(|config| config.max_tokens) {
+    let configured = request.config.as_ref().and_then(|config| config.max_tokens);
+    let effective = if prior_retries == 0 {
+        let normal_allowance = (context_window * 0.169 - 16_000.0)
+            .max(8_192.0)
+            .min(max_output);
+        Some(configured.map_or(normal_allowance, |value| value.min(normal_allowance)))
+    } else {
+        configured
+    };
+    match effective {
         Some(current) if current < ceiling => Some((current * 2.0).min(ceiling)),
         Some(_) => None,
         None => Some(ceiling.min(32_768.0)),
@@ -1625,6 +1655,7 @@ impl DynPlugin for LoopPlugin {
                         "turn/start",
                         "turn/end",
                         "step/model-start",
+                        "step/text",
                         "step/tool-use-start",
                         "step/tool-use",
                         "step/model-output-end",
@@ -1653,6 +1684,7 @@ impl DynPlugin for LoopPlugin {
                                     "turn/end",
                                     "step/model-start",
                                     "context/prepare",
+                                    "step/text",
                                     "step/tool-use-start",
                                     "step/tool-use",
                                     "step/model-output-end",

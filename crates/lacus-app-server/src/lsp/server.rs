@@ -1108,7 +1108,10 @@ async fn drain(mut stderr: ChildStderr, tail: Arc<Mutex<Vec<u8>>>, done: oneshot
 fn client_capabilities() -> Value {
     json!({
         "general": { "positionEncodings": ["utf-16"] },
-        "workspace": { "workspaceFolders": true },
+        "workspace": {
+            "workspaceFolders": true,
+            "symbol": { "dynamicRegistration": false },
+        },
         "textDocument": {
             "synchronization": { "dynamicRegistration": false },
             "hover": { "contentFormat": ["markdown", "plaintext"] },
@@ -1118,7 +1121,6 @@ fn client_capabilities() -> Value {
             "documentSymbol": { "hierarchicalDocumentSymbolSupport": true },
             "diagnostic": { "dynamicRegistration": false, "relatedDocumentSupport": false },
         },
-        "workspace": { "symbol": { "dynamicRegistration": false } },
         "experimental": { "serverStatusNotification": true },
     })
 }

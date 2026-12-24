@@ -1005,16 +1005,33 @@ impl ContextPolicy {
         cancel: CancellationToken,
         cancelled: &(dyn Fn() -> String + Sync),
     ) -> Result<Arc<ModelRequest>, HostError> {
+        let (request, max_tokens_escalated) = strip_max_tokens_escalated(request);
         let model = self
             .resolver
             .resolve(request.clone(), cancel.clone())
             .await?;
-        let request = within_output(request, model.as_ref());
+        let request = if max_tokens_escalated {
+            request
+        } else {
+            within_output(request, model.as_ref())
+        };
         let (request, input) = self
             .prepare_estimated(
-                request, model, source, context, history, events, cancel, cancelled,
+                request,
+                model.clone(),
+                source,
+                context,
+                history,
+                events,
+                cancel,
+                cancelled,
             )
             .await?;
+        let request = if max_tokens_escalated {
+            within_escalated_output(request, model.as_ref(), input)
+        } else {
+            request
+        };
         *self.prepared.lock().unwrap() = Some((request.clone(), input));
         Ok(request)
     }
@@ -3166,6 +3183,62 @@ fn regrown(view: &View, start: Option<(&TimelinePosition, u64)>, model: &dyn Con
         .map(|entry| count(vec![entry.message.as_ref().clone()]) - empty)
         .sum();
     new >= RETAINED_SHARE * input_budget(model)
+}
+
+pub(crate) const MAX_TOKENS_ESCALATED_METADATA: &str = "lacusMaxTokensEscalated";
+
+fn strip_max_tokens_escalated(request: Arc<ModelRequest>) -> (Arc<ModelRequest>, bool) {
+    let escalated = request
+        .metadata
+        .as_ref()
+        .and_then(|meta| meta.extensions.get(MAX_TOKENS_ESCALATED_METADATA))
+        .and_then(serde_json::Value::as_bool)
+        == Some(true);
+    if !escalated {
+        return (request, false);
+    }
+    let mut request = Arc::unwrap_or_clone(request);
+    if let Some(meta) = request.metadata.as_mut() {
+        meta.extensions.remove(MAX_TOKENS_ESCALATED_METADATA);
+        if meta.session_id.is_none()
+            && meta.run_id.is_none()
+            && meta.trace_id.is_none()
+            && meta.turn_id.is_none()
+            && meta.startup.is_none()
+            && meta.extensions.is_empty()
+        {
+            request.metadata = None;
+        }
+    }
+    (Arc::new(request), true)
+}
+
+fn within_escalated_output(
+    request: Arc<ModelRequest>,
+    model: &dyn ContextModel,
+    estimated_input: f64,
+) -> Arc<ModelRequest> {
+    let model_max = request
+        .capability_snapshot
+        .as_ref()
+        .map(|snap| snap.capabilities.max_output_tokens as f64)
+        .filter(|&limit| limit > 0.0)
+        .unwrap_or_else(|| model.output_tokens());
+    let remaining = (model.context_window() - estimated_input).floor().max(0.0);
+    let allowance = model_max.min(remaining).max(model.output_tokens().min(remaining));
+    let over = request
+        .config
+        .as_ref()
+        .and_then(|config| config.max_tokens)
+        .is_some_and(|max| max > allowance);
+    if !over || allowance <= 0.0 {
+        return request;
+    }
+    let mut request = Arc::unwrap_or_clone(request);
+    if let Some(config) = request.config.as_mut() {
+        config.max_tokens = Some(allowance);
+    }
+    Arc::new(request)
 }
 
 /// `request` with its `maxTokens` within the output allowance, so a request

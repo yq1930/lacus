@@ -819,7 +819,7 @@ impl ChannelModel {
         .await
     }
 }
-fn channel_builder(model: Arc<ChannelModel>) -> AgentBuilder {
+fn channel_builder<M: ModelDriver + 'static>(model: Arc<M>) -> AgentBuilder {
     let mut builder = AgentBuilder::new(AgentConfig::default());
     builder
         .session_value(Arc::new(HistoryRenderer::default()))
@@ -1487,6 +1487,34 @@ fn assert_steer_after_terminal(events: &[Arc<AgentEvent>], hold: &TerminalHold, 
     assert!(echoed(events, "STEER-MARKER"));
 }
 
+/// Fails its first call without emitting output once released; later calls
+/// echo.
+#[derive(Default)]
+struct FailingModel {
+    started: Notify,
+    fail: Notify,
+    calls: AtomicUsize,
+}
+impl ModelDriver for FailingModel {
+    fn invoke(
+        &self,
+        request: Arc<ModelRequest>,
+        connection: lacus_agent_capabilities::host::ModelConnection,
+        cancel: CancellationToken,
+    ) -> HostFuture<'_, ModelStream> {
+        if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            return Box::pin(async move {
+                self.started.notify_one();
+                tokio::select! {
+                    _ = self.fail.notified() => Err(HostError::failed("model call failed")),
+                    _ = cancel.cancelled() => Err(HostError::Cancelled("cancelled".into())),
+                }
+            });
+        }
+        EchoModel.invoke(request, connection, cancel)
+    }
+}
+
 /// A model call that fails without output and a steer consumed by
 /// ModelProvider meanwhile: the final recheck, the terminal and releasing
 /// the call are one step under ModelProvider's state, so the steer is
@@ -1495,7 +1523,7 @@ fn assert_steer_after_terminal(events: &[Arc<AgentEvent>], hold: &TerminalHold, 
 /// terminal (time-bus §4).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_steer_is_not_consumed_between_a_failed_call_and_its_terminal() {
-    let (model, chunks) = channel_model();
+    let model = Arc::new(FailingModel::default());
     let mut builder = channel_builder(model.clone());
     let (gate, hold) = hold_terminal(&mut builder);
     defaults::install(&mut builder);
@@ -1507,12 +1535,12 @@ async fn a_steer_is_not_consumed_between_a_failed_call_and_its_terminal() {
         .submit("first".into(), InputMode::Queue, "main")
         .await
         .unwrap();
-    model.invoked().await;
+    soon(model.started.notified()).await;
     hold_steer(&session, &gate, &hold).await;
-    drop(chunks);
+    model.fail.notify_one();
     soon(session.idle("main")).await.unwrap();
     let events = chain_events(&session, "main", ..).await.unwrap();
-    assert_steer_after_terminal(&events, &hold, "Provider stream ended without message_stop");
+    assert_steer_after_terminal(&events, &hold, "model call failed");
     soon(agent.close()).await.unwrap();
 }
 

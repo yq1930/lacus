@@ -162,6 +162,10 @@ struct TerminalTool {
 }
 
 impl ToolHandler for TerminalTool {
+    fn is_read_only_hint(&self) -> bool {
+        true
+    }
+
     fn execute(
         &self,
         call: ToolCall,

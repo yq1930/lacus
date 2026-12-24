@@ -213,6 +213,10 @@ struct SessionsTool {
 }
 
 impl ToolHandler for SessionsTool {
+    fn is_read_only_hint(&self) -> bool {
+        true
+    }
+
     fn execute(
         &self,
         call: ToolCall,

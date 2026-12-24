@@ -846,6 +846,10 @@ impl DynPlugin for LspSessionPlugin {
 struct LspToolHandler(Arc<SessionState>);
 
 impl ToolHandler for LspToolHandler {
+    fn is_read_only_hint(&self) -> bool {
+        true
+    }
+
     fn execute(
         &self,
         call: ToolCall,
