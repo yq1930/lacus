@@ -318,6 +318,29 @@ impl Collaboration {
                 subagent_effort,
             );
         }
+        // Short-lived subagent members should use 5m default cache retention
+        // (avoiding Anthropic's 2.0x 1h write tax), and parallel members of the
+        // same leader + profile share one stable OpenAI promptCacheKey shard.
+        {
+            use sha2::{Digest, Sha256};
+            let mut hasher = Sha256::new();
+            hasher.update(leader_id.as_bytes());
+            hasher.update(b"\0");
+            hasher.update(host.agent_id.as_bytes());
+            let digest = hasher.finalize();
+            let mut hex = String::with_capacity(24);
+            for byte in &digest[..12] {
+                use std::fmt::Write as _;
+                let _ = write!(&mut hex, "{byte:02x}");
+            }
+            let extensions = &mut config.model.metadata.get_or_insert_default().extensions;
+            extensions
+                .entry("promptCacheRetention")
+                .or_insert_with(|| serde_json::json!("default"));
+            extensions
+                .entry("promptCacheKey")
+                .or_insert_with(|| serde_json::json!(format!("lacus-m-{hex}")));
+        }
         let version = match self.index.version_of(leader_id) {
             Some(version) => version,
             None => {

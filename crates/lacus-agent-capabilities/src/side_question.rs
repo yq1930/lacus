@@ -162,6 +162,8 @@ struct AskParams {
     #[serde(rename = "sessionId")]
     _session_id: String,
     text: String,
+    #[serde(default)]
+    branch_id: Option<String>,
 }
 
 impl Part {
@@ -173,9 +175,14 @@ impl Part {
                 "text must hold 1 to {QUESTION_CHARS} characters"
             )));
         }
+        let branch_id = params
+            .branch_id
+            .as_deref()
+            .filter(|id| !id.is_empty())
+            .unwrap_or("main");
         let preparation = self
             .tree
-            .get("main")
+            .get(branch_id)
             .and_then(|branch| branch.service::<ContextPreparation>())
             .map_err(|error| RpcError::service("unavailable", error.to_string()))?;
         let Some((request, content)) = preparation

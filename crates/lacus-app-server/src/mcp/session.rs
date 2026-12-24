@@ -912,75 +912,85 @@ fn mcp_defer_threshold() -> usize {
 }
 
 /// Restores deferred MCP tools activated before an idle unload or restart
-/// from the branch's latest adopted configuration, so the next request keeps
-/// the same tool list and KV-cache prefix.
+/// across all session branches from each branch's latest adopted configuration,
+/// so both main and forked branches keep the same tool list and KV-cache prefix.
 async fn hydrate_activated(owner: &McpSession) {
     let Some(tree) = owner.ctx.get::<TreeCommands>() else {
         return;
     };
-    let query = TimelineQuery {
-        omit_request_bodies: true,
-        scope: TimelineQueryScope::Branch,
-        from_event: None,
-        from_sequence: None,
-        order_by: TimelineQueryOrderBy::Sequence,
-        direction: TimelineQueryDirection::Descending,
-        include_publishing: true,
-        kinds: vec!["context/configured".into()],
-        flags: Vec::new(),
-        event_id: None,
-        predicate: None,
-        limit: std::num::NonZeroU64::MIN,
-        offset: 0,
-    };
-    let Ok(reply) = tree.query("main".into(), query).await else {
-        return;
-    };
-    let Some(event) = reply.events.first() else {
-        return;
-    };
-    let EventKind::ContextConfigured(data) = &event.kind else {
-        return;
-    };
-    let Some(tools) = &data.settings.tools else {
-        return;
-    };
-    let mut deferred = owner.deferred.lock().unwrap_or_else(|e| e.into_inner());
-    let tool_sources = &data.settings.tool_sources;
-    let mut has_search = false;
-    let mut inline_ids = BTreeSet::new();
-    for source in tool_sources {
-        if source.key == "mcp:search" {
-            has_search = true;
-        } else if let Some(server) = source.key.strip_prefix("mcp:") {
-            if !server.is_empty() && server != "~activated" {
-                inline_ids.insert(server.to_owned());
-            }
+    let mut branches: Vec<String> = tree.list().into_iter().map(|info| info.id).collect();
+    if branches.is_empty() {
+        branches.push("main".into());
+    }
+    let mut configured_events = Vec::new();
+    for branch_id in branches {
+        let query = TimelineQuery {
+            omit_request_bodies: true,
+            scope: TimelineQueryScope::Branch,
+            from_event: None,
+            from_sequence: None,
+            order_by: TimelineQueryOrderBy::Sequence,
+            direction: TimelineQueryDirection::Descending,
+            include_publishing: true,
+            kinds: vec!["context/configured".into()],
+            flags: Vec::new(),
+            event_id: None,
+            predicate: None,
+            limit: std::num::NonZeroU64::MIN,
+            offset: 0,
+        };
+        if let Ok(reply) = tree.query(branch_id, query).await
+            && let Some(event) = reply.events.into_iter().next()
+        {
+            configured_events.push(event);
         }
     }
-    deferred.inline_servers.extend(inline_ids);
-    if !tool_sources.is_empty() && !has_search {
-        // The adopted configuration had no deferred search source, so every
-        // MCP tool was inline; hydrating `activated` would duplicate them.
-        deferred.activated_fingerprint.clear();
+    if configured_events.is_empty() {
         return;
     }
-    for tool in tools {
-        // Only MCP contributions (dynamic tools carrying MCP metadata) belong
-        // in the deferred activation set; built-ins such as read/write/exec
-        // must never pollute it.
-        let Some(server) = tool
-            .metadata
-            .as_ref()
-            .and_then(|metadata| metadata.mcp_server_id.as_deref())
-        else {
+    let mut deferred = owner.deferred.lock().unwrap_or_else(|e| e.into_inner());
+    for event in &configured_events {
+        let EventKind::ContextConfigured(data) = &event.kind else {
             continue;
         };
-        if tool.source != ToolSource::Dynamic || deferred.inline_servers.contains(server) {
+        let Some(tools) = &data.settings.tools else {
+            continue;
+        };
+        let tool_sources = &data.settings.tool_sources;
+        let mut has_search = false;
+        let mut inline_ids = BTreeSet::new();
+        for source in tool_sources {
+            if source.key == "mcp:search" {
+                has_search = true;
+            } else if let Some(server) = source.key.strip_prefix("mcp:") {
+                if !server.is_empty() && server != "~activated" {
+                    inline_ids.insert(server.to_owned());
+                }
+            }
+        }
+        deferred.inline_servers.extend(inline_ids);
+        if !tool_sources.is_empty() && !has_search {
+            // This branch's adopted configuration had no deferred search source,
+            // so every MCP tool was inline; hydrating `activated` would duplicate them.
             continue;
         }
-        if !deferred.activated.iter().any(|name| name == &tool.name) {
-            deferred.activated.push(tool.name.clone());
+        for tool in tools {
+            // Only MCP contributions (dynamic tools carrying MCP metadata) belong
+            // in the deferred activation set; built-ins such as read/write/exec
+            // must never pollute it.
+            let Some(server) = tool
+                .metadata
+                .as_ref()
+                .and_then(|metadata| metadata.mcp_server_id.as_deref())
+            else {
+                continue;
+            };
+            if tool.source != ToolSource::Dynamic || deferred.inline_servers.contains(server) {
+                continue;
+            }
+            if !deferred.activated.iter().any(|name| name == &tool.name) {
+                deferred.activated.push(tool.name.clone());
+            }
         }
     }
     deferred.activated_fingerprint.clear();

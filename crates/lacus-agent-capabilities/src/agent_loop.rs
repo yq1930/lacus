@@ -41,6 +41,8 @@ struct Request {
     /// its `context/prepare`: it ends Cancelled instead of being handed over.
     replaced: bool,
 }
+const MAX_TOKENS_ESCALATION_RETRIES: u8 = 2;
+
 struct Turn {
     id: String,
     /// `turn/start` was dispatched; before that the turn only guards
@@ -52,6 +54,8 @@ struct Turn {
     /// Set for a turn rebuilt after a reload: it ends Failed once its
     /// outstanding operations have terminals, and starts no new work.
     failed: Option<String>,
+    /// Number of automatic `max_tokens` escalations attempted in this turn.
+    max_tokens_retries: u8,
 }
 #[derive(PartialEq, Eq)]
 enum ModelPartsKey {
@@ -222,6 +226,7 @@ impl AgentLoop {
             ending: false,
             interrupted: None,
             failed: None,
+            max_tokens_retries: 0,
         });
         self.timeline
             .append(EventKind::TurnStart(TurnStartData { turn_id: id }).into())?;
@@ -573,6 +578,7 @@ impl AgentLoop {
                         ending: false,
                         interrupted: None,
                         failed: None,
+                        max_tokens_retries: 0,
                     });
                 }
                 EventKind::TurnEnd(_) => *slot = None,
@@ -1191,7 +1197,11 @@ impl AgentLoop {
             }
             EventKind::ModelOutputEnd(data) if request.stage == Stage::Model => {
                 match &data.outcome {
-                    ModelOutputOutcome::Failed { error, budget, .. } => {
+                    ModelOutputOutcome::Failed {
+                        error,
+                        budget,
+                        presentation,
+                    } => {
                         if self.policy.is_some()
                             && budget.is_some()
                             && request
@@ -1201,6 +1211,21 @@ impl AgentLoop {
                         {
                             let mut source = request.source.clone().expect("checked source");
                             source.recovery = budget.clone();
+                            self.next_model(turn, Some(source), event.sequence)?;
+                        } else if self.policy.is_some()
+                            && request.calls.is_empty()
+                            && turn.max_tokens_retries < MAX_TOKENS_ESCALATION_RETRIES
+                            && presentation
+                                .as_ref()
+                                .is_some_and(|info| info.reason == "max_tokens")
+                            && let Some(mut source) = request.source.clone()
+                            && let Some(next_max) = escalated_max_tokens(&source.request)
+                        {
+                            Arc::make_mut(&mut source.request)
+                                .config
+                                .get_or_insert_default()
+                                .max_tokens = Some(next_max);
+                            turn.max_tokens_retries += 1;
                             self.next_model(turn, Some(source), event.sequence)?;
                         } else {
                             self.end(
@@ -1414,6 +1439,24 @@ fn canonical_value(value: &serde_json::Value) -> String {
             format!("[{}]", items.join(","))
         }
         other => serde_json::to_string(other).unwrap_or_default(),
+    }
+}
+
+fn escalated_max_tokens(request: &ModelRequest) -> Option<f64> {
+    let snapshot = request.capability_snapshot.as_ref()?;
+    let max_output = snapshot.capabilities.max_output_tokens as f64;
+    let context_window = snapshot.capabilities.context_window as f64;
+    if max_output <= 0.0 || context_window <= 0.0 {
+        return None;
+    }
+    let ceiling = max_output.min((context_window * 0.5).floor());
+    if ceiling <= 0.0 {
+        return None;
+    }
+    match request.config.as_ref().and_then(|config| config.max_tokens) {
+        Some(current) if current < ceiling => Some((current * 2.0).min(ceiling)),
+        Some(_) => None,
+        None => Some(ceiling.min(32_768.0)),
     }
 }
 

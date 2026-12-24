@@ -206,9 +206,11 @@ impl DecorateModelRequest for Decorator {
                 let Some(metadata) = request.metadata.as_ref() else {
                     return Ok(request);
                 };
-                if !metadata
+                if metadata
                     .extensions
-                    .contains_key(PROMPT_CACHE_RETENTION_EXTENSION)
+                    .get(PROMPT_CACHE_RETENTION_EXTENSION)
+                    .and_then(serde_json::Value::as_str)
+                    != Some("extended")
                 {
                     return Ok(request);
                 }
@@ -220,9 +222,12 @@ impl DecorateModelRequest for Decorator {
                 }));
             }
             let mut metadata = request.metadata.clone().unwrap_or_default();
+            // Respect explicit session-level retention (e.g. short-lived member
+            // subagents opting into 5m "default" to avoid 2.0x 1h write tax).
             metadata
                 .extensions
-                .insert(PROMPT_CACHE_RETENTION_EXTENSION.into(), json!("extended"));
+                .entry(PROMPT_CACHE_RETENTION_EXTENSION)
+                .or_insert_with(|| json!("extended"));
             Ok(Arc::new(ModelRequest {
                 metadata: Some(metadata),
                 ..(*request).clone()
