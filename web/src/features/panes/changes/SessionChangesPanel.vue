@@ -20,6 +20,7 @@ import FileContextMenu from "../files/FileContextMenu.vue"
 import { fileLanguage } from "../files/file-language"
 import { runStageBatched } from "../git/stage-batch"
 import { sessionChanges, workspacePath, type FileEdit } from "./session-changes"
+import { useDiffListKeyboard } from "./useDiffListKeyboard"
 
 /**
  * The detail panel's review of what the Session's main line changed: every
@@ -757,40 +758,43 @@ function openSelectedChange(): void {
   else void openInFiles(item.row.file.path, tree.value?.root)
 }
 
-function onPanelKeydown(event: KeyboardEvent): void {
-  if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return
-  if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return
-  if (drafting.value !== undefined) return
-  const target = event.target
-  if (typeof Element !== "undefined" && target instanceof Element && (target.closest("input, textarea, select, [contenteditable='true']") !== null || (target instanceof HTMLElement && target.isContentEditable))) return
-  if (typeof document !== "undefined" && typeof document.querySelector === "function" && document.querySelector("dialog[open]") !== null) return
-  const root = panel.value
-  if (root !== undefined && typeof Node !== "undefined" && target instanceof Node && !root.contains(target)) return
-  switch (event.key) {
-    case "j":
-      event.preventDefault()
-      moveActiveChange(1)
-      break
-    case "k":
-      event.preventDefault()
-      moveActiveChange(-1)
-      break
-    case "v":
-      event.preventDefault()
-      toggleSelectedReviewedChange()
-      break
-    case "Enter":
-    case " ":
-      if (typeof Element !== "undefined" && target instanceof Element && target.closest("button, a, [role='button'], [role='checkbox'], summary") !== null) return
-      event.preventDefault()
-      toggleSelectedChangeFold()
-      break
-    case "o":
-      event.preventDefault()
-      openSelectedChange()
-      break
-  }
+const shortcutsOpen = ref(false)
+const diffRefs = new Map<string, InstanceType<typeof DiffLines>>()
+function trackDiffRef(key: string, instance: unknown): void {
+  if (instance === null || instance === undefined) diffRefs.delete(key)
+  else diffRefs.set(key, instance as InstanceType<typeof DiffLines>)
 }
+function activeDiffViewer(): InstanceType<typeof DiffLines> | undefined {
+  const item = selectedChange()
+  if (item === undefined) return undefined
+  if (item.kind === "tree") return diffRefs.get(treeKey(item.row.key))
+  const prefix = `${turnKey(item.file.path)}:`
+  for (const [key, instance] of diffRefs) {
+    if (key.startsWith(prefix)) return instance
+  }
+  return undefined
+}
+function stageSelectedChange(stage: boolean): void {
+  const item = selectedChange()
+  if (item === undefined || item.kind !== "tree") return
+  if (stage && !item.staged) void stageFile(item.row.file)
+  else if (!stage && item.staged) void unstageFile(item.row.file)
+}
+
+const onPanelKeydown = useDiffListKeyboard({
+  root: panel,
+  disabled: () => drafting.value !== undefined,
+  helpOpen: shortcutsOpen,
+  onMoveFile: moveActiveChange,
+  onMoveHunk: (step) => activeDiffViewer()?.goToHunk(step),
+  onStage: () => stageSelectedChange(true),
+  onUnstage: () => stageSelectedChange(false),
+  onToggleReviewed: toggleSelectedReviewedChange,
+  onToggleDiffMode: () => activeDiffViewer()?.toggleMode(),
+  onToggleFold: toggleSelectedChangeFold,
+  onOpen: openSelectedChange,
+  onToggleHelp: () => { shortcutsOpen.value = !shortcutsOpen.value },
+})
 
 function unifiedHunks(lines: readonly DiffLine[]): string {
   const hunks: string[] = []
@@ -1095,8 +1099,8 @@ async function copyAllPatch(): Promise<void> {
   await copyDiff(visiblePatch.value)
 }
 
-function showShortcutHint(): void {
-  toast.push({ tone: "info", title: t("sessionChanges.keyboardShortcuts") })
+function toggleShortcutLegend(): void {
+  shortcutsOpen.value = !shortcutsOpen.value
 }
 </script>
 
@@ -1124,9 +1128,26 @@ function showShortcutHint(): void {
         <button type="button" class="ui-icon-button changes-copy-all" data-variant="ghost" data-size="sm" :disabled="visiblePatch === ''" :aria-label="t('sessionChanges.copyAllPatch')" v-tooltip="t('sessionChanges.copyAllPatch')" @click="copyAllPatch">
           <Copy aria-hidden="true" />
         </button>
-        <button type="button" class="ui-icon-button changes-shortcuts" data-variant="ghost" data-size="xs" :aria-label="t('sessionChanges.keyboardShortcuts')" v-tooltip="t('sessionChanges.keyboardShortcuts')" @click="showShortcutHint">
-          <Keyboard aria-hidden="true" />
-        </button>
+        <div class="changes-shortcuts-wrap">
+          <button type="button" class="ui-icon-button changes-shortcuts" data-variant="ghost" data-size="xs" :aria-expanded="shortcutsOpen" :aria-label="t('diff.legendTitle')" v-tooltip="t('diff.legendTitle')" @click="toggleShortcutLegend">
+            <Keyboard aria-hidden="true" />
+          </button>
+          <div v-if="shortcutsOpen" class="ui-popover changes-shortcuts-popover" role="dialog" :aria-label="t('diff.legendTitle')">
+            <div class="changes-legend-head">
+              <strong>{{ t("diff.legendTitle") }}</strong>
+              <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-label="t('common.close')" @click="shortcutsOpen = false"><X aria-hidden="true" /></button>
+            </div>
+            <dl class="changes-legend-list">
+              <div><dt><kbd class="ui-kbd">j</kbd><kbd class="ui-kbd">k</kbd></dt><dd>{{ t("diff.legendFiles") }}</dd></div>
+              <div><dt><kbd class="ui-kbd">]</kbd><kbd class="ui-kbd">[</kbd></dt><dd>{{ t("diff.legendHunks") }}</dd></div>
+              <div><dt><kbd class="ui-kbd">s</kbd><kbd class="ui-kbd">u</kbd></dt><dd>{{ t("diff.legendStage") }}</dd></div>
+              <div><dt><kbd class="ui-kbd">v</kbd></dt><dd>{{ t("diff.legendReview") }}</dd></div>
+              <div><dt><kbd class="ui-kbd">d</kbd></dt><dd>{{ t("diff.legendMode") }}</dd></div>
+              <div><dt><kbd class="ui-kbd">o</kbd></dt><dd>{{ t("diff.legendOpen") }}</dd></div>
+              <div><dt><kbd class="ui-kbd">↵</kbd></dt><dd>{{ t("diff.legendToggle") }}</dd></div>
+            </dl>
+          </div>
+        </div>
         <button v-if="mode === 'tree'" type="button" class="ui-icon-button changes-refresh" data-variant="ghost" data-size="sm" :disabled="treeLoading" :aria-label="t('git.refresh')" v-tooltip="t('git.refresh')" @click="loadTree()">
           <RefreshCw :class="{ 'is-spinning': treeLoading }" aria-hidden="true" />
         </button>
@@ -1154,7 +1175,11 @@ function showShortcutHint(): void {
 
     <div ref="body" class="changes-body app-scroll-viewport">
       <template v-if="mode === 'turn'">
-        <div v-if="!view || view.status === 'loading' || view.loadingOlder" class="changes-empty" role="status">{{ t("common.loading") }}</div>
+        <div v-if="!view || view.status === 'loading' || view.loadingOlder" class="ui-skeleton-stack" role="status" :aria-label="t('common.loading')">
+          <span class="ui-skeleton ui-skeleton-line" style="width: 55%" />
+          <span class="ui-skeleton ui-skeleton-line" style="width: 88%" />
+          <span class="ui-skeleton ui-skeleton-line" style="width: 72%" />
+        </div>
         <div v-else-if="view.hasOlder && view.olderError" class="changes-empty" role="alert">
           <button type="button" class="ui-button" data-variant="secondary" data-size="sm" @click="chat.loadOlder(sessionId, 1)">{{ t("timeline.olderFailed") }}</button>
         </div>
@@ -1189,7 +1214,7 @@ function showShortcutHint(): void {
           <div v-if="!folded[file.path]" class="changes-file-body">
             <template v-for="(edit, index) in file.edits" :key="edit.key">
               <hr v-if="index > 0" class="changes-separator">
-              <DiffLines :lines="edit.lines" :lang="fileLanguage(file.path)" numbered pickable jumpable view-switch :marked="marked(edit)" @pick="pickEdit(file.path, edit, $event)" @jump="openInFiles(file.path, undefined, $event)">
+              <DiffLines :ref="(el) => trackDiffRef(`${turnKey(file.path)}:${edit.key}`, el)" :lines="edit.lines" :lang="fileLanguage(file.path)" numbered pickable jumpable view-switch :marked="marked(edit)" @pick="pickEdit(file.path, edit, $event)" @jump="openInFiles(file.path, undefined, $event)">
                 <template #after="{ index: line }">
                   <form v-if="drafting?.key === noteKey(edit, line)" class="review-draft" @submit.prevent="saveNote">
                     <textarea ref="draftField" v-model="draftText" class="ui-field" rows="2" :placeholder="t('review.placeholder')" :aria-label="t('review.placeholder')" @keydown.enter.exact="onNoteKeydown" @keydown="onNoteEscape" />
@@ -1269,6 +1294,7 @@ function showShortcutHint(): void {
                   <template v-else>
                     <DiffLines
                       v-if="(row.diff?.lines?.length ?? 0) > 0"
+                      :ref="(el) => trackDiffRef(treeKey(row.key), el)"
                       :lines="row.diff?.lines ?? []"
                       :lang="fileLanguage(row.file.path)"
                       numbered
@@ -1337,6 +1363,13 @@ function showShortcutHint(): void {
 .changes-review-progress[data-complete] > span { border-radius: var(--radius-pill); background: var(--success); }
 .changes-quick-filters { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
 .changes-copy-all, .changes-shortcuts, .changes-stage-reviewed { flex: none; }
+.changes-shortcuts-wrap { position: relative; flex: none; }
+.changes-shortcuts-popover { position: absolute; top: calc(100% + 4px); right: 0; width: 256px; padding: var(--space-2) var(--space-3); }
+.changes-legend-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: var(--space-2); font-size: var(--text-xs); }
+.changes-legend-list { display: grid; gap: 6px; margin: 0; font-size: var(--text-xs); }
+.changes-legend-list > div { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); }
+.changes-legend-list dt { display: inline-flex; flex: none; gap: 3px; }
+.changes-legend-list dd { margin: 0; color: var(--muted-foreground); text-align: right; }
 .changes-refresh { flex: none; }
 .changes-collapse-all { margin-left: auto; flex: none; }
 .changes-review-action[aria-pressed="true"] { background: var(--primary-soft); color: var(--primary-ink); }

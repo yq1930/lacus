@@ -264,6 +264,13 @@ const commands: Record<ShortcutCommand, (dry?: boolean) => boolean> = {
   nextAttentionSession,
   prevTurn: (dry) => jumpTurn(-1, dry),
   nextTurn: (dry) => jumpTurn(1, dry),
+  jumpNextError: (dry) => {
+    if (route.name !== "chat-session") return false
+    if (dry) return true
+    if (document.querySelector("dialog[open]") !== null) return false
+    ui.requestErrorNav(activePane.value)
+    return true
+  },
   openSettings: (dry) => {
     if (soloWindow) return false
     if (!dry && !settingsRoute.value) void router.push("/settings")
@@ -298,6 +305,11 @@ const commands: Record<ShortcutCommand, (dry?: boolean) => boolean> = {
   },
   toggleFileList: (dry) => paneCommand("files", "toggleFileList", true, dry),
   goToFile: (dry) => paneCommand("files", "goToFile", false, dry),
+  goToSymbol: (dry) => {
+    const id = sessionId.value
+    if (route.name !== "chat-session" || id === undefined || files.active[id] === undefined) return false
+    return paneCommand("files", "goToSymbol", false, dry)
+  },
   openModeMenu: (dry) => openComposerMenu("mode", dry),
   openModelMenu: (dry) => openComposerMenu("model", dry),
   attachFiles: (dry) => openComposerMenu("attach", dry),
@@ -658,7 +670,9 @@ function pressMain(event: PointerEvent): void {
         @dblclick="ui.setSplitRatio(50)"
         @keydown.left.prevent="resizeSplitBy(-5)"
         @keydown.right.prevent="resizeSplitBy(5)"
-      />
+      >
+        <span v-if="splitResizing" class="resizer-pill" aria-hidden="true">{{ Math.round(ui.splitRatio) }}% / {{ Math.round(100 - ui.splitRatio) }}%</span>
+      </div>
 
       <section v-if="splitId" class="split-region" :aria-label="t('split.region')" :data-active="ui.activePane === 'split'" @pointerdown="focusSplit" @focusin="focusSplit">
         <ChatPage :key="splitId" :session-id="splitId" pane="split" />
@@ -679,7 +693,10 @@ function pressMain(event: PointerEvent): void {
         @dblclick="ui.setDetailWidth(420)"
         @keydown.left.prevent="resizeBy(16)"
         @keydown.right.prevent="resizeBy(-16)"
-      />
+      >
+        <span v-if="resizing" class="resizer-pill" aria-hidden="true">{{ Math.round(ui.detailWidth) }}px · {{ t("shell.doubleClickReset") }}</span>
+      </div>
+      <div v-if="detailDrawer && sessionId" class="detail-scrim" aria-hidden="true" @pointerdown="panes.close(sessionId)" />
       <aside v-if="detailOpen && sessionId" class="detail-region" data-active="true" :aria-label="t('detail.panel')" @pointerdown="panes.focused = true" @focusin="panes.focused = true">
         <DetailPanel :session-id="sessionId" />
       </aside>
@@ -693,6 +710,10 @@ function pressMain(event: PointerEvent): void {
 </template>
 
 <style scoped>
+.resizer-pill { position: absolute; top: 50%; left: 50%; z-index: var(--z-popover); padding: 3px 9px; border: 1px solid color-mix(in oklab, var(--primary) 35%, var(--border)); border-radius: var(--radius-pill); background: var(--card); color: var(--foreground); font-family: var(--font-mono); font-size: var(--text-2xs); font-variant-numeric: tabular-nums; white-space: nowrap; box-shadow: var(--shadow-pop); pointer-events: none; transform: translate(-50%, -50%); }
+.detail-scrim { position: absolute; inset: 0; z-index: calc(var(--z-popover) - 2); background: rgb(2 7 19 / 18%); animation: detail-scrim-in var(--duration-fast) var(--ease-out) both; }
+@keyframes detail-scrim-in { from { opacity: 0; } }
+@media (prefers-reduced-motion: reduce) { .detail-scrim { animation: none; } }
 .sidebar-host { display: flex; grid-column: 1; min-width: 0; min-height: 0; }
 .sidebar-host > :deep(.app-sidebar) { width: 100%; min-width: 0; flex: 1; }
 .drawer-content > .sidebar-host { height: 100%; }

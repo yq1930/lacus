@@ -761,9 +761,11 @@ const lineHunks = computed(() => {
   })
   return map
 })
-const hunkPosition = ref(0)
+const hunkPosition = ref(-1)
 const activeHunk = ref<number>()
 let hunkFlashTimer: ReturnType<typeof setTimeout> | undefined
+let hunkScrollLockUntil = 0
+let hunkObserver: IntersectionObserver | undefined
 const copiedHunk = ref<number>()
 let copiedHunkTimer: ReturnType<typeof setTimeout> | undefined
 
@@ -797,14 +799,31 @@ function emitHunk(action: "stage" | "unstage" | "discard" | "ask", hunk: DiffHun
 function goToHunk(step: 1 | -1): void {
   const count = hunks.value.length
   if (count === 0) return
-  const next = ((hunkPosition.value + step) % count + count) % count
+  const current = hunkPosition.value
+  const next = current < 0
+    ? (step === 1 ? 0 : count - 1)
+    : ((current + step) % count + count) % count
   hunkPosition.value = next
+  hunkScrollLockUntil = performance.now() + 450
   const element = root.value?.querySelector?.<HTMLElement>(`[data-hunk-index="${next}"]`)
   const reduce = typeof window !== "undefined" && typeof window.matchMedia === "function" && window.matchMedia("(prefers-reduced-motion: reduce)").matches
   element?.scrollIntoView?.({ behavior: reduce ? "auto" : "smooth", block: "start" })
   activeHunk.value = next
   clearTimeout(hunkFlashTimer)
   hunkFlashTimer = setTimeout(() => { activeHunk.value = undefined }, 1200)
+}
+
+function toggleMode(): void {
+  if (props.viewSwitch !== true) return
+  setMode(selectedMode.value === "split" ? "unified" : "split")
+}
+
+function activeHunkPayload(): { header: string; patch: string } | undefined {
+  const list = hunks.value
+  if (list.length === 0) return undefined
+  const index = Math.min(list.length - 1, Math.max(0, hunkPosition.value))
+  const target = list[index]
+  return target === undefined ? undefined : hunkPayload(target)
 }
 
 function hunkPatch(hunk: DiffHunk): string {
@@ -836,11 +855,12 @@ function copyLineHunk(index: number): void {
 }
 
 watch(() => props.lines, () => {
-  hunkPosition.value = 0
+  hunkPosition.value = -1
   activeHunk.value = undefined
   copiedHunk.value = undefined
   clearTimeout(hunkFlashTimer)
   clearTimeout(copiedHunkTimer)
+  observeHunks()
 })
 
 const SPLIT_MIN_WIDTH = 560
@@ -877,8 +897,31 @@ function measureWidth(): void {
   width.value = element.clientWidth
 }
 
+function observeHunks(): void {
+  hunkObserver?.disconnect()
+  hunkObserver = undefined
+  if (typeof IntersectionObserver === "undefined" || root.value === undefined || hunks.value.length < 2) return
+  const headers = [...root.value.querySelectorAll<HTMLElement>("[data-hunk-index]")]
+  if (headers.length < 2) return
+  const visible = new Set<number>()
+  hunkObserver = new IntersectionObserver((entries) => {
+    for (const entry of entries) {
+      const idx = Number((entry.target as HTMLElement).dataset.hunkIndex)
+      if (!Number.isInteger(idx)) continue
+      if (entry.isIntersecting) visible.add(idx)
+      else visible.delete(idx)
+    }
+    if (performance.now() < hunkScrollLockUntil || visible.size === 0) return
+    let topmost = Number.POSITIVE_INFINITY
+    for (const idx of visible) if (idx < topmost) topmost = idx
+    if (Number.isFinite(topmost)) hunkPosition.value = topmost
+  }, { threshold: 0.1 })
+  for (const el of headers) hunkObserver.observe(el)
+}
+
 function attachMeasure(): void {
   measureWidth()
+  observeHunks()
   if (observer !== undefined || measuringWindow) return
   if (typeof ResizeObserver !== "undefined" && root.value !== undefined) {
     observer = new ResizeObserver(measureWidth)
@@ -891,6 +934,8 @@ function attachMeasure(): void {
 function detachMeasure(): void {
   observer?.disconnect()
   observer = undefined
+  hunkObserver?.disconnect()
+  hunkObserver = undefined
   if (measuringWindow && typeof window !== "undefined") window.removeEventListener("resize", measureWidth)
   measuringWindow = false
 }
@@ -919,6 +964,7 @@ const hasChanges = computed(() => props.lines.some((line) => line.omitted === un
 const layout = computed<DiffMode>(() => (
   selectedMode.value === "split" && !narrow.value && (props.viewSwitch !== true || hasChanges.value) ? "split" : "unified"
 ))
+defineExpose({ goToHunk, toggleMode, activeHunkPayload })
 </script>
 
 <template>
@@ -926,7 +972,7 @@ const layout = computed<DiffMode>(() => (
     <div v-if="(viewSwitch && hasChanges && !narrow) || hunks.length >= 2" class="diff-toolbar">
       <div v-if="hunks.length >= 2" class="diff-hunk-nav" role="group" :aria-label="t('diff.hunks')">
         <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-label="t('diff.previousHunk')" v-tooltip="t('diff.previousHunk')" @click="goToHunk(-1)"><ArrowUp aria-hidden="true" /></button>
-        <span class="ui-badge diff-hunk-count" data-size="sm" data-tone="primary" data-mono>{{ hunkPosition + 1 }}/{{ hunks.length }}</span>
+        <span class="ui-badge diff-hunk-count" data-size="sm" data-tone="primary" data-mono>{{ Math.max(0, hunkPosition) + 1 }}/{{ hunks.length }}</span>
         <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-label="t('diff.nextHunk')" v-tooltip="t('diff.nextHunk')" @click="goToHunk(1)"><ArrowDown aria-hidden="true" /></button>
       </div>
       <div v-if="viewSwitch && hasChanges && !narrow" class="ui-segmented diff-view-switch" role="group" :aria-label="t('diff.view')">

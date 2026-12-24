@@ -16,7 +16,7 @@ import { useUiStore, type Pane } from "../stores/ui"
 import { sessionChanges, workspacePath } from "../features/panes/changes/session-changes"
 import { fileLink } from "../mentions"
 import { canChooseWorkspace, openSessionWindow } from "../desktop"
-import type { FileCandidate, SessionSearchHit, SessionSummary } from "../rpc/protocol"
+import type { FileCandidate, SessionChapter, SessionPrompt, SessionSearchHit, SessionSummary } from "../rpc/protocol"
 import { readSessionSearch } from "../rpc/read"
 import { readScheduleJobs, type ScheduleJob } from "../rpc/schedule"
 import { usePaletteActions, type PaletteAction } from "./palette-actions"
@@ -27,6 +27,7 @@ import { formatTokens, formatUsd } from "../features/session/composer/usage-form
 import { sessionContextPressure, sessionEstimatedCost } from "../features/sidebar/session-metrics"
 import { onStoredElsewhere } from "../stores/storage-sync"
 import { useDialogImeGuard } from "../components/dialog-ime"
+import { fuzzyMatch, fuzzySegments } from "../fuzzy-match"
 
 /**
  * ⌘K: the switcher and command palette. It finds Sessions, message text, folders and schedules, and
@@ -105,6 +106,7 @@ const category = ref<Category>("all")
 const activeKey = ref<string>()
 const matches = ref<SessionSearchHit[]>([])
 const searchedFiles = ref<FileCandidate[]>([])
+const sessionPrompts = ref<{ sessionId: string; prompts: readonly SessionPrompt[]; chapters: readonly SessionChapter[] }>()
 const fileSearching = ref(false)
 const fileSearchError = ref(false)
 const jobs = ref<ScheduleJob[]>([])
@@ -186,12 +188,7 @@ const fileSearchEntries = computed<SessionFileEntry[]>(() => {
   const sessionId = current.value
   if (sessionId === undefined) return []
   const root = (sessions.byId.get(sessionId)?.cwd ?? "").replace(/\/+$/, "")
-  const terms = filePrefixText.value.toLocaleLowerCase().split(/\s+/).filter(Boolean)
-  const matchesQuery = (relative: string, path: string): boolean => {
-    if (terms.length === 0) return true
-    const text = `${relative} ${path}`.toLocaleLowerCase()
-    return terms.every((term) => text.includes(term))
-  }
+  const q = filePrefixText.value
   const entries = new Map<string, SessionFileEntry>()
   const add = (entry: SessionFileEntry): void => {
     if (entry.relative === "") return
@@ -204,20 +201,30 @@ const fileSearchEntries = computed<SessionFileEntry[]>(() => {
     if (entry.changed) existing.changed = true
     if (entry.active) existing.active = true
   }
-  for (const entry of sessionFiles.value) {
-    if (matchesQuery(entry.relative, entry.path)) add({ ...entry })
-  }
+  for (const entry of sessionFiles.value) add({ ...entry })
   for (const candidate of searchedFiles.value) {
     if (candidate.dir) continue
     const relative = candidate.relativePath.replace(/\\/g, "/").replace(/^(?:\.\/)+/, "")
     const path = candidate.absolutePath !== "" ? candidate.absolutePath : root === "" ? relative : `${root}/${relative}`
-    if (matchesQuery(relative, path)) add({ sessionId, path, relative, open: false, changed: false, active: false })
+    add({ sessionId, path, relative, open: false, changed: false, active: false })
   }
-  return [...entries.values()].sort((left, right) =>
-    Number(right.active) - Number(left.active)
-    || Number(right.open) - Number(left.open)
-    || Number(right.changed) - Number(left.changed)
-    || left.relative.localeCompare(right.relative))
+  const scored: Array<{ entry: SessionFileEntry; score: number }> = []
+  for (const entry of entries.values()) {
+    if (q === "") {
+      scored.push({ entry, score: 0 })
+      continue
+    }
+    const hit = fuzzyMatch(q, entry.relative) ?? fuzzyMatch(q, entry.path)
+    if (hit !== null) scored.push({ entry, score: hit.score })
+  }
+  return scored
+    .sort((left, right) =>
+      right.score - left.score
+      || Number(right.entry.active) - Number(left.entry.active)
+      || Number(right.entry.open) - Number(left.entry.open)
+      || Number(right.entry.changed) - Number(left.entry.changed)
+      || left.entry.relative.localeCompare(right.entry.relative))
+    .map((item) => item.entry)
 })
 type TurnSearchEntry = { key: string; sequence: number; preview: string; chapter: boolean; error: boolean; changes: number }
 function oneLine(value: unknown): string {
@@ -266,14 +273,30 @@ const turnSearchEntries = computed<TurnSearchEntry[]>(() => {
     }
   }
   finishTurn()
+  // Merge unloaded earlier turns & chapters from `session.prompts` so `#` can jump across the whole session.
+  const remote = sessionPrompts.value?.sessionId === sessionId ? sessionPrompts.value : undefined
+  if (remote !== undefined) {
+    const knownSeq = new Set(entries.map((entry) => `${entry.chapter ? "c" : "t"}:${entry.sequence}`))
+    for (const prompt of remote.prompts) {
+      if (knownSeq.has(`t:${prompt.sequence}`)) continue
+      entries.push({ key: `turn:${prompt.sequence}`, sequence: prompt.sequence, preview: previewText(prompt.preview), chapter: false, error: false, changes: 0 })
+    }
+    for (const chapter of remote.chapters) {
+      if (knownSeq.has(`c:${chapter.sequence}`)) continue
+      const title = oneLine(chapter.title)
+      const summary = oneLine(chapter.summary ?? "")
+      entries.push({ key: `chapter:${chapter.sequence}`, sequence: chapter.sequence, preview: summary === "" ? title : `${title} — ${summary}`, chapter: true, error: false, changes: 0 })
+    }
+    entries.sort((left, right) => left.sequence - right.sequence || Number(left.chapter) - Number(right.chapter))
+  }
   return entries
 })
 const turnRows = computed<Row[]>(() => {
   const sessionId = current.value
   if (sessionId === undefined) return []
-  const terms = turnPrefixText.value.toLocaleLowerCase().split(/\s+/).filter(Boolean)
+  const q = turnPrefixText.value
   return turnSearchEntries.value
-    .filter((entry) => terms.length === 0 || terms.every((term) => `#${entry.sequence} ${entry.preview}`.toLocaleLowerCase().includes(term)))
+    .filter((entry) => q === "" || fuzzyMatch(q, `#${entry.sequence} ${entry.preview}`) !== null)
     .slice(0, LIMIT)
     .map((entry) => {
       const badges: Array<{ label: string; tone?: "primary" | "success" | "warning" | "danger" }> = []
@@ -309,8 +332,16 @@ const categories = computed<{ value: Category; label: string; count?: number }[]
 ])
 
 function matched(...fields: (string | undefined)[]): boolean {
-  const text = fields.join(" ").toLocaleLowerCase()
-  return words.value.every((word) => text.includes(word))
+  if (queryText.value === "") return true
+  const text = fields.filter((field): field is string => field !== undefined && field !== "").join(" ")
+  return fuzzyMatch(queryText.value, text) !== null
+}
+
+function labelSegments(label: string): SnippetSegment[] {
+  const q = filePrefixed.value ? filePrefixText.value : turnPrefixed.value ? turnPrefixText.value : queryText.value
+  if (q === "") return [{ text: label, hit: false }]
+  const hit = fuzzyMatch(q, label)
+  return hit === null ? [{ text: label, hit: false }] : fuzzySegments(label, hit.ranges)
 }
 
 type SnippetSegment = { text: string; hit: boolean }
@@ -339,15 +370,27 @@ function snippetSegments(snippet: string, terms: readonly string[]): SnippetSegm
  * holds, then those only their keywords hint at; each in its own order.
  */
 function matchedActions(actions: readonly PaletteAction[]): PaletteAction[] {
-  const start = queryText.value.toLocaleLowerCase()
-  const named = (action: PaletteAction): boolean => {
-    const names = `${action.label} ${action.aliases}`.toLocaleLowerCase()
-    return words.value.every((word) => names.includes(word))
-  }
-  return actions
-    .filter((action) => matched(action.label, action.meta, action.aliases, action.keywords))
-    .map((action, index) => ({ action, index, rank: action.label.toLocaleLowerCase().startsWith(start) ? 0 : named(action) ? 1 : 2 }))
-    .sort((left, right) => left.rank - right.rank || left.index - right.index)
+  const q = queryText.value
+  if (q === "") return [...actions]
+  const scored: Array<{ action: PaletteAction; index: number; tier: number; score: number }> = []
+  actions.forEach((action, index) => {
+    const labelHit = fuzzyMatch(q, action.label)
+    if (labelHit !== null) {
+      scored.push({ action, index, tier: 0, score: labelHit.score })
+      return
+    }
+    const aliasHit = fuzzyMatch(q, `${action.label} ${action.meta ?? ""} ${action.aliases}`)
+    if (aliasHit !== null) {
+      scored.push({ action, index, tier: 1, score: aliasHit.score })
+      return
+    }
+    if (action.keywords !== undefined) {
+      const kwHit = fuzzyMatch(q, action.keywords)
+      if (kwHit !== null) scored.push({ action, index, tier: 2, score: kwHit.score })
+    }
+  })
+  return scored
+    .sort((left, right) => left.tier - right.tier || right.score - left.score || left.index - right.index)
     .map(({ action }) => action)
 }
 
@@ -568,6 +611,19 @@ watch([filePrefixText, filePrefixed, current, () => ui.switcherOpen, () => conne
     }
   }, 220)
   onCleanup(() => { stale = true; clearTimeout(timer) })
+})
+
+watch([turnPrefixed, current, () => ui.switcherOpen, () => connection.phase], async ([active, sessionId, open, phase], _, onCleanup) => {
+  if (!open || !active || sessionId === undefined || phase !== "connected" || !connection.supports("session.prompts")) return
+  if (sessionPrompts.value?.sessionId === sessionId) return
+  let stale = false
+  onCleanup(() => { stale = true })
+  try {
+    const read = await chat.prompts(sessionId)
+    if (!stale) sessionPrompts.value = { sessionId, prompts: read.prompts, chapters: read.chapters }
+  } catch {
+    // Fall back to loaded rows only.
+  }
 })
 
 watch([() => ui.switcherOpen, searchesSchedules, () => connection.phase], async ([open, available, phase], _, onCleanup) => {
@@ -827,7 +883,7 @@ onBeforeUnmount(stopStoredCommands)
               <span v-if="row.state === 'waiting' || row.state === 'unread' || row.state === 'failed'" class="status-dot" :data-state="row.state" :title="t(`sidebar.state.${row.state}`)" />
             </span>
             <span class="switcher-label">
-              <span class="switcher-title">{{ row.label }}<small v-if="row.secondary" class="switcher-secondary"> · {{ row.secondary }}</small></span>
+              <span class="switcher-title"><template v-for="(part, index) in labelSegments(row.label)" :key="index"><mark v-if="part.hit" class="switcher-hit">{{ part.text }}</mark><template v-else>{{ part.text }}</template></template><small v-if="row.secondary" class="switcher-secondary"> · {{ row.secondary }}</small></span>
               <small v-if="row.snippet !== undefined" class="switcher-snippet">
                 <template v-for="(part, index) in snippetSegments(row.snippet, highlightTerms)" :key="index">
                   <mark v-if="part.hit" class="switcher-hit">{{ part.text }}</mark>

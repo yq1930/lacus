@@ -189,6 +189,8 @@ export const useUiStore = defineStore("ui", () => {
   const findRequest = ref<InterruptRequest>()
   /** ⌥⌘↑/↓: the pane whose transcript jumps to the previous or next turn. */
   const turnNavRequest = ref<TurnNavRequest>()
+  /** F8 / ⌥E: the pane whose transcript jumps to the next error. */
+  const errorNavRequest = ref<InterruptRequest>()
   /** A panel asking the Session's transcript to jump to one of its rows. */
   const transcriptJumpRequest = ref<TranscriptJumpRequest>()
   /** The composers on the page by pane, whose commands the command palette lists and runs. */
@@ -402,6 +404,10 @@ export const useUiStore = defineStore("ui", () => {
     turnNavRequest.value = { pane, direction, id: ++insertSeq }
   }
 
+  function requestErrorNav(pane: Pane): void {
+    errorNavRequest.value = { pane, id: ++insertSeq }
+  }
+
   function requestTranscriptJump(sessionId: string, target: { key?: string; sequence?: number }): void {
     transcriptJumpRequest.value = { sessionId, ...target, id: ++insertSeq }
   }
@@ -467,7 +473,7 @@ export const useUiStore = defineStore("ui", () => {
     sidebarGroupBy, sidebarSortBy, workspaceOrder, sidebarItems, setSidebarItem, sidebarShowEmpty, sidebarShowMembers,
     sessionGroups, sessionGroupOf, moveToSessionGroup, createSessionGroup, renameSessionGroup, deleteSessionGroup,
     viewingSessionId, unread, viewSession, markUnread, setUnread, markRead, markAllRead, splitSessionId, splitAvailable, visibleSplitSessionId, activePane, openSplit, closeSplit,
-    reviewNotes, addReviewNote, removeReviewNote, clearReviewNotes, composerInsert, requestComposerInsert, composerMenu, requestComposerMenu, interruptRequest, requestInterrupt, findRequest, requestFind, turnNavRequest, requestTurnNav, transcriptJumpRequest, requestTranscriptJump, shortcutsOpen, switcherOpen, statsTab,
+    reviewNotes, addReviewNote, removeReviewNote, clearReviewNotes, composerInsert, requestComposerInsert, composerMenu, requestComposerMenu, interruptRequest, requestInterrupt, findRequest, requestFind, turnNavRequest, requestTurnNav, errorNavRequest, requestErrorNav, transcriptJumpRequest, requestTranscriptJump, shortcutsOpen, switcherOpen, statsTab,
     composers, registerComposer, newSessionText, requestNewSessionText,
     approvalKeyboard,
     requestNewLine, closeNewLine, requestEndLine, closeEndLine, resetSessionTabs,

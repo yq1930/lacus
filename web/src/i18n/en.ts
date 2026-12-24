@@ -2298,6 +2298,17 @@ const en = {
   "usage.loadedWindowNote": "Based on currently loaded history; scroll up to include earlier turns.",
   "members.awaitingCount": "{count} waiting approval",
   "members.openTranscript": "Open subagent",
+  "shortcuts.jumpNextError": "Jump to next error",
+  "shortcuts.goToSymbol": "Go to symbol in file",
+  "shell.doubleClickReset": "Double-click to reset",
+  "diff.legendTitle": "Diff review shortcuts",
+  "diff.legendFiles": "Next / previous file",
+  "diff.legendHunks": "Next / previous hunk",
+  "diff.legendStage": "Stage / unstage file",
+  "diff.legendReview": "Mark reviewed & advance",
+  "diff.legendMode": "Toggle unified / split diff",
+  "diff.legendOpen": "Open file in editor",
+  "diff.legendToggle": "Fold / unfold file",
 } as const
 
 export type TranslationKey = keyof typeof en

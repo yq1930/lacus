@@ -482,14 +482,20 @@ dialog.ui-popover:not([open]) {
 .ui-progress[data-tone="danger"] > span { background: var(--danger); }
 .ui-progress[data-tone="success"] > span { background: var(--success); }
 
-/* ---------- Skeleton placeholder: --muted with a quiet lake-blue shimmer ---------- */
+/* ---------- Skeleton placeholder: --muted with a quiet lake-blue shimmer (opt-in motion) ---------- */
 .ui-skeleton { position: relative; display: block; overflow: hidden; border-radius: var(--radius-lg); background: var(--muted); }
-.ui-skeleton::after {
-  content: ""; position: absolute; inset: 0; pointer-events: none;
-  background: linear-gradient(90deg, transparent 0%, var(--primary-soft) 50%, transparent 100%);
-  transform: translateX(-100%); animation: ui-skeleton-shimmer 1.5s ease-in-out infinite;
+@media (prefers-reduced-motion: no-preference) {
+  .ui-skeleton::after {
+    content: ""; position: absolute; inset: 0; pointer-events: none;
+    background: linear-gradient(90deg, transparent 0%, var(--primary-soft) 50%, transparent 100%);
+    transform: translateX(-100%); animation: ui-skeleton-shimmer 1.5s ease-in-out infinite;
+  }
 }
 @keyframes ui-skeleton-shimmer { to { transform: translateX(100%); } }
+.ui-skeleton-stack { display: grid; gap: var(--space-2); width: 100%; padding: var(--space-3); }
+.ui-skeleton-line { height: 12px; border-radius: var(--radius-sm); }
+.ui-empty-state { display: grid; justify-items: center; gap: var(--space-2); padding: var(--space-6) var(--space-4); color: var(--muted-foreground); font-size: var(--text-sm); text-align: center; }
+.ui-empty-state > svg { width: 20px; height: 20px; opacity: .55; }
 
 /* ---------- Toast (bottom-right stack, newest last; the store keeps at most 3) ---------- */
 .ui-toast-region {

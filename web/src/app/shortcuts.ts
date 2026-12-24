@@ -9,9 +9,9 @@ import type { TranslationKey } from "../i18n"
  */
 export type ShortcutCommand =
   | "showShortcuts" | "toggleSidebar" | "newSession" | "searchSessions" | "nextAttentionSession" | "openSettings" | "cycleTranscriptMode"
-  | "prevTurn" | "nextTurn"
+  | "prevTurn" | "nextTurn" | "jumpNextError"
   | "toggleDiff" | "toggleFiles" | "togglePreview" | "toggleTerminal" | "toggleGit" | "closePane" | "toggleExpandPane"
-  | "newTerminal" | "nextTerminal" | "prevTerminal" | "toggleFileList" | "goToFile"
+  | "newTerminal" | "nextTerminal" | "prevTerminal" | "toggleFileList" | "goToFile" | "goToSymbol"
   | "openModeMenu" | "openModelMenu" | "attachFiles" | "switchPane" | "findInSession" | "moveToBackground"
 
 type Binding = {
@@ -42,6 +42,8 @@ export const SHORTCUTS: readonly Binding[] = [
   { command: "nextTurn", key: "cmd+alt+down", code: "ArrowDown", mac: true },
   { command: "prevTurn", key: "ctrl+alt+up", code: "ArrowUp", mac: false },
   { command: "nextTurn", key: "ctrl+alt+down", code: "ArrowDown", mac: false },
+  { command: "jumpNextError", key: "f8", code: "F8" },
+  { command: "jumpNextError", key: "alt+e", code: "KeyE", matchBy: "char" },
   // Off the Mac, Ctrl+B is the sidebar's.
   { command: "moveToBackground", key: "ctrl+b", code: "KeyB", matchBy: "char", mac: true },
   { command: "toggleDiff", key: "cmd+shift+d", code: "KeyD", matchBy: "char", when: "desktop" },
@@ -63,6 +65,8 @@ export const SHORTCUTS: readonly Binding[] = [
   { command: "toggleFileList", key: "cmd+shift+y", code: "KeyY", matchBy: "char", when: "desktop" },
   { command: "toggleFileList", key: "ctrl+shift+y", code: "KeyY", matchBy: "char", when: "browser" },
   { command: "goToFile", key: "cmd+p", code: "KeyP", matchBy: "char" },
+  { command: "goToSymbol", key: "cmd+shift+o", code: "KeyO", matchBy: "char", when: "desktop" },
+  { command: "goToSymbol", key: "cmd+alt+o", code: "KeyO", matchBy: "char", when: "browser" },
   { command: "openModeMenu", key: "cmd+shift+m", code: "KeyM", matchBy: "char", when: "desktop" },
   { command: "openModeMenu", key: "cmd+alt+m", code: "KeyM", matchBy: "char" },
   { command: "openModelMenu", key: "cmd+shift+i", code: "KeyI", matchBy: "char" },
@@ -159,6 +163,7 @@ export const SHORTCUT_HELP: readonly ShortcutHelp[] = [
   { group: "general", label: "shortcuts.transcriptView", command: "cycleTranscriptMode" },
   { group: "general", label: "shortcuts.prevTurn", command: "prevTurn" },
   { group: "general", label: "shortcuts.nextTurn", command: "nextTurn" },
+  { group: "general", label: "shortcuts.jumpNextError", command: "jumpNextError" },
   { group: "general", label: "shortcuts.interrupt", keys: ["esc"] },
   { group: "general", label: "shortcuts.moveToBackground", command: "moveToBackground" },
   { group: "general", label: "shortcuts.allow", keys: ["enter", "y"] },
@@ -174,6 +179,7 @@ export const SHORTCUT_HELP: readonly ShortcutHelp[] = [
   { group: "panes", label: "shortcuts.jumpTab", keys: ["cmd+1"] },
   { group: "panes", label: "shortcuts.toggleFileList", command: "toggleFileList" },
   { group: "panes", label: "shortcuts.goToFile", command: "goToFile" },
+  { group: "panes", label: "shortcuts.goToSymbol", command: "goToSymbol" },
   { group: "panes", label: "shortcuts.closePane", command: "closePane" },
   { group: "panes", label: "shortcuts.expandPane", command: "toggleExpandPane" },
   { group: "panes", label: "shortcuts.switchPane", command: "switchPane" },

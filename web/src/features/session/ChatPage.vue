@@ -711,6 +711,12 @@ watch(() => ui.turnNavRequest, (request) => {
   transcript.value?.jumpAdjacentTurn(request.direction)
 }, { flush: "sync" })
 
+watch(() => ui.errorNavRequest, (request) => {
+  if (!active.value || request === undefined || request.pane !== (props.pane ?? "main")) return
+  ui.errorNavRequest = undefined
+  transcript.value?.jumpToNextError()
+}, { flush: "sync" })
+
 // A panel's "jump to row" request scrolls this Session's transcript, loading older history when needed.
 watch(() => ui.transcriptJumpRequest, async (request) => {
   if (request === undefined || request.sessionId !== props.sessionId) return
@@ -832,6 +838,11 @@ async function setPermission(preset: PermissionPreset): Promise<void> {
     <h1 class="sr-only">{{ t("route.session") }}</h1>
     <BrandMark animated class="boot-mark" />
     <p>{{ t("common.loading") }}</p>
+    <div class="ui-skeleton-stack chat-loading-skeleton" aria-hidden="true">
+      <span class="ui-skeleton ui-skeleton-line" style="width: 72%" />
+      <span class="ui-skeleton ui-skeleton-line" style="width: 92%" />
+      <span class="ui-skeleton ui-skeleton-line" style="width: 58%" />
+    </div>
   </section>
 
   <section v-else ref="pageEl" class="chat-page" @dragenter="onDragEnter">
@@ -999,6 +1010,7 @@ async function setPermission(preset: PermissionPreset): Promise<void> {
 
 <style scoped>
 .dock-expanded { animation: ui-rise-in var(--duration-popover) var(--ease-spring) both; }
+.chat-loading-skeleton { max-width: 360px; margin-top: var(--space-2); }
 @keyframes chat-drop-in { from { opacity: 0; } }
 .chat-drop-zone { position: absolute; z-index: var(--z-popover); inset: 0; display: grid; place-items: center; background: color-mix(in oklab, var(--background) 70%, transparent); animation: chat-drop-in var(--duration-fast) var(--ease-out) both; }
 .chat-drop-zone::before { position: absolute; inset: var(--space-3); border: 1.5px dashed var(--primary); border-radius: var(--radius-xl); background: var(--primary-soft); content: ""; pointer-events: none; }

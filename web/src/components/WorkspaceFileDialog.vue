@@ -8,6 +8,7 @@ import { useDialogImeGuard } from "./dialog-ime"
 import { useFilesStore } from "../stores/files"
 import { useGitStore } from "../stores/git"
 import { shortcutContext } from "../app/shortcuts"
+import { fuzzyMatch, fuzzySegments } from "../fuzzy-match"
 
 /**
  * Finds a file of the workspace by name. With `grep`, a query that starts with
@@ -100,7 +101,15 @@ const recentFiles = computed<FileCandidate[]>(() => {
 })
 const showRecent = computed(() => searchMode.value === "name" && query.value.trim() === "")
 const recentCount = computed(() => showRecent.value ? recentFiles.value.length : 0)
-const activeCount = computed(() => contents.value !== undefined ? flatMatches.value.length : recentCount.value + candidates.value.length)
+const rankedCandidates = computed<FileCandidate[]>(() => {
+  const q = searchMode.value === "name" ? nameQuery.value.trim() : ""
+  if (q === "" || candidates.value.length <= 1) return candidates.value
+  return candidates.value
+    .map((candidate, index) => ({ candidate, index, score: fuzzyMatch(q, candidate.relativePath)?.score ?? -1000 }))
+    .sort((left, right) => right.score - left.score || left.index - right.index)
+    .map((entry) => entry.candidate)
+})
+const activeCount = computed(() => contents.value !== undefined ? flatMatches.value.length : recentCount.value + rankedCandidates.value.length)
 const activeDescendant = computed(() => activeIndex.value >= 0 && activeIndex.value < activeCount.value ? optionId(activeIndex.value) : undefined)
 
 function optionId(index: number): string {
@@ -117,29 +126,16 @@ function activeCandidate(): { candidate: FileCandidate; index: number } | undefi
     const candidate = recentFiles.value[index]
     return candidate === undefined ? undefined : { candidate, index }
   }
-  const candidate = candidates.value[index - recentCount.value]
+  const candidate = rankedCandidates.value[index - recentCount.value]
   return candidate === undefined ? undefined : { candidate, index: index - recentCount.value }
 }
 
-/** Split `path` around the query's matches, for highlighting the hit while keeping its characters. */
+/** Split `path` around the query's fuzzy or substring matches, for highlighting hits while keeping all characters. */
 function pathSegments(path: string): Array<{ text: string; hit: boolean }> {
-  const query = searchMode.value === "name" ? nameQuery.value.trim() : ""
-  if (query === "") return [{ text: path, hit: false }]
-  const lowerPath = path.toLowerCase()
-  const lowerQuery = query.toLowerCase()
-  const segments: Array<{ text: string; hit: boolean }> = []
-  let cursor = 0
-  while (cursor < path.length) {
-    const at = lowerPath.indexOf(lowerQuery, cursor)
-    if (at === -1) {
-      segments.push({ text: path.slice(cursor), hit: false })
-      break
-    }
-    if (at > cursor) segments.push({ text: path.slice(cursor, at), hit: false })
-    segments.push({ text: path.slice(at, at + query.length), hit: true })
-    cursor = at + query.length
-  }
-  return segments
+  const q = searchMode.value === "name" ? nameQuery.value.trim() : ""
+  if (q === "") return [{ text: path, hit: false }]
+  const hit = fuzzyMatch(q, path)
+  return hit === null ? [{ text: path, hit: false }] : fuzzySegments(path, hit.ranges)
 }
 
 function resetResults(): void {
@@ -373,8 +369,8 @@ defineExpose({ open, close })
         <p v-if="found?.truncated" class="match-more">{{ t("files.moreMatches") }}</p>
       </template>
       <template v-else>
-        <p v-if="!candidates.length && !(showRecent && recentFiles.length > 0)" role="status">{{ t("composer.noFiles") }}</p>
-        <div v-for="(candidate, index) in candidates" :key="candidate.absolutePath" class="file-option" role="presentation">
+        <p v-if="!rankedCandidates.length && !(showRecent && recentFiles.length > 0)" role="status">{{ t("composer.noFiles") }}</p>
+        <div v-for="(candidate, index) in rankedCandidates" :key="candidate.absolutePath" class="file-option" role="presentation">
           <button :id="optionId(recentCount + index)" type="button" role="option" class="ui-menu-item" :aria-selected="recentCount + index === activeIndex" :data-highlighted="recentCount + index === activeIndex ? '' : undefined" @mouseenter="activeIndex = recentCount + index" @click="select(candidate, lineNumber)">
             <Folder v-if="candidate.dir" aria-hidden="true" /><FileText v-else aria-hidden="true" />
             <span class="file-candidate-name"><template v-for="(segment, partIndex) in pathSegments(candidate.relativePath)" :key="partIndex"><mark v-if="segment.hit">{{ segment.text }}</mark><template v-else>{{ segment.text }}</template></template></span>

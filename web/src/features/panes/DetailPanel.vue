@@ -205,7 +205,7 @@ function onTabKey(event: KeyboardEvent): void {
           <template #trigger="{ open, expanded }">
             <button type="button" class="ui-icon-button detail-overflow" data-variant="ghost" data-size="sm" aria-haspopup="dialog" :aria-expanded="expanded" :aria-label="t('detail.moreViews')" v-tooltip="overflowTooltip" @click.stop="open($event.currentTarget as HTMLElement)">
               <Ellipsis aria-hidden="true" />
-              <span v-if="overflowAlerts.length > 0" class="detail-overflow-dot" :data-tone="overflowDotTone" aria-hidden="true" />
+              <span v-if="overflowAlerts.length > 0" class="detail-overflow-badge" :data-tone="overflowDotTone" aria-hidden="true">{{ overflowAlerts.length }}</span>
             </button>
           </template>
           <button v-for="tab in overflowTabs" :key="tab.view" type="button" role="menuitemradio" class="ui-menu-item" :aria-checked="tab.view === current" @click="panes.show(sessionId, tab.view)">
@@ -237,6 +237,7 @@ function onTabKey(event: KeyboardEvent): void {
 
 <style scoped>
 .detail-overflow { position: relative; }
-.detail-overflow-dot { position: absolute; top: 4px; right: 4px; width: 6px; height: 6px; border-radius: 50%; background: var(--primary); box-shadow: 0 0 0 2px var(--card); pointer-events: none; }
+.detail-overflow-badge { position: absolute; top: 1px; right: 1px; display: inline-flex; min-width: 14px; height: 14px; align-items: center; justify-content: center; padding: 0 3px; border-radius: var(--radius-pill); background: var(--primary); color: var(--primary-foreground, var(--background)); font-family: var(--font-mono); font-size: 9px; font-weight: var(--weight-semibold); font-variant-numeric: tabular-nums; line-height: 1; box-shadow: 0 0 0 2px var(--card); pointer-events: none; }
+.detail-overflow-badge[data-tone="warning"] { background: var(--warning); color: var(--background); }
 .detail-overflow-dot[data-tone="warning"] { background: color-mix(in oklab, var(--warning) 72%, var(--foreground)); }
 </style>

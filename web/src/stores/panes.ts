@@ -23,7 +23,7 @@ export type SessionPanes = {
 }
 
 /** What the keyboard asks of a view itself: the terminal's tabs, the file view's tabs, list and finder. */
-export type PaneCommand = "newTerminal" | "nextTerminal" | "prevTerminal" | "findInTerminal" | "closeTerminal" | "focusTerminal" | "toggleFileList" | "goToFile" | "findInFile" | "nextFile" | "prevFile" | "closeActiveTab"
+export type PaneCommand = "newTerminal" | "nextTerminal" | "prevTerminal" | "findInTerminal" | "closeTerminal" | "focusTerminal" | "toggleFileList" | "goToFile" | "goToSymbol" | "findInFile" | "nextFile" | "prevFile" | "closeActiveTab"
 type PaneRequest = { sessionId: string; view: DetailView; command: PaneCommand }
 
 const STORAGE_KEY = "lacus-web.panes.v1"

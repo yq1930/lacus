@@ -240,6 +240,7 @@ function takeCommand(): void {
   const command = panes.take(props.sessionId, "files")
   if (command === "toggleFileList" && listable.value) toggleTree()
   else if (command === "goToFile" && searchable.value) void finder.value?.open()
+  else if (command === "goToSymbol") viewer.value?.openOutline()
   else if (command === "findInFile") viewer.value?.openFind()
   else if (command === "nextFile") cycleFile(1)
   else if (command === "prevFile") cycleFile(-1)

@@ -25,6 +25,7 @@ import FileEditor from "./FileEditor.vue"
 import { extractSymbols, type FileSymbol } from "./file-symbols"
 import { fileLanguage } from "./file-language"
 import { selectionQuote, selectionRef } from "./selection-quote"
+import { useDiffListKeyboard } from "../changes/useDiffListKeyboard"
 
 /**
  * One open file of the detail panel's file view: its numbered lines, a Markdown
@@ -45,6 +46,7 @@ const code = ref<HTMLElement>()
 const scroller = ref<HTMLElement>()
 const root = ref<HTMLElement>()
 const editor = ref<InstanceType<typeof FileEditor>>()
+const diffViewer = ref<InstanceType<typeof DiffLines>>()
 const confirm = ref<InstanceType<typeof ConfirmDialog>>()
 const view = computed(() => props.file.view)
 const text = computed(() => view.value?.kind === "text" ? view.value.text : undefined)
@@ -1009,7 +1011,29 @@ watch(() => props.file.path, () => {
   diffLoading.value = false
   ++diffSeq
 })
-defineExpose({ openFind })
+async function openOutline(): Promise<void> {
+  if (!outlineAvailable.value) return
+  if (!outlineOpen.value) await toggleOutline()
+}
+
+const onDiffKeydown = useDiffListKeyboard({
+  root,
+  disabled: () => fileMode.value !== "diff" || editing.value,
+  onMoveHunk: (step) => diffViewer.value?.goToHunk(step),
+  onToggleDiffMode: () => diffViewer.value?.toggleMode(),
+  onStage: () => {
+    if (diffStaged.value || !fileHunkActions.value.includes("stage")) return
+    const payload = diffViewer.value?.activeHunkPayload()
+    if (payload !== undefined) void applyFileHunk("stage", payload)
+  },
+  onUnstage: () => {
+    if (!diffStaged.value || !fileHunkActions.value.includes("unstage")) return
+    const payload = diffViewer.value?.activeHunkPayload()
+    if (payload !== undefined) void applyFileHunk("unstage", payload)
+  },
+})
+
+defineExpose({ openFind, openOutline })
 </script>
 
 <template>
@@ -1171,13 +1195,18 @@ defineExpose({ openFind })
         <DiffLines v-if="draftDiff && draftDiff.length > 0" :lines="draftDiff" numbered view-switch :lang="languageLabel" />
         <p v-else class="file-empty">{{ t("git.noDiff") }}</p>
       </div>
-      <div v-else-if="fileMode === 'diff'" class="file-diff">
+      <div v-else-if="fileMode === 'diff'" class="file-diff" tabindex="0" @keydown="onDiffKeydown">
         <p v-if="diffError" class="ui-banner file-banner" data-tone="danger" role="alert">{{ diffError }}</p>
-        <p v-else-if="diffLoading && diffLines === undefined" class="file-empty" role="status">{{ t("common.loading") }}</p>
+        <div v-else-if="diffLoading && diffLines === undefined" class="ui-skeleton-stack" role="status" :aria-label="t('common.loading')">
+          <span class="ui-skeleton ui-skeleton-line" style="width: 65%" />
+          <span class="ui-skeleton ui-skeleton-line" style="width: 90%" />
+          <span class="ui-skeleton ui-skeleton-line" style="width: 78%" />
+        </div>
         <p v-else-if="diffBinary" class="file-empty">{{ t("git.binaryFile") }}</p>
         <p v-else-if="diffLines === undefined || diffLines.length === 0" class="file-empty">{{ t("git.noDiff") }}</p>
         <template v-else>
           <DiffLines
+            ref="diffViewer"
             :lines="diffLines"
             numbered
             jumpable

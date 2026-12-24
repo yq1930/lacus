@@ -25,6 +25,7 @@ import { autoFixOn, failedChecks, setAutoFix, useCiFix } from "../../../app/auto
 import { useComposerDrafts } from "../../session/composer/composer-drafts"
 import { fileLanguage } from "../files/file-language"
 import { runStageBatched } from "./stage-batch"
+import { useDiffListKeyboard } from "../changes/useDiffListKeyboard"
 
 /**
  * The detail panel's Git view of a Session's directory: its branch and how
@@ -77,6 +78,59 @@ const commitMessage = computed<string>({
   },
 })
 const commitInput = ref<HTMLTextAreaElement>()
+const gitTreeSection = ref<HTMLElement>()
+const activeGitRowKey = ref<string>()
+const gitDiffRefs = new Map<string, InstanceType<typeof DiffLines>>()
+function trackGitDiffRef(key: string, instance: unknown): void {
+  if (instance === null || instance === undefined) gitDiffRefs.delete(key)
+  else gitDiffRefs.set(key, instance as InstanceType<typeof DiffLines>)
+}
+const flatVisibleTreeRows = computed(() => visibleTreeGroups.value.flatMap((group) => group.files.map((row) => ({ group, row }))))
+function selectedGitRow(): { group: TreeGroup; row: TreeRow } | undefined {
+  const list = flatVisibleTreeRows.value
+  if (list.length === 0) return undefined
+  return (activeGitRowKey.value === undefined ? undefined : list.find((item) => item.row.key === activeGitRowKey.value)) ?? list[0]
+}
+function moveActiveGitRow(step: 1 | -1): void {
+  const list = flatVisibleTreeRows.value
+  if (list.length === 0) return
+  const current = list.findIndex((item) => item.row.key === activeGitRowKey.value)
+  const next = current === -1 ? list[step === 1 ? 0 : list.length - 1]! : list[(current + step + list.length) % list.length]!
+  activeGitRowKey.value = next.row.key
+  void nextTick(() => {
+    const escaped = typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(next.row.key) : next.row.key
+    gitTreeSection.value?.querySelector<HTMLElement>(`[data-git-row="${escaped}"]`)?.scrollIntoView?.({ block: "nearest" })
+  })
+}
+const onGitTreeKeydown = useDiffListKeyboard({
+  root: gitTreeSection,
+  disabled: () => drafting.value !== undefined,
+  onMoveFile: moveActiveGitRow,
+  onMoveHunk: (step) => {
+    const picked = selectedGitRow()
+    if (picked !== undefined) gitDiffRefs.get(picked.row.key)?.goToHunk(step)
+  },
+  onToggleDiffMode: () => {
+    const picked = selectedGitRow()
+    if (picked !== undefined) gitDiffRefs.get(picked.row.key)?.toggleMode()
+  },
+  onStage: () => {
+    const picked = selectedGitRow()
+    if (picked !== undefined && !picked.group.staged) void stageFile(picked.row.file)
+  },
+  onUnstage: () => {
+    const picked = selectedGitRow()
+    if (picked !== undefined && picked.group.staged) void unstageFile(picked.row.file)
+  },
+  onToggleFold: () => {
+    const picked = selectedGitRow()
+    if (picked !== undefined) toggleDiff(picked.group.staged, picked.row.file)
+  },
+  onOpen: () => {
+    const picked = selectedGitRow()
+    if (picked !== undefined) void openFileAt(picked.row.file.path)
+  },
+})
 const committing = ref(false)
 const pending = ref<string>()
 const expanded = ref<Record<string, boolean>>({})
@@ -1124,7 +1178,7 @@ async function removeWorktree(): Promise<void> {
       </dl>
     </section>
 
-    <section v-if="treeMode" class="git-card git-tree">
+    <section v-if="treeMode" ref="gitTreeSection" class="git-card git-tree" tabindex="0" @keydown="onGitTreeKeydown">
       <header class="git-card-header">
         <FileDiff :size="14" aria-hidden="true" />
         <strong>{{ t("git.workingTree") }}</strong>
@@ -1132,7 +1186,10 @@ async function removeWorktree(): Promise<void> {
         <button v-if="treeRows.length > 0" type="button" class="ui-button git-tree-toggle-all" data-variant="ghost" data-size="xs" @click="toggleAllTreeDiffs">{{ t(allTreeExpanded ? "git.collapseAll" : "git.expandAll") }}</button>
       </header>
       <p v-if="workingTreeError" class="ui-banner" data-tone="danger" role="alert">{{ workingTreeError }}</p>
-      <p v-if="!workingTree && loading && !workingTreeError" class="git-note" role="status">{{ t("common.loading") }}</p>
+      <div v-if="!workingTree && loading && !workingTreeError" class="ui-skeleton-stack" role="status" :aria-label="t('common.loading')">
+        <span class="ui-skeleton ui-skeleton-line" style="width: 60%" />
+        <span class="ui-skeleton ui-skeleton-line" style="width: 85%" />
+      </div>
       <template v-else-if="workingTree">
         <form v-if="treeCount > 0" class="git-commit" @submit.prevent="submitCommit">
           <div class="git-commit-assist">
@@ -1181,7 +1238,7 @@ async function removeWorktree(): Promise<void> {
             <h4>{{ group.title }}<span class="ui-badge" data-size="sm">{{ group.files.length }}</span></h4>
             <button type="button" class="ui-button" data-variant="ghost" data-size="xs" :disabled="busy || connection.phase !== 'connected'" v-tooltip="treeFilterQuery !== '' ? `${group.action === 'stage' ? t('git.stageAll') : t('git.unstageAll')} (${group.files.length})` : undefined" @click="groupAction(group)">{{ group.action === "stage" ? t("git.stageAll") : t("git.unstageAll") }}<template v-if="treeFilterQuery !== ''"> ({{ group.files.length }})</template></button>
           </header>
-          <div v-for="row in group.files" :key="row.key" class="git-file">
+          <div v-for="row in group.files" :key="row.key" class="git-file" :data-git-row="row.key" :data-active="activeGitRowKey === row.key ? '' : undefined" @pointerdown="activeGitRowKey = row.key">
             <div class="git-file-row">
               <button type="button" class="git-file-toggle" :aria-expanded="row.open" :title="row.file.path" @click="toggleDiff(group.staged, row.file)">
                 <ChevronRight :size="14" :class="{ 'is-expanded': row.open }" aria-hidden="true" />
@@ -1222,6 +1279,7 @@ async function removeWorktree(): Promise<void> {
                 <template v-else>
                   <DiffLines
                     v-if="(row.diff?.lines?.length ?? 0) > 0"
+                    :ref="(el) => trackGitDiffRef(row.key, el)"
                     :lines="row.diff?.lines ?? []"
                     numbered
                     pickable

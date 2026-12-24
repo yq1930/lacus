@@ -2300,6 +2300,17 @@ const zhCN: Messages = {
   "usage.loadedWindowNote": "仅统计当前已加载的历史轮次，向上滚动可纳入更早记录。",
   "members.awaitingCount": "{count} 个待审批",
   "members.openTranscript": "查看子代理",
+  "shortcuts.jumpNextError": "跳到下一处报错",
+  "shortcuts.goToSymbol": "跳转到文件符号",
+  "shell.doubleClickReset": "双击重置",
+  "diff.legendTitle": "差异评审快捷键",
+  "diff.legendFiles": "切换上 / 下一个文件",
+  "diff.legendHunks": "跳到上 / 下一个改动块",
+  "diff.legendStage": "暂存 / 取消暂存当前文件",
+  "diff.legendReview": "标记已审阅并跳下一项",
+  "diff.legendMode": "切换单栏 / 并排差异视图",
+  "diff.legendOpen": "在文件视图中打开",
+  "diff.legendToggle": "折叠 / 展开文件",
 }
 
 export default zhCN
