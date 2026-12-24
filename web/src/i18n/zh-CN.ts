@@ -2283,6 +2283,23 @@ const zhCN: Messages = {
   "queue.merged": "已将 {count} 条排队消息合并为一条",
   "queue.mergePartial": "已合并 {merged} 条消息，另有 {remaining} 条未能移除",
   "composer.controls": "输入栏操作",
+  "timeline.error.contextLimit": "上下文窗口已满",
+  "timeline.error.contextLimitHint": "先压缩早期历史再重试，即可恢复请求。",
+  "timeline.error.rateLimit": "触发模型速率限制",
+  "timeline.error.rateLimitHint": "可稍后重试，或直接切换其他模型继续。",
+  "timeline.error.overloaded": "模型服务暂时过载",
+  "timeline.error.overloadedHint": "可稍后重试，或切换到备用模型。",
+  "timeline.error.auth": "认证或额度异常",
+  "timeline.error.authHint": "请前往模型提供商设置检查 API 密钥、权限或余额。",
+  "timeline.error.network": "网络连接失败",
+  "timeline.error.networkHint": "请检查网络或代理状态后重试。",
+  "timeline.compactAndRetry": "压缩并重试",
+  "timeline.openProviders": "模型提供商设置",
+  "timeline.liveSteps": "{count} 步",
+  "timeline.cacheLowHint": "大上下文缓存命中率偏低，建议检查提示前缀或开启扩展缓存。",
+  "usage.loadedWindowNote": "仅统计当前已加载的历史轮次，向上滚动可纳入更早记录。",
+  "members.awaitingCount": "{count} 个待审批",
+  "members.openTranscript": "查看子代理",
 }
 
 export default zhCN

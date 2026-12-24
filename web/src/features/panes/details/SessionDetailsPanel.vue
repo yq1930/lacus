@@ -349,6 +349,7 @@ onBeforeUnmount(() => {
             <span class="details-heavy-label">{{ item.label }}</span>
             <span class="details-heavy-tokens">{{ formatTokens(item.tokens) }}</span>
           </button>
+          <p v-if="view?.hasOlder" class="details-loaded-note">{{ t("usage.loadedWindowNote") }}</p>
         </div>
         <div v-if="showCacheSuggestion" class="details-cache-tip">
           <span>{{ t("details.lowCacheTip", { share: cacheHitLabel }) }}</span>
@@ -417,6 +418,7 @@ onBeforeUnmount(() => {
 .details-row > .details-path { max-width: none; flex: 1; color: var(--muted-foreground); font-size: var(--text-sm); }
 .details-row > .details-mono { max-width: none; flex: 1; color: var(--muted-foreground); font-family: var(--font-mono); font-size: var(--text-xs); }
 .details-copy-row > .details-copy { flex: none; margin-left: auto; color: var(--muted-foreground); }
+.details-loaded-note { margin: 4px 0 0; color: var(--muted-foreground); font-size: var(--text-2xs); line-height: var(--leading-snug); }
 .details-branch-link { display: flex; min-width: 0; flex: 1; align-items: center; gap: var(--space-3); padding: 0; border: 0; background: transparent; color: var(--foreground); font: inherit; font-size: var(--text-md); text-align: left; cursor: pointer; }
 .details-branch-link > svg { width: 16px; height: 16px; flex: none; color: var(--muted-foreground); }
 .details-branch-link > span { min-width: 0; max-width: 100%; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; transition: color var(--duration-hover) ease; }

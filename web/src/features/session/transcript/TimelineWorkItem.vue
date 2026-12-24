@@ -24,6 +24,7 @@ import { outputWrap, sendCommandToTerminal, toggleOutputWrap } from "../../../co
 import TimelineThinkingCard from "./TimelineThinkingCard.vue"
 import { parseAnsi, stripAnsi, type AnsiSpan } from "./ansi"
 import { fileLanguage } from "../../panes/files/file-language"
+import { memberActivityOf, memberStepCountOf } from "../../panes/members/member-live"
 
 /**
  * One step of a turn's work: an icon for its kind, then what it did. A tool call names
@@ -204,6 +205,61 @@ async function copyTool(kind: "command" | "file", value: string | undefined): Pr
   }, 1500)
 }
 const canAskAiFix = computed(() => isError.value && !props.live && fileSession.value !== undefined)
+/** Cleaned first non-empty line of a failed tool's output, shown under collapsed error rows. */
+const errorSummary = computed(() => {
+  if (!isError.value || props.expanded || props.live) return ""
+  const raw = tool.value?.result?.text ?? ""
+  if (raw === "") return ""
+  const first = stripAnsi(shown.value(raw)).split(/\r?\n/).map((line) => line.trim()).find((line) => line !== "") ?? ""
+  if (first === "") return ""
+  return first.length <= 108 ? first : `${first.slice(0, 107).trimEnd()}…`
+})
+/** Matching subagent task when this row is a delegate/subagent call, enabling live activity & 1-click transcript open. */
+const delegateMember = computed(() => {
+  const call = tool.value
+  const sessionId = fileSession.value
+  if (call === undefined || call.category !== "delegate" || sessionId === undefined) return undefined
+  const members = chat.views[sessionId]?.members ?? []
+  if (members.length === 0) return undefined
+  const prompt = (inputString("prompt") ?? inputString("task") ?? inputString("description") ?? "").trim()
+  const firstPromptLine = prompt.split("\n")[0]?.trim() ?? ""
+  if (firstPromptLine !== "") {
+    const byPrompt = members.find((member) => member.prompt.trim().startsWith(firstPromptLine))
+    if (byPrompt !== undefined) return byPrompt
+  }
+  const startedAt = call.startedAt
+  if (startedAt !== undefined) {
+    let best: typeof members[number] | undefined
+    let bestDelta = 10_000
+    for (const member of members) {
+      const delta = Math.abs(member.startedAt - startedAt)
+      if (delta < bestDelta) {
+        bestDelta = delta
+        best = member
+      }
+    }
+    if (best !== undefined) return best
+  }
+  return undefined
+})
+const delegateLive = computed(() => {
+  const member = delegateMember.value
+  if (member === undefined) return undefined
+  const memberView = member.sessionId === undefined ? undefined : chat.views[member.sessionId]
+  const activity = memberActivityOf(member, memberView, t)
+  const steps = memberStepCountOf(memberView)
+  return {
+    requestId: member.requestId,
+    running: member.finish === undefined,
+    activity,
+    steps,
+  }
+})
+function openDelegateMember(): void {
+  const sessionId = fileSession.value
+  const requestId = delegateLive.value?.requestId
+  if (sessionId !== undefined && requestId !== undefined) panes.openMember(sessionId, requestId)
+}
 const ASK_AI_MAX_LINES = 30
 const ASK_AI_MAX_CHARS = 4000
 function tailForAi(text: string): string {
@@ -481,7 +537,14 @@ async function copy(section: PanelSection): Promise<void> {
           <span v-if="durationLabel" class="timeline-work-duration">{{ durationLabel }}</span>
           <ChevronRight v-if="interactive" :size="14" class="timeline-work-chevron" :class="{ 'is-expanded': !live && expanded }" aria-hidden="true" />
         </button>
-        <button v-if="canAskAiFix" type="button" class="ui-icon-button timeline-work-open" data-variant="ghost" data-size="xs" :aria-label="t('work.askAiFix')" v-tooltip="t('work.askAiFix')" @click.stop="askAiToFix">
+        <button v-if="delegateLive && !live" type="button" class="ui-button timeline-work-delegate-open" data-variant="ghost" data-size="xs" :title="delegateLive.activity || t('members.openTranscript')" @click.stop="openDelegateMember">
+          <span v-if="delegateLive.running" class="status-dot" data-state="running" aria-hidden="true" />
+          <span v-if="delegateLive.activity" class="timeline-work-delegate-activity">{{ delegateLive.activity }}</span>
+          <span v-else>{{ t("members.openTranscript") }}</span>
+          <span v-if="delegateLive.steps > 0" class="timeline-work-delegate-steps">{{ delegateLive.steps }}</span>
+          <ChevronRight :size="12" aria-hidden="true" />
+        </button>
+        <button v-if="canAskAiFix" type="button" class="ui-icon-button timeline-work-open" :class="{ 'is-always-visible': isError }" data-variant="ghost" data-size="xs" :aria-label="t('work.askAiFix')" v-tooltip="t('work.askAiFix')" @click.stop="askAiToFix">
           <Wrench :size="12" aria-hidden="true" />
         </button>
         <button v-if="fileTarget && !live" type="button" class="ui-icon-button timeline-work-open" data-variant="ghost" data-size="xs" :aria-label="t('work.openFile')" v-tooltip="t('work.openFile')" @click.stop="openFile">
@@ -501,6 +564,7 @@ async function copy(section: PanelSection): Promise<void> {
         </button>
       </div>
       <div v-if="commandTail.length" class="timeline-command-tail" aria-hidden="true"><span v-for="(line, index) in commandTail" :key="index"><template v-for="(spans, spansIndex) in [lineSpans(line)]" :key="spansIndex"><template v-if="spans !== undefined"><span v-for="(span, piece) in spans" :key="piece" class="ansi-tone" :data-tone="span.tone" :class="{ 'is-bold': span.bold, 'is-dim': span.dim }">{{ span.text }}</span></template><template v-else>{{ line || " " }}</template></template></span></div>
+      <p v-if="errorSummary" class="timeline-work-error-summary" :title="errorSummary" data-find>{{ errorSummary }}</p>
       <button v-if="movable" type="button" class="timeline-command-move" :disabled="moving" v-tooltip="t('work.moveToBackgroundHint')" @click="moveToBackground">{{ t("work.moveToBackground") }}<kbd v-if="moveKeys" class="ui-kbd">{{ moveKeys }}</kbd></button>
       <p v-if="tool?.review && !live" class="timeline-work-review" :title="reviewReason">{{ t(tool.review.blocked ? "work.autoBlocked" : "work.autoApproved", { reason: reviewReason }) }}</p>
       <div v-if="images.length" class="timeline-work-images">
@@ -605,7 +669,13 @@ async function copy(section: PanelSection): Promise<void> {
 .timeline-work-item-row { display: flex; min-width: 0; align-items: center; gap: var(--space-1); }
 .timeline-work-item-row > .timeline-work-item-toggle { flex: 1 1 auto; width: auto; }
 .timeline-work-open { flex: none; width: 22px; height: 22px; color: var(--muted-foreground); opacity: 0; transition: opacity var(--duration-hover) ease; }
+.timeline-work-open.is-always-visible { opacity: 1; color: var(--danger); }
 .timeline-work-item-row:is(:hover, :focus-within) .timeline-work-open { opacity: 1; }
+.timeline-work-error-summary { margin: 2px 0 0; padding-left: calc(14px + var(--space-2)); overflow: hidden; color: var(--danger); font-family: var(--font-mono); font-size: var(--text-xs); line-height: var(--leading-snug); text-overflow: ellipsis; white-space: nowrap; }
+.timeline-work-delegate-open { flex: none; max-width: 220px; gap: 4px; color: var(--primary-ink); font-size: var(--text-xs); }
+.timeline-work-delegate-open > .status-dot { border: 0; }
+.timeline-work-delegate-activity { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.timeline-work-delegate-steps { flex: none; padding: 0 4px; border-radius: var(--radius-pill); background: var(--primary-soft); font-family: var(--font-mono); font-size: var(--text-2xs); font-variant-numeric: tabular-nums; }
 @media (hover: none) {
   .timeline-work-open { opacity: 1; }
 }

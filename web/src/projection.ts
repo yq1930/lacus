@@ -142,6 +142,7 @@ export class Projection {
   private turnWrites = new Set<string>()
   /** The tokens each turn's model calls reported, until its `turn/end`. */
   private turnUsage = new Map<string, UsageTotals>()
+  private turnToolSteps = 0
   private turnDeliveries = new Map<string, DeliveredFile>()
   private presentCalls = new Set<string>()
   /**
@@ -382,6 +383,7 @@ export class Projection {
         this.closeThinking(content.requestId)
         this.closeAnswer(content.requestId)
         this.requestStarts.delete(content.requestId)
+        if (this.turnStart !== undefined) this.turnToolSteps += 1
         if (visible) {
           const review = this.autoReviews.get(content.callId)
           this.tools.set(content.callId, this.push({ kind: "tool", key: `tool-${content.callId}`, callId: content.callId, name: content.name, input: content.input, pending: true, sequence: event.sequence, startedAt: event.createAt, ...(review === undefined ? {} : { review }) }))
@@ -419,6 +421,7 @@ export class Projection {
         break
       case "turn-start":
         this.turnStart = { turnId: content.turnId, at: event.createAt }
+        this.turnToolSteps = 0
         break
       case "turn-end": {
         const start = this.turnStart
@@ -461,6 +464,7 @@ export class Projection {
         this.turnDeliveries.clear()
         this.presentCalls.clear()
         this.turnStart = undefined
+        this.turnToolSteps = 0
         this.settledLength = this.rows.length
         break
       }
@@ -565,6 +569,17 @@ export class Projection {
   /** Rows snapshot whose reference stays stable across streaming text/thinking deltas. */
   structuralRows(): readonly TimelineRow[] {
     return this.structuralRowsCache ??= this.rows.slice()
+  }
+
+  /** Live accumulated token usage for the turn currently in progress, if any. */
+  activeTurnUsage(): UsageTotals | undefined {
+    const active = this.turnStart
+    return active === undefined ? undefined : this.turnUsage.get(active.turnId)
+  }
+
+  /** Number of tool calls initiated in the turn currently in progress. */
+  activeTurnSteps(): number {
+    return this.turnStart === undefined ? 0 : this.turnToolSteps
   }
 
   transcript(): TranscriptRows {

@@ -2281,6 +2281,23 @@ const en = {
   "queue.merged": "Merged {count} queued messages into one",
   "queue.mergePartial": "Merged {merged} messages; {remaining} could not be removed",
   "composer.controls": "Composer controls",
+  "timeline.error.contextLimit": "Context window full",
+  "timeline.error.contextLimitHint": "Compact earlier history and retry so the request fits the model window.",
+  "timeline.error.rateLimit": "Rate limit reached",
+  "timeline.error.rateLimitHint": "Wait a moment to retry, or switch to another model.",
+  "timeline.error.overloaded": "Provider temporarily overloaded",
+  "timeline.error.overloadedHint": "Retry shortly or switch to a backup model.",
+  "timeline.error.auth": "Authentication or billing error",
+  "timeline.error.authHint": "Check the API key, permissions, or account balance in Provider Settings.",
+  "timeline.error.network": "Network connection failed",
+  "timeline.error.networkHint": "Check connectivity or proxy settings, then retry.",
+  "timeline.compactAndRetry": "Compact & retry",
+  "timeline.openProviders": "Provider settings",
+  "timeline.liveSteps": "{count} step | {count} steps",
+  "timeline.cacheLowHint": "Low cache hit on a large prompt — check prefix stability or extended cache.",
+  "usage.loadedWindowNote": "Based on currently loaded history; scroll up to include earlier turns.",
+  "members.awaitingCount": "{count} waiting approval",
+  "members.openTranscript": "Open subagent",
 } as const
 
 export type TranslationKey = keyof typeof en

@@ -17,6 +17,7 @@ import { formatTokens, formatUsd } from "../../session/composer/usage-format"
 import { reportCost } from "../../stats/stats"
 import { sessionChanges, workspacePath } from "../changes/session-changes"
 import MemberConversation from "./MemberConversation.vue"
+import { memberActivityOf, memberStepCountOf } from "./member-live"
 import { memberStatus, memberTask } from "./member-state"
 import { useMemberUsageReports } from "./member-usage"
 import { useMemberStop } from "./stop-members"
@@ -130,44 +131,14 @@ function elapsed(member: SessionMember): string {
   return formatElapsedSeconds((member.finish?.at ?? now.value) - member.startedAt, locale.value)
 }
 
-function clipLine(text: string, max = 120): string {
-  const line = text.replace(/\s+/g, " ").trim()
-  if (line === "") return ""
-  const characters = [...line]
-  return characters.length <= max ? line : `${characters.slice(0, max).join("").trimEnd()}…`
-}
-
-/** What the member is doing now, or the first line of its result once finished. */
-function activityOf(member: SessionMember): string | undefined {
-  if (member.finish !== undefined) {
-    const first = member.finish.text.split("\n").map((line) => line.trim()).find((line) => line !== "") ?? ""
-    const summary = clipLine(first)
-    return summary === "" ? undefined : summary
-  }
-  if (member.sessionId === undefined) return undefined
-  const view = chat.views[member.sessionId]
-  if (view === undefined) return undefined
-  if (view.status === "loading") return t("members.starting")
-  const rows = view.rows
-  for (let index = rows.length - 1; index >= 0; index--) {
-    const row = rows[index]!
-    if (row.kind === "tool" && row.pending) return t("members.activity.tool", { name: row.name })
-    if (row.kind === "thinking" && row.streaming) return t("members.activity.thinking")
-  }
-  let toolSteps = 0
-  for (const row of rows) if (row.kind === "tool") toolSteps++
-  if (toolSteps > 0) return t("members.activity.steps", { count: toolSteps }, toolSteps)
-  if (view.running) return t("members.activity.working")
-  return undefined
-}
-
-const activities = computed(() => new Map(members.value.map((member) => [member.requestId, activityOf(member)])))
-const stepCounts = computed(() => new Map(members.value.map((member) => {
-  const view = member.sessionId === undefined ? undefined : chat.views[member.sessionId]
-  let count = 0
-  if (view !== undefined) for (const row of view.rows) if (row.kind === "tool") count++
-  return [member.requestId, count] as const
-})))
+const activities = computed(() => new Map(members.value.map((member) => [
+  member.requestId,
+  memberActivityOf(member, member.sessionId === undefined ? undefined : chat.views[member.sessionId], t),
+])))
+const stepCounts = computed(() => new Map(members.value.map((member) => [
+  member.requestId,
+  memberStepCountOf(member.sessionId === undefined ? undefined : chat.views[member.sessionId]),
+] as const)))
 function stepsOf(member: SessionMember): number {
   return stepCounts.value.get(member.requestId) ?? 0
 }

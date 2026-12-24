@@ -52,6 +52,7 @@ import { useToastStore } from "../../stores/toast"
 import { usePanesStore } from "../../stores/panes"
 import { useUiStore, type Pane } from "../../stores/ui"
 import { classifyDroppedItems, readDroppedFile, type DesktopDropEvent } from "../../desktop"
+import { totalPendingMemberApprovals } from "../panes/members/member-live"
 
 defineOptions({ name: "ChatPage" })
 
@@ -78,8 +79,11 @@ const shellRuns = useShellRuns()
 watch(() => props.sessionId, (id) => chat.open(id), { immediate: true })
 
 const view = computed(() => chat.views[props.sessionId])
-/** Members still at work while main is idle, as after main was stopped: they keep working until stopped themselves. */
-const membersWorking = computed(() => view.value?.running === false && (view.value.members ?? []).some((member) => member.finish === undefined))
+/** Any team member still running (even while main itself is running), for live dock visibility. */
+const hasWorkingMembers = computed(() => (view.value?.members ?? []).some((member) => member.finish === undefined))
+/** Members still at work while main is idle, which blocks rewind until stopped. */
+const membersWorking = computed(() => view.value?.running === false && hasWorkingMembers.value)
+const membersAwaitingApproval = computed(() => totalPendingMemberApprovals(view.value, chat.views))
 const transcript = ref<InstanceType<typeof TimelineView>>()
 const messageTarget = computed(() => {
   const value = props.message
@@ -432,6 +436,7 @@ watch(() => ui.composerInsert, (request) => {
   if (composer.value !== undefined) {
     if (mentions.length === 1 && text.trim() === mentions[0]!.label) void composer.value.insertMentions(mentions)
     else void composer.value.insert(text)
+    void nextTick(() => composer.value?.focus())
     return
   }
   draft.text = draft.text === "" ? text : `${draft.text}\n\n${text}`
@@ -585,7 +590,16 @@ const statusPills = computed<DockPill[]>(() => {
   if (budget !== undefined) pills.push({ id: "budget", label: t("budget.bar"), meta: `${budgetPercent(budget.spent, budget.target)}%`, icon: Gauge })
   const todos = view.value?.todos ?? []
   if (todos.length > 0) pills.push({ id: "todos", label: t("todo.title"), meta: `${todoDone.value}/${todos.length}`, icon: ListChecks })
-  if (membersWorking.value) pills.push({ id: "members", label: t("members.title"), meta: t("members.runningCount", { count: workingMembers.value }), icon: Users, tone: "primary" })
+  if (hasWorkingMembers.value) {
+    const waiting = membersAwaitingApproval.value
+    pills.push({
+      id: "members",
+      label: t("members.title"),
+      meta: waiting > 0 ? t("members.awaitingCount", { count: waiting }) : t("members.runningCount", { count: workingMembers.value }),
+      icon: Users,
+      tone: waiting > 0 ? "warning" : "primary",
+    })
+  }
   return pills
 })
 function toggleDock(id: DockPanel): void {
@@ -597,7 +611,7 @@ const expandedStillActive = computed(() => {
   if (id === "loop") return view.value?.loop !== undefined
   if (id === "budget") return view.value?.budget !== undefined
   if (id === "todos") return (view.value?.todos.length ?? 0) > 0
-  if (id === "members") return membersWorking.value
+  if (id === "members") return hasWorkingMembers.value
   return true
 })
 watch(expandedStillActive, (available) => { if (!available) expandedDock.value = undefined }, { flush: "sync" })
@@ -628,6 +642,23 @@ async function retryTurn(): Promise<void> {
     failure(cause)
   } finally {
     retrying.value = false
+  }
+}
+
+/** Compacts context and immediately retries the failed turn for context-limit recovery. */
+async function compactAndRetry(): Promise<void> {
+  if (retrying.value) return
+  retrying.value = true
+  const sessionId = props.sessionId
+  try {
+    await chat.compact(sessionId)
+    if (unmounted || props.sessionId !== sessionId) return
+    transcript.value?.jumpToLatest()
+    await chat.retry(sessionId, MAIN_BRANCH)
+  } catch (cause) {
+    failure(cause)
+  } finally {
+    if (!unmounted && props.sessionId === sessionId) retrying.value = false
   }
 }
 
@@ -862,6 +893,9 @@ async function setPermission(preset: PermissionPreset): Promise<void> {
       :older-error="view.olderError"
       :running="view.running"
       :run-started-at="view.turnStartedAt"
+      :active-turn-usage="view.activeTurnUsage"
+      :active-turn-steps="view.activeTurnSteps"
+      :can-compact="view.methods.includes('session.context.compact')"
       :interruptible="approval === undefined"
       :retry="view.retry"
       :session-id="sessionId"
@@ -891,6 +925,8 @@ async function setPermission(preset: PermissionPreset): Promise<void> {
       @open-member="(requestId) => panes.openMember(sessionId, requestId)"
       @quote="composer?.quote($event)"
       @retry="retryTurn"
+      @compact-and-retry="compactAndRetry"
+      @open-providers="router.push({ name: 'settings-providers' })"
       @stop-shell="stopShell"
       @dismiss-shell="(runId) => shellRuns.dismiss(sessionId, runId)"
     />
@@ -913,7 +949,7 @@ async function setPermission(preset: PermissionPreset): Promise<void> {
         <LoopBar v-else-if="expandedDock === 'loop' && view.loop" :session-id="sessionId" :loop="view.loop" :running="view.running" :writable="view.methods.includes('session.repeat.set') && connection.phase === 'connected'" />
         <BudgetBar v-else-if="expandedDock === 'budget' && view.budget" :session-id="sessionId" :budget="view.budget" :running="view.running" :stopping="view.stopping || stoppingLocal" @stop="stopRun" />
         <TodoPanel v-else-if="expandedDock === 'todos' && view.todos.length" :session-id="sessionId" :todos="view.todos" />
-        <MembersBar v-else-if="expandedDock === 'members' && membersWorking" :session-id="sessionId" @open="(requestId) => panes.openMember(sessionId, requestId)" />
+        <MembersBar v-else-if="expandedDock === 'members' && hasWorkingMembers" :session-id="sessionId" @open="(requestId) => panes.openMember(sessionId, requestId)" />
       </div>
       <div v-if="statusPills.length > 0" class="composer-dock-strip" role="group" :aria-label="t('composer.statusStrip')">
         <button v-for="pill in statusPills" :key="pill.id" type="button" class="ui-chip dock-pill" :aria-pressed="expandedDock === pill.id" :data-tone="pill.tone" v-tooltip="pill.label" @click="toggleDock(pill.id)">

@@ -8,7 +8,7 @@ import type { Loop } from "../repeat"
 import type { TokenTarget } from "../budget"
 import { canChooseWorkspace as inDesktopShell, notifyDesktop, soloWindow } from "../desktop"
 import { translate, type TranslationKey } from "../i18n"
-import { MAIN_BRANCH, type ApprovalRequest, type AutoReview, type ContextUsage, type ModelId, type ModelProgress, type ModelRetry, type Notification, type PendingPlan, type PendingQuestion, type PermissionPolicy, type QueuedInput, type SessionEvent, type SuggestionOffer, type TodoItem, type UsageReport } from "../rpc/protocol"
+import { MAIN_BRANCH, type ApprovalRequest, type AutoReview, type ContextUsage, type ModelId, type ModelProgress, type ModelRetry, type Notification, type PendingPlan, type PendingQuestion, type PermissionPolicy, type QueuedInput, type SessionEvent, type SuggestionOffer, type TodoItem, type UsageReport, type UsageTotals } from "../rpc/protocol"
 import { ProtocolError, readAck, readHistory } from "../rpc/read"
 import { removeApproval, sessionCalls } from "./session-calls"
 import { useConnectionStore } from "./connection"
@@ -95,6 +95,10 @@ export type SessionView = {
   lastTurnEnd: number | undefined
   /** When the main line's turn under way started. */
   turnStartedAt: number | undefined
+  /** Live token usage reported so far by completed model requests in the active turn. */
+  activeTurnUsage?: UsageTotals
+  /** Number of tool calls initiated so far in the active turn. */
+  activeTurnSteps?: number
   /** The pause before the main line's model request tries again. */
   retry: ModelRetry | undefined
   /** The main line's latest turn that completed while this tab was attached; set with the questions and approvals it ended with. */
@@ -876,6 +880,8 @@ export const useChatStore = defineStore("chat", () => {
     if (dirty.meta) {
       view.lastTurnEnd = channel.main.projection.lastTurnEnd
       view.turnStartedAt = channel.main.projection.turnStartedAt
+      view.activeTurnUsage = channel.main.projection.activeTurnUsage()
+      view.activeTurnSteps = channel.main.projection.activeTurnSteps()
       view.retry = channel.main.progress?.retry
       view.completedTurn = channel.completedTurn
       view.failedTurn = channel.failedTurn

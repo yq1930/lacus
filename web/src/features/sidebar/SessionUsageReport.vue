@@ -11,7 +11,8 @@ import { useModelsStore } from "../../stores/models"
 import { useToastStore } from "../../stores/toast"
 import { useUiStore } from "../../stores/ui"
 import { readSessionStats } from "../../rpc/read"
-import { addUsage, cacheHitRatio, estimateTextTokens, formatShare, formatTokens, usageSummary } from "../session/composer/usage-format"
+import { addUsage, cacheHitRatio, formatShare, formatTokens, usageSummary } from "../session/composer/usage-format"
+import { computeContextBreakdown, type HeavyContextItem } from "./context-breakdown"
 import { formatTimelineTimestamp } from "../session/transcript/timeline-time"
 import { purposeText } from "../panes/lines/line-state"
 import { memberTask } from "../panes/members/member-state"
@@ -259,49 +260,14 @@ async function enableExtendedCache(): Promise<void> {
   }
 }
 
-type HeavyItem = { key: string; sequence?: number; label: string; tokens: number }
+/** The five heaviest loaded rows by estimated tokens, delegating to the cached breakdown scanner. */
+const heavyItems = computed<HeavyContextItem[]>(() => computeContextBreakdown(
+  view.value?.structuralRows ?? view.value?.rows ?? [],
+  { user: t("usage.heavyUser"), assistant: t("usage.heavyAssistant"), thinking: t("usage.thinking") },
+  5,
+).heavy)
 
-function clipInline(text: string, max = 88): string {
-  const line = text.replace(/\s+/g, " ").trim()
-  if (line.length <= max) return line
-  return `${line.slice(0, max - 1).trimEnd()}…`
-}
-
-function heavyToolLabel(name: string, input: Record<string, unknown>): string {
-  for (const key of ["command", "cmd", "path", "file_path", "filePath", "pattern", "query", "url", "prompt", "description"]) {
-    const value = input[key]
-    if (typeof value === "string" && value.trim() !== "") return clipInline(`${name} · ${value}`)
-  }
-  const first = Object.values(input).find((value): value is string => typeof value === "string" && value.trim() !== "")
-  return first === undefined ? name : clipInline(`${name} · ${first}`)
-}
-
-/** The five heaviest loaded rows by estimated tokens: tool calls (output + arguments) and large messages. */
-const heavyItems = computed<HeavyItem[]>(() => {
-  const items: HeavyItem[] = []
-  for (const row of view.value?.rows ?? []) {
-    if (row.kind === "tool") {
-      let args = ""
-      try { args = JSON.stringify(row.input) } catch { args = "" }
-      const tokens = Math.ceil(estimateTextTokens(row.result?.text ?? "") + estimateTextTokens(args))
-      if (tokens < 500) continue
-      items.push({ key: row.key, ...(row.sequence === undefined ? {} : { sequence: row.sequence }), label: heavyToolLabel(row.name, row.input), tokens })
-    } else if (row.kind === "user") {
-      const tokens = Math.ceil(estimateTextTokens(row.text))
-      if (tokens < 500) continue
-      const preview = clipInline(row.text)
-      items.push({ key: row.key, sequence: row.sequence, label: preview === "" ? t("usage.heavyUser") : preview, tokens })
-    } else if (row.kind === "assistant") {
-      const tokens = Math.ceil(estimateTextTokens(row.text))
-      if (tokens < 500) continue
-      const preview = clipInline(row.text)
-      items.push({ key: row.key, ...(row.sequence === undefined ? {} : { sequence: row.sequence }), label: preview === "" ? t("usage.heavyAssistant") : preview, tokens })
-    }
-  }
-  return items.sort((left, right) => right.tokens - left.tokens).slice(0, 5)
-})
-
-function jumpToHeavy(item: HeavyItem): void {
+function jumpToHeavy(item: HeavyContextItem): void {
   ui.requestTranscriptJump(props.sessionId, { key: item.key, ...(item.sequence === undefined ? {} : { sequence: item.sequence }) })
   emit("jumped")
 }
@@ -498,6 +464,7 @@ onBeforeUnmount(() => {
             </button>
           </li>
         </ul>
+        <p v-if="view?.hasOlder" class="usage-loaded-note">{{ t("usage.loadedWindowNote") }}</p>
       </details>
     </template>
     <p v-else-if="!loading" class="usage-note">{{ t("usage.empty") }}</p>
@@ -560,6 +527,7 @@ onBeforeUnmount(() => {
 .usage-heavy-item:focus-visible { outline: none; box-shadow: var(--focus-ring); }
 .usage-heavy-label { min-width: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .usage-heavy-tokens { flex: none; color: var(--primary-ink); background: var(--primary-soft); font-family: var(--font-mono); }
+.usage-loaded-note { margin: var(--space-1) 0 0; padding: 0 var(--space-2); color: var(--muted-foreground); font-size: var(--text-2xs); line-height: var(--leading-snug); }
 @media (prefers-reduced-motion: reduce) {
   .usage-heavy-chevron, .usage-composition-seg, .usage-heavy-item { transition: none; }
   .usage-heavy[open] > .usage-heavy-list { animation: none; }

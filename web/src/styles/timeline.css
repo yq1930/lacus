@@ -355,6 +355,7 @@ button.compaction-divider-label:focus-visible { outline: none; box-shadow: var(-
 .processing-elapsed { font-family: var(--font-mono); font-size: var(--text-xs); font-variant-numeric: tabular-nums; }
 .turn-footer-cache { display: inline-flex; height: 18px; align-items: center; justify-content: center; margin-left: var(--space-1); padding: 0 6px; border: 1px solid var(--border); border-radius: var(--radius-pill); background: var(--muted); color: var(--muted-foreground); font: var(--text-2xs)/1.15 var(--font-mono); font-variant-numeric: tabular-nums; white-space: nowrap; cursor: pointer; transition: border-color var(--duration-hover) ease, background-color var(--duration-hover) ease, color var(--duration-hover) ease, transform var(--duration-press) var(--ease-out); }
 .turn-footer-cache[data-tone="primary"] { border-color: color-mix(in oklab, var(--primary) 32%, var(--border)); background: var(--primary-soft); color: var(--primary-ink); }
+.turn-footer-cache[data-tone="warning"] { border-color: color-mix(in oklab, var(--warning) 42%, var(--border)); background: color-mix(in oklab, var(--warning) 12%, var(--card)); color: var(--warning-ink, var(--warning)); }
 .turn-footer-cache:hover:not(:disabled) { border-color: var(--primary); }
 .turn-footer-cache:active:not(:disabled) { transform: scale(.96); }
 .turn-footer-cache:focus-visible { outline: none; box-shadow: var(--focus-ring); }

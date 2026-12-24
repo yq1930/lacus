@@ -2,7 +2,7 @@
 import { computed, inject, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, provide, ref, watch, type ComponentPublicInstance } from "vue"
 import { useI18n } from "vue-i18n"
 import { useVirtualizer } from "@tanstack/vue-virtual"
-import { ArrowDown, Ban, Check, ChevronDown, ChevronRight, CircleCheck, CircleX, Copy, FileDiff, GitBranch, GitFork, LoaderCircle, Pin, Play, RotateCcw, Square, TextQuote, Volume2 } from "lucide-vue-next"
+import { ArrowDown, Ban, Check, ChevronDown, ChevronRight, CircleCheck, CircleX, Copy, FileDiff, GitBranch, GitFork, LoaderCircle, Minimize2, Pin, Play, RotateCcw, SlidersHorizontal, Square, TextQuote, Volume2 } from "lucide-vue-next"
 import type { TimelineRow, TranscriptRows } from "../../../projection"
 import { MAIN_BRANCH, type ModelId, type ModelRetry, type RetryCause, type SessionChapter, type SessionPrompt, type UsageTotals } from "../../../rpc/protocol"
 import { copyText } from "../../../clipboard"
@@ -41,6 +41,7 @@ import { cacheSavings, costOf } from "../../stats/stats"
 import { purposeText } from "../../panes/lines/line-state"
 import { loopEndedWords } from "../loop-words"
 import { budgetNoticeWords } from "../budget-words"
+import { classifyError } from "./error-classify"
 import type { MessageEditing, TurnRetry } from "../rewind"
 
 /**
@@ -77,6 +78,12 @@ const props = defineProps<{
   interruptible?: boolean
   /** The pause before the model request under way tries again, which the processing row shows instead. */
   retry?: ModelRetry
+  /** Live token usage reported so far by completed model requests in the active turn. */
+  activeTurnUsage?: UsageTotals
+  /** Number of tool calls initiated so far in the active turn. */
+  activeTurnSteps?: number
+  /** Whether the Session supports context compaction for one-click context-limit recovery. */
+  canCompact?: boolean
   quotable: boolean
   branchable?: boolean
   rewindable?: boolean
@@ -101,7 +108,7 @@ const props = defineProps<{
   shellRuns?: readonly ShellRun[]
   reply?: (text: string) => Promise<void>
 }>()
-const emit = defineEmits<{ quote: [text: string]; branch: [text: string, cut: number]; rewind: [message: Extract<TimelineRow, { kind: "user" }>]; openLine: [branchId: string]; openMember: [requestId: string]; changes: [turnId: string]; review: []; commit: []; fork: [at: number]; stopShell: [runId: string]; dismissShell: [runId: string]; retry: [] }>()
+const emit = defineEmits<{ quote: [text: string]; branch: [text: string, cut: number]; rewind: [message: Extract<TimelineRow, { kind: "user" }>]; openLine: [branchId: string]; openMember: [requestId: string]; changes: [turnId: string]; review: []; commit: []; fork: [at: number]; stopShell: [runId: string]; dismissShell: [runId: string]; retry: []; compactAndRetry: []; openProviders: [] }>()
 const { t, locale } = useI18n()
 const toast = useToastStore()
 const shell = ref<HTMLElement>()
@@ -296,15 +303,10 @@ function shown(text: string): string {
   return masking.value ? maskSecrets(text) : text
 }
 
-function incompleteStream(text: string): boolean {
-  return text.startsWith("invalid_response_data:") && text.includes("Strict stream: the stream ended without ")
-}
-
-/** A failure the reader knows by a plain heading, its text kept under the details. */
+/** A failure the reader knows by a plain heading, its raw text kept under the details. */
 function failureHeading(text: string): string | undefined {
-  if (incompleteStream(text)) return t("timeline.streamInterrupted")
-  if (text.includes("Model reply had no text and no tool call")) return t("timeline.emptyReply")
-  return undefined
+  const classified = classifyError(text)
+  return classified.headingKey === undefined ? undefined : t(classified.headingKey)
 }
 
 const emptyRows: readonly TimelineRow[] = []
@@ -903,11 +905,12 @@ function jumpToNextError(): boolean {
  */
 type TurnFooter = { reply?: string; prompt?: number; promptKey?: string }
 type TurnTail = { reply?: { key: string; text: string }; prompt?: number; promptKey?: string }
-type TurnScan = { footers: Map<string, TurnFooter>; replies: Set<string>; tail: TurnTail }
+type TurnScan = { footers: Map<string, TurnFooter>; replies: Set<string>; errorPrompts: Map<string, string>; tail: TurnTail }
 function scanTurns(entries: readonly DisplayRow[], initial?: TurnTail): TurnScan {
   const footers = new Map<string, TurnFooter>()
   /** The replies a footer copies and reads, which then show no actions of their own. */
   const replies = new Set<string>()
+  const errorPrompts = new Map<string, string>()
   let reply = initial?.reply
   let prompt = initial?.prompt
   let promptKey = initial?.promptKey
@@ -922,6 +925,8 @@ function scanTurns(entries: readonly DisplayRow[], initial?: TurnTail): TurnScan
       reply = undefined
     } else if (row.kind === "assistant" && row.text.trim() !== "") {
       reply = { key: row.key, text: row.text }
+    } else if (row.kind === "error") {
+      if (promptKey !== undefined) errorPrompts.set(row.key, promptKey)
     } else if (row.kind === "turn-summary") {
       footers.set(row.key, { ...(reply === undefined ? {} : { reply: reply.text }), ...(prompt === undefined ? {} : { prompt }), ...(promptKey === undefined ? {} : { promptKey }) })
       if (reply !== undefined) replies.add(reply.key)
@@ -930,13 +935,16 @@ function scanTurns(entries: readonly DisplayRow[], initial?: TurnTail): TurnScan
       promptKey = undefined
     }
   }
-  return { footers, replies, tail: { ...(reply === undefined ? {} : { reply }), ...(prompt === undefined ? {} : { prompt }), ...(promptKey === undefined ? {} : { promptKey }) } }
+  return { footers, replies, errorPrompts, tail: { ...(reply === undefined ? {} : { reply }), ...(prompt === undefined ? {} : { prompt }), ...(promptKey === undefined ? {} : { promptKey }) } }
 }
 const settledTurns = computed(() => scanTurns(settled.value))
 const activeTurns = computed(() => scanTurns(active.value, settledTurns.value.tail))
 const noFooter: TurnFooter = {}
 function footerOf(key: string): TurnFooter {
   return settledTurns.value.footers.get(key) ?? activeTurns.value.footers.get(key) ?? noFooter
+}
+function errorPromptKey(key: string): string | undefined {
+  return settledTurns.value.errorPrompts.get(key) ?? activeTurns.value.errorPrompts.get(key)
 }
 function hasReplyActions(key: string): boolean {
   return settledTurns.value.replies.has(key) || activeTurns.value.replies.has(key)
@@ -996,7 +1004,7 @@ function turnUsageDetail(row: Extract<TimelineRow, { kind: "turn-summary" }>): s
   const price = turnPrice.value
   const cost = price === undefined ? undefined : formatUsd(costOf(usage, price), locale.value)
   const saved = price === undefined ? undefined : cacheSavings(usage, price)
-  return [
+  const lines = [
     `${t("usage.prompt")}: ${formatTokens(usage.promptTokens)}`,
     `${t("usage.cacheRead")}: ${usage.cacheReadTokens === undefined ? "—" : formatTokens(usage.cacheReadTokens)}`,
     `${t("usage.cacheWrite")}: ${usage.cacheWriteTokens === undefined ? "—" : formatTokens(usage.cacheWriteTokens)}`,
@@ -1004,12 +1012,28 @@ function turnUsageDetail(row: Extract<TimelineRow, { kind: "turn-summary" }>): s
     `${t("usage.thinking")}: ${usage.reasoningTokens === undefined ? "—" : formatTokens(usage.reasoningTokens)}`,
     `${t("usage.estimatedCost")}: ${cost ?? "—"}`,
     `${t("usage.cacheSavings")}: ${saved !== undefined && saved > 0 ? formatUsd(saved, locale.value) ?? "—" : "—"}`,
-  ].join("\n")
+  ]
+  if (cachePillTone(usage) === "warning") lines.push(t("timeline.cacheLowHint"))
+  return lines.join("\n")
 }
-function cachePillTone(usage: UsageTotals): "primary" | "muted" {
+function cachePillTone(usage: UsageTotals): "primary" | "warning" | "muted" {
   const hit = cacheHitRatio(usage)
-  return hit !== undefined && (usage.cacheReadTokens ?? 0) > 0 && hit >= 0.75 ? "primary" : "muted"
+  if (hit !== undefined && (usage.cacheReadTokens ?? 0) > 0 && hit >= 0.75) return "primary"
+  if (usage.promptTokens >= 8000 && (hit ?? 0) < 0.30) return "warning"
+  return "muted"
 }
+const liveTelemetry = computed(() => {
+  const parts: string[] = []
+  const steps = props.activeTurnSteps ?? 0
+  if (steps > 0) parts.push(t("timeline.liveSteps", { count: steps }, steps))
+  const usage = props.activeTurnUsage
+  if (usage !== undefined && usage.totalTokens > 0) {
+    const cost = turnCostOf(usage)
+    const formattedCost = cost !== undefined && Number.isFinite(cost) && cost > 0 ? formatUsd(cost, locale.value) : undefined
+    parts.push(formattedCost ? `${formatTokens(usage.totalTokens)} tok (${formattedCost})` : `${formatTokens(usage.totalTokens)} tok`)
+  }
+  return parts.join(" · ")
+})
 function cachePillText(usage: UsageTotals): string {
   const hit = cacheHitRatio(usage)
   if (hit !== undefined && (usage.cacheReadTokens ?? 0) > 0) return t("timeline.cacheHit", { share: formatShare(hit), tokens: formatTokens(usage.promptTokens) })
@@ -1529,18 +1553,34 @@ onBeforeUnmount(() => {
             <p v-else-if="entry.row.kind === 'source-idle'" class="timeline-line-notice">{{ t("timeline.lineWaiting", { id: entry.row.branch, status: entry.row.status }) }}</p>
             <p v-else-if="entry.row.kind === 'source-ended'" class="timeline-line-notice">{{ t("timeline.lineEnded", { id: entry.row.branch }) }}</p>
             <div v-else-if="entry.row.kind === 'error'" class="notice-row error-row">
-              <div class="error-heading">
-                <strong v-if="failureHeading(entry.row.text) !== undefined" role="alert" data-find>{{ failureHeading(entry.row.text) }}</strong>
-                <span v-else role="alert" data-find>{{ shown(entry.row.text) }}</span>
-                <button type="button" class="ui-icon-button error-copy" data-variant="ghost" data-size="xs" :aria-label="t('timeline.copyError')" v-tooltip="t('timeline.copyError')" @click="copyErrorText(entry.row.text)">
-                  <Copy aria-hidden="true" />
-                </button>
-                <button v-if="!running && quotable && entry.row.turnEnd !== undefined && entry.row.turnEnd === continuableTurn" type="button" class="ui-button" data-variant="secondary" data-size="sm" @click="emit('retry')"><RotateCcw aria-hidden="true" />{{ t("timeline.retry") }}</button>
-              </div>
-              <details v-if="failureHeading(entry.row.text) !== undefined" class="stream-failure-detail ui-disclosure">
-                <summary><ChevronRight class="ui-disclosure-icon" aria-hidden="true" />{{ t("timeline.errorDetails") }}</summary>
-                <p>{{ shown(entry.row.text) }}</p>
-              </details>
+              <template v-for="classified in [classifyError(entry.row.text)]" :key="entry.row.key">
+                <div class="error-heading">
+                  <div class="error-copy-block">
+                    <strong v-if="classified.headingKey !== undefined" role="alert" data-find>{{ t(classified.headingKey) }}</strong>
+                    <span v-else role="alert" data-find>{{ shown(entry.row.text) }}</span>
+                    <p v-if="classified.hintKey !== undefined" class="error-hint">{{ t(classified.hintKey) }}</p>
+                  </div>
+                  <div class="error-actions">
+                    <button type="button" class="ui-icon-button error-copy" data-variant="ghost" data-size="xs" :aria-label="t('timeline.copyError')" v-tooltip="t('timeline.copyError')" @click="copyErrorText(entry.row.text)">
+                      <Copy aria-hidden="true" />
+                    </button>
+                    <button v-if="classified.kind === 'auth'" type="button" class="ui-button" data-variant="secondary" data-size="sm" @click="emit('openProviders')">
+                      <SlidersHorizontal aria-hidden="true" />{{ t("timeline.openProviders") }}
+                    </button>
+                    <template v-if="!running && quotable && entry.row.turnEnd !== undefined && entry.row.turnEnd === continuableTurn">
+                      <button v-if="classified.kind === 'context-limit' && canCompact" type="button" class="ui-button" data-variant="primary" data-size="sm" @click="emit('compactAndRetry')">
+                        <Minimize2 aria-hidden="true" />{{ t("timeline.compactAndRetry") }}
+                      </button>
+                      <button type="button" class="ui-button" data-variant="secondary" data-size="sm" @click="emit('retry')"><RotateCcw aria-hidden="true" />{{ t("timeline.retry") }}</button>
+                      <RetryMenu v-if="retryTurn !== undefined && errorPromptKey(entry.row.key) !== undefined" :retry="retryTurn" :prompt-key="errorPromptKey(entry.row.key)!" />
+                    </template>
+                  </div>
+                </div>
+                <details v-if="classified.headingKey !== undefined" class="stream-failure-detail ui-disclosure">
+                  <summary><ChevronRight class="ui-disclosure-icon" aria-hidden="true" />{{ t("timeline.errorDetails") }}</summary>
+                  <p>{{ shown(entry.row.text) }}</p>
+                </details>
+              </template>
             </div>
             <div v-else-if="entry.row.kind === 'interrupted'" class="notice-row interrupted-row">
               <span data-find>{{ t(entry.row.cause === "quit" ? "timeline.interruptedQuit" : "timeline.interruptedRestart") }}</span>
@@ -1634,7 +1674,7 @@ onBeforeUnmount(() => {
           @dismiss="emit('dismissShell', run.runId)"
         />
       </div>
-      <div v-if="running && (retryNote !== undefined || !thinkingVisibleAtBottom)" class="processing-row" role="status"><LoaderCircle :size="14" class="is-spinning" aria-hidden="true" /><span v-if="retryNote" class="processing-retry" v-tooltip="retryNote.message || undefined">{{ retryNote.reason }}</span><span v-else class="processing-label">{{ activeStatus }}</span><span class="processing-meta" aria-hidden="true"><template v-if="retryNote">{{ retryNote.wait }} · </template>{{ elapsed }}<template v-if="interruptible"> · {{ t("work.interruptHint") }}</template></span></div>
+      <div v-if="running && (retryNote !== undefined || !thinkingVisibleAtBottom)" class="processing-row" role="status"><LoaderCircle :size="14" class="is-spinning" aria-hidden="true" /><span v-if="retryNote" class="processing-retry" v-tooltip="retryNote.message || undefined">{{ retryNote.reason }}</span><span v-else class="processing-label">{{ activeStatus }}</span><span class="processing-meta" aria-hidden="true"><template v-if="retryNote">{{ retryNote.wait }} · </template>{{ elapsed }}<template v-if="liveTelemetry"> · <span class="processing-telemetry">{{ liveTelemetry }}</span></template><template v-if="interruptible"> · {{ t("work.interruptHint") }}</template></span></div>
     </div>
     <nav v-if="showRail" class="timeline-rail" :data-find="findOpen || undefined" :style="{ height: `${railHeight}px` }" :aria-label="t('timeline.rail')">
       <TimelineContents v-if="markers.length >= RAIL_MIN_MARKERS || contents.length > 0" :entries="markers" :pinned="pinnedSequences" :current="currentMarker" @jump="jumpToMarker" />
@@ -1750,10 +1790,12 @@ onBeforeUnmount(() => {
   .timeline-turn-files:active { transform: none; }
   .timeline-older, .timeline-marker:hover .timeline-marker-card, .timeline-marker:focus-visible .timeline-marker-card { animation: none; }
 }
-.error-heading { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
-.error-heading > :is(span, strong) { flex: 1 1 16rem; min-width: 0; }
-.error-heading > .error-copy { flex: none; color: var(--muted-foreground); }
-.error-heading > .ui-button { margin-inline-start: auto; }
+.error-heading { display: flex; flex-wrap: wrap; align-items: flex-start; gap: var(--space-2); text-align: start; }
+.error-copy-block { display: grid; flex: 1 1 16rem; min-width: 0; gap: 2px; }
+.error-hint { margin: 0; color: var(--muted-foreground); font-size: var(--text-xs); line-height: var(--leading-snug); }
+.error-actions { display: inline-flex; flex: none; flex-wrap: wrap; align-items: center; gap: var(--space-1); margin-inline-start: auto; }
+.error-actions > .error-copy { flex: none; color: var(--muted-foreground); }
+.processing-telemetry { font-family: var(--font-mono); font-size: var(--text-xs); font-variant-numeric: tabular-nums; }
 /* A turn Lacus cut off: the dashed notice, its words leading and "Continue" at the end. */
 .interrupted-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); text-align: start; }
 .interrupted-row > span { flex: 1 1 16rem; min-width: 0; }
