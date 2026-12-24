@@ -2758,11 +2758,23 @@ async fn read_tool_use_starts(
 
 /// Result of a request's work range: from the member's `input/consumed` of
 /// the request input to its idle point; the last `turn/end` decides.
+/// Scans descending from `through` and stops as soon as the matching
+/// `input/consumed` is reached, avoiding O(N) full-history scans on reused
+/// long-lived subagents.
 async fn outcome(
     session: &Session,
     input: Option<&str>,
     cutoff: Option<u64>,
 ) -> (Option<String>, String, CollaborationOutcome) {
+    let Some(input_id) = input else {
+        return (
+            None,
+            String::new(),
+            CollaborationOutcome::Cancelled {
+                reason: "not started".into(),
+            },
+        );
+    };
     let through = match cutoff.map_or_else(|| session.sequence("main"), Ok) {
         Ok(sequence) => sequence,
         Err(error) => {
@@ -2775,27 +2787,50 @@ async fn outcome(
             );
         }
     };
-    let mut after = 0;
-    let mut started = false;
-    let mut current_turn = None;
-    let mut text = String::new();
-    let mut last = None;
-    while after < through {
-        let (next, events) = match read_page(
-            session,
-            after,
-            256,
-            Some(through),
-            &[
-                "input/consumed",
-                "step/model-start",
-                "step/text",
-                "turn/end",
-            ],
-        )
-        .await
+    if through == 0 {
+        return (
+            None,
+            String::new(),
+            CollaborationOutcome::Cancelled {
+                reason: "not started".into(),
+            },
+        );
+    }
+    let kinds: Vec<String> = [
+        "input/consumed",
+        "step/model-start",
+        "step/text",
+        "turn/end",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    let mut cursor = through;
+    let mut collected: Vec<Arc<AgentEvent>> = Vec::new();
+    let mut found_input = false;
+    while cursor > 0 && !found_input {
+        let page = match session
+            .query(
+                "main",
+                TimelineQuery {
+                    omit_request_bodies: false,
+                    scope: TimelineQueryScope::Branch,
+                    include_publishing: false,
+                    from_event: None,
+                    from_sequence: Some(cursor),
+                    order_by: TimelineQueryOrderBy::Sequence,
+                    direction: TimelineQueryDirection::Descending,
+                    kinds: kinds.clone(),
+                    flags: Vec::new(),
+                    event_id: None,
+                    predicate: None,
+                    limit: NonZeroU64::new(256).expect("non-zero page"),
+                    offset: 0,
+                },
+            )
+            .await
         {
-            Ok(page) => page,
+            Ok(reply) => reply.events,
             Err(error) => {
                 return (
                     None,
@@ -2806,42 +2841,67 @@ async fn outcome(
                 );
             }
         };
-        after = next;
-        for event in events {
-            if matches!(&event.kind, EventKind::InputConsumed(data) if Some(data.input_id.as_str()) == input)
-            {
-                started = true;
+        if page.is_empty() {
+            break;
+        }
+        let mut oldest = cursor;
+        for event in page {
+            oldest = oldest.min(event.sequence);
+            let is_start = matches!(
+                &event.kind,
+                EventKind::InputConsumed(data) if data.input_id == input_id
+            );
+            collected.push(event);
+            if is_start {
+                found_input = true;
+                break;
             }
-            if !started {
-                continue;
+        }
+        if oldest <= 1 {
+            break;
+        }
+        cursor = oldest - 1;
+    }
+    if !found_input {
+        return (
+            None,
+            String::new(),
+            CollaborationOutcome::Cancelled {
+                reason: "not started".into(),
+            },
+        );
+    }
+    collected.reverse();
+    let mut current_turn = None;
+    let mut text = String::new();
+    let mut last = None;
+    for event in collected {
+        match &event.kind {
+            EventKind::ModelStart(data) => {
+                current_turn = Some(data.turn_id.clone());
+                text.clear();
             }
-            match &event.kind {
-                EventKind::ModelStart(data) => {
-                    current_turn = Some(data.turn_id.clone());
-                    text.clear();
-                }
-                EventKind::Text(data) if current_turn.as_ref() == Some(&data.turn_id) => {
-                    text.push_str(&data.delta)
-                }
-                EventKind::TurnEnd(data) => {
-                    let outcome = match &data.outcome {
-                        TurnOutcome::Completed { .. } => CollaborationOutcome::Completed,
-                        TurnOutcome::Failed { error } => CollaborationOutcome::Failed {
-                            reason: error.clone(),
-                        },
-                        TurnOutcome::Cancelled { reason } => CollaborationOutcome::Cancelled {
-                            reason: reason.clone(),
-                        },
-                    };
-                    let text = if current_turn.as_ref() == Some(&data.turn_id) {
-                        text.clone()
-                    } else {
-                        String::new()
-                    };
-                    last = Some((Some(data.turn_id.clone()), text, outcome));
-                }
-                _ => {}
+            EventKind::Text(data) if current_turn.as_ref() == Some(&data.turn_id) => {
+                text.push_str(&data.delta)
             }
+            EventKind::TurnEnd(data) => {
+                let outcome = match &data.outcome {
+                    TurnOutcome::Completed { .. } => CollaborationOutcome::Completed,
+                    TurnOutcome::Failed { error } => CollaborationOutcome::Failed {
+                        reason: error.clone(),
+                    },
+                    TurnOutcome::Cancelled { reason } => CollaborationOutcome::Cancelled {
+                        reason: reason.clone(),
+                    },
+                };
+                let text = if current_turn.as_ref() == Some(&data.turn_id) {
+                    text.clone()
+                } else {
+                    String::new()
+                };
+                last = Some((Some(data.turn_id.clone()), text, outcome));
+            }
+            _ => {}
         }
     }
     last.unwrap_or_else(|| {

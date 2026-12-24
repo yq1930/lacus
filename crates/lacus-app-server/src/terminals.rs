@@ -223,6 +223,7 @@ struct Terminal {
     pty: tokio::sync::Mutex<PtyProcessTree>,
     input: mpsc::Sender<Vec<u8>>,
     output: Arc<Mutex<Output>>,
+    render_cache: Mutex<Option<(u64, u64, Arc<Vec<String>>, bool)>>,
     changed: Arc<watch::Sender<()>>,
     closed: CancellationToken,
 }
@@ -435,6 +436,7 @@ impl Terminals {
                 sizes: vec![(0, size)],
                 ..Output::default()
             })),
+            render_cache: Mutex::new(None),
             changed: Arc::new(watch::Sender::new(())),
             closed: CancellationToken::new(),
         });

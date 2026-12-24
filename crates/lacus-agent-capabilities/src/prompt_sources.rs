@@ -629,6 +629,13 @@ impl DynPlugin for PromptSourcesBranchPlugin {
                     active = branch.activated() => if !active { return },
                 }
                 loop {
+                    // Prompt::open already loaded all sources when the branch
+                    // opened; wait one interval before the first background poll.
+                    tokio::select! {
+                        _ = lifecycle.cancelled() => return,
+                        _ = branch.closing() => return,
+                        _ = tokio::time::sleep(every) => {}
+                    }
                     let mut changed = Vec::new();
                     for target in targets(CHECKED) {
                         let key = (target.source.clone(), target.scope.clone());
@@ -655,11 +662,6 @@ impl DynPlugin for PromptSourcesBranchPlugin {
                                 tracing::warn!(%error, "changed prompt sources were not adopted");
                             },
                         }
-                    }
-                    tokio::select! {
-                        _ = lifecycle.cancelled() => return,
-                        _ = branch.closing() => return,
-                        _ = tokio::time::sleep(every) => {}
                     }
                 }
             });

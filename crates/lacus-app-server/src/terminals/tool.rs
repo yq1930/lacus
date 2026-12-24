@@ -245,13 +245,15 @@ impl TerminalTool {
                 wait,
             } => (terminal, lines, wait),
         };
-        let chosen = pick(&owned, terminal.as_deref())?;
+        let chosen = pick(&owned, terminal.as_deref())?.clone();
         let waited = if wait.is_zero() {
             None
         } else {
             Some(wait_for_output(&chosen.1, wait, QUIET, cancel).await?)
         };
-        Ok(ToolResult::text(read(&owned, chosen, lines, waited)))
+        Ok(ToolResult::text(
+            read_async(owned, chosen, lines, waited).await,
+        ))
     }
 }
 
@@ -399,29 +401,72 @@ pub(super) async fn wait_for_output(
     }
 }
 
+pub(super) async fn read_async(
+    owned: Vec<Owned>,
+    target: Owned,
+    lines: usize,
+    waited: Option<bool>,
+) -> String {
+    tokio::task::spawn_blocking(move || read(&owned, &target, lines, waited))
+        .await
+        .unwrap_or_else(|_| "Terminal output could not be rendered.".to_owned())
+}
+
 pub(super) fn read(
     owned: &[Owned],
     (id, terminal): &Owned,
     lines: usize,
     waited: Option<bool>,
 ) -> String {
-    let (bytes, sizes, dropped) = {
-        let output = terminal.output.lock().unwrap();
-        let end = if output.ended {
-            output.data.len()
-        } else {
-            complete(&output.data)
+    let (rendered_lines, full_screen, dropped) = {
+        let (start, end, maybe_render) = {
+            let output = terminal.output.lock().unwrap();
+            let end_len = if output.ended {
+                output.data.len()
+            } else {
+                complete(&output.data)
+            };
+            let end_offset = output.start + end_len as u64;
+            let cached = terminal
+                .render_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .filter(|(s, e, _, _)| *s == output.start && *e == end_offset)
+                .map(|(_, _, lines, full_screen)| (lines.clone(), *full_screen));
+            if let Some(cached) = cached {
+                (output.start, end_offset, Ok(cached))
+            } else {
+                let sizes: Vec<_> = output
+                    .sizes
+                    .iter()
+                    .map(|(offset, size)| ((offset.saturating_sub(output.start)) as usize, *size))
+                    .collect();
+                (
+                    output.start,
+                    end_offset,
+                    Err((output.data[..end_len].to_vec(), sizes)),
+                )
+            }
         };
-        let sizes: Vec<_> = output
-            .sizes
-            .iter()
-            .map(|(offset, size)| ((offset.saturating_sub(output.start)) as usize, *size))
-            .collect();
-        (output.data[..end].to_vec(), sizes, output.start > 0)
+        let (rendered_lines, full_screen) = match maybe_render {
+            Ok(cached) => cached,
+            Err((bytes, sizes)) => {
+                let rendered = text::render(&bytes, &sizes);
+                let lines = Arc::new(rendered.lines);
+                let full_screen = rendered.full_screen;
+                *terminal
+                    .render_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) =
+                    Some((start, end, lines.clone(), full_screen));
+                (lines, full_screen)
+            }
+        };
+        (rendered_lines, full_screen, start > 0)
     };
-    let rendered = text::render(&bytes, &sizes);
-    let total = rendered.lines.len();
-    let shown = &rendered.lines[total.saturating_sub(lines)..];
+    let total = rendered_lines.len();
+    let shown = &rendered_lines[total.saturating_sub(lines)..];
     let mut body = hide_secrets(&shown.join("\n"));
     body = collapse_repeated_lines(&body);
     let mut cut = false;
@@ -454,7 +499,7 @@ pub(super) fn read(
     if waited == Some(false) {
         notes.push("It printed nothing new while the read waited.".to_owned());
     }
-    if rendered.full_screen {
+    if full_screen {
         notes.push(
             "A full-screen program, such as an editor or a pager, is open in it; what it shows is left out."
                 .to_owned(),

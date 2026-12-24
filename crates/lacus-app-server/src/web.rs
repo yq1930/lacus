@@ -31,10 +31,10 @@ use std::{
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use url::Url;
 
-const CACHE_LIMIT: usize = 50 * 1024 * 1024;
+const CACHE_LIMIT: usize = 64 * 1024 * 1024;
 const CACHE_TTL_MS: u64 = 15 * 60_000;
 const SEARCH_CACHE_TTL_MS: u64 = 5 * 60_000;
-const SEARCH_CACHE_LIMIT: usize = 64;
+const SEARCH_CACHE_LIMIT: usize = 128;
 const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 /// An adapter with no domain filter of its own is asked for this many times
 /// the results, since Web drops the filtered ones afterwards.
@@ -201,8 +201,21 @@ impl DynPlugin for WebPlugin {
             let methods = ctx.require_at(&self.methods)?;
             let managed = ctx.require_at(&self.managed)?;
             settings.register_declared(ctx, source_declaration())?;
-            PartRegistry::register(&parts, ctx, PartScope::Session, "Web", |mount| {
-                Ok(Some(Box::new(WebSessionPlugin::new(mount.names)?)))
+            let shared_cache = Arc::new(Mutex::new(PageCache::default()));
+            let shared_search_cache = Arc::new(Mutex::new(SearchCache::default()));
+            let cache_for_cleanup = shared_cache.clone();
+            let search_cache_for_cleanup = shared_search_cache.clone();
+            ctx.effect(move || async move {
+                cache_for_cleanup.lock().unwrap().clear();
+                search_cache_for_cleanup.lock().unwrap().clear();
+                Ok(())
+            })?;
+            PartRegistry::register(&parts, ctx, PartScope::Session, "Web", move |mount| {
+                Ok(Some(Box::new(WebSessionPlugin::new(
+                    mount.names,
+                    shared_cache.clone(),
+                    shared_search_cache.clone(),
+                )?)))
             })?;
             let tester = Arc::new(WebTester {
                 settings: settings.clone(),
@@ -306,14 +319,22 @@ pub struct WebSessionPlugin {
     settings: Key<SettingsService>,
     tools: Key<ToolRegistry>,
     managed: Key<ManagedProviders>,
+    cache: Arc<Mutex<PageCache>>,
+    search_cache: Arc<Mutex<SearchCache>>,
 }
 
 impl WebSessionPlugin {
-    pub fn new(names: &Names<'_>) -> rutis::Result<Self> {
+    fn new(
+        names: &Names<'_>,
+        cache: Arc<Mutex<PageCache>>,
+        search_cache: Arc<Mutex<SearchCache>>,
+    ) -> rutis::Result<Self> {
         Ok(Self {
             settings: names.key()?,
             tools: names.key()?,
             managed: names.key()?,
+            cache,
+            search_cache,
         })
     }
 }
@@ -339,8 +360,8 @@ impl DynPlugin for WebSessionPlugin {
             let state = Arc::new(SessionState {
                 settings,
                 managed,
-                cache: Mutex::new(PageCache::default()),
-                search_cache: Mutex::new(SearchCache::default()),
+                cache: self.cache.clone(),
+                search_cache: self.search_cache.clone(),
                 closing: CancellationToken::new(),
                 inflight: TaskTracker::new(),
             });
@@ -349,8 +370,6 @@ impl DynPlugin for WebSessionPlugin {
                 cleanup_state.closing.cancel();
                 cleanup_state.inflight.close();
                 cleanup_state.inflight.wait().await;
-                cleanup_state.cache.lock().unwrap().clear();
-                cleanup_state.search_cache.lock().unwrap().clear();
                 Ok(())
             })?;
             for (name, description, schema) in [
@@ -476,8 +495,8 @@ impl PageCache {
         }
     }
 
-    fn insert_if_absent(&mut self, page: Page, now: u64) -> Page {
-        if let Some(existing) = self.get(&page.url, now) {
+    fn insert_if_absent(&mut self, cache_key: String, page: Page, now: u64) -> Page {
+        if let Some(existing) = self.get(&cache_key, now) {
             return existing;
         }
         if page.bytes <= CACHE_LIMIT {
@@ -490,8 +509,8 @@ impl PageCache {
                 }
             }
             self.bytes += page.bytes;
-            self.order.push_back(page.url.clone());
-            self.entries.insert(page.url.clone(), page.clone());
+            self.order.push_back(cache_key.clone());
+            self.entries.insert(cache_key, page.clone());
         }
         page
     }
@@ -557,8 +576,8 @@ struct Hit {
 struct SessionState {
     settings: Arc<SettingsService>,
     managed: Arc<ManagedProviders>,
-    cache: Mutex<PageCache>,
-    search_cache: Mutex<SearchCache>,
+    cache: Arc<Mutex<PageCache>>,
+    search_cache: Arc<Mutex<SearchCache>>,
     closing: CancellationToken,
     inflight: TaskTracker,
 }
@@ -702,8 +721,14 @@ impl SessionState {
             .search_service
             .as_ref()
             .and_then(|s| s.api_key.as_deref());
+        let policy_fp = format!(
+            "{}\0{}",
+            document.proxy.as_deref().unwrap_or(""),
+            document.allow_private_hosts.join(",")
+        );
+        let initial_cache_key = format!("{policy_fp}\0{initial_url}");
         let now = now_ms();
-        let mut page = self.cache.lock().unwrap().get(&initial_url, now);
+        let mut page = self.cache.lock().unwrap().get(&initial_cache_key, now);
         if page.is_none() {
             let empty_headers = HashMap::new();
             for hop in 0.. {
@@ -806,10 +831,11 @@ impl SessionState {
                     expires: now + CACHE_TTL_MS,
                     bytes,
                 };
+                let final_cache_key = format!("{policy_fp}\0{}", candidate.url);
                 let mut cache = self.cache.lock().unwrap();
-                let inserted = cache.insert_if_absent(candidate, now);
-                if initial_url != inserted.url {
-                    cache.add_alias(&initial_url, &inserted.url);
+                let inserted = cache.insert_if_absent(final_cache_key.clone(), candidate, now);
+                if initial_cache_key != final_cache_key {
+                    cache.add_alias(&initial_cache_key, &final_cache_key);
                 }
                 page = Some(inserted);
                 break;
@@ -1179,11 +1205,13 @@ struct PageChunk {
 fn query_focus(text: &str, query: &str, max_chars: usize) -> FocusedPage {
     let terms = query_terms(query);
     let chunks = page_chunks(text);
+    let doc_freqs = term_document_frequencies(&chunks, &terms);
+    let chunk_count = chunks.len().max(1);
     let mut scored: Vec<(usize, usize)> = chunks
         .iter()
         .enumerate()
         .filter_map(|(index, chunk)| {
-            let score = chunk_score(chunk, &terms);
+            let score = chunk_score(chunk, &terms, &doc_freqs, chunk_count);
             (score > 0).then_some((index, score))
         })
         .collect();
@@ -1316,14 +1344,51 @@ fn is_markdown_heading(line: &str) -> bool {
     (1..=6).contains(&hashes) && matches!(bytes.get(hashes), Some(b' ' | b'\t'))
 }
 
+fn is_stopword(term: &str) -> bool {
+    matches!(
+        term,
+        "a" | "an"
+            | "the"
+            | "in"
+            | "on"
+            | "at"
+            | "to"
+            | "of"
+            | "for"
+            | "by"
+            | "with"
+            | "from"
+            | "is"
+            | "are"
+            | "was"
+            | "were"
+            | "be"
+            | "as"
+            | "or"
+            | "and"
+            | "not"
+            | "it"
+            | "this"
+            | "that"
+            | "how"
+            | "what"
+            | "why"
+            | "when"
+            | "where"
+            | "can"
+            | "do"
+            | "does"
+    )
+}
+
 fn query_terms(query: &str) -> Vec<String> {
     let lowered = query.to_lowercase();
     let chars: Vec<char> = lowered.chars().collect();
-    let mut terms = Vec::new();
+    let mut raw_terms = Vec::new();
     let mut seen = std::collections::HashSet::new();
     let mut push = |term: String| {
         if !term.is_empty() && seen.insert(term.clone()) {
-            terms.push(term);
+            raw_terms.push(term);
         }
     };
     let mut index = 0;
@@ -1361,7 +1426,16 @@ fn query_terms(query: &str) -> Vec<String> {
             index += 1;
         }
     }
-    terms
+    let filtered: Vec<String> = raw_terms
+        .iter()
+        .filter(|term| !is_stopword(term))
+        .cloned()
+        .collect();
+    if filtered.is_empty() {
+        raw_terms
+    } else {
+        filtered
+    }
 }
 
 fn is_cjk(character: char) -> bool {
@@ -1372,29 +1446,72 @@ fn is_cjk(character: char) -> bool {
     )
 }
 
-fn chunk_score(chunk: &PageChunk, terms: &[String]) -> usize {
+fn count_term_hits(haystack: &str, term: &str) -> usize {
+    if term.is_empty() {
+        return 0;
+    }
+    if !term.is_ascii() {
+        return haystack.matches(term).count();
+    }
+    let bytes = haystack.as_bytes();
+    let needle = term.as_bytes();
+    let mut count = 0usize;
+    let mut offset = 0usize;
+    while let Some(pos) = haystack[offset..].find(term) {
+        let start = offset + pos;
+        let end = start + needle.len();
+        let left_ok = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
+        let right_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            count += 1;
+        }
+        offset = start + needle.len();
+    }
+    count
+}
+
+fn term_document_frequencies(chunks: &[PageChunk], terms: &[String]) -> Vec<usize> {
+    let mut freqs = vec![0usize; terms.len()];
+    for chunk in chunks {
+        let heading = chunk.heading.as_deref().unwrap_or_default().to_lowercase();
+        let body = chunk.body.to_lowercase();
+        for (i, term) in terms.iter().enumerate() {
+            if count_term_hits(&heading, term) > 0 || count_term_hits(&body, term) > 0 {
+                freqs[i] += 1;
+            }
+        }
+    }
+    freqs
+}
+
+fn chunk_score(
+    chunk: &PageChunk,
+    terms: &[String],
+    doc_freqs: &[usize],
+    chunk_count: usize,
+) -> usize {
     if terms.is_empty() {
         return 0;
     }
     let heading = chunk.heading.as_deref().unwrap_or_default().to_lowercase();
     let body = chunk.body.to_lowercase();
-    let mut unique = 0usize;
-    let mut total = 0usize;
-    let mut heading_hits = 0usize;
-    for term in terms {
-        let heading_count = heading.matches(term.as_str()).count();
-        let body_count = body.matches(term.as_str()).count();
-        if heading_count + body_count > 0 {
-            unique += 1;
+    let mut unique_weight = 0usize;
+    let mut tf_weight = 0usize;
+    let mut heading_weight = 0usize;
+    for (i, term) in terms.iter().enumerate() {
+        let heading_count = count_term_hits(&heading, term);
+        let body_count = count_term_hits(&body, term);
+        let hits = heading_count + body_count;
+        if hits == 0 {
+            continue;
         }
-        total += heading_count + body_count;
-        heading_hits += heading_count;
+        let df = doc_freqs.get(i).copied().unwrap_or(1).max(1);
+        let idf = 100 + (chunk_count * 100) / (df + 1);
+        unique_weight += idf;
+        tf_weight += hits.min(8) * (idf / 10).max(1);
+        heading_weight += heading_count.min(4) * (idf / 4).max(1);
     }
-    if unique == 0 {
-        0
-    } else {
-        unique * 100 + total.min(50) + heading_hits * 20
-    }
+    unique_weight + tf_weight + heading_weight
 }
 
 #[allow(clippy::too_many_arguments)]

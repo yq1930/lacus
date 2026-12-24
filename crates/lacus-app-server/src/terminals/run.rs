@@ -303,9 +303,9 @@ impl RunTool {
         };
         if !sent || exited(&terminal) {
             let owned = self.terminals.owned(&self.owner);
+            let output = tool::read_async(owned, (id, terminal), LINES, None).await;
             return Ok(ToolResult::error(format!(
-                "The terminal's shell ended before the command could run, so it did not run.\n\n{}",
-                tool::read(&owned, &(id, terminal), LINES, None)
+                "The terminal's shell ended before the command could run, so it did not run.\n\n{output}"
             )));
         }
         // The command runs on once typed: a cancelled wait still reports it.
@@ -314,9 +314,9 @@ impl RunTool {
         }
         let owned = self.terminals.owned(&self.owner);
         let shown = hide_secrets(&title);
+        let output = tool::read_async(owned, (id.clone(), terminal.clone()), LINES, None).await;
         let report = format!(
-            "Started the command in a new terminal, linked as [{shown}](#terminal/{id}). It runs on the user's computer outside any sandbox, and the terminal stays open in the workspace's Terminal tab, which shows it. Read its later output with the terminal tool; stop it with this tool's stop action, and close the terminal with its close action once it is no longer needed.\n\n{}",
-            tool::read(&owned, &(id.clone(), terminal.clone()), LINES, None)
+            "Started the command in a new terminal, linked as [{shown}](#terminal/{id}). It runs on the user's computer outside any sandbox, and the terminal stays open in the workspace's Terminal tab, which shows it. Read its later output with the terminal tool; stop it with this tool's stop action, and close the terminal with its close action once it is no longer needed.\n\n{output}"
         );
         let mut result = ToolResult::text(report);
         result.structured_content = Some(object(json!({
@@ -346,9 +346,9 @@ impl RunTool {
         let chosen = tool::pick(&owned, Some(name))?.clone();
         let (id, terminal) = &chosen;
         if exited(terminal) {
+            let output = tool::read_async(owned, chosen.clone(), LINES, None).await;
             return Ok(ToolResult::text(format!(
-                "Nothing to stop: the terminal has exited.\n\n{}",
-                tool::read(&owned, &chosen, LINES, None)
+                "Nothing to stop: the terminal has exited.\n\n{output}"
             )));
         }
         if cancel.is_cancelled() {
@@ -368,9 +368,9 @@ impl RunTool {
             let _ = tool::wait_for_output(terminal, wait, STOP_QUIET, cancel).await;
         }
         let owned = self.terminals.owned(&self.owner);
+        let output = tool::read_async(owned, chosen.clone(), LINES, None).await;
         let mut result = ToolResult::text(format!(
-            "Pressed Ctrl+C in the terminal, which stops most programs. If its output shows the program still running, close the terminal to end it.\n\n{}",
-            tool::read(&owned, &chosen, LINES, None)
+            "Pressed Ctrl+C in the terminal, which stops most programs. If its output shows the program still running, close the terminal to end it.\n\n{output}"
         ));
         result.structured_content = Some(object(json!({
             "action": "stop",

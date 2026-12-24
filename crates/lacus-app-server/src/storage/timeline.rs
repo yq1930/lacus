@@ -1646,7 +1646,7 @@ fn transaction<'a>(
         tracing::error!(db_path = %path.display(), adapter = "rust", phase = "BEGIN", pid = std::process::id(), sqlite_code = ?failure.sqlite_error_code(), %failure, "storage.transaction");
         error(failure)
     })?;
-        let written = sessions.try_for_each(|(batches, prepared)| {
+        let written: Result<()> = sessions.try_for_each(|(batches, prepared)| {
             let mut insert = tx
                 .prepare_cached("INSERT OR IGNORE INTO timeline_content VALUES (?1, ?2, ?3, ?4)")
                 .map_err(error)?;
@@ -1660,7 +1660,11 @@ fn transaction<'a>(
             batches
                 .iter()
                 .zip(&prepared.lists)
-                .try_for_each(|(batch, lists)| write_batch(&tx, batch, lists, &mut outputs))
+                .try_for_each(|(batch, lists)| write_batch(&tx, batch, lists, &mut outputs))?;
+            for (branch_id, output) in &mut outputs {
+                flush_output_row(&tx, session, branch_id, output)?;
+            }
+            Ok(())
         });
         match written {
         Ok(()) => tx.commit().map_err(|failure| {
@@ -1729,9 +1733,40 @@ fn sequence_value(value: i64) -> Result<u64> {
 }
 struct OutputRow {
     sequence: u64,
+    last_sequence: u64,
     kind: String,
     bytes: usize,
+    dirty: bool,
     row: Row,
+}
+
+fn flush_output_row(
+    connection: &Connection,
+    session_id: &str,
+    branch_id: &str,
+    output: &mut OutputRow,
+) -> Result<()> {
+    if !output.dirty {
+        return Ok(());
+    }
+    let body = serde_json::to_string(&output.row).map_err(error)?;
+    connection
+        .prepare_cached(
+            "UPDATE timeline_events SET last_sequence = ?3, body = ?4 \
+             WHERE session_id = ?1 AND branch_id = ?2 AND sequence = ?5",
+        )
+        .map_err(error)?
+        .execute(params![
+            session_id,
+            branch_id,
+            sql_sequence(output.last_sequence)?,
+            body,
+            sql_sequence(output.sequence)?
+        ])
+        .map_err(error)?;
+    output.bytes = body.len();
+    output.dirty = false;
+    Ok(())
 }
 
 /// Writes `batch`, with `lists` the prepared lists of each of its records.
@@ -1756,17 +1791,19 @@ fn write_batch(
         match &record.event.kind {
             EventKind::Text(data) | EventKind::Thinking(data) => {
                 if !outputs.contains_key(&batch.key.branch_id) {
-                    let previous: Option<(u64, String, String)> = connection.prepare_cached("SELECT sequence, kind, body FROM timeline_events WHERE session_id = ?1 AND branch_id = ?2 ORDER BY sequence DESC LIMIT 1").map_err(error)?.query_row(params![batch.key.session_id, batch.key.branch_id], |row| Ok((read_sequence(row, 0)?, row.get(1)?, row.get(2)?))).optional().map_err(error)?;
-                    if let Some((sequence, previous_kind, body)) = previous
+                    let previous: Option<(u64, u64, String, String)> = connection.prepare_cached("SELECT sequence, last_sequence, kind, body FROM timeline_events WHERE session_id = ?1 AND branch_id = ?2 ORDER BY sequence DESC LIMIT 1").map_err(error)?.query_row(params![batch.key.session_id, batch.key.branch_id], |row| Ok((read_sequence(row, 0)?, read_sequence(row, 1)?, row.get(2)?, row.get(3)?))).optional().map_err(error)?;
+                    if let Some((prev_seq, prev_last, previous_kind, body)) = previous
                         && previous_kind == kind
                         && body.len() < 4096
                     {
                         outputs.insert(
                             batch.key.branch_id.clone(),
                             OutputRow {
-                                sequence,
+                                sequence: prev_seq,
+                                last_sequence: prev_last,
                                 kind: previous_kind,
                                 bytes: body.len(),
+                                dirty: false,
                                 row: serde_json::from_str(&body).map_err(error)?,
                             },
                         );
@@ -1790,11 +1827,20 @@ fn write_batch(
                     && *request_id == data.request_id
                     && record.event.create_at.saturating_sub(*started_at) < 1000
                 {
+                    let delta_est = data.delta.len().saturating_add(96);
                     records.push(wire);
-                    let body = serde_json::to_string(&previous.row).map_err(error)?;
-                    connection.prepare_cached("UPDATE timeline_events SET last_sequence = ?3, body = ?4 WHERE session_id = ?1 AND branch_id = ?2 AND sequence = ?5").map_err(error)?.execute(params![batch.key.session_id, batch.key.branch_id, sql_sequence(sequence)?, body, sql_sequence(previous.sequence)?]).map_err(error)?;
-                    previous.bytes = body.len();
+                    previous.last_sequence = sequence;
+                    previous.bytes = previous.bytes.saturating_add(delta_est);
+                    previous.dirty = true;
                     continue;
+                }
+                if let Some(mut previous) = outputs.remove(&batch.key.branch_id) {
+                    flush_output_row(
+                        connection,
+                        &batch.key.session_id,
+                        &batch.key.branch_id,
+                        &mut previous,
+                    )?;
                 }
                 let row = Row::Output {
                     turn_id: data.turn_id.clone(),
@@ -1814,14 +1860,23 @@ fn write_batch(
                     batch.key.branch_id.clone(),
                     OutputRow {
                         sequence,
+                        last_sequence: sequence,
                         kind: kind.into(),
                         bytes,
+                        dirty: false,
                         row,
                     },
                 );
             }
             _ => {
-                outputs.remove(&batch.key.branch_id);
+                if let Some(mut previous) = outputs.remove(&batch.key.branch_id) {
+                    flush_output_row(
+                        connection,
+                        &batch.key.session_id,
+                        &batch.key.branch_id,
+                        &mut previous,
+                    )?;
+                }
                 insert_event(
                     connection,
                     &batch.key,
