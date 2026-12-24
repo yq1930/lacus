@@ -146,6 +146,10 @@ button.settings-row:focus-visible { outline: 2px solid var(--primary); outline-o
   .settings-control-line:not([data-control="switch"]) { grid-template-columns: minmax(0, 1fr); gap: var(--space-2); }
   .settings-control-line > :is(.ui-field, .ui-select, .ui-segmented) { justify-self: start; }
 }
+@container settings-content (max-width: 520px) {
+  .settings-item { flex-wrap: wrap; }
+  .settings-item-actions { margin-left: auto; }
+}
 @media (max-width: 719.98px) {
   .settings-nav { flex: 1; border: 0; }
   .settings-nav nav a { min-height: 44px; }

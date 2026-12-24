@@ -14,6 +14,8 @@ const s = useSettingsText()
 const connection = useConnectionStore()
 
 const installed = computed(() => props.plugin.candidates.filter((candidate) => !shippedCandidate(candidate.id)))
+const singleInstalled = computed(() => props.plugin.candidates.length <= 1 && installed.value.length === 1 ? installed.value[0] : undefined)
+const hasOverflow = computed(() => props.plugin.candidates.length > 1 || installed.value.length > 1)
 const current = computed(() => props.plugin.candidates.find((candidate) => candidate.id === props.plugin.use) ?? props.plugin.candidates[0])
 const origin = computed(() => current.value?.origin)
 /** A plugin is in use once an implementation is chosen; one without code reports no status of its own. */
@@ -66,20 +68,51 @@ const kinds = computed(() => [...new Set(current.value?.kinds.map((kind) => kind
         :disabled="busy || connection.phase !== 'connected' || plugin.locked || !current || !connection.supports(inUse ? 'plugin.disable' : 'plugin.enable')"
         @click="emit('toggle')"
       />
-      <RowActionMenu :label="s(`More actions for ${plugin.name}`, `${plugin.name} 的更多操作`)">
+      <button
+        type="button"
+        class="ui-icon-button"
+        data-variant="ghost"
+        data-size="sm"
+        :aria-label="s('Reload', '重新加载')"
+        v-tooltip="s('Reload', '重新加载')"
+        :disabled="busy || connection.phase !== 'connected' || !inUse || !connection.supports('plugin.reload')"
+        @click="emit('reload')"
+      ><RefreshCw aria-hidden="true" /></button>
+      <button
+        v-if="singleInstalled?.git"
+        type="button"
+        class="ui-icon-button"
+        data-variant="ghost"
+        data-size="sm"
+        :aria-label="s('Check for updates', '检查更新')"
+        v-tooltip="s('Check for updates', '检查更新')"
+        :disabled="busy || connection.phase !== 'connected' || !connection.supports('plugin.update')"
+        @click="emit('update', singleInstalled.id)"
+      ><Download aria-hidden="true" /></button>
+      <button
+        v-if="singleInstalled"
+        type="button"
+        class="ui-icon-button"
+        data-variant="danger-ghost"
+        data-size="sm"
+        :aria-label="s('Remove', '移除')"
+        v-tooltip="s('Remove', '移除')"
+        :disabled="busy || connection.phase !== 'connected' || plugin.locked || !connection.supports('plugin.remove')"
+        @click="emit('remove', singleInstalled.id)"
+      ><Trash2 aria-hidden="true" /></button>
+      <RowActionMenu v-if="hasOverflow" :label="s(`More actions for ${plugin.name}`, `${plugin.name} 的更多操作`)">
         <template v-if="plugin.candidates.length > 1">
           <p class="ui-menu-label">{{ s('Implementation', '实现') }}</p>
           <button v-for="candidate in plugin.candidates" :key="candidate.id" type="button" class="ui-menu-item" role="menuitemradio" :aria-checked="candidate.id === plugin.use" :disabled="busy || connection.phase !== 'connected' || plugin.locked || !connection.supports('plugin.enable')" @click="emit('use', candidate.id)">
             <span>{{ candidate.id }}</span><Check v-if="candidate.id === plugin.use" class="ui-menu-check" aria-hidden="true" />
           </button>
-          <hr class="ui-menu-separator">
+          <hr v-if="installed.length" class="ui-menu-separator">
         </template>
-        <button type="button" class="ui-menu-item" :disabled="busy || connection.phase !== 'connected' || !inUse || !connection.supports('plugin.reload')" @click="emit('reload')"><RefreshCw aria-hidden="true" />{{ s('Reload', '重新加载') }}</button>
         <button v-for="candidate in installed.filter((item) => item.git)" :key="`update:${candidate.id}`" type="button" class="ui-menu-item" :disabled="busy || connection.phase !== 'connected' || !connection.supports('plugin.update')" @click="emit('update', candidate.id)">
           <Download aria-hidden="true" />{{ installed.length > 1 ? s(`Update ${candidate.id}`, `更新 ${candidate.id}`) : s('Check for updates', '检查更新') }}
         </button>
         <template v-if="installed.length">
-          <hr class="ui-menu-separator">
+          <hr v-if="installed.some((item) => item.git)" class="ui-menu-separator">
           <button v-for="candidate in installed" :key="`remove:${candidate.id}`" type="button" class="ui-menu-item" data-tone="danger" :disabled="busy || connection.phase !== 'connected' || plugin.locked || !connection.supports('plugin.remove')" @click="emit('remove', candidate.id)">
             <Trash2 aria-hidden="true" />{{ installed.length > 1 ? s(`Remove ${candidate.id}`, `移除 ${candidate.id}`) : s('Remove', '移除') }}
           </button>

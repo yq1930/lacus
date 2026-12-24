@@ -2,9 +2,10 @@
 import { computed, ref } from "vue"
 import { RouterLink } from "vue-router"
 import { useI18n } from "vue-i18n"
-import { LoaderCircle, TriangleAlert } from "lucide-vue-next"
+import { Archive, LoaderCircle, TriangleAlert } from "lucide-vue-next"
 import type { TimelineRow } from "../../projection"
 import { useChatStore, type SessionView } from "../../stores/chat"
+import { useConnectionStore } from "../../stores/connection"
 import { useGitStore } from "../../stores/git"
 import { sessionName, useSessionsStore } from "../../stores/sessions"
 import type { SessionSummary } from "../../rpc/protocol"
@@ -30,6 +31,7 @@ const { t, locale } = useI18n()
 const stateOf = useSessionState()
 const drafts = useComposerDrafts()
 const menu = ref<InstanceType<typeof SessionRowMenu>>()
+const connection = useConnectionStore()
 const chat = useChatStore()
 const models = useModelsStore()
 const state = computed(() => stateOf(props.session))
@@ -100,6 +102,11 @@ const live = computed<{ text: string; tone: "warning" | "primary" } | undefined>
   if (state.value !== "running" && current.running !== true && current.sessionRunning !== true) return undefined
   return { tone: "primary", text: currentActivity(current) ?? t("sidebar.live.thinking") }
 })
+
+function archive(event?: MouseEvent): void {
+  event?.stopPropagation?.()
+  emit("action", "archive", props.session)
+}
 </script>
 
 <template>
@@ -129,7 +136,21 @@ const live = computed<{ text: string; tone: "warning" | "primary" } | undefined>
       </span>
       <time class="session-time" :datetime="new Date(session.updatedAt).toISOString()">{{ when }}</time>
     </RouterLink>
-    <span class="session-actions"><SessionRowMenu ref="menu" :session="session" :active-session-id="activeSessionId" :busy="busy" @action="(kind, row) => emit('action', kind, row)" @copy="(path) => emit('copy', path)" /></span>
+    <span class="session-actions">
+      <button
+        v-if="connection.supports('session.archive')"
+        type="button"
+        class="ui-icon-button session-archive"
+        data-variant="ghost"
+        data-size="sm"
+        :disabled="busy || session.running || connection.phase !== 'connected'"
+        :aria-label="t('sidebar.archiveSession', { name })"
+        :title="session.running ? t('sessions.locked') : undefined"
+        v-tooltip="session.running ? t('sessions.locked') : t('sidebar.archive')"
+        @click="archive"
+      ><Archive aria-hidden="true" /></button>
+      <SessionRowMenu ref="menu" :session="session" :active-session-id="activeSessionId" :busy="busy" @action="(kind, row) => emit('action', kind, row)" @copy="(path) => emit('copy', path)" />
+    </span>
   </li>
 </template>
 
@@ -147,7 +168,7 @@ const live = computed<{ text: string; tone: "warning" | "primary" } | undefined>
 }
 @media (prefers-reduced-motion: reduce) {
   .session-row[data-located] { animation: none; background: color-mix(in oklab, var(--primary) 16%, var(--sidebar)); box-shadow: inset 0 0 0 2px color-mix(in oklab, var(--primary) 55%, transparent); }
-  .session-time, .session-actions { transition: none; }
+  .session-time, .session-state, .session-actions { transition: none; }
 }
 :global(.dark .session-row[data-waiting="true"]) { --_action-bg: color-mix(in oklab, var(--warning) 10%, var(--sidebar)); }
 .session-row .session-open { flex: 1; min-width: 0; }
@@ -159,15 +180,15 @@ const live = computed<{ text: string; tone: "warning" | "primary" } | undefined>
 .session-context, .session-cost { flex: none; font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
 .session-draft { display: inline-flex; height: 18px; flex: none; align-items: center; justify-content: center; padding: 0 6px; border: 1px solid color-mix(in oklab, var(--primary) 35%, var(--border)); border-radius: var(--radius-pill); background: var(--primary-soft); color: var(--primary-ink); font-size: var(--text-2xs); font-weight: var(--weight-medium); line-height: 1.15; white-space: nowrap; }
 .session-workspace { min-width: 0; max-width: 112px; flex: none; overflow: hidden; color: var(--muted-foreground); font-size: var(--text-xs); font-weight: var(--weight-regular); text-overflow: ellipsis; white-space: nowrap; }
-.session-state { display: grid; width: 14px; height: 14px; flex: none; place-items: center; color: var(--muted-foreground); }
+.session-state { display: grid; width: 14px; height: 14px; flex: none; place-items: center; color: var(--muted-foreground); transition: opacity var(--duration-hover) ease; }
 .session-spinner { color: var(--primary); }
 .session-warn { color: var(--warning); }
 .session-time { flex: none; color: var(--muted-foreground); font-family: var(--font-mono); font-size: var(--text-2xs); font-variant-numeric: tabular-nums; line-height: 1; transition: opacity var(--duration-hover) ease; }
 .session-actions { position: absolute; top: 0; right: var(--space-1); bottom: 0; z-index: 1; display: flex; align-items: center; gap: 1px; padding-left: var(--space-4); border-radius: 0 var(--control-sm-radius) var(--control-sm-radius) 0; background: linear-gradient(to right, transparent, var(--_action-bg) 16px, var(--_action-bg)); opacity: 0; pointer-events: none; transition: opacity var(--duration-hover) ease; }
 .session-row:is(:hover, :focus-within) .session-actions, .session-actions:has([aria-expanded="true"]) { opacity: 1; pointer-events: auto; }
-.session-row:is(:hover, :focus-within) .session-time, .session-row:has(.session-actions [aria-expanded="true"]) .session-time { opacity: 0; }
+.session-row:is(:hover, :focus-within) :is(.session-time, .session-state), .session-row:has(.session-actions [aria-expanded="true"]) :is(.session-time, .session-state) { opacity: 0; }
 @media (hover: none) {
   .session-actions { position: static; padding-left: 0; border-radius: 0; background: none; opacity: 1; pointer-events: auto; }
-  .session-row:is(:hover, :focus-within) .session-time { opacity: 1; }
+  .session-row:is(:hover, :focus-within) :is(.session-time, .session-state) { opacity: 1; }
 }
 </style>

@@ -5,7 +5,7 @@ import { copyText } from "../../clipboard"
 import { openSessionWindow } from "../../desktop"
 import type { TranslationKey } from "../../i18n"
 import type { SessionSummary } from "../../rpc/protocol"
-import { useSessionsStore } from "../../stores/sessions"
+import { sessionName, useSessionsStore } from "../../stores/sessions"
 import { useToastStore } from "../../stores/toast"
 import { useUiStore } from "../../stores/ui"
 import { useComposerDrafts } from "../session/composer/composer-drafts"
@@ -40,6 +40,18 @@ export function useSessionActions() {
     if (kind === "delete") ui.resetSessionTabs(sessionId)
   }
 
+  async function undoArchive(session: SessionSummary): Promise<void> {
+    if (busy.value) return
+    busy.value = true
+    try {
+      await sessions.setArchived(session.sessionId, false)
+    } catch (cause) {
+      toast.push({ tone: "danger", title: t("sidebar.actionFailed"), description: cause instanceof Error ? cause.message : String(cause) })
+    } finally {
+      busy.value = false
+    }
+  }
+
   /** Archives or deletes `session` (a deletion is confirmed by the caller), leaving its page for a new Session in its workspace. */
   async function dispose(kind: "archive" | "delete", session: SessionSummary): Promise<void> {
     if (busy.value) return
@@ -55,6 +67,15 @@ export function useSessionActions() {
       cleanDisposed(session.sessionId, kind)
       if (ui.lastSessionId === session.sessionId) ui.lastSessionId = undefined
       if (route.params.sessionId === session.sessionId) await router.replace({ name: "chat-new", query: { cwd: session.cwd } })
+      if (kind === "archive") {
+        toast.push({
+          tone: "success",
+          title: t("sessions.done.archive", { count: 1 }, 1),
+          description: sessionName(session),
+          durationMs: 6000,
+          action: { label: t("common.undo"), run: () => void undoArchive(session) },
+        })
+      }
     } catch (cause) {
       toast.push({ tone: "danger", title: t("sidebar.actionFailed"), description: cause instanceof Error ? cause.message : String(cause) })
     } finally {

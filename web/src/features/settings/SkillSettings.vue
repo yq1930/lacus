@@ -3,7 +3,6 @@ import { computed, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 
 import { Check, Copy, Download, Plus, RefreshCw, Search, Trash2, X } from "lucide-vue-next"
 import { copyText } from "../../clipboard"
 import ConfirmDialog from "../../components/ConfirmDialog.vue"
-import RowActionMenu from "../../components/RowActionMenu.vue"
 import { useDialogImeGuard } from "../../components/dialog-ime"
 import { useSettingsText } from "../../i18n/settings-general"
 import {
@@ -368,11 +367,10 @@ onBeforeUnmount(() => {
             <p class="settings-item-meta" :title="readSkillSourceText(item.source)">{{ readSkillSourceText(item.source) }}</p>
             <p class="settings-item-desc">{{ item.skills.map((skill) => skill.path).join(', ') }}</p>
           </div>
-          <RowActionMenu :label="s(`More actions for ${item.id}`, `${item.id} 的更多操作`)">
-            <button type="button" class="ui-menu-item" :disabled="busy || !connection.supports('skills.update')" @click="update(item.id)"><Download aria-hidden="true" />{{ s('Check for updates', '检查更新') }}</button>
-            <hr class="ui-menu-separator">
-            <button type="button" class="ui-menu-item" data-tone="danger" :disabled="busy || !connection.supports('skills.remove')" @click="remove(item.id)"><Trash2 aria-hidden="true" />{{ s('Remove', '移除') }}</button>
-          </RowActionMenu>
+          <div class="settings-item-actions">
+            <button type="button" class="ui-button" data-size="sm" data-variant="secondary" :disabled="busy || !connection.supports('skills.update')" @click="update(item.id)"><Download aria-hidden="true" />{{ s('Check for updates', '检查更新') }}</button>
+            <button type="button" class="ui-button" data-size="sm" data-variant="danger-ghost" :disabled="busy || !connection.supports('skills.remove')" @click="remove(item.id)"><Trash2 aria-hidden="true" />{{ s('Remove', '移除') }}</button>
+          </div>
         </section>
       </div>
     </template>

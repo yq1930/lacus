@@ -5,7 +5,6 @@ import { useI18n } from "vue-i18n"
 import { ChevronRight, CircleDot, Copy, GripVertical, Loader2, Plus, TriangleAlert, X } from "lucide-vue-next"
 import { useSessionsStore, type Workspace } from "../../stores/sessions"
 import type { SessionSummary } from "../../rpc/protocol"
-import RowActionMenu from "../../components/RowActionMenu.vue"
 import SidebarSessionRow from "./SidebarSessionRow.vue"
 import type { SessionAction } from "./session-actions"
 import { useSessionState } from "./session-state"
@@ -91,10 +90,8 @@ function toggleReveal(): void {
           v-tooltip="newLabel"
           @click="emit('navigate')"
         ><Plus aria-hidden="true" /></RouterLink>
-        <RowActionMenu v-if="workspace.cwd || !workspace.sessions.length" :label="t('workspace.actions', { name: workspace.name })">
-          <button v-if="workspace.cwd" type="button" class="ui-menu-item" @click="emit('copy', workspace.cwd)"><Copy aria-hidden="true" />{{ t("workspace.copyPath") }}</button>
-          <button v-if="!workspace.sessions.length" type="button" class="ui-menu-item" @click="sessions.forgetWorkspace(workspace.cwd)"><X aria-hidden="true" />{{ t("workspace.removeRecent") }}</button>
-        </RowActionMenu>
+        <button v-if="workspace.cwd" type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :aria-label="t('workspace.copyPath')" v-tooltip="t('workspace.copyPath')" @click="emit('copy', workspace.cwd)"><Copy aria-hidden="true" /></button>
+        <button v-if="!workspace.sessions.length" type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :aria-label="t('workspace.removeRecent')" v-tooltip="t('workspace.removeRecent')" @click="sessions.forgetWorkspace(workspace.cwd)"><X aria-hidden="true" /></button>
       </div>
     </div>
     <ul v-if="expanded" class="session-list">
@@ -129,18 +126,19 @@ function toggleReveal(): void {
 .workspace-group[data-drop-side="after"]::after { bottom: -2px; }
 .workspace-grip { cursor: grab; touch-action: none; }
 .workspace-row { position: relative; cursor: pointer; user-select: none; }
-.workspace-chevron { width: 14px; height: 14px; flex: none; color: var(--muted-foreground); transition: transform var(--duration-press) var(--ease-out); }
+.workspace-chevron { width: 14px; height: 14px; flex: none; color: var(--muted-foreground); transition: transform var(--duration-press) var(--ease-out), opacity var(--duration-hover) ease; }
 .workspace-chevron[data-open="true"] { transform: rotate(90deg); }
 .workspace-row:is(:hover, :focus-within) .workspace-toggle { background: var(--hover); }
 .workspace-toggle > strong { flex: 1 1 auto; }
 .workspace-rollup { display: inline-flex; flex: none; align-items: center; gap: 3px; margin-left: auto; transition: opacity var(--duration-hover) ease; }
 .workspace-rollup-badge { gap: 3px; height: 18px; padding: 0 4px; font-family: var(--font-mono); font-size: var(--text-2xs); font-variant-numeric: tabular-nums; }
 .workspace-rollup-badge > svg { width: 9px; height: 9px; }
-.workspace-row:is(:hover, :focus-within) .workspace-rollup { opacity: 0; }
+.workspace-row:is(:hover, :focus-within) :is(.workspace-rollup, .workspace-chevron) { opacity: 0; }
 .workspace-row-actions { position: absolute; top: 0; right: var(--space-1); bottom: 0; z-index: 1; display: flex; align-items: center; gap: 1px; padding-left: var(--space-4); border-radius: 0 var(--control-sm-radius) var(--control-sm-radius) 0; background: linear-gradient(to right, transparent, color-mix(in oklab, var(--sidebar-foreground) 5%, var(--sidebar)) 16px, color-mix(in oklab, var(--sidebar-foreground) 5%, var(--sidebar))); opacity: 0; pointer-events: none; transition: opacity var(--duration-hover) ease; }
-.workspace-row:is(:hover, :focus-within) .workspace-row-actions, .workspace-row-actions:has([aria-expanded="true"]) { opacity: 1; pointer-events: auto; }
+.workspace-row:is(:hover, :focus-within) .workspace-row-actions { opacity: 1; pointer-events: auto; }
 @media (hover: none) {
   .workspace-row-actions { position: static; padding-left: 0; border-radius: 0; background: none; opacity: 1; pointer-events: auto; }
+  .workspace-row:is(:hover, :focus-within) :is(.workspace-rollup, .workspace-chevron) { opacity: 1; }
 }
 @media (prefers-reduced-motion: reduce) {
   .workspace-chevron, .workspace-rollup, .workspace-row-actions { transition: none; }

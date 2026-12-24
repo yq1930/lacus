@@ -261,8 +261,8 @@ onBeforeUnmount(() => {
             <button type="button" class="ui-button" data-variant="ghost" data-size="sm" :disabled="connection.phase !== 'connected' || busy !== undefined || !job.enabled" :aria-busy="runningNow === job.id" @click="runNow(job)">
               <LoaderCircle v-if="runningNow === job.id" class="is-spinning" aria-hidden="true" /><Play v-else aria-hidden="true" />{{ t("schedules.runNow") }}
             </button>
+            <button type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :aria-label="t('schedules.edit')" v-tooltip="t('schedules.edit')" @click="editor?.open(job)"><Pencil aria-hidden="true" /></button>
             <RowActionMenu :label="t('schedules.more')">
-              <button type="button" class="ui-menu-item" @click="editor?.open(job)"><Pencil aria-hidden="true" />{{ t("schedules.edit") }}</button>
               <button type="button" class="ui-menu-item" @click="history?.open(job)"><History aria-hidden="true" />{{ t("schedules.history") }}</button>
               <button type="button" class="ui-menu-item" :disabled="connection.phase !== 'connected' || busy !== undefined" @click="clone(job)"><Copy aria-hidden="true" />{{ t("schedules.clone") }}</button>
               <button type="button" class="ui-menu-item" data-tone="danger" :disabled="connection.phase !== 'connected' || busy !== undefined" @click="remove(job)"><Trash2 aria-hidden="true" />{{ t("schedules.delete") }}</button>
@@ -303,6 +303,8 @@ onBeforeUnmount(() => {
 @media (max-width: 720px) {
   .schedules-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .schedule-open-session-label { display: none; }
+  .schedule-item { flex-wrap: wrap; }
+  .schedule-actions { width: 100%; justify-content: flex-end; }
 }
 .schedules-search { min-width: 180px; flex: 1 1 220px; max-width: 320px; }
 .schedules-filter { height: var(--control-sm); padding: 2px; }

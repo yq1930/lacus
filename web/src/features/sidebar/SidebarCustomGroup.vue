@@ -4,7 +4,6 @@ import { useI18n } from "vue-i18n"
 import { ChevronRight, CircleDot, Loader2, Pencil, Trash2, TriangleAlert } from "lucide-vue-next"
 import type { SessionSummary } from "../../rpc/protocol"
 import { workspaceName } from "../../stores/sessions"
-import RowActionMenu from "../../components/RowActionMenu.vue"
 import SidebarSessionRow from "./SidebarSessionRow.vue"
 import { useSessionState } from "./session-state"
 import type { SessionAction } from "./session-actions"
@@ -55,10 +54,8 @@ const rollup = computed(() => {
         <ChevronRight class="group-chevron" :data-open="expanded ? 'true' : undefined" aria-hidden="true" />
       </button>
       <div class="group-row-actions" @click.stop>
-        <RowActionMenu :label="t('group.actions', { name })">
-          <button type="button" class="ui-menu-item" @click="emit('rename')"><Pencil aria-hidden="true" />{{ t("group.rename") }}</button>
-          <button type="button" class="ui-menu-item" data-tone="danger" @click="emit('remove')"><Trash2 aria-hidden="true" />{{ t("group.delete") }}</button>
-        </RowActionMenu>
+        <button type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :aria-label="t('group.rename')" v-tooltip="t('group.rename')" @click="emit('rename')"><Pencil aria-hidden="true" /></button>
+        <button type="button" class="ui-icon-button" data-variant="danger-ghost" data-size="sm" :aria-label="t('group.delete')" v-tooltip="t('group.delete')" @click="emit('remove')"><Trash2 aria-hidden="true" /></button>
       </div>
     </div>
     <ul v-if="expanded" class="session-list">
@@ -89,17 +86,19 @@ const rollup = computed(() => {
 <style scoped>
 .custom-group { position: relative; }
 .workspace-row { position: relative; cursor: pointer; user-select: none; }
-.group-chevron { width: 14px; height: 14px; flex: none; color: var(--muted-foreground); transition: transform var(--duration-press) var(--ease-out); }
+.workspace-toggle > strong { flex: 1 1 auto; }
+.group-chevron { width: 14px; height: 14px; flex: none; color: var(--muted-foreground); transition: transform var(--duration-press) var(--ease-out), opacity var(--duration-hover) ease; }
 .group-chevron[data-open="true"] { transform: rotate(90deg); }
 .group-rollup { display: inline-flex; flex: none; align-items: center; gap: 3px; margin-left: auto; transition: opacity var(--duration-hover) ease; }
 .group-rollup-badge { gap: 3px; height: 18px; padding: 0 4px; font-family: var(--font-mono); font-size: var(--text-2xs); font-variant-numeric: tabular-nums; }
 .group-rollup-badge > svg { width: 9px; height: 9px; }
-.workspace-row:is(:hover, :focus-within) .group-rollup { opacity: 0; }
+.workspace-row:is(:hover, :focus-within) :is(.group-rollup, .group-chevron) { opacity: 0; }
 .workspace-row:is(:hover, :focus-within) .workspace-toggle { background: var(--hover); }
 .group-row-actions { position: absolute; top: 0; right: var(--space-1); bottom: 0; z-index: 1; display: flex; align-items: center; gap: 1px; padding-left: var(--space-4); border-radius: 0 var(--control-sm-radius) var(--control-sm-radius) 0; background: linear-gradient(to right, transparent, color-mix(in oklab, var(--sidebar-foreground) 5%, var(--sidebar)) 16px, color-mix(in oklab, var(--sidebar-foreground) 5%, var(--sidebar))); opacity: 0; pointer-events: none; transition: opacity var(--duration-hover) ease; }
-.workspace-row:is(:hover, :focus-within) .group-row-actions, .group-row-actions:has([aria-expanded="true"]) { opacity: 1; pointer-events: auto; }
+.workspace-row:is(:hover, :focus-within) .group-row-actions { opacity: 1; pointer-events: auto; }
 @media (hover: none) {
   .group-row-actions { position: static; padding-left: 0; border-radius: 0; background: none; opacity: 1; pointer-events: auto; }
+  .workspace-row:is(:hover, :focus-within) :is(.group-rollup, .group-chevron) { opacity: 1; }
 }
 @media (prefers-reduced-motion: reduce) {
   .group-chevron, .group-rollup, .group-row-actions { transition: none; }

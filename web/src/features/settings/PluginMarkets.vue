@@ -2,7 +2,6 @@
 import { onBeforeUnmount, ref } from "vue"
 import { useI18n } from "vue-i18n"
 import { Plus, RefreshCw, Trash2, X } from "lucide-vue-next"
-import RowActionMenu from "../../components/RowActionMenu.vue"
 import { useDialogImeGuard } from "../../components/dialog-ime"
 import { useSettingsText } from "../../i18n/settings-general"
 import type { Market, MarketSource } from "../../rpc/general-settings"
@@ -106,11 +105,8 @@ onBeforeUnmount(() => {
             <p v-if="item.error" class="ui-field-hint" data-tone="danger">{{ item.error }}</p>
           </div>
           <div class="settings-item-actions">
-            <RowActionMenu :label="s(`More actions for ${item.name}`, `${item.name} 的更多操作`)">
-              <button type="button" class="ui-menu-item" :disabled="busy || !canUpdate" @click="emit('update', item.name)"><RefreshCw aria-hidden="true" />{{ s('Update', '更新') }}</button>
-              <hr class="ui-menu-separator">
-              <button type="button" class="ui-menu-item" data-tone="danger" :disabled="busy || !canRemove" @click="emit('remove', item.name)"><Trash2 aria-hidden="true" />{{ s('Remove', '移除') }}</button>
-            </RowActionMenu>
+            <button type="button" class="ui-button" data-size="sm" data-variant="secondary" :disabled="busy || !canUpdate" @click="emit('update', item.name)"><RefreshCw aria-hidden="true" />{{ s('Update', '更新') }}</button>
+            <button type="button" class="ui-button" data-size="sm" data-variant="danger-ghost" :disabled="busy || !canRemove" @click="emit('remove', item.name)"><Trash2 aria-hidden="true" />{{ s('Remove', '移除') }}</button>
           </div>
         </section>
       </div>

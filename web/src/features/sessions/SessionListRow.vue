@@ -2,7 +2,7 @@
 import { computed, ref } from "vue"
 import { RouterLink } from "vue-router"
 import { useI18n } from "vue-i18n"
-import { ArchiveRestore, Folder, LoaderCircle, Trash2, TriangleAlert } from "lucide-vue-next"
+import { Archive, ArchiveRestore, Folder, LoaderCircle, Trash2, TriangleAlert } from "lucide-vue-next"
 import type { SessionSummary } from "../../rpc/protocol"
 import { useConnectionStore } from "../../stores/connection"
 import { useGitStore } from "../../stores/git"
@@ -43,6 +43,11 @@ function context(event: MouseEvent): void {
   event.preventDefault()
   menu.value.open(event)
 }
+
+function archive(event?: MouseEvent): void {
+  event?.stopPropagation?.()
+  emit("action", "archive", props.session)
+}
 </script>
 
 <template>
@@ -72,9 +77,23 @@ function context(event: MouseEvent): void {
     <span v-if="!selecting" class="sessions-actions">
       <template v-if="archived">
         <button v-if="connection.supports('session.archive')" type="button" class="ui-button" data-variant="secondary" data-size="sm" :disabled="busy || connection.phase !== 'connected'" @click="emit('restore', session)"><ArchiveRestore aria-hidden="true" />{{ t("sessions.unarchive") }}</button>
-        <button v-if="connection.supports('session.delete')" type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :aria-label="t('sidebar.delete')" v-tooltip="t('sidebar.delete')" :disabled="busy || locked || connection.phase !== 'connected'" @click="emit('remove', session)"><Trash2 aria-hidden="true" /></button>
+        <button v-if="connection.supports('session.delete')" type="button" class="ui-icon-button" data-variant="danger-ghost" data-size="sm" :aria-label="t('sidebar.delete')" :title="locked ? t('sessions.locked') : undefined" v-tooltip="locked ? t('sessions.locked') : t('sidebar.delete')" :disabled="busy || locked || connection.phase !== 'connected'" @click="emit('remove', session)"><Trash2 aria-hidden="true" /></button>
       </template>
-      <SessionRowMenu v-else ref="menu" :session="session" :busy="busy" @action="(kind, row) => emit('action', kind, row)" @copy="(path) => emit('copy', path)" />
+      <template v-else>
+        <button
+          v-if="connection.supports('session.archive')"
+          type="button"
+          class="ui-icon-button"
+          data-variant="ghost"
+          data-size="sm"
+          :aria-label="t('sidebar.archiveSession', { name })"
+          :title="locked ? t('sessions.locked') : undefined"
+          v-tooltip="locked ? t('sessions.locked') : t('sidebar.archive')"
+          :disabled="busy || locked || connection.phase !== 'connected'"
+          @click="archive"
+        ><Archive aria-hidden="true" /></button>
+        <SessionRowMenu ref="menu" :session="session" :busy="busy" @action="(kind, row) => emit('action', kind, row)" @copy="(path) => emit('copy', path)" />
+      </template>
     </span>
   </li>
 </template>
