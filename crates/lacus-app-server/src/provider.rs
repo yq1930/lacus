@@ -1610,6 +1610,7 @@ impl ProviderService {
             ));
         }
         let db = self.db.clone();
+        let seed = bundled_seed_for(&self.bundled, &provider_id).ok().flatten();
         self.owned(cancel, move |_| {
             Box::pin(async move {
                 db.run(move |connection| {
@@ -1622,6 +1623,24 @@ impl ProviderService {
                         }
                         if record.kind == StaticRecordKind::Builtin {
                             record.enabled = false;
+                            if record.credential_authority == CredentialAuthority::Static {
+                                record.credential = None;
+                                record.headers.clear();
+                                record.network = ModelNetwork::default();
+                                record.model_config_overrides.clear();
+                                record.user_models.clear();
+                                record.model_preferences.clear();
+                                record.endpoint_overrides.clear();
+                                record.disabled_model_ids.clear();
+                                record.removed_models.clear();
+                                if let Some(seed) = seed {
+                                    record.base_url = seed.base_url;
+                                    record.models = seed.models;
+                                    record.remote_models = seed.remote_models;
+                                    record.endpoint_types = seed.endpoint_types;
+                                    record.definition_fingerprint = seed.definition_fingerprint;
+                                }
+                            }
                             record.version =
                                 record.version.checked_add(1).ok_or(ProviderError::Failed)?;
                             tx.execute(

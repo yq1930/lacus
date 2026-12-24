@@ -1,28 +1,30 @@
 <script setup lang="ts">
 import { computed, inject, nextTick, onBeforeUnmount, onDeactivated, ref, watch } from "vue"
-import { ArrowDown, Check, ChevronRight, Copy } from "lucide-vue-next"
+import { ArrowDown, Check, ChevronRight, Copy, LoaderCircle } from "lucide-vue-next"
 import { useI18n } from "vue-i18n"
 import { copyText } from "../../../clipboard"
 import ChatMarkdown from "../../../components/ChatMarkdown.vue"
+import { useSecretMask } from "../../../secret-mask"
 import { useToastStore } from "../../../stores/toast"
 import { formatElapsedSeconds, TIMELINE_NOW } from "./timeline-time"
-import { TRANSCRIPT_VIEW, type WorkItem } from "./work"
+import { thoughtHeading, thoughtSummary, TRANSCRIPT_VIEW, type WorkItem } from "./work"
 
 type ThinkingItem = Extract<WorkItem, { kind: "thinking" }>
 
-const props = withDefaults(defineProps<{ item: ThinkingItem; expanded: boolean; live?: boolean }>(), { live: false })
+const props = withDefaults(defineProps<{ item: ThinkingItem; expanded: boolean; live?: boolean; inGroup?: boolean }>(), { live: false, inGroup: false })
 const emit = defineEmits<{ toggle: [] }>()
 const { t, locale } = useI18n()
 const now = inject(TIMELINE_NOW, undefined)
 const view = inject(TRANSCRIPT_VIEW, undefined)
 const toast = useToastStore()
+const shown = useSecretMask()
 
 const FOLLOW_THRESHOLD = 24
 
 /** ChatMarkdown masks its own content (with a stand-in that keeps masks out of emphasis), so it gets the raw text. */
 const thinkingText = computed(() => props.item.content.trim())
 const hasContent = computed(() => thinkingText.value !== "")
-const liveExpanded = ref(false)
+const liveExpanded = ref(props.item.running)
 const isOpen = computed(() => hasContent.value && (props.live ? liveExpanded.value : props.expanded))
 const canInnerScroll = computed(() => view === undefined || view.value === "normal")
 
@@ -37,6 +39,20 @@ const thinkingTitle = computed(() => {
   if (props.item.running) return thinkingDuration.value === "" ? t("work.thinking") : t("work.thinkingFor", { duration: thinkingDuration.value })
   return t("work.thoughtFor", { duration: thinkingDuration.value || "…" })
 })
+/** Inline synopsis: folded thoughts always surface their key takeaway; streaming expanded thoughts show their live heading if any. */
+const headerPreview = computed(() => {
+  if (!hasContent.value) return ""
+  if (!isOpen.value) {
+    const summary = thoughtSummary(thinkingText.value, props.item.running)
+    return summary === "" ? "" : shown.value(summary)
+  }
+  if (props.item.running) {
+    const topic = thoughtHeading(thinkingText.value, "last")
+    return topic === "" ? "" : shown.value(topic)
+  }
+  return ""
+})
+const headerTooltip = computed(() => headerPreview.value === "" ? undefined : `${thinkingTitle.value} · ${headerPreview.value}`)
 
 function toggleOpen(): void {
   if (!hasContent.value) return
@@ -142,7 +158,7 @@ async function copy(): Promise<void> {
 }
 
 watch(() => props.item.id, () => {
-  liveExpanded.value = false
+  liveExpanded.value = props.item.running
   copied.value = false
   clearCopiedTimer()
   bodyFollowing.value = true
@@ -163,16 +179,27 @@ onDeactivated(() => {
 </script>
 
 <template>
-  <div class="thinking-card" :class="{ 'is-running': item.running }">
+  <div class="thinking-card" :class="{ 'is-running': item.running, 'is-in-group': inGroup }">
     <button
       type="button"
       class="thinking-card-header"
-      :class="{ 'is-running': item.running }"
+      :class="{ 'is-running': item.running, 'is-in-group': inGroup }"
       :aria-expanded="hasContent ? isOpen : undefined"
       :disabled="!hasContent"
+      :title="headerTooltip"
       @click="toggleOpen"
     >
-      <span class="thinking-card-title">{{ thinkingTitle }}</span>
+      <span v-if="inGroup" class="thinking-rail-node" :class="{ 'is-running': item.running }" aria-hidden="true">
+        <LoaderCircle v-if="item.running" :size="14" class="timeline-work-icon is-spinning" />
+        <span v-else class="thinking-rail-dot" />
+      </span>
+      <span class="thinking-card-label">
+        <span class="thinking-card-title">{{ thinkingTitle }}</span>
+        <template v-if="headerPreview">
+          <span class="thinking-card-sep" aria-hidden="true">·</span>
+          <span class="thinking-card-preview">{{ headerPreview }}</span>
+        </template>
+      </span>
       <ChevronRight v-if="hasContent" :size="14" class="thinking-card-chevron" :class="{ 'is-expanded': isOpen }" aria-hidden="true" />
     </button>
 

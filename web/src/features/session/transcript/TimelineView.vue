@@ -20,7 +20,8 @@ import TimelineWorkRow from "./TimelineWorkRow.vue"
 import TimelineFindBar from "./TimelineFindBar.vue"
 import { useTimelineFind } from "./timeline-find"
 import TurnDeliverables from "./TurnDeliverables.vue"
-import { groupRows, TRANSCRIPT_VIEW, type DisplayRow, type WorkItem } from "./work"
+import { groupRows, thoughtHeading, TRANSCRIPT_VIEW, type DisplayRow, type WorkItem } from "./work"
+import { resolveToolDisplay } from "./tool-display"
 import { SECRET_MASK, maskSecrets } from "../../../secret-mask"
 import { usePanesStore } from "../../../stores/panes"
 import { useFilesStore } from "../../../stores/files"
@@ -312,28 +313,35 @@ const settled = computed(() => groupRows(settledRows.value, view.value))
 const activeRows = computed(() => props.transcript?.active ?? props.rows ?? emptyRows)
 const active = computed(() => groupRows(activeRows.value, view.value))
 const count = computed(() => settled.value.length + active.value.length)
-/** The timeline's bottom row already shows the thinking line, so the processing row steps aside for it. */
+/** A single standalone thinking step at the bottom already counts its own elapsed time, so the processing row steps aside for it. */
 const thinkingVisibleAtBottom = computed(() => {
   const entry = active.value.at(-1)
-  if (entry?.kind !== "work") return false
-  return entry.items.some((item) => item.kind === "thinking" && item.running)
-    && !entry.items.some((item) => item.kind === "tool" && item.status === "running")
+  if (entry?.kind !== "work" || entry.items.length !== 1) return false
+  const only = entry.items[0]!
+  return only.kind === "thinking" && only.running
 })
-/** The latest running step under way, so the processing row says what is happening after long output scrolls past. */
+/** The latest running step under way, localized with its concrete target so the processing row never falls back to raw tool names. */
 const activeStatus = computed(() => {
+  let hasWork = false
   for (let groupIndex = active.value.length - 1; groupIndex >= 0; groupIndex--) {
     const entry = active.value[groupIndex]!
     if (entry.kind !== "work") continue
+    hasWork = true
     for (let itemIndex = entry.items.length - 1; itemIndex >= 0; itemIndex--) {
       const item = entry.items[itemIndex]!
-      if (item.kind === "thinking" && item.running) return t("work.thinking")
+      if (item.kind === "thinking" && item.running) {
+        const topic = thoughtHeading(item.content, "last")
+        return topic === "" ? t("work.thinking") : t("work.thinkingTopic", { topic: shown(topic) })
+      }
       if (item.kind === "tool" && item.status === "running") {
+        const display = resolveToolDisplay(item.name, item.input)
+        const verb = display.labelKey === "prompt.useTool" ? item.name : t(display.labelKey)
         const target = item.primary === undefined ? "" : ` · ${shown(item.primary)}`
-        return t("work.runningTool", { tool: `${item.name}${target}` })
+        return `${verb}${target}`
       }
     }
   }
-  return t("work.processing")
+  return hasWork ? t("work.waitingModel") : t("work.processing")
 })
 /** New rows that arrived while the reader was scrolled away from the end. */
 const unseenCount = ref(0)
@@ -572,20 +580,34 @@ function startsAbove(start: number): boolean {
   return start < element.scrollTop - list.value.offsetTop
 }
 
+function isWorkGroupLive(entry: DisplayRow, index: number): boolean {
+  if (entry.kind !== "work") return false
+  if (entry.items.some((item) => item.kind === "thinking" ? item.running : item.status === "running")) return true
+  return props.running && index === count.value - 1
+}
+
 /**
  * Opens or closes a work group. A group closed from its label, stuck at the top
  * while its rows scroll past, comes back to the top of the view, so the reader
  * keeps their place instead of landing wherever the shorter timeline leaves them.
  */
 async function toggleGroup(key: string, index: number): Promise<void> {
+  const entry = rowAt(index)
+  const current = expandedGroups.value[key]
+  const open = current !== undefined ? current : isWorkGroupLive(entry, index)
   const start = virtualizer.value.measurementsCache[index]?.start
-  const scrolledPast = expandedGroups.value[key] === true && start !== undefined && startsAbove(start)
-  expandedGroups.value[key] = !expandedGroups.value[key]
+  const scrolledPast = current === true && start !== undefined && startsAbove(start)
+  expandedGroups.value[key] = !open
   find.release(key)
   if (!scrolledPast) return
   following.value = false
   await nextTick()
   virtualizer.value.scrollToIndex(index, { align: "start" })
+}
+
+function expandGroup(key: string): void {
+  expandedGroups.value[key] = true
+  find.release(key)
 }
 const virtualRows = computed(() => virtualizer.value.getVirtualItems())
 const totalSize = computed(() => virtualizer.value.getTotalSize())
@@ -1429,12 +1451,14 @@ onBeforeUnmount(() => {
             <TimelineWorkRow
               v-if="entry.kind === 'work'"
               :items="entry.items"
-              :expanded="expandedGroups[entry.key] === true"
+              :expanded="expandedGroups[entry.key]"
+              :active-turn="running && item.index === count - 1"
               :item-expanded="itemExpanded"
               :session-id="sessionId"
               :cwd="shellCwd"
               :file-pane="detailAvailable"
               @toggle="toggleGroup(entry.key, item.index)"
+              @expand="expandGroup(entry.key)"
               @toggle-item="toggleItem"
               @set-items-expanded="setItemsExpanded"
               @open-image="imagePreview?.open($event)"

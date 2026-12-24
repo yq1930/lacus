@@ -32,7 +32,7 @@ import { fileLanguage } from "../../panes/files/file-language"
  * a folded group shows while it runs: a thought in its live card, a tool call as a row that
  * does not open.
  */
-const props = withDefaults(defineProps<{ item: WorkItem; expanded: boolean; live?: boolean }>(), { live: false })
+const props = withDefaults(defineProps<{ item: WorkItem; expanded: boolean; live?: boolean; inGroup?: boolean }>(), { live: false, inGroup: false })
 /** The lines of its output a command under way shows under its row. */
 const COMMAND_TAIL_LINES = 3
 const emit = defineEmits<{ toggle: []; openImage: [src: string] }>()
@@ -455,7 +455,7 @@ async function copy(section: PanelSection): Promise<void> {
 
 <template>
   <div class="timeline-work-item" :data-kind="item.kind === 'thinking' ? 'thinking' : item.category" :data-find-item="live ? undefined : item.id">
-    <TimelineThinkingCard v-if="thinking" :item="thinking" :expanded="expanded" :live="live" @toggle="emit('toggle')" />
+    <TimelineThinkingCard v-if="thinking" :item="thinking" :expanded="expanded" :live="live" :in-group="inGroup" @toggle="emit('toggle')" />
     <template v-else>
       <div class="timeline-work-item-row">
         <button

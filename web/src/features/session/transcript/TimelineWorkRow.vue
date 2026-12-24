@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, inject, ref, watch } from "vue"
-import { ChevronRight, FileText } from "lucide-vue-next"
+import { ChevronRight, Ellipsis, FileText } from "lucide-vue-next"
 import { useI18n } from "vue-i18n"
 import type { TranslationKey } from "../../../i18n"
 import { useFilesStore } from "../../../stores/files"
@@ -11,20 +11,25 @@ import TimelineWorkItemView from "./TimelineWorkItem.vue"
 import { workspacePath } from "../../panes/changes/session-changes"
 
 /**
- * A work group reads as one summary line ("Thought for 12s · Read 3 files, ran 1 command +12 −3")
- * that opens into its steps, one per row on a line that joins their icons; a single step shows
- * on its own. While the group works, the folded line counts its thinking time and the step
- * under way shows beneath it: a thought as the lines it is writing, a tool call as its row.
+ * A work group unifies consecutive thinking + tool steps into one Claude Code–style
+ * timeline block: while the turn runs it streams a live rolling window (active thought
+ * prose, recent & running tool calls with real targets, plus an inline disclosure for
+ * earlier steps); once finished it auto-folds into one compact summary line unless the
+ * user pinned it open.
  */
 const props = defineProps<{
   items: WorkItem[]
-  expanded: boolean
+  /** `true`: user expanded all steps; `false`: user folded; `undefined`: auto (live feed while active, 1-line once done). */
+  expanded?: boolean
+  /** True when this group sits at the active frontier of an in-progress turn. */
+  activeTurn?: boolean
   itemExpanded: (item: WorkItem) => boolean
   sessionId?: string
   cwd?: string
   filePane?: boolean
 }>()
-const emit = defineEmits<{ toggle: []; toggleItem: [item: WorkItem]; setItemsExpanded: [items: WorkItem[], value: boolean]; openImage: [src: string]; openFile: [path: string] }>()
+const emit = defineEmits<{ toggle: []; expand: []; toggleItem: [item: WorkItem]; setItemsExpanded: [items: WorkItem[], value: boolean]; openImage: [src: string]; openFile: [path: string] }>()
+const LIVE_WINDOW_MAX = 5
 const { t, locale } = useI18n()
 const files = useFilesStore()
 const now = inject(TIMELINE_NOW, undefined)
@@ -63,11 +68,10 @@ function opening(text: string): string {
   return text.charAt(0).toLocaleUpperCase(locale.value) + text.slice(1)
 }
 
-const thinking = computed(() => thinkingTime(props.items, now?.value ?? 0))
-const summary = computed(() => {
+function buildSummary(items: readonly WorkItem[]): string {
   let text = ""
   let previous: "thinking" | ToolCategory | undefined
-  const current = thinking.value
+  const current = thinkingTime(items, now?.value ?? 0)
   if (current.count > 0) {
     const duration = formatElapsedSeconds(current.running ? Math.floor(current.ms / 1000) * 1000 : current.ms, locale.value)
     text = !current.timed ? (current.running ? t("work.thinking") : t("work.thinkingSteps", { count: current.count }, current.count))
@@ -75,7 +79,7 @@ const summary = computed(() => {
     previous = "thinking"
   }
   const counts = new Map<ToolCategory, number>()
-  for (const item of props.items) {
+  for (const item of items) {
     if (item.kind === "tool") counts.set(item.category, (counts.get(item.category) ?? 0) + Math.max(1, readPaths(item.input).length))
   }
   for (const category of CATEGORY_ORDER) {
@@ -87,7 +91,10 @@ const summary = computed(() => {
     previous = category
   }
   return text
-})
+}
+
+const thinking = computed(() => thinkingTime(props.items, now?.value ?? 0))
+const summary = computed(() => buildSummary(props.items))
 /** Folded tool-only groups show the steps' total time, so a command or search reports what it cost. */
 const toolDuration = computed(() => {
   if (thinking.value.count > 0 && thinking.value.timed) return ""
@@ -130,7 +137,15 @@ const distinctBuckets = computed(() => {
   const counts = bucketCounts.value
   return [counts.edit, counts.command, counts.read, counts.search, counts.thinking].filter((count) => count > 0).length + (counts.failed > 0 ? 1 : 0)
 })
-const showFilters = computed(() => props.expanded && (filter.value !== "all" || (props.items.length >= 3 && distinctBuckets.value >= 2)))
+const isExpandedAll = computed(() => props.expanded === true)
+const isRunning = (item: WorkItem): boolean => item.kind === "thinking" ? item.running : item.status === "running"
+const running = computed(() => props.items.some(isRunning))
+const isLiveGroup = computed(() => running.value || props.activeTurn === true)
+const isLiveFeed = computed(() => !isExpandedAll.value && isLiveGroup.value && props.expanded !== false)
+const isHeaderOpen = computed(() => isExpandedAll.value || isLiveFeed.value)
+const runningTools = computed(() => props.items.filter((item) => item.kind === "tool" && item.status === "running").length)
+
+const showFilters = computed(() => isExpandedAll.value && (filter.value !== "all" || (props.items.length >= 3 && distinctBuckets.value >= 2)))
 const filterOptions = computed(() => {
   const counts = bucketCounts.value
   const options: Array<{ key: WorkFilter; count: number }> = [{ key: "all", count: props.items.length }]
@@ -140,7 +155,7 @@ const filterOptions = computed(() => {
   if (counts.failed > 0) options.push({ key: "failed", count: counts.failed })
   return options
 })
-watch([() => props.expanded, bucketCounts], ([open, counts]) => {
+watch([isExpandedAll, bucketCounts], ([open, counts]) => {
   if (!open) {
     filter.value = "all"
     return
@@ -163,28 +178,61 @@ function toggleAllItems(): void {
 }
 function jumpToFailed(): void {
   if (failed.value <= 0) return
-  if (props.expanded && filter.value === "failed") {
+  if (isExpandedAll.value && filter.value === "failed") {
     filter.value = "all"
     return
   }
   filter.value = "failed"
-  if (!props.expanded) emit("toggle")
+  if (!isExpandedAll.value) emit("expand")
 }
 function setFilter(next: WorkFilter): void {
   filter.value = next
 }
-const isRunning = (item: WorkItem): boolean => item.kind === "thinking" ? item.running : item.status === "running"
-const running = computed(() => props.items.some(isRunning))
-const runningTools = computed(() => props.items.filter((item) => item.kind === "tool" && item.status === "running").length)
-/** Folded, a working group shows the running tool steps under way, so parallel calls stay visible;
-    a running thought already reads in the group line and is not repeated beneath it. */
+
+/** Rolling live window shown while a multi-step turn runs: keeps active steps, latest thought, recent context, and failures visible in chronological order. */
+const liveWindow = computed<{ items: WorkItem[]; earlier: WorkItem[] }>(() => {
+  if (!isLiveFeed.value) return { items: [], earlier: [] }
+  const total = props.items.length
+  if (total <= LIVE_WINDOW_MAX) return { items: [...props.items], earlier: [] }
+  const picked = new Set<number>()
+  for (let index = 0; index < total; index++) {
+    if (isRunning(props.items[index]!)) picked.add(index)
+  }
+  for (let index = total - 1; index >= 0; index--) {
+    if (props.items[index]!.kind === "thinking") {
+      picked.add(index)
+      break
+    }
+  }
+  let addedErrors = 0
+  for (let index = total - 1; index >= 0 && addedErrors < 2; index--) {
+    const item = props.items[index]!
+    if (item.kind === "tool" && item.status === "error") {
+      picked.add(index)
+      addedErrors++
+    }
+  }
+  for (let index = total - 1; index >= 0 && picked.size < LIVE_WINDOW_MAX; index--) {
+    picked.add(index)
+  }
+  const items: WorkItem[] = []
+  const earlier: WorkItem[] = []
+  for (let index = 0; index < total; index++) {
+    if (picked.has(index)) items.push(props.items[index]!)
+    else earlier.push(props.items[index]!)
+  }
+  return { items, earlier }
+})
+const earlierSummary = computed(() => liveWindow.value.earlier.length === 0 ? "" : buildSummary(liveWindow.value.earlier))
+
+/** Manually folded while still running: keep currently running tools reachable beneath the header. */
 const liveItems = computed<WorkItem[]>(() => {
-  if (props.expanded) return []
+  if (isHeaderOpen.value) return []
   return props.items.filter((item) => item.kind === "tool" && item.status === "running")
 })
 /** Folded, up to two failed steps surface below the summary so a failure needs no extra click. */
 const failedItems = computed<WorkItem[]>(() => {
-  if (props.expanded) return []
+  if (isHeaderOpen.value) return []
   return props.items.filter((item) => item.kind === "tool" && item.status === "error").slice(0, 2)
 })
 
@@ -221,14 +269,14 @@ const canOpenFiles = computed(() => props.sessionId !== undefined && props.fileP
 const filesExpanded = ref(false)
 const shownFiles = computed(() => filesExpanded.value ? changedFiles.value : changedFiles.value.slice(0, 4))
 const hiddenFiles = computed(() => Math.max(0, changedFiles.value.length - shownFiles.value.length))
-watch(() => [props.expanded, changedFiles.value.length] as const, () => { filesExpanded.value = false })
+watch(() => [isExpandedAll.value, changedFiles.value.length] as const, () => { filesExpanded.value = false })
 function openChangedFile(file: ChangedFile): void {
   if (!canOpenFiles.value) return
   emit("openFile", file.openPath)
 }
 
 function toggleLive(item: WorkItem): void {
-  emit("toggle")
+  emit("expand")
   if ((item.kind === "tool" || item.kind === "thinking") && !props.itemExpanded(item)) emit("toggleItem", item)
 }
 </script>
@@ -236,8 +284,8 @@ function toggleLive(item: WorkItem): void {
 <template>
   <div class="timeline-work-row">
     <template v-if="items.length > 1">
-      <div class="timeline-work-group-head" :data-expanded="expanded || undefined">
-        <button type="button" class="timeline-work-group-toggle" :class="{ 'is-running': running }" :aria-expanded="expanded" @click="emit('toggle')">
+      <div class="timeline-work-group-head" :data-expanded="isExpandedAll || undefined" :data-live="isLiveFeed || undefined">
+        <button type="button" class="timeline-work-group-toggle" :class="{ 'is-running': isLiveGroup }" :aria-expanded="isHeaderOpen" @click="emit('toggle')">
           <span class="timeline-work-group-summary">{{ summary }}</span>
           <span v-if="toolDuration" class="timeline-work-duration">{{ toolDuration }}</span>
           <span v-if="runningTools > 1" class="timeline-work-concurrent">{{ t("work.parallelRunning", { count: runningTools }, runningTools) }}</span>
@@ -245,14 +293,14 @@ function toggleLive(item: WorkItem): void {
             <span class="timeline-work-stat" data-tone="success">+{{ totals.added }}</span>
             <span v-if="totals.removed" class="timeline-work-stat" data-tone="danger">−{{ totals.removed }}</span>
           </template>
-          <ChevronRight :size="14" class="timeline-work-chevron" :class="{ 'is-expanded': expanded }" aria-hidden="true" />
+          <ChevronRight :size="14" class="timeline-work-chevron" :class="{ 'is-expanded': isHeaderOpen }" aria-hidden="true" />
         </button>
         <button v-if="failed" type="button" class="timeline-work-failed timeline-work-failed-btn" :aria-pressed="failedOnly" v-tooltip="t('work.failedOnly')" @click="jumpToFailed">
           <span v-if="firstFailedName" class="timeline-work-failed-name">{{ firstFailedName }}</span>
           {{ t("work.failed", { count: failed }, failed) }}
         </button>
       </div>
-      <div v-if="!expanded && changedFiles.length > 0" class="timeline-work-files" role="group" :aria-label="t('work.changedFiles')">
+      <div v-if="!isExpandedAll && changedFiles.length > 0" class="timeline-work-files" role="group" :aria-label="t('work.changedFiles')">
         <template v-if="canOpenFiles">
           <button v-for="file in shownFiles" :key="file.path" type="button" class="timeline-work-file" :title="file.relativePath" @click="openChangedFile(file)">
             <FileText aria-hidden="true" />
@@ -271,13 +319,38 @@ function toggleLive(item: WorkItem): void {
         </template>
         <button v-if="hiddenFiles > 0" type="button" class="timeline-work-file timeline-work-file-more" :aria-label="t('work.moreFiles', { count: hiddenFiles }, hiddenFiles)" :title="t('work.moreFiles', { count: hiddenFiles }, hiddenFiles)" @click="filesExpanded = true">+{{ hiddenFiles }}</button>
       </div>
-      <div v-if="expanded && (showFilters || visibleItems.length >= 2)" class="timeline-work-group-bar">
+      <div v-if="isExpandedAll && (showFilters || visibleItems.length >= 2)" class="timeline-work-group-bar">
         <div v-if="showFilters" class="timeline-work-filters" role="group" :aria-label="t('work.filterLabel')">
           <button v-for="option in filterOptions" :key="option.key" type="button" class="ui-chip" :aria-pressed="filter === option.key" @click="setFilter(option.key)">
             {{ t(FILTER_KEYS[option.key], { count: option.count }) }}
           </button>
         </div>
         <button v-if="visibleItems.length >= 2" type="button" class="ui-button" data-variant="ghost" data-size="xs" @click="toggleAllItems">{{ t(allItemsExpanded ? "work.collapseAll" : "work.expandAll") }}</button>
+      </div>
+      <div v-if="isLiveFeed" class="timeline-work-group-content is-live">
+        <div v-if="liveWindow.earlier.length > 0" class="timeline-work-earlier-row">
+          <button type="button" class="timeline-work-earlier" @click="emit('expand')">
+            <Ellipsis :size="14" class="timeline-work-icon" aria-hidden="true" />
+            <span class="timeline-work-earlier-label">
+              <span>{{ t("work.earlierSteps", { count: liveWindow.earlier.length }, liveWindow.earlier.length) }}</span>
+              <template v-if="earlierSummary">
+                <span class="thinking-card-sep" aria-hidden="true">·</span>
+                <span class="timeline-work-earlier-summary">{{ earlierSummary }}</span>
+              </template>
+            </span>
+            <span class="timeline-work-earlier-action">{{ t("work.showAllSteps") }}</span>
+            <ChevronRight :size="13" class="timeline-work-chevron" aria-hidden="true" />
+          </button>
+        </div>
+        <TimelineWorkItemView
+          v-for="item in liveWindow.items"
+          :key="item.id"
+          :item="item"
+          :expanded="itemExpanded(item)"
+          in-group
+          @toggle="emit('toggleItem', item)"
+          @open-image="emit('openImage', $event)"
+        />
       </div>
       <template v-for="item in liveItems" :key="`live-${item.id}`">
         <div class="timeline-work-live">
@@ -289,12 +362,13 @@ function toggleLive(item: WorkItem): void {
           <TimelineWorkItemView :item="item" :expanded="itemExpanded(item)" @toggle="emit('toggleItem', item)" @open-image="emit('openImage', $event)" />
         </div>
       </template>
-      <div v-if="expanded" class="timeline-work-group-content">
+      <div v-if="isExpandedAll" class="timeline-work-group-content">
         <TimelineWorkItemView
           v-for="item in visibleItems"
           :key="item.id"
           :item="item"
           :expanded="itemExpanded(item)"
+          in-group
           @toggle="emit('toggleItem', item)"
           @open-image="emit('openImage', $event)"
         />

@@ -1,9 +1,11 @@
 /**
- * The chat page's grouping of timeline rows: consecutive tool calls read as
- * one work group ("3 reads, 1 command") that expands into its items; thoughts
- * and messages stand on their own at the same chronological level. The
- * verbose view gives every item a row of its own. A `mark_chapter` call is no
- * work item: it ends the group and stands as the chapter it marks.
+ * The chat page's grouping of timeline rows: consecutive reasoning and tool
+ * rows read as one unified work sequence ("Thought for 12s · 3 reads, 1 command")
+ * that streams live while active and folds cleanly once finished; messages
+ * stand on their own. The thinking view keeps each thought at top level so
+ * thoughts read in full while tools fold; the verbose view gives every item a
+ * row of its own. A `mark_chapter` call is no work item: it ends the group and
+ * stands as the chapter it marks.
  */
 import type { ReviewMark, TimelineRow } from "../../../projection"
 import type { ToolResult } from "../../../rpc/protocol"
@@ -72,7 +74,7 @@ export function groupRows(rows: readonly TimelineRow[], view: TranscriptView = "
     if (view === "verbose") flush()
     if (row.kind === "thinking") {
       if (row.text === "" && !row.streaming) continue
-      flush()
+      if (view === "thinking") flush()
       work.push({
         id: row.key,
         kind: "thinking",
@@ -81,7 +83,7 @@ export function groupRows(rows: readonly TimelineRow[], view: TranscriptView = "
         ...(row.startedAt === undefined ? {} : { startedAt: row.startedAt }),
         ...(row.elapsedMs === undefined ? {} : { durationMs: row.elapsedMs }),
       })
-      flush()
+      if (view === "thinking") flush()
     } else if (row.kind === "tool") {
       const chapter = chapterOf(row)
       if (chapter !== undefined) {
@@ -115,6 +117,7 @@ export function groupRows(rows: readonly TimelineRow[], view: TranscriptView = "
 }
 
 const PREVIEW_CHARS = 160
+const SUMMARY_CHARS = 110
 /** What a thought under way keeps of its end on screen: a few lines' worth. */
 const TAIL_CHARS = 600
 const TERMINAL_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
@@ -136,6 +139,53 @@ export function thoughtPlain(content: string): string {
 export function thoughtLine(content: string): string {
   const line = thoughtPlain(content).split("\n").map((part) => part.trim()).find((part) => part !== "") ?? ""
   return line.length <= PREVIEW_CHARS ? line : `${line.slice(0, PREVIEW_CHARS - 1)}…`
+}
+
+/** A Markdown heading or standalone bold section title inside a thought, first or latest. */
+export function thoughtHeading(content: string, position: "first" | "last" = "last"): string {
+  let found = ""
+  let inFence = false
+  for (const rawLine of content.split("\n")) {
+    const trimmed = rawLine.trim()
+    if (/^(```|~~~)/.test(trimmed)) {
+      inFence = !inFence
+      continue
+    }
+    if (inFence || trimmed === "") continue
+    const headingMatch = /^#{1,6}\s+(.+)$/.exec(trimmed)
+    const boldMatch = headingMatch === null ? /^\*\*([^*\n]{2,90})\*\*[:：]?$/.exec(trimmed) : null
+    const raw = headingMatch?.[1] ?? boldMatch?.[1]
+    if (raw === undefined) continue
+    const clean = raw
+      .replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1")
+      .replace(/[*_`~]/g, "")
+      .replace(/\s+/g, " ")
+      .trim()
+    if (clean === "") continue
+    if (position === "first") return clipSummary(clean)
+    found = clean
+  }
+  return found === "" ? "" : clipSummary(found)
+}
+
+/** A scannable one-line synopsis of a thought: latest topic while streaming, opening summary once finished. */
+export function thoughtSummary(content: string, running = false): string {
+  const heading = thoughtHeading(content, running ? "last" : "first")
+  if (heading !== "") return heading
+  const lines = thoughtPlain(content)
+    .split("\n")
+    .map((part) => part.replace(/^·\s*/, "").replace(/\s+/g, " ").trim())
+    .filter((part) => part !== "")
+  if (lines.length === 0) return ""
+  if (running) {
+    const latest = [...lines].reverse().find((line) => line.length >= 4) ?? lines[lines.length - 1]!
+    return clipSummary(latest)
+  }
+  return clipSummary(lines[0]!)
+}
+
+function clipSummary(text: string): string {
+  return text.length <= SUMMARY_CHARS ? text : `${text.slice(0, SUMMARY_CHARS - 1).trimEnd()}…`
 }
 
 /** The end of a thought under way, as plain words: the lines it has just written, blank lines dropped. */
@@ -245,12 +295,53 @@ function toolPrimary(category: ToolCategory, input: Record<string, unknown>, res
     const line = typeof input.line === "number" ? `:${input.line}` : ""
     return path !== "" ? clip(`${fileName(path)}${line}`) : url !== "" ? clip(url) : undefined
   }
+  // Past session lookup: show the search query, target session id (plus message anchor), or folder.
+  if (category === "history") {
+    const query = typeof input.query === "string" ? input.query.trim() : ""
+    if (query !== "") return clip(query)
+    const session = typeof input.session === "string" ? input.session.trim() : ""
+    if (session !== "") {
+      const shortSession = TERMINAL_ID.test(session) ? session.slice(0, 8) : session
+      const around = typeof input.around === "number" && Number.isFinite(input.around) ? ` #${Math.floor(input.around)}` : ""
+      return clip(`${shortSession}${around}`)
+    }
+    const folder = typeof input.folder === "string" ? input.folder.trim() : ""
+    if (folder !== "") return clip(compactPath(folder))
+    return undefined
+  }
+  // Web fetch / browser: strip scheme boilerplate from URLs so domain + path stay readable.
+  if (category === "web_fetch") {
+    const url = typeof input.url === "string" ? input.url.trim() : ""
+    if (url !== "") return clip(compactUrl(url))
+    const fallback = ["target", "selector", "action"]
+      .map((key) => input[key])
+      .find((candidate): candidate is string => typeof candidate === "string" && candidate.trim() !== "")
+    return fallback === undefined ? undefined : clip(fallback.trim())
+  }
+  // Todo lists and file delivery / generic tools: surface concrete active target when present.
+  if (category === "unknown") {
+    if (Array.isArray(input.todos)) {
+      const todos = input.todos.filter((entry): entry is Record<string, unknown> => typeof entry === "object" && entry !== null)
+      const activeTodo = todos.find((entry) => entry.status === "in_progress") ?? todos[0]
+      const content = typeof activeTodo?.content === "string" ? activeTodo.content.trim() : ""
+      if (content !== "") return clip(content)
+    }
+    if (paths.length > 0) return clip(paths.map((path) => compactPath(path)).join(", "))
+    for (const key of ["path", "query", "url", "command", "title", "action", "name", "prompt"] as const) {
+      const candidate = input[key]
+      if (typeof candidate !== "string" || candidate.trim() === "") continue
+      const trimmed = candidate.trim()
+      if (key === "path") return clip(compactPath(trimmed))
+      if (key === "url") return clip(compactUrl(trimmed))
+      return clip(trimmed.split("\n")[0]!.trim())
+    }
+    return undefined
+  }
   const keys = category === "command" ? ["command"]
-    : category === "web_search" || category === "history" ? ["query"]
-      : category === "web_fetch" ? ["url", "target", "selector", "action"]
-        : category === "search" ? ["pattern", "path"]
-          : category === "delegate" ? ["prompt", "content", "action"]
-            : ["path"]
+    : category === "web_search" ? ["query"]
+      : category === "search" ? ["pattern", "path"]
+        : category === "delegate" ? ["prompt", "content", "action"]
+          : ["path"]
   const value = keys.map((key) => input[key]).find((candidate): candidate is string => typeof candidate === "string" && candidate.trim() !== "")
   if (value === undefined) return undefined
   const shown = category === "read" ? `${compactPath(value)}${readRange(input)}`
@@ -258,6 +349,10 @@ function toolPrimary(category: ToolCategory, input: Record<string, unknown>, res
     : category === "delegate" ? value.split("\n")[0]!.trim()
       : value
   return clip(shown)
+}
+
+function compactUrl(url: string): string {
+  return url.replace(/^https?:\/\/(?:www\.)?/i, "").replace(/\/$/, "") || url
 }
 
 /** The files a `read` call names in `paths`, which reads several at once. */

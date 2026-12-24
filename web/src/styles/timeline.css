@@ -208,8 +208,8 @@
    hover and the expanded row take the --hover fill. */
 .timeline-work-group-toggle, .timeline-work-item-toggle { display: flex; min-width: 0; height: var(--control-sm); align-items: center; justify-content: flex-start; gap: var(--space-2); padding: 0 var(--space-2); border: 0; border-radius: var(--control-sm-radius); background: transparent; color: var(--muted-foreground); font-size: var(--text-md); font-weight: var(--weight-regular); text-align: left; cursor: pointer; transition: background-color var(--duration-hover) ease, color var(--duration-hover) ease; }
 .timeline-work-item-toggle { width: calc(100% + var(--space-2)); margin-left: calc(-1 * var(--space-2)); }
-.timeline-work-group-head { width: calc(100% + var(--space-2)); margin-left: calc(-1 * var(--space-2)); border-radius: var(--control-sm-radius); }
-.timeline-work-group-head > .timeline-work-group-toggle { width: auto; margin-left: 0; }
+.timeline-work-group-head { display: flex; width: calc(100% + var(--space-2)); min-width: 0; align-items: center; gap: var(--space-1); margin-left: calc(-1 * var(--space-2)); border-radius: var(--control-sm-radius); }
+.timeline-work-group-head > .timeline-work-group-toggle { flex: 0 1 auto; min-width: 0; max-width: 100%; width: auto; margin-left: 0; }
 .timeline-work-group-toggle:is(:hover, [aria-expanded="true"]), .timeline-work-item-toggle:is(:hover, [aria-expanded="true"]):not(.is-static) { color: var(--foreground); }
 .timeline-work-group-toggle:hover, .timeline-work-item-toggle:is(:hover, [aria-expanded="true"]):not(.is-static) { background: var(--hover); }
 .timeline-work-group-toggle:focus-visible, .timeline-work-item-toggle:focus-visible { outline: none; box-shadow: inset 0 0 0 2px var(--ring); }
@@ -258,24 +258,41 @@ button.timeline-work-file:active { transform: scale(.97); }
 .ansi-tone[data-tone="muted"] { color: var(--muted-foreground); }
 .ansi-tone.is-bold { font-weight: var(--weight-semibold); }
 .ansi-tone.is-dim { opacity: .7; }
-/* An open group's steps hang on one line that joins their icons: it leaves each icon 3px
+/* An open or live group's steps hang on one line that joins their icons: it leaves each icon 3px
    clear and runs past an open step's details to the next one. */
 .timeline-work-group-content { display: flex; flex-direction: column; gap: 2px; padding-top: 2px; animation: ui-reveal-in var(--duration-hover) var(--ease-out) both; }
-.timeline-work-group-content > .timeline-work-item { position: relative; }
-.timeline-work-group-content > .timeline-work-item:not(:last-child)::before { position: absolute; top: calc(var(--work-row) / 2 + 10px); bottom: calc(10px - var(--work-row) / 2 - 2px); left: 6.5px; width: 1px; background: color-mix(in oklab, var(--muted-foreground) 30%, transparent); content: ""; }
-/* A thought's disclosure: one quiet line that opens a borderless reading pane on a hairline rail;
+.timeline-work-group-content > :is(.timeline-work-item, .timeline-work-earlier-row) { position: relative; }
+.timeline-work-group-content > :is(.timeline-work-item, .timeline-work-earlier-row):not(:last-child)::before { position: absolute; top: calc(var(--work-row) / 2 + 10px); bottom: calc(10px - var(--work-row) / 2 - 2px); left: 6.5px; width: 1px; background: color-mix(in oklab, var(--muted-foreground) 30%, transparent); content: ""; }
+.timeline-work-earlier { display: flex; width: calc(100% + var(--space-2)); min-width: 0; height: var(--control-sm); align-items: center; gap: var(--space-2); margin-left: calc(-1 * var(--space-2)); padding: 0 var(--space-2); border: 0; border-radius: var(--control-sm-radius); background: transparent; color: var(--muted-foreground); font: inherit; font-size: var(--text-sm); text-align: left; cursor: pointer; transition: background-color var(--duration-hover) ease, color var(--duration-hover) ease; }
+.timeline-work-earlier > svg { flex: none; }
+.timeline-work-earlier:hover { background: var(--hover); color: var(--foreground); }
+.timeline-work-earlier:focus-visible { outline: none; box-shadow: inset 0 0 0 2px var(--ring); }
+.timeline-work-earlier-label { display: inline-flex; min-width: 0; flex: 1 1 auto; align-items: baseline; gap: 6px; overflow: hidden; }
+.timeline-work-earlier-label > span:first-child { flex: none; white-space: nowrap; }
+.timeline-work-earlier-summary { min-width: 0; flex: 0 1 auto; overflow: hidden; color: color-mix(in oklab, var(--muted-foreground) 78%, transparent); text-overflow: ellipsis; white-space: nowrap; }
+.timeline-work-earlier-action { flex: none; color: var(--primary-ink); font-size: var(--text-xs); font-weight: var(--weight-medium); white-space: nowrap; }
+/* A thought's disclosure: one quiet line with an inline synopsis that opens a borderless reading pane on a hairline rail;
    under way the line shimmers and the pane follows the newest words while it stays open. */
 .thinking-card { min-width: 0; color: var(--muted-foreground); }
-.thinking-card-header { display: inline-flex; width: fit-content; max-width: calc(100% + var(--space-2)); height: var(--control-sm); align-items: center; gap: 6px; margin-left: calc(-1 * var(--space-2)); padding: 0 var(--space-2); border: 0; border-radius: var(--control-sm-radius); background: transparent; color: var(--muted-foreground); font: inherit; font-size: var(--text-md); font-weight: var(--weight-regular); text-align: left; cursor: pointer; transition: background-color var(--duration-hover) ease, color var(--duration-hover) ease; }
+.thinking-card-header { display: inline-flex; width: fit-content; max-width: calc(100% + var(--space-2)); height: var(--control-sm); align-items: center; gap: var(--space-2); margin-left: calc(-1 * var(--space-2)); padding: 0 var(--space-2); border: 0; border-radius: var(--control-sm-radius); background: transparent; color: var(--muted-foreground); font: inherit; font-size: var(--text-md); font-weight: var(--weight-regular); text-align: left; cursor: pointer; transition: background-color var(--duration-hover) ease, color var(--duration-hover) ease; }
+.thinking-card-header.is-in-group { width: calc(100% + var(--space-2)); }
 .thinking-card-header:is(:hover, [aria-expanded="true"]):not(:disabled) { background: var(--hover); color: var(--foreground); }
 .thinking-card-header:disabled { cursor: default; }
-.thinking-card-header:focus-visible { outline: none; box-shadow: var(--focus-ring); }
-.thinking-card-title { min-width: 0; flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.thinking-card-header:focus-visible { outline: none; box-shadow: inset 0 0 0 2px var(--ring); }
+.thinking-rail-node { display: inline-flex; width: 14px; height: 14px; flex: none; align-items: center; justify-content: center; }
+.thinking-rail-dot { width: 6px; height: 6px; border-radius: var(--radius-pill); background: color-mix(in oklab, var(--muted-foreground) 55%, transparent); transition: background-color var(--duration-hover) ease, transform var(--duration-hover) ease; }
+.thinking-card-header:is(:hover, [aria-expanded="true"]):not(:disabled) .thinking-rail-dot { background: var(--primary); transform: scale(1.15); }
+.thinking-card-label { display: inline-flex; min-width: 0; flex: 0 1 auto; align-items: baseline; gap: 6px; overflow: hidden; }
+.thinking-card-title { flex: 0 0 auto; white-space: nowrap; }
+.thinking-card-sep { flex: none; color: color-mix(in oklab, var(--muted-foreground) 55%, transparent); }
+.thinking-card-preview { min-width: 0; flex: 0 1 auto; overflow: hidden; color: color-mix(in oklab, var(--muted-foreground) 80%, transparent); font-size: var(--text-sm); text-overflow: ellipsis; white-space: nowrap; }
+.thinking-card-header:is(:hover, [aria-expanded="true"]):not(:disabled) .thinking-card-preview { color: color-mix(in oklab, var(--foreground) 72%, transparent); }
 .thinking-card-header.is-running .thinking-card-title { background: linear-gradient(90deg, currentcolor 0%, currentcolor 40%, var(--foreground) 50%, currentcolor 60%, currentcolor 100%); background-size: 200% 100%; background-clip: text; -webkit-background-clip: text; -webkit-text-fill-color: transparent; animation: timeline-work-shimmer 2s linear infinite; font-variant-numeric: tabular-nums; }
 .thinking-card-chevron { flex: none; color: var(--muted-foreground); opacity: 0.65; transition: transform var(--duration-press) var(--ease-out), opacity var(--duration-hover) ease, color var(--duration-hover) ease; }
 .thinking-card-header:is(:hover, [aria-expanded="true"]):not(:disabled) .thinking-card-chevron { color: currentcolor; opacity: 1; }
 .thinking-card-chevron.is-expanded { transform: rotate(90deg); }
 .thinking-card-panel { position: relative; margin: var(--space-1) 0 var(--space-2) 2px; padding-left: 12px; border-left: 1.5px solid var(--border-strong); animation: ui-reveal-in var(--duration-hover) var(--ease-out) both; }
+.thinking-card.is-in-group > .thinking-card-panel { margin: var(--space-1) 0 var(--space-2) 22px; }
 .thinking-card.is-running .thinking-card-panel { border-left-color: color-mix(in oklab, var(--primary) 45%, var(--border)); }
 .thinking-card-body { max-height: min(55vh, 480px); padding: 2px 28px 2px 0; overflow-y: auto; overscroll-behavior: contain; color: var(--muted-foreground); font-size: var(--text-md); line-height: var(--leading-relaxed); overflow-wrap: anywhere; scrollbar-width: thin; }
 .thinking-card-body.is-streaming { max-height: min(34vh, 280px); }
@@ -306,6 +323,8 @@ button.timeline-work-file:active { transform: scale(.97); }
 ::highlight(lacus-find-current) { background-color: var(--highlight-current); color: var(--highlight-current-foreground); }
 /* A folded group at work shows the step under way beneath its line. */
 .timeline-work-live { padding-top: 2px; }
+/* Live streaming thoughts open automatically without a permanent hover pill behind their header. */
+.thinking-card-header.is-running[aria-expanded="true"]:not(:hover) { background: transparent; }
 /* The thinking and verbose views read thinking in full, as part of the transcript. */
 .timeline-shell:not([data-view="normal"]) .thinking-card-body { max-height: none; overflow: visible; }
 /* Steps open by default there, so an open step's row is not marked unless pointed at. */
@@ -327,10 +346,10 @@ button.compaction-divider-label:focus-visible { outline: none; box-shadow: var(-
 .compaction-panel-code { margin-bottom: var(--space-2); color: var(--muted-foreground); font-family: var(--font-mono); font-size: var(--text-xs); }
 .compaction-panel-note { display: flex; align-items: center; gap: var(--space-2); margin: 0; color: var(--muted-foreground); }
 /* In-progress row (spec v1): primary 14px spinner, 13px label, mono 11 elapsed seconds. */
-.processing-row { display: flex; align-items: center; gap: var(--space-2); color: var(--muted-foreground); font-size: var(--text-md); }
+.processing-row { display: flex; min-width: 0; align-items: center; gap: var(--space-2); color: var(--muted-foreground); font-size: var(--text-md); }
 .processing-row > svg { flex: none; color: var(--primary); }
-.processing-row > .processing-label { background: linear-gradient(90deg, currentcolor 0%, currentcolor 40%, var(--foreground) 50%, currentcolor 60%, currentcolor 100%); background-size: 200% 100%; background-clip: text; -webkit-background-clip: text; -webkit-text-fill-color: transparent; animation: timeline-work-shimmer 2s linear infinite; }
-.processing-meta { color: var(--muted-foreground); font-size: var(--text-sm); font-variant-numeric: tabular-nums; }
+.processing-row > .processing-label { min-width: 0; flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; background: linear-gradient(90deg, currentcolor 0%, currentcolor 40%, var(--foreground) 50%, currentcolor 60%, currentcolor 100%); background-size: 200% 100%; background-clip: text; -webkit-background-clip: text; -webkit-text-fill-color: transparent; animation: timeline-work-shimmer 2s linear infinite; }
+.processing-meta { flex: none; color: var(--muted-foreground); font-size: var(--text-sm); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .processing-retry { color: var(--warning); }
 .processing-row:has(.processing-retry) > svg { color: var(--warning); }
 .processing-elapsed { font-family: var(--font-mono); font-size: var(--text-xs); font-variant-numeric: tabular-nums; }
@@ -386,10 +405,10 @@ button.event-row { width: 100%; border: 0; background: transparent; font: inheri
 @media (prefers-reduced-motion: reduce) {
   .timeline-work-group-toggle.is-running > .timeline-work-group-summary, .timeline-work-item-toggle.is-running .timeline-work-item-summary, .compaction-divider-label > span.is-running, .thinking-card-header.is-running .thinking-card-title, .processing-row > .processing-label { animation: none; background: none; color: var(--muted-foreground); -webkit-text-fill-color: currentcolor; }
   .timeline-work-group-content, .timeline-work-item-details, .thinking-card-panel, .compaction-panel, .thinking-follow-pill { animation: none; }
-  .thinking-card-header, .thinking-card-chevron { transition: none; }
+  .thinking-card-header, .thinking-card-chevron, .thinking-rail-dot, .timeline-work-earlier { transition: none; }
 }
 
 @media (pointer: coarse) {
   .timeline-work-row { --work-row: max(var(--control-sm), var(--hit-target)); }
-  .timeline-work-group-toggle, .timeline-work-item-toggle, .thinking-card-header { min-height: var(--hit-target); }
+  .timeline-work-group-toggle, .timeline-work-item-toggle, .thinking-card-header, .timeline-work-earlier { min-height: var(--hit-target); }
 }
