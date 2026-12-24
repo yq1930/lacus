@@ -58,6 +58,13 @@ async function stop(): Promise<void> {
   }
 }
 
+function onDialogClick(event: MouseEvent): void {
+  const element = dialog.value
+  if (!element || event.target !== element) return
+  const box = element.getBoundingClientRect()
+  if (event.clientX < box.left || event.clientX > box.right || event.clientY < box.top || event.clientY > box.bottom) close()
+}
+
 onBeforeUnmount(() => {
   unmounted = true
   dialog.value?.close()
@@ -66,7 +73,7 @@ defineExpose({ open })
 </script>
 
 <template>
-  <dialog ref="dialog" class="ui-dialog workflow-run-dialog" data-size="lg" :aria-labelledby="id" @cancel.prevent="close">
+  <dialog ref="dialog" class="ui-dialog workflow-run-dialog" data-size="lg" :aria-labelledby="id" @cancel.prevent="close" @click="onDialogClick">
     <header class="ui-dialog-header">
       <div class="run-title">
         <h2 :id="id" class="ui-dialog-title">{{ run?.name ?? t("common.loading") }}</h2>

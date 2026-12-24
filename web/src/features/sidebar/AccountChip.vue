@@ -85,10 +85,14 @@ function onClosed(): void {
 
 /** A click outside the menu lands on the dialog's backdrop. */
 function onClick(event: MouseEvent): void {
+  event.stopPropagation()
   const element = menu.value
   if (!element || event.target !== element) return
   const box = element.getBoundingClientRect()
-  if (event.clientX < box.left || event.clientX > box.right || event.clientY < box.top || event.clientY > box.bottom) close()
+  if (event.clientX < box.left || event.clientX > box.right || event.clientY < box.top || event.clientY > box.bottom) {
+    event.preventDefault()
+    close()
+  }
 }
 
 async function go(to: RouteLocationRaw): Promise<void> {
@@ -138,7 +142,8 @@ onBeforeUnmount(close)
     @cancel="onCancel"
     @close="onClosed"
     @keydown="onKey"
-    @click="onClick"
+    @click.stop="onClick"
+    @contextmenu.prevent.stop="$event.target === menu && close()"
   >
     <p v-if="signedIn" class="account-menu-email">{{ account.email ?? account.name }}</p>
     <button type="button" class="ui-menu-item" @mouseenter="hover()" @click="go('/settings')">

@@ -11,6 +11,7 @@ import { MoreHorizontal } from "lucide-vue-next"
 const props = defineProps<{ label: string; icon?: Component; triggerClass?: string; side?: "below" | "right" }>()
 const trigger = ref<HTMLButtonElement>()
 const dialog = ref<HTMLDialogElement>()
+const teleportTarget = typeof document !== "undefined" && typeof document.body?.appendChild === "function" ? document.body : undefined
 const expanded = ref(false)
 const left = ref(0)
 const top = ref(0)
@@ -82,17 +83,24 @@ async function open(from?: MouseEvent | HTMLElement): Promise<void> {
   }
   first?.focus()
 }
-function onDialogClick(event: MouseEvent): void {
+function onDialogClick(event?: MouseEvent): void {
+  if (!event) return
+  event.stopPropagation?.()
   const element = dialog.value
   if (!element) return
   const target = event.target as (HTMLElement & { closest?: (selector: string) => Element | null }) | null
   if (target !== element) {
     if (controlOf(target) !== null) close()
+    else event.preventDefault?.()
     return
   }
   const box = typeof element.getBoundingClientRect === "function" ? element.getBoundingClientRect() : undefined
   if (box !== undefined && box.width > 0 && box.height > 0
-    && event.clientX >= box.left && event.clientX <= box.right && event.clientY >= box.top && event.clientY <= box.bottom) return
+    && event.clientX >= box.left && event.clientX <= box.right && event.clientY >= box.top && event.clientY <= box.bottom) {
+    event.preventDefault?.()
+    return
+  }
+  event.preventDefault?.()
   close()
 }
 function controlOf(target: HTMLElement | null): Element | null {
@@ -135,9 +143,11 @@ defineExpose({ open })
 <template>
   <slot v-if="$slots.trigger" name="trigger" :open="open" :expanded="expanded" />
   <button v-else ref="trigger" type="button" class="ui-icon-button" :class="triggerClass" data-variant="ghost" data-size="sm" :aria-label="label" aria-haspopup="dialog" :aria-expanded="expanded" v-tooltip="label" @click.stop="open()"><component :is="icon ?? MoreHorizontal" aria-hidden="true" /></button>
-  <dialog ref="dialog" class="row-action-menu ui-popover" :data-side="beside ? 'right' : undefined" :data-placement="above ? 'top' : undefined" :style="{ left: `${left}px`, top: `${top}px` }" :aria-label="label" @cancel="expanded = false" @close="onClosed" @keydown="key" @click="onDialogClick" @contextmenu.prevent.stop="$event.target === dialog && close()">
-    <slot />
-  </dialog>
+  <Teleport :to="teleportTarget" :disabled="teleportTarget === undefined">
+    <dialog ref="dialog" class="row-action-menu ui-popover" data-popover-part :data-side="beside ? 'right' : undefined" :data-placement="above ? 'top' : undefined" :style="{ left: `${left}px`, top: `${top}px` }" :aria-label="label" @cancel="expanded = false" @close="onClosed" @keydown="key" @click="onDialogClick" @contextmenu.prevent.stop="$event.target === dialog && close()">
+      <slot />
+    </dialog>
+  </Teleport>
 </template>
 
 <style scoped>

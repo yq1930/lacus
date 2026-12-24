@@ -157,13 +157,18 @@ function pickFirst(event: KeyboardEvent): void {
 }
 
 function onClick(event: MouseEvent): void {
+  event.stopPropagation?.()
   const element = dialog.value
   if (!element || event.target !== element) return
   const box = typeof element.getBoundingClientRect === "function" ? element.getBoundingClientRect() : undefined
   if (box !== undefined && box.width > 0 && box.height > 0) {
-    if (event.clientX < box.left || event.clientX > box.right || event.clientY < box.top || event.clientY > box.bottom) close()
+    if (event.clientX < box.left || event.clientX > box.right || event.clientY < box.top || event.clientY > box.bottom) {
+      event.preventDefault?.()
+      close()
+    }
     return
   }
+  event.preventDefault?.()
   close()
 }
 
@@ -189,7 +194,7 @@ onDeactivated(close)
     <LoaderCircle v-if="busy" class="is-spinning" aria-hidden="true" />
     <RotateCcw v-else aria-hidden="true" />
   </button>
-  <dialog ref="dialog" class="retry-menu ui-popover" :style="{ left: `${left}px`, top: `${top}px`, width: `${width}px` }" :aria-label="t('retry.again')" @cancel="ime.cancel($event, close)" @compositionstart="ime.onCompositionStart" @compositionend="ime.onCompositionEnd" @close="onClosed" @click="onClick">
+  <dialog ref="dialog" class="retry-menu ui-popover" :style="{ left: `${left}px`, top: `${top}px`, width: `${width}px` }" :aria-label="t('retry.again')" @cancel="ime.cancel($event, close)" @compositionstart="ime.onCompositionStart" @compositionend="ime.onCompositionEnd" @close="onClosed" @click.stop="onClick" @contextmenu.prevent.stop="$event.target === dialog && close()">
     <div v-if="expanded" ref="menu" role="menu" :aria-label="t('retry.again')" @keydown="onKey">
       <button type="button" role="menuitem" class="ui-menu-item" @click="run(undefined)">
         <RotateCcw aria-hidden="true" />

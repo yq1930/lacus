@@ -79,10 +79,14 @@ function onClosed(): void {
 
 /** A click outside the menu lands on the dialog's backdrop. */
 function onClick(event: MouseEvent): void {
+  event.stopPropagation()
   const element = menu.value
   if (!element || event.target !== element) return
   const box = element.getBoundingClientRect()
-  if (event.clientX < box.left || event.clientX > box.right || event.clientY < box.top || event.clientY > box.bottom) close()
+  if (event.clientX < box.left || event.clientX > box.right || event.clientY < box.top || event.clientY > box.bottom) {
+    event.preventDefault()
+    close()
+  }
 }
 
 /** A choice closes the menu, as the menu's other items do. */
@@ -128,7 +132,8 @@ onBeforeUnmount(close)
     @cancel="onCancel"
     @close="onClosed"
     @keydown="onKey"
-    @click="onClick"
+    @click.stop="onClick"
+    @contextmenu.prevent.stop="$event.target === menu && close()"
   >
     <button
       type="button"

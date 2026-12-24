@@ -136,13 +136,18 @@ function onClosed(): void {
 
 /** A click outside the list lands on the dialog's backdrop. */
 function onClick(event: MouseEvent): void {
+  event.stopPropagation?.()
   const element = dialog.value
   if (!element || event.target !== element) return
   const box = typeof element.getBoundingClientRect === "function" ? element.getBoundingClientRect() : undefined
   if (box !== undefined && box.width > 0 && box.height > 0) {
-    if (event.clientX < box.left || event.clientX > box.right || event.clientY < box.top || event.clientY > box.bottom) close()
+    if (event.clientX < box.left || event.clientX > box.right || event.clientY < box.top || event.clientY > box.bottom) {
+      event.preventDefault?.()
+      close()
+    }
     return
   }
+  event.preventDefault?.()
   close()
 }
 
@@ -213,7 +218,8 @@ onDeactivated(close)
     @compositionstart="ime.onCompositionStart"
     @compositionend="ime.onCompositionEnd"
     @close="onClosed"
-    @click="onClick"
+    @click.stop="onClick"
+    @contextmenu.prevent.stop="$event.target === dialog && close()"
     @keydown="onKey"
   >
     <div class="timeline-contents-controls">

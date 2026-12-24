@@ -113,6 +113,8 @@ const rows = computed<Row[]>(() => {
 const trigger = ref<HTMLButtonElement>()
 const dialog = ref<HTMLDialogElement>()
 const searchInput = ref<HTMLInputElement>()
+/** Teleport modal listbox out of ancestor `<label>` and parent `<dialog>` in real browsers while keeping Node custom-renderer tests inline. */
+const teleportTarget = typeof document !== "undefined" && typeof document.body?.appendChild === "function" ? document.body : undefined
 const expanded = ref(false)
 const above = ref(false)
 const left = ref(0)
@@ -238,7 +240,8 @@ function toggle(): void {
   else void open()
 }
 
-function pick(option: UiSelectOption): void {
+function pick(option: UiSelectOption, event?: MouseEvent): void {
+  event?.stopPropagation?.()
   if (option.disabled) return
   if (option.value !== props.modelValue) {
     emit("update:modelValue", option.value)
@@ -303,14 +306,38 @@ function onMenuKey(event: KeyboardEvent): void {
   focusOption(match)
 }
 
-function onDialogClick(event: MouseEvent): void {
+function interactiveInsideDialog(target: EventTarget | null): boolean {
+  const element = target as (HTMLElement & { closest?: (selector: string) => Element | null }) | null
+  if (!element || typeof element.closest !== "function") return false
+  return element.closest("button:not(:disabled), input, textarea, select, a[href], label.ui-menu-search") !== null
+}
+
+function onDialogClick(event?: MouseEvent): void {
+  if (!event) return
+  event.stopPropagation?.()
   const element = dialog.value
   if (!element) return
-  if (event.target !== element) return
+  if (event.target !== element) {
+    // Non-interactive hits (disabled options, group headings, padding) must not trigger ancestor <label> activation.
+    if (!interactiveInsideDialog(event.target)) event.preventDefault?.()
+    return
+  }
   const box = typeof element.getBoundingClientRect === "function" ? element.getBoundingClientRect() : undefined
   if (box !== undefined && box.width > 0 && box.height > 0
     && event.clientX >= box.left && event.clientX <= box.right
-    && event.clientY >= box.top && event.clientY <= box.bottom) return
+    && event.clientY >= box.top && event.clientY <= box.bottom) {
+    event.preventDefault?.()
+    return
+  }
+  event.preventDefault?.()
+  close(true)
+}
+
+function onDialogContextMenu(event: MouseEvent): void {
+  const element = dialog.value
+  if (!element || event.target !== element) return
+  event.preventDefault?.()
+  event.stopPropagation?.()
   close(true)
 }
 
@@ -342,47 +369,51 @@ onDeactivated(() => close())
       <span class="ui-select-value" :class="{ 'is-placeholder': selected === undefined }">{{ selected?.label ?? placeholder ?? "" }}</span>
       <ChevronDown class="ui-select-chevron" aria-hidden="true" />
     </button>
-    <dialog
-      ref="dialog"
-      class="ui-select-menu ui-popover"
-      :data-placement="above ? 'top' : undefined"
-      :style="menuStyle"
-      :aria-label="ariaLabel"
-      :aria-labelledby="ariaLabelledby"
-      @cancel="ime.cancel($event, () => close(true))"
-      @compositionstart="ime.onCompositionStart"
-      @compositionend="ime.onCompositionEnd"
-      @close="onClosed"
-      @click="onDialogClick"
-      @keydown="onMenuKey"
-    >
-      <label v-if="showSearch" class="ui-menu-search">
-        <Search aria-hidden="true" />
-        <input ref="searchInput" v-model="query" type="text" spellcheck="false" autocomplete="off" :placeholder="searchLabel" :aria-label="searchLabel" @compositionstart="ime.onCompositionStart" @compositionend="ime.onCompositionEnd">
-      </label>
-      <div :id="listId" class="ui-select-list" role="listbox" :aria-label="ariaLabel" :aria-labelledby="ariaLabelledby">
-        <template v-if="rows.length">
-          <template v-for="row in rows" :key="row.key">
-            <p v-if="row.kind === 'group'" class="ui-menu-label">{{ row.label }}</p>
-            <button
-              v-else
-              type="button"
-              role="option"
-              class="ui-menu-item ui-select-option"
-              :data-value="row.option.value"
-              :aria-selected="row.option.value === modelValue"
-              :disabled="row.option.disabled"
-              :data-two-line="row.option.description ? '' : undefined"
-              @click="pick(row.option)"
-            >
-              <span>{{ row.option.label }}<span v-if="row.option.description" class="ui-menu-desc">{{ row.option.description }}</span></span>
-              <span v-if="row.option.meta" class="ui-menu-meta">{{ row.option.meta }}</span>
-              <Check v-if="row.option.value === modelValue" class="ui-menu-check" aria-hidden="true" />
-            </button>
+    <Teleport :to="teleportTarget" :disabled="teleportTarget === undefined">
+      <dialog
+        ref="dialog"
+        class="ui-select-menu ui-popover"
+        data-popover-part
+        :data-placement="above ? 'top' : undefined"
+        :style="menuStyle"
+        :aria-label="ariaLabel"
+        :aria-labelledby="ariaLabelledby"
+        @cancel="ime.cancel($event, () => close(true))"
+        @compositionstart="ime.onCompositionStart"
+        @compositionend="ime.onCompositionEnd"
+        @close="onClosed"
+        @click="onDialogClick"
+        @contextmenu="onDialogContextMenu"
+        @keydown="onMenuKey"
+      >
+        <label v-if="showSearch" class="ui-menu-search">
+          <Search aria-hidden="true" />
+          <input ref="searchInput" v-model="query" type="text" spellcheck="false" autocomplete="off" :placeholder="searchLabel" :aria-label="searchLabel" @compositionstart="ime.onCompositionStart" @compositionend="ime.onCompositionEnd">
+        </label>
+        <div :id="listId" class="ui-select-list" role="listbox" :aria-label="ariaLabel" :aria-labelledby="ariaLabelledby">
+          <template v-if="rows.length">
+            <template v-for="row in rows" :key="row.key">
+              <p v-if="row.kind === 'group'" class="ui-menu-label">{{ row.label }}</p>
+              <button
+                v-else
+                type="button"
+                role="option"
+                class="ui-menu-item ui-select-option"
+                :data-value="row.option.value"
+                :aria-selected="row.option.value === modelValue"
+                :disabled="row.option.disabled"
+                :data-two-line="row.option.description ? '' : undefined"
+                @click="pick(row.option, $event)"
+              >
+                <span>{{ row.option.label }}<span v-if="row.option.description" class="ui-menu-desc">{{ row.option.description }}</span></span>
+                <span v-if="row.option.meta" class="ui-menu-meta">{{ row.option.meta }}</span>
+                <Check v-if="row.option.value === modelValue" class="ui-menu-check" aria-hidden="true" />
+              </button>
+            </template>
           </template>
-        </template>
-        <p v-else class="ui-select-empty">{{ emptyLabel }}</p>
-      </div>
-    </dialog>
+          <p v-else class="ui-select-empty">{{ emptyLabel }}</p>
+        </div>
+      </dialog>
+    </Teleport>
   </span>
 </template>

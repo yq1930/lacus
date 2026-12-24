@@ -150,10 +150,14 @@ function onJumped(): void {
 
 /** A click outside the popover lands on the dialog's backdrop. */
 function onClick(event: MouseEvent): void {
+  event.stopPropagation()
   const element = dialog.value
   if (!element || event.target !== element) return
   const box = element.getBoundingClientRect()
-  if (event.clientX < box.left || event.clientX > box.right || event.clientY < box.top || event.clientY > box.bottom) close()
+  if (event.clientX < box.left || event.clientX > box.right || event.clientY < box.top || event.clientY > box.bottom) {
+    event.preventDefault()
+    close()
+  }
 }
 
 async function go(name: string, tab?: "app" | "plan"): Promise<void> {
@@ -191,7 +195,8 @@ onBeforeUnmount(() => {
     :aria-label="t('usage.title')"
     :style="{ left: `${frame.left}px`, bottom: `${frame.bottom}px`, width: `${frame.width}px`, maxHeight: `${frame.maxHeight}px` }"
     @close="onClosed"
-    @click="onClick"
+    @click.stop="onClick"
+    @contextmenu.prevent.stop="$event.target === dialog && close()"
   >
     <template v-if="shown">
       <header class="usage-popover-heading">

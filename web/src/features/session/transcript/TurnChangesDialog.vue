@@ -200,13 +200,20 @@ async function undo(): Promise<void> {
   await reload()
 }
 
+function onDialogClick(event: MouseEvent): void {
+  const element = dialog.value
+  if (!element || event.target !== element || busy.value) return
+  const box = element.getBoundingClientRect()
+  if (event.clientX < box.left || event.clientX > box.right || event.clientY < box.top || event.clientY > box.bottom) cancel()
+}
+
 onBeforeUnmount(close)
 onDeactivated(close)
 defineExpose({ open })
 </script>
 
 <template>
-  <dialog ref="dialog" class="ui-dialog changes-dialog" data-size="lg" :aria-labelledby="id" @cancel.prevent="cancel" @close="close">
+  <dialog ref="dialog" class="ui-dialog changes-dialog" data-size="lg" :aria-labelledby="id" @cancel.prevent="cancel" @close="close" @click="onDialogClick">
     <header class="ui-dialog-header"><h2 :id="id" class="ui-dialog-title">{{ t("changes.title") }}</h2></header>
     <div class="changes-body">
       <p v-if="loading" role="status">{{ t("common.loading") }}</p>
