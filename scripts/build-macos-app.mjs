@@ -1,12 +1,14 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
 import path from 'node:path';
 
 const args = process.argv.slice(2);
-const allowedFlags = new Set(['--debug', '--fast', '--no-remote']);
+const allowedFlags = new Set(['--debug', '--fast', '--no-remote', '--no-cache']);
 assert(args.every((arg) => allowedFlags.has(arg)),
-  'Usage: node scripts/build-macos-app.mjs [--debug] [--fast] [--no-remote]');
+  'Usage: node scripts/build-macos-app.mjs [--debug] [--fast] [--no-remote] [--no-cache]');
 assert(process.platform === 'darwin' && process.arch === 'arm64',
   'Build Lacus.app on an Apple Silicon Mac.');
 assert(['http:', 'https:'].includes(URL.parse(process.env.LACUS_ACCOUNT_URL ?? '')?.protocol),
@@ -19,23 +21,30 @@ const web = path.join(repo, 'web');
 const stage = path.join(repo, 'staging/macos-app');
 const profile = args.includes('--debug') ? 'debug' : 'release';
 const fast = args.includes('--fast');
+const useCache = fast && !args.includes('--no-cache');
 const includeRemote = !args.includes('--no-remote');
 const target = 'aarch64-apple-darwin';
+/** Persistent release-only build cache outside the repository (~/Library/Caches/lacus-build). */
+const cacheRoot = process.env.LACUS_BUILD_CACHE_DIR || path.join(homedir(), 'Library/Caches/lacus-build');
+const backendTargetDir = useCache ? path.join(cacheRoot, 'cargo-backend') : path.join(repo, 'target');
+const desktopTargetDir = useCache ? path.join(cacheRoot, 'cargo-desktop') : path.join(desktop, 'src-tauri/target');
 /** The backends an SSH host running Linux gets, as `remote/<name>.tar.gz`; glibc 2.28 or newer. */
 const linuxTargets = [['linux-x64', 'x86_64-unknown-linux-gnu', 'x86-64'], ['linux-arm64', 'aarch64-unknown-linux-gnu', 'ARM aarch64']];
 /** cargo-zigbuild and Zig, pinned to these wheels, in a venv kept across builds. */
-const zigbuild = path.join(repo, 'staging/zigbuild');
+const zigbuild = useCache ? path.join(cacheRoot, 'zigbuild') : path.join(repo, 'staging/zigbuild');
 const zigbuildWheels = [
   'cargo-zigbuild==0.24.1 --hash=sha256:7b832d824bbf852b9a99b02a0dfa2166a00462fc237c2387d15a67c385755795',
   'ziglang==0.14.1 --hash=sha256:eae7d46746b8e80a4d1a8369b09f7a6aace973ee39207b1b63cfb6bb086e84dc',
 ];
-const env = { ...process.env, CARGO_INCREMENTAL: '0' };
+const env = { ...process.env, CARGO_INCREMENTAL: fast ? '1' : '0' };
 delete env.RUSTC_WRAPPER;
 if (fast && profile === 'release') {
-  env.CARGO_PROFILE_RELEASE_OPT_LEVEL = '2';
+  env.CARGO_PROFILE_RELEASE_OPT_LEVEL = '1';
   env.CARGO_PROFILE_RELEASE_LTO = 'false';
-  env.CARGO_PROFILE_RELEASE_CODEGEN_UNITS = '16';
+  env.CARGO_PROFILE_RELEASE_CODEGEN_UNITS = '32';
 }
+const backendEnv = { ...env, CARGO_TARGET_DIR: backendTargetDir };
+const desktopEnv = { ...env, CARGO_TARGET_DIR: desktopTargetDir };
 
 function formatDuration(ms) {
   const seconds = Math.round(ms / 1000);
@@ -74,6 +83,22 @@ async function ensureNpmDeps(dir) {
   await runAsync('npm', ['ci', '--prefix', dir, '--ignore-scripts', '--no-audit', '--no-fund', '--registry=https://registry.npmjs.org']);
 }
 
+async function prepareIcons(outputDir) {
+  const iconFile = path.join(desktop, 'icon.png');
+  if (!useCache) {
+    await runAsync('npm', ['exec', '--', 'tauri', 'icon', iconFile, '--output', outputDir], desktop);
+    return;
+  }
+  const hash = createHash('sha256').update(readFileSync(iconFile)).digest('hex').slice(0, 16);
+  const cachedDir = path.join(cacheRoot, 'icons', hash);
+  if (!existsSync(path.join(cachedDir, 'icon.icns')) || !existsSync(path.join(cachedDir, 'icon.png'))) {
+    rmSync(cachedDir, { recursive: true, force: true });
+    mkdirSync(cachedDir, { recursive: true });
+    await runAsync('npm', ['exec', '--', 'tauri', 'icon', iconFile, '--output', cachedDir], desktop);
+  }
+  cpSync(cachedDir, outputDir, { recursive: true });
+}
+
 const sourceBranch = 'master';
 const checkoutBranch = read('git', ['branch', '--show-current']);
 assert(!checkoutBranch || checkoutBranch === sourceBranch, 'Build Lacus.app from master or a detached checkout of origin/master.');
@@ -94,7 +119,11 @@ const version = JSON.parse(readFileSync(path.join(repo, 'npm/package.json'), 'ut
 assert.equal(JSON.parse(readFileSync(path.join(desktop, 'package.json'), 'utf8')).version, version,
   'Keep desktop/package.json and npm/package.json at the same product version.');
 
-const binary = path.join(repo, 'target', profile, 'lacus');
+const binary = path.join(backendTargetDir, profile, 'lacus');
+if (useCache) {
+  mkdirSync(backendTargetDir, { recursive: true });
+  mkdirSync(desktopTargetDir, { recursive: true });
+}
 
 rmSync(stage, { recursive: true, force: true });
 mkdirSync(stage, { recursive: true });
@@ -123,11 +152,11 @@ const frontendStage = (async () => {
 
   await Promise.all([
     runAsync('node', ['scripts/stage-plugins.mjs', path.join(stage, 'plugins-payload'), '--with', 'workflow']),
-    runAsync('npm', ['exec', '--', 'tauri', 'icon', path.join(desktop, 'icon.png'), '--output', path.join(stage, 'icons')], desktop),
+    prepareIcons(path.join(stage, 'icons')),
   ]);
 })();
 
-const backendStage = runAsync('cargo', ['build', '--locked', '-p', 'lacus', ...(profile === 'release' ? ['--release'] : [])]);
+const backendStage = runAsync('cargo', ['build', '--locked', '-p', 'lacus', ...(profile === 'release' ? ['--release'] : [])], repo, backendEnv);
 
 await Promise.all([frontendStage, backendStage]);
 console.log(`Frontend + macOS backend built in ${formatDuration(Date.now() - parallelStartedAt)}`);
@@ -146,12 +175,12 @@ if (includeRemote) {
       '--require-hashes', '-r', path.join(zigbuild, 'requirements.txt')]);
   }
   run('rustup', ['target', 'add', ...linuxTargets.map(([, triple]) => triple)]);
-  const crossEnv = { ...env, PATH: `${path.join(zigbuild, 'bin')}${path.delimiter}${env.PATH}` };
+  const crossEnv = { ...backendEnv, PATH: `${path.join(zigbuild, 'bin')}${path.delimiter}${backendEnv.PATH}` };
   const tarEnv = { ...env, COPYFILE_DISABLE: '1' };
   for (const [name, triple, machine] of linuxTargets) {
     run('cargo', ['zigbuild', '--locked', '-p', 'lacus', '--target', `${triple}.2.28`,
       ...(profile === 'release' ? ['--release'] : [])], repo, crossEnv);
-    const linuxBinary = path.join(repo, 'target', triple, profile, 'lacus');
+    const linuxBinary = path.join(backendTargetDir, triple, profile, 'lacus');
     assert.match(read('file', ['-b', linuxBinary]), new RegExp(`^ELF 64-bit LSB .*, ${machine},`), `${name} backend`);
     run('tar', ['--no-mac-metadata', '--no-xattrs', '--no-acls', '--no-fflags', '-s', '/^lacus$/lacus-cli/', '-czf',
       path.join(stage, 'remote', `${name}.tar.gz`), '-C', path.dirname(linuxBinary), 'lacus',
@@ -169,10 +198,10 @@ writeFileSync(path.join(stage, 'build-info.json'), `${JSON.stringify({
 
 const tauriStartedAt = Date.now();
 run('npm', ['exec', '--', 'tauri', 'build', '--bundles', 'app', '--target', target,
-  ...(profile === 'debug' ? ['--debug'] : []), '--', '--locked'], desktop);
+  ...(profile === 'debug' ? ['--debug'] : []), '--', '--locked'], desktop, desktopEnv);
 console.log(`Tauri bundle built in ${formatDuration(Date.now() - tauriStartedAt)}`);
 
-const bundle = path.join(desktop, 'src-tauri/target', target, profile, 'bundle/macos/Lacus.app');
+const bundle = path.join(desktopTargetDir, target, profile, 'bundle/macos/Lacus.app');
 assert(existsSync(bundle), 'Tauri did not produce Lacus.app.');
 for (const name of ['Lacus', 'lacus-cli']) {
   assert.equal(read('lipo', ['-archs', path.join(bundle, 'Contents/MacOS', name)]), 'arm64', name);
