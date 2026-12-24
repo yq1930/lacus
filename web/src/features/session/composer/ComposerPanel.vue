@@ -1780,12 +1780,12 @@ defineExpose({
         <button v-if="offer" type="button" class="composer-suggestion-key" :aria-label="t('composer.useSuggestion')" v-tooltip="t('composer.useSuggestion')" @mousedown.prevent @click="acceptSuggestion"><kbd class="ui-kbd">Tab</kbd></button>
       </div>
       <p v-if="runningHint && (!draftEmpty || offer !== undefined)" class="composer-running-hint" aria-hidden="true">{{ runningHint }}</p>
-      <div class="composer-controls">
+      <div class="composer-controls" role="toolbar" :aria-label="t('composer.controls')">
         <div class="composer-controls-start">
           <input v-if="attachments" ref="upload" type="file" class="sr-only" tabindex="-1" :aria-label="t('composer.attachFiles')" :accept="FILE_ACCEPT" multiple @change="chooseFiles" />
           <RowActionMenu v-if="attachments || searchFiles" :label="t('composer.add')" :icon="Plus">
             <template #trigger="{ open, expanded }">
-              <button type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :aria-label="t('composer.add')" aria-haspopup="dialog" :aria-expanded="expanded" v-tooltip="t('composer.add')" @click.stop="open($event.currentTarget as HTMLElement)"><Plus aria-hidden="true" /></button>
+              <button type="button" class="ui-icon-button composer-add" data-variant="ghost" data-size="md" :aria-label="t('composer.add')" aria-haspopup="dialog" :aria-expanded="expanded" v-tooltip="t('composer.add')" @click.stop="open($event.currentTarget as HTMLElement)"><Plus aria-hidden="true" /></button>
             </template>
             <button v-if="attachments" type="button" class="ui-menu-item" :disabled="sending || !!draft.reading" @click="upload?.click()"><Paperclip aria-hidden="true" />{{ t("composer.attachFiles") }}</button>
             <button v-if="searchFiles" type="button" class="ui-menu-item" @click="fileDialog?.open()"><FileSearch aria-hidden="true" />{{ t("composer.workspaceFiles") }}</button>
@@ -1794,8 +1794,7 @@ defineExpose({
             <button type="button" class="ui-menu-item" @click="ui.shortcutsOpen = true"><Keyboard aria-hidden="true" /><span>{{ t("composer.keyboardShortcuts") }}</span><kbd class="ui-kbd ui-menu-meta">{{ shortcutsKey }}</kbd></button>
           </RowActionMenu>
           <ComposerModeMenu v-if="workModes.length && variant !== 'panel'" ref="modeMenu" :modes="workModes" :current="workMode" :policy="permission?.policy" :disabled="changingMode" @select="onMode" />
-          <ComposerModelMenu v-if="variant !== 'panel'" ref="modelMenu" :model="model" :selectable="modelSelectable" :disabled="changingModel || changingEffort || changingServiceTier" :effort="reasoningEffort" :effort-selectable="selectEffort !== undefined" :service-tier="serviceTier" :service-tier-selectable="selectServiceTier !== undefined" @select="onModel" @effort="onEffort" @service-tier="onServiceTier" />
-          <button v-if="dedupedHistory.length > 0" type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :aria-label="t('composer.historySearch')" v-tooltip="{ text: t('composer.historySearch'), keys: 'Ctrl+R' }" @click="openHistorySearch">
+          <button v-if="dedupedHistory.length > 0" type="button" class="ui-icon-button composer-history-trigger" data-variant="ghost" data-size="sm" :aria-label="t('composer.historySearch')" v-tooltip="{ text: t('composer.historySearch'), keys: 'Ctrl+R' }" @click="openHistorySearch">
             <History aria-hidden="true" />
           </button>
         </div>
@@ -1804,21 +1803,25 @@ defineExpose({
             <Eraser aria-hidden="true" />
           </button>
           <span v-if="draftTextChars >= 400 || draftAttachmentCount > 0 || draftTokens >= 4000" class="ui-badge composer-draft-tokens" data-size="sm" data-mono :data-tone="draftTokenWarning ? 'warning' : undefined" v-tooltip="draftTokenHintText">{{ draftTokensText }}</span>
-          <details v-if="usageSummary && sessionId" ref="usageDetails" class="composer-popover usage-menu" @toggle="onUsageToggle" @keydown.esc="dismissUsage">
-            <summary class="ui-button usage-chip" data-variant="ghost" data-size="xs" aria-haspopup="dialog" :aria-label="usageSummary.text" :data-tone="usageSummary.lowCache ? 'warning' : undefined" v-tooltip="usageSummary.tooltip">{{ usageSummary.text }}</summary>
-            <div ref="usageContent" class="composer-popover-content is-end ui-popover usage-popover" :style="usageContentStyle" data-width="lg" role="dialog" :aria-label="t('usage.session')">
-              <SessionUsageReport v-if="usageOpen" :session-id="sessionId" @jumped="closeUsage" />
-            </div>
-          </details>
-          <ComposerContextMenu v-if="contextShown && contextUsage" ref="contextMenu" :model="model" :usage="contextUsage" :running="running" :actions="contextActions" :draft-tokens="draftTokens" :service-tier="serviceTier" :on-switch-tier="selectServiceTier === undefined ? undefined : onContextSwitchTier" />
-          <button v-if="compactChipVisible" type="button" class="ui-chip composer-compact-chip" :disabled="compactingContext" :aria-busy="compactingContext" v-tooltip="t('context.compact')" @click.stop="compactContextNow">{{ t("composer.compactChip") }}</button>
-          <button v-if="showStop" class="ui-icon-button" data-variant="contrast" data-size="sm" type="button" :aria-label="t('composer.stopResponse')" v-tooltip="t('composer.stopResponse')" :disabled="stopping" @click.stop="stop()">
+          <div v-if="(usageSummary && sessionId) || (contextShown && contextUsage) || compactChipVisible" class="composer-telemetry">
+            <details v-if="usageSummary && sessionId" ref="usageDetails" class="composer-popover usage-menu" @toggle="onUsageToggle" @keydown.esc="dismissUsage">
+              <summary class="ui-button usage-chip" data-variant="ghost" data-size="xs" aria-haspopup="dialog" :aria-label="usageSummary.text" :data-tone="usageSummary.lowCache ? 'warning' : undefined" v-tooltip="usageSummary.tooltip">{{ usageSummary.text }}</summary>
+              <div ref="usageContent" class="composer-popover-content is-end ui-popover usage-popover" :style="usageContentStyle" data-width="lg" role="dialog" :aria-label="t('usage.session')">
+                <SessionUsageReport v-if="usageOpen" :session-id="sessionId" @jumped="closeUsage" />
+              </div>
+            </details>
+            <ComposerContextMenu v-if="contextShown && contextUsage" ref="contextMenu" :model="model" :usage="contextUsage" :running="running" :actions="contextActions" :draft-tokens="draftTokens" :service-tier="serviceTier" :on-switch-tier="selectServiceTier === undefined ? undefined : onContextSwitchTier" />
+            <button v-if="compactChipVisible" type="button" class="ui-chip composer-compact-chip" :disabled="compactingContext" :aria-busy="compactingContext" v-tooltip="t('context.compact')" @click.stop="compactContextNow">{{ t("composer.compactChip") }}</button>
+          </div>
+          <span v-if="variant !== 'panel' && ((usageSummary && sessionId) || (contextShown && contextUsage) || compactChipVisible)" class="composer-divider" role="separator" aria-orientation="vertical" aria-hidden="true" />
+          <ComposerModelMenu v-if="variant !== 'panel'" ref="modelMenu" :model="model" :selectable="modelSelectable" :disabled="changingModel || changingEffort || changingServiceTier" :effort="reasoningEffort" :effort-selectable="selectEffort !== undefined" :service-tier="serviceTier" :service-tier-selectable="selectServiceTier !== undefined" @select="onModel" @effort="onEffort" @service-tier="onServiceTier" />
+          <button v-if="showStop" class="ui-icon-button composer-stop" data-variant="contrast" data-size="md" type="button" :aria-label="t('composer.stopResponse')" v-tooltip="t('composer.stopResponse')" :disabled="stopping" @click.stop="stop()">
             <Square fill="currentColor" aria-hidden="true" />
           </button>
-          <button v-if="showSteer" class="ui-button composer-steer composer-action" data-variant="secondary" data-size="sm" type="button" :aria-label="t('composer.steerNow')" v-tooltip="t('composer.steerNow')" :disabled="!canSend" @click.stop="submit('steer')">
+          <button v-if="showSteer" class="ui-button composer-steer composer-action" data-variant="secondary" data-size="md" type="button" :aria-label="t('composer.steerNow')" v-tooltip="t('composer.steerNow')" :disabled="!canSend" @click.stop="submit('steer')">
             <CornerDownRight aria-hidden="true" /><span class="composer-action-label">{{ t("composer.steer") }}</span>
           </button>
-          <button v-if="showSend" :class="showSteer ? 'ui-button composer-action' : 'ui-icon-button'" data-variant="primary" data-size="sm" type="button" :aria-label="t(steered ? 'composer.queue' : 'composer.send')" v-tooltip="t(steered ? 'composer.queueHint' : 'composer.send')" :disabled="!canSend" @click.stop="submit()">
+          <button v-if="showSend" :class="showSteer ? 'ui-button composer-action composer-send' : 'ui-icon-button composer-send'" data-variant="primary" data-size="md" type="button" :aria-label="t(steered ? 'composer.queue' : 'composer.send')" v-tooltip="t(steered ? 'composer.queueHint' : 'composer.send')" :disabled="!canSend" @click.stop="submit()">
             <ArrowUp :stroke-width="2.25" aria-hidden="true" /><span v-if="showSteer" class="composer-action-label">{{ t("composer.queueShort") }}</span>
           </button>
         </div>
@@ -1864,17 +1867,21 @@ defineExpose({
 .draft-file-trigger:hover { color: var(--primary-ink); }
 .draft-file-trigger:focus-visible { outline: none; box-shadow: var(--focus-ring); }
 .attachment-status { padding: var(--space-2); color: var(--muted-foreground); font-size: var(--text-sm); }
-.composer-input { display: block; width: 100%; min-width: 0; flex: 1; min-height: 36px; max-height: 300px; resize: none; padding: 0; border: 0; background: transparent; color: var(--foreground); font: var(--text-base)/var(--leading-relaxed) var(--font-sans); outline: none; }
-.composer-input::placeholder { color: var(--muted-foreground); }
+.composer-input { display: block; width: 100%; min-width: 0; flex: 1; min-height: 38px; max-height: 300px; resize: none; padding: 0; border: 0; background: transparent; color: var(--foreground); font: var(--text-base)/var(--leading-normal) var(--font-sans); outline: none; }
+.composer-input::placeholder { color: color-mix(in oklab, var(--muted-foreground) 85%, transparent); }
 .composer-field { position: relative; display: flex; flex: 1; min-width: 0; }
 /* The offer is drawn over the field so it can end in an ellipsis, which a textarea's placeholder cannot; the placeholder keeps it for assistive technology. */
 .composer-input[data-offer] { overflow: hidden; white-space: nowrap; }
 .composer-input[data-offer]::placeholder { color: transparent; }
-.composer-offer { position: absolute; inset: 0; overflow: hidden; color: var(--muted-foreground); font: var(--text-base)/var(--leading-relaxed) var(--font-sans); white-space: nowrap; text-overflow: ellipsis; pointer-events: none; }
+.composer-offer { position: absolute; inset: 0; overflow: hidden; color: var(--muted-foreground); font: var(--text-base)/var(--leading-normal) var(--font-sans); white-space: nowrap; text-overflow: ellipsis; pointer-events: none; }
 .composer-suggestion-key { display: inline-flex; flex: none; align-self: center; padding: 0; border: 0; border-radius: var(--control-xs-radius); background: none; cursor: pointer; }
 .composer-suggestion-key:focus-visible { box-shadow: var(--focus-ring); }
+.composer-add { border-radius: var(--radius-pill); color: var(--muted-foreground); }
+.composer-add > svg { width: 16px; height: 16px; }
+.composer-history-trigger { border-radius: var(--radius-pill); color: var(--muted-foreground); }
 .composer-panel[data-variant="panel"] { padding: var(--space-2) var(--space-3) var(--space-3); }
-.composer-panel[data-variant="panel"] .composer-input { min-height: 48px; }
+.composer-panel[data-variant="panel"] .composer-surface { padding: 8px 8px 6px 12px; border-radius: var(--radius-xl); }
+.composer-panel[data-variant="panel"] .composer-input { min-height: 44px; }
 .command-menu { position: absolute; bottom: calc(100% + var(--space-2)); left: 0; width: 100%; max-width: none; max-height: min(320px, 50dvh); overflow-y: auto; transform-origin: bottom left; --popover-enter-y: 4px; }
 .command-item { display: grid; grid-template-columns: 48px clamp(128px, 28%, 192px) minmax(0, 1fr) auto; }
 .command-shortcut { justify-self: end; }
@@ -1888,7 +1895,7 @@ defineExpose({
 .command-category, .command-name, .command-description { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .command-argument { color: var(--muted-foreground); font-size: var(--text-xs); }
 .usage-menu { flex: none; }
-.usage-chip { min-width: 0; max-width: 220px; overflow: hidden; color: var(--muted-foreground); font-family: var(--font-mono); font-size: var(--text-xs); font-variant-numeric: tabular-nums; text-overflow: ellipsis; white-space: nowrap; }
+.usage-chip { min-width: 0; max-width: 220px; padding-inline: 6px; overflow: hidden; border-radius: var(--radius-pill); color: var(--muted-foreground); font-family: var(--font-mono); font-size: var(--text-xs); font-weight: var(--weight-regular); font-variant-numeric: tabular-nums; text-overflow: ellipsis; white-space: nowrap; }
 .usage-chip[data-tone="warning"] { color: color-mix(in oklab, var(--warning) 78%, var(--foreground)); }
 .usage-popover { display: grid; max-height: min(520px, 70dvh); overflow-y: auto; padding: var(--space-3) var(--space-4) var(--space-4); }
 .mention-item { display: flex; min-width: 0; align-items: center; }
@@ -1904,7 +1911,7 @@ defineExpose({
 .mention-name { min-width: 0; flex: 1; overflow: hidden; font-family: var(--font-mono); text-overflow: ellipsis; white-space: nowrap; }
 .mention-badge { flex: none; margin-left: var(--space-1); }
 .mention-status { margin: 0; padding: var(--space-2) var(--space-3); color: var(--muted-foreground); font-size: var(--text-xs); }
-.draft-attachments { display: flex; flex-wrap: wrap; gap: var(--space-2); padding: var(--space-2) var(--space-3) 0; }
+.draft-attachments { display: flex; flex-wrap: wrap; gap: var(--space-2); padding: 0 2px var(--space-1); }
 .draft-chip { display: inline-flex; min-width: 0; align-items: center; gap: var(--space-1); padding: 2px var(--space-1) 2px var(--space-2); border: 1px solid var(--border); border-radius: var(--control-sm-radius); background: var(--muted); font-size: var(--text-xs); }
 .draft-chip[data-warning] { border-color: color-mix(in oklab, var(--warning) 45%, var(--border)); background: var(--warning-soft); }
 .draft-chip-meta { flex: none; color: var(--muted-foreground); font-family: var(--font-mono); font-size: var(--text-2xs); font-variant-numeric: tabular-nums; white-space: nowrap; }

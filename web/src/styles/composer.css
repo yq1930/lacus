@@ -84,18 +84,42 @@
 .prompt-dock { max-height: min(46dvh, 460px); overflow-y: auto; padding-bottom: var(--space-1); }
 /* :not(.sr-only): the composer's live region is absolutely positioned, and at full width it ran past the page's right edge. */
 .composer-panel > :not(.sr-only) { width: min(100%, var(--content-chat)); margin-inline: auto; }
-.composer-surface { position: relative; display: flex; min-width: 0; flex-direction: column; gap: var(--space-1); padding: var(--space-2) var(--space-2) var(--space-1); border: 1px solid var(--border); border-radius: var(--radius-xl); background: var(--card); box-shadow: var(--shadow-sm); cursor: text; transition: border-color var(--duration-press) ease, box-shadow var(--duration-press) ease, background-color var(--duration-press) ease; }
-.composer-surface:focus-within { border-color: color-mix(in oklab, var(--primary) 50%, var(--border-strong)); box-shadow: 0 0 0 3px color-mix(in oklab, var(--primary) 10%, transparent), var(--shadow-sm); }
+.composer-surface {
+  position: relative; display: flex; min-width: 0; flex-direction: column; gap: var(--space-1);
+  padding: 12px 10px 10px 14px;
+  border: 1px solid color-mix(in oklab, var(--border-strong) 72%, var(--border));
+  border-radius: 20px; background: var(--card);
+  box-shadow: var(--shadow-sm);
+  cursor: text;
+  transition: border-color var(--duration-press) ease, box-shadow var(--duration-press) ease, background-color var(--duration-press) ease;
+}
+.composer-surface:hover:not(:focus-within) {
+  border-color: color-mix(in oklab, var(--border-strong) 92%, var(--border));
+  box-shadow: var(--shadow-sm);
+}
+.composer-surface:focus-within {
+  border-color: color-mix(in oklab, var(--primary) 54%, var(--border-strong));
+  box-shadow: 0 0 0 3px color-mix(in oklab, var(--primary) 11%, transparent), var(--shadow-sm);
+}
 .composer-surface.is-drag-active { border-style: dashed; border-color: var(--primary); background: var(--primary-soft); box-shadow: var(--focus-ring); }
-.composer-input-row { display: flex; min-width: 0; min-height: var(--control-lg); align-items: center; gap: var(--space-2); }
+.composer-input-row { display: flex; min-width: 0; min-height: 40px; align-items: flex-start; gap: var(--space-2); padding: 2px 4px 0 2px; }
 .composer-input-row > button { flex: none; }
-.composer-controls { display: flex; min-width: 0; align-items: center; gap: var(--space-1); padding-top: var(--space-1); border-top: 1px solid color-mix(in oklab, var(--border) 65%, transparent); }
-.composer-controls-start { display: flex; min-width: 0; flex: 1 1 auto; flex-wrap: wrap; align-items: center; gap: var(--space-1); }
-.composer-controls-end { display: flex; min-width: 0; flex: none; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: var(--space-1); margin-left: auto; }
-.composer-action { flex: none; }
-.composer-running-hint { margin: 0; padding: 0 var(--space-1); color: var(--muted-foreground); font-size: var(--text-xs); line-height: var(--leading-snug); }
+.composer-controls { display: flex; min-width: 0; align-items: center; gap: var(--space-2); padding-top: var(--space-1); }
+.composer-controls-start { display: flex; min-width: 0; flex: 0 1 auto; flex-wrap: wrap; align-items: center; gap: var(--space-1); }
+.composer-controls-end { display: flex; min-width: 0; flex: 1 1 auto; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: var(--space-1); margin-left: auto; }
+.composer-telemetry { display: inline-flex; min-width: 0; flex: 0 1 auto; align-items: center; gap: 2px; }
+.composer-divider { display: inline-block; width: 1px; height: 14px; flex: none; margin-inline: 3px; border-right: 1px solid color-mix(in oklab, var(--border-strong) 62%, transparent); }
+.ui-button.composer-action { flex: none; border-radius: var(--control-lg-radius); }
+.ui-icon-button.composer-send, .ui-button.composer-send, .ui-icon-button.composer-stop { flex: none; border-radius: var(--control-lg-radius); }
+.composer-send.ui-icon-button[data-variant="primary"]:disabled {
+  background: color-mix(in oklab, var(--primary) 34%, var(--muted));
+  color: color-mix(in oklab, var(--primary-foreground) 94%, var(--card));
+  box-shadow: none;
+  opacity: 1;
+}
+.composer-running-hint { margin: 0; padding: 0 2px; color: var(--muted-foreground); font-size: var(--text-xs); line-height: var(--leading-snug); }
 /* Steer and Queue sit side by side while a turn runs: Steer stays lake-tinted outline, Queue keeps the primary fill. */
-.ui-button.composer-steer[data-variant="secondary"] { border-color: color-mix(in oklab, var(--primary) 45%, var(--border)); background: var(--primary-soft); color: var(--primary-ink); }
+.ui-button.composer-steer[data-variant="secondary"] { border-radius: var(--control-lg-radius); border-color: color-mix(in oklab, var(--primary) 45%, var(--border)); background: var(--primary-soft); color: var(--primary-ink); }
 .ui-button.composer-steer[data-variant="secondary"]:hover:not(:disabled) { border-color: var(--primary); background: color-mix(in oklab, var(--primary) 16%, var(--card)); color: var(--primary-ink); }
 .ui-button.composer-steer[data-variant="secondary"]:active:not(:disabled) { border-color: var(--primary); background: color-mix(in oklab, var(--primary) 20%, var(--card)); box-shadow: none; }
 .send-slot { position: relative; display: inline-flex; flex: none; }
@@ -127,20 +151,26 @@
    and span its width. */
 @container composer (max-width: 640px) {
   .composer-controls { row-gap: var(--space-1); flex-wrap: wrap; }
-  .composer-controls-start { min-width: 0; flex: 1 1 auto; }
+  .composer-controls-start { min-width: 0; flex: 0 1 auto; }
   .composer-controls-end { min-width: 0; flex: 1 1 auto; justify-content: flex-end; margin-left: 0; }
+  .composer-telemetry { margin-right: auto; }
+  .composer-divider { opacity: 0; width: 0; margin-inline: 0; border-right: 0; }
   .composer-panel .composer-controls-end .usage-chip { max-width: 132px; }
-  .composer-panel .composer-controls-start .model-trigger { max-width: min(220px, 32vw); }
+  .composer-panel .composer-controls-end .model-trigger { max-width: min(210px, 46cqi); }
 }
 @container composer (max-width: 480px) {
+  .composer-surface { padding: 10px 8px 8px 12px; border-radius: var(--radius-xl); }
   .composer-popover { position: static; }
   .composer-statusbar { flex-wrap: wrap; }
   .composer-controls { flex-wrap: wrap; }
   .composer-controls-end { flex: 1 1 auto; }
-  .composer-action { width: var(--control-sm); padding: 0; }
+  .composer-action { width: var(--control-md); padding: 0; }
   .composer-action-label { display: none; }
   .ui-button.composer-steer[data-variant="secondary"] { padding: 0; }
   .composer-running-hint { font-size: var(--text-2xs); }
   /* Three classes: must outrank .ui-popover[data-width] and scoped per-menu widths. */
   .composer-panel .composer-popover > .composer-popover-content { right: 0; left: 0; width: auto; max-width: none; transform-origin: bottom center; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .composer-surface { transition: none; }
 }

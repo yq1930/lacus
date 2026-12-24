@@ -2277,6 +2277,7 @@ const zhCN: Messages = {
   "queue.mergeAll": "合并为一条",
   "queue.merged": "已将 {count} 条排队消息合并为一条",
   "queue.mergePartial": "已合并 {merged} 条消息，另有 {remaining} 条未能移除",
+  "composer.controls": "输入栏操作",
 }
 
 export default zhCN

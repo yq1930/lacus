@@ -347,12 +347,12 @@ function dismiss(event: KeyboardEvent): void {
 </template>
 
 <style scoped>
-.context-dial { width: auto; gap: 4px; padding: 0 var(--space-1); color: var(--muted-foreground); }
-.context-dial svg { width: 16px; height: 16px; fill: none; }
+.context-dial { width: auto; gap: 4px; padding: 0 6px; border-radius: var(--radius-pill); color: var(--muted-foreground); }
+.context-dial svg { width: 15px; height: 15px; fill: none; }
 .context-dial .context-track { stroke: var(--border-strong); stroke-width: 1; }
 .context-dial .context-fill { stroke: currentColor; stroke-width: 5.5; }
 .context-dial[data-near] .context-fill { stroke: var(--danger); }
-.context-dial-percent { font-family: var(--font-mono); font-size: var(--text-xs); font-variant-numeric: tabular-nums; }
+.context-dial-percent { font-family: var(--font-mono); font-size: var(--text-xs); font-weight: var(--weight-regular); font-variant-numeric: tabular-nums; }
 .context-dial[data-near] .context-dial-percent { color: var(--danger); }
 .context-popover { display: grid; max-height: min(520px, 70dvh); overflow-y: auto; padding: var(--space-3) var(--space-4) var(--space-4); }
 .context-heading { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); margin-bottom: var(--space-2); }

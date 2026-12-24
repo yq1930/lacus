@@ -2275,6 +2275,7 @@ const en = {
   "queue.mergeAll": "Merge all",
   "queue.merged": "Merged {count} queued messages into one",
   "queue.mergePartial": "Merged {merged} messages; {remaining} could not be removed",
+  "composer.controls": "Composer controls",
 } as const
 
 export type TranslationKey = keyof typeof en

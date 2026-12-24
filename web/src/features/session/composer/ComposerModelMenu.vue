@@ -552,14 +552,13 @@ defineExpose({ open: () => {
     <span class="model-trigger-label">{{ triggerLabel }}</span>
   </span>
   <details v-else ref="details" class="composer-popover model-menu" :class="{ 'is-disabled': disabled }" @toggle="onToggle">
-    <summary class="ui-button model-trigger" data-variant="ghost" data-size="sm" aria-haspopup="menu" :tabindex="disabled ? -1 : undefined" :aria-disabled="disabled || undefined" v-tooltip="withKeys(highestEffort ? t('composer.effortHighestWarning') : model ? `${triggerLabel} · ${providerName}` : t('composer.command.models'), 'openModelMenu')">
+    <summary class="ui-button model-trigger" data-variant="ghost" data-size="sm" data-trailing aria-haspopup="menu" :tabindex="disabled ? -1 : undefined" :aria-disabled="disabled || undefined" v-tooltip="withKeys(highestEffort ? t('composer.effortHighestWarning') : model ? `${triggerLabel} · ${providerName}` : t('composer.command.models'), 'openModelMenu')">
       <span class="model-trigger-label">{{ triggerLabel }}</span>
-      <span v-if="effortLabel" class="model-trigger-effort" :data-highest="highestEffort || undefined">
-        <TriangleAlert v-if="highestEffort" :size="12" aria-hidden="true" />{{ effortLabel }}
-      </span>
+      <span v-if="effortLabel" class="model-trigger-effort" :data-highest="highestEffort || undefined">{{ effortLabel }}</span>
       <span v-if="tierBadge" class="model-trigger-tier">{{ tierBadge }}</span>
+      <ChevronDown class="model-trigger-chevron" aria-hidden="true" />
     </summary>
-    <div ref="content" class="composer-popover-content ui-popover model-content" :data-more-open="moreOpen || undefined" :style="contentStyle" role="menu" :aria-label="t('composer.command.models')" @keydown="onKey">
+    <div ref="content" class="composer-popover-content is-end ui-popover model-content" :data-more-open="moreOpen || undefined" :style="contentStyle" role="menu" :aria-label="t('composer.command.models')" @keydown="onKey">
       <p v-if="models.providers === undefined && !models.error" class="menu-empty"><LoaderCircle class="is-spinning" aria-hidden="true" />{{ t("composer.modelLoading") }}</p>
       <p v-else-if="models.error && providers.length === 0" class="menu-empty">
         <button type="button" class="ui-button" data-variant="danger-ghost" data-size="sm" @click="models.load()">{{ t("composer.modelLoadRetry") }}</button>
@@ -872,13 +871,14 @@ defineExpose({ open: () => {
 </template>
 
 <style scoped>
-.model-trigger { max-width: min(300px, 36vw); }
-.model-trigger-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.model-trigger { max-width: min(300px, 38vw); gap: 5px; padding-inline: 10px 8px; border-radius: var(--radius-pill); color: var(--foreground); font-size: var(--text-sm); }
+.model-trigger-label { min-width: 0; overflow: hidden; font-weight: var(--weight-medium); text-overflow: ellipsis; white-space: nowrap; }
 .model-trigger-effort { display: inline-flex; flex: none; align-items: center; gap: 3px; color: var(--muted-foreground); font-size: var(--text-xs); font-weight: var(--weight-regular); white-space: nowrap; }
-.model-trigger-effort[data-highest] { color: color-mix(in oklab, var(--warning) 72%, var(--foreground)); }
-.model-trigger-effort > svg { width: 12px; height: 12px; flex: none; color: color-mix(in oklab, var(--warning) 72%, var(--foreground)); }
+.model-trigger-effort[data-highest] { color: color-mix(in oklab, var(--warning) 76%, var(--foreground)); }
 .model-trigger-tier { flex: none; color: var(--muted-foreground); font-size: var(--text-xs); white-space: nowrap; }
-.model-menu[open] .model-trigger { background: var(--press); color: var(--foreground); }
+.model-trigger-chevron { width: 13px; height: 13px; flex: none; color: var(--muted-foreground); transition: transform var(--duration-press) var(--ease-out); }
+.model-menu[open] .model-trigger { background: var(--hover); color: var(--foreground); }
+.model-menu[open] .model-trigger-chevron { transform: rotate(180deg); }
 .model-content { display: flex; width: min(320px, calc(100vw - 24px)); max-width: none; flex-direction: column; overflow: visible; border-radius: var(--radius-xl); padding: var(--space-2); }
 .model-content .ui-menu-item { font-size: var(--text-base); }
 .model-content .ui-menu-check { color: var(--primary); }
@@ -937,7 +937,7 @@ defineExpose({ open: () => {
 .model-actions a { color: inherit; text-decoration: none; }
 @media (hover: none) { .model-pin { opacity: 1; } }
 @media (prefers-reduced-motion: reduce) {
-  .model-more-chevron, .model-submenu-chevron { transition: none; }
+  .model-more-chevron, .model-submenu-chevron, .model-trigger-chevron { transition: none; }
 }
 @container composer (max-width: 480px) {
   .model-menu { position: static; }

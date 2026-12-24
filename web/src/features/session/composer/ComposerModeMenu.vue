@@ -119,7 +119,7 @@ defineExpose({ open: () => {
 
 <template>
   <details ref="details" class="composer-popover work-mode-menu" :class="{ 'is-disabled': disabled }" @toggle="onToggle">
-    <summary class="ui-button work-mode-trigger" data-variant="ghost" data-size="sm" :data-mode="current" aria-haspopup="menu" :aria-label="t('composer.mode.label')" v-tooltip="withKeys(t('composer.mode.label'), 'openModeMenu')">
+    <summary class="ui-button work-mode-trigger" data-variant="ghost" data-size="sm" data-trailing :data-mode="current" aria-haspopup="menu" :aria-label="t('composer.mode.label')" v-tooltip="withKeys(t('composer.mode.label'), 'openModeMenu')">
       <component :is="icon" aria-hidden="true" />
       <span>{{ current === undefined ? t("composer.mode.label") : t(`composer.mode.${current}`) }}</span>
       <ChevronDown class="work-mode-chevron" aria-hidden="true" />
@@ -157,14 +157,27 @@ defineExpose({ open: () => {
 </template>
 
 <style scoped>
-.work-mode-menu .work-mode-trigger { gap: var(--space-1); color: var(--muted-foreground); }
-.work-mode-menu .work-mode-trigger > svg { width: 14px; height: 14px; }
-.work-mode-menu .work-mode-trigger[data-mode="plan"] { border-color: color-mix(in oklab, var(--primary) 25%, transparent); background: var(--primary-soft); color: var(--primary-ink); }
-.work-mode-menu .work-mode-trigger[data-mode="full-access"] { border-color: color-mix(in oklab, var(--warning) 40%, transparent); background: color-mix(in oklab, var(--warning) 16%, transparent); color: color-mix(in oklab, var(--warning) 72%, var(--foreground)); }
-.work-mode-menu .work-mode-trigger[data-mode="full-access"] > svg:first-child { color: color-mix(in oklab, var(--warning) 72%, var(--foreground)); }
+.work-mode-menu .work-mode-trigger {
+  gap: 5px; padding-inline: 10px 8px; border-radius: var(--radius-pill);
+  color: var(--fg-2); font-size: var(--text-sm); font-weight: var(--weight-medium);
+}
+.work-mode-menu .work-mode-trigger > svg { width: 13px; height: 13px; }
+.work-mode-menu .work-mode-trigger[data-mode="plan"] {
+  border-color: color-mix(in oklab, var(--primary) 22%, transparent);
+  background: var(--primary-soft); color: var(--primary-ink);
+}
+.work-mode-menu .work-mode-trigger[data-mode="full-access"] {
+  border-color: color-mix(in oklab, var(--warning) 24%, transparent);
+  background: color-mix(in oklab, var(--warning) 10%, transparent);
+  color: color-mix(in oklab, var(--warning) 74%, var(--foreground));
+}
+.work-mode-menu .work-mode-trigger[data-mode="full-access"] > svg:first-child { color: color-mix(in oklab, var(--warning) 78%, var(--foreground)); }
 .work-mode-menu .work-mode-trigger[data-mode="workspace-write"] > svg:first-child { color: var(--success); }
-.work-mode-chevron { transition: transform var(--duration-press) var(--ease-out); }
+.work-mode-chevron { width: 13px; height: 13px; color: var(--muted-foreground); transition: transform var(--duration-press) var(--ease-out); }
 .work-mode-menu[open] .work-mode-chevron { transform: rotate(180deg); }
+@media (prefers-reduced-motion: reduce) {
+  .work-mode-chevron { transition: none; }
+}
 .work-mode-content { display: grid; gap: 2px; max-height: min(460px, calc(100dvh - 100px)); overflow-y: auto; overscroll-behavior: contain; }
 .work-mode-text { display: grid; min-width: 0; flex: 1; }
 /* The number keeps to the title line, after the check mark as in Claude Code. */
