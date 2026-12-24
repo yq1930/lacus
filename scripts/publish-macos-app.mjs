@@ -28,6 +28,7 @@ function read(command, parameters, options = {}) {
 assert(existsSync(app), 'Build dist/macos/Lacus.app first with node scripts/build-macos-app.mjs.');
 const info = JSON.parse(readFileSync(path.join(app, 'Contents/Resources/build-info.json'), 'utf8'));
 assert.equal(info.profile, 'release', 'Publish a release build.');
+assert(info.remoteIncluded !== false, 'Publish requires remote Linux backends; build without --no-remote.');
 assert.equal(info.sourceRef, 'refs/heads/master', 'Publish a build of master.');
 assert.equal(info.sourceDirty, false, 'Publish a build of a clean worktree.');
 run('git', ['fetch', '--no-tags', 'origin', 'refs/heads/master:refs/remotes/origin/master']);
