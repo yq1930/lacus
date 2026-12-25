@@ -471,6 +471,7 @@ fn has_tag(html: &str, wanted: &str) -> bool {
 fn strip_noise_pass(html: &str, skip_optional: bool) -> String {
     let mut out = String::with_capacity(html.len());
     let mut index = 0;
+    let mut content_depth = 0usize;
     while index < html.len() {
         let Some(relative) = html[index..].find('<') else {
             out.push_str(&html[index..]);
@@ -497,6 +498,9 @@ fn strip_noise_pass(html: &str, skip_optional: bool) -> String {
             continue;
         };
         if tag.closing {
+            if matches!(tag.name.as_str(), "main" | "article") {
+                content_depth = content_depth.saturating_sub(1);
+            }
             out.push_str(&html[start..end]);
             index = end;
             continue;
@@ -521,6 +525,9 @@ fn strip_noise_pass(html: &str, skip_optional: bool) -> String {
         let hidden = has_attr(tag.attrs, "hidden");
         let style_hidden =
             extract_attr(tag.attrs, "style").is_some_and(|style| style_hides(&style));
+        let optional_chrome = skip_optional
+            && (matches!(tag.name.as_str(), "footer" | "aside" | "form")
+                || (tag.name == "header" && content_depth == 0));
         let skip_tag = matches!(
             tag.name.as_str(),
             "script"
@@ -533,8 +540,7 @@ fn strip_noise_pass(html: &str, skip_optional: bool) -> String {
                 | "button"
                 | "select"
                 | "textarea"
-        ) || (skip_optional
-            && matches!(tag.name.as_str(), "header" | "footer" | "aside" | "form"))
+        ) || optional_chrome
             || role_nav
             || role_optional
             || aria_hidden
@@ -548,6 +554,9 @@ fn strip_noise_pass(html: &str, skip_optional: bool) -> String {
                 index = end;
             }
             continue;
+        }
+        if !tag.self_closing && matches!(tag.name.as_str(), "main" | "article") {
+            content_depth += 1;
         }
         out.push_str(&html[start..end]);
         index = end;
@@ -636,12 +645,67 @@ fn find_raw_text_close(html: &str, from: usize, name: &str) -> Option<usize> {
     None
 }
 
+fn extract_code_lang(attrs: &str) -> Option<String> {
+    if let Some(lang) = extract_attr(attrs, "data-language")
+        .or_else(|| extract_attr(attrs, "data-lang"))
+    {
+        let clean = sanitize_lang_tag(&lang);
+        if !clean.is_empty() {
+            return Some(clean);
+        }
+    }
+    let class = extract_attr(attrs, "class")?;
+    for token in class.split_whitespace() {
+        let lower = token.to_ascii_lowercase();
+        if let Some(rest) = lower
+            .strip_prefix("language-")
+            .or_else(|| lower.strip_prefix("lang-"))
+        {
+            let clean = sanitize_lang_tag(rest);
+            if !clean.is_empty() {
+                return Some(clean);
+            }
+        }
+    }
+    None
+}
+
+fn sanitize_lang_tag(raw: &str) -> String {
+    raw.trim()
+        .chars()
+        .take(24)
+        .filter(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '+' | '#' | '.'))
+        .collect()
+}
+
+fn flush_pre_block(out: &mut String, pre_buf: &mut String, pre_lang: &mut Option<String>) {
+    let lang = pre_lang.take().unwrap_or_default();
+    let content = std::mem::take(pre_buf);
+    let fence = if content.contains("```") {
+        "````"
+    } else {
+        "```"
+    };
+    ensure_blank_line(out);
+    out.push_str(fence);
+    out.push_str(&lang);
+    out.push('\n');
+    out.push_str(&content);
+    if !content.is_empty() && !content.ends_with('\n') {
+        out.push('\n');
+    }
+    out.push_str(fence);
+    ensure_blank_line(out);
+}
+
 fn html_fragment_to_markdown(html: &str, base: &Url) -> String {
     let mut out = String::with_capacity(html.len());
     let mut i = 0;
     let bytes = html.as_bytes();
     let len = bytes.len();
-    let mut in_pre = false;
+    let mut pre_depth = 0usize;
+    let mut pre_buf = String::new();
+    let mut pre_lang: Option<String> = None;
     let mut in_code = false;
     let mut link_stack: Vec<(Option<String>, usize)> = Vec::new();
     let mut list_stack: Vec<Option<usize>> = Vec::new();
@@ -658,6 +722,33 @@ fn html_fragment_to_markdown(html: &str, base: &Url) -> String {
             }
             if let Some(tag) = parse_tag_content(raw_tag) {
                 let tag_name = tag.name.as_str();
+                if pre_depth > 0 {
+                    match (tag.closing, tag_name) {
+                        (false, "pre") if !tag.self_closing => {
+                            pre_depth += 1;
+                        }
+                        (true, "pre") => {
+                            pre_depth -= 1;
+                            if pre_depth == 0 {
+                                flush_pre_block(&mut out, &mut pre_buf, &mut pre_lang);
+                            }
+                        }
+                        (false, "code") if pre_lang.is_none() => {
+                            pre_lang = extract_code_lang(tag.attrs);
+                        }
+                        (false, "br") => {
+                            pre_buf.push('\n');
+                        }
+                        (true, "div" | "p" | "li") => {
+                            if !pre_buf.is_empty() && !pre_buf.ends_with('\n') {
+                                pre_buf.push('\n');
+                            }
+                        }
+                        _ => {}
+                    }
+                    i = tag_end;
+                    continue;
+                }
                 if tag_name == "table"
                     && !tag.closing
                     && !tag.self_closing
@@ -665,7 +756,7 @@ fn html_fragment_to_markdown(html: &str, base: &Url) -> String {
                         element_range(html, tag_end, "table")
                 {
                     ensure_blank_line(&mut out);
-                    let table = table_to_markdown(&html[inner_start..inner_end]);
+                    let table = table_to_markdown(&html[inner_start..inner_end], base);
                     if !table.is_empty() {
                         out.push_str(&table);
                         ensure_blank_line(&mut out);
@@ -710,27 +801,17 @@ fn html_fragment_to_markdown(html: &str, base: &Url) -> String {
                         out.push_str("---");
                         ensure_blank_line(&mut out);
                     }
-                    (false, "pre") => {
-                        ensure_blank_line(&mut out);
-                        out.push_str("```\n");
-                        in_pre = true;
-                    }
-                    (true, "pre") => {
-                        if !out.ends_with('\n') {
-                            out.push('\n');
-                        }
-                        out.push_str("```");
-                        in_pre = false;
-                        ensure_blank_line(&mut out);
+                    (false, "pre") if !tag.self_closing => {
+                        pre_depth = 1;
+                        pre_buf.clear();
+                        pre_lang = extract_code_lang(tag.attrs);
                     }
                     (false, "code") => {
-                        if !in_pre {
-                            out.push('`');
-                            in_code = true;
-                        }
+                        out.push('`');
+                        in_code = true;
                     }
                     (true, "code") => {
-                        if !in_pre && in_code {
+                        if in_code {
                             out.push('`');
                             in_code = false;
                         }
@@ -747,24 +828,65 @@ fn html_fragment_to_markdown(html: &str, base: &Url) -> String {
                     (true, "em" | "i") => {
                         out.push('*');
                     }
-                    (false, "ul") => {
+                    (false, "dl") => {
                         ensure_blank_line(&mut out);
+                    }
+                    (true, "dl") => {
+                        ensure_blank_line(&mut out);
+                    }
+                    (false, "dt") => {
+                        ensure_newline(&mut out);
+                        out.push_str("**");
+                    }
+                    (true, "dt") => {
+                        out.push_str("**");
+                        ensure_newline(&mut out);
+                    }
+                    (false, "dd") => {
+                        ensure_newline(&mut out);
+                        out.push_str(": ");
+                    }
+                    (true, "dd") => {
+                        ensure_newline(&mut out);
+                    }
+                    (false, "ul") => {
+                        if list_stack.is_empty() {
+                            ensure_blank_line(&mut out);
+                        } else {
+                            ensure_newline(&mut out);
+                        }
                         list_stack.push(None);
                     }
                     (true, "ul") => {
                         list_stack.pop();
-                        ensure_blank_line(&mut out);
+                        if list_stack.is_empty() {
+                            ensure_blank_line(&mut out);
+                        } else {
+                            ensure_newline(&mut out);
+                        }
                     }
                     (false, "ol") => {
-                        ensure_blank_line(&mut out);
+                        if list_stack.is_empty() {
+                            ensure_blank_line(&mut out);
+                        } else {
+                            ensure_newline(&mut out);
+                        }
                         list_stack.push(Some(1));
                     }
                     (true, "ol") => {
                         list_stack.pop();
-                        ensure_blank_line(&mut out);
+                        if list_stack.is_empty() {
+                            ensure_blank_line(&mut out);
+                        } else {
+                            ensure_newline(&mut out);
+                        }
                     }
                     (false, "li") => {
                         ensure_newline(&mut out);
+                        let depth = list_stack.len().saturating_sub(1).min(4);
+                        for _ in 0..depth {
+                            out.push_str("  ");
+                        }
                         if let Some(Some(counter)) = list_stack.last_mut() {
                             out.push_str(&format!("{counter}. "));
                             *counter += 1;
@@ -822,12 +944,16 @@ fn html_fragment_to_markdown(html: &str, base: &Url) -> String {
         let next_tag = html[from..].find('<').map(|rel| from + rel).unwrap_or(len);
         let text_slice = &html[i..next_tag];
         let decoded = html_escape::decode_html_entities(text_slice);
-        if in_pre {
-            out.push_str(&decoded);
+        if pre_depth > 0 {
+            pre_buf.push_str(&decoded);
         } else {
             append_collapsed_whitespace(&mut out, &decoded);
         }
         i = next_tag;
+    }
+
+    if pre_depth > 0 {
+        flush_pre_block(&mut out, &mut pre_buf, &mut pre_lang);
     }
 
     normalize_markdown(&out)
@@ -934,7 +1060,7 @@ fn cell_range(html: &str, from: usize) -> (usize, usize, usize) {
     (from, html.len(), html.len())
 }
 
-fn table_to_markdown(html: &str) -> String {
+fn table_to_markdown(html: &str, base: &Url) -> String {
     let mut rows: Vec<Vec<String>> = Vec::new();
     let mut current: Vec<String> = Vec::new();
     let mut index = 0;
@@ -970,7 +1096,7 @@ fn table_to_markdown(html: &str) -> String {
                     continue;
                 }
                 let (inner_start, inner_end, next) = cell_range(html, end);
-                current.push(table_cell_text(&html[inner_start..inner_end]));
+                current.push(table_cell_text(&html[inner_start..inner_end], base));
                 index = next;
             }
             _ => {
@@ -1009,9 +1135,11 @@ fn table_to_markdown(html: &str) -> String {
     lines.join("\n")
 }
 
-fn table_cell_text(html: &str) -> String {
+fn table_cell_text(html: &str, base: &Url) -> String {
     let mut text = String::new();
     let mut index = 0;
+    let mut in_code = false;
+    let mut link_stack: Vec<(Option<String>, usize)> = Vec::new();
     while index < html.len() {
         if html.as_bytes()[index] == b'<' {
             let Some(end) = find_tag_end(html, index) else {
@@ -1021,13 +1149,54 @@ fn table_cell_text(html: &str) -> String {
             };
             let raw = &html[index + 1..end - 1];
             if let Some(tag) = parse_tag_content(raw) {
-                if !tag.closing
-                    && matches!(
-                        tag.name.as_str(),
-                        "br" | "p" | "div" | "li" | "tr" | "td" | "th"
-                    )
-                {
-                    text.push(' ');
+                match (tag.closing, tag.name.as_str()) {
+                    (false, "br" | "p" | "div" | "li" | "tr" | "td" | "th") => {
+                        text.push(' ');
+                    }
+                    (false, "code") if !tag.self_closing => {
+                        text.push('`');
+                        in_code = true;
+                    }
+                    (true, "code") if in_code => {
+                        text.push('`');
+                        in_code = false;
+                    }
+                    (false, "a") if !tag.self_closing => {
+                        let resolved = extract_attr(tag.attrs, "href").and_then(|href| {
+                            let mut target = base.join(&href).ok()?;
+                            if matches!(target.scheme(), "http" | "https")
+                                && target.username().is_empty()
+                                && target.password().is_none()
+                            {
+                                strip_tracking_params(&mut target);
+                                let s = target.to_string();
+                                (s.len() <= 140).then_some(s)
+                            } else {
+                                None
+                            }
+                        });
+                        let marker = text.len();
+                        if resolved.is_some() {
+                            text.push('[');
+                        }
+                        link_stack.push((resolved, marker));
+                    }
+                    (true, "a") => {
+                        if let Some((Some(href), marker)) = link_stack.pop()
+                            && text.len() > marker
+                        {
+                            let label = text[marker + 1..].trim();
+                            if label.is_empty() || is_anchor_decoration(label) {
+                                text.truncate(marker);
+                            } else if same_link_text(label, &href) {
+                                text.truncate(marker);
+                                text.push_str(&href);
+                            } else {
+                                text.push_str(&format!("]({href})"));
+                            }
+                        }
+                    }
+                    _ => {}
                 }
                 index = end;
                 continue;

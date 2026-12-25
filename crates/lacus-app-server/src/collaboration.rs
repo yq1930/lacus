@@ -324,14 +324,22 @@ impl Collaboration {
             );
         }
         // Preserve full reasoning effort for high-cognition review/planning/
-        // verification subagents instead of stepping them down.
+        // verification subagents, and in Max Intelligence Boost mode also for
+        // writer/executor subagents (anything not strictly read-only).
         let preserve_high_reasoning = {
             let role_name = host.profile.name.to_ascii_lowercase();
-            [
+            let high_cognition_role = [
                 "verif", "review", "plan", "architect", "audit", "critic", "debug", "security",
             ]
             .iter()
-            .any(|needle| role_name.contains(needle))
+            .any(|needle| role_name.contains(needle));
+            let max_boost_writer = boost.level == crate::intelligence_boost::BoostLevel::Max
+                && config.tools.as_ref().is_none_or(|tools| {
+                    tools
+                        .iter()
+                        .any(|tool| matches!(tool.as_str(), "edit" | "write" | "exec"))
+                });
+            high_cognition_role || max_boost_writer
         };
         if !startup && !preserve_high_reasoning {
             crate::model_efficiency_settings::apply_subagent_effort(
@@ -908,6 +916,26 @@ struct Op {
     detail: Option<String>,
     waiter: Option<Waiter>,
 }
+/// Structured factual activity summary collected from a member's actual tool
+/// calls during a request, placed in the `<lacus-agent-report>` header so it is
+/// never truncated by the 16 KiB result preview cap.
+#[derive(Clone, Default)]
+struct ActivitySummary {
+    edited_files: Vec<String>,
+    unresolved_diagnostics: Vec<String>,
+    exec_runs: Vec<String>,
+    verified_after_last_edit: bool,
+    shared_cwd: bool,
+}
+
+impl ActivitySummary {
+    fn is_empty(&self) -> bool {
+        self.edited_files.is_empty()
+            && self.exec_runs.is_empty()
+            && self.unresolved_diagnostics.is_empty()
+    }
+}
+
 struct BranchRecord {
     ctx: Ctx,
     dispatcher: Arc<Dispatcher>,
@@ -928,6 +956,11 @@ struct BranchRecord {
     open: BTreeMap<String, BTreeSet<String>>,
     /// Delivery work per peer runs in operation event order.
     chains: BTreeMap<String, (u64, Shared<WorkFuture<'static, ()>>)>,
+    /// Structured activity summaries produced by `settle()`, keyed by request event id.
+    activity_summaries: BTreeMap<String, ActivitySummary>,
+    /// Files edited by each member in shared cwd on this branch, used to surface
+    /// cross-member edit overlap warnings.
+    member_edited_files: BTreeMap<String, BTreeSet<String>>,
 }
 /// A delivered or delivering request, until its `result` is written.
 struct Request {
@@ -1574,8 +1607,12 @@ impl CollaborationSession {
                     "blocks": data.blocks})),
                 EventKind::ToolCall(data) => {
                     for call in &data.calls {
-                        items.push(json!({"sequence": event.sequence, "type": "tool_call",
-                            "callId": call.id, "name": call.name}));
+                        let mut item = json!({"sequence": event.sequence, "type": "tool_call",
+                            "callId": call.id, "name": call.name});
+                        if let Some(summary) = compact_tool_call_summary(call) {
+                            item["summary"] = json!(summary);
+                        }
+                        items.push(item);
                     }
                 }
                 EventKind::ToolResult(data) => {
@@ -1596,9 +1633,14 @@ impl CollaborationSession {
                                 .map(|call| &call.name),
                             None => started.get(&(data.request_id.clone(), result.call_id.clone())),
                         };
-                        items.push(json!({"sequence": event.sequence, "type": "tool_result",
+                        let is_error = result.result.is_error == Some(true);
+                        let mut item = json!({"sequence": event.sequence, "type": "tool_result",
                             "callId": result.call_id, "name": name,
-                            "status": if result.result.is_error == Some(true) { "error" } else { "ok" }}));
+                            "status": if is_error { "error" } else { "ok" }});
+                        if is_error && let Some(snippet) = compact_tool_error_snippet(&result.result) {
+                            item["error"] = json!(snippet);
+                        }
+                        items.push(item);
                     }
                 }
                 EventKind::TurnEnd(data) => {
@@ -2269,15 +2311,71 @@ impl CollaborationSession {
         };
         let session = request.session.clone();
         let member = member.clone();
+        let op_id = data.op_event_id.clone();
         let abort = branch.abort.clone();
         let this = self.clone();
         let branch_id = branch_id.to_owned();
         branch.tasks.spawn(async move {
-            let idle = tokio::select! {
-                result = session.idle("main") => result,
-                _ = abort.cancelled() => return,
-            };
-            this.settle(&branch_id, &member, Some(idle)).await;
+            const IDLE_STALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8 * 60);
+            const WALL_CLOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20 * 60);
+            const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15);
+
+            let started = std::time::Instant::now();
+            let mut last_progress = started;
+            let mut last_seq = session.sequence("main").unwrap_or(0);
+            let idle_fut = session.idle("main");
+            tokio::pin!(idle_fut);
+            let mut ticker = tokio::time::interval(POLL_INTERVAL);
+            ticker.tick().await;
+            loop {
+                tokio::select! {
+                    result = &mut idle_fut => {
+                        this.settle(&branch_id, &member, Some(result)).await;
+                        return;
+                    }
+                    _ = abort.cancelled() => return,
+                    _ = ticker.tick() => {
+                        let seq = session.sequence("main").unwrap_or(last_seq);
+                        let awaiting_human = {
+                            let state = this.state.lock().unwrap();
+                            state.branches.get(&branch_id).is_some_and(|branch| {
+                                branch
+                                    .approvals
+                                    .values()
+                                    .any(|route| route.descriptor.delegation_id == op_id)
+                            })
+                        };
+                        if seq != last_seq || awaiting_human {
+                            last_seq = seq;
+                            last_progress = std::time::Instant::now();
+                            continue;
+                        }
+                        let timed_out_reason = if started.elapsed() >= WALL_CLOCK_TIMEOUT {
+                            Some("member exceeded 20-minute wall-clock timeout".to_owned())
+                        } else if last_progress.elapsed() >= IDLE_STALL_TIMEOUT {
+                            Some(
+                                "member made no timeline progress for 8 minutes (watchdog timeout)"
+                                    .to_owned(),
+                            )
+                        } else {
+                            None
+                        };
+                        if let Some(reason) = timed_out_reason {
+                            {
+                                let mut state = this.state.lock().unwrap();
+                                if let Some(req) = state.requests.get_mut(&member) {
+                                    req.settle = Some(CollaborationOutcome::Failed {
+                                        reason: reason.clone(),
+                                    });
+                                }
+                            }
+                            let _ = session.stop("main", reason).await;
+                            this.settle(&branch_id, &member, None).await;
+                            return;
+                        }
+                    }
+                }
+            }
         });
     }
 
@@ -2319,14 +2417,30 @@ impl CollaborationSession {
             Some(Ok(cutoff)) => Some(*cutoff),
             _ => None,
         };
-        let (last_turn_id, text, derived) = outcome(&session, input.as_deref(), through).await;
-        let settle = self
-            .state
-            .lock()
-            .unwrap()
-            .requests
-            .get(member)
-            .and_then(|request| request.settle.clone());
+        let (last_turn_id, text, derived, mut summary) =
+            outcome(&session, input.as_deref(), through).await;
+        summary.shared_cwd = self
+            .cwd()
+            .is_some_and(|leader_cwd| leader_cwd == Path::new(&session.config().cwd));
+        let settle = {
+            let mut state = self.state.lock().unwrap();
+            if let Some(branch) = state.branches.get_mut(branch_id) {
+                if !summary.is_empty() {
+                    if summary.shared_cwd && !summary.edited_files.is_empty() {
+                        branch
+                            .member_edited_files
+                            .entry(member.to_owned())
+                            .or_default()
+                            .extend(summary.edited_files.iter().cloned());
+                    }
+                    branch.activity_summaries.insert(op.clone(), summary);
+                }
+            }
+            state
+                .requests
+                .get(member)
+                .and_then(|request| request.settle.clone())
+        };
         let outcome = settle.unwrap_or_else(|| match idle {
             _ if session.is_closing() => CollaborationOutcome::Failed {
                 reason: MEMBER_CLOSED.into(),
@@ -2362,15 +2476,33 @@ impl CollaborationSession {
         result_id: &str,
         data: &CollaborationResultData,
     ) -> lacus_agent_runtime::Result<()> {
-        let suppressed = {
+        let (suppressed, summary, overlapping_files) = {
             let mut state = self.state.lock().unwrap();
             let Some(branch) = state.branches.get_mut(branch_id) else {
                 return Ok(());
             };
-            branch
+            let suppressed = branch
                 .ops
                 .remove(&data.request_event_id)
-                .is_none_or(|op| op.suppressed || branch.closing)
+                .is_none_or(|op| op.suppressed || branch.closing);
+            let summary = branch.activity_summaries.remove(&data.request_event_id);
+            let mut overlapping = BTreeSet::new();
+            if let Some(ref summary) = summary
+                && summary.shared_cwd
+                && !summary.edited_files.is_empty()
+            {
+                for (other_member, other_files) in &branch.member_edited_files {
+                    if other_member == &data.session_id {
+                        continue;
+                    }
+                    for path in &summary.edited_files {
+                        if other_files.contains(path) {
+                            overlapping.insert(path.clone());
+                        }
+                    }
+                }
+            }
+            (suppressed, summary, overlapping)
         };
         if suppressed {
             return Ok(());
@@ -2396,11 +2528,16 @@ impl CollaborationSession {
             .await
             .map(|line| format!("{}\n", context_block::text(&line)))
             .unwrap_or_default();
+        let activity_header = summary
+            .as_ref()
+            .filter(|s| !s.is_empty())
+            .map(|s| format_activity_header(s, &overlapping_files))
+            .unwrap_or_default();
         let text = context_block::element(
             "lacus-agent-report",
             &[("agent", &data.agent_id), ("session", &data.session_id)],
             &format!(
-                "Status: {status}.\n{worktree}Result preview:\n{preview}\nFull result: agent tool, action \"result\", resultId \"{}\".",
+                "Status: {status}.\n{worktree}{activity_header}Result preview:\n{preview}\nFull result: agent tool, action \"result\", resultId \"{}\".",
                 context_block::text(result_id)
             ),
         );
@@ -2802,7 +2939,7 @@ async fn outcome(
     session: &Session,
     input: Option<&str>,
     cutoff: Option<u64>,
-) -> (Option<String>, String, CollaborationOutcome) {
+) -> (Option<String>, String, CollaborationOutcome, ActivitySummary) {
     let Some(input_id) = input else {
         return (
             None,
@@ -2810,6 +2947,7 @@ async fn outcome(
             CollaborationOutcome::Cancelled {
                 reason: "not started".into(),
             },
+            ActivitySummary::default(),
         );
     };
     let through = match cutoff.map_or_else(|| session.sequence("main"), Ok) {
@@ -2821,6 +2959,7 @@ async fn outcome(
                 CollaborationOutcome::Failed {
                     reason: error.to_string(),
                 },
+                ActivitySummary::default(),
             );
         }
     };
@@ -2831,6 +2970,7 @@ async fn outcome(
             CollaborationOutcome::Cancelled {
                 reason: "not started".into(),
             },
+            ActivitySummary::default(),
         );
     }
     let kinds: Vec<String> = [
@@ -2877,6 +3017,7 @@ async fn outcome(
                     CollaborationOutcome::Failed {
                         reason: error.to_string(),
                     },
+                    ActivitySummary::default(),
                 );
             }
         };
@@ -2908,6 +3049,7 @@ async fn outcome(
             CollaborationOutcome::Cancelled {
                 reason: "not started".into(),
             },
+            ActivitySummary::default(),
         );
     }
     collected.reverse();
@@ -2916,7 +3058,10 @@ async fn outcome(
     let mut last_non_empty_text = String::new();
     let mut pending_calls: HashMap<String, ToolCall> = HashMap::new();
     let mut edited_files: BTreeSet<String> = BTreeSet::new();
+    let mut file_diagnostics: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut exec_runs: Vec<String> = Vec::new();
+    let mut last_edit_seq = 0u64;
+    let mut last_pass_exec_seq = 0u64;
     let mut last = None;
     for event in collected {
         match &event.kind {
@@ -2956,6 +3101,13 @@ async fn outcome(
                                 })
                             {
                                 edited_files.insert(path.to_owned());
+                                last_edit_seq = event.sequence;
+                                let diags = extract_post_edit_diagnostic_lines(&item.result);
+                                if diags.is_empty() {
+                                    file_diagnostics.remove(path);
+                                } else {
+                                    file_diagnostics.insert(path.to_owned(), diags);
+                                }
                             }
                         }
                         "exec" => {
@@ -2969,18 +3121,37 @@ async fn outcome(
                                 .take(100)
                                 .collect();
                             if !cmd.is_empty() {
+                                let is_background = item
+                                    .result
+                                    .background_task
+                                    .is_some()
+                                    || item
+                                        .result
+                                        .structured_content
+                                        .as_ref()
+                                        .and_then(|map| map.get("background"))
+                                        .and_then(serde_json::Value::as_bool)
+                                        .unwrap_or(false)
+                                    || call
+                                        .input
+                                        .get("background")
+                                        .and_then(serde_json::Value::as_bool)
+                                        .unwrap_or(false);
                                 let exit = item
                                     .result
                                     .structured_content
                                     .as_ref()
                                     .and_then(|map| map.get("exitCode"))
                                     .and_then(serde_json::Value::as_i64);
-                                let status = if is_error {
+                                let status = if is_background {
+                                    "DETACHED".to_owned()
+                                } else if is_error || exit.is_some_and(|code| code != 0) {
                                     match exit {
                                         Some(code) => format!("FAIL (exit {code})"),
                                         None => "FAIL".to_owned(),
                                     }
                                 } else {
+                                    last_pass_exec_seq = event.sequence;
                                     "PASS".to_owned()
                                 };
                                 exec_runs.push(format!("[{status}] `{cmd}`"));
@@ -3000,7 +3171,7 @@ async fn outcome(
                         reason: reason.clone(),
                     },
                 };
-                let mut turn_text = if current_turn.as_ref() == Some(&data.turn_id) {
+                let turn_text = if current_turn.as_ref() == Some(&data.turn_id) {
                     if !text.trim().is_empty() {
                         text.clone()
                     } else {
@@ -3009,32 +3180,22 @@ async fn outcome(
                 } else {
                     String::new()
                 };
-                if !edited_files.is_empty() || !exec_runs.is_empty() {
-                    let mut activity = Vec::new();
-                    if !edited_files.is_empty() {
-                        let shown: Vec<&str> =
-                            edited_files.iter().take(8).map(String::as_str).collect();
-                        let extra = edited_files.len().saturating_sub(8);
-                        if extra > 0 {
-                            activity.push(format!(
-                                "Edited files: {} (+{extra} more)",
-                                shown.join(", ")
-                            ));
-                        } else {
-                            activity.push(format!("Edited files: {}", shown.join(", ")));
-                        }
-                    }
-                    if !exec_runs.is_empty() {
-                        let start = exec_runs.len().saturating_sub(3);
-                        activity.push(format!("Commands: {}", exec_runs[start..].join("; ")));
-                    }
-                    if !turn_text.is_empty() {
-                        turn_text.push_str("\n\n");
-                    }
-                    turn_text.push_str("Verified activity:\n- ");
-                    turn_text.push_str(&activity.join("\n- "));
-                }
-                last = Some((Some(data.turn_id.clone()), turn_text, outcome));
+                let unresolved_diagnostics: Vec<String> = file_diagnostics
+                    .iter()
+                    .flat_map(|(path, lines)| {
+                        lines.iter().take(2).map(move |line| format!("{path}: {line}"))
+                    })
+                    .take(4)
+                    .collect();
+                let summary = ActivitySummary {
+                    edited_files: edited_files.iter().cloned().collect(),
+                    unresolved_diagnostics,
+                    exec_runs: exec_runs.clone(),
+                    verified_after_last_edit: edited_files.is_empty()
+                        || last_pass_exec_seq > last_edit_seq,
+                    shared_cwd: false,
+                };
+                last = Some((Some(data.turn_id.clone()), turn_text, outcome, summary));
             }
             _ => {}
         }
@@ -3046,8 +3207,149 @@ async fn outcome(
             CollaborationOutcome::Cancelled {
                 reason: "not started".into(),
             },
+            ActivitySummary::default(),
         )
     })
+}
+
+fn format_activity_header(
+    summary: &ActivitySummary,
+    overlapping_files: &BTreeSet<String>,
+) -> String {
+    let mut lines = Vec::new();
+    let mut parts = Vec::new();
+    if !summary.edited_files.is_empty() {
+        let shown: Vec<&str> = summary
+            .edited_files
+            .iter()
+            .take(8)
+            .map(String::as_str)
+            .collect();
+        let extra = summary.edited_files.len().saturating_sub(8);
+        if extra > 0 {
+            parts.push(format!("edited {} (+{extra} more)", shown.join(", ")));
+        } else {
+            parts.push(format!("edited {}", shown.join(", ")));
+        }
+    }
+    if !summary.exec_runs.is_empty() {
+        let start = summary.exec_runs.len().saturating_sub(3);
+        parts.push(format!("commands {}", summary.exec_runs[start..].join("; ")));
+    }
+    if !parts.is_empty() {
+        lines.push(format!(
+            "Verified activity: {}",
+            context_block::text(&parts.join(" | "))
+        ));
+    }
+    if !summary.edited_files.is_empty() && !summary.verified_after_last_edit {
+        lines.push(
+            "Verification: NONE after last edit (run build/tests before trusting these edits)."
+                .to_owned(),
+        );
+    }
+    if !summary.unresolved_diagnostics.is_empty() {
+        lines.push(format!(
+            "Unresolved diagnostics: {}",
+            context_block::text(&summary.unresolved_diagnostics.join("; "))
+        ));
+    }
+    if !overlapping_files.is_empty() {
+        let shown: Vec<&str> = overlapping_files
+            .iter()
+            .take(6)
+            .map(String::as_str)
+            .collect();
+        lines.push(format!(
+            "Conflict warning: overlapping edits with another member in the shared workspace on [{}].",
+            context_block::text(&shown.join(", "))
+        ));
+    }
+    if lines.is_empty() {
+        String::new()
+    } else {
+        format!("{}\n", lines.join("\n"))
+    }
+}
+
+fn extract_post_edit_diagnostic_lines(result: &ToolResult) -> Vec<String> {
+    let text = match &result.content {
+        ToolContent::Text(text) => text.as_str(),
+        ToolContent::Blocks(blocks) => blocks
+            .iter()
+            .find_map(|block| match block {
+                ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .unwrap_or(""),
+    };
+    let Some(pos) = text
+        .find("Post-edit diagnostics")
+        .or_else(|| text.find("Errors after edit"))
+    else {
+        return Vec::new();
+    };
+    text[pos..]
+        .lines()
+        .skip(1)
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && line.to_ascii_lowercase().contains("error"))
+        .take(3)
+        .map(|line| line.chars().take(160).collect())
+        .collect()
+}
+
+fn compact_tool_call_summary(call: &ToolCall) -> Option<String> {
+    let first_str = |keys: &[&str]| -> Option<&str> {
+        for key in keys {
+            if let Some(val) = call.input.get(*key).and_then(Value::as_str) {
+                let trimmed = val.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed);
+                }
+            }
+        }
+        None
+    };
+    let raw = match call.name.as_str() {
+        "read" | "edit" | "write" => first_str(&["path", "file_path", "filePath"]),
+        "exec" => first_str(&["command"]),
+        "grep" | "glob" => first_str(&["pattern", "path"]),
+        "web_fetch" => first_str(&["url"]),
+        "web_search" => first_str(&["query"]),
+        "lsp" => first_str(&["operation", "query", "path"]),
+        "agent" | "memory" => first_str(&["action"]),
+        _ => first_str(&["path", "query", "url", "command", "action"]),
+    }?;
+    let single_line: String = raw
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(100)
+        .collect();
+    (!single_line.is_empty()).then_some(single_line)
+}
+
+fn compact_tool_error_snippet(result: &ToolResult) -> Option<String> {
+    let raw = match &result.content {
+        ToolContent::Text(text) => text.as_str(),
+        ToolContent::Blocks(blocks) => blocks
+            .iter()
+            .find_map(|block| match block {
+                ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .unwrap_or(""),
+    };
+    let collapsed: String = raw
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(240)
+        .collect();
+    (!collapsed.is_empty()).then_some(collapsed)
 }
 
 fn success(result: Value) -> ToolResult {
@@ -3644,6 +3946,8 @@ async fn restore(
             ops: BTreeMap::new(),
             open: BTreeMap::new(),
             chains: BTreeMap::new(),
+            activity_summaries: BTreeMap::new(),
+            member_edited_files: BTreeMap::new(),
         },
     );
     if !stale_inputs.is_empty() {

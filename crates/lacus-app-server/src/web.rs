@@ -1244,8 +1244,12 @@ fn query_focus(text: &str, query: &str, max_chars: usize) -> FocusedPage {
     }
     scored.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     let mut selected = Vec::new();
+    let mut selected_set = std::collections::HashSet::new();
     let mut remaining = max_chars;
     for (index, _) in &scored {
+        if !selected_set.insert(*index) {
+            continue;
+        }
         let standalone = render_chunk(&chunks[*index], None);
         let len = standalone.chars().count();
         if len == 0 {
@@ -1254,6 +1258,22 @@ fn query_focus(text: &str, query: &str, max_chars: usize) -> FocusedPage {
         if len <= remaining {
             selected.push(*index);
             remaining = remaining.saturating_sub(len + 2);
+            // Pair a matching prose chunk with its immediately following code example
+            // under the same heading so API explanations keep their runnable snippet.
+            let next_idx = *index + 1;
+            if !is_code_chunk(&chunks[*index])
+                && next_idx < chunks.len()
+                && chunks[next_idx].heading == chunks[*index].heading
+                && is_code_chunk(&chunks[next_idx])
+                && !selected_set.contains(&next_idx)
+            {
+                let next_len = chunks[next_idx].body.chars().count();
+                if next_len > 0 && next_len <= remaining {
+                    selected_set.insert(next_idx);
+                    selected.push(next_idx);
+                    remaining = remaining.saturating_sub(next_len + 2);
+                }
+            }
         } else if (selected.is_empty() && remaining > 0) || remaining > 80 {
             selected.push(*index);
             break;
@@ -1327,6 +1347,39 @@ fn render_chunk(chunk: &PageChunk, last_heading: Option<&str>) -> String {
     rendered
 }
 
+fn is_code_chunk(chunk: &PageChunk) -> bool {
+    let trimmed = chunk.body.trim_start();
+    trimmed.starts_with("```") || trimmed.starts_with("~~~")
+}
+
+fn update_markdown_fence(line: &str, in_fence: &mut Option<(char, usize)>) {
+    let trimmed = line.trim_start();
+    let Some(first) = trimmed.chars().next() else {
+        return;
+    };
+    if first != '`' && first != '~' {
+        return;
+    }
+    let count = trimmed.chars().take_while(|&ch| ch == first).count();
+    if count < 3 {
+        return;
+    }
+    let rest = &trimmed[count..];
+    match *in_fence {
+        None => {
+            // Backtick info strings cannot contain backticks (CommonMark).
+            if first == '~' || !rest.contains('`') {
+                *in_fence = Some((first, count));
+            }
+        }
+        Some((open_char, open_len)) => {
+            if first == open_char && count >= open_len && rest.trim().is_empty() {
+                *in_fence = None;
+            }
+        }
+    }
+}
+
 fn page_chunks(text: &str) -> Vec<PageChunk> {
     fn flush(heading: &Option<String>, paragraph: &mut Vec<&str>, chunks: &mut Vec<PageChunk>) {
         if paragraph.is_empty() {
@@ -1344,7 +1397,25 @@ fn page_chunks(text: &str) -> Vec<PageChunk> {
     let mut chunks = Vec::new();
     let mut heading: Option<String> = None;
     let mut paragraph: Vec<&str> = Vec::new();
+    let mut in_fence: Option<(char, usize)> = None;
     for line in text.lines() {
+        let was_in_fence = in_fence.is_some();
+        update_markdown_fence(line, &mut in_fence);
+        let now_in_fence = in_fence.is_some();
+        if !was_in_fence && now_in_fence {
+            // Start a dedicated chunk for a fenced code block so prose and code
+            // stay cleanly separated and code blocks are never split mid-block.
+            flush(&heading, &mut paragraph, &mut chunks);
+            paragraph.push(line);
+            continue;
+        }
+        if was_in_fence {
+            paragraph.push(line);
+            if !now_in_fence {
+                flush(&heading, &mut paragraph, &mut chunks);
+            }
+            continue;
+        }
         if is_markdown_heading(line) {
             flush(&heading, &mut paragraph, &mut chunks);
             heading = Some(line.trim_end().to_owned());
@@ -1401,9 +1472,40 @@ fn is_stopword(term: &str) -> bool {
     )
 }
 
+fn push_camel_parts(raw: &str, push: &mut impl FnMut(String)) {
+    let chars: Vec<char> = raw.chars().collect();
+    if chars.len() < 3 {
+        return;
+    }
+    let mut start = 0usize;
+    for i in 1..chars.len() {
+        let prev = chars[i - 1];
+        let curr = chars[i];
+        let next = chars.get(i + 1).copied();
+        let boundary = (prev.is_ascii_lowercase() && curr.is_ascii_uppercase())
+            || (prev.is_ascii_uppercase()
+                && curr.is_ascii_uppercase()
+                && next.is_some_and(|c| c.is_ascii_lowercase()))
+            || (prev.is_ascii_alphabetic() && curr.is_ascii_digit())
+            || (prev.is_ascii_digit() && curr.is_ascii_alphabetic());
+        if boundary {
+            let part: String = chars[start..i].iter().collect::<String>().to_lowercase();
+            if part.len() >= 2 {
+                push(part);
+            }
+            start = i;
+        }
+    }
+    if start > 0 && start < chars.len() {
+        let part: String = chars[start..].iter().collect::<String>().to_lowercase();
+        if part.len() >= 2 {
+            push(part);
+        }
+    }
+}
+
 fn query_terms(query: &str) -> Vec<String> {
-    let lowered = query.to_lowercase();
-    let chars: Vec<char> = lowered.chars().collect();
+    let chars: Vec<char> = query.chars().collect();
     let mut raw_terms = Vec::new();
     let mut seen = std::collections::HashSet::new();
     let mut push = |term: String| {
@@ -1419,7 +1521,9 @@ fn query_terms(query: &str) -> Vec<String> {
             while index < chars.len() && chars[index].is_ascii_alphanumeric() {
                 index += 1;
             }
-            push(chars[start..index].iter().collect());
+            let raw: String = chars[start..index].iter().collect();
+            push(raw.to_lowercase());
+            push_camel_parts(&raw, &mut push);
         } else if is_cjk(character) {
             let start = index;
             while index < chars.len() && is_cjk(chars[index]) {
@@ -1441,7 +1545,7 @@ fn query_terms(query: &str) -> Vec<String> {
             {
                 index += 1;
             }
-            push(chars[start..index].iter().collect());
+            push(chars[start..index].iter().collect::<String>().to_lowercase());
         } else {
             index += 1;
         }
@@ -2496,18 +2600,23 @@ fn markdown_heading_toc(text: &str) -> Option<String> {
     const MAX_TITLE_CHARS: usize = 80;
     let mut items = Vec::new();
     let mut char_offset = 0usize;
+    let mut in_fence: Option<(char, usize)> = None;
     for line in text.split('\n') {
-        let trimmed = line.trim_start();
-        if let Some(rest) = trimmed
-            .strip_prefix("### ")
-            .or_else(|| trimmed.strip_prefix("## "))
-            .or_else(|| trimmed.strip_prefix("# "))
-        {
-            let title: String = rest.trim().chars().take(MAX_TITLE_CHARS).collect();
-            if !title.is_empty() {
-                items.push(format!("- {title} (start_char={char_offset})"));
-                if items.len() >= MAX_HEADINGS {
-                    break;
+        let was_in_fence = in_fence.is_some();
+        update_markdown_fence(line, &mut in_fence);
+        if !was_in_fence && in_fence.is_none() {
+            let trimmed = line.trim_start();
+            if let Some(rest) = trimmed
+                .strip_prefix("### ")
+                .or_else(|| trimmed.strip_prefix("## "))
+                .or_else(|| trimmed.strip_prefix("# "))
+            {
+                let title: String = rest.trim().chars().take(MAX_TITLE_CHARS).collect();
+                if !title.is_empty() {
+                    items.push(format!("- {title} (start_char={char_offset})"));
+                    if items.len() >= MAX_HEADINGS {
+                        break;
+                    }
                 }
             }
         }

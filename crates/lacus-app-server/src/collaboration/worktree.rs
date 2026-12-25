@@ -47,6 +47,8 @@ pub(super) enum Settled {
         branch: String,
         commits: u64,
         uncommitted: u64,
+        changed_files: Vec<String>,
+        extra_changed_files: usize,
     },
     /// Git could not say what it holds.
     Unreadable {
@@ -226,10 +228,11 @@ impl MemberWorktrees {
         };
         let mut status = git(&root);
         status.args(["status", "--porcelain"]);
-        let uncommitted = match run(status, GIT_TIMEOUT).await {
-            Ok(text) => text.lines().filter(|line| !line.is_empty()).count() as u64,
+        let status_text = match run(status, GIT_TIMEOUT).await {
+            Ok(text) => text,
             Err(error) => return Some(unreadable(error.to_string())),
         };
+        let uncommitted = status_text.lines().filter(|line| !line.is_empty()).count() as u64;
         let mut count = git(&root);
         count.args(["rev-list", "--count"]);
         count.arg(format!("{leader_head}..HEAD"));
@@ -245,11 +248,43 @@ impl MemberWorktrees {
             Err(error) => return Some(unreadable(error.to_string())),
         };
         if commits > 0 || uncommitted > 0 {
+            let mut paths = std::collections::BTreeSet::new();
+            for line in status_text.lines() {
+                if line.len() > 3 {
+                    let raw = line[3..].trim();
+                    let path = raw
+                        .rsplit_once(" -> ")
+                        .map(|(_, dest)| dest)
+                        .unwrap_or(raw)
+                        .trim_matches('"');
+                    if !path.is_empty() {
+                        paths.insert(path.to_owned());
+                    }
+                }
+            }
+            if commits > 0 {
+                let mut diff = git(&root);
+                diff.args(["diff", "--name-only"]);
+                diff.arg(format!("{leader_head}..HEAD"));
+                if let Ok(diff_text) = run(diff, GIT_TIMEOUT).await {
+                    for line in diff_text.lines() {
+                        let path = line.trim();
+                        if !path.is_empty() {
+                            paths.insert(path.to_owned());
+                        }
+                    }
+                }
+            }
+            let total = paths.len();
+            let changed_files: Vec<String> = paths.into_iter().take(12).collect();
+            let extra_changed_files = total.saturating_sub(changed_files.len());
             return Some(Settled::Kept {
                 root,
                 branch,
                 commits,
                 uncommitted,
+                changed_files,
+                extra_changed_files,
             });
         }
         let mut remove = git(leader);
@@ -295,6 +330,8 @@ impl Settled {
                 branch,
                 commits,
                 uncommitted,
+                changed_files,
+                extra_changed_files,
             } => {
                 let mut line = format!(
                     "Worktree: branch \"{branch}\" at \"{}\" holds {} your HEAD lacks and {}.",
@@ -302,6 +339,14 @@ impl Settled {
                     counted(*commits, "commit"),
                     counted(*uncommitted, "uncommitted file"),
                 );
+                if !changed_files.is_empty() {
+                    line.push_str(" Changed files: ");
+                    line.push_str(&changed_files.join(", "));
+                    if *extra_changed_files > 0 {
+                        line.push_str(&format!(" (+{extra_changed_files} more)"));
+                    }
+                    line.push('.');
+                }
                 if *uncommitted > 0 {
                     line.push_str(
                         " Uncommitted files reach the branch only once the member commits them.",
@@ -336,6 +381,7 @@ impl Settled {
                 branch,
                 commits,
                 uncommitted,
+                ..
             } => json!({
                 "branch": branch,
                 "path": root,

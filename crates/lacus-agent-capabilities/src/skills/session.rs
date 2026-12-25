@@ -910,7 +910,16 @@ impl ToolHandler for SkillTool {
                 None if view.disabled.contains(name) => {
                     return Ok(failure(format!("Skill is disabled: {name}")));
                 }
-                None => return Ok(failure(format!("Unknown skill: {name}"))),
+                None => {
+                    let suggestions = view.suggest(name, 3);
+                    if suggestions.is_empty() {
+                        return Ok(failure(format!("Unknown skill: {name}")));
+                    }
+                    return Ok(failure(format!(
+                        "Unknown skill: {name}. Did you mean: {}?",
+                        suggestions.join(", ")
+                    )));
+                }
             };
             if !skill.model_invocable {
                 return Ok(failure(format!(

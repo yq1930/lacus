@@ -567,6 +567,17 @@ impl McpSession {
                 let orig_lower = tool.original.to_ascii_lowercase();
                 let server_lower = tool.server.to_ascii_lowercase();
                 let desc_lower = definition.description.to_ascii_lowercase();
+                let prop_keys: Vec<(String, String)> = definition
+                    .input_schema
+                    .properties
+                    .as_ref()
+                    .map(|props| {
+                        props
+                            .keys()
+                            .map(|k| (k.to_ascii_lowercase(), normalize_tool_name(k)))
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 let normalized_name = normalize_tool_name(&tool.name);
                 let normalized_orig = normalize_tool_name(&tool.original);
                 let mut score = 0i32;
@@ -580,12 +591,17 @@ impl McpSession {
                 let mut matched_tokens = 0usize;
                 for token in &tokens {
                     let normalized_token = normalize_tool_name(token);
+                    let prop_hit = prop_keys.iter().any(|(raw, norm)| {
+                        raw.contains(token)
+                            || (!normalized_token.is_empty() && norm.contains(&normalized_token))
+                    });
                     let found = server_lower.contains(token)
                         || orig_lower.contains(token)
                         || name_lower.contains(token)
                         || desc_lower.contains(token)
                         || normalized_orig.contains(&normalized_token)
-                        || normalized_name.contains(&normalized_token);
+                        || normalized_name.contains(&normalized_token)
+                        || prop_hit;
                     if !found {
                         continue;
                     }
@@ -610,6 +626,9 @@ impl McpSession {
                     }
                     if desc_lower.contains(token) {
                         score += 50;
+                    }
+                    if prop_hit {
+                        score += 30;
                     }
                 }
                 if matched_tokens == 0 {
@@ -691,14 +710,81 @@ impl McpSession {
             matched.truncate(limit);
         }
         if matched.is_empty() {
-            return ToolResult::text(format!(
+            let mut inline_hits = Vec::new();
+            let query_lower = search_query.to_ascii_lowercase();
+            let tokens: Vec<&str> = query_lower.split_whitespace().collect();
+            for (server, set) in &entries {
+                if !inline_servers.contains(server) {
+                    continue;
+                }
+                if server_filter.is_some_and(|filter| !server.eq_ignore_ascii_case(filter)) {
+                    continue;
+                }
+                for tool in &set.tools {
+                    if !allowed_tool(self.allowed_tools.as_deref(), &set.key, &tool.definition) {
+                        continue;
+                    }
+                    let original = tool
+                        .definition
+                        .metadata
+                        .as_ref()
+                        .and_then(|m| m.mcp_original_tool_name.as_deref())
+                        .unwrap_or(&tool.definition.name);
+                    let req_hit = requested.iter().any(|wanted| {
+                        tool.definition.name.eq_ignore_ascii_case(wanted)
+                            || original.eq_ignore_ascii_case(wanted)
+                            || normalize_tool_name(&tool.definition.name)
+                                == normalize_tool_name(wanted)
+                    });
+                    let q_hit = !tokens.is_empty()
+                        && tokens.iter().any(|token| {
+                            tool.definition
+                                .name
+                                .to_ascii_lowercase()
+                                .contains(token)
+                                || original.to_ascii_lowercase().contains(token)
+                                || server.to_ascii_lowercase().contains(token)
+                        });
+                    if req_hit || q_hit {
+                        inline_hits.push(tool.definition.name.clone());
+                        if inline_hits.len() >= 5 {
+                            break;
+                        }
+                    }
+                }
+            }
+            let mut msg = format!(
                 "No deferred MCP tools matched {}.",
                 if query.is_empty() {
                     "the requested names"
                 } else {
                     query
                 }
-            ));
+            );
+            if !inline_hits.is_empty() {
+                msg.push_str(&format!(
+                    "\nMatching tools are already loaded inline and directly callable: {}.",
+                    inline_hits.join(", ")
+                ));
+            } else if !eligible.is_empty() {
+                let mut servers: BTreeMap<&str, usize> = BTreeMap::new();
+                for tool in &eligible {
+                    *servers.entry(tool.server.as_str()).or_insert(0) += 1;
+                }
+                let server_list: Vec<String> = servers
+                    .iter()
+                    .map(|(server, count)| format!("{server} ({count})"))
+                    .collect();
+                let mut sample: Vec<&str> = eligible.iter().map(|t| t.name.as_str()).collect();
+                sample.sort_unstable();
+                sample.truncate(5);
+                msg.push_str(&format!(
+                    "\nConnected deferred servers: {}. Sample tools: {}. Call tool_search with no query to list all.",
+                    server_list.join(", "),
+                    sample.join(", ")
+                ));
+            }
+            return ToolResult::text(msg);
         }
         let mut added = false;
         {

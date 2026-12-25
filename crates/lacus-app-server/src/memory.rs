@@ -15,20 +15,20 @@ use lacus_agent_capabilities::{
     context_block,
     host::{HostError, HostFuture, LoadPrompt, ToolExecutionContext},
     methods::{Interruption, MethodDecl, RpcError, params, reply},
-    prompt_registry::PromptRegistry,
+    prompt_registry::{PromptRegistry, targets},
     tool_registry::{
         ToolContribution, ToolHandler, ToolProvider, ToolProviderChanged, ToolRegistry,
         ToolSourceSet, tool_provider_changes,
     },
 };
 use lacus_agent_runtime::{
-    CollaborationRole, Names, PartRegistry, PartScope, PromptSourceTarget, SESSION_GROUP,
-    SessionConfig,
+    BranchLifecycle, CollaborationRole, ConfigureControl, ConfigureUpdate, Names, PartRegistry,
+    PartScope, PromptSourceTarget, SESSION_GROUP, SessionConfig,
 };
 use lacus_agent_types::{
     JsonObject, PromptDelivery, PromptEntry, ToolCall, ToolDefinition, ToolResult, ToolSource,
 };
-use rutis::Ctx;
+use rutis::{Ctx, Event};
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, InstanceId, Key, TypeKey};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -37,19 +37,20 @@ use std::{
     path::{Path, PathBuf},
     process::Stdio,
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
     io::AsyncWriteExt,
     process::Command,
-    sync::{Mutex as AsyncMutex, OnceCell},
+    sync::{Mutex as AsyncMutex, OnceCell, watch},
 };
-use tokio_util::sync::CancellationToken;
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 const SOURCE: &str = "memory";
 const TOOL: &str = "memory";
 const INSTRUCTIONS: &str = "lacus/memory/instructions";
 const INDEX: &str = "lacus/memory/index";
+const MEMORY_CHANGES: &str = "memory/changed";
 const INDEX_FILE: &str = "MEMORY.md";
 const INDEX_LINES: usize = 200;
 const INDEX_BYTES: usize = 25_000;
@@ -57,6 +58,16 @@ const NAME_LIMIT: usize = 64;
 const DESCRIPTION_LIMIT: usize = 200;
 const CONTENT_LIMIT: usize = 20_000;
 const GIT_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct MemoryChanged;
+impl Event for MemoryChanged {
+    const NAME: &'static str = "memory.changed";
+    type Value = ();
+    fn name(&self) -> &str {
+        MEMORY_CHANGES
+    }
+}
 
 const GUIDE: &str = "# Memory
 
@@ -76,9 +87,9 @@ const MEMBER_GUIDE: &str = "# Memory
 
 The memory index, delivered as state when a session starts, lists what earlier sessions on this computer saved: user memories apply in every project, project memories only in the project they belong to. Read a memory with the `memory` tool before relying on its details; it reflects what was true when it was written. Only your leader saves memories: tell it what is worth remembering.";
 
-const DESCRIPTION: &str = "List, read, write or delete memories: facts that last across sessions on this computer. A memory holds one fact, with a name, a one-line description and a type. Writing an existing name replaces that memory. Keys, tokens and passwords in a memory are masked before it is saved.";
+const DESCRIPTION: &str = "List, search, read, write or delete memories: facts that last across sessions on this computer. A memory holds one fact, with a name, a one-line description and a type. Writing an existing name replaces that memory. Keys, tokens and passwords in a memory are masked before it is saved.";
 
-const MEMBER_DESCRIPTION: &str = "List or read memories: facts that earlier sessions on this computer saved. Only your leader writes or deletes memories.";
+const MEMBER_DESCRIPTION: &str = "List, search or read memories: facts that earlier sessions on this computer saved. Only your leader writes or deletes memories.";
 
 const MEMBER_REFUSED: &str =
     "Only your leader writes or deletes memories; tell it what is worth remembering.";
@@ -88,20 +99,24 @@ const NO_PROJECT: &str =
 
 fn input_schema(member: bool) -> Value {
     let actions: &[&str] = if member {
-        &["list", "read"]
+        &["list", "search", "read"]
     } else {
-        &["list", "read", "write", "delete"]
+        &["list", "search", "read", "write", "delete"]
     };
     let mut properties = json!({
         "action": { "type": "string", "enum": actions },
         "scope": {
             "type": "string",
             "enum": ["user", "project"],
-            "description": "user: applies in every project. project: applies in this session's project. list shows both when omitted."
+            "description": "user: applies in every project. project: applies in this session's project. list and search cover both when omitted."
         },
         "name": {
             "type": "string",
             "description": "Lowercase words joined by hyphens, such as prefers-pnpm."
+        },
+        "query": {
+            "type": "string",
+            "description": "Keywords for action \"search\" to find matching memories across names, descriptions and contents."
         }
     });
     if !member {
@@ -195,6 +210,27 @@ impl Kind {
     }
 }
 
+/// Formats a `SystemTime` as a UTC `YYYY-MM-DD` date string (Howard Hinnant's civil-from-days).
+fn format_utc_date(time: SystemTime) -> Option<String> {
+    let secs = time.duration_since(UNIX_EPOCH).ok()?.as_secs();
+    let days = (secs / 86_400) as i64;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+    Some(format!("{year:04}-{m:02}-{d:02}"))
+}
+
+fn today_utc_date() -> String {
+    format_utc_date(SystemTime::now()).unwrap_or_else(|| "1970-01-01".to_owned())
+}
+
 /// A memory as its folder lists it. A file without front matter lists with
 /// an empty description and no type.
 #[derive(Serialize)]
@@ -203,15 +239,19 @@ struct Entry {
     description: String,
     #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
     kind: Option<Kind>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    updated: Option<String>,
 }
 
 impl Entry {
     fn line(&self) -> String {
-        let kind = self
-            .kind
-            .map(|kind| format!(" [{}]", kind.as_str()))
-            .unwrap_or_default();
-        format!("- [{0}]({0}.md){kind} — {1}", self.name, self.description)
+        let meta = match (self.kind, self.updated.as_deref()) {
+            (Some(kind), Some(date)) => format!(" [{}, {date}]", kind.as_str()),
+            (Some(kind), None) => format!(" [{}]", kind.as_str()),
+            (None, Some(date)) => format!(" [{date}]"),
+            (None, None) => String::new(),
+        };
+        format!("- [{0}]({0}.md){meta} — {1}", self.name, self.description)
     }
 }
 
@@ -227,6 +267,7 @@ struct Draft {
     name: String,
     description: String,
     kind: Kind,
+    updated: String,
     content: String,
 }
 
@@ -249,6 +290,7 @@ impl Draft {
             name: name.to_owned(),
             description,
             kind,
+            updated: today_utc_date(),
             content: content.to_owned(),
         })
     }
@@ -258,16 +300,18 @@ impl Draft {
             name: self.name.clone(),
             description: mask_secrets(&self.description),
             kind: self.kind,
+            updated: self.updated.clone(),
             content: mask_secrets(&self.content),
         }
     }
 
     fn file(&self) -> String {
         format!(
-            "---\nname: {}\ndescription: {}\ntype: {}\n---\n\n{}\n",
+            "---\nname: {}\ndescription: {}\ntype: {}\nupdated: {}\n---\n\n{}\n",
             self.name,
             self.description,
             self.kind.as_str(),
+            self.updated,
             self.content
         )
     }
@@ -299,6 +343,7 @@ fn parse_file(name: &str, text: &str) -> (Entry, String) {
         name: name.to_owned(),
         description: String::new(),
         kind: None,
+        updated: None,
     };
     let Some(rest) = text
         .strip_prefix("---\n")
@@ -317,6 +362,7 @@ fn parse_file(name: &str, text: &str) -> (Entry, String) {
         match key.trim() {
             "description" => entry.description = value.to_owned(),
             "type" => entry.kind = Kind::parse(value),
+            "updated" if !value.is_empty() => entry.updated = Some(value.to_owned()),
             _ => {}
         }
     }
@@ -340,10 +386,18 @@ impl Folder {
     /// Every memory, by name. Files whose name is not a memory name are left
     /// out.
     async fn entries(&self) -> Vec<Entry> {
+        self.entries_with_body()
+            .await
+            .into_iter()
+            .map(|(entry, _)| entry)
+            .collect()
+    }
+
+    async fn entries_with_body(&self) -> Vec<(Entry, String)> {
         let Ok(mut dir) = tokio::fs::read_dir(&self.dir).await else {
             return Vec::new();
         };
-        let mut entries = Vec::new();
+        let mut items = Vec::new();
         while let Ok(Some(item)) = dir.next_entry().await {
             let file = item.file_name();
             let Some(name) = file.to_str().and_then(|file| file.strip_suffix(".md")) else {
@@ -352,13 +406,21 @@ impl Folder {
             if check_name(name).is_err() {
                 continue;
             }
-            let Ok(text) = tokio::fs::read_to_string(item.path()).await else {
+            let path = item.path();
+            let Ok(text) = tokio::fs::read_to_string(&path).await else {
                 continue;
             };
-            entries.push(parse_file(name, &text).0);
+            let (mut entry, body) = parse_file(name, &text);
+            if entry.updated.is_none()
+                && let Ok(meta) = tokio::fs::metadata(&path).await
+                && let Ok(modified) = meta.modified()
+            {
+                entry.updated = format_utc_date(modified);
+            }
+            items.push((entry, body));
         }
-        entries.sort_by(|a, b| a.name.cmp(&b.name));
-        entries
+        items.sort_by(|a, b| a.0.name.cmp(&b.0.name));
+        items
     }
 
     async fn read(&self, scope: Scope, name: &str) -> Result<String, String> {
@@ -402,11 +464,22 @@ impl Folder {
     }
 
     /// The index lines as a Session reads them, cut at `INDEX_LINES` lines or
-    /// `INDEX_BYTES` bytes.
+    /// `INDEX_BYTES` bytes. When all entries fit, alphabetical order is kept for
+    /// stable prompt caching; when truncated, most recently updated memories win.
     async fn index(&self) -> Option<String> {
-        let entries = self.entries().await;
+        let mut entries = self.entries().await;
         if entries.is_empty() {
             return None;
+        }
+        let total_bytes: usize = entries.iter().map(|e| e.line().len() + 1).sum();
+        if entries.len() > INDEX_LINES || total_bytes > INDEX_BYTES {
+            entries.sort_by(|a, b| {
+                b.updated
+                    .as_deref()
+                    .unwrap_or("")
+                    .cmp(a.updated.as_deref().unwrap_or(""))
+                    .then_with(|| a.name.cmp(&b.name))
+            });
         }
         let mut text = String::new();
         let mut shown = 0;
@@ -423,7 +496,7 @@ impl Folder {
         }
         if shown < entries.len() {
             text.push_str(&format!(
-                "\n… {} more; list them with the memory tool.",
+                "\n… {} more; use memory action \"search\" or \"list\" to inspect them.",
                 entries.len() - shown
             ));
         }
@@ -525,9 +598,15 @@ struct Store {
     root: PathBuf,
     scratch: PathBuf,
     writing: AsyncMutex<()>,
+    events: Ctx,
 }
 
 impl Store {
+    fn notify_changed(&self) {
+        if let Err(error) = self.events.emit(MemoryChanged) {
+            tracing::warn!(%error, "Memory change notification was not emitted");
+        }
+    }
     fn user(&self) -> Folder {
         Folder {
             dir: self.root.join("user"),
@@ -664,11 +743,13 @@ async fn manage(store: &Store, method: &str, value: Value) -> Result<Value, RpcE
                 .map_err(RpcError::invalid)?;
             let _writing = store.writing.lock().await;
             folder.write(&draft).await.map_err(RpcError::invalid)?;
+            store.notify_changed();
             reply(Memory {
                 entry: Entry {
                     name: draft.name,
                     description: draft.description,
                     kind: Some(draft.kind),
+                    updated: Some(draft.updated),
                 },
                 content: draft.content,
             })
@@ -684,6 +765,7 @@ async fn manage(store: &Store, method: &str, value: Value) -> Result<Value, RpcE
                 .delete(request.scope, &request.name)
                 .await
                 .map_err(RpcError::invalid)?;
+            store.notify_changed();
             reply(Empty {})
         }
         "memory.clear" => {
@@ -693,7 +775,10 @@ async fn manage(store: &Store, method: &str, value: Value) -> Result<Value, RpcE
                 Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
                     Err(RpcError::invalid(failed(error)))
                 }
-                _ => reply(Empty {}),
+                _ => {
+                    store.notify_changed();
+                    reply(Empty {})
+                }
             }
         }
         _ => unreachable!("registered memory management method"),
@@ -745,6 +830,7 @@ impl DynPlugin for MemoryPlugin {
                 root: home.join("memory"),
                 scratch: home.join("scratch"),
                 writing: AsyncMutex::new(()),
+                events: ctx.clone(),
             });
             settings.register_declared(ctx, source_declaration())?;
             let managed = store.clone();
@@ -768,6 +854,12 @@ impl DynPlugin for MemoryPlugin {
                     mount.names,
                     store.clone(),
                 )?)))
+            })?;
+            PartRegistry::register(&parts, ctx, PartScope::Branch, "MemoryBranch", |mount| {
+                if !mount.names.registered::<dyn ConfigureControl>() {
+                    return Ok(None);
+                }
+                Ok(Some(Box::new(MemoryBranchPlugin::new(mount.names)?)))
             })?;
             Ok(Effect::Done)
         })
@@ -804,6 +896,15 @@ impl SessionMemory {
         if input.action == Action::List {
             return Ok(self.list(&user, input.scope).await);
         }
+        if input.action == Action::Search {
+            let query = input
+                .query
+                .as_deref()
+                .map(str::trim)
+                .filter(|q| !q.is_empty())
+                .ok_or("search needs a non-empty query.")?;
+            return Ok(self.search(&user, input.scope, query).await);
+        }
         let scope = input
             .scope
             .ok_or("This action needs scope: \"user\" or \"project\".")?;
@@ -813,7 +914,7 @@ impl SessionMemory {
             Scope::Project => self.project().await.ok_or(NO_PROJECT)?,
         };
         match input.action {
-            Action::List => unreachable!("listed above"),
+            Action::List | Action::Search => unreachable!("handled above"),
             Action::Read => folder.read(scope, name).await,
             Action::Write => {
                 let (Some(description), Some(kind), Some(content)) =
@@ -827,6 +928,7 @@ impl SessionMemory {
                     saved.description != draft.description || saved.content != draft.content;
                 let _writing = self.store.writing.lock().await;
                 folder.write(&saved).await?;
+                self.store.notify_changed();
                 Ok(format!(
                     "Saved {} memory {name}.{}",
                     scope.as_str(),
@@ -840,9 +942,114 @@ impl SessionMemory {
             Action::Delete => {
                 let _writing = self.store.writing.lock().await;
                 folder.delete(scope, name).await?;
+                self.store.notify_changed();
                 Ok(format!("Deleted {} memory {name}.", scope.as_str()))
             }
         }
+    }
+
+    async fn search(&self, user: &Folder, scope: Option<Scope>, query: &str) -> String {
+        let terms = memory_query_terms(query);
+        if terms.is_empty() {
+            return format!("No memories matched \"{query}\".");
+        }
+        let mut docs: Vec<(Scope, Entry, String)> = Vec::new();
+        if scope != Some(Scope::Project) {
+            for (entry, body) in user.entries_with_body().await {
+                docs.push((Scope::User, entry, body));
+            }
+        }
+        if scope != Some(Scope::User)
+            && let Some(project) = self.project().await
+        {
+            for (entry, body) in project.entries_with_body().await {
+                docs.push((Scope::Project, entry, body));
+            }
+        }
+        if docs.is_empty() {
+            return format!("No memories matched \"{query}\".");
+        }
+        let doc_count = docs.len();
+        let mut doc_freqs = vec![0usize; terms.len()];
+        let lowered_docs: Vec<(String, String, String)> = docs
+            .iter()
+            .map(|(_, entry, body)| {
+                let name = entry.name.to_lowercase();
+                let desc = entry.description.to_lowercase();
+                let content = body.to_lowercase();
+                for (i, term) in terms.iter().enumerate() {
+                    if name.contains(term.as_str())
+                        || desc.contains(term.as_str())
+                        || content.contains(term.as_str())
+                    {
+                        doc_freqs[i] += 1;
+                    }
+                }
+                (name, desc, content)
+            })
+            .collect();
+        let mut scored: Vec<(usize, usize)> = Vec::new();
+        for (idx, (name, desc, content)) in lowered_docs.iter().enumerate() {
+            let mut score = 0usize;
+            for (i, term) in terms.iter().enumerate() {
+                let df = doc_freqs[i].max(1);
+                let idf = 10 + (doc_count * 10) / (df + 1);
+                let name_hits = name.matches(term.as_str()).count().min(3);
+                let desc_hits = desc.matches(term.as_str()).count().min(3);
+                let body_hits = content.matches(term.as_str()).count().min(5);
+                score += (name_hits * 8 + desc_hits * 4 + body_hits) * idf;
+            }
+            if score > 0 {
+                scored.push((score, idx));
+            }
+        }
+        if scored.is_empty() {
+            return format!("No memories matched \"{query}\".");
+        }
+        scored.sort_by(|a, b| {
+            b.0.cmp(&a.0).then_with(|| {
+                docs[b.1]
+                    .1
+                    .updated
+                    .as_deref()
+                    .unwrap_or("")
+                    .cmp(docs[a.1].1.updated.as_deref().unwrap_or(""))
+            })
+        });
+        let mut lines = Vec::new();
+        for (_, idx) in scored.into_iter().take(10) {
+            let (entry_scope, entry, body) = &docs[idx];
+            let mut meta = vec![entry_scope.as_str().to_owned()];
+            if let Some(kind) = entry.kind {
+                meta.push(kind.as_str().to_owned());
+            }
+            if let Some(date) = &entry.updated {
+                meta.push(date.clone());
+            }
+            let excerpt: String = body
+                .lines()
+                .find(|line| {
+                    let lower = line.to_lowercase();
+                    terms.iter().any(|term| lower.contains(term.as_str()))
+                })
+                .or_else(|| body.lines().find(|line| !line.trim().is_empty()))
+                .unwrap_or("")
+                .trim()
+                .chars()
+                .take(140)
+                .collect();
+            let mut line = format!(
+                "- {} [{}] — {}",
+                entry.name,
+                meta.join(", "),
+                entry.description
+            );
+            if !excerpt.is_empty() {
+                line.push_str(&format!("\n  > {excerpt}"));
+            }
+            lines.push(line);
+        }
+        format!("Matching memories for \"{query}\":\n{}", lines.join("\n"))
     }
 
     async fn list(&self, user: &Folder, scope: Option<Scope>) -> String {
@@ -888,6 +1095,7 @@ impl SessionMemory {
 #[serde(rename_all = "lowercase")]
 enum Action {
     List,
+    Search,
     Read,
     Write,
     Delete,
@@ -898,10 +1106,64 @@ struct Input {
     action: Action,
     scope: Option<Scope>,
     name: Option<String>,
+    query: Option<String>,
     description: Option<String>,
     #[serde(rename = "type")]
     kind: Option<Kind>,
     content: Option<String>,
+}
+
+fn memory_query_terms(query: &str) -> Vec<String> {
+    let chars: Vec<char> = query.chars().collect();
+    let mut terms = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut push = |term: String| {
+        if !term.is_empty() && seen.insert(term.clone()) {
+            terms.push(term);
+        }
+    };
+    let is_cjk = |ch: char| {
+        matches!(
+            ch as u32,
+            0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x2EBEF
+        )
+    };
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch.is_ascii_alphanumeric() {
+            let start = i;
+            while i < chars.len() && chars[i].is_ascii_alphanumeric() {
+                i += 1;
+            }
+            push(chars[start..i].iter().collect::<String>().to_lowercase());
+        } else if is_cjk(ch) {
+            let start = i;
+            while i < chars.len() && is_cjk(chars[i]) {
+                i += 1;
+            }
+            let seg = &chars[start..i];
+            push(seg.iter().collect());
+            if seg.len() >= 2 {
+                for pair in seg.windows(2) {
+                    push(pair.iter().collect());
+                }
+            }
+        } else if ch.is_alphanumeric() {
+            let start = i;
+            while i < chars.len()
+                && chars[i].is_alphanumeric()
+                && !chars[i].is_ascii_alphanumeric()
+                && !is_cjk(chars[i])
+            {
+                i += 1;
+            }
+            push(chars[start..i].iter().collect::<String>().to_lowercase());
+        } else {
+            i += 1;
+        }
+    }
+    terms
 }
 
 fn parse_input(input: &JsonObject) -> Result<Input, String> {
@@ -1092,7 +1354,7 @@ impl ToolHandler for MemoryTool {
     fn is_read_only_call(&self, call: &ToolCall) -> bool {
         matches!(
             call.input.get("action").and_then(Value::as_str),
-            Some("list" | "read")
+            Some("list" | "search" | "read")
         )
     }
     fn execute(
@@ -1107,6 +1369,90 @@ impl ToolHandler for MemoryTool {
                 Ok(text) => ToolResult::text(text),
                 Err(error) => ToolResult::error(error),
             })
+        })
+    }
+}
+
+/// Branch part that refreshes `lacus/memory/index` whenever memories or memory
+/// settings change mid-session, keeping `<lacus-state source="lacus/memory/index">`
+/// live without requiring a session restart.
+struct MemoryBranchPlugin {
+    phase: Key<BranchLifecycle>,
+    configure: Key<dyn ConfigureControl>,
+}
+
+impl MemoryBranchPlugin {
+    fn new(names: &Names<'_>) -> rutis::Result<Self> {
+        Ok(Self {
+            phase: names.key()?,
+            configure: names.key()?,
+        })
+    }
+}
+
+impl DynPlugin for MemoryBranchPlugin {
+    fn name(&self) -> &str {
+        "MemoryBranch"
+    }
+
+    fn injects(&self) -> Vec<TypeKey> {
+        vec![self.phase.erase(), self.configure.erase()]
+    }
+
+    fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
+        Box::pin(async move {
+            let phase = ctx.require_at(&self.phase)?;
+            let configure = ctx.require_at(&self.configure)?;
+            let lifecycle = ctx.cancellation_token();
+            let (wake, mut changed) = watch::channel(());
+            let wake_mem = wake.clone();
+            let sub_mem = ctx
+                .listen::<MemoryChanged>()
+                .name(MEMORY_CHANGES)
+                .on(move |_, _| {
+                    wake_mem.send_replace(());
+                    async { Ok(None) }
+                })?;
+            let sub_settings = ctx
+                .listen::<SettingsChanged>()
+                .name(settings_changes(SOURCE))
+                .on(move |_, _| {
+                    wake.send_replace(());
+                    async { Ok(None) }
+                })?;
+            changed.mark_unchanged();
+            let tasks = TaskTracker::new();
+            tasks.spawn(async move {
+                tokio::select! {
+                    _ = lifecycle.cancelled() => return,
+                    active = phase.activated() => if !active { return },
+                }
+                loop {
+                    tokio::select! {
+                        _ = lifecycle.cancelled() => return,
+                        _ = phase.closing() => return,
+                        result = changed.changed() => if result.is_err() { return },
+                    }
+                    let update = ConfigureUpdate {
+                        sources: targets([INDEX]),
+                        model: None,
+                    };
+                    tokio::select! {
+                        _ = lifecycle.cancelled() => return,
+                        result = configure.clone().configure(update) => if let Err(error) = result {
+                            tracing::warn!(%error, "Memory index refresh was not adopted");
+                        },
+                    }
+                }
+            });
+            ctx.effect(move || async move {
+                drop(sub_mem);
+                drop(sub_settings);
+                tasks.close();
+                tasks.wait().await;
+                Ok(())
+            })?;
+            Ok(Effect::Done)
         })
     }
 }

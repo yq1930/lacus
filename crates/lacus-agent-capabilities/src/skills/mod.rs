@@ -334,7 +334,9 @@ impl SkillView {
     }
 
     /// The Skill `name` names: the one of that name, else the one Skill whose
-    /// name ends with `:<name>`, so a plugin's Skill is found without its prefix.
+    /// name ends with `:<name>`, else a unique case/hyphen/underscore normalized
+    /// match (full name or suffix after `:`), so minor punctuation/casing slips
+    /// still load the right skill.
     pub fn find(&self, name: &str) -> Option<&Arc<SkillDefinition>> {
         if name.is_empty() {
             return None;
@@ -347,12 +349,107 @@ impl SkillView {
             .skills
             .values()
             .filter(|skill| skill.name.ends_with(&suffix));
-        let found = matches.next()?;
-        if matches.next().is_some() {
+        if let Some(found) = matches.next() {
+            return matches.next().is_none().then_some(found);
+        }
+        let target = normalize_skill_name(name);
+        if target.is_empty() {
+            return None;
+        }
+        let mut normalized = self.skills.values().filter(|skill| {
+            normalize_skill_name(&skill.name) == target
+                || skill
+                    .name
+                    .rsplit_once(':')
+                    .is_some_and(|(_, tail)| normalize_skill_name(tail) == target)
+        });
+        let found = normalized.next()?;
+        if normalized.next().is_some() {
             return None;
         }
         Some(found)
     }
+
+    /// Top `max` similar model-invocable skill names for error recovery.
+    pub fn suggest(&self, name: &str, max: usize) -> Vec<&str> {
+        let target = normalize_skill_name(name);
+        if target.is_empty() || max == 0 {
+            return Vec::new();
+        }
+        let target_tokens: Vec<&str> = target.split('-').filter(|t| !t.is_empty()).collect();
+        let mut scored: Vec<(usize, &str)> = self
+            .skills
+            .values()
+            .filter(|skill| skill.model_invocable)
+            .filter_map(|skill| {
+                let candidate = normalize_skill_name(&skill.name);
+                let tail = skill
+                    .name
+                    .rsplit_once(':')
+                    .map(|(_, t)| normalize_skill_name(t))
+                    .unwrap_or_else(|| candidate.clone());
+                let mut score = 0usize;
+                if candidate.contains(&target) || target.contains(&tail) {
+                    score += 100;
+                }
+                for token in &target_tokens {
+                    if candidate.contains(token) {
+                        score += 25;
+                    }
+                }
+                let dist = skill_edit_distance(&target, &tail);
+                let limit = (target.len().max(tail.len()) / 3).max(2);
+                if dist <= limit {
+                    score += 60usize.saturating_sub(dist * 15);
+                }
+                (score > 0).then_some((score, skill.name.as_str()))
+            })
+            .collect();
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+        scored.into_iter().take(max).map(|(_, name)| name).collect()
+    }
+}
+
+fn normalize_skill_name(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    let mut prev_sep = false;
+    for ch in name.trim().chars() {
+        if matches!(ch, '-' | '_' | ' ' | '\t') {
+            if !prev_sep && !out.is_empty() {
+                out.push('-');
+                prev_sep = true;
+            }
+        } else {
+            out.push(ch.to_ascii_lowercase());
+            prev_sep = false;
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    out
+}
+
+fn skill_edit_distance(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    if a.is_empty() {
+        return b.len();
+    }
+    if b.is_empty() {
+        return a.len();
+    }
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut curr = vec![0; b.len() + 1];
+    for (i, &ca) in a.iter().enumerate() {
+        curr[0] = i + 1;
+        for (j, &cb) in b.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[b.len()]
 }
 
 /// Renders the model-facing Skill list: every model-invocable Skill's name is

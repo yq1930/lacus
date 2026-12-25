@@ -99,10 +99,24 @@ async fn scan(root: PathBuf, kind: RootKind) -> Result<RootSnapshot, SkillIssue>
         })
 }
 
-/// Scans one scope's own root, then its Claude Code directory when present.
+/// Finds the nearest enclosing Git repository root strictly above `cwd`.
+fn find_enclosing_git_root(cwd: &Path) -> Option<PathBuf> {
+    let mut cursor = cwd.parent();
+    while let Some(dir) = cursor {
+        if dir.join(".git").exists() {
+            return Some(dir.to_path_buf());
+        }
+        cursor = dir.parent();
+    }
+    None
+}
+
+/// Scans one scope's own root, then its Claude Code directory when present,
+/// plus optional enclosing Git repository root fallback (for monorepo subdirs).
 async fn scan_scope(
     root: PathBuf,
     claude: Option<PathBuf>,
+    fallback: Option<(PathBuf, Option<PathBuf>)>,
     kind: RootKind,
 ) -> Result<RootSnapshot, SkillIssue> {
     let path = root.clone();
@@ -110,6 +124,23 @@ async fn scan_scope(
         let mut snapshot = scan_root(&path, kind.clone())?;
         if let Some(claude) = claude {
             scan_claude(&claude, &kind, &mut snapshot);
+        }
+        if let Some((repo_root, repo_claude)) = fallback {
+            let mut seen: std::collections::HashSet<String> = snapshot
+                .skills
+                .iter()
+                .map(|skill| skill.name.clone())
+                .collect();
+            if let Ok(mut repo_snap) = scan_root(&repo_root, kind.clone()) {
+                if let Some(repo_claude) = repo_claude {
+                    scan_claude(&repo_claude, &kind, &mut repo_snap);
+                }
+                for skill in repo_snap.skills {
+                    if seen.insert(skill.name.clone()) {
+                        snapshot.skills.push(skill);
+                    }
+                }
+            }
         }
         Ok(snapshot)
     })
@@ -152,9 +183,13 @@ impl SkillsCatalog {
         }
     }
 
-    /// The project root of `cwd`, unless it is the user root, and its Claude
-    /// Code directory, `cwd/.claude`, unless it is the user's.
-    async fn project_scope(&self, cwd: &Path) -> Option<(PathBuf, Option<PathBuf>)> {
+    /// The project root of `cwd`, unless it is the user root, its Claude Code
+    /// directory, `cwd/.claude`, unless it is the user's, and an optional
+    /// enclosing Git repository root fallback when `cwd` is a subdirectory.
+    async fn project_scope(
+        &self,
+        cwd: &Path,
+    ) -> Option<(PathBuf, Option<PathBuf>, Option<(PathBuf, Option<PathBuf>)>)> {
         let root = cwd.join(SKILLS_DIR);
         if Self::same_as(self.canonical_user_root.as_ref(), &root).await {
             return None;
@@ -162,7 +197,24 @@ impl SkillsCatalog {
         let claude = cwd.join(CLAUDE_DIR);
         let claude =
             (!Self::same_as(self.canonical_user_claude.as_ref(), &claude).await).then_some(claude);
-        Some((root, claude))
+        let fallback = if let Some(repo_dir) = find_enclosing_git_root(cwd) {
+            let repo_root = repo_dir.join(SKILLS_DIR);
+            if Self::same_as(self.canonical_user_root.as_ref(), &repo_root).await {
+                None
+            } else {
+                let repo_claude = repo_dir.join(CLAUDE_DIR);
+                let repo_claude = (!Self::same_as(
+                    self.canonical_user_claude.as_ref(),
+                    &repo_claude,
+                )
+                .await)
+                    .then_some(repo_claude);
+                Some((repo_root, repo_claude))
+            }
+        } else {
+            None
+        };
+        Some((root, claude, fallback))
     }
 
     /// A scope root (and its Claude Code directory) that cannot be read on
@@ -170,10 +222,11 @@ impl SkillsCatalog {
     async fn first_scan(
         root: PathBuf,
         claude: Option<PathBuf>,
+        fallback: Option<(PathBuf, Option<PathBuf>)>,
         kind: RootKind,
     ) -> Arc<RootSnapshot> {
         Arc::new(
-            scan_scope(root, claude, kind)
+            scan_scope(root, claude, fallback, kind)
                 .await
                 .unwrap_or_else(|issue| RootSnapshot {
                     skills: Vec::new(),
@@ -227,7 +280,7 @@ impl SkillsCatalog {
                 .collect();
             let missing_project = project_scope
                 .as_ref()
-                .filter(|(root, _)| !state.projects.contains_key(root))
+                .filter(|(root, _, _)| !state.projects.contains_key(root))
                 .cloned();
             (state.user.is_none(), missing_plugins, missing_project)
         };
@@ -236,7 +289,7 @@ impl SkillsCatalog {
             let root = self.user_root.clone();
             let claude = Some(self.user_claude.clone());
             scans.push(Box::pin(async move {
-                Scanned::User(Self::first_scan(root, claude, RootKind::User).await)
+                Scanned::User(Self::first_scan(root, claude, None, RootKind::User).await)
             }));
         }
         for (plugin, registration) in missing_plugins {
@@ -249,12 +302,13 @@ impl SkillsCatalog {
                 }
             }));
         }
-        if let Some((root, claude)) = missing_project {
+        if let Some((root, claude, fallback)) = missing_project {
             let scan_root = root.clone();
             scans.push(Box::pin(async move {
                 Scanned::Project {
                     root,
-                    snapshot: Self::first_scan(scan_root, claude, RootKind::Project).await,
+                    snapshot: Self::first_scan(scan_root, claude, fallback, RootKind::Project)
+                        .await,
                 }
             }));
         }
@@ -294,7 +348,7 @@ impl SkillsCatalog {
                 }
             }
         }
-        let project_root = project_scope.as_ref().map(|(root, _)| root.clone());
+        let project_root = project_scope.as_ref().map(|(root, _, _)| root.clone());
         let roots =
             std::iter::once((
                 SkillSource::User,
@@ -512,6 +566,7 @@ impl SkillsCatalog {
                 scan_scope(
                     self.user_root.clone(),
                     Some(self.user_claude.clone()),
+                    None,
                     RootKind::User,
                 )
                 .await
@@ -520,8 +575,8 @@ impl SkillsCatalog {
             false => None,
         };
         let project = match project_scope {
-            Some((root, claude)) => {
-                let snapshot = scan_scope(root.clone(), claude, RootKind::Project)
+            Some((root, claude, fallback)) => {
+                let snapshot = scan_scope(root.clone(), claude, fallback, RootKind::Project)
                     .await
                     .map_err(root_error)?;
                 Some((root, snapshot))
@@ -816,6 +871,7 @@ impl SkillsCatalog {
         let snapshot = scan_scope(
             self.user_root.clone(),
             Some(self.user_claude.clone()),
+            None,
             RootKind::User,
         )
         .await
