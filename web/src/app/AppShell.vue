@@ -199,7 +199,7 @@ function terminalPaneFocused(): boolean {
   return active instanceof Element && active.closest(".terminal-panel, .terminal-frame") !== null
 }
 
-function openComposerMenu(menu: "mode" | "model" | "attach", dry = false): boolean {
+function openComposerMenu(menu: "mode" | "model" | "attach" | "cycleEffort", dry = false): boolean {
   if (route.name !== "chat-new" && route.name !== "chat-session") return false
   if (!dry) ui.requestComposerMenu(activePane.value, menu)
   return true
@@ -318,6 +318,7 @@ const commands: Record<ShortcutCommand, (dry?: boolean) => boolean> = {
   },
   openModeMenu: (dry) => openComposerMenu("mode", dry),
   openModelMenu: (dry) => openComposerMenu("model", dry),
+  cycleEffort: (dry) => openComposerMenu("cycleEffort", dry),
   attachFiles: (dry) => openComposerMenu("attach", dry),
   switchPane,
   findInSession: (dry) => {

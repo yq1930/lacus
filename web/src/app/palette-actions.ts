@@ -65,6 +65,7 @@ const SHELL_COMMANDS: readonly { command: ShortcutCommand; icon: Component }[] =
   { command: "switchPane", icon: ArrowLeftRight },
   { command: "openModeMenu", icon: ShieldCheck },
   { command: "openModelMenu", icon: Brain },
+  { command: "cycleEffort", icon: Sparkles },
   { command: "attachFiles", icon: Paperclip },
   { command: "cycleTranscriptMode", icon: Eye },
   { command: "toggleSidebar", icon: PanelLeft },

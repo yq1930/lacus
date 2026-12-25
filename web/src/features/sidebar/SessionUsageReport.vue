@@ -8,8 +8,10 @@ import type { ModelEfficiencySettings } from "../../rpc/general-settings"
 import { useChatStore, type SessionMember } from "../../stores/chat"
 import { useConnectionStore } from "../../stores/connection"
 import { useModelsStore } from "../../stores/models"
+import { SESSION_BUDGET_PRESETS, usePreferencesStore } from "../../stores/preferences"
 import { useToastStore } from "../../stores/toast"
 import { useUiStore } from "../../stores/ui"
+import UiSelect, { type UiSelectOption } from "../../components/UiSelect.vue"
 import { readSessionStats } from "../../rpc/read"
 import { addUsage, cacheHitRatio, formatShare, formatTokens, usageSummary } from "../session/composer/usage-format"
 import { computeContextBreakdown, type HeavyContextItem } from "./context-breakdown"
@@ -32,9 +34,11 @@ const { t, locale } = useI18n()
 const chat = useChatStore()
 const connection = useConnectionStore()
 const models = useModelsStore()
+const preferences = usePreferencesStore()
 const toast = useToastStore()
 const ui = useUiStore()
 const usageHeadingId = useId()
+const budgetSelectId = useId()
 
 const view = computed(() => chat.views[props.sessionId])
 const report = ref<UsageReport>()
@@ -174,7 +178,7 @@ function money(value: number): string | undefined {
   const format = moneyFormat.value
   return value < 0.01 ? `<${format.format(0.01)}` : format.format(value)
 }
-const cost = computed(() => {
+const costValue = computed(() => {
   const leader = report.value
   if (leader === undefined) return undefined
   let priced = false
@@ -188,8 +192,31 @@ const cost = computed(() => {
   for (const member of members.value) {
     if (member.report !== undefined) add(reportCost(member.report, priceOf, chat.views[member.sessionId]?.model))
   }
-  return priced ? money(total) : undefined
+  return priced ? total : undefined
 })
+const cost = computed(() => costValue.value === undefined ? undefined : money(costValue.value))
+const budgetOptions = computed<UiSelectOption[]>(() => SESSION_BUDGET_PRESETS.map((amount) => ({
+  value: String(amount),
+  label: amount === 0 ? t("usage.budgetOff") : moneyFormat.value.format(amount),
+})))
+const budgetState = computed(() => {
+  const cap = preferences.sessionBudgetUsd
+  if (cap <= 0) return undefined
+  const spent = costValue.value ?? 0
+  const ratio = Math.min(1, Math.max(0, spent / cap))
+  const percent = Math.round((spent / cap) * 100)
+  return {
+    capLabel: moneyFormat.value.format(cap),
+    spentLabel: money(spent) ?? moneyFormat.value.format(0),
+    percent,
+    width: `${ratio * 100}%`,
+    tone: spent >= cap ? "danger" : spent >= cap * 0.8 ? "warning" : "primary",
+  }
+})
+function selectBudget(value: string): void {
+  const parsed = Number(value)
+  if (Number.isFinite(parsed) && parsed >= 0) preferences.sessionBudgetUsd = parsed
+}
 const savings = computed(() => {
   const leader = report.value
   if (leader === undefined) return undefined
@@ -432,6 +459,18 @@ onBeforeUnmount(() => {
         <li v-if="cost !== undefined"><span>{{ t("usage.estimatedCost") }}</span><small>{{ cost }}</small></li>
         <li v-if="savings !== undefined" class="usage-saving"><span>{{ t("usage.cacheSavings") }}</span><span class="ui-badge" data-tone="primary" data-size="sm">{{ savings }}</span></li>
       </ul>
+      <div class="usage-budget">
+        <div class="usage-budget-head">
+          <label :for="budgetSelectId">{{ t("usage.budgetTitle") }}</label>
+          <UiSelect :id="budgetSelectId" :model-value="String(preferences.sessionBudgetUsd)" :options="budgetOptions" size="sm" placement="end" @change="selectBudget" />
+        </div>
+        <template v-if="budgetState">
+          <div class="usage-budget-bar" role="progressbar" :aria-valuenow="budgetState.percent" aria-valuemin="0" aria-valuemax="100">
+            <span class="usage-budget-fill" :data-tone="budgetState.tone" :style="{ width: budgetState.width }" />
+          </div>
+          <p class="usage-budget-meta" :data-tone="budgetState.tone">{{ t("usage.budgetProgress", { spent: budgetState.spentLabel, cap: budgetState.capLabel, percent: budgetState.percent }) }}</p>
+        </template>
+      </div>
       <aside v-if="showExtendedCacheAdvisory && cacheAdvisory" class="usage-advisory" :aria-label="t('usage.extendedCacheTitle')">
         <div class="usage-advisory-copy">
           <strong>{{ t("usage.extendedCacheTitle") }}</strong>
@@ -528,6 +567,16 @@ onBeforeUnmount(() => {
 .usage-heavy-label { min-width: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .usage-heavy-tokens { flex: none; color: var(--primary-ink); background: var(--primary-soft); font-family: var(--font-mono); }
 .usage-loaded-note { margin: var(--space-1) 0 0; padding: 0 var(--space-2); color: var(--muted-foreground); font-size: var(--text-2xs); line-height: var(--leading-snug); }
+.usage-budget { display: grid; gap: 6px; margin-top: var(--space-2); padding-top: var(--space-2); border-top: 1px solid var(--border); }
+.usage-budget-head { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); font-size: var(--text-xs); color: var(--fg-2); }
+.usage-budget-head :deep(.ui-select) { width: auto; flex: none; }
+.usage-budget-bar { height: 5px; overflow: hidden; border-radius: var(--radius-pill); background: var(--muted); }
+.usage-budget-fill { display: block; height: 100%; background: var(--primary); transition: width var(--duration-slow) var(--ease-out); }
+.usage-budget-fill[data-tone="warning"] { background: var(--warning); }
+.usage-budget-fill[data-tone="danger"] { background: var(--danger); }
+.usage-budget-meta { margin: 0; font-family: var(--font-mono); font-size: var(--text-2xs); font-variant-numeric: tabular-nums; color: var(--muted-foreground); }
+.usage-budget-meta[data-tone="warning"] { color: color-mix(in oklab, var(--warning) 78%, var(--foreground)); }
+.usage-budget-meta[data-tone="danger"] { color: var(--danger); }
 @media (prefers-reduced-motion: reduce) {
   .usage-heavy-chevron, .usage-composition-seg, .usage-heavy-item { transition: none; }
   .usage-heavy[open] > .usage-heavy-list { animation: none; }

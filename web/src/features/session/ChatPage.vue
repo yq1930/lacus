@@ -47,20 +47,25 @@ import type { ShellMode } from "../../rpc/shell"
 import { useChatStore } from "../../stores/chat"
 import { useConnectionStore } from "../../stores/connection"
 import { useModelsStore } from "../../stores/models"
+import { usePreferencesStore } from "../../stores/preferences"
 import { useSessionsStore } from "../../stores/sessions"
 import { useToastStore } from "../../stores/toast"
 import { usePanesStore } from "../../stores/panes"
 import { useUiStore, type Pane } from "../../stores/ui"
 import { classifyDroppedItems, readDroppedFile, type DesktopDropEvent } from "../../desktop"
 import { totalPendingMemberApprovals } from "../panes/members/member-live"
+import { sessionEstimatedCost } from "../sidebar/session-metrics"
+import { formatUsd } from "./composer/usage-format"
+import { EFFICIENCY_PRESETS, editModelEfficiency, supportsModelEfficiency } from "../settings/model-efficiency"
 
 defineOptions({ name: "ChatPage" })
 
 /** A Session's transcript and composer; `pane` is "split" for the one shown beside the routed Session. */
 const props = defineProps<{ sessionId: string; pane?: Pane; message?: unknown }>()
 const active = ref(true)
-const { t } = useI18n()
+const { t, locale } = useI18n()
 const models = useModelsStore()
+const preferences = usePreferencesStore()
 const chat = useChatStore()
 const connection = useConnectionStore()
 const sessions = useSessionsStore()
@@ -509,6 +514,50 @@ watch(() => [props.sessionId, view.value?.status, usageReportAvailable.value] as
 }, { immediate: true })
 watch(() => view.value?.running, (running, before) => {
   if (before === true && running === false && usageReportAvailable.value) void readUsageReport()
+})
+
+/** Per-session USD soft budget guardrail: warns once at 80% and once at 100% per budget cap. */
+const sessionCostUsd = computed(() => sessionEstimatedCost(view.value, (id) => models.priceOf(id)))
+const budgetAlerted = new Map<string, { warn?: number; cap?: number }>()
+watch([() => props.sessionId, sessionCostUsd, () => preferences?.sessionBudgetUsd ?? 0, active], ([sessionId, cost, cap, isActive]) => {
+  if (!isActive || cap <= 0 || cost === undefined || !Number.isFinite(cost) || cost <= 0) return
+  const seen = budgetAlerted.get(sessionId) ?? {}
+  const currentLocale = locale?.value ?? "en"
+  const capLabel = formatUsd(cap, currentLocale) ?? `$${cap}`
+  const spentLabel = formatUsd(cost, currentLocale) ?? `$${cost.toFixed(2)}`
+  const economyAction = supportsModelEfficiency()
+    ? {
+        label: t("usage.budgetSwitchEconomy"),
+        run: () => {
+          void editModelEfficiency(EFFICIENCY_PRESETS.economy)
+            .then(() => toast.push({ tone: "success", title: t("switcher.optionSet", { setting: t("switcher.efficiencyPreset"), option: t("switcher.presetEconomy") }) }))
+            .catch(failure)
+        },
+      }
+    : undefined
+  if (cost >= cap && seen.cap !== cap) {
+    seen.cap = cap
+    seen.warn = cap
+    budgetAlerted.set(sessionId, seen)
+    const action = view.value?.running
+      ? { label: t("usage.budgetStopRun"), run: () => { void stop() } }
+      : economyAction
+    toast.push({
+      tone: "danger",
+      title: t("usage.budgetCapTitle", { cap: capLabel, spent: spentLabel }),
+      ...(action === undefined ? {} : { action }),
+      durationMs: 8000,
+    })
+  } else if (cost >= cap * 0.8 && cost < cap && seen.warn !== cap) {
+    seen.warn = cap
+    budgetAlerted.set(sessionId, seen)
+    toast.push({
+      tone: "info",
+      title: t("usage.budgetWarnTitle", { percent: Math.round((cost / cap) * 100), cap: capLabel }),
+      ...(economyAction === undefined ? {} : { action: economyAction }),
+      durationMs: 6000,
+    })
+  }
 })
 
 /** Reads the main line's context window again, for the Session still shown. */

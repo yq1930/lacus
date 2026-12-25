@@ -16,6 +16,7 @@ import { useFilesStore } from "../../../stores/files"
 import { usePanesStore } from "../../../stores/panes"
 import { localUrl, usePreviewsStore } from "../../../stores/previews"
 import { useSessionsStore } from "../../../stores/sessions"
+import { useTerminalsStore } from "../../../stores/terminals"
 import { useToastStore } from "../../../stores/toast"
 import { useUiStore } from "../../../stores/ui"
 import { searchTerminalBuffer, type TerminalSearchMatch } from "./terminal-search"
@@ -34,6 +35,7 @@ const appearance = useAppearanceStore()
 const files = useFilesStore()
 const previews = usePreviewsStore()
 const sessions = useSessionsStore()
+const terminals = useTerminalsStore()
 const toast = useToastStore()
 const host = ref<HTMLDivElement>()
 const selection = ref("")
@@ -383,9 +385,13 @@ async function pump(): Promise<void> {
         findInvalid.value = false
       }
       if (chunk.data !== "") {
+        terminals.appendRecent(props.terminalId, chunk.data, chunk.reset)
         if (chunk.reset) terminal.write(chunk.data, () => { if (!disposed && terminal !== undefined && findOpen.value) runSearch() })
         else terminal.write(chunk.data)
-      } else if (chunk.reset && findOpen.value) runSearch()
+      } else if (chunk.reset) {
+        terminals.appendRecent(props.terminalId, "", true)
+        if (findOpen.value) runSearch()
+      }
       cursor = chunk.cursor
       if (chunk.exited) {
         exited = true

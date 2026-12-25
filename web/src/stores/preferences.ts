@@ -14,12 +14,17 @@ export const QUICK_ENTRY_DEFAULT = "Control+Alt+KeyL"
 /** The auto-compaction windows offered for new Sessions, in tokens; 0 follows the model. */
 export const AUTO_COMPACT_WINDOWS: readonly number[] = [0, 64_000, 100_000, 128_000, 160_000, 200_000, 256_000, 400_000, 512_000]
 
+/** Per-session soft spend budget presets in USD; 0 disables budget alerts. */
+export const SESSION_BUDGET_PRESETS: readonly number[] = [0, 1, 2, 5, 10, 25]
+
 type Persisted = {
   transcriptView: TranscriptView
   keepAwake: boolean
   autoArchive: boolean
   /** New Sessions compact as if the model's window were this many tokens; 0 leaves the model's own. */
   autoCompactWindow: number
+  /** Per-session soft USD spend alert cap; 0 disables alerts. */
+  sessionBudgetUsd: number
   /** The transcript shows keys, tokens and passwords masked. */
   maskSecrets: boolean
   /** The desktop app shows its menu bar item. */
@@ -41,16 +46,19 @@ function isView(value: unknown): value is TranscriptView {
 
 /** localStorage is outside the app: read it once, keeping only well-formed fields. */
 function readPersisted(): Persisted {
-  const fallback: Persisted = { transcriptView: "normal", keepAwake: true, autoArchive: false, autoCompactWindow: 0, maskSecrets: true, menuBar: true, quickEntry: QUICK_ENTRY_DEFAULT, desktopNotify: true, desktopNotifyFinished: true, desktopNotifyApproval: true, desktopNotifyQuestion: true, desktopNotifySound: true }
+  const fallback: Persisted = { transcriptView: "normal", keepAwake: true, autoArchive: false, autoCompactWindow: 0, sessionBudgetUsd: 0, maskSecrets: true, menuBar: true, quickEntry: QUICK_ENTRY_DEFAULT, desktopNotify: true, desktopNotifyFinished: true, desktopNotifyApproval: true, desktopNotifyQuestion: true, desktopNotifySound: true }
   try {
     const value: unknown = JSON.parse(localStorage.getItem(STORAGE_KEY) ?? "null")
     if (value === null || typeof value !== "object" || Array.isArray(value)) return fallback
     const stored = value as Record<string, unknown>
+    const rawBudget = stored.sessionBudgetUsd
+    const sessionBudgetUsd = typeof rawBudget === "number" && Number.isFinite(rawBudget) && rawBudget >= 0 && rawBudget <= 1000 ? rawBudget : fallback.sessionBudgetUsd
     return {
       transcriptView: isView(stored.transcriptView) ? stored.transcriptView : fallback.transcriptView,
       keepAwake: typeof stored.keepAwake === "boolean" ? stored.keepAwake : fallback.keepAwake,
       autoArchive: typeof stored.autoArchive === "boolean" ? stored.autoArchive : fallback.autoArchive,
       autoCompactWindow: AUTO_COMPACT_WINDOWS.includes(stored.autoCompactWindow as number) ? stored.autoCompactWindow as number : fallback.autoCompactWindow,
+      sessionBudgetUsd,
       maskSecrets: typeof stored.maskSecrets === "boolean" ? stored.maskSecrets : fallback.maskSecrets,
       menuBar: typeof stored.menuBar === "boolean" ? stored.menuBar : fallback.menuBar,
       quickEntry: typeof stored.quickEntry === "string" && /^[A-Za-z0-9+]{0,64}$/.test(stored.quickEntry) ? stored.quickEntry : fallback.quickEntry,
@@ -77,6 +85,7 @@ export const usePreferencesStore = defineStore("preferences", () => {
   const keepAwake = ref(persisted.keepAwake)
   const autoArchive = ref(persisted.autoArchive)
   const autoCompactWindow = ref(persisted.autoCompactWindow)
+  const sessionBudgetUsd = ref(persisted.sessionBudgetUsd)
   const maskSecrets = ref(persisted.maskSecrets)
   const menuBar = ref(persisted.menuBar)
   const quickEntry = ref(persisted.quickEntry)
@@ -86,13 +95,14 @@ export const usePreferencesStore = defineStore("preferences", () => {
   const desktopNotifyQuestion = ref(persisted.desktopNotifyQuestion)
   const desktopNotifySound = ref(persisted.desktopNotifySound)
   const openWith = ref(persisted.openWith)
-  watch([transcriptView, keepAwake, autoArchive, autoCompactWindow, maskSecrets, menuBar, quickEntry, desktopNotify, desktopNotifyFinished, desktopNotifyApproval, desktopNotifyQuestion, desktopNotifySound, openWith], () => {
+  watch([transcriptView, keepAwake, autoArchive, autoCompactWindow, sessionBudgetUsd, maskSecrets, menuBar, quickEntry, desktopNotify, desktopNotifyFinished, desktopNotifyApproval, desktopNotifyQuestion, desktopNotifySound, openWith], () => {
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify({
         transcriptView: transcriptView.value,
         keepAwake: keepAwake.value,
         autoArchive: autoArchive.value,
         autoCompactWindow: autoCompactWindow.value,
+        sessionBudgetUsd: sessionBudgetUsd.value,
         maskSecrets: maskSecrets.value,
         menuBar: menuBar.value,
         quickEntry: quickEntry.value,
@@ -111,6 +121,7 @@ export const usePreferencesStore = defineStore("preferences", () => {
     adopt(keepAwake, stored.keepAwake)
     adopt(autoArchive, stored.autoArchive)
     adopt(autoCompactWindow, stored.autoCompactWindow)
+    adopt(sessionBudgetUsd, stored.sessionBudgetUsd)
     adopt(maskSecrets, stored.maskSecrets)
     adopt(menuBar, stored.menuBar)
     adopt(quickEntry, stored.quickEntry)
@@ -122,5 +133,5 @@ export const usePreferencesStore = defineStore("preferences", () => {
     adopt(openWith, stored.openWith)
   })
 
-  return { transcriptView, keepAwake, autoArchive, autoCompactWindow, maskSecrets, menuBar, quickEntry, desktopNotify, desktopNotifyFinished, desktopNotifyApproval, desktopNotifyQuestion, desktopNotifySound, openWith }
+  return { transcriptView, keepAwake, autoArchive, autoCompactWindow, sessionBudgetUsd, maskSecrets, menuBar, quickEntry, desktopNotify, desktopNotifyFinished, desktopNotifyApproval, desktopNotifyQuestion, desktopNotifySound, openWith }
 })

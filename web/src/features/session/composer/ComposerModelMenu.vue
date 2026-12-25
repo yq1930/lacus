@@ -11,6 +11,7 @@ import { useToastStore } from "../../../stores/toast"
 import { withKeys } from "../../../app/shortcuts"
 import { moveInMenu } from "../../../components/menu-keys"
 import { clampPopoverX } from "../../../components/popover-clamp"
+import { fuzzyMatch, fuzzySegments } from "../../../fuzzy-match"
 import { formatModelPriceMeta, formatModelPriceTooltip, type ModelPriceLabels } from "./model-meta"
 
 /**
@@ -161,7 +162,30 @@ const pinnedOptions = computed(() => pinned.value.flatMap((entry) => {
 }))
 const showSearch = computed(() => options.value.length > 6)
 const needle = computed(() => query.value.trim().toLocaleLowerCase())
-const searchResults = computed(() => needle.value === "" ? [] : options.value.filter((option) => [option.name, option.modelId, option.providerName].some((value) => value.toLocaleLowerCase().includes(needle.value))))
+const searchScored = computed(() => {
+  const q = query.value.trim()
+  if (q === "") return [] as Array<{ option: Option; score: number; nameRanges: Array<[number, number]> }>
+  const scored: Array<{ option: Option; score: number; nameRanges: Array<[number, number]> }> = []
+  for (const option of options.value) {
+    const byName = fuzzyMatch(q, option.name)
+    const byId = fuzzyMatch(q, option.modelId)
+    const byProvider = fuzzyMatch(q, option.providerName)
+    const best = Math.max(
+      byName ? byName.score + 20 : Number.NEGATIVE_INFINITY,
+      byId ? byId.score + 10 : Number.NEGATIVE_INFINITY,
+      byProvider ? byProvider.score : Number.NEGATIVE_INFINITY,
+    )
+    if (!Number.isFinite(best)) continue
+    scored.push({ option, score: best, nameRanges: byName?.ranges ?? [] })
+  }
+  return scored.sort((left, right) => right.score - left.score || left.option.name.localeCompare(right.option.name))
+})
+const searchResults = computed(() => searchScored.value.map((item) => item.option))
+const searchRanges = computed(() => new Map(searchScored.value.map((item) => [`${item.option.providerId}\u0000${item.option.modelId}`, item.nameRanges])))
+function optionNameSegments(option: Option) {
+  const ranges = searchRanges.value.get(`${option.providerId}\u0000${option.modelId}`)
+  return ranges !== undefined && ranges.length > 0 ? fuzzySegments(option.name, ranges) : [{ text: option.name, hit: false }]
+}
 const searching = computed(() => showSearch.value && needle.value !== "")
 function providerGroups(list: readonly Option[]): { providerId: string; name: string; options: Option[] }[] {
   const byProvider = new Map<string, { providerId: string; name: string; options: Option[] }>()
@@ -475,6 +499,17 @@ function chooseEffort(effort: string | undefined): void {
   if (effort !== props.effort) emit("effort", effort)
 }
 
+function cycleEffort(): boolean {
+  if (props.disabled || !props.effortSelectable || efforts.value.length === 0) return false
+  const order: Array<string | undefined> = [undefined, ...efforts.value]
+  const currentIndex = order.indexOf(props.effort)
+  const next = order[(currentIndex + 1) % order.length]
+  emit("effort", next)
+  const name = next === undefined ? t("composer.effortDefault") : label(next)
+  useToastStore().push({ tone: "info", title: t("composer.effortCycled", { effort: name }) })
+  return true
+}
+
 async function makeDefault(): Promise<void> {
   const model = props.model
   if (!model || savingDefault.value) return
@@ -567,17 +602,18 @@ function onSearchInputKey(event: KeyboardEvent): void {
 
 defineExpose({ open: () => {
   if (props.selectable && models.available && !props.disabled && details.value) details.value.open = true
-} })
+}, cycleEffort })
 </script>
 
 <template>
   <span v-if="!selectable || !models.available" class="ui-button model-trigger" data-variant="ghost" data-size="sm" aria-disabled="true">
     <span class="model-trigger-label">{{ triggerLabel }}</span>
   </span>
-  <details v-else ref="details" class="composer-popover model-menu" :class="{ 'is-disabled': disabled }" @toggle="onToggle">
+  <div v-else class="model-menu-group">
+  <details ref="details" class="composer-popover model-menu" :class="{ 'is-disabled': disabled }" @toggle="onToggle">
     <summary class="ui-button model-trigger" data-variant="ghost" data-size="sm" data-trailing aria-haspopup="menu" :tabindex="disabled ? -1 : undefined" :aria-disabled="disabled || undefined" v-tooltip="withKeys(highestEffort ? t('composer.effortHighestWarning') : model ? `${triggerLabel} · ${providerName}` : t('composer.command.models'), 'openModelMenu')">
       <span class="model-trigger-label">{{ triggerLabel }}</span>
-      <span v-if="effortLabel" class="model-trigger-effort" :data-highest="highestEffort || undefined">{{ effortLabel }}</span>
+      <span v-if="effortLabel && efforts.length === 0" class="model-trigger-effort" :data-highest="highestEffort || undefined">{{ effortLabel }}</span>
       <span v-if="tierBadge" class="model-trigger-tier">{{ tierBadge }}</span>
       <ChevronDown class="model-trigger-chevron" aria-hidden="true" />
     </summary>
@@ -607,7 +643,7 @@ defineExpose({ open: () => {
                   @click="select(option)"
                 >
                   <span class="model-option-head">
-                    <span class="model-name">{{ option.name }}</span>
+                    <span class="model-name"><template v-for="(seg, segIdx) in optionNameSegments(option)" :key="segIdx"><mark v-if="seg.hit" class="model-match">{{ seg.text }}</mark><template v-else>{{ seg.text }}</template></template></span>
                     <Check v-if="isCurrent(option)" :size="15" class="model-option-check" aria-hidden="true" />
                   </span>
                   <span v-if="option.meta" class="model-option-meta">{{ option.meta }}</span>
@@ -891,9 +927,31 @@ defineExpose({ open: () => {
       </div>
     </div>
   </details>
+  <button
+    v-if="effortSelectable && efforts.length > 0"
+    type="button"
+    class="ui-button effort-cycle-pill"
+    data-variant="ghost"
+    data-size="xs"
+    :data-highest="highestEffort || undefined"
+    :data-active="effort !== undefined || undefined"
+    :disabled="disabled"
+    :aria-label="t('composer.cycleEffortHint', { current: effortValueLabel })"
+    v-tooltip="withKeys(t('composer.cycleEffortHint', { current: effortValueLabel }), 'cycleEffort')"
+    @click.stop="cycleEffort()"
+  >
+    <TriangleAlert v-if="highestEffort" :size="11" aria-hidden="true" />
+    <span>{{ effortValueLabel }}</span>
+  </button>
+  </div>
 </template>
 
 <style scoped>
+.model-menu-group { display: inline-flex; min-width: 0; align-items: center; gap: 2px; }
+.effort-cycle-pill { flex: none; padding-inline: 7px; border-radius: var(--radius-pill); color: var(--muted-foreground); font-size: var(--text-xs); font-weight: var(--weight-medium); gap: 3px; white-space: nowrap; }
+.effort-cycle-pill[data-active] { background: var(--primary-soft); color: var(--primary-ink); }
+.effort-cycle-pill[data-highest] { background: var(--warning-soft); color: color-mix(in oklab, var(--warning) 76%, var(--foreground)); }
+.model-match { padding: 0 1px; border-radius: 2px; background: var(--primary-soft); color: var(--primary-ink); }
 .model-trigger { max-width: min(300px, 38vw); gap: 5px; padding-inline: 10px; border-radius: var(--radius-pill); color: var(--foreground); font-size: var(--text-sm); }
 .model-trigger[data-trailing] { padding-inline: 10px 8px; }
 .model-trigger-label { min-width: 0; overflow: hidden; font-weight: var(--weight-medium); line-height: 1.2; text-overflow: ellipsis; white-space: nowrap; }

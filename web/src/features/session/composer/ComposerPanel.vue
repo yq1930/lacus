@@ -2,7 +2,7 @@
 import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, useId, watch } from "vue"
 import { useRoute, useRouter } from "vue-router"
 import { useI18n } from "vue-i18n"
-import { ArrowUp, Check, Copy, CornerDownRight, Eraser, FileSearch, FileText, Folder, Gauge, History, Keyboard, Paperclip, Plus, Search, Square, SquareSlash, SquareTerminal, X } from "lucide-vue-next"
+import { ArrowUp, Check, Copy, CornerDownRight, Eraser, FileSearch, FileText, Folder, Gauge, History, Keyboard, Paperclip, Plus, Search, Sparkles, Square, SquareSlash, SquareTerminal, X } from "lucide-vue-next"
 import type { ContextUsage, DraftAttachments, FileCandidate, ModelId, PermissionPreset, PermissionPolicy, UsageReport } from "../../../rpc/protocol"
 import type { ShellMode } from "../../../rpc/shell"
 import { linkMentions, unlinkMentions, type FileMention } from "../../../mentions"
@@ -16,9 +16,13 @@ import { useConnectionStore } from "../../../stores/connection"
 import { useFilesStore } from "../../../stores/files"
 import { useGitStore } from "../../../stores/git"
 import { usePanesStore } from "../../../stores/panes"
-import { useSessionsStore } from "../../../stores/sessions"
+import { usePreferencesStore } from "../../../stores/preferences"
+import { useSessionsStore, workspaceName } from "../../../stores/sessions"
+import { useTerminalsStore } from "../../../stores/terminals"
 import { useToastStore } from "../../../stores/toast"
 import { useUiStore } from "../../../stores/ui"
+import { globalPromptHistory, recordPromptHistory } from "./prompt-history"
+import { fuzzyMatch } from "../../../fuzzy-match"
 import SessionUsageReport from "../../sidebar/SessionUsageReport.vue"
 import { clampPopoverX } from "../../../components/popover-clamp"
 import ComposerContextMenu, { type ContextActions } from "./ComposerContextMenu.vue"
@@ -533,8 +537,120 @@ const changedPathSet = computed(() => {
   return set
 })
 
+const SMART_CONTEXT_PREFIX = "smart://"
+const SMART_CONTEXT_MAX_CHARS = 6000
+type SmartContextId = "diff" | "staged" | "terminal" | "errors"
+const SMART_CONTEXT_ITEMS: readonly { id: SmartContextId; descKey: string }[] = [
+  { id: "diff", descKey: "composer.smartContext.diffDesc" },
+  { id: "staged", descKey: "composer.smartContext.stagedDesc" },
+  { id: "terminal", descKey: "composer.smartContext.terminalDesc" },
+  { id: "errors", descKey: "composer.smartContext.errorsDesc" },
+]
+const preferences = usePreferencesStore()
+const terminalsStore = useTerminalsStore()
+
+function isSmartCandidate(candidate: FileCandidate): boolean {
+  return candidate.absolutePath.startsWith(SMART_CONTEXT_PREFIX)
+}
+
+function smartContextDescription(candidate: FileCandidate): string | undefined {
+  if (!isSmartCandidate(candidate)) return undefined
+  const id = candidate.absolutePath.slice(SMART_CONTEXT_PREFIX.length) as SmartContextId
+  const found = SMART_CONTEXT_ITEMS.find((item) => item.id === id)
+  return found === undefined ? undefined : t(found.descKey)
+}
+
+function clipSmartContext(text: string): string {
+  if (text.length <= SMART_CONTEXT_MAX_CHARS) return text
+  return `${text.slice(0, SMART_CONTEXT_MAX_CHARS).trimEnd()}\n… (truncated)`
+}
+
+async function resolveSmartContext(id: SmartContextId): Promise<string | undefined> {
+  const sessionId = props.sessionId
+  const cwd = sessionId === undefined ? undefined : sessions.byId.get(sessionId)?.cwd
+  if (id === "diff" || id === "staged") {
+    if (cwd === undefined || !gitStore?.changesAvailable) {
+      toast.push({ tone: "info", title: t(id === "staged" ? "composer.smartContext.emptyStaged" : "composer.smartContext.emptyDiff") })
+      return undefined
+    }
+    const changes = await gitStore.changes(cwd)
+    const files = id === "staged" ? changes.staged : [...changes.unstaged, ...changes.untracked]
+    if (files.length === 0) {
+      toast.push({ tone: "info", title: t(id === "staged" ? "composer.smartContext.emptyStaged" : "composer.smartContext.emptyDiff") })
+      return undefined
+    }
+    const header = files.map((file) => `${file.status} ${file.path}`).join("\n")
+    const diffTargets = (id === "staged" ? changes.staged : changes.unstaged).filter((file) => !file.binary).slice(0, 4)
+    const diffs = await Promise.all(diffTargets.map((file) => gitStore.diff(cwd, file.path, id === "staged").catch(() => undefined)))
+    const chunks = diffs
+      .filter((entry): entry is NonNullable<typeof entry> => entry !== undefined && entry.diff.trim() !== "")
+      .map((entry) => `# ${entry.path}\n${entry.diff.trim()}`)
+    const body = chunks.length > 0 ? `${header}\n\n${chunks.join("\n\n")}` : header
+    return `\`\`\`diff\n${clipSmartContext(body)}\n\`\`\`\n`
+  }
+  if (id === "terminal") {
+    if (sessionId === undefined || terminalsStore === undefined) {
+      toast.push({ tone: "info", title: t("composer.smartContext.emptyTerminal") })
+      return undefined
+    }
+    const activeId = terminalsStore.active?.[sessionId]
+    const list = terminalsStore.bySession?.[sessionId] ?? []
+    const ordered = [
+      ...(activeId === undefined ? [] : [activeId]),
+      ...list.map((terminal) => terminal.terminalId).filter((terminalId) => terminalId !== activeId),
+    ]
+    let output = ""
+    for (const terminalId of ordered) {
+      const text = terminalsStore.recentTextOf(terminalId, 40)
+      if (text !== "") { output = text; break }
+    }
+    if (output === "") {
+      toast.push({ tone: "info", title: t("composer.smartContext.emptyTerminal") })
+      return undefined
+    }
+    return `\`\`\`text\n${clipSmartContext(output)}\n\`\`\`\n`
+  }
+  const view = sessionId === undefined ? undefined : chat.views[sessionId]
+  const rows = view?.structuralRows ?? view?.rows ?? []
+  const errors: string[] = []
+  for (let index = rows.length - 1; index >= 0 && errors.length < 6; index--) {
+    const row = rows[index]!
+    if (row.kind === "error") {
+      errors.push(`[error] ${row.text.trim()}`)
+    } else if (row.kind === "tool" && row.result?.isError === true) {
+      const body = row.result.text.trim()
+      errors.push(`[${row.name}] ${body === "" ? "Tool failed" : body.slice(0, 800)}`)
+    }
+  }
+  if (errors.length === 0) {
+    toast.push({ tone: "info", title: t("composer.smartContext.emptyErrors") })
+    return undefined
+  }
+  return `\`\`\`text\n${clipSmartContext(errors.reverse().join("\n\n"))}\n\`\`\`\n`
+}
+
+function acceptSmartContext(candidate: FileCandidate, replace: (inserted: string) => void): boolean {
+  if (!isSmartCandidate(candidate)) return false
+  const id = candidate.absolutePath.slice(SMART_CONTEXT_PREFIX.length) as SmartContextId
+  replace("")
+  void resolveSmartContext(id).then((snippet) => {
+    if (snippet === undefined) return
+    void insert(snippet)
+  }).catch((cause: unknown) => {
+    toast.push({
+      tone: "danger",
+      title: t("composer.smartContext.failed", { name: `@${id}` }),
+      description: cause instanceof Error ? cause.message : String(cause),
+    })
+  })
+  return true
+}
+
 /** Open and changed files already loaded come first in the `@` picker, with no extra request. */
-function mentionMark(candidate: FileCandidate): { rank: number; badge?: "open" | "changed" } | undefined {
+function mentionMark(candidate: FileCandidate): { rank: number; badge?: "open" | "changed" | "context" } | undefined {
+  if (isSmartCandidate(candidate)) {
+    return { rank: mentionQueryPath.value.trim() !== "" ? -1 : 3, badge: "context" }
+  }
   const sessionId = props.sessionId
   if (sessionId === undefined) return undefined
   const active = filesStore?.active?.[sessionId]
@@ -556,6 +672,18 @@ function localMentionCandidates(query: string): FileCandidate[] {
     if (candidate.absolutePath === "" || entries.has(candidate.absolutePath)) return
     entries.set(candidate.absolutePath, candidate)
   }
+  const trimmed = query.trim().toLowerCase()
+  const inGit = cwd !== undefined && gitStore?.places?.[cwd]?.root !== undefined
+  const hasTerminal = (terminalsStore?.bySession?.[sessionId] ?? []).some((terminal) => terminalsStore?.recentTextOf?.(terminal.terminalId, 1) !== "")
+  const view = chat.views[sessionId]
+  const hasErrors = (view?.structuralRows ?? view?.rows ?? []).some((row) => row.kind === "error" || (row.kind === "tool" && row.result?.isError === true))
+  for (const smart of SMART_CONTEXT_ITEMS) {
+    const relevant = (smart.id === "diff" || smart.id === "staged") ? inGit
+      : smart.id === "terminal" ? hasTerminal
+        : hasErrors
+    const matched = trimmed === "" ? relevant : fuzzyMatch(trimmed, smart.id) !== null
+    if (matched) add({ relativePath: smart.id, absolutePath: `${SMART_CONTEXT_PREFIX}${smart.id}`, dir: false })
+  }
   for (const file of filesStore?.bySession?.[sessionId] ?? []) {
     const relative = (file.view?.relativePath ?? (cwd === undefined ? file.path : workspacePath(file.path, cwd))).replace(/^\.\//, "")
     add({ relativePath: relative, absolutePath: file.path, dir: false })
@@ -569,7 +697,6 @@ function localMentionCandidates(query: string): FileCandidate[] {
         add({ relativePath: relative, absolutePath: root === "" ? relative : `${root}/${relative}`, dir: false })
       }
     }
-    const view = chat.views[sessionId]
     if (view !== undefined) {
       for (const file of sessionChanges(view.structuralRows ?? view.rows, cwd)) {
         const relative = workspacePath(file.path, cwd).replace(/^\.\//, "")
@@ -597,7 +724,7 @@ function localMentionCandidates(query: string): FileCandidate[] {
     .slice(0, 40)
 }
 
-const { candidates, active: candidateActive, open: mentionOpen, shown: mentionShown, searching: mentionSearching, parsedQuery: mentionParsed, update: updateMention, accept: acceptCandidate, insert: insertFile, move: moveCandidate, dismiss: dismissMention, reset: resetMention } = useMentionPicker({ field, draft, focused, search: () => shellCommand.value === undefined ? props.searchFiles : undefined, resize, local: localMentionCandidates, mark: mentionMark })
+const { candidates, active: candidateActive, open: mentionOpen, shown: mentionShown, searching: mentionSearching, parsedQuery: mentionParsed, update: updateMention, accept: acceptCandidate, insert: insertFile, move: moveCandidate, dismiss: dismissMention, reset: resetMention } = useMentionPicker({ field, draft, focused, search: () => shellCommand.value === undefined ? props.searchFiles : undefined, resize, local: localMentionCandidates, mark: mentionMark, onAcceptSpecial: acceptSmartContext })
 const mentionQueryPath = computed(() => mentionParsed.value?.path ?? "")
 const mentionRange = computed(() => mentionParsed.value?.range)
 const mentionRangeLabel = computed(() => {
@@ -609,6 +736,7 @@ const { recall, forget: forgetRecall } = useHistoryRecall({ field, draft, histor
 const mentionMenuId = useId()
 const historyMenuId = useId()
 const historySearchOpen = ref(false)
+const historyScope = ref<"session" | "all">("session")
 const historySearchQuery = ref("")
 const historySearchIndex = ref(0)
 const historySearchInput = ref<HTMLInputElement>()
@@ -616,8 +744,8 @@ const historySearchPopover = ref<HTMLElement>()
 const historyComposing = ref(false)
 let savedHistoryDraft: { text: string; mentions: FileMention[]; start: number; end: number } | undefined
 
-type HistoryEntry = { key: string; raw: string; text: string; mentions: FileMention[]; lines: number; order: number }
-const dedupedHistory = computed<HistoryEntry[]>(() => {
+type HistoryEntry = { key: string; raw: string; text: string; mentions: FileMention[]; lines: number; order: number; workspace?: string }
+const sessionHistoryEntries = computed<HistoryEntry[]>(() => {
   const rawList = props.history ?? []
   const seen = new Set<string>()
   const entries: HistoryEntry[] = []
@@ -628,7 +756,7 @@ const dedupedHistory = computed<HistoryEntry[]>(() => {
     if (normalized === "" || seen.has(normalized)) continue
     seen.add(normalized)
     entries.push({
-      key: `${index}:${normalized.slice(0, 32)}`,
+      key: `s:${index}:${normalized.slice(0, 32)}`,
       raw,
       text: unlinked.text,
       mentions: unlinked.mentions,
@@ -638,6 +766,29 @@ const dedupedHistory = computed<HistoryEntry[]>(() => {
   }
   return entries
 })
+const globalHistoryEntries = computed<HistoryEntry[]>(() => {
+  const seen = new Set<string>()
+  const entries: HistoryEntry[] = []
+  for (let index = 0; index < globalPromptHistory.value.length; index++) {
+    const item = globalPromptHistory.value[index]!
+    const unlinked = unlinkMentions(item.text)
+    const normalized = unlinked.text.trim()
+    if (normalized === "" || seen.has(normalized)) continue
+    seen.add(normalized)
+    entries.push({
+      key: `g:${index}:${item.at}:${normalized.slice(0, 32)}`,
+      raw: item.text,
+      text: unlinked.text,
+      mentions: unlinked.mentions,
+      lines: lineCount(unlinked.text),
+      order: entries.length + 1,
+      ...(item.workspace ? { workspace: item.workspace } : {}),
+    })
+  }
+  return entries
+})
+const hasAnyHistory = computed(() => sessionHistoryEntries.value.length > 0 || globalHistoryEntries.value.length > 0)
+const dedupedHistory = computed<HistoryEntry[]>(() => historyScope.value === "all" ? globalHistoryEntries.value : sessionHistoryEntries.value)
 const historyTerms = computed(() => historySearchQuery.value.trim().toLocaleLowerCase().split(/\s+/).filter(Boolean))
 const historyHighlightPattern = computed<RegExp | null>(() => {
   const terms = historyTerms.value
@@ -649,11 +800,11 @@ const filteredHistory = computed(() => {
   const terms = historyTerms.value
   if (terms.length === 0) return dedupedHistory.value
   return dedupedHistory.value.filter((entry) => {
-    const lower = entry.text.toLocaleLowerCase()
+    const lower = `${entry.text} ${entry.workspace ?? ""}`.toLocaleLowerCase()
     return terms.every((term) => lower.includes(term))
   })
 })
-watch(historySearchQuery, () => { historySearchIndex.value = 0 })
+watch([historySearchQuery, historyScope], () => { historySearchIndex.value = 0 })
 watch([historySearchIndex, historySearchOpen], () => {
   if (!historySearchOpen.value) return
   void nextTick(() => {
@@ -678,7 +829,8 @@ function historyHighlightParts(value: string): Array<{ text: string; hit: boolea
 }
 
 function openHistorySearch(): void {
-  if (dedupedHistory.value.length === 0) return
+  if (!hasAnyHistory.value) return
+  historyScope.value = sessionHistoryEntries.value.length > 0 ? "session" : "all"
   const element = field.value
   savedHistoryDraft = {
     text: draft.value.text,
@@ -926,8 +1078,13 @@ const usageSummary = computed(() => {
   if (report === undefined || report.calls <= 0) return undefined
   const hit = cacheHitRatio(report)
   const tokens = formatTokens(report.totalTokens)
-  const cost = formatUsd(reportCost(report, (id) => models.priceOf(id), props.model), locale.value)
+  const rawCost = reportCost(report, (id) => models.priceOf(id), props.model)
+  const cost = formatUsd(rawCost, locale.value)
   const lowCache = report.calls >= 3 && hit !== undefined && hit < 0.4
+  const budgetCap = preferences?.sessionBudgetUsd ?? 0
+  const budgetTone = budgetCap > 0 && rawCost !== undefined
+    ? rawCost >= budgetCap ? "danger" : rawCost >= budgetCap * 0.8 ? "warning" : undefined
+    : undefined
   const text = cost === undefined
     ? hit === undefined ? t("composer.usageChipTokens", { tokens }) : t("composer.usageChip", { share: formatShare(hit), tokens })
     : hit === undefined
@@ -935,7 +1092,7 @@ const usageSummary = computed(() => {
       : t("composer.usageChipCost", { share: formatShare(hit), cost })
   return {
     text,
-    lowCache,
+    tone: budgetTone ?? (lowCache ? "warning" : undefined),
     tooltip: lowCache ? t("composer.lowCacheHint") : t("usage.session"),
   }
 })
@@ -1189,6 +1346,11 @@ async function submit(mode: "queue" | "steer" = "queue"): Promise<void> {
       if (new TextEncoder().encode(JSON.stringify(payload)).length > 14 * 1024 * 1024) throw new Error(t("composer.messageTooLarge"))
       const sender = mode === "steer" && props.running && props.steer !== undefined ? props.steer : props.send
       await sender(outgoingText, { images: payload.images, pastes: payload.pastes, ...(payload.files ? { files: payload.files } : {}) })
+      const sentCwd = props.sessionId === undefined ? undefined : sessions.byId.get(props.sessionId)?.cwd
+      recordPromptHistory(outgoingText, {
+        ...(props.sessionId ? { sessionId: props.sessionId } : {}),
+        ...(sentCwd ? { workspace: workspaceName(sentCwd) } : {}),
+      })
       target.mentions = target.mentions.filter((mention) => !sentMentions.includes(mention))
       target.images = target.images.filter((image) => !sentImages.includes(image))
       target.pastes = target.pastes.filter((paste) => !sentPastes.includes(paste))
@@ -1438,7 +1600,7 @@ function onKeydown(event: KeyboardEvent): void {
   if (event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "r") {
     event.preventDefault()
     if (event.isComposing || composing.value || event.keyCode === 229 || pasteIme.recentlyComposing()) return
-    if (dedupedHistory.value.length > 0) {
+    if (hasAnyHistory.value) {
       event.stopPropagation()
       if (historySearchOpen.value) moveHistorySearch(1)
       else openHistorySearch()
@@ -1592,10 +1754,11 @@ async function quote(message: string): Promise<void> {
 }
 
 onMounted(() => { resize(); field.value?.focus() })
-/** Opens the mode or model menu, or the file chooser, as their shortcuts do. */
-function openMenu(menu: "mode" | "model" | "attach"): void {
+/** Opens the mode or model menu, cycles effort, or opens the file chooser, as their shortcuts do. */
+function openMenu(menu: "mode" | "model" | "attach" | "cycleEffort"): void {
   if (menu === "mode") modeMenu.value?.open()
   else if (menu === "model") modelMenu.value?.open()
+  else if (menu === "cycleEffort") modelMenu.value?.cycleEffort()
   else if (!sending.value && !draft.value.reading) upload.value?.click()
 }
 
@@ -1686,6 +1849,10 @@ defineExpose({
               @compositionend="historyComposing = false"
             >
           </div>
+          <div v-if="sessionHistoryEntries.length > 0 && globalHistoryEntries.length > 0" class="ui-segmented history-scope-toggle" role="group" :aria-label="t('composer.historySearch')">
+            <button type="button" :aria-pressed="historyScope === 'session'" @mousedown.prevent @click="historyScope = 'session'">{{ t("composer.historyScopeSession") }}</button>
+            <button type="button" :aria-pressed="historyScope === 'all'" @mousedown.prevent @click="historyScope = 'all'">{{ t("composer.historyScopeAll") }}</button>
+          </div>
           <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-label="t('common.close')" @click="closeHistorySearch(true)"><X aria-hidden="true" /></button>
         </div>
         <div :id="`${historyMenuId}-list`" class="history-search-list" role="listbox" :aria-label="t('composer.historySearch')">
@@ -1709,6 +1876,7 @@ defineExpose({
               </template>
             </span>
             <span class="history-search-meta">
+              <span v-if="historyScope === 'all' && entry.workspace" class="ui-badge history-search-workspace" data-size="sm">{{ entry.workspace }}</span>
               <span class="ui-badge" data-size="sm" data-mono>#{{ entry.order }}</span>
               <span v-if="entry.lines > 1" class="ui-badge" data-size="sm" data-mono>{{ t("composer.historySearchLines", { count: entry.lines }) }}</span>
             </span>
@@ -1755,7 +1923,8 @@ defineExpose({
           @mouseenter="candidateActive = index"
         >
           <span class="mention-icon" aria-hidden="true">
-            <Folder v-if="candidate.dir" :size="14" />
+            <Sparkles v-if="isSmartCandidate(candidate)" :size="14" />
+            <Folder v-else-if="candidate.dir" :size="14" />
             <FileText v-else :size="14" />
           </span>
           <button
@@ -1769,7 +1938,8 @@ defineExpose({
             @click.stop="acceptCandidate(candidate)"
           >
             <span class="mention-name"><template v-for="(part, partIndex) in highlightParts(candidate.relativePath, mentionQueryPath)" :key="partIndex"><mark v-if="part.hit" class="menu-match">{{ part.text }}</mark><template v-else>{{ part.text }}</template></template><template v-if="candidate.dir">/</template></span>
-            <span v-if="candidate.badge" class="ui-badge mention-badge" data-size="sm" :data-tone="candidate.badge === 'open' ? 'primary' : 'warning'">{{ t(candidate.badge === "open" ? "composer.mentionOpen" : "composer.mentionChanged") }}</span>
+            <span v-if="smartContextDescription(candidate)" class="mention-smart-desc">{{ smartContextDescription(candidate) }}</span>
+            <span v-if="candidate.badge" class="ui-badge mention-badge" data-size="sm" :data-tone="candidate.badge === 'changed' ? 'warning' : 'primary'">{{ t(candidate.badge === "open" ? "composer.mentionOpen" : candidate.badge === "changed" ? "composer.mentionChanged" : "composer.mentionContext") }}</span>
           </button>
         </div>
         <p v-if="candidates.length === 0" class="mention-status" role="status">{{ t(mentionSearching ? "composer.searchingFiles" : "composer.noFiles") }}</p>
@@ -1819,7 +1989,7 @@ defineExpose({
             <button type="button" class="ui-menu-item" @click="ui.shortcutsOpen = true"><Keyboard aria-hidden="true" /><span>{{ t("composer.keyboardShortcuts") }}</span><kbd class="ui-kbd ui-menu-meta">{{ shortcutsKey }}</kbd></button>
           </RowActionMenu>
           <ComposerModeMenu v-if="workModes.length && variant !== 'panel'" ref="modeMenu" :modes="workModes" :current="workMode" :policy="permission?.policy" :disabled="changingMode" @select="onMode" />
-          <button v-if="dedupedHistory.length > 0" type="button" class="ui-icon-button composer-history-trigger" data-variant="ghost" data-size="sm" :aria-label="t('composer.historySearch')" v-tooltip="{ text: t('composer.historySearch'), keys: 'Ctrl+R' }" @click="openHistorySearch">
+          <button v-if="hasAnyHistory" type="button" class="ui-icon-button composer-history-trigger" data-variant="ghost" data-size="sm" :aria-label="t('composer.historySearch')" v-tooltip="{ text: t('composer.historySearch'), keys: 'Ctrl+R' }" @click="openHistorySearch">
             <History aria-hidden="true" />
           </button>
         </div>
@@ -1830,7 +2000,7 @@ defineExpose({
           <span v-if="draftTextChars >= 400 || draftAttachmentCount > 0 || draftTokens >= 4000" class="ui-badge composer-draft-tokens" data-size="sm" data-mono :data-tone="draftTokenWarning ? 'warning' : undefined" v-tooltip="draftTokenHintText">{{ draftTokensText }}</span>
           <div v-if="(usageSummary && sessionId) || (contextShown && contextUsage) || compactChipVisible" class="composer-telemetry">
             <details v-if="usageSummary && sessionId" ref="usageDetails" class="composer-popover usage-menu" @toggle="onUsageToggle" @keydown.esc="dismissUsage">
-              <summary class="ui-button usage-chip" data-variant="ghost" data-size="xs" aria-haspopup="dialog" :aria-label="usageSummary.text" :data-tone="usageSummary.lowCache ? 'warning' : undefined" v-tooltip="usageSummary.tooltip"><span class="usage-chip-text">{{ usageSummary.text }}</span></summary>
+              <summary class="ui-button usage-chip" data-variant="ghost" data-size="xs" aria-haspopup="dialog" :aria-label="usageSummary.text" :data-tone="usageSummary.tone" v-tooltip="usageSummary.tooltip"><span class="usage-chip-text">{{ usageSummary.text }}</span></summary>
               <div ref="usageContent" class="composer-popover-content is-end ui-popover usage-popover" :style="usageContentStyle" data-width="lg" role="dialog" :aria-label="t('usage.session')">
                 <SessionUsageReport v-if="usageOpen" :session-id="sessionId" @jumped="closeUsage" />
               </div>
@@ -1924,6 +2094,10 @@ defineExpose({
 .usage-chip { min-width: 0; max-width: 220px; padding-inline: 6px; border-radius: var(--radius-pill); color: var(--muted-foreground); font-family: var(--font-mono); font-size: var(--text-xs); font-weight: var(--weight-regular); font-variant-numeric: tabular-nums; }
 .usage-chip-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .usage-chip[data-tone="warning"] { color: color-mix(in oklab, var(--warning) 78%, var(--foreground)); }
+.usage-chip[data-tone="danger"] { color: var(--danger); }
+.mention-smart-desc { margin-left: var(--space-2); color: var(--muted-foreground); font-size: var(--text-xs); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.history-scope-toggle { flex: none; }
+.history-search-workspace { max-width: 110px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .usage-popover { display: grid; max-height: min(520px, 70dvh); overflow-y: auto; padding: var(--space-3) var(--space-4) var(--space-4); }
 .mention-item { display: flex; min-width: 0; align-items: center; }
 .mention-entry { display: flex; min-width: 0; align-items: center; border-radius: var(--control-md-radius); transition: background-color var(--duration-hover) ease; }

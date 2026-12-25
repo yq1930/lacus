@@ -3,6 +3,7 @@ import { defineStore } from "pinia"
 import { RpcError } from "../rpc/client"
 import { readAck } from "../rpc/read"
 import { readOpenedTerminal, readTerminals, type TerminalSummary } from "../rpc/terminal"
+import { stripAnsi } from "../features/session/transcript/ansi"
 import { useConnectionStore } from "./connection"
 
 /** Each Session's terminals, the tabs of its terminal panel; the server keeps them across reloads. */
@@ -16,6 +17,8 @@ export const useTerminalsStore = defineStore("terminals", () => {
   let loads = new Map<string, Promise<void>>()
   const mutationSeq = new Map<string, number>()
   const closedTerminals = new Set<string>()
+  const recentRaw = new Map<string, string>()
+  const MAX_RECENT_CHARS = 8000
 
   function terminalKey(sessionId: string, terminalId: string): string {
     return `${sessionId}\0${terminalId}`
@@ -33,6 +36,7 @@ export const useTerminalsStore = defineStore("terminals", () => {
     loads = new Map()
     mutationSeq.clear()
     closedTerminals.clear()
+    recentRaw.clear()
     bySession.value = {}
     active.value = {}
     aliases.value = {}
@@ -125,10 +129,30 @@ export const useTerminalsStore = defineStore("terminals", () => {
     return exitCodes.value[terminalId]
   }
 
+  /** Appends raw terminal output into a bounded in-memory tail buffer for `@terminal` context. */
+  function appendRecent(terminalId: string, data: string, reset = false): void {
+    const base = reset ? "" : (recentRaw.get(terminalId) ?? "")
+    const combined = base + data
+    recentRaw.set(terminalId, combined.length > MAX_RECENT_CHARS ? combined.slice(-MAX_RECENT_CHARS) : combined)
+  }
+
+  /** Returns the last `maxLines` ANSI-stripped non-empty lines from a terminal's rolling buffer. */
+  function recentTextOf(terminalId: string, maxLines = 40): string {
+    const raw = recentRaw.get(terminalId)
+    if (raw === undefined || raw === "") return ""
+    const lines = stripAnsi(raw)
+      .replace(/\r\n?/g, "\n")
+      .split("\n")
+      .map((line) => line.trimEnd())
+      .filter((line) => line.trim() !== "")
+    return lines.slice(-Math.max(1, maxLines)).join("\n")
+  }
+
   /** Drops a terminal from its Session's tabs, activating its neighbour. */
   function forget(sessionId: string, terminalId: string): void {
     bumpMutation(sessionId)
     closedTerminals.add(terminalKey(sessionId, terminalId))
+    recentRaw.delete(terminalId)
     if (aliases.value[terminalId] !== undefined) {
       const { [terminalId]: _alias, ...restAliases } = aliases.value
       aliases.value = restAliases
@@ -154,5 +178,5 @@ export const useTerminalsStore = defineStore("terminals", () => {
     forget(sessionId, terminalId)
   }
 
-  return { bySession, active, aliases, exitCodes, available, load, reload, open, write, activate, markExited, rename, exitCodeOf, forget, close }
+  return { bySession, active, aliases, exitCodes, available, load, reload, open, write, activate, markExited, rename, exitCodeOf, appendRecent, recentTextOf, forget, close }
 })

@@ -6,7 +6,7 @@ import type { ComposerDraft } from "./composer-drafts"
 /** Typing pauses this long before the workspace is searched. */
 const SEARCH_DELAY_MS = 80
 
-export type MentionBadge = "open" | "changed"
+export type MentionBadge = "open" | "changed" | "context"
 export type MentionCandidate = FileCandidate & { badge?: MentionBadge }
 export type MentionLineRange = { start: number; end: number }
 export type ParsedMentionQuery = { path: string; range?: MentionLineRange }
@@ -102,8 +102,10 @@ export function useMentionPicker(options: {
   /** Files already in memory, offered at once while the workspace search is still on its way. */
   local?: (query: string) => FileCandidate[]
   mark?: (candidate: FileCandidate) => { rank: number; badge?: MentionBadge } | undefined
+  /** Handles virtual smart-context candidates (`@diff`, `@staged`, `@terminal`, `@errors`). */
+  onAcceptSpecial?: (candidate: FileCandidate, replace: (inserted: string) => void) => boolean
 }) {
-  const { field, draft, focused, search, resize, local, mark } = options
+  const { field, draft, focused, search, resize, local, mark, onAcceptSpecial } = options
   const mention = ref<MentionTrigger>()
   const dismissedKey = ref<string>()
   const candidates = ref<MentionCandidate[]>([])
@@ -166,6 +168,24 @@ export function useMentionPicker(options: {
     if (element === undefined || trigger === undefined) return
     const target = draft.value
     const cursor = element.selectionStart
+    if (onAcceptSpecial !== undefined) {
+      let replaced = false
+      const replace = (inserted: string): void => {
+        if (replaced) return
+        replaced = true
+        const before = target.text.slice(0, trigger.start)
+        const after = target.text.slice(cursor)
+        target.text = `${before}${inserted}${after}`
+        const caret = trigger.start + inserted.length
+        void nextTick(() => {
+          element.focus()
+          element.setSelectionRange(caret, caret)
+          resize()
+          update()
+        })
+      }
+      if (onAcceptSpecial(candidate, replace)) return
+    }
     const range = candidate.dir ? undefined : parseMentionQuery(trigger.query).range
     const label = `@${candidate.relativePath}${candidate.dir ? "/" : rangeLabel(range)}`
     const separator = candidate.dir ? "" : " "

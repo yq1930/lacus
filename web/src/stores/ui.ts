@@ -37,7 +37,7 @@ export type ReviewNote = {
 export type ComposerInsert = { sessionId: string; text: string; id: number }
 
 /** A menu of a pane's composer, or its file chooser, that the keyboard asked to open. */
-export type ComposerMenuRequest = { pane: Pane; menu: "mode" | "model" | "attach"; id: number }
+export type ComposerMenuRequest = { pane: Pane; menu: "mode" | "model" | "attach" | "cycleEffort"; id: number }
 
 /** Escape pressed in a pane outside its text fields, which stops that pane's run. */
 export type InterruptRequest = { pane: Pane; id: number }

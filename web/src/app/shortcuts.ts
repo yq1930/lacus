@@ -12,7 +12,7 @@ export type ShortcutCommand =
   | "prevTurn" | "nextTurn" | "jumpNextError"
   | "toggleDiff" | "toggleFiles" | "togglePreview" | "toggleTerminal" | "toggleGit" | "closePane" | "toggleExpandPane"
   | "newTerminal" | "nextTerminal" | "prevTerminal" | "toggleFileList" | "goToFile" | "goToSymbol"
-  | "openModeMenu" | "openModelMenu" | "attachFiles" | "switchPane" | "findInSession" | "moveToBackground"
+  | "openModeMenu" | "openModelMenu" | "cycleEffort" | "attachFiles" | "switchPane" | "findInSession" | "moveToBackground"
 
 type Binding = {
   command: ShortcutCommand
@@ -71,6 +71,8 @@ export const SHORTCUTS: readonly Binding[] = [
   { command: "openModeMenu", key: "cmd+shift+m", code: "KeyM", matchBy: "char", when: "desktop" },
   { command: "openModeMenu", key: "cmd+alt+m", code: "KeyM", matchBy: "char" },
   { command: "openModelMenu", key: "cmd+shift+i", code: "KeyI", matchBy: "char" },
+  { command: "cycleEffort", key: "cmd+alt+e", code: "KeyE", matchBy: "char", mac: true },
+  { command: "cycleEffort", key: "ctrl+alt+e", code: "KeyE", matchBy: "char", mac: false },
   { command: "attachFiles", key: "cmd+u", code: "KeyU", matchBy: "char" },
 ]
 
@@ -194,6 +196,7 @@ export const SHORTCUT_HELP: readonly ShortcutHelp[] = [
   { group: "composer", label: "shortcuts.modeMenu", command: "openModeMenu" },
   { group: "composer", label: "shortcuts.cycleMode", keys: ["shift+tab"] },
   { group: "composer", label: "shortcuts.modelMenu", command: "openModelMenu" },
+  { group: "composer", label: "shortcuts.cycleEffort", command: "cycleEffort" },
   { group: "composer", label: "shortcuts.attachFiles", command: "attachFiles" },
   { group: "composer", label: "shortcuts.recall", keys: ["up"] },
   { group: "composer", label: "shortcuts.historySearch", keys: ["ctrl+r"] },
