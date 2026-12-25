@@ -197,7 +197,11 @@ async function go(): Promise<void> {
     toast.push({ tone: "danger", title: t("preview.notLocal") })
     return
   }
-  await previews.show(props.sessionId, url)
+  try {
+    await previews.show(props.sessionId, url)
+  } catch (cause) {
+    toast.push({ tone: "danger", title: t("chat.openFailed"), description: failure(cause) })
+  }
 }
 
 async function start(config: LaunchConfig): Promise<void> {
@@ -223,14 +227,19 @@ async function stop(terminalId: string): Promise<void> {
 async function restart(): Promise<void> {
   const server = shown.value
   const config = configs.value?.list?.find((entry) => entry.name === server?.name)
-  if (server === undefined || config === undefined) return
+  if (!startable.value || busy.value !== undefined || server === undefined || config === undefined) return
   previews.dismiss(props.sessionId, server.terminalId)
   await start(config)
 }
 
 async function openServer(terminalId: string): Promise<void> {
   const server = servers.value.find((entry) => entry.terminalId === terminalId)
-  if (server?.url !== undefined) await previews.show(props.sessionId, server.url, terminalId)
+  if (server?.url === undefined) return
+  try {
+    await previews.show(props.sessionId, server.url, terminalId)
+  } catch (cause) {
+    toast.push({ tone: "danger", title: t("chat.openFailed"), description: failure(cause) })
+  }
 }
 
 /** Asks the main line to find the project's dev server and declare it, as Claude Code's "Detect dev server" does. */
@@ -445,7 +454,7 @@ watch(() => shown.value?.logs, async () => {
       <div v-if="shown && shown.exited" class="preview-cover">
         <p>{{ t("preview.stopped") }}<template v-if="shown.exitCode !== undefined"> {{ t("preview.exitCode", { code: shown.exitCode }) }}</template></p>
         <span class="preview-cover-actions">
-          <button v-if="configs?.list?.some((entry) => entry.name === shown!.name)" type="button" class="ui-button" data-variant="primary" data-size="sm" @click="restart"><Play aria-hidden="true" />{{ t("preview.restart") }}</button>
+          <button v-if="configs?.list?.some((entry) => entry.name === shown!.name)" type="button" class="ui-button" data-variant="primary" data-size="sm" :disabled="!startable || busy !== undefined" @click="restart"><Play aria-hidden="true" />{{ t("preview.restart") }}</button>
           <button v-if="!previews.logsOpen" type="button" class="ui-button" data-variant="secondary" data-size="sm" @click="previews.logsOpen = true"><ScrollText aria-hidden="true" />{{ t("preview.showLogs") }}</button>
         </span>
       </div>

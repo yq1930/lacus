@@ -135,12 +135,16 @@ export function hasToolDetails(item: ToolItem): boolean {
     case "question":
       return (Array.isArray(item.input.questions) && item.input.questions.some((entry) => typeof entry === "object" && entry !== null && typeof (entry as Record<string, unknown>).question === "string")) || (isError && hasOutput)
     case "file": {
-      const name = item.name.trim().toLowerCase()
-      if (name === "edit") {
+      const isEdit = display.labelKey === "tool.edit"
+      const isWrite = display.labelKey === "tool.write"
+      if (isEdit) {
         if (item.result?.diff !== undefined && item.result.diff !== "") return true
-        if (typeof item.input.oldText === "string" || typeof item.input.newText === "string" || (Array.isArray(item.input.edits) && item.input.edits.length > 0)) return true
+        if ((typeof item.input.oldText === "string" && typeof item.input.newText === "string")
+          || (Array.isArray(item.input.edits) && item.input.edits.length > 0)
+          || inputString(item, "patch") !== undefined
+          || inputString(item, "input") !== undefined) return true
       }
-      if (name === "write" && (item.result?.diff !== undefined || inputString(item, "content") !== undefined)) return true
+      if (isWrite && (item.result?.diff !== undefined || inputString(item, "content") !== undefined)) return true
       if (display.labelKey === "tool.read" && hasOutput) return true
       return isError && hasOutput
     }
@@ -161,11 +165,15 @@ export function toolPanel(item: ToolItem, t: Translate): ToolPanel {
   const outputClip = clipDetails(outputText, t)
   const output = outputClip.copy
   const name = item.name.trim().toLowerCase()
+  const isEdit = display.labelKey === "tool.edit"
+  const isWrite = display.labelKey === "tool.write"
   // An edit's diff, or a write's when it replaced a file and reported one.
-  const diff = name === "edit" || (name === "write" && item.result?.diff !== undefined) ? diffLines(item.input, item.result?.diff) : []
-  const writtenRaw = name === "write" && diff.length === 0 ? inputString(item, "content") ?? "" : ""
+  const diff = isEdit || (isWrite && item.result?.diff !== undefined) ? diffLines(item.input, item.result?.diff) : []
+  const writtenRaw = isWrite && diff.length === 0 ? inputString(item, "content") ?? "" : ""
   const writtenClip = clipDetails(writtenRaw, t, true)
   const written = writtenClip.copy
+  const patchRaw = isEdit && diff.length === 0 ? (inputString(item, "patch") ?? inputString(item, "input") ?? "") : ""
+  const patchClip = clipDetails(patchRaw, t)
   const qa = display.renderer !== "question" || !Array.isArray(item.input.questions) ? [] : item.input.questions.flatMap((entry, index) => {
     const question = typeof entry === "object" && entry !== null ? (entry as Record<string, unknown>).question : undefined
     if (typeof question !== "string") return []
@@ -215,6 +223,7 @@ export function toolPanel(item: ToolItem, t: Translate): ToolPanel {
         const path = inputString(item, "path") ?? item.name
         if (diff.length > 0) return [{ id: "file", label: path, copy: diff.map((line) => `${line.sign}${line.text}`).join("\n"), body: "diff" }, ...(isError ? outputSection : [])]
         if (written !== "") return [{ id: "file", label: path, ...writtenClip, body: "lines" }, ...(isError ? outputSection : [])]
+        if (patchRaw !== "") return [{ id: "file", label: path, ...patchClip, body: "pre" }, ...(isError ? outputSection : [])]
         if (display.labelKey === "tool.read" && readPaths(item.input).length > 1) {
           const sections = readSections(outputText, t)
           if (sections.length > 0) return sections

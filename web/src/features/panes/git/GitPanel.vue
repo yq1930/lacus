@@ -644,11 +644,14 @@ async function askAiToCommit(): Promise<void> {
   }
   generatingCommit.value = true
   const sessionId = props.sessionId
+  const currentCwd = cwd.value
+  const token = sessionGeneration
   try {
     let diffExcerpt = ""
     if (directory !== undefined && targetFiles.length > 0) {
       const sample = targetFiles.filter((file) => !file.binary).slice(0, 4)
       const fetched = await Promise.all(sample.map((file) => git.diff(directory, file.path, useStaged).catch(() => undefined)))
+      if (!stillCurrent(sessionId, currentCwd, token)) return
       const blocks = fetched
         .filter((entry): entry is NonNullable<typeof entry> => entry !== undefined && entry.diff.trim() !== "")
         .map((entry) => `# ${entry.path}\n${entry.diff.trim()}`)
@@ -662,7 +665,7 @@ async function askAiToCommit(): Promise<void> {
       diff: diffExcerpt || t("git.aiCommitEmpty"),
     })
     const answer = await chat.askAside(sessionId, sidePrompt)
-    if (sessionId !== props.sessionId) return
+    if (!stillCurrent(sessionId, currentCwd, token)) return
     const cleaned = cleanGeneratedCommit(answer)
     if (cleaned === "") {
       toast.push({ tone: "info", title: t("git.aiCommitFailed") })
@@ -672,11 +675,11 @@ async function askAiToCommit(): Promise<void> {
     toast.push({ tone: "success", title: t("git.aiCommitGenerated") })
     void nextTick(() => commitInput.value?.focus())
   } catch (cause) {
-    if (sessionId === props.sessionId) {
+    if (stillCurrent(sessionId, currentCwd, token)) {
       toast.push({ tone: "danger", title: t("git.aiCommitFailed"), description: message(cause) })
     }
   } finally {
-    if (sessionId === props.sessionId) generatingCommit.value = false
+    if (stillCurrent(sessionId, currentCwd, token)) generatingCommit.value = false
   }
 }
 
@@ -965,6 +968,8 @@ watch(cwd, () => {
   workingTreeError.value = ""
   pending.value = undefined
   committing.value = false
+  generatingCommit.value = false
+  removing.value = false
   syncing.value = undefined
   treeFilter.value = ""
   drafting.value = undefined
@@ -979,6 +984,8 @@ watch(() => props.sessionId, () => {
   ++sessionGeneration
   pending.value = undefined
   committing.value = false
+  generatingCommit.value = false
+  removing.value = false
   syncing.value = undefined
 }, { flush: "sync" })
 watch(treeFilterVisible, (shown) => { if (!shown) treeFilter.value = "" })
@@ -1168,20 +1175,27 @@ async function fix(): Promise<void> {
 /** Removes the worktree the Session runs in, then archives the Session and opens a new one in the main repository. */
 async function removeWorktree(): Promise<void> {
   const found = status.value
-  if (found === undefined || removing.value || running.value) return
+  const sessionId = props.sessionId
+  const directory = cwd.value
+  const token = sessionGeneration
+  if (found === undefined || removing.value || running.value || connection.phase !== "connected") return
   if (!await confirm.value?.open(t("git.removeConfirm", { path: found.root }), { confirmLabel: t("git.remove") })) return
+  if (!stillCurrent(sessionId, directory, token) || removing.value || running.value || connection.phase !== "connected") return
   removing.value = true
   try {
     await git.removeWorktree(found.root)
     sessions.forgetWorkspace(found.root)
-    if (connection.supports("session.archive")) await sessions.setArchived(props.sessionId, true)
-    if (ui.lastSessionId === props.sessionId) ui.lastSessionId = undefined
-    panes.close(props.sessionId)
-    await router.replace({ name: "chat-new", query: { cwd: found.main } })
+    if (connection.supports("session.archive")) await sessions.setArchived(sessionId, true)
+    if (ui.lastSessionId === sessionId) ui.lastSessionId = undefined
+    panes.close(sessionId)
+    const currentRoute = router.currentRoute.value
+    if (currentRoute.name === "chat-session" && currentRoute.params.sessionId === sessionId) {
+      await router.replace({ name: "chat-new", query: { cwd: found.main } })
+    }
   } catch (cause) {
-    error.value = message(cause)
+    if (stillCurrent(sessionId, directory, token)) error.value = message(cause)
   } finally {
-    removing.value = false
+    if (stillCurrent(sessionId, directory, token)) removing.value = false
   }
 }
 </script>

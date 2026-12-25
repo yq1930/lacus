@@ -115,10 +115,12 @@ async function refresh(): Promise<void> {
     const plugin = await readPlugin()
     if (unmounted || request !== generation) return
     if (plugin === undefined || plugin.off || plugin.status === "off") {
+      error.value = ""
       phase.value = plugin === undefined ? "missing" : "off"
       return
     }
     if (plugin.status === "failed") {
+      error.value = ""
       phase.value = "failed"
       pluginError.value = plugin.error ?? ""
       return
@@ -126,6 +128,7 @@ async function refresh(): Promise<void> {
     if (plugin.status !== "running") {
       const node = connection.supports("runtime.list") ? (await connection.client.call("runtime.list", {}, readRuntimes)).find((entry) => entry.name === "node") : undefined
       if (unmounted || request !== generation) return
+      error.value = ""
       runtime.value = node
       phase.value = node === undefined || node.status === "ready" ? "starting" : "runtime"
       if (phase.value === "starting") later(2000)
@@ -143,6 +146,7 @@ async function refresh(): Promise<void> {
     const failure = found.status === "rejected" ? found.reason : stored.status === "rejected" ? stored.reason : undefined
     // The owner answers this while its row starts or reloads.
     if (failure instanceof RpcError && failure.appError === "service_reloading") {
+      error.value = ""
       phase.value = "starting"
       later(2000)
       return
@@ -150,7 +154,10 @@ async function refresh(): Promise<void> {
     error.value = failure === undefined ? "" : message(failure)
     later(runs.value.some(runActive) ? 3000 : 30_000)
   } catch (cause) {
-    if (!unmounted && request === generation) error.value = message(cause)
+    if (!unmounted && request === generation) {
+      error.value = message(cause)
+      later(runs.value.some(runActive) ? 3000 : 10_000)
+    }
   }
 }
 

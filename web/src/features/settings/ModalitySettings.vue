@@ -91,7 +91,7 @@ function fill(next: ModalitySnapshot): void {
   drafts.value = Object.fromEntries(operations.filter((operation) => operation.key !== undefined).map((operation) => [operation.key!, operation.default ? keyOf(operation.default) : ""]))
 }
 async function load(): Promise<void> {
-  if (busy.value) return
+  if (!mounted || busy.value) return
   const seq = ++loadSeq
   loading.value = true
   error.value = ""
@@ -108,25 +108,30 @@ async function load(): Promise<void> {
 }
 /** Writes an operation's default when it is chosen; a failure shows why and puts the choice back, and a change made elsewhere reloads the page. */
 async function choose(row: ModalityOperation, value: string): Promise<void> {
-  if (row.key === undefined || !snapshot.value || busy.value) return
+  if (!mounted || row.key === undefined || !snapshot.value || busy.value) return
   drafts.value[row.key] = value
   if (value === baseline(row)) return
   writing.value = true
   error.value = ""
   let conflict = false
   try {
-    snapshot.value = await connection.client.call("modality.configure", { expectedRevision: snapshot.value.revision, category: "image", operation: row.operation, model: modelFrom(value) }, readModalitySnapshot)
+    const next = await connection.client.call("modality.configure", { expectedRevision: snapshot.value.revision, category: "image", operation: row.operation, model: modelFrom(value) }, readModalitySnapshot)
+    if (!mounted) return
+    snapshot.value = next
   } catch (cause) {
+    if (!mounted) return
     conflict = cause instanceof RpcError && cause.appError === "modality_conflict"
     error.value = conflict ? s('Modality defaults changed elsewhere and were reloaded. Choose again.', '多模态默认设置在别处改过，已重新载入，请再选一次。') : messageFrom(cause)
   } finally {
-    writing.value = false
-    if (snapshot.value) fill(snapshot.value)
+    if (mounted) {
+      writing.value = false
+      if (snapshot.value) fill(snapshot.value)
+    }
   }
-  if (!conflict) return
+  if (!conflict || !mounted) return
   const message = error.value
   await load()
-  if (!error.value) error.value = message
+  if (mounted && !error.value) error.value = message
 }
 reloadSettingsOnReconnect(connection, load)
 onMounted(load)

@@ -200,12 +200,12 @@ async function load(): Promise<void> {
       connection.client.call("provider.selection", path ? { cwd: path } : {}, readDefaultSelection),
       connection.supports("collaboration.model_policy") ? connection.client.call("collaboration.model_policy", {}, readModelPolicy) : undefined,
       connection.supports("host.exec_shell.get") ? connection.client.call("host.exec_shell.get", {}, readExecShell) : undefined,
-      connection.supports("settings.view") ? optionalLoad(connection.client.call("settings.view", { source: "auxiliary-model", scope: "user" }, readAuxiliaryModelSettings), s("Auxiliary model", "辅助模型")) : undefined,
-      connection.supports("settings.view") ? optionalLoad(connection.client.call("settings.view", { source: "reply-language", scope: "user" }, readReplyLanguageSettings), s("Reply language", "回复语言")) : undefined,
-      connection.supports("settings.view") ? optionalLoad(connection.client.call("settings.view", { source: "output-style", scope: "user" }, readOutputStyleSettings), s("Output style", "回复风格")) : undefined,
-      connection.supports("settings.view") ? optionalLoad(connection.client.call("settings.view", { source: "output-styles", scope: "user" }, readOwnOutputStylesSettings), s("Your styles", "你的风格")) : undefined,
-      connection.supports("settings.view") ? optionalLoad(readModelEfficiency(), s("Efficiency & Cost", "效率与成本")) : undefined,
-      connection.supports("settings.view") ? optionalLoad(readIntelligenceBoost(), s("Intelligence Boost", "智能增幅")) : undefined,
+      connection.supports("settings.view") ? optionalLoad(connection.client.call("settings.view", { source: "auxiliary-model", scope: "user" }, readAuxiliaryModelSettings), s("Auxiliary model", "辅助模型"), seq) : undefined,
+      connection.supports("settings.view") ? optionalLoad(connection.client.call("settings.view", { source: "reply-language", scope: "user" }, readReplyLanguageSettings), s("Reply language", "回复语言"), seq) : undefined,
+      connection.supports("settings.view") ? optionalLoad(connection.client.call("settings.view", { source: "output-style", scope: "user" }, readOutputStyleSettings), s("Output style", "回复风格"), seq) : undefined,
+      connection.supports("settings.view") ? optionalLoad(connection.client.call("settings.view", { source: "output-styles", scope: "user" }, readOwnOutputStylesSettings), s("Your styles", "你的风格"), seq) : undefined,
+      connection.supports("settings.view") ? optionalLoad(readModelEfficiency(), s("Efficiency & Cost", "效率与成本"), seq) : undefined,
+      connection.supports("settings.view") ? optionalLoad(readIntelligenceBoost(), s("Intelligence Boost", "智能增幅"), seq) : undefined,
       promptSuggestion.load(),
       models.load(),
     ])
@@ -228,9 +228,9 @@ async function load(): Promise<void> {
   finally { if (mounted && seq === loadSeq) loading.value = false }
 }
 
-function optionalLoad<T>(promise: Promise<T>, label: string): Promise<T | undefined> {
+function optionalLoad<T>(promise: Promise<T>, label: string, seq: number): Promise<T | undefined> {
   return promise.catch((cause: unknown) => {
-    if (mounted) warnings.value = [...warnings.value, `${label}: ${messageFrom(cause)}`]
+    if (mounted && seq === loadSeq) warnings.value = [...warnings.value, `${label}: ${messageFrom(cause)}`]
     return undefined
   })
 }

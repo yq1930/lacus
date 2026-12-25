@@ -142,13 +142,41 @@ export function useTimelineFind(options: Options) {
     return after === -1 ? from : after
   }
 
+  function scopedRoots(list: HTMLElement): Iterable<Element> {
+    if (scope.value === "all") return list.querySelectorAll("[data-find]")
+    const roots: Element[] = []
+    const currentScope = scope.value
+    for (const rowEl of list.querySelectorAll(".virtual-timeline-row[data-index]")) {
+      const idx = Number((rowEl as HTMLElement).dataset.index)
+      const entry = Number.isInteger(idx) ? rows.value[idx] : undefined
+      if (entry === undefined) continue
+      if (currentScope === "tools") {
+        if (entry.kind === "work") {
+          for (const item of entry.items) {
+            if (item.kind !== "tool") continue
+            const itemEl = rowEl.querySelector(`[data-find-item="${CSS.escape(item.id)}"]`)
+            if (itemEl !== null) roots.push(...findRoots(itemEl))
+          }
+        } else if (entry.kind === "row" && entry.row.kind === "shell") {
+          roots.push(...findRoots(rowEl))
+        }
+      } else if (entry.kind === "row") {
+        if ((currentScope === "replies" && entry.row.kind === "assistant")
+          || (currentScope === "mine" && entry.row.kind === "user")) {
+          roots.push(...findRoots(rowEl))
+        }
+      }
+    }
+    return roots
+  }
+
   function paint(): void {
     const list = options.list.value
-    if (!open.value || list === undefined || term.value.trim() === "" || result.value.invalid) {
+    if (!open.value || list === undefined || term.value.trim() === "" || result.value.invalid || result.value.matches.length === 0) {
       clearMatches(owner)
       return
     }
-    paintMatches(owner, findTextRanges(list.querySelectorAll("[data-find]"), term.value, matchCase.value, useRegex.value), currentRange())
+    paintMatches(owner, findTextRanges(scopedRoots(list), term.value, matchCase.value, useRegex.value), currentRange())
   }
 
   function schedulePaint(): void {

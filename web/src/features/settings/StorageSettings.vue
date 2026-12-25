@@ -104,9 +104,15 @@ const worktrees = computed<WorktreeView[]>(() => (usage.value?.worktrees ?? []).
   activity: Math.max(worktree.modifiedAt ?? 0, ...worktree.sessions.map((session) => session.updatedAt)),
 })))
 const worktreeBytes = computed(() => worktrees.value.reduce((sum, worktree) => sum + worktree.bytes, 0))
+function isInactive(worktree: WorktreeView, days: number): boolean {
+  return !worktree.running
+    && worktree.activity > 0
+    && !(usage.value?.partial === true && worktree.modifiedAt === undefined)
+    && now.value - worktree.activity >= days * DAY
+}
 const visibleWorktrees = computed(() => {
   const list = worktrees.value.filter((worktree) => {
-    if (worktreeFilter.value === "inactive") return !worktree.running && now.value - worktree.activity >= 30 * DAY
+    if (worktreeFilter.value === "inactive") return isInactive(worktree, 30)
     if (worktreeFilter.value === "dirty") return worktree.changed !== 0
     return true
   })
@@ -120,11 +126,10 @@ function risky(worktree: StorageWorktree): boolean {
   return worktree.repository === undefined || worktree.changed !== 0
 }
 
-const candidates = computed(() => worktrees.value.filter((worktree) => !worktree.running
-  && now.value - worktree.activity >= cleanupDays.value * DAY
+const candidates = computed(() => worktrees.value.filter((worktree) => isInactive(worktree, cleanupDays.value)
   && (cleanupUncommitted.value || !risky(worktree))))
 const reclaimBytes = computed(() => candidates.value.reduce((sum, worktree) => sum + worktree.bytes, 0))
-const idle = computed(() => worktrees.value.filter((worktree) => !worktree.running && now.value - worktree.activity >= 30 * DAY).length)
+const idle = computed(() => worktrees.value.filter((worktree) => isInactive(worktree, 30)).length)
 
 const orphans = computed(() => (usage.value?.scratch ?? []).filter((folder) => folder.sessions.length === 0))
 const orphanBytes = computed(() => orphans.value.reduce((sum, folder) => sum + folder.bytes, 0))

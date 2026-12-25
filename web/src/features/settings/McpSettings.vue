@@ -200,14 +200,25 @@ async function read(): Promise<void> {
 async function refreshDetail(): Promise<void> {
   if (!mounted || !detail.value) return
   const server = catalog.value?.servers.find((entry) => entry.id === detail.value?.server.id && entry.source === detail.value.server.source)
-  if (!server) { detail.value = undefined; return }
+  if (!server) { detail.value = undefined; clientSecret.value = ""; return }
   const inspection = await connection.client.call("mcp.inspect", target(server), readMcpInspection)
   if (!mounted) return
   detail.value = { server, inspection }
 }
+async function discardClientSecret(): Promise<boolean> {
+  if (!clientSecret.value) return true
+  return ask(s('Discard the entered OAuth client secret?', '放弃已输入的 OAuth 客户端密钥？'), s('Discard', '放弃'))
+}
+async function closeDetail(): Promise<void> {
+  if (busy.value || !mounted) return
+  if (!await discardClientSecret()) return
+  if (busy.value || !mounted) return
+  clientSecret.value = ""
+  detail.value = undefined
+}
 async function inspect(server: McpEntry): Promise<void> {
   if (busy.value || !mounted) return
-  if (clientSecret.value && !await ask(s('Discard the entered OAuth client secret?', '放弃已输入的 OAuth 客户端密钥？'), s('Discard', '放弃'))) return
+  if (!await discardClientSecret()) return
   if (busy.value || !mounted) return
   busy.value = true
   error.value = ""
@@ -222,7 +233,11 @@ async function inspect(server: McpEntry): Promise<void> {
 async function load(): Promise<void> {
   if (busy.value || !mounted) return
   const seq = ++loadSeq
-  if (dirty.value && !await discard()) return
+  if (dirty.value) {
+    if (!await discard()) return
+  } else if (!await discardClientSecret()) {
+    return
+  }
   if (busy.value || !mounted || seq !== loadSeq) return
   busy.value = true
   error.value = ""
@@ -428,7 +443,11 @@ async function move(server: McpEntry): Promise<void> {
   const from = server.source === "user" ? "user" as const : "project" as const
   const to = from === "user" ? "project" as const : "user" as const
   if (to === "project" && !loadedCwd.value) { error.value = s('Load a project folder before moving a server into it.', '移入项目前请先加载项目文件夹。'); return }
-  if (dirty.value && !await discard()) return
+  if (dirty.value) {
+    if (!await discard()) return
+  } else if (!await discardClientSecret()) {
+    return
+  }
   if (busy.value || !mounted) return
   const moved = to === "project"
     ? await ask(s('Move this server to the project?', '把这个服务器移入项目？'), s('Move', '移动'), s('Withheld values stay in your local Lacus configuration, the workspace file gets only the public configuration, and the entry starts disabled.', '隐藏值保留在本地 Lacus 配置中，工作区文件只写入公开配置，且条目默认禁用。'))
@@ -447,6 +466,7 @@ async function move(server: McpEntry): Promise<void> {
     if (!mounted) return
     draft.value = undefined
     detail.value = undefined
+    clientSecret.value = ""
     await read()
     if (!mounted) return
     await refreshDetail()
@@ -549,7 +569,7 @@ onBeforeUnmount(() => {
           <button class="ui-button" data-size="md" data-variant="secondary" :disabled="busy" @click="inspect(detail.server)">{{ s('Refresh details', '刷新详情') }}</button>
           <button class="ui-button" data-size="md" data-variant="secondary" :disabled="busy || !connection.supports('mcp.test') || (detail.server.source !== 'user' && !detail.server.enabled)" @click="testServer(detail.server)">{{ s('Test connection', '测试连接') }}</button>
           <button v-if="detail.server.transport !== 'stdio'" class="ui-button" data-size="md" data-variant="secondary" :disabled="busy || !!authorization || !detail.server.enabled || !connection.supports('mcp.auth.start')" @click="action('mcp.auth.start', detail.server)">{{ s('Sign in', '登录') }}</button>
-          <button type="button" class="ui-icon-button" data-variant="close" data-size="sm" :aria-label="s('Close', '关闭')" @click="detail = undefined"><X aria-hidden="true" /></button>
+          <button type="button" class="ui-icon-button" data-variant="close" data-size="sm" :disabled="busy" :aria-label="s('Close', '关闭')" @click="void closeDetail()"><X aria-hidden="true" /></button>
         </div>
       </div>
       <template v-if="detail.inspection.configuration.type === 'stdio'"><p>{{ s('Executable', '可执行程序') }}: <code>{{ detail.inspection.configuration.command }}</code></p><p>{{ s('Stored arguments (hidden)', '已存参数（隐藏）') }}: {{ detail.inspection.configuration.argsCount }}</p><p>{{ s('Working directory', '工作目录') }}: {{ detail.inspection.configuration.cwd || s('Daemon directory', '守护进程目录') }}</p><p>{{ s('Environment names', '环境变量名') }}: {{ detail.inspection.configuration.envNames.join(', ') || '—' }}</p><p>{{ s('Variables', '变量') }}: {{ detail.inspection.configuration.referencedVariables.join(', ') || '—' }}</p><p>{{ s('Unset variables', '未设置变量') }}: {{ detail.inspection.configuration.unsetVariables.join(', ') || '—' }}</p></template>
