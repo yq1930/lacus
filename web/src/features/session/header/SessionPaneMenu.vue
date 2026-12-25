@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, watch, type Component } from "vue"
 import { useI18n } from "vue-i18n"
-import { Activity, AppWindow, FileDiff, Files, GitBranch, GitPullRequest, List, ListChecks, SquareTerminal, Users } from "lucide-vue-next"
+import { Activity, AppWindow, Check, FileDiff, Files, GitBranch, GitPullRequest, List, ListChecks, SquareTerminal, Users } from "lucide-vue-next"
 import { shortcutText, type ShortcutCommand } from "../../../app/shortcuts"
 import { MAIN_BRANCH } from "../../../rpc/protocol"
 import { useChatStore } from "../../../stores/chat"
@@ -76,13 +76,21 @@ function toggle(item: PaneItem): void {
     @click="toggle(item)"
   >
     <component :is="item.icon" aria-hidden="true" />
-    <span>{{ item.label }}</span>
-    <span v-if="item.count !== undefined" class="ui-menu-meta pane-count" :data-tone="item.tone">{{ item.count }}</span>
-    <kbd v-if="item.command && shortcutText(item.command)" class="ui-menu-meta">{{ shortcutText(item.command) }}</kbd>
+    <span class="pane-label">{{ item.label }}</span>
+    <span class="pane-trailing">
+      <span v-if="item.count !== undefined" class="pane-count" :data-tone="item.tone">{{ item.count }}</span>
+      <kbd v-if="item.command && shortcutText(item.command)" class="pane-shortcut">{{ shortcutText(item.command) }}</kbd>
+      <Check v-if="shown(item.view)" class="pane-check" aria-hidden="true" />
+    </span>
   </button>
 </template>
 
 <style scoped>
+.pane-label { min-width: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pane-trailing { display: inline-flex; flex: none; align-items: center; gap: 6px; margin-left: auto; }
+.pane-count { color: var(--muted-foreground); font-family: var(--font-mono); font-size: var(--text-xs); font-variant-numeric: tabular-nums; }
 .pane-count[data-tone="primary"] { color: var(--primary-ink); }
 .pane-count[data-tone="warning"] { color: var(--warning); }
+.pane-shortcut { color: var(--muted-foreground); font-family: var(--font-mono); font-size: var(--text-2xs); }
+.pane-check { width: 14px; height: 14px; flex: none; color: var(--primary-ink); }
 </style>

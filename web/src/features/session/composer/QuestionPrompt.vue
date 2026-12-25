@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, useId, watch } from "vue"
 import { useI18n } from "vue-i18n"
-import { Check } from "lucide-vue-next"
+import { Check, ChevronRight } from "lucide-vue-next"
 import ChatMarkdown from "../../../components/ChatMarkdown.vue"
 import type { AskQuestion, PendingQuestion, QuestionAnswer } from "../../../rpc/protocol"
 import { RpcError } from "../../../rpc/client"
@@ -50,6 +50,9 @@ const previewId = useId()
 /** The option the pointer is over and the option keyboard focus is on, by label. */
 const hovered = ref<string>()
 const focused = ref<string>()
+const activeIndex = ref(0)
+const otherField = ref<HTMLInputElement>()
+const totalChoices = computed(() => current.value.options.length + (current.value.allowCustom ? 1 : 0))
 /** `null` once a question without previews unmounts it. */
 const previewPane = ref<HTMLElement | null>()
 const previewed = computed(() => current.value.options.some((option) => option.preview !== undefined))
@@ -118,21 +121,72 @@ function onKeydown(event: KeyboardEvent): void {
   }
   if (event.metaKey || event.ctrlKey || event.altKey) return
   if (textFocus()) return
+  if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+    const count = totalChoices.value
+    if (count > 0) {
+      event.preventDefault()
+      const delta = event.key === "ArrowDown" ? 1 : -1
+      const nextIdx = (activeIndex.value + delta + count) % count
+      activeIndex.value = nextIdx
+      const opt = current.value.options[nextIdx]
+      if (opt !== undefined) {
+        hovered.value = opt.label
+        focused.value = opt.label
+      } else {
+        hovered.value = undefined
+        focused.value = undefined
+        otherField.value?.focus()
+      }
+    }
+    return
+  }
+  if (event.key === " " && !event.repeat) {
+    const opt = current.value.options[activeIndex.value]
+    if (opt !== undefined) {
+      const target = event.target
+      if (!(typeof Element !== "undefined" && target instanceof Element && target.closest("input, button, a, summary") !== null)) {
+        event.preventDefault()
+        pointedAt = Number.NEGATIVE_INFINITY
+        choose(current.value, opt.label)
+      }
+    }
+    return
+  }
   if (event.key === "Enter" && !event.shiftKey && !event.repeat) {
     const target = event.target
     const interactive = typeof Element !== "undefined" && target instanceof Element && target.closest("button, a, summary, [role='button']") !== null
-    if (!interactive && answered(current.value)) {
-      event.preventDefault()
-      submit()
+    if (!interactive) {
+      const opt = current.value.options[activeIndex.value]
+      if (opt !== undefined && !current.value.multiSelect && !(selected.value[current.value.id] ?? []).includes(opt.label)) {
+        event.preventDefault()
+        pointedAt = Number.NEGATIVE_INFINITY
+        choose(current.value, opt.label)
+        if (!last.value) step.value += 1
+        return
+      }
+      if (answered(current.value)) {
+        event.preventDefault()
+        submit()
+      }
     }
     return
   }
   if (!/^[1-9]$/.test(event.key) || event.repeat) return
-  const option = current.value.options[Number(event.key) - 1]
-  if (option === undefined) return
-  event.preventDefault()
-  pointedAt = Number.NEGATIVE_INFINITY
-  choose(current.value, option.label)
+  const numIdx = Number(event.key) - 1
+  const option = current.value.options[numIdx]
+  if (option !== undefined) {
+    event.preventDefault()
+    activeIndex.value = numIdx
+    hovered.value = option.label
+    pointedAt = Number.NEGATIVE_INFINITY
+    choose(current.value, option.label)
+    return
+  }
+  if (current.value.allowCustom && numIdx === current.value.options.length) {
+    event.preventDefault()
+    activeIndex.value = numIdx
+    otherField.value?.focus()
+  }
 }
 
 function attach(): void {
@@ -158,6 +212,7 @@ watch(() => props.keyboard, (keyboard) => { if (keyboard === false) detach(); el
 watch(step, () => {
   hovered.value = undefined
   focused.value = undefined
+  activeIndex.value = 0
   void nextTick(() => {
     const element = card.value
     const doc = element?.ownerDocument
@@ -239,6 +294,26 @@ function typeAnswer(question: AskQuestion, text: string): void {
   if (!question.multiSelect && text.trim() !== "") selected.value[question.id] = []
 }
 
+function onOtherKeydown(event: KeyboardEvent): void {
+  if (event.isComposing || event.keyCode === 229) return
+  if (event.key === "Escape") {
+    event.preventDefault()
+    event.stopPropagation()
+    otherField.value?.blur()
+    card.value?.focus({ preventScroll: true })
+    return
+  }
+  if (event.key === "ArrowUp" && (typed.value[current.value.id] ?? "") === "") {
+    event.preventDefault()
+    event.stopPropagation()
+    const prev = Math.max(0, current.value.options.length - 1)
+    activeIndex.value = prev
+    hovered.value = current.value.options[prev]?.label
+    otherField.value?.blur()
+    card.value?.focus({ preventScroll: true })
+  }
+}
+
 function answers(): QuestionAnswer[] {
   return props.question.questions.map((question) => {
     const custom = typedAnswer(question)
@@ -300,41 +375,57 @@ async function send(decline: boolean): Promise<void> {
           <small v-if="current.multiSelect" class="question-hint">{{ t("question.selectMany") }}</small>
         </legend>
         <div class="question-body">
-          <div class="question-choices" @pointerleave="hovered = undefined">
-            <label
-              v-for="(option, index) in current.options"
-              :key="option.label"
-              class="question-option ui-choice"
-              data-card
-              :data-shown="previewed && shown?.label === option.label ? '' : undefined"
-              @pointerdown="point"
-              @pointerenter="hovered = option.label"
-            >
-              <input
-                :type="current.multiSelect ? 'checkbox' : 'radio'"
-                :class="current.multiSelect ? 'ui-check' : 'ui-radio'"
-                :name="radioGroup(current)"
-                :checked="(selected[current.id] ?? []).includes(option.label)"
-                :aria-describedby="previewed && shown?.label === option.label ? previewId : undefined"
-                @focus="focused = option.label"
-                @change="choose(current, option.label)"
+          <div class="cc-choice-card question-choices-card" @pointerleave="hovered = undefined">
+            <div class="cc-choice-list question-choices">
+              <label
+                v-for="(option, index) in current.options"
+                :key="option.label"
+                class="cc-choice-row question-option"
+                :data-active="activeIndex === index || undefined"
+                :data-selected="(selected[current.id] ?? []).includes(option.label) || undefined"
+                :data-shown="previewed && shown?.label === option.label ? '' : undefined"
+                @pointerdown="point"
+                @pointerenter="hovered = option.label; activeIndex = index"
               >
-              <span class="question-option-text">
-                <span class="question-option-label">{{ option.label }}<span v-if="option.recommended" class="ui-badge" data-tone="primary" data-size="sm">{{ t("question.recommended") }}</span></span>
-                <small v-if="option.description" class="question-option-description">{{ option.description }}</small>
-              </span>
-              <kbd v-if="keyboard !== false && index < 9" class="ui-kbd question-option-key" aria-hidden="true">{{ index + 1 }}</kbd>
-            </label>
-            <input
-              v-if="current.allowCustom"
-              class="ui-field question-other"
-              data-size="md"
-              type="text"
-              :value="typed[current.id] ?? ''"
-              :placeholder="t('question.otherPlaceholder')"
-              :aria-label="t('question.other')"
-              @input="typeAnswer(current, ($event.target as HTMLInputElement).value)"
-            >
+                <ChevronRight class="cc-choice-cursor" :size="14" :stroke-width="2.25" aria-hidden="true" />
+                <span v-if="index < 9" class="cc-choice-num" aria-hidden="true">{{ index + 1 }}</span>
+                <input
+                  :type="current.multiSelect ? 'checkbox' : 'radio'"
+                  :class="current.multiSelect ? 'ui-check' : 'sr-only'"
+                  :name="radioGroup(current)"
+                  :checked="(selected[current.id] ?? []).includes(option.label)"
+                  :aria-describedby="previewed && shown?.label === option.label ? previewId : undefined"
+                  @focus="focused = option.label; activeIndex = index"
+                  @change="choose(current, option.label)"
+                >
+                <span class="question-option-text">
+                  <span class="question-option-label">{{ option.label }}<span v-if="option.recommended" class="ui-badge" data-tone="primary" data-size="sm">{{ t("question.recommended") }}</span></span>
+                  <small v-if="option.description" class="question-option-description">{{ option.description }}</small>
+                </span>
+                <Check v-if="!current.multiSelect && (selected[current.id] ?? []).includes(option.label)" class="question-option-check" :size="14" aria-hidden="true" />
+              </label>
+              <label
+                v-if="current.allowCustom"
+                class="cc-choice-row is-other is-inline-editing question-other-row"
+                :data-active="activeIndex === current.options.length || (typed[current.id] ?? '').trim() !== '' || undefined"
+                :data-selected="(typed[current.id] ?? '').trim() !== '' || undefined"
+                @pointerenter="activeIndex = current.options.length"
+              >
+                <ChevronRight class="cc-choice-cursor" :size="14" :stroke-width="2.25" aria-hidden="true" />
+                <span v-if="current.options.length < 9" class="cc-choice-num" aria-hidden="true">{{ current.options.length + 1 }}</span>
+                <input
+                  ref="otherField"
+                  class="cc-choice-inline-input question-other"
+                  type="text"
+                  :value="typed[current.id] ?? ''"
+                  :placeholder="t('question.otherPlaceholder')"
+                  :aria-label="t('question.other')"
+                  @focus="activeIndex = current.options.length"
+                  @input="typeAnswer(current, ($event.target as HTMLInputElement).value)"
+                  @keydown="onOtherKeydown"
+                >
+              </label>
+            </div>
           </div>
           <section v-if="previewed && shown" :id="previewId" ref="previewPane" class="question-preview" :aria-label="t('question.preview', { label: shown.label })">
             <p class="question-preview-caption" aria-hidden="true">{{ t("question.preview", { label: shown.label }) }}</p>
@@ -358,14 +449,15 @@ async function send(decline: boolean): Promise<void> {
     <p v-if="error" class="prompt-error" role="alert">{{ error }}</p>
     <div class="prompt-buttons">
       <span class="prompt-keys" aria-hidden="true">
-        <span><kbd class="ui-kbd">1-9</kbd>{{ t("question.keys.select") }}</span>
+        <span><kbd class="ui-kbd">1–{{ Math.min(totalChoices, 9) }}</kbd>{{ t("question.keys.select") }}</span>
+        <span><kbd class="ui-kbd">↑</kbd><kbd class="ui-kbd">↓</kbd>{{ t("quickReply.keys.navigate") }}</span>
         <span v-if="total > 1"><kbd class="ui-kbd">{{ mac ? "⌥" : "Alt" }}</kbd><kbd class="ui-kbd">←</kbd><kbd class="ui-kbd">→</kbd>{{ t("question.keys.steps") }}</span>
         <span><kbd class="ui-kbd">{{ mac ? "⌘" : "Ctrl" }}</kbd><kbd class="ui-kbd">↵</kbd>{{ t("question.keys.submit") }}</span>
       </span>
       <button type="button" class="ui-button" data-size="md" data-variant="ghost" :disabled="busy || sent" @click="send(true)">{{ t("question.decline") }}</button>
       <button v-if="step > 0" type="button" class="ui-button" data-size="md" data-variant="ghost" :disabled="busy || sent" @click="back">{{ t("question.back") }}</button>
       <button v-if="!last" type="button" class="ui-button" data-size="md" data-variant="primary" :disabled="busy || sent || !answered(current)" @click="next">{{ t("question.next") }}</button>
-      <button v-else type="button" class="ui-button" data-size="md" data-variant="primary" :disabled="busy || sent || !complete" @click="send(false)">{{ t("question.submit") }}</button>
+      <button v-else type="button" class="ui-button" data-size="md" data-variant="primary" :aria-label="t('question.submit')" :disabled="busy || sent || !complete" @click="send(false)">{{ t("question.submit") }}</button>
     </div>
   </article>
 </template>
@@ -376,17 +468,19 @@ async function send(decline: boolean): Promise<void> {
 .question-item legend { margin-bottom: var(--space-2); font-size: var(--text-sm); font-weight: var(--weight-medium); }
 .question-header { margin-right: var(--space-2); color: var(--muted-foreground); }
 .question-hint { margin-left: var(--space-2); color: var(--muted-foreground); font-weight: var(--weight-regular); }
-.question-option { font-size: var(--text-sm); }
-.question-option-key { flex: none; margin-left: auto; }
+.question-choices-card { margin-top: 0; }
+.question-option { font-size: var(--text-md); }
+.question-option-check { flex: none; margin-left: auto; margin-top: 2px; color: var(--primary-ink); }
 .question-option-text { display: grid; min-width: 0; flex: 1; gap: 2px; }
 .question-option-label { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
-.question-option-description { color: var(--muted-foreground); }
-.question-other { margin-top: var(--space-2); width: 100%; }
+.question-option[data-selected] .question-option-label { font-weight: var(--weight-medium); }
+.question-option-description { color: var(--muted-foreground); font-size: var(--text-xs); line-height: var(--leading-snug); }
+.question-other-row { align-items: center; }
+.question-other { min-height: 22px; }
 .question-body { display: grid; gap: var(--space-3); }
-.question-choices { display: grid; min-width: 0; align-content: start; }
+.question-choices { min-width: 0; }
 .has-preview .question-body { grid-template-columns: minmax(0, 2fr) minmax(0, 3fr); align-items: start; }
-.question-choices { gap: var(--space-1); }
-.has-preview .question-option[data-shown] { border-color: color-mix(in oklab, var(--primary) 45%, var(--border)); background: color-mix(in oklab, var(--primary-soft) 45%, var(--card)); }
+.has-preview .question-option[data-shown] { background: color-mix(in oklab, var(--primary-soft) 78%, var(--hover)); }
 .question-preview { display: grid; min-width: 0; max-height: min(42vh, 360px); gap: var(--space-2); overflow: auto; overscroll-behavior: contain; padding: var(--space-3); border-radius: var(--radius-lg); background: var(--muted); }
 .question-preview-caption { margin: 0; overflow: hidden; color: var(--muted-foreground); font-size: var(--text-xs); text-overflow: ellipsis; white-space: nowrap; }
 .question-preview-stack { display: grid; min-width: 0; }

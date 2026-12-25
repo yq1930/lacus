@@ -277,7 +277,7 @@ defineExpose({ startEdit })
 .user-bubble-expand { margin: var(--space-1) auto 0; }
 .user-bubble-expand svg { transition: transform var(--duration-press) var(--ease-out); }
 .user-bubble-expand svg.is-expanded { transform: rotate(180deg); }
-.user-actions { display: flex; height: var(--control-sm); align-items: center; gap: var(--space-1); color: var(--muted-foreground); opacity: 0; transition: opacity var(--duration-hover) ease; }
+.user-actions { display: flex; height: 22px; margin-top: -2px; align-items: center; gap: var(--space-1); color: var(--muted-foreground); opacity: 0; transition: opacity var(--duration-hover) ease; }
 .user-message:hover .user-actions, .user-message:focus-within .user-actions { opacity: 1; }
 .user-skill { color: var(--muted-foreground); font-size: var(--text-xs); }
 .user-sent-time { margin-right: var(--space-1); white-space: nowrap; }

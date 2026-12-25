@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, useId, watch } from "vue"
 import { useI18n } from "vue-i18n"
-import { Copy, Maximize2, Minimize2, PanelRightOpen } from "lucide-vue-next"
+import { ArrowUp, ChevronRight, Copy, CornerDownLeft, Maximize2, Minimize2, PanelRightOpen } from "lucide-vue-next"
 import { copyText } from "../../../clipboard"
 import { shortcutContext } from "../../../app/shortcuts"
 import type { PendingPlan } from "../../../rpc/protocol"
@@ -35,12 +35,14 @@ const panes = usePanesStore()
 const toast = useToastStore()
 const drafts = useComposerDrafts()
 const mac = shortcutContext().mac
-const approveKeys = mac ? "⌘Enter" : "Ctrl+Enter"
-const reviseKeys = mac ? "⇧⌘Enter" : "Shift+Ctrl+Enter"
+const approveKeys = mac ? "⌘↵" : "Ctrl+↵"
+const reviseKeys = mac ? "⇧⌘↵" : "Shift+Ctrl+↵"
 const draftKey = computed(() => `session:${props.sessionId}:plan:${JSON.stringify([props.review.branchId, props.review.requestId, props.review.callId])}`)
 const kept = computed(() => drafts.keep(draftKey.value, () => ({ feedback: "", steered: false, sent: false })))
 const feedback = computed({ get: () => kept.value.feedback, set: (value) => { kept.value.feedback = value } })
-const reviseHint = computed(() => feedback.value.trim() === "" ? reviseKeys : approveKeys)
+const hasNotes = computed(() => feedback.value.trim() !== "")
+const activeIndex = ref(0)
+const feedbackComposing = ref(false)
 const sent = computed(() => kept.value.sent)
 const busy = ref(false)
 const error = ref("")
@@ -92,6 +94,40 @@ function inDetailPanel(): boolean {
   return card.value?.closest(".detail-panel") != null
 }
 
+function onFeedbackKeydown(event: KeyboardEvent): void {
+  if (feedbackComposing.value || event.isComposing || event.keyCode === 229) return
+  if (event.key === "Escape") {
+    event.preventDefault()
+    event.stopPropagation()
+    feedbackField.value?.blur()
+    card.value?.focus({ preventScroll: true })
+    return
+  }
+  if (event.key === "ArrowUp" && feedback.value === "") {
+    event.preventDefault()
+    event.stopPropagation()
+    activeIndex.value = 1
+    feedbackField.value?.blur()
+    card.value?.focus({ preventScroll: true })
+    return
+  }
+  if (event.key === "Enter" && !event.shiftKey && !event.metaKey && !event.ctrlKey && !event.altKey) {
+    if (hasNotes.value) {
+      event.preventDefault()
+      event.stopPropagation()
+      void decide(false)
+    }
+  }
+}
+
+function textFocus(): boolean {
+  if (typeof document === "undefined") return false
+  const active = document.activeElement
+  if (active === null || active === undefined) return false
+  const tag = active.tagName
+  return tag === "TEXTAREA" || tag === "INPUT" || (active as HTMLElement).isContentEditable === true
+}
+
 function onKeydown(event: KeyboardEvent): void {
   if (card.value?.isConnected !== true) return
   if (event.defaultPrevented) return
@@ -99,15 +135,56 @@ function onKeydown(event: KeyboardEvent): void {
   if (event.isComposing || event.keyCode === 229) return
   if (typeof document !== "undefined" && document.querySelector("dialog[open]") !== null) return
   if (outsideCard(event.target)) return
-  const primary = mac ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey
-  if (!primary || event.altKey || event.key !== "Enter") return
   if (busy.value || sent.value) return
-  event.preventDefault()
-  if (event.shiftKey || feedback.value.trim() !== "") {
+  const primary = mac ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey
+  if (primary && !event.altKey && event.key === "Enter") {
+    event.preventDefault()
+    if (event.shiftKey || hasNotes.value) {
+      void decide(false)
+      return
+    }
+    void decide(true)
+    return
+  }
+  if (event.metaKey || event.ctrlKey || event.altKey || textFocus()) return
+  if (event.key === "ArrowDown") {
+    event.preventDefault()
+    activeIndex.value = (activeIndex.value + 1) % 3
+    if (activeIndex.value === 2) feedbackField.value?.focus()
+    return
+  }
+  if (event.key === "ArrowUp") {
+    event.preventDefault()
+    activeIndex.value = (activeIndex.value + 2) % 3
+    return
+  }
+  if (event.key === "1" && !event.repeat) {
+    event.preventDefault()
+    activeIndex.value = 0
+    void decide(true)
+    return
+  }
+  if (event.key === "2" && !event.repeat) {
+    event.preventDefault()
+    activeIndex.value = 1
     void decide(false)
     return
   }
-  void decide(true)
+  if (event.key === "3" && !event.repeat) {
+    event.preventDefault()
+    activeIndex.value = 2
+    feedbackField.value?.focus()
+    return
+  }
+  if (event.key === "Enter" && !event.shiftKey && !event.repeat) {
+    const target = event.target
+    const interactive = typeof Element !== "undefined" && target instanceof Element && target.closest("button, a, summary, [role='button']") !== null
+    if (interactive) return
+    event.preventDefault()
+    if (activeIndex.value === 0) void decide(true)
+    else if (activeIndex.value === 1) void decide(false)
+    else feedbackField.value?.focus()
+  }
 }
 
 function attach(): void {
@@ -188,17 +265,78 @@ async function decide(approved: boolean): Promise<void> {
     <div ref="planBody" class="plan-body" :class="{ 'is-expanded': planExpanded }">
       <ChatMarkdown :content="review.plan" :final="true" :message-id="`plan-${review.requestId}-${review.callId}`" />
     </div>
-    <textarea ref="feedbackField" v-model="feedback" class="ui-field plan-feedback" rows="2" :placeholder="t('plan.feedbackPlaceholder')" :aria-label="t('plan.feedback')" :disabled="busy || sent" />
     <p v-if="error" class="prompt-error" role="alert">{{ error }}</p>
-    <div class="prompt-buttons">
-      <span class="plan-action">
-        <button type="button" class="ui-button" data-size="md" data-variant="ghost" :disabled="busy || sent" @click="decide(false)">{{ t("plan.keepPlanning") }}</button>
-        <kbd v-if="keyboard !== false" class="ui-kbd" aria-hidden="true">{{ reviseHint }}</kbd>
-      </span>
-      <span class="plan-action">
-        <button type="button" class="ui-button" data-size="md" data-variant="primary" :disabled="busy || sent" @click="decide(true)">{{ t(feedback.trim() === "" ? "plan.approve" : "plan.approveWithNotes") }}</button>
-        <kbd v-if="keyboard !== false && feedback.trim() === ''" class="ui-kbd" aria-hidden="true">{{ approveKeys }}</kbd>
-      </span>
+    <div class="cc-choice-card plan-choice-card">
+      <div class="cc-choice-list" role="group" :aria-label="t('plan.title')">
+        <button
+          type="button"
+          class="cc-choice-row plan-option is-primary-choice"
+          :data-active="activeIndex === 0 || undefined"
+          :disabled="busy || sent"
+          @pointerenter="activeIndex = 0"
+          @focus="activeIndex = 0"
+          @click="decide(true)"
+        >
+          <ChevronRight class="cc-choice-cursor" :size="14" :stroke-width="2.25" aria-hidden="true" />
+          <span class="cc-choice-num" aria-hidden="true">1</span>
+          <span class="plan-option-label">{{ t(hasNotes ? "plan.approveWithNotes" : "plan.approve") }}</span>
+          <span class="plan-option-trailing" aria-hidden="true"><CornerDownLeft :size="13" /></span>
+        </button>
+        <button
+          type="button"
+          class="cc-choice-row plan-option"
+          :data-active="activeIndex === 1 || undefined"
+          :disabled="busy || sent"
+          @pointerenter="activeIndex = 1"
+          @focus="activeIndex = 1"
+          @click="decide(false)"
+        >
+          <ChevronRight class="cc-choice-cursor" :size="14" :stroke-width="2.25" aria-hidden="true" />
+          <span class="cc-choice-num" aria-hidden="true">2</span>
+          <span class="plan-option-label">{{ t("plan.keepPlanning") }}</span>
+          <span v-if="keyboard !== false" class="plan-option-shortcut" aria-hidden="true">{{ reviseKeys }}</span>
+        </button>
+        <div
+          class="cc-choice-row is-other is-inline-editing plan-feedback-row"
+          :data-active="activeIndex === 2 || hasNotes || undefined"
+          @pointerenter="activeIndex = 2"
+          @click="feedbackField?.focus()"
+        >
+          <ChevronRight class="cc-choice-cursor" :size="14" :stroke-width="2.25" aria-hidden="true" />
+          <span class="cc-choice-num" aria-hidden="true">3</span>
+          <textarea
+            ref="feedbackField"
+            v-model="feedback"
+            class="cc-choice-inline-input plan-feedback"
+            rows="1"
+            :placeholder="t('plan.feedbackPlaceholder')"
+            :aria-label="t('plan.feedback')"
+            :disabled="busy || sent"
+            @focus="activeIndex = 2"
+            @compositionstart="feedbackComposing = true"
+            @compositionend="feedbackComposing = false"
+            @keydown="onFeedbackKeydown"
+          />
+          <button
+            v-if="hasNotes"
+            type="button"
+            class="ui-icon-button plan-feedback-send"
+            data-variant="primary"
+            data-size="xs"
+            :disabled="busy || sent"
+            :aria-label="t('plan.keepPlanning')"
+            v-tooltip="t('plan.keepPlanning')"
+            @click.stop="decide(false)"
+          >
+            <ArrowUp aria-hidden="true" />
+          </button>
+        </div>
+      </div>
+      <div v-if="keyboard !== false" class="cc-choice-footer" aria-hidden="true">
+        <span class="cc-choice-hint"><kbd class="ui-kbd">1–3</kbd>{{ t("quickReply.keys.pick") }}</span>
+        <span class="cc-choice-hint"><kbd class="ui-kbd">↑</kbd><kbd class="ui-kbd">↓</kbd>{{ t("quickReply.keys.navigate") }}</span>
+        <span class="cc-choice-hint"><kbd class="ui-kbd">{{ approveKeys }}</kbd>{{ t(hasNotes ? "plan.keepPlanning" : "plan.approve") }}</span>
+      </div>
     </div>
   </article>
 </template>
@@ -218,8 +356,16 @@ async function decide(approved: boolean): Promise<void> {
 .plan-toc + .plan-body { margin-top: var(--space-2); }
 .plan-body.is-expanded { max-height: min(75vh, 720px); }
 .plan-body :deep(.is-plan-heading-flash) { border-radius: var(--control-xs-radius); background-color: color-mix(in oklab, var(--primary) 22%, transparent); box-shadow: inset 3px 0 0 var(--primary); animation: plan-heading-flash 900ms var(--ease-out); }
-.plan-feedback { width: 100%; margin-top: var(--space-3); resize: vertical; }
-.plan-action { display: inline-flex; align-items: center; gap: var(--space-1); }
+.plan-option { width: 100%; }
+.plan-option.is-primary-choice { font-weight: var(--weight-medium); }
+.plan-option-label { min-width: 0; flex: 1; overflow-wrap: anywhere; }
+.plan-option-trailing { display: inline-flex; width: 16px; height: 16px; flex: none; align-items: center; justify-content: center; margin-left: auto; color: var(--primary-ink); opacity: 0; transition: opacity var(--duration-fast) ease; }
+.plan-option:is([data-active], :hover:not(:disabled), :focus-visible) .plan-option-trailing { opacity: .82; }
+.plan-option-shortcut { flex: none; margin-left: auto; color: var(--muted-foreground); font: var(--text-xs)/1.2 var(--font-mono); opacity: .72; }
+.plan-feedback-row { align-items: flex-start; cursor: text; }
+.plan-feedback-row > .cc-choice-cursor, .plan-feedback-row > .cc-choice-num { margin-top: 2px; }
+.plan-feedback { min-height: 22px; max-height: 120px; field-sizing: content; }
+.plan-feedback-send { flex: none; border-radius: var(--control-xs-radius); }
 @keyframes plan-heading-flash {
   from { background-color: color-mix(in oklab, var(--primary) 22%, transparent); box-shadow: inset 3px 0 0 var(--primary); }
   to { background-color: transparent; box-shadow: inset 3px 0 0 transparent; }

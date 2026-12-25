@@ -90,7 +90,7 @@ function cycleTranscript(): void { panes.cycleTranscript(props.sessionId) }
     <button v-if="branchText" type="button" class="session-meta-pill session-branch-pill" :aria-label="t('session.openGitPanel')" v-tooltip="branchTooltip" @click="openGit">
       <GitBranch :size="12" aria-hidden="true" />
       <span class="session-branch-name">{{ branchText }}</span>
-      <span v-if="worktree" class="ui-badge session-worktree-badge" data-size="sm" data-tone="primary">{{ t("session.worktree") }}</span>
+      <span v-if="worktree" class="session-worktree-tag">{{ t("session.worktree") }}</span>
     </button>
     <button v-if="branch !== undefined" type="button" class="ui-icon-button session-branch-copy" data-variant="ghost" data-size="xs" :aria-label="t('git.copyBranch')" v-tooltip="t('git.copyBranch')" @click="copyBranch">
       <Check v-if="branchCopied" aria-hidden="true" /><Copy v-else aria-hidden="true" />
@@ -130,9 +130,12 @@ function cycleTranscript(): void { panes.cycleTranscript(props.sessionId) }
 .session-meta-pill > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .session-branch-pill > svg { color: var(--primary-ink); }
 .session-branch-pill > .session-branch-name { max-width: 120px; font-family: var(--font-mono); }
-.session-branch-copy { flex: none; width: 20px; height: 20px; color: var(--muted-foreground); }
+.session-branch-copy { flex: none; width: 20px; height: 20px; color: var(--muted-foreground); opacity: 0; transition: opacity var(--duration-fast) ease, background-color var(--duration-hover) ease, color var(--duration-hover) ease; }
+.session-heading-meta:is(:hover, :focus-within) .session-branch-copy, .session-branch-copy:focus-visible { opacity: 1; }
+@media (hover: none) { .session-branch-copy { opacity: 1; } }
 .session-branch-copy > svg { width: 12px; height: 12px; }
-.session-branch-pill > .session-worktree-badge { display: inline-flex; min-width: 0; max-width: none; height: 16px; flex: none; align-items: center; justify-content: center; overflow: visible; padding: 0 5px; border-radius: var(--radius-pill); font-family: var(--font-sans); font-size: var(--text-2xs); font-weight: var(--weight-medium); line-height: 1.15; text-overflow: clip; }
+.session-worktree-tag { flex: none; color: var(--primary-ink); font-family: var(--font-sans); font-size: var(--text-2xs); font-weight: var(--weight-medium); }
+.session-worktree-tag::before { content: "·"; margin-right: 4px; color: var(--muted-foreground); }
 .session-transcript-pill { border-color: color-mix(in oklab, var(--primary) 25%, var(--border)); background: color-mix(in oklab, var(--primary) 9%, transparent); color: var(--primary-ink); }
 .session-meta-pill[aria-pressed="true"] { border-color: color-mix(in oklab, var(--primary) 45%, var(--border)); background: var(--primary-soft); color: var(--primary-ink); }
 .session-error-pill { border-color: color-mix(in oklab, var(--danger) 32%, var(--border)); background: var(--danger-soft); color: color-mix(in oklab, var(--danger) 80%, var(--foreground)); }
@@ -145,7 +148,7 @@ function cycleTranscript(): void { panes.cycleTranscript(props.sessionId) }
 .session-terminal-button { flex: none; }
 @container session-header (max-width: 620px) {
   .session-workspace-label, .session-change-label { display: none; }
-  .session-branch-pill > .session-worktree-badge { display: none; }
+  .session-worktree-tag { display: none; }
 }
 @container session-header (max-width: 460px) {
   .session-heading-meta { display: none; }

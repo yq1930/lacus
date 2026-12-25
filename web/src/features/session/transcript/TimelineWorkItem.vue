@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { computed, inject, nextTick, onBeforeUnmount, onDeactivated, ref, watch, type Component } from "vue"
-import { ArrowDown, Check, ChevronRight, Copy, ExternalLink, FilePen, FileText, Globe, History, Link2, LoaderCircle, Maximize2, MessageCircleQuestion, Minimize2, PanelRightOpen, Repeat, Search, SquareTerminal, Terminal, WrapText, Users, Wrench, X } from "lucide-vue-next"
+import { computed, inject, nextTick, onBeforeUnmount, onDeactivated, ref, watch } from "vue"
+import { ArrowDown, Check, ChevronRight, Copy, ExternalLink, LoaderCircle, Maximize2, Minimize2, Search, SquareTerminal, WrapText, Wrench, X } from "lucide-vue-next"
 import { useI18n } from "vue-i18n"
 import { copyText } from "../../../clipboard"
 import { LINK_CONTEXT } from "../../../components/link-context"
@@ -9,7 +9,7 @@ import { useSecretMask } from "../../../secret-mask"
 import { toolImage } from "../../../tool-images"
 import { resolveToolDisplay, type DiffLine } from "./tool-display"
 import { EXPANDED_SECTIONS, hasToolDetails, inputString as toolInput, MAX_PANEL_CHARS, sectionStateKey, toolPanel, type PanelSection } from "./tool-panel"
-import { editStats, readPaths, type ToolCategory, type WorkItem } from "./work"
+import { editStats, readPaths, type WorkItem } from "./work"
 import { COMMAND_PLACE, moveCommand, outputTail, useLiveOutput, type CommandSource } from "./live-output"
 import { formatElapsedSeconds, formatToolDuration, TIMELINE_NOW } from "./timeline-time"
 import { shortcutText } from "../../../app/shortcuts"
@@ -49,11 +49,6 @@ const label = computed(() => {
   return current.labelKey === "prompt.useTool" ? tool.value.name : t(current.labelKey)
 })
 
-const ICONS: Record<ToolCategory, Component> = {
-  read: FileText, edit: FilePen, command: SquareTerminal, search: Search, web_search: Globe, web_fetch: Link2,
-  terminal: Terminal, history: History, pane: PanelRightOpen, loop: Repeat, delegate: Users, question: MessageCircleQuestion, unknown: Wrench,
-}
-const icon = computed(() => tool.value === undefined ? Wrench : ICONS[tool.value.category])
 const running = computed(() => tool.value?.status === "running")
 
 function inputString(key: string): string | undefined {
@@ -214,6 +209,27 @@ const errorSummary = computed(() => {
   if (first === "") return ""
   return first.length <= 108 ? first : `${first.slice(0, 107).trimEnd()}…`
 })
+/** Concise 1-line Claude Code `⎿` result preview for standalone completed collapsed tool rows. */
+const resultSummary = computed(() => {
+  const call = tool.value
+  if (call === undefined || props.inGroup || props.live || props.expanded || running.value || isError.value) return ""
+  const raw = call.result?.text ?? ""
+  if (raw === "") return ""
+  const cleaned = stripAnsi(shown.value(raw))
+  if (call.category === "read") {
+    const count = cleaned.split(/\r?\n/).length
+    return count > 0 ? t("work.resultReadLines", { count }, count) : ""
+  }
+  if (call.category === "search") {
+    const lines = cleaned.split(/\r?\n/).filter((line) => line.trim() !== "")
+    return lines.length > 0 ? t("work.resultMatches", { count: lines.length }, lines.length) : t("work.resultNoMatches")
+  }
+  if (call.category === "edit") return ""
+  const first = cleaned.split(/\r?\n/).map((line) => line.trim()).find((line) => line !== "") ?? ""
+  if (first === "" || first.startsWith("{") || first.startsWith("[")) return ""
+  return first.length <= 96 ? first : `${first.slice(0, 95).trimEnd()}…`
+})
+const isDiffOnly = computed(() => sections.value.length === 1 && sections.value[0]?.body === "diff")
 /** Matching subagent task when this row is a delegate/subagent call, enabling live activity & 1-click transcript open. */
 const delegateMember = computed(() => {
   const call = tool.value
@@ -525,8 +541,9 @@ async function copy(section: PanelSection): Promise<void> {
           :tabindex="interactive ? undefined : -1"
           @click="interactive && emit('toggle')"
         >
-          <LoaderCircle v-if="running" :size="14" class="timeline-work-icon is-spinning" aria-hidden="true" />
-          <component :is="icon" v-else :size="14" class="timeline-work-icon" aria-hidden="true" />
+          <span class="timeline-work-rail-node" aria-hidden="true">
+            <span class="timeline-work-dot" :data-state="running ? 'running' : isError ? 'error' : 'done'" />
+          </span>
           <span v-if="tool" class="timeline-work-item-summary" :title="[label, tool.primary && shown(tool.primary)].filter(Boolean).join(' ')">
             <span>{{ label }}</span><small v-if="tool.primary" data-find>{{ shown(tool.primary) }}</small>
           </span>
@@ -563,8 +580,9 @@ async function copy(section: PanelSection): Promise<void> {
           <Copy v-else aria-hidden="true" />
         </button>
       </div>
-      <div v-if="commandTail.length" class="timeline-command-tail" aria-hidden="true"><span v-for="(line, index) in commandTail" :key="index"><template v-for="(spans, spansIndex) in [lineSpans(line)]" :key="spansIndex"><template v-if="spans !== undefined"><span v-for="(span, piece) in spans" :key="piece" class="ansi-tone" :data-tone="span.tone" :class="{ 'is-bold': span.bold, 'is-dim': span.dim }">{{ span.text }}</span></template><template v-else>{{ line || " " }}</template></template></span></div>
-      <p v-if="errorSummary" class="timeline-work-error-summary" :title="errorSummary" data-find>{{ errorSummary }}</p>
+      <div v-if="commandTail.length" class="timeline-command-tail" aria-hidden="true"><span v-for="(line, index) in commandTail" :key="index"><span v-if="index === 0" class="timeline-tree-branch">⎿ </span><template v-for="(spans, spansIndex) in [lineSpans(line)]" :key="spansIndex"><template v-if="spans !== undefined"><span v-for="(span, piece) in spans" :key="piece" class="ansi-tone" :data-tone="span.tone" :class="{ 'is-bold': span.bold, 'is-dim': span.dim }">{{ span.text }}</span></template><template v-else>{{ line || " " }}</template></template></span></div>
+      <p v-if="errorSummary" class="timeline-work-error-summary" :title="errorSummary" data-find><span class="timeline-tree-branch" aria-hidden="true">⎿</span><span>{{ errorSummary }}</span></p>
+      <p v-else-if="resultSummary" class="timeline-work-result-summary" :title="resultSummary" data-find><span class="timeline-tree-branch" aria-hidden="true">⎿</span><span>{{ resultSummary }}</span></p>
       <button v-if="movable" type="button" class="timeline-command-move" :disabled="moving" v-tooltip="t('work.moveToBackgroundHint')" @click="moveToBackground">{{ t("work.moveToBackground") }}<kbd v-if="moveKeys" class="ui-kbd">{{ moveKeys }}</kbd></button>
       <p v-if="tool?.review && !live" class="timeline-work-review" :title="reviewReason">{{ t(tool.review.blocked ? "work.autoBlocked" : "work.autoApproved", { reason: reviewReason }) }}</p>
       <div v-if="images.length" class="timeline-work-images">
@@ -577,7 +595,7 @@ async function copy(section: PanelSection): Promise<void> {
       </div>
 
       <div v-if="!live && expanded && hasDetails" class="timeline-work-item-details">
-        <div ref="panelBox" class="tool-panel" :class="{ 'is-full-height': panelFullHeight, 'is-nowrap': !outputWrap }" @scroll.passive="panelScrolled">
+        <div ref="panelBox" class="tool-panel" :class="{ 'is-full-height': panelFullHeight, 'is-nowrap': !outputWrap, 'is-diff-only': isDiffOnly }" @scroll.passive="panelScrolled">
           <template v-for="(section, index) in sections" :key="section.id">
             <div class="tool-panel-label">
               <span :title="section.label">{{ section.label }}</span>
@@ -671,7 +689,14 @@ async function copy(section: PanelSection): Promise<void> {
 .timeline-work-open { flex: none; width: 22px; height: 22px; color: var(--muted-foreground); opacity: 0; transition: opacity var(--duration-hover) ease; }
 .timeline-work-open.is-always-visible { opacity: 1; color: var(--danger); }
 .timeline-work-item-row:is(:hover, :focus-within) .timeline-work-open { opacity: 1; }
-.timeline-work-error-summary { margin: 2px 0 0; padding-left: calc(14px + var(--space-2)); overflow: hidden; color: var(--danger); font-family: var(--font-mono); font-size: var(--text-xs); line-height: var(--leading-snug); text-overflow: ellipsis; white-space: nowrap; }
+.timeline-work-error-summary,
+.timeline-work-result-summary { display: flex; min-width: 0; align-items: baseline; gap: 6px; margin: 1px 0 2px; padding-left: 6px; font-family: var(--font-mono); font-size: var(--text-xs); line-height: var(--leading-snug); }
+.timeline-work-error-summary { color: var(--danger); }
+.timeline-work-result-summary { color: var(--muted-foreground); }
+.timeline-work-error-summary > span:last-child,
+.timeline-work-result-summary > span:last-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.timeline-tree-branch { flex: none; color: color-mix(in oklab, var(--muted-foreground) 65%, transparent); font-family: var(--font-mono); user-select: none; }
+.timeline-work-error-summary > .timeline-tree-branch { color: color-mix(in oklab, var(--danger) 65%, transparent); }
 .timeline-work-delegate-open { flex: none; max-width: 220px; gap: 4px; color: var(--primary-ink); font-size: var(--text-xs); }
 .timeline-work-delegate-open > .status-dot { border: 0; }
 .timeline-work-delegate-activity { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -690,6 +715,10 @@ async function copy(section: PanelSection): Promise<void> {
 /* Code panel: a bordered card that scrolls at 240px; each section opens with a
    sticky muted label bar (mono label, ghost Copy). */
 .tool-panel { max-height: 240px; margin-top: var(--space-1); overflow: auto; isolation: isolate; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--card); }
+.tool-panel.is-diff-only { border-color: color-mix(in oklab, var(--border) 82%, transparent); }
+.tool-panel.is-diff-only > .tool-panel-label { height: 28px; border-bottom-color: color-mix(in oklab, var(--border) 68%, transparent); background: transparent; }
+.tool-panel.is-diff-only > .tool-panel-label .tool-panel-label-actions { opacity: .6; transition: opacity var(--duration-fast) ease; }
+.tool-panel.is-diff-only:is(:hover, :focus-within) > .tool-panel-label .tool-panel-label-actions { opacity: 1; }
 .tool-panel.is-full-height { max-height: min(65vh, 680px); }
 .tool-panel.is-nowrap :is(.tool-panel-code, .tool-panel-pre, .tool-panel-line) { white-space: pre; overflow-wrap: normal; }
 .tool-panel.is-nowrap .tool-panel-lines { width: max-content; min-width: 100%; }

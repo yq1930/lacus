@@ -122,7 +122,7 @@ function archive(event?: MouseEvent): void {
       <strong><template v-for="(segment, index) in titleSegments" :key="index"><mark v-if="segment.hit" class="session-title-hit">{{ segment.text }}</mark><template v-else>{{ segment.text }}</template></template></strong>
       <span v-if="live" class="ui-badge session-live" data-size="sm" :data-tone="live.tone" :title="live.text"><span class="session-live-text">{{ live.text }}</span></span>
       <span v-if="pressure" class="ui-badge session-context" data-size="sm" :data-tone="pressure.tone" :title="contextTitle" :aria-label="contextTitle">{{ pressure.percent }}%</span>
-      <span v-if="costLabel" class="ui-badge session-cost" data-size="sm" data-mono :title="`${t('usage.estimatedCost')}: ${costLabel}`">{{ costLabel }}</span>
+      <span v-if="costLabel" class="session-cost" :title="`${t('usage.estimatedCost')}: ${costLabel}`">{{ costLabel }}</span>
       <span v-if="hasDraft && session.sessionId !== activeSessionId" class="session-draft" :title="t('sidebar.draft')">{{ t("sidebar.draft") }}</span>
       <span v-if="session.parentSessionId && (session.title ?? session.preview) !== undefined" class="session-member" :title="leader ? t('sidebar.memberOf', { name: leader }) : undefined">{{ t("sidebar.member") }}</span>
       <span v-if="branch" class="session-branch" :title="branch"><span class="session-branch-text">{{ branch }}</span></span>
@@ -172,12 +172,14 @@ function archive(event?: MouseEvent): void {
 }
 :global(.dark .session-row[data-waiting="true"]) { --_action-bg: color-mix(in oklab, var(--warning) 10%, var(--sidebar)); }
 .session-row .session-open { flex: 1; min-width: 0; }
-.session-branch, .session-member { display: inline-flex; height: 18px; max-width: 96px; flex: none; align-items: center; justify-content: center; overflow: hidden; padding: 0 6px; border: 1px solid color-mix(in oklab, var(--border) 85%, transparent); border-radius: var(--radius-pill); background: color-mix(in oklab, var(--sidebar-foreground) 5%, transparent); color: var(--muted-foreground); font-size: var(--text-2xs); font-weight: var(--weight-regular); line-height: 1.15; white-space: nowrap; }
+.session-row .session-open > strong { min-width: 72px; flex: 1 1 88px; }
+.session-branch, .session-member { display: inline-flex; height: 18px; max-width: 72px; flex: 0 1 auto; align-items: center; justify-content: center; overflow: hidden; padding: 0 6px; border: 1px solid color-mix(in oklab, var(--border) 85%, transparent); border-radius: var(--radius-pill); background: color-mix(in oklab, var(--sidebar-foreground) 5%, transparent); color: var(--muted-foreground); font-size: var(--text-2xs); font-weight: var(--weight-regular); line-height: 1.15; white-space: nowrap; }
 .session-branch { font-family: var(--font-mono); }
 .session-branch-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.session-live { min-width: 0; max-width: 44%; flex: 0 1 auto; overflow: hidden; }
+.session-live { min-width: 0; max-width: 32%; flex: 0 1 auto; overflow: hidden; }
 .session-live-text { display: block; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.session-context, .session-cost { flex: none; font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+.session-context { flex: none; font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+.session-cost { flex: none; color: var(--muted-foreground); font-family: var(--font-mono); font-size: var(--text-2xs); font-variant-numeric: tabular-nums; line-height: 1; opacity: .82; }
 .session-draft { display: inline-flex; height: 18px; flex: none; align-items: center; justify-content: center; padding: 0 6px; border: 1px solid color-mix(in oklab, var(--primary) 35%, var(--border)); border-radius: var(--radius-pill); background: var(--primary-soft); color: var(--primary-ink); font-size: var(--text-2xs); font-weight: var(--weight-medium); line-height: 1.15; white-space: nowrap; }
 .session-workspace { min-width: 0; max-width: 112px; flex: none; overflow: hidden; color: var(--muted-foreground); font-size: var(--text-xs); font-weight: var(--weight-regular); text-overflow: ellipsis; white-space: nowrap; }
 .session-state { display: grid; width: 14px; height: 14px; flex: none; place-items: center; color: var(--muted-foreground); transition: opacity var(--duration-hover) ease; }

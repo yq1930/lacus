@@ -9,7 +9,7 @@ const CONTINUOUS_KEY_GRACE_MS = 80
 <script setup lang="ts">
 import { computed, defineAsyncComponent, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, useId, watch } from "vue"
 import { useI18n } from "vue-i18n"
-import { Copy, Maximize2, Minimize2, Users } from "lucide-vue-next"
+import { ArrowUp, ChevronRight, Copy, Maximize2, Minimize2, Users } from "lucide-vue-next"
 import type { ApprovalDecision, ApprovalRequest, MemberApprovalDescriptor } from "../../../rpc/protocol"
 import { RpcError } from "../../../rpc/client"
 import { getActivePinia } from "pinia"
@@ -189,8 +189,39 @@ const contentLineCount = computed(() => content.value === undefined ? 0 : conten
 const longWrite = computed(() => !showingWriteDiff.value && content.value !== undefined && contentLineCount.value > 20)
 const writeExpanded = ref(false)
 const dangerRisk = computed(() => risk.value?.level === "danger")
-const approveKey = computed(() => dangerRisk.value ? "⇧Enter" : "1 / Enter")
+const approveKey = computed(() => dangerRisk.value ? "⇧↵" : "↵")
 const approveShortcuts = computed(() => dangerRisk.value ? "Shift+Enter" : "1 Enter Y")
+type DecisionId = "allow" | "session" | "dir" | "always" | "deny" | "feedback"
+const decisionIds = computed<DecisionId[]>(() => {
+  const list: DecisionId[] = ["allow"]
+  if (sessionGrant.value) list.push("session")
+  if (directoryGrant.value !== undefined) list.push("dir")
+  if (alwaysAllowed.value) list.push("always")
+  list.push("deny")
+  if (!isMember.value) list.push("feedback")
+  return list
+})
+const activeIndex = ref(0)
+const feedbackComposing = ref(false)
+function optionNumber(id: DecisionId): string {
+  const idx = decisionIds.value.indexOf(id)
+  return idx >= 0 ? String(idx + 1) : ""
+}
+function isOptionActive(id: DecisionId): boolean {
+  return decisionIds.value[activeIndex.value] === id
+}
+function setOptionActive(id: DecisionId): void {
+  const idx = decisionIds.value.indexOf(id)
+  if (idx >= 0) activeIndex.value = idx
+}
+function activateDecision(id: DecisionId, allowDanger = false): void {
+  if (id === "feedback") {
+    openFeedback()
+    return
+  }
+  if (id === "allow" && dangerRisk.value && !allowDanger) return
+  void respond(id)
+}
 const upcomingPreviews = computed(() => (props.upcoming ?? []).slice(0, 2).map((request) => {
   const resolved = resolveToolDisplay(request.call.name, request.call.input)
   const label = resolved.labelKey === "prompt.useTool" ? request.call.name : t(resolved.labelKey)
@@ -204,6 +235,7 @@ watch(() => props.request.requestId, () => {
   loading.value = false
   error.value = ""
   retryable.value = true
+  activeIndex.value = 0
   writeExpanded.value = false
   writeView.value = "diff"
   if (isMember.value) void loadMember()
@@ -247,11 +279,13 @@ async function respond(choice: Choice): Promise<void> {
 }
 
 function openFeedback(): void {
+  setOptionActive("feedback")
   feedback.value = ""
   void nextTick(() => feedbackField.value?.focus())
 }
 
 async function denyWithFeedback(): Promise<void> {
+  if (feedbackComposing.value) return
   const words = feedback.value?.trim() ?? ""
   if (words === "") return respond("deny")
   if (pending.value) return
@@ -269,10 +303,20 @@ async function denyWithFeedback(): Promise<void> {
 }
 
 function onFeedbackKeydown(event: KeyboardEvent): void {
-  if (event.key !== "Escape" || event.isComposing || event.keyCode === 229) return
-  event.preventDefault()
-  event.stopPropagation()
-  closeFeedback()
+  if (feedbackComposing.value || event.isComposing || event.keyCode === 229) return
+  if (event.key === "Escape") {
+    event.preventDefault()
+    event.stopPropagation()
+    closeFeedback()
+    return
+  }
+  if (event.key === "ArrowUp" && (feedback.value ?? "") === "") {
+    event.preventDefault()
+    event.stopPropagation()
+    const prev = Math.max(0, decisionIds.value.indexOf("feedback") - 1)
+    activeIndex.value = prev
+    closeFeedback()
+  }
 }
 
 async function copyAction(value: string | undefined): Promise<void> {
@@ -315,14 +359,61 @@ function onKeydown(event: KeyboardEvent): void {
     const tag = target.tagName
     if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target.isContentEditable === true) return
   }
+  const dialogOpen = typeof document !== "undefined" && document.querySelector("dialog[open]") !== null
+  if (props.keyboard === false || pending.value || dialogOpen) return
+  if (!event.metaKey && !event.ctrlKey && !event.altKey && !event.isComposing && event.keyCode !== 229) {
+    const total = decisionIds.value.length
+    if (event.key === "ArrowDown") {
+      event.preventDefault()
+      activeIndex.value = (activeIndex.value + 1) % total
+      return
+    }
+    if (event.key === "ArrowUp") {
+      event.preventDefault()
+      activeIndex.value = (activeIndex.value - 1 + total) % total
+      return
+    }
+    if (event.key === "Home") {
+      event.preventDefault()
+      activeIndex.value = 0
+      return
+    }
+    if (event.key === "End") {
+      event.preventDefault()
+      activeIndex.value = total - 1
+      return
+    }
+  }
   const now = performance.now()
   const typing = now - lastKeyAt < TYPING_GAP_MS
   if (!MODIFIERS.has(event.key)) lastKeyAt = now
   if (now < keysFrom || typing) return
+  if (!event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey && !event.repeat) {
+    if (/^[1-9]$/.test(event.key)) {
+      const id = decisionIds.value[Number(event.key) - 1]
+      if (id !== undefined) {
+        event.preventDefault()
+        activeIndex.value = Number(event.key) - 1
+        activateDecision(id, false)
+        return
+      }
+    }
+    if (event.key === "Enter") {
+      const tag = target !== null && typeof target === "object" ? target.tagName : undefined
+      if (tag !== "BUTTON" && tag !== "A" && tag !== "SUMMARY") {
+        const id = decisionIds.value[activeIndex.value]
+        if (id !== undefined) {
+          event.preventDefault()
+          activateDecision(id, false)
+          return
+        }
+      }
+    }
+  }
   const decision = approvalKeyDecision(event, {
     keyboard: props.keyboard,
     pending: pending.value,
-    dialogOpen: typeof document !== "undefined" && document.querySelector("dialog[open]") !== null,
+    dialogOpen,
     session: sessionGrant.value,
     dir: directoryGrant.value !== undefined,
     always: alwaysAllowed.value,
@@ -455,20 +546,122 @@ watch(() => props.keyboard, () => props.keyboard === false ? detach() : attach()
     </template>
 
     <p v-if="error" class="prompt-error" role="alert">{{ error }}</p>
-    <form v-if="feedback !== undefined" class="prompt-feedback" @submit.prevent="denyWithFeedback">
-      <input ref="feedbackField" v-model="feedback" class="ui-field" data-size="md" type="text" :placeholder="t('prompt.feedbackPlaceholder')" :aria-label="t('prompt.feedbackPlaceholder')" @keydown="onFeedbackKeydown">
-      <button type="button" class="ui-button" data-size="md" data-variant="ghost" :disabled="pending" @click="closeFeedback">{{ t("common.cancel") }}</button>
-      <button type="submit" class="ui-button" data-size="md" data-variant="secondary" :disabled="pending">{{ t("prompt.rejectWithFeedback") }}</button>
-    </form>
-    <div v-else class="approval-options" role="group" :aria-label="t('prompt.approvalOptions')">
-      <button type="button" class="ui-button approval-option" data-size="md" data-variant="primary" :aria-label="t('prompt.allowOnce')" :aria-keyshortcuts="keyboard !== false ? approveShortcuts : undefined" :data-key="keyboard !== false ? approveKey : undefined" :disabled="pending || (isMember && (loading || !member))" @click="respond('allow')">{{ t("prompt.allowOnce") }}</button>
-      <button v-if="sessionGrant" type="button" class="ui-button approval-option" data-size="md" data-variant="ghost" :aria-keyshortcuts="keyboard !== false ? 'S' : undefined" :data-key="keyboard !== false ? 'S' : undefined" :disabled="pending" @click="respond('session')">{{ t("prompt.allowSession") }}</button>
-      <button v-if="directoryGrant" type="button" class="ui-button approval-option" data-size="md" data-variant="ghost" :aria-keyshortcuts="keyboard !== false ? 'D' : undefined" :data-key="keyboard !== false ? 'D' : undefined" :disabled="pending" @click="respond('dir')">{{ t("prompt.allowSessionDir", { dir: directoryLabel }) }}</button>
-      <button v-if="alwaysAllowed" type="button" class="ui-button approval-option" data-size="md" data-variant="ghost" :aria-keyshortcuts="keyboard !== false ? 'A' : undefined" :data-key="keyboard !== false ? 'A' : undefined" :disabled="pending" @click="respond('always')">{{ alwaysLabel }}</button>
-      <button type="button" class="ui-button approval-option" data-size="md" data-variant="ghost" :aria-label="t('prompt.reject')" :aria-keyshortcuts="keyboard !== false ? 'Escape N' : undefined" :data-key="keyboard !== false ? 'Esc / N' : undefined" :disabled="pending" @click="respond('deny')">{{ t("prompt.reject") }}</button>
-      <button v-if="!isMember" type="button" class="ui-button approval-option" data-size="md" data-variant="ghost" :aria-keyshortcuts="keyboard !== false ? 'F' : undefined" :data-key="keyboard !== false ? 'F' : undefined" :disabled="pending" @click="openFeedback">{{ t("prompt.rejectAndSay") }}</button>
-      <button v-if="isMember && member" type="button" class="ui-button approval-option" data-size="md" data-variant="ghost" @click="emit('openMember', member.delegationId)">{{ t("prompt.viewMember") }}</button>
-      <button v-if="isMember && error && retryable" type="button" class="ui-button approval-option" data-size="md" data-variant="ghost" :disabled="loading" @click="loadMember()">{{ t("prompt.retry") }}</button>
+    <div class="cc-choice-card approval-choice-card">
+      <div class="cc-choice-list approval-options" role="group" :aria-label="t('prompt.approvalOptions')">
+        <button
+          type="button"
+          class="cc-choice-row approval-option is-primary-choice"
+          :data-index="optionNumber('allow')"
+          :data-active="isOptionActive('allow') || undefined"
+          :aria-label="t('prompt.allowOnce')"
+          :aria-keyshortcuts="keyboard !== false ? approveShortcuts : undefined"
+          :data-key="keyboard !== false ? approveKey : undefined"
+          :disabled="pending || (isMember && (loading || !member))"
+          @pointerenter="setOptionActive('allow')"
+          @focus="setOptionActive('allow')"
+          @click="respond('allow')"
+        ><span class="cc-choice-cursor is-css-chevron" aria-hidden="true" />{{ t("prompt.allowOnce") }}</button>
+        <button
+          v-if="sessionGrant"
+          type="button"
+          class="cc-choice-row approval-option"
+          :data-index="optionNumber('session')"
+          :data-active="isOptionActive('session') || undefined"
+          :aria-keyshortcuts="keyboard !== false ? 'S' : undefined"
+          :data-key="keyboard !== false ? 'S' : undefined"
+          :disabled="pending"
+          @pointerenter="setOptionActive('session')"
+          @focus="setOptionActive('session')"
+          @click="respond('session')"
+        ><span class="cc-choice-cursor is-css-chevron" aria-hidden="true" />{{ t("prompt.allowSession") }}</button>
+        <button
+          v-if="directoryGrant"
+          type="button"
+          class="cc-choice-row approval-option"
+          :data-index="optionNumber('dir')"
+          :data-active="isOptionActive('dir') || undefined"
+          :aria-keyshortcuts="keyboard !== false ? 'D' : undefined"
+          :data-key="keyboard !== false ? 'D' : undefined"
+          :disabled="pending"
+          @pointerenter="setOptionActive('dir')"
+          @focus="setOptionActive('dir')"
+          @click="respond('dir')"
+        ><span class="cc-choice-cursor is-css-chevron" aria-hidden="true" />{{ t("prompt.allowSessionDir", { dir: directoryLabel }) }}</button>
+        <button
+          v-if="alwaysAllowed"
+          type="button"
+          class="cc-choice-row approval-option"
+          :data-index="optionNumber('always')"
+          :data-active="isOptionActive('always') || undefined"
+          :aria-keyshortcuts="keyboard !== false ? 'A' : undefined"
+          :data-key="keyboard !== false ? 'A' : undefined"
+          :disabled="pending"
+          @pointerenter="setOptionActive('always')"
+          @focus="setOptionActive('always')"
+          @click="respond('always')"
+        ><span class="cc-choice-cursor is-css-chevron" aria-hidden="true" />{{ alwaysLabel }}</button>
+        <button
+          type="button"
+          class="cc-choice-row approval-option"
+          :data-index="optionNumber('deny')"
+          :data-active="isOptionActive('deny') || undefined"
+          :aria-label="t('prompt.reject')"
+          :aria-keyshortcuts="keyboard !== false ? 'Escape N' : undefined"
+          :data-key="keyboard !== false ? 'Esc' : undefined"
+          :disabled="pending"
+          @pointerenter="setOptionActive('deny')"
+          @focus="setOptionActive('deny')"
+          @click="respond('deny')"
+        ><span class="cc-choice-cursor is-css-chevron" aria-hidden="true" />{{ t("prompt.reject") }}</button>
+        <form
+          v-if="!isMember && feedback !== undefined"
+          class="cc-choice-row is-other is-inline-editing approval-feedback-row"
+          data-active
+          @submit.prevent="denyWithFeedback"
+        >
+          <ChevronRight class="cc-choice-cursor" :size="14" :stroke-width="2.25" aria-hidden="true" />
+          <span class="cc-choice-num" aria-hidden="true">{{ optionNumber("feedback") }}</span>
+          <input
+            ref="feedbackField"
+            v-model="feedback"
+            class="cc-choice-inline-input"
+            type="text"
+            :disabled="pending"
+            :placeholder="t('prompt.feedbackPlaceholder')"
+            :aria-label="t('prompt.feedbackPlaceholder')"
+            @compositionstart="feedbackComposing = true"
+            @compositionend="feedbackComposing = false"
+            @keydown="onFeedbackKeydown"
+          >
+          <button type="button" class="ui-button" data-size="xs" data-variant="ghost" :disabled="pending" @click="closeFeedback">{{ t("common.cancel") }}</button>
+          <button type="submit" class="ui-icon-button" data-size="xs" data-variant="primary" :disabled="pending" :aria-label="t('prompt.rejectWithFeedback')" v-tooltip="t('prompt.rejectWithFeedback')">
+            <ArrowUp aria-hidden="true" />
+          </button>
+        </form>
+        <button
+          v-else-if="!isMember"
+          type="button"
+          class="cc-choice-row is-other approval-option is-feedback-trigger"
+          :data-index="optionNumber('feedback')"
+          :data-active="isOptionActive('feedback') || undefined"
+          :aria-keyshortcuts="keyboard !== false ? 'F' : undefined"
+          :data-key="keyboard !== false ? 'F' : undefined"
+          :disabled="pending"
+          @pointerenter="setOptionActive('feedback')"
+          @focus="setOptionActive('feedback')"
+          @click="openFeedback"
+        ><span class="cc-choice-cursor is-css-chevron" aria-hidden="true" />{{ t("prompt.rejectAndSay") }}</button>
+      </div>
+      <div v-if="(isMember && member) || (isMember && error && retryable)" class="approval-member-actions">
+        <button v-if="isMember && member" type="button" class="ui-button" data-size="sm" data-variant="ghost" @click="emit('openMember', member.delegationId)">{{ t("prompt.viewMember") }}</button>
+        <button v-if="isMember && error && retryable" type="button" class="ui-button" data-size="sm" data-variant="secondary" :disabled="loading" @click="loadMember()">{{ t("prompt.retry") }}</button>
+      </div>
+      <div v-if="keyboard !== false" class="cc-choice-footer" aria-hidden="true">
+        <span class="cc-choice-hint"><kbd class="ui-kbd">1–{{ decisionIds.length }}</kbd>{{ t("quickReply.keys.pick") }}</span>
+        <span class="cc-choice-hint"><kbd class="ui-kbd">↑</kbd><kbd class="ui-kbd">↓</kbd>{{ t("quickReply.keys.navigate") }}</span>
+        <span class="cc-choice-hint"><kbd class="ui-kbd">{{ dangerRisk ? "⇧↵" : "↵" }}</kbd>{{ t("prompt.keys.confirm") }}</span>
+        <span class="cc-choice-hint"><kbd class="ui-kbd">Esc</kbd>{{ t("prompt.reject") }}</span>
+      </div>
     </div>
     <div v-if="(waiting ?? 1) > 1 && upcomingPreviews.length > 0" class="prompt-upcoming" role="status">
       <span class="prompt-upcoming-label">{{ t("prompt.upcoming") }}</span>
@@ -483,11 +676,28 @@ watch(() => props.keyboard, () => props.keyboard === false ? detach() : attach()
 <style scoped>
 .approval-title { display: flex; min-width: 0; flex: 1; align-items: center; gap: var(--space-2); }
 .approval-title > .prompt-title { flex: 0 1 auto; }
-.approval-options { display: grid; gap: var(--space-1); margin-top: var(--space-4); }
-.approval-option { height: auto; min-height: var(--control-md); min-width: 0; justify-content: space-between; padding-block: 6px; line-height: var(--leading-snug); text-align: left; white-space: normal; overflow-wrap: anywhere; }
-.approval-option[data-key]::before { order: 1; flex: none; align-self: center; content: attr(data-key); font: var(--text-xs)/1.2 var(--font-mono); white-space: nowrap; opacity: .82; }
-.prompt-feedback { display: flex; gap: var(--space-2); align-items: center; }
-.prompt-feedback > .ui-field { min-width: 0; flex: 1; }
+.approval-option { width: 100%; overflow-wrap: anywhere; }
+.approval-option.is-primary-choice { font-weight: var(--weight-medium); }
+.approval-option.is-feedback-trigger { color: var(--muted-foreground); }
+.approval-option.is-feedback-trigger:is([data-active], :hover:not(:disabled), :focus-visible) { color: var(--fg-2); }
+.approval-option[data-index]::before {
+  content: attr(data-index);
+  display: inline-flex; min-width: 20px; height: 20px; flex: none; align-items: center; justify-content: center; padding: 0 4px;
+  border: 1px solid var(--border); border-radius: var(--control-xs-radius); background: var(--card); color: var(--muted-foreground);
+  font-family: var(--font-mono); font-size: var(--text-xs); font-weight: var(--weight-medium); font-variant-numeric: tabular-nums; line-height: 1;
+  transition: background-color var(--duration-fast) ease, border-color var(--duration-fast) ease, color var(--duration-fast) ease;
+}
+.approval-option[data-index]:is([data-active], :hover:not(:disabled), :focus-visible)::before {
+  border-color: color-mix(in oklab, var(--primary) 42%, var(--border)); background: var(--primary-soft); color: var(--primary-ink);
+}
+.approval-option[data-key]::after {
+  content: attr(data-key);
+  margin-left: auto; flex: none; padding-left: var(--space-2);
+  color: var(--muted-foreground); font: var(--text-xs)/1.2 var(--font-mono); white-space: nowrap; opacity: .72;
+}
+.approval-option[data-key]:is([data-active], :hover:not(:disabled), :focus-visible)::after { color: var(--primary-ink); opacity: .95; }
+.approval-feedback-row { box-shadow: inset 0 0 0 1.5px color-mix(in oklab, var(--primary) 55%, transparent); }
+.approval-member-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); padding: var(--space-2) var(--space-3); border-top: 1px solid color-mix(in oklab, var(--border) 68%, transparent); }
 /* Where the Lacus wordmark opens the title, a member card opens with the members icon, on the same baseline. */
 .prompt-member-icon { width: 1em; height: 1em; margin-right: .3em; color: var(--muted-foreground); vertical-align: -.125em; }
 .approval-command-shell { position: relative; margin-top: var(--space-3); }

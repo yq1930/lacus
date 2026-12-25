@@ -55,7 +55,7 @@
 /* The Sessions heading over the list, as Claude Code's: its buttons show while the pointer or focus is on it, or while one is in use. */
 .sidebar-list-head { display: flex; flex: none; align-items: center; gap: 2px; padding: 0 var(--space-2); }
 .sidebar-list-head > .section-label { min-width: 0; flex: 1; margin: 0 var(--space-2); }
-.sidebar-list-actions { display: flex; flex: none; align-items: center; gap: 2px; opacity: 0.72; transition: opacity var(--duration-hover) ease; }
+.sidebar-list-actions { display: flex; flex: none; align-items: center; gap: 2px; opacity: 0.35; transition: opacity var(--duration-hover) ease; }
 .sidebar-list-head:is(:hover, :focus-within) .sidebar-list-actions, .sidebar-list-actions:has([aria-expanded="true"], [data-active]) { opacity: 1; }
 .sidebar-list-add { color: var(--muted-foreground); }
 .sidebar-list-add:hover { color: var(--foreground); }

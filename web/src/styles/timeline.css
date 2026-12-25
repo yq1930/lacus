@@ -7,7 +7,7 @@
 /* Explicit minmax(0, 1fr) column: the implicit auto track grows to the nowrap title's max-content and clips the page on narrow shells. */
 .chat-page { position: relative; display: grid; min-width: 0; min-height: 0; grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr) auto auto; overflow: hidden; }
 /* Session header, as Claude Code desktop's: a 52px band with no rule under it, the title 16px in. */
-.session-header { display: flex; min-width: 0; min-height: 52px; align-items: center; justify-content: space-between; gap: var(--space-3); padding: 0 var(--space-3) 0 var(--space-4); border-bottom: 1px solid color-mix(in oklab, var(--border) 65%, transparent); background: var(--background); container: session-header / inline-size; }
+.session-header { display: flex; min-width: 0; min-height: 52px; align-items: center; justify-content: space-between; gap: var(--space-3); padding: 0 var(--space-3) 0 var(--space-4); background: var(--background); container: session-header / inline-size; }
 .session-heading { display: flex; min-width: 0; flex: 1; align-items: center; gap: var(--space-2); }
 .session-header h1 { min-width: 0; overflow: hidden; margin: 0; color: var(--foreground); font-size: var(--text-base); font-weight: var(--weight-regular); text-overflow: ellipsis; white-space: nowrap; outline: none; }
 /* Compact session page: one bar, not two. This header carries the drawer button, so the shell's
@@ -234,32 +234,49 @@
    Sticky offsets start below the scroller's padding, so the label rises over it. */
 .timeline-work-group-head[data-expanded] { position: sticky; top: calc(-1 * var(--timeline-inset-top)); z-index: 1; background: linear-gradient(var(--hover), var(--hover)), var(--background); }
 .timeline-work-group-toggle > span, .timeline-work-item-summary { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.timeline-work-item-summary { display: inline-flex; max-width: 100%; align-items: center; gap: var(--space-1); }
-.timeline-work-item-summary > span { flex: 0 0 auto; }
-.timeline-work-item-summary small { min-width: 0; overflow: hidden; font-family: var(--font-mono); font-size: var(--text-sm); text-overflow: ellipsis; white-space: nowrap; }
+.timeline-work-item-summary { display: inline-flex; max-width: 100%; align-items: baseline; gap: 4px; }
+.timeline-work-item-summary > span { flex: 0 0 auto; color: var(--fg-2); font-weight: var(--weight-medium); }
+.timeline-work-item-toggle:is(:hover, [aria-expanded="true"]):not(.is-static) .timeline-work-item-summary > span { color: var(--foreground); }
+.timeline-work-item-summary small { min-width: 0; overflow: hidden; color: var(--muted-foreground); font-family: var(--font-mono); font-size: var(--text-xs); text-overflow: ellipsis; white-space: nowrap; }
+.timeline-work-item-summary small::before { content: "("; opacity: .55; }
+.timeline-work-item-summary small::after { content: ")"; opacity: .55; }
 .timeline-work-group-toggle svg, .timeline-work-item-toggle svg { flex: 0 0 auto; transition: transform var(--duration-press) var(--ease-out), color var(--duration-press) ease; }
 .timeline-work-group-toggle svg.is-expanded, .timeline-work-item-toggle svg.is-expanded { transform: rotate(90deg); }
-/* Each step leads with what it is: a thought, a read, an edit, a command…; a step under way spins instead. */
+/* Claude Code semantic tool bullet ● aligned with the thinking rail dot. */
+.timeline-work-rail-node { display: inline-flex; width: 14px; height: 14px; flex: none; align-items: center; justify-content: center; }
+.timeline-work-dot { width: 6.5px; height: 6.5px; border-radius: var(--radius-pill); background: color-mix(in oklab, var(--success) 68%, var(--muted-foreground)); transition: background-color var(--duration-hover) ease, transform var(--duration-hover) ease; }
+.timeline-work-dot[data-state="running"] { background: var(--primary); box-shadow: 0 0 0 3px color-mix(in oklab, var(--primary) 22%, transparent); animation: timeline-work-dot-pulse 1.5s ease-in-out infinite; }
+.timeline-work-dot[data-state="error"] { background: var(--danger); }
+.timeline-work-item-toggle:is(:hover, [aria-expanded="true"]):not(.is-static) .timeline-work-dot[data-state="done"] { background: var(--primary); transform: scale(1.15); }
 .timeline-work-icon { color: var(--muted-foreground); }
 .timeline-work-item-toggle:is(:hover, [aria-expanded="true"]):not(.is-static) .timeline-work-icon { color: currentcolor; }
-.timeline-work-item-toggle.is-error :is(.timeline-work-icon, .timeline-work-item-summary) { color: var(--danger); }
-/* The chevron follows the words, faint until the row is pointed at or open; a step with nothing to open has none. */
-.timeline-work-duration { display: inline-flex; height: 18px; flex: none; align-items: center; justify-content: center; padding: 0 6px; border-radius: var(--radius-pill); background: var(--primary-soft); color: var(--primary-ink); font-family: var(--font-mono); font-size: var(--text-2xs); font-variant-numeric: tabular-nums; line-height: 1.15; white-space: nowrap; }
-.timeline-work-chevron { color: var(--muted-foreground); }
-:is(.timeline-work-group-toggle, .timeline-work-item-toggle):is(:hover, [aria-expanded="true"]) .timeline-work-chevron { color: currentcolor; }
+.timeline-work-item-toggle.is-error :is(.timeline-work-icon, .timeline-work-item-summary, .timeline-work-item-summary > span) { color: var(--danger); }
+/* Quiet mono duration instead of noisy pills on every step. */
+.timeline-work-duration { display: inline-flex; flex: none; align-items: center; color: var(--muted-foreground); font-family: var(--font-mono); font-size: var(--text-xs); font-variant-numeric: tabular-nums; line-height: 1.15; white-space: nowrap; }
+.timeline-work-chevron { color: var(--muted-foreground); opacity: .65; }
+:is(.timeline-work-group-toggle, .timeline-work-item-toggle):is(:hover, [aria-expanded="true"]) .timeline-work-chevron { color: currentcolor; opacity: 1; }
 .timeline-work-item-toggle.is-static { cursor: default; }
 .timeline-work-stat { flex: none; font-family: var(--font-mono); font-size: var(--text-xs); font-variant-numeric: tabular-nums; }
 .timeline-work-stat[data-tone="success"] { color: var(--success); }
 .timeline-work-stat[data-tone="danger"] { color: var(--danger); }
 .timeline-work-failed { flex: none; color: var(--danger); font-size: var(--text-sm); }
 .timeline-work-concurrent { display: inline-flex; height: 18px; flex: none; align-items: center; justify-content: center; padding: 0 6px; border-radius: var(--radius-pill); background: var(--primary-soft); color: var(--primary-ink); font-size: var(--text-2xs); font-variant-numeric: tabular-nums; line-height: 1.15; white-space: nowrap; }
-.timeline-work-files { display: flex; min-width: 0; flex-wrap: wrap; align-items: center; gap: var(--space-1); padding: 2px 0 var(--space-1) 22px; }
-.timeline-work-file { display: inline-flex; min-width: 0; height: var(--control-xs); align-items: center; justify-content: center; gap: 4px; padding: 0 8px; border: 1px solid color-mix(in oklab, var(--primary) 24%, var(--border)); border-radius: var(--radius-pill); background: color-mix(in oklab, var(--primary-soft) 45%, var(--card)); color: var(--primary-ink); font: inherit; font-size: var(--text-2xs); line-height: 1.15; cursor: pointer; transition: border-color var(--duration-hover) ease, background-color var(--duration-hover) ease, transform var(--duration-press) var(--ease-out); }
-button.timeline-work-file:hover { border-color: color-mix(in oklab, var(--primary) 55%, var(--border)); background: color-mix(in oklab, var(--primary-soft) 80%, var(--card)); }
+.timeline-work-files { display: flex; min-width: 0; flex-wrap: wrap; align-items: center; gap: var(--space-1); padding: 2px 0 var(--space-1) 6px; }
+.timeline-work-files::before { content: "⎿"; margin-right: 2px; color: color-mix(in oklab, var(--muted-foreground) 65%, transparent); font-family: var(--font-mono); font-size: var(--text-xs); line-height: 1; }
+.timeline-work-file { display: inline-flex; min-width: 0; height: 22px; align-items: center; justify-content: center; gap: 4px; padding: 0 7px; border: 1px solid color-mix(in oklab, var(--border) 85%, transparent); border-radius: var(--control-xs-radius); background: var(--card); color: var(--fg-2); font: inherit; font-size: var(--text-2xs); line-height: 1.15; cursor: pointer; transition: border-color var(--duration-hover) ease, background-color var(--duration-hover) ease, color var(--duration-hover) ease, transform var(--duration-press) var(--ease-out); }
+button.timeline-work-file:hover { border-color: color-mix(in oklab, var(--primary) 42%, var(--border)); background: var(--primary-soft); color: var(--primary-ink); }
 button.timeline-work-file:active { transform: scale(.97); }
 .timeline-work-file.is-static { cursor: default; }
 .timeline-work-file:focus-visible { outline: none; box-shadow: var(--focus-ring); }
-.timeline-work-file > svg { width: 11px; height: 11px; flex: none; color: var(--primary-ink); }
+.timeline-work-file > svg { width: 11px; height: 11px; flex: none; color: var(--muted-foreground); }
+button.timeline-work-file:hover > svg { color: var(--primary-ink); }
+@keyframes timeline-work-dot-pulse {
+  0%, 100% { box-shadow: 0 0 0 2px color-mix(in oklab, var(--primary) 26%, transparent); }
+  50% { box-shadow: 0 0 0 5px color-mix(in oklab, var(--primary) 8%, transparent); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .timeline-work-dot[data-state="running"] { animation: none; }
+}
 .timeline-work-file-name { max-width: 160px; overflow: hidden; font-family: var(--font-mono); text-overflow: ellipsis; white-space: nowrap; }
 .timeline-work-file-stat { flex: none; font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
 .timeline-work-file-stat[data-tone="success"] { color: var(--success); }

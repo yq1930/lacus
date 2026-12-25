@@ -112,11 +112,15 @@ onBeforeUnmount(() => {
       </div>
       <p v-else class="aside-pending"><LoaderCircle class="is-spinning" aria-hidden="true" />{{ t("aside.answering") }}</p>
     </div>
+    <footer class="aside-footer" aria-hidden="true">
+      <span class="aside-ephemeral">{{ t("aside.ephemeral") }}</span>
+      <span class="aside-dismiss-hint"><kbd class="ui-kbd">Esc</kbd>{{ t("aside.close") }}</span>
+    </footer>
   </section>
 </template>
 
 <style scoped>
-.aside-card { border: 1px solid color-mix(in oklab, var(--primary) 24%, var(--border)); border-radius: var(--radius-lg); background: var(--card); font-size: var(--text-sm); animation: ui-rise-in var(--duration-popover) var(--ease-spring) both; }
+.aside-card { overflow: hidden; border: 1px solid color-mix(in oklab, var(--primary) 24%, var(--border)); border-radius: var(--radius-lg); background: var(--card); box-shadow: var(--shadow-xs); font-size: var(--text-sm); animation: ui-rise-in var(--duration-popover) var(--ease-spring) both; }
 .aside-header { display: flex; align-items: center; gap: var(--space-2); padding: var(--space-2) var(--space-2) 0 var(--space-3); }
 .aside-tag { flex: none; font-family: var(--font-mono); }
 .aside-question { min-width: 0; flex: 1; overflow: hidden; padding: 0; border: 0; background: transparent; color: var(--foreground); font: inherit; font-weight: var(--weight-medium); line-height: var(--leading-snug); text-align: left; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; transition: color var(--duration-hover) ease; }
@@ -129,6 +133,10 @@ onBeforeUnmount(() => {
 .aside-pending { display: flex; align-items: center; gap: var(--space-2); margin: 0; color: var(--muted-foreground); }
 .aside-error-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-2); }
 .aside-error { flex: 1 1 180px; margin: 0; color: var(--danger); overflow-wrap: anywhere; }
+.aside-footer { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-2); padding: 5px var(--space-3); border-top: 1px solid color-mix(in oklab, var(--border) 68%, transparent); background: color-mix(in oklab, var(--muted) 42%, transparent); color: var(--muted-foreground); font-size: var(--text-xs); line-height: 1.3; }
+.aside-dismiss-hint { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
+.aside-dismiss-hint .ui-kbd { min-width: 17px; height: 17px; padding: 0 4px; font-size: var(--text-2xs); }
+@media (hover: none) { .aside-dismiss-hint { display: none; } }
 @media (prefers-reduced-motion: reduce) {
   .aside-card { animation: none; }
   .aside-question { transition: none; }

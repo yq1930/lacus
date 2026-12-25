@@ -9,7 +9,6 @@ import EnvironmentDialog from "./EnvironmentDialog.vue"
 import EnvironmentMenu from "./EnvironmentMenu.vue"
 import SshHostDialog from "./SshHostDialog.vue"
 import { newSessionPreset, rememberNewSessionPreset } from "./new-session-preset"
-import { useSessionState } from "../sidebar/session-state"
 import { canChooseWorkspace, classifyDroppedItems, readDroppedFile, type DesktopDropEvent } from "../../desktop"
 import { readSkills } from "../../rpc/general-settings"
 import { RpcError } from "../../rpc/client"
@@ -22,10 +21,8 @@ import { useConnectionStore } from "../../stores/connection"
 import { useGitStore } from "../../stores/git"
 import { useModelsStore } from "../../stores/models"
 import { usePreferencesStore } from "../../stores/preferences"
-import { datedName, sessionName, useSessionsStore, workspaceName } from "../../stores/sessions"
+import { datedName, useSessionsStore } from "../../stores/sessions"
 import { useUiStore } from "../../stores/ui"
-import { formatRelativeTimeShort } from "./transcript/timeline-time"
-import { useMinuteClock } from "./transcript/minute-clock"
 
 /**
  * A new session: pick an environment (a folder, named or not) or no folder, or
@@ -53,7 +50,12 @@ const environmentDialog = ref<InstanceType<typeof EnvironmentDialog>>()
 const sshDialog = ref<InstanceType<typeof SshHostDialog>>()
 const composer = ref<InstanceType<typeof ComposerPanel>>()
 const ui = useUiStore()
-const stateOf = useSessionState()
+const greetingKey = computed(() => {
+  const hour = new Date().getHours()
+  if (hour < 12) return "newThread.greetingMorning"
+  if (hour < 18) return "newThread.greetingAfternoon"
+  return "newThread.greetingEvening"
+})
 // A shortcut opens a menu of the composer.
 watch(() => ui.composerMenu, (request) => {
   if (request?.pane !== "main") return
@@ -144,10 +146,6 @@ watch(() => sessions.workspaces, (workspaces) => {
   cwd.value = workspaces[0].cwd
 }, { immediate: true })
 const recentWorkspaces = computed(() => sessions.workspaces.slice(0, 4))
-const recentSessions = computed(() => sessions.workspaces
-  .flatMap((workspace) => workspace.sessions)
-  .sort((left, right) => right.updatedAt - left.updatedAt)
-  .slice(0, 4))
 watch(recentWorkspaces, (workspaces) => {
   const paths = workspaces.map((workspace) => workspace.cwd)
   if (paths.length > 0) void git.inspect(paths)
@@ -155,7 +153,6 @@ watch(recentWorkspaces, (workspaces) => {
 function workspaceBranch(dir: string): string | undefined {
   return git.places[dir]?.branch
 }
-const nowMs = useMinuteClock()
 const starters = computed(() => [
   { key: "review", label: t("newThread.starter.review"), prompt: t("newThread.starter.reviewPrompt") },
   { key: "plan", label: t("newThread.starter.plan"), prompt: t("newThread.starter.planPrompt") },
@@ -303,63 +300,48 @@ function modelFailure(cause: unknown): unknown {
 
 <template>
   <section ref="pageEl" class="new-session-page">
-    <header class="session-header new-session-header" data-tauri-drag-region="deep">
-      <h1 data-route-heading tabindex="-1">{{ t("route.newSession") }}</h1>
-    </header>
+    <div class="new-session-dragbar" data-tauri-drag-region="deep" aria-hidden="true" />
     <div class="new-session-body app-scroll-viewport">
-      <div class="new-session-overview">
-        <BrandMark class="new-session-mark" />
+      <div class="new-session-stage">
+        <header class="new-session-hero">
+          <BrandMark class="new-session-mark" />
+          <h1 class="new-session-greeting" data-route-heading tabindex="-1">{{ t(greetingKey) }}</h1>
+        </header>
         <div v-if="noModel" class="ui-banner new-session-no-model" data-tone="warning" role="status">
           <span>{{ t("newThread.noModel") }}</span>
           <RouterLink class="ui-button" data-variant="secondary" data-size="sm" :to="{ name: 'settings-providers' }">{{ t("newThread.setUpModels") }}</RouterLink>
         </div>
-        <div v-if="recentWorkspaces.length" class="new-session-card new-session-workspaces" role="group" :aria-label="t('sidebar.workspaces')">
-          <div class="new-session-workspace-pills">
-            <button v-for="workspace in recentWorkspaces" :key="workspace.cwd" type="button" class="ui-chip new-session-workspace-pill" :aria-pressed="workspace.cwd === cwd" :title="workspace.cwd" @click="choose(workspace.cwd)">
-              <Laptop aria-hidden="true" />
-              <span class="new-session-workspace-name">{{ workspace.name }}</span>
-              <span v-if="workspaceBranch(workspace.cwd)" class="new-session-workspace-branch">
-                <GitBranch aria-hidden="true" /><span>{{ workspaceBranch(workspace.cwd) }}</span>
-              </span>
-              <Check v-if="workspace.cwd === cwd" aria-hidden="true" />
-            </button>
-          </div>
-        </div>
-        <div v-if="recentSessions.length" class="new-session-recent" role="group" :aria-label="t('newThread.recentSessions')">
-          <p class="new-session-section-label">{{ t("newThread.recentSessions") }}</p>
-          <div class="new-session-recent-grid">
-            <RouterLink v-for="session in recentSessions" :key="session.sessionId" class="new-session-recent-card" :to="{ name: 'chat-session', params: { sessionId: session.sessionId } }">
-              <span class="new-session-recent-head">
-                <i v-if="stateOf(session) !== 'idle'" class="status-dot" :data-state="stateOf(session)" aria-hidden="true" />
-                <strong class="new-session-recent-title">{{ sessionName(session) }}</strong>
-                <time class="new-session-recent-time" :datetime="new Date(session.updatedAt).toISOString()">{{ formatRelativeTimeShort(new Date(session.updatedAt), nowMs) }}</time>
-              </span>
-              <span class="new-session-recent-workspace">{{ workspaceName(session.cwd) }}</span>
-            </RouterLink>
-          </div>
+        <div class="new-session-composer">
+          <ComposerPanel ref="composer" :placeholder="t('composer.describeTask')" :draft-key="`new:${cwd}`" :running="false" :model="model" :model-selectable="true" :send="send" :stores-pastes="true" :select-model="(next) => { picked = next }" :reasoning-effort="reasoningEffort" :select-effort="(value) => { reasoningEffort = value }" :service-tier="serviceTier" :select-service-tier="(value) => { serviceTier = value }" :list-skills="listSkills" :permission="permissionControl" :plan-mode="{ active: planning, toggle: () => { planning = !planning } }">
+            <template #status>
+              <EnvironmentMenu :cwd="cwd" @select="choose" @create="environmentDialog?.open()" @edit="(folder) => environmentDialog?.open(folder)" @add-host="sshDialog?.open()" @edit-host="(host) => sshDialog?.open(host)" />
+              <template v-if="inRepository">
+                <div class="ui-segmented worktree-mode" role="radiogroup" :aria-label="t('newThread.worktreeMode')" v-tooltip="t('git.newWorktreeHint')">
+                  <button type="button" role="radio" :aria-checked="!worktree" @click="worktree = false">{{ t("newThread.local") }}</button>
+                  <button type="button" role="radio" :aria-checked="worktree" @click="worktree = true">{{ t("newThread.worktree") }}</button>
+                </div>
+                <Transition name="worktree-reveal">
+                  <input v-if="worktree" v-model="branch" class="ui-field worktree-branch" data-size="xs" type="text" spellcheck="false" autocapitalize="off" :placeholder="suggestedBranch" :aria-label="t('git.branchName')">
+                </Transition>
+              </template>
+            </template>
+          </ComposerPanel>
         </div>
         <div class="new-session-starters" role="group" :aria-label="t('newThread.quickStart')">
-          <p class="new-session-section-label">{{ t("newThread.quickStart") }}</p>
-          <div class="new-session-starter-pills">
-            <button v-for="starter in starters" :key="starter.key" type="button" class="ui-chip new-session-starter" @click="startWith(starter.prompt)">{{ starter.label }}</button>
-          </div>
+          <button v-for="starter in starters" :key="starter.key" type="button" class="ui-chip new-session-starter" @click="startWith(starter.prompt)">{{ starter.label }}</button>
+        </div>
+        <div v-if="recentWorkspaces.length > 1" class="new-session-workspaces" role="group" :aria-label="t('sidebar.workspaces')">
+          <button v-for="workspace in recentWorkspaces" :key="workspace.cwd" type="button" class="ui-chip new-session-workspace-pill" :aria-pressed="workspace.cwd === cwd" :title="workspace.cwd" @click="choose(workspace.cwd)">
+            <Laptop aria-hidden="true" />
+            <span class="new-session-workspace-name">{{ workspace.name }}</span>
+            <span v-if="workspaceBranch(workspace.cwd)" class="new-session-workspace-branch">
+              <GitBranch aria-hidden="true" /><span>{{ workspaceBranch(workspace.cwd) }}</span>
+            </span>
+            <Check v-if="workspace.cwd === cwd" aria-hidden="true" />
+          </button>
         </div>
       </div>
     </div>
-    <ComposerPanel ref="composer" :placeholder="t('composer.describeTask')" :draft-key="`new:${cwd}`" :running="false" :model="model" :model-selectable="true" :send="send" :stores-pastes="true" :select-model="(next) => { picked = next }" :reasoning-effort="reasoningEffort" :select-effort="(value) => { reasoningEffort = value }" :service-tier="serviceTier" :select-service-tier="(value) => { serviceTier = value }" :list-skills="listSkills" :permission="permissionControl" :plan-mode="{ active: planning, toggle: () => { planning = !planning } }">
-      <template #status>
-        <EnvironmentMenu :cwd="cwd" @select="choose" @create="environmentDialog?.open()" @edit="(folder) => environmentDialog?.open(folder)" @add-host="sshDialog?.open()" @edit-host="(host) => sshDialog?.open(host)" />
-        <template v-if="inRepository">
-          <div class="ui-segmented worktree-mode" role="radiogroup" :aria-label="t('newThread.worktreeMode')" v-tooltip="t('git.newWorktreeHint')">
-            <button type="button" role="radio" :aria-checked="!worktree" @click="worktree = false">{{ t("newThread.local") }}</button>
-            <button type="button" role="radio" :aria-checked="worktree" @click="worktree = true">{{ t("newThread.worktree") }}</button>
-          </div>
-          <Transition name="worktree-reveal">
-            <input v-if="worktree" v-model="branch" class="ui-field worktree-branch" data-size="xs" type="text" spellcheck="false" autocapitalize="off" :placeholder="suggestedBranch" :aria-label="t('git.branchName')">
-          </Transition>
-        </template>
-      </template>
-    </ComposerPanel>
     <EnvironmentDialog ref="environmentDialog" @created="choose" />
     <SshHostDialog v-if="canChooseWorkspace" ref="sshDialog" />
     <div v-if="dropping" class="chat-drop-zone">

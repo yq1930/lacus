@@ -1887,9 +1887,9 @@ defineExpose({
       </div>
       <div v-if="menuOpen" :id="menuId" class="command-menu ui-popover" role="listbox" :aria-label="t('composer.commands')">
         <template v-for="(command, index) in matches" :key="`${command.category}:${command.name}`">
-          <div v-if="command.category === 'recent' && matches[index - 1]?.category !== 'recent'" class="command-group-head">
-            <span class="command-group-title">{{ t("composer.category.recent") }}</span>
-            <span class="command-group-hint" aria-hidden="true"><kbd class="ui-kbd">Tab</kbd><span>·</span><kbd class="ui-kbd">Enter</kbd></span>
+          <div v-if="index === 0 || matches[index - 1]?.category !== command.category" class="command-group-head">
+            <span class="command-group-title">{{ t(`composer.category.${command.category}`) }}</span>
+            <span v-if="command.category === 'recent'" class="command-group-hint" aria-hidden="true"><kbd class="ui-kbd">Tab</kbd><span>·</span><kbd class="ui-kbd">Enter</kbd></span>
           </div>
           <button
             :id="`${menuId}-${index}`"
@@ -1902,7 +1902,6 @@ defineExpose({
             @mouseenter="activeIndex = index"
             @click.stop="runMenuEntry(command)"
           >
-            <span class="command-category">{{ command.category !== 'recent' && (index === 0 || matches[index - 1]?.category !== command.category) ? t(`composer.category.${command.category}`) : '' }}</span>
             <span class="command-name">/<template v-for="(part, partIndex) in highlightParts(command.name, commandQueryText)" :key="partIndex"><mark v-if="part.hit" class="menu-match">{{ part.text }}</mark><template v-else>{{ part.text }}</template></template><span v-if="command.category !== 'skill' && COMMAND_ARGUMENTS[command.name] !== undefined" class="command-argument">{{ ` ${COMMAND_ARGUMENTS[command.name]}` }}</span><span v-else-if="command.category === 'skill' && command.argument" class="command-argument">{{ ` ${command.argument}` }}</span></span>
             <span class="command-description"><template v-for="(part, partIndex) in highlightParts(commandDescription(command), commandQueryText)" :key="partIndex"><mark v-if="part.hit" class="menu-match">{{ part.text }}</mark><template v-else>{{ part.text }}</template></template></span>
             <kbd v-if="command.category !== 'skill' && commandShortcut(command.name) !== undefined" class="ui-kbd command-shortcut">{{ commandShortcut(command.name) }}</kbd>
@@ -1920,7 +1919,9 @@ defineExpose({
           :key="candidate.absolutePath"
           class="mention-entry"
           :data-highlighted="index === candidateActive || undefined"
+          @mousedown.prevent
           @mouseenter="candidateActive = index"
+          @click.stop="acceptCandidate(candidate)"
         >
           <span class="mention-icon" aria-hidden="true">
             <Sparkles v-if="isSmartCandidate(candidate)" :size="14" />
@@ -1937,7 +1938,7 @@ defineExpose({
             @mousedown.prevent
             @click.stop="acceptCandidate(candidate)"
           >
-            <span class="mention-name"><template v-for="(part, partIndex) in highlightParts(candidate.relativePath, mentionQueryPath)" :key="partIndex"><mark v-if="part.hit" class="menu-match">{{ part.text }}</mark><template v-else>{{ part.text }}</template></template><template v-if="candidate.dir">/</template></span>
+            <span class="mention-path"><span v-if="candidate.relativePath.includes('/')" class="mention-dir"><template v-for="(part, partIndex) in highlightParts(candidate.relativePath.slice(0, candidate.relativePath.lastIndexOf('/') + 1), mentionQueryPath)" :key="partIndex"><mark v-if="part.hit" class="menu-match">{{ part.text }}</mark><template v-else>{{ part.text }}</template></template></span><span class="mention-base"><template v-for="(part, partIndex) in highlightParts(candidate.relativePath.includes('/') ? candidate.relativePath.slice(candidate.relativePath.lastIndexOf('/') + 1) : candidate.relativePath, mentionQueryPath)" :key="partIndex"><mark v-if="part.hit" class="menu-match">{{ part.text }}</mark><template v-else>{{ part.text }}</template></template><template v-if="candidate.dir">/</template></span></span>
             <span v-if="smartContextDescription(candidate)" class="mention-smart-desc">{{ smartContextDescription(candidate) }}</span>
             <span v-if="candidate.badge" class="ui-badge mention-badge" data-size="sm" :data-tone="candidate.badge === 'changed' ? 'warning' : 'primary'">{{ t(candidate.badge === "open" ? "composer.mentionOpen" : candidate.badge === "changed" ? "composer.mentionChanged" : "composer.mentionContext") }}</span>
           </button>
@@ -2079,17 +2080,17 @@ defineExpose({
 .composer-panel[data-variant="panel"] .composer-surface { padding: 8px 8px 6px 12px; border-radius: var(--radius-xl); }
 .composer-panel[data-variant="panel"] .composer-input { min-height: 44px; }
 .command-menu { position: absolute; bottom: calc(100% + var(--space-2)); left: 0; width: 100%; max-width: none; max-height: min(320px, 50dvh); overflow-y: auto; transform-origin: bottom left; --popover-enter-y: 4px; }
-.command-item { display: grid; grid-template-columns: 48px clamp(128px, 28%, 192px) minmax(0, 1fr) auto; }
+.command-item { display: grid; grid-template-columns: clamp(136px, 32%, 210px) minmax(0, 1fr) auto; align-items: center; gap: var(--space-2); }
 .command-shortcut { justify-self: end; }
-.command-category, .command-description { color: var(--muted-foreground); }
-.command-category { font-size: var(--text-xs); }
-.command-group-head { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); padding: var(--space-1) var(--space-2) 2px; color: var(--muted-foreground); font-size: var(--text-2xs); font-weight: var(--weight-medium); letter-spacing: .04em; text-transform: uppercase; }
+.command-description { color: var(--muted-foreground); }
+.command-group-head { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); padding: var(--space-2) var(--space-2) 2px; color: var(--muted-foreground); font-size: var(--text-2xs); font-weight: var(--weight-medium); letter-spacing: .04em; text-transform: uppercase; }
+.command-group-head:first-child { padding-top: var(--space-1); }
 .command-group-hint { display: inline-flex; align-items: center; gap: 3px; font-weight: var(--weight-regular); letter-spacing: 0; text-transform: none; }
 .command-group-hint .ui-kbd { height: 16px; min-width: 16px; padding: 0 4px; }
 .menu-match { padding: 0 1px; border-radius: 2px; background: var(--primary-soft); color: var(--primary-ink); }
-.command-name { font-family: var(--font-mono); }
-.command-category, .command-name, .command-description { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.command-argument { color: var(--muted-foreground); font-size: var(--text-xs); }
+.command-name { font-family: var(--font-mono); font-weight: var(--weight-medium); }
+.command-name, .command-description { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.command-argument { color: var(--muted-foreground); font-size: var(--text-xs); font-weight: var(--weight-regular); }
 .usage-menu { flex: none; }
 .usage-chip { min-width: 0; max-width: 220px; padding-inline: 6px; border-radius: var(--radius-pill); color: var(--muted-foreground); font-family: var(--font-mono); font-size: var(--text-xs); font-weight: var(--weight-regular); font-variant-numeric: tabular-nums; }
 .usage-chip-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -2099,18 +2100,19 @@ defineExpose({
 .history-scope-toggle { flex: none; }
 .history-search-workspace { max-width: 110px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .usage-popover { display: grid; max-height: min(520px, 70dvh); overflow-y: auto; padding: var(--space-3) var(--space-4) var(--space-4); }
-.mention-item { display: flex; min-width: 0; align-items: center; }
-.mention-entry { display: flex; min-width: 0; align-items: center; border-radius: var(--control-md-radius); transition: background-color var(--duration-hover) ease; }
+.mention-entry { display: flex; min-width: 0; align-items: center; border-radius: var(--control-md-radius); cursor: pointer; transition: background-color var(--duration-hover) ease; }
 .mention-entry:hover, .mention-entry[data-highlighted] { background: var(--hover); }
-.mention-entry .mention-item { width: auto; flex: 1; padding-left: 0; }
+.mention-entry .mention-item { display: flex; width: auto; min-width: 0; flex: 1; align-items: center; gap: var(--space-2); padding-left: 0; }
 .mention-entry .mention-item:is(:hover, [data-highlighted]) { background: transparent; }
 .mention-icon { display: inline-flex; width: var(--control-md); height: var(--control-md); flex: none; align-items: center; justify-content: center; color: var(--muted-foreground); pointer-events: none; }
-.mention-entry:is(:hover, [data-highlighted]) .mention-icon { color: var(--foreground); }
+.mention-entry:is(:hover, [data-highlighted]) .mention-icon { color: var(--primary-ink); }
 .mention-header { display: flex; min-width: 0; align-items: center; gap: var(--space-2); padding: var(--space-1) var(--space-3) var(--space-2); border-bottom: 1px solid var(--border); color: var(--muted-foreground); font-size: var(--text-xs); }
 .mention-range-badge { flex: none; background: var(--primary-soft); color: var(--primary-ink); font-family: var(--font-mono); }
 .mention-header-path { min-width: 0; overflow: hidden; font-family: var(--font-mono); text-overflow: ellipsis; white-space: nowrap; }
-.mention-name { min-width: 0; flex: 1; overflow: hidden; font-family: var(--font-mono); text-overflow: ellipsis; white-space: nowrap; }
-.mention-badge { flex: none; margin-left: var(--space-1); }
+.mention-path { display: inline-flex; min-width: 0; flex: 1; align-items: baseline; overflow: hidden; font-family: var(--font-mono); }
+.mention-dir { min-width: 0; flex: 0 1 auto; overflow: hidden; color: var(--muted-foreground); font-size: var(--text-xs); text-overflow: ellipsis; white-space: nowrap; }
+.mention-base { flex: 0 0 auto; color: var(--foreground); font-weight: var(--weight-medium); white-space: nowrap; }
+.mention-badge { flex: none; margin-left: auto; }
 .mention-status { margin: 0; padding: var(--space-2) var(--space-3); color: var(--muted-foreground); font-size: var(--text-xs); }
 .draft-attachments { display: flex; flex-wrap: wrap; gap: var(--space-2); padding: 0 2px var(--space-1); }
 .draft-chip { display: inline-flex; min-width: 0; align-items: center; gap: var(--space-1); padding: 2px var(--space-1) 2px var(--space-2); border: 1px solid var(--border); border-radius: var(--control-sm-radius); background: var(--muted); font-size: var(--text-xs); line-height: 1.2; animation: ui-rise-in var(--duration-fast) var(--ease-spring) both; }
