@@ -1312,11 +1312,21 @@ fn detect_supported_image_media_type(bytes: &[u8]) -> Option<&'static str> {
         Some("image/webp")
     } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
         Some("image/gif")
-    } else if bytes.starts_with(b"BM") {
+    } else if bytes.len() >= 26
+        && bytes.starts_with(b"BM")
+        && bytes[6..10] == [0, 0, 0, 0]
+        && matches!(
+            u32::from_le_bytes([bytes[14], bytes[15], bytes[16], bytes[17]]),
+            12 | 40 | 52 | 56 | 108 | 124
+        )
+    {
         Some("image/bmp")
     } else if bytes.starts_with(b"II*\0") || bytes.starts_with(b"MM\0*") {
         Some("image/tiff")
-    } else if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
+    } else if bytes.len() >= 12
+        && &bytes[4..8] == b"ftyp"
+        && matches!(&bytes[8..12], b"avif" | b"avis")
+    {
         Some("image/avif")
     } else {
         None
