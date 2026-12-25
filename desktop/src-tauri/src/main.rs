@@ -265,12 +265,15 @@ fn main() {
         RunEvent::Reopen { .. } => window::show(app),
         RunEvent::Exit => {
             window::remember_sync(app);
-            tauri::async_runtime::block_on(app.state::<Arc<Desktop>>().awake.shutdown());
-            app.state::<Arc<Desktop>>().ssh.quit(app);
-            let service = app.state::<Arc<Desktop>>().service.clone();
-            if let Err(error) = tauri::async_runtime::block_on(service.quit(app)) {
+            let desktop = app.state::<Arc<Desktop>>().inner().clone();
+            let ssh_app = app.clone();
+            let ssh = desktop.ssh.clone();
+            let ssh_stop = std::thread::spawn(move || ssh.quit(&ssh_app));
+            tauri::async_runtime::block_on(desktop.awake.shutdown());
+            if let Err(error) = tauri::async_runtime::block_on(desktop.service.quit(app)) {
                 eprintln!("Lacus shutdown: {error}");
             }
+            let _ = ssh_stop.join();
         }
         _ => {}
     });

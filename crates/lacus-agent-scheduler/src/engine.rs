@@ -1097,7 +1097,11 @@ async fn track(
     loop {
         let mut cutoff: Option<u64> = None;
         loop {
-            let mut args = json!({"sessionId": session_id, "branchId": "main"});
+            let mut args = json!({
+                "sessionId": session_id,
+                "branchId": "main",
+                "omitRequestBodies": true,
+            });
             if let Some(after) = after {
                 args["after"] = json!(after);
             }

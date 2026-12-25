@@ -580,17 +580,28 @@ fn proxy_env_of(settings: &str) -> Vec<(&'static str, String)> {
             .find(|(name, _)| *name == key)
             .map(|(_, value)| *value)
     };
-    let proxy = |scheme: &str| {
+    let format_host = |host: &str| {
+        if host.contains(':') && !host.starts_with('[') {
+            format!("[{host}]")
+        } else {
+            host.to_owned()
+        }
+    };
+    let proxy = |scheme: &str, url_scheme: &str| {
         (value(format!("{scheme}Enable")) == Some("1"))
             .then(|| {
                 let host = value(format!("{scheme}Proxy"))?;
                 let port = value(format!("{scheme}Port"))?;
-                Some(format!("http://{host}:{port}"))
+                Some(format!("{url_scheme}://{}:{port}", format_host(host)))
             })
             .flatten()
     };
-    let (http, https) = (proxy("HTTP"), proxy("HTTPS"));
-    if http.is_none() && https.is_none() {
+    let (http, https, socks) = (
+        proxy("HTTP", "http"),
+        proxy("HTTPS", "http"),
+        proxy("SOCKS", "socks5h"),
+    );
+    if http.is_none() && https.is_none() && socks.is_none() {
         return Vec::new();
     }
     let mut env = Vec::new();
@@ -599,6 +610,9 @@ fn proxy_env_of(settings: &str) -> Vec<(&'static str, String)> {
     }
     if let Some(https) = https {
         env.extend([("HTTPS_PROXY", https.clone()), ("https_proxy", https)]);
+    }
+    if let Some(socks) = socks {
+        env.extend([("ALL_PROXY", socks.clone()), ("all_proxy", socks)]);
     }
     let mut bypass = vec![
         "localhost".to_owned(),

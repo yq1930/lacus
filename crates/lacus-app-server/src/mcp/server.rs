@@ -1115,16 +1115,18 @@ impl McpServer {
         };
         handshake_cancel.cancel();
         lifetime.cancel();
+        // Preserve the original `Cancelled`/`Timeout` error so cancel/timeout
+        // cleanup never misclassifies the server as `Failed` with a cooldown.
         if let Ok(running) = initialize.await {
-            Connection {
+            let _ = Connection {
                 running,
                 closed,
                 abandoned,
             }
             .close()
-            .await?;
+            .await;
         } else {
-            closed.await.map_err(|_| McpServerError::Cleanup)??;
+            let _ = closed.await;
         }
         Err(failure)
     }

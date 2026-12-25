@@ -270,15 +270,30 @@ impl Worker {
         };
         let mut changes = self.settings_changed.clone();
         let operation = CancellationToken::new();
+        let mut dirty = true;
         loop {
             let command = tokio::select! {
                 biased;
                 _ = stop.cancelled() => break,
                 command = self.commands.recv() => command,
-                _ = self.released.changed() => None,
-                _ = changes.changed() => None,
+                _ = self.released.changed() => {
+                    dirty = true;
+                    None
+                }
+                _ = changes.changed() => {
+                    dirty = true;
+                    None
+                }
             };
-            projection.refresh(&settings, &operation).await;
+            let needs_refresh = dirty
+                || matches!(
+                    command,
+                    Some(Command::Disconnect { .. } | Command::Settle { .. }) | None
+                );
+            if needs_refresh {
+                projection.refresh(&settings, &operation).await;
+                dirty = false;
+            }
             match command {
                 Some(Command::Acquire {
                     owner,
@@ -621,13 +636,26 @@ impl Projection {
         }
     }
     async fn retire(&mut self, references: Vec<String>) -> bool {
-        let mut failed = false;
+        let mut removed = Vec::with_capacity(references.len());
         for reference in references {
-            if let Some(generation) = self.generations.remove(&reference)
-                && (generation.instance.view.shutdown().await.is_err()
-                    || generation.instance.view.state().error.is_some())
-            {
-                self.cleanup_failed.insert(generation.source);
+            if let Some(generation) = self.generations.remove(&reference) {
+                removed.push(generation);
+            }
+        }
+        if removed.is_empty() {
+            return false;
+        }
+        let outcomes = futures_util::future::join_all(removed.into_iter().map(|generation| async move {
+            let source = generation.source;
+            let errored = generation.instance.view.shutdown().await.is_err()
+                || generation.instance.view.state().error.is_some();
+            (source, errored)
+        }))
+        .await;
+        let mut failed = false;
+        for (source, errored) in outcomes {
+            if errored {
+                self.cleanup_failed.insert(source);
                 failed = true;
             }
         }

@@ -28,6 +28,7 @@ const START_TIMEOUT: Duration = Duration::from_secs(90);
 /// How long the forwarded port may take to answer.
 const FORWARD_TIMEOUT: Duration = Duration::from_secs(20);
 const STOP_TIMEOUT: Duration = Duration::from_secs(35);
+const QUIT_STOP_TIMEOUT: Duration = Duration::from_secs(4);
 /// How long probing a host may take.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long copying the backend to a host may take.
@@ -228,7 +229,9 @@ impl Ssh {
                 // A host no longer listed still has its ssh processes end.
                 stop_children([&mut forward, &mut holder]);
                 let host = hosts.iter().find(|host| host.id == id)?.clone();
-                Some(std::thread::spawn(move || stop_remote(&host, &build)))
+                Some(std::thread::spawn(move || {
+                    stop_remote_with_timeout(&host, &build, QUIT_STOP_TIMEOUT)
+                }))
             })
             .collect();
         for stop in stops {
@@ -1053,6 +1056,10 @@ fn forward(host: &Host, port: u16) -> Result<Child, Failure> {
 }
 
 fn stop_remote(host: &Host, build: &str) {
+    stop_remote_with_timeout(host, build, STOP_TIMEOUT);
+}
+
+fn stop_remote_with_timeout(host: &Host, build: &str, timeout: Duration) {
     let script = format!(
         "{}; if test -x \"$d/lacus-cli\"; then exec \"$d/lacus-cli\" --home \"$h\" daemon stop; fi",
         remote_paths(build)
@@ -1064,7 +1071,7 @@ fn stop_remote(host: &Host, build: &str) {
     else {
         return;
     };
-    let deadline = Instant::now() + STOP_TIMEOUT;
+    let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
         if !matches!(child.try_wait(), Ok(None)) {
             return;

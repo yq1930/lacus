@@ -721,19 +721,26 @@ impl SessionStore {
     }
 
     pub(crate) async fn warm_search_index(&self, cancel: CancellationToken) -> Result<()> {
+        const WARMUP_BATCH: usize = 8;
         check(&cancel)?;
         let sessions = self.warmup_sessions(cancel.clone()).await?;
-        check(&cancel)?;
-        let _gate = self.lock_search(&cancel).await?;
-        sync_sessions(
-            &self.timeline,
-            &self.search,
-            self.search_path.as_deref(),
-            &sessions,
-            true,
-            &cancel,
-        )
-        .await
+        for chunk in sessions.chunks(WARMUP_BATCH) {
+            check(&cancel)?;
+            {
+                let _gate = self.lock_search(&cancel).await?;
+                sync_sessions(
+                    &self.timeline,
+                    &self.search,
+                    self.search_path.as_deref(),
+                    chunk,
+                    false,
+                    &cancel,
+                )
+                .await?;
+            }
+            tokio::task::yield_now().await;
+        }
+        Ok(())
     }
 
     async fn warmup_sessions(&self, cancel: CancellationToken) -> Result<Vec<(String, u64)>> {
@@ -747,7 +754,7 @@ impl SessionStore {
                          JOIN agent_sessions s ON s.session_id = c.session_id \
                          JOIN timeline_branches b ON b.session_id = s.session_id AND b.branch_id = 'main' \
                          LEFT JOIN session_archives a ON a.session_id = s.session_id \
-                         WHERE a.session_id IS NULL AND s.leader_session_id IS NULL \
+                         WHERE a.session_id IS NULL AND s.leader_session_id IS NULL AND s.origin != 'internal' \
                          ORDER BY c.updated_at_ms DESC, s.session_id",
                     )
                     .map_err(error)?;

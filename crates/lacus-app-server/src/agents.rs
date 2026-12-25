@@ -352,13 +352,14 @@ async fn session_history_page(
     after: u64,
     limit: usize,
     through: u64,
+    omit_request_bodies: bool,
 ) -> lacus_agent_runtime::Result<Vec<Arc<lacus_agent_types::AgentEvent>>> {
     if after > 0 {
         session.batch_end(branch, after).await?;
     }
     session.batch_end(branch, through).await?;
     let mut events = session
-        .query(branch, history_page_query(after, limit))
+        .query(branch, history_page_query(after, limit, omit_request_bodies))
         .await?
         .events;
     events.retain(|event| event.sequence <= through);
@@ -372,7 +373,7 @@ async fn session_history_page(
             Err(error) => return Err(error),
         }
         let next = session
-            .query(branch, history_page_query(sequence, 1))
+            .query(branch, history_page_query(sequence, 1, omit_request_bodies))
             .await?
             .events;
         let Some(event) = next.into_iter().find(|event| event.sequence <= through) else {
@@ -400,9 +401,13 @@ async fn ended_page(
 }
 
 /// The facts after `after` a page asks for, up to `limit`.
-fn history_page_query(after: u64, limit: usize) -> lacus_agent_runtime::TimelineQuery {
+fn history_page_query(
+    after: u64,
+    limit: usize,
+    omit_request_bodies: bool,
+) -> lacus_agent_runtime::TimelineQuery {
     lacus_agent_runtime::TimelineQuery {
-        omit_request_bodies: false,
+        omit_request_bodies,
         scope: lacus_agent_runtime::TimelineQueryScope::Branch,
         include_publishing: false,
         from_event: None,
@@ -419,9 +424,13 @@ fn history_page_query(after: u64, limit: usize) -> lacus_agent_runtime::Timeline
     }
 }
 
-fn newest_history_query(top: u64, limit: usize) -> lacus_agent_runtime::TimelineQuery {
+fn newest_history_query(
+    top: u64,
+    limit: usize,
+    omit_request_bodies: bool,
+) -> lacus_agent_runtime::TimelineQuery {
     lacus_agent_runtime::TimelineQuery {
-        omit_request_bodies: false,
+        omit_request_bodies,
         scope: lacus_agent_runtime::TimelineQueryScope::Branch,
         include_publishing: false,
         from_event: None,
@@ -449,7 +458,7 @@ async fn chain_through(
     at: u64,
     rest: &mut RestPoint,
 ) -> lacus_agent_runtime::Result<()> {
-    let mut query = history_page_query(0, PREFIX_PAGE as usize);
+    let mut query = history_page_query(0, PREFIX_PAGE as usize, false);
     query.scope = lacus_agent_runtime::TimelineQueryScope::Chain;
     loop {
         let reply = session.query("main", query.clone()).await?;
@@ -781,6 +790,19 @@ impl AgentIndex {
         limit: usize,
         through: u64,
     ) -> lacus_agent_runtime::Result<Vec<Arc<lacus_agent_types::AgentEvent>>> {
+        self.history_page_with_options(id, branch, after, limit, through, false)
+            .await
+    }
+
+    pub(crate) async fn history_page_with_options(
+        &self,
+        id: &str,
+        branch: &str,
+        after: u64,
+        limit: usize,
+        through: u64,
+        omit_request_bodies: bool,
+    ) -> lacus_agent_runtime::Result<Vec<Arc<lacus_agent_types::AgentEvent>>> {
         let (_, session) = self
             .session(id)
             .ok_or_else(|| AgentError::Closed(id.into()))?;
@@ -790,7 +812,9 @@ impl AgentIndex {
         if session.ended_head(branch).is_some() {
             return ended_page(&session, branch, after, limit, through).await;
         }
-        match session_history_page(&session, branch, after, limit, through).await {
+        match session_history_page(&session, branch, after, limit, through, omit_request_bodies)
+            .await
+        {
             Err(AgentError::BranchEnded(_)) => {
                 ended_page(&session, branch, after, limit, through).await
             }

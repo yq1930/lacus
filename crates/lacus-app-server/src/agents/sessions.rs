@@ -179,6 +179,10 @@ pub struct HistoryRequest {
     /// Read newest-first, from `before` (or `through`) downward.
     #[serde(default)]
     pub newest_first: bool,
+    /// Omit heavy `model/call` request bodies when the caller only inspects
+    /// event kinds and sequence metadata (e.g. scheduler polling).
+    #[serde(default)]
+    pub omit_request_bodies: bool,
 }
 /// The default and largest `history` page: paging bounds each reply that
 /// crosses the bridge (sessions service D11).
@@ -573,7 +577,10 @@ impl AgentIndex {
                 } else {
                     lease
                         .session
-                        .query(&request.branch_id, newest_history_query(top, limit))
+                        .query(
+                            &request.branch_id,
+                            newest_history_query(top, limit, request.omit_request_bodies),
+                        )
                         .await?
                         .events
                 };
@@ -593,12 +600,13 @@ impl AgentIndex {
                 return Err(SessionsError::rejected("after exceeds through"));
             }
             let events = self
-                .history_page(
+                .history_page_with_options(
                     &request.session_id,
                     &request.branch_id,
                     after,
                     limit,
                     through,
+                    request.omit_request_bodies,
                 )
                 .await?;
             Ok(HistoryPage { through, events })

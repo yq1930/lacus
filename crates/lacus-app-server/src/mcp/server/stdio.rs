@@ -247,7 +247,13 @@ impl Transport<RoleClient> for StdioTransport {
                 let status =
                     match tokio::time::timeout(Duration::from_millis(500), self.child.wait()).await
                     {
-                        Ok(Ok(status)) => format!("MCP server exited ({status})"),
+                        Ok(Ok(status)) => {
+                            #[cfg(unix)]
+                            {
+                                self.pid = None;
+                            }
+                            format!("MCP server exited ({status})")
+                        }
                         Ok(Err(_)) => "MCP server exited; status unavailable".into(),
                         Err(_) => "MCP server output closed while it is still running".into(),
                     };

@@ -478,6 +478,7 @@ async fn git_main(dir: &Path) -> Option<PathBuf> {
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env_remove("GIT_DIR")
+        .env_remove("GIT_COMMON_DIR")
         .env_remove("GIT_WORK_TREE")
         .stdin(Stdio::null())
         .stderr(Stdio::null())
@@ -655,7 +656,8 @@ async fn manage(store: &Store, method: &str, value: Value) -> Result<Value, RpcE
                 request.kind,
                 &request.content,
             )
-            .map_err(RpcError::invalid)?;
+            .map_err(RpcError::invalid)?
+            .masked();
             let folder = store
                 .folder(request.scope, request.cwd.as_deref())
                 .await

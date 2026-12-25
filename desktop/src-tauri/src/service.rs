@@ -295,6 +295,11 @@ impl Service {
                     }
                 }
                 Some(CommandEvent::Error(error)) => {
+                    if self.current.load(Ordering::Acquire) == run {
+                        if let Some(child) = self.holder.lock().unwrap().take() {
+                            let _ = child.kill();
+                        }
+                    }
                     return Err(Failure::new(
                         if connected {
                             Stage::Running
@@ -520,9 +525,16 @@ impl Service {
     /// then stops the service of this home.
     async fn stop(&self, app: &AppHandle) -> Result<()> {
         let started = self.started.load(Ordering::Acquire);
-        let mut settled = self.settled.subscribe();
-        let _ =
-            tokio::time::timeout(STARTUP_TIMEOUT, settled.wait_for(|run| *run >= started)).await;
+        if started > 0 {
+            let mut settled = self.settled.subscribe();
+            let wait_limit = if self.quitting.load(Ordering::Acquire) {
+                Duration::from_secs(5)
+            } else {
+                STARTUP_TIMEOUT
+            };
+            let _ =
+                tokio::time::timeout(wait_limit, settled.wait_for(|run| *run >= started)).await;
+        }
         let result: Result<()> = async {
             let (mut events, child) = self
                 .command(app)?
