@@ -17,7 +17,8 @@ import { formatTokens } from "./composer/usage-format"
 import { goalStatusWords } from "./goal-words"
 import { loopInterval, loopNext, loopPace } from "./loop-words"
 
-type Aside = { id: number; question: string; answer?: string; error?: string }
+export type Aside = { id: number; question: string; answer?: string; error?: string }
+const MAX_ASIDE_HISTORY = 20
 /** Side questions asked on this page, counted across its Session pages so an answer finds its own. */
 let asked = 0
 
@@ -294,21 +295,74 @@ export function useSessionCommands(options: {
     }
   }
 
-  /** The side question on show: its words, then its answer or why there is none; it stays while another page shows. */
-  const shown = computed(() => drafts.keep(`session:${sessionId()}:aside`, () => ({ aside: undefined as Aside | undefined })))
-  const aside = computed({ get: () => shown.value.aside, set: (value) => { shown.value.aside = value } })
+  /** Multi-turn `/btw` history stack for this Session; survives dismiss and page switches. */
+  const shown = computed(() => drafts.keep(`session:${sessionId()}:aside`, () => ({
+    open: false,
+    history: [] as Aside[],
+    index: -1,
+  })))
+  const aside = computed<Aside | undefined>({
+    get: () => {
+      const slot = shown.value
+      if (!slot.open || slot.index < 0 || slot.index >= slot.history.length) return undefined
+      return slot.history[slot.index]
+    },
+    set: (value) => {
+      const slot = shown.value
+      if (value === undefined) {
+        slot.open = false
+      } else {
+        const existing = slot.history.findIndex((item) => item.id === value.id)
+        if (existing >= 0) {
+          slot.history[existing] = value
+          slot.index = existing
+        } else {
+          slot.history.push(value)
+          if (slot.history.length > MAX_ASIDE_HISTORY) slot.history.shift()
+          slot.index = slot.history.length - 1
+        }
+        slot.open = true
+      }
+    },
+  })
+  const asideHistory = computed(() => {
+    const slot = shown.value
+    const count = slot.history.length
+    const index = slot.index
+    return {
+      count,
+      index,
+      canPrev: index > 0,
+      canNext: index >= 0 && index < count - 1,
+      prev: () => { if (slot.index > 0) slot.index -= 1 },
+      next: () => { if (slot.index < slot.history.length - 1) slot.index += 1 },
+      reopen: () => {
+        if (slot.history.length === 0) return false
+        if (slot.index < 0 || slot.index >= slot.history.length) slot.index = slot.history.length - 1
+        slot.open = true
+        return true
+      },
+    }
+  })
 
-  /** `/btw QUESTION`: asks beside the work; the answer shows apart and never enters the conversation. */
-  async function askAsideWords(question: string): Promise<boolean> {
+  /** `/btw QUESTION`: asks beside the work; optional `wireQuestion` carries prior `/btw` Q&A context for follow-ups. */
+  async function askAsideWords(question: string, wireQuestion?: string): Promise<boolean> {
     const slot = shown.value
     const id = ++asked
-    slot.aside = { id, question }
+    slot.history.push({ id, question })
+    if (slot.history.length > MAX_ASIDE_HISTORY) slot.history.shift()
+    slot.index = slot.history.length - 1
+    slot.open = true
+    const updateEntry = (next: Aside): void => {
+      const idx = slot.history.findIndex((item) => item.id === id)
+      if (idx >= 0) slot.history[idx] = next
+    }
     try {
-      const answer = await chat.askAside(sessionId(), question)
-      if (slot.aside?.id === id) slot.aside = { id, question, answer }
+      const answer = await chat.askAside(sessionId(), wireQuestion ?? question)
+      updateEntry({ id, question, answer })
       return true
     } catch (cause) {
-      if (slot.aside?.id === id) slot.aside = { id, question, error: cause instanceof Error ? cause.message : String(cause) }
+      updateEntry({ id, question, error: cause instanceof Error ? cause.message : String(cause) })
       return false
     }
   }
@@ -316,6 +370,7 @@ export function useSessionCommands(options: {
   async function btw(words: string): Promise<boolean> {
     const question = words.trim()
     if (question === "") {
+      if (asideHistory.value.reopen()) return true
       toast.push({ tone: "info", title: t("aside.empty") })
       return false
     }
@@ -386,5 +441,5 @@ export function useSessionCommands(options: {
     }
   }
 
-  return { commands, failure, forkAt, aside, askAside: askAsideWords }
+  return { commands, failure, forkAt, aside, asideHistory, askAside: askAsideWords }
 }

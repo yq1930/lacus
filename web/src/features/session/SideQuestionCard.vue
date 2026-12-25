@@ -1,24 +1,74 @@
 <script setup lang="ts">
-import { onActivated, onBeforeUnmount, onDeactivated, onMounted, ref } from "vue"
+import { nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from "vue"
 import { useI18n } from "vue-i18n"
-import { Check, Copy, CornerDownLeft, LoaderCircle, MessageSquarePlus, RotateCcw, X } from "lucide-vue-next"
+import { ArrowUp, Check, ChevronLeft, ChevronRight, Copy, CornerDownLeft, GitBranch, LoaderCircle, MessageSquarePlus, RotateCcw, X } from "lucide-vue-next"
 import { copyText } from "../../clipboard"
 import ChatMarkdown from "../../components/ChatMarkdown.vue"
 import { useDialogImeGuard } from "../../components/dialog-ime"
 
 /**
- * The `/btw` answer above the composer: the question, then its answer. It
- * never enters the transcript; Escape or the close button dismisses it.
+ * The `/btw` answer above the composer: supports multi-turn history navigation,
+ * inline follow-up without touching the main composer draft, and one-click
+ * conversion into a child branch line.
  */
-const props = defineProps<{ id: number; question: string; answer?: string; error?: string }>()
-const emit = defineEmits<{ close: []; promote: [text: string]; followUp: []; retry: [] }>()
+const props = defineProps<{
+  id: number
+  question: string
+  answer?: string
+  error?: string
+  historyIndex?: number
+  historyCount?: number
+  canConvertToBranch?: boolean
+}>()
+const emit = defineEmits<{
+  close: []
+  promote: [text: string]
+  followUp: [question: string]
+  retry: []
+  prev: []
+  next: []
+  convertToBranch: []
+}>()
 const { t } = useI18n()
 const ime = useDialogImeGuard()
 const root = ref<HTMLElement>()
+const followUpField = ref<HTMLInputElement>()
+const followUpText = ref("")
+const followUpComposing = ref(false)
 const expanded = ref(false)
 const copied = ref(false)
 let copyTimer: ReturnType<typeof setTimeout> | undefined
 let unmounted = false
+
+watch(() => props.id, () => {
+  expanded.value = false
+  followUpText.value = ""
+})
+
+function focusFollowUp(): void {
+  void nextTick(() => followUpField.value?.focus())
+}
+
+function submitFollowUp(): void {
+  if (followUpComposing.value) return
+  const text = followUpText.value.trim()
+  if (text === "" || props.answer === undefined) return
+  followUpText.value = ""
+  emit("followUp", text)
+}
+
+function onFollowUpKeydown(event: KeyboardEvent): void {
+  if (followUpComposing.value || event.isComposing || event.keyCode === 229) return
+  if (event.key === "Escape") {
+    event.preventDefault()
+    event.stopPropagation()
+    if (followUpText.value !== "") {
+      followUpText.value = ""
+    } else {
+      followUpField.value?.blur()
+    }
+  }
+}
 
 async function copyAnswer(): Promise<void> {
   if (props.answer === undefined) return
@@ -86,6 +136,15 @@ onBeforeUnmount(() => {
   <section ref="root" class="aside-card" :aria-label="t('aside.title')" aria-live="polite">
     <header class="aside-header">
       <span class="ui-badge aside-tag" data-tone="primary" data-size="sm">/btw</span>
+      <div v-if="(props.historyCount ?? 1) > 1" class="aside-pager" role="group" :aria-label="t('aside.history')">
+        <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :disabled="(props.historyIndex ?? 0) <= 0" :aria-label="t('aside.prev')" v-tooltip="t('aside.prev')" @click="emit('prev')">
+          <ChevronLeft aria-hidden="true" />
+        </button>
+        <span class="aside-page-num">{{ (props.historyIndex ?? 0) + 1 }}/{{ props.historyCount }}</span>
+        <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :disabled="(props.historyIndex ?? 0) >= (props.historyCount ?? 1) - 1" :aria-label="t('aside.next')" v-tooltip="t('aside.next')" @click="emit('next')">
+          <ChevronRight aria-hidden="true" />
+        </button>
+      </div>
       <button type="button" class="aside-question" :data-expanded="expanded ? '' : undefined" :aria-expanded="expanded" :title="props.question" @click="expanded = !expanded">{{ props.question }}</button>
       <div v-if="props.answer !== undefined" class="aside-actions" role="group" :aria-label="t('aside.actions')">
         <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-label="t('aside.copy')" v-tooltip="t('aside.copy')" @click="copyAnswer">
@@ -94,7 +153,10 @@ onBeforeUnmount(() => {
         <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-label="t('aside.promote')" v-tooltip="t('aside.promote')" @click="emit('promote', props.answer)">
           <CornerDownLeft aria-hidden="true" />
         </button>
-        <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-label="t('aside.followUp')" v-tooltip="t('aside.followUp')" @click="emit('followUp')">
+        <button v-if="props.canConvertToBranch" type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-label="t('aside.convertToBranch')" v-tooltip="t('aside.convertToBranch')" @click="emit('convertToBranch')">
+          <GitBranch aria-hidden="true" />
+        </button>
+        <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-label="t('aside.followUp')" v-tooltip="t('aside.followUp')" @click="focusFollowUp">
           <MessageSquarePlus aria-hidden="true" />
         </button>
       </div>
@@ -112,6 +174,23 @@ onBeforeUnmount(() => {
       </div>
       <p v-else class="aside-pending"><LoaderCircle class="is-spinning" aria-hidden="true" />{{ t("aside.answering") }}</p>
     </div>
+    <form v-if="props.answer !== undefined" class="aside-followup" @submit.prevent="submitFollowUp">
+      <input
+        ref="followUpField"
+        v-model="followUpText"
+        class="ui-field aside-followup-input"
+        data-size="xs"
+        type="text"
+        :placeholder="t('aside.followUpPlaceholder')"
+        :aria-label="t('aside.followUpPlaceholder')"
+        @compositionstart="followUpComposing = true"
+        @compositionend="followUpComposing = false"
+        @keydown="onFollowUpKeydown"
+      >
+      <button type="submit" class="ui-icon-button" data-variant="primary" data-size="xs" :disabled="followUpText.trim() === ''" :aria-label="t('aside.followUpSend')" v-tooltip="t('aside.followUpSend')">
+        <ArrowUp aria-hidden="true" />
+      </button>
+    </form>
     <footer class="aside-footer" aria-hidden="true">
       <span class="aside-ephemeral">{{ t("aside.ephemeral") }}</span>
       <span class="aside-dismiss-hint"><kbd class="ui-kbd">Esc</kbd>{{ t("aside.close") }}</span>
@@ -123,6 +202,10 @@ onBeforeUnmount(() => {
 .aside-card { overflow: hidden; border: 1px solid color-mix(in oklab, var(--primary) 24%, var(--border)); border-radius: var(--radius-lg); background: var(--card); box-shadow: var(--shadow-xs); font-size: var(--text-sm); animation: ui-rise-in var(--duration-popover) var(--ease-spring) both; }
 .aside-header { display: flex; align-items: center; gap: var(--space-2); padding: var(--space-2) var(--space-2) 0 var(--space-3); }
 .aside-tag { flex: none; font-family: var(--font-mono); }
+.aside-pager { display: inline-flex; flex: none; align-items: center; gap: 2px; }
+.aside-page-num { min-width: 28px; text-align: center; color: var(--muted-foreground); font-family: var(--font-mono); font-size: var(--text-2xs); font-variant-numeric: tabular-nums; }
+.aside-followup { display: flex; align-items: center; gap: var(--space-1); padding: var(--space-1) var(--space-3) var(--space-2); border-top: 1px solid color-mix(in oklab, var(--border) 55%, transparent); }
+.aside-followup-input { flex: 1; min-width: 0; }
 .aside-question { min-width: 0; flex: 1; overflow: hidden; padding: 0; border: 0; background: transparent; color: var(--foreground); font: inherit; font-weight: var(--weight-medium); line-height: var(--leading-snug); text-align: left; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; transition: color var(--duration-hover) ease; }
 .aside-question[data-expanded] { overflow: visible; text-overflow: clip; white-space: normal; overflow-wrap: anywhere; }
 .aside-question:focus-visible { border-radius: var(--control-xs-radius); box-shadow: var(--focus-ring); outline: none; }

@@ -1,8 +1,8 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onDeactivated, ref, useId, watch } from "vue"
+import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onDeactivated, ref, useId, watch } from "vue"
 import { useRouter } from "vue-router"
 import { useI18n } from "vue-i18n"
-import { ArrowUpRight, BellRing, Check, CheckCircle2, FileText, HelpCircle, ShieldAlert, ShieldCheck, X } from "lucide-vue-next"
+import { ArrowUpRight, BellRing, Check, CheckCheck, CheckCircle2, ChevronDown, ChevronRight, FileText, HelpCircle, ShieldAlert, ShieldCheck, X } from "lucide-vue-next"
 import { MAIN_BRANCH } from "../../rpc/protocol"
 import { useDialogImeGuard } from "../../components/dialog-ime"
 import { useSecretMask } from "../../secret-mask"
@@ -11,8 +11,12 @@ import { useConnectionStore } from "../../stores/connection"
 import { usePanesStore } from "../../stores/panes"
 import { useToastStore } from "../../stores/toast"
 import { useUiStore } from "../../stores/ui"
+import { fileLanguage } from "../panes/files/file-language"
 import { approvalReason } from "../session/backend-text"
+import { diffLines, type DiffLine } from "../session/transcript/tool-display"
 import { useAttentionItems, type AttentionItem } from "./attention-items"
+
+const DiffLines = defineAsyncComponent(() => import("../../components/DiffLines.vue"))
 
 type FilterKind = "all" | "approvals" | "plans" | "questions"
 
@@ -31,9 +35,96 @@ const bodyEl = ref<HTMLElement>()
 const filter = ref<FilterKind>("all")
 const activeId = ref<string>()
 const busyIds = ref<Record<string, boolean>>({})
+const expandedDiffs = ref<Record<string, boolean>>({})
+const batchProgress = ref<{ done: number; total: number }>()
 let pressedBackdropOutside = false
 
 const { items, counts } = useAttentionItems()
+
+const safeApprovals = computed(() => items.value.filter(
+  (item): item is Extract<AttentionItem, { kind: "approval" }> =>
+    item.kind === "approval" && !item.isMember && item.risk?.level !== "danger" && !isBusy(item.id),
+))
+
+const availableFilters = computed<FilterKind[]>(() => {
+  const list: FilterKind[] = ["all"]
+  if (counts.value.approvals > 0) list.push("approvals")
+  if (counts.value.plans > 0) list.push("plans")
+  if (counts.value.questions > 0) list.push("questions")
+  return list
+})
+
+const DIFF_PREVIEW_LINES = 10
+
+function approvalDiff(item: Extract<AttentionItem, { kind: "approval" }>): { lines: DiffLine[]; shownLines: DiffLine[]; total: number; added: number; removed: number; lang?: string } | undefined {
+  if (item.isMember) return undefined
+  const name = item.toolName.trim().toLowerCase()
+  const input = item.approval.call.input
+  const path = typeof input.path === "string" ? input.path : typeof input.file_path === "string" ? input.file_path : undefined
+  let rawLines: DiffLine[] = []
+  if (name === "edit") {
+    rawLines = diffLines(input, undefined)
+  } else if (name === "write" && typeof input.content === "string" && input.content !== "") {
+    rawLines = input.content.split("\n").map((text, index) => ({ sign: "+" as const, line: index + 1, text }))
+  }
+  if (rawLines.length === 0) return undefined
+  let added = 0
+  let removed = 0
+  for (const line of rawLines) {
+    if (line.sign === "+") added++
+    else if (line.sign === "-") removed++
+  }
+  const masked = rawLines.map((line) => ({ ...line, text: shown.value(line.text) }))
+  const isExpanded = expandedDiffs.value[item.id] === true
+  const shownLines = isExpanded ? masked : masked.slice(0, DIFF_PREVIEW_LINES)
+  return {
+    lines: masked,
+    shownLines,
+    total: masked.length,
+    added,
+    removed,
+    ...(path === undefined ? {} : { lang: fileLanguage(path) }),
+  }
+}
+
+function toggleDiffExpand(id: string): void {
+  expandedDiffs.value = { ...expandedDiffs.value, [id]: expandedDiffs.value[id] !== true }
+}
+
+async function approveAllSafe(): Promise<void> {
+  if (batchProgress.value !== undefined) return
+  const snapshot = [...safeApprovals.value]
+  if (snapshot.length === 0) return
+  batchProgress.value = { done: 0, total: snapshot.length }
+  let succeeded = 0
+  let failed = 0
+  try {
+    for (const item of snapshot) {
+      if (isBusy(item.id)) continue
+      setBusy(item.id, true)
+      try {
+        await chat.respond(item.sessionId, item.approval, "allow")
+        succeeded++
+      } catch {
+        failed++
+      } finally {
+        setBusy(item.id, false)
+        if (batchProgress.value !== undefined) {
+          batchProgress.value = { done: batchProgress.value.done + 1, total: snapshot.length }
+        }
+      }
+    }
+    if (failed === 0 && succeeded > 0) {
+      toast.push({ tone: "success", title: t("attention.batchApproved", { count: succeeded }, succeeded) })
+    } else if (succeeded > 0) {
+      toast.push({ tone: "info", title: t("attention.batchPartial", { succeeded, failed }) })
+    } else if (failed > 0) {
+      toast.push({ tone: "danger", title: t("attention.actionFailed") })
+    }
+  } finally {
+    batchProgress.value = undefined
+  }
+}
 
 const filteredItems = computed<AttentionItem[]>(() => {
   if (filter.value === "all") return items.value
@@ -218,6 +309,14 @@ function onDialogKeydown(event: KeyboardEvent): void {
     moveSelection(-1)
     return
   }
+  if (showFilters.value && !event.shiftKey && !event.repeat && /^[1-4]$/.test(event.key)) {
+    const nextFilter = availableFilters.value[Number(event.key) - 1]
+    if (nextFilter !== undefined) {
+      event.preventDefault()
+      filter.value = nextFilter
+      return
+    }
+  }
   if (current === undefined) return
   if (event.key === "Enter" && !(target instanceof HTMLButtonElement)) {
     event.preventDefault()
@@ -270,18 +369,34 @@ function onDialogKeydown(event: KeyboardEvent): void {
       </button>
     </header>
 
-    <div v-if="showFilters" class="attention-filters" role="group" :aria-label="t('attention.dockTitle')">
-      <button type="button" class="ui-chip" :aria-pressed="filter === 'all'" @click="filter = 'all'">
-        {{ t("attention.filterAll") }}<span class="ui-badge" data-size="sm" data-mono>{{ counts.total }}</span>
-      </button>
-      <button v-if="counts.approvals > 0" type="button" class="ui-chip" :aria-pressed="filter === 'approvals'" @click="filter = 'approvals'">
-        {{ t("attention.filterApprovals") }}<span class="ui-badge" data-size="sm" data-mono>{{ counts.approvals }}</span>
-      </button>
-      <button v-if="counts.plans > 0" type="button" class="ui-chip" :aria-pressed="filter === 'plans'" @click="filter = 'plans'">
-        {{ t("attention.filterPlans") }}<span class="ui-badge" data-size="sm" data-mono>{{ counts.plans }}</span>
-      </button>
-      <button v-if="counts.questions > 0" type="button" class="ui-chip" :aria-pressed="filter === 'questions'" @click="filter = 'questions'">
-        {{ t("attention.filterQuestions") }}<span class="ui-badge" data-size="sm" data-mono>{{ counts.questions }}</span>
+    <div v-if="showFilters || safeApprovals.length >= 2 || batchProgress" class="attention-toolbar">
+      <div v-if="showFilters" class="attention-filters" role="group" :aria-label="t('attention.dockTitle')">
+        <button type="button" class="ui-chip" :aria-pressed="filter === 'all'" @click="filter = 'all'">
+          {{ t("attention.filterAll") }}<span class="ui-badge" data-size="sm" data-mono>{{ counts.total }}</span>
+        </button>
+        <button v-if="counts.approvals > 0" type="button" class="ui-chip" :aria-pressed="filter === 'approvals'" @click="filter = 'approvals'">
+          {{ t("attention.filterApprovals") }}<span class="ui-badge" data-size="sm" data-mono>{{ counts.approvals }}</span>
+        </button>
+        <button v-if="counts.plans > 0" type="button" class="ui-chip" :aria-pressed="filter === 'plans'" @click="filter = 'plans'">
+          {{ t("attention.filterPlans") }}<span class="ui-badge" data-size="sm" data-mono>{{ counts.plans }}</span>
+        </button>
+        <button v-if="counts.questions > 0" type="button" class="ui-chip" :aria-pressed="filter === 'questions'" @click="filter = 'questions'">
+          {{ t("attention.filterQuestions") }}<span class="ui-badge" data-size="sm" data-mono>{{ counts.questions }}</span>
+        </button>
+      </div>
+      <button
+        v-if="safeApprovals.length >= 2 || batchProgress"
+        type="button"
+        class="ui-button attention-batch-safe"
+        data-variant="secondary"
+        data-size="xs"
+        :disabled="batchProgress !== undefined"
+        v-tooltip="t('attention.approveAllSafeHint')"
+        @click="approveAllSafe"
+      >
+        <CheckCheck :size="14" aria-hidden="true" />
+        <template v-if="batchProgress">{{ t("attention.approvingBatch", batchProgress) }}</template>
+        <template v-else>{{ t("attention.approveAllSafe", { count: safeApprovals.length }) }}</template>
       </button>
     </div>
 
@@ -331,6 +446,32 @@ function onDialogKeydown(event: KeyboardEvent): void {
                 <span v-if="item.risk" class="ui-badge" data-size="sm" :data-tone="item.risk.level">{{ t(item.risk.reason) }}</span>
               </div>
               <pre v-if="item.summary" class="attention-code">{{ shown(item.summary) }}</pre>
+              <template v-for="(diff, dIdx) in [approvalDiff(item)]" :key="dIdx">
+                <div v-if="diff" class="attention-diff">
+                  <div class="attention-diff-head">
+                    <span class="attention-diff-stats" aria-hidden="true">
+                      <span v-if="diff.added > 0" class="is-added">+{{ diff.added }}</span>
+                      <span v-if="diff.removed > 0" class="is-removed">−{{ diff.removed }}</span>
+                    </span>
+                    <button
+                      v-if="diff.total > DIFF_PREVIEW_LINES"
+                      type="button"
+                      class="ui-button attention-diff-toggle"
+                      data-variant="ghost"
+                      data-size="xs"
+                      :aria-expanded="expandedDiffs[item.id] === true"
+                      @click="toggleDiffExpand(item.id)"
+                    >
+                      <ChevronDown v-if="expandedDiffs[item.id] === true" :size="12" aria-hidden="true" />
+                      <ChevronRight v-else :size="12" aria-hidden="true" />
+                      {{ expandedDiffs[item.id] === true ? t("attention.collapseDiff") : t("attention.expandDiff", { count: diff.total }) }}
+                    </button>
+                  </div>
+                  <div class="attention-diff-body">
+                    <DiffLines :lines="diff.shownLines" :lang="diff.lang" numbered />
+                  </div>
+                </div>
+              </template>
               <p v-if="reasonOf(item)" class="attention-reason">{{ reasonOf(item) }}</p>
             </div>
             <div class="attention-actions">
@@ -444,10 +585,19 @@ function onDialogKeydown(event: KeyboardEvent): void {
 .attention-title-row { display: flex; align-items: center; gap: var(--space-2); }
 .attention-title-icon { color: var(--primary-ink); flex: none; }
 .attention-subtitle { margin: 0; color: var(--muted-foreground); font-size: var(--text-sm); }
-.attention-filters { display: flex; gap: var(--space-1); margin-top: var(--space-3); overflow-x: auto; scrollbar-width: none; }
+.attention-toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-2); margin-top: var(--space-3); }
+.attention-filters { display: flex; gap: var(--space-1); overflow-x: auto; scrollbar-width: none; }
 .attention-filters::-webkit-scrollbar { display: none; }
 .attention-filters .ui-chip:has(> .ui-badge) { gap: 5px; padding-right: 4px; }
 .attention-filters .ui-badge { min-width: 18px; height: 18px; padding: 0 5px; font-size: var(--text-2xs); }
+.attention-batch-safe { flex: none; margin-left: auto; }
+.attention-diff { overflow: hidden; border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--background); }
+.attention-diff-head { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); padding: 4px var(--space-2); border-bottom: 1px solid color-mix(in oklab, var(--border) 70%, transparent); background: color-mix(in oklab, var(--muted) 55%, transparent); }
+.attention-diff-stats { display: inline-flex; align-items: center; gap: 6px; font-family: var(--font-mono); font-size: var(--text-2xs); font-variant-numeric: tabular-nums; }
+.attention-diff-stats .is-added { color: var(--success); }
+.attention-diff-stats .is-removed { color: var(--danger); }
+.attention-diff-toggle { gap: 3px; }
+.attention-diff-body { max-height: 220px; overflow: auto; }
 .attention-body { min-height: 0; flex: 1; overflow-y: auto; overscroll-behavior: contain; margin: var(--space-3) calc(-1 * var(--space-5)) 0; padding: 0 var(--space-5) var(--space-4); }
 .attention-body:focus { outline: none; }
 .attention-empty { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: var(--space-2); min-height: 220px; text-align: center; color: var(--muted-foreground); }

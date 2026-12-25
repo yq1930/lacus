@@ -402,7 +402,7 @@ const branchable = computed(() => connection.supports("session.branch_end") && v
 const canNewLine = computed(() => connection.supports("session.branch_create") && view.value?.status === "ready")
 watch(() => view.value?.status, (status) => { if (status === "ready") void models.load() }, { immediate: true })
 useModelFallback({ view: () => view.value, cwd: () => summary.value?.cwd })
-const { commands, failure, forkAt, aside, askAside } = useSessionCommands({
+const { commands, failure, forkAt, aside, asideHistory, askAside } = useSessionCommands({
   sessionId: () => props.sessionId,
   view,
   summary,
@@ -796,10 +796,34 @@ function promoteAside(text: string): void {
   void nextTick(() => composer.value?.focus())
 }
 
-/** Seeds a `/btw` follow-up in the composer and focuses it. */
-function followUpAside(): void {
-  ui.requestComposerInsert(props.sessionId, "/btw ")
-  void nextTick(() => composer.value?.focus())
+/** Asks a multi-turn `/btw` follow-up carrying the previous Q&A context without touching the main composer draft. */
+function followUpAside(question: string): void {
+  const current = aside.value
+  if (current?.answer === undefined) {
+    void askAside(question)
+    return
+  }
+  const clippedAnswer = current.answer.length > 2400 ? `${current.answer.slice(0, 2400)}…` : current.answer
+  const wire = `Previous side question: ${current.question}\nPrevious answer:\n${clippedAnswer}\n\nFollow-up question: ${question}`
+  void askAside(question, wire)
+}
+
+/** Promotes the current `/btw` side question & answer into a dedicated child branch line. */
+async function convertAsideToBranch(): Promise<void> {
+  const current = aside.value
+  if (current === undefined) return
+  const clippedAnswer = current.answer === undefined
+    ? ""
+    : (current.answer.length > 3000 ? `${current.answer.slice(0, 3000)}…` : current.answer)
+  const prompt = clippedAnswer === ""
+    ? current.question
+    : `${t("aside.branchSeedHeader")}\n\n**Q:** ${current.question}\n\n**A:**\n${clippedAnswer}\n\n${t("aside.branchSeedFooter")}`
+  try {
+    await createBranch(prompt)
+    aside.value = undefined
+  } catch (cause) {
+    failure(cause)
+  }
 }
 
 /** Asks the side question again, replacing the failed card with a pending one. */
@@ -998,7 +1022,19 @@ async function setPermission(preset: PermissionPreset): Promise<void> {
     <div class="composer-dock">
       <QueuedInputs :session-id="sessionId" :items="view.queued" :running="view.running" :editable="view.methods.includes('session.input.edit')" />
       <div v-if="aside" class="composer-panel">
-        <SideQuestionCard v-bind="aside" @close="aside = undefined" @promote="promoteAside" @follow-up="followUpAside" @retry="retryAside" />
+        <SideQuestionCard
+          v-bind="aside"
+          :history-index="asideHistory.index"
+          :history-count="asideHistory.count"
+          :can-convert-to-branch="canNewLine && view.lastTurnEnd !== undefined"
+          @close="aside = undefined"
+          @promote="promoteAside"
+          @follow-up="followUpAside"
+          @retry="retryAside"
+          @prev="asideHistory.prev()"
+          @next="asideHistory.next()"
+          @convert-to-branch="convertAsideToBranch"
+        />
       </div>
       <div v-if="approval" class="composer-panel prompt-dock">
         <ApprovalPrompt :key="JSON.stringify([approval.branchId, approval.requestId])" :session-id="sessionId" :request="approval" :keyboard="approvalKeyboard" :rules-available="rulesAvailable" :waiting="approvals.length" :upcoming="approvals.slice(1, 3)" @open-member="(requestId) => panes.openMember(sessionId, requestId)" />
