@@ -6,10 +6,10 @@
 //! - Independent fresh-perspective Critic / Verifier pass (test-time compute amplification)
 use crate::{
     provider::ProviderService,
-    settings::{SettingsScope, SettingsService, SourceDeclaration},
+    settings::{SettingsChanged, SettingsScope, SettingsService, SourceDeclaration, settings_changes},
 };
 use lacus_agent_capabilities::{
-    host::{AuxiliaryModelHost, AuxiliaryRequest, HostFuture, LoadPrompt},
+    host::{AuxiliaryModelHost, AuxiliaryRequest, HostFuture, LoadPrompt, ModelStopReason},
     prompt_guide::{GuideEntries, GuideEntry, GuideScope},
     prompt_registry::{self, PromptRegistry},
     session_broadcast::{self, SessionNotice},
@@ -21,9 +21,9 @@ use lacus_agent_runtime::{
     rebuild_facts_without_request_bodies,
 };
 use lacus_agent_types::{
-    AgentEvent, ContentBlock, EventKind, InputBlock, InputMessageData, InputMode, Message,
-    MessageContent, MessagePart, ModelId, ModelSelection, PromptDelivery, PromptEntry, Role,
-    ToolCall, ToolContent, TurnOutcome,
+    AgentEvent, ContentBlock, EventKind, ExecStatus, InputBlock, InputMessageData, InputMode,
+    Message, MessageContent, MessagePart, ModelId, ModelSelection, PromptDelivery, PromptEntry,
+    Role, ToolCall, ToolContent, TurnOutcome,
 };
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
@@ -48,12 +48,13 @@ pub const SMART_HUGE_WINDOW_THRESHOLD: u64 = 512_000;
 pub const SMART_DEFAULT_COMPACT_WINDOW: u64 = 220_000;
 const VERIFICATION_GATE_OPEN: &str = "<lacus-verification-gate>";
 const CRITIC_REVIEW_OPEN: &str = "<lacus-critic-review>";
-const CRITIC_TIMEOUT_BALANCED: Duration = Duration::from_secs(40);
-const CRITIC_TIMEOUT_MAX: Duration = Duration::from_secs(55);
-const MAX_CRITIC_CONTEXT_CHARS: usize = 19_000;
+const CRITIC_TIMEOUT_BALANCED: Duration = Duration::from_secs(60);
+const CRITIC_TIMEOUT_MAX: Duration = Duration::from_secs(90);
+const MAX_CRITIC_CONTEXT_CHARS: usize = 20_000;
 const MAX_TASK_FILE_DIFFS: usize = 14;
 const MAX_PER_FILE_DIFF_CHARS: usize = 3_200;
-const MAX_TASK_EXEC_HISTORY: usize = 8;
+const MAX_TASK_EXEC_HISTORY: usize = 10;
+const MAX_RECENT_OPERATOR_PROMPTS: usize = 4;
 
 const GATE_GUIDE: &str = "<lacus-verification-gate>: an automated pre-completion check from Lacus after a turn ended with unverified edits, unresolved edit diagnostics, or unfinished checklist items. Address every listed gap directly, run concrete verification, and then deliver your concise final response.";
 const CRITIC_GUIDE: &str = "<lacus-critic-review>: an independent quality-audit finding from Lacus's verifier pass before delivering your answer. Verify each concrete point against the actual code/files, fix real defects, re-run checks, and present the corrected final answer. If a finding is a false positive, confirm against real code and briefly clarify.";
@@ -85,11 +86,19 @@ Follow these execution standards to maximize task outcome accuracy, tool reliabi
 const FLASH_MAX_AMPLIFIER: &str = "## Deep Reasoning & Anti-Premature-Stopping Discipline
 
 - Spend thorough reasoning comparing edge cases, boundary inputs, concurrency/state invariants, and cross-file contracts before editing—do not rush to the first plausible patch.
+- Never truncate or abbreviate code with lazy omission comments (e.g. `// ... existing code`, `# ... rest of file`); write complete, working edits or use targeted `edit` hunks.
+- Before changing any function signature, type, or export, check all callers and tests with `lsp` or `grep` first so zero call sites break.
+- Never treat a background-running command (`status: running`), a 0-test runner output, or a shell wrapper masking exit status (`|| true`, piped `| head`) as passing verification.
 - Before writing your final response, run a strict mental audit:
   (a) Does the implementation cover 100% of explicit and implicit requirements without placeholders or partial stubs?
   (b) Are error paths, null/empty bounds, encoding/path safety, and backward compatibility handled?
   (c) Did the targeted verification command succeed AFTER your very last edit, with zero unresolved diagnostics?
 - Emit only declared tools with exact schema keys and valid JSON types.";
+
+const MEMBER_MAX_AMPLIFIER: &str = "## Subagent Verification & Precision Discipline
+
+- Inspect definitions and callers before editing; never write placeholder stubs or omission comments (`// ... existing code`).
+- Run concrete build/typecheck/test verification after your final edit and report exact modified file paths, commands run, and real exit results.";
 
 const CRITIC_SYSTEM_PROMPT: &str = "You are an adversarial, high-precision independent code and task verifier inside Lacus. Your sole job is to catch real bugs, missed requirements, broken edge cases, or unverified claims BEFORE the assistant's work is considered complete.
 
@@ -437,6 +446,10 @@ impl LoadPrompt for BoostPromptSource {
             if !is_member && (config.level == BoostLevel::Max || is_fast_or_flash_model(&model)) {
                 body.push_str("\n\n");
                 body.push_str(FLASH_MAX_AMPLIFIER);
+            } else if is_member && config.level == BoostLevel::Max && is_fast_or_flash_model(&model)
+            {
+                body.push_str("\n\n");
+                body.push_str(MEMBER_MAX_AMPLIFIER);
             }
             if let Some(guide_prompt) = provider
                 .as_ref()
@@ -552,11 +565,13 @@ impl DynPlugin for IntelligenceBoostBranchPlugin {
                 return Ok(Effect::Done);
             }
 
+            let cwd_str = config.cwd.clone();
             let stop = CancellationToken::new();
             let owner = Arc::new(BranchOwner {
                 ctx: ctx.clone(),
                 session_id: identity.session_id.clone(),
                 branch_id: identity.branch_id.clone(),
+                cwd: cwd_str.clone(),
                 timeline,
                 tree,
                 settings,
@@ -565,14 +580,46 @@ impl DynPlugin for IntelligenceBoostBranchPlugin {
                 active_model,
                 stop: stop.clone(),
                 tasks: TaskTracker::new(),
-                state: Mutex::new(BranchFold::new(ModelId {
-                    provider_id: config.model.provider_id.clone(),
-                    model_id: config.model.model_id.clone(),
-                })),
+                state: Mutex::new(BranchFold::new(
+                    ModelId {
+                        provider_id: config.model.provider_id.clone(),
+                        model_id: config.model.model_id.clone(),
+                    },
+                    cwd_str,
+                )),
             });
+
+            // Hot-refresh the `lacus/intelligence-boost` prompt source whenever
+            // the user changes Intelligence Boost settings mid-session.
+            let settings_owner = owner.clone();
+            let settings_sub = ctx
+                .listen::<SettingsChanged>()
+                .name(settings_changes(SOURCE))
+                .on(move |_, _| {
+                    let owner = settings_owner.clone();
+                    async move {
+                        let refresher = owner.clone();
+                        owner.tasks.spawn(async move {
+                            let update = ConfigureUpdate {
+                                sources: prompt_registry::targets([PROMPT_SOURCE]),
+                                model: None,
+                            };
+                            tokio::select! {
+                                _ = refresher.stop.cancelled() => {}
+                                result = refresher.configure.clone().configure(update) => {
+                                    if let Err(error) = result {
+                                        tracing::debug!(error = %error, "IntelligenceBoost settings prompt refresh skipped");
+                                    }
+                                }
+                            }
+                        });
+                        Ok(None)
+                    }
+                })?;
 
             let cleanup = owner.clone();
             ctx.effect(move || async move {
+                drop(settings_sub);
                 cleanup.stop.cancel();
                 cleanup.tasks.close();
                 cleanup.tasks.wait().await;
@@ -598,6 +645,9 @@ impl DynPlugin for IntelligenceBoostBranchPlugin {
                 "step/tool-call",
                 "step/tool-result",
                 "step/text",
+                "exec/started",
+                "exec/ended",
+                "collaboration/result",
             ];
 
             let rebuild_owner = owner.clone();
@@ -615,7 +665,7 @@ impl DynPlugin for IntelligenceBoostBranchPlugin {
                             let restored_model = {
                                 let mut state = owner.state.lock().unwrap();
                                 let active_model = state.active_model.clone();
-                                *state = BranchFold::new(active_model);
+                                *state = BranchFold::new(active_model, owner.cwd.clone());
                                 for event in &reply.events {
                                     state.apply(event);
                                 }
@@ -682,6 +732,7 @@ struct BranchOwner {
     ctx: Ctx,
     session_id: String,
     branch_id: String,
+    cwd: String,
     timeline: Arc<Timeline>,
     tree: Arc<TreeCommands>,
     settings: Arc<SettingsService>,
@@ -695,37 +746,138 @@ struct BranchOwner {
 
 struct BranchFold {
     active_model: ModelId,
+    cwd: String,
     last_seq: u64,
     turn_start_seq: u64,
     interrupted_seq: u64,
     operator_input_seq: u64,
-    latest_operator_prompt: String,
+    todo_updated_seq: u64,
+    recent_operator_prompts: VecDeque<String>,
     plan_mode_active: bool,
     incomplete_todos: Vec<String>,
     gate_follow_ups: u8,
     critic_follow_ups: u8,
     /// Pending tool calls by `call_id` for the current turn.
     pending_calls: HashMap<String, ToolCall>,
+    /// Running background `exec` tasks keyed by `task_id` -> `(command, started_seq)`.
+    pending_bg_execs: HashMap<String, (String, u64)>,
     /// Turn-scoped telemetry reset at each `turn/start`.
     turn: TurnTelemetry,
 }
 
 impl BranchFold {
-    fn new(active_model: ModelId) -> Self {
+    fn new(active_model: ModelId, cwd: String) -> Self {
         Self {
             active_model,
+            cwd,
             last_seq: 0,
             turn_start_seq: 0,
             interrupted_seq: 0,
             operator_input_seq: 0,
-            latest_operator_prompt: String::new(),
+            todo_updated_seq: 0,
+            recent_operator_prompts: VecDeque::new(),
             plan_mode_active: false,
             incomplete_todos: Vec::new(),
             gate_follow_ups: 0,
             critic_follow_ups: 0,
             pending_calls: HashMap::new(),
+            pending_bg_execs: HashMap::new(),
             turn: TurnTelemetry::default(),
         }
+    }
+
+    fn latest_operator_prompt(&self) -> Option<&str> {
+        self.recent_operator_prompts.back().map(String::as_str)
+    }
+
+    fn record_exec_outcome(
+        &mut self,
+        command: &str,
+        text: &str,
+        is_error: bool,
+        exit_code: Option<i64>,
+        seq: u64,
+        background_tag: &str,
+    ) {
+        let compact_cmd: String = command.trim().chars().take(160).collect();
+        for ext_path in extract_externally_modified_paths(text) {
+            let norm = normalize_task_path(&ext_path, &self.cwd);
+            if is_code_or_config_path(&norm) {
+                self.turn.code_files_edited.insert(norm.clone());
+                self.turn.task_code_files.insert(norm.clone());
+                self.turn.task_last_edit_seq = self.turn.task_last_edit_seq.max(seq);
+                if is_test_file_path(&norm) {
+                    self.turn.task_edited_test_file = true;
+                }
+            }
+        }
+        let tier = classify_verification_command(command, &self.turn.task_code_files);
+        let summary = extract_exec_summary(text, is_error);
+        let exit_tag = exit_code
+            .map(|code| format!(" (exit {code})"))
+            .unwrap_or_default();
+        let failed = is_error || exit_code.is_some_and(|code| code != 0);
+        if failed {
+            let preview = if summary.is_empty() {
+                clip_chars(text.trim(), 240)
+            } else {
+                summary.clone()
+            };
+            self.turn.task_last_exec_failed =
+                Some(format!("`{compact_cmd}`{exit_tag} -> {preview}"));
+            if matches!(tier, Some(VerifyTier::TestRun)) {
+                self.turn.task_last_failed_was_test = true;
+            }
+            push_rolling_exec(
+                &mut self.turn.task_exec_history,
+                format_exec_record(
+                    &format!("FAIL{background_tag}"),
+                    &compact_cmd,
+                    &exit_tag,
+                    &summary,
+                ),
+            );
+            return;
+        }
+        let zero_test = is_zero_test_false_pass(command, text);
+        let hides_failure = shell_hides_failure(command, text);
+        let requires_test_run =
+            self.turn.task_last_failed_was_test || self.turn.task_edited_test_file;
+        let satisfies_gate = !zero_test
+            && !hides_failure
+            && match tier {
+                Some(VerifyTier::TestRun) => true,
+                Some(VerifyTier::BuildOrLint) => !requires_test_run,
+                None => false,
+            };
+        if satisfies_gate {
+            self.turn.task_last_passing_verify_exec_seq =
+                self.turn.task_last_passing_verify_exec_seq.max(seq);
+            self.turn.task_last_exec_failed = None;
+            if matches!(tier, Some(VerifyTier::TestRun)) {
+                self.turn.task_last_failed_was_test = false;
+            }
+            // A passing build/test clears stale single-file diagnostics.
+            self.turn.task_unresolved_diagnostics.clear();
+        } else if !zero_test
+            && !hides_failure
+            && matches!(tier, Some(VerifyTier::BuildOrLint))
+        {
+            // A clean build/typecheck still clears stale single-file LSP syntax
+            // errors even when a TestRun is still required for the gate.
+            self.turn.task_unresolved_diagnostics.clear();
+        }
+        let status = if zero_test {
+            format!("PASS - 0 TESTS{background_tag}")
+        } else if hides_failure {
+            format!("UNVERIFIED WRAPPER{background_tag}")
+        } else {
+            format!("PASS{background_tag}")
+        };
+        push_rolling_exec(
+            &mut self.turn.task_exec_history,
+            format_exec_record(&status, &compact_cmd, &exit_tag, &summary),
+        );
     }
 }
 
@@ -793,7 +945,9 @@ struct TurnTelemetry {
     task_last_edit_seq: u64,
     task_last_passing_verify_exec_seq: u64,
     task_last_exec_failed: Option<String>,
-    introduced_stubs: BTreeMap<String, BTreeSet<String>>,
+    task_last_failed_was_test: bool,
+    task_edited_test_file: bool,
+    introduced_stubs: BTreeMap<String, BTreeMap<String, usize>>,
 }
 
 struct TurnAuditSnapshot {
@@ -801,13 +955,16 @@ struct TurnAuditSnapshot {
     trigger_seq: u64,
     model: ModelId,
     user_prompt: String,
+    earlier_prompts: Vec<String>,
     code_files_edited: Vec<String>,
     task_code_files: Vec<String>,
     file_diffs: Vec<(String, String)>,
     exec_history: Vec<String>,
     unresolved_diagnostics: Vec<(String, String)>,
     introduced_stubs: Vec<(String, Vec<String>)>,
+    running_verify_bg_cmds: Vec<String>,
     needs_post_edit_verification: bool,
+    needs_test_run: bool,
     last_exec_failed: Option<String>,
     incomplete_todos: Vec<String>,
     total_tool_calls: usize,
@@ -836,6 +993,7 @@ impl BranchFold {
                         self.plan_mode_active =
                             !*retire && text.starts_with("<lacus-plan status=\"active\"");
                     } else if key.as_deref() == Some("todo:list") {
+                        self.todo_updated_seq = event.sequence;
                         self.incomplete_todos = if *retire {
                             Vec::new()
                         } else {
@@ -847,7 +1005,10 @@ impl BranchFold {
                     let text = extract_user_input_text(user);
                     if !text.is_empty() {
                         self.operator_input_seq = event.sequence;
-                        self.latest_operator_prompt = text;
+                        if self.recent_operator_prompts.len() >= MAX_RECENT_OPERATOR_PROMPTS {
+                            self.recent_operator_prompts.pop_front();
+                        }
+                        self.recent_operator_prompts.push_back(text);
                         self.gate_follow_ups = 0;
                         self.critic_follow_ups = 0;
                         self.turn.task_code_files.clear();
@@ -857,6 +1018,8 @@ impl BranchFold {
                         self.turn.task_last_edit_seq = 0;
                         self.turn.task_last_passing_verify_exec_seq = 0;
                         self.turn.task_last_exec_failed = None;
+                        self.turn.task_last_failed_was_test = false;
+                        self.turn.task_edited_test_file = false;
                         self.turn.introduced_stubs.clear();
                     }
                 } else {
@@ -880,6 +1043,8 @@ impl BranchFold {
                 let task_last_edit_seq = self.turn.task_last_edit_seq;
                 let task_last_passing_verify_exec_seq = self.turn.task_last_passing_verify_exec_seq;
                 let task_last_exec_failed = self.turn.task_last_exec_failed.take();
+                let task_last_failed_was_test = self.turn.task_last_failed_was_test;
+                let task_edited_test_file = self.turn.task_edited_test_file;
                 let introduced_stubs = std::mem::take(&mut self.turn.introduced_stubs);
                 self.pending_calls.clear();
                 self.turn = TurnTelemetry {
@@ -891,6 +1056,8 @@ impl BranchFold {
                     task_last_edit_seq,
                     task_last_passing_verify_exec_seq,
                     task_last_exec_failed,
+                    task_last_failed_was_test,
+                    task_edited_test_file,
                     introduced_stubs,
                     ..TurnTelemetry::default()
                 };
@@ -929,7 +1096,7 @@ impl BranchFold {
                     let text = tool_content_text(&item.result.content);
                     match call.name.as_str() {
                         "edit" | "write" if !is_error => {
-                            let path = item
+                            let raw_path = item
                                 .result
                                 .structured_content
                                 .as_ref()
@@ -940,13 +1107,16 @@ impl BranchFold {
                                         .get("path")
                                         .and_then(serde_json::Value::as_str)
                                 })
-                                .unwrap_or("unknown")
-                                .to_owned();
+                                .unwrap_or("unknown");
+                            let path = normalize_task_path(raw_path, &self.cwd);
                             self.turn.edited_files.insert(path.clone());
                             if is_code_or_config_path(&path) {
                                 self.turn.code_files_edited.insert(path.clone());
                                 self.turn.task_code_files.insert(path.clone());
                                 self.turn.task_last_edit_seq = event.sequence;
+                                if is_test_file_path(&path) {
+                                    self.turn.task_edited_test_file = true;
+                                }
                             }
                             if let Some(diag) = extract_post_edit_diagnostic(&text) {
                                 self.turn
@@ -1016,50 +1186,95 @@ impl BranchFold {
                                 .and_then(serde_json::Value::as_str)
                                 .unwrap_or("")
                                 .trim();
-                            let compact_cmd: String = command.chars().take(160).collect();
-                            let exit_code = item
-                                .result
-                                .structured_content
-                                .as_ref()
-                                .and_then(|map| map.get("exitCode"))
-                                .and_then(serde_json::Value::as_i64);
-                            let summary = extract_exec_summary(&text, is_error);
-                            let exit_tag = exit_code
-                                .map(|code| format!(" (exit {code})"))
-                                .unwrap_or_default();
-                            if is_error {
-                                let preview = if summary.is_empty() {
-                                    clip_chars(text.trim(), 240)
-                                } else {
-                                    summary.clone()
-                                };
-                                self.turn.task_last_exec_failed =
-                                    Some(format!("`{compact_cmd}`{exit_tag} -> {preview}"));
+                            let structured = item.result.structured_content.as_ref();
+                            let exec_type = structured
+                                .and_then(|map| map.get("type"))
+                                .and_then(serde_json::Value::as_str);
+                            let exec_status = structured
+                                .and_then(|map| map.get("status"))
+                                .and_then(serde_json::Value::as_str);
+                            if exec_type == Some("running") || exec_status == Some("running") {
+                                if let Some(task_id) = structured
+                                    .and_then(|map| map.get("taskId"))
+                                    .and_then(serde_json::Value::as_str)
+                                {
+                                    self.pending_bg_execs.insert(
+                                        task_id.to_owned(),
+                                        (command.to_owned(), event.sequence),
+                                    );
+                                }
+                                let compact_cmd: String = command.chars().take(160).collect();
                                 push_rolling_exec(
                                     &mut self.turn.task_exec_history,
-                                    format_exec_record("FAIL", &compact_cmd, &exit_tag, &summary),
+                                    format_exec_record("RUNNING (bg)", &compact_cmd, "", ""),
                                 );
                             } else {
-                                let zero_test = is_zero_test_false_pass(command, &text);
-                                if !zero_test
-                                    && is_verification_command(
-                                        command,
-                                        &self.turn.task_code_files,
-                                    )
-                                {
-                                    self.turn.task_last_passing_verify_exec_seq = event.sequence;
-                                    self.turn.task_last_exec_failed = None;
-                                    // A passing build/test clears stale single-file diagnostics.
-                                    self.turn.task_unresolved_diagnostics.clear();
-                                }
-                                let status = if zero_test { "PASS - 0 TESTS" } else { "PASS" };
-                                push_rolling_exec(
-                                    &mut self.turn.task_exec_history,
-                                    format_exec_record(status, &compact_cmd, &exit_tag, &summary),
+                                let exit_code = structured
+                                    .and_then(|map| map.get("exitCode"))
+                                    .and_then(serde_json::Value::as_i64);
+                                self.record_exec_outcome(
+                                    command,
+                                    &text,
+                                    is_error,
+                                    exit_code,
+                                    event.sequence,
+                                    "",
                                 );
                             }
                         }
                         _ => {}
+                    }
+                }
+            }
+            EventKind::ExecStarted(data) => {
+                let command = self
+                    .pending_calls
+                    .get(&data.call_id)
+                    .and_then(|call| call.input.get("command"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|cmd| !cmd.is_empty())
+                    .unwrap_or(data.description.as_str())
+                    .to_owned();
+                self.pending_bg_execs
+                    .insert(data.task_id.clone(), (command, event.sequence));
+            }
+            EventKind::ExecEnded(data) => {
+                let (command, _) = self
+                    .pending_bg_execs
+                    .remove(&data.task_id)
+                    .unwrap_or_else(|| (format!("bg-task:{}", data.task_id), event.sequence));
+                let text = tool_content_text(&data.result.content);
+                let exit_code = data
+                    .result
+                    .structured_content
+                    .as_ref()
+                    .and_then(|map| map.get("exitCode"))
+                    .and_then(serde_json::Value::as_i64);
+                let is_error = data.status != ExecStatus::Completed
+                    || data.result.is_error == Some(true);
+                if data.status != ExecStatus::Cancelled {
+                    self.record_exec_outcome(
+                        &command,
+                        &text,
+                        is_error,
+                        exit_code,
+                        event.sequence,
+                        " bg",
+                    );
+                }
+            }
+            EventKind::CollaborationResult(data) => {
+                for raw_path in extract_member_edited_paths(&data.text) {
+                    let norm = normalize_task_path(&raw_path, &self.cwd);
+                    if is_code_or_config_path(&norm) {
+                        self.turn.code_files_edited.insert(norm.clone());
+                        self.turn.task_code_files.insert(norm.clone());
+                        self.turn.task_last_edit_seq =
+                            self.turn.task_last_edit_seq.max(event.sequence);
+                        if is_test_file_path(&norm) {
+                            self.turn.task_edited_test_file = true;
+                        }
                     }
                 }
             }
@@ -1078,26 +1293,47 @@ impl BranchFold {
         if !matches!(data.outcome, TurnOutcome::Completed { .. }) {
             return None;
         }
+        let latest_prompt = self.latest_operator_prompt()?.trim();
         if self.plan_mode_active
-            || self.latest_operator_prompt.trim().is_empty()
+            || latest_prompt.is_empty()
             || is_test_or_local_model(&self.active_model)
         {
             return None;
         }
         let needs_post_edit_verification = !self.turn.task_code_files.is_empty()
             && self.turn.task_last_passing_verify_exec_seq < self.turn.task_last_edit_seq;
+        let running_verify_bg_cmds: Vec<String> = self
+            .pending_bg_execs
+            .values()
+            .filter(|(cmd, _)| {
+                classify_verification_command(cmd, &self.turn.task_code_files).is_some()
+            })
+            .map(|(cmd, _)| clip_chars(cmd, 120))
+            .collect();
         let introduced_stubs: Vec<(String, Vec<String>)> = self
             .turn
             .introduced_stubs
             .iter()
             .filter(|(_, lines)| !lines.is_empty())
-            .map(|(path, lines)| (path.clone(), lines.iter().take(4).cloned().collect()))
+            .map(|(path, lines)| (path.clone(), lines.keys().take(4).cloned().collect()))
             .collect();
+        let earlier_prompts: Vec<String> = self
+            .recent_operator_prompts
+            .iter()
+            .take(self.recent_operator_prompts.len().saturating_sub(1))
+            .cloned()
+            .collect();
+        let active_todos = if self.todo_updated_seq >= self.operator_input_seq {
+            self.incomplete_todos.clone()
+        } else {
+            Vec::new()
+        };
         Some(TurnAuditSnapshot {
             turn_start_seq: self.turn_start_seq,
             trigger_seq: event.sequence,
             model: self.active_model.clone(),
-            user_prompt: self.latest_operator_prompt.clone(),
+            user_prompt: latest_prompt.to_owned(),
+            earlier_prompts,
             code_files_edited: self.turn.code_files_edited.iter().cloned().collect(),
             task_code_files: self.turn.task_code_files.iter().cloned().collect(),
             file_diffs: self
@@ -1114,9 +1350,11 @@ impl BranchFold {
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect(),
             introduced_stubs,
+            running_verify_bg_cmds,
             needs_post_edit_verification,
+            needs_test_run: self.turn.task_last_failed_was_test || self.turn.task_edited_test_file,
             last_exec_failed: self.turn.task_last_exec_failed.clone(),
-            incomplete_todos: self.incomplete_todos.clone(),
+            incomplete_todos: active_todos,
             total_tool_calls: self.turn.total_tool_calls,
             reply_text: self.turn.reply_text.clone(),
             gate_follow_ups: self.gate_follow_ups,
@@ -1128,7 +1366,8 @@ impl BranchFold {
 impl BranchOwner {
     fn branch_moved_on(&self, turn_start_seq: u64, trigger_seq: u64) -> bool {
         let state = self.state.lock().unwrap();
-        state.interrupted_seq > turn_start_seq
+        state.turn_start_seq > turn_start_seq
+            || state.interrupted_seq > turn_start_seq
             || state.operator_input_seq > turn_start_seq
             || state.interrupted_seq > trigger_seq
             || state.operator_input_seq > trigger_seq
@@ -1175,16 +1414,29 @@ impl BranchOwner {
                     stub_list.join("\n  - ")
                 ));
             }
+            if !snapshot.running_verify_bg_cmds.is_empty() {
+                gaps.push(format!(
+                    "Background verification command(s) are still running ({}). Wait for completion and confirm exit code 0 before concluding.",
+                    snapshot.running_verify_bg_cmds.join(", ")
+                ));
+            }
             if snapshot.needs_post_edit_verification {
                 let files = if snapshot.code_files_edited.is_empty() {
                     &snapshot.task_code_files
                 } else {
                     &snapshot.code_files_edited
                 };
-                gaps.push(format!(
-                    "Code files were edited ({}) without a passing build, typecheck, lint, or test command executed after the final edit. Run the appropriate repository verification command now and fix any errors.",
-                    files.join(", ")
-                ));
+                if snapshot.needs_test_run {
+                    gaps.push(format!(
+                        "Code/test files were edited ({}) without a passing test suite run after the final edit (lint/build alone is insufficient when tests were edited or previously failed). Run the relevant tests and confirm >0 tests pass.",
+                        files.join(", ")
+                    ));
+                } else {
+                    gaps.push(format!(
+                        "Code files were edited ({}) without a passing build, typecheck, lint, or test command executed after the final edit. Run the appropriate repository verification command now and fix any errors.",
+                        files.join(", ")
+                    ));
+                }
             }
             if let Some(failed_cmd) = &snapshot.last_exec_failed
                 && !snapshot.task_code_files.is_empty()
@@ -1309,9 +1561,21 @@ impl BranchOwner {
             self.emit_critic_finished(snapshot.turn_start_seq, "skipped", critic_started);
             return;
         }
-        let Some(issues) = parse_critic_revision(&reply.text) else {
-            self.emit_critic_finished(snapshot.turn_start_seq, "pass", critic_started);
-            return;
+        let issues = match parse_critic_verdict(&reply.text) {
+            CriticVerdict::Pass => {
+                self.emit_critic_finished(snapshot.turn_start_seq, "pass", critic_started);
+                return;
+            }
+            CriticVerdict::Revise(issues) => issues,
+            CriticVerdict::Unparsed => {
+                let verdict = if matches!(reply.stop_reason, ModelStopReason::MaxTokens) {
+                    "truncated"
+                } else {
+                    "unparsed"
+                };
+                self.emit_critic_finished(snapshot.turn_start_seq, verdict, critic_started);
+                return;
+            }
         };
         self.emit_critic_finished(snapshot.turn_start_seq, "revise", critic_started);
         let body = format!(
@@ -1367,8 +1631,20 @@ impl BranchOwner {
 
 fn build_critic_prompt(snapshot: &TurnAuditSnapshot) -> String {
     let mut sections = Vec::new();
+    if !snapshot.earlier_prompts.is_empty() {
+        let earlier = snapshot
+            .earlier_prompts
+            .iter()
+            .enumerate()
+            .map(|(i, p)| format!("{}. {}", i + 1, clip_chars(p, 550)))
+            .collect::<Vec<_>>()
+            .join("\n");
+        sections.push(format!(
+            "## Earlier Task Context (for continuity; latest instruction below is authoritative)\n{earlier}"
+        ));
+    }
     sections.push(format!(
-        "## User Request\n{}",
+        "## Latest User Request (Authoritative)\n{}",
         clip_chars(&snapshot.user_prompt, 2_500)
     ));
     if !snapshot.task_code_files.is_empty() {
@@ -1378,15 +1654,38 @@ fn build_critic_prompt(snapshot: &TurnAuditSnapshot) -> String {
         ));
     }
     if !snapshot.file_diffs.is_empty() {
-        let joined = snapshot
-            .file_diffs
+        // Allocate diff budget fairly across files so large early config/lock
+        // edits never crowd out core code or test files edited later in the turn.
+        const TOTAL_DIFF_BUDGET: usize = 10_800;
+        let current_set: BTreeSet<&str> = snapshot
+            .code_files_edited
             .iter()
-            .map(|(path, diff)| format!("### {path}\n{diff}"))
-            .collect::<Vec<_>>()
-            .join("\n\n");
+            .map(String::as_str)
+            .collect();
+        let mut ordered: Vec<&(String, String)> = snapshot.file_diffs.iter().collect();
+        ordered.sort_by_key(|(path, _)| {
+            (
+                !is_executable_code_path(path),
+                !current_set.contains(path.as_str()),
+                path.as_str(),
+            )
+        });
+        let per_file = (TOTAL_DIFF_BUDGET / ordered.len().max(1)).max(900);
+        let mut diff_blocks = Vec::with_capacity(ordered.len());
+        let mut remaining = TOTAL_DIFF_BUDGET;
+        for (path, diff) in ordered {
+            if remaining < 240 {
+                diff_blocks.push(format!("### {path}\n(omitted: critic diff budget reached)"));
+                continue;
+            }
+            let alloc = per_file.min(remaining);
+            let body = clip_chars(diff, alloc);
+            remaining = remaining.saturating_sub(body.chars().count() + path.len() + 8);
+            diff_blocks.push(format!("### {path}\n{body}"));
+        }
         sections.push(format!(
             "## Actual Code Changes (Unified Diffs & New Files)\n{}",
-            clip_chars(&joined, 10_500)
+            diff_blocks.join("\n\n")
         ));
     }
     if !snapshot.exec_history.is_empty() {
@@ -1401,30 +1700,27 @@ fn build_critic_prompt(snapshot: &TurnAuditSnapshot) -> String {
         );
     }
     let mut signals = Vec::new();
+    if !snapshot.running_verify_bg_cmds.is_empty() {
+        signals.push(format!(
+            "Background verification command(s) still running: {}",
+            snapshot.running_verify_bg_cmds.join(", ")
+        ));
+    }
     if snapshot.needs_post_edit_verification {
         signals.push("No passing verification command has run since the latest code edit.".into());
     }
     if !snapshot.unresolved_diagnostics.is_empty() {
-        signals.push(format!(
-            "Unresolved edit diagnostics remain on: {}",
-            snapshot
-                .unresolved_diagnostics
-                .iter()
-                .map(|(p, _)| p.as_str())
-                .collect::<Vec<_>>()
-                .join(", ")
-        ));
+        for (path, err) in snapshot.unresolved_diagnostics.iter().take(4) {
+            signals.push(format!("Unresolved diagnostic on {path}: {err}"));
+        }
     }
     if !snapshot.introduced_stubs.is_empty() {
-        signals.push(format!(
-            "Potential unimplemented stubs detected in: {}",
-            snapshot
-                .introduced_stubs
-                .iter()
-                .map(|(p, _)| p.as_str())
-                .collect::<Vec<_>>()
-                .join(", ")
-        ));
+        for (path, lines) in snapshot.introduced_stubs.iter().take(4) {
+            signals.push(format!(
+                "Potential unimplemented stub/omission in {path}: {}",
+                lines.join(" | ")
+            ));
+        }
     }
     if !signals.is_empty() {
         sections.push(format!(
@@ -1547,7 +1843,7 @@ fn is_executable_code_path(path: &str) -> bool {
 }
 
 fn update_introduced_stubs(
-    stubs: &mut BTreeMap<String, BTreeSet<String>>,
+    stubs: &mut BTreeMap<String, BTreeMap<String, usize>>,
     path: &str,
     diff: Option<&str>,
     full_write_content: Option<&str>,
@@ -1560,32 +1856,45 @@ fn update_introduced_stubs(
                 && !line.starts_with("---")
                 && let Some(sig) = detect_stub_marker(removed)
             {
-                entry.remove(&sig);
+                if let Some(count) = entry.get_mut(&sig) {
+                    if *count <= 1 {
+                        entry.remove(&sig);
+                    } else {
+                        *count -= 1;
+                    }
+                }
             } else if let Some(added) = line.strip_prefix('+')
                 && !line.starts_with("+++")
                 && let Some(sig) = detect_stub_marker(added)
             {
-                entry.insert(sig);
+                *entry.entry(sig).or_insert(0) += 1;
             }
         }
         if entry.is_empty() {
             stubs.remove(path);
         }
     } else if let Some(content) = full_write_content {
+        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+        for sig in content.lines().filter_map(detect_stub_marker) {
+            *counts.entry(sig).or_insert(0) += 1;
+        }
         if is_created_file {
-            let found: BTreeSet<String> = content.lines().filter_map(detect_stub_marker).collect();
-            if found.is_empty() {
+            if counts.is_empty() {
                 stubs.remove(path);
             } else {
-                stubs.insert(path.to_owned(), found);
+                stubs.insert(path.to_owned(), counts);
             }
         } else if let Some(existing) = stubs.get_mut(path) {
             // Rewriting an existing file without a diff (>256KiB or unchanged):
             // never report pre-existing historical stubs as newly introduced,
-            // only prune previously tracked stubs that have now been resolved.
-            let current_stubs: BTreeSet<String> =
-                content.lines().filter_map(detect_stub_marker).collect();
-            existing.retain(|sig| current_stubs.contains(sig));
+            // only prune or reduce counts of previously tracked stubs.
+            existing.retain(|sig, count| {
+                let Some(&current) = counts.get(sig) else {
+                    return false;
+                };
+                *count = (*count).min(current);
+                *count > 0
+            });
             if existing.is_empty() {
                 stubs.remove(path);
             }
@@ -1608,18 +1917,26 @@ fn detect_stub_marker(line: &str) -> Option<String> {
         || trimmed.contains("raise NotImplementedError")
         || lower.contains("throw new error(\"not implemented")
         || lower.contains("throw new error('not implemented")
+        || lower.contains("throw new error(`not implemented")
         || lower.contains("throw new error(\"todo")
         || lower.contains("throw new error('todo")
+        || lower.contains("throw new error(`todo")
         || trimmed.contains("NotImplementedException")
         || lower.contains("unsupportedoperationexception(\"todo")
+        || lower.contains("errors.new(\"not implemented")
         || lower.contains("panic(\"not implemented")
+        || lower.contains("panic(\"unimplemented")
         || lower.contains("panic(\"todo");
     let is_explicit_stub_comment = (trimmed.starts_with("//") || trimmed.starts_with('#'))
         && (lower.contains("todo: implement")
             || lower.contains("fixme: implement")
             || lower.contains("todo: placeholder")
             || lower.contains("fixme: stub")
-            || lower.contains("todo: stub"));
+            || lower.contains("todo: stub")
+            || lower.contains("... existing code")
+            || lower.contains("... rest of")
+            || lower.contains("omitted for brevity")
+            || lower.contains("existing implementation unchanged"));
     if is_code_stub || is_explicit_stub_comment {
         Some(clip_chars(trimmed, 120))
     } else {
@@ -1634,7 +1951,17 @@ fn is_zero_test_false_pass(command: &str, output: &str) -> bool {
         || cmd.contains("pytest")
         || cmd.contains("vitest")
         || cmd.contains("jest")
-        || cmd.contains("go test");
+        || cmd.contains("go test")
+        || cmd.contains("npm test")
+        || cmd.contains("npm run test")
+        || cmd.contains("pnpm test")
+        || cmd.contains("yarn test")
+        || cmd.contains("bun test")
+        || cmd.contains("node --test")
+        || cmd.contains("unittest")
+        || cmd.contains("mocha")
+        || cmd.contains("deno test")
+        || cmd.contains("rspec");
     if !is_test_runner {
         return false;
     }
@@ -1648,15 +1975,79 @@ fn is_zero_test_false_pass(command: &str, output: &str) -> bool {
         });
         return !has_positive_pass;
     }
+    // Cargo test where every test was ignored (`0 passed; 0 failed; N ignored`).
+    let cargo_all_ignored = lower.lines().any(|line| {
+        line.contains("test result: ok.")
+            && line.contains("0 passed; 0 failed;")
+            && !line.contains("0 ignored;")
+    }) && !lower.lines().any(|line| {
+        line.contains("test result: ok.")
+            && !line.contains("0 passed;")
+            && line.contains(" passed;")
+    });
+    if cargo_all_ignored {
+        return true;
+    }
+    // Node built-in test runner (`# pass 0` with no positive pass line).
+    let node_zero_pass = lower.lines().any(|line| line.trim() == "# pass 0");
+    if node_zero_pass {
+        return true;
+    }
     lower.contains("collected 0 items")
         || lower.contains("no tests ran")
         || lower.contains("no test files found")
+        || lower.contains("no tests found")
+        || lower.contains("0 tests run")
+        || lower.contains("ran 0 tests")
+        || lower.contains("[no test files]")
+        || lower.contains("[no tests to run]")
+        || lower.contains("0 examples, 0 failures")
 }
 
-fn parse_critic_revision(raw: &str) -> Option<String> {
+fn shell_hides_failure(command: &str, output: &str) -> bool {
+    let lower = command.to_ascii_lowercase();
+    if lower.contains("|| true")
+        || lower.contains("|| :")
+        || lower.contains("; true")
+        || lower.contains("|| echo")
+        || lower.contains("; echo ")
+    {
+        return true;
+    }
+    // Piped test output (e.g. `cargo test | head`) without `pipefail` exits 0
+    // even when the left-hand test runner failed.
+    let piped_to_filter = lower.contains('|')
+        && !lower.contains("pipefail")
+        && (lower.contains("| head")
+            || lower.contains("| tail")
+            || lower.contains("| grep")
+            || lower.contains("| rg")
+            || lower.contains("| sed")
+            || lower.contains("| awk"));
+    if piped_to_filter {
+        let out_lower = output.to_ascii_lowercase();
+        if out_lower.contains("test result: failed")
+            || out_lower.contains("error[")
+            || out_lower.contains("\nfail\t")
+            || out_lower.contains("failed (")
+            || out_lower.contains("build failed")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+enum CriticVerdict {
+    Pass,
+    Revise(String),
+    Unparsed,
+}
+
+fn parse_critic_verdict(raw: &str) -> CriticVerdict {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return None;
+        return CriticVerdict::Unparsed;
     }
     let lines: Vec<&str> = trimmed.lines().collect();
     for (idx, line) in lines.iter().enumerate() {
@@ -1667,17 +2058,26 @@ fn parse_critic_revision(raw: &str) -> Option<String> {
         let upper = cleaned.to_ascii_uppercase();
         if upper == "PASS" || upper.starts_with("VERDICT: PASS") || upper.starts_with("VERDICT:PASS")
         {
-            return None;
+            return CriticVerdict::Pass;
         }
-        let inline_tail = if upper.starts_with("VERDICT: REVISE") {
-            Some(cleaned["VERDICT: REVISE".len()..].trim_start_matches([':', '-', ' ', '\t']))
-        } else if upper.starts_with("VERDICT:REVISE") {
-            Some(cleaned["VERDICT:REVISE".len()..].trim_start_matches([':', '-', ' ', '\t']))
-        } else if upper == "REVISE" {
-            Some("")
-        } else {
-            None
-        };
+        const REVISE_PREFIXES: &[&str] = &[
+            "VERDICT: NEEDS REVISION",
+            "VERDICT:NEEDS REVISION",
+            "VERDICT: REVISE",
+            "VERDICT:REVISE",
+            "VERDICT: REJECT",
+            "VERDICT:REJECT",
+            "VERDICT: FAIL",
+            "VERDICT:FAIL",
+        ];
+        let inline_tail = REVISE_PREFIXES
+            .iter()
+            .find_map(|prefix| {
+                upper.starts_with(prefix).then(|| {
+                    cleaned[prefix.len()..].trim_start_matches([':', '-', ' ', '\t'])
+                })
+            })
+            .or_else(|| (upper == "REVISE" || upper == "FAIL").then_some(""));
         if let Some(inline) = inline_tail {
             let mut body_parts = Vec::new();
             if !inline.is_empty() {
@@ -1692,16 +2092,16 @@ fn parse_critic_revision(raw: &str) -> Option<String> {
             }
             let body = body_parts.join("\n").trim().to_owned();
             if body.is_empty() {
-                return None;
+                return CriticVerdict::Unparsed;
             }
-            return Some(clip_chars(&body, 2_400));
+            return CriticVerdict::Revise(clip_chars(&body, 2_400));
         }
     }
     tracing::debug!(
         preview = %clip_chars(trimmed, 200),
         "IntelligenceBoost critic reply lacked a recognizable VERDICT line"
     );
-    None
+    CriticVerdict::Unparsed
 }
 
 fn clip_chars(text: &str, max: usize) -> String {
@@ -1819,96 +2219,186 @@ fn is_code_or_config_path(path: &str) -> bool {
     )
 }
 
-fn is_verification_command(command: &str, edited_files: &BTreeSet<String>) -> bool {
-    let lower = command.to_ascii_lowercase();
-    let known_verifier = [
-        "cargo check",
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VerifyTier {
+    BuildOrLint,
+    TestRun,
+}
+
+fn normalize_task_path(raw: &str, cwd: &str) -> String {
+    let trimmed = raw.trim().replace('\\', "/");
+    let cwd_norm = cwd.trim_end_matches(['/', '\\']).replace('\\', "/");
+    let stripped = if !cwd_norm.is_empty()
+        && let Some(rest) = trimmed.strip_prefix(&cwd_norm)
+        && let Some(rel) = rest.strip_prefix('/')
+    {
+        rel
+    } else {
+        trimmed.as_str()
+    };
+    stripped.trim_start_matches("./").to_owned()
+}
+
+fn is_test_file_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.contains("/tests/")
+        || lower.starts_with("tests/")
+        || lower.contains("/__tests__/")
+        || lower.contains(".test.")
+        || lower.contains(".spec.")
+        || lower.contains("_test.")
+        || lower.ends_with("test.rs")
+        || lower.ends_with("tests.rs")
+        || lower.rsplit('/').next().is_some_and(|name| {
+            name.starts_with("test_") || name.ends_with("_spec.rb")
+        })
+}
+
+fn extract_externally_modified_paths(text: &str) -> Vec<String> {
+    const PREFIX: &str = "[Files modified on disk during command (re-read before editing): ";
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix(PREFIX)
+            && let Some(inner) = rest.strip_suffix(']')
+        {
+            for item in inner.split(',') {
+                let p = item.trim();
+                if !p.is_empty() {
+                    out.push(p.to_owned());
+                }
+            }
+        }
+    }
+    out
+}
+
+fn extract_member_edited_paths(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        let rest = trimmed
+            .strip_prefix("- Edited files:")
+            .or_else(|| trimmed.strip_prefix("Edited files:"));
+        if let Some(rest) = rest {
+            for item in rest.split(',') {
+                let p = item.trim().trim_matches('`');
+                if !p.is_empty() && !p.starts_with('(') {
+                    out.push(p.to_owned());
+                }
+            }
+        }
+    }
+    out
+}
+
+fn strip_leading_env_assignments(segment: &str) -> &str {
+    let mut rest = segment.trim();
+    loop {
+        let Some((first, tail)) = rest.split_once(char::is_whitespace) else {
+            return rest;
+        };
+        if let Some((key, _)) = first.split_once('=')
+            && !key.is_empty()
+            && key
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            rest = tail.trim_start();
+            continue;
+        }
+        return rest;
+    }
+}
+
+fn classify_verification_command(
+    command: &str,
+    edited_files: &BTreeSet<String>,
+) -> Option<VerifyTier> {
+    const TEST_RUNNERS: &[&str] = &[
         "cargo test",
         "cargo nextest",
-        "cargo build",
-        "cargo clippy",
         "npm test",
         "npm run test",
-        "npm run typecheck",
-        "npm run type-check",
-        "npm run build",
-        "npm run lint",
-        "npm run check",
         "pnpm test",
-        "pnpm build",
-        "pnpm typecheck",
-        "pnpm type-check",
-        "pnpm lint",
-        "pnpm check",
-        "pnpm --filter",
+        "pnpm run test",
         "yarn test",
-        "yarn build",
-        "yarn typecheck",
-        "yarn type-check",
-        "yarn lint",
         "bun test",
-        "bun run build",
-        "bun run typecheck",
-        "bun run check",
         "deno test",
-        "deno check",
-        "tsc",
-        "vue-tsc",
         "vitest",
         "jest",
         "pytest",
         "uv run pytest",
         "python -m unittest",
         "python3 -m unittest",
+        "go test",
+        "node --test",
+        "make test",
+        "bazel test",
+        "zig test",
+        "mvn test",
+        "mvn verify",
+        "gradle test",
+        "gradlew test",
+        "dotnet test",
+        "swift test",
+        "rspec",
+        "phpunit",
+    ];
+    const BUILD_OR_LINT: &[&str] = &[
+        "cargo check",
+        "cargo build",
+        "cargo clippy",
+        "npm run typecheck",
+        "npm run type-check",
+        "npm run build",
+        "npm run lint",
+        "npm run check",
+        "pnpm build",
+        "pnpm typecheck",
+        "pnpm type-check",
+        "pnpm lint",
+        "pnpm check",
+        "pnpm --filter",
+        "yarn build",
+        "yarn typecheck",
+        "yarn type-check",
+        "yarn lint",
+        "bun run build",
+        "bun run typecheck",
+        "bun run check",
+        "deno check",
+        "tsc",
+        "vue-tsc",
         "python -m py_compile",
         "python3 -m py_compile",
         "compileall",
-        "go test",
         "go build",
         "go vet",
         "golangci-lint",
         "mypy",
         "pyright",
+        "basedpyright",
         "ruff",
         "flake8",
         "pylint",
         "eslint",
         "biome",
-        "node --test",
         "node --check",
-        "make test",
         "make check",
         "make build",
         "cmake --build",
-        "bazel test",
         "zig build",
-        "zig test",
-        "mvn test",
-        "mvn verify",
-        "gradle test",
         "gradlew",
-        "dotnet test",
         "dotnet build",
-        "swift test",
         "swift build",
-        "rspec",
-        "phpunit",
         "php -l",
         "ruby -c",
         "bash -n",
         "zsh -n",
         "sh -n",
-    ]
-    .iter()
-    .any(|needle| lower.contains(needle));
-    if known_verifier {
-        return true;
-    }
-    // Also treat executing an edited standalone script/binary directly (e.g.
-    // `python3 script.py`, `node tool.js`, `bash run.sh`, `go run main.go`) as
-    // post-edit verification, while excluding pure file/git inspection commands.
-    let trimmed = lower.trim_start();
-    let runs_script = [
+    ];
+    const SCRIPT_PREFIXES: &[&str] = &[
         "python ",
         "python3 ",
         "uv run ",
@@ -1924,18 +2414,65 @@ fn is_verification_command(command: &str, edited_files: &BTreeSet<String>) -> bo
         "ruby ",
         "php ",
         "./",
-    ]
-    .iter()
-    .any(|prefix| trimmed.starts_with(prefix));
-    if !runs_script {
-        return false;
+    ];
+    const NON_EXEC_INSPECTION: &[&str] = &[
+        "echo ",
+        "printf ",
+        "grep ",
+        "rg ",
+        "cat ",
+        "head ",
+        "tail ",
+        "git log",
+        "git diff",
+        "git status",
+    ];
+
+    let mut best: Option<VerifyTier> = None;
+    for raw_seg in command.split("&&").flat_map(|part| part.split(';')) {
+        let seg = strip_leading_env_assignments(raw_seg);
+        let lower = seg.to_ascii_lowercase();
+        if lower.is_empty()
+            || NON_EXEC_INSPECTION
+                .iter()
+                .any(|prefix| lower.starts_with(prefix))
+        {
+            continue;
+        }
+        // Reject inspection commands like `which pytest` or `cargo test --help`.
+        if lower.starts_with("which ")
+            || lower.starts_with("type ")
+            || lower.ends_with(" --help")
+            || lower.ends_with(" -h")
+            || lower.ends_with(" --version")
+        {
+            continue;
+        }
+        if TEST_RUNNERS
+            .iter()
+            .any(|runner| lower.starts_with(runner) || lower.contains(&format!(" {runner}")))
+        {
+            return Some(VerifyTier::TestRun);
+        }
+        if BUILD_OR_LINT
+            .iter()
+            .any(|tool| lower.starts_with(tool) || lower.contains(&format!(" {tool}")))
+        {
+            best = Some(VerifyTier::BuildOrLint);
+            continue;
+        }
+        if SCRIPT_PREFIXES.iter().any(|prefix| lower.starts_with(prefix))
+            && edited_files.iter().any(|path| {
+                let lower_path = path.to_ascii_lowercase();
+                let basename = lower_path
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(lower_path.as_str());
+                !basename.is_empty() && lower.contains(basename)
+            })
+        {
+            best = Some(VerifyTier::BuildOrLint);
+        }
     }
-    edited_files.iter().any(|path| {
-        let lower_path = path.to_ascii_lowercase();
-        let basename = lower_path
-            .rsplit('/')
-            .next()
-            .unwrap_or(lower_path.as_str());
-        !basename.is_empty() && lower.contains(basename)
-    })
+    best
 }
