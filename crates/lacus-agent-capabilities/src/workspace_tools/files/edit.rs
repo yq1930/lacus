@@ -954,11 +954,23 @@ fn replace(file: &str, op: &EditOp, eol: Eol) -> Result<Replaced, ToolResult> {
         if let Some(found) = replaced(found, Some(Recovery::LineNumbers)) {
             return changed(file, found);
         }
+        if !replace_all
+            && let Some(mut found) = replace_line_block(file, &lf_file, &old, &new, eol)?
+        {
+            found.recovery = Some(Recovery::LineNumbers);
+            return changed(file, found);
+        }
     }
     if let Some(old) = unescaped(&lf_old) {
         let new = unescaped(&lf_new).unwrap_or_else(|| lf_new.clone());
         let found = replace_text(file, &lf_file, &old, &new, replace_all, eol)?;
         if let Some(found) = replaced(found, Some(Recovery::Escapes)) {
+            return changed(file, found);
+        }
+        if !replace_all
+            && let Some(mut found) = replace_line_block(file, &lf_file, &old, &new, eol)?
+        {
+            found.recovery = Some(Recovery::Escapes);
             return changed(file, found);
         }
     }
@@ -1160,6 +1172,18 @@ fn replace_line_block(
         lf_end += 1;
     }
     let reindented = reindent(lf_new, &old_lines, block);
+    // Guard against silently corrupting indentation (e.g. Tab vs Space or 2 vs 4
+    // spaces in Python/YAML/Makefile/Go) when leading whitespace differed and
+    // no safe indentation mapping succeeded.
+    if reindented.is_none() {
+        let old_leading_differs = old_lines.iter().zip(block).any(|(old_l, blk_l)| {
+            !old_l.trim().is_empty() && leading_ws(old_l) != leading_ws(blk_l)
+        });
+        let new_lines: Vec<&str> = lf_new.split('\n').collect();
+        if old_leading_differs && common_indent(&new_lines) != common_indent(block) {
+            return Ok(None);
+        }
+    }
     let new_text = reindented.as_deref().unwrap_or(lf_new);
     let content = match eol {
         Eol::Mixed => {
@@ -1210,11 +1234,124 @@ fn common_indent<'a>(lines: &[&'a str]) -> &'a str {
     indent
 }
 
+fn leading_ws(line: &str) -> &str {
+    &line[..line.len() - line.trim_start().len()]
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IndentUnit {
+    Tab,
+    Spaces(usize),
+}
+
+impl IndentUnit {
+    fn render(self, levels: usize) -> String {
+        match self {
+            Self::Tab => "\t".repeat(levels),
+            Self::Spaces(width) => " ".repeat(width * levels),
+        }
+    }
+}
+
+fn indent_level(ws: &str, unit: IndentUnit) -> Option<usize> {
+    match unit {
+        IndentUnit::Tab => ws.bytes().all(|b| b == b'\t').then_some(ws.len()),
+        IndentUnit::Spaces(width) => {
+            (width > 0 && ws.bytes().all(|b| b == b' ') && ws.len().is_multiple_of(width))
+                .then_some(ws.len() / width)
+        }
+    }
+}
+
+/// Attempts proportional indentation mapping across styles (`Tab <-> 2/4/8 spaces`
+/// or `2 spaces <-> 4 spaces`), preserving both base shift and nested child levels.
+fn reindent_proportional(new_lines: &[&str], old: &[&str], block: &[&str]) -> Option<String> {
+    const UNITS: [IndentUnit; 4] = [
+        IndentUnit::Tab,
+        IndentUnit::Spaces(2),
+        IndentUnit::Spaces(4),
+        IndentUnit::Spaces(8),
+    ];
+    for old_unit in UNITS {
+        for block_unit in UNITS {
+            if old_unit == block_unit {
+                continue;
+            }
+            let mut offset: Option<isize> = None;
+            let mut matched = true;
+            for (old_l, blk_l) in old.iter().zip(block) {
+                if old_l.trim().is_empty() {
+                    continue;
+                }
+                let Some(old_lvl) = indent_level(leading_ws(old_l), old_unit) else {
+                    matched = false;
+                    break;
+                };
+                let Some(blk_lvl) = indent_level(leading_ws(blk_l), block_unit) else {
+                    matched = false;
+                    break;
+                };
+                let diff = blk_lvl as isize - old_lvl as isize;
+                match offset {
+                    None => offset = Some(diff),
+                    Some(prev) if prev != diff => {
+                        matched = false;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            let Some(level_offset) = offset else {
+                continue;
+            };
+            if !matched {
+                continue;
+            }
+            let mut out = Vec::with_capacity(new_lines.len());
+            let mut valid = true;
+            for line in new_lines {
+                if line.trim().is_empty() {
+                    out.push((*line).to_owned());
+                    continue;
+                }
+                let ws = leading_ws(line);
+                let Some(old_lvl) = indent_level(ws, old_unit) else {
+                    valid = false;
+                    break;
+                };
+                let target_lvl = old_lvl as isize + level_offset;
+                if target_lvl < 0 {
+                    valid = false;
+                    break;
+                }
+                let rest = &line[ws.len()..];
+                out.push(format!("{}{rest}", block_unit.render(target_lvl as usize)));
+            }
+            if valid {
+                return Some(out.join("\n"));
+            }
+        }
+    }
+    None
+}
+
 /// `new_text` moved by the indentation shift between `old` and `block`, when
-/// every line of the block shows that same shift.
+/// every line of the block shows that same shift or a consistent proportional
+/// style mapping (e.g. tabs vs spaces, 2-space vs 4-space).
 fn reindent(new_text: &str, old: &[&str], block: &[&str]) -> Option<String> {
     let (old_indent, block_indent) = (common_indent(old), common_indent(block));
     let new_lines: Vec<&str> = new_text.split('\n').collect();
+    if old_indent == block_indent && old.iter().zip(block).all(|(o, b)| o.trim().is_empty() || leading_ws(o) == leading_ws(b)) {
+        return None;
+    }
+    if common_indent(&new_lines) == block_indent
+        && old.iter().zip(block).all(|(o, b)| o.trim().is_empty() || leading_ws(o) == leading_ws(b))
+    {
+        return None;
+    }
+    if let Some(mapped) = reindent_proportional(&new_lines, old, block) {
+        return Some(mapped);
+    }
     if old_indent == block_indent || common_indent(&new_lines) == block_indent {
         return None;
     }

@@ -2191,14 +2191,21 @@ fn contains_failure_signal(text: &str) -> bool {
         || text.contains("ERR!")
         || text.contains("ERR_")
         || text.contains("Build failed")
+        || text.contains("BUILD FAILED")
         || text.contains("fatal:")
+        || text.contains("fatal error:")
+        || text.contains("undefined reference")
+        || text.contains("Exception in thread")
         || text.contains("FAIL")
         || text.contains("FAILED")
         || text.contains("× ")
         || text.contains("✕ ")
         || text.contains("● ")
         || text.contains("panicked at")
+        || text.contains("panic:")
         || text.contains("Traceback (most recent")
+        || text.starts_with("E       ")
+        || text.starts_with("___ ")
 }
 
 /// Extracts up to 5 concise, unique high-signal error lines from long failing
@@ -2404,6 +2411,9 @@ fn truncate_preview_lines(sanitized: &str) -> String {
     tail_bytes(&joined, OUTPUT_PREVIEW_MAX_BYTES).to_owned()
 }
 
+const FIRST_FAILURE_EXCERPT_MAX_BYTES: usize = 3_072;
+const EXTREME_SINGLE_LINE_OFFLOAD_BYTES: usize = 32_768;
+
 /// Merged canonical output of one command, inline until it outgrows the
 /// budget, then in the output file (TS `ExecOutputCapture`).
 struct Capture {
@@ -2412,6 +2422,10 @@ struct Capture {
     inline_units: usize,
     preview: String,
     head: String,
+    last_output_at: Instant,
+    partial_line: String,
+    recent_lines: std::collections::VecDeque<String>,
+    first_failure_excerpt: Option<String>,
     inline_cleanup_at: Option<u64>,
     file: Option<tokio::fs::File>,
     file_bytes: u64,
@@ -2420,6 +2434,49 @@ struct Capture {
     failure: Option<String>,
 }
 impl Capture {
+    fn track_failure_window(&mut self, text: &str) {
+        if let Some(excerpt) = self.first_failure_excerpt.as_mut() {
+            if excerpt.len() < FIRST_FAILURE_EXCERPT_MAX_BYTES {
+                let remaining = FIRST_FAILURE_EXCERPT_MAX_BYTES - excerpt.len();
+                let cleaned = sanitize(text);
+                excerpt.push_str(head_bytes(&cleaned, remaining));
+            }
+            return;
+        }
+        let cleaned = sanitize(text);
+        self.partial_line.push_str(&cleaned);
+        while let Some(nl) = self.partial_line.find('\n') {
+            let line = self.partial_line[..nl].to_owned();
+            self.partial_line.drain(..=nl);
+            if contains_failure_signal(&line) {
+                let mut excerpt = String::with_capacity(FIRST_FAILURE_EXCERPT_MAX_BYTES.min(1024));
+                for prev in &self.recent_lines {
+                    excerpt.push_str(prev);
+                    excerpt.push('\n');
+                }
+                excerpt.push_str(&line);
+                excerpt.push('\n');
+                if !self.partial_line.is_empty() && excerpt.len() < FIRST_FAILURE_EXCERPT_MAX_BYTES
+                {
+                    let remaining = FIRST_FAILURE_EXCERPT_MAX_BYTES - excerpt.len();
+                    excerpt.push_str(head_bytes(&self.partial_line, remaining));
+                }
+                self.first_failure_excerpt = Some(excerpt);
+                self.recent_lines.clear();
+                self.partial_line.clear();
+                return;
+            }
+            if self.recent_lines.len() >= 3 {
+                self.recent_lines.pop_front();
+            }
+            let clipped = head_bytes(&line, 240).to_owned();
+            self.recent_lines.push_back(clipped);
+        }
+        if self.partial_line.len() > 1_024 {
+            let keep = tail_bytes(&self.partial_line, 512).to_owned();
+            self.partial_line = keep;
+        }
+    }
     async fn clean_inline(&mut self) -> io::Result<()> {
         // Never mutate raw `self.inline` in place: if subsequent chunks spill
         // to the `.log` file, the file on disk must preserve intact raw bytes.
@@ -2451,11 +2508,14 @@ impl Capture {
                 return Ok(());
             }
         }
+        // Only force-offload truly huge minified single lines (>32 KiB); modest
+        // 4–32 KiB lines stay inline and get cleanly middle-truncated by
+        // `truncate_inline_long_lines`.
         if self.file.is_none()
             && self
                 .inline
                 .split('\n')
-                .any(|line| line.len() > MAX_INLINE_LINE_BYTES)
+                .any(|line| line.len() > EXTREME_SINGLE_LINE_OFFLOAD_BYTES)
         {
             self.create_file().await?;
         }
@@ -2463,6 +2523,8 @@ impl Capture {
     }
     async fn process(&mut self, text: &str) -> io::Result<()> {
         self.output_bytes += text.len() as u64;
+        self.last_output_at = Instant::now();
+        self.track_failure_window(text);
         if self.head.len() < OFFLOAD_HEAD_BYTES {
             let remaining = OFFLOAD_HEAD_BYTES - self.head.len();
             self.head.push_str(head_bytes(text, remaining));
@@ -2654,6 +2716,8 @@ struct Settled {
     preview: String,
     inline: String,
     failure: Option<String>,
+    failure_highlights: Vec<String>,
+    idle_ms: u64,
 }
 impl Settled {
     /// The output text that the result shows.
@@ -2724,12 +2788,33 @@ impl ExecProcess {
             capture.failure = Some(error.to_string());
         }
         let output_path = capture.output_path();
+        let effective_head = match capture.first_failure_excerpt.as_deref() {
+            Some(excerpt) if !contains_failure_signal(&sanitize(&capture.head)) => excerpt,
+            _ => capture.head.as_str(),
+        };
         let preview = match &output_path {
             Some(path) => {
-                format_offload_preview(&capture.head, &capture.preview, capture.output_bytes, path)
+                format_offload_preview(effective_head, &capture.preview, capture.output_bytes, path)
             }
             None => truncate_preview(&capture.preview),
         };
+        let mut failure_highlights = capture
+            .first_failure_excerpt
+            .as_deref()
+            .map(extract_failure_highlights)
+            .unwrap_or_default();
+        if failure_highlights.len() < 5 {
+            let tail_clean = sanitize(&capture.preview);
+            for line in extract_failure_highlights(&tail_clean) {
+                if !failure_highlights.iter().any(|existing| existing == &line) {
+                    failure_highlights.push(line);
+                    if failure_highlights.len() >= 5 {
+                        break;
+                    }
+                }
+            }
+        }
+        let idle_ms = capture.last_output_at.elapsed().as_millis() as u64;
         Settled {
             output_path,
             output_bytes: capture.output_bytes,
@@ -2737,6 +2822,8 @@ impl ExecProcess {
             preview,
             inline: capture.inline.clone(),
             failure: capture.failure.clone(),
+            failure_highlights,
+            idle_ms,
         }
     }
     /// Terminates, reaps and closes a process nobody will own. Preserve the
@@ -2757,6 +2844,56 @@ impl ExecProcess {
             Some(hint) => format!("{note}\n\n{hint}"),
             None => note,
         }
+    }
+
+    fn format_exit_failure_note(&self, exit: ExitStatus, settled: &Settled) -> String {
+        let mut base = match exit.code() {
+            Some(127) => {
+                "Command exited with code 127 (command not found: verify binary name, PATH, or package runner prefix).".to_owned()
+            }
+            Some(126) => {
+                "Command exited with code 126 (permission denied or target is not executable).".to_owned()
+            }
+            Some(124) => {
+                "Command exited with code 124 (timed out: consider scoping tests/checks or raising timeout).".to_owned()
+            }
+            Some(137) => {
+                "Command exited with code 137 (killed via SIGKILL, often OOM or external termination).".to_owned()
+            }
+            Some(139) => {
+                "Command exited with code 139 (segmentation fault / SIGSEGV).".to_owned()
+            }
+            Some(code) => format!("Command exited with code {code}."),
+            None => exit_failure_summary(exit),
+        };
+        let shown_len = settled.shown().len();
+        if (settled.output_path.is_some() || shown_len > 1_200)
+            && !settled.failure_highlights.is_empty()
+        {
+            base.push_str("\nKey failure lines:\n- ");
+            base.push_str(&settled.failure_highlights.join("\n- "));
+        }
+        self.failure_note(base, settled)
+    }
+
+    fn format_timeout_note(&self, settled: &Settled, timeout_ms: Option<u64>) -> String {
+        let wall_s = (self.wall_time_ms() as f64 / 1000.0).max(0.1);
+        let limit_note = timeout_ms
+            .map(|ms| format!(" after {wall_s:.1}s (limit {:.0}s)", ms as f64 / 1000.0))
+            .unwrap_or_else(|| format!(" after {wall_s:.1}s"));
+        let diagnosis = if settled.output_bytes == 0 {
+            "Produced 0 bytes of output — likely waiting on interactive stdin, a lock, or a hung network call."
+        } else if settled.idle_ms >= 5_000 {
+            "Stopped producing output before timing out — likely hung on a deadlock, interactive prompt, or long-running server."
+        } else {
+            "Still producing output at timeout — consider scoping tests/checks or increasing timeoutMs / using runInBackground."
+        };
+        let mut note = format!("Command timed out.{limit_note}. {diagnosis}");
+        if !settled.failure_highlights.is_empty() {
+            note.push_str("\nKey failure lines:\n- ");
+            note.push_str(&settled.failure_highlights.join("\n- "));
+        }
+        note
     }
 
     /// Supervises a background command until it ends or `cancel` fires; the
@@ -2807,9 +2944,11 @@ impl ExecProcess {
                 "Command cancelled by user.".into(),
                 "cancelled",
             ),
-            (Ok(Some(Observed::TimedOut)), _) => {
-                (ExecStatus::Failed, "Command timed out.".into(), "timed_out")
-            }
+            (Ok(Some(Observed::TimedOut)), _) => (
+                ExecStatus::Failed,
+                self.format_timeout_note(&settled, None),
+                "timed_out",
+            ),
             (_, Some(status)) if status.success() => (
                 ExecStatus::Completed,
                 "Command completed.".into(),
@@ -2824,7 +2963,7 @@ impl ExecProcess {
         };
         let note = match exit {
             Some(status) if !status.success() && settled.failure.is_none() => {
-                self.failure_note(summary.clone(), &settled)
+                self.format_exit_failure_note(status, &settled)
             }
             _ => summary.clone(),
         };
@@ -3119,6 +3258,7 @@ async fn run_process(
     cancel: CancellationToken,
 ) -> Result<(ToolResult, Option<ExitStatus>), HostError> {
     tree.hold(temporary);
+    let started = Instant::now();
     let output = Arc::new(Output {
         capture: Mutex::new(Capture {
             path: tools.output_dir.join(format!("{}.log", request.task_id)),
@@ -3126,6 +3266,10 @@ async fn run_process(
             inline_units: 0,
             preview: String::new(),
             head: String::new(),
+            last_output_at: started,
+            partial_line: String::new(),
+            recent_lines: std::collections::VecDeque::new(),
+            first_failure_excerpt: None,
             inline_cleanup_at: None,
             file: None,
             file_bytes: 0,
@@ -3136,7 +3280,6 @@ async fn run_process(
         failed: CancellationToken::new(),
     });
     let stop_pumps = CancellationToken::new();
-    let started = Instant::now();
     let pumps = vec![
         tokio::spawn(pump(tree.stdout(), output.clone(), stop_pumps.clone())),
         tokio::spawn(pump(tree.stderr(), output.clone(), stop_pumps.clone())),
@@ -3257,10 +3400,12 @@ async fn run_process(
             if let Some(path) = &settled.output_path {
                 fields["outputPath"] = path.clone().into();
             }
+            let timeout_note =
+                process.format_timeout_note(&settled, u64::try_from(request.timeout_ms).ok());
             return Ok((
                 ToolResult {
                     structured_content: Some(request.structured(fields)),
-                    ..ToolResult::error(settled_content(&settled, Some("Command timed out.")))
+                    ..ToolResult::error(settled_content(&settled, Some(&timeout_note)))
                 },
                 None,
             ));
@@ -3285,40 +3430,7 @@ async fn run_process(
         return Ok((offload_failed(failure), None));
     }
     let completed = exit.success();
-    let mut note = (!completed).then(|| {
-        let mut base = match exit.code() {
-            Some(127) => {
-                "Command exited with code 127 (command not found: verify binary name, PATH, or package runner prefix).".to_owned()
-            }
-            Some(126) => {
-                "Command exited with code 126 (permission denied or target is not executable).".to_owned()
-            }
-            Some(124) => {
-                "Command exited with code 124 (timed out: consider scoping tests/checks or raising timeout).".to_owned()
-            }
-            Some(137) => {
-                "Command exited with code 137 (killed via SIGKILL, often OOM or external termination).".to_owned()
-            }
-            Some(139) => {
-                "Command exited with code 139 (segmentation fault / SIGSEGV).".to_owned()
-            }
-            Some(code) => format!("Command exited with code {code}."),
-            None => exit_failure_summary(exit),
-        };
-        let raw_sample = if settled.output_path.is_some() {
-            settled.preview.as_str()
-        } else {
-            settled.inline.as_str()
-        };
-        if raw_sample.len() > 1_200 {
-            let highlights = extract_failure_highlights(&sanitize(raw_sample));
-            if !highlights.is_empty() {
-                base.push_str("\nKey failure lines:\n- ");
-                base.push_str(&highlights.join("\n- "));
-            }
-        }
-        process.failure_note(base, &settled)
-    });
+    let mut note = (!completed).then(|| process.format_exit_failure_note(exit, &settled));
     if let Ok(reads) = branch.service::<super::FileReads>() {
         let externally_changed = reads.externally_modified_paths(&tools.cwd);
         if !externally_changed.is_empty() {

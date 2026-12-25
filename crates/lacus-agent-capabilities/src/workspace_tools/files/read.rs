@@ -279,13 +279,12 @@ pub(super) async fn run(
     .await;
     let mut blocks = Vec::new();
     let mut files = Vec::new();
+    let mut per_file_text: Vec<(Option<String>, Option<(PathBuf, [u8; 32], ReadWindow)>)> =
+        Vec::new();
     let mut pending_windows: Vec<(PathBuf, [u8; 32], ReadWindow)> = Vec::new();
     let mut failed = 0;
     for result in settled {
         let (path, result, pending) = result?;
-        if let Some(window) = pending {
-            pending_windows.push(window);
-        }
         let error = result.is_error == Some(true);
         failed += usize::from(error);
         let mut file = result.structured_content.unwrap_or_default();
@@ -294,13 +293,20 @@ pub(super) async fn run(
         files.push(Value::Object(file));
         let header = format!("==> {path} <==\n");
         match result.content {
-            ToolContent::Text(text) => blocks.push(ContentBlock::Text {
-                text: header + &text,
-            }),
+            ToolContent::Text(text) => {
+                per_file_text.push((Some(text.clone()), pending.clone()));
+                blocks.push(ContentBlock::Text {
+                    text: header + &text,
+                });
+            }
             ToolContent::Blocks(parts) => {
+                per_file_text.push((None, pending.clone()));
                 blocks.push(ContentBlock::Text { text: header });
                 blocks.extend(parts);
             }
+        }
+        if let Some(window) = pending {
+            pending_windows.push(window);
         }
     }
     let all_text = blocks
@@ -334,7 +340,13 @@ pub(super) async fn run(
         let full = text.unwrap_or_else(|| blocks_text(&blocks));
         let path = write_offload(tools, call_id, &full).await?;
         let path = path.to_string_lossy().into_owned();
-        let mut summary = batch_offload_summary(&files, &full, total_chars, &path);
+        let (mut summary, inlined_indices) =
+            batch_offload_summary(&files, &per_file_text, &full, total_chars, &path);
+        for idx in inlined_indices {
+            if let Some((_, Some((p, rev, win)))) = per_file_text.get(idx) {
+                reads.record_window(p, rev, win.clone());
+            }
+        }
         let images: Vec<ContentBlock> = blocks
             .into_iter()
             .filter(|block| matches!(block, ContentBlock::Image { .. }))
@@ -391,10 +403,13 @@ fn blocks_text(blocks: &[ContentBlock]) -> String {
 
 fn batch_offload_summary(
     files: &[Value],
+    per_file_text: &[(Option<String>, Option<(PathBuf, [u8; 32], ReadWindow)>)],
     full: &str,
     total_chars: usize,
     output_path: &str,
-) -> String {
+) -> (String, Vec<usize>) {
+    const BATCH_INLINE_BUDGET_CHARS: usize = 30_000;
+    const LARGE_FILE_PREVIEW_LINES: usize = 20;
     let mut summary = format!(
         "Read output too large ({} bytes, {total_chars} chars across {} files). Full output: {output_path}\n\nFiles:",
         full.len(),
@@ -418,7 +433,50 @@ fn batch_offload_summary(
             summary.push_str(&format!("\n- {path}: {}", details.join(", ")));
         }
     }
-    summary
+    // Inline smaller files directly within budget and provide outlines + head
+    // previews for oversized files so batch reads never collapse into a barren list.
+    let mut remaining = BATCH_INLINE_BUDGET_CHARS;
+    let mut inlined = Vec::new();
+    let mut sections = Vec::new();
+    for (idx, file) in files.iter().enumerate() {
+        let path = file.get("path").and_then(Value::as_str).unwrap_or_default();
+        let Some((Some(body), _)) = per_file_text.get(idx) else {
+            continue;
+        };
+        let len = js_len(body);
+        if len <= remaining && len <= 12_000 {
+            sections.push(format!("==> {path} (inlined) <==\n{body}"));
+            remaining = remaining.saturating_sub(len + path.len() + 24);
+            inlined.push(idx);
+        } else if remaining >= 600 {
+            let mut excerpt = String::new();
+            if let Some(outline) = compact_source_outline(body) {
+                excerpt.push_str("Outline:\n");
+                excerpt.push_str(&outline);
+                excerpt.push_str("\n\n");
+            }
+            let head: String = body
+                .lines()
+                .take(LARGE_FILE_PREVIEW_LINES)
+                .collect::<Vec<_>>()
+                .join("\n");
+            if !head.is_empty() {
+                excerpt.push_str(&head);
+            }
+            let clipped: String = excerpt.chars().take(remaining.min(2_800)).collect();
+            if !clipped.is_empty() {
+                sections.push(format!(
+                    "==> {path} (excerpt; read with offset/limit for full content) <==\n{clipped}"
+                ));
+                remaining = remaining.saturating_sub(clipped.len() + path.len() + 64);
+            }
+        }
+    }
+    if !sections.is_empty() {
+        summary.push_str("\n\n");
+        summary.push_str(&sections.join("\n\n"));
+    }
+    (summary, inlined)
 }
 
 async fn write_offload(tools: &FileTools, call_id: &str, text: &str) -> Result<PathBuf, HostError> {
@@ -643,6 +701,8 @@ fn compact_source_outline(content: &str) -> Option<String> {
     const MAX_LINE_CHARS: usize = 100;
     let mut items = Vec::new();
     let mut total = 0usize;
+    let mut md_headings = Vec::new();
+    let mut md_total = 0usize;
     for raw_line in content.split('\n') {
         let (line_no, code) = match raw_line.split_once('\t') {
             Some((num, rest)) if !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit()) => {
@@ -652,8 +712,22 @@ fn compact_source_outline(content: &str) -> Option<String> {
         };
         let trimmed = code.trim_start();
         let indent = code.len().saturating_sub(trimmed.len());
-        if indent > 8 || trimmed.is_empty() || trimmed.starts_with("//") || trimmed.starts_with('#')
+        if trimmed.is_empty() || trimmed.starts_with("//") {
+            continue;
+        }
+        if indent == 0
+            && (trimmed.starts_with("# ")
+                || trimmed.starts_with("## ")
+                || trimmed.starts_with("### "))
         {
+            md_total += 1;
+            if md_headings.len() < MAX_OUTLINE_ITEMS {
+                let clipped: String = trimmed.chars().take(MAX_LINE_CHARS).collect();
+                md_headings.push(format!("L{line_no}: {clipped}"));
+            }
+            continue;
+        }
+        if indent > 8 || trimmed.starts_with('#') {
             continue;
         }
         if !looks_like_symbol_declaration(trimmed) {
@@ -667,6 +741,12 @@ fn compact_source_outline(content: &str) -> Option<String> {
         }
     }
     if items.len() < 3 {
+        if md_headings.len() >= 3 {
+            if md_total > md_headings.len() {
+                md_headings.push(format!("… ({} more headings)", md_total - md_headings.len()));
+            }
+            return Some(md_headings.join("\n"));
+        }
         return None;
     }
     if total > items.len() {
@@ -721,6 +801,11 @@ fn looks_like_symbol_declaration(trimmed: &str) -> bool {
         "abstract class ",
         "class ",
         "interface ",
+        "public ",
+        "private ",
+        "protected ",
+        "static ",
+        "override ",
         "def ",
         "async def ",
         "func ",
@@ -985,7 +1070,7 @@ fn read_text(
     let size = opened.len();
     let content_bytes = size.saturating_sub(codec::bom_bytes(resolved.bom).len() as u64);
     if content_bytes > 0 && input.offset > content_bytes {
-        return done(offset_out_of_range(input.offset));
+        return done(offset_out_of_range(input.offset, None));
     }
     let text = match stream_text(&mut file, &path, &resolved, input, cancel)? {
         Ok(text) => text,
@@ -1026,7 +1111,7 @@ fn read_text(
         ));
     }
     if input.offset > total_lines {
-        return done(offset_out_of_range(input.offset));
+        return done(offset_out_of_range(input.offset, Some(total_lines)));
     }
     structured["kind"] = json!("text");
     structured["lines"] = json!(total_lines);
@@ -1339,11 +1424,16 @@ fn stream_text_utf8(
     }))
 }
 
-fn offset_out_of_range(offset: u64) -> ToolResult {
-    failed(
-        format!("Read offset {offset} exceeds file length."),
-        json!({ "code": "offset_out_of_range" }),
-    )
+fn offset_out_of_range(offset: u64, total_lines: Option<u64>) -> ToolResult {
+    let message = match total_lines {
+        Some(total) => format!("Read offset {offset} exceeds file length (file has {total} lines)."),
+        None => format!("Read offset {offset} exceeds file length."),
+    };
+    let mut data = json!({ "code": "offset_out_of_range" });
+    if let Some(total) = total_lines {
+        data["lines"] = json!(total);
+    }
+    failed(message, data)
 }
 
 fn invalid_bytes(encoding: &TextEncoding) -> CodecError {
@@ -1534,7 +1624,7 @@ fn read_pdf(
     };
     let total = lines.len() as u64;
     if input.offset > total {
-        return Ok(offset_out_of_range(input.offset));
+        return Ok(offset_out_of_range(input.offset, Some(total)));
     }
     let window: Vec<String> = lines
         .iter()
@@ -1761,7 +1851,7 @@ fn read_office(
     };
     let total = lines.len() as u64;
     if input.offset > total {
-        return Ok(offset_out_of_range(input.offset));
+        return Ok(offset_out_of_range(input.offset, Some(total)));
     }
     let window: Vec<String> = lines
         .iter()
