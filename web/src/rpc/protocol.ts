@@ -97,6 +97,8 @@ export type ProviderModel = {
   unavailableReason?: string
   /** The reasoning effort values the model accepts, when it advertises reasoning preferences. */
   reasoningEfforts?: string[]
+  /** The catalog-declared default/recommended reasoning effort, when explicitly declared. */
+  defaultReasoningEffort?: string
   /** The model's context window in tokens, when declared. */
   contextWindow?: number
   /** The model's maximum output tokens, when declared. */

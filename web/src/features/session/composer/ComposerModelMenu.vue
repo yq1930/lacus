@@ -2,7 +2,7 @@
 import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, useId, watch } from "vue"
 import { useI18n } from "vue-i18n"
 import { RouterLink } from "vue-router"
-import { Check, ChevronDown, ChevronRight, LoaderCircle, Pin, Search, Settings, Star, TriangleAlert, Zap } from "lucide-vue-next"
+import { Check, ChevronDown, ChevronRight, LoaderCircle, Pin, Search, Settings, Star, Zap } from "lucide-vue-next"
 import { adopt, onStoredElsewhere } from "../../../stores/storage-sync"
 import type { ModelId, ProviderModel } from "../../../rpc/protocol"
 import type { BoostLevelSetting } from "../../../rpc/general-settings"
@@ -13,7 +13,7 @@ import { withKeys } from "../../../app/shortcuts"
 import { moveInMenu } from "../../../components/menu-keys"
 import { clampPopoverX } from "../../../components/popover-clamp"
 import { fuzzyMatch, fuzzySegments } from "../../../fuzzy-match"
-import { formatModelPriceMeta, formatModelPriceTooltip, type ModelPriceLabels } from "./model-meta"
+import { formatModelPriceMeta, formatModelPriceTooltip, formatPriceNumber, type ModelPriceLabels } from "./model-meta"
 import { currentIntelligenceBoost, editIntelligenceBoost, hydrateIntelligenceBoost, supportsIntelligenceBoost } from "../../settings/intelligence-boost"
 
 /**
@@ -330,6 +330,11 @@ const effortLabel = computed(() => props.effort === undefined ? undefined : labe
 const effortValueLabel = computed(() => props.effort === undefined ? t("composer.effortDefault") : label(props.effort))
 const serviceTierValueLabel = computed(() => props.serviceTier === undefined ? t("composer.serviceTierStandard") : tierLabel(props.serviceTier))
 const highestEffort = computed(() => props.effort === "max" || props.effort === "ultra")
+const effortHintText = computed(() => {
+  const output = currentModel.value?.price?.output
+  if (output !== undefined) return t("composer.effortHintPriced", { output: `$${formatPriceNumber(output)}` })
+  return t("composer.effortHint")
+})
 
 // The trigger names the model from the catalog once it is loaded.
 onMounted(() => {
@@ -710,7 +715,7 @@ defineExpose({ open: () => {
     <span class="model-trigger-label">{{ triggerLabel }}</span>
   </span>
   <details v-else ref="details" class="composer-popover model-menu" :class="{ 'is-disabled': disabled }" @toggle="onToggle">
-    <summary class="ui-button model-trigger" data-variant="ghost" data-size="sm" data-trailing aria-haspopup="menu" :tabindex="disabled ? -1 : undefined" :aria-disabled="disabled || undefined" v-tooltip="withKeys(highestEffort ? t('composer.effortHighestWarning') : model ? `${triggerLabel} · ${providerName}` : t('composer.command.models'), 'openModelMenu')">
+    <summary class="ui-button model-trigger" data-variant="ghost" data-size="sm" data-trailing aria-haspopup="menu" :tabindex="disabled ? -1 : undefined" :aria-disabled="disabled || undefined" v-tooltip="withKeys(model ? `${triggerLabel} · ${providerName}` : t('composer.command.models'), 'openModelMenu')">
       <span class="model-trigger-label">{{ triggerLabel }}</span>
       <span v-if="effortLabel && efforts.length === 0" class="model-trigger-effort" :data-highest="highestEffort || undefined">{{ effortLabel }}</span>
       <span v-if="tierBadge" class="model-trigger-tier">{{ tierBadge }}</span>
@@ -874,7 +879,7 @@ defineExpose({ open: () => {
                 @mouseenter="clearSubmenuClose"
                 @keydown="onSubmenuKey($event, 'effort')"
               >
-                <p class="model-submenu-hint">{{ t("composer.effortHint") }}</p>
+                <p class="model-submenu-hint">{{ effortHintText }}</p>
                 <div class="model-submenu-list">
                   <button
                     v-if="effort === undefined"
@@ -897,10 +902,8 @@ defineExpose({ open: () => {
                     @click="chooseEffort(choice)"
                   >
                     <span class="model-submenu-option-label">{{ label(choice) }}</span>
-                    <span v-if="choice === 'medium'" class="model-submenu-badge" data-tone="neutral">{{ t("composer.effortRecommended") }}</span>
-                    <span v-else-if="choice === 'max' || choice === 'ultra'" class="model-submenu-badge" data-tone="warning">
-                      <TriangleAlert :size="11" aria-hidden="true" />{{ t("composer.effortUsageWarning") }}
-                    </span>
+                    <span v-if="currentModel?.defaultReasoningEffort === choice" class="model-submenu-badge" data-tone="neutral">{{ t("composer.effortCatalogDefault") }}</span>
+                    <span v-else-if="choice === 'max' || choice === 'ultra'" class="model-submenu-badge" data-tone="warning">{{ t("composer.effortUsageWarning") }}</span>
                     <Check v-if="effort === choice" :size="15" class="model-submenu-check" aria-hidden="true" />
                   </button>
                 </div>
@@ -1102,7 +1105,6 @@ defineExpose({ open: () => {
     v-tooltip="withKeys(t('composer.cycleEffortHint', { current: effortValueLabel }), 'cycleEffort')"
     @click.stop="cycleEffort()"
   >
-    <TriangleAlert v-if="highestEffort" :size="11" aria-hidden="true" />
     <span>{{ effortValueLabel }}</span>
   </button>
   <details

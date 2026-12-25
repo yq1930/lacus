@@ -49,6 +49,13 @@ function readReasoningEfforts(model: Json, metadata: Json | undefined, at: strin
   return efforts
 }
 
+function readDefaultReasoningEffort(metadata: Json | undefined, efforts: string[] | undefined, at: string): string | undefined {
+  if (efforts === undefined || efforts.length === 0) return undefined
+  const reasoning = metadata?.reasoning === undefined || metadata.reasoning === null ? undefined : obj(metadata.reasoning, `${at}.metadata.reasoning`)
+  const effort = reasoning === undefined ? undefined : optStr(reasoning, "effort", `${at}.metadata.reasoning`)
+  return effort !== undefined && efforts.includes(effort) ? effort : undefined
+}
+
 /** `provider.catalog`: `{catalog: null}` when the provider has no catalog. */
 export function readProviderCatalog(value: unknown): ProviderCatalog | undefined {
   const source = obj(value, "provider.catalog")
@@ -62,6 +69,7 @@ export function readProviderCatalog(value: unknown): ProviderCatalog | undefined
       const capabilities = optionalObject(model.capabilities, `${at}.capabilities`)
       const metadata = optionalObject(model.metadata, `${at}.metadata`)
       const reasoningEfforts = readReasoningEfforts(model, metadata, at)
+      const defaultReasoningEffort = readDefaultReasoningEffort(metadata, reasoningEfforts, at)
       const pricing = readCatalogPricing(metadata)
       const contextWindow = capabilities?.contextWindow === undefined ? undefined : num(capabilities, "contextWindow", `${at}.capabilities`)
       const maxOutputTokens = capabilities?.maxOutputTokens === undefined ? undefined : num(capabilities, "maxOutputTokens", `${at}.capabilities`)
@@ -70,6 +78,7 @@ export function readProviderCatalog(value: unknown): ProviderCatalog | undefined
         name: str(model, "name", at),
         ...(unavailableReason === undefined ? {} : { unavailableReason }),
         ...(reasoningEfforts === undefined ? {} : { reasoningEfforts }),
+        ...(defaultReasoningEffort === undefined ? {} : { defaultReasoningEffort }),
         ...(contextWindow === undefined ? {} : { contextWindow }),
         ...(maxOutputTokens === undefined ? {} : { maxOutputTokens }),
         ...(pricing.price === undefined ? {} : { price: pricing.price }),

@@ -517,7 +517,7 @@ onBeforeUnmount(() => { mounted = false })
         <section class="settings-control-line" data-control="switch" aria-labelledby="boost-smart-ceiling">
           <div class="settings-control-label">
             <h3 id="boost-smart-ceiling">{{ s('Anti-context-rot ceiling', '超大窗口上下文防腐') }}</h3>
-            <p>{{ s('Automatically keeps 512K+ huge-window models (such as 1M Flash) focused via structured working-memory compaction around 220K when auto-compact window is set to Follow model.', '当自动压缩窗口为「跟随模型」时，为 512K+ 超大窗口模型（如 1M Flash）启用约 220K 的结构化工作内存压缩上限，防止长对话注意力衰减。') }}</p>
+            <p>{{ s('Automatically keeps 512K+ huge-window models (such as 1M Flash) focused via structured working-memory compaction (~220K in Balanced, ~190K in Max Ultra) when auto-compact window is set to Follow model.', '当自动压缩窗口为「跟随模型」时，为 512K+ 超大窗口模型（如 1M Flash）启用结构化工作内存压缩上限（均衡约 220K、极限超频约 190K），防止长对话注意力衰减。') }}</p>
           </div>
           <button type="button" role="switch" class="ui-switch" :aria-checked="boost.smartContextCeiling" aria-labelledby="boost-smart-ceiling" :disabled="boostBusy || !connection.supports('settings.edit')" @click="toggleBoostFlag('smartContextCeiling')" />
         </section>
