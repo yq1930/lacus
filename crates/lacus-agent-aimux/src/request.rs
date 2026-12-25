@@ -429,6 +429,7 @@ pub(crate) fn convert(
     let mut prompt = Vec::new();
     let mut cache_breakpoints = 0;
     let mut system_has_implicit_breakpoint = false;
+    let mut system_has_explicit_5m_breakpoint = false;
     let extended_cache_retention = request
         .metadata
         .as_ref()
@@ -475,6 +476,9 @@ pub(crate) fn convert(
             let implicit = matches!(kind, ProviderKind::Anthropic | ProviderKind::Bedrock)
                 && explicit == 0
                 && last_nonempty.is_some();
+            if explicit > 0 && *kind == ProviderKind::Anthropic {
+                system_has_explicit_5m_breakpoint = true;
+            }
             if implicit && *kind == ProviderKind::Anthropic {
                 system_has_implicit_breakpoint = true;
             }
@@ -855,7 +859,7 @@ pub(crate) fn convert(
             if (tail_is_cacheable || cache_prefix_end.is_some()) && !blocks.is_empty() {
                 if blocks.len() >= 2 && cache_breakpoints + 2 <= ANTHROPIC_CACHE_BREAKPOINTS {
                     let tail = blocks[blocks.len() - 1];
-                    if extended_cache_retention {
+                    if extended_cache_retention && !system_has_explicit_5m_breakpoint {
                         // Anchor the 1h breakpoint at the last stable block
                         // strictly before the current user turn so multi-step
                         // tool loops never promote every intermediate tool

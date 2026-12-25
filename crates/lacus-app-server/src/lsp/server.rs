@@ -374,9 +374,6 @@ impl Server {
         let before_uri_rev = self.cached_diagnostics_rev(&key);
         let (_doc_guard, doc_changed, doc_version) =
             self.sync_document(query, deadline, cancel).await?;
-        if !doc_changed && let Some(diagnostics) = self.cached_diagnostics(&key) {
-            return Ok(Answer::Diagnostics(diagnostics));
-        }
         let supports_pull = !matches!(
             initialized.capabilities.get("diagnosticProvider"),
             None | Some(Value::Null | Value::Bool(false))
@@ -400,6 +397,9 @@ impl Server {
                 self.store_diagnostics(key.clone(), Some(doc_version), parsed.clone());
                 parsed
             };
+            return Ok(Answer::Diagnostics(diagnostics));
+        }
+        if !doc_changed && let Some(diagnostics) = self.cached_diagnostics(&key) {
             return Ok(Answer::Diagnostics(diagnostics));
         }
         // Push-only servers publish asynchronously after didOpen/didChange.

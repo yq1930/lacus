@@ -235,11 +235,12 @@ async fn run_inner(
     limit: Duration,
     cancel: Option<&CancellationToken>,
 ) -> Result<String, Failure> {
-    let bounded = run_bounded_input(command, limit, MAX_RUN_OUTPUT_BYTES, None, cancel).await?;
-    if bounded.truncated {
-        return Ok(String::from_utf8_lossy(&bounded.stdout).into_owned());
-    }
+    let bounded =
+        run_bounded_input(command, limit, MAX_RUN_OUTPUT_BYTES, None, cancel, false).await?;
     match bounded.code {
+        Some(0) if bounded.truncated => Err(Failure::Failed(
+            "Git command output exceeded the maximum allowed size".to_owned(),
+        )),
         Some(0) => Ok(String::from_utf8_lossy(&bounded.stdout).into_owned()),
         _ => Err(Failure::Failed(
             String::from_utf8_lossy(&bounded.stderr).trim().to_owned(),
@@ -274,7 +275,45 @@ async fn run_bounded(
     max_bytes: usize,
     cancel: Option<&CancellationToken>,
 ) -> Result<Bounded, Failure> {
-    run_bounded_input(command, limit, max_bytes, None, cancel).await
+    run_bounded_input(command, limit, max_bytes, None, cancel, true).await
+}
+
+async fn read_pipe_bounded<R: tokio::io::AsyncRead + Unpin>(
+    mut reader: R,
+    max_bytes: usize,
+    kill_on_truncate: bool,
+    cancel: &CancellationToken,
+) -> Result<(Vec<u8>, bool), Failure> {
+    let mut captured = Vec::new();
+    let mut truncated = false;
+    let mut buf = [0u8; 8192];
+    loop {
+        let read = tokio::select! {
+            biased;
+            _ = cancel.cancelled(), if kill_on_truncate => return Ok((captured, truncated)),
+            result = reader.read(&mut buf) => result.map_err(|error| {
+                if kill_on_truncate {
+                    cancel.cancel();
+                }
+                Failure::Failed(error.to_string())
+            })?,
+        };
+        if read == 0 {
+            return Ok((captured, truncated));
+        }
+        let remaining = max_bytes.saturating_sub(captured.len());
+        let take = remaining.min(read);
+        if take > 0 {
+            captured.extend_from_slice(&buf[..take]);
+        }
+        if read > take {
+            truncated = true;
+            if kill_on_truncate {
+                cancel.cancel();
+                return Ok((captured, true));
+            }
+        }
+    }
 }
 
 async fn run_bounded_input(
@@ -283,6 +322,7 @@ async fn run_bounded_input(
     max_bytes: usize,
     input: Option<&[u8]>,
     cancel: Option<&CancellationToken>,
+    kill_on_truncate: bool,
 ) -> Result<Bounded, Failure> {
     command
         .stdout(Stdio::piped())
@@ -304,14 +344,12 @@ async fn run_bounded_input(
     let stderr = child.stderr.take();
     let stdin = child.stdin.take();
     let operation = async {
-        let mut out = Vec::new();
-        let mut err = Vec::new();
         let cancel = CancellationToken::new();
         let write = async {
             if let (Some(mut stdin), Some(input)) = (stdin, input) {
                 let result = tokio::select! {
                     biased;
-                    _ = cancel.cancelled() => None,
+                    _ = cancel.cancelled(), if kill_on_truncate => None,
                     result = stdin.write_all(input) => result.err(),
                 };
                 if let Some(error) = result {
@@ -321,46 +359,26 @@ async fn run_bounded_input(
             Ok::<Option<std::io::Error>, Failure>(None)
         };
         let read_stdout = async {
-            if let Some(stdout) = stdout {
-                let mut stdout = stdout.take(max_bytes as u64 + 1);
-                let result = tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => Ok(0),
-                    result = stdout.read_to_end(&mut out) => result,
-                };
-                if let Err(error) = result {
-                    cancel.cancel();
-                    return Err(Failure::Failed(error.to_string()));
+            match stdout {
+                Some(stdout) => {
+                    read_pipe_bounded(stdout, max_bytes, kill_on_truncate, &cancel).await
                 }
-                if out.len() > max_bytes {
-                    cancel.cancel();
-                }
+                None => Ok((Vec::new(), false)),
             }
-            Ok::<(), Failure>(())
         };
         let read_stderr = async {
-            if let Some(stderr) = stderr {
-                let mut stderr = stderr.take(max_bytes as u64 + 1);
-                let result = tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => Ok(0),
-                    result = stderr.read_to_end(&mut err) => result,
-                };
-                if let Err(error) = result {
-                    cancel.cancel();
-                    return Err(Failure::Failed(error.to_string()));
+            match stderr {
+                Some(stderr) => {
+                    read_pipe_bounded(stderr, max_bytes, kill_on_truncate, &cancel).await
                 }
-                if err.len() > max_bytes {
-                    cancel.cancel();
-                }
+                None => Ok((Vec::new(), false)),
             }
-            Ok::<(), Failure>(())
         };
         let (written, out_read, err_read) = tokio::join!(write, read_stdout, read_stderr);
-        let truncated = out.len() > max_bytes || err.len() > max_bytes;
-        out.truncate(max_bytes);
-        err.truncate(max_bytes);
-        if truncated {
+        let (out, out_truncated) = out_read?;
+        let (err, err_truncated) = err_read?;
+        let truncated = out_truncated || err_truncated;
+        if truncated && kill_on_truncate {
             let _ = child.kill().await;
             let _ = child.wait().await;
             return Ok(Bounded {
@@ -373,8 +391,6 @@ async fn run_bounded_input(
         if let Some(error) = written? {
             return Err(Failure::Failed(error.to_string()));
         }
-        out_read?;
-        err_read?;
         let code = child
             .wait()
             .await
@@ -1510,10 +1526,11 @@ impl GitWorkspace {
             MAX_RUN_OUTPUT_BYTES,
             Some(input.as_bytes()),
             Some(cancel),
+            false,
         )
         .await
         .map_err(git_failed)?;
-        if result.truncated || result.code != Some(0) {
+        if result.code != Some(0) {
             let detail = String::from_utf8_lossy(&result.stderr).trim().to_owned();
             return Err(git_failed(Failure::Failed(if detail.is_empty() {
                 "git apply failed".to_owned()
@@ -1572,6 +1589,7 @@ impl GitWorkspace {
             MAX_DIFF_BYTES,
             Some(message.as_bytes()),
             None,
+            false,
         )
         .await
         .map_err(git_failed)?;

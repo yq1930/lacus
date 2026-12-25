@@ -237,6 +237,7 @@ pub struct Service {
     client: Client,
     stopping: CancellationToken,
     attempts: Mutex<HashMap<Uuid, Attempt>>,
+    refresh_gate: Mutex<()>,
     tasks: TaskTracker,
     admission: std::sync::Mutex<()>,
 }
@@ -318,6 +319,7 @@ impl Service {
     }
     pub(crate) async fn recover(self: &Arc<Self>, c: &CancellationToken) -> Result<()> {
         self.owned(c, |s, c| async move {
+            let _refresh_guard = s.lock_refresh(&c).await?;
             let mut lease = s.lease(&c).await?;
             let record = s.read(&mut lease, &c).await?;
             s.refresh(lease, record, true, &c).await?;
@@ -376,6 +378,7 @@ impl Service {
             client,
             stopping: CancellationToken::new(),
             attempts: Mutex::new(HashMap::new()),
+            refresh_gate: Mutex::new(()),
             tasks: TaskTracker::new(),
             admission: std::sync::Mutex::new(()),
         }))
@@ -965,6 +968,19 @@ impl Service {
         attempt.status = AttemptStatus::Completed;
         Ok(())
     }
+    /// Serializes in-process token refreshes per authority so concurrent
+    /// callers never double-spend a rotating refresh token.
+    async fn lock_refresh(
+        &self,
+        cancel: &CancellationToken,
+    ) -> Result<tokio::sync::MutexGuard<'_, ()>> {
+        tokio::select! {
+            biased;
+            _ = self.stopping.cancelled() => Err(OAuthError::Closed),
+            _ = cancel.cancelled() => Err(OAuthError::Cancelled),
+            guard = self.refresh_gate.lock() => Ok(guard),
+        }
+    }
     async fn credential_inner(
         &self,
         rejected: Option<&CredentialLease>,
@@ -972,12 +988,14 @@ impl Service {
     ) -> Result<CredentialLease> {
         // A fresh record is read without the account lease, so another
         // provider's refresh does not block it. Anything else re-reads under
-        // the lease, where the decision and any rotation are serialized.
+        // both the in-process single-flight gate and the file lease, where the
+        // decision and any rotation are serialized.
         if let Ok(record) = self.read_current(cancel).await
             && let Some(lease) = self.reusable(&record, rejected)?
         {
             return Ok(lease);
         }
+        let _refresh_guard = self.lock_refresh(cancel).await?;
         let mut lease = self.lease(cancel).await?;
         let record = self.read(&mut lease, cancel).await?;
         if let Some(lease) = self.reusable(&record, rejected)? {

@@ -326,7 +326,23 @@ impl Collaboration {
             let mut hasher = Sha256::new();
             hasher.update(leader_id.as_bytes());
             hasher.update(b"\0");
-            hasher.update(host.agent_id.as_bytes());
+            if owned {
+                hasher.update(b"profile\0");
+                hasher.update(host.profile.name.as_bytes());
+                hasher.update(b"\0");
+                hasher.update(host.profile.system_prompt.as_bytes());
+                hasher.update(b"\0");
+                if let Some(tools) = &host.profile.tools {
+                    let mut sorted: Vec<&str> = tools.iter().map(String::as_str).collect();
+                    sorted.sort_unstable();
+                    for tool in sorted {
+                        hasher.update(tool.as_bytes());
+                        hasher.update(b"\0");
+                    }
+                }
+            } else {
+                hasher.update(host.agent_id.as_bytes());
+            }
             let digest = hasher.finalize();
             let mut hex = String::with_capacity(24);
             for byte in &digest[..12] {
