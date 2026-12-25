@@ -97,7 +97,8 @@ pub(crate) fn reserved(
     let input = |key: &str| call.input.get(key).and_then(Value::as_str);
     match risk {
         Some("write_filesystem") => paths
-            .writes_protected(Some(&paths.workspace), &[input("path")?.to_owned()])
+            .literal_path(Some(&paths.workspace), input("path")?)
+            .is_none_or(|path| paths.protected(&physical(&path)))
             .then_some(CONFIGURATION),
         Some("read_filesystem") => {
             let mut targets: Vec<&str> = input("path").into_iter().collect();
@@ -108,8 +109,8 @@ pub(crate) fn reserved(
                 .iter()
                 .any(|target| {
                     paths
-                        .reach(Some(&paths.workspace), target)
-                        .is_some_and(|reach| reach.iter().any(|path| paths.home_config(path)))
+                        .literal_path(Some(&paths.workspace), target)
+                        .is_none_or(|path| paths.home_config(&physical(&path)))
                 })
                 .then_some(SECRETS)
         }
@@ -478,12 +479,26 @@ impl Paths {
         })
     }
 
+    /// Resolves a literal tool file path (not expanded by a shell, so literal `$`
+    /// characters in filenames are preserved rather than treated as variables).
+    fn literal_path(&self, dir: Option<&Path>, raw: &str) -> Option<PathBuf> {
+        Some(if raw == "~" || raw.starts_with("~/") {
+            self.home.as_ref()?.join(raw[1..].trim_start_matches('/'))
+        } else if raw.starts_with('~') {
+            return None;
+        } else if Path::new(raw).is_absolute() {
+            PathBuf::from(raw)
+        } else {
+            dir?.join(raw)
+        })
+    }
+
     /// Whether any of `targets` is system or user configuration outside the
-    /// workspace.
+    /// workspace, or cannot be resolved (fail-closed, matching `removes`).
     fn writes_protected(&self, dir: Option<&Path>, targets: &[String]) -> bool {
         targets.iter().any(|target| {
             self.reach(dir, target)
-                .is_some_and(|reach| reach.iter().any(|path| self.protected(path)))
+                .is_none_or(|reach| reach.iter().any(|path| self.protected(path)))
         })
     }
 

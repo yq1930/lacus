@@ -15,7 +15,8 @@ use crate::host::{
 use crate::model_provider::{invoke_with_recovery, session_request};
 use futures_util::StreamExt;
 use lacus_agent_types::{
-    ModelCapabilitySnapshot, ModelConfig, ModelId, ModelRequest, SystemPrompt,
+    AnthropicThinkingType, ModelCapabilitySnapshot, ModelConfig, ModelId, ModelRequest,
+    SystemPrompt,
 };
 use rutis::Ctx;
 use rutis::host::CtxHost;
@@ -171,6 +172,7 @@ fn quiet(
         _ => None,
     };
     let reasons = snapshot.is_none_or(|snapshot| snapshot.capabilities.reasoning);
+    let lowered_effort = lowered.as_ref().map(|(effort, _)| *effort);
     let (mut config, output) = match lowered {
         Some(("none", config)) => (config, SHORT_OUTPUT_TOKENS),
         Some((_, config)) => (config, LOW_EFFORT_OUTPUT_TOKENS),
@@ -184,11 +186,130 @@ fn quiet(
         // leaving room for the answer keeps a small output from being spent
         // entirely inside thinking.
         max_tokens = max_tokens.max(budget.saturating_add(requested).min(limit));
+    } else if reasons
+        && lowered_effort != Some("none")
+        && reasoning_is_active(&config, snapshot)
+    {
+        // Effort-based and default-on reasoning models (OpenAI o3/GPT-5,
+        // Anthropic adaptive, Bedrock reasoning, DeepSeek-R1, Gemini 2.5+)
+        // have no numeric `budget_tokens`; reserve headroom so tiny caller
+        // caps (e.g. 64/256 for titles/reviews) are not spent solely on thinking.
+        let headroom = if lowered_effort.is_some() {
+            1024u64
+                .saturating_add(requested)
+                .min(LOW_EFFORT_OUTPUT_TOKENS)
+        } else {
+            LOW_EFFORT_OUTPUT_TOKENS
+        };
+        max_tokens = max_tokens.max(headroom.min(limit));
     }
     config.max_tokens = Some(max_tokens as f64);
     let mut quiet = (**request).clone();
     quiet.config = Some(config);
     Arc::new(quiet)
+}
+
+fn active_effort(config: &ModelConfig) -> Option<&str> {
+    let effort = config
+        .reasoning
+        .as_ref()
+        .and_then(|r| r.effort.as_deref())
+        .or_else(|| {
+            config
+                .provider_options
+                .as_ref()
+                .and_then(|o| o.anthropic.as_ref())
+                .and_then(|a| a.effort.as_deref())
+        })
+        .or_else(|| {
+            config
+                .provider_options
+                .as_ref()
+                .and_then(|o| o.openai.as_ref())
+                .and_then(|o| o.reasoning_effort.as_deref())
+        })
+        .or_else(|| {
+            config
+                .provider_options
+                .as_ref()
+                .and_then(|o| o.openai_compatible.as_ref())
+                .and_then(|o| o.reasoning_effort.as_deref())
+        });
+    effort.filter(|e| !e.is_empty() && !e.eq_ignore_ascii_case("none"))
+}
+
+fn reasoning_explicitly_disabled(config: &ModelConfig) -> bool {
+    if config.reasoning.as_ref().is_some_and(|r| {
+        r.effort
+            .as_deref()
+            .is_some_and(|e| e.eq_ignore_ascii_case("none"))
+    }) {
+        return true;
+    }
+    if let Some(options) = config.provider_options.as_ref() {
+        if options.anthropic.as_ref().is_some_and(|a| {
+            a.thinking
+                .as_ref()
+                .is_some_and(|t| t.thinking_type == Some(AnthropicThinkingType::Disabled))
+                || a.effort
+                    .as_deref()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("none"))
+        }) {
+            return true;
+        }
+        if options.openai.as_ref().is_some_and(|o| {
+            o.reasoning_effort
+                .as_deref()
+                .is_some_and(|e| e.eq_ignore_ascii_case("none"))
+        }) {
+            return true;
+        }
+        if options.openai_compatible.as_ref().is_some_and(|o| {
+            o.enable_thinking == Some(false)
+                || o.reasoning_effort
+                    .as_deref()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("none"))
+        }) {
+            return true;
+        }
+        if options.gemini.as_ref().is_some_and(|g| {
+            g.thinking_config
+                .as_ref()
+                .is_some_and(|t| t.thinking_budget == Some(0.0))
+        }) {
+            return true;
+        }
+    }
+    false
+}
+
+fn reasoning_is_active(config: &ModelConfig, snapshot: Option<&ModelCapabilitySnapshot>) -> bool {
+    if thinking_budget(config).is_some() {
+        return true;
+    }
+    if reasoning_explicitly_disabled(config) {
+        return false;
+    }
+    if active_effort(config).is_some()
+        || config.reasoning.as_ref().is_some_and(|r| r.enabled.is_some())
+    {
+        return true;
+    }
+    if config
+        .provider_options
+        .as_ref()
+        .and_then(|o| o.anthropic.as_ref())
+        .and_then(|a| a.thinking.as_ref())
+        .is_some_and(|t| {
+            matches!(
+                t.thinking_type,
+                Some(AnthropicThinkingType::Adaptive | AnthropicThinkingType::Enabled)
+            )
+        })
+    {
+        return true;
+    }
+    snapshot.is_some_and(|s| s.capabilities.reasoning)
 }
 
 /// The positive thinking budget the configuration still carries, from the
@@ -221,15 +342,24 @@ pub(crate) fn thinking_budget(config: &ModelConfig) -> Option<u64> {
 /// keeping at least 256 tokens for the answer above any thinking budget and
 /// staying within the model's declared `max_output_tokens`.
 pub(crate) fn cap_side_max_tokens(request: &mut ModelRequest, desired_cap: f64) {
-    let model_max = request
-        .capability_snapshot
+    let snapshot = request.capability_snapshot.clone();
+    let model_max = snapshot
         .as_ref()
         .map(|snapshot| snapshot.capabilities.max_output_tokens as f64)
         .filter(|&limit| limit > 0.0);
     let config = request.config.get_or_insert_default();
-    let mut min_floor = thinking_budget(config).map_or(desired_cap, |budget| {
+    let mut min_floor = if let Some(budget) = thinking_budget(config) {
         (budget as f64 + 256.0).max(desired_cap)
-    });
+    } else if reasoning_is_active(config, snapshot.as_ref()) {
+        let effort_floor: f64 = match active_effort(config) {
+            Some(e) if e.eq_ignore_ascii_case("minimal") || e.eq_ignore_ascii_case("low") => 2048.0,
+            Some(e) if e.eq_ignore_ascii_case("medium") => 4096.0,
+            _ => 8192.0,
+        };
+        effort_floor.max(desired_cap)
+    } else {
+        desired_cap
+    };
     if let Some(model_max) = model_max {
         min_floor = min_floor.min(model_max);
     }

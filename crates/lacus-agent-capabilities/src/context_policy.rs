@@ -295,7 +295,9 @@ struct CutOrder {
 /// The events a chosen cut needs: where the cut sits, the turn's input window
 /// before it, and the tool results of the compaction in effect after it.
 struct CutWindow {
+    branches: Vec<String>,
     cut_position: Option<TimelinePosition>,
+    positions: Vec<TimelinePosition>,
     events: Vec<Arc<AgentEvent>>,
     tool_results: Vec<(TimelinePosition, Arc<AgentEvent>)>,
 }
@@ -886,9 +888,12 @@ impl ContextPolicy {
             (rank, position.sequence)
         });
         events.dedup_by(|(_, left), (_, right)| left.id == right.id);
+        let (positions, events): (Vec<_>, Vec<_>) = events.into_iter().unzip();
         Ok(CutWindow {
+            branches,
             cut_position,
-            events: events.into_iter().map(|(_, event)| event).collect(),
+            positions,
+            events,
             tool_results,
         })
     }
@@ -1185,9 +1190,14 @@ impl ContextPolicy {
                     && saved_tokens >= min_saved
                 {
                     let pruned_estimate = self.estimate(&pruned, model.as_ref(), &view.events)?;
-                    self.commit_pruned(&view, newly_pruned, newly_pruned_uses);
-                    ready = pruned;
-                    estimate = pruned_estimate;
+                    // In hot-cache mode, only break the KV prefix if pruning actually
+                    // drops the request below the 200K pricing cliff; otherwise wait
+                    // until the cache cools or the context threshold is reached.
+                    if cache_cold || pruned_estimate.input < SOFT_PRUNE_MIN_WINDOW {
+                        self.commit_pruned(&view, newly_pruned, newly_pruned_uses);
+                        ready = pruned;
+                        estimate = pruned_estimate;
+                    }
                 }
             }
         }
@@ -1296,7 +1306,8 @@ impl ContextPolicy {
                     pruned_ids.push(id);
                 }
                 for id in newly_pruned_uses {
-                    prune.pruned_tool_uses.insert(id);
+                    prune.pruned_tool_uses.insert(id.clone());
+                    pruned_ids.push(id);
                 }
             }
         }
@@ -1830,7 +1841,11 @@ impl ContextPolicy {
         let hydrated_calls = {
             let mut prune = self.prune.lock().unwrap_or_else(|error| error.into_inner());
             sync_prune_checkpoint(&mut prune, view);
-            if !recovery && (!prune.pruned_calls.is_empty() || !prune.pruned_tool_uses.is_empty()) {
+            // Keep already-committed micro-compaction applied even on recovery paths so
+            // `cache_safe_fork` preserves the cached prefix (while `fold()` still reads
+            // unpruned `input.history`).
+            let _ = recovery;
+            if !prune.pruned_calls.is_empty() || !prune.pruned_tool_uses.is_empty() {
                 let pruned = {
                     let PruneState {
                         pruned_calls,
@@ -1853,8 +1868,14 @@ impl ContextPolicy {
                     view.prepared = pruned;
                 }
             }
-            if hydrated_now && !prune.pruned_calls.is_empty() {
-                prune.pruned_calls.iter().cloned().collect::<Vec<_>>()
+            if hydrated_now && (!prune.pruned_calls.is_empty() || !prune.pruned_tool_uses.is_empty())
+            {
+                prune
+                    .pruned_calls
+                    .iter()
+                    .chain(prune.pruned_tool_uses.iter())
+                    .cloned()
+                    .collect::<Vec<_>>()
             } else {
                 Vec::new()
             }
@@ -1979,7 +2000,13 @@ impl ContextPolicy {
         let started = Instant::now();
         let turn_id = step.turn_id.as_deref();
         let order = self.cut_order(view, model.as_ref()).await?;
-        let carried = turn_id.and_then(|turn| carried_pins(view, turn));
+        let mut carried = turn_id.and_then(|turn| carried_pins(view, turn));
+        if let Some(carried) = carried.as_mut() {
+            carried.from_position = match cut_position(view, &order, &carried.from) {
+                Some(position) => Some(position),
+                None => self.cut_position(&carried.from).await?,
+            };
+        }
         let turn = turn_id.map(|turn| (turn, carried.as_ref()));
         let manual = step.trigger == CompactionTrigger::Manual;
         let pin_window = match turn_id {
@@ -2758,6 +2785,9 @@ struct CarriedPins {
     pins: Vec<Pin>,
     /// The event id of the in-effect compaction's cut.
     from: String,
+    /// Chain position of `from`, so `pinned_from` locates the boundary even
+    /// when `from` is not one of the input events present in the pin window.
+    from_position: Option<TimelinePosition>,
 }
 
 impl CarriedPins {
@@ -2776,6 +2806,7 @@ impl CarriedPins {
         Self {
             pins,
             from: retain_from.to_owned(),
+            from_position: None,
         }
     }
 }
@@ -3011,7 +3042,15 @@ fn pinned_inputs(
     let Some(cut) = events.iter().position(|event| event.id == retain_from) else {
         return Pinned::default();
     };
-    pinned_from(view, events, cut, turn, model)
+    pinned_from(
+        view,
+        &window.branches,
+        &window.positions,
+        events,
+        cut,
+        turn,
+        model,
+    )
 }
 
 fn pinned_at(
@@ -3025,11 +3064,21 @@ fn pinned_at(
         return Pinned::default();
     };
     let cut = window.cut_index(cut);
-    pinned_from(view, &window.events, cut, turn, model)
+    pinned_from(
+        view,
+        &window.branches,
+        &window.positions,
+        &window.events,
+        cut,
+        turn,
+        model,
+    )
 }
 
 fn pinned_from(
     view: &View,
+    branches: &[String],
+    positions: &[TimelinePosition],
     events: &[Arc<AgentEvent>],
     cut: usize,
     turn: Option<(&str, Option<&CarriedPins>)>,
@@ -3041,8 +3090,19 @@ fn pinned_from(
     let start = events[..cut].iter().rposition(
         |event| matches!(&event.kind, EventKind::TurnStart(data) if data.turn_id == turn_id),
     );
-    let carried_from =
-        carried.and_then(|carried| events.iter().position(|event| event.id == carried.from));
+    let carried_from = carried.and_then(|carried| {
+        events
+            .iter()
+            .position(|event| event.id == carried.from)
+            .or_else(|| {
+                carried.from_position.as_ref().map(|from_pos| {
+                    positions
+                        .iter()
+                        .take_while(|position| earlier(branches, position, from_pos))
+                        .count()
+                })
+            })
+    });
     let from = match (carried_from, start) {
         (Some(carried), Some(start)) => carried.max(start + 1),
         (Some(carried), None) => carried,
@@ -3482,12 +3542,13 @@ fn replanned(
     order: &CutOrder,
     pins: Option<&PinWindow>,
 ) -> Option<Replan> {
-    let carried = CarriedPins::new(
+    let mut carried = CarriedPins::new(
         &first.retain_from,
         &first.replacement,
         first.parts.as_ref(),
         first.ids.as_deref(),
     );
+    carried.from_position = cut_position(view, order, &first.retain_from);
     let rule = Retention::new(
         view,
         model,
@@ -4402,42 +4463,42 @@ pub(crate) async fn estimate_events(
     let usage = timeline
         .query(newest_chain(Some("model/usage"), None, None, 1))
         .await?;
-    let Some((usage_event, usage_position)) = usage.events.into_iter().zip(usage.positions).next()
-    else {
-        return Ok(Vec::new());
-    };
-    let EventKind::ModelUsage(data) = &usage_event.kind else {
-        unreachable!("the read selects one model/usage")
-    };
-    let request_id = data.request_id.clone();
-    let usage_branch = usage_position.branch_id.clone();
-    let usage_sequence = usage_position.sequence;
-    facts.push((usage_position, usage_event));
-    let cached = policy.and_then(|policy| {
-        let event = policy.cached_call_event(&request_id)?;
-        (usage_branch == timeline.branch_id() && event.sequence < usage_sequence).then_some(event)
-    });
-    if let Some(event) = cached {
-        facts.push((
-            TimelinePosition {
-                branch_id: timeline.branch_id(),
-                sequence: event.sequence,
-            },
-            event,
-        ));
-    } else {
-        let call = timeline
-            .query(newest_chain(
-                Some("model/call"),
-                None,
-                Some(TimelineQueryPredicate {
-                    path: "request_id".into(),
-                    value: json!(request_id),
-                }),
-                1,
-            ))
-            .await?;
-        facts.extend(call.positions.into_iter().zip(call.events));
+    if let Some((usage_event, usage_position)) = usage.events.into_iter().zip(usage.positions).next()
+    {
+        let EventKind::ModelUsage(data) = &usage_event.kind else {
+            unreachable!("the read selects one model/usage")
+        };
+        let request_id = data.request_id.clone();
+        let usage_branch = usage_position.branch_id.clone();
+        let usage_sequence = usage_position.sequence;
+        facts.push((usage_position, usage_event));
+        let cached = policy.and_then(|policy| {
+            let event = policy.cached_call_event(&request_id)?;
+            (usage_branch == timeline.branch_id() && event.sequence < usage_sequence)
+                .then_some(event)
+        });
+        if let Some(event) = cached {
+            facts.push((
+                TimelinePosition {
+                    branch_id: timeline.branch_id(),
+                    sequence: event.sequence,
+                },
+                event,
+            ));
+        } else {
+            let call = timeline
+                .query(newest_chain(
+                    Some("model/call"),
+                    None,
+                    Some(TimelineQueryPredicate {
+                        path: "request_id".into(),
+                        value: json!(request_id),
+                    }),
+                    1,
+                ))
+                .await?;
+            facts.extend(call.positions.into_iter().zip(call.events));
+        }
     }
     let compaction = timeline
         .query(newest_chain(
