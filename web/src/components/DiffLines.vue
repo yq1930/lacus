@@ -796,13 +796,19 @@ function emitHunk(action: "stage" | "unstage" | "discard" | "ask", hunk: DiffHun
   else emit("ask-hunk", payload)
 }
 
-function goToHunk(step: 1 | -1): void {
+function goToHunk(step: 1 | -1, options?: { wrap?: boolean }): boolean {
   const count = hunks.value.length
-  if (count === 0) return
+  if (count === 0) return false
   const current = hunkPosition.value
-  const next = current < 0
-    ? (step === 1 ? 0 : count - 1)
-    : ((current + step) % count + count) % count
+  let next: number
+  if (current < 0) {
+    next = step === 1 ? 0 : count - 1
+  } else if (options?.wrap === false) {
+    next = current + step
+    if (next < 0 || next >= count) return false
+  } else {
+    next = ((current + step) % count + count) % count
+  }
   hunkPosition.value = next
   hunkScrollLockUntil = performance.now() + 450
   const element = root.value?.querySelector?.<HTMLElement>(`[data-hunk-index="${next}"]`)
@@ -811,6 +817,16 @@ function goToHunk(step: 1 | -1): void {
   activeHunk.value = next
   clearTimeout(hunkFlashTimer)
   hunkFlashTimer = setTimeout(() => { activeHunk.value = undefined }, 1200)
+  return true
+}
+
+function resetHunk(): void {
+  hunkPosition.value = -1
+}
+
+function scrollToSelf(): void {
+  const reduce = typeof window !== "undefined" && typeof window.matchMedia === "function" && window.matchMedia("(prefers-reduced-motion: reduce)").matches
+  root.value?.scrollIntoView?.({ behavior: reduce ? "auto" : "smooth", block: "start" })
 }
 
 function toggleMode(): void {
@@ -964,7 +980,7 @@ const hasChanges = computed(() => props.lines.some((line) => line.omitted === un
 const layout = computed<DiffMode>(() => (
   selectedMode.value === "split" && !narrow.value && (props.viewSwitch !== true || hasChanges.value) ? "split" : "unified"
 ))
-defineExpose({ goToHunk, toggleMode, activeHunkPayload })
+defineExpose({ goToHunk, resetHunk, scrollToSelf, toggleMode, activeHunkPayload })
 </script>
 
 <template>

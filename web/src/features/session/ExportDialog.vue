@@ -48,6 +48,8 @@ const labels = computed<ExportLabels>(() => ({
   error: t("export.error"),
   findings: findingLabels(t),
   thinking: t("export.thinking"),
+  auditGate: t("timeline.audit.gate"),
+  auditCritic: t("timeline.audit.critic"),
 }))
 const options = computed<TranscriptMarkdownOptions>(() => ({
   includeTools: includeTools.value,

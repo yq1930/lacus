@@ -114,10 +114,21 @@ export function rowParts(entry: DisplayRow, context: FindContext): FindPart[] {
     ]
     case "source-message": return part(shown(row.body))
     case "compaction": return part(compactionLabel(row, context.t))
-    case "intelligence-audit": return [
-      ...part(intelligenceAuditLabel(row, context.t)),
-      ...part(shown(row.body)),
-    ]
+    case "intelligence-audit": {
+      const details: FindPart[] = row.items.length > 0
+        ? row.items.flatMap((item) => {
+            const text = shown(item)
+            return text.trim() === "" ? [] : [{ scope: ROW_SCOPE, opens: true, text }]
+          })
+        : (() => {
+            const text = shown(row.body)
+            return text.trim() === "" ? [] : [{ scope: ROW_SCOPE, opens: true, text }]
+          })()
+      return [
+        ...part(intelligenceAuditLabel(row, context.t)),
+        ...details,
+      ]
+    }
     default: return []
   }
 }

@@ -759,20 +759,61 @@ function openSelectedChange(): void {
 }
 
 const shortcutsOpen = ref(false)
+const activeTurnEditIndex = ref(-1)
+watch(activeChangeKey, () => { activeTurnEditIndex.value = -1 })
 const diffRefs = new Map<string, InstanceType<typeof DiffLines>>()
 function trackDiffRef(key: string, instance: unknown): void {
   if (instance === null || instance === undefined) diffRefs.delete(key)
   else diffRefs.set(key, instance as InstanceType<typeof DiffLines>)
 }
+function activeTurnViewers(path: string): InstanceType<typeof DiffLines>[] {
+  const file = visibleFiles.value.find((candidate) => candidate.path === path)
+  if (file === undefined) return []
+  const viewers: InstanceType<typeof DiffLines>[] = []
+  for (const edit of file.edits) {
+    const viewer = diffRefs.get(`${turnKey(file.path)}:${edit.key}`)
+    if (viewer !== undefined) viewers.push(viewer)
+  }
+  return viewers
+}
 function activeDiffViewer(): InstanceType<typeof DiffLines> | undefined {
   const item = selectedChange()
   if (item === undefined) return undefined
   if (item.kind === "tree") return diffRefs.get(treeKey(item.row.key))
-  const prefix = `${turnKey(item.file.path)}:`
-  for (const [key, instance] of diffRefs) {
-    if (key.startsWith(prefix)) return instance
+  const viewers = activeTurnViewers(item.file.path)
+  if (viewers.length === 0) return undefined
+  const index = activeTurnEditIndex.value
+  return index >= 0 && index < viewers.length ? viewers[index] : viewers[0]
+}
+function moveActiveHunk(step: 1 | -1): void {
+  const item = selectedChange()
+  if (item === undefined) return
+  if (item.kind === "tree") {
+    diffRefs.get(treeKey(item.row.key))?.goToHunk(step)
+    return
   }
-  return undefined
+  const viewers = activeTurnViewers(item.file.path)
+  if (viewers.length === 0) return
+  if (viewers.length === 1) {
+    if (!viewers[0]!.goToHunk(step)) viewers[0]!.scrollToSelf()
+    activeTurnEditIndex.value = 0
+    return
+  }
+  let index = activeTurnEditIndex.value
+  if (index < 0 || index >= viewers.length) {
+    index = step === 1 ? 0 : viewers.length - 1
+    activeTurnEditIndex.value = index
+    const viewer = viewers[index]!
+    viewer.resetHunk()
+    if (!viewer.goToHunk(step, { wrap: false })) viewer.scrollToSelf()
+    return
+  }
+  if (viewers[index]!.goToHunk(step, { wrap: false })) return
+  const next = (index + step + viewers.length) % viewers.length
+  activeTurnEditIndex.value = next
+  const viewer = viewers[next]!
+  viewer.resetHunk()
+  if (!viewer.goToHunk(step, { wrap: false })) viewer.scrollToSelf()
 }
 function stageSelectedChange(stage: boolean): void {
   const item = selectedChange()
@@ -786,7 +827,7 @@ const onPanelKeydown = useDiffListKeyboard({
   disabled: () => drafting.value !== undefined,
   helpOpen: shortcutsOpen,
   onMoveFile: moveActiveChange,
-  onMoveHunk: (step) => activeDiffViewer()?.goToHunk(step),
+  onMoveHunk: moveActiveHunk,
   onStage: () => stageSelectedChange(true),
   onUnstage: () => stageSelectedChange(false),
   onToggleReviewed: toggleSelectedReviewedChange,
@@ -1114,7 +1155,29 @@ async function stageReviewed(): Promise<void> {
   }
 }
 
+const copyingAllPatch = ref(false)
+const canCopyAllPatch = computed(() => mode.value === "turn" ? visiblePatch.value !== "" : visibleTreeRows.value.length > 0)
+
 async function copyAllPatch(): Promise<void> {
+  if (copyingAllPatch.value) return
+  if (mode.value === "tree") {
+    const loads: Array<() => Promise<void>> = []
+    for (const group of visibleTreeGroups.value) {
+      for (const row of group.files) {
+        if (row.file.binary || diffs.value[row.key]?.status === "loaded") continue
+        loads.push(() => loadDiff(row.key, group.staged, row.file.path))
+      }
+    }
+    if (loads.length > 0) {
+      copyingAllPatch.value = true
+      try {
+        await loadDiffsLimited(loads)
+      } finally {
+        if (!unmounted) copyingAllPatch.value = false
+      }
+      if (unmounted) return
+    }
+  }
   if (visiblePatch.value === "") {
     toast.push({ tone: "info", title: t("git.noDiff") })
     return
@@ -1148,7 +1211,7 @@ function toggleShortcutLegend(): void {
           <span :style="{ '--value': `${reviewPercent}%` }" />
         </div>
         <span v-if="reviewTotal > 0" class="ui-badge changes-reviewed-progress" data-size="sm" :data-tone="reviewDone === reviewTotal ? 'success' : undefined">{{ t("sessionChanges.reviewedCount", { done: reviewDone, total: reviewTotal }) }}</span>
-        <button type="button" class="ui-icon-button changes-copy-all" data-variant="ghost" data-size="sm" :disabled="visiblePatch === ''" :aria-label="t('sessionChanges.copyAllPatch')" v-tooltip="t('sessionChanges.copyAllPatch')" @click="copyAllPatch">
+        <button type="button" class="ui-icon-button changes-copy-all" data-variant="ghost" data-size="sm" :disabled="!canCopyAllPatch || copyingAllPatch" :aria-busy="copyingAllPatch" :aria-label="t('sessionChanges.copyAllPatch')" v-tooltip="t('sessionChanges.copyAllPatch')" @click="copyAllPatch">
           <Copy aria-hidden="true" />
         </button>
         <div class="changes-shortcuts-wrap">
@@ -1163,7 +1226,7 @@ function toggleShortcutLegend(): void {
             <dl class="changes-legend-list">
               <div><dt><kbd class="ui-kbd">j</kbd><kbd class="ui-kbd">k</kbd></dt><dd>{{ t("diff.legendFiles") }}</dd></div>
               <div><dt><kbd class="ui-kbd">]</kbd><kbd class="ui-kbd">[</kbd></dt><dd>{{ t("diff.legendHunks") }}</dd></div>
-              <div><dt><kbd class="ui-kbd">s</kbd><kbd class="ui-kbd">u</kbd></dt><dd>{{ t("diff.legendStage") }}</dd></div>
+              <div v-if="mode === 'tree'"><dt><kbd class="ui-kbd">s</kbd><kbd class="ui-kbd">u</kbd></dt><dd>{{ t("diff.legendStage") }}</dd></div>
               <div><dt><kbd class="ui-kbd">v</kbd></dt><dd>{{ t("diff.legendReview") }}</dd></div>
               <div><dt><kbd class="ui-kbd">d</kbd></dt><dd>{{ t("diff.legendMode") }}</dd></div>
               <div><dt><kbd class="ui-kbd">o</kbd></dt><dd>{{ t("diff.legendOpen") }}</dd></div>

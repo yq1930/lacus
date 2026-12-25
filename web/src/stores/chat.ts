@@ -8,7 +8,7 @@ import type { Loop } from "../repeat"
 import type { TokenTarget } from "../budget"
 import { canChooseWorkspace as inDesktopShell, notifyDesktop, soloWindow } from "../desktop"
 import { translate, type TranslationKey } from "../i18n"
-import { MAIN_BRANCH, type ApprovalRequest, type AutoReview, type ContextUsage, type ModelId, type ModelProgress, type ModelRetry, type Notification, type PendingPlan, type PendingQuestion, type PermissionPolicy, type QueuedInput, type SessionEvent, type SuggestionOffer, type TodoItem, type UsageReport, type UsageTotals } from "../rpc/protocol"
+import { MAIN_BRANCH, type ApprovalRequest, type AutoReview, type ContextUsage, type CriticProgress, type ModelId, type ModelProgress, type ModelRetry, type Notification, type PendingPlan, type PendingQuestion, type PermissionPolicy, type QueuedInput, type SessionEvent, type SuggestionOffer, type TodoItem, type UsageReport, type UsageTotals } from "../rpc/protocol"
 import { ProtocolError, readAck, readHistory } from "../rpc/read"
 import { removeApproval, sessionCalls } from "./session-calls"
 import { useConnectionStore } from "./connection"
@@ -107,6 +107,8 @@ export type SessionView = {
   failedTurn: FailedTurn | undefined
   /** The message the Session suggests sending next, until it is taken, set aside or cleared. */
   suggestion: SuggestionOffer | undefined
+  /** In-flight Intelligence Boost Critic review after a turn finishes, while active. */
+  criticActive?: CriticProgress
   /** The main line's context reading, shared by the details panel; read by the chat page. */
   contextUsage?: ContextUsage
   /** The Session's model usage report, shared by the details panel; read by the chat page. */
@@ -269,6 +271,7 @@ export const useChatStore = defineStore("chat", () => {
       completedTurn: undefined,
       failedTurn: undefined,
       suggestion: undefined,
+      criticActive: undefined,
       contextUsage: undefined,
       usageReport: undefined,
     })
@@ -324,6 +327,7 @@ export const useChatStore = defineStore("chat", () => {
     channel.queued = []
     view.approvals = []
     view.suggestion = undefined
+    view.criticActive = undefined
     channel.main.syncing = true
     channel.main.done = false
     channel.main.error = ""
@@ -441,6 +445,7 @@ export const useChatStore = defineStore("chat", () => {
           applyEvent(channel, branchId, notification.event)
           for (const input of panes) paneOpener?.(view.sessionId, input)
           const content = notification.event.content
+          if (branchId === MAIN_BRANCH && content.kind === "turn-start") view.criticActive = undefined
           if (branchId === MAIN_BRANCH && channel.live && content.kind === "turn-end" && content.outcome === "completed") channel.completedTurn = content.turnId
           if (branchId === MAIN_BRANCH && channel.live && content.kind === "turn-end" && content.outcome === "failed") {
             channel.failedTurn = { turnId: content.turnId, error: content.error ?? "", model: channel.main.projection.model ?? useSessionsStore().byId.get(view.sessionId)?.model }
@@ -499,6 +504,17 @@ export const useChatStore = defineStore("chat", () => {
       case "suggestionCleared":
         if (view.suggestion?.turnId === notification.turnId) view.suggestion = undefined
         break
+      case "intelligenceBoostCritic":
+        if (notification.branchId === MAIN_BRANCH) {
+          view.criticActive = notification.active
+            ? {
+                startedAt: Date.now(),
+                ...(notification.filesCount === undefined ? {} : { filesCount: notification.filesCount }),
+                ...(notification.level === undefined ? {} : { level: notification.level }),
+              }
+            : undefined
+        }
+        break
       case "memberApprovalEnded": {
         const ended = view.approvals.filter((approval) => approval.branchId === notification.branchId && approval.call.name === "member_approval_allow" && approval.call.input.approvalId === notification.approvalId)
         for (const approval of ended) {
@@ -516,6 +532,7 @@ export const useChatStore = defineStore("chat", () => {
         view.questions = []
         view.reviews = []
         view.suggestion = undefined
+        view.criticActive = undefined
         useSessionsStore().forget(view.sessionId)
         useUiStore().resetSessionTabs(view.sessionId)
         break
@@ -996,7 +1013,10 @@ export const useChatStore = defineStore("chat", () => {
   function submit(...args: Parameters<typeof calls.submit>): ReturnType<typeof calls.submit> {
     const [sessionId, branchId] = args
     const view = views[sessionId]
-    if (view !== undefined && branchId === MAIN_BRANCH) view.suggestion = undefined
+    if (view !== undefined && branchId === MAIN_BRANCH) {
+      view.suggestion = undefined
+      view.criticActive = undefined
+    }
     return calls.submit(...args)
   }
   const { retry, stop, createLine, endLine, respond, allowAlways, allowForSession, answerQuestion, setPlanning, reviewPlan, compact, askAside, usage, usageReport, fork, prompts, writeGoal, writeLoop, setEffort, setServiceTier, setAutoCompact, setPermission, withdrawInput, searchFiles, readFile, turnChanges, rewindTurn, memberApproval, setModel } = calls

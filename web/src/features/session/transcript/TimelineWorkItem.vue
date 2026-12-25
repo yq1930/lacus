@@ -71,13 +71,16 @@ const fileSession = computed(() => {
 const fileTarget = computed<{ sessionId: string; path: string; line?: number } | undefined>(() => {
   const call = tool.value
   const sessionId = fileSession.value
-  if (call === undefined || display.value?.renderer !== "file" || sessionId === undefined) return undefined
+  if (call === undefined || sessionId === undefined) return undefined
+  const isLsp = call.name.trim().toLowerCase() === "lsp"
+  if (display.value?.renderer !== "file" && !isLsp) return undefined
   const paths = readPaths(call.input)
-  const offset = typeof call.input.offset === "number" && Number.isFinite(call.input.offset) && call.input.offset >= 1 ? Math.floor(call.input.offset) : undefined
+  const rawLine = isLsp ? call.input.line : call.input.offset
+  const line = typeof rawLine === "number" && Number.isFinite(rawLine) && rawLine >= 1 ? Math.floor(rawLine) : undefined
   if (paths.length > 1) return undefined
   const path = paths.length === 1 ? paths[0] : inputString("path")
   if (path === undefined) return undefined
-  return { sessionId, path, ...(offset === undefined ? {} : { line: offset }) }
+  return { sessionId, path, ...(line === undefined ? {} : { line }) }
 })
 async function openFileAt(sessionId: string, path: string, line?: number): Promise<void> {
   try {

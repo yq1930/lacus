@@ -48,6 +48,7 @@ struct Request {
 }
 const MAX_TOKENS_ESCALATION_RETRIES: u8 = 2;
 const MAX_MALFORMED_TOOL_RETRIES: u8 = 2;
+const MAX_EMPTY_REPLY_RETRIES: u8 = 2;
 
 struct Turn {
     id: String,
@@ -65,6 +66,12 @@ struct Turn {
     /// Number of automatic recoveries attempted when the model emits malformed
     /// tool call arguments before any visible output is committed.
     malformed_tool_retries: u8,
+    /// Number of automatic retries when a thinking model ends with thinking
+    /// only (zero visible text and zero tool calls).
+    empty_reply_retries: u8,
+    /// One-shot `max_tokens` override applied on the next fresh preparation
+    /// after a partial-output `max_tokens` truncation.
+    max_tokens_override: Option<f64>,
 }
 #[derive(PartialEq, Eq)]
 enum ModelPartsKey {
@@ -237,6 +244,8 @@ impl AgentLoop {
             failed: None,
             max_tokens_retries: 0,
             malformed_tool_retries: 0,
+            empty_reply_retries: 0,
+            max_tokens_override: None,
         });
         self.timeline
             .append(EventKind::TurnStart(TurnStartData { turn_id: id }).into())?;
@@ -591,6 +600,8 @@ impl AgentLoop {
                         failed: None,
                         max_tokens_retries: 0,
                         malformed_tool_retries: 0,
+                        empty_reply_retries: 0,
+                        max_tokens_override: None,
                     });
                 }
                 EventKind::TurnEnd(_) => *slot = None,
@@ -729,6 +740,7 @@ impl AgentLoop {
         turn_id: String,
         request_id: String,
         recovery: Option<ContextPrepareData>,
+        max_tokens_override: Option<f64>,
     ) -> CancellationToken {
         let cancel = self.lifecycle.child_token();
         let result_cancel = cancel.clone();
@@ -869,11 +881,20 @@ impl AgentLoop {
                         settings
                     }
                 };
+                let mut model_request = settings.request(history);
+                if let Some(next_max) = max_tokens_override {
+                    model_request.config.get_or_insert_default().max_tokens = Some(next_max);
+                    model_request
+                        .metadata
+                        .get_or_insert_default()
+                        .extensions
+                        .insert(MAX_TOKENS_ESCALATED_METADATA.into(), serde_json::json!(true));
+                }
                 let source = ContextPrepareData {
                     turn_id: turn_id.clone(),
                     request_id: request_id.clone(),
                     through,
-                    request: Arc::new(settings.request(history)),
+                    request: Arc::new(model_request),
                     configuration: configuration.map(|data| PromptReference {
                         timeline: data.timeline,
                         revision: data.revision,
@@ -1206,6 +1227,7 @@ impl AgentLoop {
                     turn.id.clone(),
                     request.id.clone(),
                     request.source.clone(),
+                    turn.max_tokens_override.take(),
                 ));
             }
             EventKind::Text(_) if request.stage == Stage::Model => {
@@ -1224,6 +1246,7 @@ impl AgentLoop {
                         budget,
                         presentation,
                     } => {
+                        let mut recovered = false;
                         if self.policy.is_some()
                             && budget.is_some()
                             && request
@@ -1234,37 +1257,83 @@ impl AgentLoop {
                             let mut source = request.source.clone().expect("checked source");
                             source.recovery = budget.clone();
                             self.next_model(turn, Some(source), event.sequence)?;
+                            recovered = true;
                         } else if self.policy.is_some()
                             && request.calls.is_empty()
-                            && request.started.is_empty()
-                            && !request.has_text
                             && turn.max_tokens_retries < MAX_TOKENS_ESCALATION_RETRIES
                             && presentation
                                 .as_ref()
                                 .is_some_and(|info| info.reason == "max_tokens")
                             && let Some(mut source) = request.source.clone()
-                            && let Some(next_max) =
-                                escalated_max_tokens(&source.request, turn.max_tokens_retries)
                         {
-                            let req = Arc::make_mut(&mut source.request);
-                            req.config.get_or_insert_default().max_tokens = Some(next_max);
-                            req.metadata
-                                .get_or_insert_default()
-                                .extensions
-                                .insert(MAX_TOKENS_ESCALATED_METADATA.into(), serde_json::json!(true));
-                            turn.max_tokens_retries += 1;
-                            self.next_model(turn, Some(source), event.sequence)?;
-                        } else if request.calls.is_empty()
+                            let next_max =
+                                escalated_max_tokens(&source.request, turn.max_tokens_retries);
+                            if request.started.is_empty() && !request.has_text {
+                                if let Some(next_max) = next_max {
+                                    let req = Arc::make_mut(&mut source.request);
+                                    req.config.get_or_insert_default().max_tokens = Some(next_max);
+                                    req.metadata
+                                        .get_or_insert_default()
+                                        .extensions
+                                        .insert(
+                                            MAX_TOKENS_ESCALATED_METADATA.into(),
+                                            serde_json::json!(true),
+                                        );
+                                    turn.max_tokens_retries += 1;
+                                    self.next_model(turn, Some(source), event.sequence)?;
+                                    recovered = true;
+                                } else if step_down_request_reasoning(Arc::make_mut(
+                                    &mut source.request,
+                                )) {
+                                    // 1M models whose max_tokens is already at ceiling can still
+                                    // exhaust output budget in reasoning at max effort; stepping
+                                    // effort down one level leaves room for visible output/tools.
+                                    let req = Arc::make_mut(&mut source.request);
+                                    req.metadata
+                                        .get_or_insert_default()
+                                        .extensions
+                                        .insert(
+                                            MAX_TOKENS_ESCALATED_METADATA.into(),
+                                            serde_json::json!(true),
+                                        );
+                                    turn.max_tokens_retries += 1;
+                                    self.next_model(turn, Some(source), event.sequence)?;
+                                    recovered = true;
+                                }
+                            } else if source.request.capability_snapshot.is_some() {
+                                // Partial text or truncated tool calls have already been closed
+                                // cleanly on the timeline; continue from the updated history with
+                                // an escalated output limit when available.
+                                turn.max_tokens_override = next_max;
+                                turn.max_tokens_retries += 1;
+                                self.binding.release(&request.id);
+                                self.next_model(turn, None, event.sequence)?;
+                                recovered = true;
+                            }
+                        } else if error == crate::output::EMPTY_REPLY
+                            && request.calls.is_empty()
+                            && request.started.is_empty()
                             && !request.has_text
+                            && turn.empty_reply_retries < MAX_EMPTY_REPLY_RETRIES
+                        {
+                            // Self-heal thinking-only empty replies (common on high-effort
+                            // thinking models) instead of aborting the entire turn.
+                            turn.empty_reply_retries += 1;
+                            self.binding.release(&request.id);
+                            self.next_model(turn, None, event.sequence)?;
+                            recovered = true;
+                        } else if request.calls.is_empty()
                             && turn.malformed_tool_retries < MAX_MALFORMED_TOOL_RETRIES
                             && is_recoverable_malformed_tool_error(error)
                         {
-                            // Self-heal transient malformed tool JSON instead of
+                            // Self-heal transient malformed/incomplete tool calls instead of
                             // aborting a long multi-step workflow.
                             turn.malformed_tool_retries += 1;
                             self.binding.release(&request.id);
                             self.next_model(turn, None, event.sequence)?;
-                        } else {
+                            recovered = true;
+                        }
+                        if !recovered {
                             self.end(
                                 turn,
                                 TurnOutcome::Failed {
@@ -1592,6 +1661,94 @@ fn is_recoverable_malformed_tool_error(error: &str) -> bool {
     error.starts_with("InvalidToolInput:")
         || error == "Tool arguments must be a JSON object"
         || error.starts_with("ToolCallRepair:")
+        || error == "Provider left incomplete tool arguments"
+        || error == "Model finished with incomplete blocks or tool calls"
+        || error.starts_with("Tool was not offered in this request:")
+}
+
+fn step_down_effort_value(current: &str, allowed: Option<&[String]>) -> Option<String> {
+    let candidates: &[&str] = match current.to_ascii_lowercase().as_str() {
+        "max" | "ultra" | "xhigh" => &["high", "medium", "low"],
+        "high" => &["medium", "low"],
+        "medium" => &["low"],
+        _ => return None,
+    };
+    if let Some(allowed) = allowed
+        && !allowed.is_empty()
+    {
+        for candidate in candidates {
+            if let Some(matched) = allowed
+                .iter()
+                .find(|opt| opt.eq_ignore_ascii_case(candidate))
+            {
+                return Some(matched.clone());
+            }
+        }
+        return None;
+    }
+    Some(candidates[0].to_owned())
+}
+
+fn step_down_request_reasoning(request: &mut ModelRequest) -> bool {
+    let allowed: Option<Vec<String>> = request
+        .capability_snapshot
+        .as_ref()
+        .and_then(|snapshot| snapshot.reasoning.as_ref())
+        .and_then(|spec| spec.effort_options.clone());
+    let allowed_slice = allowed.as_deref();
+    let Some(config) = request.config.as_mut() else {
+        return false;
+    };
+    let mut changed = false;
+    if let Some(reasoning) = config.reasoning.as_mut()
+        && let Some(current) = reasoning.effort.as_deref()
+        && let Some(next) = step_down_effort_value(current, allowed_slice)
+    {
+        reasoning.effort = Some(next);
+        changed = true;
+    }
+    if let Some(options) = config.provider_options.as_mut() {
+        if let Some(openai) = options.openai.as_mut()
+            && let Some(current) = openai.reasoning_effort.as_deref()
+            && let Some(next) = step_down_effort_value(current, allowed_slice)
+        {
+            openai.reasoning_effort = Some(next);
+            changed = true;
+        }
+        if let Some(compat) = options.openai_compatible.as_mut()
+            && let Some(current) = compat.reasoning_effort.as_deref()
+            && let Some(next) = step_down_effort_value(current, allowed_slice)
+        {
+            compat.reasoning_effort = Some(next);
+            changed = true;
+        }
+        if let Some(anthropic) = options.anthropic.as_mut()
+            && let Some(current) = anthropic.effort.as_deref()
+            && let Some(next) = step_down_effort_value(current, allowed_slice)
+        {
+            anthropic.effort = Some(next);
+            changed = true;
+        }
+        if let Some(xai) = options.xai.as_mut()
+            && let Some(current) = xai.reasoning_effort.as_deref()
+            && let Some(next) = step_down_effort_value(current, allowed_slice)
+        {
+            xai.reasoning_effort = Some(next);
+            changed = true;
+        }
+        if let Some(thinking) = options
+            .gemini
+            .as_mut()
+            .and_then(|gemini| gemini.thinking_config.as_mut())
+            && let Some(budget) = thinking.thinking_budget
+            && budget.is_finite()
+            && budget > 2_048.0
+        {
+            thinking.thinking_budget = Some((budget / 2.0).floor().max(1_024.0));
+            changed = true;
+        }
+    }
+    changed
 }
 
 fn extract_target_key(input: &JsonObject) -> String {

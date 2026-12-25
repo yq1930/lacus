@@ -956,6 +956,7 @@ async function setPermission(preset: PermissionPreset): Promise<void> {
       :loading-older="view.loadingOlder"
       :older-error="view.olderError"
       :running="view.running"
+      :critic-active="view.criticActive"
       :run-started-at="view.turnStartedAt"
       :active-turn-usage="view.activeTurnUsage"
       :active-turn-steps="view.activeTurnSteps"

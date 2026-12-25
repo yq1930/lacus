@@ -16,6 +16,7 @@ type Options = {
   firstShown: () => number
   expandedGroups: Ref<Record<string, boolean>>
   expandedItems: Ref<Record<string, boolean>>
+  expandedAudits?: Ref<Record<string, boolean>>
   itemExpanded: (item: WorkItem) => boolean
   /** The view stops following new output while the reader looks at a match. */
   stopFollowing: () => void
@@ -45,7 +46,7 @@ export function useTimelineFind(options: Options) {
   const index = ref(0)
   /** The user message the current match falls in, which opens past its clipped height. */
   const revealedUser = ref<string>()
-  const opened = { groups: new Set<string>(), items: new Set<string>() }
+  const opened = { groups: new Set<string>(), items: new Set<string>(), audits: new Set<string>() }
   /** The current match by where it falls, so new output does not move it. */
   let current: { key: string; scope: string; ordinal: number } | undefined
   /** What the last search ran on: a new one starts from the view, new output keeps the current match. */
@@ -164,6 +165,7 @@ export function useTimelineFind(options: Options) {
     const group = entry?.kind === "work" && entry.items.length > 1 ? entry.key : undefined
     const item = entry?.kind === "work" ? entry.items.find((candidate) => candidate.id === match.scope) : undefined
     const step = item !== undefined && match.opens ? item.id : undefined
+    const audit = entry?.kind === "row" && entry.row.kind === "intelligence-audit" && match.opens ? entry.row.key : undefined
     for (const key of opened.groups) {
       if (key === group) continue
       delete options.expandedGroups.value[key]
@@ -174,6 +176,13 @@ export function useTimelineFind(options: Options) {
       delete options.expandedItems.value[id]
       opened.items.delete(id)
     }
+    if (options.expandedAudits !== undefined) {
+      for (const key of opened.audits) {
+        if (key === audit) continue
+        delete options.expandedAudits.value[key]
+        opened.audits.delete(key)
+      }
+    }
     if (group !== undefined && options.expandedGroups.value[group] !== true) {
       options.expandedGroups.value[group] = true
       opened.groups.add(group)
@@ -181,6 +190,10 @@ export function useTimelineFind(options: Options) {
     if (item !== undefined && step !== undefined && !options.itemExpanded(item)) {
       options.expandedItems.value[step] = true
       opened.items.add(step)
+    }
+    if (options.expandedAudits !== undefined && audit !== undefined && options.expandedAudits.value[audit] !== true) {
+      options.expandedAudits.value[audit] = true
+      opened.audits.add(audit)
     }
     revealedUser.value = entry?.kind === "row" && entry.row.kind === "user" ? entry.row.key : undefined
   }
@@ -256,6 +269,7 @@ export function useTimelineFind(options: Options) {
     navigation++
     opened.groups.clear()
     opened.items.clear()
+    opened.audits.clear()
     current = undefined
     searched = undefined
     clearMatches(owner)
@@ -265,6 +279,7 @@ export function useTimelineFind(options: Options) {
   function release(id: string): void {
     opened.groups.delete(id)
     opened.items.delete(id)
+    opened.audits.delete(id)
   }
 
   onBeforeUnmount(() => {

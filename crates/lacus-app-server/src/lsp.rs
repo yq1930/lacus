@@ -164,8 +164,9 @@ pub fn source_declaration() -> SourceDeclaration {
 }
 
 /// The servers a call uses when they are on PATH, unless `lsp` replaces
-/// them.
-fn built_in() -> [(&'static str, ServerConfig); 6] {
+/// them. Multiple candidates for the same extension are ordered by preference
+/// and resolved by checking PATH availability first.
+fn built_in() -> Vec<(&'static str, ServerConfig)> {
     let server = |command: &str,
                   args: &[&str],
                   languages: &[(&str, &str)],
@@ -179,7 +180,7 @@ fn built_in() -> [(&'static str, ServerConfig); 6] {
             .collect(),
         initialization_options,
     };
-    [
+    vec![
         (
             "rust-analyzer",
             server(
@@ -213,6 +214,24 @@ fn built_in() -> [(&'static str, ServerConfig); 6] {
             ),
         ),
         (
+            "vtsls",
+            server(
+                "vtsls",
+                &["--stdio"],
+                &[
+                    (".ts", "typescript"),
+                    (".tsx", "typescriptreact"),
+                    (".mts", "typescript"),
+                    (".cts", "typescript"),
+                    (".js", "javascript"),
+                    (".jsx", "javascriptreact"),
+                    (".mjs", "javascript"),
+                    (".cjs", "javascript"),
+                ],
+                None,
+            ),
+        ),
+        (
             "vue-language-server",
             server(
                 "vue-language-server",
@@ -223,10 +242,28 @@ fn built_in() -> [(&'static str, ServerConfig); 6] {
         ),
         ("gopls", server("gopls", &[], &[(".go", "go")], None)),
         (
+            "basedpyright",
+            server(
+                "basedpyright-langserver",
+                &["--stdio"],
+                &[(".py", "python"), (".pyi", "python")],
+                None,
+            ),
+        ),
+        (
             "pyright",
             server(
                 "pyright-langserver",
                 &["--stdio"],
+                &[(".py", "python"), (".pyi", "python")],
+                None,
+            ),
+        ),
+        (
+            "pylsp",
+            server(
+                "pylsp",
+                &[],
                 &[(".py", "python"), (".pyi", "python")],
                 None,
             ),
@@ -247,7 +284,23 @@ fn built_in() -> [(&'static str, ServerConfig); 6] {
                 None,
             ),
         ),
+        ("zls", server("zls", &[], &[(".zig", "zig")], None)),
+        (
+            "ruby-lsp",
+            server("ruby-lsp", &[], &[(".rb", "ruby")], None),
+        ),
     ]
+}
+
+fn command_on_path(command: &str) -> bool {
+    let candidate = Path::new(command);
+    if candidate.components().count() > 1 {
+        return candidate.is_file();
+    }
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&path_var).any(|dir| dir.join(command).is_file())
 }
 
 /// The server for files with `extension`: the user's `lsp` server that lists
@@ -283,13 +336,21 @@ fn select(
     }) {
         return Ok(Some((id, server)));
     }
-    Ok(built_in()
+    let candidates: Vec<(String, ServerConfig)> = built_in()
         .into_iter()
-        .find(|(id, server)| {
+        .filter(|(id, server)| {
             !document.servers.contains_key(*id)
                 && server.extension_to_language.contains_key(extension)
         })
-        .map(|(id, server)| (id.to_owned(), server)))
+        .map(|(id, server)| (id.to_owned(), server))
+        .collect();
+    if let Some(installed) = candidates
+        .iter()
+        .find(|(_, server)| command_on_path(&server.command))
+    {
+        return Ok(Some(installed.clone()));
+    }
+    Ok(candidates.into_iter().next())
 }
 
 /// Lsp's owner operations (PluginManager §3.7): PluginManager registers and
@@ -838,6 +899,7 @@ impl DynPlugin for LspSessionPlugin {
                 settings,
                 cwd: config.cwd.clone(),
                 servers: Arc::default(),
+                unavailable_warmup: Mutex::new(HashMap::new()),
                 closing: CancellationToken::new(),
                 inflight: TaskTracker::new(),
             });
@@ -894,6 +956,8 @@ struct ServerSlot {
     extensions: std::collections::HashSet<String>,
 }
 
+const WARMUP_NEGATIVE_TTL: Duration = Duration::from_secs(300);
+
 /// A Session's servers, one per server id, started at their first call,
 /// retired after [`IDLE_CLOSE`] without use, and stopped when this part
 /// unloads.
@@ -901,6 +965,9 @@ struct SessionState {
     settings: Arc<SettingsService>,
     cwd: String,
     servers: Arc<Mutex<HashMap<String, ServerSlot>>>,
+    /// Negative cache of extensions whose background warmup found no usable LSP
+    /// server, preventing repeated spawn attempts on every single edit.
+    unavailable_warmup: Mutex<HashMap<String, Instant>>,
     closing: CancellationToken,
     inflight: TaskTracker,
 }
@@ -1196,16 +1263,24 @@ impl SessionState {
             .any(|slot| !slot.server.failed() && slot.extensions.contains(&extension));
 
         if !has_matching_warm {
-            // Silently warm up a matching installed LSP server in the background
-            // so subsequent edits get real type/compiler diagnostics without
-            // requiring the model to call `lsp` manually first.
-            let state = Arc::clone(self);
-            let ext_bg = extension.clone();
-            let root_bg = root.clone();
-            self.inflight.spawn(async move {
-                let bg_stop = state.closing.child_token();
-                state.warmup_for_extension(&ext_bg, &root_bg, &bg_stop).await;
-            });
+            let recently_unavailable = self
+                .unavailable_warmup
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .get(&extension)
+                .is_some_and(|at| at.elapsed() < WARMUP_NEGATIVE_TTL);
+            if !recently_unavailable {
+                // Silently warm up a matching installed LSP server in the background
+                // so subsequent edits get real type/compiler diagnostics without
+                // requiring the model to call `lsp` manually first.
+                let state = Arc::clone(self);
+                let ext_bg = extension.clone();
+                let root_bg = root.clone();
+                self.inflight.spawn(async move {
+                    let bg_stop = state.closing.child_token();
+                    state.warmup_for_extension(&ext_bg, &root_bg, &bg_stop).await;
+                });
+            }
             return quick_syntax;
         }
 
@@ -1267,7 +1342,7 @@ impl SessionState {
             .iter()
             .take(MAX_POST_EDIT_ERRORS)
             .map(|item| {
-                let message = item.message.lines().next().unwrap_or_default().trim();
+                let message = format_diagnostic_message(&item.message);
                 format!(
                     "L{}:{} [error] {message}",
                     item.line + 1,
@@ -1301,6 +1376,10 @@ impl SessionState {
             return;
         };
         let Ok(Some((id, config))) = select(document, &plugins.document, extension) else {
+            self.unavailable_warmup
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .insert(extension.to_owned(), Instant::now());
             return;
         };
         {
@@ -1321,7 +1400,12 @@ impl SessionState {
             initialization_options: config.initialization_options,
         };
         let extensions = config.extension_to_language.into_keys().collect();
-        let _ = self.server(launch, extensions);
+        if self.server(launch, extensions).is_err() {
+            self.unavailable_warmup
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .insert(extension.to_owned(), Instant::now());
+        }
     }
 
     async fn close(&self) {
@@ -1386,6 +1470,20 @@ async fn quick_syntax_check(file: &Path, extension: &str, text: &str) -> Option<
             run_quick_checker("bash", &["-n"], file, "shell", SYNTAX_CHECK_TIMEOUT).await
         }
         ".zsh" => run_quick_checker("zsh", &["-n"], file, "shell", SYNTAX_CHECK_TIMEOUT).await,
+        ".toml" => {
+            run_quick_checker(
+                "python3",
+                &[
+                    "-c",
+                    "import sys\ntry:\n import tomllib\nexcept ImportError:\n sys.exit(0)\ntomllib.load(open(sys.argv[1],'rb'))",
+                ],
+                file,
+                "toml",
+                SYNTAX_CHECK_TIMEOUT,
+            )
+            .await
+        }
+        ".go" => run_quick_checker("gofmt", &["-e"], file, "go", SYNTAX_CHECK_TIMEOUT).await,
         _ => None,
     }
 }
@@ -1577,12 +1675,41 @@ fn workspace_symbol_listing(symbols: &[WorkspaceSymbol], root: &Path) -> String 
     lines.join("\n")
 }
 
+fn diagnostic_severity_rank(severity: &str) -> u8 {
+    match severity {
+        "error" => 0,
+        "warning" => 1,
+        "info" | "information" => 2,
+        "hint" => 3,
+        _ => 4,
+    }
+}
+
+fn format_diagnostic_message(raw: &str) -> String {
+    let joined = raw
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .take(2)
+        .collect::<Vec<_>>()
+        .join("; ");
+    if joined.chars().count() <= 220 {
+        joined
+    } else {
+        let mut clipped: String = joined.chars().take(217).collect();
+        clipped.push_str("...");
+        clipped
+    }
+}
+
 fn diagnostic_listing(diagnostics: &[Diagnostic]) -> String {
-    let mut lines: Vec<String> = diagnostics
-        .iter()
+    let mut ordered: Vec<&Diagnostic> = diagnostics.iter().collect();
+    ordered.sort_by_key(|d| (diagnostic_severity_rank(&d.severity), d.line, d.character));
+    let mut lines: Vec<String> = ordered
+        .into_iter()
         .take(MAX_DIAGNOSTICS)
         .map(|diagnostic| {
-            let message = diagnostic.message.lines().next().unwrap_or_default().trim();
+            let message = format_diagnostic_message(&diagnostic.message);
             format!(
                 "L{}:{} [{}] {message}",
                 diagnostic.line + 1,

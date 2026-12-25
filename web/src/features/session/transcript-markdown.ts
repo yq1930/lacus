@@ -4,7 +4,7 @@ import { withFindingsListed, type FindingLabels } from "../../review-findings"
 import { chapterOf } from "./transcript/work"
 
 /** The words the export writes around the transcript, in the reader's language. */
-export type ExportLabels = { user: string; assistant: string; tool: string; error: string; findings: FindingLabels; thinking?: string }
+export type ExportLabels = { user: string; assistant: string; tool: string; error: string; findings: FindingLabels; thinking?: string; auditGate?: string; auditCritic?: string }
 export type TranscriptFormat = "markdown" | "dialogue" | "json"
 export type TranscriptMarkdownOptions = { includeTools?: boolean; includeThinking?: boolean; includeTimestamps?: boolean; format?: TranscriptFormat }
 
@@ -13,6 +13,7 @@ type ExportEntry =
   | { role: "assistant"; text: string; at?: number }
   | { role: "thinking"; text: string; at?: number }
   | { role: "tool"; name: string; input: Record<string, unknown>; text: string; at?: number }
+  | { role: "audit"; stage: "verification-gate" | "critic-review"; title: string; items: readonly string[]; text: string; at?: number }
   | { role: "error"; text: string; at?: number }
   | { role: "chapter"; text: string; summary?: string }
 
@@ -37,6 +38,18 @@ function collectEntries(rows: readonly TimelineRow[], labels: ExportLabels, opti
     } else if (includeTools && row.kind === "tool") {
       if (row.startedAt !== undefined) clock = row.startedAt
       entries.push({ role: "tool", name: row.name, input: row.input, text: brief(row.input), ...(includeTimestamps && clock !== undefined ? { at: clock } : {}) })
+    } else if (includeTools && row.kind === "intelligence-audit") {
+      const title = row.stage === "verification-gate"
+        ? (labels.auditGate ?? "Pre-completion verification gate")
+        : (labels.auditCritic ?? "Independent Critic review")
+      entries.push({
+        role: "audit",
+        stage: row.stage,
+        title,
+        items: row.items,
+        text: row.body.trim(),
+        ...(includeTimestamps && clock !== undefined ? { at: clock } : {}),
+      })
     } else if (includeTools && row.kind === "error") {
       entries.push({ role: "error", text: row.text.trim(), ...(includeTimestamps && clock !== undefined ? { at: clock } : {}) })
     }
@@ -79,6 +92,13 @@ function markdownText(title: string, rows: readonly TimelineRow[], labels: Expor
         say("assistant")
         parts.push(`${stamp(entry.at)}> ${labels.tool} \`${entry.name}\`${entry.text}`)
         break
+      case "audit": {
+        const lines = entry.items.length > 0
+          ? entry.items.map((item, idx) => `> ${idx + 1}. ${item.replace(/\n/g, "\n>    ")}`).join("\n")
+          : `> ${entry.text.replace(/\n/g, "\n> ")}`
+        parts.push(`${stamp(entry.at)}> **${entry.title}**\n>\n${lines}`)
+        break
+      }
       case "error":
         parts.push(`${stamp(entry.at)}> ${labels.error}${entry.text}`)
         break
@@ -104,6 +124,7 @@ function jsonText(rows: readonly TimelineRow[], labels: ExportLabels, options: T
   const turns = entries.map((entry) => {
     const when = entry.role === "chapter" || entry.at === undefined ? {} : { timestamp: new Date(entry.at).toISOString() }
     if (entry.role === "tool") return { role: "tool", name: entry.name, input: entry.input, ...when }
+    if (entry.role === "audit") return { role: "audit", stage: entry.stage, title: entry.title, ...(entry.items.length > 0 ? { items: entry.items } : {}), text: entry.text, ...when }
     if (entry.role === "chapter") return { role: "chapter", title: entry.text, ...(entry.summary === undefined ? {} : { summary: entry.summary }) }
     return { role: entry.role, text: entry.text, ...when }
   })

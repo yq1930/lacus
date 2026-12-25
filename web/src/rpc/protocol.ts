@@ -398,6 +398,9 @@ export type AutoReview = { callId: string; reason: string; blocked: boolean; rul
 
 export type MemberApprovalDetail = { state: "pending"; approvalId: string; descriptor: MemberApprovalDescriptor } | { state: "ended" }
 
+/** Live state of an in-flight Intelligence Boost Critic pass after a turn finishes. */
+export type CriticProgress = { startedAt: number; filesCount?: number; level?: string }
+
 export type Notification =
   | { method: "session.event"; sessionId: string; branchId: string; event: SessionEvent }
   | { method: "session.state"; sessionId: string; branchId: string; running: boolean; stopping: boolean }
@@ -409,4 +412,5 @@ export type Notification =
   | { method: "sessionTitleChanged"; sessionId: string; title: string | undefined; titleRevision: number }
   | { method: "suggestionOffered"; sessionId: string } & SuggestionOffer
   | { method: "suggestionCleared"; sessionId: string; turnId: string }
+  | { method: "intelligenceBoostCritic"; sessionId: string; branchId: string; active: boolean; filesCount?: number; level?: string; verdict?: string; durationMs?: number }
   | { method: "session.closed"; sessionId: string; reason?: string }

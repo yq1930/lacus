@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onDeactivated, ref } from "vue"
 import { useI18n } from "vue-i18n"
-import { CircleAlert, CircleX, FileDiff, Pin, Search, TableOfContents } from "lucide-vue-next"
+import { CircleAlert, CircleX, FileDiff, Pin, Search, Sparkles, TableOfContents } from "lucide-vue-next"
 import { useDialogImeGuard } from "../../../components/dialog-ime"
 import { moveInMenu } from "../../../components/menu-keys"
 import { useSecretMask } from "../../../secret-mask"
@@ -259,10 +259,13 @@ onDeactivated(close)
           <span class="timeline-contents-title">{{ shown(entry.prompt) }}</span>
           <span v-if="entry.reply" class="timeline-contents-summary">{{ shown(entry.reply) }}</span>
           <span v-else-if="kindOf(entry) === 'pinned'" class="timeline-contents-summary">{{ t("timeline.pinnedChapter") }}</span>
-          <span v-if="activeMode !== 'chapters' && (entry.hasError === true || fileCountOf(entry) > 0 || outlineCost(entry) !== undefined)" class="timeline-contents-badges">
+          <span v-if="activeMode !== 'chapters' && (entry.hasError === true || fileCountOf(entry) > 0 || (entry.auditCount ?? 0) > 0 || outlineCost(entry) !== undefined)" class="timeline-contents-badges">
             <span v-if="outlineCost(entry) !== undefined" class="ui-badge timeline-contents-cost" data-size="sm" data-mono :title="t('timeline.outlineCost')">{{ outlineCost(entry) }}</span>
             <span v-if="fileCountOf(entry) > 0" class="ui-badge" data-size="sm" data-tone="info" data-mono :title="t('timeline.outlineEdited', { count: fileCountOf(entry) }, fileCountOf(entry))">
               <FileDiff aria-hidden="true" />{{ fileCountOf(entry) }}
+            </span>
+            <span v-if="(entry.auditCount ?? 0) > 0" class="ui-badge" data-size="sm" data-tone="primary" data-mono :title="t('timeline.outlineAudits', { count: entry.auditCount ?? 0 }, entry.auditCount ?? 0)">
+              <Sparkles aria-hidden="true" />{{ entry.auditCount }}
             </span>
             <span v-if="entry.hasError === true" class="ui-badge" data-size="sm" data-tone="danger" :title="t('timeline.outlineHasError')" :aria-label="t('timeline.outlineHasError')">
               <CircleX aria-hidden="true" />

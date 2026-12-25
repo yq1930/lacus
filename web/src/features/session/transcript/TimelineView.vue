@@ -4,7 +4,7 @@ import { useI18n } from "vue-i18n"
 import { useVirtualizer } from "@tanstack/vue-virtual"
 import { ArrowDown, Ban, Check, ChevronDown, ChevronRight, CircleCheck, CircleX, Copy, FileDiff, GitBranch, GitFork, LoaderCircle, Minimize2, Pin, Play, RotateCcw, ShieldAlert, SlidersHorizontal, Sparkles, Square, TextQuote, Volume2 } from "lucide-vue-next"
 import type { TimelineRow, TranscriptRows } from "../../../projection"
-import { MAIN_BRANCH, type ModelId, type ModelRetry, type RetryCause, type SessionChapter, type SessionPrompt, type UsageTotals } from "../../../rpc/protocol"
+import { MAIN_BRANCH, type CriticProgress, type ModelId, type ModelRetry, type RetryCause, type SessionChapter, type SessionPrompt, type UsageTotals } from "../../../rpc/protocol"
 import { copyText } from "../../../clipboard"
 import { LINK_CONTEXT } from "../../../components/link-context"
 import { replyWords } from "../../../reply-words"
@@ -72,6 +72,8 @@ const props = defineProps<{
   loadingOlder?: boolean
   olderError?: string
   running: boolean
+  /** Live Intelligence Boost Critic audit running right after a turn finishes. */
+  criticActive?: CriticProgress
   /** When the turn under way started, so its elapsed time survives a reload or a switch of Session. */
   runStartedAt?: number
   /** Escape stops the run under way here, which its processing row says. */
@@ -310,7 +312,7 @@ function failureHeading(text: string): string | undefined {
   return classified.headingKey === undefined ? undefined : t(classified.headingKey)
 }
 
-type ContentFilter = "all" | "chat" | "edits" | "errors"
+type ContentFilter = "all" | "chat" | "edits" | "errors" | "audits"
 const contentFilter = ref<ContentFilter>("all")
 
 function matchesContentFilter(entry: DisplayRow, mode: ContentFilter): boolean {
@@ -325,6 +327,7 @@ function matchesContentFilter(entry: DisplayRow, mode: ContentFilter): boolean {
     if (entry.kind === "work") return entry.items.some((item) => item.kind === "tool" && item.category === "edit")
     return entry.kind === "row" && entry.row.kind === "turn-summary" && entry.row.files > 0
   }
+  if (mode === "audits") return entry.kind === "row" && entry.row.kind === "intelligence-audit"
   if (entry.kind === "work") return entry.items.some((item) => item.kind === "tool" && item.status === "error")
   if (entry.kind !== "row") return false
   if (entry.row.kind === "error") return true
@@ -340,15 +343,17 @@ const active = computed(() => groupRows(activeRows.value, view.value))
 const filterStats = computed(() => {
   let edits = 0
   let errors = 0
+  let audits = 0
   for (const list of [settled.value, active.value]) {
     for (const entry of list) {
       if (matchesContentFilter(entry, "edits")) edits++
       if (matchesContentFilter(entry, "errors")) errors++
+      if (matchesContentFilter(entry, "audits")) audits++
     }
   }
-  return { total: settled.value.length + active.value.length, edits, errors }
+  return { total: settled.value.length + active.value.length, edits, errors, audits }
 })
-const showContentFilterBar = computed(() => props.variant !== "panel" && (contentFilter.value !== "all" || (filterStats.value.total >= 4 && (filterStats.value.edits > 0 || filterStats.value.errors > 0))))
+const showContentFilterBar = computed(() => props.variant !== "panel" && (contentFilter.value !== "all" || filterStats.value.audits > 0 || (filterStats.value.total >= 4 && (filterStats.value.edits > 0 || filterStats.value.errors > 0))))
 const visibleSettled = computed(() => contentFilter.value === "all" ? settled.value : settled.value.filter((entry) => matchesContentFilter(entry, contentFilter.value)))
 const visibleActive = computed(() => contentFilter.value === "all" ? active.value : active.value.filter((entry) => matchesContentFilter(entry, contentFilter.value)))
 const count = computed(() => visibleSettled.value.length + visibleActive.value.length)
@@ -509,7 +514,7 @@ provide(COMMAND_PLACE, computed(() => props.sessionId === undefined ? undefined 
 let attached = true
 let ticker: ReturnType<typeof setInterval> | undefined
 function startTicker(): void {
-  if (ticker !== undefined || !attached || !props.running) return
+  if (ticker !== undefined || !attached || (!props.running && props.criticActive === undefined)) return
   now.value = Date.now()
   ticker = setInterval(() => { now.value = Date.now() }, 1000)
 }
@@ -517,15 +522,21 @@ function stopTicker(): void {
   clearInterval(ticker)
   ticker = undefined
 }
-watch(() => props.running, (running) => {
+watch(() => [props.running, props.criticActive !== undefined] as const, ([running, critiquing], previous) => {
   stopTicker()
   now.value = Date.now()
-  runStart.value = running ? now.value : undefined
-  if (running) startTicker()
+  if (running && previous?.[0] !== true) runStart.value = now.value
+  else if (!running) runStart.value = undefined
+  if (running || critiquing) startTicker()
+  if (critiquing && previous?.[1] !== true && following.value) scheduleToEnd()
 }, { immediate: true })
 const elapsed = computed(() => {
   const start = runStart.value === undefined ? undefined : props.runStartedAt ?? runStart.value
   return start === undefined ? "" : formatElapsedSeconds(now.value - start, locale.value)
+})
+const criticElapsed = computed(() => {
+  const active = props.criticActive
+  return active === undefined ? "" : formatElapsedSeconds(Math.max(0, now.value - active.startedAt), locale.value)
 })
 /** The status line's reason for each cause; a failure with an HTTP status names the status instead. */
 const RETRY_REASONS: Record<RetryCause, "network" | "emptyReply" | "cutOff" | "other"> = { http: "other", network: "network", "empty-reply": "emptyReply", "cut-off": "cutOff", other: "other" }
@@ -575,6 +586,24 @@ type IntelligenceAuditRow = Extract<TimelineRow, { kind: "intelligence-audit" }>
 
 function toggleAudit(key: string): void {
   expandedAudits.value = { ...expandedAudits.value, [key]: expandedAudits.value[key] !== true }
+  find.release(key)
+}
+
+const copiedAudit = ref<string>()
+let copiedAuditTimer: ReturnType<typeof setTimeout> | undefined
+async function copyAuditRow(row: IntelligenceAuditRow): Promise<void> {
+  const content = row.items.length > 0
+    ? row.items.map((item, idx) => `${idx + 1}. ${shown(item)}`).join("\n")
+    : shown(row.body)
+  try {
+    await copyText(content)
+    copiedAudit.value = row.key
+    clearTimeout(copiedAuditTimer)
+    copiedAuditTimer = setTimeout(() => { copiedAudit.value = undefined }, 1500)
+    toast.push({ tone: "success", title: t("timeline.audit.copied") })
+  } catch {
+    toast.push({ tone: "danger", title: t("chat.copyFailed") })
+  }
 }
 
 function auditLabel(row: IntelligenceAuditRow): string {
@@ -682,6 +711,7 @@ const find = useTimelineFind({
   firstShown,
   expandedGroups,
   expandedItems,
+  expandedAudits,
   itemExpanded,
   stopFollowing: () => {
     following.value = false
@@ -738,6 +768,7 @@ const activeMarkerSignature = computed(() => {
       const row = entry.row
       if (row.kind === "user") parts.push(`u:${row.key}:${row.sequence}`)
       else if (row.kind === "error") parts.push(`e:${row.key}`)
+      else if (row.kind === "intelligence-audit") parts.push(`ia:${row.key}`)
       else if (row.kind === "turn-summary") parts.push(`s:${row.key}:${row.outcome}:${row.files}:${row.durationMs ?? ""}:${row.usage?.totalTokens ?? ""}`)
       else if (row.kind === "assistant") {
         const trimmed = row.text.trimStart()
@@ -882,6 +913,9 @@ function jumpToRowKey(key: string): boolean {
       continue
     }
     if (entry.key === key) {
+      if (entry.kind === "row" && entry.row.kind === "intelligence-audit") {
+        expandedAudits.value = { ...expandedAudits.value, [entry.row.key]: true }
+      }
       jumpTo(index, "auto")
       return true
     }
@@ -955,23 +989,38 @@ async function jumpToMarker(marker: RailMarker): Promise<void> {
   if (!loaded || !jumpToMessage(marker.sequence)) toast.push({ tone: "danger", title: t("timeline.messageUnavailable") })
 }
 
-/** Jumps to the next turn with an error, wrapping to the first one at the end. */
+/** Jumps directly to the next error row or failed tool step in the visible transcript, expanding collapsed work groups as needed. */
 function jumpToNextError(): boolean {
-  const errors = markers.value.filter((marker) => marker.chapter !== true && marker.hasError === true && marker.index !== undefined)
-  const index = virtualRows.value.find((item) => item.end > readingOffset.value)?.index ?? 0
-  if (errors.length > 0) {
-    const next = errors.find((marker) => (marker.index ?? 0) > index) ?? errors[0]!
-    jumpTo(next.index!)
-    return true
-  }
-  const fallback: number[] = []
-  const entries = [...settled.value, ...active.value]
+  const entries = [...visibleSettled.value, ...visibleActive.value]
+  const targets: Array<{ index: number; groupKey?: string; itemId?: string }> = []
   for (let at = 0; at < entries.length; at++) {
     const entry = entries[at]!
-    if ((entry.kind === "row" && entry.row.kind === "error") || (entry.kind === "work" && entry.items.some((item) => item.kind === "tool" && item.result?.isError === true))) fallback.push(at)
+    if (entry.kind === "row") {
+      if (entry.row.kind === "error" || (entry.row.kind === "shell" && (entry.row.status === "failed" || (entry.row.exit !== undefined && entry.row.exit !== "0")))) {
+        targets.push({ index: at })
+      }
+    } else if (entry.kind === "work") {
+      const failed = entry.items.find((item) => item.kind === "tool" && (item.status === "error" || item.result?.isError === true))
+      if (failed !== undefined) targets.push({ index: at, groupKey: entry.key, itemId: failed.id })
+    }
   }
-  if (fallback.length === 0) return false
-  jumpTo(fallback.find((at) => at > index) ?? fallback[0]!)
+  if (targets.length === 0) {
+    if (contentFilter.value !== "all" && filterStats.value.errors > 0) {
+      contentFilter.value = "all"
+      void nextTick(() => { jumpToNextError() })
+      return true
+    }
+    return false
+  }
+  const current = virtualRows.value.find((item) => item.end > readingOffset.value)?.index ?? -1
+  const next = targets.find((target) => target.index > current) ?? targets[0]!
+  if (next.groupKey !== undefined && expandedGroups.value[next.groupKey] !== true) {
+    expandedGroups.value = { ...expandedGroups.value, [next.groupKey]: true }
+  }
+  if (next.itemId !== undefined) {
+    expandedItems.value = { ...expandedItems.value, [next.itemId]: true }
+  }
+  jumpTo(next.index)
   return true
 }
 
@@ -1531,6 +1580,7 @@ onDeactivated(() => {
   attached = false
   stopTicker()
   stopClock()
+  clearTimeout(copiedAuditTimer)
   clearQuoteCheck()
   hideQuotePill()
   find.close()
@@ -1544,6 +1594,7 @@ onBeforeUnmount(() => {
   attached = false
   stopTicker()
   stopClock()
+  clearTimeout(copiedAuditTimer)
   clearQuoteCheck()
   hideQuotePill()
   detachGlobalListeners()
@@ -1587,6 +1638,7 @@ onBeforeUnmount(() => {
         <button type="button" class="ui-chip timeline-filter-pill" :aria-pressed="contentFilter === 'chat'" @click="contentFilter = 'chat'">{{ t("timeline.filterChat") }}</button>
         <button v-if="filterStats.edits > 0 || contentFilter === 'edits'" type="button" class="ui-chip timeline-filter-pill" :aria-pressed="contentFilter === 'edits'" @click="contentFilter = 'edits'">{{ t("timeline.filterEdits") }}<span class="ui-badge" data-size="sm" data-mono>{{ filterStats.edits }}</span></button>
         <button v-if="filterStats.errors > 0 || contentFilter === 'errors'" type="button" class="ui-chip timeline-filter-pill" :data-tone="filterStats.errors > 0 ? 'danger' : undefined" :aria-pressed="contentFilter === 'errors'" @click="contentFilter = 'errors'">{{ t("timeline.filterErrors") }}<span class="ui-badge" data-size="sm" data-tone="danger" data-mono>{{ filterStats.errors }}</span></button>
+        <button v-if="filterStats.audits > 0 || contentFilter === 'audits'" type="button" class="ui-chip timeline-filter-pill" :aria-pressed="contentFilter === 'audits'" @click="contentFilter = 'audits'">{{ t("timeline.filterAudits") }}<span class="ui-badge" data-size="sm" data-tone="primary" data-mono>{{ filterStats.audits }}</span></button>
         <button v-if="contentFilter !== 'all'" type="button" class="ui-button timeline-filter-reset" data-variant="ghost" data-size="xs" @click="contentFilter = 'all'">{{ t("timeline.filterReset") }}</button>
       </div>
     </div>
@@ -1752,6 +1804,18 @@ onBeforeUnmount(() => {
                 <span aria-hidden="true" />
               </div>
               <div v-if="expandedAudits[entry.row.key] === true" class="compaction-panel audit-panel">
+                <button
+                  type="button"
+                  class="ui-icon-button audit-panel-copy"
+                  data-variant="ghost"
+                  data-size="xs"
+                  :aria-label="t('timeline.audit.copy')"
+                  v-tooltip="t('timeline.audit.copy')"
+                  @click="copyAuditRow(entry.row)"
+                >
+                  <Check v-if="copiedAudit === entry.row.key" class="is-copied" aria-hidden="true" />
+                  <Copy v-else aria-hidden="true" />
+                </button>
                 <ol v-if="entry.row.items.length > 0" class="audit-items">
                   <li v-for="(item, idx) in entry.row.items" :key="idx" class="compaction-panel-text" data-find>{{ shown(item) }}</li>
                 </ol>
@@ -1817,6 +1881,7 @@ onBeforeUnmount(() => {
         />
       </div>
       <div v-if="running && (retryNote !== undefined || !thinkingVisibleAtBottom)" class="processing-row" role="status"><LoaderCircle :size="14" class="is-spinning" aria-hidden="true" /><span v-if="retryNote" class="processing-retry" v-tooltip="retryNote.message || undefined">{{ retryNote.reason }}</span><span v-else class="processing-label">{{ activeStatus }}</span><span class="processing-meta" aria-hidden="true"><template v-if="retryNote">{{ retryNote.wait }} · </template>{{ elapsed }}<template v-if="liveTelemetry"> · <span class="processing-telemetry">{{ liveTelemetry }}</span></template><template v-if="interruptible"> · {{ t("work.interruptHint") }}</template></span></div>
+      <div v-else-if="!running && criticActive" class="processing-row processing-critic" role="status"><Sparkles :size="14" class="is-critic-pulse" aria-hidden="true" /><span class="processing-label">{{ criticActive.filesCount && criticActive.filesCount > 0 ? t("timeline.criticRunningFiles", { count: criticActive.filesCount }, criticActive.filesCount) : t("timeline.criticRunning") }}</span><span v-if="criticElapsed" class="processing-meta" aria-hidden="true">{{ criticElapsed }}</span></div>
     </div>
     <nav v-if="showRail" class="timeline-rail" :data-find="findOpen || undefined" :style="{ height: `${railHeight}px` }" :aria-label="t('timeline.rail')">
       <TimelineContents v-if="markers.length >= RAIL_MIN_MARKERS || contents.length > 0" :entries="markers" :pinned="pinnedSequences" :current="currentMarker" @jump="jumpToMarker" />

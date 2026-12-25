@@ -108,6 +108,19 @@ function boostLabel(level: BoostLevelSetting): string {
   return t("composer.boostBalanced")
 }
 const boostValueLabel = computed(() => boostLabel(boostLevel.value))
+const boostPillTooltip = computed(() => {
+  if (boostLevel.value === "off") return t("composer.cycleBoostOffHint")
+  const settings = currentIntelligenceBoost.value
+  const enabled: string[] = []
+  if (settings?.preCompletionGate !== false) enabled.push(t("details.boostFlagGate"))
+  if (settings?.criticReview !== false) enabled.push(t("details.boostFlagCritic"))
+  if (settings?.smartContextCeiling !== false) enabled.push(t("details.boostFlagCeiling"))
+  if (settings?.modelAwareGuidance !== false) enabled.push(t("details.boostFlagGuidance"))
+  return t("composer.cycleBoostHint", { current: boostValueLabel.value, features: enabled.join(" · ") })
+})
+watch(boostAvailable, (available) => {
+  if (available && currentIntelligenceBoost.value === undefined) void hydrateIntelligenceBoost()
+}, { immediate: true })
 async function chooseBoostLevel(level: BoostLevelSetting): Promise<void> {
   closeToTrigger()
   if (savingBoost.value || level === boostLevel.value) return
@@ -115,6 +128,20 @@ async function chooseBoostLevel(level: BoostLevelSetting): Promise<void> {
   try {
     await editIntelligenceBoost({ level })
     useToastStore().push({ tone: "success", title: t("switcher.optionSet", { setting: t("switcher.intelligenceBoost"), option: boostLabel(level) }) })
+  } catch (cause) {
+    useToastStore().push({ tone: "danger", title: t("composer.boostFailed"), description: cause instanceof Error ? cause.message : String(cause) })
+  } finally {
+    savingBoost.value = false
+  }
+}
+async function cycleBoost(): Promise<void> {
+  if (props.disabled || !boostAvailable.value || savingBoost.value) return
+  const order: readonly BoostLevelSetting[] = ["balanced", "max", "off"]
+  const next = order[(order.indexOf(boostLevel.value) + 1) % order.length]!
+  savingBoost.value = true
+  try {
+    await editIntelligenceBoost({ level: next })
+    useToastStore().push({ tone: "success", title: t("switcher.optionSet", { setting: t("switcher.intelligenceBoost"), option: boostLabel(next) }) })
   } catch (cause) {
     useToastStore().push({ tone: "danger", title: t("composer.boostFailed"), description: cause instanceof Error ? cause.message : String(cause) })
   } finally {
@@ -454,7 +481,7 @@ function onSubmenuKey(event: KeyboardEvent, kind: SubmenuKind): void {
   if (event.key === "ArrowDown" || event.key === "ArrowUp") {
     event.preventDefault?.()
     const panel = event.currentTarget as HTMLElement
-    const items = Array.from(panel.querySelectorAll<HTMLElement>('[role="menuitemradio"]'))
+    const items = Array.from(panel.querySelectorAll<HTMLElement>('[role="menuitemradio"], [role="menuitem"]'))
     if (items.length === 0) return
     const index = items.indexOf(document.activeElement as HTMLElement)
     const step = event.key === "ArrowDown" ? 1 : -1
@@ -644,7 +671,6 @@ defineExpose({ open: () => {
       <span class="model-trigger-label">{{ triggerLabel }}</span>
       <span v-if="effortLabel && efforts.length === 0" class="model-trigger-effort" :data-highest="highestEffort || undefined">{{ effortLabel }}</span>
       <span v-if="tierBadge" class="model-trigger-tier">{{ tierBadge }}</span>
-      <span v-if="boostAvailable && boostLevel === 'max'" class="model-trigger-boost"><Zap :size="11" aria-hidden="true" />{{ t("composer.boostUltraBadge") }}</span>
       <ChevronDown class="model-trigger-chevron" aria-hidden="true" />
     </summary>
     <div ref="content" class="composer-popover-content is-end ui-popover model-content" :data-more-open="moreOpen || undefined" :style="contentStyle" role="menu" :aria-label="t('composer.command.models')" @keydown="onKey">
@@ -945,6 +971,11 @@ defineExpose({ open: () => {
                     <Check v-if="boostLevel === level" :size="15" class="model-submenu-check" aria-hidden="true" />
                   </button>
                 </div>
+                <hr class="ui-menu-separator model-submenu-sep">
+                <RouterLink class="ui-menu-item model-submenu-settings" role="menuitem" to="/settings/agent" @click="close">
+                  <Settings :size="14" aria-hidden="true" />
+                  <span>{{ t("composer.boostSettings") }}</span>
+                </RouterLink>
               </div>
             </div>
           </template>
@@ -1030,6 +1061,22 @@ defineExpose({ open: () => {
     <TriangleAlert v-if="highestEffort" :size="11" aria-hidden="true" />
     <span>{{ effortValueLabel }}</span>
   </button>
+  <button
+    v-if="boostAvailable && boostLevel !== 'balanced'"
+    type="button"
+    class="ui-button boost-cycle-pill"
+    data-variant="ghost"
+    data-size="xs"
+    :data-ultra="boostLevel === 'max' || undefined"
+    :data-off="boostLevel === 'off' || undefined"
+    :disabled="disabled || savingBoost"
+    :aria-label="boostPillTooltip"
+    v-tooltip="boostPillTooltip"
+    @click.stop="cycleBoost()"
+  >
+    <Zap v-if="boostLevel === 'max'" :size="11" aria-hidden="true" />
+    <span>{{ boostLevel === "max" ? t("composer.boostUltraBadge") : t("composer.boostOffBadge") }}</span>
+  </button>
   </div>
 </template>
 
@@ -1038,6 +1085,9 @@ defineExpose({ open: () => {
 .effort-cycle-pill { flex: none; padding-inline: 7px; border-radius: var(--radius-pill); color: var(--muted-foreground); font-size: var(--text-xs); font-weight: var(--weight-medium); gap: 3px; white-space: nowrap; }
 .effort-cycle-pill[data-active] { background: var(--primary-soft); color: var(--primary-ink); }
 .effort-cycle-pill[data-highest] { background: var(--warning-soft); color: color-mix(in oklab, var(--warning) 76%, var(--foreground)); }
+.boost-cycle-pill { flex: none; padding-inline: 7px; border-radius: var(--radius-pill); color: var(--muted-foreground); font-size: var(--text-xs); font-weight: var(--weight-medium); gap: 3px; white-space: nowrap; }
+.boost-cycle-pill[data-ultra] { background: var(--warning-soft); color: color-mix(in oklab, var(--warning) 76%, var(--foreground)); }
+.boost-cycle-pill[data-off] { background: var(--muted); color: var(--muted-foreground); }
 .model-match { padding: 0 1px; border-radius: 2px; background: var(--primary-soft); color: var(--primary-ink); }
 .model-trigger { max-width: min(300px, 38vw); gap: 5px; padding-inline: 10px; border-radius: var(--radius-pill); color: var(--foreground); font-size: var(--text-sm); }
 .model-trigger[data-trailing] { padding-inline: 10px 8px; }
@@ -1045,8 +1095,9 @@ defineExpose({ open: () => {
 .model-trigger-effort { display: inline-flex; flex: none; align-items: center; gap: 3px; color: var(--muted-foreground); font-size: var(--text-xs); font-weight: var(--weight-regular); line-height: 1.2; white-space: nowrap; }
 .model-trigger-effort[data-highest] { color: color-mix(in oklab, var(--warning) 76%, var(--foreground)); }
 .model-trigger-tier { flex: none; color: var(--muted-foreground); font-size: var(--text-xs); line-height: 1.2; white-space: nowrap; }
-.model-trigger-boost { display: inline-flex; flex: none; align-items: center; gap: 2px; height: 18px; padding: 0 5px; border-radius: var(--radius-pill); background: var(--primary-soft); color: var(--primary-ink); font-size: var(--text-2xs); font-weight: var(--weight-medium); line-height: 1.15; white-space: nowrap; }
-.model-submenu-value[data-ultra] { color: var(--primary-ink); font-weight: var(--weight-medium); }
+.model-submenu-value[data-ultra] { color: color-mix(in oklab, var(--warning) 76%, var(--foreground)); font-weight: var(--weight-medium); }
+.model-submenu-sep { margin-block: var(--space-1); }
+.model-submenu-settings { font-size: var(--text-sm); color: inherit; text-decoration: none; }
 .model-trigger-chevron { width: 13px; height: 13px; flex: none; color: var(--muted-foreground); transition: transform var(--duration-press) var(--ease-out); }
 .model-menu[open] .model-trigger { background: var(--hover); color: var(--foreground); }
 .model-menu[open] .model-trigger-chevron { transform: rotate(180deg); }

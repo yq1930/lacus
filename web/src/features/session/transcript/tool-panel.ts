@@ -129,7 +129,9 @@ export function hasToolDetails(item: ToolItem): boolean {
     case "command":
       return inputString(item, "command") !== undefined || hasOutput
     case "search":
-      return inputString(item, "pattern") !== undefined || inputString(item, "path") !== undefined || hasOutput
+      return inputString(item, "pattern") !== undefined || inputString(item, "path") !== undefined || inputString(item, "query") !== undefined || hasOutput
+    case "web":
+      return inputString(item, "query") !== undefined || inputString(item, "url") !== undefined || hasOutput
     case "question":
       return (Array.isArray(item.input.questions) && item.input.questions.some((entry) => typeof entry === "object" && entry !== null && typeof (entry as Record<string, unknown>).question === "string")) || (isError && hasOutput)
     case "file": {
@@ -179,8 +181,31 @@ export function toolPanel(item: ToolItem, t: Translate): ToolPanel {
         return [...(command === undefined ? [] : [{ id: "input", label: t("prompt.input"), copy: command, body: "command" as const }]), ...outputSection]
       }
       case "search": {
+        if (name === "lsp") {
+          const path = inputString(item, "path")
+          const query = inputString(item, "query")
+          const line = typeof item.input.line === "number" && Number.isFinite(item.input.line) && item.input.line >= 1 ? `:${Math.floor(item.input.line)}` : ""
+          const character = typeof item.input.character === "number" && Number.isFinite(item.input.character) && item.input.character >= 1 ? `:${Math.floor(item.input.character)}` : ""
+          const target = query ?? (path === undefined ? undefined : `${path}${line}${character}`)
+          return [...(target === undefined ? [] : [{ id: "input", label: t("prompt.input"), copy: target, body: "search" as const }]), ...outputSection]
+        }
         const pattern = inputString(item, "pattern") ?? inputString(item, "path")
         return [...(pattern === undefined ? [] : [{ id: "input", label: t("prompt.input"), copy: pattern, body: "search" as const }]), ...outputSection]
+      }
+      case "web": {
+        const lines: string[] = []
+        const query = inputString(item, "query")
+        const url = inputString(item, "url")
+        const question = inputString(item, "question") ?? inputString(item, "prompt")
+        if (query !== undefined) lines.push(query)
+        if (url !== undefined) lines.push(url)
+        if (question !== undefined) lines.push(question)
+        const domains = Array.isArray(item.input.allowedDomains)
+          ? item.input.allowedDomains.filter((d): d is string => typeof d === "string" && d.trim() !== "")
+          : []
+        if (domains.length > 0) lines.push(`domains: ${domains.join(", ")}`)
+        const summary = lines.join("\n")
+        return [...(summary === "" ? [] : [{ id: "input", label: t("prompt.input"), copy: summary, body: "pre" as const }]), ...outputSection]
       }
       case "question": {
         const copy = qa.map((pair) => pair.answer === "" ? pair.question : `${pair.question}\n→ ${pair.answer}`).join("\n\n")

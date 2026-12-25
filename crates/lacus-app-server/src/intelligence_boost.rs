@@ -12,6 +12,7 @@ use lacus_agent_capabilities::{
     host::{AuxiliaryModelHost, AuxiliaryRequest, HostFuture, LoadPrompt},
     prompt_guide::{GuideEntries, GuideEntry, GuideScope},
     prompt_registry::{self, PromptRegistry},
+    session_broadcast::{self, SessionNotice},
     timeline_tree::TreeCommands,
 };
 use lacus_agent_runtime::{
@@ -32,7 +33,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
@@ -49,9 +50,9 @@ const VERIFICATION_GATE_OPEN: &str = "<lacus-verification-gate>";
 const CRITIC_REVIEW_OPEN: &str = "<lacus-critic-review>";
 const CRITIC_TIMEOUT_BALANCED: Duration = Duration::from_secs(40);
 const CRITIC_TIMEOUT_MAX: Duration = Duration::from_secs(55);
-const MAX_CRITIC_CONTEXT_CHARS: usize = 18_000;
+const MAX_CRITIC_CONTEXT_CHARS: usize = 19_000;
 const MAX_TASK_FILE_DIFFS: usize = 14;
-const MAX_PER_FILE_DIFF_CHARS: usize = 1_800;
+const MAX_PER_FILE_DIFF_CHARS: usize = 3_200;
 const MAX_TASK_EXEC_HISTORY: usize = 8;
 
 const GATE_GUIDE: &str = "<lacus-verification-gate>: an automated pre-completion check from Lacus after a turn ended with unverified edits, unresolved edit diagnostics, or unfinished checklist items. Address every listed gap directly, run concrete verification, and then deliver your concise final response.";
@@ -544,6 +545,7 @@ impl DynPlugin for IntelligenceBoostBranchPlugin {
 
             let stop = CancellationToken::new();
             let owner = Arc::new(BranchOwner {
+                ctx: ctx.clone(),
                 session_id: identity.session_id.clone(),
                 branch_id: identity.branch_id.clone(),
                 timeline,
@@ -583,6 +585,7 @@ impl DynPlugin for IntelligenceBoostBranchPlugin {
                 "turn/start",
                 "turn/end",
                 "stop/interrupt",
+                "step/model-start",
                 "step/tool-call",
                 "step/tool-result",
                 "step/text",
@@ -667,6 +670,7 @@ impl DynPlugin for IntelligenceBoostBranchPlugin {
 }
 
 struct BranchOwner {
+    ctx: Ctx,
     session_id: String,
     branch_id: String,
     timeline: Arc<Timeline>,
@@ -717,22 +721,69 @@ impl BranchFold {
 }
 
 #[derive(Default, Clone)]
+struct FileDiffLog {
+    segments: VecDeque<String>,
+    total_edits: usize,
+    total_chars: usize,
+}
+
+impl FileDiffLog {
+    fn push_segment(&mut self, segment: String) {
+        let clipped = clip_chars(segment.trim(), MAX_PER_FILE_DIFF_CHARS);
+        let chars = clipped.chars().count();
+        self.total_edits += 1;
+        while !self.segments.is_empty() && self.total_chars + chars > MAX_PER_FILE_DIFF_CHARS {
+            if let Some(removed) = self.segments.pop_front() {
+                self.total_chars = self.total_chars.saturating_sub(removed.chars().count());
+            }
+        }
+        self.total_chars += chars;
+        self.segments.push_back(clipped);
+    }
+
+    fn replace_with(&mut self, segment: String) {
+        let clipped = clip_chars(segment.trim(), MAX_PER_FILE_DIFF_CHARS);
+        self.total_edits += 1;
+        self.total_chars = clipped.chars().count();
+        self.segments.clear();
+        self.segments.push_back(clipped);
+    }
+
+    fn render(&self) -> String {
+        let omitted = self.total_edits.saturating_sub(self.segments.len());
+        let mut out = String::new();
+        if omitted > 0 {
+            out.push_str(&format!(
+                "... ({omitted} earlier edit(s) to this file omitted) ...\n"
+            ));
+        }
+        for (idx, seg) in self.segments.iter().enumerate() {
+            if idx > 0 {
+                out.push_str("\n--- next edit ---\n");
+            }
+            out.push_str(seg);
+        }
+        out
+    }
+}
+
+#[derive(Default, Clone)]
 struct TurnTelemetry {
     active: bool,
     edited_files: BTreeSet<String>,
     code_files_edited: BTreeSet<String>,
-    unresolved_diagnostics: HashMap<String, String>,
-    last_edit_seq: u64,
-    last_passing_verify_exec_seq: u64,
-    last_exec_failed: Option<String>,
     total_tool_calls: usize,
     reply_text: String,
-    /// Tracks cumulative code files, latest unified diffs / new-file excerpts,
-    /// recent exec output highlights, and newly introduced placeholder stubs
-    /// across the current user task (including gate/critic repair follow-ups).
+    /// Task-scoped telemetry preserved across Gate/Critic repair follow-ups
+    /// until the next operator message arrives, preventing bypasses and giving
+    /// Critic full visibility over every edit and check of the task.
     task_code_files: BTreeSet<String>,
-    task_file_diffs: BTreeMap<String, String>,
+    task_file_diffs: BTreeMap<String, FileDiffLog>,
     task_exec_history: VecDeque<String>,
+    task_unresolved_diagnostics: HashMap<String, String>,
+    task_last_edit_seq: u64,
+    task_last_passing_verify_exec_seq: u64,
+    task_last_exec_failed: Option<String>,
     introduced_stubs: BTreeMap<String, BTreeSet<String>>,
 }
 
@@ -793,6 +844,10 @@ impl BranchFold {
                         self.turn.task_code_files.clear();
                         self.turn.task_file_diffs.clear();
                         self.turn.task_exec_history.clear();
+                        self.turn.task_unresolved_diagnostics.clear();
+                        self.turn.task_last_edit_seq = 0;
+                        self.turn.task_last_passing_verify_exec_seq = 0;
+                        self.turn.task_last_exec_failed = None;
                         self.turn.introduced_stubs.clear();
                     }
                 } else {
@@ -811,6 +866,11 @@ impl BranchFold {
                 let task_code_files = std::mem::take(&mut self.turn.task_code_files);
                 let task_file_diffs = std::mem::take(&mut self.turn.task_file_diffs);
                 let task_exec_history = std::mem::take(&mut self.turn.task_exec_history);
+                let task_unresolved_diagnostics =
+                    std::mem::take(&mut self.turn.task_unresolved_diagnostics);
+                let task_last_edit_seq = self.turn.task_last_edit_seq;
+                let task_last_passing_verify_exec_seq = self.turn.task_last_passing_verify_exec_seq;
+                let task_last_exec_failed = self.turn.task_last_exec_failed.take();
                 let introduced_stubs = std::mem::take(&mut self.turn.introduced_stubs);
                 self.pending_calls.clear();
                 self.turn = TurnTelemetry {
@@ -818,9 +878,20 @@ impl BranchFold {
                     task_code_files,
                     task_file_diffs,
                     task_exec_history,
+                    task_unresolved_diagnostics,
+                    task_last_edit_seq,
+                    task_last_passing_verify_exec_seq,
+                    task_last_exec_failed,
                     introduced_stubs,
                     ..TurnTelemetry::default()
                 };
+            }
+            EventKind::ModelStart(_) => {
+                if self.turn.active {
+                    // Keep only the final model reply so intermediate narration
+                    // before tool calls never crowds out the proposed answer.
+                    self.turn.reply_text.clear();
+                }
             }
             EventKind::Text(data) => {
                 if self.turn.active && self.turn.reply_text.len() < 8_000 {
@@ -831,6 +902,7 @@ impl BranchFold {
                 if !self.turn.active {
                     return;
                 }
+                self.turn.reply_text.clear();
                 for call in &data.calls {
                     self.turn.total_tool_calls += 1;
                     self.pending_calls.insert(call.id.clone(), call.clone());
@@ -865,12 +937,14 @@ impl BranchFold {
                             if is_code_or_config_path(&path) {
                                 self.turn.code_files_edited.insert(path.clone());
                                 self.turn.task_code_files.insert(path.clone());
-                                self.turn.last_edit_seq = event.sequence;
+                                self.turn.task_last_edit_seq = event.sequence;
                             }
                             if let Some(diag) = extract_post_edit_diagnostic(&text) {
-                                self.turn.unresolved_diagnostics.insert(path.clone(), diag);
+                                self.turn
+                                    .task_unresolved_diagnostics
+                                    .insert(path.clone(), diag);
                             } else {
-                                self.turn.unresolved_diagnostics.remove(&path);
+                                self.turn.task_unresolved_diagnostics.remove(&path);
                             }
                             let structured_diff = item
                                 .result
@@ -879,32 +953,51 @@ impl BranchFold {
                                 .and_then(|map| map.get("diff"))
                                 .and_then(serde_json::Value::as_str)
                                 .filter(|diff| !diff.trim().is_empty());
-                            let new_file_content = (call.name == "write" && structured_diff.is_none())
-                                .then(|| {
-                                    call.input
-                                        .get("content")
-                                        .and_then(serde_json::Value::as_str)
-                                })
-                                .flatten();
+                            let is_created_file = item
+                                .result
+                                .structured_content
+                                .as_ref()
+                                .and_then(|map| map.get("created"))
+                                .and_then(serde_json::Value::as_bool)
+                                .unwrap_or(true);
+                            let full_write_content = (call.name == "write"
+                                && structured_diff.is_none())
+                            .then(|| {
+                                call.input
+                                    .get("content")
+                                    .and_then(serde_json::Value::as_str)
+                            })
+                            .flatten();
                             if is_executable_code_path(&path) {
                                 update_introduced_stubs(
                                     &mut self.turn.introduced_stubs,
                                     &path,
                                     structured_diff,
-                                    new_file_content,
+                                    full_write_content,
+                                    is_created_file,
                                 );
                             }
-                            let diff_record = if let Some(diff) = structured_diff {
-                                clip_chars(diff.trim(), MAX_PER_FILE_DIFF_CHARS)
-                            } else if let Some(content) = new_file_content {
-                                format_new_file_excerpt(&path, content, MAX_PER_FILE_DIFF_CHARS)
-                            } else {
-                                clip_chars(text.trim(), MAX_PER_FILE_DIFF_CHARS)
-                            };
                             if self.turn.task_file_diffs.len() < MAX_TASK_FILE_DIFFS
                                 || self.turn.task_file_diffs.contains_key(&path)
                             {
-                                self.turn.task_file_diffs.insert(path, diff_record);
+                                let log = self.turn.task_file_diffs.entry(path.clone()).or_default();
+                                if let Some(diff) = structured_diff {
+                                    log.push_segment(diff.to_owned());
+                                } else if let Some(content) = full_write_content {
+                                    let tag = if is_created_file {
+                                        "NEW FILE"
+                                    } else {
+                                        "REWRITTEN FILE"
+                                    };
+                                    log.replace_with(format_file_excerpt(
+                                        tag,
+                                        &path,
+                                        content,
+                                        MAX_PER_FILE_DIFF_CHARS,
+                                    ));
+                                } else {
+                                    log.push_segment(text.clone());
+                                }
                             }
                         }
                         "exec" => {
@@ -931,7 +1024,7 @@ impl BranchFold {
                                 } else {
                                     summary.clone()
                                 };
-                                self.turn.last_exec_failed =
+                                self.turn.task_last_exec_failed =
                                     Some(format!("`{compact_cmd}`{exit_tag} -> {preview}"));
                                 push_rolling_exec(
                                     &mut self.turn.task_exec_history,
@@ -942,13 +1035,13 @@ impl BranchFold {
                                 if !zero_test
                                     && is_verification_command(
                                         command,
-                                        &self.turn.code_files_edited,
+                                        &self.turn.task_code_files,
                                     )
                                 {
-                                    self.turn.last_passing_verify_exec_seq = event.sequence;
-                                    self.turn.last_exec_failed = None;
+                                    self.turn.task_last_passing_verify_exec_seq = event.sequence;
+                                    self.turn.task_last_exec_failed = None;
                                     // A passing build/test clears stale single-file diagnostics.
-                                    self.turn.unresolved_diagnostics.clear();
+                                    self.turn.task_unresolved_diagnostics.clear();
                                 }
                                 let status = if zero_test { "PASS - 0 TESTS" } else { "PASS" };
                                 push_rolling_exec(
@@ -982,8 +1075,8 @@ impl BranchFold {
         {
             return None;
         }
-        let needs_post_edit_verification = !self.turn.code_files_edited.is_empty()
-            && self.turn.last_passing_verify_exec_seq < self.turn.last_edit_seq;
+        let needs_post_edit_verification = !self.turn.task_code_files.is_empty()
+            && self.turn.task_last_passing_verify_exec_seq < self.turn.task_last_edit_seq;
         let introduced_stubs: Vec<(String, Vec<String>)> = self
             .turn
             .introduced_stubs
@@ -1002,18 +1095,18 @@ impl BranchFold {
                 .turn
                 .task_file_diffs
                 .iter()
-                .map(|(k, v)| (k.clone(), v.clone()))
+                .map(|(k, v)| (k.clone(), v.render()))
                 .collect(),
             exec_history: self.turn.task_exec_history.iter().cloned().collect(),
             unresolved_diagnostics: self
                 .turn
-                .unresolved_diagnostics
+                .task_unresolved_diagnostics
                 .iter()
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect(),
             introduced_stubs,
             needs_post_edit_verification,
-            last_exec_failed: self.turn.last_exec_failed.clone(),
+            last_exec_failed: self.turn.task_last_exec_failed.clone(),
             incomplete_todos: self.incomplete_todos.clone(),
             total_tool_calls: self.turn.total_tool_calls,
             reply_text: self.turn.reply_text.clone(),
@@ -1074,13 +1167,18 @@ impl BranchOwner {
                 ));
             }
             if snapshot.needs_post_edit_verification {
+                let files = if snapshot.code_files_edited.is_empty() {
+                    &snapshot.task_code_files
+                } else {
+                    &snapshot.code_files_edited
+                };
                 gaps.push(format!(
                     "Code files were edited ({}) without a passing build, typecheck, lint, or test command executed after the final edit. Run the appropriate repository verification command now and fix any errors.",
-                    snapshot.code_files_edited.join(", ")
+                    files.join(", ")
                 ));
             }
             if let Some(failed_cmd) = &snapshot.last_exec_failed
-                && !snapshot.code_files_edited.is_empty()
+                && !snapshot.task_code_files.is_empty()
             {
                 gaps.push(format!(
                     "The most recent command failed and has not been resolved with a passing check: {failed_cmd}"
@@ -1099,6 +1197,14 @@ impl BranchOwner {
                 ));
             }
             if !gaps.is_empty() {
+                self.emit_notice(
+                    "gate_triggered",
+                    json!({
+                        "branchId": self.branch_id,
+                        "turnStartSeq": snapshot.turn_start_seq,
+                        "gapsCount": gaps.len(),
+                    }),
+                );
                 let body = format!(
                     "{VERIFICATION_GATE_OPEN}\nPre-completion verification gate paused finalization because concrete gaps were detected:\n{}\n\nResolve these items, verify with real command output, update `todo_write` if active, and then provide your final verified response.\n</lacus-verification-gate>",
                     gaps.iter()
@@ -1135,9 +1241,9 @@ impl BranchOwner {
             return;
         };
         let audit_prompt = build_critic_prompt(&snapshot);
-        let (critic_effort, critic_max_tokens, critic_timeout) = match config.level {
-            BoostLevel::Max => ("max", 4_096, CRITIC_TIMEOUT_MAX),
-            _ => ("high", 3_072, CRITIC_TIMEOUT_BALANCED),
+        let (critic_effort, critic_max_tokens, critic_timeout, level_name) = match config.level {
+            BoostLevel::Max => ("max", 4_096, CRITIC_TIMEOUT_MAX, "max"),
+            _ => ("high", 3_072, CRITIC_TIMEOUT_BALANCED, "balanced"),
         };
         let aux_request = AuxiliaryRequest {
             system: Some(CRITIC_SYSTEM_PROMPT.to_owned()),
@@ -1155,6 +1261,16 @@ impl BranchOwner {
             reasoning_effort: Some(critic_effort.to_owned()),
         };
 
+        let critic_started = Instant::now();
+        self.emit_notice(
+            "critic_started",
+            json!({
+                "branchId": self.branch_id,
+                "turnStartSeq": snapshot.turn_start_seq,
+                "filesCount": snapshot.task_code_files.len(),
+                "level": level_name,
+            }),
+        );
         let critic_cancel = self.stop.child_token();
         let reply = match tokio::time::timeout(
             critic_timeout,
@@ -1166,11 +1282,13 @@ impl BranchOwner {
         {
             Ok(Ok(reply)) => reply,
             Ok(Err(error)) => {
+                self.emit_critic_finished(snapshot.turn_start_seq, "skipped", critic_started);
                 tracing::debug!(error = %error, "IntelligenceBoost critic pass skipped due to auxiliary error");
                 return;
             }
             Err(_) => {
                 critic_cancel.cancel();
+                self.emit_critic_finished(snapshot.turn_start_seq, "timeout", critic_started);
                 tracing::debug!("IntelligenceBoost critic pass timed out; keeping completed reply");
                 return;
             }
@@ -1179,16 +1297,43 @@ impl BranchOwner {
         if self.stop.is_cancelled()
             || self.branch_moved_on(snapshot.turn_start_seq, snapshot.trigger_seq)
         {
+            self.emit_critic_finished(snapshot.turn_start_seq, "skipped", critic_started);
             return;
         }
         let Some(issues) = parse_critic_revision(&reply.text) else {
+            self.emit_critic_finished(snapshot.turn_start_seq, "pass", critic_started);
             return;
         };
+        self.emit_critic_finished(snapshot.turn_start_seq, "revise", critic_started);
         let body = format!(
             "{CRITIC_REVIEW_OPEN}\nAn independent pre-delivery audit flagged potential issues in the completed work:\n\n{issues}\n\nInspect the actual files to verify each finding. Fix every confirmed bug, missed requirement, or edge case, re-run verification checks, and then deliver your corrected final summary.\n</lacus-critic-review>"
         );
         self.submit_followup(snapshot.turn_start_seq, snapshot.trigger_seq, body)
             .await;
+    }
+
+    fn emit_notice(&self, kind: &str, data: serde_json::Value) {
+        session_broadcast::notify(
+            &self.ctx,
+            &self.session_id,
+            SessionNotice {
+                source: "IntelligenceBoost".into(),
+                kind: kind.into(),
+                data,
+            },
+        );
+    }
+
+    fn emit_critic_finished(&self, turn_start_seq: u64, verdict: &str, started: Instant) {
+        self.emit_notice(
+            "critic_finished",
+            json!({
+                "branchId": self.branch_id,
+                "turnStartSeq": turn_start_seq,
+                "verdict": verdict,
+                "durationMs": started.elapsed().as_millis() as u64,
+            }),
+        );
     }
 
     async fn submit_followup(&self, turn_start_seq: u64, trigger_seq: u64, text: String) {
@@ -1232,13 +1377,50 @@ fn build_critic_prompt(snapshot: &TurnAuditSnapshot) -> String {
             .join("\n\n");
         sections.push(format!(
             "## Actual Code Changes (Unified Diffs & New Files)\n{}",
-            clip_chars(&joined, 9_500)
+            clip_chars(&joined, 10_500)
         ));
     }
     if !snapshot.exec_history.is_empty() {
         sections.push(format!(
             "## Commands Executed & Output Highlights\n- {}",
             clip_chars(&snapshot.exec_history.join("\n- "), 2_800)
+        ));
+    } else if !snapshot.task_code_files.is_empty() {
+        sections.push(
+            "## Commands Executed & Output Highlights\n(none — no verification commands executed)"
+                .to_owned(),
+        );
+    }
+    let mut signals = Vec::new();
+    if snapshot.needs_post_edit_verification {
+        signals.push("No passing verification command has run since the latest code edit.".into());
+    }
+    if !snapshot.unresolved_diagnostics.is_empty() {
+        signals.push(format!(
+            "Unresolved edit diagnostics remain on: {}",
+            snapshot
+                .unresolved_diagnostics
+                .iter()
+                .map(|(p, _)| p.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    if !snapshot.introduced_stubs.is_empty() {
+        signals.push(format!(
+            "Potential unimplemented stubs detected in: {}",
+            snapshot
+                .introduced_stubs
+                .iter()
+                .map(|(p, _)| p.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    if !signals.is_empty() {
+        sections.push(format!(
+            "## Automated Harness Signals\n- {}",
+            signals.join("\n- ")
         ));
     }
     if !snapshot.reply_text.is_empty() {
@@ -1301,8 +1483,8 @@ fn extract_exec_summary(text: &str, is_error: bool) -> String {
     clip_chars(&selected.join(" | "), 320)
 }
 
-fn format_new_file_excerpt(path: &str, content: &str, max_chars: usize) -> String {
-    let header = format!("[NEW FILE] {path}\n");
+fn format_file_excerpt(tag: &str, path: &str, content: &str, max_chars: usize) -> String {
+    let header = format!("[{tag}] {path}\n");
     let budget = max_chars.saturating_sub(header.chars().count());
     let total = content.chars().count();
     if total <= budget {
@@ -1359,7 +1541,8 @@ fn update_introduced_stubs(
     stubs: &mut BTreeMap<String, BTreeSet<String>>,
     path: &str,
     diff: Option<&str>,
-    new_file_content: Option<&str>,
+    full_write_content: Option<&str>,
+    is_created_file: bool,
 ) {
     if let Some(diff) = diff {
         let entry = stubs.entry(path.to_owned()).or_default();
@@ -1379,12 +1562,24 @@ fn update_introduced_stubs(
         if entry.is_empty() {
             stubs.remove(path);
         }
-    } else if let Some(content) = new_file_content {
-        let found: BTreeSet<String> = content.lines().filter_map(detect_stub_marker).collect();
-        if found.is_empty() {
-            stubs.remove(path);
-        } else {
-            stubs.insert(path.to_owned(), found);
+    } else if let Some(content) = full_write_content {
+        if is_created_file {
+            let found: BTreeSet<String> = content.lines().filter_map(detect_stub_marker).collect();
+            if found.is_empty() {
+                stubs.remove(path);
+            } else {
+                stubs.insert(path.to_owned(), found);
+            }
+        } else if let Some(existing) = stubs.get_mut(path) {
+            // Rewriting an existing file without a diff (>256KiB or unchanged):
+            // never report pre-existing historical stubs as newly introduced,
+            // only prune previously tracked stubs that have now been resolved.
+            let current_stubs: BTreeSet<String> =
+                content.lines().filter_map(detect_stub_marker).collect();
+            existing.retain(|sig| current_stubs.contains(sig));
+            if existing.is_empty() {
+                stubs.remove(path);
+            }
         }
     }
 }
@@ -1454,18 +1649,49 @@ fn parse_critic_revision(raw: &str) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    let mut lines = trimmed.lines();
-    let first = lines.next()?.trim().to_ascii_uppercase();
-    if first.starts_with("VERDICT: PASS") || first == "PASS" {
-        return None;
-    }
-    if first.starts_with("VERDICT: REVISE") || first == "REVISE" {
-        let rest = lines.collect::<Vec<_>>().join("\n").trim().to_owned();
-        if rest.is_empty() {
+    let lines: Vec<&str> = trimmed.lines().collect();
+    for (idx, line) in lines.iter().enumerate() {
+        let cleaned = line
+            .trim()
+            .trim_matches(|c: char| matches!(c, '#' | '*' | '_' | '`' | '>' | ' ' | '\t'))
+            .replace('：', ":");
+        let upper = cleaned.to_ascii_uppercase();
+        if upper == "PASS" || upper.starts_with("VERDICT: PASS") || upper.starts_with("VERDICT:PASS")
+        {
             return None;
         }
-        return Some(clip_chars(&rest, 2_400));
+        let inline_tail = if upper.starts_with("VERDICT: REVISE") {
+            Some(cleaned["VERDICT: REVISE".len()..].trim_start_matches([':', '-', ' ', '\t']))
+        } else if upper.starts_with("VERDICT:REVISE") {
+            Some(cleaned["VERDICT:REVISE".len()..].trim_start_matches([':', '-', ' ', '\t']))
+        } else if upper == "REVISE" {
+            Some("")
+        } else {
+            None
+        };
+        if let Some(inline) = inline_tail {
+            let mut body_parts = Vec::new();
+            if !inline.is_empty() {
+                body_parts.push(inline);
+            }
+            for trailing in &lines[idx + 1..] {
+                let t = trailing.trim();
+                if t.starts_with("```") {
+                    continue;
+                }
+                body_parts.push(trailing);
+            }
+            let body = body_parts.join("\n").trim().to_owned();
+            if body.is_empty() {
+                return None;
+            }
+            return Some(clip_chars(&body, 2_400));
+        }
     }
+    tracing::debug!(
+        preview = %clip_chars(trimmed, 200),
+        "IntelligenceBoost critic reply lacked a recognizable VERDICT line"
+    );
     None
 }
 

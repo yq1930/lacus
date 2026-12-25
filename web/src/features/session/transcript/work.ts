@@ -382,7 +382,7 @@ function toolPrimary(category: ToolCategory, input: Record<string, unknown>, res
       .find((candidate): candidate is string => typeof candidate === "string" && candidate.trim() !== "")
     return fallback === undefined ? undefined : clip(fallback.trim())
   }
-  // Todo lists and file delivery / generic tools: surface concrete active target when present.
+  // Todo lists, plan tools, multimodal image tools, and other generic tools: surface concrete active target.
   if (category === "unknown") {
     if (Array.isArray(input.todos)) {
       const todos = input.todos.filter((entry): entry is Record<string, unknown> => typeof entry === "object" && entry !== null)
@@ -390,8 +390,19 @@ function toolPrimary(category: ToolCategory, input: Record<string, unknown>, res
       const content = typeof activeTodo?.content === "string" ? activeTodo.content.trim() : ""
       if (content !== "") return clip(content)
     }
+    if (typeof input.plan === "string" && input.plan.trim() !== "") {
+      const heading = input.plan.split("\n").map((line) => line.trim()).find((line) => line !== "")
+      if (heading !== undefined) return clip(heading.replace(/^#+\s*/, ""))
+    }
+    if (Array.isArray(input.image_paths)) {
+      const imgs = input.image_paths.filter((entry): entry is string => typeof entry === "string" && entry.trim() !== "")
+      if (imgs.length > 0) return clip(imgs.map((img) => compactPath(img.trim())).join(", "))
+    }
+    if (typeof input.mode === "string" && input.mode.trim() !== "" && typeof input.image_path === "string" && input.image_path.trim() !== "") {
+      return clip(`${input.mode.trim()} · ${compactPath(input.image_path.trim())}`)
+    }
     if (paths.length > 0) return clip(paths.map((path) => compactPath(path)).join(", "))
-    for (const key of ["image_path", "path", "output_path", "query", "url", "command", "title", "question", "prompt", "action", "mode", "name"] as const) {
+    for (const key of ["image_path", "path", "output_path", "reason", "query", "url", "command", "title", "question", "prompt", "action", "mode", "name"] as const) {
       const candidate = input[key]
       if (typeof candidate !== "string" || candidate.trim() === "") continue
       const trimmed = candidate.trim()
@@ -401,6 +412,15 @@ function toolPrimary(category: ToolCategory, input: Record<string, unknown>, res
     }
     return undefined
   }
+  if (category === "search" && typeof input.operation === "string") {
+    const query = typeof input.query === "string" ? input.query.trim() : ""
+    if (query !== "") return clip(query)
+    const path = typeof input.path === "string" ? input.path.trim() : ""
+    if (path !== "") {
+      const line = typeof input.line === "number" && Number.isFinite(input.line) && input.line >= 1 ? `:${Math.floor(input.line)}` : ""
+      return clip(`${compactPath(path)}${line}`)
+    }
+  }
   const keys = category === "command" ? ["command"]
     : category === "web_search" ? ["query"]
       : category === "search" ? ["pattern", "path"]
@@ -408,8 +428,9 @@ function toolPrimary(category: ToolCategory, input: Record<string, unknown>, res
           : ["path"]
   const value = keys.map((key) => input[key]).find((candidate): candidate is string => typeof candidate === "string" && candidate.trim() !== "")
   if (value === undefined) return undefined
+  const editCount = category === "edit" && Array.isArray(input.edits) && input.edits.length > 1 ? ` (${input.edits.length})` : ""
   const shown = category === "read" ? `${compactPath(value)}${readRange(input)}`
-    : category === "edit" ? compactPath(value)
+    : category === "edit" ? `${compactPath(value)}${editCount}`
     : category === "delegate" ? value.split("\n")[0]!.trim()
       : value
   return clip(shown)

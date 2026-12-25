@@ -65,6 +65,19 @@ export function resolveToolDisplay(toolName: string, input: Record<string, unkno
     const pattern = typeof input.pattern === "string" ? input.pattern : undefined
     return { renderer: "search", labelKey: name === "glob" && (!pattern || pattern === "*") ? "tool.listFiles" : NAME_LABELS[name] ?? "tool.grep" }
   }
+  if (name === "lsp") {
+    const op = typeof input.operation === "string" ? input.operation : ""
+    const LSP_LABELS: Record<string, TranslationKey> = {
+      goToDefinition: "tool.lspDefinition",
+      findReferences: "tool.lspReferences",
+      goToImplementation: "tool.lspImplementation",
+      hover: "tool.lspHover",
+      documentSymbol: "tool.lspSymbols",
+      diagnostics: "tool.lspDiagnostics",
+      workspaceSymbol: "tool.lspWorkspaceSymbol",
+    }
+    return { renderer: "search", labelKey: LSP_LABELS[op] ?? "tool.lsp" }
+  }
   if (["read", "read_file", "write", "write_file", "edit", "edit_file", "apply_patch"].includes(name)) {
     return { renderer: "file", labelKey: NAME_LABELS[name] ?? "tool.edit" }
   }
@@ -190,12 +203,36 @@ export function diffLines(input: Record<string, unknown>, diff: string | undefin
   }
   const oldText = typeof input.oldText === "string" ? input.oldText : undefined
   const newText = typeof input.newText === "string" ? input.newText : undefined
-  if (oldText === undefined || newText === undefined) return []
-  const oldLines = oldText.split("\n")
-  const newLines = newText.split("\n")
-  if (oldLines.length * newLines.length <= DIFF_LCS_MAX_CELLS) return lcsDiff(oldLines, newLines)
-  return [
-    ...oldLines.map((text) => ({ sign: "-" as const, text })),
-    ...newLines.map((text) => ({ sign: "+" as const, text })),
-  ]
+  if (oldText !== undefined && newText !== undefined) {
+    const oldLines = oldText.split("\n")
+    const newLines = newText.split("\n")
+    if (oldLines.length * newLines.length <= DIFF_LCS_MAX_CELLS) return lcsDiff(oldLines, newLines)
+    return [
+      ...oldLines.map((text) => ({ sign: "-" as const, text })),
+      ...newLines.map((text) => ({ sign: "+" as const, text })),
+    ]
+  }
+  if (Array.isArray(input.edits) && input.edits.length > 0) {
+    const combined: DiffLine[] = []
+    for (const entry of input.edits) {
+      if (typeof entry !== "object" || entry === null) continue
+      const hunk = entry as Record<string, unknown>
+      const hunkOld = typeof hunk.oldText === "string" ? hunk.oldText : undefined
+      const hunkNew = typeof hunk.newText === "string" ? hunk.newText : undefined
+      if (hunkOld === undefined || hunkNew === undefined) continue
+      if (combined.length > 0) combined.push({ sign: " ", text: "…", omitted: 1 })
+      const oldLines = hunkOld.split("\n")
+      const newLines = hunkNew.split("\n")
+      if (oldLines.length * newLines.length <= DIFF_LCS_MAX_CELLS) {
+        combined.push(...lcsDiff(oldLines, newLines))
+      } else {
+        combined.push(
+          ...oldLines.map((text) => ({ sign: "-" as const, text })),
+          ...newLines.map((text) => ({ sign: "+" as const, text })),
+        )
+      }
+    }
+    return combined
+  }
+  return []
 }

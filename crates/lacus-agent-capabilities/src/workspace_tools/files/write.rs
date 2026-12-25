@@ -301,6 +301,7 @@ fn publish(
     let text_chars = js_len(&text);
     let mut structured = json!({
         "path": display,
+        "created": original.is_none(),
         "bytesWritten": bytes.len(),
         "revision": hex(&raw_revision),
         "encoding": codec::encoding_json(&binding.encoding),

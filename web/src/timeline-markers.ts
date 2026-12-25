@@ -32,6 +32,8 @@ export type TimelineMarker = {
   durationMs?: number
   /** Files the turn's summary row reports changed. */
   fileCount?: number
+  /** Intelligence Boost gate / critic audit blocks triggered during this turn. */
+  auditCount?: number
   /** A chapter the model marked: `prompt` is its title and `reply` its summary. */
   chapter?: true
 }
@@ -80,6 +82,10 @@ export function timelineMarkers(
     }
     if (row.kind === "error") {
       if (message !== undefined) message.hasError = true
+      return
+    }
+    if (row.kind === "intelligence-audit") {
+      if (message !== undefined) message.auditCount = (message.auditCount ?? 0) + 1
       return
     }
     if (row.kind === "turn-summary") {

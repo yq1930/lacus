@@ -376,6 +376,9 @@ button.compaction-divider-label:focus-visible { outline: none; box-shadow: var(-
 .compaction-divider-label > span.is-running { background: linear-gradient(90deg, currentcolor 0%, currentcolor 40%, var(--foreground) 50%, currentcolor 60%, currentcolor 100%); background-size: 200% 100%; background-clip: text; -webkit-background-clip: text; -webkit-text-fill-color: transparent; animation: timeline-work-shimmer 2s linear infinite; }
 /* Desktop: bounded, selectable plain text; newlines kept, no Markdown. */
 .compaction-panel { max-height: min(45vh, 480px); overflow-y: auto; margin-top: var(--space-2); padding: var(--space-3) var(--space-4); border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--muted); font-size: var(--text-md); animation: ui-reveal-in var(--duration-hover) var(--ease-out) both; }
+.audit-panel { position: relative; padding-right: 36px; }
+.audit-panel-copy { position: absolute; top: var(--space-2); right: var(--space-2); color: var(--muted-foreground); }
+.audit-panel-copy .is-copied { color: var(--success); }
 .audit-items { display: flex; flex-direction: column; gap: var(--space-2); margin: 0; padding-left: 1.35em; }
 .audit-items > li { line-height: var(--leading-normal); }
 .compaction-panel-text { white-space: pre-wrap; overflow-wrap: anywhere; }
@@ -388,6 +391,11 @@ button.compaction-divider-label:focus-visible { outline: none; box-shadow: var(-
 .processing-meta { flex: none; color: var(--muted-foreground); font-size: var(--text-sm); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .processing-retry { color: var(--warning); }
 .processing-row:has(.processing-retry) > svg { color: var(--warning); }
+.processing-critic > svg { color: var(--primary); }
+.is-critic-pulse { animation: ui-pulse 1.6s ease-in-out infinite; }
+@media (prefers-reduced-motion: reduce) {
+  .is-critic-pulse { animation: none; }
+}
 .processing-elapsed { font-family: var(--font-mono); font-size: var(--text-xs); font-variant-numeric: tabular-nums; }
 .turn-footer-cache { display: inline-flex; height: 18px; align-items: center; justify-content: center; margin-left: var(--space-1); padding: 0 6px; border: 1px solid var(--border); border-radius: var(--radius-pill); background: var(--muted); color: var(--muted-foreground); font: var(--text-2xs)/1.15 var(--font-mono); font-variant-numeric: tabular-nums; white-space: nowrap; cursor: pointer; transition: border-color var(--duration-hover) ease, background-color var(--duration-hover) ease, color var(--duration-hover) ease, transform var(--duration-press) var(--ease-out); }
 .turn-footer-cache[data-tone="primary"] { border-color: color-mix(in oklab, var(--primary) 32%, var(--border)); background: var(--primary-soft); color: var(--primary-ink); }

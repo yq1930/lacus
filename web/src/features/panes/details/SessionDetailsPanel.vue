@@ -2,8 +2,9 @@
 import { computed, onActivated, onBeforeUnmount, onDeactivated, ref, useId, watch } from "vue"
 import { RouterLink } from "vue-router"
 import { useI18n } from "vue-i18n"
-import { Box, Copy, FileDiff, FileText, Files, Fingerprint, Folder, GitBranch, Laptop, SquareTerminal } from "lucide-vue-next"
+import { Box, Copy, FileDiff, FileText, Files, Fingerprint, Folder, GitBranch, Laptop, ShieldAlert, Sparkles, SquareTerminal, Zap } from "lucide-vue-next"
 import { copyText } from "../../../clipboard"
+import type { BoostLevelSetting } from "../../../rpc/general-settings"
 import type { ModelId, UsagePrice } from "../../../rpc/protocol"
 import { readSessionStats } from "../../../rpc/read"
 import { useChatStore } from "../../../stores/chat"
@@ -18,6 +19,7 @@ import { useTerminalsStore } from "../../../stores/terminals"
 import { useUiStore } from "../../../stores/ui"
 import { cacheHitRatio, formatShare, formatTokens, formatUsd } from "../../session/composer/usage-format"
 import { computeContextBreakdown, type HeavyContextItem } from "../../sidebar/context-breakdown"
+import { currentIntelligenceBoost, editIntelligenceBoost, hydrateIntelligenceBoost, supportsIntelligenceBoost } from "../../settings/intelligence-boost"
 import { currentEfficiency, editModelEfficiency, supportsModelEfficiency } from "../../settings/model-efficiency"
 import { modelKey, reportCacheSavings, reportCost } from "../../stats/stats"
 import { sessionChanges, workspacePath } from "../changes/session-changes"
@@ -40,8 +42,43 @@ const toast = useToastStore()
 const terminals = useTerminalsStore()
 const ui = useUiStore()
 const usageHeadingId = useId()
+const boostHeadingId = useId()
 let unmounted = false
 let priceReading = 0
+const BOOST_LEVELS: readonly BoostLevelSetting[] = ["off", "balanced", "max"]
+const savingBoost = ref(false)
+const boostAvailable = computed(() => supportsIntelligenceBoost() && connection.phase === "connected")
+const boostLevel = computed<BoostLevelSetting>(() => currentIntelligenceBoost.value?.level ?? "balanced")
+watch(boostAvailable, (available) => {
+  if (available && currentIntelligenceBoost.value === undefined) void hydrateIntelligenceBoost()
+}, { immediate: true })
+function boostLevelLabel(level: BoostLevelSetting): string {
+  if (level === "off") return t("composer.boostOff")
+  if (level === "max") return t("composer.boostMax")
+  return t("composer.boostBalanced")
+}
+const activeBoostFlags = computed(() => {
+  if (boostLevel.value === "off") return []
+  const settings = currentIntelligenceBoost.value
+  const flags: string[] = []
+  if (settings?.preCompletionGate !== false) flags.push(t("details.boostFlagGate"))
+  if (settings?.criticReview !== false) flags.push(t("details.boostFlagCritic"))
+  if (settings?.smartContextCeiling !== false) flags.push(t("details.boostFlagCeiling"))
+  if (settings?.modelAwareGuidance !== false) flags.push(t("details.boostFlagGuidance"))
+  return flags
+})
+async function setBoostLevel(level: BoostLevelSetting): Promise<void> {
+  if (savingBoost.value || level === boostLevel.value || !boostAvailable.value) return
+  savingBoost.value = true
+  try {
+    await editIntelligenceBoost({ level })
+    if (!unmounted) toast.push({ tone: "success", title: t("switcher.optionSet", { setting: t("switcher.intelligenceBoost"), option: boostLevelLabel(level) }) })
+  } catch (cause) {
+    if (!unmounted) toast.push({ tone: "danger", title: t("composer.boostFailed"), description: message(cause) })
+  } finally {
+    if (!unmounted) savingBoost.value = false
+  }
+}
 
 const view = computed(() => chat.views[props.sessionId])
 const summary = computed(() => sessions.byId.get(props.sessionId))
@@ -112,6 +149,24 @@ const breakdown = computed(() => computeContextBreakdown(
   { user: t("usage.heavyUser"), assistant: t("usage.heavyAssistant"), thinking: t("usage.thinking") },
   3,
 ))
+const auditStats = computed(() => {
+  const rows = panelActive.value ? (view.value?.structuralRows ?? view.value?.rows ?? []) : frozenRows.value
+  let gate = 0
+  let critic = 0
+  let latestKey: string | undefined
+  for (const row of rows) {
+    if (row.kind !== "intelligence-audit") continue
+    if (row.stage === "verification-gate") gate++
+    else critic++
+    latestKey = row.key
+  }
+  return { gate, critic, total: gate + critic, latestKey }
+})
+function jumpToLatestAudit(): void {
+  const key = auditStats.value.latestKey
+  if (key === undefined) return
+  ui.requestTranscriptJump(props.sessionId, { key })
+}
 const compositionSegments = computed(() => {
   const { conversation, tools, thinking, total } = breakdown.value
   if (total <= 0) return []
@@ -299,6 +354,43 @@ onBeforeUnmount(() => {
       <p v-if="model" class="details-row"><Box aria-hidden="true" /><span>{{ model.name }}</span><small v-if="model.provider">{{ model.provider }}</small></p>
     </section>
 
+    <section v-if="boostAvailable || auditStats.total > 0 || view?.criticActive" class="details-section" :aria-labelledby="boostHeadingId">
+      <header class="details-heading">
+        <h3 :id="boostHeadingId">{{ t("details.intelligenceBoost") }}</h3>
+        <RouterLink class="details-full-stats" to="/settings/agent">{{ t("details.boostConfigure") }}</RouterLink>
+      </header>
+      <div class="details-boost">
+        <div v-if="boostAvailable" class="ui-segmented details-boost-switch" role="radiogroup" :aria-label="t('details.intelligenceBoost')">
+          <button
+            v-for="level in BOOST_LEVELS"
+            :key="level"
+            type="button"
+            role="radio"
+            :aria-checked="boostLevel === level"
+            :data-ultra="level === 'max' && boostLevel === 'max' ? '' : undefined"
+            :disabled="savingBoost"
+            @click="setBoostLevel(level)"
+          >
+            <Zap v-if="level === 'max'" :size="11" aria-hidden="true" />
+            <span>{{ boostLevelLabel(level) }}</span>
+          </button>
+        </div>
+        <div v-if="boostAvailable && activeBoostFlags.length > 0" class="details-boost-flags">
+          <span v-for="flag in activeBoostFlags" :key="flag" class="ui-badge details-boost-flag" data-size="sm">{{ flag }}</span>
+        </div>
+        <div v-if="view?.criticActive" class="details-boost-live" role="status">
+          <Sparkles :size="13" aria-hidden="true" />
+          <span>{{ t("timeline.criticRunningShort") }}</span>
+        </div>
+        <button v-if="auditStats.total > 0" type="button" class="details-audit-link" @click="jumpToLatestAudit">
+          <ShieldAlert v-if="auditStats.critic === 0" :size="13" class="is-gate" aria-hidden="true" />
+          <Sparkles v-else :size="13" class="is-critic" aria-hidden="true" />
+          <span>{{ t("details.auditSummary", { total: auditStats.total, gate: auditStats.gate, critic: auditStats.critic }) }}</span>
+          <small>{{ t("details.auditJumpLatest") }}</small>
+        </button>
+      </div>
+    </section>
+
     <section v-if="hasUsage" class="details-section" :aria-labelledby="usageHeadingId">
       <header class="details-heading details-usage-heading">
         <h3 :id="usageHeadingId">{{ t("details.usage") }}</h3>
@@ -424,6 +516,23 @@ onBeforeUnmount(() => {
 .details-branch-link > span { min-width: 0; max-width: 100%; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; transition: color var(--duration-hover) ease; }
 .details-branch-link:hover > span { color: var(--primary-ink); }
 .details-branch-link:focus-visible { outline: none; box-shadow: var(--focus-ring); border-radius: var(--control-xs-radius); }
+.details-boost { display: grid; gap: var(--space-2); }
+.details-boost-switch { width: 100%; height: var(--control-sm); padding: 2px; border-radius: var(--control-sm-radius); }
+.details-boost-switch > button { flex: 1; min-width: 0; gap: 3px; height: 22px; padding: 0 var(--space-1); border-radius: var(--control-xs-radius); font-size: var(--text-xs); white-space: nowrap; }
+.details-boost-switch > button[aria-checked="true"] { color: var(--primary-ink); }
+.details-boost-switch > button[data-ultra] { color: color-mix(in oklab, var(--warning) 76%, var(--foreground)); }
+.details-boost-flags { display: flex; flex-wrap: wrap; gap: 4px; }
+.details-boost-flag { height: 18px; padding: 0 6px; font-size: var(--text-2xs); color: var(--muted-foreground); }
+.details-boost-live { display: inline-flex; align-items: center; gap: 6px; padding: 5px 8px; border: 1px solid color-mix(in oklab, var(--primary) 34%, var(--border)); border-radius: var(--control-sm-radius); background: var(--primary-soft); color: var(--primary-ink); font-size: var(--text-xs); font-weight: var(--weight-medium); }
+.details-boost-live > svg { flex: none; animation: ui-pulse 1.6s ease-in-out infinite; }
+.details-audit-link { display: flex; min-width: 0; align-items: center; gap: 6px; padding: 5px 8px; border: 1px solid color-mix(in oklab, var(--border) 85%, transparent); border-radius: var(--control-sm-radius); background: var(--card); color: var(--foreground); font: inherit; font-size: var(--text-xs); text-align: left; cursor: pointer; transition: border-color var(--duration-hover) ease, background-color var(--duration-hover) ease; }
+.details-audit-link:hover { border-color: color-mix(in oklab, var(--primary) 42%, var(--border)); background: var(--hover); }
+.details-audit-link:focus-visible { outline: none; box-shadow: var(--focus-ring); }
+.details-audit-link > svg { flex: none; }
+.details-audit-link > svg.is-gate { color: var(--warning); }
+.details-audit-link > svg.is-critic { color: var(--primary); }
+.details-audit-link > span { min-width: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.details-audit-link > small { flex: none; color: var(--primary-ink); font-size: var(--text-2xs); font-weight: var(--weight-medium); }
 .details-usage { display: grid; gap: var(--space-2); }
 .details-usage-progress { width: 100%; }
 .details-usage-progress[data-tone="primary"] > span { background: var(--primary); }

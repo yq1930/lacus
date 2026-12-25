@@ -2837,6 +2837,8 @@ async fn outcome(
         "input/consumed",
         "step/model-start",
         "step/text",
+        "step/tool-call",
+        "step/tool-result",
         "turn/end",
     ]
     .into_iter()
@@ -2909,17 +2911,84 @@ async fn outcome(
         );
     }
     collected.reverse();
-    let mut current_turn = None;
+    let mut current_turn: Option<String> = None;
     let mut text = String::new();
+    let mut last_non_empty_text = String::new();
+    let mut pending_calls: HashMap<String, ToolCall> = HashMap::new();
+    let mut edited_files: BTreeSet<String> = BTreeSet::new();
+    let mut exec_runs: Vec<String> = Vec::new();
     let mut last = None;
     for event in collected {
         match &event.kind {
             EventKind::ModelStart(data) => {
-                current_turn = Some(data.turn_id.clone());
+                if current_turn.as_ref() != Some(&data.turn_id) {
+                    current_turn = Some(data.turn_id.clone());
+                    last_non_empty_text.clear();
+                } else if !text.trim().is_empty() {
+                    last_non_empty_text = text.clone();
+                }
                 text.clear();
             }
             EventKind::Text(data) if current_turn.as_ref() == Some(&data.turn_id) => {
                 text.push_str(&data.delta)
+            }
+            EventKind::ToolCall(data) => {
+                for call in &data.calls {
+                    pending_calls.insert(call.id.clone(), call.clone());
+                }
+            }
+            EventKind::ToolResult(data) => {
+                for item in &data.results {
+                    let Some(call) = pending_calls.remove(&item.call_id) else {
+                        continue;
+                    };
+                    let is_error = item.result.is_error == Some(true);
+                    match call.name.as_str() {
+                        "edit" | "write" if !is_error => {
+                            if let Some(path) = item
+                                .result
+                                .structured_content
+                                .as_ref()
+                                .and_then(|map| map.get("path"))
+                                .and_then(serde_json::Value::as_str)
+                                .or_else(|| {
+                                    call.input.get("path").and_then(serde_json::Value::as_str)
+                                })
+                            {
+                                edited_files.insert(path.to_owned());
+                            }
+                        }
+                        "exec" => {
+                            let cmd: String = call
+                                .input
+                                .get("command")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or("")
+                                .trim()
+                                .chars()
+                                .take(100)
+                                .collect();
+                            if !cmd.is_empty() {
+                                let exit = item
+                                    .result
+                                    .structured_content
+                                    .as_ref()
+                                    .and_then(|map| map.get("exitCode"))
+                                    .and_then(serde_json::Value::as_i64);
+                                let status = if is_error {
+                                    match exit {
+                                        Some(code) => format!("FAIL (exit {code})"),
+                                        None => "FAIL".to_owned(),
+                                    }
+                                } else {
+                                    "PASS".to_owned()
+                                };
+                                exec_runs.push(format!("[{status}] `{cmd}`"));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
             }
             EventKind::TurnEnd(data) => {
                 let outcome = match &data.outcome {
@@ -2931,12 +3000,41 @@ async fn outcome(
                         reason: reason.clone(),
                     },
                 };
-                let text = if current_turn.as_ref() == Some(&data.turn_id) {
-                    text.clone()
+                let mut turn_text = if current_turn.as_ref() == Some(&data.turn_id) {
+                    if !text.trim().is_empty() {
+                        text.clone()
+                    } else {
+                        last_non_empty_text.clone()
+                    }
                 } else {
                     String::new()
                 };
-                last = Some((Some(data.turn_id.clone()), text, outcome));
+                if !edited_files.is_empty() || !exec_runs.is_empty() {
+                    let mut activity = Vec::new();
+                    if !edited_files.is_empty() {
+                        let shown: Vec<&str> =
+                            edited_files.iter().take(8).map(String::as_str).collect();
+                        let extra = edited_files.len().saturating_sub(8);
+                        if extra > 0 {
+                            activity.push(format!(
+                                "Edited files: {} (+{extra} more)",
+                                shown.join(", ")
+                            ));
+                        } else {
+                            activity.push(format!("Edited files: {}", shown.join(", ")));
+                        }
+                    }
+                    if !exec_runs.is_empty() {
+                        let start = exec_runs.len().saturating_sub(3);
+                        activity.push(format!("Commands: {}", exec_runs[start..].join("; ")));
+                    }
+                    if !turn_text.is_empty() {
+                        turn_text.push_str("\n\n");
+                    }
+                    turn_text.push_str("Verified activity:\n- ");
+                    turn_text.push_str(&activity.join("\n- "));
+                }
+                last = Some((Some(data.turn_id.clone()), turn_text, outcome));
             }
             _ => {}
         }
@@ -3069,9 +3167,9 @@ quick question. When members will change files in a Git repository at the same t
 with isolation \"worktree\" so they do not overwrite each other's work; after their reports arrive,
 merge their branches and close each merged member, which removes its worktree.
 A member starts without this conversation: its prompt must hold the goal, what you already know,
-where to look and what to report back. Use the default Agent's agentId from list.
+where to look, clear acceptance/verification criteria and what to report back. Use the default Agent's agentId from list.
 After requesting, call wait until every member's report has arrived instead of polling with read.
-Then check the reports, ask a member to continue if its work is incomplete, and answer the user
+Then check the reports (cross-checking claimed outcomes against any Verified activity section), ask a member to continue if its work is incomplete, and answer the user
 once with the combined result.";
 
 const MEMBER_DESCRIPTION: &str = "You are a member of a team. You cannot delegate work.
@@ -3081,7 +3179,9 @@ const MEMBER_DESCRIPTION: &str = "You are a member of a team. You cannot delegat
   finding that invalidates its current work.
 - read: view a team member's recent activity. list: show your team.
 Your final answer to the task is returned to the leader automatically; do not send it
-as a message.";
+as a message. Base every claim in your final answer on files you actually read and
+commands you actually ran, naming exact modified files, verification commands with
+their real exit outcomes, and any remaining gaps or blockers.";
 
 fn agent_definition(
     role: CollaborationRole,
