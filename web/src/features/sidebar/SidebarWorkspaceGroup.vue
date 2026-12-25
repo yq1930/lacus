@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, ref } from "vue"
+import { computed, nextTick, ref, watch } from "vue"
 import { RouterLink } from "vue-router"
 import { useI18n } from "vue-i18n"
 import { ChevronRight, CircleDot, Copy, GripVertical, Loader2, Plus, TriangleAlert, X } from "lucide-vue-next"
@@ -20,6 +20,11 @@ const stateOf = useSessionState()
 const FIRST = 5
 const STEP = 20
 const limit = ref(FIRST)
+watch([() => props.locatedSessionId, () => props.workspace.sessions], ([sessionId, list]) => {
+  if (sessionId === undefined) return
+  const index = list.findIndex((session) => session.sessionId === sessionId)
+  if (index >= limit.value) limit.value = index + 1
+}, { immediate: true })
 const shown = computed(() => props.workspace.sessions.slice(0, limit.value))
 const hasMore = computed(() => props.workspace.sessions.length > limit.value)
 const newLabel = computed(() => props.workspace.cwd ? t("sidebar.newInWorkspace", { name: props.workspace.name }) : t("sidebar.newSession"))

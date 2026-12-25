@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from "vue"
+import { computed, ref, watch } from "vue"
 import { useI18n } from "vue-i18n"
 import { ChevronRight } from "lucide-vue-next"
 import type { SessionSummary } from "../../rpc/protocol"
@@ -16,6 +16,11 @@ const { t } = useI18n()
 const FIRST = 10
 const STEP = 30
 const limit = ref(FIRST)
+watch([() => props.locatedSessionId, () => props.sessions], ([sessionId, list]) => {
+  if (sessionId === undefined) return
+  const index = list.findIndex((session) => session.sessionId === sessionId)
+  if (index >= limit.value) limit.value = index + 1
+}, { immediate: true })
 const shown = computed(() => props.sessions.slice(0, limit.value))
 const hasMore = computed(() => props.sessions.length > limit.value)
 </script>

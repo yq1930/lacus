@@ -94,6 +94,7 @@ pub struct Ssh {
     /// Origins the window permissions are already granted to.
     granted: Mutex<HashSet<String>>,
     runs: AtomicU64,
+    quitting: std::sync::atomic::AtomicBool,
 }
 
 type Failure = String;
@@ -215,6 +216,7 @@ impl Ssh {
 
     /// Stops every link and waits for the remote services; Lacus is quitting.
     pub fn quit(&self, app: &AppHandle) {
+        self.quitting.store(true, Ordering::Release);
         let hosts = self.list(app);
         let links: Vec<(String, Link)> = self.links.lock().unwrap().drain().collect();
         let stops: Vec<_> = links
@@ -384,17 +386,25 @@ pub async fn open_ssh_host(
 }
 
 async fn connect_and_show(app: &AppHandle, ssh: &Arc<Ssh>, host: &Host) -> Result<(), Failure> {
+    if ssh.quitting.load(Ordering::Acquire) {
+        return Err("应用正在退出。".into());
+    }
     let payload = Payload::new(app)?;
     let run = ssh.runs.fetch_add(1, Ordering::AcqRel) + 1;
     let (connected, url) = {
         let host = host.clone();
-        tauri::async_runtime::spawn_blocking(move || connect(&host, &payload, run))
+        let ssh_ref = ssh.clone();
+        tauri::async_runtime::spawn_blocking(move || connect(&host, &payload, run, &ssh_ref.quitting))
             .await
             .map_err(|error| error.to_string())??
     };
     let changed = || format!("{} 在连接时被删除或修改了，请重新连接。", host.name);
     let origin = connected.origin.clone();
     let label = format!("{PREFIX}{}", host.id);
+    if ssh.quitting.load(Ordering::Acquire) {
+        stop_link(host, connected);
+        return Err("应用正在退出。".into());
+    }
     if let Err(error) = grant(app, ssh, &label, &origin) {
         stop_link(host, connected);
         return Err(error);
@@ -405,6 +415,11 @@ async fn connect_and_show(app: &AppHandle, ssh: &Arc<Ssh>, host: &Host) -> Resul
     let listed = ssh.host(app, &host.id).ok();
     let replaced = {
         let mut links = ssh.links.lock().unwrap();
+        if ssh.quitting.load(Ordering::Acquire) {
+            drop(links);
+            stop_link(host, connected);
+            return Err("应用正在退出。".into());
+        }
         if listed
             .as_ref()
             .is_none_or(|listed| !same_address(listed, host))
@@ -816,7 +831,7 @@ fn remote_paths(build: &str) -> String {
     format!("d=\"$HOME/.lacus/server/{build}\"; h=\"$HOME/.lacus/home\"")
 }
 
-fn probe(host: &Host, build: &str) -> Result<Probe, Failure> {
+fn probe(host: &Host, build: &str, quitting: &std::sync::atomic::AtomicBool) -> Result<Probe, Failure> {
     let mut child = remote(
         host,
         &format!(
@@ -832,7 +847,7 @@ fn probe(host: &Host, build: &str) -> Result<Probe, Failure> {
     let stderr = child.stderr.take().expect("piped stderr");
     let stdout = std::thread::spawn(move || read_tail(stdout, OUTPUT_LIMIT));
     let stderr = std::thread::spawn(move || read_tail(stderr, OUTPUT_LIMIT));
-    let status = wait_timeout(&mut child, PROBE_TIMEOUT)
+    let status = wait_timeout(&mut child, PROBE_TIMEOUT, quitting)
         .map_err(|error| format!("无法连接 {}：{error}", host.name))?;
     let stdout = stdout.join().unwrap_or_default();
     let stderr = stderr.join().unwrap_or_default();
@@ -858,7 +873,12 @@ fn probe(host: &Host, build: &str) -> Result<Probe, Failure> {
 /// Streams the payload into a fresh directory, swaps it in and drops the
 /// copies of other builds, first stopping the service one of them may still
 /// run: a build of the same version would otherwise go on using it.
-fn install(host: &Host, payload: &Payload, probe: &Probe) -> Result<(), Failure> {
+fn install(
+    host: &Host,
+    payload: &Payload,
+    probe: &Probe,
+    quitting: &std::sync::atomic::AtomicBool,
+) -> Result<(), Failure> {
     let build = &payload.build;
     let script = format!(
         "set -e; umask 077; {}; r=\"$HOME/.lacus/server\"; t=\"$d.part\"; mkdir -p \"$r\"; rm -rf \"$t\"; mkdir \"$t\"; tar -xzf - -C \"$t\"; test -x \"$t/lacus-cli\"; touch \"$t/.complete\"; rm -rf \"$d\"; mv \"$t\" \"$d\"; for o in \"$r\"/*; do if test \"$o\" != \"$d\"; then if test -x \"$o/lacus-cli\"; then \"$o/lacus-cli\" --home \"$h\" daemon stop >/dev/null 2>&1 || true; fi; rm -rf \"$o\"; fi; done",
@@ -890,7 +910,7 @@ fn install(host: &Host, payload: &Payload, probe: &Probe) -> Result<(), Failure>
     let ssh_stderr = ssh.stderr.take().expect("piped stderr");
     let ssh_stderr = std::thread::spawn(move || read_tail(ssh_stderr, OUTPUT_LIMIT));
     let deadline = Instant::now() + INSTALL_TIMEOUT;
-    let ssh_status = match wait_until(&mut ssh, deadline) {
+    let ssh_status = match wait_until(&mut ssh, deadline, quitting) {
         Ok(Some(status)) => status,
         Ok(None) => {
             let _ = ssh.kill();
@@ -899,6 +919,9 @@ fn install(host: &Host, payload: &Payload, probe: &Probe) -> Result<(), Failure>
             let _ = source.wait();
             let _ = source_stderr.join();
             let _ = ssh_stderr.join();
+            if quitting.load(Ordering::Acquire) {
+                return Err("应用正在退出。".into());
+            }
             return Err(format!(
                 "复制后端到 {} 失败：超时（{} 秒）",
                 host.name,
@@ -933,13 +956,16 @@ fn install(host: &Host, payload: &Payload, probe: &Probe) -> Result<(), Failure>
             tail(&ssh_stderr)
         ));
     }
-    let source_status = match wait_until(&mut source, deadline) {
+    let source_status = match wait_until(&mut source, deadline, quitting) {
         Ok(Some(status)) => status,
         Ok(None) => {
             let _ = source.kill();
             let _ = source.wait();
             let _ = source_stderr.join();
             let _ = ssh_stderr.join();
+            if quitting.load(Ordering::Acquire) {
+                return Err("应用正在退出。".into());
+            }
             return Err(format!(
                 "无法打包要复制的后端：超时（{} 秒）",
                 INSTALL_TIMEOUT.as_secs()
@@ -967,8 +993,12 @@ fn install(host: &Host, payload: &Payload, probe: &Probe) -> Result<(), Failure>
 fn wait_until(
     child: &mut Child,
     deadline: Instant,
+    quitting: &std::sync::atomic::AtomicBool,
 ) -> std::io::Result<Option<std::process::ExitStatus>> {
     loop {
+        if quitting.load(Ordering::Acquire) {
+            return Ok(None);
+        }
         match child.try_wait()? {
             Some(status) => return Ok(Some(status)),
             None if Instant::now() >= deadline => return Ok(None),
@@ -980,13 +1010,18 @@ fn wait_until(
 fn wait_timeout(
     child: &mut Child,
     timeout: Duration,
+    quitting: &std::sync::atomic::AtomicBool,
 ) -> std::result::Result<std::process::ExitStatus, String> {
-    match wait_until(child, Instant::now() + timeout) {
+    match wait_until(child, Instant::now() + timeout, quitting) {
         Ok(Some(status)) => Ok(status),
         Ok(None) => {
             let _ = child.kill();
             let _ = child.wait();
-            Err(format!("超时（{} 秒）", timeout.as_secs()))
+            if quitting.load(Ordering::Acquire) {
+                Err("应用正在退出".into())
+            } else {
+                Err(format!("超时（{} 秒）", timeout.as_secs()))
+            }
         }
         Err(error) => {
             let _ = child.kill();
@@ -1084,14 +1119,28 @@ fn stop_remote_with_timeout(host: &Host, build: &str, timeout: Duration) {
 
 /// Probes the host, copies the backend when this build is not there yet,
 /// holds the remote workspace and forwards its port to the same number here.
-fn connect(host: &Host, payload: &Payload, run: u64) -> Result<(Link, Url), Failure> {
-    let probe = probe(host, &payload.build)?;
+fn connect(
+    host: &Host,
+    payload: &Payload,
+    run: u64,
+    quitting: &std::sync::atomic::AtomicBool,
+) -> Result<(Link, Url), Failure> {
+    if quitting.load(Ordering::Acquire) {
+        return Err("应用正在退出。".into());
+    }
+    let probe = probe(host, &payload.build, quitting)?;
+    if quitting.load(Ordering::Acquire) {
+        return Err("应用正在退出。".into());
+    }
     if !probe.installed {
-        install(host, payload, &probe)?;
+        install(host, payload, &probe, quitting)?;
+    }
+    if quitting.load(Ordering::Acquire) {
+        return Err("应用正在退出。".into());
     }
     let requested = free_port().map_err(|error| format!("本机没有空闲端口：{error}"))?;
     let mut holder = hold(host, &payload.build, requested)?;
-    let url = match started(&mut holder) {
+    let url = match started(&mut holder, quitting) {
         Ok(url) => url,
         Err(error) => {
             stop_children([&mut holder]);
@@ -1099,6 +1148,11 @@ fn connect(host: &Host, payload: &Payload, run: u64) -> Result<(Link, Url), Fail
             return Err(format!("{} 上的服务没有启动：{error}", host.name));
         }
     };
+    if quitting.load(Ordering::Acquire) {
+        stop_children([&mut holder]);
+        end_remote(host, payload.build.clone());
+        return Err("应用正在退出。".into());
+    }
     let port = url.port().expect("a workspace URL has a port");
     let forwarded = if TcpListener::bind(("127.0.0.1", port)).is_err() {
         Err(format!(
@@ -1106,7 +1160,7 @@ fn connect(host: &Host, payload: &Payload, run: u64) -> Result<(Link, Url), Fail
             host.name
         ))
     } else {
-        forward(host, port).and_then(|mut forward| match answering(&mut forward, port) {
+        forward(host, port).and_then(|mut forward| match answering(&mut forward, port, quitting) {
             Ok(()) => Ok(forward),
             Err(error) => {
                 stop_children([&mut forward]);
@@ -1135,7 +1189,7 @@ fn connect(host: &Host, payload: &Payload, run: u64) -> Result<(Link, Url), Fail
 
 /// The workspace URL the holder prints; its stdout is drained afterwards so
 /// it never blocks on a full pipe.
-fn started(holder: &mut Child) -> Result<Url, String> {
+fn started(holder: &mut Child, quitting: &std::sync::atomic::AtomicBool) -> Result<Url, String> {
     let stdout = holder.stdout.take().expect("piped stdout");
     let stderr = holder.stderr.take().expect("piped stderr");
     let errors = Arc::new(Mutex::new(Vec::new()));
@@ -1168,6 +1222,9 @@ fn started(holder: &mut Child) -> Result<Url, String> {
     });
     let deadline = Instant::now() + START_TIMEOUT;
     loop {
+        if quitting.load(Ordering::Acquire) {
+            return Err("应用正在退出".into());
+        }
         if let Ok(url) = receiver.recv_timeout(Duration::from_millis(200)) {
             return Ok(url);
         }
@@ -1185,9 +1242,16 @@ fn started(holder: &mut Child) -> Result<Url, String> {
 }
 
 /// Waits until the forwarded port answers HTTP, or the forward gives up.
-fn answering(forward: &mut Child, port: u16) -> Result<(), String> {
+fn answering(
+    forward: &mut Child,
+    port: u16,
+    quitting: &std::sync::atomic::AtomicBool,
+) -> Result<(), String> {
     let deadline = Instant::now() + FORWARD_TIMEOUT;
     while Instant::now() < deadline {
+        if quitting.load(Ordering::Acquire) {
+            return Err("应用正在退出".into());
+        }
         if let Ok(Some(_)) = forward.try_wait() {
             let mut stderr = Vec::new();
             if let Some(mut pipe) = forward.stderr.take() {

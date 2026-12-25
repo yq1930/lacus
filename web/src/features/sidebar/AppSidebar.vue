@@ -200,14 +200,15 @@ async function locateActive(): Promise<void> {
   }
   if (query.value !== "") search.value = ""
   if (focusFilter.value !== "all") focusFilter.value = "all"
-  await nextTick()
-  const row = workspaceScroll.value?.querySelector<HTMLElement>(`[data-session-id="${escapeSelector(sessionId)}"]`)
-  if (row !== null && row !== undefined && typeof row.scrollIntoView === "function") row.scrollIntoView({ block: "center" })
   locatedSessionId.value = sessionId
   clearTimeout(locateTimer)
   locateTimer = setTimeout(() => {
     if (locatedSessionId.value === sessionId) locatedSessionId.value = undefined
   }, 900)
+  await nextTick()
+  await nextTick()
+  const row = workspaceScroll.value?.querySelector<HTMLElement>(`[data-session-id="${escapeSelector(sessionId)}"]`)
+  if (row !== null && row !== undefined && typeof row.scrollIntoView === "function") row.scrollIntoView({ block: "center" })
 }
 
 const query = computed(() => search.value.trim())
@@ -401,7 +402,7 @@ onBeforeUnmount(() => {
       <button class="ui-icon-button sidebar-collapse" data-variant="ghost" data-size="sm" type="button" :aria-label="t('sidebar.closeMenu')" v-tooltip="withKeys(t('sidebar.closeMenu'), 'toggleSidebar')" @click="ui.sidebarCollapsed = true">
         <PanelLeftClose aria-hidden="true" />
       </button>
-      <OpenInMenu v-if="activeCwd !== undefined" :path="activeCwd" />
+      <OpenInMenu v-if="activeCwd" :path="activeCwd" />
     </header>
 
     <nav class="sidebar-nav" :aria-label="t('a11y.primaryNavigation')">

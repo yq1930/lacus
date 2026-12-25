@@ -206,6 +206,7 @@
 @keyframes spin { to { transform: rotate(360deg); } }
 .is-spinning { animation: spin 1s linear infinite; }
 @keyframes spinner-pulse { 50% { opacity: .35; } }
+@keyframes ui-pulse { 50% { opacity: .4; } }
 
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { scroll-behavior: auto !important; animation-duration: 1ms !important; animation-iteration-count: 1 !important; }

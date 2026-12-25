@@ -51,7 +51,7 @@ const statusCounts = computed(() => {
   return counts
 })
 const distinctStates = computed(() => new Set(members.value.map(memberStatus)).size)
-const showFilter = computed(() => members.value.length >= 3 && distinctStates.value >= 2)
+const showFilter = computed(() => members.value.length >= 3 && distinctStates.value >= 2 && (statusCounts.value.running > 0 || statusCounts.value.failed > 0))
 const filteredMembers = computed(() => {
   const needle = search.value.trim().toLocaleLowerCase()
   return members.value.filter((member) => {
@@ -382,8 +382,8 @@ function isAwaitingApproval(member: SessionMember): boolean {
       </div>
       <div v-if="showFilter" class="ui-segmented member-filter" role="group" :aria-label="t('members.filter')">
         <button type="button" :aria-pressed="filter === 'all'" @click="filter = 'all'">{{ t("members.filterAll") }}</button>
-        <button type="button" :aria-pressed="filter === 'running'" @click="filter = 'running'">{{ t("members.filterRunning") }}</button>
-        <button type="button" :aria-pressed="filter === 'failed'" @click="filter = 'failed'">{{ t("members.filterFailed") }}</button>
+        <button v-if="statusCounts.running > 0" type="button" :aria-pressed="filter === 'running'" @click="filter = 'running'">{{ t("members.filterRunning") }}</button>
+        <button v-if="statusCounts.failed > 0" type="button" :aria-pressed="filter === 'failed'" @click="filter = 'failed'">{{ t("members.filterFailed") }}</button>
       </div>
       <span v-if="working.length" class="member-working-count">{{ t("members.runningCount", { count: working.length }, working.length) }}</span>
       <button v-if="working.length" type="button" class="ui-button" data-size="xs" data-variant="ghost" :disabled="stopping || !stoppable.length" :title="t('members.stopAllHint')" @click="stopAll">
@@ -397,7 +397,8 @@ function isAwaitingApproval(member: SessionMember): boolean {
       <Search aria-hidden="true" />
       <input v-model="search" class="ui-field" data-size="sm" type="search" spellcheck="false" :placeholder="t('members.searchPlaceholder')" :aria-label="t('members.searchPlaceholder')">
     </div>
-    <ul class="member-list" :aria-label="t('members.title')">
+    <p v-if="filteredMembers.length === 0" class="members-empty">{{ t("members.noMatches") }}</p>
+    <ul v-else class="member-list" :aria-label="t('members.title')">
       <li v-for="member in filteredMembers" :key="member.requestId" class="member-entry" :data-awaiting-approval="isAwaitingApproval(member) || undefined">
         <div class="member-item">
           <button type="button" class="member-row" @click="panes.openMember(sessionId, member.requestId)">

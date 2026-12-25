@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, useId, watch } from "vue"
+import { computed, onActivated, onBeforeUnmount, onDeactivated, ref, useId, watch } from "vue"
 import { useI18n } from "vue-i18n"
 import { Check, LoaderCircle } from "lucide-vue-next"
 import { copyText } from "../../clipboard"
@@ -38,6 +38,7 @@ const saving = ref(false)
 let generation = 0
 let copiedTimer: ReturnType<typeof setTimeout> | undefined
 let unmounted = false
+let deactivated = false
 
 /** The start of the file, enough to see what it holds. */
 const PREVIEW_CHARS = 4000
@@ -125,6 +126,7 @@ function onCancel(event: Event): void {
 }
 
 async function open(sessionId: string, sessionTitle: string, name = ""): Promise<void> {
+  if (unmounted || deactivated) return
   const request = ++generation
   rows.value = undefined
   title.value = sessionTitle
@@ -137,9 +139,15 @@ async function open(sessionId: string, sessionTitle: string, name = ""): Promise
   fullPreview.value = false
   clearCopied()
   fileName.value = exportFileName(name === "" ? sessionTitle : name, "markdown")
-  if (dialog.value && !dialog.value.open) dialog.value.showModal()
+  if (dialog.value && !dialog.value.open) {
+    try {
+      dialog.value.showModal()
+    } catch {
+      return
+    }
+  }
   const complete = await chat.loadOlder(sessionId, 1)
-  if (request !== generation) return
+  if (request !== generation || unmounted || deactivated) return
   const view = chat.views[sessionId]
   if (!complete || view === undefined) {
     error.value = view?.olderError || t("export.failed")
@@ -187,8 +195,19 @@ async function save(): Promise<void> {
   }
 }
 
+onActivated(() => {
+  deactivated = false
+})
+
+onDeactivated(() => {
+  deactivated = true
+  clearCopied()
+  close(true)
+})
+
 onBeforeUnmount(() => {
   unmounted = true
+  deactivated = true
   clearCopied()
   close(true)
 })

@@ -636,21 +636,27 @@ export function createMarkdownTable(tableComponent: Component): Component {
       })
       const filterEmpty = computed(() => filterActive.value && normalizedQuery.value !== "" && bodyRows.value.length > 0 && shownRows.value.length === 0)
 
-      function sortByHeaderButton(_table: HTMLTableElement, button: HTMLButtonElement): void {
-        const th = button.closest("th")
-        if (th === null) return
+      function sortByHeaderCell(th: HTMLTableCellElement): void {
         const colIndex = th.cellIndex
         const direction = sortCol.value === colIndex && sortDir.value === "ascending" ? "descending" : "ascending"
         sortCol.value = colIndex
         sortDir.value = direction
         const count = renderedNode.value.rows?.length ?? 0
         if (statusEl.value !== undefined) {
+          const headerCell = props.node.header?.cells?.[colIndex]
+          const column = headerCell !== undefined ? tableCellText(headerCell) : (th.textContent?.trim() ?? "")
           statusEl.value.textContent = t("markdown.tableSorted", {
-            column: button.textContent?.trim() ?? "",
+            column,
             direction: t(direction === "ascending" ? "markdown.sortAscending" : "markdown.sortDescending"),
             count,
           })
         }
+      }
+
+      function sortByHeaderButton(_table: HTMLTableElement, button: HTMLButtonElement): void {
+        const th = button.closest("th")
+        if (th === null) return
+        sortByHeaderCell(th)
       }
 
       function enhanceSortableTable(): void {
@@ -675,20 +681,33 @@ export function createMarkdownTable(tableComponent: Component): Component {
         for (let col = 0; col < headRow.cells.length; col++) {
           const th = headRow.cells[col]!
           th.setAttribute("scope", "col")
+          th.dataset.lacusSortableHeader = "1"
           if (sortCol.value === col) th.setAttribute("aria-sort", sortDir.value)
           else th.removeAttribute("aria-sort")
+          if (th.dataset.lacusSortBound !== "1") {
+            th.dataset.lacusSortBound = "1"
+            th.addEventListener("click", (event) => {
+              const target = event.target
+              if (target instanceof Element && target.closest(".table-node__resize-handle, button, a, input, select, textarea, label") !== null) {
+                return
+              }
+              sortByHeaderCell(th)
+            })
+          }
+          const headerCell = props.node.header?.cells?.[col]
+          const colTitle = headerCell !== undefined ? tableCellText(headerCell) : ""
+          const buttonLabel = colTitle !== "" ? `${colTitle}: ${sortableLabel}` : sortableLabel
           const existing = th.querySelector<HTMLButtonElement>(":scope > button.lacus-table-sort-btn")
           if (existing !== null) {
-            existing.setAttribute("aria-description", sortableLabel)
+            existing.setAttribute("aria-label", buttonLabel)
             continue
           }
           const button = document.createElement("button")
           button.type = "button"
           button.className = "lacus-table-sort-btn"
-          button.setAttribute("aria-description", sortableLabel)
+          button.setAttribute("aria-label", buttonLabel)
           button.setAttribute("commandfor", table.id)
           button.setAttribute("command", "--sort")
-          while (th.firstChild !== null) button.appendChild(th.firstChild)
           const indicator = document.createElement("span")
           indicator.className = "lacus-sort-indicator"
           indicator.setAttribute("aria-hidden", "true")
@@ -696,7 +715,9 @@ export function createMarkdownTable(tableComponent: Component): Component {
           if (!supportsInvoker) {
             button.addEventListener("click", () => sortByHeaderButton(table, button))
           }
-          th.appendChild(button)
+          const resizeHandle = th.querySelector(":scope > .table-node__resize-handle")
+          if (resizeHandle !== null) th.insertBefore(button, resizeHandle)
+          else th.appendChild(button)
         }
       }
 
@@ -847,7 +868,12 @@ export function createMarkdownMermaid(mermaidComponent: Component): Component {
       function svgElement(): SVGElement | null {
         const container = root.value
         if (container === null || container === undefined) return null
-        return container.querySelector?.<SVGElement>(".mermaid-preview-area svg") ?? container.querySelector?.<SVGElement>("svg") ?? null
+        const previewSvg = container.querySelector?.<SVGElement>(".mermaid-preview-area svg")
+        if (previewSvg !== null && previewSvg !== undefined) return previewSvg
+        for (const svg of container.querySelectorAll?.<SVGElement>("svg") ?? []) {
+          if (svg.closest(".lacus-mermaid-actions, .lacus-mermaid-lightbox, button") === null) return svg
+        }
+        return null
       }
       function renderedSvg(): string {
         const svg = svgElement()

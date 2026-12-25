@@ -113,9 +113,18 @@ export const useFilesStore = defineStore("files", () => {
     if (bySession.value[sessionId] !== undefined || restoring.has(sessionId) || saved === undefined || saved.paths.length === 0) return
     restoring.add(sessionId)
     try {
-      const read = await Promise.all(saved.paths.map((path) => chat.readFile(sessionId, path).catch(() => undefined)))
+      let transientError = false
+      const read = await Promise.all(saved.paths.map((path) =>
+        chat.readFile(sessionId, path).catch((cause: unknown) => {
+          const permanent = cause instanceof RpcError
+            && (cause.appError === "file_not_found" || cause.appError === "file_outside_workspace")
+          if (!permanent) transientError = true
+          return undefined
+        }),
+      ))
       if (bySession.value[sessionId] !== undefined) return
       const opened = read.flatMap((view): OpenFile[] => view === undefined || view.kind === "directory" ? [] : [{ path: view.path, preview: false, view }])
+      if (transientError && opened.length === 0) return
       bySession.value = { ...bySession.value, [sessionId]: opened }
       active.value = { ...active.value, [sessionId]: opened.find((file) => file.path === saved.active)?.path ?? opened.at(-1)?.path }
     } finally {

@@ -648,12 +648,66 @@ async function openReplace(): Promise<void> {
 function buildReplaceRegex(global: boolean): RegExp | null {
   const query = findQuery.value
   if (query === "" || lineJumpNumber(query) !== undefined || findInvalid.value) return null
-  const flags = `${global ? "g" : ""}${findMatchCase.value ? "" : "i"}`
+  const flags = `${global ? "g" : ""}${findMatchCase.value ? "" : "i"}${findRegex.value ? "m" : ""}`
   try {
     return new RegExp(findRegex.value ? query : escapeRegExp(query), flags)
   } catch {
     return null
   }
+}
+
+/** Expands standard regex replacement tokens ($&, $$, $`, $', $n, $<name>) against a full-source match. */
+function expandRegexReplacement(template: string, match: RegExpExecArray, input: string): string {
+  let out = ""
+  for (let i = 0; i < template.length; i++) {
+    const ch = template[i]!
+    if (ch !== "$" || i + 1 >= template.length) {
+      out += ch
+      continue
+    }
+    const next = template[i + 1]!
+    if (next === "$") {
+      out += "$"
+      i++
+    } else if (next === "&") {
+      out += match[0]
+      i++
+    } else if (next === "`") {
+      out += input.slice(0, match.index)
+      i++
+    } else if (next === "'") {
+      out += input.slice(match.index + match[0].length)
+      i++
+    } else if (next === "<" && match.groups !== undefined) {
+      const end = template.indexOf(">", i + 2)
+      if (end !== -1) {
+        const name = template.slice(i + 2, end)
+        out += match.groups[name] ?? ""
+        i = end
+      } else {
+        out += ch
+      }
+    } else if (next >= "0" && next <= "9") {
+      const two = i + 2 < template.length && template[i + 2]! >= "0" && template[i + 2]! <= "9"
+        ? Number(template.slice(i + 1, i + 3))
+        : -1
+      if (two >= 1 && two < match.length) {
+        out += match[two] ?? ""
+        i += 2
+      } else {
+        const one = Number(next)
+        if (one >= 1 && one < match.length) {
+          out += match[one] ?? ""
+          i++
+        } else {
+          out += ch
+        }
+      }
+    } else {
+      out += ch
+    }
+  }
+  return out
 }
 
 function replaceCurrent(): void {
@@ -684,9 +738,8 @@ function replaceCurrent(): void {
   }
   if (match === null || match[0].length === 0) return
   const replacement = replaceQuery.value
-  const single = findRegex.value ? buildReplaceRegex(false) : null
-  const nextText = findRegex.value && single !== null
-    ? match[0].replace(single, replacement)
+  const nextText = findRegex.value
+    ? expandRegexReplacement(replacement, match, currentLine)
     : replacement
   const absStart = lineOffset + match.index
   const absEnd = absStart + match[0].length
@@ -736,12 +789,9 @@ function replaceAll(): void {
     }
     count++
     result += source.slice(lastIndex, match.index)
-    if (findRegex.value) {
-      const single = buildReplaceRegex(false)
-      result += single === null ? replacement : match[0].replace(single, replacement)
-    } else {
-      result += replacement
-    }
+    result += findRegex.value
+      ? expandRegexReplacement(replacement, match, source)
+      : replacement
     lastIndex = match.index + match[0].length
   }
   if (count === 0) return

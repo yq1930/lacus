@@ -157,6 +157,13 @@ export const usePreviewsStore = defineStore("previews", () => {
     if (previous === undefined || next === previous) return
     servers.value = {}
     following.clear()
+    discovering.clear()
+    const nextPreviews: Record<string, Preview> = {}
+    for (const [sessionId, preview] of Object.entries(previews.value)) {
+      if (preview.serverId === undefined) nextPreviews[sessionId] = preview
+      else panes.setPreview(sessionId, undefined)
+    }
+    previews.value = nextPreviews
   })
 
   function update(sessionId: string, terminalId: string, change: (server: PreviewServer) => PreviewServer): void {
@@ -290,17 +297,20 @@ export const usePreviewsStore = defineStore("previews", () => {
    * Resolves a moment after the connection is up again, so that a restarted
    * service, which forgets the servers, has been noticed first.
    */
-  function reconnected(sessionId: string, terminalId: string): Promise<void> {
-    const settle = () => new Promise<void>((resolve) => setTimeout(resolve, 1_000))
-    if (find(sessionId, terminalId) === undefined) return Promise.resolve()
+  function reconnected(sessionId: string, terminalId: string): Promise<boolean> {
+    const settle = () => new Promise<boolean>((resolve) => setTimeout(() => resolve(true), 1_000))
+    if (find(sessionId, terminalId) === undefined) return Promise.resolve(false)
     if (connection.phase === "connected") return settle()
+    if (connection.phase === "unauthenticated" || connection.phase === "version-mismatch") {
+      return Promise.resolve(false)
+    }
     return new Promise((resolve) => {
       const stop = watch(
         [() => connection.phase, () => connection.hello?.instanceId, () => find(sessionId, terminalId) === undefined],
         ([phase, , gone]) => {
-          if (gone === true) {
+          if (gone === true || phase === "unauthenticated" || phase === "version-mismatch") {
             stop()
-            resolve()
+            resolve(false)
             return
           }
           if (phase !== "connected") return
@@ -328,7 +338,7 @@ export const usePreviewsStore = defineStore("previews", () => {
           // The server's terminal outlives the connection: read on from the
           // same place once it is back.
           if (!(cause instanceof ConnectionLost || cause instanceof RequestTimeout)) throw cause
-          await reconnected(sessionId, terminalId)
+          if (!(await reconnected(sessionId, terminalId))) return
           continue
         }
         cursor = chunk.cursor
@@ -339,7 +349,13 @@ export const usePreviewsStore = defineStore("previews", () => {
         update(sessionId, terminalId, (current) => ({ ...current, logs, ready, ...(url === undefined ? {} : { url }), exited: chunk.exited, ...(chunk.exitCode === undefined ? {} : { exitCode: chunk.exitCode }) }))
         if (ready && !server.ready && url !== undefined) {
           const preview = previews.value[sessionId]
-          if (preview?.serverId === terminalId) await show(sessionId, url, terminalId)
+          if (preview?.serverId === terminalId) {
+            try {
+              await show(sessionId, url, terminalId)
+            } catch {
+              // Opening the preview frame failing does not mean the dev server exited.
+            }
+          }
         }
         if (chunk.exited) return
       }

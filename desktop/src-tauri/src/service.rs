@@ -141,6 +141,7 @@ impl Service {
         }
         self.current.store(0, Ordering::Release);
         *self.workspace.lock().unwrap() = None;
+        reset_local_runtime(app);
         window::close_sessions(app);
         crate::quick::discard(app);
         if let Some(window) = app.get_webview_window(window::MAIN)
@@ -296,6 +297,8 @@ impl Service {
                 }
                 Some(CommandEvent::Error(error)) => {
                     if self.current.load(Ordering::Acquire) == run {
+                        *self.workspace.lock().unwrap() = None;
+                        reset_local_runtime(app);
                         if let Some(child) = self.holder.lock().unwrap().take() {
                             let _ = child.kill();
                         }
@@ -313,6 +316,8 @@ impl Service {
                     if self.current.load(Ordering::Acquire) != run {
                         return Ok(());
                     }
+                    *self.workspace.lock().unwrap() = None;
+                    reset_local_runtime(app);
                     let message = format!(
                         "{}\n日志：{}",
                         String::from_utf8_lossy(&stderr).trim(),
@@ -416,6 +421,9 @@ impl Service {
     }
 
     fn recovery(self: &Arc<Self>, app: &AppHandle, run: u64, failure: Arc<Failure>) {
+        if self.current.load(Ordering::Acquire) != run || self.quitting.load(Ordering::Acquire) {
+            return;
+        }
         const RESTART: &str = "重启本地服务";
         const REPORT: &str = "显示诊断报告";
         let title = match failure.stage {
@@ -481,6 +489,11 @@ impl Service {
                 Ok(()) => service.recovery(&handle, run, failure),
                 Err(error) => {
                     eprintln!("Lacus diagnostic report: {error}");
+                    if service.current.load(Ordering::Acquire) != run
+                        || service.quitting.load(Ordering::Acquire)
+                    {
+                        return;
+                    }
                     let (service, app) = (service.clone(), handle.clone());
                     handle
                         .dialog()
@@ -564,6 +577,12 @@ impl Service {
         }
         result
     }
+}
+
+/// Clears local-only tray and quit-guard state when the bundled service stops or restarts.
+fn reset_local_runtime(app: &AppHandle) {
+    crate::quit::clear_local(app);
+    crate::menu_bar::clear_local(app);
 }
 
 /// The workspace URL `web --no-open` prints: the service's loopback root

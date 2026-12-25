@@ -15,7 +15,9 @@ export const useTerminalsStore = defineStore("terminals", () => {
   const exitCodes = ref<Record<string, number | undefined>>({})
   const available = computed(() => connection.supports("terminal.open"))
   let loads = new Map<string, Promise<void>>()
+  const loadedSessions = new Set<string>()
   const mutationSeq = new Map<string, number>()
+  const localOpenedSeq = new Map<string, number>()
   const closedTerminals = new Set<string>()
   const recentRaw = new Map<string, string>()
   const MAX_RECENT_CHARS = 8000
@@ -34,7 +36,9 @@ export const useTerminalsStore = defineStore("terminals", () => {
   watch(() => connection.hello?.instanceId, (next, previous) => {
     if (previous === undefined || next === previous) return
     loads = new Map()
+    loadedSessions.clear()
     mutationSeq.clear()
+    localOpenedSeq.clear()
     closedTerminals.clear()
     recentRaw.clear()
     bySession.value = {}
@@ -43,35 +47,50 @@ export const useTerminalsStore = defineStore("terminals", () => {
     exitCodes.value = {}
   })
 
-  function mergeTerminals(sessionId: string, terminals: TerminalSummary[], startSeq: number): TerminalSummary[] {
-    if ((mutationSeq.get(sessionId) ?? 0) === startSeq) {
-      const filtered = terminals.filter((terminal) => !closedTerminals.has(terminalKey(sessionId, terminal.terminalId)))
-      return filtered.length === terminals.length ? terminals : filtered
+  // Reconnecting to the same server can miss terminal opens/closes while offline.
+  watch(() => connection.phase, (phase, previous) => {
+    if (phase === "connected" && previous !== undefined && previous !== "connected") {
+      loadedSessions.clear()
+      loads = new Map()
     }
+  })
+
+  function mergeTerminals(sessionId: string, terminals: TerminalSummary[], startSeq: number): TerminalSummary[] {
     const local = bySession.value[sessionId] ?? []
     const localById = new Map(local.map((terminal) => [terminal.terminalId, terminal]))
     const merged: TerminalSummary[] = []
     const seen = new Set<string>()
     for (const terminal of terminals) {
-      if (closedTerminals.has(terminalKey(sessionId, terminal.terminalId))) continue
-      merged.push(localById.get(terminal.terminalId) ?? terminal)
+      const key = terminalKey(sessionId, terminal.terminalId)
+      if (closedTerminals.has(key)) continue
+      const existing = localById.get(terminal.terminalId)
+      merged.push(existing === undefined
+        ? terminal
+        : { ...terminal, exited: terminal.exited || existing.exited })
       seen.add(terminal.terminalId)
     }
-    for (const terminal of local) {
-      if (seen.has(terminal.terminalId) || closedTerminals.has(terminalKey(sessionId, terminal.terminalId))) continue
-      merged.push(terminal)
-      seen.add(terminal.terminalId)
+    if ((mutationSeq.get(sessionId) ?? 0) !== startSeq) {
+      for (const terminal of local) {
+        const key = terminalKey(sessionId, terminal.terminalId)
+        if (seen.has(terminal.terminalId) || closedTerminals.has(key)) continue
+        if ((localOpenedSeq.get(key) ?? 0) <= startSeq) continue
+        merged.push(terminal)
+        seen.add(terminal.terminalId)
+      }
     }
     return merged
   }
 
   function load(sessionId: string): Promise<void> {
+    if (loadedSessions.has(sessionId)) return Promise.resolve()
     let pending = loads.get(sessionId)
     if (pending === undefined) {
       const startSeq = mutationSeq.get(sessionId) ?? 0
       // A list a later one replaced, or a restart dropped, changes nothing.
       const current: Promise<void> = connection.client.call("terminal.list", { owner: sessionId }, readTerminals).then((terminals) => {
         if (loads.get(sessionId) !== current) return
+        loads.delete(sessionId)
+        loadedSessions.add(sessionId)
         const merged = mergeTerminals(sessionId, terminals, startSeq)
         bySession.value = { ...bySession.value, [sessionId]: merged }
         if (!merged.some((terminal) => terminal.terminalId === active.value[sessionId])) activate(sessionId, merged.at(-1)?.terminalId)
@@ -87,6 +106,7 @@ export const useTerminalsStore = defineStore("terminals", () => {
 
   /** Lists a Session's terminals again, as the server has them now: the model started one with `terminal_run`. */
   function reload(sessionId: string): Promise<void> {
+    loadedSessions.delete(sessionId)
     loads.delete(sessionId)
     return load(sessionId)
   }
@@ -94,7 +114,8 @@ export const useTerminalsStore = defineStore("terminals", () => {
   async function open(sessionId: string, cwd: string): Promise<void> {
     bumpMutation(sessionId)
     const terminal = await connection.client.call("terminal.open", { owner: sessionId, cwd, cols: 80, rows: 24 }, readOpenedTerminal)
-    bumpMutation(sessionId)
+    const seq = bumpMutation(sessionId)
+    localOpenedSeq.set(terminalKey(sessionId, terminal.terminalId), seq)
     const terminals = bySession.value[sessionId] ?? []
     const existing = terminals.findIndex((item) => item.terminalId === terminal.terminalId)
     const next = existing === -1 ? [...terminals, terminal] : terminals.map((item, index) => index === existing ? terminal : item)

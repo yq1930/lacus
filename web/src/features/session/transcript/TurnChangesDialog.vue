@@ -107,8 +107,12 @@ function shown(path: string): string {
 async function openFile(path: string): Promise<void> {
   try {
     const opened = await files.open(props.sessionId, path)
+    if (!opened) {
+      toast.push({ tone: "danger", title: t("terminal.fileNotInWorkspace"), description: shown(path) })
+      return
+    }
     panes.open(props.sessionId, "files")
-    if (opened) close()
+    close()
   } catch (cause) {
     toast.push({ tone: "danger", title: t("chat.openFailed"), description: cause instanceof Error ? cause.message : String(cause) })
   }

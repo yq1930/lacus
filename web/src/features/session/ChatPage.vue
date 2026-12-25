@@ -384,6 +384,7 @@ onActivated(() => {
 onDeactivated(() => {
   active.value = false
   dropping.value = false
+  clearMenuActionTimer()
   detachNativeDrop()
   detachComposer()
 })
@@ -391,6 +392,7 @@ onBeforeUnmount(() => {
   active.value = false
   unmounted = true
   dropping.value = false
+  clearMenuActionTimer()
   detachNativeDrop()
   detachComposer()
 })
@@ -834,9 +836,20 @@ function retryAside(): void {
 }
 
 const findKeys = shortcutText("findInSession")
+let menuActionTimer: ReturnType<typeof setTimeout> | undefined
+function clearMenuActionTimer(): void {
+  clearTimeout(menuActionTimer)
+  menuActionTimer = undefined
+}
+
 /** The header menu's find: after the menu has closed and handed the focus back to its trigger. */
 function findFromMenu(): void {
-  setTimeout(() => { void transcript.value?.openFind() })
+  clearMenuActionTimer()
+  menuActionTimer = setTimeout(() => {
+    menuActionTimer = undefined
+    if (!active.value || unmounted) return
+    void transcript.value?.openFind()
+  })
 }
 
 function jumpNextError(): void {
@@ -844,7 +857,12 @@ function jumpNextError(): void {
 }
 
 function exportFromMenu(): void {
-  setTimeout(() => { void exportDialog.value?.open(props.sessionId, title.value) })
+  clearMenuActionTimer()
+  menuActionTimer = setTimeout(() => {
+    menuActionTimer = undefined
+    if (!active.value || unmounted) return
+    void exportDialog.value?.open(props.sessionId, title.value)
+  })
 }
 
 // Escape outside the composer's field, which AppShell hands to the pane it was pressed in: an open

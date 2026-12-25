@@ -876,7 +876,6 @@ watch(() => props.lines, () => {
   copiedHunk.value = undefined
   clearTimeout(hunkFlashTimer)
   clearTimeout(copiedHunkTimer)
-  observeHunks()
 })
 
 const SPLIT_MIN_WIDTH = 560
@@ -980,6 +979,7 @@ const hasChanges = computed(() => props.lines.some((line) => line.omitted === un
 const layout = computed<DiffMode>(() => (
   selectedMode.value === "split" && !narrow.value && (props.viewSwitch !== true || hasChanges.value) ? "split" : "unified"
 ))
+watch([() => props.lines, layout], observeHunks, { flush: "post" })
 defineExpose({ goToHunk, resetHunk, scrollToSelf, toggleMode, activeHunkPayload })
 </script>
 

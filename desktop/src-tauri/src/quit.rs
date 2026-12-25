@@ -85,6 +85,20 @@ pub fn window_closed(app: &AppHandle, label: &str) {
     }
 }
 
+/// Resets all local workspace running counts when the local service restarts
+/// or terminates unexpectedly, so Quit/Restart guards do not keep stale counts.
+pub fn clear_local(app: &AppHandle) {
+    let desktop = app.state::<Arc<Desktop>>();
+    desktop.quit.running.lock().unwrap().clear();
+    let mut asking = desktop.quit.asking.lock().unwrap();
+    if asking
+        .as_deref()
+        .is_some_and(|label| !label.starts_with(ssh::PREFIX))
+    {
+        *asking = None;
+    }
+}
+
 /// The workspace page reports how many Sessions run; so does an SSH host's
 /// page, for its own host.
 #[tauri::command]

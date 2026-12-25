@@ -68,7 +68,7 @@ async function open(path: string, reveal = false): Promise<void> {
       if (await viewer.open(context.sessionId, path)) return
     }
     if (canChooseWorkspace) {
-      await openWorkspacePath(path, reveal)
+      await openWorkspacePath(absolute(path), reveal)
     } else {
       await copyText(path)
       toast.push({ tone: "success", title: t("chat.pathCopied") })

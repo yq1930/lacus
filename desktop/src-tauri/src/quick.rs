@@ -27,8 +27,7 @@ use std::{
     time::Duration,
 };
 use tauri::{
-    AppHandle, Manager, PhysicalPosition, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
-    WindowEvent,
+    AppHandle, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent,
 };
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutEvent, ShortcutState};
 
@@ -227,15 +226,19 @@ fn show(app: &AppHandle, quick: &WebviewWindow) {
             // Key without activating Lacus: the app in front stays the active one.
             panel.orderFrontRegardless();
             panel.makeKeyWindow();
+            // Focus the webview and notify the page only after the panel is key.
+            let webview: &tauri::Webview = target.as_ref();
+            let _ = webview.set_focus();
+            let _ = target.eval("window.dispatchEvent(new CustomEvent(\"lacus:quick-entry\"))");
         });
     } else {
         let _ = quick.show();
         let _ = quick.set_focus();
+        // The page takes the keys; the webview was built unfocused.
+        let webview: &tauri::Webview = quick.as_ref();
+        let _ = webview.set_focus();
+        let _ = quick.eval("window.dispatchEvent(new CustomEvent(\"lacus:quick-entry\"))");
     }
-    // The page takes the keys; the webview was built unfocused.
-    let webview: &tauri::Webview = quick.as_ref();
-    let _ = webview.set_focus();
-    let _ = quick.eval("window.dispatchEvent(new CustomEvent(\"lacus:quick-entry\"))");
 }
 
 /// Hides the box; the keyboard goes back to the app in front, which never
@@ -244,27 +247,36 @@ fn put_away(quick: &WebviewWindow) {
     let _ = quick.hide();
 }
 
-/// Centres the box near the top of the screen the pointer is on.
+/// Centres the box near the top of the screen the pointer is on, working in
+/// AppKit logical coordinates so mixed-DPI multi-monitor layouts never drift.
 fn place(app: &AppHandle, quick: &WebviewWindow) {
     let Ok(pointer) = app.cursor_position() else {
         let _ = quick.center();
         return;
     };
+    let primary_scale = app
+        .primary_monitor()
+        .ok()
+        .flatten()
+        .map_or(1.0, |monitor| monitor.scale_factor());
+    let logical_ptr = pointer.to_logical::<f64>(primary_scale);
     let monitors = app.available_monitors().unwrap_or_default();
-    let Some(screen) = monitors.iter().find(|monitor| {
-        let (origin, size) = (monitor.position(), monitor.size());
-        pointer.x >= f64::from(origin.x)
-            && pointer.x < f64::from(origin.x) + f64::from(size.width)
-            && pointer.y >= f64::from(origin.y)
-            && pointer.y < f64::from(origin.y) + f64::from(size.height)
+    let Some((origin, size)) = monitors.iter().find_map(|monitor| {
+        let scale = monitor.scale_factor();
+        let origin = monitor.position().to_logical::<f64>(scale);
+        let size = monitor.size().to_logical::<f64>(scale);
+        let inside = logical_ptr.x >= origin.x
+            && logical_ptr.x < origin.x + size.width
+            && logical_ptr.y >= origin.y
+            && logical_ptr.y < origin.y + size.height;
+        inside.then_some((origin, size))
     }) else {
         let _ = quick.center();
         return;
     };
-    let (origin, size, scale) = (screen.position(), screen.size(), screen.scale_factor());
-    let x = f64::from(origin.x) + (f64::from(size.width) - SIZE.0 * scale) / 2.0;
-    let y = f64::from(origin.y) + f64::from(size.height) * DROP;
-    let _ = quick.set_position(PhysicalPosition::new(x.round() as i32, y.round() as i32));
+    let x = origin.x + (size.width - SIZE.0) / 2.0;
+    let y = origin.y + size.height * DROP;
+    let _ = quick.set_position(tauri::LogicalPosition::new(x, y));
 }
 
 /// Makes the box's window a non-activating panel, as Spotlight's is, and

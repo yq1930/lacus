@@ -351,8 +351,9 @@ export function sessionCalls(deps: {
   }
 
   async function setEffort(sessionId: string, effort: string | undefined): Promise<string> {
-    const outcome = await client().call("session.model.update", { sessionId, branchId: MAIN_BRANCH, modelPreferences: { reasoningEffort: effort ?? { action: "clear" } } }, readConfigurationOutcome)
-    if (outcome === "adopted" && effort !== undefined) adoptEffort?.(sessionId, effort)
+    const normalized = effort === undefined || effort === "" ? undefined : effort
+    const outcome = await client().call("session.model.update", { sessionId, branchId: MAIN_BRANCH, modelPreferences: { reasoningEffort: normalized ?? { action: "clear" } } }, readConfigurationOutcome)
+    if (outcome === "adopted" && normalized !== undefined) adoptEffort?.(sessionId, normalized)
     return outcome
   }
 

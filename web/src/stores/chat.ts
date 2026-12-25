@@ -347,6 +347,7 @@ export const useChatStore = defineStore("chat", () => {
       branch.progress = undefined
       if (!channel.historyQueue.includes(id)) channel.historyQueue.push(id)
     }
+    let mainSyncedRef = { value: false }
     try {
       await client().call("session.attach", { sessionId: view.sessionId }, readAck, ATTACH_TIMEOUT_MS)
       if (!current()) return
@@ -354,7 +355,7 @@ export const useChatStore = defineStore("chat", () => {
         && useConnectionStore().supports("session.history.latestTurn")
         && useConnectionStore().supports("session.history.stateBefore")
         ? openWindow(channel)
-        : loadHistory(channel, MAIN_BRANCH)
+        : loadHistory(channel, MAIN_BRANCH, seq)
       const [methods, main, permission] = await Promise.all([
         sessionMethods(view.sessionId),
         mainRequest,
@@ -370,6 +371,7 @@ export const useChatStore = defineStore("chat", () => {
         return
       }
       if (view.status !== "closed") {
+        mainSyncedRef.value = true
         view.permission = permission
         view.status = "ready"
         view.error = ""
@@ -382,7 +384,7 @@ export const useChatStore = defineStore("chat", () => {
       flush(channel)
     } catch (error) {
       if (!current()) return
-      if (error instanceof RpcError && error.appError === "session_closed") view.status = "closed"
+      if (error instanceof RpcError && error.appError === "session_closed") closeChannel(channel)
       else if (!(error instanceof ConnectionLost)) {
         view.status = "failed"
         view.error = loadError(error)
@@ -392,19 +394,66 @@ export const useChatStore = defineStore("chat", () => {
         const pending = channel.queued
         channel.queued = []
         channel.syncing = false
-        channel.main.syncing = false
         if (channels.get(view.sessionId) === channel) {
-          for (const notification of pending) receive(notification)
-          flush(channel)
-          if (channel.resyncPending) {
-            channel.resyncPending = false
-            void sync(channel)
-          } else if (view.status !== "closed") {
-            void pumpHistory(channel)
+          const isClosed = (): boolean => view.status === "closed"
+          if (mainSyncedRef.value && !isClosed()) {
+            channel.main.syncing = false
+            for (const notification of pending) receive(notification)
+            if (!isClosed()) flush(channel)
+            if (channel.resyncPending && !isClosed()) {
+              channel.resyncPending = false
+              void sync(channel)
+            } else if (!isClosed()) {
+              void pumpHistory(channel)
+            }
+          } else {
+            // Main history failed or was interrupted: keep `channel.main.syncing = true`
+            // so late live `session.event` notifications cannot advance `cursor` past
+            // unloaded history, while still honoring session closure and queued resyncs.
+            for (const notification of pending) {
+              if (notification.method === "session.closed") receive(notification)
+            }
+            if (!isClosed()) flush(channel)
+            if (channel.resyncPending && !isClosed()) {
+              channel.resyncPending = false
+              void sync(channel)
+            }
           }
         }
       }
     }
+  }
+
+  function closeChannel(channel: Channel): void {
+    const view = channel.view
+    clearTimeout(channel.publishTimer)
+    channel.publishTimer = undefined
+    channel.syncSeq++
+    channel.syncing = false
+    channel.resyncPending = false
+    channel.queued = []
+    channel.historyQueue = []
+    channel.main.syncing = false
+    channel.main.queued = []
+    for (const branch of channel.branches.values()) {
+      branch.syncing = false
+      branch.queued = []
+    }
+    channel.dirty.transcript = false
+    channel.dirty.meta = false
+    channel.dirty.branches = false
+    view.status = "closed"
+    view.running = false
+    view.stopping = false
+    view.sessionRunning = false
+    view.approvals = []
+    view.questions = []
+    view.reviews = []
+    view.queued = []
+    view.suggestion = undefined
+    view.criticActive = undefined
+    view.retry = undefined
+    view.loadingOlder = false
   }
 
   function alertUser(channel: Channel, key: TranslationKey): void {
@@ -530,17 +579,7 @@ export const useChatStore = defineStore("chat", () => {
         break
       }
       case "session.closed":
-        view.status = "closed"
-        view.running = false
-        view.stopping = false
-        view.sessionRunning = false
-        view.approvals = []
-        view.questions = []
-        view.reviews = []
-        view.suggestion = undefined
-        view.criticActive = undefined
-        useSessionsStore().forget(view.sessionId)
-        useUiStore().resetSessionTabs(view.sessionId)
+        closeChannel(channel)
         break
     }
   }
@@ -737,9 +776,10 @@ export const useChatStore = defineStore("chat", () => {
   }
 
   /** Loads one line's history from its cursor, then applies the events held while it paged. */
-  async function loadHistory(channel: Channel, branchId: string): Promise<"ok" | "lost" | "failed"> {
+  async function loadHistory(channel: Channel, branchId: string, seq = channel.syncSeq): Promise<"ok" | "lost" | "failed"> {
     const branch = branchId === MAIN_BRANCH ? channel.main : channel.branches.get(branchId)
     if (branch === undefined) return "failed"
+    const stale = () => channel.syncSeq !== seq || channels.get(channel.view.sessionId) !== channel
     branch.syncing = true
     branch.error = ""
     branch.done = false
@@ -755,6 +795,7 @@ export const useChatStore = defineStore("chat", () => {
             limit: HISTORY_PAGE,
             ...(through === undefined ? {} : { through }),
           }, readHistory, HISTORY_TIMEOUT_MS)
+          if (stale()) return "lost"
           if ((through !== undefined && page.through !== through) || page.nextAfter < after || page.nextAfter > page.through || (!page.done && page.nextAfter === after)) {
             throw new ProtocolError("Invalid history page cursor")
           }
@@ -766,6 +807,7 @@ export const useChatStore = defineStore("chat", () => {
           after = page.nextAfter
           if (page.done) break
         }
+        if (stale()) return "lost"
         const queued = branch.queued
         branch.queued = []
         for (const event of queued) applyEvent(channel, branchId, event)
@@ -773,14 +815,20 @@ export const useChatStore = defineStore("chat", () => {
         branch.done = true
         branch.syncing = false
         changed(channel)
-        if (branchId !== MAIN_BRANCH) void autoReviews(channel.view.sessionId, branchId).then((records) => applyReviews(channel, branchId, records))
+        if (branchId !== MAIN_BRANCH) {
+          void autoReviews(channel.view.sessionId, branchId).then((records) => {
+            if (!stale() && channel.view.status !== "closed") applyReviews(channel, branchId, records)
+          }).catch(() => {})
+        }
         return "ok"
       } catch (error) {
+        if (stale()) return "lost"
         if (branchId !== MAIN_BRANCH && attempt < 10 && transientBranch(error)) {
           await new Promise((resolve) => setTimeout(resolve, 100))
+          if (stale()) return "lost"
           continue
         }
-        branch.syncing = false
+        if (branchId !== MAIN_BRANCH) branch.syncing = false
         if (error instanceof ConnectionLost) {
           branch.done = false
           branch.error = ""
@@ -789,8 +837,8 @@ export const useChatStore = defineStore("chat", () => {
         }
         branch.done = true
         branch.error = loadError(error)
-        if (error instanceof RpcError && error.appError === "session_closed") channel.view.status = "closed"
-        changed(channel)
+        if (error instanceof RpcError && error.appError === "session_closed") closeChannel(channel)
+        else changed(channel)
         return "failed"
       }
     }
@@ -829,7 +877,7 @@ export const useChatStore = defineStore("chat", () => {
         if (channel.syncing || channel.syncSeq !== seq) return
         const branchId = channel.historyQueue.shift()!
         if (branchId === MAIN_BRANCH || !channel.branches.has(branchId)) continue
-        await loadHistory(channel, branchId)
+        await loadHistory(channel, branchId, seq)
         if (channel.syncing || channel.syncSeq !== seq) return
       }
     } finally {
@@ -894,6 +942,12 @@ export const useChatStore = defineStore("chat", () => {
     const dirty = channel.dirty
     if (!dirty.transcript && !dirty.meta && !dirty.branches) return
     const view = channel.view
+    if (view.status === "closed") {
+      dirty.transcript = false
+      dirty.meta = false
+      dirty.branches = false
+      return
+    }
     const main = stateOf(channel, MAIN_BRANCH)
     if (dirty.transcript) {
       view.transcript = channel.main.projection.transcript()

@@ -116,6 +116,27 @@ pub struct MenuBar {
     mutate: Mutex<()>,
 }
 
+/// Clears stale running/waiting session entries in the menu bar when the local
+/// service restarts or stops unexpectedly, while keeping the icon itself if shown.
+pub fn clear_local(app: &AppHandle) {
+    let desktop = app.state::<Arc<Desktop>>().inner().clone();
+    let _mutation = desktop.menu_bar.mutate.lock().unwrap();
+    let empty = Status {
+        waiting: Vec::new(),
+        running: Vec::new(),
+    };
+    let version = {
+        let mut state = desktop.menu_bar.state.lock().unwrap();
+        if state.shown.is_none() || state.shown.as_ref() == Some(&empty) {
+            return;
+        }
+        state.version = state.version.wrapping_add(1);
+        state.shown = Some(empty.clone());
+        state.version
+    };
+    let _ = show(app, &empty, version);
+}
+
 /// The main window reports whether the item shows and the Sessions it lists,
 /// most recent first.
 #[tauri::command]

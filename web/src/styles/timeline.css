@@ -167,9 +167,10 @@
 .chat-markdown .lacus-table-shell[data-filtered] .lacus-table-bar { opacity: 1; }
 .chat-markdown .lacus-table-empty { margin: 0 0 var(--space-2); padding: var(--space-2) var(--space-3); border: 1px dashed var(--border); border-radius: var(--control-md-radius); color: var(--muted-foreground); font-size: var(--text-xs); }
 .chat-markdown .lacus-table-bar .ui-button { color: var(--primary-ink); }
-.chat-markdown .lacus-table-shell th:has(> .lacus-table-sort-btn) { padding: 0; }
-.chat-markdown .lacus-table-sort-btn { display: inline-flex; width: 100%; min-height: 28px; align-items: center; justify-content: space-between; gap: 6px; padding: 6px 10px; border: 0; background: transparent; color: inherit; font: inherit; font-weight: inherit; text-align: inherit; cursor: pointer; transition: background-color var(--duration-hover) ease; }
-.chat-markdown .lacus-table-sort-btn:hover { background: var(--hover); }
+.chat-markdown .lacus-table-shell th[data-lacus-sortable-header="1"] { cursor: pointer; transition: background-color var(--duration-hover) ease; }
+.chat-markdown .lacus-table-shell th[data-lacus-sortable-header="1"]:hover { background: var(--hover); }
+.chat-markdown .lacus-table-sort-btn { display: inline-flex; width: 18px; height: 18px; margin-left: 4px; padding: 0; vertical-align: middle; align-items: center; justify-content: center; border: 0; border-radius: var(--radius-xs, 4px); background: transparent; color: inherit; cursor: pointer; transition: background-color var(--duration-hover) ease; }
+.chat-markdown .lacus-table-sort-btn:hover { background: color-mix(in oklab, var(--foreground) 8%, transparent); }
 .chat-markdown .lacus-table-sort-btn:focus-visible { outline: none; box-shadow: inset 0 0 0 2px var(--primary); }
 .chat-markdown .lacus-sort-indicator { flex: none; font-size: 10px; color: var(--muted-foreground); opacity: 0.45; }
 .chat-markdown .lacus-sort-indicator::before { content: "⇅"; }

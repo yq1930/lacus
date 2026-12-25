@@ -923,41 +923,66 @@ function jumpTo(index: number, behavior: "smooth" | "auto" = "auto"): void {
   }
 }
 
-/** Scrolls to the message, or the chapter, whose event is at `sequence`; false when it is not loaded. */
-function jumpToMessage(sequence: number): boolean {
+function findMessageIndex(sequence: number): number {
   for (let index = 0; index < count.value; index++) {
     const entry = rowAt(index)
     if ((entry.kind === "chapter" && entry.sequence === sequence) || (entry.kind === "row" && (entry.row.kind === "user" || entry.row.kind === "assistant") && entry.row.sequence === sequence)) {
-      jumpTo(index, "auto")
-      return true
+      return index
     }
   }
-  return false
+  return -1
 }
 
-/** Scrolls to the row with this key (or the work group holding that step), opening the group when folded. */
-function jumpToRowKey(key: string): boolean {
+/** Scrolls to the message, or the chapter, whose event is at `sequence`; false when it is not loaded. */
+function jumpToMessage(sequence: number): boolean {
+  let index = findMessageIndex(sequence)
+  let filterReset = false
+  if (index === -1 && contentFilter.value !== "all") {
+    contentFilter.value = "all"
+    index = findMessageIndex(sequence)
+    filterReset = index !== -1
+  }
+  if (index === -1) return false
+  if (filterReset) void nextTick(() => jumpTo(index, "auto"))
+  else jumpTo(index, "auto")
+  return true
+}
+
+function findRowKeyTarget(key: string): { index: number; entry: DisplayRow; workItemId?: string } | undefined {
   for (let index = 0; index < count.value; index++) {
     const entry = rowAt(index)
     if (entry.kind === "work") {
       const matching = entry.items.find((item) => item.id === key)
       if (entry.key === key || matching !== undefined) {
-        if (expandedGroups.value[entry.key] !== true) expandedGroups.value = { ...expandedGroups.value, [entry.key]: true }
-        if (matching?.kind === "tool") expandedItems.value = { ...expandedItems.value, [matching.id]: true }
-        jumpTo(index, "auto")
-        return true
+        return { index, entry, ...(matching?.kind === "tool" ? { workItemId: matching.id } : {}) }
       }
       continue
     }
-    if (entry.key === key) {
-      if (entry.kind === "row" && entry.row.kind === "intelligence-audit") {
-        expandedAudits.value = { ...expandedAudits.value, [entry.row.key]: true }
-      }
-      jumpTo(index, "auto")
-      return true
-    }
+    if (entry.key === key) return { index, entry }
   }
-  return false
+  return undefined
+}
+
+/** Scrolls to the row with this key (or the work group holding that step), opening the group when folded. */
+function jumpToRowKey(key: string): boolean {
+  let target = findRowKeyTarget(key)
+  let filterReset = false
+  if (target === undefined && contentFilter.value !== "all") {
+    contentFilter.value = "all"
+    target = findRowKeyTarget(key)
+    filterReset = target !== undefined
+  }
+  if (target === undefined) return false
+  const { index, entry, workItemId } = target
+  if (entry.kind === "work") {
+    if (expandedGroups.value[entry.key] !== true) expandedGroups.value = { ...expandedGroups.value, [entry.key]: true }
+    if (workItemId !== undefined) expandedItems.value = { ...expandedItems.value, [workItemId]: true }
+  } else if (entry.kind === "row" && entry.row.kind === "intelligence-audit") {
+    expandedAudits.value = { ...expandedAudits.value, [entry.row.key]: true }
+  }
+  if (filterReset) void nextTick(() => jumpTo(index, "auto"))
+  else jumpTo(index, "auto")
+  return true
 }
 
 /** Jumps to the previous or next loaded turn, or loads the history back to it; false at the ends. */
@@ -1020,6 +1045,7 @@ async function jumpToMarker(marker: RailMarker): Promise<void> {
     jumpTo(marker.index)
     return
   }
+  if (contentFilter.value !== "all" && jumpToMessage(marker.sequence)) return
   following.value = false
   const loaded = await props.loadThrough?.(marker.sequence) ?? false
   await nextTick()

@@ -624,7 +624,11 @@ watch([filePrefixText, filePrefixed, current, () => ui.switcherOpen, () => conne
 })
 
 watch([turnPrefixed, current, () => ui.switcherOpen, () => connection.phase], async ([active, sessionId, open, phase], _, onCleanup) => {
-  if (!open || !active || sessionId === undefined || phase !== "connected" || !connection.supports("session.prompts")) return
+  if (!open) {
+    sessionPrompts.value = undefined
+    return
+  }
+  if (!active || sessionId === undefined || phase !== "connected" || !connection.supports("session.prompts")) return
   if (sessionPrompts.value?.sessionId === sessionId) return
   let stale = false
   onCleanup(() => { stale = true })
