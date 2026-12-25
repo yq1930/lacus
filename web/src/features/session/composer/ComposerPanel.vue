@@ -35,7 +35,7 @@ import { FILE_ACCEPT, useComposerAttachments } from "./composer-attachments"
 import { ARGUMENT_COMMANDS, COMMAND_ARGUMENTS, COMMAND_SKILLS, SETTINGS_COMMANDS, commandWords, highlightParts, promptCommand, readRecentCommands, rememberRecentCommand, skillMessage, useCommandMenu, type CommandEntry, type MenuEntry } from "./composer-commands"
 import { createComposerDraft, useComposerDrafts, type ComposerDraft } from "./composer-drafts"
 import { useHistoryRecall } from "./composer-history"
-import { mentionSpans, parseMentionQuery, stripMentionsFromText, useMentionPicker } from "./composer-mentions"
+import { estimateMentionTokens, mentionSpans, parseMentionQuery, stripMentionsFromText, useMentionPicker } from "./composer-mentions"
 import { quoteInto } from "./quote"
 import { useOutputStyleCommand } from "./output-style-command"
 import { shortcutText, type ShortcutCommand } from "../../../app/shortcuts"
@@ -271,7 +271,7 @@ const draftTokensText = computed(() => draftCostLabel.value === undefined
   ? t("composer.draftTokens", { tokens: formatTokens(draftTokens.value) })
   : t("composer.draftTokensCost", { tokens: formatTokens(draftTokens.value), cost: draftCostLabel.value }))
 const draftTokenWarning = computed(() => {
-  if (draftCrossesLongContext.value) return true
+  if (draftCrossesLongContext.value || attachedContextWarning.value !== undefined) return true
   const usage = props.contextUsage
   return usage !== undefined && usage.thresholdTokens > 0 && usage.estimatedInputTokens + draftTokens.value >= usage.thresholdTokens * 0.9
 })
@@ -306,6 +306,38 @@ const activeMentions = computed(() => {
     seen.add(key)
     return true
   })
+})
+const activeMentionChips = computed(() => {
+  const opened = props.sessionId === undefined ? [] : (filesStore?.bySession?.[props.sessionId] ?? [])
+  return activeMentions.value.map((mention) => {
+    const target = mentionTarget(mention)
+    const match = opened.find((file) => file.path === target.path)
+    const cachedText = match?.draft ?? (match?.view?.kind === "text" ? match.view.text : undefined)
+    const est = estimateMentionTokens(mention, cachedText, estimateTextTokens)
+    const tokens = est?.tokens ?? 0
+    const tooltip = tokens > 0
+      ? `${mention.path} · ~${formatTokens(tokens)}`
+      : mention.path
+    return { mention, tokens, ranged: est?.ranged ?? false, tooltip }
+  })
+})
+const attachedContextTokens = computed(() => Math.ceil(
+  pastes.value.reduce((sum, paste) => sum + estimateTextTokens(paste.text), 0)
+  + files.value.reduce((sum, file) => sum + estimateTextTokens(file.text), 0)
+  + activeMentionChips.value.reduce((sum, item) => sum + item.tokens, 0),
+))
+const attachedContextWarning = computed<{ tokens: string; percent: number } | undefined>(() => {
+  const usage = props.contextUsage
+  if (usage === undefined) return undefined
+  const limit = usage.thresholdTokens > 0 ? usage.thresholdTokens : usage.contextWindow
+  if (limit <= 0) return undefined
+  const remaining = Math.max(0, limit - usage.estimatedInputTokens)
+  const attached = attachedContextTokens.value
+  if (remaining <= 0 || attached < Math.max(2_000, remaining * 0.15)) return undefined
+  return {
+    tokens: formatTokens(attached),
+    percent: Math.min(999, Math.round((attached / remaining) * 100)),
+  }
 })
 const attachmentTotal = computed(() => draftAttachmentCount.value + activeMentions.value.length)
 const canClearDraft = computed(() => draftTextLines.value > 1 || draftTextChars.value >= 120)
@@ -1815,11 +1847,11 @@ defineExpose({
           <span v-if="chip.costLabel" class="draft-chip-cost">{{ chip.costLabel }}</span>
           <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-label="t('composer.removeFile', { name: chip.file.name })" @click="removeFile(chip.file.id)"><X aria-hidden="true" /></button>
         </span>
-        <span v-for="mention in activeMentions" :key="`mention:${mention.label}:${mention.path}`" class="ui-chip draft-mention-chip" data-mono @click="openMention(mention)">
-          <button type="button" class="draft-mention-open" :aria-label="t('composer.openMention', { path: mention.label })" v-tooltip="mention.path" @click.stop="openMention(mention)">
-            <FileText :size="12" aria-hidden="true" /><span class="draft-mention-label">{{ mention.label }}</span>
+        <span v-for="chip in activeMentionChips" :key="`mention:${chip.mention.label}:${chip.mention.path}`" class="ui-chip draft-mention-chip" data-mono @click="openMention(chip.mention)">
+          <button type="button" class="draft-mention-open" :aria-label="t('composer.openMention', { path: chip.mention.label })" v-tooltip="chip.tooltip" @click.stop="openMention(chip.mention)">
+            <FileText :size="12" aria-hidden="true" /><span class="draft-mention-label">{{ chip.mention.label }}</span><span v-if="chip.tokens > 0" class="draft-chip-meta">~{{ formatTokens(chip.tokens) }}</span>
           </button>
-          <button type="button" class="ui-chip-remove" :aria-label="t('composer.removeMention', { name: mention.label })" v-tooltip="t('composer.removeMention', { name: mention.label })" @click.stop="removeMention(mention)">
+          <button type="button" class="ui-chip-remove" :aria-label="t('composer.removeMention', { name: chip.mention.label })" v-tooltip="t('composer.removeMention', { name: chip.mention.label })" @click.stop="removeMention(chip.mention)">
             <X aria-hidden="true" />
           </button>
         </span>
@@ -1827,6 +1859,9 @@ defineExpose({
           <span class="draft-clear-count">{{ attachmentTotal }}</span>{{ t("composer.clearAll") }}
         </button>
       </div>
+      <p v-if="attachedContextWarning" class="composer-budget-warn" role="status">
+        {{ t("composer.mentionTokenBudgetWarn", attachedContextWarning) }}
+      </p>
       <p v-if="draft.reading" role="status" class="attachment-status">{{ t("composer.readingFiles") }}</p>
       <div v-if="historySearchOpen" ref="historySearchPopover" :id="historyMenuId" class="command-menu ui-popover history-search-popover" @focusout="onHistoryFocusOut">
         <div class="history-search-head">
@@ -2063,6 +2098,7 @@ defineExpose({
 .draft-file-trigger:hover { color: var(--primary-ink); }
 .draft-file-trigger:focus-visible { outline: none; box-shadow: var(--focus-ring); }
 .attachment-status { padding: var(--space-2); color: var(--muted-foreground); font-size: var(--text-sm); }
+.composer-budget-warn { margin: 0 0 var(--space-1); padding: 4px var(--space-2); border: 1px solid color-mix(in oklab, var(--warning) 36%, var(--border)); border-radius: var(--control-sm-radius); background: var(--warning-soft); color: color-mix(in oklab, var(--warning) 80%, var(--foreground)); font-size: var(--text-xs); line-height: 1.35; }
 .composer-input { display: block; width: 100%; min-width: 0; flex: 1; min-height: 38px; max-height: 300px; resize: none; padding: 0; border: 0; background: transparent; color: var(--foreground); font: var(--text-base)/var(--leading-normal) var(--font-sans); outline: none; }
 .composer-input::placeholder { color: color-mix(in oklab, var(--muted-foreground) 85%, transparent); }
 .composer-field { position: relative; display: flex; flex: 1; min-width: 0; }

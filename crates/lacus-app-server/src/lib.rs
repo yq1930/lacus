@@ -1442,6 +1442,7 @@ pub(crate) fn register_names(catalog: &mut lacus_agent_runtime::names::ServiceCa
     register::<runtime_manager::RuntimeService>(catalog, None);
     register::<collaboration::CollaborationSession>(catalog, Some(SESSION_GROUP));
     register::<mcp::McpSession>(catalog, Some(SESSION_GROUP));
+    register::<intelligence_boost::ActiveBoostModel>(catalog, Some(SESSION_GROUP));
     for name in [
         "pluginFiles",
         "sessions",

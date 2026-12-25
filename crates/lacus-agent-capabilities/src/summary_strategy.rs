@@ -236,7 +236,10 @@ impl SummaryStrategy {
         cancel: &CancellationToken,
     ) -> Result<StrategyOutcome, HostError> {
         let requested = self.reasoning;
-        let target = self.target.map(|rule| rule.tokens(input.model.as_ref()));
+        let target = self
+            .target
+            .map(|rule| rule.tokens(input.model.as_ref()))
+            .filter(|&tokens| tokens > 0.);
         let system = self.system(target);
         stats.reasoning = requested;
         stats.target = target;
@@ -456,7 +459,7 @@ impl SummaryStrategy {
     /// The instruction appended to a cache-safe fork request.
     fn fork_instruction(&self, target: Option<f64>, retain_hint: Option<&str>) -> String {
         let mut instruction = String::from(
-            "Produce a concise, high-signal working-memory summary of this conversation up to this point so execution can continue accurately without earlier messages. The most recent turns at the end of the conversation will remain verbatim in context, so focus on earlier context rather than repeating recent exchanges. Organize the summary concisely into these sections (omitting empty sections):\n\
+            "You summarize a coding session into a concise, high-signal working-memory summary up to this point so execution can continue accurately without earlier messages. The most recent turns at the end of the conversation will remain verbatim in context, so focus on earlier context rather than repeating recent exchanges. Organize the summary concisely into these sections (omitting empty sections):\n\
              1. Goal & Hard Constraints: the user's current objective, explicit preferences, and latest corrections/steers (latest user instructions override earlier ones).\n\
              2. Verified Facts & Decisions: concrete codebase facts, symbols, architecture decisions, and root causes actually confirmed by tool output (never present unverified guesses as facts).\n\
              3. Modified Files & Verification Status: exact file paths edited/created, key changes, and which build/test/lint checks passed, failed, or have not been run yet.\n\

@@ -95,6 +95,7 @@ fn register_names_in(catalog: &mut lacus_agent_runtime::names::ServiceCatalog) {
     register::<input_queue::SubmitChecks>(catalog, session);
     register::<session_grants::SessionGrantsHost>(catalog, session);
     register::<file_access::FileAccessFacts>(catalog, session);
+    register::<workspace_tools::PostEditDiagnosticsHook>(catalog, session);
     register::<file_access::WorktreeAssociations>(catalog, None);
     register::<methods::SessionMethods>(catalog, session);
     let branch = Some(BRANCH_GROUP);

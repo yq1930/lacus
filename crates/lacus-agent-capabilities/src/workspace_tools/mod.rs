@@ -108,6 +108,7 @@ pub fn install(builder: &mut AgentBuilder, config: WorkspaceToolsConfig) {
 pub(crate) struct WorkspaceTools {
     ctx: Ctx,
     facts: Key<crate::file_access::FileAccessFacts>,
+    post_edit: Key<PostEditDiagnosticsHook>,
     platform: Arc<HostPlatform>,
     cwd: PathBuf,
     /// The Session's environment variables, set over every command's.
@@ -167,7 +168,7 @@ impl WorkspaceTools {
                 let mut result = self.files.execute(&call, &reads, combined.clone()).await?;
                 if matches!(call.name.as_str(), "edit" | "write")
                     && result.is_error != Some(true)
-                    && let Some(hook) = self.ctx.get::<PostEditDiagnosticsHook>()
+                    && let Some(hook) = self.ctx.get_at(&self.post_edit)
                     && let Some(raw_path) = result
                         .structured_content
                         .as_ref()
@@ -483,6 +484,7 @@ async fn search(
 
 struct WorkspaceToolsPlugin {
     facts: Key<crate::file_access::FileAccessFacts>,
+    post_edit: Key<PostEditDiagnosticsHook>,
     host: Key<ToolHost>,
     platform: Key<HostPlatform>,
     session_config: Key<SessionConfig>,
@@ -501,6 +503,7 @@ impl WorkspaceToolsPlugin {
     ) -> rutis::Result<Self> {
         Ok(Self {
             facts: names.key()?,
+            post_edit: names.key()?,
             host: names.key()?,
             platform: names.key()?,
             session_config: names.key()?,
@@ -561,6 +564,7 @@ impl DynPlugin for WorkspaceToolsPlugin {
             let tools = Arc::new(WorkspaceTools {
                 ctx: ctx.clone(),
                 facts: self.facts.clone(),
+                post_edit: self.post_edit.clone(),
                 files,
                 output_dir,
                 owner,

@@ -865,6 +865,7 @@ struct LspSessionPlugin {
     settings: Key<SettingsService>,
     tools: Key<ToolRegistry>,
     config: Key<SessionConfig>,
+    post_edit: Key<PostEditDiagnosticsHook>,
 }
 
 impl LspSessionPlugin {
@@ -873,6 +874,7 @@ impl LspSessionPlugin {
             settings: names.key()?,
             tools: names.key()?,
             config: names.key()?,
+            post_edit: names.key()?,
         })
     }
 }
@@ -908,9 +910,12 @@ impl DynPlugin for LspSessionPlugin {
                 cleanup.close().await;
                 Ok(())
             })?;
-            ctx.provide_as(Arc::new(PostEditDiagnosticsHook(Arc::new(
-                PostEditLspHook(state.clone()),
-            ))))?;
+            ctx.provide_at(
+                self.post_edit.clone(),
+                Arc::new(PostEditDiagnosticsHook(Arc::new(PostEditLspHook(
+                    state.clone(),
+                )))),
+            )?;
             tools.register(
                 ctx,
                 ToolContribution {

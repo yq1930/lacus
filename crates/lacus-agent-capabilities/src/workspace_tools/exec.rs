@@ -3619,6 +3619,8 @@ fn termination_failure_keeps_captured_output() {
             truncated: false,
             preview: "partial stdout before termination".into(),
             inline: "partial stdout before termination".into(),
+            failure_highlights: Vec::new(),
+            idle_ms: 0,
             failure: None,
         };
         let result = terminate_failed(&io::Error::other("tree still alive"), &settled);

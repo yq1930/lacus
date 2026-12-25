@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, inject, ref } from "vue"
 import { useI18n } from "vue-i18n"
-import { AppWindow, Copy, File, FolderOpen, MessageSquarePlus, Shapes } from "lucide-vue-next"
+import { AppWindow, Copy, File, FileDiff, FolderOpen, MessageSquarePlus, Shapes } from "lucide-vue-next"
 import { copyText } from "../../../clipboard"
 import { LINK_CONTEXT } from "../../../components/link-context"
 import { canChooseWorkspace, openWorkspacePath } from "../../../desktop"
@@ -10,6 +10,7 @@ import type { DeliveredFile } from "../../../rpc/protocol"
 import { useSecretMask } from "../../../secret-mask"
 import { useChatStore } from "../../../stores/chat"
 import { useFilesStore } from "../../../stores/files"
+import { usePanesStore } from "../../../stores/panes"
 import { artifactTitle, fencedArtifacts, usePreviewsStore, type Artifact } from "../../../stores/previews"
 import { useToastStore } from "../../../stores/toast"
 import { useUiStore } from "../../../stores/ui"
@@ -23,6 +24,7 @@ const { t } = useI18n()
 const link = inject(LINK_CONTEXT)
 const chat = useChatStore()
 const viewer = useFilesStore()
+const panes = usePanesStore()
 const previews = usePreviewsStore()
 const toast = useToastStore()
 const ui = useUiStore()
@@ -122,6 +124,12 @@ function reference(path: string): void {
   const target = absolute(path)
   ui.requestComposerInsert(context.sessionId, fileLink(`@${displayPath(path)}`, target))
 }
+
+function openDiff(path: string): void {
+  const context = link?.value
+  if (context === undefined || context.filePane !== true) return
+  panes.revealChange(context.sessionId, absolute(path))
+}
 </script>
 
 <template>
@@ -142,6 +150,7 @@ function reference(path: string): void {
         <FolderOpen aria-hidden="true" />
       </button>
       <div class="delivery-actions">
+        <button v-if="context?.filePane === true" type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :aria-label="t('timeline.viewDiff')" v-tooltip="t('timeline.viewDiff')" @click="openDiff(file.path)"><FileDiff aria-hidden="true" /></button>
         <button type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :aria-label="t('files.copyPath')" v-tooltip="t('files.copyPath')" @click="copyPath(file.path)"><Copy aria-hidden="true" /></button>
         <button type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :disabled="link?.sessionId === undefined" :aria-label="t('timeline.referenceFile')" v-tooltip="t('timeline.referenceFile')" @click="reference(file.path)"><MessageSquarePlus aria-hidden="true" /></button>
       </div>

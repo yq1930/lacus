@@ -335,13 +335,14 @@ impl DynPlugin for IntelligenceBoostPlugin {
     }
 }
 
-struct ActiveBoostModel(Mutex<ModelId>);
+pub(crate) struct ActiveBoostModel(Mutex<ModelId>);
 
 struct IntelligenceBoostSessionPlugin {
     settings: Key<SettingsService>,
     prompts: Key<PromptRegistry>,
     guide: Key<GuideEntries>,
     config: Key<SessionConfig>,
+    active_model: Key<ActiveBoostModel>,
 }
 
 impl IntelligenceBoostSessionPlugin {
@@ -351,6 +352,7 @@ impl IntelligenceBoostSessionPlugin {
             prompts: names.key()?,
             guide: names.key()?,
             config: names.key()?,
+            active_model: names.key()?,
         })
     }
 }
@@ -398,7 +400,7 @@ impl DynPlugin for IntelligenceBoostSessionPlugin {
                 provider_id: config.model.provider_id.clone(),
                 model_id: config.model.model_id.clone(),
             })));
-            ctx.provide_as::<ActiveBoostModel>(active_model.clone())?;
+            ctx.provide_at(self.active_model.clone(), active_model.clone())?;
             prompts.register(
                 ctx,
                 PROMPT_SOURCE,
@@ -509,6 +511,7 @@ struct IntelligenceBoostBranchPlugin {
     identity: Key<TimelineIdentity>,
     phase: Key<BranchLifecycle>,
     configure: Key<dyn ConfigureControl>,
+    active_model: Key<ActiveBoostModel>,
 }
 
 impl IntelligenceBoostBranchPlugin {
@@ -522,6 +525,7 @@ impl IntelligenceBoostBranchPlugin {
             identity: names.key()?,
             phase: names.key()?,
             configure: names.key()?,
+            active_model: names.key()?,
         })
     }
 }
@@ -541,6 +545,7 @@ impl DynPlugin for IntelligenceBoostBranchPlugin {
             self.identity.erase(),
             self.phase.erase(),
             self.configure.erase(),
+            self.active_model.erase(),
         ]
     }
 
@@ -555,7 +560,7 @@ impl DynPlugin for IntelligenceBoostBranchPlugin {
             let phase = ctx.require_at(&self.phase)?;
             let configure = ctx.require_at(&self.configure)?;
             let auxiliary = ctx.get::<AuxiliaryModelHost>();
-            let active_model = ctx.get::<ActiveBoostModel>();
+            let active_model = ctx.get_at(&self.active_model);
 
             // Only run autonomous verification gates on interactive primary
             // sessions (never subagents). Test/local models are filtered

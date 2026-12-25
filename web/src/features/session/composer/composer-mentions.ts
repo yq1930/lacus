@@ -63,6 +63,37 @@ export function parseMentionQuery(query: string): ParsedMentionQuery {
   return { path, range: { start: Math.min(first, second), end: Math.max(first, second) } }
 }
 
+/** Lightweight token estimate for an active `@` file mention using in-memory text or an explicit line range. */
+export function estimateMentionTokens(
+  mention: FileMention,
+  cachedText: string | undefined,
+  estimateText: (text: string) => number,
+): { tokens: number; ranged: boolean } | undefined {
+  let range = parseMentionQuery(mention.label.replace(/^@/, "")).range
+  if (range === undefined) {
+    const hash = /#L(\d+)(?:-L(\d+))?$/.exec(mention.path)
+    if (hash !== null) {
+      const start = Number(hash[1])
+      const end = hash[2] === undefined ? start : Number(hash[2])
+      if (Number.isSafeInteger(start) && start >= 1 && Number.isSafeInteger(end) && end >= 1) {
+        range = { start: Math.min(start, end), end: Math.max(start, end) }
+      }
+    }
+  }
+  if (cachedText !== undefined && cachedText !== "") {
+    const slice = range === undefined
+      ? cachedText
+      : cachedText.split(/\r\n|\r|\n/).slice(Math.max(0, range.start - 1), range.end).join("\n")
+    const tokens = Math.ceil(estimateText(slice))
+    return tokens > 0 ? { tokens, ranged: range !== undefined } : undefined
+  }
+  if (range !== undefined) {
+    const lineSpan = Math.max(1, range.end - range.start + 1)
+    return { tokens: lineSpan * 14, ranged: true }
+  }
+  return undefined
+}
+
 function rangeLabel(range: MentionLineRange | undefined): string {
   if (range === undefined) return ""
   return range.end > range.start ? `:${range.start}-${range.end}` : `:${range.start}`

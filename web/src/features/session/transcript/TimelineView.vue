@@ -2,7 +2,7 @@
 import { computed, inject, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, provide, ref, shallowRef, watch, type ComponentPublicInstance } from "vue"
 import { useI18n } from "vue-i18n"
 import { useVirtualizer } from "@tanstack/vue-virtual"
-import { ArrowDown, Ban, Check, ChevronDown, ChevronRight, CircleCheck, CircleX, Copy, FileDiff, GitBranch, GitFork, LoaderCircle, Minimize2, Pin, Play, RotateCcw, ShieldAlert, SlidersHorizontal, Sparkles, Square, TextQuote, Volume2 } from "lucide-vue-next"
+import { ArrowDown, Ban, Check, ChevronDown, ChevronRight, CircleCheck, CircleX, Copy, FileDiff, GitBranch, GitFork, LoaderCircle, Minimize2, Pin, Play, RotateCcw, ShieldAlert, SlidersHorizontal, Sparkles, Square, TextQuote, Volume2, Wrench } from "lucide-vue-next"
 import type { TimelineRow, TranscriptRows } from "../../../projection"
 import { MAIN_BRANCH, type CriticProgress, type ModelId, type ModelRetry, type RetryCause, type SessionChapter, type SessionPrompt, type UsageTotals } from "../../../rpc/protocol"
 import { copyText } from "../../../clipboard"
@@ -22,6 +22,7 @@ import { useTimelineFind } from "./timeline-find"
 import TurnDeliverables from "./TurnDeliverables.vue"
 import { groupRows, thoughtHeading, TRANSCRIPT_VIEW, type DisplayRow, type WorkItem } from "./work"
 import { resolveToolDisplay } from "./tool-display"
+import { stripAnsi } from "./ansi"
 import { SECRET_MASK, maskSecrets } from "../../../secret-mask"
 import { usePanesStore } from "../../../stores/panes"
 import { useFilesStore } from "../../../stores/files"
@@ -356,6 +357,39 @@ const filterStats = computed(() => {
 const showContentFilterBar = computed(() => props.variant !== "panel" && (contentFilter.value !== "all" || filterStats.value.audits > 0 || (filterStats.value.total >= 4 && (filterStats.value.edits > 0 || filterStats.value.errors > 0))))
 const visibleSettled = computed(() => contentFilter.value === "all" ? settled.value : settled.value.filter((entry) => matchesContentFilter(entry, contentFilter.value)))
 const visibleActive = computed(() => contentFilter.value === "all" ? active.value : active.value.filter((entry) => matchesContentFilter(entry, contentFilter.value)))
+
+function clipErrorTail(raw: string, maxLines = 12, maxChars = 700): string {
+  const clean = stripAnsi(shown(raw)).replace(/\r\n?/g, "\n").trim()
+  if (clean === "") return "(no output)"
+  const tail = clean.split("\n").slice(-maxLines).join("\n").trim()
+  return tail.length <= maxChars ? tail : `…${tail.slice(-maxChars)}`
+}
+
+/** Bundles visible error entries (masked & tail-trimmed) into one actionable diagnostic quote for the Agent. */
+function sendVisibleErrorsToAgent(): void {
+  const snippets: string[] = []
+  const entries = [...visibleSettled.value, ...visibleActive.value]
+  for (const entry of entries) {
+    if (entry.kind === "row") {
+      if (entry.row.kind === "error") {
+        snippets.push(`### Error\n\`\`\`text\n${clipErrorTail(entry.row.text)}\n\`\`\``)
+      } else if (entry.row.kind === "shell" && (entry.row.status === "failed" || (entry.row.exit !== undefined && entry.row.exit !== "0"))) {
+        const exitText = entry.row.exit === undefined ? "" : ` (exit ${entry.row.exit})`
+        snippets.push(`### Shell \`${shown(entry.row.command)}\`${exitText}\n\`\`\`text\n${clipErrorTail(entry.row.output)}\n\`\`\``)
+      }
+    } else if (entry.kind === "work") {
+      for (const item of entry.items) {
+        if (item.kind !== "tool" || (item.status !== "error" && item.result?.isError !== true)) continue
+        const target = item.primary ? ` (${shown(item.primary)})` : ""
+        snippets.push(`### Tool \`${item.name}\`${target}\n\`\`\`text\n${clipErrorTail(item.result?.text ?? "")}\n\`\`\``)
+      }
+    }
+  }
+  if (snippets.length === 0) return
+  const kept = snippets.slice(-6)
+  const payload = t("timeline.diagnoseErrorsPrompt", { count: kept.length, details: kept.join("\n\n") }, kept.length)
+  emit("quote", payload)
+}
 const count = computed(() => visibleSettled.value.length + visibleActive.value.length)
 /** A single standalone thinking step at the bottom already counts its own elapsed time, so the processing row steps aside for it. */
 const thinkingVisibleAtBottom = computed(() => {
@@ -1642,6 +1676,9 @@ onBeforeUnmount(() => {
         <button v-if="filterStats.edits > 0 || contentFilter === 'edits'" type="button" class="ui-chip timeline-filter-pill" :aria-pressed="contentFilter === 'edits'" @click="contentFilter = 'edits'">{{ t("timeline.filterEdits") }}<span class="ui-badge" data-size="sm" data-mono>{{ filterStats.edits }}</span></button>
         <button v-if="filterStats.errors > 0 || contentFilter === 'errors'" type="button" class="ui-chip timeline-filter-pill" :data-tone="filterStats.errors > 0 ? 'danger' : undefined" :aria-pressed="contentFilter === 'errors'" @click="contentFilter = 'errors'">{{ t("timeline.filterErrors") }}<span class="ui-badge" data-size="sm" data-tone="danger" data-mono>{{ filterStats.errors }}</span></button>
         <button v-if="filterStats.audits > 0 || contentFilter === 'audits'" type="button" class="ui-chip timeline-filter-pill" :aria-pressed="contentFilter === 'audits'" @click="contentFilter = 'audits'">{{ t("timeline.filterAudits") }}<span class="ui-badge" data-size="sm" data-tone="primary" data-mono>{{ filterStats.audits }}</span></button>
+        <button v-if="contentFilter === 'errors' && filterStats.errors > 0" type="button" class="ui-button timeline-filter-diagnose" data-variant="secondary" data-size="xs" @click="sendVisibleErrorsToAgent">
+          <Wrench :size="12" aria-hidden="true" />{{ t("timeline.sendErrorsToAgent") }}
+        </button>
         <button v-if="contentFilter !== 'all'" type="button" class="ui-button timeline-filter-reset" data-variant="ghost" data-size="xs" @click="contentFilter = 'all'">{{ t("timeline.filterReset") }}</button>
       </div>
     </div>
