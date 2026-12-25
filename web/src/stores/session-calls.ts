@@ -55,10 +55,11 @@ export function sessionCalls(deps: {
   supports: (method: string) => boolean
   views: Record<string, SessionView>
   adoptModel: (sessionId: string, model: ModelId) => void
+  adoptEffort?: (sessionId: string, effort: string) => void
   /** The words for a submit the service may have taken without saying so. */
   unconfirmed: () => string
 }) {
-  const { client, supports, views, adoptModel, unconfirmed } = deps
+  const { client, supports, views, adoptModel, adoptEffort, unconfirmed } = deps
 
   /** `queue` waits for the turn under way to end; `steer` enters it at its next tool result. */
   async function submit(sessionId: string, branchId: string, text: string, attachments: DraftAttachments = { images: [], pastes: [] }, mode: "queue" | "steer" = "queue"): Promise<void> {
@@ -350,7 +351,9 @@ export function sessionCalls(deps: {
   }
 
   async function setEffort(sessionId: string, effort: string | undefined): Promise<string> {
-    return client().call("session.model.update", { sessionId, branchId: MAIN_BRANCH, modelPreferences: { reasoningEffort: effort ?? { action: "clear" } } }, readConfigurationOutcome)
+    const outcome = await client().call("session.model.update", { sessionId, branchId: MAIN_BRANCH, modelPreferences: { reasoningEffort: effort ?? { action: "clear" } } }, readConfigurationOutcome)
+    if (outcome === "adopted" && effort !== undefined) adoptEffort?.(sessionId, effort)
+    return outcome
   }
 
   /** Sets the main line's service tier; `undefined` clears the Session's tier back to the model's default. */

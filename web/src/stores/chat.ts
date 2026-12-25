@@ -222,6 +222,12 @@ export const useChatStore = defineStore("chat", () => {
       channel.main.projection.model = model
       flush(channel)
     },
+    adoptEffort(sessionId, effort) {
+      const channel = channels.get(sessionId)
+      if (channel === undefined) return
+      channel.main.projection.reasoningEffort = effort
+      flush(channel)
+    },
     unconfirmed: () => translate("composer.submitUnknown"),
   })
   const { sessionMethods, sessionPermission, autoReviews } = calls

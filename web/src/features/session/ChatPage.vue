@@ -1077,7 +1077,7 @@ async function setPermission(preset: PermissionPreset): Promise<void> {
       :model-selectable="connection.supports('session.model.update')"
       :select-model="selectModel"
       :reasoning-effort="view.reasoningEffort"
-      :select-effort="connection.supports('session.model.update') ? async (value) => { await chat.setEffort(sessionId, value) } : undefined"
+      :select-effort="connection.supports('session.model.update') ? (value) => chat.setEffort(sessionId, value) : undefined"
       :service-tier="view.serviceTier"
       :select-service-tier="connection.supports('session.model.update') ? async (value) => { await chat.setServiceTier(sessionId, value) } : undefined"
       :create-branch="canNewLine ? createBranch : undefined"

@@ -119,7 +119,7 @@ const props = withDefaults(defineProps<{
   stop?: () => Promise<void>
   selectModel: (model: ModelId) => Promise<void> | void
   reasoningEffort?: string
-  selectEffort?: (effort: string | undefined) => Promise<void> | void
+  selectEffort?: (effort: string | undefined) => Promise<string | void> | string | void
   /** The service tier in use; undefined is the model's default. */
   serviceTier?: string
   selectServiceTier?: (tier: string | undefined) => Promise<void> | void
@@ -1420,13 +1420,30 @@ async function onModel(model: ModelId): Promise<void> {
   }
 }
 
-async function onEffort(effort: string | undefined): Promise<void> {
+const COMPOSER_EFFORT_LABELS: Record<string, string> = {
+  none: "composer.effortNone",
+  minimal: "composer.effortMinimal",
+  low: "composer.effortLow",
+  medium: "composer.effortMedium",
+  high: "composer.effortHigh",
+  xhigh: "composer.effortXhigh",
+  max: "composer.effortMax",
+  ultra: "composer.effortUltra",
+}
+
+async function onEffort(effort: string | undefined, notify = false): Promise<void> {
   if (!props.selectEffort || changingEffort.value || changingModel.value || changingServiceTier.value) return
   const target = draft.value
   changingEffort.value = true
   target.error = ""
   try {
-    await props.selectEffort(effort)
+    const outcome = await props.selectEffort(effort)
+    if (notify && outcome !== "unchanged") {
+      const name = effort === undefined
+        ? t("composer.effortDefault")
+        : (COMPOSER_EFFORT_LABELS[effort] ? t(COMPOSER_EFFORT_LABELS[effort]!) : effort)
+      toast.push({ tone: "info", title: t("composer.effortCycled", { effort: name }) })
+    }
   } catch (cause) {
     target.error = cause instanceof Error ? cause.message : String(cause)
   } finally {
