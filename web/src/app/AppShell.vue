@@ -390,7 +390,11 @@ function onNavigate(event: Event): void {
   if (typeof path === "string" && NAVIGABLE.test(path) && route.fullPath !== path) void router.push(path)
 }
 /** The dialogs a shortcut opens, which the same keys close again. */
-const TOGGLED_DIALOGS: Partial<Record<ShortcutCommand, string>> = { showShortcuts: "shortcuts-dialog", searchSessions: "session-switcher" }
+const TOGGLED_DIALOGS: Partial<Record<ShortcutCommand, string>> = {
+  showShortcuts: "shortcuts-dialog",
+  searchSessions: "session-switcher",
+  openAttentionDock: "attention-dock",
+}
 const keys = shortcutContext()
 
 /**

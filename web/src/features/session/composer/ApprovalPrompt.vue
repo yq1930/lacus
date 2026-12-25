@@ -203,6 +203,13 @@ const decisionIds = computed<DecisionId[]>(() => {
 })
 const activeIndex = ref(0)
 const feedbackComposing = ref(false)
+const dangerBlockedPulse = ref(false)
+let dangerPulseTimer: ReturnType<typeof setTimeout> | undefined
+function pulseDangerBlocked(): void {
+  dangerBlockedPulse.value = true
+  clearTimeout(dangerPulseTimer)
+  dangerPulseTimer = setTimeout(() => { dangerBlockedPulse.value = false }, 1600)
+}
 function optionNumber(id: DecisionId): string {
   const idx = decisionIds.value.indexOf(id)
   return idx >= 0 ? String(idx + 1) : ""
@@ -219,7 +226,10 @@ function activateDecision(id: DecisionId, allowDanger = false): void {
     openFeedback()
     return
   }
-  if (id === "allow" && dangerRisk.value && !allowDanger) return
+  if (id === "allow" && dangerRisk.value && !allowDanger) {
+    pulseDangerBlocked()
+    return
+  }
   void respond(id)
 }
 const upcomingPreviews = computed(() => (props.upcoming ?? []).slice(0, 2).map((request) => {
@@ -388,8 +398,8 @@ function onKeydown(event: KeyboardEvent): void {
   const typing = now - lastKeyAt < TYPING_GAP_MS
   if (!MODIFIERS.has(event.key)) lastKeyAt = now
   if (now < keysFrom || typing) return
-  if (!event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey && !event.repeat) {
-    if (/^[1-9]$/.test(event.key)) {
+  if (!event.metaKey && !event.ctrlKey && !event.altKey && !event.repeat) {
+    if (!event.shiftKey && /^[1-9]$/.test(event.key)) {
       const id = decisionIds.value[Number(event.key) - 1]
       if (id !== undefined) {
         event.preventDefault()
@@ -404,7 +414,7 @@ function onKeydown(event: KeyboardEvent): void {
         const id = decisionIds.value[activeIndex.value]
         if (id !== undefined) {
           event.preventDefault()
-          activateDecision(id, false)
+          activateDecision(id, event.shiftKey)
           return
         }
       }
@@ -420,8 +430,9 @@ function onKeydown(event: KeyboardEvent): void {
     feedback: !isMember.value,
   })
   if (decision === undefined) return
-  if (decision === "allow" && dangerRisk.value && !(event.shiftKey && event.key === "Enter")) {
+  if (decision === "allow" && dangerRisk.value) {
     event.preventDefault()
+    pulseDangerBlocked()
     return
   }
   event.preventDefault()
@@ -466,6 +477,8 @@ onBeforeUnmount(() => {
   unmounted = true
   ++memberLoadSeq
   ++writeReadSeq
+  clearTimeout(dangerPulseTimer)
+  dangerPulseTimer = undefined
   detach()
   if (feedback.value === undefined) drafts.forget(draftKey.value)
 })
@@ -484,7 +497,7 @@ watch(() => props.keyboard, () => props.keyboard === false ? detach() : attach()
     <p v-if="isMember && !member" class="prompt-subtitle">{{ loading ? t("prompt.memberLoading") : t("prompt.memberUnavailable") }}</p>
     <p v-else-if="computerApp" class="prompt-subtitle">{{ t("prompt.computerApp", { app: computerApp }) }}</p>
     <p v-else-if="!isMember && reason" class="prompt-subtitle">{{ reason }}</p>
-    <p v-if="risk?.level === 'danger'" class="prompt-risk-banner" role="alert">{{ t(risk.reason) }}</p>
+    <p v-if="risk?.level === 'danger'" class="prompt-risk-banner" :class="{ 'is-danger-pulse': dangerBlockedPulse }" role="alert">{{ t(risk.reason) }}<span v-if="dangerBlockedPulse" class="approval-danger-confirm-hint"> · ⇧↵</span></p>
 
     <!-- A member's action shows as the member's own call would: its command, diff or input. -->
     <template v-if="!isMember || member">
@@ -613,9 +626,10 @@ watch(() => props.keyboard, () => props.keyboard === false ? detach() : attach()
           @focus="setOptionActive('deny')"
           @click="respond('deny')"
         ><span class="cc-choice-cursor is-css-chevron" aria-hidden="true" />{{ t("prompt.reject") }}</button>
+        <div v-if="!isMember" class="cc-choice-divider" aria-hidden="true" />
         <form
           v-if="!isMember && feedback !== undefined"
-          class="cc-choice-row is-other is-inline-editing approval-feedback-row"
+          class="cc-choice-row is-inline-editing approval-feedback-row"
           data-active
           @submit.prevent="denyWithFeedback"
         >
@@ -641,7 +655,7 @@ watch(() => props.keyboard, () => props.keyboard === false ? detach() : attach()
         <button
           v-else-if="!isMember"
           type="button"
-          class="cc-choice-row is-other approval-option is-feedback-trigger"
+          class="cc-choice-row approval-option is-feedback-trigger"
           :data-index="optionNumber('feedback')"
           :data-active="isOptionActive('feedback') || undefined"
           :aria-keyshortcuts="keyboard !== false ? 'F' : undefined"
@@ -677,7 +691,10 @@ watch(() => props.keyboard, () => props.keyboard === false ? detach() : attach()
 .approval-title { display: flex; min-width: 0; flex: 1; align-items: center; gap: var(--space-2); }
 .approval-title > .prompt-title { flex: 0 1 auto; }
 .approval-option { width: 100%; overflow-wrap: anywhere; }
+.approval-option > .cc-choice-cursor { order: -1; }
 .approval-option.is-primary-choice { font-weight: var(--weight-medium); }
+.approval-danger-confirm-hint { font-family: var(--font-mono); font-weight: var(--weight-semibold); }
+.prompt-risk-banner.is-danger-pulse { box-shadow: 0 0 0 2px color-mix(in oklab, var(--danger) 55%, transparent); }
 .approval-option.is-feedback-trigger { color: var(--muted-foreground); }
 .approval-option.is-feedback-trigger:is([data-active], :hover:not(:disabled), :focus-visible) { color: var(--fg-2); }
 .approval-option[data-index]::before {

@@ -27,9 +27,11 @@ const shown = useSecretMask()
 const ime = useDialogImeGuard()
 const titleId = useId()
 const dialog = ref<HTMLDialogElement>()
+const bodyEl = ref<HTMLElement>()
 const filter = ref<FilterKind>("all")
 const activeId = ref<string>()
 const busyIds = ref<Record<string, boolean>>({})
+let pressedBackdropOutside = false
 
 const { items, counts } = useAttentionItems()
 
@@ -70,6 +72,7 @@ watch(() => ui.attentionDockOpen, async (open) => {
     ime.composing.value = false
     element.showModal()
     activeId.value = filteredItems.value[0]?.id
+    bodyEl.value?.focus({ preventScroll: true })
   } else if (!open && element.open) {
     element.close()
   }
@@ -85,14 +88,23 @@ function onCancel(event: Event): void {
 }
 
 /** Fallback light-dismiss for browsers without native `closedby="any"` support (e.g. Safari/WKWebView). */
-function onBackdropClick(event: MouseEvent): void {
-  if (typeof HTMLDialogElement !== "undefined" && "closedBy" in HTMLDialogElement.prototype) return
+function isOutsideDialog(event: PointerEvent): boolean {
   const element = dialog.value
-  if (element === undefined || event.target !== element) return
+  if (element === undefined) return false
   const box = element.getBoundingClientRect()
-  const inside = box.top <= event.clientY && event.clientY <= box.top + box.height
-    && box.left <= event.clientX && event.clientX <= box.left + box.width
-  if (!inside) element.close()
+  return event.clientX < box.left || event.clientX > box.right || event.clientY < box.top || event.clientY > box.bottom
+}
+
+function onDialogPointerDown(event: PointerEvent): void {
+  if (typeof HTMLDialogElement !== "undefined" && "closedBy" in HTMLDialogElement.prototype) return
+  pressedBackdropOutside = event.target === dialog.value && isOutsideDialog(event)
+}
+
+function onDialogPointerUp(event: PointerEvent): void {
+  if (typeof HTMLDialogElement !== "undefined" && "closedBy" in HTMLDialogElement.prototype) return
+  const shouldClose = pressedBackdropOutside && isOutsideDialog(event)
+  pressedBackdropOutside = false
+  if (shouldClose) dialog.value?.close()
 }
 
 function setBusy(id: string, value: boolean): void {
@@ -184,6 +196,9 @@ function moveSelection(delta: 1 | -1): void {
   const index = list.findIndex((item) => item.id === activeId.value)
   const next = index < 0 ? 0 : (index + delta + list.length) % list.length
   activeId.value = list[next]!.id
+  if (typeof document !== "undefined" && document.activeElement instanceof HTMLButtonElement && dialog.value?.contains(document.activeElement)) {
+    bodyEl.value?.focus({ preventScroll: true })
+  }
   scrollActiveIntoView()
 }
 
@@ -237,7 +252,8 @@ function onDialogKeydown(event: KeyboardEvent): void {
     @compositionstart="ime.onCompositionStart"
     @compositionend="ime.onCompositionEnd"
     @close="ui.attentionDockOpen = false"
-    @click="onBackdropClick"
+    @pointerdown="onDialogPointerDown"
+    @pointerup="onDialogPointerUp"
     @keydown="onDialogKeydown"
   >
     <header class="ui-dialog-header attention-header">
@@ -269,7 +285,7 @@ function onDialogKeydown(event: KeyboardEvent): void {
       </button>
     </div>
 
-    <div class="attention-body">
+    <div ref="bodyEl" class="attention-body" tabindex="-1">
       <div v-if="filteredItems.length === 0" class="attention-empty" role="status">
         <CheckCircle2 :size="28" class="attention-empty-icon" aria-hidden="true" />
         <strong>{{ t("attention.allClear") }}</strong>
@@ -432,7 +448,8 @@ function onDialogKeydown(event: KeyboardEvent): void {
 .attention-filters::-webkit-scrollbar { display: none; }
 .attention-filters .ui-chip:has(> .ui-badge) { gap: 5px; padding-right: 4px; }
 .attention-filters .ui-badge { min-width: 18px; height: 18px; padding: 0 5px; font-size: var(--text-2xs); }
-.attention-body { min-height: 0; flex: 1; overflow-y: auto; margin: var(--space-3) calc(-1 * var(--space-5)) 0; padding: 0 var(--space-5) var(--space-4); }
+.attention-body { min-height: 0; flex: 1; overflow-y: auto; overscroll-behavior: contain; margin: var(--space-3) calc(-1 * var(--space-5)) 0; padding: 0 var(--space-5) var(--space-4); }
+.attention-body:focus { outline: none; }
 .attention-empty { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: var(--space-2); min-height: 220px; text-align: center; color: var(--muted-foreground); }
 .attention-empty-icon { color: var(--primary-ink); opacity: 0.8; }
 .attention-empty strong { color: var(--foreground); font-size: var(--text-md); }

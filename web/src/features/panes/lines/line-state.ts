@@ -20,6 +20,7 @@ export type ApprovalKeyEvent = {
   altKey?: boolean
   ctrlKey?: boolean
   metaKey?: boolean
+  shiftKey?: boolean
   isComposing?: boolean
   keyCode?: number
   repeat?: boolean
@@ -125,7 +126,7 @@ export function approvalKeyDecision(
     if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target.isContentEditable === true) return undefined
     if (event.key === "Enter" && (tag === "BUTTON" || tag === "A" || tag === "SUMMARY")) return undefined
   }
-  if (event.key === "1" || event.key === "Enter" || event.key === "y" || event.key === "Y") return "allow"
+  if (event.key === "1" || (event.key === "Enter" && !event.shiftKey) || event.key === "y" || event.key === "Y") return "allow"
   if (event.key === "Escape" || event.key === "n" || event.key === "N") return "deny"
   if (options.session === true && (event.key === "s" || event.key === "S")) return "session"
   if (options.dir === true && (event.key === "d" || event.key === "D")) return "dir"

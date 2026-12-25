@@ -139,7 +139,7 @@ function onKeydown(event: KeyboardEvent): void {
   const primary = mac ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey
   if (primary && !event.altKey && event.key === "Enter") {
     event.preventDefault()
-    if (event.shiftKey || hasNotes.value) {
+    if (event.shiftKey) {
       void decide(false)
       return
     }
@@ -156,6 +156,7 @@ function onKeydown(event: KeyboardEvent): void {
   if (event.key === "ArrowUp") {
     event.preventDefault()
     activeIndex.value = (activeIndex.value + 2) % 3
+    if (activeIndex.value === 2) feedbackField.value?.focus()
     return
   }
   if (event.key === "1" && !event.repeat) {
@@ -217,6 +218,12 @@ onBeforeUnmount(() => {
   if (chat.views[props.sessionId]?.reviews.some((plan) => plan.branchId === branchId && plan.requestId === requestId && plan.callId === callId) !== true) drafts.forget(draftKey.value)
 })
 watch(() => props.keyboard, (keyboard) => { if (keyboard === false) detach(); else attach() })
+watch(draftKey, () => {
+  busy.value = false
+  error.value = ""
+  activeIndex.value = 0
+  planExpanded.value = false
+})
 
 async function decide(approved: boolean): Promise<void> {
   const target = kept.value
@@ -335,7 +342,8 @@ async function decide(approved: boolean): Promise<void> {
       <div v-if="keyboard !== false" class="cc-choice-footer" aria-hidden="true">
         <span class="cc-choice-hint"><kbd class="ui-kbd">1–3</kbd>{{ t("quickReply.keys.pick") }}</span>
         <span class="cc-choice-hint"><kbd class="ui-kbd">↑</kbd><kbd class="ui-kbd">↓</kbd>{{ t("quickReply.keys.navigate") }}</span>
-        <span class="cc-choice-hint"><kbd class="ui-kbd">{{ approveKeys }}</kbd>{{ t(hasNotes ? "plan.keepPlanning" : "plan.approve") }}</span>
+        <span class="cc-choice-hint"><kbd class="ui-kbd">{{ approveKeys }}</kbd>{{ t(hasNotes ? "plan.approveWithNotes" : "plan.approve") }}</span>
+        <span class="cc-choice-hint"><kbd class="ui-kbd">{{ reviseKeys }}</kbd>{{ t("plan.keepPlanning") }}</span>
       </div>
     </div>
   </article>

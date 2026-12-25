@@ -121,13 +121,19 @@
 .cc-choice-row.is-other {
   margin-top: 6px;
 }
-.cc-choice-row.is-other::before {
+.cc-choice-row.is-other:not([data-index])::before {
   content: "";
   position: absolute;
   top: -4px;
   right: 8px;
   left: 8px;
   height: 1px;
+  background: color-mix(in oklab, var(--border) 75%, transparent);
+  pointer-events: none;
+}
+.cc-choice-divider {
+  height: 1px;
+  margin: 4px 8px;
   background: color-mix(in oklab, var(--border) 75%, transparent);
   pointer-events: none;
 }

@@ -121,17 +121,24 @@ function onKeydown(event: KeyboardEvent): void {
   }
   if (event.metaKey || event.ctrlKey || event.altKey) return
   if (textFocus()) return
-  if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+  if (event.key === "ArrowDown" || event.key === "ArrowUp" || event.key === "Home" || event.key === "End") {
     const count = totalChoices.value
     if (count > 0) {
       event.preventDefault()
-      const delta = event.key === "ArrowDown" ? 1 : -1
-      const nextIdx = (activeIndex.value + delta + count) % count
+      let nextIdx: number
+      if (event.key === "Home") nextIdx = 0
+      else if (event.key === "End") nextIdx = count - 1
+      else {
+        const delta = event.key === "ArrowDown" ? 1 : -1
+        nextIdx = (activeIndex.value + delta + count) % count
+      }
       activeIndex.value = nextIdx
       const opt = current.value.options[nextIdx]
       if (opt !== undefined) {
         hovered.value = opt.label
         focused.value = opt.label
+        const inputs = [...(card.value?.querySelectorAll<HTMLInputElement>(".question-option input") ?? [])]
+        inputs[nextIdx]?.focus({ preventScroll: true })
       } else {
         hovered.value = undefined
         focused.value = undefined
@@ -144,10 +151,16 @@ function onKeydown(event: KeyboardEvent): void {
     const opt = current.value.options[activeIndex.value]
     if (opt !== undefined) {
       const target = event.target
-      if (!(typeof Element !== "undefined" && target instanceof Element && target.closest("input, button, a, summary") !== null)) {
-        event.preventDefault()
-        pointedAt = Number.NEGATIVE_INFINITY
-        choose(current.value, opt.label)
+      const onOtherInteractive = typeof Element !== "undefined" && target instanceof Element && target.closest("button, a, summary") !== null
+      if (!onOtherInteractive) {
+        const inputs = [...(card.value?.querySelectorAll<HTMLInputElement>(".question-option input") ?? [])]
+        const focusedInputIdx = target instanceof HTMLInputElement ? inputs.indexOf(target) : -1
+        if (focusedInputIdx === -1 || focusedInputIdx !== activeIndex.value) {
+          event.preventDefault()
+          pointedAt = Number.NEGATIVE_INFINITY
+          choose(current.value, opt.label)
+          inputs[activeIndex.value]?.focus({ preventScroll: true })
+        }
       }
     }
     return
