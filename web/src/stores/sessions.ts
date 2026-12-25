@@ -227,33 +227,45 @@ export const useSessionsStore = defineStore("sessions", () => {
 
   /** What a change to several Sessions came to: the ids it changed, and the first failure. */
   type EachResult = { done: string[]; error?: string }
+  const BATCH_CONCURRENCY = 5
 
-  /** Archives or restores Sessions one after another, then reloads the directory once. */
+  async function runBatched<T>(items: readonly T[], worker: (item: T) => Promise<void>): Promise<void> {
+    let cursor = 0
+    const count = Math.min(BATCH_CONCURRENCY, items.length)
+    await Promise.all(Array.from({ length: count }, async () => {
+      while (cursor < items.length) {
+        const index = cursor++
+        await worker(items[index]!)
+      }
+    }))
+  }
+
+  /** Archives or restores Sessions with bounded concurrency, then reloads the directory once. */
   async function setArchivedEach(sessionIds: readonly string[], archived: boolean): Promise<EachResult> {
     await refreshing
     const result: EachResult = { done: [] }
-    for (const sessionId of sessionIds) {
+    await runBatched(sessionIds, async (sessionId) => {
       try {
         await useConnectionStore().client.call("session.archive", { sessionId, archived }, readAck)
         if (archived) forget(sessionId)
         result.done.push(sessionId)
       } catch (cause) { result.error ??= cause instanceof Error ? cause.message : String(cause) }
-    }
+    })
     if (result.done.length > 0) announce()
     await refresh(true)
     return result
   }
 
-  /** Deletes Sessions one after another; a directory reload under way when they go does not bring them back. */
+  /** Deletes Sessions with bounded concurrency; a directory reload under way when they go does not bring them back. */
   async function removeEach(sessionIds: readonly string[]): Promise<EachResult> {
     await refreshing
     const result: EachResult = { done: [] }
-    for (const sessionId of sessionIds) {
+    await runBatched(sessionIds, async (sessionId) => {
       try {
         await useConnectionStore().client.call("session.delete", { sessionId }, readAck)
         result.done.push(sessionId)
       } catch (cause) { result.error ??= cause instanceof Error ? cause.message : String(cause) }
-    }
+    })
     if (result.done.length > 0) announce()
     await refreshing
     result.done.forEach(forget)

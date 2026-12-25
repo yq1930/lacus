@@ -73,7 +73,8 @@ function normalizePath(path: string): string {
 const previewDiffs = computed<Map<string, PreviewDiff>>(() => {
   const result = new Map<string, PreviewDiff>()
   const message = target.value
-  const rows = chat.views[props.sessionId]?.rows
+  const view = chat.views[props.sessionId]
+  const rows = view?.structuralRows ?? view?.rows
   if (message === undefined || rows === undefined || rows.length === 0) return result
   const sinceRows = rows.filter((row) => row.kind === "tool" && (row.sequence === undefined || row.sequence > message.cut))
   for (const item of sessionChanges(sinceRows, props.cwd)) {

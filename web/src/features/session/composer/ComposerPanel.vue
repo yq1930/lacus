@@ -571,7 +571,7 @@ function localMentionCandidates(query: string): FileCandidate[] {
     }
     const view = chat.views[sessionId]
     if (view !== undefined) {
-      for (const file of sessionChanges(view.rows, cwd)) {
+      for (const file of sessionChanges(view.structuralRows ?? view.rows, cwd)) {
         const relative = workspacePath(file.path, cwd).replace(/^\.\//, "")
         const absolute = file.path.startsWith("/") ? file.path : root === "" ? relative : `${root}/${relative}`
         add({ relativePath: relative, absolutePath: absolute, dir: false })
@@ -951,6 +951,7 @@ function onUsageResize(): void {
 onMounted(() => { if (typeof window !== "undefined") window.addEventListener?.("resize", onUsageResize) })
 onActivated(() => { if (typeof window !== "undefined") window.addEventListener?.("resize", onUsageResize) })
 onDeactivated(() => {
+  cancelResizeFrame()
   if (historySearchOpen.value) closeHistorySearch(true, false)
   if (typeof document !== "undefined") document.removeEventListener("pointerdown", onHistoryOutsidePointer, true)
   if (pasteDialog.value?.open === true) closePaste()
@@ -961,6 +962,7 @@ onDeactivated(() => {
   if (typeof window !== "undefined") window.removeEventListener?.("resize", onUsageResize)
 })
 onBeforeUnmount(() => {
+  cancelResizeFrame()
   closePaste()
   clearTimeout(pasteCopiedTimer)
   if (usageDetails.value) usageDetails.value.open = false
@@ -996,11 +998,27 @@ watch(() => props.sessionId, () => {
   if (usageDetails.value) usageDetails.value.open = false
 })
 
-function resize(): void {
+let resizeFrame: number | undefined
+function cancelResizeFrame(): void {
+  if (resizeFrame !== undefined && typeof cancelAnimationFrame === "function") cancelAnimationFrame(resizeFrame)
+  resizeFrame = undefined
+}
+function applyResize(): void {
   const element = field.value
   if (!element) return
   element.style.height = "auto"
   element.style.height = `${Math.min(element.scrollHeight, 300)}px`
+}
+function resize(): void {
+  if (typeof requestAnimationFrame !== "function") {
+    applyResize()
+    return
+  }
+  if (resizeFrame !== undefined) return
+  resizeFrame = requestAnimationFrame(() => {
+    resizeFrame = undefined
+    applyResize()
+  })
 }
 
 type DraftSnapshot = Pick<ComposerDraft, "text" | "mentions" | "images" | "pastes" | "files">

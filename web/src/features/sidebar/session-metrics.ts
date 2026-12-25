@@ -45,7 +45,7 @@ export function sessionEstimatedCost(
   if (price === undefined) return undefined
   let total = 0
   let seen = false
-  for (const row of [...view.transcript.settled, ...view.transcript.active]) {
+  for (const row of view.structuralRows ?? view.rows) {
     if (row.kind !== "turn-summary" || row.usage === undefined) continue
     seen = true
     total += costOf(row.usage, price)

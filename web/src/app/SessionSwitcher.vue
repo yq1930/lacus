@@ -152,6 +152,7 @@ const highlightTerms = computed(() => filePrefixed.value || turnPrefixed.value
   : words.value)
 type SessionFileEntry = { sessionId: string; path: string; relative: string; open: boolean; changed: boolean; active: boolean }
 const sessionFiles = computed<SessionFileEntry[]>(() => {
+  if (!ui.switcherOpen) return []
   const sessionId = current.value
   if (sessionId === undefined) return []
   const cwd = sessions.byId.get(sessionId)?.cwd
@@ -175,7 +176,7 @@ const sessionFiles = computed<SessionFileEntry[]>(() => {
   const view = chat.views[sessionId]
   if (cwd !== undefined && view !== undefined) {
     const root = cwd.replace(/\/+$/, "")
-    for (const file of sessionChanges(view.rows, cwd)) {
+    for (const file of sessionChanges(view.structuralRows ?? view.rows, cwd)) {
       const relative = workspacePath(file.path, cwd).replace(/^\.\//, "")
       const path = file.path.startsWith("/") ? file.path : root === "" ? relative : `${root}/${relative}`
       add({ sessionId, path, relative, open: false, changed: true, active: false })
@@ -237,8 +238,10 @@ function previewText(text: string): string {
   return oneLine(text).slice(0, 160)
 }
 const turnSearchEntries = computed<TurnSearchEntry[]>(() => {
+  if (!ui.switcherOpen) return []
   const sessionId = current.value
-  const rows = sessionId === undefined ? undefined : chat.views[sessionId]?.rows
+  const view = sessionId === undefined ? undefined : chat.views[sessionId]
+  const rows = view?.structuralRows ?? view?.rows
   if (rows === undefined) return []
   const entries: TurnSearchEntry[] = []
   let turn: TurnSearchEntry | undefined
@@ -455,6 +458,7 @@ function sessionFileRow(entry: SessionFileEntry): Row {
 }
 
 const groups = computed(() => {
+  if (!ui.switcherOpen) return []
   const result: { id: string; label: string; rows: Row[] }[] = []
   const add = (id: string, label: string, rows: Row[]): void => {
     if (rows.length) result.push({ id, label, rows })

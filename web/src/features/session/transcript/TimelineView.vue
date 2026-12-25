@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, inject, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, provide, ref, watch, type ComponentPublicInstance } from "vue"
+import { computed, inject, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, provide, ref, shallowRef, watch, type ComponentPublicInstance } from "vue"
 import { useI18n } from "vue-i18n"
 import { useVirtualizer } from "@tanstack/vue-virtual"
 import { ArrowDown, Ban, Check, ChevronDown, ChevronRight, CircleCheck, CircleX, Copy, FileDiff, GitBranch, GitFork, LoaderCircle, Minimize2, Pin, Play, RotateCcw, SlidersHorizontal, Square, TextQuote, Volume2 } from "lucide-vue-next"
@@ -29,7 +29,7 @@ import { useModelsStore } from "../../../stores/models"
 import { useSessionsStore } from "../../../stores/sessions"
 import { usePreferencesStore } from "../../../stores/preferences"
 import { useToastStore } from "../../../stores/toast"
-import { RAIL_MIN_MARKERS, railMarkers, timelineMarkers, type RailMarker } from "../../../timeline-markers"
+import { RAIL_MIN_MARKERS, railMarkers, timelineMarkers, type RailMarker, type TimelineMarker } from "../../../timeline-markers"
 import { useComposerDrafts } from "../composer/composer-drafts"
 import { readAloudSupported, speak, speakableText, stopSpeaking } from "./read-aloud"
 import { formatElapsedSeconds, formatTimelineTimestamp, formatTurnTime, TIMELINE_NOW } from "./timeline-time"
@@ -675,9 +675,36 @@ function loadAllOlder(): void {
 
 /** The rail's markers, one per message the main line took and per chapter marked on it; the rail lists them top to bottom. */
 const settledMarkers = computed(() => timelineMarkers(settled.value, t, turnCostOf))
-const markers = computed(() => railMarkers(settledMarkers.value.concat(timelineMarkers(active.value, t, turnCostOf).map((marker) => ({
-  ...marker, index: marker.index + settled.value.length,
-}))), props.prompts ?? [], props.chapterMarks ?? []))
+/** Fingerprint of marker-relevant active rows so 60Hz thinking/long-text streaming never rebuilds rail markers. */
+const activeMarkerSignature = computed(() => {
+  const parts: string[] = [String(settled.value.length)]
+  for (const entry of active.value) {
+    if (entry.kind === "chapter") {
+      parts.push(`c:${entry.key}:${entry.sequence ?? ""}`)
+    } else if (entry.kind === "work") {
+      for (const item of entry.items) {
+        if (item.kind === "tool") parts.push(`t:${item.id}:${item.status}`)
+      }
+    } else {
+      const row = entry.row
+      if (row.kind === "user") parts.push(`u:${row.key}:${row.sequence}`)
+      else if (row.kind === "error") parts.push(`e:${row.key}`)
+      else if (row.kind === "turn-summary") parts.push(`s:${row.key}:${row.outcome}:${row.files}:${row.durationMs ?? ""}:${row.usage?.totalTokens ?? ""}`)
+      else if (row.kind === "assistant") {
+        const trimmed = row.text.trimStart()
+        if (trimmed !== "") parts.push(`a:${row.key}:${row.streaming ? 1 : 0}:${trimmed.slice(0, 260)}`)
+      }
+    }
+  }
+  return parts.join("|")
+})
+const activeMarkers = shallowRef<TimelineMarker[]>([])
+watch([activeMarkerSignature, () => props.model, () => models.providers, locale], () => {
+  activeMarkers.value = timelineMarkers(active.value, t, turnCostOf).map((marker) => ({
+    ...marker, index: marker.index + settled.value.length,
+  }))
+}, { immediate: true, flush: "sync" })
+const markers = computed(() => railMarkers(settledMarkers.value.concat(activeMarkers.value), props.prompts ?? [], props.chapterMarks ?? []))
 /** The messages whose turns are pinned as chapters; the rail marks them. */
 const pinnable = computed(() => props.sessionId !== undefined && props.variant !== "panel")
 const chapters = computed(() => new Set(props.sessionId === undefined ? [] : panes.chaptersOf(props.sessionId)))
@@ -1185,6 +1212,14 @@ function measure(element: Element | ComponentPublicInstance | null): void {
  * brings the end back into view.
  */
 let lastScrollOffset = 0
+let readingFrame: number | undefined
+let pendingReadingOffset = 0
+
+function cancelReadingFrame(): void {
+  if (readingFrame !== undefined && typeof cancelAnimationFrame === "function") cancelAnimationFrame(readingFrame)
+  readingFrame = undefined
+}
+
 function onScroll(): void {
   const element = viewport.value
   if (element === undefined) return
@@ -1207,7 +1242,18 @@ function onScroll(): void {
   lastTop = top
   const listOffset = top - (list.value?.offsetTop ?? 0)
   if (element.isConnected) lastScrollOffset = listOffset
-  readingOffset.value = listOffset + element.clientHeight / 3
+  const nextReadingOffset = listOffset + element.clientHeight / 3
+  if (typeof requestAnimationFrame !== "function") {
+    readingOffset.value = nextReadingOffset
+  } else {
+    pendingReadingOffset = nextReadingOffset
+    if (readingFrame === undefined) {
+      readingFrame = requestAnimationFrame(() => {
+        readingFrame = undefined
+        if (attached) readingOffset.value = pendingReadingOffset
+      })
+    }
+  }
   loadOlderNearTop()
 }
 
@@ -1400,6 +1446,7 @@ function releaseTransient(): void {
   if (jumpFrame !== undefined && typeof cancelAnimationFrame === "function") cancelAnimationFrame(jumpFrame)
   jumpFrame = undefined
   cancelEndFrame()
+  cancelReadingFrame()
   imagePreview.value?.close()
 }
 

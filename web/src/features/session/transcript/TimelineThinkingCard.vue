@@ -65,11 +65,17 @@ const bodyFollowing = ref(true)
 const bodyPaused = ref(false)
 let smoothBody = false
 let smoothBodyTimer: ReturnType<typeof setTimeout> | undefined
+let followFrame: number | undefined
 
 function stopSmoothBody(): void {
   clearTimeout(smoothBodyTimer)
   smoothBodyTimer = undefined
   smoothBody = false
+}
+
+function cancelFollowFrame(): void {
+  if (followFrame !== undefined && typeof cancelAnimationFrame === "function") cancelAnimationFrame(followFrame)
+  followFrame = undefined
 }
 
 function onBodyScroll(): void {
@@ -81,8 +87,7 @@ function onBodyScroll(): void {
   bodyPaused.value = props.item.running && !atBottom
 }
 
-async function followBody(): Promise<void> {
-  await nextTick()
+function applyFollowBody(): void {
   const box = bodyRef.value
   if (box === null) return
   if (!canInnerScroll.value) {
@@ -93,18 +98,30 @@ async function followBody(): Promise<void> {
   if (props.item.running && bodyFollowing.value) box.scrollTop = box.scrollHeight
 }
 
+function followBody(): void {
+  if (typeof requestAnimationFrame !== "function") {
+    void nextTick(applyFollowBody)
+    return
+  }
+  if (followFrame !== undefined) return
+  followFrame = requestAnimationFrame(() => {
+    followFrame = undefined
+    applyFollowBody()
+  })
+}
+
 watch(bodyRef, (box) => {
   if (box === null) return
   bodyFollowing.value = true
   bodyPaused.value = false
-  void followBody()
+  followBody()
 })
-watch([thinkingText, () => props.item.running, isOpen, canInnerScroll], () => void followBody())
+watch([thinkingText, () => props.item.running, isOpen, canInnerScroll], () => followBody())
 watch(() => props.item.running, (running) => {
   bodyFollowing.value = true
   bodyPaused.value = false
   stopSmoothBody()
-  if (running) void followBody()
+  if (running) followBody()
 })
 
 function prefersReducedMotion(): boolean {
@@ -164,17 +181,20 @@ watch(() => props.item.id, () => {
   bodyFollowing.value = true
   bodyPaused.value = false
   stopSmoothBody()
+  cancelFollowFrame()
 })
 
 onBeforeUnmount(() => {
   unmounted = true
   clearCopiedTimer()
   stopSmoothBody()
+  cancelFollowFrame()
 })
 onDeactivated(() => {
   clearCopiedTimer()
   copied.value = false
   stopSmoothBody()
+  cancelFollowFrame()
 })
 </script>
 

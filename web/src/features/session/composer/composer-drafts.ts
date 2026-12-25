@@ -17,6 +17,7 @@ type StoredDraft = {
   text: string
   mentions: FileMention[]
   pastes: Array<{ id: number; text: string }>
+  files?: Array<{ id: number; name: string; text: string }>
   updatedAt: number
 }
 type Store = {
@@ -24,6 +25,7 @@ type Store = {
   kept: Map<string, object>
   stops: Map<string, () => void>
   persisted: Record<string, StoredDraft>
+  dirty: Set<string>
   present: Record<string, boolean>
   timer?: ReturnType<typeof setTimeout>
   scope: ReturnType<typeof effectScope>
@@ -33,6 +35,7 @@ const STORAGE_KEY = "lacus.composer-drafts.v1"
 const PERSIST_DEBOUNCE_MS = 300
 const MAX_STORED_DRAFTS = 80
 const MAX_STORED_PASTE_BYTES = 128 * 1024
+const MAX_STORED_FILE_BYTES = 128 * 1024
 
 export function createComposerDraft(): ComposerDraft {
   return reactive({ text: "", mentions: [], images: [], pastes: [], files: [], nextId: 0, reading: 0, sending: false, error: "" })
@@ -61,23 +64,35 @@ function isPaste(value: unknown): value is { id: number; text: string } {
   return typeof record.id === "number" && Number.isInteger(record.id) && record.id >= 0 && typeof record.text === "string"
 }
 
+function isStoredFile(value: unknown): value is { id: number; name: string; text: string } {
+  if (typeof value !== "object" || value === null) return false
+  const record = value as Record<string, unknown>
+  return typeof record.id === "number" && Number.isInteger(record.id) && record.id >= 0
+    && typeof record.name === "string" && record.name !== ""
+    && typeof record.text === "string"
+}
+
 function storedDraft(value: unknown): StoredDraft | undefined {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined
   const record = value as Record<string, unknown>
   if (typeof record.text !== "string") return undefined
   if (!Array.isArray(record.mentions) || !record.mentions.every(isMention)) return undefined
   if (!Array.isArray(record.pastes) || !record.pastes.every(isPaste)) return undefined
+  if (record.files !== undefined && (!Array.isArray(record.files) || !record.files.every(isStoredFile))) return undefined
   if (typeof record.updatedAt !== "number" || !Number.isFinite(record.updatedAt)) return undefined
+  const files = record.files?.map((file) => ({ id: file.id, name: file.name, text: file.text }))
   return {
     text: record.text,
     mentions: record.mentions.map((mention) => ({ label: mention.label, path: mention.path })),
     pastes: record.pastes.map((paste) => ({ id: paste.id, text: paste.text })),
+    ...(files !== undefined && files.length > 0 ? { files } : {}),
     updatedAt: record.updatedAt,
   }
 }
 
+const encoder = new TextEncoder()
 function utf8ByteLength(text: string): number {
-  return new TextEncoder().encode(text).length
+  return encoder.encode(text).length
 }
 
 function isQuotaExceeded(cause: unknown): boolean {
@@ -93,6 +108,19 @@ function storablePastes(pastes: ReadonlyArray<{ id: number; text: string }>): Ar
     const size = utf8ByteLength(paste.text)
     if (bytes + size > MAX_STORED_PASTE_BYTES) continue
     stored.push({ id: paste.id, text: paste.text })
+    bytes += size
+  }
+  return stored
+}
+
+function storableFiles(files: ReadonlyArray<DraftFile & { id: number }>): Array<{ id: number; name: string; text: string }> {
+  const stored: Array<{ id: number; name: string; text: string }> = []
+  let bytes = 0
+  for (const file of files) {
+    if (file.pdfBase64 !== undefined || file.officeBase64 !== undefined) continue
+    const size = utf8ByteLength(file.name) + utf8ByteLength(file.text)
+    if (bytes + size > MAX_STORED_FILE_BYTES) continue
+    stored.push({ id: file.id, name: file.name, text: file.text })
     bytes += size
   }
   return stored
@@ -121,7 +149,7 @@ function readStored(): Record<string, StoredDraft> {
       if (key === "") continue
       const draft = storedDraft(value)
       if (draft === undefined) continue
-      if (draft.text.trim() === "" && draft.mentions.length === 0 && draft.pastes.length === 0) continue
+      if (draft.text.trim() === "" && draft.mentions.length === 0 && draft.pastes.length === 0 && (draft.files?.length ?? 0) === 0) continue
       result[key] = draft
     }
     pruneStored(result)
@@ -131,9 +159,35 @@ function readStored(): Record<string, StoredDraft> {
   }
 }
 
+function materializeDirty(store: Store): void {
+  if (store.dirty.size === 0) return
+  const now = Date.now()
+  for (const key of store.dirty) {
+    const draft = store.drafts.get(key)
+    if (draft === undefined) continue
+    const files = storableFiles(draft.files)
+    const empty = draft.text.trim() === "" && draft.mentions.length === 0 && draft.pastes.length === 0 && files.length === 0
+    if (empty) {
+      delete store.persisted[key]
+      delete store.present[key]
+      continue
+    }
+    store.persisted[key] = {
+      text: draft.text,
+      mentions: draft.mentions.map((mention) => ({ label: mention.label, path: mention.path })),
+      pastes: storablePastes(draft.pastes),
+      ...(files.length > 0 ? { files } : {}),
+      updatedAt: now,
+    }
+  }
+  store.dirty.clear()
+  pruneStored(store.persisted, store.present)
+}
+
 function writeStored(store: Store): void {
   clearTimeout(store.timer)
   store.timer = undefined
+  materializeDirty(store)
   const storage = localStore()
   if (storage === undefined) return
   try {
@@ -171,8 +225,10 @@ function scheduleWrite(store: Store): void {
 }
 
 function persistDraft(store: Store, key: string, draft: ComposerDraft): void {
-  const empty = draft.text.trim() === "" && draft.mentions.length === 0 && draft.pastes.length === 0
+  const hasTextFiles = draft.files.some((file) => file.pdfBase64 === undefined && file.officeBase64 === undefined)
+  const empty = draft.text.trim() === "" && draft.mentions.length === 0 && draft.pastes.length === 0 && !hasTextFiles
   if (empty) {
+    store.dirty.delete(key)
     if (!(key in store.persisted) && !store.present[key]) return
     delete store.persisted[key]
     delete store.present[key]
@@ -180,14 +236,8 @@ function persistDraft(store: Store, key: string, draft: ComposerDraft): void {
     writeStored(store)
     return
   }
-  store.persisted[key] = {
-    text: draft.text,
-    mentions: draft.mentions.map((mention) => ({ label: mention.label, path: mention.path })),
-    pastes: storablePastes(draft.pastes),
-    updatedAt: Date.now(),
-  }
-  pruneStored(store.persisted, store.present)
   store.present[key] = true
+  store.dirty.add(key)
   scheduleWrite(store)
 }
 
@@ -195,15 +245,18 @@ function hydrateDraft(draft: ComposerDraft, stored: StoredDraft): void {
   draft.text = stored.text
   draft.mentions = stored.mentions.map((mention) => ({ ...mention }))
   draft.pastes = stored.pastes.map((paste) => ({ ...paste }))
+  draft.files = (stored.files ?? []).map((file) => ({ ...file }))
   const maxPasteId = draft.pastes.reduce((max, paste) => Math.max(max, paste.id), 0)
-  if (maxPasteId >= draft.nextId) draft.nextId = maxPasteId
+  const maxFileId = draft.files.reduce((max, file) => Math.max(max, file.id), 0)
+  const maxId = Math.max(maxPasteId, maxFileId)
+  if (maxId >= draft.nextId) draft.nextId = maxId
 }
 
 function createStore(): Store {
   const persisted = readStored()
   const present = reactive<Record<string, boolean>>({})
   for (const key of Object.keys(persisted)) present[key] = true
-  return { drafts: new Map(), kept: new Map(), stops: new Map(), persisted, present, scope: effectScope(true) }
+  return { drafts: new Map(), kept: new Map(), stops: new Map(), persisted, dirty: new Set(), present, scope: effectScope(true) }
 }
 
 export function useComposerDrafts() {
@@ -224,7 +277,7 @@ export function useComposerDrafts() {
         drafts.set(key, draft)
         const current = draft
         const stop = store!.scope.run(() => watch(
-          () => [current.text, current.mentions, current.pastes] as const,
+          () => [current.text, current.mentions, current.pastes, current.files] as const,
           () => persistDraft(store!, key, current),
           { deep: true, flush: "sync" },
         ))
@@ -251,6 +304,7 @@ export function useComposerDrafts() {
     discardSession(sessionId: string): void {
       const prefix = `session:${sessionId}:`
       for (const records of [drafts, kept]) for (const key of records.keys()) if (key.startsWith(prefix)) records.delete(key)
+      for (const key of store!.dirty) if (key.startsWith(prefix)) store!.dirty.delete(key)
       for (const [key, stop] of store!.stops) {
         if (!key.startsWith(prefix)) continue
         stop()

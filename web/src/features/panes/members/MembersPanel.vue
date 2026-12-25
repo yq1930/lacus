@@ -242,9 +242,10 @@ const memberFiles = computed(() => {
   const owners = new Map<string, Set<string>>()
   for (const member of members.value) {
     const view = viewOf(member)
-    if (view === undefined || view.rows.length === 0) continue
+    const rows = view?.structuralRows ?? view?.rows
+    if (rows === undefined || rows.length === 0) continue
     const memberCwd = member.sessionId === undefined ? undefined : sessions.byId.get(member.sessionId)?.cwd
-    const changes = sessionChanges(view.rows, memberCwd ?? parentCwd.value)
+    const changes = sessionChanges(rows, memberCwd ?? parentCwd.value)
     if (changes.length === 0) continue
     const list: TouchedFile[] = []
     for (const item of changes) {

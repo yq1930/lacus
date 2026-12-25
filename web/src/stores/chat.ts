@@ -340,14 +340,18 @@ export const useChatStore = defineStore("chat", () => {
     try {
       await client().call("session.attach", { sessionId: view.sessionId }, readAck, ATTACH_TIMEOUT_MS)
       if (!current()) return
-      view.methods = await sessionMethods(view.sessionId)
-      if (!current()) return
-      const main = channel.main.projection.cursor === 0 && channel.history === undefined
+      const mainRequest = channel.main.projection.cursor === 0 && channel.history === undefined
         && useConnectionStore().supports("session.history.latestTurn")
         && useConnectionStore().supports("session.history.stateBefore")
-        ? await openWindow(channel)
-        : await loadHistory(channel, MAIN_BRANCH)
+        ? openWindow(channel)
+        : loadHistory(channel, MAIN_BRANCH)
+      const [methods, main, permission] = await Promise.all([
+        sessionMethods(view.sessionId),
+        mainRequest,
+        sessionPermission(view.sessionId),
+      ])
       if (!current()) return
+      view.methods = methods
       if (main !== "ok") {
         if (main === "failed" && view.status !== "closed") {
           view.status = "failed"
@@ -356,15 +360,14 @@ export const useChatStore = defineStore("chat", () => {
         return
       }
       if (view.status !== "closed") {
-        const permission = await sessionPermission(view.sessionId)
-        if (!current()) return
         view.permission = permission
-        const reviews = await autoReviews(view.sessionId, MAIN_BRANCH)
-        if (!current()) return
-        applyReviews(channel, MAIN_BRANCH, reviews)
         view.status = "ready"
         view.error = ""
         channel.live = true
+        void autoReviews(view.sessionId, MAIN_BRANCH).then((reviews) => {
+          if (!current() || view.status === "closed" || reviews.length === 0) return
+          applyReviews(channel, MAIN_BRANCH, reviews)
+        }).catch(() => {})
       }
       flush(channel)
     } catch (error) {

@@ -22,7 +22,7 @@ export function memberActivityOf(
   }
   if (member.sessionId === undefined || memberView === undefined) return undefined
   if (memberView.status === "loading") return t("members.starting")
-  const rows = memberView.rows
+  const rows = memberView.transcript !== undefined ? memberView.transcript.active : memberView.rows
   for (let index = rows.length - 1; index >= 0; index--) {
     const row = rows[index]!
     if (row.kind === "tool" && row.pending) return t("members.activity.tool", { name: row.name })

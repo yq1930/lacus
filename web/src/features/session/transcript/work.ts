@@ -139,6 +139,8 @@ const PREVIEW_CHARS = 160
 const SUMMARY_CHARS = 110
 /** What a thought under way keeps of its end on screen: a few lines' worth. */
 const TAIL_CHARS = 600
+/** Bounded scan slice for streaming thought headings/summaries so 60Hz updates stay O(1). */
+const THOUGHT_SCAN_WINDOW = 4096
 const TERMINAL_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
 /** A thought's Markdown as plain words, for the folded views of it; opened, it renders as Markdown. */
@@ -156,15 +158,16 @@ export function thoughtPlain(content: string): string {
 
 /** The first thing a thought says, as one line: its folded row's preview. */
 export function thoughtLine(content: string): string {
-  const line = thoughtPlain(content).split("\n").map((part) => part.trim()).find((part) => part !== "") ?? ""
+  const sample = content.length > THOUGHT_SCAN_WINDOW ? content.slice(0, THOUGHT_SCAN_WINDOW) : content
+  const line = thoughtPlain(sample).split("\n").map((part) => part.trim()).find((part) => part !== "")
+    ?? (sample === content ? "" : thoughtPlain(content).split("\n").map((part) => part.trim()).find((part) => part !== "") ?? "")
   return line.length <= PREVIEW_CHARS ? line : `${line.slice(0, PREVIEW_CHARS - 1)}…`
 }
 
-/** A Markdown heading or standalone bold section title inside a thought, first or latest. */
-export function thoughtHeading(content: string, position: "first" | "last" = "last"): string {
+function scanThoughtHeading(text: string, position: "first" | "last"): string {
   let found = ""
   let inFence = false
-  for (const rawLine of content.split("\n")) {
+  for (const rawLine of text.split("\n")) {
     const trimmed = rawLine.trim()
     if (/^(```|~~~)/.test(trimmed)) {
       inFence = !inFence
@@ -187,14 +190,45 @@ export function thoughtHeading(content: string, position: "first" | "last" = "la
   return found === "" ? "" : clipSummary(found)
 }
 
+/** A Markdown heading or standalone bold section title inside a thought, first or latest. */
+export function thoughtHeading(content: string, position: "first" | "last" = "last"): string {
+  if (content.length > THOUGHT_SCAN_WINDOW) {
+    if (position === "last") {
+      const start = content.indexOf("\n", content.length - THOUGHT_SCAN_WINDOW)
+      const tail = start >= 0 ? content.slice(start + 1) : content.slice(-THOUGHT_SCAN_WINDOW)
+      const fences = tail.match(/^\s*(?:```|~~~)/gm)?.length ?? 0
+      if (fences % 2 === 0) {
+        const hit = scanThoughtHeading(tail, "last")
+        if (hit !== "") return hit
+      }
+    } else {
+      const end = content.lastIndexOf("\n", THOUGHT_SCAN_WINDOW)
+      const head = end > 0 ? content.slice(0, end) : content.slice(0, THOUGHT_SCAN_WINDOW)
+      const hit = scanThoughtHeading(head, "first")
+      if (hit !== "") return hit
+    }
+  }
+  return scanThoughtHeading(content, position)
+}
+
+function summaryLines(text: string): string[] {
+  return thoughtPlain(text)
+    .split("\n")
+    .map((part) => part.replace(/^·\s*/, "").replace(/\s+/g, " ").trim())
+    .filter((part) => part !== "")
+}
+
 /** A scannable one-line synopsis of a thought: latest topic while streaming, opening summary once finished. */
 export function thoughtSummary(content: string, running = false): string {
   const heading = thoughtHeading(content, running ? "last" : "first")
   if (heading !== "") return heading
-  const lines = thoughtPlain(content)
-    .split("\n")
-    .map((part) => part.replace(/^·\s*/, "").replace(/\s+/g, " ").trim())
-    .filter((part) => part !== "")
+  const slice = content.length <= THOUGHT_SCAN_WINDOW
+    ? content
+    : running
+      ? content.slice(-THOUGHT_SCAN_WINDOW)
+      : content.slice(0, THOUGHT_SCAN_WINDOW)
+  let lines = summaryLines(slice)
+  if (lines.length === 0 && slice !== content) lines = summaryLines(content)
   if (lines.length === 0) return ""
   if (running) {
     const latest = [...lines].reverse().find((line) => line.length >= 4) ?? lines[lines.length - 1]!
@@ -209,7 +243,8 @@ function clipSummary(text: string): string {
 
 /** The end of a thought under way, as plain words: the lines it has just written, blank lines dropped. */
 export function thoughtTail(content: string): string {
-  const plain = thoughtPlain(content).replace(/\n\s*\n/g, "\n")
+  const sample = content.length > TAIL_CHARS * 4 ? content.slice(-(TAIL_CHARS * 4)) : content
+  const plain = thoughtPlain(sample).replace(/\n\s*\n/g, "\n")
   if (plain.length <= TAIL_CHARS) return plain
   const tail = plain.slice(-TAIL_CHARS)
   const start = tail.search(/\s/)
