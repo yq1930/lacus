@@ -228,9 +228,14 @@ pub async fn configured(
     serde_json::from_value(snapshot.document).unwrap_or_default()
 }
 
-/// Applies the anti-context-rot default auto-compaction window (220K) for
-/// huge-window models (>= 512K, e.g. 1M DeepSeek-V4.1-Flash) whenever the user
-/// has not explicitly configured `autoCompactWindow`.
+/// Applies the anti-context-rot default auto-compaction window for huge-window
+/// models (>= 512K, e.g. 1M DeepSeek-V4.1-Flash) whenever the user has not
+/// explicitly configured `autoCompactWindow`.
+///
+/// Targets an effective input compaction threshold (`auto_compact_window -
+/// effective_output_tokens`) of ~220K in Balanced mode and ~190K in Max mode so
+/// attention stays sharp across every provider regardless of raw catalog
+/// `max_output_tokens` (e.g. 384K–1M on DeepSeek/OpenRouter/AiHubMix).
 pub(crate) fn apply_smart_context_ceiling(
     model: &mut ModelSelection,
     explicit_auto_compact_window: Option<u64>,
@@ -247,15 +252,19 @@ pub(crate) fn apply_smart_context_ceiling(
     if snapshot.capabilities.context_window < SMART_HUGE_WINDOW_THRESHOLD {
         return;
     }
-    // Keep ceiling safely above max_output_tokens if the model declares a very
-    // large max_output_tokens (e.g. 384K on deepseek-flash): use max(220K,
-    // max_output_tokens + 64K) capped below context_window * 0.6.
-    let target = SMART_DEFAULT_COMPACT_WINDOW
-        .max(snapshot.capabilities.max_output_tokens.saturating_add(64_000))
-        .min((snapshot.capabilities.context_window as f64 * 0.6) as u64);
-    if target > snapshot.capabilities.max_output_tokens
-        && target < snapshot.capabilities.context_window
-    {
+    let effective_output = crate::model_efficiency_settings::effective_output_tokens(
+        snapshot,
+        model.config.as_ref(),
+    );
+    let desired_input = match config.level {
+        BoostLevel::Max => 190_000,
+        _ => SMART_DEFAULT_COMPACT_WINDOW,
+    };
+    let max_window = (snapshot.capabilities.context_window as f64 * 0.65) as u64;
+    let target = effective_output
+        .saturating_add(desired_input)
+        .min(max_window);
+    if target > effective_output && target < snapshot.capabilities.context_window {
         crate::model_efficiency_settings::apply_auto_compact_window(model, Some(target));
     }
 }

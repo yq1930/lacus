@@ -9,7 +9,7 @@ use lacus_agent_capabilities::host::{
     reasoning_config,
 };
 use lacus_agent_runtime::Names;
-use lacus_agent_types::{ModelRequest, ModelSelection};
+use lacus_agent_types::{ModelCapabilitySnapshot, ModelConfig, ModelRequest, ModelSelection};
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use serde::{Deserialize, Serialize};
@@ -77,6 +77,29 @@ pub async fn configured(
     serde_json::from_value(snapshot.document).unwrap_or_default()
 }
 
+/// Mirrors `context_model::window_facts` so auto-compact window validation and
+/// smart ceilings use the model's effective reserved output allowance instead of
+/// raw catalog `max_output_tokens` (which can reach 384K–1M on huge-window models).
+pub(crate) fn effective_output_tokens(
+    snapshot: &ModelCapabilitySnapshot,
+    config: Option<&ModelConfig>,
+) -> u64 {
+    const RESERVE_RATIO: f64 = 0.169;
+    const HEADROOM_TOKENS: f64 = 16_000.;
+    const OUTPUT_FLOOR_TOKENS: f64 = 8_192.;
+    let window = snapshot.capabilities.context_window as f64;
+    let limit = snapshot.capabilities.max_output_tokens as f64;
+    let requested = config
+        .and_then(|cfg| cfg.max_tokens)
+        .map_or(limit, |max| max.min(limit));
+    let reserve = (RESERVE_RATIO * window).round();
+    let headroom = HEADROOM_TOKENS.min((reserve / 2.).floor());
+    requested
+        .min((reserve - headroom).max(OUTPUT_FLOOR_TOKENS))
+        .max(0.)
+        .round() as u64
+}
+
 /// Applies the configured auto-compaction window to a newly resolved model
 /// selection. `None` leaves the selection unchanged; `Some(0)` selects Auto.
 pub(crate) fn apply_auto_compact_window(model: &mut ModelSelection, window: Option<u64>) {
@@ -93,11 +116,11 @@ pub(crate) fn apply_auto_compact_window(model: &mut ModelSelection, window: Opti
         }
         return;
     }
-    if let Some(snapshot) = model.capability_snapshot.as_ref()
-        && (window >= snapshot.capabilities.context_window
-            || window <= snapshot.capabilities.max_output_tokens)
-    {
-        return;
+    if let Some(snapshot) = model.capability_snapshot.as_ref() {
+        let effective_output = effective_output_tokens(snapshot, model.config.as_ref());
+        if window >= snapshot.capabilities.context_window || window <= effective_output {
+            return;
+        }
     }
     let metadata = model.metadata.get_or_insert_default();
     let startup = metadata.startup.get_or_insert_default();

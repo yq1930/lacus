@@ -456,7 +456,13 @@ impl SummaryStrategy {
     /// The instruction appended to a cache-safe fork request.
     fn fork_instruction(&self, target: Option<f64>, retain_hint: Option<&str>) -> String {
         let mut instruction = String::from(
-            "Produce a concise, factual summary of this conversation up to this point so the session can continue without its earlier messages. The most recent turns at the end of the conversation will remain verbatim in context, so focus on earlier goals, decisions, files and results rather than repeating recent exchanges verbatim. Cover the user's goals and constraints, decisions made, files, paths, symbols, commands and error text verbatim, results of tool calls, and what remains to be done. Write the summary in the conversation's language. If the conversation already contains a <lacus-summary> block, merge it with the newer conversation into one summary.",
+            "Produce a concise, high-signal working-memory summary of this conversation up to this point so execution can continue accurately without earlier messages. The most recent turns at the end of the conversation will remain verbatim in context, so focus on earlier context rather than repeating recent exchanges. Organize the summary concisely into these sections (omitting empty sections):\n\
+             1. Goal & Hard Constraints: the user's current objective, explicit preferences, and latest corrections/steers (latest user instructions override earlier ones).\n\
+             2. Verified Facts & Decisions: concrete codebase facts, symbols, architecture decisions, and root causes actually confirmed by tool output (never present unverified guesses as facts).\n\
+             3. Modified Files & Verification Status: exact file paths edited/created, key changes, and which build/test/lint checks passed, failed, or have not been run yet.\n\
+             4. Ruled-Out Dead Ends: failed edits, rejected hypotheses, or exact errors already encountered, so they are never repeated.\n\
+             5. Remaining Work & Next Step: unfinished requirements, open blockers, active todo/plan items, and the immediate next step.\n\n\
+             Preserve every identifier — file paths, line numbers, symbol names, commands, config keys, and exact error text — verbatim. Write in the conversation's language. If the conversation already contains a <lacus-summary> block, merge and deduplicate it with the newer conversation into one summary.",
         );
         if let Some(hint) = retain_hint {
             instruction.push(' ');
@@ -471,7 +477,7 @@ impl SummaryStrategy {
             instruction.push_str(&LengthSentence::render(template, target));
         }
         instruction.push_str(
-            "\n\nDo not call any tools, do not address the user, and output only the summary text.",
+            "\n\nKeep internal reasoning brief, do not call any tools, do not address the user, and output only the summary text.",
         );
         instruction
     }
@@ -485,7 +491,15 @@ impl SummaryStrategy {
         target: Option<f64>,
     ) -> Arc<ModelRequest> {
         let mut request = (*input.request).clone();
-        cap_side_max_tokens(&mut request, 8192.0);
+        // High/Max reasoning sessions keep their reasoning config for KV cache
+        // prefix match; give them 16K output headroom so internal thinking does
+        // not hit `MaxTokens` at 8K and fall back to an uncached `fold()`.
+        let fork_cap = if fork_uses_heavy_reasoning(&request) {
+            16_384.0
+        } else {
+            8192.0
+        };
+        cap_side_max_tokens(&mut request, fork_cap);
         let prefix_len = request.messages.len();
         let retain_hint = retain_boundary_hint(&input.history, retain_from);
         request.messages.push(Arc::new(Message::text(
@@ -1109,6 +1123,45 @@ fn split_half(chunk: &str) -> (&str, &str) {
     }
 }
 
+fn fork_uses_heavy_reasoning(request: &ModelRequest) -> bool {
+    let is_heavy = |effort: Option<&str>| {
+        matches!(
+            effort.map(str::to_ascii_lowercase).as_deref(),
+            Some("high" | "xhigh" | "max" | "ultra")
+        )
+    };
+    let Some(config) = request.config.as_ref() else {
+        return false;
+    };
+    if is_heavy(config.reasoning.as_ref().and_then(|r| r.effort.as_deref())) {
+        return true;
+    }
+    if let Some(options) = config.provider_options.as_ref() {
+        if is_heavy(options.openai.as_ref().and_then(|o| o.reasoning_effort.as_deref()))
+            || is_heavy(
+                options
+                    .openai_compatible
+                    .as_ref()
+                    .and_then(|o| o.reasoning_effort.as_deref()),
+            )
+            || is_heavy(options.anthropic.as_ref().and_then(|o| o.effort.as_deref()))
+            || is_heavy(options.xai.as_ref().and_then(|o| o.reasoning_effort.as_deref()))
+        {
+            return true;
+        }
+        if options
+            .gemini
+            .as_ref()
+            .and_then(|g| g.thinking_config.as_ref())
+            .and_then(|tc| tc.thinking_budget)
+            .is_some_and(|budget| budget >= 8_192.0)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Builds a short boundary anchor naming where the retained tail starts so a
 /// cache-safe fork summary does not repeat messages that remain verbatim.
 fn retain_boundary_hint(history: &[crate::history::HistoryEntry], retain_from: &str) -> Option<String> {
@@ -1117,14 +1170,19 @@ fn retain_boundary_hint(history: &[crate::history::HistoryEntry], retain_from: &
     if retained_count == 0 {
         return None;
     }
-    let anchor_snippet = history[retain_idx..]
+    let slice = &history[retain_idx..];
+    let first_non_empty = |entry: &crate::history::HistoryEntry| {
+        let rendered = render(&entry.message);
+        let line = rendered.lines().map(str::trim).find(|l| !l.is_empty())?;
+        let short: String = line.chars().take(100).collect();
+        (!short.is_empty()).then_some(short)
+    };
+    // Prefer a semantic User/Assistant boundary over a raw ToolResult code line.
+    let anchor_snippet = slice
         .iter()
-        .find_map(|entry| {
-            let rendered = render(&entry.message);
-            let line = rendered.lines().map(str::trim).find(|l| !l.is_empty())?;
-            let short: String = line.chars().take(100).collect();
-            (!short.is_empty()).then_some(short)
-        });
+        .find(|entry| matches!(entry.message.role, Role::User | Role::Assistant))
+        .and_then(first_non_empty)
+        .or_else(|| slice.iter().find_map(first_non_empty));
     match anchor_snippet {
         Some(snippet) => Some(format!(
             "Specifically, the last {retained_count} message(s) starting at \"{snippet}\" will stay verbatim; stop summarizing before that point."

@@ -84,6 +84,7 @@ const TOOL_RESULT_KEEP: usize = 1536;
 const TOOL_RESULT_PRUNE_LIMIT: usize = 64;
 const TOOL_RESULT_PRUNE_TARGET_SHARE: f64 = 0.65;
 const KEEP_RECENT_TOOL_RESULTS: usize = 6;
+const KEEP_RECENT_SECONDARY: usize = 10;
 
 #[derive(Default)]
 struct PruneState {
@@ -1419,7 +1420,7 @@ impl ContextPolicy {
         if candidates.is_empty() && !has_heavy_tool_uses {
             return Ok(None);
         }
-        let recent: HashSet<usize> = {
+        let (recent, recent_secondary, earliest_recent_index): (HashSet<usize>, HashSet<usize>, usize) = {
             let tool_results: Vec<usize> = view
                 .history
                 .iter()
@@ -1429,8 +1430,19 @@ impl ContextPolicy {
                 })
                 .collect();
             let keep_from = tool_results.len().saturating_sub(KEEP_RECENT_TOOL_RESULTS);
-            tool_results[keep_from..].iter().copied().collect()
+            let keep_sec_from = tool_results.len().saturating_sub(KEEP_RECENT_SECONDARY);
+            let earliest_recent = tool_results.get(keep_from).copied().unwrap_or(usize::MAX);
+            (
+                tool_results[keep_from..].iter().copied().collect(),
+                tool_results[keep_sec_from..].iter().copied().collect(),
+                earliest_recent,
+            )
         };
+        let failed_call_ids: HashSet<&str> = candidates
+            .iter()
+            .filter(|entry| entry.is_error == Some(true))
+            .map(|entry| entry.tool_use_id)
+            .collect();
         let threshold = model.threshold_tokens();
         let stop_at = if initial_input < threshold {
             let reclaim = target_reclaim.max(SOFT_PRUNE_MIN_SAVED_TOKENS);
@@ -1584,7 +1596,32 @@ impl ContextPolicy {
         } else {
             Vec::new()
         };
-        if large.is_empty() && secondary.is_empty() && tertiary.is_empty() && !has_heavy_tool_uses {
+        // Tier 3b: Single-turn long chains (30–100+ tool calls in one turn) never
+        // satisfy `earlier(..., &start)`. Reclaim stale 4KB–12KB current-turn
+        // results outside the most recent 10 tool steps, pruning non-errors first
+        // so active debugging tracebacks remain intact as long as possible.
+        let mut current_turn_secondary: Vec<&ToolResultEntry<'_>> = if recall {
+            candidates
+                .iter()
+                .filter(|entry| {
+                    tool_result_size(entry.content) > TOOL_RESULT_PRUNE_SECONDARY_ABOVE
+                        && tool_result_size(entry.content) <= TOOL_RESULT_PRUNE_ABOVE
+                        && !has_image(entry.content)
+                        && !earlier(branches, entry.position, &start)
+                        && !already_pruned.contains(entry.tool_use_id)
+                        && !recent_secondary.contains(&entry.index)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        current_turn_secondary.sort_by_key(|entry| (entry.is_error == Some(true), entry.index));
+        if large.is_empty()
+            && secondary.is_empty()
+            && tertiary.is_empty()
+            && current_turn_secondary.is_empty()
+            && !has_heavy_tool_uses
+        {
             return Ok(working.filter(|_| !newly_pruned.is_empty()).map(|request| {
                 (
                     Arc::new(request),
@@ -1691,60 +1728,116 @@ impl ContextPolicy {
                 }
             }
         }
-        // Reclaim heavy `write`/`edit` tool-use inputs from strictly earlier
-        // turns once tool-result pruning alone has not reached the target.
+        if projected > stop_at
+            && newly_pruned.len() < TOOL_RESULT_PRUNE_LIMIT
+            && !current_turn_secondary.is_empty()
+        {
+            self.resolve_call_event_ids(
+                view,
+                cancel,
+                &mut event_ids,
+                current_turn_secondary
+                    .iter()
+                    .map(|entry| (entry.tool_use_id, entry.position)),
+            )
+            .await?;
+            for entry in &current_turn_secondary {
+                if newly_pruned.len() >= TOOL_RESULT_PRUNE_LIMIT || projected <= stop_at {
+                    break;
+                }
+                if newly_pruned
+                    .iter()
+                    .any(|(tool_use_id, _)| tool_use_id == entry.tool_use_id)
+                {
+                    continue;
+                }
+                check_cancel(cancel)?;
+                let Some(event_id) = event_ids.get(entry.tool_use_id).cloned() else {
+                    continue;
+                };
+                if let Some(pruned) = prune_result(
+                    view,
+                    model,
+                    entry,
+                    &event_id,
+                    &mut working,
+                    &mut projected,
+                    &pruned_messages,
+                ) {
+                    newly_pruned.push(pruned);
+                }
+            }
+        }
+        // Reclaim heavy `write`/`edit` tool-use inputs: first from strictly
+        // earlier turns, then stale succeeded calls older than the recent
+        // window within the current long turn so single-turn coding chains can
+        // reclaim bulky code payloads without losing active edits.
         if has_heavy_tool_uses
             && projected > stop_at
             && (newly_pruned.len() + newly_pruned_uses.len()) < TOOL_RESULT_PRUNE_LIMIT
         {
-            for (index, entry) in view.history.iter().enumerate() {
+            for current_turn_pass in [false, true] {
                 if (newly_pruned.len() + newly_pruned_uses.len()) >= TOOL_RESULT_PRUNE_LIMIT
                     || projected <= stop_at
                 {
                     break;
                 }
-                if entry.tool_context
-                    || entry.message.role != Role::Assistant
-                    || !earlier(branches, &entry.position, &start)
-                {
-                    continue;
-                }
-                let message_index = first + index;
-                if message_index >= view.prepared.messages.len() {
-                    continue;
-                }
-                let current_message = working
-                    .as_ref()
-                    .map(|req| req.messages[message_index].clone())
-                    .unwrap_or_else(|| view.prepared.messages[message_index].clone());
-                let MessageContent::Parts(parts) = &current_message.content else {
-                    continue;
-                };
-                let mut candidate_ids = HashSet::new();
-                for part in parts {
-                    if let MessagePart::ToolUse {
-                        id, name, input, ..
-                    } = part
-                        && !already_pruned_uses.contains(id)
-                        && prune_tool_use_input(name, input).is_some()
+                for (index, entry) in view.history.iter().enumerate() {
+                    if (newly_pruned.len() + newly_pruned_uses.len()) >= TOOL_RESULT_PRUNE_LIMIT
+                        || projected <= stop_at
                     {
-                        candidate_ids.insert(id.clone());
+                        break;
                     }
-                }
-                if candidate_ids.is_empty() {
-                    continue;
-                }
-                check_cancel(cancel)?;
-                if let Some(replaced) = prune_assistant_tool_uses(&current_message, &candidate_ids)
-                {
-                    let replacement = Arc::new(replaced);
-                    let saved = model.count_tokens(&message_request(current_message))
-                        - model.count_tokens(&message_request(replacement.clone()));
-                    if saved >= 64.0 {
-                        let req = working.get_or_insert_with(|| view.prepared.as_ref().clone());
-                        req.messages[message_index] = replacement;
-                        projected = (projected - saved).max(0.0);
-                        newly_pruned_uses.extend(candidate_ids);
+                    if entry.tool_context || entry.message.role != Role::Assistant {
+                        continue;
+                    }
+                    let is_earlier = earlier(branches, &entry.position, &start);
+                    if !current_turn_pass && !is_earlier {
+                        continue;
+                    }
+                    if current_turn_pass && (is_earlier || index >= earliest_recent_index) {
+                        continue;
+                    }
+                    let message_index = first + index;
+                    if message_index >= view.prepared.messages.len() {
+                        continue;
+                    }
+                    let current_message = working
+                        .as_ref()
+                        .map(|req| req.messages[message_index].clone())
+                        .unwrap_or_else(|| view.prepared.messages[message_index].clone());
+                    let MessageContent::Parts(parts) = &current_message.content else {
+                        continue;
+                    };
+                    let mut candidate_ids = HashSet::new();
+                    for part in parts {
+                        if let MessagePart::ToolUse {
+                            id, name, input, ..
+                        } = part
+                            && !already_pruned_uses.contains(id)
+                            && !newly_pruned_uses.contains(id)
+                            && (!current_turn_pass || !failed_call_ids.contains(id.as_str()))
+                            && prune_tool_use_input(name, input).is_some()
+                        {
+                            candidate_ids.insert(id.clone());
+                        }
+                    }
+                    if candidate_ids.is_empty() {
+                        continue;
+                    }
+                    check_cancel(cancel)?;
+                    if let Some(replaced) =
+                        prune_assistant_tool_uses(&current_message, &candidate_ids)
+                    {
+                        let replacement = Arc::new(replaced);
+                        let saved = model.count_tokens(&message_request(current_message))
+                            - model.count_tokens(&message_request(replacement.clone()));
+                        if saved >= 64.0 {
+                            let req = working.get_or_insert_with(|| view.prepared.as_ref().clone());
+                            req.messages[message_index] = replacement;
+                            projected = (projected - saved).max(0.0);
+                            newly_pruned_uses.extend(candidate_ids);
+                        }
                     }
                 }
             }
@@ -2111,7 +2204,7 @@ impl ContextPolicy {
                         composed.parts,
                     ),
                     composed.tokens,
-                    BOUND_SHARE * input_budget(model.as_ref()),
+                    BOUND_SHARE * compaction_budget(model.as_ref()),
                 );
                 ContextCompactionResult::Completed {
                     retain_from: composed.retain_from.clone(),
@@ -2182,7 +2275,7 @@ impl ContextPolicy {
                 // (§5.2, §5.3). The limit is then recomputed from the
                 // replacement's actual size, and a later cut re-runs the
                 // strategy once as a rolling continuation of this one.
-                let redo = (composed.tokens > BOUND_SHARE * input_budget(model.as_ref()))
+                let redo = (composed.tokens > BOUND_SHARE * compaction_budget(model.as_ref()))
                     .then(|| replanned(view, model.as_ref(), turn, manual, &composed, &order, pins))
                     .flatten();
                 match redo {
@@ -2924,7 +3017,7 @@ fn digest_entries(
                 vec![digest_message(entries, dropped)],
             )) - empty
         };
-        let limit = DIGEST_SHARE * input_budget(model);
+        let limit = DIGEST_SHARE * compaction_budget(model);
         if (dropped || !entries.is_empty()) && count(&entries, dropped) > limit {
             dropped = true;
             let fits = |kept: usize| count(&entries[kept..], true) <= limit;
@@ -3172,7 +3265,7 @@ fn pinned_from(
         model.count_tokens(&ModelRequest::new("", "", messages.to_vec()))
             - model.count_tokens(&ModelRequest::new("", "", Vec::new()))
     };
-    let limit = PINNED_SHARE * input_budget(model);
+    let limit = PINNED_SHARE * compaction_budget(model);
     let total: f64 = pins.iter().map(|pin| count(&pin.messages)).sum();
     let share = if total <= limit {
         limit
@@ -3293,7 +3386,7 @@ fn regrown(view: &View, start: Option<(&TimelinePosition, u64)>, model: &dyn Con
         })
         .map(|entry| count(vec![entry.message.as_ref().clone()]) - empty)
         .sum();
-    new >= RETAINED_SHARE * input_budget(model)
+    new >= RETAINED_SHARE * compaction_budget(model)
 }
 
 pub(crate) const MAX_TOKENS_ESCALATED_METADATA: &str = "lacusMaxTokensEscalated";
@@ -3374,9 +3467,20 @@ pub(crate) fn within_output(
     Arc::new(request)
 }
 
-/// The input budget `context_window − output_tokens`.
+/// The input budget `context_window − output_tokens` (physical hard capacity).
 fn input_budget(model: &dyn ContextModel) -> f64 {
     (model.context_window() - model.output_tokens()).max(0.)
+}
+
+/// The compaction planning budget: `auto_compact_window − output_tokens` when a
+/// custom/smart compaction window is active, else the full `input_budget`.
+/// Keeping this distinct from `input_budget` prevents huge-window (1M) sessions
+/// with a ~220K smart ceiling from skipping compaction as `nothing_to_compact`.
+fn compaction_budget(model: &dyn ContextModel) -> f64 {
+    let full = input_budget(model);
+    model.auto_compact_window().map_or(full, |window| {
+        (window as f64 - model.output_tokens()).clamp(0., full)
+    })
 }
 
 /// The tokens `history[index..]` counts for every index.
@@ -3401,7 +3505,7 @@ fn cut_window<'a>(
 ) -> Option<&'a HistoryEntry> {
     let empty = model.count_tokens(&ModelRequest::new("", "", Vec::new()));
     let tail = tail_tokens(history, empty, model);
-    let budget = RETAINED_SHARE * input_budget(model);
+    let budget = RETAINED_SHARE * compaction_budget(model);
     let last = tail[..history.len()]
         .iter()
         .rposition(|tokens| *tokens > budget)?;
@@ -3488,7 +3592,7 @@ impl<'a> Retention<'a> {
             )
             .messages,
         ) - self.empty;
-        self.frame + baseline + pins + DIGEST_SHARE * input_budget(self.model) + replacement_size
+        self.frame + baseline + pins + DIGEST_SHARE * compaction_budget(self.model) + replacement_size
     }
 
     /// The tokens `messages` count, beyond the empty list's own bytes.
@@ -3511,7 +3615,7 @@ impl<'a> Retention<'a> {
         replacement_size: f64,
     ) -> Option<usize> {
         let tail = tail_tokens(history, self.empty, self.model);
-        let budget = input_budget(self.model);
+        let budget = compaction_budget(self.model);
         let fits = cuts.iter().position(|cut| {
             let resident_tokens = self.resident(history, cut, replacement_size);
             tail[cut.entry] <= (RETAINED_SHARE * budget).min(BOUND_SHARE * budget - resident_tokens)
@@ -3968,6 +4072,47 @@ fn message_request(message: Arc<Message>) -> ModelRequest {
     }
 }
 
+fn pruned_text_body(
+    text: &str,
+    structured_content: &Option<JsonObject>,
+    is_error: Option<bool>,
+) -> String {
+    let read_prefix = structured_content.as_ref().and_then(|map| {
+        let path = map.get("path").and_then(Value::as_str)?;
+        let offset = map.get("offset").and_then(Value::as_u64);
+        let lines = map
+            .get("lines")
+            .or_else(|| map.get("totalLines"))
+            .and_then(Value::as_u64);
+        let detail = match (offset, lines) {
+            (Some(off), Some(total)) => format!("lines {off}.. ({total} total)"),
+            (Some(off), None) => format!("from line {off}"),
+            (None, Some(total)) => format!("{total} lines"),
+            (None, None) => return Some(format!("[Pruned read: {path}]\n")),
+        };
+        Some(format!("[Pruned read: {path}, {detail}]\n"))
+    });
+    let prefix = read_prefix.as_deref().unwrap_or("");
+    let budget = TOOL_RESULT_KEEP.saturating_sub(prefix.len());
+    if is_error == Some(true)
+        && let Some(pos) = text.find("Key failure lines:")
+    {
+        let highlights = &text[pos..];
+        let clipped_highlights = if highlights.len() > budget * 2 / 3 {
+            truncate_middle(highlights, budget * 2 / 3)
+        } else {
+            highlights.to_owned()
+        };
+        let head_budget = budget.saturating_sub(clipped_highlights.len() + 24);
+        if head_budget >= 160 && pos > 0 {
+            let head = truncate_middle(&text[..pos], head_budget);
+            return format!("{prefix}{head}\n\n{clipped_highlights}");
+        }
+        return format!("{prefix}{clipped_highlights}");
+    }
+    format!("{prefix}{}", truncate_middle(text, budget.max(256)))
+}
+
 fn pruned_part(
     tool_use_id: &str,
     content: &ToolContent,
@@ -3981,8 +4126,8 @@ fn pruned_part(
             if text.len() <= TOOL_RESULT_KEEP {
                 return None;
             }
-            let head_and_tail = truncate_middle(text, TOOL_RESULT_KEEP);
-            let candidate = format!("{head_and_tail}\n{hint}");
+            let body = pruned_text_body(text, structured_content, is_error);
+            let candidate = format!("{body}\n{hint}");
             if candidate.len() >= text.len() {
                 return None;
             }
@@ -4009,7 +4154,10 @@ fn pruned_part(
             } else if combined.len() <= TOOL_RESULT_KEEP {
                 format!("{combined}\n{hint}")
             } else {
-                format!("{}\n{hint}", truncate_middle(&combined, TOOL_RESULT_KEEP))
+                format!(
+                    "{}\n{hint}",
+                    pruned_text_body(&combined, structured_content, is_error)
+                )
             };
             let mut pruned = Vec::with_capacity(blocks.len());
             let mut text_placed = false;
