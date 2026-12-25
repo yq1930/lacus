@@ -17,7 +17,10 @@ function decodePath(value: string): string {
 
 export function markdownLinkPath(href: string): string | undefined {
   if (href === "" || href.startsWith("#")) return undefined
-  if (href.startsWith("file:")) return decodePath(href.replace(/^file:(\/\/)?/, ""))
+  if (href.startsWith("file:")) {
+    const raw = href.replace(/^file:(?:\/\/(?:localhost)?)?/i, "").split(/[?#]/)[0] ?? ""
+    return raw === "" ? undefined : decodePath(raw)
+  }
   if (URL_SCHEME.test(href)) return undefined
   return decodePath(href.split(/[?#]/)[0] ?? href)
 }

@@ -271,6 +271,14 @@ function commitFilePath(section: string): string {
   return newPath ?? oldPath ?? headerDiffPath(header)
 }
 
+function isBinaryCommitSection(section: string): boolean {
+  for (const line of section.split("\n")) {
+    if (line.startsWith("@@")) return false
+    if (line.startsWith("Binary files ") || line.startsWith("GIT binary patch")) return true
+  }
+  return false
+}
+
 export function parseMultiFileGitDiff(unified: string): GitCommitFileDiff[] {
   const files: GitCommitFileDiff[] = []
   let current: string[] | undefined
@@ -286,7 +294,7 @@ export function parseMultiFileGitDiff(unified: string): GitCommitFileDiff[] {
     }
     files.push({
       path: commitFilePath(section),
-      binary: section.includes("Binary files ") || section.includes("GIT binary patch"),
+      binary: isBinaryCommitSection(section),
       added,
       removed,
       lines,

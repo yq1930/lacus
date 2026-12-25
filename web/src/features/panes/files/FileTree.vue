@@ -435,6 +435,10 @@ async function revealFolder(folder: string): Promise<void> {
   }
   await nextTick()
   if (seq !== revealSeq || props.sessionId !== sessionId) return
+  if (cleaned === "") {
+    list.value?.querySelector?.<HTMLElement>('.file-tree-row[aria-current="true"]')?.scrollIntoView?.({ block: "nearest" })
+    return
+  }
   const rows = list.value === undefined ? [] : [...list.value.querySelectorAll<HTMLElement>(".file-tree-row")]
   rows.find((row) => row.dataset.treeKey === cleaned || (row.dataset.treeChain !== undefined && row.dataset.treeChain.includes(JSON.stringify(cleaned))))?.scrollIntoView?.({ block: "nearest" })
 }
@@ -587,10 +591,11 @@ function onRowKeydown(event: KeyboardEvent, row: Row): void {
         toggleFolder(row)
         break
       }
-      const slash = row.path.lastIndexOf("/")
+      const ownPath = row.kind === "folder" ? (row.chain[0] ?? row.path) : row.path
+      const slash = ownPath.lastIndexOf("/")
       if (slash <= 0) break
       event.preventDefault()
-      const parentPath = row.path.slice(0, slash)
+      const parentPath = ownPath.slice(0, slash)
       const parent = interactive.find((candidate) => candidate.kind === "folder" && candidate.path === parentPath)
       if (parent !== undefined) focusRow(parent.key)
       break

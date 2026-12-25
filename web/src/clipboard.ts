@@ -18,7 +18,10 @@ export async function copyText(text: string): Promise<void> {
   field.setAttribute("readonly", "")
   field.style.cssText = "position:fixed;top:0;left:-9999px;font-size:16px;opacity:0"
   try {
-    document.body.append(field)
+    const host = previousFocus?.closest?.("dialog[open]")
+      ?? [...(document.querySelectorAll?.("dialog[open]") ?? [])].at(-1)
+      ?? document.body
+    host.append(field)
     field.select()
     field.setSelectionRange(0, text.length)
     const copied = document.execCommand("copy")

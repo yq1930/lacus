@@ -263,7 +263,11 @@ async function save(): Promise<void> {
       return
     }
     finishEditing()
-    await readList()
+    try {
+      await readList()
+    } catch (cause) {
+      if (mounted) error.value = messageFrom(cause)
+    }
   } catch (cause) { if (mounted) dialogError.value = messageFrom(cause) }
   finally { if (mounted) busy.value = false }
 }

@@ -55,13 +55,17 @@ export function unlinkMentions(text: string): { text: string; mentions: FileMent
 export function linkMentions(text: string, mentions: readonly FileMention[]): string {
   const spans: Array<{ start: number; end: number; link: string }> = []
   for (const mention of mentions) {
+    if (mention.label === "") continue
     let from = 0
     for (;;) {
       const start = text.indexOf(mention.label, from)
       if (start === -1) break
       const end = start + mention.label.length
+      const prev = start === 0 ? undefined : text[start - 1]
       const next = text[end]
-      if (next === undefined || !QUERY_CHAR.test(next)) spans.push({ start, end, link: fileLink(mention.label, mention.path) })
+      if ((prev === undefined || !QUERY_CHAR.test(prev)) && (next === undefined || !QUERY_CHAR.test(next))) {
+        spans.push({ start, end, link: fileLink(mention.label, mention.path) })
+      }
       from = end
     }
   }

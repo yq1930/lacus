@@ -454,6 +454,8 @@ export const useChatStore = defineStore("chat", () => {
     view.criticActive = undefined
     view.retry = undefined
     view.loadingOlder = false
+    useSessionsStore().forget(view.sessionId)
+    useUiStore().resetSessionTabs(view.sessionId)
   }
 
   function alertUser(channel: Channel, key: TranslationKey): void {
@@ -478,7 +480,7 @@ export const useChatStore = defineStore("chat", () => {
       ? notification.progress.sessionId
       : notification.method === "approval.request" ? notification.request.sessionId : notification.sessionId
     const channel = channels.get(sessionId)
-    if (channel === undefined) return
+    if (channel === undefined || channel.view.status === "closed") return
     if (channel.syncing) {
       channel.queued.push(notification)
       return
@@ -1059,7 +1061,7 @@ export const useChatStore = defineStore("chat", () => {
 
   function ensureLine(sessionId: string, branchId: string): void {
     const channel = channels.get(sessionId)
-    if (channel === undefined) return
+    if (channel === undefined || channel.view.status === "closed") return
     if (branchId !== MAIN_BRANCH && !channel.lines.has(branchId)) return
     ensureBranch(channel, branchId)
     flush(channel)

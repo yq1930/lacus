@@ -376,21 +376,25 @@ function onKeydown(event: KeyboardEvent): void {
     if (event.key === "ArrowDown") {
       event.preventDefault()
       activeIndex.value = (activeIndex.value + 1) % total
+      card.value?.focus({ preventScroll: true })
       return
     }
     if (event.key === "ArrowUp") {
       event.preventDefault()
       activeIndex.value = (activeIndex.value - 1 + total) % total
+      card.value?.focus({ preventScroll: true })
       return
     }
     if (event.key === "Home") {
       event.preventDefault()
       activeIndex.value = 0
+      card.value?.focus({ preventScroll: true })
       return
     }
     if (event.key === "End") {
       event.preventDefault()
       activeIndex.value = total - 1
+      card.value?.focus({ preventScroll: true })
       return
     }
   }

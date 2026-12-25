@@ -597,23 +597,31 @@ function clipSmartContext(text: string): string {
   return `${text.slice(0, SMART_CONTEXT_MAX_CHARS).trimEnd()}\n… (truncated)`
 }
 
-async function resolveSmartContext(id: SmartContextId): Promise<string | undefined> {
+let smartContextSeq = 0
+let composerActive = true
+function isSmartContextCurrent(seq: number, key: string | undefined): boolean {
+  return composerActive && seq === smartContextSeq && props.draftKey === key
+}
+
+async function resolveSmartContext(id: SmartContextId, isCurrent: () => boolean): Promise<string | undefined> {
   const sessionId = props.sessionId
   const cwd = sessionId === undefined ? undefined : sessions.byId.get(sessionId)?.cwd
   if (id === "diff" || id === "staged") {
     if (cwd === undefined || !gitStore?.changesAvailable) {
-      toast.push({ tone: "info", title: t(id === "staged" ? "composer.smartContext.emptyStaged" : "composer.smartContext.emptyDiff") })
+      if (isCurrent()) toast.push({ tone: "info", title: t(id === "staged" ? "composer.smartContext.emptyStaged" : "composer.smartContext.emptyDiff") })
       return undefined
     }
     const changes = await gitStore.changes(cwd)
+    if (!isCurrent()) return undefined
     const files = id === "staged" ? changes.staged : [...changes.unstaged, ...changes.untracked]
     if (files.length === 0) {
-      toast.push({ tone: "info", title: t(id === "staged" ? "composer.smartContext.emptyStaged" : "composer.smartContext.emptyDiff") })
+      if (isCurrent()) toast.push({ tone: "info", title: t(id === "staged" ? "composer.smartContext.emptyStaged" : "composer.smartContext.emptyDiff") })
       return undefined
     }
     const header = files.map((file) => `${file.status} ${file.path}`).join("\n")
     const diffTargets = (id === "staged" ? changes.staged : changes.unstaged).filter((file) => !file.binary).slice(0, 4)
     const diffs = await Promise.all(diffTargets.map((file) => gitStore.diff(cwd, file.path, id === "staged").catch(() => undefined)))
+    if (!isCurrent()) return undefined
     const chunks = diffs
       .filter((entry): entry is NonNullable<typeof entry> => entry !== undefined && entry.diff.trim() !== "")
       .map((entry) => `# ${entry.path}\n${entry.diff.trim()}`)
@@ -622,7 +630,7 @@ async function resolveSmartContext(id: SmartContextId): Promise<string | undefin
   }
   if (id === "terminal") {
     if (sessionId === undefined || terminalsStore === undefined) {
-      toast.push({ tone: "info", title: t("composer.smartContext.emptyTerminal") })
+      if (isCurrent()) toast.push({ tone: "info", title: t("composer.smartContext.emptyTerminal") })
       return undefined
     }
     const activeId = terminalsStore.active?.[sessionId]
@@ -637,7 +645,7 @@ async function resolveSmartContext(id: SmartContextId): Promise<string | undefin
       if (text !== "") { output = text; break }
     }
     if (output === "") {
-      toast.push({ tone: "info", title: t("composer.smartContext.emptyTerminal") })
+      if (isCurrent()) toast.push({ tone: "info", title: t("composer.smartContext.emptyTerminal") })
       return undefined
     }
     return `\`\`\`text\n${clipSmartContext(output)}\n\`\`\`\n`
@@ -655,7 +663,7 @@ async function resolveSmartContext(id: SmartContextId): Promise<string | undefin
     }
   }
   if (errors.length === 0) {
-    toast.push({ tone: "info", title: t("composer.smartContext.emptyErrors") })
+    if (isCurrent()) toast.push({ tone: "info", title: t("composer.smartContext.emptyErrors") })
     return undefined
   }
   return `\`\`\`text\n${clipSmartContext(errors.reverse().join("\n\n"))}\n\`\`\`\n`
@@ -664,11 +672,15 @@ async function resolveSmartContext(id: SmartContextId): Promise<string | undefin
 function acceptSmartContext(candidate: FileCandidate, replace: (inserted: string) => void): boolean {
   if (!isSmartCandidate(candidate)) return false
   const id = candidate.absolutePath.slice(SMART_CONTEXT_PREFIX.length) as SmartContextId
+  const seq = ++smartContextSeq
+  const key = props.draftKey
+  const isCurrent = () => isSmartContextCurrent(seq, key)
   replace("")
-  void resolveSmartContext(id).then((snippet) => {
-    if (snippet === undefined) return
+  void resolveSmartContext(id, isCurrent).then((snippet) => {
+    if (snippet === undefined || !isCurrent()) return
     void insert(snippet)
   }).catch((cause: unknown) => {
+    if (!isCurrent()) return
     toast.push({
       tone: "danger",
       title: t("composer.smartContext.failed", { name: `@${id}` }),
@@ -964,6 +976,7 @@ function onHistorySearchKeydown(event: KeyboardEvent): void {
 }
 
 watch(() => props.draftKey, () => {
+  smartContextSeq++
   resetMention()
   forgetRecall()
   if (historySearchOpen.value) {
@@ -1137,9 +1150,17 @@ const usageContentStyle = computed(() => usageShiftX.value === 0 ? undefined : {
 function onUsageResize(): void {
   if (usageDetails.value?.open === true) usageShiftX.value = clampPopoverX(usageContent.value)
 }
-onMounted(() => { if (typeof window !== "undefined") window.addEventListener?.("resize", onUsageResize) })
-onActivated(() => { if (typeof window !== "undefined") window.addEventListener?.("resize", onUsageResize) })
+onMounted(() => {
+  composerActive = true
+  if (typeof window !== "undefined") window.addEventListener?.("resize", onUsageResize)
+})
+onActivated(() => {
+  composerActive = true
+  if (typeof window !== "undefined") window.addEventListener?.("resize", onUsageResize)
+})
 onDeactivated(() => {
+  composerActive = false
+  smartContextSeq++
   cancelResizeFrame()
   if (historySearchOpen.value) closeHistorySearch(true, false)
   if (typeof document !== "undefined") document.removeEventListener("pointerdown", onHistoryOutsidePointer, true)
@@ -1151,6 +1172,8 @@ onDeactivated(() => {
   if (typeof window !== "undefined") window.removeEventListener?.("resize", onUsageResize)
 })
 onBeforeUnmount(() => {
+  composerActive = false
+  smartContextSeq++
   cancelResizeFrame()
   closePaste()
   clearTimeout(pasteCopiedTimer)
@@ -1295,6 +1318,7 @@ function clearDraftWithUndo(): void {
 
 async function submit(mode: "queue" | "steer" = "queue"): Promise<void> {
   if (!canSend.value || composing.value) return
+  smartContextSeq++
   const target = draft.value
   const shell = shellCommand.value
   if (shell !== undefined && props.shell !== undefined) {

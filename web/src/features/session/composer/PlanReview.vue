@@ -151,12 +151,14 @@ function onKeydown(event: KeyboardEvent): void {
     event.preventDefault()
     activeIndex.value = (activeIndex.value + 1) % 3
     if (activeIndex.value === 2) feedbackField.value?.focus()
+    else card.value?.focus({ preventScroll: true })
     return
   }
   if (event.key === "ArrowUp") {
     event.preventDefault()
     activeIndex.value = (activeIndex.value + 2) % 3
     if (activeIndex.value === 2) feedbackField.value?.focus()
+    else card.value?.focus({ preventScroll: true })
     return
   }
   if (event.key === "1" && !event.repeat) {

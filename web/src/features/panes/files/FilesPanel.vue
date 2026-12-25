@@ -100,7 +100,11 @@ async function revealFolder(folder: string): Promise<void> {
   if (folder.startsWith("/") && folder !== base && !folder.startsWith(`${base}/`)) return
   if (wide.value) files.tree = true
   else drawer.value = true
-  const relative = base !== "" && folder.startsWith(`${base}/`) ? folder.slice(base.length + 1) : folder.replace(/^\.\//, "")
+  const relative = base !== "" && folder === base
+    ? ""
+    : base !== "" && folder.startsWith(`${base}/`)
+      ? folder.slice(base.length + 1)
+      : folder.replace(/^\.\//, "")
   await nextTick()
   await tree.value?.revealFolder(relative)
 }

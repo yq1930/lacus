@@ -180,18 +180,23 @@ export function lcsDiff(oldLines: readonly string[], newLines: readonly string[]
 
 /** Display lines of an edit or a write: the tool's unified diff when it reported one, else a line-level LCS diff. */
 export function diffLines(input: Record<string, unknown>, diff: string | undefined): DiffLine[] {
-  if (diff !== undefined) {
+  if (diff !== undefined && diff !== "") {
     const lines: DiffLine[] = []
+    const rawLines = diff.split("\n")
+    if (rawLines.length > 0 && rawLines[rawLines.length - 1] === "") rawLines.pop()
     let oldLine: number | undefined
     let newLine: number | undefined
-    for (const raw of diff.split("\n")) {
-      if (raw.startsWith("---") || raw.startsWith("+++")) continue
+    let inHunk = false
+    for (const raw of rawLines) {
+      if (!inHunk && (raw.startsWith("---") || raw.startsWith("+++"))) continue
       if (raw.startsWith("@@")) {
         const hunk = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(raw)
         oldLine = hunk ? Number(hunk[1]) : undefined
         newLine = hunk ? Number(hunk[2]) : undefined
+        inHunk = true
         continue
       }
+      if (raw.startsWith("\\")) continue
       const sign = raw.startsWith("+") ? "+" : raw.startsWith("-") ? "-" : " "
       const line = sign === "-" ? oldLine : newLine
       const previousOld = sign === "+" ? undefined : oldLine
