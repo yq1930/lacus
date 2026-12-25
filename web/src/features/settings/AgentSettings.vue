@@ -13,7 +13,7 @@ import GeneralSettingsStatus from "./GeneralSettingsStatus.vue"
 import { messageFrom, reloadSettingsOnReconnect } from "./context"
 import { builtInStyles } from "./output-styles"
 import { formatModelPriceMeta } from "../session/composer/model-meta"
-import { EFFICIENCY_PRESETS, currentEfficiency, editModelEfficiency, efficiencyCustomMode, readModelEfficiency, setEfficiencyCustomMode, type EfficiencyPreset as EfficiencyPresetKey } from "./model-efficiency"
+import { EFFICIENCY_PRESETS, applyEfficiencyPreset, currentEfficiency, editModelEfficiency, efficiencyCustomMode, readModelEfficiency, setEfficiencyCustomMode, type EfficiencyPreset as EfficiencyPresetKey } from "./model-efficiency"
 import { currentIntelligenceBoost, editIntelligenceBoost, readIntelligenceBoost } from "./intelligence-boost"
 import type { BoostLevelSetting, IntelligenceBoostSettings } from "../../rpc/general-settings"
 
@@ -336,11 +336,11 @@ function chooseEfficiencyPreset(preset: EfficiencyPreset): void {
     return
   }
   void runEfficiencyWrite(async () => {
-    if (!await writeEfficiency(target)) return
-    if (promptSuggestion.setting !== undefined && promptSuggestion.setting.enabled !== target.suggestion) {
-      await promptSuggestion.setEnabled(target.suggestion)
-    }
-    setEfficiencyCustomMode(false)
+    if (efficiency.value === undefined) return
+    const updated = await applyEfficiencyPreset(preset, { current: efficiency.value, promptSuggestion })
+    if (!mounted) return
+    efficiency.value = updated
+    preferences.autoCompactWindow = updated.autoCompactWindow ?? 0
   })
 }
 

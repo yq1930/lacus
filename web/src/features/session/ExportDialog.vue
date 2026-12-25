@@ -208,18 +208,18 @@ defineExpose({ open })
         <input v-model="fileName" class="ui-field" data-size="md" data-mono type="text" spellcheck="false" autocomplete="off" :aria-label="t('export.fileName')" :disabled="saving" @blur="normalizeFileName">
       </label>
       <div class="export-options">
-        <div class="ui-choice export-option">
+        <label class="ui-choice export-option">
           <button type="button" role="switch" class="ui-switch" :aria-checked="includeTools" :aria-label="t('export.includeTools')" :disabled="saving" @click="includeTools = !includeTools" />
           <span>{{ t("export.includeTools") }}</span>
-        </div>
-        <div class="ui-choice export-option">
+        </label>
+        <label class="ui-choice export-option">
           <button type="button" role="switch" class="ui-switch" :aria-checked="includeThinking" :aria-label="t('export.includeThinking')" :disabled="saving" @click="includeThinking = !includeThinking" />
           <span>{{ t("export.includeThinking") }}</span>
-        </div>
-        <div class="ui-choice export-option">
+        </label>
+        <label class="ui-choice export-option">
           <button type="button" role="switch" class="ui-switch" :aria-checked="includeTimestamps" :aria-label="t('export.includeTimestamps')" :disabled="saving" @click="includeTimestamps = !includeTimestamps" />
           <span>{{ t("export.includeTimestamps") }}</span>
-        </div>
+        </label>
       </div>
     </div>
     <p v-if="error" class="ui-banner export-body" data-tone="danger" role="alert">{{ error }}</p>

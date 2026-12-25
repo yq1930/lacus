@@ -39,7 +39,14 @@ function optionLabel(option: SettingOption): string {
 type SelectSetting = Extract<Setting, { control: "buttons" | "select" }>
 
 function selectOptions(row: SelectSetting): UiSelectOption[] {
-  return row.options.map((option) => ({ value: String(option.value), label: optionLabel(option) }))
+  const options = row.options.map((option) => ({ value: String(option.value), label: optionLabel(option) }))
+  if (row.id === "auto-compact") {
+    const current = Number(row.get())
+    if (current > 0 && !options.some((option) => option.value === String(current))) {
+      options.push({ value: String(current), label: `${Math.round(current / 1000)}K` })
+    }
+  }
+  return options
 }
 
 function setSelect(row: SelectSetting, value: string): void {

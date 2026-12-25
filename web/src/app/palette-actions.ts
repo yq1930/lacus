@@ -7,7 +7,7 @@ import en, { type TranslationKey } from "../i18n/en"
 import { settingsMessages } from "../i18n/settings"
 import { useSettingsText } from "../i18n/settings-general"
 import { SETTINGS, SETTINGS_PAGES, type Bilingual, type SettingOption } from "../features/settings/registry"
-import { EFFICIENCY_PRESETS, editModelEfficiency, setEfficiencyCustomMode, supportsModelEfficiency } from "../features/settings/model-efficiency"
+import { applyEfficiencyPreset, supportsModelEfficiency } from "../features/settings/model-efficiency"
 import { useChatStore } from "../stores/chat"
 import { useConnectionStore } from "../stores/connection"
 import { useModelsStore } from "../stores/models"
@@ -222,16 +222,9 @@ export function usePaletteActions(options: { pane: () => Pane; command: (command
           aliases: `efficiency preset ${preset} ${label} cache retention auto compact`,
           keywords: "efficiency preset cost cache retention auto compact",
           run: () => {
-            setEfficiencyCustomMode(false)
-            const target = EFFICIENCY_PRESETS[preset]
             void (async () => {
-              await editModelEfficiency(target)
+              await applyEfficiencyPreset(preset, { promptSuggestion })
               announce(t("switcher.optionSet", { setting: t("switcher.efficiencyPreset"), option: label }))
-              if (promptSuggestion.setting === undefined) await promptSuggestion.load()
-              if (promptSuggestion.setting !== undefined && promptSuggestion.setting.enabled !== target.suggestion) {
-                await promptSuggestion.setEnabled(target.suggestion)
-                if (promptSuggestion.error !== "") throw new Error(promptSuggestion.error)
-              }
             })().catch(failed)
           },
         })

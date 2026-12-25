@@ -71,6 +71,7 @@ const cycles = computed(() => props.modes.filter((mode) => CYCLE_MODES.includes(
 
 /** The confirmation lives inside the menu, so the menu closes only once it is answered. */
 async function choose(mode: WorkMode): Promise<void> {
+  if (props.disabled) return
   const confirmed = mode === props.current || mode !== "full-access" || await confirm.value?.open(t("composer.mode.fullAccessConfirm"))
   // Focus on an item would be lost as the menu hides; it goes back to the trigger instead.
   const active = content.value?.ownerDocument?.activeElement
@@ -83,6 +84,11 @@ async function choose(mode: WorkMode): Promise<void> {
 
 /** An opened menu takes focus on the current mode, so its keys reach the menu. */
 async function onToggle(): Promise<void> {
+  if (props.disabled) {
+    if (details.value) details.value.open = false
+    shiftX.value = 0
+    return
+  }
   if (details.value?.open !== true) {
     shiftX.value = 0
     return
@@ -119,7 +125,7 @@ defineExpose({ open: () => {
 
 <template>
   <details ref="details" class="composer-popover work-mode-menu" :class="{ 'is-disabled': disabled }" @toggle="onToggle">
-    <summary class="ui-button work-mode-trigger" data-variant="ghost" data-size="sm" data-trailing :data-mode="current" aria-haspopup="menu" :aria-label="t('composer.mode.label')" v-tooltip="withKeys(t('composer.mode.label'), 'openModeMenu')">
+    <summary class="ui-button work-mode-trigger" data-variant="ghost" data-size="sm" data-trailing :data-mode="current" :tabindex="disabled ? -1 : undefined" :aria-disabled="disabled || undefined" aria-haspopup="menu" :aria-label="t('composer.mode.label')" v-tooltip="withKeys(t('composer.mode.label'), 'openModeMenu')">
       <component :is="icon" aria-hidden="true" />
       <span>{{ current === undefined ? t("composer.mode.label") : t(`composer.mode.${current}`) }}</span>
       <ChevronDown class="work-mode-chevron" aria-hidden="true" />

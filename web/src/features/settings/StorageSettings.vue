@@ -395,10 +395,10 @@ onBeforeUnmount(() => {
             <button v-for="days in CLEANUP_DAYS" :key="days" type="button" role="radio" :aria-checked="cleanupDays === days" @click="cleanupDays = days">{{ s(`${days} days`, `${days} 天`) }}</button>
           </div>
         </div>
-        <div class="ui-choice storage-cleanup-switch">
+        <label class="ui-choice storage-cleanup-switch">
           <button type="button" role="switch" class="ui-switch" :aria-checked="cleanupUncommitted" :aria-label="s('Also remove the ones with uncommitted changes, losing them', '也移除有未提交改动的工作树（改动会丢失）')" @click="cleanupUncommitted = !cleanupUncommitted" />
           <span>{{ s('Also remove the ones with uncommitted changes, losing them', '也移除有未提交改动的工作树（改动会丢失）') }}</span>
-        </div>
+        </label>
         <ul v-if="candidates.length" class="storage-cleanup-list">
           <li v-for="worktree in candidates" :key="worktree.path">
             <span class="storage-name" :title="worktree.path">{{ worktree.name }}</span>

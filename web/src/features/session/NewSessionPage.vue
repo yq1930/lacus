@@ -204,8 +204,8 @@ function choosePreset(next: PermissionPreset): void {
   rememberNewSessionPreset(next)
 }
 
-/** What a failed send made: its worktree's directory, and the Session it started with the model and effort it had. */
-type Made = { directory: string, session?: { id: string, model: string, effort: string | undefined, serviceTier: string | undefined } }
+/** What a failed send made: its worktree's directory, and the Session it started with the model, effort and plan mode it had. */
+type Made = { directory: string, session?: { id: string, model: string, effort: string | undefined, serviceTier: string | undefined, planning: boolean } }
 /**
  * What failed sends already made, by folder and branch, for their retry: making the worktree again
  * would stop at the branch it took, and the Session again would leave the first one behind.
@@ -248,7 +248,7 @@ async function start(record: Made, chosen: string, text: string, attachments: Dr
   let sessionId: string
   if (earlier === undefined) {
     sessionId = await sessions.create(record.directory, selected, reasoningEffort.value, chosen, serviceTier.value).catch((cause: unknown) => { throw modelFailure(cause) })
-    record.session = { id: sessionId, model: shape, effort: reasoningEffort.value, serviceTier: serviceTier.value }
+    record.session = { id: sessionId, model: shape, effort: reasoningEffort.value, serviceTier: serviceTier.value, planning: false }
   } else {
     // The Session made by the failed send takes what was chosen since.
     sessionId = earlier.id
@@ -274,7 +274,10 @@ async function start(record: Made, chosen: string, text: string, attachments: Dr
   }
   // The preset first: plan mode keeps the preset it replaces to restore on approval.
   if (permissionControl.value !== undefined) await chat.setPermission(sessionId, preset.value)
-  if (planning.value || (earlier !== undefined && connection.supports("session.plan.set"))) await chat.setPlanning(sessionId, planning.value)
+  if (record.session !== undefined && record.session.planning !== planning.value) {
+    await chat.setPlanning(sessionId, planning.value)
+    record.session.planning = planning.value
+  }
   try {
     await chat.submit(sessionId, MAIN_BRANCH, text, attachments)
   } catch (cause) {

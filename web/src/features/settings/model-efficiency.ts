@@ -1,6 +1,7 @@
 import { ref } from "vue"
 import {
   readModelEfficiencySettings,
+  readPromptSuggestionSetting,
   type CacheRetentionSetting,
   type ModelEfficiencySettings,
   type SubagentEffortSetting,
@@ -99,13 +100,14 @@ export function editModelEfficiency(patch: ModelEfficiencyPatch, current?: Model
   const connection = useConnectionStore()
   const run = writeQueue.then(async () => {
     const base = currentEfficiency.value ?? current ?? await readModelEfficiency()
+    const nextWindow = patch.autoCompactWindow !== undefined ? patch.autoCompactWindow : base.autoCompactWindow
     const updated = await connection.client.call("settings.edit", {
       source: "model-efficiency",
       scope: "user",
       expectedRevision: base.revision,
       document: {
         cacheRetention: patch.cacheRetention ?? base.cacheRetention,
-        autoCompactWindow: patch.autoCompactWindow !== undefined ? patch.autoCompactWindow : base.autoCompactWindow,
+        autoCompactWindow: nextWindow === 0 ? null : nextWindow,
         subagentEffort: patch.subagentEffort ?? base.subagentEffort,
       },
       clear: [],
@@ -114,4 +116,57 @@ export function editModelEfficiency(patch: ModelEfficiencyPatch, current?: Model
   })
   writeQueue = run.catch(() => undefined)
   return run
+}
+
+export type PromptSuggestionController = {
+  setting?: { enabled: boolean }
+  error: string
+  load(): Promise<void>
+  setEnabled(enabled: boolean): Promise<void>
+}
+
+/**
+ * Applies a built-in Efficiency & Cost preset atomically across `model-efficiency` and
+ * `prompt-suggestion`, then exits custom preset mode so every surface stays in sync.
+ */
+export async function applyEfficiencyPreset(
+  preset: EfficiencyPreset,
+  options?: {
+    current?: ModelEfficiencySettings
+    promptSuggestion?: PromptSuggestionController
+  },
+): Promise<ModelEfficiencySettings> {
+  const target = EFFICIENCY_PRESETS[preset]
+  const updated = await editModelEfficiency(target, options?.current)
+  const controller = options?.promptSuggestion
+  if (controller !== undefined) {
+    if (controller.setting === undefined) await controller.load()
+    if (controller.setting !== undefined && controller.setting.enabled !== target.suggestion) {
+      await controller.setEnabled(target.suggestion)
+      if (controller.error !== "") throw new Error(controller.error)
+    }
+  } else {
+    const connection = useConnectionStore()
+    if (connection.supports("settings.read") && connection.supports("settings.update")) {
+      const current = await connection.client.call(
+        "settings.read",
+        { source: "prompt-suggestion", scope: "user" },
+        readPromptSuggestionSetting,
+      ).catch(() => undefined)
+      if (current !== undefined && current.enabled !== target.suggestion) {
+        await connection.client.call(
+          "settings.update",
+          {
+            source: "prompt-suggestion",
+            scope: "user",
+            expectedRevision: current.revision,
+            document: { enabled: target.suggestion, maxChars: current.maxChars },
+          },
+          readPromptSuggestionSetting,
+        )
+      }
+    }
+  }
+  setEfficiencyCustomMode(false)
+  return updated
 }

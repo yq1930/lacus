@@ -231,7 +231,9 @@ pub(crate) fn apply_smart_context_ceiling(
     explicit_auto_compact_window: Option<u64>,
     config: &IntelligenceBoostConfig,
 ) {
-    if explicit_auto_compact_window.is_some() || !config.effective_smart_context_ceiling() {
+    if explicit_auto_compact_window.is_some_and(|window| window > 0)
+        || !config.effective_smart_context_ceiling()
+    {
         return;
     }
     let Some(snapshot) = model.capability_snapshot.as_ref() else {
