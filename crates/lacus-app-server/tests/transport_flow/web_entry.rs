@@ -550,8 +550,8 @@ async fn web_entry_admits_token_holders_to_sessions_and_safe_management() {
             .iter()
             .find(|operation| operation["operation"] == "generate")
             .unwrap()["reasons"][0]["dimension"],
-        "adapter",
-        "the web entry sees the product build's unavailable image operations"
+        "configuration",
+        "the web entry sees the built-in image adapter waiting for a configured image model"
     );
     let settings = web
         .rpc(

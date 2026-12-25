@@ -672,8 +672,8 @@ export function readSandboxBackend(value: unknown): SandboxBackend {
 }
 
 export type ModalityReason = { dimension: string; detail: string }
-export type ModalityOption = ModelId & { available: boolean; reason?: ModalityReason }
-export type ModalityEffective = ModelId & { source: "default" | "automatic" }
+export type ModalityOption = ModelId & { name?: string; providerName?: string; available: boolean; reason?: ModalityReason }
+export type ModalityEffective = ModelId & { name?: string; providerName?: string; source: "default" | "automatic" }
 export type ModalityOperation = {
   operation: string
   key?: string
@@ -691,20 +691,39 @@ function readModalityReason(value: unknown): ModalityReason {
 }
 function readModalityOption(value: unknown): ModalityOption {
   const source = object(value)
+  const name = optionalString(source.name)
+  const providerName = optionalString(source.providerName)
   const reason = source.reason === null || source.reason === undefined ? undefined : readModalityReason(source.reason)
-  return { providerId: string(source.providerId), modelId: string(source.modelId), available: boolean(source.available), ...(reason === undefined ? {} : { reason }) }
+  return {
+    providerId: string(source.providerId),
+    modelId: string(source.modelId),
+    ...(name === undefined ? {} : { name }),
+    ...(providerName === undefined ? {} : { providerName }),
+    available: boolean(source.available),
+    ...(reason === undefined ? {} : { reason }),
+  }
 }
 function readModalityOperation(value: unknown): ModalityOperation {
   const source = object(value)
   const key = optionalString(source.key)
   const effective = source.effective === null || source.effective === undefined ? undefined : object(source.effective)
+  const effectiveName = effective === undefined ? undefined : optionalString(effective.name)
+  const effectiveProviderName = effective === undefined ? undefined : optionalString(effective.providerName)
   return {
     operation: string(source.operation),
     ...(key === undefined ? {} : { key }),
     available: boolean(source.available),
     reasons: array(source.reasons, readModalityReason),
     ...(source.default === null || source.default === undefined ? {} : { default: readModalityOption(source.default) }),
-    ...(effective === undefined ? {} : { effective: { providerId: string(effective.providerId), modelId: string(effective.modelId), source: choice(effective.source, ["default", "automatic"]) } }),
+    ...(effective === undefined ? {} : {
+      effective: {
+        providerId: string(effective.providerId),
+        modelId: string(effective.modelId),
+        ...(effectiveName === undefined ? {} : { name: effectiveName }),
+        ...(effectiveProviderName === undefined ? {} : { providerName: effectiveProviderName }),
+        source: choice(effective.source, ["default", "automatic"]),
+      },
+    }),
     options: array(source.options, readModalityOption),
   }
 }

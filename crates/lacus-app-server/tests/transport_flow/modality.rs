@@ -432,7 +432,7 @@ async fn capabilities_and_configure_resolve_defaults_through_the_fixture_adapter
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_product_build_reports_image_operations_without_an_adapter() {
+async fn the_product_build_ships_the_builtin_image_adapter_and_serves_image_models() {
     let (server, home) = start(None, "dm-product").await;
     let mut client = Client::new_version(&server, false, 3).await;
     create_provider(&mut client).await;
@@ -455,10 +455,12 @@ async fn the_product_build_reports_image_operations_without_an_adapter() {
             "{category}"
         );
     }
+    // With only chat models (`alpha`, `beta`), the built-in image adapter is
+    // present, so unavailability is due to configuration rather than a missing adapter.
     for name in ["generate", "edit", "enhance"] {
         let entry = operation(&snapshot, name);
         assert_eq!(entry["available"], false, "{entry}");
-        assert_eq!(entry["reasons"][0]["dimension"], "adapter");
+        assert_eq!(entry["reasons"][0]["dimension"], "configuration");
         assert!(entry["options"].as_array().unwrap().is_empty());
         assert!(entry["default"].is_null());
         assert!(entry["effective"].is_null());
@@ -470,7 +472,7 @@ async fn the_product_build_reports_image_operations_without_an_adapter() {
             .await;
         assert_eq!(
             refused["error"]["data"]["appError"], "modality_invalid_selection",
-            "{name} cannot have a default without an adapter: {refused}"
+            "{name} rejects a non-image model: {refused}"
         );
     }
     let understand = operation(&snapshot, "understand");
@@ -503,6 +505,68 @@ async fn the_product_build_reports_image_operations_without_an_adapter() {
     );
     let reread = client.rpc("modality.capabilities", json!({})).await;
     assert_eq!(configured["result"], reread["result"]);
+
+    // Adding an image-capable model activates generate, edit, and enhance immediately.
+    let img_provider = "018ec73f-0000-7000-8000-0000000000bb";
+    assert_ok(
+        &client
+            .rpc(
+                "provider.create",
+                json!({
+                    "providerId": img_provider,
+                    "displayName": "Image Studio",
+                    "connection": {"driverKind": "openai-compatible", "baseUrl": "http://127.0.0.1:1/v1", "auth": {"type": "anonymous"}},
+                    "models": [
+                        {"modelId": "gpt-image-1", "displayName": "GPT Image 1", "status": "active", "capabilities": CatalogCapabilities::with_limits(128_000, 16_384)},
+                        {"modelId": "dall-e-3", "displayName": "DALL-E 3", "status": "active", "capabilities": CatalogCapabilities::with_limits(128_000, 16_384)}
+                    ],
+                    "enabled": true
+                }),
+            )
+            .await,
+    );
+    let with_image = client.rpc("modality.capabilities", json!({})).await;
+    assert_ok(&with_image);
+    for name in ["generate", "edit", "enhance"] {
+        let entry = operation(&with_image, name);
+        assert_eq!(entry["available"], true, "{name} should be served: {entry}");
+        assert_eq!(entry["effective"]["providerId"], img_provider);
+        assert_eq!(entry["effective"]["modelId"], "gpt-image-1");
+        assert_eq!(entry["effective"]["source"], "automatic");
+    }
+    assert_eq!(
+        operation(&with_image, "generate")["options"].as_array().unwrap().len(),
+        2,
+        "both gpt-image-1 and dall-e-3 serve generate"
+    );
+    assert_eq!(
+        operation(&with_image, "edit")["options"].as_array().unwrap().len(),
+        1,
+        "only gpt-image-1 serves edit (dall-e-3 is generate-only)"
+    );
+    let save_img = client
+        .rpc(
+            "modality.configure",
+            json!({
+                "expectedRevision": with_image["result"]["revision"],
+                "category": "image",
+                "operation": "generate",
+                "model": {"providerId": img_provider, "modelId": "dall-e-3"}
+            }),
+        )
+        .await;
+    assert_ok(&save_img);
+    assert_eq!(
+        operation(&save_img, "generate")["effective"],
+        json!({
+            "providerId": img_provider,
+            "modelId": "dall-e-3",
+            "name": "DALL-E 3",
+            "providerName": "Image Studio",
+            "source": "default"
+        })
+    );
+
     server.shutdown();
     server.join().await.unwrap();
     std::fs::remove_dir_all(home).unwrap();

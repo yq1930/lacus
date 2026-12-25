@@ -1,26 +1,31 @@
-//! The image slice of the Modality process owner (`docs/design/plugins/Modality.md`)
-//! after the Web settings contract: `modality.capabilities` reports every
-//! category with availability, options, the persisted default and the model a
-//! task would use now; `modality.configure` validates one operation default and
-//! writes it to the user-scope `modality` Settings source with CAS.
+//! The image slice of the Modality process owner (`docs/design/plugins/Modality.md`):
+//! `modality.capabilities` reports every category with availability, options,
+//! the persisted default and the model a task would use now; `modality.configure`
+//! validates one operation default and writes it to the user-scope `modality`
+//! Settings source with CAS.
 //!
-//! Adapter operations (`image.generate`, `image.edit`, `image.enhance`) need a
-//! process-scoped [`ModalityAdapter`]; the first slice ships no adapter in the
-//! product, so they report unavailable with an `adapter` reason and their
-//! defaults cannot be set. `image.understand` is selection only: its consumer
-//! is the Session image-understanding path, which does not read the default yet
-//! (§9.4). Task methods and provider connections are not part of this slice.
+//! Adapter operations (`image.generate`, `image.edit`, `image.enhance`) run
+//! through the process-scoped [`ModalityAdapter`] (`ModalityAdapterService` if
+//! an explicit adapter overrides it, otherwise the built-in
+//! [`BuiltinModalityAdapterService`]). `image.understand` resolves the effective
+//! vision model for both the Session `image_understand` tool and automatic
+//! vision fallback when the active chat model does not accept images.
 use crate::{
     methods::ManagementMethods,
     protocol::Empty,
+    provider::{ModalityModelDescriptor, ProviderService},
     settings::{BusinessDocument, SettingsError, SettingsScope, SettingsService},
 };
+use lacus_agent_aimux::image::{ImageExecutionRequest, ImageExecutionResult};
 use lacus_agent_capabilities::{
-    host::{HostError, HostErrorKind, ModelSelectionHost, SelectableModelsHost},
+    host::{
+        HostError, HostErrorKind, HostFuture, ImageUnderstandResolverHost, ModelSelectionHost,
+        ResolveImageUnderstandModel, SelectableModelsHost,
+    },
     methods::{Interruption, MethodDecl, RpcError, params, reply},
 };
 use lacus_agent_runtime::Names;
-use lacus_agent_types::{ModelCapabilitySnapshot, ModelId};
+use lacus_agent_types::ModelId;
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -36,30 +41,47 @@ pub struct AdapterOperation {
     pub operation: String,
 }
 
-/// A process-scoped `modalityAdapter` (Modality A.2). The first slice needs
-/// only availability and the operations a model is served for; submit, wait and
-/// cancellation belong to the task slice.
+/// A process-scoped `modalityAdapter` (Modality A.2) capable of classifying
+/// which image operations a model serves and executing image requests.
 pub trait ModalityAdapter: Send + Sync + 'static {
     fn available(&self) -> bool;
     fn operations(&self, model: &ModelId) -> Vec<AdapterOperation>;
+    fn operations_for_descriptor(
+        &self,
+        model: &ModalityModelDescriptor,
+    ) -> Vec<AdapterOperation> {
+        self.operations(&model.target)
+    }
+    fn execute_image<'a>(
+        &'a self,
+        _model: &'a ModelId,
+        _request: ImageExecutionRequest,
+        _cancel: CancellationToken,
+    ) -> BoxFuture<'a, Result<ImageExecutionResult, String>> {
+        Box::pin(async { Err("Image execution is not implemented by this adapter".into()) })
+    }
 }
 
-/// The adapter service Modality reads per call. A missing service is an
-/// unavailable operation, never a failed load.
+/// An explicit adapter service that overrides the built-in adapter when present
+/// (for plugins or test fixtures).
 pub struct ModalityAdapterService(pub Arc<dyn ModalityAdapter>);
+
+/// The built-in product image adapter service, used whenever no explicit
+/// [`ModalityAdapterService`] overrides it.
+pub struct BuiltinModalityAdapterService(pub Arc<dyn ModalityAdapter>);
 
 /// The four image operations. Each has its own Settings key; there is no
 /// category fallback (Modality A.1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ImageOperation {
+pub enum ImageOperation {
     Generate,
     Edit,
     Enhance,
     Understand,
 }
 impl ImageOperation {
-    const ALL: [Self; 4] = [Self::Generate, Self::Edit, Self::Enhance, Self::Understand];
-    fn id(self) -> &'static str {
+    pub const ALL: [Self; 4] = [Self::Generate, Self::Edit, Self::Enhance, Self::Understand];
+    pub fn id(self) -> &'static str {
         match self {
             Self::Generate => "generate",
             Self::Edit => "edit",
@@ -67,7 +89,7 @@ impl ImageOperation {
             Self::Understand => "understand",
         }
     }
-    fn key(self) -> &'static str {
+    pub fn key(self) -> &'static str {
         match self {
             Self::Generate => "modality.image.generate",
             Self::Edit => "modality.image.edit",
@@ -75,10 +97,10 @@ impl ImageOperation {
             Self::Understand => "modality.image.understand",
         }
     }
-    fn is_adapter(self) -> bool {
+    pub fn is_adapter(self) -> bool {
         self != Self::Understand
     }
-    fn from_id(id: &str) -> Option<Self> {
+    pub fn from_id(id: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|operation| operation.id() == id)
     }
 }
@@ -133,6 +155,10 @@ fn reason(dimension: &'static str, detail: impl Into<String>) -> Reason {
 pub struct OptionSnapshot {
     pub provider_id: String,
     pub model_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider_name: Option<String>,
     pub available: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<Reason>,
@@ -148,6 +174,10 @@ impl OptionSnapshot {
 pub struct Effective {
     pub provider_id: String,
     pub model_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider_name: Option<String>,
     /// `default` or `automatic`.
     pub source: &'static str,
 }
@@ -261,47 +291,60 @@ fn explicit_model<'de, D: Deserializer<'de>>(
 /// persisted defaults; snapshots before and after a write share it.
 struct Evaluation {
     defaults: BTreeMap<String, ModelId>,
-    selectable: Vec<ModelCapabilitySnapshot>,
+    models: Vec<ModalityModelDescriptor>,
     global: Option<ModelId>,
-    adapter: Option<Arc<ModalityAdapterService>>,
+    adapter: Option<Arc<dyn ModalityAdapter>>,
 }
 impl Evaluation {
     fn adapter_available(&self) -> bool {
         self.adapter
             .as_ref()
-            .is_some_and(|adapter| adapter.0.available())
+            .is_some_and(|adapter| adapter.available())
     }
-    fn serves(&self, model: &ModelId, operation: ImageOperation) -> bool {
+    fn serves(&self, model: &ModalityModelDescriptor, operation: ImageOperation) -> bool {
         let Some(adapter) = &self.adapter else {
             return false;
         };
-        adapter.0.available()
+        adapter.available()
             && adapter
-                .0
-                .operations(model)
+                .operations_for_descriptor(model)
                 .iter()
                 .any(|served| served.category == "image" && served.operation == operation.id())
     }
-    fn selectable(&self, provider_id: &str, model_id: &str) -> Option<&ModelCapabilitySnapshot> {
-        self.selectable.iter().find(|model| {
+    fn find_model(&self, provider_id: &str, model_id: &str) -> Option<&ModalityModelDescriptor> {
+        self.models.iter().find(|model| {
             model.target.provider_id == provider_id && model.target.model_id == model_id
         })
     }
-    /// Options for `operation` in Provider's selectable-model order, after the current
+    /// Options for `operation` in Provider's model order, after the current
     /// default when it can no longer be selected or served.
     fn options(&self, operation: ImageOperation) -> Vec<OptionSnapshot> {
         let mut options: Vec<OptionSnapshot> = self
-            .selectable
+            .models
             .iter()
             .filter(|model| match operation {
-                ImageOperation::Understand => model.capabilities.vision,
-                operation => self.serves(&model.target, operation),
+                ImageOperation::Understand => model.chat_selectable && model.vision,
+                operation => self.serves(model, operation),
             })
-            .map(|model| OptionSnapshot {
-                provider_id: model.target.provider_id.clone(),
-                model_id: model.target.model_id.clone(),
-                available: true,
-                reason: None,
+            .map(|model| {
+                // Dedicated non-chat image models are not present in the chat
+                // model catalog on the frontend, so attach friendly names here.
+                let (name, provider_name) = if model.chat_selectable {
+                    (None, None)
+                } else {
+                    (
+                        Some(model.display_name.clone()),
+                        Some(model.provider_name.clone()),
+                    )
+                };
+                OptionSnapshot {
+                    provider_id: model.target.provider_id.clone(),
+                    model_id: model.target.model_id.clone(),
+                    name,
+                    provider_name,
+                    available: true,
+                    reason: None,
+                }
             })
             .collect();
         if let Some(default) = self.defaults.get(operation.key())
@@ -312,6 +355,8 @@ impl Evaluation {
             options.push(OptionSnapshot {
                 provider_id: default.provider_id.clone(),
                 model_id: default.model_id.clone(),
+                name: None,
+                provider_name: None,
                 available: false,
                 reason: Some(self.unavailable_reason(default, operation)),
             });
@@ -319,10 +364,11 @@ impl Evaluation {
         options
     }
     fn unavailable_reason(&self, model: &ModelId, operation: ImageOperation) -> Reason {
-        match self.selectable(&model.provider_id, &model.model_id) {
+        match self.find_model(&model.provider_id, &model.model_id) {
             None => reason("provider", "Model is no longer selectable"),
             Some(model)
-                if operation == ImageOperation::Understand && !model.capabilities.vision =>
+                if operation == ImageOperation::Understand
+                    && (!model.chat_selectable || !model.vision) =>
             {
                 reason("configuration", "Model is not a selectable vision model")
             }
@@ -371,6 +417,8 @@ impl Evaluation {
                 .unwrap_or_else(|| OptionSnapshot {
                     provider_id: model.provider_id.clone(),
                     model_id: model.model_id.clone(),
+                    name: None,
+                    provider_name: None,
                     available: false,
                     reason: Some(self.unavailable_reason(model, operation)),
                 })
@@ -379,6 +427,8 @@ impl Evaluation {
             Some(default) if default.available => Some(Effective {
                 provider_id: default.provider_id.clone(),
                 model_id: default.model_id.clone(),
+                name: default.name.clone(),
+                provider_name: default.provider_name.clone(),
                 source: "default",
             }),
             Some(_) => None,
@@ -386,25 +436,19 @@ impl Evaluation {
                 let automatic = self
                     .global
                     .as_ref()
-                    .filter(|global| {
-                        options.iter().any(|option| {
-                            option.model()
-                                == (global.provider_id.as_str(), global.model_id.as_str())
+                    .and_then(|global| {
+                        options.iter().find(|option| {
+                            option.available
+                                && option.model()
+                                    == (global.provider_id.as_str(), global.model_id.as_str())
                         })
                     })
-                    .cloned()
-                    .or_else(|| {
-                        options
-                            .iter()
-                            .find(|option| option.available)
-                            .map(|option| ModelId {
-                                provider_id: option.provider_id.clone(),
-                                model_id: option.model_id.clone(),
-                            })
-                    });
-                automatic.map(|model| Effective {
-                    provider_id: model.provider_id,
-                    model_id: model.model_id,
+                    .or_else(|| options.iter().find(|option| option.available));
+                automatic.map(|option| Effective {
+                    provider_id: option.provider_id.clone(),
+                    model_id: option.model_id.clone(),
+                    name: option.name.clone(),
+                    provider_name: option.provider_name.clone(),
                     source: "automatic",
                 })
             }
@@ -509,11 +553,32 @@ async fn evaluate(
         .read::<ModalitySettings>(SettingsScope::User, cancel)
         .await
         .map_err(settings_error)?;
-    let selectable = selectable
-        .0
-        .selectable(cancel.clone())
-        .await
-        .map_err(host_error)?;
+    let models = match ctx.get::<ProviderService>() {
+        Some(provider) => provider
+            .modality_models(cancel)
+            .await
+            .map_err(host_error)?,
+        None => selectable
+            .0
+            .selectable(cancel.clone())
+            .await
+            .map_err(host_error)?
+            .into_iter()
+            .map(|item| ModalityModelDescriptor {
+                display_name: item.target.model_id.clone(),
+                provider_name: item.target.provider_id.clone(),
+                driver_kind: String::new(),
+                base_url: String::new(),
+                vision: item.capabilities.vision,
+                chat_selectable: true,
+                model_kind: None,
+                modality_capabilities: Vec::new(),
+                input_modalities: Vec::new(),
+                output_modalities: Vec::new(),
+                target: item.target,
+            })
+            .collect(),
+    };
     let global = selection
         .0
         .resolve(None, None, cancel.clone())
@@ -523,15 +588,222 @@ async fn evaluate(
             provider_id: selection.provider_id,
             model_id: selection.model_id,
         });
+    let adapter = ctx
+        .get::<ModalityAdapterService>()
+        .map(|service| service.0.clone())
+        .or_else(|| {
+            ctx.get::<BuiltinModalityAdapterService>()
+                .map(|service| service.0.clone())
+        });
     Ok((
         snapshot.revision,
         Evaluation {
             defaults: snapshot.document.defaults,
-            selectable,
+            models,
             global,
-            adapter: ctx.get::<ModalityAdapterService>(),
+            adapter,
         },
     ))
+}
+
+/// Process-scoped runtime facade for resolving and executing image modality
+/// operations against live Settings and the active [`ModalityAdapter`].
+pub struct ModalityRuntime {
+    settings: Arc<SettingsService>,
+    selectable: Arc<SelectableModelsHost>,
+    selection: Arc<ModelSelectionHost>,
+    ctx: Ctx,
+}
+
+impl ModalityRuntime {
+    /// Resolves the effective model for `operation`. Returns `Ok(None)` when no
+    /// model serves the operation and no broken default is pinned; returns `Err`
+    /// when a user-configured default is no longer available (never substituting
+    /// another model silently).
+    pub async fn resolve_operation(
+        &self,
+        operation: ImageOperation,
+        cancel: &CancellationToken,
+    ) -> Result<Option<ModelId>, HostError> {
+        let (_, evaluation) = evaluate(
+            &self.settings,
+            &self.selectable,
+            &self.selection,
+            &self.ctx,
+            cancel,
+        )
+        .await
+        .map_err(|error| HostError::failed(error.message))?;
+        let snapshot = evaluation.operation(operation);
+        if let Some(effective) = snapshot.effective {
+            return Ok(Some(ModelId {
+                provider_id: effective.provider_id,
+                model_id: effective.model_id,
+            }));
+        }
+        if let Some(default) = snapshot.default {
+            let detail = default
+                .reason
+                .map(|reason| reason.detail)
+                .unwrap_or_else(|| "Model is unavailable".into());
+            return Err(HostError::failed(format!(
+                "Configured image.{} default {}/{} is unavailable: {}",
+                operation.id(),
+                default.provider_id,
+                default.model_id,
+                detail
+            )));
+        }
+        Ok(None)
+    }
+
+    /// Validates an explicit model override for `operation` against currently
+    /// available options.
+    pub async fn validate_explicit(
+        &self,
+        operation: ImageOperation,
+        model: &ModelId,
+        cancel: &CancellationToken,
+    ) -> Result<ModelId, String> {
+        let (_, evaluation) = evaluate(
+            &self.settings,
+            &self.selectable,
+            &self.selection,
+            &self.ctx,
+            cancel,
+        )
+        .await
+        .map_err(|error| error.message)?;
+        let options = evaluation.options(operation);
+        if options.iter().any(|option| {
+            option.available
+                && option.model() == (model.provider_id.as_str(), model.model_id.as_str())
+        }) {
+            return Ok(model.clone());
+        }
+        let available_list: Vec<String> = options
+            .iter()
+            .filter(|option| option.available)
+            .take(8)
+            .map(|option| format!("{}/{}", option.provider_id, option.model_id))
+            .collect();
+        if available_list.is_empty() {
+            Err(format!(
+                "Model {}/{} is not available for image.{}, and no models currently serve this operation. Configure a compatible provider in Settings → Model Providers.",
+                model.provider_id,
+                model.model_id,
+                operation.id()
+            ))
+        } else {
+            Err(format!(
+                "Model {}/{} is not available for image.{}. Available models include: {}.",
+                model.provider_id,
+                model.model_id,
+                operation.id(),
+                available_list.join(", ")
+            ))
+        }
+    }
+
+    /// Executes an adapter-backed image operation (`generate`, `edit`, or
+    /// `enhance`), resolving the configured or automatic model unless
+    /// `explicit_model` overrides it.
+    pub async fn execute_image(
+        &self,
+        operation: ImageOperation,
+        explicit_model: Option<ModelId>,
+        request: ImageExecutionRequest,
+        cancel: &CancellationToken,
+    ) -> Result<(ModelId, ImageExecutionResult), String> {
+        if !operation.is_adapter() {
+            return Err("image.understand must be executed through the vision model path".into());
+        }
+        let (_, evaluation) = evaluate(
+            &self.settings,
+            &self.selectable,
+            &self.selection,
+            &self.ctx,
+            cancel,
+        )
+        .await
+        .map_err(|error| error.message)?;
+        let adapter = evaluation
+            .adapter
+            .as_ref()
+            .filter(|adapter| adapter.available())
+            .ok_or_else(|| "No available image adapter in this build".to_owned())?;
+        let target = if let Some(explicit) = explicit_model {
+            let options = evaluation.options(operation);
+            if !options.iter().any(|option| {
+                option.available
+                    && option.model() == (explicit.provider_id.as_str(), explicit.model_id.as_str())
+            }) {
+                let sample: Vec<String> = options
+                    .iter()
+                    .filter(|o| o.available)
+                    .take(8)
+                    .map(|o| format!("{}/{}", o.provider_id, o.model_id))
+                    .collect();
+                return Err(if sample.is_empty() {
+                    format!(
+                        "Model {}/{} is not available for image.{}. No enabled provider currently offers a model for this operation.",
+                        explicit.provider_id,
+                        explicit.model_id,
+                        operation.id()
+                    )
+                } else {
+                    format!(
+                        "Model {}/{} is not available for image.{}. Available models include: {}.",
+                        explicit.provider_id,
+                        explicit.model_id,
+                        operation.id(),
+                        sample.join(", ")
+                    )
+                });
+            }
+            explicit
+        } else {
+            let snapshot = evaluation.operation(operation);
+            if let Some(effective) = snapshot.effective {
+                ModelId {
+                    provider_id: effective.provider_id,
+                    model_id: effective.model_id,
+                }
+            } else if let Some(default) = snapshot.default {
+                let detail = default
+                    .reason
+                    .map(|reason| reason.detail)
+                    .unwrap_or_else(|| "Model is unavailable".into());
+                return Err(format!(
+                    "Configured image.{} default {}/{} is unavailable: {}. Update or clear it in Settings → Modality.",
+                    operation.id(),
+                    default.provider_id,
+                    default.model_id,
+                    detail
+                ));
+            } else {
+                return Err(format!(
+                    "No model is currently available for image.{}. Enable and configure an image-capable provider (such as OpenAI, Google Gemini, Black Forest Labs, Fal, Stability, Replicate, Recraft, Luma, Bedrock, OpenRouter, or an OpenAI-compatible image model) in Settings → Model Providers and Settings → Modality.",
+                    operation.id()
+                ));
+            }
+        };
+        let result = adapter.execute_image(&target, request, cancel.clone()).await?;
+        Ok((target, result))
+    }
+}
+
+struct ModalityUnderstandResolver(Arc<ModalityRuntime>);
+
+impl ResolveImageUnderstandModel for ModalityUnderstandResolver {
+    fn resolve(&self, cancel: CancellationToken) -> HostFuture<'_, Option<ModelId>> {
+        let runtime = self.0.clone();
+        Box::pin(async move {
+            runtime
+                .resolve_operation(ImageOperation::Understand, &cancel)
+                .await
+        })
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -607,6 +879,16 @@ impl DynPlugin for ModalityPlugin {
             let selection = ctx.require_at(&self.selection)?;
             let selectable = ctx.require_at(&self.selectable)?;
             settings.register::<ModalitySettings>(ctx)?;
+            let runtime = Arc::new(ModalityRuntime {
+                settings: settings.clone(),
+                selectable: selectable.clone(),
+                selection: selection.clone(),
+                ctx: ctx.clone(),
+            });
+            ctx.provide(ImageUnderstandResolverHost(Arc::new(
+                ModalityUnderstandResolver(runtime.clone()),
+            )))?;
+            ctx.provide_as::<ModalityRuntime>(runtime)?;
             let context = ctx.clone();
             methods.register(
                 ctx,

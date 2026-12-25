@@ -2,6 +2,7 @@
 mod auxiliary;
 pub mod config;
 mod driver;
+pub mod image;
 mod models;
 mod plugin;
 pub mod recording;

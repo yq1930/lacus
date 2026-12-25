@@ -76,6 +76,10 @@ export function resolveToolDisplay(toolName: string, input: Record<string, unkno
   if (raw.includes("web_fetch") || name === "webfetch") return { renderer: "web", labelKey: "tool.webFetch" }
   if (name === "browser") return { renderer: "web", labelKey: "tool.browser" }
   if (name === "computer") return { renderer: "generic", labelKey: "tool.computer" }
+  if (name === "image_generate") return { renderer: "generic", labelKey: "tool.imageGenerate" }
+  if (name === "image_edit") return { renderer: "generic", labelKey: "tool.imageEdit" }
+  if (name === "image_enhance") return { renderer: "generic", labelKey: "tool.imageEnhance" }
+  if (name === "image_understand") return { renderer: "generic", labelKey: "tool.imageUnderstand" }
   if (name === "terminal") return { renderer: "generic", labelKey: input.action === "list" ? "tool.terminalList" : "tool.terminalRead" }
   if (name === "terminal_run") {
     return input.action === "run" ? { renderer: "command", labelKey: "tool.terminalRun" }

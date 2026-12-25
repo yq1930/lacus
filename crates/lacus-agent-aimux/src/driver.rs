@@ -109,7 +109,7 @@ fn with_connection_query(mut request: FetchRequest, query: &[(String, String)]) 
 
 /// Splits a connection base URL into the part the models append a path to and
 /// the query pairs every request carries, in the order the base URL lists them.
-fn split_query(base_url: &str) -> (String, Vec<(String, String)>) {
+pub(crate) fn split_query(base_url: &str) -> (String, Vec<(String, String)>) {
     let Some((base, query)) = base_url.split_once('?') else {
         return (base_url.to_owned(), Vec::new());
     };
@@ -203,7 +203,7 @@ fn name_redirect_target(mut error: AiMuxError) -> AiMuxError {
 }
 
 /// A transport carrying one connection's timeout and query.
-fn fetch(
+pub(crate) fn fetch(
     transport: ReqwestFetch,
     network: &ModelNetwork,
     query: Vec<(String, String)>,
@@ -274,7 +274,7 @@ fn replay_empty_reasoning(mut body: serde_json::Value) -> serde_json::Value {
 /// The provider headers that keep provider-settings auth out of the way: Lacus
 /// sends every credential through `options.headers`, so the provider itself
 /// must produce none, not even an empty one.
-fn no_credential(header: &str) -> HeaderMapOpt {
+pub(crate) fn no_credential(header: &str) -> HeaderMapOpt {
     HashMap::from([(header.to_string(), None)])
 }
 

@@ -4,12 +4,313 @@
 //! request would carry them again. They leave in batches, so the prefix a
 //! provider caches changes once per batch rather than with every new image.
 //! The adopted input and the history are never changed.
+use crate::host::{AuxiliaryModelHost, AuxiliaryRequest, ImageUnderstandResolverHost};
 use lacus_agent_types::*;
-use std::sync::Arc;
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::{Arc, Mutex},
+};
+use tokio_util::sync::CancellationToken;
 
 const NO_IMAGE_INPUT: &str = "[Image omitted: the current model does not accept images.]";
 const UNSENDABLE: &str = "[Image omitted: the image cannot be sent to this model.]";
 const EVICTED: &str = "[Image removed from context: only the most recent tool images are kept. Run the tool again to see it.]";
+const VISION_FALLBACK_CACHE_CAP: usize = 64;
+const VISION_FALLBACK_SYSTEM: &str = "You are a visual understanding bridge for a text-only assistant. Describe the supplied image objectively, accurately, and concisely. Transcribe visible text, labels, UI elements, code, numbers, and error messages verbatim when relevant. Never fabricate details that are not visible.";
+const VISION_FALLBACK_PROMPT: &str = "Describe this image in clear, structured detail and transcribe all important visible text so a text-only assistant can answer the user's request accurately.";
+
+/// Bounded FIFO/LRU cache of image descriptions keyed by `(provider_id, model_id, sha256(media_type + data))`.
+#[derive(Default)]
+pub(super) struct VisionFallbackCache {
+    entries: HashMap<String, String>,
+    order: VecDeque<String>,
+}
+
+impl VisionFallbackCache {
+    fn get(&self, key: &str) -> Option<String> {
+        self.entries.get(key).cloned()
+    }
+
+    fn insert(&mut self, key: String, value: String) {
+        if self.entries.contains_key(&key) {
+            self.entries.insert(key, value);
+            return;
+        }
+        while self.order.len() >= VISION_FALLBACK_CACHE_CAP {
+            if let Some(oldest) = self.order.pop_front() {
+                self.entries.remove(&oldest);
+            }
+        }
+        self.order.push_back(key.clone());
+        self.entries.insert(key, value);
+    }
+}
+
+/// Whether `request` targets a non-vision model and carries at least one
+/// sendable image block that can be bridged through `modality.image.understand`.
+pub(super) fn needs_vision_fallback(request: &ModelRequest) -> bool {
+    let vision = request
+        .capability_snapshot
+        .as_ref()
+        .is_none_or(|snapshot| snapshot.capabilities.vision);
+    if vision {
+        return false;
+    }
+    for message in &request.messages {
+        let MessageContent::Parts(parts) = &message.content else {
+            continue;
+        };
+        for part in parts {
+            match part {
+                MessagePart::Image { source } if sendable(source) => return true,
+                MessagePart::ToolResult {
+                    content: ToolContent::Blocks(blocks),
+                    ..
+                } => {
+                    if blocks.iter().any(|block| match block {
+                        ContentBlock::Image { source } => sendable(source),
+                        _ => false,
+                    }) {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+/// When the active model does not accept image inputs, resolves the effective
+/// `modality.image.understand` vision model and replaces sendable image blocks
+/// with cached text descriptions so non-vision models can still inspect user
+/// screenshots and tool images. Falls back cleanly to [`adapt`] whenever no
+/// distinct vision model is available or an image analysis call fails.
+pub(super) async fn adapt_with_vision_fallback(
+    request: &Arc<ModelRequest>,
+    session_id: &str,
+    resolver: &ImageUnderstandResolverHost,
+    auxiliary: &AuxiliaryModelHost,
+    cache: &Mutex<VisionFallbackCache>,
+    cancel: &CancellationToken,
+) -> Arc<ModelRequest> {
+    if !needs_vision_fallback(request) {
+        return adapt(request);
+    }
+    let Ok(Some(understand_model)) = resolver.0.resolve(cancel.clone()).await else {
+        return adapt(request);
+    };
+    if understand_model.provider_id == request.provider_id
+        && understand_model.model_id == request.model_id
+    {
+        return adapt(request);
+    }
+
+    let mut unique: Vec<(String, ImageSource)> = Vec::new();
+    for message in &request.messages {
+        let MessageContent::Parts(parts) = &message.content else {
+            continue;
+        };
+        for part in parts {
+            match part {
+                MessagePart::Image { source } if sendable(source) => {
+                    let key = cache_key(&understand_model, source);
+                    if !unique.iter().any(|(existing, _)| existing == &key) {
+                        unique.push((key, source.clone()));
+                    }
+                }
+                MessagePart::ToolResult {
+                    content: ToolContent::Blocks(blocks),
+                    ..
+                } => {
+                    for block in blocks {
+                        if let ContentBlock::Image { source } = block
+                            && sendable(source)
+                        {
+                            let key = cache_key(&understand_model, source);
+                            if !unique.iter().any(|(existing, _)| existing == &key) {
+                                unique.push((key, source.clone()));
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut descriptions: HashMap<String, String> = HashMap::with_capacity(unique.len());
+    for (key, source) in unique {
+        if cancel.is_cancelled() {
+            return adapt(request);
+        }
+        if let Some(cached) = cache.lock().unwrap().get(&key) {
+            descriptions.insert(key, cached);
+            continue;
+        }
+        let aux_request = AuxiliaryRequest {
+            system: Some(VISION_FALLBACK_SYSTEM.to_owned()),
+            messages: vec![Message {
+                role: Role::User,
+                content: MessageContent::Parts(vec![
+                    MessagePart::Image { source },
+                    MessagePart::Text {
+                        provider_metadata: None,
+                        text: VISION_FALLBACK_PROMPT.to_owned(),
+                        start_time: None,
+                        end_time: None,
+                    },
+                ]),
+            }],
+            max_output_tokens: Some(2048),
+            session_id: Some(session_id.to_owned()),
+        };
+        match auxiliary
+            .0
+            .complete(understand_model.clone(), aux_request, cancel.clone())
+            .await
+        {
+            Ok(reply) => {
+                let text = reply.text.trim().to_owned();
+                if !text.is_empty() {
+                    let formatted = format!(
+                        "[Image understood via {}/{}:\n{}]",
+                        understand_model.provider_id, understand_model.model_id, text
+                    );
+                    cache
+                        .lock()
+                        .unwrap()
+                        .insert(key.clone(), formatted.clone());
+                    descriptions.insert(key, formatted);
+                }
+            }
+            Err(error) => {
+                tracing::warn!(
+                    provider_id = %understand_model.provider_id,
+                    model_id = %understand_model.model_id,
+                    error = %error,
+                    "Automatic image.understand vision fallback failed; keeping omitted placeholder"
+                );
+            }
+        }
+    }
+
+    if descriptions.is_empty() {
+        return adapt(request);
+    }
+
+    let replaced: Vec<Option<Message>> = request
+        .messages
+        .iter()
+        .map(|message| replace_with_descriptions(message, &understand_model, &descriptions))
+        .collect();
+    if replaced.iter().all(Option::is_none) {
+        return adapt(request);
+    }
+    let mut adapted = (**request).clone();
+    adapted.messages = request
+        .messages
+        .iter()
+        .zip(replaced)
+        .map(|(message, replaced)| replaced.map_or_else(|| message.clone(), Arc::new))
+        .collect();
+    Arc::new(adapted)
+}
+
+fn cache_key(model: &ModelId, source: &ImageSource) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(source.media_type.as_bytes());
+    hasher.update(b"\0");
+    if let Some(data) = source.data.as_deref() {
+        hasher.update(data.as_bytes());
+    }
+    let digest = hasher.finalize();
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        hex.push(HEX[(byte >> 4) as usize] as char);
+        hex.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    format!("{}/{}:{}", model.provider_id, model.model_id, hex)
+}
+
+fn replace_with_descriptions(
+    message: &Message,
+    model: &ModelId,
+    descriptions: &HashMap<String, String>,
+) -> Option<Message> {
+    let MessageContent::Parts(parts) = &message.content else {
+        return None;
+    };
+    let mut changed = false;
+    let parts = parts
+        .iter()
+        .map(|part| match part {
+            MessagePart::Image { source } => {
+                changed = true;
+                let text = if sendable(source) {
+                    descriptions
+                        .get(&cache_key(model, source))
+                        .cloned()
+                        .unwrap_or_else(|| NO_IMAGE_INPUT.to_owned())
+                } else {
+                    UNSENDABLE.to_owned()
+                };
+                MessagePart::Text {
+                    provider_metadata: None,
+                    text,
+                    start_time: None,
+                    end_time: None,
+                }
+            }
+            MessagePart::ToolResult {
+                tool_use_id,
+                content,
+                structured_content,
+                is_error,
+            } => {
+                let ToolContent::Blocks(blocks) = content else {
+                    return part.clone();
+                };
+                let mut replaced = false;
+                let blocks = blocks
+                    .iter()
+                    .map(|block| match block {
+                        ContentBlock::Image { source } => {
+                            replaced = true;
+                            let text = if sendable(source) {
+                                descriptions
+                                    .get(&cache_key(model, source))
+                                    .cloned()
+                                    .unwrap_or_else(|| NO_IMAGE_INPUT.to_owned())
+                            } else {
+                                UNSENDABLE.to_owned()
+                            };
+                            ContentBlock::Text { text }
+                        }
+                        other => other.clone(),
+                    })
+                    .collect();
+                if !replaced {
+                    return part.clone();
+                }
+                changed = true;
+                MessagePart::ToolResult {
+                    tool_use_id: tool_use_id.clone(),
+                    content: ToolContent::Blocks(blocks),
+                    structured_content: structured_content.clone(),
+                    is_error: *is_error,
+                }
+            }
+            _ => part.clone(),
+        })
+        .collect();
+    changed.then(|| Message {
+        role: message.role,
+        content: MessageContent::Parts(parts),
+    })
+}
 
 /// The tool-result images a request keeps after a batch leaves, counting from
 /// the newest. One the model has not answered yet is carried whatever the count.

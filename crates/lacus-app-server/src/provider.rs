@@ -1354,6 +1354,74 @@ fn selection_scope(cwd: Option<&Path>) -> Result<String, HostError> {
         Some(_) => Err(failure("Workspace path must be absolute")),
     }
 }
+/// A model visible to Modality across enabled, credential-ready providers,
+/// including non-chat models (such as dedicated image generators/editors) that
+/// chat selectability filters out.
+#[derive(Clone, Debug)]
+pub struct ModalityModelDescriptor {
+    pub target: ModelId,
+    pub display_name: String,
+    pub provider_name: String,
+    pub driver_kind: String,
+    pub base_url: String,
+    pub vision: bool,
+    pub chat_selectable: bool,
+    pub model_kind: Option<String>,
+    pub modality_capabilities: Vec<String>,
+    pub input_modalities: Vec<String>,
+    pub output_modalities: Vec<String>,
+}
+
+/// Non-chat execution connection resolved from a provider's credentials and
+/// network configuration, without requiring chat token limits or chat routing.
+#[derive(Clone)]
+pub struct ResolvedModalityConnection {
+    pub provider_id: String,
+    pub model_id: String,
+    pub driver_kind: String,
+    pub base_url: String,
+    pub bearer: Option<String>,
+    pub headers: HashMap<String, String>,
+    pub network: ModelNetwork,
+    pub bedrock: Option<BedrockModelConnection>,
+}
+
+fn raw_string_list(
+    metadata: Option<&crate::model_catalog::ModelMetadata>,
+    key: &str,
+) -> Vec<String> {
+    metadata
+        .and_then(|meta| meta.raw.get(key))
+        .and_then(serde_json::Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn raw_modality_list(
+    metadata: Option<&crate::model_catalog::ModelMetadata>,
+    direction: &str,
+) -> Vec<String> {
+    metadata
+        .and_then(|meta| meta.raw.get("modalities"))
+        .and_then(serde_json::Value::as_object)
+        .and_then(|modalities| modalities.get(direction))
+        .and_then(serde_json::Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 impl ProviderService {
     async fn account_available(
         self: &Arc<Self>,
@@ -1549,6 +1617,356 @@ impl ProviderService {
         }
         self.check(cancel)?;
         Ok(list)
+    }
+
+        /// Every model visible to Modality across enabled, credential-ready
+    /// providers, including dedicated non-chat image models that chat
+    /// selectability filters out.
+    pub async fn modality_models(
+        self: &Arc<Self>,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<ModalityModelDescriptor>, HostError> {
+        self.check(cancel)?;
+        let managed_descriptors = self.oauth.providers(cancel).await.unwrap_or_default();
+        let managed_ids: BTreeSet<String> = managed_descriptors
+            .iter()
+            .map(|descriptor| descriptor.provider_id.clone())
+            .collect();
+        let mut results = Vec::new();
+
+        for descriptor in managed_descriptors {
+            let provider_id = descriptor.provider_id.clone();
+            let catalog = match self.catalog_for(provider_id.clone(), cancel).await {
+                Ok(Some(catalog)) => catalog,
+                Ok(None) | Err(_) => continue,
+            };
+            let disabled: BTreeSet<&str> = catalog
+                .disabled_model_ids
+                .iter()
+                .map(String::as_str)
+                .collect();
+            for model in &catalog.models {
+                if disabled.contains(model.id.as_str()) {
+                    continue;
+                }
+                let chat_selectable = catalog.selectable(&model.id).is_some();
+                let input_modalities = raw_modality_list(model.metadata.as_ref(), "input");
+                let output_modalities = raw_modality_list(model.metadata.as_ref(), "output");
+                let modality_capabilities =
+                    raw_string_list(model.metadata.as_ref(), "modalityCapabilities");
+                let model_kind = model
+                    .metadata
+                    .as_ref()
+                    .and_then(crate::model_catalog::model_kind);
+                let driver_kind = match model.endpoint {
+                    Some(ModelProtocol::OpenaiResponses) => "openai-responses",
+                    Some(ModelProtocol::Anthropic) => "anthropic",
+                    Some(ModelProtocol::Gemini) => "gemini",
+                    Some(ModelProtocol::Bedrock) => "amazon-bedrock",
+                    Some(ModelProtocol::Xai) => "xai",
+                    Some(ModelProtocol::XaiResponses) => "xai-responses",
+                    _ => "openai-compatible",
+                }
+                .to_owned();
+                results.push(ModalityModelDescriptor {
+                    target: ModelId {
+                        provider_id: provider_id.clone(),
+                        model_id: model.id.clone(),
+                    },
+                    display_name: model.name.clone(),
+                    provider_name: descriptor.display_name.clone(),
+                    driver_kind,
+                    base_url: String::new(),
+                    vision: model.capabilities.vision
+                        || input_modalities.iter().any(|item| item == "image"),
+                    chat_selectable,
+                    model_kind,
+                    modality_capabilities,
+                    input_modalities,
+                    output_modalities,
+                });
+            }
+        }
+
+        let db = self.db.clone();
+        let static_rows = self
+            .owned(cancel, move |_| {
+                Box::pin(async move {
+                    db.run_read(move |connection| {
+                        let mut statement = connection
+                            .prepare(
+                                "SELECT provider_id, version, record FROM providers ORDER BY provider_id",
+                            )
+                            .map_err(storage)?;
+                        let rows = statement
+                            .query_map([], |row| {
+                                Ok((
+                                    row.get::<_, String>(0)?,
+                                    row.get::<_, u32>(1)?,
+                                    row.get::<_, String>(2)?,
+                                ))
+                            })
+                            .map_err(storage)?;
+                        let mut records = Vec::new();
+                        for row in rows {
+                            let (id, version, raw) = row.map_err(storage)?;
+                            if let Ok(Some(record)) = parse_static_row(&id, version, &raw) {
+                                records.push((id, record));
+                            }
+                        }
+                        Ok(records)
+                    })
+                    .await
+                    .map_err(failure)
+                })
+            })
+            .await?;
+
+        for (provider_id, record) in static_rows {
+            if managed_ids.contains(&provider_id) || !record.enabled {
+                continue;
+            }
+            if record.credential_authority == CredentialAuthority::Static
+                && record.auth != StaticAuth::Anonymous
+                && record.credential.is_none()
+            {
+                continue;
+            }
+            let account_available = self
+                .account_available(&provider_id, cancel)
+                .await
+                .unwrap_or(false);
+            if !account_available {
+                continue;
+            }
+            let disabled: BTreeSet<&str> = record
+                .disabled_model_ids
+                .iter()
+                .map(String::as_str)
+                .collect();
+            let catalog = self
+                .catalog_for(provider_id.clone(), cancel)
+                .await
+                .ok()
+                .flatten();
+            for entry in static_entries(&self.bundled, &provider_id, &record) {
+                if disabled.contains(entry.model_id.as_str())
+                    || matches!(entry.status, crate::model_catalog::ModelStatus::Unavailable)
+                {
+                    continue;
+                }
+                let chat_selectable = catalog
+                    .as_ref()
+                    .and_then(|c| c.selectable(&entry.model_id))
+                    .is_some();
+                let input_modalities = raw_modality_list(entry.metadata.as_ref(), "input");
+                let output_modalities = raw_modality_list(entry.metadata.as_ref(), "output");
+                let modality_capabilities =
+                    raw_string_list(entry.metadata.as_ref(), "modalityCapabilities");
+                let model_kind = entry
+                    .metadata
+                    .as_ref()
+                    .and_then(crate::model_catalog::model_kind);
+                results.push(ModalityModelDescriptor {
+                    target: ModelId {
+                        provider_id: provider_id.clone(),
+                        model_id: entry.model_id.clone(),
+                    },
+                    display_name: entry.display_name.clone(),
+                    provider_name: record.display_name.clone(),
+                    driver_kind: record.driver_kind.clone(),
+                    base_url: record.base_url.clone(),
+                    vision: entry.capabilities.vision
+                        || input_modalities.iter().any(|item| item == "image"),
+                    chat_selectable,
+                    model_kind,
+                    modality_capabilities,
+                    input_modalities,
+                    output_modalities,
+                });
+            }
+        }
+        self.check(cancel)?;
+        Ok(results)
+    }
+
+    /// Resolves credentials and network settings for a non-chat modality model
+    /// without requiring chat token limits or chat selectability.
+    pub async fn resolve_modality_connection(
+        self: &Arc<Self>,
+        target: &ModelId,
+        cancel: &CancellationToken,
+    ) -> Result<ResolvedModalityConnection, HostError> {
+        self.check(cancel)?;
+        let provider_id = target.provider_id.clone();
+        let model_id = target.model_id.clone();
+        let pid_lookup = provider_id.clone();
+        let db = self.db.clone();
+        let record = self
+            .owned(cancel, move |_| {
+                Box::pin(async move {
+                    db.run_read(move |connection| read_static(connection, &pid_lookup))
+                        .await
+                        .map_err(failure)
+                })
+            })
+            .await?;
+        if let Some(record) = record {
+            if !record.enabled {
+                return Err(failure("Provider is disabled"));
+            }
+            if record.disabled_model_ids.iter().any(|id| id == &model_id) {
+                return Err(failure("Model is disabled"));
+            }
+            if record.credential_authority != CredentialAuthority::Static {
+                let lease = self
+                    .managed_credential(record.credential_authority, None, cancel)
+                    .await?;
+                let recovered = managed_connection(
+                    self.clone(),
+                    record.credential_authority,
+                    lease,
+                    record.network.clone(),
+                );
+                let ModelConnection::Http(http) = recovered.connection else {
+                    return Err(failure("Unexpected managed connection type"));
+                };
+                return Ok(ResolvedModalityConnection {
+                    provider_id,
+                    model_id,
+                    driver_kind: record.driver_kind,
+                    base_url: http.base_url,
+                    bearer: http.bearer,
+                    headers: http.headers,
+                    network: http.network,
+                    bedrock: None,
+                });
+            }
+            let credential = self
+                .credential(&provider_id, &record.credential, &record.auth, cancel)
+                .await?;
+            let mut headers = record.headers.clone();
+            let mut bearer = None;
+            match record.auth {
+                StaticAuth::Anonymous => {}
+                StaticAuth::Bearer => {
+                    let ProviderSecret::Token(value) =
+                        credential.ok_or_else(|| failure("Provider credential is required"))?
+                    else {
+                        return Err(failure("Invalid provider credential type"));
+                    };
+                    bearer = Some(value);
+                }
+                StaticAuth::ApiKey {
+                    header_name,
+                    prefix,
+                } => {
+                    let ProviderSecret::Token(value) =
+                        credential.ok_or_else(|| failure("Provider credential is required"))?
+                    else {
+                        return Err(failure("Invalid provider credential type"));
+                    };
+                    if header_name.eq_ignore_ascii_case("authorization") && prefix == "Bearer " {
+                        bearer = Some(value);
+                    } else {
+                        headers.insert(header_name, format!("{prefix}{value}"));
+                    }
+                }
+                StaticAuth::CustomHeader { header_name } => {
+                    let ProviderSecret::Token(value) =
+                        credential.ok_or_else(|| failure("Provider credential is required"))?
+                    else {
+                        return Err(failure("Invalid provider credential type"));
+                    };
+                    headers.insert(header_name, value);
+                }
+                StaticAuth::AwsBedrock => {
+                    let auth = match credential
+                        .ok_or_else(|| failure("Provider credential is required"))?
+                    {
+                        ProviderSecret::Token(value) => BedrockAuth::Bearer(value),
+                        ProviderSecret::Aws(credentials) => BedrockAuth::SigV4 {
+                            credentials,
+                            region: record
+                                .bedrock_region
+                                .clone()
+                                .ok_or_else(|| failure("Amazon Bedrock region is missing"))?,
+                        },
+                    };
+                    return Ok(ResolvedModalityConnection {
+                        provider_id,
+                        model_id,
+                        driver_kind: record.driver_kind,
+                        base_url: record.base_url.clone(),
+                        bearer: None,
+                        headers: headers.clone(),
+                        network: record.network.clone(),
+                        bedrock: Some(BedrockModelConnection {
+                            base_url: record.base_url,
+                            network: record.network,
+                            headers,
+                            auth,
+                        }),
+                    });
+                }
+            }
+            let mut base_url = record.base_url.trim_end_matches('/').to_owned();
+            if record.driver_kind == "azure-openai" && !base_url.ends_with("/v1") {
+                base_url = format!("{base_url}/v1");
+            }
+            if matches!(
+                record.driver_kind.as_str(),
+                "aihubmix" | "aihubmix-responses"
+            ) && !headers
+                .keys()
+                .any(|key| key.eq_ignore_ascii_case("app-code"))
+            {
+                headers.insert("APP-Code".into(), "WHVL9885".into());
+            }
+            if !headers
+                .keys()
+                .any(|name| name.eq_ignore_ascii_case("user-agent"))
+            {
+                headers.insert(
+                    "User-Agent".into(),
+                    concat!("Lacus/", env!("CARGO_PKG_VERSION")).into(),
+                );
+            }
+            return Ok(ResolvedModalityConnection {
+                provider_id,
+                model_id,
+                driver_kind: record.driver_kind,
+                base_url,
+                bearer,
+                headers,
+                network: record.network,
+                bedrock: None,
+            });
+        }
+        let lease = self
+            .oauth
+            .credential(&provider_id, &model_id, cancel)
+            .await
+            .map_err(failure)?;
+        let driver_kind = match lease.protocol {
+            ModelProtocol::OpenaiResponses => "openai-responses",
+            ModelProtocol::Gemini => "gemini",
+            ModelProtocol::Bedrock => "amazon-bedrock",
+            ModelProtocol::Xai => "xai",
+            ModelProtocol::XaiResponses => "xai-responses",
+            _ => "openai-compatible",
+        }
+        .to_owned();
+        Ok(ResolvedModalityConnection {
+            provider_id,
+            model_id,
+            driver_kind,
+            base_url: lease.base_url,
+            bearer: Some(lease.bearer),
+            headers: lease.headers,
+            network: ModelNetwork::default(),
+            bedrock: None,
+        })
     }
 
     /// Every model execution would accept, one snapshot per provider.

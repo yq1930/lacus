@@ -52,6 +52,9 @@ pub struct ModelProvider {
     context: Arc<ContextPreparation>,
     host: Arc<ModelHost>,
     resolver: Option<Arc<ProviderConnectionResolver>>,
+    image_understand: Option<Arc<ImageUnderstandResolverHost>>,
+    auxiliary: Option<Arc<AuxiliaryModelHost>>,
+    vision_cache: Mutex<images::VisionFallbackCache>,
     timeline: Arc<Timeline>,
     identity: Arc<TimelineIdentity>,
     progress: Arc<StateCell<ModelProgress>>,
@@ -190,7 +193,23 @@ impl ModelProvider {
                     .validate(call.request.clone(), cancel.clone())
                     .await?;
                 crate::context_policy::check_cancel(&cancel)?;
-                let request = session_request(&call.request, &self.identity.session_id);
+                let request = match (&self.image_understand, &self.auxiliary) {
+                    (Some(understand), Some(auxiliary))
+                        if images::needs_vision_fallback(&call.request) =>
+                    {
+                        let adapted = images::adapt_with_vision_fallback(
+                            &call.request,
+                            &self.identity.session_id,
+                            understand,
+                            auxiliary,
+                            &self.vision_cache,
+                            &cancel,
+                        )
+                        .await;
+                        stamped_session(adapted, &self.identity.session_id)
+                    }
+                    _ => session_request(&call.request, &self.identity.session_id),
+                };
                 let resolved = match &self.resolver {
                     Some(resolver) => resolver.0.resolve(request.clone(), cancel.clone()).await?,
                     None => ResolvedModelConnection {
@@ -328,6 +347,8 @@ impl DynPlugin for ModelProviderPlugin {
                 None => None,
             };
             let identity = ctx.require_at(&self.identity)?;
+            let image_understand = ctx.get::<ImageUnderstandResolverHost>();
+            let auxiliary = ctx.get::<AuxiliaryModelHost>();
             let service = Arc::new(ModelProvider {
                 state: Mutex::new(ModelState::default()),
                 tasks: TaskTracker::new(),
@@ -335,6 +356,9 @@ impl DynPlugin for ModelProviderPlugin {
                 context,
                 host,
                 resolver,
+                image_understand,
+                auxiliary,
+                vision_cache: Mutex::new(images::VisionFallbackCache::default()),
                 timeline,
                 identity,
                 progress: Arc::new(StateCell::new(ModelProgress::default())),

@@ -46,6 +46,7 @@ pub mod mcp;
 mod memory;
 pub mod methods;
 pub mod modality;
+pub mod modality_image;
 pub mod model_catalog;
 pub mod model_efficiency_settings;
 pub mod model_log;
@@ -767,6 +768,9 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
         rows.push(register_part(&mut builtins, builder.catalog(), |names| {
             Ok(Box::new(modality::ModalityPlugin::new(names)?))
         })?);
+        rows.push(register_part(&mut builtins, builder.catalog(), |names| {
+            Ok(Box::new(modality_image::ModalityImagePlugin::new(names)?))
+        })?);
     }
     if let Some(home_root) = execution_root.or(product_root) {
         let build = rutis_loader::resolve::Build::default();
@@ -1427,6 +1431,8 @@ pub(crate) fn register_names(catalog: &mut lacus_agent_runtime::names::ServiceCa
     register::<plugin_agents::PluginAgentsService>(catalog, None);
     register::<methods::ManagementMethods>(catalog, None);
     register::<modality::ModalityAdapterService>(catalog, None);
+    register::<modality::BuiltinModalityAdapterService>(catalog, None);
+    register::<modality::ModalityRuntime>(catalog, None);
     register::<runtime_manager::RuntimeService>(catalog, None);
     register::<collaboration::CollaborationSession>(catalog, Some(SESSION_GROUP));
     register::<mcp::McpSession>(catalog, Some(SESSION_GROUP));

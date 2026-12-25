@@ -30,10 +30,11 @@ function baseline(row: ModalityOperation): string {
   const latest = rows.value.find((item) => item.key === row.key)
   return latest?.default ? keyOf(latest.default) : ""
 }
-function label(model: ModelId): string {
+function label(model: ModelId & { name?: string; providerName?: string }): string {
   const provider = models.providers?.find((item) => item.providerId === model.providerId)
-  if (!provider) return `${model.providerId} / ${model.modelId}`
-  return `${provider.name} / ${provider.models.find((item) => item.id === model.modelId)?.name ?? model.modelId}`
+  const providerLabel = provider?.name ?? model.providerName ?? model.providerId
+  const modelLabel = provider?.models.find((item) => item.id === model.modelId)?.name ?? model.name ?? model.modelId
+  return `${providerLabel} / ${modelLabel}`
 }
 function title(operation: string): string {
   switch (operation) {
@@ -42,6 +43,15 @@ function title(operation: string): string {
     case "enhance": return s('Image enhancement', '图像增强')
     case "understand": return s('Image understanding', '图像理解')
     default: return operation
+  }
+}
+function description(operation: string): string {
+  switch (operation) {
+    case "generate": return s('Used by the image_generate tool to create images from text prompts and save them to the workspace.', '供会话中的图像生成工具使用，根据文字描述生成图片并保存到工作区。')
+    case "edit": return s('Used by the image_edit tool to modify existing images with instructions and optional masks.', '供会话中的图像编辑工具使用，按指令和可选蒙版对现有图片进行修改。')
+    case "enhance": return s('Used by the image_enhance tool for upscaling, restoration, denoising, sharpening, background removal, and colorization.', '供会话中的图像增强工具使用，支持高清放大、修复、降噪、锐化、去背与上色。')
+    case "understand": return s('Used by the image_understand tool and automatically bridges image inputs when the active chat model does not support vision.', '供会话中的图像理解工具使用；当当前对话模型不支持视觉时，也会自动调用此模型解析图片内容。')
+    default: return ''
   }
 }
 function reasons(operation: ModalityOperation): string {
@@ -137,7 +147,7 @@ onBeforeUnmount(() => { mounted = false })
           <p :id="`modality-${row.operation}-effective`">{{ s('Currently effective', '当前生效') }}: {{ effective(row) }}</p>
           <p v-if="row.reasons.length" class="ui-field-hint" data-tone="warning">{{ reasons(row) }}</p>
           <p v-if="row.default && !row.default.available" class="ui-field-hint" data-tone="danger">{{ row.default.reason && localizeBackendText(t, row.default.reason.detail) }}</p>
-          <p v-if="row.operation === 'understand'">{{ s('Selection only for now: the Session image-understanding path does not read this default yet, so it does not change the model a Session uses.', '此设置仅保存默认值。会话目前独立选择图像理解模型。') }}</p>
+          <p v-if="description(row.operation)" class="ui-field-hint">{{ description(row.operation) }}</p>
         </div>
         <UiSelect :model-value="drafts[row.key!] ?? ''" :options="optionsFor(row)" size="md" :aria-labelledby="`modality-${row.operation}`" :aria-describedby="`modality-${row.operation}-effective`" :disabled="busy || !connection.supports('modality.configure')" @change="choose(row, $event)" />
       </section>

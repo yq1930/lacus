@@ -716,6 +716,15 @@ pub trait ResolveAuxiliaryModel: Send + Sync + 'static {
 }
 pub struct AuxiliaryModelResolverHost(pub Arc<dyn ResolveAuxiliaryModel>);
 
+/// Resolves the effective image-understanding model (`modality.image.understand`),
+/// returning `Ok(Some(model))` when a vision model is available, `Ok(None)` when
+/// no vision model serves the operation, or `Err` when a configured default is
+/// unavailable (so callers never silently substitute another model).
+pub trait ResolveImageUnderstandModel: Send + Sync + 'static {
+    fn resolve(&self, cancel: CancellationToken) -> HostFuture<'_, Option<ModelId>>;
+}
+pub struct ImageUnderstandResolverHost(pub Arc<dyn ResolveImageUnderstandModel>);
+
 pub trait ModelDriver: Send + Sync + 'static {
     fn invoke(
         &self,

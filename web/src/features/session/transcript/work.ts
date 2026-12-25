@@ -391,11 +391,11 @@ function toolPrimary(category: ToolCategory, input: Record<string, unknown>, res
       if (content !== "") return clip(content)
     }
     if (paths.length > 0) return clip(paths.map((path) => compactPath(path)).join(", "))
-    for (const key of ["path", "query", "url", "command", "title", "action", "name", "prompt"] as const) {
+    for (const key of ["image_path", "path", "output_path", "query", "url", "command", "title", "question", "prompt", "action", "mode", "name"] as const) {
       const candidate = input[key]
       if (typeof candidate !== "string" || candidate.trim() === "") continue
       const trimmed = candidate.trim()
-      if (key === "path") return clip(compactPath(trimmed))
+      if (key === "path" || key === "image_path" || key === "output_path") return clip(compactPath(trimmed))
       if (key === "url") return clip(compactUrl(trimmed))
       return clip(trimmed.split("\n")[0]!.trim())
     }
