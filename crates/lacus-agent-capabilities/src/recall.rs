@@ -222,8 +222,9 @@ impl RecallTool {
             if !read.reached(&arguments) {
                 continue;
             }
+            let complete = read.complete;
             let narrative = read.fold();
-            if read.complete || narrative.reaches(&arguments) {
+            if complete || narrative.reaches(&arguments) {
                 return Ok(narrative.answer(&context.turn_id, &arguments));
             }
             break;
@@ -334,6 +335,9 @@ struct Read<'a> {
     /// The branch the read is taken on; a fact of another branch is inherited.
     branch: &'a str,
     /// The collected events, oldest first.
+    /// Events accumulated newest-first across descending pages, reversed once
+    /// in `fold()` to avoid O(N²) front-copying across pages.
+    events_desc: Vec<Arc<AgentEvent>>,
     events: Vec<Arc<AgentEvent>>,
     /// Distance of the next event read, counted from the newest end.
     distance: usize,
@@ -421,6 +425,7 @@ impl<'a> Read<'a> {
             });
         Self {
             branch,
+            events_desc: Vec::new(),
             events: Vec::new(),
             distance: 0,
             own_oldest: false,
@@ -442,14 +447,12 @@ impl<'a> Read<'a> {
             .positions
             .last()
             .is_some_and(|oldest| oldest.branch_id == self.branch);
-        let mut events = page.events;
+        let events = page.events;
         for event in &events {
             self.visit(event);
             self.distance += 1;
         }
-        events.reverse();
-        events.append(&mut self.events);
-        self.events = events;
+        self.events_desc.extend(events);
         self.complete
     }
 
@@ -539,7 +542,11 @@ impl<'a> Read<'a> {
         }
     }
 
-    fn fold(&self) -> Narrative<'_> {
+    fn fold(&mut self) -> Narrative<'_> {
+        self.events.clear();
+        self.events.reserve(self.events_desc.len());
+        self.events
+            .extend(self.events_desc.iter().rev().cloned());
         let floor = window_floor(&self.events, self.complete).unwrap_or(0);
         Narrative::window(&self.events, floor, self.own_oldest)
     }

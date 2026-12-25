@@ -6,8 +6,7 @@
 
 use crate::text::{self, Judge, Marker, OBJECTIVE_KEY, STATUS_KEY};
 use lacus_agent_types::{
-    AgentEvent, BranchSource, EventKind, InputBlock, InputMessageData, InputMode, InterruptScope,
-    TurnOutcome,
+    AgentEvent, BranchSource, EventKind, InputBlock, InputMode, InterruptScope, TurnOutcome,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -229,8 +228,169 @@ pub struct Fold {
     continuations: Vec<u64>,
     decided: BTreeSet<String>,
     driving: HashMap<String, u64>,
-    events: Vec<AgentEvent>,
+    events: Vec<FoldEntry>,
     deleted: HashSet<String>,
+}
+
+/// Compact projection of the goal-relevant fields of an `AgentEvent`, avoiding
+/// retaining multi-MB user payloads, base64 images, or unrelated model calls
+/// across `input/deleted` refolds.
+#[derive(Clone, Debug)]
+enum FoldEntry {
+    InputDeleted {
+        input_id: String,
+    },
+    InputMessage {
+        id: String,
+        sequence: u64,
+        driving: bool,
+        is_operator: bool,
+        after: Option<String>,
+        is_continuation: bool,
+        conclusion: Option<Conclusion>,
+        goal_blocks: Vec<GoalBlock>,
+    },
+    EvaluationCreated {
+        evaluation: u64,
+        branch: String,
+    },
+    BranchEnded {
+        branch: String,
+    },
+    BranchCreateFailed {
+        branch: String,
+    },
+    InputConsumed {
+        input_id: String,
+    },
+    TurnStart {
+        sequence: u64,
+    },
+    TurnEnd {
+        sequence: u64,
+        status: TurnStatus,
+    },
+    TurnInterrupt {
+        sequence: u64,
+    },
+}
+
+#[derive(Clone, Debug)]
+enum GoalBlock {
+    Objective {
+        retire: bool,
+        objective: Option<String>,
+        set_judge: Option<Judge>,
+    },
+    Status {
+        retire: bool,
+        status: StatusState,
+        by_evaluator: bool,
+        active_now: bool,
+    },
+}
+
+impl FoldEntry {
+    fn from_event(event: &AgentEvent) -> Option<Self> {
+        let sequence = event.sequence;
+        match &event.kind {
+            EventKind::InputDeleted(data) => Some(Self::InputDeleted {
+                input_id: data.input_id.clone(),
+            }),
+            EventKind::InputMessage(data) => {
+                let first_text = data.blocks.first().map(block_text);
+                let first = first_text.and_then(text::marker);
+                let is_operator =
+                    data.user.is_some() && !first_text.is_some_and(|text| text.starts_with("<lacus-"));
+                let after = first.as_ref().and_then(|attrs| attrs.get("after").cloned());
+                let is_continuation = first
+                    .as_ref()
+                    .and_then(|attrs| attrs.get("kind"))
+                    .map(String::as_str)
+                    == Some("continuation");
+                let conclusion = first_text.and_then(conclusion_of);
+                let mut goal_blocks = Vec::new();
+                for raw in &data.blocks {
+                    let InputBlock::Raw {
+                        text: raw_text,
+                        key,
+                        retire,
+                    } = raw;
+                    let Some(attrs) = text::marker(raw_text) else {
+                        continue;
+                    };
+                    let key = key.as_deref().unwrap_or_default();
+                    if key == OBJECTIVE_KEY {
+                        goal_blocks.push(GoalBlock::Objective {
+                            retire: *retire,
+                            objective: (!*retire).then(|| text::value(raw_text, "Objective:")).flatten(),
+                            set_judge: (!*retire
+                                && attrs.get("op").map(String::as_str) == Some("set"))
+                            .then(|| Judge::of(&attrs)),
+                        });
+                    } else if key == STATUS_KEY {
+                        let status = status_of(&attrs, raw_text);
+                        let by_evaluator =
+                            attrs.get("by").map(String::as_str) == Some("evaluator");
+                        let active_now = !*retire
+                            && status.status == Some(Status::Active)
+                            && (attrs.get("op").map(String::as_str) == Some("resume")
+                                || attrs.get("kind").map(String::as_str) == Some("status"));
+                        goal_blocks.push(GoalBlock::Status {
+                            retire: *retire,
+                            status,
+                            by_evaluator,
+                            active_now,
+                        });
+                    }
+                }
+                Some(Self::InputMessage {
+                    id: event.id.clone(),
+                    sequence,
+                    driving: data.effective_mode() != InputMode::Append,
+                    is_operator,
+                    after,
+                    is_continuation,
+                    conclusion,
+                    goal_blocks,
+                })
+            }
+            EventKind::BranchCreate(data) => {
+                let BranchSource::Host { operation_id } = &data.source else {
+                    return None;
+                };
+                let evaluation = evaluation_of_operation(operation_id)?;
+                Some(Self::EvaluationCreated {
+                    evaluation,
+                    branch: data.branch.clone(),
+                })
+            }
+            EventKind::BranchEnded(data) => Some(Self::BranchEnded {
+                branch: data.branch.clone(),
+            }),
+            EventKind::BranchCreateFailed(data) => {
+                let branch = match data {
+                    lacus_agent_types::BranchCreateFailedData::Failed { branch, .. } => branch,
+                    lacus_agent_types::BranchCreateFailedData::Cancelled { branch, .. } => branch,
+                };
+                Some(Self::BranchCreateFailed {
+                    branch: branch.clone(),
+                })
+            }
+            EventKind::InputConsumed(data) => Some(Self::InputConsumed {
+                input_id: data.input_id.clone(),
+            }),
+            EventKind::TurnStart(_) => Some(Self::TurnStart { sequence }),
+            EventKind::TurnEnd(data) => Some(Self::TurnEnd {
+                sequence,
+                status: TurnStatus::of(&data.outcome),
+            }),
+            EventKind::StopInterrupt(data) if data.scope == InterruptScope::Turn => {
+                Some(Self::TurnInterrupt { sequence })
+            }
+            _ => None,
+        }
+    }
 }
 
 impl Fold {
@@ -247,14 +407,17 @@ impl Fold {
             self.copied_live = copied_live;
             drop(events);
         }
-        if let EventKind::InputDeleted(data) = &event.kind {
-            self.deleted.insert(data.input_id.clone());
-            self.events.push(event.clone());
+        let Some(entry) = FoldEntry::from_event(event) else {
+            return;
+        };
+        if let FoldEntry::InputDeleted { input_id } = &entry {
+            self.deleted.insert(input_id.clone());
+            self.events.push(entry);
             self.refold();
             return;
         }
-        self.events.push(event.clone());
-        self.step(event);
+        self.step(&entry);
+        self.events.push(entry);
     }
 
     fn refold(&mut self) {
@@ -264,141 +427,126 @@ impl Fold {
         self.copied_live = copied_live;
         self.deleted = events
             .iter()
-            .filter_map(|event| match &event.kind {
-                EventKind::InputDeleted(data) => Some(data.input_id.clone()),
+            .filter_map(|entry| match entry {
+                FoldEntry::InputDeleted { input_id } => Some(input_id.clone()),
                 _ => None,
             })
             .collect();
-        for event in &events {
-            self.step(event);
+        for entry in &events {
+            self.step(entry);
         }
         self.events = events;
     }
 
-    fn step(&mut self, event: &AgentEvent) {
-        let sequence = event.sequence;
-        match &event.kind {
-            EventKind::InputMessage(data) => self.step_input(event, data, sequence),
-            EventKind::BranchCreate(data) => {
-                let BranchSource::Host { operation_id } = &data.source else {
+    fn step(&mut self, entry: &FoldEntry) {
+        match entry {
+            FoldEntry::InputMessage {
+                id,
+                sequence,
+                driving,
+                is_operator,
+                after,
+                is_continuation,
+                conclusion,
+                goal_blocks,
+            } => {
+                if self.deleted.contains(id) {
                     return;
-                };
-                let Some(evaluation) = evaluation_of_operation(operation_id) else {
-                    return;
-                };
-                self.evaluations.insert(evaluation, data.branch.clone());
+                }
+                if *driving {
+                    self.driving.insert(id.clone(), *sequence);
+                }
+                if *is_operator {
+                    self.last_operator = *sequence;
+                }
+                if let Some(after) = after {
+                    self.decided.insert(after.clone());
+                }
+                if *is_continuation {
+                    self.continuations.push(*sequence);
+                }
+                if let Some(conclusion) = conclusion {
+                    let evaluation = conclusion.evaluation;
+                    if self.evaluations.get(&evaluation) == Some(&conclusion.evaluator)
+                        && !self.conclusions.contains_key(&evaluation)
+                    {
+                        self.conclusions.insert(evaluation, *sequence);
+                    }
+                }
+                for block in goal_blocks {
+                    self.local_blocks += 1;
+                    self.last_block = *sequence;
+                    match block {
+                        GoalBlock::Objective {
+                            retire,
+                            objective,
+                            set_judge,
+                        } => {
+                            if *retire {
+                                self.objective = None;
+                                self.judge = Judge::Model;
+                            } else {
+                                self.objective = objective.clone();
+                                if let Some(judge) = set_judge {
+                                    self.judge = *judge;
+                                }
+                            }
+                        }
+                        GoalBlock::Status {
+                            retire,
+                            status,
+                            by_evaluator,
+                            active_now,
+                        } => {
+                            if *retire {
+                                self.status = None;
+                                continue;
+                            }
+                            if status.status == Some(Status::Completed)
+                                && !*by_evaluator
+                                && self.judge == Judge::Evaluator
+                            {
+                                // A16: under the evaluator judge the worker's `completed` is a
+                                // request; only the evaluator completes the goal (§4.1).
+                                self.requests.push(Request {
+                                    sequence: *sequence,
+                                    summary: status.summary.clone().unwrap_or_default(),
+                                });
+                                continue;
+                            }
+                            self.status = Some(status.clone());
+                            if *active_now {
+                                self.active = *sequence;
+                            }
+                        }
+                    }
+                }
+            }
+            FoldEntry::EvaluationCreated { evaluation, branch } => {
+                self.evaluations.insert(*evaluation, branch.clone());
                 self.decided.insert(evaluation.to_string());
             }
-            EventKind::BranchEnded(data) => {
-                self.ended.insert(data.branch.clone());
+            FoldEntry::BranchEnded { branch } => {
+                self.ended.insert(branch.clone());
             }
-            EventKind::BranchCreateFailed(data) => {
-                let branch = match data {
-                    lacus_agent_types::BranchCreateFailedData::Failed { branch, .. } => branch,
-                    lacus_agent_types::BranchCreateFailedData::Cancelled { branch, .. } => branch,
-                };
+            FoldEntry::BranchCreateFailed { branch } => {
                 self.failed.insert(branch.clone());
             }
-            EventKind::InputConsumed(data) => {
-                self.driving.remove(&data.input_id);
+            FoldEntry::InputConsumed { input_id } => {
+                self.driving.remove(input_id);
             }
-            EventKind::TurnStart(_) => self.turn_start = sequence,
-            EventKind::TurnEnd(data) => {
+            FoldEntry::TurnStart { sequence } => self.turn_start = *sequence,
+            FoldEntry::TurnEnd { sequence, status } => {
                 self.turn_end = Some(TurnEnd {
-                    sequence,
-                    status: TurnStatus::of(&data.outcome),
+                    sequence: *sequence,
+                    status: *status,
                 });
                 self.turn_ends += 1;
             }
-            EventKind::StopInterrupt(data) if data.scope == InterruptScope::Turn => {
-                self.interrupts.push(sequence);
+            FoldEntry::TurnInterrupt { sequence } => {
+                self.interrupts.push(*sequence);
             }
-            _ => {}
-        }
-    }
-
-    fn step_input(&mut self, event: &AgentEvent, data: &InputMessageData, sequence: u64) {
-        if self.deleted.contains(&event.id) {
-            return;
-        }
-        if data.effective_mode() != InputMode::Append {
-            self.driving.insert(event.id.clone(), sequence);
-        }
-        let first_text = data.blocks.first().map(block_text);
-        let first = first_text.and_then(text::marker);
-        if data.user.is_some() && !first_text.is_some_and(|text| text.starts_with("<lacus-")) {
-            self.last_operator = sequence;
-        }
-        if let Some(after) = first.as_ref().and_then(|attrs| attrs.get("after")) {
-            self.decided.insert(after.clone());
-        }
-        if first
-            .as_ref()
-            .and_then(|attrs| attrs.get("kind"))
-            .map(String::as_str)
-            == Some("continuation")
-        {
-            self.continuations.push(sequence);
-        }
-        if let Some(conclusion) = first_text.and_then(conclusion_of) {
-            let evaluation = conclusion.evaluation;
-            if self.evaluations.get(&evaluation) == Some(&conclusion.evaluator)
-                && !self.conclusions.contains_key(&evaluation)
-            {
-                self.conclusions.insert(evaluation, sequence);
-            }
-        }
-        for raw in &data.blocks {
-            let InputBlock::Raw {
-                text: raw_text,
-                key,
-                retire,
-            } = raw;
-            let Some(attrs) = text::marker(raw_text) else {
-                continue;
-            };
-            let key = key.as_deref().unwrap_or_default();
-            if key != OBJECTIVE_KEY && key != STATUS_KEY {
-                continue;
-            }
-            self.local_blocks += 1;
-            self.last_block = sequence;
-            if key == OBJECTIVE_KEY {
-                if *retire {
-                    self.objective = None;
-                    self.judge = Judge::Model;
-                } else {
-                    self.objective = text::value(raw_text, "Objective:");
-                    if attrs.get("op").map(String::as_str) == Some("set") {
-                        self.judge = Judge::of(&attrs);
-                    }
-                }
-                continue;
-            }
-            if *retire {
-                self.status = None;
-                continue;
-            }
-            let status = status_of(&attrs, raw_text);
-            if status.status == Some(Status::Completed)
-                && attrs.get("by").map(String::as_str) != Some("evaluator")
-                && self.judge == Judge::Evaluator
-            {
-                // A16: under the evaluator judge the worker's `completed` is a
-                // request; only the evaluator completes the goal (§4.1).
-                self.requests.push(Request {
-                    sequence,
-                    summary: status.summary.clone().unwrap_or_default(),
-                });
-                continue;
-            }
-            let active_now = status.status == Some(Status::Active)
-                && (attrs.get("op").map(String::as_str) == Some("resume")
-                    || attrs.get("kind").map(String::as_str) == Some("status"));
-            self.status = Some(status);
-            if active_now {
-                self.active = sequence;
-            }
+            FoldEntry::InputDeleted { .. } => {}
         }
     }
 

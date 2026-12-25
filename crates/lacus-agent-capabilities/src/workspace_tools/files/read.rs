@@ -22,9 +22,9 @@ use std::{
     future::Future,
     io::{ErrorKind, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
-    sync::{Arc, LazyLock},
+    sync::{Arc, LazyLock, Mutex},
     task::{Context, Poll, Wake},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -881,7 +881,14 @@ fn read_text(
         };
     }
     if head.starts_with(PDF_MAGIC) {
-        return done(read_pdf(&mut file, display, metadata.len(), input, cancel)?);
+        return done(read_pdf(
+            &mut file,
+            &path,
+            display,
+            &metadata,
+            input,
+            cancel,
+        )?);
     }
     // The extension is a hint against content that is not an image: an image
     // is recognized from its bytes whatever the file is called.
@@ -892,11 +899,13 @@ fn read_text(
         if head.starts_with(ZIP_MAGIC) {
             return done(read_office(
                 &mut file,
+                &path,
                 office,
                 display,
-                metadata.len(),
+                &metadata,
                 input,
                 cancel,
+                None,
             )?);
         }
         if head.starts_with(OLE_MAGIC) {
@@ -908,6 +917,28 @@ fn read_text(
                 json!({ "code": "office_unsupported" }),
             ));
         }
+    } else if head.starts_with(ZIP_MAGIC)
+        && metadata.len() <= OFFICE_MAX_BYTES
+        && !extension
+            .as_deref()
+            .is_some_and(|ext| BINARY_EXTENSIONS.contains(&ext))
+    {
+        if let Ok(bytes) = read_all(&mut file, OFFICE_MAX_BYTES, display, cancel)? {
+            if let Some(office) = office::office_extension(&bytes).and_then(Office::from_extension)
+            {
+                return done(read_office(
+                    &mut file,
+                    &path,
+                    office,
+                    display,
+                    &metadata,
+                    input,
+                    cancel,
+                    Some(bytes),
+                )?);
+            }
+        }
+        let _ = file.seek(SeekFrom::Start(0));
     }
     if extension.is_some_and(|extension| BINARY_EXTENSIONS.contains(&extension.as_str())) {
         return done(binary(display));
@@ -1357,14 +1388,59 @@ fn render_window(window: &[String], input: &Input, total_lines: u64) -> (String,
 const PDF_MAGIC: &[u8] = b"%PDF-";
 
 /// A PDF's result: its extracted text as numbered lines, one line marking each
+#[derive(Clone, PartialEq, Eq)]
+struct DocumentCacheKey {
+    path: PathBuf,
+    size: u64,
+    modified: Option<SystemTime>,
+    kind: &'static str,
+}
+
+#[derive(Clone)]
+struct CachedDocument {
+    units: usize,
+    lines: Arc<Vec<String>>,
+}
+
+const DOCUMENT_CACHE_CAPACITY: usize = 8;
+
+static DOCUMENT_CACHE: LazyLock<Mutex<Vec<(DocumentCacheKey, CachedDocument)>>> =
+    LazyLock::new(|| Mutex::new(Vec::new()));
+
+fn cache_get(key: &DocumentCacheKey) -> Option<CachedDocument> {
+    let mut cache = DOCUMENT_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let pos = cache.iter().position(|(k, _)| k == key)?;
+    let entry = cache.remove(pos);
+    let value = entry.1.clone();
+    cache.push(entry);
+    Some(value)
+}
+
+fn cache_put(key: DocumentCacheKey, value: CachedDocument) {
+    let mut cache = DOCUMENT_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(pos) = cache.iter().position(|(k, _)| k == &key) {
+        cache.remove(pos);
+    }
+    if cache.len() >= DOCUMENT_CACHE_CAPACITY {
+        cache.remove(0);
+    }
+    cache.push((key, value));
+}
+
 /// page. It binds nothing: `write` and `edit` cannot produce a PDF from text.
 fn read_pdf(
     file: &mut std::fs::File,
+    path: &Path,
     display: &str,
-    size: u64,
+    metadata: &std::fs::Metadata,
     input: &Input,
     cancel: &CancellationToken,
 ) -> Result<ToolResult, Cancelled> {
+    let size = metadata.len();
     if size > PDF_MAX_BYTES {
         return Ok(failed(
             format!(
@@ -1373,54 +1449,74 @@ fn read_pdf(
             json!({ "code": "pdf_too_large", "bytes": size, "limit": PDF_MAX_BYTES }),
         ));
     }
-    let bytes = match read_all(file, PDF_MAX_BYTES, display, cancel)? {
-        Ok(bytes) => bytes,
-        Err(result) => return Ok(result),
+    let cache_key = DocumentCacheKey {
+        path: path.to_path_buf(),
+        size,
+        modified: metadata.modified().ok(),
+        kind: "pdf",
     };
-    let pages = match off_thread("lacus-read-pdf", move || parse_pdf(&bytes), cancel)? {
-        Ok(pages) => pages,
-        Err(reason) => {
-            return Ok(failed(
-                format!("Could not read PDF {display}: {reason}."),
-                json!({ "code": "pdf_unreadable" }),
-            ));
-        }
-    };
-    let count = pages.len();
-    if pages.iter().flatten().all(|page| page.trim().is_empty()) {
-        return Ok(failed(
-            format!(
-                "PDF {display} has {count} pages and no text to extract; its pages may be scanned images."
-            ),
-            json!({ "code": "pdf_no_text", "pages": count }),
-        ));
-    }
-    let mut lines = Vec::new();
-    for (index, page) in pages.iter().enumerate() {
-        let number = index + 1;
-        let Some(page) = page else {
-            lines.push(format!(
-                "--- Page {number} of {count} (could not be read) ---"
-            ));
-            continue;
+    let (count, lines) = if let Some(cached) = cache_get(&cache_key) {
+        (cached.units, cached.lines)
+    } else {
+        let bytes = match read_all(file, PDF_MAX_BYTES, display, cancel)? {
+            Ok(bytes) => bytes,
+            Err(result) => return Ok(result),
         };
-        lines.push(format!("--- Page {number} of {count} ---"));
-        let mut blank = true;
-        for line in page.lines().map(str::trim_end) {
-            if !(blank && line.is_empty()) {
-                lines.push(line.to_owned());
+        let pages = match off_thread("lacus-read-pdf", move || parse_pdf(&bytes), cancel)? {
+            Ok(pages) => pages,
+            Err(reason) => {
+                return Ok(failed(
+                    format!("Could not read PDF {display}: {reason}."),
+                    json!({ "code": "pdf_unreadable" }),
+                ));
             }
-            blank = line.is_empty();
+        };
+        let count = pages.len();
+        if pages.iter().flatten().all(|page| page.trim().is_empty()) {
+            return Ok(failed(
+                format!(
+                    "PDF {display} has {count} pages and no text to extract; its pages may be scanned images."
+                ),
+                json!({ "code": "pdf_no_text", "pages": count }),
+            ));
         }
-    }
+        let mut lines = Vec::new();
+        for (index, page) in pages.iter().enumerate() {
+            let number = index + 1;
+            let Some(page) = page else {
+                lines.push(format!(
+                    "--- Page {number} of {count} (could not be read) ---"
+                ));
+                continue;
+            };
+            lines.push(format!("--- Page {number} of {count} ---"));
+            let mut blank = true;
+            for line in page.lines().map(str::trim_end) {
+                if !(blank && line.is_empty()) {
+                    lines.push(line.to_owned());
+                }
+                blank = line.is_empty();
+            }
+        }
+        let lines = Arc::new(lines);
+        cache_put(
+            cache_key,
+            CachedDocument {
+                units: count,
+                lines: Arc::clone(&lines),
+            },
+        );
+        (count, lines)
+    };
     let total = lines.len() as u64;
     if input.offset > total {
         return Ok(offset_out_of_range(input.offset));
     }
     let window: Vec<String> = lines
-        .into_iter()
+        .iter()
         .skip(input.offset as usize - 1)
         .take(input.limit as usize)
+        .cloned()
         .collect();
     let (content, _) = render_window(&window, input, total);
     Ok(succeeded(
@@ -1573,14 +1669,18 @@ const OLE_MAGIC: &[u8] = b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1";
 /// A Word, Excel or PowerPoint file's result: its text as numbered lines, a
 /// line marking each sheet or slide. It binds nothing: `write` and `edit`
 /// cannot produce one from text.
+#[allow(clippy::too_many_arguments)]
 fn read_office(
     file: &mut std::fs::File,
+    path: &Path,
     office: Office,
     display: &str,
-    size: u64,
+    metadata: &std::fs::Metadata,
     input: &Input,
     cancel: &CancellationToken,
+    prefetched: Option<Vec<u8>>,
 ) -> Result<ToolResult, Cancelled> {
+    let size = metadata.len();
     if size > OFFICE_MAX_BYTES {
         return Ok(failed(
             format!(
@@ -1590,43 +1690,65 @@ fn read_office(
             json!({ "code": "office_too_large", "bytes": size, "limit": OFFICE_MAX_BYTES }),
         ));
     }
-    let bytes = match read_all(file, OFFICE_MAX_BYTES, display, cancel)? {
-        Ok(bytes) => bytes,
-        Err(result) => return Ok(result),
+    let cache_key = DocumentCacheKey {
+        path: path.to_path_buf(),
+        size,
+        modified: metadata.modified().ok(),
+        kind: office.kind(),
     };
-    let text = match off_thread(
-        "lacus-read-office",
-        move || office::extract(office, &bytes),
-        cancel,
-    )? {
-        Ok(text) => text,
-        Err(reason) => {
+    let (units, lines) = if let Some(cached) = cache_get(&cache_key) {
+        (cached.units, cached.lines)
+    } else {
+        let bytes = match prefetched {
+            Some(bytes) => bytes,
+            None => match read_all(file, OFFICE_MAX_BYTES, display, cancel)? {
+                Ok(bytes) => bytes,
+                Err(result) => return Ok(result),
+            },
+        };
+        let text = match off_thread(
+            "lacus-read-office",
+            move || office::extract(office, &bytes),
+            cancel,
+        )? {
+            Ok(text) => text,
+            Err(reason) => {
+                return Ok(failed(
+                    format!("Could not read {} {display}: {reason}.", office.noun()),
+                    json!({ "code": "office_unreadable" }),
+                ));
+            }
+        };
+        if !text.has_text {
             return Ok(failed(
-                format!("Could not read {} {display}: {reason}.", office.noun()),
-                json!({ "code": "office_unreadable" }),
+                format!("{} {display} has no text to extract.", office.noun()),
+                json!({ "code": "office_no_text", office.unit(): text.units }),
             ));
         }
+        let lines = Arc::new(text.lines);
+        cache_put(
+            cache_key,
+            CachedDocument {
+                units: text.units,
+                lines: Arc::clone(&lines),
+            },
+        );
+        (text.units, lines)
     };
-    if !text.has_text {
-        return Ok(failed(
-            format!("{} {display} has no text to extract.", office.noun()),
-            json!({ "code": "office_no_text", office.unit(): text.units }),
-        ));
-    }
-    let total = text.lines.len() as u64;
+    let total = lines.len() as u64;
     if input.offset > total {
         return Ok(offset_out_of_range(input.offset));
     }
-    let window: Vec<String> = text
-        .lines
-        .into_iter()
+    let window: Vec<String> = lines
+        .iter()
         .skip(input.offset as usize - 1)
         .take(input.limit as usize)
+        .cloned()
         .collect();
     let (content, _) = render_window(&window, input, total);
     Ok(succeeded(
         content,
-        json!({ "kind": office.kind(), "path": display, "size": size, office.unit(): text.units, "lines": total }),
+        json!({ "kind": office.kind(), "path": display, "size": size, office.unit(): units, "lines": total }),
     ))
 }
 

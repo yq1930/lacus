@@ -194,6 +194,11 @@ pub struct Permission {
     reviewers: Arc<Registrations<Arc<dyn ReviewAsk>>>,
 }
 impl Permission {
+    /// Returns the branch's live permission preset.
+    pub(crate) fn current_preset(&self) -> PermissionPreset {
+        self.state.get().policy.preset
+    }
+
     /// Registers `review` under `name` on behalf of the part that owns `ctx`,
     /// until that part unloads. A second reviewer of the same name fails.
     pub fn register_review(

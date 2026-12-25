@@ -2272,8 +2272,9 @@ fn is_passing_test_line(line: &str) -> bool {
             && !trimmed.contains("ERROR"))
 }
 
+const MAX_INLINE_LINE_BYTES: usize = 4_000;
+
 fn truncate_inline_long_lines(text: &str) -> String {
-    const MAX_INLINE_LINE_BYTES: usize = 4_000;
     if text
         .split('\n')
         .all(|line| line.len() <= MAX_INLINE_LINE_BYTES)
@@ -2381,31 +2382,45 @@ struct Capture {
 }
 impl Capture {
     async fn clean_inline(&mut self) -> io::Result<()> {
+        // Never mutate raw `self.inline` in place: if subsequent chunks spill
+        // to the `.log` file, the file on disk must preserve intact raw bytes.
+        const MAX_RAW_INLINE_BYTES: usize = 256 * 1024;
+        if self.inline.len() > MAX_RAW_INLINE_BYTES {
+            return self.create_file().await;
+        }
         let (prefix, trailing) = split_incomplete_escape(&self.inline);
         let mut candidate =
             compact_build_and_test_noise(&collapse_repeated_lines(&sanitize(prefix)));
         candidate.push_str(trailing);
         let candidate_units = candidate.encode_utf16().count();
         if candidate_units <= INLINE_OUTPUT_CHAR_LIMIT {
-            self.head = head_bytes(&candidate, OFFLOAD_HEAD_BYTES).to_owned();
-            self.inline = candidate;
-            self.inline_units = candidate_units;
             Ok(())
         } else {
             self.create_file().await
         }
     }
     async fn settle_inline(&mut self) -> io::Result<()> {
-        if self.file.is_some() || self.inline_units <= INLINE_OUTPUT_CHAR_LIMIT {
+        if self.file.is_some() {
             return Ok(());
         }
-        if needs_inline_cleanup(&self.inline) {
-            self.inline_cleanup_at = Some(self.output_bytes);
-            self.clean_inline().await
-        } else {
-            self.create_file().await?;
-            Ok(())
+        if self.inline_units > INLINE_OUTPUT_CHAR_LIMIT {
+            if needs_inline_cleanup(&self.inline) {
+                self.inline_cleanup_at = Some(self.output_bytes);
+                self.clean_inline().await?;
+            } else {
+                self.create_file().await?;
+                return Ok(());
+            }
         }
+        if self.file.is_none()
+            && self
+                .inline
+                .split('\n')
+                .any(|line| line.len() > MAX_INLINE_LINE_BYTES)
+        {
+            self.create_file().await?;
+        }
+        Ok(())
     }
     async fn process(&mut self, text: &str) -> io::Result<()> {
         self.output_bytes += text.len() as u64;

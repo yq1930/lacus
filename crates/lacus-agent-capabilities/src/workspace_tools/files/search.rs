@@ -248,10 +248,29 @@ impl Scope {
     }
 }
 
+fn expand_tilde(home: &Path, raw: &str) -> PathBuf {
+    if raw == "~" {
+        return home.to_path_buf();
+    }
+    if let Some(rest) = raw.strip_prefix("~/") {
+        return home.join(rest);
+    }
+    #[cfg(windows)]
+    if let Some(rest) = raw.strip_prefix("~\\") {
+        return home.join(rest);
+    }
+    PathBuf::from(raw)
+}
+
 /// TS `resolveSearchScope`; directory searches must not be the filesystem
 /// root or the user home.
 fn resolve_scope(cwd: &Path, home: &Path, path: Option<&str>) -> Result<Scope, SearchError> {
-    let absolute = lexical(&cwd.join(path.unwrap_or("")));
+    let absolute = match path {
+        Some(raw) if raw == "~" || raw.starts_with("~/") || raw.starts_with("~\\") => {
+            lexical(&expand_tilde(home, raw))
+        }
+        _ => lexical(&cwd.join(path.unwrap_or(""))),
+    };
     let unreadable = || {
         input_error(format!(
             "Search path is missing or unreadable: {}",
@@ -846,9 +865,8 @@ static RANGE_QUANTIFIER: LazyLock<regex::Regex> =
     LazyLock::new(|| regex::Regex::new(r"\{[^}]*,").unwrap());
 static BACKREFERENCE: LazyLock<regex::Regex> =
     LazyLock::new(|| regex::Regex::new(r"\\[1-9]|\\k<").unwrap());
-static CATASTROPHIC: LazyLock<regex::Regex> = LazyLock::new(|| {
-    regex::Regex::new(r"\([^)]*[.|*+][^)]*\)[*+]{1,}|\([^)]*\|[^)]*\)[*+]{1,}").unwrap()
-});
+static CATASTROPHIC: LazyLock<regex::Regex> =
+    LazyLock::new(|| regex::Regex::new(r"\([^)]*[*+][^)]*\)[*+]{1,}").unwrap());
 
 /// TS `validateRegexSafety`.
 fn validate_regex_safety(pattern: &str) -> Result<(), SearchError> {

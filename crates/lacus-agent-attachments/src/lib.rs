@@ -113,7 +113,7 @@ impl DynPlugin for AttachmentsPlugin {
                     let (files, session_id) = (files.clone(), session_id.clone());
                     Box::pin(async move {
                         let PutParams {
-                            name,
+                            mut name,
                             text,
                             pdf_base64,
                             office_base64,
@@ -160,7 +160,20 @@ impl DynPlugin for AttachmentsPlugin {
                                         "Attachment is not a Word, Excel or PowerPoint file",
                                     ));
                                 };
-                                (format!("attachment.{extension}"), bytes)
+                                let resolved_name = match name.take() {
+                                    Some(given) => {
+                                        let has_ext = std::path::Path::new(&given)
+                                            .extension()
+                                            .is_some_and(|ext| ext.eq_ignore_ascii_case(extension));
+                                        if has_ext {
+                                            given
+                                        } else {
+                                            format!("{given}.{extension}")
+                                        }
+                                    }
+                                    None => format!("attachment.{extension}"),
+                                };
+                                (resolved_name, bytes)
                             }
                             _ => {
                                 return Err(RpcError::invalid(

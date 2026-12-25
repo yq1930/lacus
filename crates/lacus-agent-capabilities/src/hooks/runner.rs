@@ -107,6 +107,7 @@ pub struct HooksRuntime {
     platform: Arc<HostPlatform>,
     config: Arc<SessionConfig>,
     identity: Arc<SessionIdentity>,
+    permissions: std::sync::RwLock<HashMap<String, std::sync::Weak<Permission>>>,
     cancel: CancellationToken,
     tasks: TaskTracker,
 }
@@ -130,7 +131,15 @@ impl HooksRuntime {
 
     /// The common fields of every payload (A.3).
     fn payload(&self, event: HookEvent, branch: &str) -> JsonObject {
-        let preset = self.config.permission_policy.preset.name();
+        let preset = self
+            .permissions
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(branch)
+            .and_then(|weak| weak.upgrade())
+            .map(|permission| permission.current_preset())
+            .unwrap_or(self.config.permission_policy.preset)
+            .name();
         json!({
             "hook_event_name": event.name(),
             "session_id": self.identity.session_id,
@@ -996,6 +1005,7 @@ impl DynPlugin for HooksSessionPlugin {
                 platform,
                 config,
                 identity,
+                permissions: std::sync::RwLock::new(HashMap::new()),
                 cancel: ctx.cancellation_token(),
                 tasks: TaskTracker::new(),
             });
@@ -1840,8 +1850,13 @@ impl DynPlugin for HooksBranchPlugin {
             let registry = ctx.require_at(&self.registry)?;
             let (sender, receiver) = mpsc::unbounded_channel();
             let tracker = TaskTracker::new();
+            runtime
+                .permissions
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert(identity.branch_id.clone(), Arc::downgrade(&permission));
             let branch = Arc::new(Branch {
-                runtime,
+                runtime: runtime.clone(),
                 timeline,
                 approval,
                 registry,
@@ -1881,7 +1896,22 @@ impl DynPlugin for HooksBranchPlugin {
                 )
                 .await?;
             let closing = tracker.clone();
+            let runtime_for_cleanup = runtime.clone();
+            let branch_id_for_cleanup = identity.branch_id.clone();
+            let permission_ptr = Arc::as_ptr(&permission) as usize;
             ctx.effect(move || async move {
+                {
+                    let mut permissions = runtime_for_cleanup
+                        .permissions
+                        .write()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if permissions
+                        .get(&branch_id_for_cleanup)
+                        .is_some_and(|weak| weak.as_ptr() as usize == permission_ptr)
+                    {
+                        permissions.remove(&branch_id_for_cleanup);
+                    }
+                }
                 closing.close();
                 closing.wait().await;
                 Ok(())
@@ -2626,6 +2656,7 @@ mod tests {
                 session_id: "session".into(),
                 restored: false,
             }),
+            permissions: std::sync::RwLock::new(HashMap::new()),
             cancel: CancellationToken::new(),
             tasks: TaskTracker::new(),
         })
