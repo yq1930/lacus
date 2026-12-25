@@ -637,8 +637,8 @@ async fn asset(
         Some(asset) if immutable => {
             return send(path, asset, "public, max-age=31536000, immutable", &headers);
         }
-        Some(asset) if path == ARTIFACT_PAGE || path == WIDGET_PAGE => {
-            let policy = if path == WIDGET_PAGE {
+        Some(asset) if path.eq_ignore_ascii_case(ARTIFACT_PAGE) || path.eq_ignore_ascii_case(WIDGET_PAGE) => {
+            let policy = if path.eq_ignore_ascii_case(WIDGET_PAGE) {
                 WIDGET_CSP
             } else {
                 ARTIFACT_CSP
@@ -699,17 +699,25 @@ fn send(path: &str, asset: Asset, cache: &'static str, request: &HeaderMap) -> R
 
 /// Resolves a request path to a regular file inside `root`, or `None`.
 fn confined(root: &Path, path: &str) -> Option<PathBuf> {
-    let relative = Path::new(path.trim_start_matches('/'));
-    if path.contains('\\')
+    let stripped = path.strip_prefix('/')?;
+    if stripped.is_empty()
+        || stripped.starts_with('/')
+        || stripped.contains("//")
+        || path.contains('\\')
         || path.contains('\0')
-        || !relative
-            .components()
-            .all(|component| matches!(component, Component::Normal(_)))
+    {
+        return None;
+    }
+    let relative = Path::new(stripped);
+    if !relative
+        .components()
+        .all(|component| matches!(component, Component::Normal(_)))
     {
         return None;
     }
     let file = root.join(relative).canonicalize().ok()?;
-    (file.starts_with(root) && file.is_file()).then_some(file)
+    let actual_relative = file.strip_prefix(root).ok()?;
+    (file.is_file() && actual_relative == relative).then_some(file)
 }
 
 fn content_type(path: &Path) -> &'static str {

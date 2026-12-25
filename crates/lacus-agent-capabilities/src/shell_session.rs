@@ -1856,7 +1856,7 @@ fn posix_escape(command: &str) -> String {
     for ch in command.chars() {
         match ch {
             '\\' => out.push_str("\\\\"),
-            '\'' => out.push_str("'\\''"),
+            '\'' => out.push_str("\\'"),
             '\r' => out.push_str("\\r"),
             '\n' => out.push_str("\\n"),
             '\t' => out.push_str("\\t"),

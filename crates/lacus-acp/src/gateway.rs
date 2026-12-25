@@ -611,7 +611,10 @@ impl Gateway {
                     return reply.respond_with_error(error);
                 }
                 let id = session_id.to_string();
-                let cwd = cwd.to_string_lossy().into_owned();
+                let cwd = std::fs::canonicalize(&cwd)
+                    .unwrap_or(cwd)
+                    .to_string_lossy()
+                    .into_owned();
                 match self.sessions.get_mut(&id) {
                     Some(Slot::Loading(loading)) => {
                         if loading.cwd != cwd {
@@ -932,7 +935,13 @@ impl Gateway {
                         };
                         let mut sessions: Vec<SessionInfo> = rpc.typed(method, args).await?;
                         if let Some(cwd) = request.cwd {
-                            sessions.retain(|session| Path::new(&session.cwd) == cwd);
+                            let cwd = tokio::fs::canonicalize(&cwd).await.unwrap_or(cwd);
+                            sessions.retain(|session| {
+                                let session_cwd = Path::new(&session.cwd);
+                                session_cwd == cwd
+                                    || std::fs::canonicalize(session_cwd).ok().as_deref()
+                                        == Some(cwd.as_path())
+                            });
                         }
                         Ok(sessions)
                     }

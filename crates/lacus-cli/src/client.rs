@@ -182,8 +182,19 @@ fn binary_identity(path: &Path) -> Option<String> {
 }
 
 #[cfg(not(unix))]
-fn binary_identity(_path: &Path) -> Option<String> {
-    None
+fn binary_identity(path: &Path) -> Option<String> {
+    let metadata = std::fs::metadata(path).ok()?;
+    let modified = metadata
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?;
+    Some(format!(
+        "{}:{}:{}",
+        metadata.len(),
+        modified.as_secs(),
+        modified.subsec_nanos()
+    ))
 }
 
 /// Whether the daemon reported the executable at `binary` and the same file

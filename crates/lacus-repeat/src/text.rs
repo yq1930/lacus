@@ -62,9 +62,17 @@ pub fn escape(text: &str) -> String {
         .replace('"', "&quot;")
 }
 
-/// The inverse of [`escape`].
+/// Encodes text placed inside a block attribute, additionally escaping line
+/// breaks so the opening `<lacus-repeat ...>` tag stays on a single line.
+fn escape_attr(text: &str) -> String {
+    escape(text).replace('\r', "&#13;").replace('\n', "&#10;")
+}
+
+/// The inverse of [`escape`] and [`escape_attr`].
 pub fn unescape(text: &str) -> String {
-    text.replace("&quot;", "\"")
+    text.replace("&#10;", "\n")
+        .replace("&#13;", "\r")
+        .replace("&quot;", "\"")
         .replace("&gt;", ">")
         .replace("&lt;", "<")
         .replace("&amp;", "&")
@@ -110,7 +118,7 @@ impl Block {
         let attrs: Vec<String> = self
             .attrs
             .iter()
-            .map(|(name, value)| format!("{name}=\"{}\"", escape(value)))
+            .map(|(name, value)| format!("{name}=\"{}\"", escape_attr(value)))
             .collect();
         format!(
             "<{MARKER} {}>\n{}\n</{MARKER}>",

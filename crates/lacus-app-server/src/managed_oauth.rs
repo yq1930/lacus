@@ -860,9 +860,10 @@ impl Service {
         cancel: CancellationToken,
     ) {
         let result: Result<()> = async {
+            let mut delay = interval;
             loop {
                 let poll = async {
-                    tokio::time::sleep(Duration::from_secs(interval)).await;
+                    tokio::time::sleep(Duration::from_secs(delay)).await;
                     let response = self
                         .token_request()
                         .form(&[
@@ -875,7 +876,20 @@ impl Service {
                         .map_err(|_| OAuthError::Transient(None))?;
                     response_json(response).await
                 };
-                let (status, value) = self.cancellable(poll, &cancel, &cancel, expires).await?;
+                let (status, value) = match self.cancellable(poll, &cancel, &cancel, expires).await
+                {
+                    Ok(pair) => pair,
+                    Err(error)
+                        if is_retryable_poll_error(&error)
+                            && !cancel.is_cancelled()
+                            && !self.stopping.is_cancelled()
+                            && Self::now() < expires =>
+                    {
+                        delay = delay.max(1).saturating_mul(2).min(30).max(interval);
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                };
                 if status.is_success() {
                     let tokens = self.tokens_from_value(value, None)?;
                     let revision = self
@@ -889,11 +903,25 @@ impl Service {
                     return self.commit_attempt(id, revision, tokens, &cancel).await;
                 }
                 match (status, value.get("error").and_then(Value::as_str)) {
-                    (StatusCode::BAD_REQUEST, Some("authorization_pending")) => {}
-                    (StatusCode::BAD_REQUEST, Some("slow_down")) => {
-                        interval = interval.saturating_add(5)
+                    (StatusCode::BAD_REQUEST, Some("authorization_pending")) => {
+                        delay = interval;
                     }
-                    _ => return Err(classify(status, &value)),
+                    (StatusCode::BAD_REQUEST, Some("slow_down")) => {
+                        interval = interval.saturating_add(5);
+                        delay = interval;
+                    }
+                    _ => {
+                        let error = classify(status, &value);
+                        if is_retryable_poll_error(&error)
+                            && !cancel.is_cancelled()
+                            && !self.stopping.is_cancelled()
+                            && Self::now() < expires
+                        {
+                            delay = delay.max(1).saturating_mul(2).min(30).max(interval);
+                            continue;
+                        }
+                        return Err(error);
+                    }
                 }
             }
         }
@@ -1298,6 +1326,9 @@ impl Service {
 
 async fn response_json(mut response: reqwest::Response) -> Result<(StatusCode, Value)> {
     let status = response.status();
+    if status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
+        return Err(OAuthError::Transient(Some(status.as_u16())));
+    }
     let mut bytes = Vec::new();
     while let Some(chunk) = response
         .chunk()
@@ -1309,8 +1340,11 @@ async fn response_json(mut response: reqwest::Response) -> Result<(StatusCode, V
         }
         bytes.extend_from_slice(&chunk);
     }
-    let value = serde_json::from_slice(&bytes).map_err(|_| OAuthError::InvalidResponse("JSON"))?;
-    Ok((status, value))
+    match serde_json::from_slice(&bytes) {
+        Ok(value) => Ok((status, value)),
+        Err(_) if !status.is_success() => Err(classify(status, &Value::Null)),
+        Err(_) => Err(OAuthError::InvalidResponse("JSON")),
+    }
 }
 
 fn req(v: &Value, key: &'static str) -> Result<String> {
@@ -1338,6 +1372,12 @@ fn classify(status: StatusCode, v: &Value) -> OAuthError {
     } else {
         OAuthError::Transient(Some(status.as_u16()))
     }
+}
+fn is_retryable_poll_error(error: &OAuthError) -> bool {
+    matches!(
+        error,
+        OAuthError::Transient(None) | OAuthError::Transient(Some(408 | 429 | 500..=599))
+    )
 }
 fn random() -> String {
     URL_SAFE_NO_PAD.encode(Uuid::new_v4().as_bytes())

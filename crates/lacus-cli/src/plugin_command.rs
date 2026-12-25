@@ -7,31 +7,55 @@ use serde_json::{Value, json};
 
 /// Parses `plugin ARGS...` into a method and its params. Relative paths are
 /// resolved against the working directory here, where the user typed them.
-pub fn parse(
-    args: &mut dyn Iterator<Item = String>,
+/// Leaves trailing flags that do not belong to the plugin subcommand (such as
+/// global `--home` / `--cwd` / `--server`) unconsumed for the outer CLI parser.
+pub fn parse<I: Iterator<Item = String>>(
+    args: &mut std::iter::Peekable<I>,
 ) -> std::result::Result<(String, Value), String> {
     const USAGE: &str = "Use plugin list | install <path|git-url> [--ref R] [--id ID] [--no-enable] | enable <name> [--use ID|builtin|default] | disable <name> | reload <name> | update <id> | remove <id>";
     let command = args.next().ok_or(USAGE)?;
-    let rest: Vec<String> = args.collect();
-    let one = |field: &str| match rest.as_slice() {
-        [value] if !value.starts_with("--") => Ok(json!({ field: value })),
-        _ => Err(USAGE.to_owned()),
+    let reject_extra_positional = |args: &mut std::iter::Peekable<I>| -> std::result::Result<(), String> {
+        if args.peek().is_some_and(|next| !next.starts_with('-')) {
+            return Err(USAGE.to_owned());
+        }
+        Ok(())
+    };
+    let take_one = |args: &mut std::iter::Peekable<I>, field: &str| -> std::result::Result<Value, String> {
+        let Some(value) = args.next_if(|next| !next.starts_with("--")) else {
+            return Err(USAGE.to_owned());
+        };
+        reject_extra_positional(args)?;
+        Ok(json!({ field: value }))
     };
     let params = match command.as_str() {
-        "list" if rest.is_empty() => json!({}),
+        "list" => {
+            reject_extra_positional(args)?;
+            json!({})
+        }
         "install" => {
             let mut source = None;
             let (mut reference, mut id, mut enable) = (None, None, true);
-            let mut rest = rest.into_iter();
-            while let Some(arg) = rest.next() {
-                match arg.as_str() {
-                    "--ref" => reference = Some(rest.next().ok_or(USAGE)?),
-                    "--id" => id = Some(rest.next().ok_or(USAGE)?),
-                    "--no-enable" => enable = false,
-                    value if value.starts_with("--") || source.is_some() => {
-                        return Err(USAGE.into());
+            while let Some(next) = args.peek().map(String::as_str) {
+                match next {
+                    "--ref" => {
+                        args.next();
+                        reference = Some(args.next().ok_or(USAGE)?);
                     }
-                    value => source = Some(value.to_owned()),
+                    "--id" => {
+                        args.next();
+                        id = Some(args.next().ok_or(USAGE)?);
+                    }
+                    "--no-enable" => {
+                        args.next();
+                        enable = false;
+                    }
+                    value if value.starts_with('-') => break,
+                    _ => {
+                        if source.is_some() {
+                            return Err(USAGE.into());
+                        }
+                        source = args.next();
+                    }
                 }
             }
             let source = source.ok_or(USAGE)?;
@@ -51,13 +75,21 @@ pub fn parse(
             }
             params
         }
-        "enable" => match rest.as_slice() {
-            [name] if !name.starts_with("--") => json!({"name": name}),
-            [name, flag, use_] if flag == "--use" => json!({"name": name, "use": use_}),
-            _ => return Err(USAGE.into()),
-        },
-        "disable" | "reload" => one("name")?,
-        "update" | "remove" => one("id")?,
+        "enable" => {
+            let Some(name) = args.next_if(|next| !next.starts_with("--")) else {
+                return Err(USAGE.to_owned());
+            };
+            let mut params = json!({"name": name});
+            if args.peek().map(String::as_str) == Some("--use") {
+                args.next();
+                let use_ = args.next().ok_or(USAGE)?;
+                params["use"] = json!(use_);
+            }
+            reject_extra_positional(args)?;
+            params
+        }
+        "disable" | "reload" => take_one(args, "name")?,
+        "update" | "remove" => take_one(args, "id")?,
         _ => return Err(USAGE.into()),
     };
     Ok((format!("plugin.{command}"), strip_nulls(params)))
@@ -165,7 +197,12 @@ mod tests {
     use serde_json::{Value, json};
 
     fn parsed(args: &[&str]) -> Result<(String, Value), String> {
-        parse(&mut args.iter().map(|arg| arg.to_string()))
+        let mut iter = args.iter().map(|arg| arg.to_string()).peekable();
+        let result = parse(&mut iter)?;
+        if iter.peek().is_some() {
+            return Err("unexpected trailing arguments".into());
+        }
+        Ok(result)
     }
 
     /// Each form in the usage string maps to its `plugin.*` method and params.

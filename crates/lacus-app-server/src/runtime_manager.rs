@@ -586,7 +586,9 @@ impl RuntimeService {
                 State::Provided(provided) => {
                     let down = matches!(self.status(kind), RuntimeState::Down(_));
                     if changed {
-                        Step::Restart(provided.take(), true)
+                        let disposed = provided.take();
+                        states[index] = State::Acquiring;
+                        Step::Restart(disposed, true)
                     } else if down {
                         Step::Restart(provided.take(), false)
                     } else {

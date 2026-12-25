@@ -172,6 +172,13 @@ enum BackendRoute {
     OpenAICompatible,
 }
 
+fn host_matches(host: &str, domain: &str) -> bool {
+    host == domain
+        || host
+            .strip_suffix(domain)
+            .is_some_and(|prefix| prefix.ends_with('.'))
+}
+
 fn route_for(connection: &ImageConnection) -> BackendRoute {
     if connection.bedrock.is_some() || connection.driver_kind == "amazon-bedrock" {
         return BackendRoute::Bedrock;
@@ -182,28 +189,28 @@ fn route_for(connection: &ImageConnection) -> BackendRoute {
     let pid = connection.provider_id.to_ascii_lowercase();
     let host = url::Url::parse(&connection.base_url)
         .ok()
-        .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+        .and_then(|u| u.host_str().map(|h| h.trim_end_matches('.').to_ascii_lowercase()))
         .unwrap_or_default();
 
-    if pid == "openrouter" || host == "openrouter.ai" || host.ends_with(".openrouter.ai") {
+    if pid == "openrouter" || host_matches(&host, "openrouter.ai") {
         return BackendRoute::OpenRouter;
     }
-    if pid == "black-forest-labs" || pid == "bfl" || host.ends_with("bfl.ai") {
+    if pid == "black-forest-labs" || pid == "bfl" || host_matches(&host, "bfl.ai") {
         return BackendRoute::BlackForestLabs;
     }
-    if pid == "fal" || pid == "fal-ai" || host.ends_with("fal.run") || host.ends_with("fal.ai") {
+    if pid == "fal" || pid == "fal-ai" || host_matches(&host, "fal.run") || host_matches(&host, "fal.ai") {
         return BackendRoute::Fal;
     }
-    if pid == "replicate" || host.ends_with("replicate.com") {
+    if pid == "replicate" || host_matches(&host, "replicate.com") {
         return BackendRoute::Replicate;
     }
-    if pid == "stability" || pid == "stability-ai" || host.ends_with("stability.ai") {
+    if pid == "stability" || pid == "stability-ai" || host_matches(&host, "stability.ai") {
         return BackendRoute::Stability;
     }
-    if pid == "recraft" || host.ends_with("recraft.ai") {
+    if pid == "recraft" || host_matches(&host, "recraft.ai") {
         return BackendRoute::Recraft;
     }
-    if pid == "luma" || pid == "luma-ai" || host.ends_with("lumalabs.ai") {
+    if pid == "luma" || pid == "luma-ai" || host_matches(&host, "lumalabs.ai") {
         return BackendRoute::Luma;
     }
     if matches!(
@@ -607,8 +614,8 @@ fn build_aimux_image_model(
         BackendRoute::BlackForestLabs => {
             let provider = create_black_forest_labs(BlackForestLabsProviderSettings {
                 base_url: non_empty_base,
-                api_key: Some(Resolvable::Value(token)),
-                headers: Some(no_credential("x-key")),
+                api_key: Some(Resolvable::Value(String::new())),
+                headers: Some(no_credential("authorization")),
                 fetch: Some(fetch_fn),
                 ..BlackForestLabsProviderSettings::default()
             })
@@ -616,8 +623,24 @@ fn build_aimux_image_model(
             Ok(Arc::new(provider.image(model_id)))
         }
         BackendRoute::Fal => {
+            // FalImageModel uses synchronous endpoints on `fal.run`, whereas the
+            // bundled catalog default URL is `https://queue.fal.run` for async
+            // video/audio models. Rewrite `queue.fal.run` -> `fal.run` so image
+            // requests do not hit the async queue envelope and fail with no images.
+            let fal_base = non_empty_base.map(|base| {
+                if let Ok(mut parsed) = url::Url::parse(&base)
+                    && parsed
+                        .host_str()
+                        .is_some_and(|h| h.eq_ignore_ascii_case("queue.fal.run"))
+                    && parsed.set_host(Some("fal.run")).is_ok()
+                {
+                    parsed.as_str().trim_end_matches('/').to_owned()
+                } else {
+                    base
+                }
+            });
             let provider = create_fal(FalProviderSettings {
-                base_url: non_empty_base,
+                base_url: fal_base,
                 api_key: Some(Resolvable::Value(token)),
                 headers: Some(no_credential("authorization")),
                 fetch: Some(fetch_fn),
@@ -638,8 +661,16 @@ fn build_aimux_image_model(
             Ok(Arc::new(provider.image(model_id)))
         }
         BackendRoute::Stability => {
+            // StabilityImageModel appends `/v2beta/stable-image/generate/...`
+            // itself; strip a trailing `/v2beta` from catalog/user base URLs.
+            let stability_base = non_empty_base.map(|base| {
+                base.strip_suffix("/v2beta")
+                    .unwrap_or(&base)
+                    .trim_end_matches('/')
+                    .to_owned()
+            });
             let provider = create_stability(StabilityProviderSettings {
-                base_url: non_empty_base,
+                base_url: stability_base,
                 api_key: Some(Resolvable::Value(token)),
                 headers: Some(no_credential("authorization")),
                 fetch: Some(fetch_fn),
@@ -649,8 +680,19 @@ fn build_aimux_image_model(
             Ok(Arc::new(provider.image(model_id)))
         }
         BackendRoute::Recraft => {
+            // RecraftImageModel appends `/images/generations` and expects `/v1`
+            // in the base URL, whereas the bundled catalog sets the bare origin.
+            let recraft_base = non_empty_base.map(|base| {
+                if let Ok(parsed) = url::Url::parse(&base)
+                    && (parsed.path().is_empty() || parsed.path() == "/")
+                {
+                    format!("{base}/v1")
+                } else {
+                    base
+                }
+            });
             let provider = create_recraft(RecraftProviderSettings {
-                base_url: non_empty_base,
+                base_url: recraft_base,
                 api_key: Some(Resolvable::Value(token)),
                 headers: Some(no_credential("authorization")),
                 fetch: Some(fetch_fn),

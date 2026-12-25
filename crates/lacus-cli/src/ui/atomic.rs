@@ -97,18 +97,26 @@ fn resolve(path: &Path) -> io::Result<PathBuf> {
 }
 
 fn write_temp(temp: &Path, path: &Path, mode: Option<u32>, bytes: &[u8]) -> io::Result<()> {
-    let mut file = OpenOptions::new().write(true).create_new(true).open(temp)?;
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
+    let mode = {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
         let mode = mode.or_else(|| {
             std::fs::metadata(path)
                 .ok()
                 .map(|meta| meta.permissions().mode() & 0o777)
         });
         if let Some(mode) = mode {
-            file.set_permissions(std::fs::Permissions::from_mode(mode))?;
+            options.mode(mode);
         }
+        mode
+    };
+    let mut file = options.open(temp)?;
+    #[cfg(unix)]
+    if let Some(mode) = mode {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(mode))?;
     }
     #[cfg(not(unix))]
     let _ = (path, mode);

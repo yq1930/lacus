@@ -73,7 +73,19 @@ fn executable_info() -> (Option<String>, Option<String>) {
             .map(|metadata| format!("{}:{}", metadata.dev(), metadata.ino()))
     };
     #[cfg(not(unix))]
-    let identity = None;
+    let identity = std::fs::metadata(&path).ok().and_then(|metadata| {
+        let modified = metadata
+            .modified()
+            .ok()?
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?;
+        Some(format!(
+            "{}:{}:{}",
+            metadata.len(),
+            modified.as_secs(),
+            modified.subsec_nanos()
+        ))
+    });
     (path.to_str().map(str::to_owned), identity)
 }
 #[cfg(unix)]

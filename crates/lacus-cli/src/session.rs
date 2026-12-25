@@ -1126,7 +1126,10 @@ async fn wait_turn(
                 let ended: lacus_agent_types::MemberApprovalEnded =
                     decode(params["data"].clone(), "memberApprovalEnded")?;
                 let mut retained = VecDeque::new();
+                let mut index = 0usize;
                 while let Some(approval) = approvals.pop_front() {
+                    let is_front = index == 0;
+                    index += 1;
                     if approval.branch_id == ended.branch_id
                         && approval.call.name == lacus_agent_types::MEMBER_APPROVAL_ALLOW
                         && approval
@@ -1135,7 +1138,12 @@ async fn wait_turn(
                             .get("approvalId")
                             .is_some_and(|id| id == &ended.approval_id)
                     {
-                        prompted = false;
+                        if is_front {
+                            if prompted {
+                                println!();
+                            }
+                            prompted = false;
+                        }
                         approval_replies.insert(client.send("approval.respond", json!({"sessionId":session_id,"branchId":approval.branch_id,"requestId":approval.request_id,"decision":"deny"})).await?);
                         display.record("Member request ended")?;
                     } else {

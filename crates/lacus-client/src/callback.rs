@@ -47,7 +47,7 @@ impl Capture {
             redirect,
         })
     }
-    pub async fn receive(self) -> Result<(String, TcpStream)> {
+    pub async fn receive(&self) -> Result<(String, TcpStream)> {
         loop {
             let ipv4 = async {
                 match &self.ipv4 {

@@ -724,13 +724,14 @@ fn command_shell(login: PathBuf) -> PathBuf {
         .unwrap_or_else(|| "/bin/sh".into())
 }
 
-/// The login shell's arguments that run `command` in its place: `exec "$0"
-/// "$@"` keeps every argument as given. Windows hands it to `cmd.exe /C`.
+/// The login shell's arguments that run `command` in its place: `exec -- "$0"
+/// "$@"` keeps every argument as given without treating a leading `-` as an
+/// option to `exec`. Windows hands it to `cmd.exe /C`.
 fn program_args(command: &[String]) -> Vec<OsString> {
     let mut args: Vec<OsString> = if cfg!(windows) {
         vec!["/C".into()]
     } else {
-        vec!["-l".into(), "-c".into(), r#"exec "$0" "$@""#.into()]
+        vec!["-l".into(), "-c".into(), r#"exec -- "$0" "$@""#.into()]
     };
     args.extend(command.iter().map(OsString::from));
     args

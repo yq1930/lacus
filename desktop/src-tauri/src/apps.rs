@@ -137,17 +137,26 @@ pub async fn open_in_app(
         return Err(format!("{path} does not exist"));
     }
     tauri::async_runtime::spawn_blocking(move || {
-        if !target.exists() {
-            return Err(format!("{path} does not exist"));
+        let resolved =
+            std::fs::canonicalize(&target).map_err(|_| format!("{path} does not exist"))?;
+        if kind == Kind::Terminal && !resolved.is_dir() {
+            return Err(format!("{path} is not a folder"));
+        }
+        if kind != Kind::Finder && !resolved.is_dir() && !crate::commands::openable(&resolved) {
+            return Err(format!("{path} cannot be opened directly in this application"));
         }
         let mut command = Command::new("/usr/bin/open");
-        if kind == Kind::Finder && !target.is_dir() {
+        if kind == Kind::Finder && !resolved.is_dir() {
             command.arg("-R");
         } else {
             command.args(["-b", id]);
         }
         let mut child = command
-            .arg(&target)
+            .arg(if kind == Kind::Finder && !resolved.is_dir() {
+                &target
+            } else {
+                &resolved
+            })
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())

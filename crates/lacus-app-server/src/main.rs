@@ -6,7 +6,7 @@ fn main() {
             1
         });
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(unix)]
     lacus_agent_capabilities::workspace_tools::files::install_process_umask();
     #[cfg(target_os = "linux")]
     unsafe {

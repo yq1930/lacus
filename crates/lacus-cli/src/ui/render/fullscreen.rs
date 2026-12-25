@@ -1075,7 +1075,14 @@ impl FullScreen {
             let row = match self.row(index) {
                 Some(row) => row.to_owned(),
                 None => {
-                    let block = self.starts.partition_point(|&s| s <= index) - 1;
+                    let Some(block) = self
+                        .starts
+                        .partition_point(|&s| s <= index)
+                        .checked_sub(1)
+                        .filter(|&b| b + 1 < self.starts.len())
+                    else {
+                        continue;
+                    };
                     rendered
                         .entry(block)
                         .or_insert_with(|| self.layout(doc, block, width))
@@ -1116,8 +1123,8 @@ fn link_at(row: &str, column: usize) -> Option<String> {
             continue;
         }
         if rest.starts_with('\x1b') {
-            let (piece, _) = clip(rest, 0);
-            rest = &rest[piece.len().max(1)..];
+            let len = escape_len(rest).max(1);
+            rest = &rest[len..];
             continue;
         }
         let next = rest.find('\x1b').unwrap_or(rest.len());

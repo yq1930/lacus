@@ -1302,18 +1302,18 @@ fn read_diff_lines(diff: &str) -> Vec<DiffLine> {
         if line.is_empty() || line.starts_with('\\') {
             continue;
         }
-        let (marker, number) = match line.as_bytes()[0] {
-            b'+' => ('+', post_increment(new)),
-            b'-' => ('-', post_increment(old)),
-            _ => {
-                *old += 1;
-                (' ', post_increment(new))
-            }
+        let (marker, number, text) = if let Some(rest) = line.strip_prefix('+') {
+            ('+', post_increment(new), rest)
+        } else if let Some(rest) = line.strip_prefix('-') {
+            ('-', post_increment(old), rest)
+        } else {
+            *old += 1;
+            (' ', post_increment(new), line.strip_prefix(' ').unwrap_or(line))
         };
         lines.push(DiffLine::Line {
             marker,
             line: number,
-            text: line[1..].to_owned(),
+            text: text.to_owned(),
         });
     }
     lines

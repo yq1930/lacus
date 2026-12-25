@@ -476,7 +476,15 @@ async fn resume(
                 request = request.header(IF_RANGE, etag);
             }
         }
-        let mut response = request.send().await?.error_for_status()?;
+        let response = request.send().await?;
+        if response.status() == StatusCode::RANGE_NOT_SATISFIABLE && resuming && !restarted {
+            bytes.clear();
+            *total = None;
+            *etag = None;
+            restarted = true;
+            continue;
+        }
+        let mut response = response.error_for_status()?;
         let status = response.status();
         let response_etag = response
             .headers()

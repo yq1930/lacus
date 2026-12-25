@@ -2883,7 +2883,7 @@ impl App {
                 &[("id", &line_name(lines, &draft.parent))],
             );
         }
-        let workspace = workspace_label(&self.branch);
+        let workspace = workspace_label(&self.cwd_key, &self.branch);
         match &self.snapshot {
             Some(snapshot) if !snapshot.focus.is_empty() && snapshot.focus != "main" => {
                 format!(
@@ -4225,7 +4225,7 @@ impl App {
         let width = cols.saturating_sub(2 + MARGIN).max(1);
         let mut frame = Frame::default();
         if !self.banner_committed {
-            let text = banner(cols, &self.palette, &self.branch);
+            let text = banner(cols, &self.palette, &self.cwd_key, &self.branch);
             self.record(Block::Banner);
             frame.commits.push(text);
             self.banner_committed = true;
@@ -5519,7 +5519,7 @@ impl App {
     fn render_source(&self, source: &Block, cols: usize) -> String {
         let width = cols.saturating_sub(2 + MARGIN).max(1);
         match source {
-            Block::Banner => banner(cols, &self.palette, &self.branch),
+            Block::Banner => banner(cols, &self.palette, &self.cwd_key, &self.branch),
             block => chunk(&render_block(block, width, &self.palette, &self.markdown)),
         }
     }
@@ -5959,11 +5959,15 @@ fn pad_block(rows: &[String]) -> String {
         + "\n"
 }
 
-fn banner(cols: usize, p: &Palette, branch: &str) -> String {
+fn banner(cols: usize, p: &Palette, cwd: &str, branch: &str) -> String {
     let version = crate::version::current();
-    let cwd = std::env::current_dir()
-        .map(|p| p.display().to_string())
-        .unwrap_or_else(|_| t("Not available").into());
+    let cwd = if !cwd.is_empty() {
+        cwd.to_owned()
+    } else {
+        std::env::current_dir()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|_| t("Not available").into())
+    };
     let branch = branch.to_owned();
     let body_width = cols.saturating_sub(2 + MARGIN).max(4) - 4;
     let greeting = [
@@ -6131,10 +6135,14 @@ fn line_name(lines: &[LineView], line: &str) -> String {
 
 /// The working directory, `~` for the home, and the git branch: what the
 /// prompt box writes in its bottom border.
-fn workspace_label(branch: &str) -> String {
-    let cwd = std::env::current_dir()
-        .map(|p| p.display().to_string())
-        .unwrap_or_default();
+fn workspace_label(cwd: &str, branch: &str) -> String {
+    let cwd = if !cwd.is_empty() {
+        cwd.to_owned()
+    } else {
+        std::env::current_dir()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default()
+    };
     format!("{} ({branch})", crate::ui::tilde(&cwd))
 }
 
@@ -9643,7 +9651,7 @@ mod tests {
             session_id: None,
         };
         for cols in [120, 31, 30, 29, 24, 15] {
-            let welcome = banner(cols, &theme.palette, "main");
+            let welcome = banner(cols, &theme.palette, "", "main");
             let web = web_panel(cols, &theme.palette, &opened);
             for panel in [&welcome, &web] {
                 for row in panel.lines() {

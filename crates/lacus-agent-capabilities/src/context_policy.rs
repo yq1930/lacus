@@ -1128,6 +1128,7 @@ impl ContextPolicy {
         let mut estimate = self.estimate(&view.prepared, model.as_ref(), &view.events)?;
         let mut ready = view.prepared.clone();
         let mut pruned_candidate: Option<PrunedCandidate> = None;
+        let mut hard_pruned = false;
         if source.recovery.is_none()
             && estimate.input >= model.threshold_tokens()
             && let Some((pruned, newly_pruned, newly_pruned_uses, projected)) = self
@@ -1145,8 +1146,10 @@ impl ContextPolicy {
             if !newly_pruned.is_empty() || !newly_pruned_uses.is_empty() {
                 if pruned_estimate.input.max(projected) < model.threshold_tokens() {
                     self.commit_pruned(&view, newly_pruned, newly_pruned_uses);
+                    view.prepared = pruned.clone();
                     ready = pruned;
                     estimate = pruned_estimate;
+                    hard_pruned = true;
                 } else {
                     pruned_candidate = Some(PrunedCandidate {
                         request: pruned,
@@ -1157,7 +1160,7 @@ impl ContextPolicy {
                 }
             }
         }
-        if source.recovery.is_none() && estimate.input < model.threshold_tokens() {
+        if !hard_pruned && source.recovery.is_none() && estimate.input < model.threshold_tokens() {
             let threshold = model.threshold_tokens();
             let cache_cold = cache_is_cold(&view.prepared, &view.events);
             let (eligible, min_saved) = if cache_cold {

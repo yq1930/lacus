@@ -710,37 +710,40 @@ impl Options {
                         "config" => {
                             let name = value(&mut args)?;
                             let (mut source, mut auto) = (None, None);
-                            while let Some(flag) = args.next() {
-                                let given = args
-                                    .next()
-                                    .ok_or_else(|| format!("{flag} requires a value"))?;
-                                match flag.as_str() {
-                                    "--source" => match given.as_str() {
-                                        "download" | "system" => source = Some(given),
-                                        other => {
-                                            return Err(format!(
-                                                "--source is download or system, not {other}"
-                                            )
-                                            .into());
+                            while let Some(flag) = args.peek().map(String::as_str) {
+                                match flag {
+                                    "--source" => {
+                                        args.next();
+                                        let given = args
+                                            .next()
+                                            .ok_or_else(|| "--source requires a value".to_owned())?;
+                                        match given.as_str() {
+                                            "download" | "system" => source = Some(given),
+                                            other => {
+                                                return Err(format!(
+                                                    "--source is download or system, not {other}"
+                                                )
+                                                .into());
+                                            }
                                         }
-                                    },
-                                    "--auto" => match given.as_str() {
-                                        "on" => auto = Some(true),
-                                        "off" => auto = Some(false),
-                                        other => {
-                                            return Err(format!(
-                                                "--auto is on or off, not {other}"
-                                            )
-                                            .into());
-                                        }
-                                    },
-                                    other => {
-                                        return Err(format!(
-                                            "Use runtime config NAME [--source download|system] \
-                                             [--auto on|off], not {other}"
-                                        )
-                                        .into());
                                     }
+                                    "--auto" => {
+                                        args.next();
+                                        let given = args
+                                            .next()
+                                            .ok_or_else(|| "--auto requires a value".to_owned())?;
+                                        match given.as_str() {
+                                            "on" => auto = Some(true),
+                                            "off" => auto = Some(false),
+                                            other => {
+                                                return Err(format!(
+                                                    "--auto is on or off, not {other}"
+                                                )
+                                                .into());
+                                            }
+                                        }
+                                    }
+                                    _ => break,
                                 }
                             }
                             Action::RuntimeConfig { name, source, auto }
@@ -958,7 +961,12 @@ impl Options {
                         "start" => Action::ManagementStart {
                             area: Area::Workflow,
                             id: value(&mut args)?,
-                            path: args.next().map(Into::into),
+                            path: match args.peek().map(String::as_str) {
+                                Some(next) if next == "-" || !next.starts_with('-') => {
+                                    Some(value(&mut args)?.into())
+                                }
+                                _ => None,
+                            },
                         },
                         "history" => Action::Management(ManagementRequest {
                             area: Area::Workflow,

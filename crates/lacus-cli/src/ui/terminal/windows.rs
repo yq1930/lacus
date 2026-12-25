@@ -5,7 +5,7 @@
 //! Compile-verified only (see the stage-2 acceptance notes).
 
 use std::io;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -14,7 +14,8 @@ use windows_sys::Win32::Storage::FileSystem::{ReadFile, WriteFile};
 use windows_sys::Win32::System::Console::{
     CONSOLE_SCREEN_BUFFER_INFO, ENABLE_ECHO_INPUT, ENABLE_LINE_INPUT, ENABLE_PROCESSED_INPUT,
     ENABLE_PROCESSED_OUTPUT, ENABLE_VIRTUAL_TERMINAL_INPUT, ENABLE_VIRTUAL_TERMINAL_PROCESSING,
-    ENABLE_WRAP_AT_EOL_OUTPUT, GetConsoleMode, GetConsoleScreenBufferInfo, GetStdHandle,
+    ENABLE_WRAP_AT_EOL_OUTPUT, GetConsoleMode, GetConsoleScreenBufferInfo,
+    GetNumberOfConsoleInputEvents, GetStdHandle, INPUT_RECORD, KEY_EVENT, ReadConsoleInputW,
     STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetConsoleCtrlHandler, SetConsoleMode,
 };
 use windows_sys::Win32::System::Threading::WaitForSingleObject;
@@ -128,29 +129,138 @@ pub enum ReadOutcome {
     Closed,
 }
 
-pub fn read_timeout(fd: RawFd, buf: &mut [u8], timeout: Duration) -> ReadOutcome {
-    let input = handle(fd);
-    let millis = timeout.as_millis().min(u32::MAX as u128 - 1) as u32;
-    // SAFETY: waiting on the console input handle.
-    let wait = unsafe { WaitForSingleObject(input, millis) };
-    if wait != WAIT_OBJECT_0 {
-        return ReadOutcome::Timeout;
+struct PendingInput {
+    bytes: Vec<u8>,
+    high_surrogate: Option<u16>,
+}
+
+static PENDING: Mutex<PendingInput> = Mutex::new(PendingInput {
+    bytes: Vec::new(),
+    high_surrogate: None,
+});
+
+fn drain_pending(buf: &mut [u8]) -> Option<usize> {
+    let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+    if pending.bytes.is_empty() {
+        return None;
     }
-    let mut read = 0u32;
-    // SAFETY: pointer/length from a live slice.
-    let ok = unsafe {
-        ReadFile(
-            input,
-            buf.as_mut_ptr().cast(),
-            buf.len().min(u32::MAX as usize) as u32,
-            &mut read,
-            std::ptr::null_mut(),
-        )
-    };
-    if ok == 0 || read == 0 {
-        ReadOutcome::Closed
-    } else {
-        ReadOutcome::Data(read as usize)
+    let n = pending.bytes.len().min(buf.len());
+    buf[..n].copy_from_slice(&pending.bytes[..n]);
+    pending.bytes.drain(..n);
+    Some(n)
+}
+
+pub fn read_timeout(fd: RawFd, buf: &mut [u8], timeout: Duration) -> ReadOutcome {
+    if buf.is_empty() {
+        return ReadOutcome::Data(0);
+    }
+    if fd == STDIN
+        && let Some(n) = drain_pending(buf)
+    {
+        return ReadOutcome::Data(n);
+    }
+    let input = handle(fd);
+    if !is_tty(fd) {
+        let millis = timeout.as_millis().min(u32::MAX as u128 - 1) as u32;
+        // SAFETY: waiting on the input handle.
+        let wait = unsafe { WaitForSingleObject(input, millis) };
+        if wait != WAIT_OBJECT_0 {
+            return ReadOutcome::Timeout;
+        }
+        let mut read = 0u32;
+        // SAFETY: pointer/length from a live slice.
+        let ok = unsafe {
+            ReadFile(
+                input,
+                buf.as_mut_ptr().cast(),
+                buf.len().min(u32::MAX as usize) as u32,
+                &mut read,
+                std::ptr::null_mut(),
+            )
+        };
+        return if ok == 0 || read == 0 {
+            ReadOutcome::Closed
+        } else {
+            ReadOutcome::Data(read as usize)
+        };
+    }
+
+    let deadline = Instant::now() + timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let millis = remaining.as_millis().min(u32::MAX as u128 - 1) as u32;
+        // SAFETY: waiting on the console input handle.
+        let wait = unsafe { WaitForSingleObject(input, millis) };
+        if wait != WAIT_OBJECT_0 {
+            return ReadOutcome::Timeout;
+        }
+        let mut count = 0u32;
+        // SAFETY: valid out pointer on console input handle.
+        if unsafe { GetNumberOfConsoleInputEvents(input, &mut count) } == 0 {
+            return ReadOutcome::Closed;
+        }
+        if count == 0 {
+            if Instant::now() >= deadline {
+                return ReadOutcome::Timeout;
+            }
+            continue;
+        }
+        let mut records = [INPUT_RECORD::default(); 64];
+        let to_read = (count as usize).min(records.len()) as u32;
+        let mut read_events = 0u32;
+        // SAFETY: `records` has capacity for `to_read` elements.
+        if unsafe { ReadConsoleInputW(input, records.as_mut_ptr(), to_read, &mut read_events) } == 0
+        {
+            return ReadOutcome::Closed;
+        }
+        {
+            let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+            for event in &records[..read_events as usize] {
+                if event.EventType != KEY_EVENT as u16 {
+                    continue;
+                }
+                // SAFETY: `EventType == KEY_EVENT`.
+                let key = unsafe { event.Event.KeyEvent };
+                if key.bKeyDown == 0 && key.wVirtualKeyCode != 0x12 {
+                    continue;
+                }
+                // SAFETY: `UnicodeChar` is a u16 union member.
+                let unit = unsafe { key.uChar.UnicodeChar };
+                if unit == 0 {
+                    continue;
+                }
+                let repeats = key.wRepeatCount.max(1) as usize;
+                for _ in 0..repeats {
+                    if (0xD800..=0xDBFF).contains(&unit) {
+                        pending.high_surrogate = Some(unit);
+                    } else if (0xDC00..=0xDFFF).contains(&unit) {
+                        if let Some(high) = pending.high_surrogate.take()
+                            && let Some(ch) =
+                                char::decode_utf16([high, unit]).next().and_then(Result::ok)
+                        {
+                            let mut utf8 = [0u8; 4];
+                            pending
+                                .bytes
+                                .extend_from_slice(ch.encode_utf8(&mut utf8).as_bytes());
+                        }
+                    } else {
+                        pending.high_surrogate = None;
+                        if let Some(ch) = char::from_u32(unit as u32) {
+                            let mut utf8 = [0u8; 4];
+                            pending
+                                .bytes
+                                .extend_from_slice(ch.encode_utf8(&mut utf8).as_bytes());
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(n) = drain_pending(buf) {
+            return ReadOutcome::Data(n);
+        }
+        if Instant::now() >= deadline {
+            return ReadOutcome::Timeout;
+        }
     }
 }
 

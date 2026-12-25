@@ -417,7 +417,7 @@ fn existing(path: &str) -> Option<PathBuf> {
 }
 
 /// A regular file that is not executable and not of a kind that runs.
-fn openable(path: &Path) -> bool {
+pub(crate) fn openable(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
     let Ok(meta) = std::fs::metadata(path) else {
         return false;

@@ -557,7 +557,7 @@ pub(super) fn write_target(
         } else {
             // A new file takes the mode a direct creation would give it, not
             // the private mode it was staged with.
-            #[cfg(target_os = "macos")]
+            #[cfg(unix)]
             if let Some(mode) = super::new_file_mode() {
                 use std::os::unix::fs::PermissionsExt;
                 temporary

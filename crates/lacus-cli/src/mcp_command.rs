@@ -145,26 +145,43 @@ pub async fn sign_in(
         } else {
             println!("Paste the full callback URL. Input is hidden.");
         }
-        let listener = capture.take();
-        let browser = async move {
-            match listener {
-                Some(capture) => capture.receive().await,
-                None => std::future::pending().await,
+        enum WaitOutcome {
+            Callback(String, Option<tokio::net::TcpStream>),
+            ListenerFailed,
+            EmptyLine,
+            Stop,
+        }
+        let outcome = {
+            let browser = async {
+                match capture.as_ref() {
+                    Some(capture) => capture.receive().await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                biased;
+                signal = tokio::signal::ctrl_c() => { signal?; WaitOutcome::Stop },
+                _ = tokio::time::sleep_until(deadline) => WaitOutcome::Stop,
+                incoming = browser => match incoming {
+                    Ok((callback, stream)) => { println!(); WaitOutcome::Callback(callback, Some(stream)) },
+                    Err(_) => WaitOutcome::ListenerFailed,
+                },
+                line = async { input.prompt("Callback URL: ")?; input.line().await } => match line? {
+                    Some(callback) if !callback.trim().is_empty() => WaitOutcome::Callback(callback, None),
+                    Some(_) => WaitOutcome::EmptyLine,
+                    None => WaitOutcome::Stop,
+                },
             }
         };
-        let (callback, browser) = tokio::select! {
-            biased;
-            signal = tokio::signal::ctrl_c() => { signal?; return Ok(stopped(id, deadline)); },
-            _ = tokio::time::sleep_until(deadline) => return Ok(stopped(id, deadline)),
-            incoming = browser => match incoming {
-                Ok((callback, stream)) => { println!(); (callback, Some(stream)) },
-                Err(_) => { eprintln!("The local callback could not be read; paste it instead."); continue; }
-            },
-            line = async { input.prompt("Callback URL: ")?; input.line().await } => match line? {
-                Some(callback) if !callback.trim().is_empty() => (callback, None),
-                Some(_) => continue,
-                None => return Ok(stopped(id, deadline)),
-            },
+        let (callback, browser) = match outcome {
+            WaitOutcome::Callback(callback, browser) => (callback, browser),
+            WaitOutcome::ListenerFailed => {
+                capture = None;
+                eprintln!("The local callback could not be read; paste it instead.");
+                continue;
+            }
+            WaitOutcome::EmptyLine => continue,
+            WaitOutcome::Stop => return Ok(stopped(id, deadline)),
         };
         drop(echo);
         println!();

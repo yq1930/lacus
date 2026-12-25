@@ -32,7 +32,7 @@ fn main() {
             1
         });
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(unix)]
     lacus_app_server::install_process_umask();
     #[cfg(target_os = "linux")]
     unsafe {

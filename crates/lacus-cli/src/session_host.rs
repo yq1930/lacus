@@ -1730,11 +1730,10 @@ impl Worker {
                     self.report(mcp::error(error).to_string(), true);
                 }
             }
-            Command::Recording(args) => {
-                if let Err(error) = self.recording(&args).await {
-                    self.report(error.to_string(), true);
-                }
-            }
+            Command::Recording(args) => match self.recording(&args).await {
+                Ok(report) => self.report(report, false),
+                Err(error) => self.report(error.to_string(), true),
+            },
             Command::ListPlugins => {
                 let plugins = self.plugins().await;
                 self.send(Update::Plugins(plugins));

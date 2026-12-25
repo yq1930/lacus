@@ -6,7 +6,7 @@ mod browser;
 
 /// Records the process umask for the files the agent creates. Call it from
 /// `main` before any thread starts.
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 pub fn install_process_umask() {
     lacus_agent_capabilities::workspace_tools::files::install_process_umask();
 }

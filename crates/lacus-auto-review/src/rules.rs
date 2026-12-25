@@ -766,7 +766,36 @@ fn lex(script: &str) -> Vec<Simple> {
                 }
                 if chars.peek() == Some(&'&') {
                     chars.next();
-                    while chars.next_if(|c| c.is_ascii_digit() || *c == '-').is_some() {}
+                    // `>&` is fd duplication/close (`2>&1`, `>&-`, `2>&1-`) only when
+                    // immediately followed by digits/hyphen ending at a shell boundary;
+                    // otherwise bash/zsh treats `>& word` as redirecting stdout+stderr
+                    // to a file path.
+                    let mut look = chars.clone();
+                    let mut token = String::new();
+                    while let Some(&next) = look.peek() {
+                        if matches!(
+                            next,
+                            ' ' | '\t' | '\n' | '\r' | ';' | '&' | '|' | '(' | ')' | '<' | '>' | '`'
+                        ) {
+                            break;
+                        }
+                        token.push(next);
+                        look.next();
+                    }
+                    let is_fd_target = token == "-"
+                        || (token.chars().next().is_some_and(|c| c.is_ascii_digit())
+                            && token
+                                .strip_suffix('-')
+                                .unwrap_or(&token)
+                                .chars()
+                                .all(|c| c.is_ascii_digit()));
+                    if is_fd_target {
+                        for _ in 0..token.chars().count() {
+                            chars.next();
+                        }
+                    } else {
+                        lexer.redirect = Some(true);
+                    }
                 } else {
                     lexer.redirect = Some(true);
                 }

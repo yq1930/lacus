@@ -36,15 +36,15 @@ use tokio_util::sync::CancellationToken;
 const TOOL_NAMES: [&str; 5] = ["read", "write", "edit", "glob", "grep"];
 
 /// The process umask as [`install_process_umask`] read it.
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 static PROCESS_UMASK: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
 
 /// Records the process umask for the new files `write` creates.
 ///
-/// macOS has no `getumask`, so each product entry calls this once from `main`,
-/// before any thread starts: reading the umask briefly sets it. A caller that
-/// never calls it keeps the 0600 staging mode for new files.
-#[cfg(target_os = "macos")]
+/// POSIX has no portable `getumask`, so each product entry calls this once
+/// from `main`, before any thread starts: reading the umask briefly sets it.
+/// A caller that never calls it keeps the 0600 staging mode for new files.
+#[cfg(unix)]
 pub fn install_process_umask() {
     // SAFETY: `umask` has no preconditions; the value is restored at once.
     let umask = unsafe {
@@ -52,12 +52,12 @@ pub fn install_process_umask() {
         libc::umask(current);
         current
     };
-    let _ = PROCESS_UMASK.set(umask.into());
+    let _ = PROCESS_UMASK.set(umask as u32);
 }
 
 /// The mode a direct creation would give a new file: `0o666` less the umask
 /// recorded at startup.
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 fn new_file_mode() -> Option<u32> {
     PROCESS_UMASK.get().map(|umask| 0o666 & !umask)
 }
