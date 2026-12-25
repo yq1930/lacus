@@ -1,0 +1,455 @@
+<script setup lang="ts">
+import { computed, nextTick, onBeforeUnmount, onDeactivated, ref, useId, watch } from "vue"
+import { useRouter } from "vue-router"
+import { useI18n } from "vue-i18n"
+import { ArrowUpRight, BellRing, Check, CheckCircle2, FileText, HelpCircle, ShieldAlert, ShieldCheck, X } from "lucide-vue-next"
+import { MAIN_BRANCH } from "../../rpc/protocol"
+import { useDialogImeGuard } from "../../components/dialog-ime"
+import { useSecretMask } from "../../secret-mask"
+import { useChatStore } from "../../stores/chat"
+import { useConnectionStore } from "../../stores/connection"
+import { usePanesStore } from "../../stores/panes"
+import { useToastStore } from "../../stores/toast"
+import { useUiStore } from "../../stores/ui"
+import { approvalReason } from "../session/backend-text"
+import { useAttentionItems, type AttentionItem } from "./attention-items"
+
+type FilterKind = "all" | "approvals" | "plans" | "questions"
+
+const { t } = useI18n()
+const router = useRouter()
+const ui = useUiStore()
+const chat = useChatStore()
+const connection = useConnectionStore()
+const panes = usePanesStore()
+const toast = useToastStore()
+const shown = useSecretMask()
+const ime = useDialogImeGuard()
+const titleId = useId()
+const dialog = ref<HTMLDialogElement>()
+const filter = ref<FilterKind>("all")
+const activeId = ref<string>()
+const busyIds = ref<Record<string, boolean>>({})
+
+const { items, counts } = useAttentionItems()
+
+const filteredItems = computed<AttentionItem[]>(() => {
+  if (filter.value === "all") return items.value
+  if (filter.value === "approvals") return items.value.filter((item) => item.kind === "approval" || item.kind === "unloaded-approval")
+  if (filter.value === "plans") return items.value.filter((item) => item.kind === "plan")
+  return items.value.filter((item) => item.kind === "question")
+})
+
+const showFilters = computed(() => {
+  const categories = [counts.value.approvals > 0, counts.value.plans > 0, counts.value.questions > 0].filter(Boolean).length
+  return categories > 1
+})
+
+watch(counts, (next) => {
+  if (filter.value === "approvals" && next.approvals === 0) filter.value = "all"
+  else if (filter.value === "plans" && next.plans === 0) filter.value = "all"
+  else if (filter.value === "questions" && next.questions === 0) filter.value = "all"
+})
+
+watch(() => filteredItems.value.map((item) => item.id), (ids) => {
+  if (activeId.value !== undefined && ids.includes(activeId.value)) return
+  activeId.value = ids[0]
+}, { immediate: true })
+
+function close(): void {
+  if (dialog.value?.open === true) dialog.value.close()
+  ui.attentionDockOpen = false
+}
+
+watch(() => ui.attentionDockOpen, async (open) => {
+  await nextTick()
+  const element = dialog.value
+  if (element === undefined) return
+  if (open && !element.open) {
+    filter.value = "all"
+    ime.composing.value = false
+    element.showModal()
+    activeId.value = filteredItems.value[0]?.id
+  } else if (!open && element.open) {
+    element.close()
+  }
+}, { immediate: true })
+
+onDeactivated(() => close())
+onBeforeUnmount(() => {
+  if (dialog.value?.open === true) dialog.value.close()
+})
+
+function onCancel(event: Event): void {
+  ime.cancel(event, () => close())
+}
+
+/** Fallback light-dismiss for browsers without native `closedby="any"` support (e.g. Safari/WKWebView). */
+function onBackdropClick(event: MouseEvent): void {
+  if (typeof HTMLDialogElement !== "undefined" && "closedBy" in HTMLDialogElement.prototype) return
+  const element = dialog.value
+  if (element === undefined || event.target !== element) return
+  const box = element.getBoundingClientRect()
+  const inside = box.top <= event.clientY && event.clientY <= box.top + box.height
+    && box.left <= event.clientX && event.clientX <= box.left + box.width
+  if (!inside) element.close()
+}
+
+function setBusy(id: string, value: boolean): void {
+  if (value) busyIds.value = { ...busyIds.value, [id]: true }
+  else {
+    const { [id]: _, ...rest } = busyIds.value
+    busyIds.value = rest
+  }
+}
+
+function isBusy(id: string): boolean {
+  return busyIds.value[id] === true
+}
+
+function actionLabelOf(item: Extract<AttentionItem, { kind: "approval" }>): string {
+  if (item.isMember) return t("prompt.memberPending")
+  return item.toolLabelKey === "prompt.useTool" ? item.toolName : t(item.toolLabelKey)
+}
+
+function reasonOf(item: Extract<AttentionItem, { kind: "approval" }>): string | undefined {
+  return approvalReason(t, item.reason)
+}
+
+async function jumpTo(item: AttentionItem): Promise<void> {
+  close()
+  await router.push({ name: "chat-session", params: { sessionId: item.sessionId } })
+  if (item.branchId !== MAIN_BRANCH) panes.openLine(item.sessionId, item.branchId)
+}
+
+function loadInline(item: Extract<AttentionItem, { kind: "unloaded-approval" }>): void {
+  chat.open(item.sessionId)
+}
+
+async function runItemAction(id: string, work: () => Promise<void>, successTitle?: string): Promise<void> {
+  if (isBusy(id)) return
+  setBusy(id, true)
+  try {
+    await work()
+    if (successTitle !== undefined) toast.push({ tone: "success", title: successTitle })
+  } catch (cause) {
+    toast.push({
+      tone: "danger",
+      title: t("attention.actionFailed"),
+      description: cause instanceof Error ? cause.message : String(cause),
+    })
+  } finally {
+    setBusy(id, false)
+  }
+}
+
+function allowApproval(item: Extract<AttentionItem, { kind: "approval" }>, mode: "once" | "session" | "always"): void {
+  void runItemAction(item.id, async () => {
+    if (mode === "session") await chat.allowForSession(item.sessionId, item.approval, "file")
+    else if (mode === "always") await chat.allowAlways(item.sessionId, item.approval)
+    else await chat.respond(item.sessionId, item.approval, "allow")
+  }, t("attention.approved"))
+}
+
+function denyApproval(item: Extract<AttentionItem, { kind: "approval" }>): void {
+  void runItemAction(item.id, async () => {
+    await chat.respond(item.sessionId, item.approval, "deny")
+  }, t("attention.denied"))
+}
+
+function approvePlan(item: Extract<AttentionItem, { kind: "plan" }>): void {
+  void runItemAction(item.id, async () => {
+    await chat.reviewPlan(item.sessionId, item.review, true)
+  }, t("attention.planApproved"))
+}
+
+function declineQuestion(item: Extract<AttentionItem, { kind: "question" }>): void {
+  void runItemAction(item.id, async () => {
+    await chat.answerQuestion(item.sessionId, item.question, undefined)
+  }, t("attention.questionDeclined"))
+}
+
+function scrollActiveIntoView(): void {
+  void nextTick(() => {
+    const element = dialog.value
+    if (element === undefined) return
+    const cards = [...element.querySelectorAll<HTMLElement>("[data-attention-id]")]
+    cards.find((card) => card.dataset.attentionId === activeId.value)?.scrollIntoView?.({ block: "nearest" })
+  })
+}
+
+function moveSelection(delta: 1 | -1): void {
+  const list = filteredItems.value
+  if (list.length === 0) return
+  const index = list.findIndex((item) => item.id === activeId.value)
+  const next = index < 0 ? 0 : (index + delta + list.length) % list.length
+  activeId.value = list[next]!.id
+  scrollActiveIntoView()
+}
+
+function onDialogKeydown(event: KeyboardEvent): void {
+  if (event.isComposing || event.keyCode === 229 || ime.composing.value) return
+  if (event.metaKey || event.ctrlKey || event.altKey) return
+  const target = event.target
+  if (target instanceof HTMLElement && (target.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName))) return
+  const current = filteredItems.value.find((item) => item.id === activeId.value)
+  if (event.key === "ArrowDown") {
+    event.preventDefault()
+    moveSelection(1)
+    return
+  }
+  if (event.key === "ArrowUp") {
+    event.preventDefault()
+    moveSelection(-1)
+    return
+  }
+  if (current === undefined) return
+  if (event.key === "Enter" && !(target instanceof HTMLButtonElement)) {
+    event.preventDefault()
+    void jumpTo(current)
+    return
+  }
+  if (current.kind === "approval" && !current.isMember && !isBusy(current.id)) {
+    const key = event.key.toLowerCase()
+    if (key === "y") {
+      event.preventDefault()
+      if (current.risk?.level === "danger") {
+        toast.push({ tone: "danger", title: t("attention.dangerConfirmHint") })
+        return
+      }
+      allowApproval(current, "once")
+    } else if (key === "n") {
+      event.preventDefault()
+      denyApproval(current)
+    }
+  }
+}
+</script>
+
+<template>
+  <dialog
+    ref="dialog"
+    class="ui-dialog attention-dock"
+    data-size="lg"
+    closedby="any"
+    :aria-labelledby="titleId"
+    @cancel="onCancel"
+    @compositionstart="ime.onCompositionStart"
+    @compositionend="ime.onCompositionEnd"
+    @close="ui.attentionDockOpen = false"
+    @click="onBackdropClick"
+    @keydown="onDialogKeydown"
+  >
+    <header class="ui-dialog-header attention-header">
+      <div class="attention-title-wrap">
+        <div class="attention-title-row">
+          <BellRing :size="18" class="attention-title-icon" aria-hidden="true" />
+          <h2 :id="titleId" class="ui-dialog-title">{{ t("attention.dockTitle") }}</h2>
+          <span v-if="counts.total > 0" class="ui-badge" data-tone="warning" data-size="sm" data-mono>{{ counts.total }}</span>
+        </div>
+        <p class="attention-subtitle">{{ t("attention.dockSubtitle") }}</p>
+      </div>
+      <button type="button" class="ui-icon-button ui-dialog-close" data-variant="ghost" data-size="sm" :aria-label="t('common.close')" @click="close">
+        <X aria-hidden="true" />
+      </button>
+    </header>
+
+    <div v-if="showFilters" class="attention-filters" role="group" :aria-label="t('attention.dockTitle')">
+      <button type="button" class="ui-chip" :aria-pressed="filter === 'all'" @click="filter = 'all'">
+        {{ t("attention.filterAll") }}<span class="ui-badge" data-size="sm" data-mono>{{ counts.total }}</span>
+      </button>
+      <button v-if="counts.approvals > 0" type="button" class="ui-chip" :aria-pressed="filter === 'approvals'" @click="filter = 'approvals'">
+        {{ t("attention.filterApprovals") }}<span class="ui-badge" data-size="sm" data-mono>{{ counts.approvals }}</span>
+      </button>
+      <button v-if="counts.plans > 0" type="button" class="ui-chip" :aria-pressed="filter === 'plans'" @click="filter = 'plans'">
+        {{ t("attention.filterPlans") }}<span class="ui-badge" data-size="sm" data-mono>{{ counts.plans }}</span>
+      </button>
+      <button v-if="counts.questions > 0" type="button" class="ui-chip" :aria-pressed="filter === 'questions'" @click="filter = 'questions'">
+        {{ t("attention.filterQuestions") }}<span class="ui-badge" data-size="sm" data-mono>{{ counts.questions }}</span>
+      </button>
+    </div>
+
+    <div class="attention-body">
+      <div v-if="filteredItems.length === 0" class="attention-empty" role="status">
+        <CheckCircle2 :size="28" class="attention-empty-icon" aria-hidden="true" />
+        <strong>{{ t("attention.allClear") }}</strong>
+        <p>{{ t("attention.allClearHint") }}</p>
+      </div>
+
+      <ul v-else class="attention-list">
+        <li
+          v-for="item in filteredItems"
+          :key="item.id"
+          class="attention-card"
+          :class="{ 'is-active': item.id === activeId, 'is-danger': item.kind === 'approval' && item.risk?.level === 'danger' }"
+          :data-attention-id="item.id"
+          @mouseenter="activeId = item.id"
+        >
+          <div class="attention-card-head">
+            <div class="attention-card-meta">
+              <span
+                class="ui-badge"
+                data-size="sm"
+                :data-tone="item.kind === 'approval' && item.risk?.level === 'danger' ? 'danger' : item.kind === 'approval' || item.kind === 'unloaded-approval' ? 'warning' : 'primary'"
+              >
+                <ShieldAlert v-if="item.kind === 'approval' && item.risk?.level === 'danger'" :size="12" aria-hidden="true" />
+                <ShieldCheck v-else-if="item.kind === 'approval' || item.kind === 'unloaded-approval'" :size="12" aria-hidden="true" />
+                <FileText v-else-if="item.kind === 'plan'" :size="12" aria-hidden="true" />
+                <HelpCircle v-else :size="12" aria-hidden="true" />
+                {{ t(item.kind === 'plan' ? 'attention.kindPlan' : item.kind === 'question' ? 'attention.kindQuestion' : 'attention.kindApproval') }}
+              </span>
+              <span class="attention-session-title">{{ item.sessionTitle }}</span>
+              <span v-if="item.workspace" class="attention-meta-chip">{{ item.workspace }}</span>
+              <span v-if="item.branchLabel" class="attention-meta-chip">{{ item.branchLabel }}</span>
+              <span v-if="item.isSubagent" class="ui-badge" data-size="sm">{{ t("attention.subagent") }}</span>
+            </div>
+            <button type="button" class="ui-button attention-jump" data-variant="ghost" data-size="xs" @click="jumpTo(item)">
+              {{ t("attention.jump") }}<ArrowUpRight :size="13" aria-hidden="true" />
+            </button>
+          </div>
+
+          <template v-if="item.kind === 'approval'">
+            <div class="attention-detail">
+              <div class="attention-action-line">
+                <strong>{{ actionLabelOf(item) }}</strong>
+                <span v-if="item.risk" class="ui-badge" data-size="sm" :data-tone="item.risk.level">{{ t(item.risk.reason) }}</span>
+              </div>
+              <pre v-if="item.summary" class="attention-code">{{ shown(item.summary) }}</pre>
+              <p v-if="reasonOf(item)" class="attention-reason">{{ reasonOf(item) }}</p>
+            </div>
+            <div class="attention-actions">
+              <template v-if="!item.isMember">
+                <button
+                  type="button"
+                  class="ui-button"
+                  :data-variant="item.risk?.level === 'danger' ? 'danger' : 'primary'"
+                  data-size="sm"
+                  :disabled="isBusy(item.id)"
+                  @click="allowApproval(item, 'once')"
+                >
+                  <Check :size="14" aria-hidden="true" />{{ t("prompt.allowOnce") }}
+                </button>
+                <button
+                  v-if="item.canSessionGrant"
+                  type="button"
+                  class="ui-button"
+                  data-variant="secondary"
+                  data-size="sm"
+                  :disabled="isBusy(item.id)"
+                  @click="allowApproval(item, 'session')"
+                >
+                  {{ t("prompt.allowSession") }}
+                </button>
+                <button
+                  v-if="item.canAlwaysAllow && connection.supports('permission.set_rules')"
+                  type="button"
+                  class="ui-button"
+                  data-variant="secondary"
+                  data-size="sm"
+                  :disabled="isBusy(item.id)"
+                  @click="allowApproval(item, 'always')"
+                >
+                  {{ t("prompt.allowAlways") }}
+                </button>
+              </template>
+              <button
+                v-else
+                type="button"
+                class="ui-button"
+                data-variant="primary"
+                data-size="sm"
+                @click="jumpTo(item)"
+              >
+                {{ t("prompt.viewMember") }}
+              </button>
+              <button
+                type="button"
+                class="ui-button"
+                data-variant="ghost"
+                data-size="sm"
+                :disabled="isBusy(item.id)"
+                @click="denyApproval(item)"
+              >
+                {{ t("prompt.reject") }}
+              </button>
+            </div>
+          </template>
+
+          <template v-else-if="item.kind === 'unloaded-approval'">
+            <p class="attention-preview">{{ t("attention.unloadedNote", { count: item.pendingCount }, item.pendingCount) }}</p>
+            <div class="attention-actions">
+              <button type="button" class="ui-button" data-variant="primary" data-size="sm" @click="loadInline(item)">
+                {{ t("attention.loadInline") }}
+              </button>
+              <button type="button" class="ui-button" data-variant="secondary" data-size="sm" @click="jumpTo(item)">
+                {{ t("attention.jump") }}
+              </button>
+            </div>
+          </template>
+
+          <template v-else-if="item.kind === 'plan'">
+            <p v-if="item.preview" class="attention-preview">{{ shown(item.preview) }}</p>
+            <div class="attention-actions">
+              <button type="button" class="ui-button" data-variant="primary" data-size="sm" :disabled="isBusy(item.id)" @click="approvePlan(item)">
+                <Check :size="14" aria-hidden="true" />{{ t("attention.approvePlan") }}
+              </button>
+              <button type="button" class="ui-button" data-variant="secondary" data-size="sm" @click="jumpTo(item)">
+                {{ t("attention.openPlan") }}
+              </button>
+            </div>
+          </template>
+
+          <template v-else>
+            <p v-if="item.prompt" class="attention-preview">{{ shown(item.prompt) }}</p>
+            <div class="attention-actions">
+              <button type="button" class="ui-button" data-variant="primary" data-size="sm" @click="jumpTo(item)">
+                {{ t("attention.answerInSession") }}
+              </button>
+              <button type="button" class="ui-button" data-variant="ghost" data-size="sm" :disabled="isBusy(item.id)" @click="declineQuestion(item)">
+                {{ t("question.decline") }}
+              </button>
+            </div>
+          </template>
+        </li>
+      </ul>
+    </div>
+
+    <footer class="attention-footer">
+      <span>{{ t("attention.footerHint") }}</span>
+    </footer>
+  </dialog>
+</template>
+
+<style scoped>
+.attention-dock { width: min(720px, calc(100vw - var(--space-8))); height: min(640px, calc(100dvh - var(--space-8))); flex-direction: column; }
+.attention-dock[open] { display: flex; }
+.attention-header { align-items: flex-start; gap: var(--space-3); }
+.attention-title-wrap { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.attention-title-row { display: flex; align-items: center; gap: var(--space-2); }
+.attention-title-icon { color: var(--primary-ink); flex: none; }
+.attention-subtitle { margin: 0; color: var(--muted-foreground); font-size: var(--text-sm); }
+.attention-filters { display: flex; gap: var(--space-1); margin-top: var(--space-3); overflow-x: auto; scrollbar-width: none; }
+.attention-filters::-webkit-scrollbar { display: none; }
+.attention-filters .ui-chip:has(> .ui-badge) { gap: 5px; padding-right: 4px; }
+.attention-filters .ui-badge { min-width: 18px; height: 18px; padding: 0 5px; font-size: var(--text-2xs); }
+.attention-body { min-height: 0; flex: 1; overflow-y: auto; margin: var(--space-3) calc(-1 * var(--space-5)) 0; padding: 0 var(--space-5) var(--space-4); }
+.attention-empty { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: var(--space-2); min-height: 220px; text-align: center; color: var(--muted-foreground); }
+.attention-empty-icon { color: var(--primary-ink); opacity: 0.8; }
+.attention-empty strong { color: var(--foreground); font-size: var(--text-md); }
+.attention-empty p { margin: 0; max-width: 360px; font-size: var(--text-sm); }
+.attention-list { display: flex; flex-direction: column; gap: var(--space-3); margin: 0; padding: 0; list-style: none; }
+.attention-card { display: flex; flex-direction: column; gap: var(--space-2); padding: var(--space-3); border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--card); transition: border-color var(--duration-hover) ease, background var(--duration-hover) ease; }
+.attention-card.is-active { border-color: color-mix(in oklab, var(--primary) 50%, var(--border)); background: color-mix(in oklab, var(--primary-soft) 35%, var(--card)); }
+.attention-card.is-danger { border-color: color-mix(in oklab, var(--danger) 45%, var(--border)); }
+.attention-card-head { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); }
+.attention-card-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
+.attention-session-title { font-size: var(--text-sm); font-weight: var(--weight-semibold); color: var(--foreground); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 260px; }
+.attention-meta-chip { font-size: var(--text-xs); color: var(--muted-foreground); padding: 1px 6px; border-radius: var(--radius-sm); background: var(--muted); max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.attention-jump { flex: none; }
+.attention-detail { display: flex; flex-direction: column; gap: 6px; }
+.attention-action-line { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); font-size: var(--text-sm); color: var(--foreground); }
+.attention-code { margin: 0; padding: var(--space-2) var(--space-3); border-radius: var(--radius-md); background: var(--muted); color: var(--foreground); font-family: var(--font-mono); font-size: var(--text-xs); line-height: 1.45; white-space: pre-wrap; word-break: break-word; max-height: 96px; overflow-y: auto; }
+.attention-reason, .attention-preview { margin: 0; font-size: var(--text-sm); color: var(--muted-foreground); line-height: 1.45; }
+.attention-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); padding-top: 2px; }
+.attention-footer { display: flex; align-items: center; justify-content: space-between; padding-top: var(--space-2); margin-top: var(--space-2); border-top: 1px solid var(--border); color: var(--muted-foreground); font-size: var(--text-xs); }
+</style>

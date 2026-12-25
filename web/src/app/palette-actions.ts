@@ -1,7 +1,7 @@
 import { computed, type Component, type ComputedRef } from "vue"
 import { useI18n } from "vue-i18n"
 import { useRoute, type RouteLocationRaw } from "vue-router"
-import { AppWindow, ArrowLeftRight, Bell, Brain, CircleAlert, Eye, FileDiff, FileSearch, Files, FolderOpen, Gauge, GitPullRequest, Keyboard, ListTree, Maximize2, PanelLeft, PanelRightClose, Paperclip, Plus, Settings, ShieldCheck, SlidersHorizontal, Sparkles, SquareSlash, SquareTerminal, TextSearch, Wrench } from "lucide-vue-next"
+import { AppWindow, ArrowLeftRight, Bell, BellRing, Brain, CircleAlert, Eye, FileDiff, FileSearch, Files, FolderOpen, Gauge, GitPullRequest, Keyboard, ListTree, Maximize2, PanelLeft, PanelRightClose, Paperclip, Plus, Settings, ShieldCheck, SlidersHorizontal, Sparkles, SquareSlash, SquareTerminal, TextSearch, Wrench } from "lucide-vue-next"
 import { canChooseWorkspace, openSessionWindow, openWorkspacePath } from "../desktop"
 import en, { type TranslationKey } from "../i18n/en"
 import { settingsMessages } from "../i18n/settings"
@@ -51,6 +51,7 @@ const SHELL_COMMANDS: readonly { command: ShortcutCommand; icon: Component }[] =
   { command: "findInSession", icon: TextSearch },
   { command: "jumpNextError", icon: CircleAlert },
   { command: "nextAttentionSession", icon: Bell },
+  { command: "openAttentionDock", icon: BellRing },
   { command: "toggleDiff", icon: FileDiff },
   { command: "toggleFiles", icon: Files },
   { command: "togglePreview", icon: AppWindow },

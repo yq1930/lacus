@@ -31,6 +31,7 @@ import { useMenuBar } from "./menu-bar"
 import { useQuickEntryShortcut } from "./quick-entry"
 import SessionSwitcher from "./SessionSwitcher.vue"
 import ShortcutsDialog from "./ShortcutsDialog.vue"
+import GlobalAttentionDock from "../features/attention/GlobalAttentionDock.vue"
 import { matchShortcut, shortcutContext, withKeys, type ShortcutCommand } from "./shortcuts"
 import { useToolPanes } from "./tool-panes"
 import { moveRunningCommands } from "../features/session/transcript/live-output"
@@ -262,6 +263,11 @@ const commands: Record<ShortcutCommand, (dry?: boolean) => boolean> = {
     return true
   },
   nextAttentionSession,
+  openAttentionDock: (dry) => {
+    if (soloWindow) return false
+    if (!dry) ui.attentionDockOpen = !ui.attentionDockOpen
+    return true
+  },
   prevTurn: (dry) => jumpTurn(-1, dry),
   nextTurn: (dry) => jumpTurn(1, dry),
   jumpNextError: (dry) => {
@@ -705,6 +711,7 @@ function pressMain(event: PointerEvent): void {
     <NewLineDialog v-if="ui.newLine" />
     <EndLineDialog v-if="ui.endingLine" />
     <ShortcutsDialog :command="paletteCommand" />
+    <GlobalAttentionDock />
     <SessionSwitcher :pane="activePane" :command="paletteCommand" />
   </div>
 </template>

@@ -200,6 +200,8 @@ export const useUiStore = defineStore("ui", () => {
   const shortcutsOpen = ref(false)
   /** Whether the Session switcher is open. */
   const switcherOpen = ref(false)
+  /** Whether the cross-session Global Attention Dock is open. */
+  const attentionDockOpen = ref(false)
   /** The tab a link asks the Usage page to show; the page takes it once. */
   const statsTab = ref<"app" | "plan">()
   /** The Session shown beside the routed one, when the shell is wide enough. */
@@ -473,7 +475,7 @@ export const useUiStore = defineStore("ui", () => {
     sidebarGroupBy, sidebarSortBy, workspaceOrder, sidebarItems, setSidebarItem, sidebarShowEmpty, sidebarShowMembers,
     sessionGroups, sessionGroupOf, moveToSessionGroup, createSessionGroup, renameSessionGroup, deleteSessionGroup,
     viewingSessionId, unread, viewSession, markUnread, setUnread, markRead, markAllRead, splitSessionId, splitAvailable, visibleSplitSessionId, activePane, openSplit, closeSplit,
-    reviewNotes, addReviewNote, removeReviewNote, clearReviewNotes, composerInsert, requestComposerInsert, composerMenu, requestComposerMenu, interruptRequest, requestInterrupt, findRequest, requestFind, turnNavRequest, requestTurnNav, errorNavRequest, requestErrorNav, transcriptJumpRequest, requestTranscriptJump, shortcutsOpen, switcherOpen, statsTab,
+    reviewNotes, addReviewNote, removeReviewNote, clearReviewNotes, composerInsert, requestComposerInsert, composerMenu, requestComposerMenu, interruptRequest, requestInterrupt, findRequest, requestFind, turnNavRequest, requestTurnNav, errorNavRequest, requestErrorNav, transcriptJumpRequest, requestTranscriptJump, shortcutsOpen, switcherOpen, attentionDockOpen, statsTab,
     composers, registerComposer, newSessionText, requestNewSessionText,
     approvalKeyboard,
     requestNewLine, closeNewLine, requestEndLine, closeEndLine, resetSessionTabs,

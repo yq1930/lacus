@@ -2,7 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, ref, watch } from "vue"
 import { RouterLink, useRoute, useRouter, type RouteLocationRaw } from "vue-router"
 import { useI18n } from "vue-i18n"
-import { ArrowRight, CalendarClock, CheckCheck, ChevronsDownUp, ChevronsUpDown, Ellipsis, LocateFixed, PanelLeftClose, Plus, Puzzle, Search, SlidersHorizontal, X } from "lucide-vue-next"
+import { ArrowRight, BellRing, CalendarClock, CheckCheck, ChevronsDownUp, ChevronsUpDown, Ellipsis, LocateFixed, PanelLeftClose, Plus, Puzzle, Search, SlidersHorizontal, X } from "lucide-vue-next"
 import { useConnectionStore } from "../../stores/connection"
 import { useChatStore } from "../../stores/chat"
 import RowActionMenu from "../../components/RowActionMenu.vue"
@@ -29,6 +29,7 @@ import { useSessionState } from "./session-state"
 import { groupByDate, groupByState, sortSessions } from "./sidebar-list"
 import { useMinuteClock } from "../session/transcript/minute-clock"
 import { sessionContextPressure } from "./session-metrics"
+import { useAttentionItems } from "../attention/attention-items"
 
 const emit = defineEmits<{ navigate: [] }>()
 const { t } = useI18n()
@@ -73,6 +74,11 @@ function onFilterKeydown(event: KeyboardEvent): void {
 function openSearch(): void {
   emit("navigate")
   ui.switcherOpen = true
+}
+const { counts: attentionCounts } = useAttentionItems()
+function openAttentionDock(): void {
+  emit("navigate")
+  ui.attentionDockOpen = true
 }
 const workspaceScroll = ref<HTMLDivElement>()
 const workspaceDialog = ref<InstanceType<typeof WorkspaceOpenDialog>>()
@@ -400,6 +406,9 @@ onBeforeUnmount(() => {
       <RouterLink class="sidebar-new" :data-active="route.name === 'chat-new'" :to="newSessionTo" @click="$emit('navigate')">
         <Plus aria-hidden="true" /><span>{{ t("sidebar.new") }}</span>
       </RouterLink>
+      <button v-if="attentionCounts.total > 0" class="sidebar-item sidebar-attention-trigger" type="button" aria-haspopup="dialog" @click="openAttentionDock">
+        <BellRing aria-hidden="true" /><span>{{ t("attention.sidebarPill") }}</span><span class="ui-badge sidebar-attention-badge" data-tone="warning" data-size="sm" data-mono>{{ attentionCounts.total }}</span>
+      </button>
       <button v-if="atTop('search')" class="sidebar-item" type="button" aria-haspopup="dialog" @click="openSearch">
         <Search aria-hidden="true" /><span>{{ t("common.search") }}</span><kbd class="ui-kbd">{{ shortcutText("searchSessions") }}</kbd>
       </button>
@@ -556,4 +565,7 @@ onBeforeUnmount(() => {
 .sidebar-search-count { position: absolute; top: 50%; right: calc(var(--control-xs) + var(--space-2)); transform: translateY(-50%); pointer-events: none; }
 .sidebar-next-pending { flex: none; margin-left: auto; white-space: nowrap; }
 .sidebar-mark-all-read { color: var(--primary-ink); }
+.sidebar-attention-trigger { background: color-mix(in oklab, var(--warning) 10%, transparent); color: var(--foreground); }
+.sidebar-attention-trigger:hover { background: color-mix(in oklab, var(--warning) 16%, transparent); }
+.sidebar-attention-badge { margin-left: auto; }
 </style>
