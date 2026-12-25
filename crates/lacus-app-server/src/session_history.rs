@@ -344,7 +344,10 @@ fn is_windows_path(path: &str) -> bool {
 /// `folder` without the separators it ends with, but a root's.
 fn trim_folder(folder: &str) -> &str {
     let trimmed = folder.trim_end_matches(['/', '\\']);
-    if trimmed.is_empty() || trimmed.ends_with(':') {
+    let is_windows_drive = trimmed.len() == 2
+        && trimmed.as_bytes()[0].is_ascii_alphabetic()
+        && trimmed.as_bytes()[1] == b':';
+    if trimmed.len() < folder.len() && (trimmed.is_empty() || is_windows_drive) {
         &folder[..trimmed.len() + 1]
     } else {
         trimmed

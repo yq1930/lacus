@@ -1231,6 +1231,9 @@ impl AgentLoop {
                     .clone()
                     .or_else(|| request.replaced.then(|| REPLACED_BY_STEER.to_owned()));
                 if let Some(reason) = reason {
+                    turn.max_tokens_override = None;
+                    turn.step_down_reasoning = false;
+                    turn.retry_nudge = None;
                     self.timeline.append(
                         EventKind::ModelOutputEnd(ModelOutputEndData {
                             turn_id: turn.id.clone(),
@@ -1497,57 +1500,81 @@ impl LoopGuard {
 
     /// Pre-execution hard circuit-breaker: blocks both identical failing calls
     /// and repeated same-target/same-error-code failures (e.g. `edit` hitting
-    /// `oldtext_not_found` 6+ times on the same file).
+    /// `oldtext_not_found` 6+ times on the same file), resetting as soon as an
+    /// intervening progress action (same call succeeding, reading the target
+    /// before editing, or editing code before re-running `exec`) occurred.
     pub(crate) fn precheck(&self, call: &ToolCall) -> Option<String> {
         let args = hash_text(&canonical_args(&call.input));
-        if let Some(last_error) = self
-            .recent
-            .iter()
-            .rev()
-            .find(|record| record.tool == call.name && record.args == args && record.is_error)
-        {
-            let exact_failures = self
-                .recent
-                .iter()
-                .filter(|record| {
-                    record.tool == call.name
-                        && record.args == args
-                        && record.is_error
-                        && record.error_head == last_error.error_head
-                })
-                .count();
-            if exact_failures >= LOOP_GUARD_HARD_STOP_FAILURES {
-                return Some(format!(
-                    "[LOOP_GUARD] Circuit-breaker blocked `{}` before execution: these exact arguments have already failed {exact_failures} times with the same error. Stop retrying this call, inspect the underlying root cause, and try a fundamentally different approach (or report the blocker).",
-                    call.name
-                ));
+        let target_key = extract_target_key(&call.input);
+        let resets_progress = |record: &LoopRecord| -> bool {
+            if record.is_error {
+                return false;
+            }
+            if record.tool == call.name
+                && (record.args == args
+                    || (!target_key.is_empty() && record.target_key == target_key))
+            {
+                return true;
+            }
+            if matches!(call.name.as_str(), "edit" | "write")
+                && record.tool == "read"
+                && !target_key.is_empty()
+                && record.target_key == target_key
+            {
+                return true;
+            }
+            if call.name == "exec" && matches!(record.tool.as_str(), "edit" | "write") {
+                return true;
+            }
+            false
+        };
+        let mut last_exact_err: Option<&str> = None;
+        let mut exact_failures = 0usize;
+        let mut last_target_err: Option<&str> = None;
+        let mut target_failures = 0usize;
+        for record in self.recent.iter().rev() {
+            if resets_progress(record) {
+                break;
+            }
+            if record.is_error && record.tool == call.name {
+                if record.args == args {
+                    match last_exact_err {
+                        None => {
+                            last_exact_err = Some(record.error_head.as_str());
+                            exact_failures = 1;
+                        }
+                        Some(head) if head == record.error_head => exact_failures += 1,
+                        _ => {}
+                    }
+                }
+                if !target_key.is_empty()
+                    && record.target_key == target_key
+                    && !record.error_head.is_empty()
+                {
+                    match last_target_err {
+                        None => {
+                            last_target_err = Some(record.error_head.as_str());
+                            target_failures = 1;
+                        }
+                        Some(head) if head == record.error_head => target_failures += 1,
+                        _ => {}
+                    }
+                }
             }
         }
-        let target_key = extract_target_key(&call.input);
-        if !target_key.is_empty()
-            && let Some(last_target_err) = self.recent.iter().rev().find(|record| {
-                record.tool == call.name
-                    && record.target_key == target_key
-                    && record.is_error
-                    && !record.error_head.is_empty()
-            })
+        if exact_failures >= LOOP_GUARD_HARD_STOP_FAILURES {
+            return Some(format!(
+                "[LOOP_GUARD] Circuit-breaker blocked `{}` before execution: these exact arguments have already failed {exact_failures} times with the same error. Stop retrying this call, inspect the underlying root cause, and try a fundamentally different approach (or report the blocker).",
+                call.name
+            ));
+        }
+        if target_failures >= LOOP_GUARD_HARD_STOP_FAILURES
+            && let Some(head) = last_target_err
         {
-            let target_failures = self
-                .recent
-                .iter()
-                .filter(|record| {
-                    record.tool == call.name
-                        && record.target_key == target_key
-                        && record.is_error
-                        && record.error_head == last_target_err.error_head
-                })
-                .count();
-            if target_failures >= LOOP_GUARD_HARD_STOP_FAILURES {
-                return Some(format!(
-                    "[LOOP_GUARD] Circuit-breaker blocked `{}` on `{target_key}`: this target has already failed {target_failures} times with `{}`. Re-read the full current file/state or pivot strategy before retrying.",
-                    call.name, last_target_err.error_head
-                ));
-            }
+            return Some(format!(
+                "[LOOP_GUARD] Circuit-breaker blocked `{}` on `{target_key}`: this target has already failed {target_failures} times with `{head}`. Re-read the full current file/state or pivot strategy before retrying.",
+                call.name
+            ));
         }
         None
     }
@@ -1557,10 +1584,16 @@ impl LoopGuard {
             let Some(call) = calls.get(index) else {
                 continue;
             };
-            let args = hash_text(&canonical_args(&call.input));
-            let target_key = extract_target_key(&call.input);
             let is_error = item.result.is_error == Some(true);
             let body_text = result_text(&item.result.content);
+            // Never feed synthetic circuit-breaker blocks back into `self.recent`:
+            // doing so would overwrite `last_error.error_head` with the synthetic
+            // banner and let every alternating retry bypass the breaker.
+            if is_error && body_text.starts_with("[LOOP_GUARD] Circuit-breaker blocked ") {
+                continue;
+            }
+            let args = hash_text(&canonical_args(&call.input));
+            let target_key = extract_target_key(&call.input);
             // Prefer stable structured error code (e.g. `oldtext_not_found`) so
             // dynamic `closest_lines` snippets never cause fingerprint drift.
             let error_head = if is_error {

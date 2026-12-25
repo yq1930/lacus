@@ -1438,8 +1438,11 @@ impl ContextPolicy {
                 earliest_recent,
             )
         };
-        let failed_call_ids: HashSet<&str> = candidates
+        let failed_call_ids: HashSet<&str> = view
+            .history
             .iter()
+            .enumerate()
+            .filter_map(|(index, _)| tool_result_entry(view, index, first))
             .filter(|entry| entry.is_error == Some(true))
             .map(|entry| entry.tool_use_id)
             .collect();

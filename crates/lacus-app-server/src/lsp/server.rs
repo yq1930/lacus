@@ -399,8 +399,15 @@ impl Server {
                 })?;
                 // Merge pull results with pushed `publishDiagnostics` (e.g. rust-analyzer
                 // checkOnSave cargo diagnostics) so neither diagnostic channel erases the other.
+                // When the document just changed, merge only fresh post-sync pushes so stale
+                // pre-edit cached errors are never resurrected.
                 let mut merged = parsed;
-                if let Some(pushed) = self.cached_diagnostics(&key) {
+                let pushed = if doc_changed {
+                    self.fresh_diagnostics(&key, before_uri_rev, doc_version)
+                } else {
+                    self.cached_diagnostics(&key)
+                };
+                if let Some(pushed) = pushed {
                     for item in pushed {
                         let duplicate = merged.iter().any(|existing| {
                             existing.line == item.line

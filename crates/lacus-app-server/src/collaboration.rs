@@ -2322,6 +2322,8 @@ impl CollaborationSession {
 
             let started = std::time::Instant::now();
             let mut last_progress = started;
+            let mut last_tick = started;
+            let mut paused_for_human = std::time::Duration::ZERO;
             let mut last_seq = session.sequence("main").unwrap_or(0);
             let idle_fut = session.idle("main");
             tokio::pin!(idle_fut);
@@ -2335,6 +2337,9 @@ impl CollaborationSession {
                     }
                     _ = abort.cancelled() => return,
                     _ = ticker.tick() => {
+                        let now = std::time::Instant::now();
+                        let tick_elapsed = now.saturating_duration_since(last_tick);
+                        last_tick = now;
                         let seq = session.sequence("main").unwrap_or(last_seq);
                         let awaiting_human = {
                             let state = this.state.lock().unwrap();
@@ -2345,12 +2350,19 @@ impl CollaborationSession {
                                     .any(|route| route.descriptor.delegation_id == op_id)
                             })
                         };
-                        if seq != last_seq || awaiting_human {
+                        if awaiting_human {
+                            paused_for_human += tick_elapsed;
                             last_seq = seq;
-                            last_progress = std::time::Instant::now();
+                            last_progress = now;
                             continue;
                         }
-                        let timed_out_reason = if started.elapsed() >= WALL_CLOCK_TIMEOUT {
+                        if seq != last_seq {
+                            last_seq = seq;
+                            last_progress = now;
+                        }
+                        let active_elapsed =
+                            started.elapsed().saturating_sub(paused_for_human);
+                        let timed_out_reason = if active_elapsed >= WALL_CLOCK_TIMEOUT {
                             Some("member exceeded 20-minute wall-clock timeout".to_owned())
                         } else if last_progress.elapsed() >= IDLE_STALL_TIMEOUT {
                             Some(
@@ -2979,6 +2991,8 @@ async fn outcome(
         "step/text",
         "step/tool-call",
         "step/tool-result",
+        "exec/started",
+        "exec/ended",
         "turn/end",
     ]
     .into_iter()
@@ -3057,6 +3071,8 @@ async fn outcome(
     let mut text = String::new();
     let mut last_non_empty_text = String::new();
     let mut pending_calls: HashMap<String, ToolCall> = HashMap::new();
+    let mut exec_cmds_by_call: HashMap<String, String> = HashMap::new();
+    let mut bg_exec_cmds: HashMap<String, String> = HashMap::new();
     let mut edited_files: BTreeSet<String> = BTreeSet::new();
     let mut file_diagnostics: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut exec_runs: Vec<String> = Vec::new();
@@ -3079,6 +3095,17 @@ async fn outcome(
             }
             EventKind::ToolCall(data) => {
                 for call in &data.calls {
+                    if call.name == "exec"
+                        && let Some(raw_cmd) = call
+                            .input
+                            .get("command")
+                            .and_then(serde_json::Value::as_str)
+                    {
+                        let cmd: String = raw_cmd.trim().chars().take(100).collect();
+                        if !cmd.is_empty() {
+                            exec_cmds_by_call.insert(call.id.clone(), cmd);
+                        }
+                    }
                     pending_calls.insert(call.id.clone(), call.clone());
                 }
             }
@@ -3121,15 +3148,27 @@ async fn outcome(
                                 .take(100)
                                 .collect();
                             if !cmd.is_empty() {
-                                let is_background = item
+                                let structured_running = item
                                     .result
-                                    .background_task
-                                    .is_some()
-                                    || item
-                                        .result
-                                        .structured_content
-                                        .as_ref()
-                                        .and_then(|map| map.get("background"))
+                                    .structured_content
+                                    .as_ref()
+                                    .is_some_and(|map| {
+                                        map.get("type").and_then(serde_json::Value::as_str)
+                                            == Some("running")
+                                            || map
+                                                .get("status")
+                                                .and_then(serde_json::Value::as_str)
+                                                == Some("running")
+                                            || map
+                                                .get("background")
+                                                .and_then(serde_json::Value::as_bool)
+                                                == Some(true)
+                                    });
+                                let is_background = item.result.background_task.is_some()
+                                    || structured_running
+                                    || call
+                                        .input
+                                        .get("runInBackground")
                                         .and_then(serde_json::Value::as_bool)
                                         .unwrap_or(false)
                                     || call
@@ -3160,6 +3199,39 @@ async fn outcome(
                         _ => {}
                     }
                 }
+            }
+            EventKind::ExecStarted(data) => {
+                let cmd = exec_cmds_by_call
+                    .get(&data.call_id)
+                    .cloned()
+                    .unwrap_or_else(|| data.description.trim().chars().take(100).collect());
+                if !cmd.is_empty() {
+                    bg_exec_cmds.insert(data.task_id.clone(), cmd);
+                }
+            }
+            EventKind::ExecEnded(data) => {
+                let cmd = bg_exec_cmds
+                    .remove(&data.task_id)
+                    .unwrap_or_else(|| format!("task:{}", data.task_id));
+                let exit = data
+                    .result
+                    .structured_content
+                    .as_ref()
+                    .and_then(|map| map.get("exitCode"))
+                    .and_then(serde_json::Value::as_i64);
+                let failed = data.result.is_error == Some(true)
+                    || !matches!(data.status, ExecStatus::Completed)
+                    || exit.is_some_and(|code| code != 0);
+                let status = if failed {
+                    match exit {
+                        Some(code) => format!("FAIL bg (exit {code})"),
+                        None => "FAIL bg".to_owned(),
+                    }
+                } else {
+                    last_pass_exec_seq = event.sequence;
+                    "PASS bg".to_owned()
+                };
+                exec_runs.push(format!("[{status}] `{cmd}`"));
             }
             EventKind::TurnEnd(data) => {
                 let outcome = match &data.outcome {
@@ -3284,7 +3356,9 @@ fn extract_post_edit_diagnostic_lines(result: &ToolResult) -> Vec<String> {
             .unwrap_or(""),
     };
     let Some(pos) = text
-        .find("Post-edit diagnostics")
+        .find("LSP errors after edit:")
+        .or_else(|| text.find("Syntax check error after edit"))
+        .or_else(|| text.find("Post-edit diagnostics"))
         .or_else(|| text.find("Errors after edit"))
     else {
         return Vec::new();
@@ -3293,7 +3367,7 @@ fn extract_post_edit_diagnostic_lines(result: &ToolResult) -> Vec<String> {
         .lines()
         .skip(1)
         .map(str::trim)
-        .filter(|line| !line.is_empty() && line.to_ascii_lowercase().contains("error"))
+        .filter(|line| !line.is_empty())
         .take(3)
         .map(|line| line.chars().take(160).collect())
         .collect()

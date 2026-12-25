@@ -450,17 +450,40 @@ impl DynPlugin for ToolExecutorPlugin {
                                                 index += 1;
                                                 continue;
                                             }
-                                            let next_blocked = ordered[index..]
-                                                .iter()
-                                                .position(Option::is_some)
-                                                .unwrap_or(count - index);
-                                            let end = index + next_blocked;
+                                            if let Some((key, display)) = batch_write_target(
+                                                &batch.calls[index],
+                                                workspace.as_deref(),
+                                                home.as_deref(),
+                                            ) && failed_write_paths.contains(&key)
+                                            {
+                                                ordered[index] = Some(ToolCallResult {
+                                                    call_id: batch.calls[index].id.clone(),
+                                                    result: ToolResult::error(format!(
+                                                        "Skipped: an earlier edit/write to `{display}` in this batch failed; fix the earlier failure before applying dependent edits."
+                                                    )),
+                                                });
+                                                index += 1;
+                                                continue;
+                                            }
+                                            let next_stop = (index..count)
+                                                .find(|&i| {
+                                                    ordered[i].is_some()
+                                                        || batch_write_target(
+                                                            &batch.calls[i],
+                                                            workspace.as_deref(),
+                                                            home.as_deref(),
+                                                        )
+                                                        .is_some_and(|(key, _)| {
+                                                            failed_write_paths.contains(&key)
+                                                        })
+                                                })
+                                                .unwrap_or(count);
                                             if let Some((segment, limit)) =
                                                 concurrent_execution_wave(
                                                     &runtime,
-                                                    &batch.calls[index..end],
-                                                    &read_only[index..end],
-                                                    &concurrent[index..end],
+                                                    &batch.calls[index..next_stop],
+                                                    &read_only[index..next_stop],
+                                                    &concurrent[index..next_stop],
                                                     workspace.as_deref(),
                                                     home.as_deref(),
                                                 )
@@ -483,36 +506,26 @@ impl DynPlugin for ToolExecutorPlugin {
                                                 .collect::<Vec<_>>()
                                                 .await;
                                                 for (call_index, result, failures) in settled {
+                                                    if result.result.is_error == Some(true)
+                                                        && let Some((key, _)) = batch_write_target(
+                                                            &batch.calls[call_index],
+                                                            workspace.as_deref(),
+                                                            home.as_deref(),
+                                                        )
+                                                    {
+                                                        failed_write_paths.insert(key);
+                                                    }
                                                     ordered[call_index] = Some(result);
                                                     errors.extend(failures);
                                                 }
                                                 index += len;
                                             } else {
                                                 let call = batch.calls[index].clone();
-                                                let write_target = matches!(
-                                                    call.name.as_str(),
-                                                    "edit" | "write"
-                                                )
-                                                .then(|| {
-                                                    call.input
-                                                        .get("path")
-                                                        .and_then(serde_json::Value::as_str)
-                                                        .map(|p| p.trim().trim_start_matches("./").to_owned())
-                                                        .filter(|p| !p.is_empty())
-                                                })
-                                                .flatten();
-                                                if let Some(path) = write_target.as_ref()
-                                                    && failed_write_paths.contains(path)
-                                                {
-                                                    ordered[index] = Some(ToolCallResult {
-                                                        call_id: call.id.clone(),
-                                                        result: ToolResult::error(format!(
-                                                            "Skipped: an earlier edit/write to `{path}` in this batch failed; fix the earlier failure before applying dependent edits."
-                                                        )),
-                                                    });
-                                                    index += 1;
-                                                    continue;
-                                                }
+                                                let write_target = batch_write_target(
+                                                    &call,
+                                                    workspace.as_deref(),
+                                                    home.as_deref(),
+                                                );
                                                 let (call_index, result, failures) = run_call(
                                                     runtime.clone(),
                                                     index,
@@ -521,9 +534,9 @@ impl DynPlugin for ToolExecutorPlugin {
                                                 )
                                                 .await;
                                                 if result.result.is_error == Some(true)
-                                                    && let Some(path) = write_target
+                                                    && let Some((key, _)) = write_target
                                                 {
-                                                    failed_write_paths.insert(path);
+                                                    failed_write_paths.insert(key);
                                                 }
                                                 ordered[call_index] = Some(result);
                                                 errors.extend(failures);
@@ -628,6 +641,26 @@ struct CallRuntime {
     turn_id: String,
     request_id: String,
     emit_progress: bool,
+}
+
+fn batch_write_target(
+    call: &ToolCall,
+    workspace: Option<&Path>,
+    home: Option<&Path>,
+) -> Option<(String, String)> {
+    if !matches!(call.name.as_str(), "edit" | "write") {
+        return None;
+    }
+    let raw = call.input.get("path")?.as_str()?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let key = resolved_write_target(call)
+        .and_then(|path| crate::workspace_tools::files::canonical_prefix(path).ok())
+        .or_else(|| fallback_write_target(raw, workspace, home))
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_else(|| raw.trim_start_matches("./").to_owned());
+    Some((key, raw.to_owned()))
 }
 
 fn resolved_write_target(call: &ToolCall) -> Option<PathBuf> {

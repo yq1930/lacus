@@ -634,19 +634,26 @@ async fn open_tunnel_authority(
     let proxy_port = proxy
         .port_or_known_default()
         .ok_or_else(|| WebError::new("connect_failed", "The configured proxy is unusable."))?;
-    let proxy_ip = if let Ok(pip) = proxy_host.parse::<IpAddr>() {
-        pip
+    let proxy_addrs: Vec<SocketAddr> = if let Ok(pip) = proxy_host.parse::<IpAddr>() {
+        vec![SocketAddr::new(pip, proxy_port)]
     } else {
-        tokio::net::lookup_host((proxy_host.as_str(), proxy_port))
+        let addrs: Vec<SocketAddr> = tokio::net::lookup_host((proxy_host.as_str(), proxy_port))
             .await
             .map_err(|_| WebError::new("connect_failed", "The connection failed."))?
-            .next()
-            .map(|addr| addr.ip())
-            .ok_or_else(|| WebError::new("connect_failed", "The connection failed."))?
+            .collect();
+        if addrs.is_empty() {
+            return Err(WebError::new("connect_failed", "The connection failed."));
+        }
+        addrs
     };
-    let tcp = TcpStream::connect(SocketAddr::new(proxy_ip, proxy_port))
-        .await
-        .map_err(|_| WebError::new("connect_failed", "The connection failed."))?;
+    let mut tcp = None;
+    for addr in proxy_addrs {
+        if let Ok(stream) = TcpStream::connect(addr).await {
+            tcp = Some(stream);
+            break;
+        }
+    }
+    let tcp = tcp.ok_or_else(|| WebError::new("connect_failed", "The connection failed."))?;
     let mut stream: Box<dyn AsyncStream> = if proxy.scheme() == "https" {
         connect_tls(Box::new(tcp), &proxy_host).await?
     } else {

@@ -18,12 +18,13 @@ use lacus_agent_capabilities::{
 use lacus_agent_runtime::{
     BranchLifecycle, CollaborationRole, ConfigureControl, ConfigureUpdate, Dispatcher, Names,
     PartRegistry, PartScope, PromptSourceTarget, SessionConfig, Timeline, TimelineIdentity,
+    TimelineQuery, TimelineQueryDirection, TimelineQueryOrderBy, TimelineQueryScope,
     rebuild_facts_without_request_bodies,
 };
 use lacus_agent_types::{
     AgentEvent, ContentBlock, EventKind, ExecStatus, InputBlock, InputMessageData, InputMode,
     Message, MessageContent, MessagePart, ModelId, ModelSelection, PromptDelivery, PromptEntry,
-    Role, ToolCall, ToolContent, TurnOutcome,
+    PromptScope, Role, ToolCall, ToolContent, TurnOutcome,
 };
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
@@ -335,7 +336,44 @@ impl DynPlugin for IntelligenceBoostPlugin {
     }
 }
 
-pub(crate) struct ActiveBoostModel(Mutex<ModelId>);
+struct ActiveBoostModels {
+    default: ModelId,
+    by_branch: HashMap<String, ModelId>,
+}
+
+pub(crate) struct ActiveBoostModel(Mutex<ActiveBoostModels>);
+
+impl ActiveBoostModel {
+    fn new(default: ModelId) -> Self {
+        Self(Mutex::new(ActiveBoostModels {
+            default,
+            by_branch: HashMap::new(),
+        }))
+    }
+
+    fn for_scope(&self, scope: &PromptScope) -> ModelId {
+        let branch_id = match scope {
+            PromptScope::Branch { timeline }
+            | PromptScope::Turn { timeline, .. }
+            | PromptScope::Task { timeline, .. } => timeline.as_str(),
+        };
+        let guard = self.0.lock().unwrap();
+        guard
+            .by_branch
+            .get(branch_id)
+            .cloned()
+            .unwrap_or_else(|| guard.default.clone())
+    }
+
+    fn set_branch(&self, branch_id: &str, model: ModelId) {
+        let mut guard = self.0.lock().unwrap();
+        guard.by_branch.insert(branch_id.to_owned(), model);
+    }
+
+    fn remove_branch(&self, branch_id: &str) {
+        self.0.lock().unwrap().by_branch.remove(branch_id);
+    }
+}
 
 struct IntelligenceBoostSessionPlugin {
     settings: Key<SettingsService>,
@@ -396,10 +434,10 @@ impl DynPlugin for IntelligenceBoostSessionPlugin {
                     text: CRITIC_GUIDE.into(),
                 },
             )?;
-            let active_model = Arc::new(ActiveBoostModel(Mutex::new(ModelId {
+            let active_model = Arc::new(ActiveBoostModel::new(ModelId {
                 provider_id: config.model.provider_id.clone(),
                 model_id: config.model.model_id.clone(),
-            })));
+            }));
             ctx.provide_at(self.active_model.clone(), active_model.clone())?;
             prompts.register(
                 ctx,
@@ -431,7 +469,7 @@ impl LoadPrompt for BoostPromptSource {
     ) -> HostFuture<'_, Option<PromptEntry>> {
         let settings = self.settings.clone();
         let provider = self.provider.clone();
-        let model = self.active_model.0.lock().unwrap().clone();
+        let model = self.active_model.for_scope(&target.scope);
         let is_member = self.is_member;
         Box::pin(async move {
             if target.source != PROMPT_SOURCE {
@@ -625,6 +663,9 @@ impl DynPlugin for IntelligenceBoostBranchPlugin {
             let cleanup = owner.clone();
             ctx.effect(move || async move {
                 drop(settings_sub);
+                if let Some(shared) = &cleanup.active_model {
+                    shared.remove_branch(&cleanup.branch_id);
+                }
                 cleanup.stop.cancel();
                 cleanup.tasks.close();
                 cleanup.tasks.wait().await;
@@ -643,6 +684,7 @@ impl DynPlugin for IntelligenceBoostBranchPlugin {
                 "context/configured",
                 "input/message",
                 "input/applied",
+                "input/deleted",
                 "turn/start",
                 "turn/end",
                 "stop/interrupt",
@@ -665,19 +707,50 @@ impl DynPlugin for IntelligenceBoostBranchPlugin {
                     Arc::new(move || {
                         let owner = rebuild_owner.clone();
                         Box::pin(async move {
+                            // Resolve inherited model along the ancestor Chain first because
+                            // forked branches inherit their parent's `context/configured`.
+                            let inherited_model = owner
+                                .timeline
+                                .query(TimelineQuery {
+                                    omit_request_bodies: true,
+                                    scope: TimelineQueryScope::Chain,
+                                    from_event: None,
+                                    from_sequence: None,
+                                    order_by: TimelineQueryOrderBy::Sequence,
+                                    direction: TimelineQueryDirection::Descending,
+                                    include_publishing: true,
+                                    kinds: vec!["context/configured".into()],
+                                    flags: Vec::new(),
+                                    event_id: None,
+                                    predicate: None,
+                                    limit: std::num::NonZeroU64::MIN,
+                                    offset: 0,
+                                })
+                                .await
+                                .ok()
+                                .and_then(|reply| {
+                                    reply.events.into_iter().find_map(|event| match &event.kind {
+                                        EventKind::ContextConfigured(data) => Some(ModelId {
+                                            provider_id: data.settings.provider_id.clone(),
+                                            model_id: data.settings.model_id.clone(),
+                                        }),
+                                        _ => None,
+                                    })
+                                });
                             let reply =
                                 rebuild_facts_without_request_bodies(&owner.timeline, KEYS).await?;
                             let restored_model = {
                                 let mut state = owner.state.lock().unwrap();
-                                let active_model = state.active_model.clone();
-                                *state = BranchFold::new(active_model, owner.cwd.clone());
+                                let base_model = inherited_model
+                                    .unwrap_or_else(|| state.active_model.clone());
+                                *state = BranchFold::new(base_model, owner.cwd.clone());
                                 for event in &reply.events {
                                     state.apply(event);
                                 }
                                 state.active_model.clone()
                             };
                             if let Some(shared) = &owner.active_model {
-                                *shared.0.lock().unwrap() = restored_model;
+                                shared.set_branch(&owner.branch_id, restored_model);
                             }
                             Ok(reply.through)
                         })
@@ -699,7 +772,7 @@ impl DynPlugin for IntelligenceBoostBranchPlugin {
                             };
                             if let Some(model) = model_changed {
                                 if let Some(shared) = &owner.active_model {
-                                    *shared.0.lock().unwrap() = model;
+                                    shared.set_branch(&owner.branch_id, model);
                                 }
                                 let refresher = owner.clone();
                                 owner.tasks.spawn(async move {
@@ -766,6 +839,11 @@ struct BranchFold {
     pending_calls: HashMap<String, ToolCall>,
     /// Running background `exec` tasks keyed by `task_id` -> `(command, started_seq)`.
     pending_bg_execs: HashMap<String, (String, u64)>,
+    /// Queued operator inputs not yet applied to a turn (`input_id` -> prompt text).
+    pending_queued_operator_inputs: HashMap<String, String>,
+    /// Set when a new queued operator prompt is applied so the next `turn/start`
+    /// starts a fresh task audit scope without wiping an in-flight turn.
+    reset_task_on_next_turn: bool,
     /// Turn-scoped telemetry reset at each `turn/start`.
     turn: TurnTelemetry,
 }
@@ -787,6 +865,8 @@ impl BranchFold {
             critic_follow_ups: 0,
             pending_calls: HashMap::new(),
             pending_bg_execs: HashMap::new(),
+            pending_queued_operator_inputs: HashMap::new(),
+            reset_task_on_next_turn: false,
             turn: TurnTelemetry::default(),
         }
     }
@@ -1009,23 +1089,26 @@ impl BranchFold {
                 if let Some(user) = &data.user {
                     let text = extract_user_input_text(user);
                     if !text.is_empty() {
-                        self.operator_input_seq = event.sequence;
-                        if self.recent_operator_prompts.len() >= MAX_RECENT_OPERATOR_PROMPTS {
-                            self.recent_operator_prompts.pop_front();
+                        match data.effective_mode() {
+                            InputMode::Queue => {
+                                self.pending_queued_operator_inputs
+                                    .insert(event.id.clone(), text);
+                                if !self.turn.active {
+                                    self.operator_input_seq = event.sequence;
+                                }
+                            }
+                            InputMode::Steer | InputMode::Append => {
+                                if self.recent_operator_prompts.len() >= MAX_RECENT_OPERATOR_PROMPTS
+                                {
+                                    self.recent_operator_prompts.pop_front();
+                                }
+                                self.recent_operator_prompts.push_back(text);
+                                if !self.turn.active {
+                                    self.operator_input_seq = event.sequence;
+                                    self.reset_task_on_next_turn = true;
+                                }
+                            }
                         }
-                        self.recent_operator_prompts.push_back(text);
-                        self.gate_follow_ups = 0;
-                        self.critic_follow_ups = 0;
-                        self.turn.task_code_files.clear();
-                        self.turn.task_file_diffs.clear();
-                        self.turn.task_exec_history.clear();
-                        self.turn.task_unresolved_diagnostics.clear();
-                        self.turn.task_last_edit_seq = 0;
-                        self.turn.task_last_passing_verify_exec_seq = 0;
-                        self.turn.task_last_exec_failed = None;
-                        self.turn.task_last_failed_was_test = false;
-                        self.turn.task_edited_test_file = false;
-                        self.turn.introduced_stubs.clear();
                     }
                 } else {
                     for block in &data.blocks {
@@ -1038,34 +1121,60 @@ impl BranchFold {
                     }
                 }
             }
+            EventKind::InputDeleted(data) => {
+                self.pending_queued_operator_inputs.remove(&data.input_id);
+            }
+            EventKind::InputApplied(data) => {
+                if let Some(text) = self.pending_queued_operator_inputs.remove(&data.input_id) {
+                    if self.recent_operator_prompts.len() >= MAX_RECENT_OPERATOR_PROMPTS {
+                        self.recent_operator_prompts.pop_front();
+                    }
+                    self.recent_operator_prompts.push_back(text);
+                    let mode = data.mode.unwrap_or(InputMode::Queue);
+                    if mode == InputMode::Queue {
+                        self.operator_input_seq = event.sequence;
+                        self.reset_task_on_next_turn = true;
+                    }
+                }
+            }
             EventKind::TurnStart(_) => {
                 self.turn_start_seq = event.sequence;
-                let task_code_files = std::mem::take(&mut self.turn.task_code_files);
-                let task_file_diffs = std::mem::take(&mut self.turn.task_file_diffs);
-                let task_exec_history = std::mem::take(&mut self.turn.task_exec_history);
-                let task_unresolved_diagnostics =
-                    std::mem::take(&mut self.turn.task_unresolved_diagnostics);
-                let task_last_edit_seq = self.turn.task_last_edit_seq;
-                let task_last_passing_verify_exec_seq = self.turn.task_last_passing_verify_exec_seq;
-                let task_last_exec_failed = self.turn.task_last_exec_failed.take();
-                let task_last_failed_was_test = self.turn.task_last_failed_was_test;
-                let task_edited_test_file = self.turn.task_edited_test_file;
-                let introduced_stubs = std::mem::take(&mut self.turn.introduced_stubs);
                 self.pending_calls.clear();
-                self.turn = TurnTelemetry {
-                    active: true,
-                    task_code_files,
-                    task_file_diffs,
-                    task_exec_history,
-                    task_unresolved_diagnostics,
-                    task_last_edit_seq,
-                    task_last_passing_verify_exec_seq,
-                    task_last_exec_failed,
-                    task_last_failed_was_test,
-                    task_edited_test_file,
-                    introduced_stubs,
-                    ..TurnTelemetry::default()
-                };
+                if std::mem::take(&mut self.reset_task_on_next_turn) {
+                    self.gate_follow_ups = 0;
+                    self.critic_follow_ups = 0;
+                    self.turn = TurnTelemetry {
+                        active: true,
+                        ..TurnTelemetry::default()
+                    };
+                } else {
+                    let task_code_files = std::mem::take(&mut self.turn.task_code_files);
+                    let task_file_diffs = std::mem::take(&mut self.turn.task_file_diffs);
+                    let task_exec_history = std::mem::take(&mut self.turn.task_exec_history);
+                    let task_unresolved_diagnostics =
+                        std::mem::take(&mut self.turn.task_unresolved_diagnostics);
+                    let task_last_edit_seq = self.turn.task_last_edit_seq;
+                    let task_last_passing_verify_exec_seq =
+                        self.turn.task_last_passing_verify_exec_seq;
+                    let task_last_exec_failed = self.turn.task_last_exec_failed.take();
+                    let task_last_failed_was_test = self.turn.task_last_failed_was_test;
+                    let task_edited_test_file = self.turn.task_edited_test_file;
+                    let introduced_stubs = std::mem::take(&mut self.turn.introduced_stubs);
+                    self.turn = TurnTelemetry {
+                        active: true,
+                        task_code_files,
+                        task_file_diffs,
+                        task_exec_history,
+                        task_unresolved_diagnostics,
+                        task_last_edit_seq,
+                        task_last_passing_verify_exec_seq,
+                        task_last_exec_failed,
+                        task_last_failed_was_test,
+                        task_edited_test_file,
+                        introduced_stubs,
+                        ..TurnTelemetry::default()
+                    };
+                }
             }
             EventKind::ModelStart(_) => {
                 if self.turn.active {
@@ -1372,10 +1481,9 @@ impl BranchOwner {
     fn branch_moved_on(&self, turn_start_seq: u64, trigger_seq: u64) -> bool {
         let state = self.state.lock().unwrap();
         state.turn_start_seq > turn_start_seq
-            || state.interrupted_seq > turn_start_seq
-            || state.operator_input_seq > turn_start_seq
             || state.interrupted_seq > trigger_seq
             || state.operator_input_seq > trigger_seq
+            || !state.pending_queued_operator_inputs.is_empty()
     }
 
     async fn evaluate_turn(self: Arc<Self>, snapshot: TurnAuditSnapshot) {

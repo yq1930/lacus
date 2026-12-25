@@ -1023,7 +1023,7 @@ impl ShellScan {
                     0
                 };
                 let mut logical = first[strip..].to_owned();
-                let mut origin_of_line: Vec<usize> = (0..first.len())
+                let mut origin_of_line: Vec<usize> = (0..first.chars().count())
                     .map(|offset| start + offset)
                     .skip(strip)
                     .collect();
@@ -1038,7 +1038,8 @@ impl ShellScan {
                         break;
                     };
                     logical.push_str(&next);
-                    origin_of_line.extend((0..next.len()).map(|offset| next_start + offset));
+                    origin_of_line
+                        .extend((0..next.chars().count()).map(|offset| next_start + offset));
                     joined = true;
                     last_terminated = terminated;
                 }

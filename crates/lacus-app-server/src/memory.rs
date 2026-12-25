@@ -1405,6 +1405,7 @@ impl DynPlugin for MemoryBranchPlugin {
             let configure = ctx.require_at(&self.configure)?;
             let lifecycle = ctx.cancellation_token();
             let (wake, mut changed) = watch::channel(());
+            let refresh_instructions = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let wake_mem = wake.clone();
             let sub_mem = ctx
                 .listen::<MemoryChanged>()
@@ -1413,10 +1414,12 @@ impl DynPlugin for MemoryBranchPlugin {
                     wake_mem.send_replace(());
                     async { Ok(None) }
                 })?;
+            let refresh_on_settings = refresh_instructions.clone();
             let sub_settings = ctx
                 .listen::<SettingsChanged>()
                 .name(settings_changes(SOURCE))
                 .on(move |_, _| {
+                    refresh_on_settings.store(true, std::sync::atomic::Ordering::SeqCst);
                     wake.send_replace(());
                     async { Ok(None) }
                 })?;
@@ -1433,8 +1436,15 @@ impl DynPlugin for MemoryBranchPlugin {
                         _ = phase.closing() => return,
                         result = changed.changed() => if result.is_err() { return },
                     }
+                    let include_instructions =
+                        refresh_instructions.swap(false, std::sync::atomic::Ordering::SeqCst);
+                    let sources = if include_instructions {
+                        targets([INSTRUCTIONS, INDEX])
+                    } else {
+                        targets([INDEX])
+                    };
                     let update = ConfigureUpdate {
-                        sources: targets([INDEX]),
+                        sources,
                         model: None,
                     };
                     tokio::select! {

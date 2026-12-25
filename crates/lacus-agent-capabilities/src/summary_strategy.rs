@@ -75,7 +75,10 @@ pub struct TargetRule {
 impl TargetRule {
     fn tokens(self, model: &dyn ContextModel) -> f64 {
         let output = model.output_tokens();
-        let budget = model.context_window() - output;
+        let full = (model.context_window() - output).max(0.);
+        let budget = model.auto_compact_window().map_or(full, |window| {
+            (window as f64 - output).clamp(0., full)
+        });
         let target = (self.output_share * output).min(self.input_share * budget);
         (target / 100.).floor() * 100.
     }
@@ -253,7 +256,7 @@ impl SummaryStrategy {
             && self.system_prompt.is_none()
             && !input.request.messages.is_empty()
             && let Some(summary) = self
-                .fork_summary(&input, &cut.retain_from, target, stats, cancel)
+                .fork_summary(&input, cut.entry, target, stats, cancel)
                 .await?
         {
             let replacement = summary_message(&summary);
@@ -490,7 +493,7 @@ impl SummaryStrategy {
     fn fork_request(
         &self,
         input: &CompactionInput,
-        retain_from: &str,
+        retain_idx: usize,
         target: Option<f64>,
     ) -> Arc<ModelRequest> {
         let mut request = (*input.request).clone();
@@ -504,7 +507,7 @@ impl SummaryStrategy {
         };
         cap_side_max_tokens(&mut request, fork_cap);
         let prefix_len = request.messages.len();
-        let retain_hint = retain_boundary_hint(&input.history, retain_from);
+        let retain_hint = retain_boundary_hint(&input.history, retain_idx);
         request.messages.push(Arc::new(Message::text(
             Role::User,
             self.fork_instruction(target, retain_hint.as_deref()),
@@ -533,12 +536,12 @@ impl SummaryStrategy {
     async fn fork_summary(
         &self,
         input: &CompactionInput,
-        retain_from: &str,
+        retain_idx: usize,
         target: Option<f64>,
         stats: &mut Stats,
         cancel: &CancellationToken,
     ) -> Result<Option<String>, HostError> {
-        let request = self.fork_request(input, retain_from, target);
+        let request = self.fork_request(input, retain_idx, target);
         // Check against the fork's actual bounded output budget (<= 8192) rather
         // than the full conversation output allowance so recovery compactions
         // still reuse the warm KV prefix instead of falling back to uncached fold().
@@ -1167,8 +1170,10 @@ fn fork_uses_heavy_reasoning(request: &ModelRequest) -> bool {
 
 /// Builds a short boundary anchor naming where the retained tail starts so a
 /// cache-safe fork summary does not repeat messages that remain verbatim.
-fn retain_boundary_hint(history: &[crate::history::HistoryEntry], retain_from: &str) -> Option<String> {
-    let retain_idx = history.iter().position(|entry| entry.id == retain_from)?;
+fn retain_boundary_hint(history: &[crate::history::HistoryEntry], retain_idx: usize) -> Option<String> {
+    if retain_idx >= history.len() {
+        return None;
+    }
     let retained_count = history.len().saturating_sub(retain_idx);
     if retained_count == 0 {
         return None;

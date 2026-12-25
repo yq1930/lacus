@@ -1197,6 +1197,7 @@ async fn replay_one(
                 total_tokens: 0.,
                 cache_read_tokens: None,
                 cache_write_tokens: None,
+                cache_write_1h_tokens: None,
                 reasoning_tokens: None,
                 cost: None,
                 currency: None,

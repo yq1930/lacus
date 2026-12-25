@@ -205,6 +205,7 @@ pub struct McpSession {
     deferred: Mutex<DeferredCatalog>,
     session_id: String,
     tool_host: Option<Key<ToolHost>>,
+    tree: Option<Key<TreeCommands>>,
 }
 
 struct DeferredCatalog {
@@ -580,27 +581,32 @@ impl McpSession {
                     .unwrap_or_default();
                 let normalized_name = normalize_tool_name(&tool.name);
                 let normalized_orig = normalize_tool_name(&tool.original);
+                let query_has_alnum = normalized_query.chars().any(|c| c.is_ascii_alphanumeric());
                 let mut score = 0i32;
                 if orig_lower == query_lower
                     || name_lower == query_lower
-                    || normalized_orig == normalized_query
-                    || normalized_name == normalized_query
+                    || (query_has_alnum
+                        && (normalized_orig == normalized_query
+                            || normalized_name == normalized_query))
                 {
                     score += 10_000;
                 }
                 let mut matched_tokens = 0usize;
                 for token in &tokens {
                     let normalized_token = normalize_tool_name(token);
+                    let token_has_alnum =
+                        normalized_token.chars().any(|c| c.is_ascii_alphanumeric());
                     let prop_hit = prop_keys.iter().any(|(raw, norm)| {
                         raw.contains(token)
-                            || (!normalized_token.is_empty() && norm.contains(&normalized_token))
+                            || (token_has_alnum && norm.contains(&normalized_token))
                     });
                     let found = server_lower.contains(token)
                         || orig_lower.contains(token)
                         || name_lower.contains(token)
                         || desc_lower.contains(token)
-                        || normalized_orig.contains(&normalized_token)
-                        || normalized_name.contains(&normalized_token)
+                        || (token_has_alnum
+                            && (normalized_orig.contains(&normalized_token)
+                                || normalized_name.contains(&normalized_token)))
                         || prop_hit;
                     if !found {
                         continue;
@@ -608,14 +614,16 @@ impl McpSession {
                     matched_tokens += 1;
                     if orig_lower == *token
                         || name_lower == *token
-                        || normalized_orig == normalized_token
-                        || normalized_name == normalized_token
+                        || (token_has_alnum
+                            && (normalized_orig == normalized_token
+                                || normalized_name == normalized_token))
                     {
                         score += 1_000;
                     } else if orig_lower.contains(token)
                         || name_lower.contains(token)
-                        || normalized_orig.contains(&normalized_token)
-                        || normalized_name.contains(&normalized_token)
+                        || (token_has_alnum
+                            && (normalized_orig.contains(&normalized_token)
+                                || normalized_name.contains(&normalized_token)))
                     {
                         score += 200;
                     }
@@ -1081,7 +1089,7 @@ fn mcp_defer_threshold() -> usize {
 /// across all session branches from each branch's latest adopted configuration,
 /// so both main and forked branches keep the same tool list and KV-cache prefix.
 async fn hydrate_activated(owner: &McpSession) {
-    let Some(tree) = owner.ctx.get::<TreeCommands>() else {
+    let Some(tree) = owner.tree.as_ref().and_then(|key| owner.ctx.get_at(key)) else {
         return;
     };
     let mut branches: Vec<String> = tree.list().into_iter().map(|info| info.id).collect();
@@ -1282,12 +1290,17 @@ pub struct McpSessionPlugin {
     lifecycle: Key<SessionLifecycle>,
     tools: Key<ToolRegistry>,
     tool_host: Option<Key<ToolHost>>,
+    tree: Option<Key<TreeCommands>>,
 }
 impl McpSessionPlugin {
     pub fn new(names: &Names<'_>) -> Result<Self, Error> {
         let tool_host = names
             .registered::<ToolHost>()
             .then(|| names.key::<ToolHost>())
+            .transpose()?;
+        let tree = names
+            .registered::<TreeCommands>()
+            .then(|| names.key::<TreeCommands>())
             .transpose()?;
         Ok(Self {
             session: names.instance(SESSION_GROUP)?,
@@ -1299,6 +1312,7 @@ impl McpSessionPlugin {
             lifecycle: names.key()?,
             tools: names.key()?,
             tool_host,
+            tree,
         })
     }
 }
@@ -1345,6 +1359,7 @@ impl DynPlugin for McpSessionPlugin {
                     deferred: Mutex::new(DeferredCatalog::new()),
                     session_id,
                     tool_host: self.tool_host.clone(),
+                    tree: self.tree.clone(),
                 });
                 let cleanup = owner.clone();
                 ctx.effect(move || async move {
@@ -1385,6 +1400,7 @@ impl DynPlugin for McpSessionPlugin {
                 deferred: Mutex::new(DeferredCatalog::new()),
                 session_id,
                 tool_host: self.tool_host.clone(),
+                tree: self.tree.clone(),
             });
             let refresh = owner.refresh.subscribe();
             let tasks = TaskTracker::new();

@@ -1671,6 +1671,8 @@ fn strip_jsonc_comments_and_trailing_commas(input: &str) -> String {
             }
             if i + 1 < bytes.len() {
                 i += 2;
+            } else {
+                i = bytes.len();
             }
             continue;
         }
@@ -1785,7 +1787,7 @@ async fn quick_syntax_check(file: &Path, extension: &str, text: &str) -> Option<
                 "python3",
                 &[
                     "-c",
-                    "import sys\ntry:\n import yaml\nexcept ImportError:\n sys.exit(0)\nyaml.safe_load(open(sys.argv[1], encoding='utf-8'))",
+                    "import sys\ntry:\n import yaml\nexcept ImportError:\n sys.exit(0)\nwith open(sys.argv[1], encoding='utf-8') as f:\n list(yaml.safe_load_all(f))",
                 ],
                 file,
                 "yaml",
@@ -1819,12 +1821,22 @@ async fn run_quick_checker(
         return None;
     }
     let stderr = String::from_utf8_lossy(&output.stderr);
-    let lines: Vec<&str> = stderr
+    let mut lines: Vec<&str> = stderr
         .lines()
         .map(str::trim)
         .filter(|line| !line.is_empty())
         .take(6)
         .collect();
+    let stdout;
+    if lines.is_empty() {
+        stdout = String::from_utf8_lossy(&output.stdout);
+        lines = stdout
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .take(6)
+            .collect();
+    }
     if lines.is_empty() {
         return None;
     }

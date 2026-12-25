@@ -1277,8 +1277,14 @@ fn reindent_proportional(new_lines: &[&str], old: &[&str], block: &[&str]) -> Op
             if old_unit == block_unit {
                 continue;
             }
+            let same_space_family = matches!(
+                (old_unit, block_unit),
+                (IndentUnit::Spaces(_), IndentUnit::Spaces(_))
+            );
             let mut offset: Option<isize> = None;
             let mut matched = true;
+            let mut distinct_old_levels = std::collections::HashSet::new();
+            let mut any_non_zero_indent = false;
             for (old_l, blk_l) in old.iter().zip(block) {
                 if old_l.trim().is_empty() {
                     continue;
@@ -1291,6 +1297,10 @@ fn reindent_proportional(new_lines: &[&str], old: &[&str], block: &[&str]) -> Op
                     matched = false;
                     break;
                 };
+                distinct_old_levels.insert(old_lvl);
+                if old_lvl > 0 || blk_lvl > 0 {
+                    any_non_zero_indent = true;
+                }
                 let diff = blk_lvl as isize - old_lvl as isize;
                 match offset {
                     None => offset = Some(diff),
@@ -1304,7 +1314,13 @@ fn reindent_proportional(new_lines: &[&str], old: &[&str], block: &[&str]) -> Op
             let Some(level_offset) = offset else {
                 continue;
             };
-            if !matched {
+            // Between two space widths (e.g. 2 vs 4 spaces), a single indentation
+            // level in `old` cannot distinguish proportional scaling from a plain
+            // constant shift; require >= 2 distinct levels in `old`.
+            if !matched
+                || !any_non_zero_indent
+                || (same_space_family && distinct_old_levels.len() < 2)
+            {
                 continue;
             }
             let mut out = Vec::with_capacity(new_lines.len());
@@ -1341,18 +1357,7 @@ fn reindent_proportional(new_lines: &[&str], old: &[&str], block: &[&str]) -> Op
 fn reindent(new_text: &str, old: &[&str], block: &[&str]) -> Option<String> {
     let (old_indent, block_indent) = (common_indent(old), common_indent(block));
     let new_lines: Vec<&str> = new_text.split('\n').collect();
-    if old_indent == block_indent && old.iter().zip(block).all(|(o, b)| o.trim().is_empty() || leading_ws(o) == leading_ws(b)) {
-        return None;
-    }
-    if common_indent(&new_lines) == block_indent
-        && old.iter().zip(block).all(|(o, b)| o.trim().is_empty() || leading_ws(o) == leading_ws(b))
-    {
-        return None;
-    }
-    if let Some(mapped) = reindent_proportional(&new_lines, old, block) {
-        return Some(mapped);
-    }
-    if old_indent == block_indent || common_indent(&new_lines) == block_indent {
+    if old.iter().zip(block).all(|(o, b)| o.trim().is_empty() || leading_ws(o) == leading_ws(b)) {
         return None;
     }
     let shifted = |line: &str, indent: &str| {
@@ -1360,19 +1365,35 @@ fn reindent(new_text: &str, old: &[&str], block: &[&str]) -> Option<String> {
             .trim_end()
             .to_owned()
     };
-    let uniform = old.iter().zip(block).all(|(old, block)| {
-        old.trim().is_empty() || shifted(old, old_indent) == shifted(block, block_indent)
-    });
-    uniform.then(|| {
-        new_lines
-            .iter()
-            .map(|line| match line.strip_prefix(old_indent) {
-                Some(rest) if !line.trim().is_empty() => format!("{block_indent}{rest}"),
-                _ => (*line).to_owned(),
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
-    })
+    let uniform = old_indent != block_indent
+        && old.iter().zip(block).all(|(old, block)| {
+            old.trim().is_empty() || shifted(old, old_indent) == shifted(block, block_indent)
+        });
+    if uniform {
+        if common_indent(&new_lines) == block_indent {
+            return None;
+        }
+        return Some(
+            new_lines
+                .iter()
+                .map(|line| match line.strip_prefix(old_indent) {
+                    Some(rest) if !line.trim().is_empty() => format!("{block_indent}{rest}"),
+                    _ => (*line).to_owned(),
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
+    }
+    if common_indent(&new_lines) == block_indent
+        && !block_indent.is_empty()
+        && new_lines.iter().all(|line| {
+            line.trim().is_empty()
+                || (leading_ws(line).contains('\t') == block_indent.contains('\t'))
+        })
+    {
+        return None;
+    }
+    reindent_proportional(&new_lines, old, block)
 }
 
 /// The not-found refusal, naming the lines that come closest so the model can

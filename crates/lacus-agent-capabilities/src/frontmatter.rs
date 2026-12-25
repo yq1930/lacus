@@ -193,7 +193,10 @@ fn collect_indented_block(lines: &[&str], start: usize) -> (Vec<String>, usize) 
             j += 1;
             continue;
         }
-        let leading = raw.len() - raw.trim_start().len();
+        let leading = raw.bytes().take_while(|&b| b == b' ' || b == b'\t').count();
+        if leading == 0 {
+            break;
+        }
         let indent = *indent.get_or_insert(leading);
         if leading < indent {
             break;
