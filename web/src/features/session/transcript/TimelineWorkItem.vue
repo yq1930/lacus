@@ -426,12 +426,19 @@ watch(() => props.item.id, () => {
   jsonRaw.value = {}
 })
 
+function shownSectionText(section: PanelSection): string {
+  if (section.body === "pre" && jsonSections.value[section.id] !== undefined && jsonRaw.value[section.id] !== true) {
+    return shown.value(jsonSections.value[section.id]!)
+  }
+  return shown.value(displaySection(section))
+}
+
 function sectionLineList(section: PanelSection): string[] {
   if (section.body === "lines") {
     if (sectionExpanded(section) && section.rawCopy !== undefined) return shown.value(section.rawCopy).split("\n")
     if (section.displayLines !== undefined) return section.displayLines.map((line) => shown.value(line.text))
   }
-  return shown.value(displaySection(section)).split("\n")
+  return shownSectionText(section).split("\n")
 }
 const filterableSections = computed(() => new Set(sections.value
   .filter((section) => (section.body === "pre" || section.body === "lines") && sectionLineList(section).length > FILTER_MIN_LINES)
@@ -476,7 +483,7 @@ const filteredSections = computed(() => {
       })
     } else {
       sectionLineList(section).forEach((text, index) => {
-        rawEntries.push({ number: String(index + 1), text: stripAnsi(shown.value(text)) })
+        rawEntries.push({ number: String(index + 1), text: stripAnsi(text) })
       })
     }
     if (query === "") {

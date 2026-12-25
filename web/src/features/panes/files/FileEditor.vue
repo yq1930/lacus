@@ -173,6 +173,7 @@ function onKey(event: KeyboardEvent): void {
   if (event.key === "Tab") {
     event.preventDefault()
     if (event.shiftKey) outdent()
+    else if (element.selectionStart !== element.selectionEnd && element.value.slice(element.selectionStart, element.selectionEnd).includes("\n")) indentSelection()
     else insert(indent.value)
   } else if (event.key === "Enter" && !event.shiftKey) {
     // A new line keeps the indent of the one it breaks.
@@ -182,6 +183,73 @@ function onKey(event: KeyboardEvent): void {
     event.preventDefault()
     insert(`\n${leading}`)
   }
+}
+
+/** Adds one indent to each line covered by a multiline selection, keeping undo and selection intact. */
+function indentSelection(): void {
+  const element = field.value
+  if (element === undefined) return
+  const value = element.value
+  const start = element.selectionStart
+  const end = element.selectionEnd
+  const lineStart = value.lastIndexOf("\n", start - 1) + 1
+  let lineEnd = value.indexOf("\n", end)
+  if (lineEnd === -1) lineEnd = value.length
+  if (end > start && value[end - 1] === "\n") lineEnd = end - 1
+  if (lineEnd < lineStart) return
+  const covered = value.slice(lineStart, lineEnd).split("\n")
+  const unit = indent.value
+  const added: number[] = []
+  const indented = covered.map((line) => {
+    if (line === "") {
+      added.push(0)
+      return line
+    }
+    added.push(unit.length)
+    return `${unit}${line}`
+  })
+  const starts: number[] = []
+  let offset = lineStart
+  for (const line of covered) {
+    starts.push(offset)
+    offset += line.length + 1
+  }
+  const mapPosition = (at: number): number => {
+    let shift = 0
+    for (let index = 0; index < covered.length; index++) {
+      const lineStartAt = starts[index]!
+      const extra = added[index]!
+      if (at < lineStartAt) return at + shift
+      shift += extra
+      if (at <= lineStartAt + covered[index]!.length) return at + shift
+    }
+    return at + shift
+  }
+  const replaced = indented.join("\n")
+  element.setSelectionRange(lineStart, lineEnd)
+  insert(replaced)
+  element.setSelectionRange(mapPosition(start), mapPosition(end))
+  emit("select")
+  reportCaret()
+}
+
+/** Replaces `[start, end)` through the browser's edit path so Undo (`⌘Z`) stays intact. */
+function replaceRange(start: number, end: number, replacement: string): boolean {
+  const element = field.value
+  if (element === undefined) return false
+  const clampedStart = Math.max(0, Math.min(start, element.value.length))
+  const clampedEnd = Math.max(clampedStart, Math.min(end, element.value.length))
+  const previousActive = typeof document !== "undefined" ? document.activeElement : null
+  element.focus({ preventScroll: true })
+  element.setSelectionRange(clampedStart, clampedEnd)
+  insert(replacement)
+  const after = clampedStart + replacement.length
+  element.setSelectionRange(after, after)
+  if (previousActive instanceof HTMLElement && previousActive !== element && previousActive.isConnected) {
+    previousActive.focus({ preventScroll: true })
+  }
+  reportCaret()
+  return true
 }
 
 /** Removes one indent from each covered line, keeping the browser's undo stack and the selection. */
@@ -275,7 +343,7 @@ function collapse(): void {
   if (element !== undefined) element.setSelectionRange(element.selectionEnd, element.selectionEnd)
 }
 
-defineExpose({ selection, focusLine, scrollToLine, collapse })
+defineExpose({ selection, focusLine, scrollToLine, collapse, replaceRange })
 
 onMounted(() => { reportCaret() })
 </script>

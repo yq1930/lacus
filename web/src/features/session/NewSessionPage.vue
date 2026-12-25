@@ -76,9 +76,47 @@ watch([() => ui.newSessionText, composer], ([request, panel]) => {
 let mounted = true
 onBeforeUnmount(() => { mounted = false })
 
-/** Files dragged in from Finder over this page, while the composer can take them. */
+/** Files dragged in from Finder or the browser over this page, while the composer can take them. */
 const pageEl = ref<HTMLElement>()
 const dropping = ref(false)
+let dragDepth = 0
+
+function hasDraggedFiles(event: DragEvent): boolean {
+  return Array.from(event.dataTransfer?.types ?? []).includes("Files")
+}
+
+function onDragEnter(event: DragEvent): void {
+  if (!hasDraggedFiles(event) || composer.value === undefined) return
+  event.preventDefault()
+  dragDepth++
+  dropping.value = true
+}
+
+function onDragOver(event: DragEvent): void {
+  if (!hasDraggedFiles(event) || composer.value === undefined) return
+  event.preventDefault()
+  if (event.dataTransfer !== null) event.dataTransfer.dropEffect = "copy"
+}
+
+function onDragLeave(event: DragEvent): void {
+  if (!dropping.value) return
+  if (event.currentTarget === pageEl.value) {
+    dragDepth = Math.max(0, dragDepth - 1)
+    if (dragDepth === 0) dropping.value = false
+  }
+}
+
+function onDrop(event: DragEvent): void {
+  if (!hasDraggedFiles(event)) return
+  event.preventDefault()
+  dragDepth = 0
+  dropping.value = false
+  const files = Array.from(event.dataTransfer?.files ?? [])
+  if (files.length > 0 && composer.value !== undefined) {
+    composer.value.attach(files)
+    composer.value.focus()
+  }
+}
 
 function inPane(x: number, y: number): boolean {
   const box = pageEl.value?.getBoundingClientRect()
@@ -134,7 +172,14 @@ const worktree = ref(false)
 const branch = ref("")
 /** The branch a new worktree gets when none is typed. */
 const suggestedBranch = `lacus/${datedName()}`
-watch(cwd, (dir) => { if (dir !== "") void git.inspect([dir]) }, { immediate: true })
+watch(cwd, (dir, prev) => {
+  if (prev !== undefined && dir !== prev) {
+    branch.value = ""
+    if (dir === "") worktree.value = false
+  }
+  if (dir !== "") void git.inspect([dir])
+}, { immediate: true })
+watch(inRepository, (repo) => { if (!repo) worktree.value = false })
 const listSkills = computed(() => {
   if (!connection.supports("skills.catalog")) return undefined
   const scope = cwd.value === "" ? {} : { cwd: cwd.value }
@@ -302,7 +347,7 @@ function modelFailure(cause: unknown): unknown {
 </script>
 
 <template>
-  <section ref="pageEl" class="new-session-page">
+  <section ref="pageEl" class="new-session-page" @dragenter="onDragEnter" @dragover="onDragOver" @dragleave="onDragLeave" @drop="onDrop">
     <div class="new-session-dragbar" data-tauri-drag-region="deep" aria-hidden="true" />
     <div class="new-session-body app-scroll-viewport">
       <div class="new-session-stage">

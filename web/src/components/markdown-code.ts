@@ -592,52 +592,63 @@ export function createMarkdownTable(tableComponent: Component): Component {
       const filterActive = computed(() => rows.value >= 6 && props.node.loading !== true)
       const query = ref("")
       const normalizedQuery = computed(() => query.value.trim().toLocaleLowerCase())
+      const sortCol = ref<number>()
+      const sortDir = ref<"ascending" | "descending">("ascending")
       const shownRows = computed(() => {
         const needle = normalizedQuery.value
         if (needle === "") return bodyRows.value
         return bodyRows.value.filter((row) => (row.cells ?? []).some((cell) => tableCellText(cell).toLocaleLowerCase().includes(needle)))
       })
-      const renderedNode = computed<MarkdownTableNode>(() => filterActive.value && normalizedQuery.value !== ""
-        ? { ...props.node, rows: shownRows.value }
-        : props.node)
+      function isColumnNumeric(tableBody: readonly MarkdownTableRow[], col: number): boolean {
+        let numericCount = 0
+        let nonEmptyCount = 0
+        for (const row of tableBody) {
+          const cell = row.cells?.[col]
+          if (cell === undefined) continue
+          const text = tableCellText(cell)
+          if (text === "") continue
+          nonEmptyCount++
+          if (parseNumericCell(text) !== undefined) numericCount++
+        }
+        return nonEmptyCount > 0 && numericCount === nonEmptyCount
+      }
+      const renderedNode = computed<MarkdownTableNode>(() => {
+        const filtered = filterActive.value && normalizedQuery.value !== "" ? shownRows.value : bodyRows.value
+        const col = sortCol.value
+        if (col === undefined) {
+          return filtered === bodyRows.value ? props.node : { ...props.node, rows: filtered }
+        }
+        const numeric = isColumnNumeric(filtered, col)
+        const factor = sortDir.value === "ascending" ? 1 : -1
+        const sorted = [...filtered].sort((a, b) => {
+          const aText = a.cells?.[col] === undefined ? "" : tableCellText(a.cells[col]!)
+          const bText = b.cells?.[col] === undefined ? "" : tableCellText(b.cells[col]!)
+          if (numeric) {
+            const aNum = parseNumericCell(aText)
+            const bNum = parseNumericCell(bText)
+            if (aNum !== undefined && bNum !== undefined) return factor * (aNum - bNum)
+            if (aNum !== undefined) return -1
+            if (bNum !== undefined) return 1
+          }
+          return factor * tableCollator.compare(aText, bText)
+        })
+        return { ...props.node, rows: sorted }
+      })
       const filterEmpty = computed(() => filterActive.value && normalizedQuery.value !== "" && bodyRows.value.length > 0 && shownRows.value.length === 0)
 
-      function sortByHeaderButton(table: HTMLTableElement, button: HTMLButtonElement): void {
+      function sortByHeaderButton(_table: HTMLTableElement, button: HTMLButtonElement): void {
         const th = button.closest("th")
-        const tbody = table.tBodies[0]
-        const headRow = table.tHead?.rows[0]
-        if (th === null || tbody === undefined || headRow === undefined) return
-        const direction = th.getAttribute("aria-sort") === "ascending" ? "descending" : "ascending"
-        for (const header of headRow.cells) header.removeAttribute("aria-sort")
-        th.setAttribute("aria-sort", direction)
+        if (th === null) return
         const colIndex = th.cellIndex
-        const numeric = th.dataset.type === "number"
-        const factor = direction === "ascending" ? 1 : -1
-        const entries = [...tbody.rows].map((row) => {
-          const cell = row.cells[colIndex]
-          const raw = cell?.dataset.value ?? cell?.textContent?.trim() ?? ""
-          return { row, raw, num: numeric ? Number(raw) : Number.NaN }
-        })
-        entries.sort((a, b) => {
-          if (numeric) {
-            const aValid = Number.isFinite(a.num)
-            const bValid = Number.isFinite(b.num)
-            if (aValid && bValid) return factor * (a.num - b.num)
-            if (aValid) return -1
-            if (bValid) return 1
-          }
-          return factor * tableCollator.compare(a.raw, b.raw)
-        })
-        const moveBefore = (tbody as HTMLElement & { moveBefore?: (node: Node, child: Node | null) => void }).moveBefore
-        for (const { row } of entries) {
-          if (typeof moveBefore === "function") moveBefore.call(tbody, row, null)
-          else tbody.appendChild(row)
-        }
+        const direction = sortCol.value === colIndex && sortDir.value === "ascending" ? "descending" : "ascending"
+        sortCol.value = colIndex
+        sortDir.value = direction
+        const count = renderedNode.value.rows?.length ?? 0
         if (statusEl.value !== undefined) {
           statusEl.value.textContent = t("markdown.tableSorted", {
             column: button.textContent?.trim() ?? "",
             direction: t(direction === "ascending" ? "markdown.sortAscending" : "markdown.sortDescending"),
-            count: entries.length,
+            count,
           })
         }
       }
@@ -649,7 +660,8 @@ export function createMarkdownTable(tableComponent: Component): Component {
         const table = root.querySelector<HTMLTableElement>("table")
         const headRow = table?.tHead?.rows[0]
         const tbody = table?.tBodies[0]
-        if (table === null || table === undefined || headRow === undefined || tbody === undefined || tbody.rows.length < 2) return
+        if (table === null || table === undefined || headRow === undefined || tbody === undefined) return
+        if (bodyRows.value.length < 2) return
         if (!table.id) table.id = tableDomId
         const supportsInvoker = typeof HTMLButtonElement !== "undefined" && "commandForElement" in HTMLButtonElement.prototype
         if (table.dataset.lacusSortable !== "1") {
@@ -659,32 +671,21 @@ export function createMarkdownTable(tableComponent: Component): Component {
             if (cmd.command === "--sort" && cmd.source instanceof HTMLButtonElement) sortByHeaderButton(table, cmd.source)
           })
         }
+        const sortableLabel = t("markdown.sortable")
         for (let col = 0; col < headRow.cells.length; col++) {
           const th = headRow.cells[col]!
           th.setAttribute("scope", "col")
-          let numericCount = 0
-          let nonEmptyCount = 0
-          for (const tr of tbody.rows) {
-            const cell = tr.cells[col]
-            if (cell === undefined) continue
-            const text = cell.textContent?.trim() ?? ""
-            if (text === "") continue
-            nonEmptyCount++
-            const parsed = parseNumericCell(text)
-            if (parsed !== undefined) {
-              numericCount++
-              cell.dataset.value = String(parsed)
-            } else {
-              delete cell.dataset.value
-            }
+          if (sortCol.value === col) th.setAttribute("aria-sort", sortDir.value)
+          else th.removeAttribute("aria-sort")
+          const existing = th.querySelector<HTMLButtonElement>(":scope > button.lacus-table-sort-btn")
+          if (existing !== null) {
+            existing.setAttribute("aria-description", sortableLabel)
+            continue
           }
-          if (nonEmptyCount > 0 && numericCount === nonEmptyCount) th.dataset.type = "number"
-          else delete th.dataset.type
-          if (th.querySelector(":scope > button.lacus-table-sort-btn") !== null) continue
           const button = document.createElement("button")
           button.type = "button"
           button.className = "lacus-table-sort-btn"
-          button.setAttribute("aria-description", "Sortable")
+          button.setAttribute("aria-description", sortableLabel)
           button.setAttribute("commandfor", table.id)
           button.setAttribute("command", "--sort")
           while (th.firstChild !== null) button.appendChild(th.firstChild)
@@ -700,11 +701,11 @@ export function createMarkdownTable(tableComponent: Component): Component {
       }
 
       onMounted(() => { void nextTick(enhanceSortableTable) })
-      watch([renderedNode, () => props.node.loading], () => { void nextTick(enhanceSortableTable) })
+      watch([renderedNode, sortCol, sortDir, () => props.node.loading], () => { void nextTick(enhanceSortableTable) })
 
       function exportCsv(): void {
         if (typeof document === "undefined" || typeof URL === "undefined" || typeof URL.createObjectURL !== "function") return
-        const csv = `\ufeff${tableCsv(props.node)}\r\n`
+        const csv = `\ufeff${tableCsv(renderedNode.value)}\r\n`
         const blob = new Blob([csv], { type: "text/csv;charset=utf-8" })
         const url = URL.createObjectURL(blob)
         try {
@@ -762,8 +763,8 @@ export function createMarkdownTable(tableComponent: Component): Component {
           )
         }
         bar.push(
-          h("button", { type: "button", class: "ui-button", "data-variant": "ghost", "data-size": "xs", "aria-label": t("markdown.copyTsv"), onClick: () => void copy(tableTsv(props.node)) }, t("markdown.copyTsv")),
-          h("button", { type: "button", class: "ui-button", "data-variant": "ghost", "data-size": "xs", "aria-label": t("markdown.copyMarkdown"), onClick: () => void copy(tableMarkdown(props.node)) }, t("markdown.copyMarkdown")),
+          h("button", { type: "button", class: "ui-button", "data-variant": "ghost", "data-size": "xs", "aria-label": t("markdown.copyTsv"), onClick: () => void copy(tableTsv(renderedNode.value)) }, t("markdown.copyTsv")),
+          h("button", { type: "button", class: "ui-button", "data-variant": "ghost", "data-size": "xs", "aria-label": t("markdown.copyMarkdown"), onClick: () => void copy(tableMarkdown(renderedNode.value)) }, t("markdown.copyMarkdown")),
         )
         return h("div", {
           ref: shellEl,

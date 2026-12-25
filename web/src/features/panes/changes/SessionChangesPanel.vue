@@ -1063,16 +1063,18 @@ function saveNote(): void {
 }
 
 function onNoteKeydown(event: KeyboardEvent): void {
-  if (event.key !== "Enter" || event.isComposing || event.keyCode === 229) return
+  if (event.isComposing || event.keyCode === 229) return
+  if (event.key === "Escape") {
+    event.preventDefault()
+    event.stopPropagation()
+    drafting.value = undefined
+    return
+  }
+  if (event.key !== "Enter") return
+  if (event.shiftKey && !event.metaKey && !event.ctrlKey) return
+  if (event.altKey) return
   event.preventDefault()
   saveNote()
-}
-
-function onNoteEscape(event: KeyboardEvent): void {
-  if (event.key !== "Escape" || event.isComposing || event.keyCode === 229) return
-  event.preventDefault()
-  event.stopPropagation()
-  drafting.value = undefined
 }
 
 function onFilterKeydown(event: KeyboardEvent): void {
@@ -1303,7 +1305,7 @@ function toggleShortcutLegend(): void {
               <DiffLines :ref="(el) => trackDiffRef(`${turnKey(file.path)}:${edit.key}`, el)" :lines="edit.lines" :lang="fileLanguage(file.path)" numbered pickable jumpable view-switch :marked="marked(edit)" @pick="pickEdit(file.path, edit, $event)" @jump="openInFiles(file.path, undefined, $event)">
                 <template #after="{ index: line }">
                   <form v-if="drafting?.key === noteKey(edit, line)" class="review-draft" @submit.prevent="saveNote">
-                    <textarea ref="draftField" v-model="draftText" class="ui-field" rows="2" :placeholder="t('review.placeholder')" :aria-label="t('review.placeholder')" @keydown.enter.exact="onNoteKeydown" @keydown="onNoteEscape" />
+                    <textarea ref="draftField" v-model="draftText" class="ui-field" rows="2" :placeholder="t('review.placeholder')" :aria-label="t('review.placeholder')" @keydown="onNoteKeydown" />
                     <div class="review-draft-actions">
                       <button type="button" class="ui-button" data-variant="ghost" data-size="sm" @click="drafting = undefined">{{ t("common.cancel") }}</button>
                       <button type="submit" class="ui-button" data-variant="secondary" data-size="sm">{{ t("review.save") }}</button>
@@ -1400,7 +1402,7 @@ function toggleShortcutLegend(): void {
                     >
                       <template #after="{ index: line }">
                         <form v-if="drafting?.key === treeNoteKey(row.key, line)" class="review-draft" @submit.prevent="saveNote">
-                          <textarea ref="draftField" v-model="draftText" class="ui-field" rows="2" :placeholder="t('review.placeholder')" :aria-label="t('review.placeholder')" @keydown.enter.exact="onNoteKeydown" @keydown="onNoteEscape" />
+                          <textarea ref="draftField" v-model="draftText" class="ui-field" rows="2" :placeholder="t('review.placeholder')" :aria-label="t('review.placeholder')" @keydown="onNoteKeydown" />
                           <div class="review-draft-actions">
                             <button type="button" class="ui-button" data-variant="ghost" data-size="sm" @click="drafting = undefined">{{ t("common.cancel") }}</button>
                             <button type="submit" class="ui-button" data-variant="secondary" data-size="sm">{{ t("review.save") }}</button>

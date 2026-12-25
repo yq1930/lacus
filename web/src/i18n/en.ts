@@ -2428,6 +2428,7 @@ const en = {
   "timeline.filterEmpty": "No rows match the current filter.",
   "find.regex": "Regular expression",
   "find.invalidRegex": "Invalid regex",
+  "markdown.sortable": "Sortable",
   "markdown.tableSorted": "Sorted by {column}, {direction}, {count} rows",
   "markdown.sortAscending": "ascending",
   "markdown.sortDescending": "descending",

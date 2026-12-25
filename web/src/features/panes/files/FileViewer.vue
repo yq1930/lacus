@@ -411,6 +411,7 @@ const findInput = ref<HTMLInputElement>()
 const replaceOpen = ref(false)
 const replaceQuery = ref("")
 const replaceInput = ref<HTMLInputElement>()
+const replaceCursor = ref<{ line: number; col: number }>()
 const jumpLine = ref<number>()
 const jumpSeq = ref(0)
 const canFind = computed(() => activeText.value !== undefined && (editing.value ? draftView.value === "edit" : mode.value === "source" && fileMode.value === "code"))
@@ -454,6 +455,10 @@ const findCount = computed(() => {
 watch(findQuery, () => {
   findIndex.value = 0
   jumpLine.value = undefined
+  replaceCursor.value = undefined
+})
+watch([findIndex, findMatchCase, findRegex, findOpen], () => {
+  replaceCursor.value = undefined
 })
 watch(findMatches, (matches) => {
   if (matches.length === 0) findIndex.value = 0
@@ -655,19 +660,61 @@ function replaceCurrent(): void {
   if (!editing.value || findMatches.value.length === 0) return
   const lineNumber = currentFindLine.value ?? findMatches.value[0]
   if (lineNumber === undefined) return
-  const regex = buildReplaceRegex(false)
+  const regex = buildReplaceRegex(true)
   if (regex === null) return
-  const allLines = editorText.value.split("\n")
+  const source = editorText.value
+  const allLines = source.split("\n")
   const lineIndex = lineNumber - 1
   const currentLine = allLines[lineIndex]
   if (currentLine === undefined) return
+  let lineOffset = 0
+  for (let i = 0; i < lineIndex; i++) lineOffset += allLines[i]!.length + 1
+  const startCol = replaceCursor.value?.line === lineNumber ? Math.min(replaceCursor.value.col, currentLine.length) : 0
+  regex.lastIndex = startCol
+  let match = regex.exec(currentLine)
+  if (match === null && startCol > 0) {
+    // No remaining matches on this line after the cursor; step to next matching line if available.
+    if (findMatches.value.length > 1) {
+      replaceCursor.value = undefined
+      stepFind(1)
+      return
+    }
+    regex.lastIndex = 0
+    match = regex.exec(currentLine)
+  }
+  if (match === null || match[0].length === 0) return
   const replacement = replaceQuery.value
-  const replaced = findRegex.value
-    ? currentLine.replace(regex, replacement)
-    : currentLine.replace(regex, () => replacement)
-  if (replaced === currentLine) return
-  allLines[lineIndex] = replaced
-  files.setDraft(props.sessionId, props.file.path, allLines.join("\n"))
+  const single = findRegex.value ? buildReplaceRegex(false) : null
+  const nextText = findRegex.value && single !== null
+    ? match[0].replace(single, replacement)
+    : replacement
+  const absStart = lineOffset + match.index
+  const absEnd = absStart + match[0].length
+  if (editor.value?.replaceRange(absStart, absEnd, nextText) !== true) {
+    const nextSource = `${source.slice(0, absStart)}${nextText}${source.slice(absEnd)}`
+    files.setDraft(props.sessionId, props.file.path, nextSource)
+  }
+  const nextCol = match.index + nextText.length
+  const updatedLine = `${currentLine.slice(0, match.index)}${nextText}${currentLine.slice(match.index + match[0].length)}`
+  const probe = buildReplaceRegex(true)
+  let moreOnLine = false
+  if (probe !== null) {
+    probe.lastIndex = nextCol
+    const nextMatch = probe.exec(updatedLine)
+    moreOnLine = nextMatch !== null && nextMatch[0].length > 0
+  }
+  if (moreOnLine) {
+    replaceCursor.value = { line: lineNumber, col: nextCol }
+  } else {
+    replaceCursor.value = undefined
+    // If line still matches (e.g., replacement contains query earlier on line), advance to next matching line.
+    void nextTick(() => {
+      const idx = findMatches.value.indexOf(lineNumber)
+      if (idx !== -1 && findMatches.value.length > 1) {
+        findIndex.value = (idx + 1) % findMatches.value.length
+      }
+    })
+  }
 }
 
 function replaceAll(): void {
@@ -699,7 +746,10 @@ function replaceAll(): void {
   }
   if (count === 0) return
   result += source.slice(lastIndex)
-  files.setDraft(props.sessionId, props.file.path, result)
+  replaceCursor.value = undefined
+  if (editor.value?.replaceRange(0, source.length, result) !== true) {
+    files.setDraft(props.sessionId, props.file.path, result)
+  }
   toast.push({ tone: "success", title: t("files.replacedCount", { count }, count) })
 }
 

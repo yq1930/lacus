@@ -309,13 +309,16 @@ const turnRows = computed<Row[]>(() => {
       if (entry.chapter) badges.push({ label: t("switcher.chapter"), tone: "primary" })
       if (entry.error) badges.push({ label: t("switcher.turnError"), tone: "danger" })
       if (!entry.chapter && entry.changes > 0) badges.push({ label: t("switcher.turnChanges", { count: entry.changes }, entry.changes), tone: "warning" })
+      const isSplitTarget = props.pane === "split" && sessionId === ui.visibleSplitSessionId
       return {
         key: `turn-search:${entry.key}`,
         icon: entry.chapter ? BookOpen : Hash,
         label: `#${entry.sequence}`,
         ...(entry.preview === "" ? {} : { snippet: entry.preview }),
         ...(badges.length > 0 ? { badges } : {}),
-        to: { name: "chat-session", params: { sessionId }, query: { message: String(entry.sequence) } },
+        ...(isSplitTarget
+          ? { run: () => ui.requestTranscriptJump(sessionId, { sequence: entry.sequence }) }
+          : { to: { name: "chat-session", params: { sessionId }, query: { message: String(entry.sequence) } } }),
       }
     })
 })

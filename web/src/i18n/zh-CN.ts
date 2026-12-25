@@ -2430,6 +2430,7 @@ const zhCN: Messages = {
   "timeline.filterEmpty": "当前筛选条件下没有内容。",
   "find.regex": "使用正则表达式",
   "find.invalidRegex": "正则语法错误",
+  "markdown.sortable": "可排序",
   "markdown.tableSorted": "已按“{column}”{direction}排列，共 {count} 行",
   "markdown.sortAscending": "升序",
   "markdown.sortDescending": "降序",

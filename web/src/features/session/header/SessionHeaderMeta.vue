@@ -100,7 +100,7 @@ function cycleTranscript(): void { panes.cycleTranscript(props.sessionId) }
     </button>
   </span>
   <span v-else class="session-tools-meta">
-    <button v-if="errorCount > 0" type="button" class="session-meta-pill session-error-pill" :aria-label="t('session.jumpError', { count: errorCount }, errorCount)" v-tooltip="t('session.jumpError', { count: errorCount }, errorCount)" @click="emit('jumpError')">
+    <button v-if="errorCount > 0" type="button" class="session-meta-pill session-error-pill" :aria-label="t('session.jumpError', { count: errorCount }, errorCount)" v-tooltip="withKeys(t('session.jumpError', { count: errorCount }, errorCount), 'jumpNextError')" @click="emit('jumpError')">
       <CircleAlert :size="12" aria-hidden="true" />
       <span class="session-error-count">{{ errorCount }}</span>
     </button>

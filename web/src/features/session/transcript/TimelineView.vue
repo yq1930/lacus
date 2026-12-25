@@ -449,6 +449,9 @@ watch(() => [props.sessionId, props.branchId] as const, () => {
   unseenCount.value = 0
   contentFilter.value = "all"
   lastAdjacentJump = undefined
+  expandedGroups.value = {}
+  expandedItems.value = {}
+  expandedSections.value = {}
   expandedCompactions.value = {}
   expandedAudits.value = {}
   clearQuoteCheck()
@@ -1254,9 +1257,9 @@ async function showOlder(load = props.loadOlder): Promise<void> {
   const element = viewport.value
   const place = arrival.place
   if (!arrival.arrived || place === undefined || element === undefined) return
-  const index = settled.value.findIndex((row) => String(row.key) === place.key)
-  const activeIndex = index === -1 ? active.value.findIndex((row) => String(row.key) === place.key) : -1
-  const position = index >= 0 ? index : activeIndex < 0 ? -1 : settled.value.length + activeIndex
+  const index = visibleSettled.value.findIndex((row) => String(row.key) === place.key)
+  const activeIndex = index === -1 ? visibleActive.value.findIndex((row) => String(row.key) === place.key) : -1
+  const position = index >= 0 ? index : activeIndex < 0 ? -1 : visibleSettled.value.length + activeIndex
   if (position === -1) return
   virtualizer.value.getTotalSize()
   const start = virtualizer.value.measurementsCache[position]?.start
@@ -1552,7 +1555,7 @@ onActivated(() => {
   attached = true
   attachGlobalListeners()
   startClock()
-  if (props.running) startTicker()
+  if (props.running || props.criticActive !== undefined) startTicker()
   attachResize()
   void nextTick(() => {
     if (jumpTarget.value !== undefined) return

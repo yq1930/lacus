@@ -88,8 +88,30 @@ function message(cause: unknown): string {
 }
 
 function terminalTitle(terminal: TerminalSummary, index: number): string {
-  const title = terminals.aliases[terminal.terminalId] ?? terminal.title
-  return list.value.length > 1 ? `${title} ${index + 1}` : title
+  const alias = terminals.aliases[terminal.terminalId]
+  if (alias !== undefined && alias.trim() !== "") return alias
+  return list.value.length > 1 ? `${terminal.title} ${index + 1}` : terminal.title
+}
+
+function onTablistKeydown(event: KeyboardEvent): void {
+  if (event.isComposing || event.keyCode === 229 || renamingId.value !== undefined) return
+  if (event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return
+  const tabs = list.value
+  if (tabs.length < 2) return
+  const currentIdx = Math.max(0, tabs.findIndex((terminal) => terminal.terminalId === active.value))
+  let nextIdx = -1
+  if (event.key === "ArrowRight") nextIdx = (currentIdx + 1) % tabs.length
+  else if (event.key === "ArrowLeft") nextIdx = (currentIdx - 1 + tabs.length) % tabs.length
+  else if (event.key === "Home") nextIdx = 0
+  else if (event.key === "End") nextIdx = tabs.length - 1
+  if (nextIdx === -1) return
+  event.preventDefault()
+  const target = tabs[nextIdx]!
+  terminals.activate(props.sessionId, target.terminalId)
+  void nextTick(() => {
+    const buttons = panel.value?.querySelectorAll<HTMLButtonElement>(".panel-tablist [role='tab']")
+    buttons?.[nextIdx]?.focus()
+  })
 }
 
 function terminalState(terminal: TerminalSummary): "running" | "success" | "danger" | "ended" {
@@ -377,7 +399,7 @@ onBeforeUnmount(() => {
       </template>
     </RowActionMenu>
     <header class="panel-subtabs">
-      <div class="panel-tablist" role="tablist" :aria-label="t('terminal.title')">
+      <div class="panel-tablist" role="tablist" :aria-label="t('terminal.title')" @keydown="onTablistKeydown">
         <div v-for="(terminal, index) in list" :key="terminal.terminalId" class="panel-tab-wrap" :class="{ 'is-active': terminal.terminalId === active }" @mousedown.middle.prevent @auxclick.middle.prevent="closeTerminal(terminal.terminalId)" @contextmenu.prevent="openTabMenu($event, terminal)">
           <input
             v-if="renamingId === terminal.terminalId"
