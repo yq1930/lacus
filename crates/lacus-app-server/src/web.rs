@@ -934,6 +934,20 @@ impl SessionState {
             header.push(format!(
                 "[Truncated: call web_fetch again with start_char={end} to continue.]"
             ));
+            if start == 0
+                && let Some(toc) = markdown_heading_toc(&page.text)
+            {
+                header.push(format!("Sections (jump via start_char):\n{toc}"));
+            }
+        }
+        if page.total < 200
+            && page.media.to_ascii_lowercase().contains("html")
+            && start == 0
+        {
+            header.push(
+                "[Very little static text extracted from this HTML page; if it is client-rendered (SPA), use the `browser` tool to inspect it.]"
+                    .to_owned(),
+            );
         }
         if page.limited {
             header.push(format!(
@@ -1079,7 +1093,13 @@ impl SessionState {
             let formatted = results
                 .iter()
                 .enumerate()
-                .map(|(i, hit)| format!("[{}] {}\n{}\n{}", i + 1, hit.title, hit.url, hit.snippet))
+                .map(|(i, hit)| {
+                    let dated = match hit.published_at.as_deref().map(str::trim) {
+                        Some(date) if !date.is_empty() => format!(" ({date})"),
+                        _ => String::new(),
+                    };
+                    format!("[{}] {}{}\n{}\n{}", i + 1, hit.title, dated, hit.url, hit.snippet)
+                })
                 .collect::<Vec<_>>()
                 .join("\n\n");
             format!(
@@ -2469,6 +2489,34 @@ fn status_reason(status: u16) -> &'static str {
         .ok()
         .and_then(|s| s.canonical_reason())
         .unwrap_or("")
+}
+
+fn markdown_heading_toc(text: &str) -> Option<String> {
+    const MAX_HEADINGS: usize = 16;
+    const MAX_TITLE_CHARS: usize = 80;
+    let mut items = Vec::new();
+    let mut char_offset = 0usize;
+    for line in text.split('\n') {
+        let trimmed = line.trim_start();
+        if let Some(rest) = trimmed
+            .strip_prefix("### ")
+            .or_else(|| trimmed.strip_prefix("## "))
+            .or_else(|| trimmed.strip_prefix("# "))
+        {
+            let title: String = rest.trim().chars().take(MAX_TITLE_CHARS).collect();
+            if !title.is_empty() {
+                items.push(format!("- {title} (start_char={char_offset})"));
+                if items.len() >= MAX_HEADINGS {
+                    break;
+                }
+            }
+        }
+        char_offset += line.chars().count() + 1;
+    }
+    if items.len() < 2 {
+        return None;
+    }
+    Some(items.join("\n"))
 }
 
 fn ok_result(

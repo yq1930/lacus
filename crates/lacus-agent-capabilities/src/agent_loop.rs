@@ -47,6 +47,7 @@ struct Request {
     replaced: bool,
 }
 const MAX_TOKENS_ESCALATION_RETRIES: u8 = 2;
+const MAX_MALFORMED_TOOL_RETRIES: u8 = 2;
 
 struct Turn {
     id: String,
@@ -61,6 +62,9 @@ struct Turn {
     failed: Option<String>,
     /// Number of automatic `max_tokens` escalations attempted in this turn.
     max_tokens_retries: u8,
+    /// Number of automatic recoveries attempted when the model emits malformed
+    /// tool call arguments before any visible output is committed.
+    malformed_tool_retries: u8,
 }
 #[derive(PartialEq, Eq)]
 enum ModelPartsKey {
@@ -232,6 +236,7 @@ impl AgentLoop {
             interrupted: None,
             failed: None,
             max_tokens_retries: 0,
+            malformed_tool_retries: 0,
         });
         self.timeline
             .append(EventKind::TurnStart(TurnStartData { turn_id: id }).into())?;
@@ -585,6 +590,7 @@ impl AgentLoop {
                         interrupted: None,
                         failed: None,
                         max_tokens_retries: 0,
+                        malformed_tool_retries: 0,
                     });
                 }
                 EventKind::TurnEnd(_) => *slot = None,
@@ -1248,6 +1254,16 @@ impl AgentLoop {
                                 .insert(MAX_TOKENS_ESCALATED_METADATA.into(), serde_json::json!(true));
                             turn.max_tokens_retries += 1;
                             self.next_model(turn, Some(source), event.sequence)?;
+                        } else if request.calls.is_empty()
+                            && !request.has_text
+                            && turn.malformed_tool_retries < MAX_MALFORMED_TOOL_RETRIES
+                            && is_recoverable_malformed_tool_error(error)
+                        {
+                            // Self-heal transient malformed tool JSON instead of
+                            // aborting a long multi-step workflow.
+                            turn.malformed_tool_retries += 1;
+                            self.binding.release(&request.id);
+                            self.next_model(turn, None, event.sequence)?;
                         } else {
                             self.end(
                                 turn,
@@ -1338,20 +1354,19 @@ impl AgentLoop {
         Ok(())
     }
 }
-const LOOP_GUARD_WINDOW: usize = 16;
+const LOOP_GUARD_WINDOW: usize = 20;
 const LOOP_GUARD_HINT_FAILURES: usize = 2;
 const LOOP_GUARD_TARGET_HINT_FAILURES: usize = 3;
 const LOOP_GUARD_STOP_FAILURES: usize = 4;
 const LOOP_GUARD_HARD_STOP_FAILURES: usize = 6;
+const LOOP_GUARD_CROSS_TOOL_FAILURES: usize = 3;
 const LOOP_GUARD_REPEATS: usize = 3;
 const LOOP_GUARD_OSCILLATION_REPEATS: usize = 4;
 const LOOP_ERROR_HEAD_CHARS: usize = 160;
 const LOOP_TARGET_KEY_CHARS: usize = 120;
 
-/// The recent tool calls of one branch's running loop, used to append a
-/// correction hint to a tool result when the model repeats the same failing
-/// or unchanged call (either consecutively or in an oscillating cycle) instead
-/// of changing approach.
+/// The recent tool calls of one branch's running loop, used to detect retry
+/// spirals, cross-tool edit↔exec stagnation, and pre-execution hard circuit-breaks.
 #[derive(Default)]
 pub(crate) struct LoopGuard {
     recent: VecDeque<LoopRecord>,
@@ -1369,6 +1384,36 @@ struct LoopRecord {
 impl LoopGuard {
     pub(crate) fn clear(&mut self) {
         self.recent.clear();
+    }
+
+    /// Pre-execution hard circuit-breaker: if this exact call has already
+    /// repeatedly failed with the same error across the recent window, refuse
+    /// to run it again so the model is forced to pivot strategy instead of
+    /// burning turns in an infinite retry spiral.
+    pub(crate) fn precheck(&self, call: &ToolCall) -> Option<String> {
+        let args = hash_text(&canonical_args(&call.input));
+        let last_error = self
+            .recent
+            .iter()
+            .rev()
+            .find(|record| record.tool == call.name && record.args == args && record.is_error)?;
+        let exact_failures = self
+            .recent
+            .iter()
+            .filter(|record| {
+                record.tool == call.name
+                    && record.args == args
+                    && record.is_error
+                    && record.error_head == last_error.error_head
+            })
+            .count();
+        if exact_failures >= LOOP_GUARD_HARD_STOP_FAILURES {
+            return Some(format!(
+                "[LOOP_GUARD] Circuit-breaker blocked `{}` before execution: these exact arguments have already failed {exact_failures} times with the same error. Stop retrying this call, inspect the underlying root cause, and try a fundamentally different approach (or report the blocker).",
+                call.name
+            ));
+        }
+        None
     }
 
     pub(crate) fn apply_batch(&mut self, calls: &[ToolCall], results: &mut [ToolCallResult]) {
@@ -1430,6 +1475,32 @@ impl LoopGuard {
                 } else {
                     0
                 };
+            // Cross-tool edit/write -> exec failure spiral detection: catches
+            // models repeatedly tweaking code while the exact same build/test
+            // error keeps firing.
+            let cross_tool_exec_spiral = if is_error && call.name == "exec" && !error_head.is_empty()
+            {
+                let same_exec_failures = 1 + self
+                    .recent
+                    .iter()
+                    .filter(|record| {
+                        record.tool == "exec"
+                            && record.is_error
+                            && record.error_head == error_head
+                    })
+                    .count();
+                let had_interleaved_edit = self
+                    .recent
+                    .iter()
+                    .any(|record| matches!(record.tool.as_str(), "edit" | "write"));
+                if had_interleaved_edit && same_exec_failures >= LOOP_GUARD_CROSS_TOOL_FAILURES {
+                    same_exec_failures
+                } else {
+                    0
+                }
+            } else {
+                0
+            };
             let consec_repeats = 1 + self
                 .recent
                 .iter()
@@ -1475,6 +1546,10 @@ impl LoopGuard {
                     "[LOOP_GUARD] `{}` on `{target_key}` has failed {window_target_failures} times with the same error. Stop retrying minor argument tweaks; re-inspect the target state or explain the blocker to the user.",
                     call.name
                 ))
+            } else if cross_tool_exec_spiral >= LOOP_GUARD_CROSS_TOOL_FAILURES {
+                Some(format!(
+                    "[LOOP_GUARD] Edit-then-exec stagnation detected: `exec` has failed {cross_tool_exec_spiral} times with the same underlying error despite intermediate edits. Pause patching: re-read the full failing symbol, its callers/types, and the complete error trace, form a new root-cause hypothesis, and verify your assumptions before editing again."
+                ))
             } else if !is_error
                 && (consec_repeats >= LOOP_GUARD_REPEATS
                     || window_repeats >= LOOP_GUARD_OSCILLATION_REPEATS)
@@ -1511,6 +1586,12 @@ impl LoopGuard {
             }
         }
     }
+}
+
+fn is_recoverable_malformed_tool_error(error: &str) -> bool {
+    error.starts_with("InvalidToolInput:")
+        || error == "Tool arguments must be a JSON object"
+        || error.starts_with("ToolCallRepair:")
 }
 
 fn extract_target_key(input: &JsonObject) -> String {
@@ -1613,12 +1694,48 @@ fn result_text(content: &ToolContent) -> String {
 }
 
 fn normalized_error_head(text: &str) -> String {
-    text.split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .chars()
-        .take(LOOP_ERROR_HEAD_CHARS)
-        .collect()
+    // Strip volatile numeric tokens (line/col numbers, timings, hex addresses,
+    // timestamps) so shifting line offsets cannot evade loop detection.
+    let mut normalized = String::with_capacity(LOOP_ERROR_HEAD_CHARS);
+    for token in text.split_whitespace() {
+        if normalized.len() >= LOOP_ERROR_HEAD_CHARS {
+            break;
+        }
+        if !normalized.is_empty() {
+            normalized.push(' ');
+        }
+        let cleaned = normalize_volatile_token(token);
+        normalized.push_str(&cleaned);
+    }
+    normalized.chars().take(LOOP_ERROR_HEAD_CHARS).collect()
+}
+
+fn normalize_volatile_token(token: &str) -> String {
+    if token.starts_with("0x") && token.len() > 4 && token[2..].chars().all(|c| c.is_ascii_hexdigit())
+    {
+        return "0x#".into();
+    }
+    if token.ends_with("ms")
+        && token.len() > 2
+        && token[..token.len() - 2]
+            .chars()
+            .all(|c| c.is_ascii_digit() || c == '.')
+    {
+        return "#ms".into();
+    }
+    // Replace `:123:45` or `:123` line/column suffixes on file paths with `:#`.
+    if let Some((head, tail)) = token.split_once(':')
+        && !head.is_empty()
+        && tail
+            .chars()
+            .all(|c| c.is_ascii_digit() || c == ':' || c == ',' || c == ')')
+    {
+        return format!("{head}:#");
+    }
+    if token.len() >= 2 && token.chars().all(|c| c.is_ascii_digit()) {
+        return "#".into();
+    }
+    token.to_owned()
 }
 
 fn append_hint(result: &mut ToolResult, note: &str) {

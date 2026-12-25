@@ -423,17 +423,42 @@ impl DynPlugin for ToolExecutorPlugin {
                                                 }
                                             }
                                         }
+                                        let prechecked: Vec<Option<String>> = {
+                                            let state = worker.state.lock().unwrap();
+                                            batch
+                                                .calls
+                                                .iter()
+                                                .map(|call| state.guard.precheck(call))
+                                                .collect()
+                                        };
                                         let mut ordered: Vec<Option<ToolCallResult>> =
                                             vec![None; count];
+                                        for (idx, blocked) in prechecked.iter().enumerate() {
+                                            if let Some(reason) = blocked {
+                                                ordered[idx] = Some(ToolCallResult {
+                                                    call_id: batch.calls[idx].id.clone(),
+                                                    result: ToolResult::error(reason.clone()),
+                                                });
+                                            }
+                                        }
                                         let mut errors = Vec::new();
                                         let mut index = 0;
                                         while index < count {
+                                            if ordered[index].is_some() {
+                                                index += 1;
+                                                continue;
+                                            }
+                                            let next_blocked = ordered[index..]
+                                                .iter()
+                                                .position(Option::is_some)
+                                                .unwrap_or(count - index);
+                                            let end = index + next_blocked;
                                             if let Some((segment, limit)) =
                                                 concurrent_execution_wave(
                                                     &runtime,
-                                                    &batch.calls[index..],
-                                                    &read_only[index..],
-                                                    &concurrent[index..],
+                                                    &batch.calls[index..end],
+                                                    &read_only[index..end],
+                                                    &concurrent[index..end],
                                                     workspace.as_deref(),
                                                     home.as_deref(),
                                                 )

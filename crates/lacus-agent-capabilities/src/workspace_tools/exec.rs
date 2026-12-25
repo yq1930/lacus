@@ -2177,11 +2177,47 @@ fn focused_head_lines(text: &str, max: usize) -> &str {
 fn contains_failure_signal(text: &str) -> bool {
     text.contains("error[")
         || text.contains("error:")
+        || text.contains("error TS")
+        || text.contains("Error:")
+        || text.contains("SyntaxError")
+        || text.contains("TypeError")
+        || text.contains("ReferenceError")
+        || text.contains("RangeError")
+        || text.contains("AssertionError")
+        || text.contains("Cannot find module")
+        || text.contains("command not found")
+        || text.contains("No such file or directory")
+        || text.contains("Permission denied")
+        || text.contains("ERR!")
+        || text.contains("ERR_")
+        || text.contains("Build failed")
+        || text.contains("fatal:")
         || text.contains("FAIL")
         || text.contains("FAILED")
         || text.contains("panicked at")
         || text.contains("Traceback (most recent")
-        || text.contains("AssertionError")
+}
+
+/// Extracts up to 5 concise, unique high-signal error lines from long failing
+/// command output so the root error is surfaced immediately without scrolling.
+fn extract_failure_highlights(text: &str) -> Vec<String> {
+    const MAX_HIGHLIGHTS: usize = 5;
+    const MAX_LINE_CHARS: usize = 160;
+    let mut highlights = Vec::new();
+    for raw in text.lines() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || !contains_failure_signal(trimmed) {
+            continue;
+        }
+        let clipped: String = trimmed.chars().take(MAX_LINE_CHARS).collect();
+        if !highlights.iter().any(|existing| existing == &clipped) {
+            highlights.push(clipped);
+            if highlights.len() >= MAX_HIGHLIGHTS {
+                break;
+            }
+        }
+    }
+    highlights
 }
 
 /// Compacts high-volume build progress (`Compiling`/`Checking`/`Downloading`)
@@ -3246,13 +3282,44 @@ async fn run_process(
         return Ok((offload_failed(failure), None));
     }
     let completed = exit.success();
-    let note = (!completed).then(|| {
-        let note = match exit.code() {
+    let mut note = (!completed).then(|| {
+        let mut base = match exit.code() {
+            Some(127) => {
+                "Command exited with code 127 (command not found: verify binary name, PATH, or package runner prefix).".to_owned()
+            }
+            Some(126) => {
+                "Command exited with code 126 (permission denied or target is not executable).".to_owned()
+            }
             Some(code) => format!("Command exited with code {code}."),
             None => exit_failure_summary(exit),
         };
-        process.failure_note(note, &settled)
+        let raw_sample = if settled.output_path.is_some() {
+            settled.preview.as_str()
+        } else {
+            settled.inline.as_str()
+        };
+        if raw_sample.len() > 1_200 {
+            let highlights = extract_failure_highlights(&sanitize(raw_sample));
+            if !highlights.is_empty() {
+                base.push_str("\nKey failure lines:\n- ");
+                base.push_str(&highlights.join("\n- "));
+            }
+        }
+        process.failure_note(base, &settled)
     });
+    if let Ok(reads) = branch.service::<super::FileReads>() {
+        let externally_changed = reads.externally_modified_paths(&tools.cwd);
+        if !externally_changed.is_empty() {
+            let notice = format!(
+                "[Files modified on disk during command (re-read before editing): {}]",
+                externally_changed.join(", ")
+            );
+            note = Some(match note {
+                Some(existing) => format!("{existing}\n{notice}"),
+                None => notice,
+            });
+        }
+    }
     let mut fields = object(json!({
         "type": "finished",
         "status": if completed { "completed" } else { "failed" },

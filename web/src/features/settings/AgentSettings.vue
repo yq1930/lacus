@@ -14,6 +14,8 @@ import { messageFrom, reloadSettingsOnReconnect } from "./context"
 import { builtInStyles } from "./output-styles"
 import { formatModelPriceMeta } from "../session/composer/model-meta"
 import { EFFICIENCY_PRESETS, currentEfficiency, editModelEfficiency, readModelEfficiency, type EfficiencyPreset as EfficiencyPresetKey } from "./model-efficiency"
+import { currentIntelligenceBoost, editIntelligenceBoost, readIntelligenceBoost } from "./intelligence-boost"
+import type { BoostLevelSetting, IntelligenceBoostSettings } from "../../rpc/general-settings"
 
 const s = useSettingsText()
 const connection = useConnectionStore()
@@ -68,6 +70,9 @@ const warnings = ref<string[]>([])
 const efficiency = ref<ModelEfficiencySettings>()
 const efficiencyError = ref("")
 const efficiencyWriting = ref(false)
+const boost = ref<IntelligenceBoostSettings>()
+const boostError = ref("")
+const boostWriting = ref(false)
 let loadSeq = 0
 let mounted = true
 const options = computed(() => models.providers?.flatMap((provider) => provider.models.map((model) => ({ key: JSON.stringify([provider.providerId, model.id]), providerId: provider.providerId, modelId: model.id, label: `${provider.name} / ${model.name}` }))) ?? [])
@@ -119,6 +124,12 @@ const currentEfficiencyPreset = computed<EfficiencyPreset>(() => {
   return "custom"
 })
 const efficiencyBusy = computed(() => busy.value || efficiencyWriting.value || promptSuggestion.saving)
+const boostBusy = computed(() => busy.value || boostWriting.value)
+const boostLevelOptions = computed<Array<{ value: BoostLevelSetting; label: string }>>(() => [
+  { value: "off", label: s("Off", "关闭") },
+  { value: "balanced", label: s("Balanced", "均衡提智") },
+  { value: "max", label: s("Max Ultra", "极限超频") },
+])
 const current = computed(() => snapshot.value ? JSON.stringify([snapshot.value.providerId, snapshot.value.modelId]) : "")
 const currentAuxiliary = computed(() => auxiliary.value?.model ? JSON.stringify([auxiliary.value.model.providerId, auxiliary.value.model.modelId]) : "")
 const currentPolicy = computed(() => policy.value?.policy.mode === "fixed" ? JSON.stringify([policy.value.policy.model.providerId, policy.value.policy.model.modelId]) : policy.value?.policy.mode ?? "agent")
@@ -180,10 +191,11 @@ async function load(): Promise<void> {
   error.value = ""
   warnings.value = []
   efficiencyError.value = ""
+  boostError.value = ""
   try {
     if (!connection.supports("provider.selection")) throw new Error(s('Default model selection is not available on this server.', '此服务器不支持默认模型选择。'))
     const path = cwd.value.trim()
-    const [next, nextPolicy, nextShell, nextAuxiliary, nextReply, nextStyle, nextOwnStyles, nextEfficiency] = await Promise.all([
+    const [next, nextPolicy, nextShell, nextAuxiliary, nextReply, nextStyle, nextOwnStyles, nextEfficiency, nextBoost] = await Promise.all([
       connection.client.call("provider.selection", path ? { cwd: path } : {}, readDefaultSelection),
       connection.supports("collaboration.model_policy") ? connection.client.call("collaboration.model_policy", {}, readModelPolicy) : undefined,
       connection.supports("host.exec_shell.get") ? connection.client.call("host.exec_shell.get", {}, readExecShell) : undefined,
@@ -192,6 +204,7 @@ async function load(): Promise<void> {
       connection.supports("settings.view") ? optionalLoad(connection.client.call("settings.view", { source: "output-style", scope: "user" }, readOutputStyleSettings), s("Output style", "回复风格")) : undefined,
       connection.supports("settings.view") ? optionalLoad(connection.client.call("settings.view", { source: "output-styles", scope: "user" }, readOwnOutputStylesSettings), s("Your styles", "你的风格")) : undefined,
       connection.supports("settings.view") ? optionalLoad(readModelEfficiency(), s("Efficiency & Cost", "效率与成本")) : undefined,
+      connection.supports("settings.view") ? optionalLoad(readIntelligenceBoost(), s("Intelligence Boost", "智能增幅")) : undefined,
       promptSuggestion.load(),
       models.load(),
     ])
@@ -204,6 +217,7 @@ async function load(): Promise<void> {
     style.value = nextStyle
     ownStyles.value = nextOwnStyles?.styles
     efficiency.value = nextEfficiency
+    boost.value = nextBoost
     if (nextEfficiency !== undefined) preferences.autoCompactWindow = nextEfficiency.autoCompactWindow ?? 0
     loadedCwd.value = path
     reset()
@@ -235,6 +249,41 @@ watch(currentEfficiency, (next) => {
   efficiency.value = next
   preferences.autoCompactWindow = next.autoCompactWindow ?? 0
 })
+
+watch(currentIntelligenceBoost, (next) => {
+  if (next === undefined) return
+  boost.value = next
+})
+
+async function runBoostWrite(action: () => Promise<void>): Promise<void> {
+  if (boostWriting.value || busy.value) return
+  boostWriting.value = true
+  boostError.value = ""
+  try {
+    await action()
+  } catch (cause) {
+    if (mounted) boostError.value = messageFrom(cause)
+  } finally {
+    if (mounted) boostWriting.value = false
+  }
+}
+
+function chooseBoostLevel(level: BoostLevelSetting): void {
+  if (boost.value === undefined || boost.value.level === level) return
+  void runBoostWrite(async () => {
+    const updated = await editIntelligenceBoost({ level }, boost.value)
+    if (mounted) boost.value = updated
+  })
+}
+
+function toggleBoostFlag(key: "preCompletionGate" | "criticReview" | "smartContextCeiling" | "modelAwareGuidance"): void {
+  if (boost.value === undefined) return
+  const next = !boost.value[key]
+  void runBoostWrite(async () => {
+    const updated = await editIntelligenceBoost({ [key]: next }, boost.value)
+    if (mounted) boost.value = updated
+  })
+}
 
 async function runEfficiencyWrite(action: () => Promise<void>): Promise<void> {
   if (efficiencyWriting.value || busy.value) return
@@ -408,7 +457,7 @@ onBeforeUnmount(() => { mounted = false })
       <section v-if="auxiliary" class="settings-control-line" aria-labelledby="agent-auxiliary-model">
         <div class="settings-control-label">
           <h3 id="agent-auxiliary-model">{{ s('Auxiliary model', '辅助模型') }}</h3>
-          <p id="agent-auxiliary-note">{{ s('Session titles and auto review.', '用于会话标题和自动审批。') }}</p>
+          <p id="agent-auxiliary-note">{{ s('Session titles, auto review, and optional side analysis.', '用于会话标题、自动审批及辅助分析。') }}</p>
           <button v-if="cheapestKey !== undefined && auxiliaryModel !== cheapestKey" type="button" class="ui-chip agent-cheapest-chip" :disabled="busy || !connection.supports('settings.edit')" @click="useCheapestAuxiliary">{{ cheapestChipLabel }}</button>
         </div>
         <UiSelect v-model="auxiliaryModel" :options="auxiliaryModelOptions" size="md" searchable aria-labelledby="agent-auxiliary-model" aria-describedby="agent-auxiliary-note" :disabled="busy || !connection.supports('settings.edit')" @change="apply" />
@@ -422,6 +471,48 @@ onBeforeUnmount(() => { mounted = false })
         <UiSelect v-model="shellPath" :options="shellPathOptions" size="md" aria-labelledby="agent-command-shell" aria-describedby="agent-shell-note" :disabled="busy || !connection.supports('host.exec_shell.update')" @change="apply" />
       </section>
     </div>
+    <section v-if="loaded && boost" class="settings-panel efficiency-panel" aria-labelledby="agent-intelligence-boost">
+      <div class="settings-control-line efficiency-intro">
+        <div class="settings-control-label">
+          <h3 id="agent-intelligence-boost">{{ s('Intelligence Boost', '智能增幅') }}</h3>
+          <p>{{ s('Harness-level verification gates, independent Critic self-review, auto-diagnostics, and anti-context-rot controls that elevate any model’s agent intelligence (especially fast 1M-context models such as DeepSeek-V4.1-Flash).', '通过完成前验证门控、独立 Critic 复核、编辑后即时诊断与长上下文防腐，从 Harness 层全面提升任意模型（尤其是 DeepSeek-V4.1-Flash 等高吞吐模型）的 Agent 智能表现。') }}</p>
+        </div>
+        <div class="ui-segmented efficiency-presets" role="group" :aria-label="s('Intelligence boost level', '智能增幅档位')">
+          <button v-for="option in boostLevelOptions" :key="option.value" type="button" :aria-pressed="boost.level === option.value" :disabled="boostBusy || !connection.supports('settings.edit')" @click="chooseBoostLevel(option.value)">{{ option.label }}</button>
+        </div>
+      </div>
+      <p v-if="boostError" class="ui-banner efficiency-error" data-tone="danger" role="alert">{{ boostError }}</p>
+      <template v-if="boost.level !== 'off'">
+        <section class="settings-control-line" data-control="switch" aria-labelledby="boost-pre-completion">
+          <div class="settings-control-label">
+            <h3 id="boost-pre-completion">{{ s('Pre-completion verification gate', '完成前验证门控') }}</h3>
+            <p>{{ s('Pauses premature completion when code edits lack a passing build/test check, LSP/syntax errors remain unresolved, or active checklist items are unfinished.', '在代码改动缺少实测构建/测试验证、存在未解 LSP/语法报错或任务清单未闭环时自动拦截并要求补验。') }}</p>
+          </div>
+          <button type="button" role="switch" class="ui-switch" :aria-checked="boost.preCompletionGate" aria-labelledby="boost-pre-completion" :disabled="boostBusy || !connection.supports('settings.edit')" @click="toggleBoostFlag('preCompletionGate')" />
+        </section>
+        <section class="settings-control-line" data-control="switch" aria-labelledby="boost-critic-review">
+          <div class="settings-control-label">
+            <h3 id="boost-critic-review">{{ s('Independent Critic verifier', '独立 Critic 自检复核') }}</h3>
+            <p>{{ s('Runs a fresh-perspective audit on diffs and conclusions to catch missed requirements, edge-case bugs, and unverified claims before final delivery (Max Ultra audits every code edit and allows up to 2 repair rounds).', '以独立审查视角复核代码改动与结论，在交付前拦截漏项、边界 Bug 与未证实断言（极限超频对每次代码改动复核，最多 2 轮修复）。') }}</p>
+          </div>
+          <button type="button" role="switch" class="ui-switch" :aria-checked="boost.criticReview" aria-labelledby="boost-critic-review" :disabled="boostBusy || !connection.supports('settings.edit')" @click="toggleBoostFlag('criticReview')" />
+        </section>
+        <section class="settings-control-line" data-control="switch" aria-labelledby="boost-smart-ceiling">
+          <div class="settings-control-label">
+            <h3 id="boost-smart-ceiling">{{ s('Anti-context-rot ceiling', '超大窗口上下文防腐') }}</h3>
+            <p>{{ s('Automatically keeps 512K+ huge-window models (such as 1M Flash) focused via structured working-memory compaction around 220K when auto-compact window is set to Follow model.', '当自动压缩窗口为「跟随模型」时，为 512K+ 超大窗口模型（如 1M Flash）启用约 220K 的结构化工作内存压缩上限，防止长对话注意力衰减。') }}</p>
+          </div>
+          <button type="button" role="switch" class="ui-switch" :aria-checked="boost.smartContextCeiling" aria-labelledby="boost-smart-ceiling" :disabled="boostBusy || !connection.supports('settings.edit')" @click="toggleBoostFlag('smartContextCeiling')" />
+        </section>
+        <section class="settings-control-line" data-control="switch" aria-labelledby="boost-model-guidance">
+          <div class="settings-control-label">
+            <h3 id="boost-model-guidance">{{ s('Model-aware engineering protocol', '模型特化认知引导') }}</h3>
+            <p>{{ s('Injects impact mapping, hypothesis-driven debugging, instant steer fidelity, and Flash anti-premature-stopping discipline plus bundled model guide prompts.', '注入全影响面检索、假设驱动排错、即时纠偏响应、Flash 防过早收敛纪律以及内置模型指南提示词。') }}</p>
+          </div>
+          <button type="button" role="switch" class="ui-switch" :aria-checked="boost.modelAwareGuidance" aria-labelledby="boost-model-guidance" :disabled="boostBusy || !connection.supports('settings.edit')" @click="toggleBoostFlag('modelAwareGuidance')" />
+        </section>
+      </template>
+    </section>
     <section v-if="loaded" class="settings-panel efficiency-panel" aria-labelledby="agent-efficiency">
       <div class="settings-control-line efficiency-intro">
         <div class="settings-control-label">

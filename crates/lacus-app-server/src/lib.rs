@@ -39,6 +39,7 @@ mod execution_settings;
 mod git_workspace;
 pub mod grok_oauth;
 pub mod hooks_settings;
+pub mod intelligence_boost;
 mod lsp;
 mod managed_oauth;
 pub mod managed_provider;
@@ -794,6 +795,11 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
         rows.push(register_part(&mut builtins, builder.catalog(), |names| {
             Ok(Box::new(
                 model_efficiency_settings::ModelEfficiencySettingsPlugin::new(names)?,
+            ))
+        })?);
+        rows.push(register_part(&mut builtins, builder.catalog(), |names| {
+            Ok(Box::new(
+                intelligence_boost::IntelligenceBoostPlugin::new(names)?,
             ))
         })?);
         rows.push(register_part(&mut builtins, builder.catalog(), |names| {

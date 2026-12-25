@@ -165,7 +165,7 @@ pub fn source_declaration() -> SourceDeclaration {
 
 /// The servers a call uses when they are on PATH, unless `lsp` replaces
 /// them.
-fn built_in() -> [(&'static str, ServerConfig); 4] {
+fn built_in() -> [(&'static str, ServerConfig); 6] {
     let server = |command: &str,
                   args: &[&str],
                   languages: &[(&str, &str)],
@@ -187,9 +187,9 @@ fn built_in() -> [(&'static str, ServerConfig); 4] {
                 &[],
                 &[(".rs", "rust")],
                 Some(json!({
-                    "cargo": { "buildScripts": { "enable": false } },
-                    "procMacro": { "enable": false },
-                    "checkOnSave": false,
+                    "cargo": { "buildScripts": { "enable": true } },
+                    "procMacro": { "enable": true },
+                    "checkOnSave": true,
                     "files": { "watcher": "server" },
                 })),
             ),
@@ -212,6 +212,15 @@ fn built_in() -> [(&'static str, ServerConfig); 4] {
                 Some(json!({ "tsserver": { "useSyntaxServer": "never" } })),
             ),
         ),
+        (
+            "vue-language-server",
+            server(
+                "vue-language-server",
+                &["--stdio"],
+                &[(".vue", "vue")],
+                None,
+            ),
+        ),
         ("gopls", server("gopls", &[], &[(".go", "go")], None)),
         (
             "pyright",
@@ -219,6 +228,22 @@ fn built_in() -> [(&'static str, ServerConfig); 4] {
                 "pyright-langserver",
                 &["--stdio"],
                 &[(".py", "python"), (".pyi", "python")],
+                None,
+            ),
+        ),
+        (
+            "clangd",
+            server(
+                "clangd",
+                &[],
+                &[
+                    (".c", "c"),
+                    (".h", "cpp"),
+                    (".cc", "cpp"),
+                    (".cpp", "cpp"),
+                    (".cxx", "cpp"),
+                    (".hpp", "cpp"),
+                ],
                 None,
             ),
         ),
@@ -821,7 +846,9 @@ impl DynPlugin for LspSessionPlugin {
                 cleanup.close().await;
                 Ok(())
             })?;
-            ctx.provide_as(Arc::new(PostEditDiagnosticsHook(state.clone())))?;
+            ctx.provide_as(Arc::new(PostEditDiagnosticsHook(Arc::new(
+                PostEditLspHook(state.clone()),
+            ))))?;
             tools.register(
                 ctx,
                 ToolContribution {
@@ -1141,26 +1168,47 @@ impl SessionState {
         Ok(server)
     }
 
-    async fn warm_post_edit_errors(&self, path: &Path, stop: &CancellationToken) -> Option<String> {
-        const POST_EDIT_TIMEOUT: Duration = Duration::from_millis(500);
+    async fn warm_post_edit_errors(
+        self: &Arc<Self>,
+        path: &Path,
+        stop: &CancellationToken,
+    ) -> Option<String> {
+        const POST_EDIT_TIMEOUT: Duration = Duration::from_millis(1_600);
         const MAX_POST_EDIT_ERRORS: usize = 10;
         let extension = path
             .extension()
             .map(|extension| format!(".{}", extension.to_string_lossy().to_lowercase()))?;
+        let root = tokio::fs::canonicalize(&self.cwd).await.ok()?;
+        let file = tokio::fs::canonicalize(path).await.ok()?;
+        if !file.starts_with(&root) {
+            return None;
+        }
+        let text = read_text(&file, &file.to_string_lossy()).await.ok()?;
+
+        // Instant zero-LSP syntax check for formats with fast deterministic parsers.
+        let quick_syntax = quick_syntax_check(&file, &extension, &text).await;
+
         let has_matching_warm = self
             .servers
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .values()
             .any(|slot| !slot.server.failed() && slot.extensions.contains(&extension));
+
         if !has_matching_warm {
-            return None;
+            // Silently warm up a matching installed LSP server in the background
+            // so subsequent edits get real type/compiler diagnostics without
+            // requiring the model to call `lsp` manually first.
+            let state = Arc::clone(self);
+            let ext_bg = extension.clone();
+            let root_bg = root.clone();
+            self.inflight.spawn(async move {
+                let bg_stop = state.closing.child_token();
+                state.warmup_for_extension(&ext_bg, &root_bg, &bg_stop).await;
+            });
+            return quick_syntax;
         }
-        let root = tokio::fs::canonicalize(&self.cwd).await.ok()?;
-        let file = tokio::fs::canonicalize(path).await.ok()?;
-        if !file.starts_with(&root) {
-            return None;
-        }
+
         let snapshot = self
             .settings
             .read_declared("lsp", SettingsScope::User, stop)
@@ -1172,22 +1220,28 @@ impl SessionState {
             .await
             .ok()?;
         let document: LspDocument = serde_json::from_value(snapshot.document).ok()?;
-        let (id, config) = select(document, &plugins.document, &extension).ok()??;
+        let (id, config) = match select(document, &plugins.document, &extension).ok()? {
+            Some(found) => found,
+            None => return quick_syntax,
+        };
         let server = {
             let mut servers = self
                 .servers
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
-            let slot = servers.get_mut(&id)?;
-            if slot.server.failed() {
-                return None;
+            match servers.get_mut(&id) {
+                Some(slot) if !slot.server.failed() => {
+                    slot.last_used = Instant::now();
+                    slot.server.clone()
+                }
+                _ => return quick_syntax,
             }
-            slot.last_used = Instant::now();
-            slot.server.clone()
         };
-        let text = read_text(&file, &file.to_string_lossy()).await.ok()?;
         let uri = Url::from_file_path(&file).ok()?;
-        let language = config.extension_to_language.get(&extension)?;
+        let language = match config.extension_to_language.get(&extension) {
+            Some(lang) => lang,
+            None => return quick_syntax,
+        };
         let query = Query {
             operation: Operation::Diagnostics,
             uri: uri.as_str(),
@@ -1196,19 +1250,18 @@ impl SessionState {
             position: (0, 0),
         };
         let deadline = Instant::now() + POST_EDIT_TIMEOUT;
-        let Answer::Diagnostics(diagnostics) = server
+        let Ok(Answer::Diagnostics(diagnostics)) = server
             .diagnostics_best_effort(&query, deadline, stop)
             .await
-            .ok()?
         else {
-            return None;
+            return quick_syntax;
         };
         let errors: Vec<&Diagnostic> = diagnostics
             .iter()
             .filter(|item| item.severity == "error")
             .collect();
         if errors.is_empty() {
-            return None;
+            return quick_syntax;
         }
         let mut lines: Vec<String> = errors
             .iter()
@@ -1229,6 +1282,48 @@ impl SessionState {
         Some(format!("\n\nLSP errors after edit:\n{}", lines.join("\n")))
     }
 
+    async fn warmup_for_extension(&self, extension: &str, root: &Path, stop: &CancellationToken) {
+        let Ok(snapshot) = self
+            .settings
+            .read_declared("lsp", SettingsScope::User, stop)
+            .await
+        else {
+            return;
+        };
+        let Ok(plugins) = self
+            .settings
+            .read::<LspPlugins>(SettingsScope::User, stop)
+            .await
+        else {
+            return;
+        };
+        let Ok(document) = serde_json::from_value::<LspDocument>(snapshot.document) else {
+            return;
+        };
+        let Ok(Some((id, config))) = select(document, &plugins.document, extension) else {
+            return;
+        };
+        {
+            let servers = self
+                .servers
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if servers.contains_key(&id) {
+                return;
+            }
+        }
+        let launch = Launch {
+            id,
+            command: config.command,
+            args: config.args,
+            env: config.env,
+            root: root.to_path_buf(),
+            initialization_options: config.initialization_options,
+        };
+        let extensions = config.extension_to_language.into_keys().collect();
+        let _ = self.server(launch, extensions);
+    }
+
     async fn close(&self) {
         self.closing.cancel();
         self.inflight.close();
@@ -1244,14 +1339,89 @@ impl SessionState {
     }
 }
 
-impl PostEditDiagnostics for SessionState {
+struct PostEditLspHook(Arc<SessionState>);
+
+impl PostEditDiagnostics for PostEditLspHook {
     fn check<'a>(
         &'a self,
         path: &'a Path,
         cancel: CancellationToken,
     ) -> BoxFuture<'a, Option<String>> {
-        Box::pin(async move { self.warm_post_edit_errors(path, &cancel).await })
+        Box::pin(async move { self.0.warm_post_edit_errors(path, &cancel).await })
     }
+}
+
+/// Fast, read-only, zero-LSP syntax verification fallback after `edit`/`write`
+/// so malformed JSON, JS, Python, or Shell edits are caught immediately even
+/// before any language server warms up.
+async fn quick_syntax_check(file: &Path, extension: &str, text: &str) -> Option<String> {
+    const SYNTAX_CHECK_TIMEOUT: Duration = Duration::from_millis(1_200);
+    match extension {
+        ".json" => match serde_json::from_str::<serde_json::Value>(text) {
+            Ok(_) => None,
+            Err(error) => Some(format!(
+                "\n\nSyntax check error after edit:\nL{}:{} [json] {}",
+                error.line(),
+                error.column(),
+                error
+            )),
+        },
+        ".py" => {
+            run_quick_checker(
+                "python3",
+                &[
+                    "-c",
+                    "import ast,sys; ast.parse(open(sys.argv[1], encoding='utf-8').read(), filename=sys.argv[1])",
+                ],
+                file,
+                "python",
+                SYNTAX_CHECK_TIMEOUT,
+            )
+            .await
+        }
+        ".js" | ".mjs" | ".cjs" => {
+            run_quick_checker("node", &["--check"], file, "javascript", SYNTAX_CHECK_TIMEOUT).await
+        }
+        ".sh" | ".bash" => {
+            run_quick_checker("bash", &["-n"], file, "shell", SYNTAX_CHECK_TIMEOUT).await
+        }
+        ".zsh" => run_quick_checker("zsh", &["-n"], file, "shell", SYNTAX_CHECK_TIMEOUT).await,
+        _ => None,
+    }
+}
+
+async fn run_quick_checker(
+    program: &str,
+    args: &[&str],
+    file: &Path,
+    label: &str,
+    timeout: Duration,
+) -> Option<String> {
+    let mut cmd = tokio::process::Command::new(program);
+    cmd.args(args)
+        .arg(file)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    let output = tokio::time::timeout(timeout, cmd.output()).await.ok()?.ok()?;
+    if output.status.success() {
+        return None;
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let lines: Vec<&str> = stderr
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .take(6)
+        .collect();
+    if lines.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "\n\nSyntax check error after edit ({label}):\n{}",
+        lines.join("\n")
+    ))
 }
 
 async fn read_text(file: &Path, shown: &str) -> Result<String, LspError> {

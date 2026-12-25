@@ -689,15 +689,8 @@ fn publish(
     if let Some(recovery) = recovery {
         structured["recovery"] = json!(recovery.code());
     }
-    let result = wrote(
-        match recovery {
-            Some(recovery) => format!("Edited {display}. {}", recovery.note()),
-            None => format!("Edited {display}"),
-        },
-        structured,
-        &display,
-        before,
-    );
+    let summary = format_edit_summary(&display, recovery, total_lines, &diff);
+    let result = wrote(summary, structured, &display, before);
     let stat = std::fs::metadata(path)
         .ok()
         .and_then(|metadata| FileStat::from_metadata(&metadata));
@@ -742,9 +735,56 @@ fn no_change_error() -> ToolResult {
     )
 }
 
+fn format_edit_summary(
+    display: &str,
+    recovery: Option<Recovery>,
+    total_lines: u64,
+    diff: &str,
+) -> String {
+    const MAX_DIFF_LINES: usize = 18;
+    const MAX_DIFF_CHARS: usize = 1_200;
+    let mut header = match recovery {
+        Some(recovery) => format!("Edited {display} ({total_lines} lines). {}", recovery.note()),
+        None => format!("Edited {display} ({total_lines} lines)"),
+    };
+    if diff.is_empty() {
+        return header;
+    }
+    let hunk_lines: Vec<&str> = diff
+        .lines()
+        .filter(|line| !line.starts_with("--- ") && !line.starts_with("+++ "))
+        .collect();
+    if hunk_lines.is_empty() {
+        return header;
+    }
+    let mut snippet = String::new();
+    let mut emitted = 0usize;
+    for line in &hunk_lines {
+        if emitted >= MAX_DIFF_LINES || snippet.len() + line.len() + 1 > MAX_DIFF_CHARS {
+            let remaining = hunk_lines.len().saturating_sub(emitted);
+            if remaining > 0 {
+                snippet.push_str(&format!("\n... ({remaining} more diff lines)"));
+            }
+            break;
+        }
+        if !snippet.is_empty() {
+            snippet.push('\n');
+        }
+        snippet.push_str(line);
+        emitted += 1;
+    }
+    if !snippet.is_empty() {
+        header.push('\n');
+        header.push_str(&snippet);
+    }
+    header
+}
+
 fn with_batch_index(mut result: ToolResult, index: usize) -> ToolResult {
     if let ToolContent::Text(text) = &mut result.content {
-        *text = format!("edit[{index}]: {text}");
+        *text = format!(
+            "edit[{index}] failed (batch rolled back; file on disk is unchanged — line hints reflect prior edits 0..{index} in memory): {text}"
+        );
     }
     if let Some(structured) = result.structured_content.as_mut() {
         structured.insert("failedEditIndex".into(), json!(index));

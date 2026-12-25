@@ -1619,7 +1619,20 @@ impl ProviderService {
         Ok(list)
     }
 
-        /// Every model visible to Modality across enabled, credential-ready
+        /// Returns a model's bundled `model_guide_prompt`, if any.
+    pub fn bundled_model_guide_prompt(&self, provider_id: &str, model_id: &str) -> Option<String> {
+        self.bundled
+            .bundled_models(provider_id)
+            .and_then(|models| models.iter().find(|entry| entry.model_id == model_id))
+            .and_then(|entry| entry.model_guide_prompt.clone())
+            .or_else(|| {
+                self.bundled
+                    .fallback(model_id)
+                    .and_then(|entry| entry.model_guide_prompt)
+            })
+    }
+
+    /// Every model visible to Modality across enabled, credential-ready
     /// providers, including dedicated non-chat image models that chat
     /// selectability filters out.
     pub async fn modality_models(

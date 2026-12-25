@@ -488,6 +488,32 @@ export function readModelEfficiencySettings(value: unknown): ModelEfficiencySett
   return { revision: string(source.revision), cacheRetention, autoCompactWindow, subagentEffort }
 }
 
+export type BoostLevelSetting = "off" | "balanced" | "max"
+/** The `intelligence-boost` source: harness-level verification gate, Critic self-review, anti-rot context ceiling and model-aware guidance. */
+export type IntelligenceBoostSettings = {
+  revision: string
+  level: BoostLevelSetting
+  preCompletionGate: boolean
+  criticReview: boolean
+  smartContextCeiling: boolean
+  modelAwareGuidance: boolean
+}
+export function readIntelligenceBoostSettings(value: unknown): IntelligenceBoostSettings {
+  const source = object(value)
+  const document = object(source.document)
+  const level = document.level === undefined || document.level === null
+    ? "balanced"
+    : choice(document.level, ["off", "balanced", "max"])
+  return {
+    revision: string(source.revision),
+    level,
+    preCompletionGate: document.preCompletionGate === undefined || document.preCompletionGate === null ? true : boolean(document.preCompletionGate),
+    criticReview: document.criticReview === undefined || document.criticReview === null ? true : boolean(document.criticReview),
+    smartContextCeiling: document.smartContextCeiling === undefined || document.smartContextCeiling === null ? true : boolean(document.smartContextCeiling),
+    modelAwareGuidance: document.modelAwareGuidance === undefined || document.modelAwareGuidance === null ? true : boolean(document.modelAwareGuidance),
+  }
+}
+
 /** How the output style names one of the user's own: this, then its name. */
 export const OWN_STYLE_PREFIX = "custom:"
 /** An output style the user wrote: a line on what it does, shown when choosing, and the instructions the agent follows. */

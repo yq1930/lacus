@@ -21,7 +21,7 @@ export const COMMAND_ARGUMENTS: Readonly<Record<string, string>> = {
  * by the page it opens, `config` the Settings index. `/output-style` with words chooses a style instead.
  */
 export const SETTINGS_COMMANDS: Readonly<Record<string, string>> = {
-  config: "", agents: "agents", "output-style": "styles", memory: "memory", mcp: "mcp", hooks: "hooks",
+  config: "", boost: "agent", agents: "agents", "output-style": "styles", memory: "memory", mcp: "mcp", hooks: "hooks",
   skills: "skills", plugins: "plugins", doctor: "diagnostics", theme: "appearance",
 }
 

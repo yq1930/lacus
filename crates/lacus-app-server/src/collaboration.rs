@@ -288,15 +288,21 @@ impl Collaboration {
         {
             tools.push(AGENT_TOOL.into());
         }
-        let (auto_compact_window, subagent_effort) = match &self.settings {
+        let (auto_compact_window, subagent_effort, boost) = match &self.settings {
             Some(settings) => {
                 let efficiency =
                     crate::model_efficiency_settings::configured(settings, &self.stop).await;
-                (efficiency.auto_compact_window, efficiency.subagent_effort)
+                let boost = crate::intelligence_boost::configured(settings, &self.stop).await;
+                (
+                    efficiency.auto_compact_window,
+                    efficiency.subagent_effort,
+                    boost,
+                )
             }
             None => (
                 None,
                 crate::model_efficiency_settings::SubagentEffort::StepDown,
+                crate::intelligence_boost::IntelligenceBoostConfig::default(),
             ),
         };
         if config
@@ -311,8 +317,23 @@ impl Collaboration {
                 &mut config.model,
                 auto_compact_window,
             );
+            crate::intelligence_boost::apply_smart_context_ceiling(
+                &mut config.model,
+                auto_compact_window,
+                &boost,
+            );
         }
-        if !startup {
+        // Preserve full reasoning effort for high-cognition review/planning/
+        // verification subagents instead of stepping them down.
+        let preserve_high_reasoning = {
+            let role_name = host.profile.name.to_ascii_lowercase();
+            [
+                "verif", "review", "plan", "architect", "audit", "critic", "debug", "security",
+            ]
+            .iter()
+            .any(|needle| role_name.contains(needle))
+        };
+        if !startup && !preserve_high_reasoning {
             crate::model_efficiency_settings::apply_subagent_effort(
                 &mut config.model,
                 subagent_effort,

@@ -69,6 +69,7 @@ export function resolveToolDisplay(toolName: string, input: Record<string, unkno
     return { renderer: "file", labelKey: NAME_LABELS[name] ?? "tool.edit" }
   }
   if (name === "todo_write") return { renderer: "generic", labelKey: "tool.todo" }
+  if (name === "enter_plan_mode") return { renderer: "generic", labelKey: "tool.enterPlan" }
   if (name === "exit_plan_mode") return { renderer: "generic", labelKey: "tool.plan" }
   if (name === "mark_chapter") return { renderer: "generic", labelKey: "tool.chapter" }
   if (name === "ask_user") return { renderer: "question", labelKey: "tool.askUser" }

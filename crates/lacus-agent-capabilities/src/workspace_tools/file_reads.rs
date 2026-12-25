@@ -613,6 +613,42 @@ impl FileReads {
         binding.stat = Some(stat);
         binding.total_lines = Some(total_lines);
     }
+    /// Detects previously read files whose on-disk metadata changed externally
+    /// (for example, formatted or rewritten by an `exec` command), returning up
+    /// to 8 compact display paths so the model knows to re-read before editing.
+    pub(crate) fn externally_modified_paths(&self, cwd: &Path) -> Vec<String> {
+        const MAX_REPORTED: usize = 8;
+        let tracked: Vec<(PathBuf, FileStat)> = {
+            let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            state
+                .bindings
+                .iter()
+                .filter_map(|(path, binding)| binding.stat.map(|stat| (path.clone(), stat)))
+                .collect()
+        };
+        let mut changed = Vec::new();
+        for (path, old_stat) in tracked {
+            let Ok(meta) = std::fs::metadata(&path) else {
+                continue;
+            };
+            let Some(now_stat) = FileStat::from_metadata(&meta) else {
+                continue;
+            };
+            if now_stat != old_stat {
+                let display = path
+                    .strip_prefix(cwd)
+                    .unwrap_or(&path)
+                    .to_string_lossy()
+                    .into_owned();
+                changed.push(display);
+                if changed.len() >= MAX_REPORTED {
+                    break;
+                }
+            }
+        }
+        changed.sort();
+        changed
+    }
     /// Whether the unchanged large file at `stat` already has the requested
     /// window in context and may return its unchanged stub without opening it.
     pub(crate) async fn fast_covered_hit(

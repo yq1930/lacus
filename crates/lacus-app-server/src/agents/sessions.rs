@@ -400,9 +400,16 @@ impl AgentIndex {
                     let efficiency =
                         crate::model_efficiency_settings::configured(settings, &self.stopping)
                             .await;
+                    let boost =
+                        crate::intelligence_boost::configured(settings, &self.stopping).await;
                     crate::model_efficiency_settings::apply_auto_compact_window(
                         &mut config.model,
                         efficiency.auto_compact_window,
+                    );
+                    crate::intelligence_boost::apply_smart_context_ceiling(
+                        &mut config.model,
+                        efficiency.auto_compact_window,
+                        &boost,
                     );
                 }
                 Ok((host, config, policy))

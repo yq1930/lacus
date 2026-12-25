@@ -683,6 +683,7 @@ fn looks_like_symbol_declaration(trimmed: &str) -> bool {
         "pub(crate) async fn ",
         "pub(super) fn ",
         "pub(super) async fn ",
+        "pub(in ",
         "async fn ",
         "fn ",
         "pub struct ",
@@ -692,26 +693,49 @@ fn looks_like_symbol_declaration(trimmed: &str) -> bool {
         "pub(crate) enum ",
         "enum ",
         "pub trait ",
+        "pub(crate) trait ",
         "trait ",
+        "pub type ",
+        "pub(crate) type ",
+        "pub const ",
+        "pub static ",
+        "pub mod ",
+        "mod ",
+        "macro_rules! ",
         "impl ",
         "impl<",
         "export function ",
         "export async function ",
         "export default function ",
+        "export default class ",
+        "export default ",
+        "export abstract class ",
         "export class ",
         "export interface ",
         "export type ",
+        "export enum ",
         "export const ",
+        "export let ",
         "function ",
         "async function ",
+        "abstract class ",
         "class ",
         "interface ",
         "def ",
         "async def ",
         "func ",
         "type ",
+        "package ",
+        "<script",
+        "<template",
+        "<style",
     ];
-    PREFIXES.iter().any(|prefix| trimmed.starts_with(prefix))
+    if PREFIXES.iter().any(|prefix| trimmed.starts_with(prefix)) {
+        return true;
+    }
+    // Match top-level / component TS/JS arrow functions (`const foo = (` / `const foo = async (`).
+    (trimmed.starts_with("const ") || trimmed.starts_with("let "))
+        && (trimmed.contains(" = (") || trimmed.contains(" = async (") || trimmed.contains(" => {"))
 }
 
 /// A single minified/very long line (or only a few such lines) can blow up

@@ -64,6 +64,11 @@ const SOFT_PRUNE_MAX_INPUT: f64 = 175_000.;
 const SOFT_PRUNE_MIN_SAVED_TOKENS: f64 = 4_000.;
 /// Context windows strictly above 200K can cross the 200K tiered pricing cliff.
 const SOFT_PRUNE_MIN_WINDOW: f64 = 200_000.;
+/// Above 240K tokens in huge-window models (e.g. 1M context), even with a warm
+/// KV cache, pruning >=32K tokens of stale tool output meaningfully combats
+/// long-context attention rot instead of waiting until 831K compaction.
+const SOFT_PRUNE_HIGH_ROT_INPUT: f64 = 240_000.;
+const HOT_ROT_MIN_SAVED_TOKENS: f64 = 32_000.;
 /// Minimum reclaim required before invalidating a still-hot KV cache near the
 /// 200K cliff, avoiding repeated 4K churn that costs far more to rewrite.
 const HOT_CLIFF_MIN_SAVED_TOKENS: f64 = 20_000.;
@@ -1190,10 +1195,13 @@ impl ContextPolicy {
                     && saved_tokens >= min_saved
                 {
                     let pruned_estimate = self.estimate(&pruned, model.as_ref(), &view.events)?;
-                    // In hot-cache mode, only break the KV prefix if pruning actually
-                    // drops the request below the 200K pricing cliff; otherwise wait
-                    // until the cache cools or the context threshold is reached.
-                    if cache_cold || pruned_estimate.input < SOFT_PRUNE_MIN_WINDOW {
+                    // In hot-cache mode, commit pruning when it drops the
+                    // request below the 200K pricing cliff OR when a huge-window
+                    // session (>=240K) reclaims a large stale-output block
+                    // (>=32K tokens) to prevent long-context attention rot.
+                    let breaks_high_rot = estimate.input >= SOFT_PRUNE_HIGH_ROT_INPUT
+                        && saved_tokens >= HOT_ROT_MIN_SAVED_TOKENS;
+                    if cache_cold || pruned_estimate.input < SOFT_PRUNE_MIN_WINDOW || breaks_high_rot {
                         self.commit_pruned(&view, newly_pruned, newly_pruned_uses);
                         ready = pruned;
                         estimate = pruned_estimate;

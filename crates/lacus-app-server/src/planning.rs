@@ -50,7 +50,7 @@ const EXIT_DESCRIPTION: &str = "Submit the plan for the user's review and leave 
 const PLAN_ON: &str = "Plan mode is on. Investigate and design without changing anything: read and search, but make no edits and run no commands that change files or state; the session stays read-only until the user approves a plan. Ask the user when a decision is theirs. When the plan is complete, call exit_plan_mode with it.";
 const PLAN_OFF: &str =
     "Plan mode is off. Changes are allowed again under the session's permissions.";
-const APPROVED: &str = "The user approved the plan. Plan mode is off: carry out the plan now.";
+const APPROVED: &str = "The user approved the plan. Plan mode is off: carry out the plan cleanly—track multi-step progress with `todo_write`, verify all modified files with targeted builds/tests after your final edit, and confirm every requirement is satisfied.";
 const NOT_PLANNING: &str =
     "Plan mode is off, so there is no plan to submit; continue with the work.";
 const NO_REVIEWER: &str = "No one can review a plan in this session. Plan mode stays on.";
@@ -627,6 +627,65 @@ impl ToolHandler for TodoWrite {
     }
 }
 
+fn enter_definition() -> ToolDefinition {
+    ToolDefinition {
+        name: "enter_plan_mode".into(),
+        description: "Switch the current branch into read-only plan mode before designing a complex, ambiguous, or multi-file change. While plan mode is active you can inspect code freely and then submit a structured plan via `exit_plan_mode` for user approval.".into(),
+        input_schema: serde_json::from_value(json!({
+            "type": "object",
+            "properties": {
+                "reason": {
+                    "type": "string",
+                    "description": "Brief reason for entering plan mode."
+                }
+            },
+            "additionalProperties": false
+        }))
+        .expect("valid enter_plan_mode schema"),
+        source: ToolSource::Extension,
+        risk: Some("session".into()),
+        file_changes: None,
+        metadata: None,
+    }
+}
+
+struct EnterPlanMode(Arc<Planning>);
+impl ToolHandler for EnterPlanMode {
+    fn execute(
+        &self,
+        call: ToolCall,
+        context: ToolExecutionContext,
+        _: CancellationToken,
+    ) -> HostFuture<'_, ToolResult> {
+        let planning = self.0.clone();
+        Box::pin(async move {
+            if !planning.config.interactive {
+                return Ok(ToolResult::error(NO_REVIEWER));
+            }
+            let reason = call
+                .input
+                .get("reason")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            match planning.enter(&context.branch_id).await {
+                Ok(true) => Ok(ToolResult::text(match reason {
+                    Some(reason) => format!(
+                        "Plan mode is now active (read-only): {reason}. Explore the codebase and call `exit_plan_mode` with your concrete plan when ready."
+                    ),
+                    None => "Plan mode is now active (read-only). Explore the codebase and call `exit_plan_mode` with your concrete plan when ready.".to_owned(),
+                })),
+                Ok(false) => Ok(ToolResult::text("Plan mode is already active.")),
+                Err(error) => Ok(ToolResult::error(format!(
+                    "Could not enter plan mode: {}",
+                    error.message
+                ))),
+            }
+        })
+    }
+}
+
 struct ExitPlanMode(Arc<Planning>);
 impl ToolHandler for ExitPlanMode {
     fn execute(
@@ -745,6 +804,13 @@ impl DynPlugin for PlanningPlugin {
                 },
             )?;
             if !member {
+                tools.register(
+                    ctx,
+                    ToolContribution {
+                        definition: enter_definition(),
+                        handler: Arc::new(EnterPlanMode(planning.clone())),
+                    },
+                )?;
                 tools.register(
                     ctx,
                     ToolContribution {
