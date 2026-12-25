@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, inject, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from "vue"
+import { computed, inject, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from "vue"
 import { useI18n } from "vue-i18n"
 import { Check, Code, Copy, Eye, LoaderCircle, Maximize2, RotateCw, TriangleAlert } from "lucide-vue-next"
 import { copyText } from "../clipboard"
@@ -90,8 +90,18 @@ function detach(): void {
   window.removeEventListener("message", onMessage)
   themes.disconnect()
 }
-onMounted(attach)
-onActivated(attach)
+function requestHandshake(): void {
+  if (delivered === run.value) return
+  frame.value?.contentWindow?.postMessage({ lacusWidget: "ping" }, "*")
+}
+onMounted(() => {
+  attach()
+  void nextTick(requestHandshake)
+})
+onActivated(() => {
+  attach()
+  void nextTick(requestHandshake)
+})
 onDeactivated(() => {
   detach()
   delivered = -1
@@ -166,6 +176,7 @@ function open(): void {
       sandbox="allow-scripts"
       :title="t('widget.frame')"
       :style="{ height: `${height}px` }"
+      @load="requestHandshake"
     />
     <p v-if="error !== undefined" class="widget-error"><TriangleAlert aria-hidden="true" />{{ error ? t("widget.failed", { message: error }) : t("widget.failedQuiet") }}</p>
   </figure>

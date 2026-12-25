@@ -268,9 +268,9 @@ const permissionControl = computed(() => {
   return { policy: session.permission, select: setPermission }
 })
 /** In split view only the pane the operator is in answers approvals from the keyboard. */
-const approvalKeyboard = computed(() => split.value === (ui.activePane === "split") && ui.approvalKeyboard(props.sessionId, MAIN_BRANCH, view.value?.approvals ?? []))
+const approvalKeyboard = computed(() => active.value && split.value === (ui.activePane === "split") && ui.approvalKeyboard(props.sessionId, MAIN_BRANCH, view.value?.approvals ?? []))
 /** Whether main's question and plan cards may take focus: the pane is active and main shows, by the approvals' rule. */
-const promptKeyboard = computed(() => split.value === (ui.activePane === "split") && ui.approvalKeyboard(props.sessionId, MAIN_BRANCH, [{ branchId: MAIN_BRANCH }]))
+const promptKeyboard = computed(() => active.value && split.value === (ui.activePane === "split") && ui.approvalKeyboard(props.sessionId, MAIN_BRANCH, [{ branchId: MAIN_BRANCH }]))
 const composer = ref<InstanceType<typeof ComposerPanel>>()
 watch(prompted, (isPrompted, wasPrompted) => {
   if (!active.value || !wasPrompted || isPrompted || split.value !== (ui.activePane === "split")) return
@@ -367,6 +367,8 @@ onActivated(() => {
   active.value = true
   attachNativeDrop()
   attachComposer()
+  applyComposerInsert(ui.composerInsert)
+  void applyTranscriptJump(ui.transcriptJumpRequest)
   if (view.value?.status === "ready" && !view.value.running && view.value.methods.includes("session.context.usage")) {
     void readContext().catch(() => {})
   }
@@ -427,8 +429,8 @@ function toggleDetail(): void {
 
 // Text a panel puts into this Session's composer (the review comments of the changes panel, a file
 // of the tree). A file link written `[@path](…)` goes in as the `@path` mention the picker inserts.
-watch(() => ui.composerInsert, (request) => {
-  if (request === undefined || request.sessionId !== props.sessionId) return
+function applyComposerInsert(request: typeof ui.composerInsert): void {
+  if (!active.value || request === undefined || request.sessionId !== props.sessionId) return
   ui.composerInsert = undefined
   const draft = drafts.get(`session:${props.sessionId}:main`)
   const { text, mentions } = unlinkMentions(request.text)
@@ -440,7 +442,8 @@ watch(() => ui.composerInsert, (request) => {
     return
   }
   draft.text = draft.text === "" ? text : `${draft.text}\n\n${text}`
-})
+}
+watch(() => ui.composerInsert, (request) => { applyComposerInsert(request) })
 
 // A shortcut opens a menu of the composer in the pane the operator is in; within the key press,
 // which a file chooser needs.
@@ -718,22 +721,23 @@ watch(() => ui.errorNavRequest, (request) => {
 }, { flush: "sync" })
 
 // A panel's "jump to row" request scrolls this Session's transcript, loading older history when needed.
-watch(() => ui.transcriptJumpRequest, async (request) => {
-  if (request === undefined || request.sessionId !== props.sessionId) return
+async function applyTranscriptJump(request: typeof ui.transcriptJumpRequest): Promise<void> {
+  if (!active.value || request === undefined || request.sessionId !== props.sessionId) return
   ui.transcriptJumpRequest = undefined
   const sessionId = props.sessionId
   await nextTick()
   const timeline = transcript.value
-  if (timeline === undefined) return
+  if (!active.value || timeline === undefined) return
   if (request.key !== undefined && timeline.jumpToRowKey(request.key)) return
   if (request.sequence === undefined || timeline.jumpToMessage(request.sequence)) return
   const loaded = await chat.loadOlder(sessionId, request.sequence).catch(() => false)
   await nextTick()
-  if (props.sessionId !== sessionId || timeline !== transcript.value) return
+  if (!active.value || props.sessionId !== sessionId || timeline !== transcript.value) return
   if (request.key !== undefined && timeline.jumpToRowKey(request.key)) return
   if (loaded && timeline.jumpToMessage(request.sequence)) return
   toast.push({ tone: "danger", title: t("timeline.messageUnavailable") })
-}, { flush: "post" })
+}
+watch(() => ui.transcriptJumpRequest, (request) => { void applyTranscriptJump(request) }, { flush: "post" })
 
 watch(() => props.sessionId, () => { stoppingLocal.value = false })
 

@@ -1152,7 +1152,7 @@ watch(settledRows, () => {
 function loadOlderNearTop(): void {
   const element = viewport.value
   const load = props.loadOlder
-  if (element === undefined || load === undefined || fetchingOlder || props.loadingOlder || props.olderError || returning !== undefined) return
+  if (!attached || element === undefined || !element.isConnected || load === undefined || fetchingOlder || props.loadingOlder || props.olderError || returning !== undefined) return
   if (element.scrollTop > Math.max(OLDER_PREFETCH_PX, element.clientHeight)) return
   const fits = element.scrollHeight - element.clientHeight <= 1
   // Following the end of rows taller than the view: it has yet to scroll there.
@@ -1162,7 +1162,7 @@ function loadOlderNearTop(): void {
   const done: Promise<unknown> = following.value ? load() : showOlder()
   void done.finally(() => {
     fetchingOlder = false
-    void nextTick(loadOlderNearTop)
+    if (attached) void nextTick(loadOlderNearTop)
   })
 }
 
@@ -1171,7 +1171,7 @@ watch(() => props.loadingOlder === true, (loading) => {
   if (loading) slowOlderTimer = setTimeout(() => { slowOlder.value = true }, 250)
   else slowOlder.value = false
 })
-watch(() => props.loadOlder, () => { void nextTick(loadOlderNearTop) })
+watch(() => props.loadOlder, () => { if (attached) void nextTick(loadOlderNearTop) })
 
 function measure(element: Element | ComponentPublicInstance | null): void {
   if (element instanceof Element) virtualizer.value.measureElement(element)
@@ -1184,6 +1184,7 @@ function measure(element: Element | ComponentPublicInstance | null): void {
  * not when the view itself shrank, as when a prompt takes the composer's place: the resize then
  * brings the end back into view.
  */
+let lastScrollOffset = 0
 function onScroll(): void {
   const element = viewport.value
   if (element === undefined) return
@@ -1204,7 +1205,9 @@ function onScroll(): void {
   else if (up === false && distance <= FOLLOW_THRESHOLD_PX) following.value = true
   if (up !== undefined && lastAdjacentJump !== undefined && Math.abs(top - lastAdjacentJump.scrollTop) >= 8) lastAdjacentJump = undefined
   lastTop = top
-  readingOffset.value = top - (list.value?.offsetTop ?? 0) + element.clientHeight / 3
+  const listOffset = top - (list.value?.offsetTop ?? 0)
+  if (element.isConnected) lastScrollOffset = listOffset
+  readingOffset.value = listOffset + element.clientHeight / 3
   loadOlderNearTop()
 }
 
@@ -1274,6 +1277,7 @@ function jumpToLatest(): void {
 
 // New rows and rows that grow as they stream keep the end in view while following.
 watch([count, totalSize, () => active.value.at(-1) ?? settled.value.at(-1), () => props.running, () => props.shellRuns?.length, () => props.shellRuns?.at(-1)?.output.length], () => {
+  if (!attached) return
   if (returning !== undefined) returnToPlace()
   else if (following.value) scheduleToEnd()
   if (props.loadOlder !== undefined && (!following.value || lastHeight === undefined || totalSize.value <= lastHeight + 1)) {
@@ -1370,7 +1374,7 @@ onMounted(() => {
 function saveReadingPlace(): void {
   const element = viewport.value
   if (place === undefined || element === undefined) return
-  const offset = element.scrollTop - (list.value?.offsetTop ?? 0)
+  const offset = element.isConnected ? element.scrollTop - (list.value?.offsetTop ?? 0) : lastScrollOffset
   const anchor = virtualizer.value.getVirtualItems().find((item) => item.end > offset)
   Object.assign(place, {
     following: following.value,
@@ -1390,6 +1394,9 @@ function releaseTransient(): void {
   clearTimeout(jumpTimer)
   clearTimeout(copiedTimer)
   clearTimeout(slowOlderTimer)
+  jumpTarget.value = undefined
+  copiedTurn.value = undefined
+  slowOlder.value = false
   if (jumpFrame !== undefined && typeof cancelAnimationFrame === "function") cancelAnimationFrame(jumpFrame)
   jumpFrame = undefined
   cancelEndFrame()

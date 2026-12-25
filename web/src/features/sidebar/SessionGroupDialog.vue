@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, ref, useId } from "vue"
+import { computed, nextTick, onBeforeUnmount, onDeactivated, ref, useId } from "vue"
 import { useI18n } from "vue-i18n"
 import { useDialogImeGuard } from "../../components/dialog-ime"
 import { useUiStore } from "../../stores/ui"
@@ -75,6 +75,7 @@ function save(): void {
   close()
 }
 
+onDeactivated(close)
 onBeforeUnmount(close)
 defineExpose({ openMove, openRename, openCreate })
 </script>

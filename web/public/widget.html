@@ -11,7 +11,12 @@
 // The server serves the page under its own policy: a sandbox of its own origin
 // that runs inline scripts and styles, and loads and sends nothing.
 addEventListener("message", function (event) {
-  if (event.source !== parent || !event.data || event.data.lacusWidget !== "show" || typeof event.data.html !== "string") return
+  if (event.source !== parent || !event.data) return
+  if (event.data.lacusWidget === "ping") {
+    parent.postMessage({ lacusWidget: "ready" }, "*")
+    return
+  }
+  if (event.data.lacusWidget !== "show" || typeof event.data.html !== "string") return
   document.open()
   document.write(event.data.html)
   document.close()

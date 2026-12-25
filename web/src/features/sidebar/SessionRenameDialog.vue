@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { nextTick, onBeforeUnmount, ref, useId } from "vue"
+import { nextTick, onBeforeUnmount, onDeactivated, ref, useId } from "vue"
 import { useI18n } from "vue-i18n"
 import { useDialogImeGuard } from "../../components/dialog-ime"
 import { useConnectionStore } from "../../stores/connection"
@@ -48,6 +48,7 @@ async function save(): Promise<void> {
   catch (cause) { if (request === generation) error.value = cause instanceof Error ? cause.message : String(cause) }
   finally { if (request === generation) saving.value = false }
 }
+onDeactivated(close)
 onBeforeUnmount(close)
 defineExpose({ open })
 </script>

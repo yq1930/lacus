@@ -930,6 +930,15 @@ watch(running, (now, before) => {
 onDeactivated(() => {
   panelActive = false
   ++diffGeneration
+  const next = { ...diffs.value }
+  let pruned = false
+  for (const [key, state] of Object.entries(next)) {
+    if (state.status === "loading") {
+      delete next[key]
+      pruned = true
+    }
+  }
+  if (pruned) diffs.value = next
 })
 onActivated(() => {
   panelActive = true
@@ -937,7 +946,18 @@ onActivated(() => {
   if (directory === undefined || !git.changesAvailable || connection.phase !== "connected") return
   const currentRevision = git.changesRevision[normalizeDirectory(directory)] ?? 0
   const needsRefresh = treeStale || treeDirectory !== directory || loadedTreeRevision !== currentRevision
-  if (!needsRefresh) return
+  if (!needsRefresh) {
+    const loads: Array<() => Promise<void>> = []
+    for (const group of treeGroups.value) {
+      for (const row of group.files) {
+        if (expanded.value[row.key] === true && diffs.value[row.key] === undefined) {
+          loads.push(() => loadDiff(row.key, group.staged, row.file.path))
+        }
+      }
+    }
+    if (loads.length > 0) void loadDiffsLimited(loads)
+    return
+  }
   if (treeLoading.value) {
     if (treeStale || (loadedTreeRevision !== undefined && loadedTreeRevision !== currentRevision)) treeStale = true
     return
@@ -1080,7 +1100,10 @@ async function stageReviewed(): Promise<void> {
   if (unmounted || directory === undefined || paths.length === 0 || pending.value !== undefined || connection.phase !== "connected") return
   pending.value = "stage-reviewed"
   try {
-    await git.stage(directory, { paths })
+    await runStageBatched(paths, async (batch) => {
+      if (unmounted || cwd.value !== directory) return
+      await git.stage(directory, { paths: batch })
+    })
     if (unmounted) return
     toast.push({ tone: "success", title: t("sessionChanges.stageReviewedDone", { count: paths.length }, paths.length) })
     if (panelActive && cwd.value === directory) await loadTree()

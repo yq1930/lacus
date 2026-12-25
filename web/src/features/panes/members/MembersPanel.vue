@@ -3,6 +3,7 @@ import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, react
 import { useI18n } from "vue-i18n"
 import { AlertTriangle, Ban, CircleCheck, CircleX, Copy, FileCode2, GitBranch, LoaderCircle, MessageSquarePlus, Search, ShieldAlert, Square } from "lucide-vue-next"
 import { copyText } from "../../../clipboard"
+import { canChooseWorkspace, openWorkspacePath } from "../../../desktop"
 import type { MemberApprovalDescriptor } from "../../../rpc/protocol"
 import { useChatStore, type SessionMember } from "../../../stores/chat"
 import { useConnectionStore } from "../../../stores/connection"
@@ -274,11 +275,24 @@ function isConflicted(relative: string): boolean {
   return memberFiles.value.conflicts.has(relative)
 }
 
-async function openMemberFile(path: string): Promise<void> {
+async function openMemberFile(member: SessionMember, file: TouchedFile): Promise<void> {
   try {
-    const opened = await fileStore.open(props.sessionId, path)
+    if (member.worktree) {
+      const memberCwd = member.sessionId === undefined ? undefined : sessions.byId.get(member.sessionId)?.cwd
+      const root = (memberCwd ?? "").replace(/\/+$/, "")
+      const target = file.path.startsWith("/") || /^[A-Za-z]:[\\/]/.test(file.path)
+        ? file.path
+        : root === "" ? file.path : `${root}/${file.path.replace(/^(?:\.\/)+/, "")}`
+      if (canChooseWorkspace && (target.startsWith("/") || /^[A-Za-z]:[\\/]/.test(target))) {
+        await openWorkspacePath(target, true)
+        return
+      }
+      panes.openMember(props.sessionId, member.requestId)
+      return
+    }
+    const opened = await fileStore.open(props.sessionId, file.path)
     if (!opened) {
-      toast.push({ tone: "danger", title: t("terminal.fileNotInWorkspace"), description: path })
+      toast.push({ tone: "danger", title: t("terminal.fileNotInWorkspace"), description: file.path })
       return
     }
     panes.open(props.sessionId, "files")
@@ -432,7 +446,7 @@ function isAwaitingApproval(member: SessionMember): boolean {
             :data-conflict="isConflicted(file.relative) || undefined"
             :title="isConflicted(file.relative) ? `${file.relative} — ${t('members.conflictFile')}` : file.relative"
             v-tooltip="isConflicted(file.relative) ? t('members.conflictFile') : file.relative"
-            @click="openMemberFile(file.path)"
+            @click="openMemberFile(member, file)"
           >
             <AlertTriangle v-if="isConflicted(file.relative)" :size="11" aria-hidden="true" />
             <FileCode2 v-else :size="11" aria-hidden="true" />

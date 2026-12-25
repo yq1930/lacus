@@ -137,7 +137,10 @@ const words = computed(() => queryText.value.toLocaleLowerCase().split(/\s+/).fi
 
 const searchesMessages = computed(() => bodySearch.value && (scope.value === "all" || scope.value === "messages"))
 const searchesSchedules = computed(() => scheduleSearch.value && (scope.value === "schedules" || scope.value === "all" && queryText.value !== ""))
-const current = computed(() => typeof route.params.sessionId === "string" ? route.params.sessionId : undefined)
+const current = computed(() => {
+  const routeSessionId = typeof route.params.sessionId === "string" ? route.params.sessionId : undefined
+  return props.pane === "split" ? (ui.visibleSplitSessionId ?? routeSessionId) : routeSessionId
+})
 const canPrefixedSearch = computed(() => route.name === "chat-session" && current.value !== undefined)
 const filePrefixed = computed(() => canPrefixedSearch.value && query.value.trimStart().startsWith("@"))
 const turnPrefixed = computed(() => canPrefixedSearch.value && query.value.trimStart().startsWith("#"))

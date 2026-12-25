@@ -130,12 +130,13 @@ export function usePaletteActions(options: { pane: () => Pane; command: (command
       }
     })
     const routeSessionId = typeof route.params.sessionId === "string" ? route.params.sessionId : undefined
-    const sessionCwd = routeSessionId === undefined ? undefined : sessions.byId.get(routeSessionId)?.cwd
-    const desktop: PaletteAction[] = canChooseWorkspace && routeSessionId !== undefined && sessionCwd !== undefined ? [
+    const activeSessionId = options.pane() === "split" ? (ui.visibleSplitSessionId ?? routeSessionId) : routeSessionId
+    const sessionCwd = activeSessionId === undefined ? undefined : sessions.byId.get(activeSessionId)?.cwd
+    const desktop: PaletteAction[] = canChooseWorkspace && activeSessionId !== undefined && sessionCwd !== undefined ? [
       {
         key: "desktop:open-session-window", icon: AppWindow, label: t("switcher.openSessionWindow"),
         aliases: "open session in new window desktop window",
-        run: () => { void openSessionWindow(routeSessionId).catch(failed) },
+        run: () => { void openSessionWindow(activeSessionId).catch(failed) },
       },
       {
         key: "desktop:reveal-workspace", icon: FolderOpen, label: t("switcher.revealWorkspace"),
@@ -145,16 +146,16 @@ export function usePaletteActions(options: { pane: () => Pane; command: (command
     ] : []
     const shell = [...shellCommands, ...desktop]
 
-    const session = routeSessionId === undefined ? undefined : chat.views[routeSessionId]
+    const session = activeSessionId === undefined ? undefined : chat.views[activeSessionId]
     const efficiencyActions: PaletteAction[] = []
-    if (routeSessionId !== undefined) {
+    if (activeSessionId !== undefined) {
       if (session?.status === "ready" && !session.running && !session.stopping && session.methods.includes("session.context.compact") && connection.phase === "connected") {
         efficiencyActions.push({
           key: "efficiency:compact", icon: Gauge, label: t("switcher.compactContext"),
           aliases: "compact context compress summary /compact",
           keywords: "context compact compression tokens",
           run: () => {
-            void chat.compact(routeSessionId).then((result) => {
+            void chat.compact(activeSessionId).then((result) => {
               if (result.status === "completed") announce(t("command.compacted"))
               else useToastStore().push({ tone: "info", title: t("command.compactSkipped"), description: result.reason })
             }).catch(failed)
@@ -174,7 +175,7 @@ export function usePaletteActions(options: { pane: () => Pane; command: (command
           aliases: `effort reasoning effort ${effort} ${label} /effort`,
           keywords: "reasoning effort thinking model",
           run: () => {
-            void chat.setEffort(routeSessionId, effort)
+            void chat.setEffort(activeSessionId, effort)
               .then(() => announce(t("switcher.optionSet", { setting: t("composer.reasoningEffort"), option: label })))
               .catch(failed)
           },
@@ -202,7 +203,7 @@ export function usePaletteActions(options: { pane: () => Pane; command: (command
             aliases: `service tier ${tier} ${label} /tier`,
             keywords: "service tier flex priority pricing",
             run: () => {
-              void chat.setServiceTier(routeSessionId, tier === "standard" ? undefined : tier)
+              void chat.setServiceTier(activeSessionId, tier === "standard" ? undefined : tier)
                 .then(() => announce(t("switcher.optionSet", { setting: t("composer.serviceTier"), option: label })))
                 .catch(failed)
             },

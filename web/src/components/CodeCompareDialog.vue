@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, useId } from "vue"
+import { computed, onBeforeUnmount, onDeactivated, onMounted, ref, useId } from "vue"
 import { useI18n } from "vue-i18n"
 import { Check, Copy, FileCode, GitCompareArrows, Sparkles, X } from "lucide-vue-next"
 import { copyText } from "../clipboard"
@@ -191,6 +191,9 @@ function askAiToApply(): void {
 onMounted(() => {
   const element = dialog.value
   if (element !== undefined && !element.open) element.showModal()
+})
+onDeactivated(() => {
+  if (dialog.value?.open === true) close()
 })
 onBeforeUnmount(() => {
   finished = true
