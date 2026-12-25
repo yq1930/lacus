@@ -1,5 +1,5 @@
 //! #896: an adoption without a preference starts at the model's default
-//! effort: `medium`, otherwise `high`, otherwise the highest it advertises.
+//! effort: the highest level it advertises.
 //!
 //! Each test runs the App Server binary with a product home and a fake
 //! Anthropic-compatible endpoint that records the request body, so the adopted
@@ -271,9 +271,8 @@ fn sent_effort(capture: &Capture) -> Option<String> {
 }
 
 /// 1. The default effort reaches the creation reply, the attach reply, the
-/// configured view and the request: `high` where the model offers no
-/// `medium`. The declared default, the options' order and the highest level
-/// do not decide it.
+/// configured view and the request: `max`, the highest level the model offers.
+/// The declared default and the options' order do not decide it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_default_effort_reaches_every_read_and_the_request() {
     tokio::time::timeout(Duration::from_secs(120), async {
@@ -307,7 +306,7 @@ async fn the_default_effort_reaches_every_read_and_the_request() {
         assert_ok(&created);
         assert_eq!(
             created["result"]["modelPreferences"],
-            json!({"reasoningEffort":"high"}),
+            json!({"reasoningEffort":"max"}),
             "{created}"
         );
         let session_id = created["result"]["sessionId"].clone();
@@ -316,16 +315,16 @@ async fn the_default_effort_reaches_every_read_and_the_request() {
             .await;
         assert_eq!(
             attached["result"]["modelPreferences"],
-            json!({"reasoningEffort":"high"}),
+            json!({"reasoningEffort":"max"}),
             "{attached}"
         );
 
         turn(&mut client, &session_id, "hello").await;
         assert_eq!(
             configured(&mut client, &session_id).await["model_preferences"],
-            json!({"reasoningEffort":"high"})
+            json!({"reasoningEffort":"max"})
         );
-        assert_eq!(sent_effort(&capture).as_deref(), Some("high"));
+        assert_eq!(sent_effort(&capture).as_deref(), Some("max"));
 
         server.child.kill().await.unwrap();
         http.abort();
@@ -335,10 +334,10 @@ async fn the_default_effort_reaches_every_read_and_the_request() {
     .unwrap();
 }
 
-/// 2. A model that declares no default takes `medium` where it offers it, in
-/// the reads and on the wire.
+/// 2. A model that declares no default takes the highest level it advertises,
+/// in the reads and on the wire.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_model_with_no_declared_default_takes_medium() {
+async fn a_model_with_no_declared_default_takes_the_highest_offered_effort() {
     tokio::time::timeout(Duration::from_secs(120), async {
         let capture = Arc::new(Capture::default());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -370,7 +369,7 @@ async fn a_model_with_no_declared_default_takes_medium() {
         assert_ok(&created);
         assert_eq!(
             created["result"]["modelPreferences"],
-            json!({"reasoningEffort":"medium"}),
+            json!({"reasoningEffort":"max"}),
             "{created}"
         );
         let session_id = created["result"]["sessionId"].clone();
@@ -379,16 +378,16 @@ async fn a_model_with_no_declared_default_takes_medium() {
             .await;
         assert_eq!(
             attached["result"]["modelPreferences"],
-            json!({"reasoningEffort":"medium"}),
+            json!({"reasoningEffort":"max"}),
             "{attached}"
         );
 
         turn(&mut client, &session_id, "hello").await;
         assert_eq!(
             configured(&mut client, &session_id).await["model_preferences"],
-            json!({"reasoningEffort":"medium"})
+            json!({"reasoningEffort":"max"})
         );
-        assert_eq!(sent_effort(&capture).as_deref(), Some("medium"));
+        assert_eq!(sent_effort(&capture).as_deref(), Some("max"));
 
         server.child.kill().await.unwrap();
         http.abort();

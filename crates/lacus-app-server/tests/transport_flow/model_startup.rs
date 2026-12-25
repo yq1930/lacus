@@ -285,9 +285,9 @@ async fn temporary_startup_connections_execute_all_formats_without_sharing_or_pe
             sessions.push((sid, credential));
         }
     }
-    for (format, model, effort_pointer) in [
-        ("anthropic", "claude-opus-5-5", "/output_config/effort"),
-        ("openai-chat", "gpt-5.4", "/reasoning_effort"),
+    for (format, model, effort_pointer, default_effort) in [
+        ("anthropic", "claude-opus-5-5", "/output_config/effort", "max"),
+        ("openai-chat", "gpt-5.4", "/reasoning_effort", "xhigh"),
     ] {
         let credential = format!("private-effort-{format}");
         let created = client
@@ -351,7 +351,7 @@ async fn temporary_startup_connections_execute_all_formats_without_sharing_or_pe
         let body = seen.lock().unwrap().last().unwrap().2.clone();
         assert_eq!(
             body.pointer(effort_pointer),
-            Some(&json!("medium")),
+            Some(&json!(default_effort)),
             "{body}"
         );
         assert!(body.get("service_tier").is_none(), "{body}");
@@ -371,7 +371,7 @@ async fn temporary_startup_connections_execute_all_formats_without_sharing_or_pe
         let body = seen.lock().unwrap().last().unwrap().2.clone();
         assert_eq!(
             body.pointer(effort_pointer),
-            Some(&json!("medium")),
+            Some(&json!(default_effort)),
             "{body}"
         );
         sessions.push((sid, credential));

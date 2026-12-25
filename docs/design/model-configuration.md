@@ -159,16 +159,13 @@ without requiring a saved Provider catalog. Other internal model settings remain
 private. Advertised choices are display data; Provider validates each update.
 An adoption starts from the model's declared configuration with the model's own
 catalog defaults applied: when no preference names an effort and that
-configuration carries none, Provider applies the model's default effort —
-`medium` where the model advertises it, otherwise `high`, otherwise the highest
-it advertises, `none` ranking below `minimal`, `low`, `medium`, `high`, `xhigh`,
-`max` and `ultra` — through the same mapping an explicit value uses, and
-likewise for a declared default service tier. A level above `high` slows every
-step of a turn, so it is a choice (`/effort`, the model menu) and a default only
-for a model that advertises neither `medium` nor `high`. A default applies only when the model advertises
-the value (one of `effortOptions`, or `none` beside a reasoning-off declaration)
-and the protocol can express it; otherwise the adoption starts unchanged, and a
-default never fails an adoption.
+configuration carries none, Provider applies the model's default effort — the
+highest level the model advertises, `none` ranking below `minimal`, `low`,
+`medium`, `high`, `xhigh`, `max` and `ultra` — through the same mapping an
+explicit value uses, and likewise for a declared default service tier. A
+default applies only when the model advertises the value (one of `effortOptions`,
+or `none` beside a reasoning-off declaration) and the protocol can express it;
+otherwise the adoption starts unchanged, and a default never fails an adoption.
 `none` needs that declaration or an advertised native `none`. Unsupported values
 fail without adoption; no value is guessed from a model name.
 

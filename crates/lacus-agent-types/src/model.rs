@@ -208,11 +208,8 @@ pub struct ModelReasoning {
 }
 
 impl ModelReasoning {
-    /// The effort a model adopts when no preference names one: `medium` where
-    /// this declaration offers it, otherwise `high`, otherwise the highest it
-    /// offers. A level above `high` slows every step of a turn, so a model
-    /// starts there only when it offers neither. An unsupported declaration
-    /// offers none.
+    /// The effort a model adopts when no preference names one: the highest
+    /// effort it advertises.
     ///
     /// Known levels rank `none` below `minimal`, `low`, `medium`, `high`,
     /// `xhigh`, `max` and `ultra`; an effort outside that scale is not a
@@ -226,12 +223,6 @@ impl ModelReasoning {
             "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
         ];
         let offered = self.effort_options.as_deref().unwrap_or(&[]);
-        if let Some(level) = ["medium", "high"]
-            .into_iter()
-            .find(|level| offered.iter().any(|effort| effort == level))
-        {
-            return Some(level);
-        }
         offered
             .iter()
             .filter_map(|effort| {

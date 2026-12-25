@@ -330,8 +330,7 @@ it sends that model explicitly with `session.model.update` and names the change
 ([Web workspace](../web-workspace.md)); the server never substitutes one.
 The server never applies saved preferences implicitly. Omitted preferences with
 an explicit target still start at catalog defaults, including a model's default
-reasoning effort (`medium`, otherwise `high`, otherwise the highest it
-advertises) and its declared default service tier; untargeted
+reasoning effort (the highest level it advertises) and its declared default service tier; untargeted
 F3 updates still change only supplied fields on the current adopted model.
 `/fast` remains Session-only; saved `serviceTier` is a persisted fast/tier
 choice applied only by an explicit client request. Consumer-specific models do

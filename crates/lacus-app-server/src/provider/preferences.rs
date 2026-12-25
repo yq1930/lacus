@@ -8,9 +8,9 @@ use lacus_agent_types::*;
 /// preferences "still start at catalog defaults", and
 /// `docs/design/model-configuration.md` says a cleared field carries "the
 /// value an explicit adoption of the same model with no preference for that
-/// field would carry". The model's default reasoning effort — `medium`,
-/// `high` or the highest level its declaration advertises, in that order —
-/// and its declared service tier are therefore part of that base, applied
+/// field would carry". The model's default reasoning effort — the highest
+/// level its declaration advertises — and its declared service tier are
+/// therefore part of that base, applied
 /// through the same mapping an explicit preference uses, so the adopted
 /// configuration, every read and every request agree on the value.
 ///
