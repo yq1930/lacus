@@ -1926,6 +1926,8 @@ impl ProviderService {
             let mut base_url = record.base_url.trim_end_matches('/').to_owned();
             if record.driver_kind == "azure-openai" && !base_url.ends_with("/v1") {
                 base_url = format!("{base_url}/v1");
+            } else if record.driver_kind == "new-api-router" {
+                base_url = new_api::base_url(&base_url, ModelProtocol::OpenaiCompatible);
             }
             if matches!(
                 record.driver_kind.as_str(),

@@ -1821,7 +1821,6 @@ fn is_recoverable_malformed_tool_error(error: &str) -> bool {
         || error.starts_with("ToolCallRepair:")
         || error == "Provider left incomplete tool arguments"
         || error == "Model finished with incomplete blocks or tool calls"
-        || error.starts_with("Tool was not offered in this request:")
         || error.starts_with("no_such_tool:")
         || error.starts_with("json_parse:")
 }

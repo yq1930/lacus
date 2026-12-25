@@ -8,7 +8,7 @@ use aimux_core::{
     shared::{AspectRatio, SharedProviderOptions, Size},
 };
 use aimux_provider_utils::{
-    FetchFunction, FetchRequest, ProxyConfig, ReqwestFetch, Resolvable,
+    Fetch, FetchFunction, FetchRequest, ProxyConfig, ReqwestFetch, Resolvable,
     multipart::{MultipartForm, media_type_to_extension},
     uint8_utils::{convert_base64_to_uint8_array, convert_uint8_array_to_base64},
 };
@@ -30,6 +30,8 @@ use tokio_util::sync::CancellationToken;
 
 /// Maximum downloaded image payload size (32 MiB) when a provider returns URLs.
 const MAX_DOWNLOAD_BYTES: usize = 32 * 1024 * 1024;
+/// Maximum HTTP redirect hops followed when downloading an image URL.
+const MAX_IMAGE_DOWNLOAD_REDIRECTS: usize = 5;
 /// Default request timeout for image operations (180 seconds).
 const DEFAULT_IMAGE_TIMEOUT_MS: u64 = 180_000;
 
@@ -477,16 +479,35 @@ pub async fn execute_image(
     let route = route_for(connection);
     let network = effective_network(&connection.network);
     let transport = build_transport(&network);
+    let download_transport = build_transport(&network);
     let (base_url, query) = split_query(&connection.base_url);
     let fetch_fn = fetch(transport, &network, query);
     let (signal, bridge) = build_abort_signal(&cancel);
 
     let outcome = match route {
         BackendRoute::OpenRouter => {
-            execute_openrouter(&base_url, connection, request, fetch_fn, signal).await
+            execute_openrouter(
+                &base_url,
+                connection,
+                request,
+                fetch_fn,
+                &download_transport,
+                &network,
+                signal,
+            )
+            .await
         }
         BackendRoute::OpenAICompatible => {
-            execute_openai_compatible(&base_url, connection, request, fetch_fn, signal).await
+            execute_openai_compatible(
+                &base_url,
+                connection,
+                request,
+                fetch_fn,
+                &download_transport,
+                &network,
+                signal,
+            )
+            .await
         }
         BackendRoute::Google
             if !connection
@@ -703,9 +724,94 @@ fn build_http_headers(
     build_http_headers_for_route(connection, BackendRoute::OpenAICompatible, content_type)
 }
 
+fn is_global_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let octets = v4.octets();
+            !(v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_documentation()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || octets[0] == 0
+                || (octets[0] == 100 && (octets[1] & 0xc0) == 64)
+                || (octets[0] == 192 && octets[1] == 0 && octets[2] == 0)
+                || (octets[0] == 198 && (octets[1] & 0xfe) == 18)
+                || octets[0] >= 240)
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_global_ip(std::net::IpAddr::V4(v4));
+            }
+            let segs = v6.segments();
+            !(v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (segs[0] & 0xfe00) == 0xfc00
+                || (segs[0] & 0xffc0) == 0xfe80
+                || (segs[0] & 0xffc0) == 0xfec0
+                || (segs[0] == 0x2001 && segs[1] == 0x0db8))
+        }
+    }
+}
+
+async fn validate_download_url(url: &url::Url, has_proxy: bool) -> Result<(), String> {
+    if !matches!(url.scheme(), "https" | "http") {
+        return Err(format!("Unsupported image URL scheme: {}", url.scheme()));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("Image URL must not include userinfo credentials".into());
+    }
+    let host = url
+        .host_str()
+        .ok_or_else(|| "Image URL is missing a host".to_owned())?
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if host.is_empty()
+        || host == "localhost"
+        || host.ends_with(".localhost")
+        || host == "metadata.google.internal"
+        || host == "metadata.goog"
+        || host == "instance-data"
+    {
+        return Err(format!("Refusing to download image from restricted host {host:?}"));
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        if !is_global_ip(ip) {
+            return Err(format!("Refusing to download image from private address {ip}"));
+        }
+        return Ok(());
+    }
+    if !has_proxy {
+        let port = url.port_or_known_default().unwrap_or(443);
+        let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host.as_str(), port))
+            .await
+            .map_err(|error| format!("Failed to resolve image host {host:?}: {error}"))?
+            .collect();
+        if addrs.is_empty() {
+            return Err(format!("Image host {host:?} did not resolve to any address"));
+        }
+        if let Some(bad) = addrs.iter().find(|addr| !is_global_ip(addr.ip())) {
+            return Err(format!(
+                "Refusing to download image from non-public address {}",
+                bad.ip()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Downloads a provider-returned image URL using an unauthenticated GET request
+/// without appending provider base-URL query parameters, following bounded
+/// redirects while guarding against SSRF to private/loopback/metadata targets.
 async fn download_image_url(
     url_str: &str,
-    fetch_fn: &FetchFunction,
+    transport: &ReqwestFetch,
+    network: &ModelNetwork,
     signal: aimux_core::AbortSignal,
 ) -> Result<Vec<u8>, String> {
     if let Some(rest) = url_str.trim().strip_prefix("data:")
@@ -714,25 +820,54 @@ async fn download_image_url(
         return convert_base64_to_uint8_array(payload)
             .map_err(|_| "Invalid base64 data URL returned by provider".to_owned());
     }
-    let url = url::Url::parse(url_str).map_err(|e| format!("Invalid image URL from provider: {e}"))?;
-    if !matches!(url.scheme(), "https" | "http") {
-        return Err(format!("Unsupported image URL scheme: {}", url.scheme()));
+    let mut current_url =
+        url::Url::parse(url_str).map_err(|e| format!("Invalid image URL from provider: {e}"))?;
+    let has_proxy = network
+        .proxy
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    let timeout = network.timeout_ms.map(std::time::Duration::from_millis);
+    let mut followed = 0usize;
+    loop {
+        validate_download_url(&current_url, has_proxy).await?;
+        let mut req = FetchRequest::new(http::Method::GET, current_url.clone());
+        req.signal = Some(signal.clone());
+        req.timeout = timeout;
+        req.credentials = aimux_provider_utils::RequestCredentials::Omit;
+        let response = transport
+            .fetch(req)
+            .await
+            .map_err(|e| format!("Failed to download generated image: {e}"))?;
+        if matches!(response.status.as_u16(), 301 | 302 | 303 | 307 | 308) {
+            let Some(location) = response
+                .headers()
+                .get(http::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+            else {
+                return Err(format!(
+                    "Image download redirect (HTTP {}) missing Location header",
+                    response.status
+                ));
+            };
+            if followed >= MAX_IMAGE_DOWNLOAD_REDIRECTS {
+                return Err("Image download exceeded redirect limit".into());
+            }
+            current_url = current_url
+                .join(location)
+                .map_err(|e| format!("Invalid redirect URL during image download: {e}"))?;
+            followed += 1;
+            continue;
+        }
+        let (status, bytes) = read_response_bytes(response, MAX_DOWNLOAD_BYTES).await?;
+        if !status.is_success() {
+            return Err(format!("Image download failed with HTTP {status}"));
+        }
+        if bytes.is_empty() {
+            return Err("Downloaded image was empty".into());
+        }
+        return Ok(bytes);
     }
-    let mut req = FetchRequest::new(http::Method::GET, url);
-    req.signal = Some(signal);
-    req.credentials = aimux_provider_utils::RequestCredentials::Omit;
-    let response = fetch_fn
-        .fetch(req)
-        .await
-        .map_err(|e| format!("Failed to download generated image: {e}"))?;
-    let (status, bytes) = read_response_bytes(response, MAX_DOWNLOAD_BYTES).await?;
-    if !status.is_success() {
-        return Err(format!("Image download failed with HTTP {status}"));
-    }
-    if bytes.is_empty() {
-        return Err("Downloaded image was empty".into());
-    }
-    Ok(bytes)
 }
 
 /// OpenAI-compatible image execution supporting BOTH `b64_json` and `url` responses,
@@ -742,6 +877,8 @@ async fn execute_openai_compatible(
     connection: &ImageConnection,
     request: &ImageExecutionRequest,
     fetch_fn: FetchFunction,
+    download_transport: &ReqwestFetch,
+    network: &ModelNetwork,
     signal: aimux_core::AbortSignal,
 ) -> Result<ImageExecutionResult, String> {
     let base = base_url.trim_end_matches('/');
@@ -834,7 +971,7 @@ async fn execute_openai_compatible(
             convert_base64_to_uint8_array(strip_data_url_prefix(b64))
                 .map_err(|_| "Invalid base64 image in `b64_json`".to_owned())?
         } else if let Some(url) = item.get("url").and_then(serde_json::Value::as_str) {
-            download_image_url(url, &fetch_fn, signal.clone()).await?
+            download_image_url(url, download_transport, network, signal.clone()).await?
         } else {
             continue;
         };
@@ -928,6 +1065,8 @@ async fn execute_openrouter(
     connection: &ImageConnection,
     request: &ImageExecutionRequest,
     fetch_fn: FetchFunction,
+    download_transport: &ReqwestFetch,
+    network: &ModelNetwork,
     signal: aimux_core::AbortSignal,
 ) -> Result<ImageExecutionResult, String> {
     let base = base_url.trim_end_matches('/');
@@ -1016,7 +1155,9 @@ async fn execute_openrouter(
                         .and_then(serde_json::Value::as_str)
                         .or_else(|| item.get("url").and_then(serde_json::Value::as_str));
                     if let Some(img_url) = img_url {
-                        let bytes = download_image_url(img_url, &fetch_fn, signal.clone()).await?;
+                        let bytes =
+                            download_image_url(img_url, download_transport, network, signal.clone())
+                                .await?;
                         let media_type = sniff_image_media_type(&bytes).to_owned();
                         images.push(GeneratedImage {
                             bytes,
@@ -1036,7 +1177,9 @@ async fn execute_openrouter(
                         .and_then(|u| u.get("url"))
                         .and_then(serde_json::Value::as_str)
                     {
-                        let bytes = download_image_url(img_url, &fetch_fn, signal.clone()).await?;
+                        let bytes =
+                            download_image_url(img_url, download_transport, network, signal.clone())
+                                .await?;
                         let media_type = sniff_image_media_type(&bytes).to_owned();
                         images.push(GeneratedImage {
                             bytes,

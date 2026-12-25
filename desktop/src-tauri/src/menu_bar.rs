@@ -118,23 +118,29 @@ pub struct MenuBar {
 
 /// Clears stale running/waiting session entries in the menu bar when the local
 /// service restarts or stops unexpectedly, while keeping the icon itself if shown.
+/// Runs off the caller's thread so invoking it from the macOS main thread
+/// (e.g. `Service::restart`) can never deadlock against a worker holding `mutate`
+/// while waiting on Tauri's main-thread tray APIs.
 pub fn clear_local(app: &AppHandle) {
-    let desktop = app.state::<Arc<Desktop>>().inner().clone();
-    let _mutation = desktop.menu_bar.mutate.lock().unwrap();
-    let empty = Status {
-        waiting: Vec::new(),
-        running: Vec::new(),
-    };
-    let version = {
-        let mut state = desktop.menu_bar.state.lock().unwrap();
-        if state.shown.is_none() || state.shown.as_ref() == Some(&empty) {
-            return;
-        }
-        state.version = state.version.wrapping_add(1);
-        state.shown = Some(empty.clone());
-        state.version
-    };
-    let _ = show(app, &empty, version);
+    let app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let desktop = app.state::<Arc<Desktop>>().inner().clone();
+        let _mutation = desktop.menu_bar.mutate.lock().unwrap();
+        let empty = Status {
+            waiting: Vec::new(),
+            running: Vec::new(),
+        };
+        let version = {
+            let mut state = desktop.menu_bar.state.lock().unwrap();
+            if state.shown.is_none() || state.shown.as_ref() == Some(&empty) {
+                return;
+            }
+            state.version = state.version.wrapping_add(1);
+            state.shown = Some(empty.clone());
+            state.version
+        };
+        let _ = show(&app, &empty, version);
+    });
 }
 
 /// The main window reports whether the item shows and the Sessions it lists,
@@ -150,40 +156,49 @@ pub async fn menu_bar_status(
     if window.label() != window::MAIN || !in_local_workspace(&app, &window)? {
         return Ok(());
     }
-    let desktop = app.state::<Arc<Desktop>>().inner().clone();
-    let _mutation = desktop.menu_bar.mutate.lock().unwrap();
-    if !shown {
-        {
-            let mut state = desktop.menu_bar.state.lock().unwrap();
-            state.version = state.version.wrapping_add(1);
-            state.shown = None;
-        }
-        let _ = app.remove_tray_by_id(ID);
-        return Ok(());
-    }
-    let status = Status {
-        waiting: entries(waiting),
-        running: entries(running),
-    };
-    let version = {
-        let mut state = desktop.menu_bar.state.lock().unwrap();
-        if state.shown.as_ref() == Some(&status) {
+    tauri::async_runtime::spawn_blocking(move || {
+        let desktop = app.state::<Arc<Desktop>>().inner().clone();
+        let _mutation = desktop.menu_bar.mutate.lock().unwrap();
+        // Re-check after acquiring `mutate` so a report sent before a restart
+        // cannot repopulate stale entries after `clear_local` ran.
+        if desktop.service.workspace().is_none() || !in_local_workspace(&app, &window)? {
             return Ok(());
         }
-        state.version = state.version.wrapping_add(1);
-        state.shown = Some(status.clone());
-        state.version
-    };
-    if let Err(error) = show(&app, &status, version) {
-        // The next report tries again unless a newer state superseded this one.
-        let mut state = desktop.menu_bar.state.lock().unwrap();
-        if state.version == version {
-            state.version = state.version.wrapping_add(1);
-            state.shown = None;
+        if !shown {
+            {
+                let mut state = desktop.menu_bar.state.lock().unwrap();
+                state.version = state.version.wrapping_add(1);
+                state.shown = None;
+            }
+            let _ = app.remove_tray_by_id(ID);
+            return Ok(());
         }
-        return Err(error.to_string());
-    }
-    Ok(())
+        let status = Status {
+            waiting: entries(waiting),
+            running: entries(running),
+        };
+        let version = {
+            let mut state = desktop.menu_bar.state.lock().unwrap();
+            if state.shown.as_ref() == Some(&status) {
+                return Ok(());
+            }
+            state.version = state.version.wrapping_add(1);
+            state.shown = Some(status.clone());
+            state.version
+        };
+        if let Err(error) = show(&app, &status, version) {
+            // The next report tries again unless a newer state superseded this one.
+            let mut state = desktop.menu_bar.state.lock().unwrap();
+            if state.version == version {
+                state.version = state.version.wrapping_add(1);
+                state.shown = None;
+            }
+            return Err(error.to_string());
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 /// The reported Sessions with a well-formed id, each a line fit for a menu:
@@ -231,15 +246,18 @@ fn title(text: &str) -> String {
 /// Draws the menu again with what it last showed, as when the quick entry
 /// shortcut it names changes.
 pub fn refresh(app: &AppHandle) {
-    let desktop = app.state::<Arc<Desktop>>().inner().clone();
-    let _mutation = desktop.menu_bar.mutate.lock().unwrap();
-    let (version, status) = {
-        let state = desktop.menu_bar.state.lock().unwrap();
-        (state.version, state.shown.clone())
-    };
-    if let Some(status) = status {
-        let _ = show(app, &status, version);
-    }
+    let app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let desktop = app.state::<Arc<Desktop>>().inner().clone();
+        let _mutation = desktop.menu_bar.mutate.lock().unwrap();
+        let (version, status) = {
+            let state = desktop.menu_bar.state.lock().unwrap();
+            (state.version, state.shown.clone())
+        };
+        if let Some(status) = status {
+            let _ = show(&app, &status, version);
+        }
+    });
 }
 
 fn active(app: &AppHandle, version: u64) -> bool {

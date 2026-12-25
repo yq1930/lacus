@@ -525,16 +525,20 @@ pub(crate) fn window_after(job: &Job, runs: &[Run]) -> DateTime<Utc> {
     if last.is_none() && matches!(job.schedule, Schedule::At(_)) {
         return DateTime::<Utc>::MIN_UTC;
     }
-    last.or_else(|| {
-        job.enabled_at
-            .as_deref()
-            .and_then(canonical_instant)
-            .map(|anchor| match job.schedule {
-                Schedule::Every(_) => anchor,
-                _ => anchor - Duration::milliseconds(1),
-            })
-    })
-    .unwrap_or_else(Utc::now)
+    let enabled_bound = job
+        .enabled_at
+        .as_deref()
+        .and_then(canonical_instant)
+        .map(|anchor| match job.schedule {
+            Schedule::Every(_) => anchor,
+            _ => anchor - Duration::milliseconds(1),
+        });
+    match (last, enabled_bound) {
+        (Some(last), Some(bound)) if !matches!(job.schedule, Schedule::At(_)) => last.max(bound),
+        (Some(last), _) => last,
+        (None, Some(bound)) => bound,
+        (None, None) => Utc::now(),
+    }
 }
 
 async fn list(shared: &Shared, cancel: &CancellationToken) -> Result<Value, SchedulerError> {

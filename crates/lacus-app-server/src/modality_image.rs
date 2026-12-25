@@ -10,7 +10,7 @@ use crate::{
 use base64::Engine as _;
 use lacus_agent_aimux::image::{
     ImageConnection, ImageEnhanceMode, ImageExecutionOperation, ImageExecutionRequest,
-    ImageExecutionResult, ImageInputFile, execute_image, sniff_image_media_type,
+    ImageExecutionResult, ImageInputFile, execute_image,
 };
 use lacus_agent_capabilities::{
     host::{AuxiliaryModelHost, AuxiliaryRequest, HostFuture, ToolExecutionContext},
@@ -1009,6 +1009,23 @@ impl SessionImageTools {
                 tokio::fs::create_dir_all(parent)
                     .await
                     .map_err(|error| format!("Cannot create directory {}: {error}", parent.display()))?;
+                let canonical_parent = parent
+                    .canonicalize()
+                    .map_err(|error| format!("Cannot verify directory {}: {error}", parent.display()))?;
+                if !self.is_allowed_write_root(&canonical_parent) {
+                    return Err(format!(
+                        "Refusing to write output image outside the workspace or temp directory: {}",
+                        output_path.display()
+                    ));
+                }
+            }
+            if let Ok(meta) = tokio::fs::symlink_metadata(&output_path).await
+                && meta.file_type().is_symlink()
+            {
+                return Err(format!(
+                    "Refusing to overwrite symlink at {}",
+                    output_path.display()
+                ));
             }
             let byte_len = image.bytes.len();
             tokio::fs::write(&output_path, &image.bytes)
@@ -1095,6 +1112,12 @@ impl SessionImageTools {
         if !canonical.is_file() {
             return Err(format!("Path {trimmed:?} is not a regular file"));
         }
+        if !self.is_allowed_read_root(&canonical) {
+            return Err(format!(
+                "Refusing to read image outside the workspace or authorized directories: {}",
+                canonical.display()
+            ));
+        }
         Ok(canonical)
     }
 
@@ -1158,36 +1181,73 @@ impl SessionImageTools {
         };
 
         let normalized = normalize_lexical(&raw_target);
-        if !self.is_allowed_write_root(&normalized) {
+        if let Ok(meta) = std::fs::symlink_metadata(&normalized)
+            && meta.file_type().is_symlink()
+        {
             return Err(format!(
-                "Refusing to write output image outside the workspace or temp directory: {}",
+                "Refusing to write output image through symlink: {}",
                 normalized.display()
             ));
         }
-        Ok(normalized)
+        let resolved = canonicalize_with_tail(&normalized)?;
+        if !self.is_allowed_write_root(&resolved) {
+            return Err(format!(
+                "Refusing to write output image outside the workspace or temp directory: {}",
+                resolved.display()
+            ));
+        }
+        Ok(resolved)
     }
 
-    fn is_allowed_write_root(&self, target: &Path) -> bool {
-        let normalized = normalize_lexical(target);
+    fn allowed_roots(&self, include_full_temp: bool) -> Vec<PathBuf> {
         let mut roots = Vec::new();
         if !self.cwd.as_os_str().is_empty() {
-            roots.push(normalize_lexical(&self.cwd));
             if let Ok(canon) = self.cwd.canonicalize() {
                 roots.push(canon);
+            } else {
+                roots.push(normalize_lexical(&self.cwd));
             }
         }
         for dir in &self.additional_directories {
-            roots.push(normalize_lexical(dir));
             if let Ok(canon) = dir.canonicalize() {
                 roots.push(canon);
+            } else {
+                roots.push(normalize_lexical(dir));
             }
         }
         let temp = std::env::temp_dir();
-        roots.push(normalize_lexical(&temp));
-        if let Ok(canon) = temp.canonicalize() {
-            roots.push(canon);
+        if include_full_temp {
+            if let Ok(canon) = temp.canonicalize() {
+                roots.push(canon);
+            } else {
+                roots.push(normalize_lexical(&temp));
+            }
+        } else {
+            let temp_images = temp.join("lacus-images");
+            if let Ok(canon) = temp_images.canonicalize() {
+                roots.push(canon);
+            } else if let Ok(temp_canon) = temp.canonicalize() {
+                roots.push(temp_canon.join("lacus-images"));
+            } else {
+                roots.push(normalize_lexical(&temp_images));
+            }
         }
-        roots.iter().any(|root| normalized.starts_with(root))
+        roots
+    }
+
+    fn is_allowed_read_root(&self, canonical_target: &Path) -> bool {
+        self.allowed_roots(false)
+            .iter()
+            .any(|root| canonical_target.starts_with(root))
+    }
+
+    fn is_allowed_write_root(&self, target: &Path) -> bool {
+        let Ok(resolved) = canonicalize_with_tail(target) else {
+            return false;
+        };
+        self.allowed_roots(true)
+            .iter()
+            .any(|root| resolved.starts_with(root))
     }
 
     fn display_path(&self, path: &Path) -> String {
@@ -1237,8 +1297,57 @@ async fn read_input_image(path: &Path) -> Result<ImageInputFile, String> {
     let bytes = tokio::fs::read(path)
         .await
         .map_err(|error| format!("Cannot read {}: {error}", path.display()))?;
-    let media_type = sniff_image_media_type(&bytes).to_owned();
+    let media_type = detect_supported_image_media_type(&bytes)
+        .ok_or_else(|| format!("File {} is not a supported image format", path.display()))?
+        .to_owned();
     Ok(ImageInputFile { media_type, bytes })
+}
+
+fn detect_supported_image_media_type(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("image/jpeg")
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if bytes.starts_with(b"BM") {
+        Some("image/bmp")
+    } else if bytes.starts_with(b"II*\0") || bytes.starts_with(b"MM\0*") {
+        Some("image/tiff")
+    } else if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
+        Some("image/avif")
+    } else {
+        None
+    }
+}
+
+/// Canonicalizes the deepest existing ancestor of `path` and re-appends any
+/// not-yet-created suffix components so symlinked ancestors cannot escape roots.
+fn canonicalize_with_tail(path: &Path) -> Result<PathBuf, String> {
+    let normalized = normalize_lexical(path);
+    let mut cursor = normalized.as_path();
+    let mut missing = Vec::new();
+    loop {
+        if cursor.exists() {
+            let mut canonical = cursor
+                .canonicalize()
+                .map_err(|error| format!("Cannot resolve {}: {error}", cursor.display()))?;
+            for segment in missing.into_iter().rev() {
+                canonical.push(segment);
+            }
+            return Ok(canonical);
+        }
+        let Some(name) = cursor.file_name() else {
+            return Ok(normalized);
+        };
+        missing.push(name.to_os_string());
+        let Some(parent) = cursor.parent() else {
+            return Ok(normalized);
+        };
+        cursor = parent;
+    }
 }
 
 async fn scale_for_model(bytes: Vec<u8>, fallback_media: String) -> (String, String) {
