@@ -161,24 +161,61 @@ function occurrences(haystack: string, needle: string): number[] {
   return found
 }
 
+function compileFindRegex(query: string, matchCase: boolean): RegExp | null {
+  try {
+    return new RegExp(query, matchCase ? "g" : "gi")
+  } catch {
+    return null
+  }
+}
+
+function matchSpans(text: string, query: string, matchCase: boolean, useRegex: boolean): Array<{ start: number; end: number }> {
+  if (!useRegex) {
+    const needle = matchCase ? query : foldCase(query)
+    if (needle === "") return []
+    return occurrences(matchCase ? text : foldCase(text), needle).map((start) => ({ start, end: start + needle.length }))
+  }
+  const regex = compileFindRegex(query, matchCase)
+  if (regex === null) return []
+  const spans: Array<{ start: number; end: number }> = []
+  for (;;) {
+    const match = regex.exec(text)
+    if (match === null) break
+    if (match[0].length === 0) {
+      regex.lastIndex += 1
+      if (regex.lastIndex > text.length) break
+      continue
+    }
+    spans.push({ start: match.index, end: match.index + match[0].length })
+  }
+  return spans
+}
+
 /** The matches of `query` in the rows' parts, top to bottom; past `limit`, `capped`. */
-export function findMatches(rows: readonly (readonly FindPart[])[], keys: readonly string[], query: string, matchCase: boolean, limit = FIND_LIMIT): { matches: FindMatch[]; capped: boolean } {
+export function findMatches(
+  rows: readonly (readonly FindPart[])[],
+  keys: readonly string[],
+  query: string,
+  matchCase: boolean,
+  limit = FIND_LIMIT,
+  useRegex = false,
+): { matches: FindMatch[]; capped: boolean; invalid: boolean } {
   const matches: FindMatch[] = []
-  if (query.trim() === "") return { matches, capped: false }
-  const needle = matchCase ? query : foldCase(query)
+  if (query.trim() === "") return { matches, capped: false, invalid: false }
+  if (useRegex && compileFindRegex(query, matchCase) === null) return { matches, capped: false, invalid: true }
   for (let row = 0; row < rows.length; row++) {
     const ordinals = new Map<string, number>()
     for (const part of rows[row]!) {
-      const count = occurrences(matchCase ? part.text : foldCase(part.text), needle).length
+      const count = matchSpans(part.text, query, matchCase, useRegex).length
       for (let index = 0; index < count; index++) {
         const ordinal = ordinals.get(part.scope) ?? 0
         ordinals.set(part.scope, ordinal + 1)
-        if (matches.length === limit) return { matches, capped: true }
+        if (matches.length === limit) return { matches, capped: true, invalid: false }
         matches.push({ row, key: keys[row] ?? String(row), scope: part.scope, opens: part.opens, ordinal })
       }
     }
   }
-  return { matches, capped: false }
+  return { matches, capped: false, invalid: false }
 }
 
 /** Elements whose text is not read as the row's words: icons' text, controls and screen-reader labels. */
@@ -226,15 +263,15 @@ function locate(nodes: readonly { node: Text; start: number }[], at: number, end
 }
 
 /** Ranges over each match of `query` in the text of `roots`, in page order. */
-export function findTextRanges(roots: Iterable<Element>, query: string, matchCase: boolean): Range[] {
+export function findTextRanges(roots: Iterable<Element>, query: string, matchCase: boolean, useRegex = false): Range[] {
   const ranges: Range[] = []
   if (query.trim() === "") return ranges
-  const needle = matchCase ? query : foldCase(query)
+  if (useRegex && compileFindRegex(query, matchCase) === null) return ranges
   for (const root of roots) {
     const { text, nodes } = readText(root)
-    for (const at of occurrences(matchCase ? text : foldCase(text), needle)) {
-      const start = locate(nodes, at, false)
-      const end = locate(nodes, at + needle.length, true)
+    for (const span of matchSpans(text, query, matchCase, useRegex)) {
+      const start = locate(nodes, span.start, false)
+      const end = locate(nodes, span.end, true)
       if (start === undefined || end === undefined) continue
       const range = root.ownerDocument.createRange()
       range.setStart(start.node, start.offset)

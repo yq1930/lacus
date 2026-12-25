@@ -309,12 +309,48 @@ function failureHeading(text: string): string | undefined {
   return classified.headingKey === undefined ? undefined : t(classified.headingKey)
 }
 
+type ContentFilter = "all" | "chat" | "edits" | "errors"
+const contentFilter = ref<ContentFilter>("all")
+
+function matchesContentFilter(entry: DisplayRow, mode: ContentFilter): boolean {
+  if (mode === "all") return true
+  if (mode === "chat") {
+    if (entry.kind === "chapter") return true
+    if (entry.kind !== "row") return false
+    const kind = entry.row.kind
+    return kind === "user" || kind === "assistant" || kind === "turn-summary" || kind === "compaction"
+  }
+  if (mode === "edits") {
+    if (entry.kind === "work") return entry.items.some((item) => item.kind === "tool" && item.category === "edit")
+    return entry.kind === "row" && entry.row.kind === "turn-summary" && entry.row.files > 0
+  }
+  if (entry.kind === "work") return entry.items.some((item) => item.kind === "tool" && item.status === "error")
+  if (entry.kind !== "row") return false
+  if (entry.row.kind === "error") return true
+  if (entry.row.kind === "turn-summary" && entry.row.outcome === "failed") return true
+  return entry.row.kind === "shell" && (entry.row.status === "failed" || (entry.row.exit !== undefined && entry.row.exit !== "0"))
+}
+
 const emptyRows: readonly TimelineRow[] = []
 const settledRows = computed(() => props.transcript?.settled ?? emptyRows)
 const settled = computed(() => groupRows(settledRows.value, view.value))
 const activeRows = computed(() => props.transcript?.active ?? props.rows ?? emptyRows)
 const active = computed(() => groupRows(activeRows.value, view.value))
-const count = computed(() => settled.value.length + active.value.length)
+const filterStats = computed(() => {
+  let edits = 0
+  let errors = 0
+  for (const list of [settled.value, active.value]) {
+    for (const entry of list) {
+      if (matchesContentFilter(entry, "edits")) edits++
+      if (matchesContentFilter(entry, "errors")) errors++
+    }
+  }
+  return { total: settled.value.length + active.value.length, edits, errors }
+})
+const showContentFilterBar = computed(() => props.variant !== "panel" && (contentFilter.value !== "all" || (filterStats.value.total >= 4 && (filterStats.value.edits > 0 || filterStats.value.errors > 0))))
+const visibleSettled = computed(() => contentFilter.value === "all" ? settled.value : settled.value.filter((entry) => matchesContentFilter(entry, contentFilter.value)))
+const visibleActive = computed(() => contentFilter.value === "all" ? active.value : active.value.filter((entry) => matchesContentFilter(entry, contentFilter.value)))
+const count = computed(() => visibleSettled.value.length + visibleActive.value.length)
 /** A single standalone thinking step at the bottom already counts its own elapsed time, so the processing row steps aside for it. */
 const thinkingVisibleAtBottom = computed(() => {
   const entry = active.value.at(-1)
@@ -405,6 +441,7 @@ watch(() => [props.sessionId, props.branchId] as const, () => {
   previousSettledKeys = []
   seenRowKeys.clear()
   unseenCount.value = 0
+  contentFilter.value = "all"
   lastAdjacentJump = undefined
   expandedCompactions.value = {}
   clearQuoteCheck()
@@ -425,7 +462,7 @@ const replyKey = computed(() => {
   return undefined
 })
 function rowAt(index: number) {
-  return index < settled.value.length ? settled.value[index]! : active.value[index - settled.value.length]!
+  return index < visibleSettled.value.length ? visibleSettled.value[index]! : visibleActive.value[index - visibleSettled.value.length]!
 }
 watch(view, () => {
   expandedItems.value = {}
@@ -621,8 +658,8 @@ function firstShown(): number {
 }
 
 const find = useTimelineFind({
-  settled,
-  active,
+  settled: visibleSettled,
+  active: visibleActive,
   context: () => ({
     shown, t, failureHeading,
     sectionExpanded: (itemId, sectionId) => expandedSections.value[sectionStateKey(itemId, sectionId)] === true,
@@ -674,11 +711,11 @@ function loadAllOlder(): void {
 }
 
 /** The rail's markers, one per message the main line took and per chapter marked on it; the rail lists them top to bottom. */
-const settledMarkers = computed(() => timelineMarkers(settled.value, t, turnCostOf))
+const settledMarkers = computed(() => timelineMarkers(visibleSettled.value, t, turnCostOf))
 /** Fingerprint of marker-relevant active rows so 60Hz thinking/long-text streaming never rebuilds rail markers. */
 const activeMarkerSignature = computed(() => {
-  const parts: string[] = [String(settled.value.length)]
-  for (const entry of active.value) {
+  const parts: string[] = [String(visibleSettled.value.length), contentFilter.value]
+  for (const entry of visibleActive.value) {
     if (entry.kind === "chapter") {
       parts.push(`c:${entry.key}:${entry.sequence ?? ""}`)
     } else if (entry.kind === "work") {
@@ -700,8 +737,8 @@ const activeMarkerSignature = computed(() => {
 })
 const activeMarkers = shallowRef<TimelineMarker[]>([])
 watch([activeMarkerSignature, () => props.model, () => models.providers, locale], () => {
-  activeMarkers.value = timelineMarkers(active.value, t, turnCostOf).map((marker) => ({
-    ...marker, index: marker.index + settled.value.length,
+  activeMarkers.value = timelineMarkers(visibleActive.value, t, turnCostOf).map((marker) => ({
+    ...marker, index: marker.index + visibleSettled.value.length,
   }))
 }, { immediate: true, flush: "sync" })
 const markers = computed(() => railMarkers(settledMarkers.value.concat(activeMarkers.value), props.prompts ?? [], props.chapterMarks ?? []))
@@ -1517,11 +1554,13 @@ onBeforeUnmount(() => {
         ref="findBar"
         v-model:query="find.query.value"
         v-model:match-case="find.matchCase.value"
+        v-model:use-regex="find.useRegex.value"
         v-model:scope="find.scope.value"
         :total="find.total.value"
         :current="find.index.value"
         :capped="find.capped.value"
         :settled="find.settledQuery.value"
+        :invalid-regex="find.invalidRegex.value"
         :older="loadOlder !== undefined && loadThrough !== undefined"
         :loading-older="loadingOlder === true"
         @next="find.next"
@@ -1530,8 +1569,21 @@ onBeforeUnmount(() => {
         @load-older="loadAllOlder"
       />
     </div>
+    <div v-if="showContentFilterBar" class="timeline-filter-anchor">
+      <div class="timeline-filter-bar" role="group" :aria-label="t('timeline.filterLabel')">
+        <button type="button" class="ui-chip timeline-filter-pill" :aria-pressed="contentFilter === 'all'" @click="contentFilter = 'all'">{{ t("timeline.filterAll") }}</button>
+        <button type="button" class="ui-chip timeline-filter-pill" :aria-pressed="contentFilter === 'chat'" @click="contentFilter = 'chat'">{{ t("timeline.filterChat") }}</button>
+        <button v-if="filterStats.edits > 0 || contentFilter === 'edits'" type="button" class="ui-chip timeline-filter-pill" :aria-pressed="contentFilter === 'edits'" @click="contentFilter = 'edits'">{{ t("timeline.filterEdits") }}<span class="ui-badge" data-size="sm" data-mono>{{ filterStats.edits }}</span></button>
+        <button v-if="filterStats.errors > 0 || contentFilter === 'errors'" type="button" class="ui-chip timeline-filter-pill" :data-tone="filterStats.errors > 0 ? 'danger' : undefined" :aria-pressed="contentFilter === 'errors'" @click="contentFilter = 'errors'">{{ t("timeline.filterErrors") }}<span class="ui-badge" data-size="sm" data-tone="danger" data-mono>{{ filterStats.errors }}</span></button>
+        <button v-if="contentFilter !== 'all'" type="button" class="ui-button timeline-filter-reset" data-variant="ghost" data-size="xs" @click="contentFilter = 'all'">{{ t("timeline.filterReset") }}</button>
+      </div>
+    </div>
     <div ref="viewport" class="timeline app-scroll-viewport" @scroll.passive="onScroll" @wheel.passive="onWheel" @touchstart.passive="onTouchStart" @touchmove.passive="onTouchMove" @pointerdown="pressed" @keydown="onKey">
-      <p v-if="count === 0 && !running" class="timeline-empty">{{ empty ?? t("chat.emptyTimeline") }}</p>
+      <div v-if="count === 0 && contentFilter !== 'all'" class="timeline-empty timeline-filter-empty" role="status">
+        <p>{{ t("timeline.filterEmpty") }}</p>
+        <button type="button" class="ui-button" data-variant="secondary" data-size="sm" @click="contentFilter = 'all'">{{ t("timeline.filterReset") }}</button>
+      </div>
+      <p v-else-if="count === 0 && !running" class="timeline-empty">{{ empty ?? t("chat.emptyTimeline") }}</p>
       <div ref="list" class="virtual-timeline" :style="{ height: `${totalSize}px`, position: 'relative' }">
         <div
           v-for="item in virtualRows"
@@ -1814,6 +1866,12 @@ onBeforeUnmount(() => {
 .timeline-turn-files > svg { flex: none; }
 .timeline-turn-files > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .timeline-find-anchor { position: relative; z-index: 3; height: 0; }
+.timeline-filter-anchor { position: relative; z-index: 2; display: flex; justify-content: center; padding: var(--space-1) var(--space-3) 0; pointer-events: none; }
+.timeline-filter-bar { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px; padding: 3px 6px; border: 1px solid var(--border); border-radius: var(--radius-pill); background: color-mix(in oklab, var(--card) 92%, transparent); box-shadow: var(--shadow-xs); backdrop-filter: blur(8px); pointer-events: auto; }
+.timeline-filter-pill { height: 22px; padding: 0 8px; font-size: var(--text-2xs); gap: 4px; }
+.timeline-filter-pill .ui-badge { min-width: 16px; height: 16px; padding: 0 4px; font-size: var(--text-2xs); }
+.timeline-filter-reset { height: 22px; padding-inline: 8px; font-size: var(--text-2xs); }
+.timeline-filter-empty { display: flex; flex-direction: column; align-items: center; gap: var(--space-2); }
 .turn-summary { display: flex; min-width: 0; flex-wrap: wrap; align-items: center; gap: var(--space-1) var(--space-3); color: var(--muted-foreground); font-size: var(--text-sm); }
 .timeline-compaction .is-compaction-ok { color: var(--success); }
 .turn-footer { display: inline-flex; align-items: center; gap: var(--space-1); }

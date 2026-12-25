@@ -40,6 +40,7 @@ export function useTimelineFind(options: Options) {
   /** The query a moment after typing stops, which the search runs on. */
   const term = ref("")
   const matchCase = ref(false)
+  const useRegex = ref(false)
   const scope = ref<FindScope>("all")
   const index = ref(0)
   /** The user message the current match falls in, which opens past its clipped height. */
@@ -48,7 +49,7 @@ export function useTimelineFind(options: Options) {
   /** The current match by where it falls, so new output does not move it. */
   let current: { key: string; scope: string; ordinal: number } | undefined
   /** What the last search ran on: a new one starts from the view, new output keeps the current match. */
-  let searched: { term: string; matchCase: boolean; scope: FindScope } | undefined
+  let searched: { term: string; matchCase: boolean; useRegex: boolean; scope: FindScope } | undefined
   let navigation = 0
   let typing: ReturnType<typeof setTimeout> | undefined
   let paintFrame = 0
@@ -72,8 +73,8 @@ export function useTimelineFind(options: Options) {
   const settledParts = computed(() => open.value ? options.settled.value.map((row) => scopedParts(row, options.context(), scope.value)) : [])
   const activeParts = computed(() => open.value ? options.active.value.map((row) => scopedParts(row, options.context(), scope.value)) : [])
   const result = computed(() => {
-    if (!open.value) return { matches: [] as FindMatch[], capped: false }
-    return findMatches([...settledParts.value, ...activeParts.value], rows.value.map((row) => row.key), term.value, matchCase.value)
+    if (!open.value) return { matches: [] as FindMatch[], capped: false, invalid: false }
+    return findMatches([...settledParts.value, ...activeParts.value], rows.value.map((row) => row.key), term.value, matchCase.value, undefined, useRegex.value)
   })
   const total = computed(() => result.value.matches.length)
 
@@ -86,8 +87,8 @@ export function useTimelineFind(options: Options) {
   watch(result, (next) => {
     // Closed, the bar keeps no search: opening it again starts a new one from the view.
     if (!open.value) return
-    const fresh = searched === undefined || searched.term !== term.value || searched.matchCase !== matchCase.value || searched.scope !== scope.value
-    searched = { term: term.value, matchCase: matchCase.value, scope: scope.value }
+    const fresh = searched === undefined || searched.term !== term.value || searched.matchCase !== matchCase.value || searched.useRegex !== useRegex.value || searched.scope !== scope.value
+    searched = { term: term.value, matchCase: matchCase.value, useRegex: useRegex.value, scope: scope.value }
     if (fresh) {
       current = undefined
       index.value = 0
@@ -113,7 +114,7 @@ export function useTimelineFind(options: Options) {
     const element = rowElement(match.row)
     const scope = match.scope === ROW_SCOPE ? element : element?.querySelector(`[data-find-item="${CSS.escape(match.scope)}"]`)
     if (scope === null || scope === undefined) return undefined
-    const ranges = findTextRanges(findRoots(scope), term.value, matchCase.value)
+    const ranges = findTextRanges(findRoots(scope), term.value, matchCase.value, useRegex.value)
     return ranges[Math.min(match.ordinal, ranges.length - 1)]
   }
 
@@ -142,11 +143,11 @@ export function useTimelineFind(options: Options) {
 
   function paint(): void {
     const list = options.list.value
-    if (!open.value || list === undefined || term.value.trim() === "") {
+    if (!open.value || list === undefined || term.value.trim() === "" || result.value.invalid) {
       clearMatches(owner)
       return
     }
-    paintMatches(owner, findTextRanges(list.querySelectorAll("[data-find]"), term.value, matchCase.value), currentRange())
+    paintMatches(owner, findTextRanges(list.querySelectorAll("[data-find]"), term.value, matchCase.value, useRegex.value), currentRange())
   }
 
   function schedulePaint(): void {
@@ -274,8 +275,9 @@ export function useTimelineFind(options: Options) {
   })
 
   return {
-    open, query, matchCase, scope, index, total, revealedUser,
+    open, query, matchCase, useRegex, scope, index, total, revealedUser,
     capped: computed(() => result.value.capped),
+    invalidRegex: computed(() => result.value.invalid),
     /** Whether the search has caught up with what was typed. */
     settledQuery: computed(() => term.value === query.value),
     show, close, release, schedulePaint,

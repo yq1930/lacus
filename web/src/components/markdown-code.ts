@@ -1,8 +1,9 @@
-import { computed, defineComponent, h, inject, onBeforeUnmount, ref, watch, withDirectives, type Component, type PropType } from "vue"
+import { computed, defineComponent, h, inject, nextTick, onBeforeUnmount, onDeactivated, onMounted, ref, useId, watch, withDirectives, type Component, type PropType } from "vue"
 import { useI18n } from "vue-i18n"
-import { AppWindow, ChevronDown, ChevronUp, Copy, Download, FileText, GitCompareArrows, LoaderCircle, MessageSquarePlus, Search, SquareTerminal, WrapText } from "lucide-vue-next"
+import { AppWindow, ChevronDown, ChevronUp, Copy, Download, FileText, GitCompareArrows, ImageDown, LoaderCircle, Maximize2, MessageSquarePlus, Minus, Plus, RotateCcw, Search, SquareTerminal, WrapText, X } from "lucide-vue-next"
 import type { CodeBlockNodeProps } from "markstream-vue"
 import { copyText } from "../clipboard"
+import { saveFile } from "../desktop"
 import { useFilesStore } from "../stores/files"
 import { usePanesStore } from "../stores/panes"
 import { usePreviewsStore } from "../stores/previews"
@@ -562,7 +563,18 @@ export function tableCsv(node: MarkdownTableNode): string {
   return tableRows(node).map((row) => (row.cells ?? []).map(csvCell).join(",")).join("\r\n")
 }
 
-/** Wraps markstream's TableNode with the Lake Blue utility bar above the table. */
+const tableCollator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" })
+const NUMERIC_CELL = /^[$€£¥¥+-]?\s*\d[\d,]*(?:\.\d+)?%?$/
+
+function parseNumericCell(text: string): number | undefined {
+  const trimmed = text.trim()
+  if (trimmed === "" || !NUMERIC_CELL.test(trimmed)) return undefined
+  const normalized = trimmed.replace(/[$€£¥,\s%]/g, "")
+  const parsed = Number(normalized)
+  return Number.isFinite(parsed) ? parsed : undefined
+}
+
+/** Wraps markstream's TableNode with the Lake Blue utility bar and accessible column sorting. */
 export function createMarkdownTable(tableComponent: Component): Component {
   return defineComponent({
     name: "LacusMarkdownTable",
@@ -571,6 +583,9 @@ export function createMarkdownTable(tableComponent: Component): Component {
     setup(props, { attrs, slots }) {
       const { t } = useI18n()
       const toast = useToastStore()
+      const shellEl = ref<HTMLElement>()
+      const statusEl = ref<HTMLElement>()
+      const tableDomId = `lacus-tbl-${useId()}`
       const rows = computed(() => 1 + (props.node.rows?.length ?? 0))
       const cols = computed(() => props.node.header?.cells?.length ?? 0)
       const bodyRows = computed(() => props.node.rows ?? [])
@@ -586,6 +601,107 @@ export function createMarkdownTable(tableComponent: Component): Component {
         ? { ...props.node, rows: shownRows.value }
         : props.node)
       const filterEmpty = computed(() => filterActive.value && normalizedQuery.value !== "" && bodyRows.value.length > 0 && shownRows.value.length === 0)
+
+      function sortByHeaderButton(table: HTMLTableElement, button: HTMLButtonElement): void {
+        const th = button.closest("th")
+        const tbody = table.tBodies[0]
+        const headRow = table.tHead?.rows[0]
+        if (th === null || tbody === undefined || headRow === undefined) return
+        const direction = th.getAttribute("aria-sort") === "ascending" ? "descending" : "ascending"
+        for (const header of headRow.cells) header.removeAttribute("aria-sort")
+        th.setAttribute("aria-sort", direction)
+        const colIndex = th.cellIndex
+        const numeric = th.dataset.type === "number"
+        const factor = direction === "ascending" ? 1 : -1
+        const entries = [...tbody.rows].map((row) => {
+          const cell = row.cells[colIndex]
+          const raw = cell?.dataset.value ?? cell?.textContent?.trim() ?? ""
+          return { row, raw, num: numeric ? Number(raw) : Number.NaN }
+        })
+        entries.sort((a, b) => {
+          if (numeric) {
+            const aValid = Number.isFinite(a.num)
+            const bValid = Number.isFinite(b.num)
+            if (aValid && bValid) return factor * (a.num - b.num)
+            if (aValid) return -1
+            if (bValid) return 1
+          }
+          return factor * tableCollator.compare(a.raw, b.raw)
+        })
+        const moveBefore = (tbody as HTMLElement & { moveBefore?: (node: Node, child: Node | null) => void }).moveBefore
+        for (const { row } of entries) {
+          if (typeof moveBefore === "function") moveBefore.call(tbody, row, null)
+          else tbody.appendChild(row)
+        }
+        if (statusEl.value !== undefined) {
+          statusEl.value.textContent = t("markdown.tableSorted", {
+            column: button.textContent?.trim() ?? "",
+            direction: t(direction === "ascending" ? "markdown.sortAscending" : "markdown.sortDescending"),
+            count: entries.length,
+          })
+        }
+      }
+
+      function enhanceSortableTable(): void {
+        if (props.node.loading === true) return
+        const root = shellEl.value
+        if (root === undefined) return
+        const table = root.querySelector<HTMLTableElement>("table")
+        const headRow = table?.tHead?.rows[0]
+        const tbody = table?.tBodies[0]
+        if (table === null || table === undefined || headRow === undefined || tbody === undefined || tbody.rows.length < 2) return
+        if (!table.id) table.id = tableDomId
+        const supportsInvoker = typeof HTMLButtonElement !== "undefined" && "commandForElement" in HTMLButtonElement.prototype
+        if (table.dataset.lacusSortable !== "1") {
+          table.dataset.lacusSortable = "1"
+          table.addEventListener("command", (event) => {
+            const cmd = event as Event & { command?: string; source?: HTMLElement }
+            if (cmd.command === "--sort" && cmd.source instanceof HTMLButtonElement) sortByHeaderButton(table, cmd.source)
+          })
+        }
+        for (let col = 0; col < headRow.cells.length; col++) {
+          const th = headRow.cells[col]!
+          th.setAttribute("scope", "col")
+          let numericCount = 0
+          let nonEmptyCount = 0
+          for (const tr of tbody.rows) {
+            const cell = tr.cells[col]
+            if (cell === undefined) continue
+            const text = cell.textContent?.trim() ?? ""
+            if (text === "") continue
+            nonEmptyCount++
+            const parsed = parseNumericCell(text)
+            if (parsed !== undefined) {
+              numericCount++
+              cell.dataset.value = String(parsed)
+            } else {
+              delete cell.dataset.value
+            }
+          }
+          if (nonEmptyCount > 0 && numericCount === nonEmptyCount) th.dataset.type = "number"
+          else delete th.dataset.type
+          if (th.querySelector(":scope > button.lacus-table-sort-btn") !== null) continue
+          const button = document.createElement("button")
+          button.type = "button"
+          button.className = "lacus-table-sort-btn"
+          button.setAttribute("aria-description", "Sortable")
+          button.setAttribute("commandfor", table.id)
+          button.setAttribute("command", "--sort")
+          while (th.firstChild !== null) button.appendChild(th.firstChild)
+          const indicator = document.createElement("span")
+          indicator.className = "lacus-sort-indicator"
+          indicator.setAttribute("aria-hidden", "true")
+          button.appendChild(indicator)
+          if (!supportsInvoker) {
+            button.addEventListener("click", () => sortByHeaderButton(table, button))
+          }
+          th.appendChild(button)
+        }
+      }
+
+      onMounted(() => { void nextTick(enhanceSortableTable) })
+      watch([renderedNode, () => props.node.loading], () => { void nextTick(enhanceSortableTable) })
+
       function exportCsv(): void {
         if (typeof document === "undefined" || typeof URL === "undefined" || typeof URL.createObjectURL !== "function") return
         const csv = `\ufeff${tableCsv(props.node)}\r\n`
@@ -650,10 +766,12 @@ export function createMarkdownTable(tableComponent: Component): Component {
           h("button", { type: "button", class: "ui-button", "data-variant": "ghost", "data-size": "xs", "aria-label": t("markdown.copyMarkdown"), onClick: () => void copy(tableMarkdown(props.node)) }, t("markdown.copyMarkdown")),
         )
         return h("div", {
+          ref: shellEl,
           class: "lacus-table-shell",
           "data-filtered": filterActive.value && normalizedQuery.value !== "" ? "" : undefined,
         }, [
           h("div", { class: "lacus-table-bar" }, bar),
+          h("span", { ref: statusEl, class: "sr-only", role: "status" }),
           ...(filterEmpty.value ? [h("p", { class: "lacus-table-empty", role: "status" }, t("markdown.tableEmpty"))] : []),
           h(tableComponent, { ...attrs, node: renderedNode.value }, slots),
         ])
@@ -662,7 +780,50 @@ export function createMarkdownTable(tableComponent: Component): Component {
   })
 }
 
-/** Wraps markstream's Mermaid node with top-right preview and copy-source actions. */
+async function svgToPngBlob(markup: string, fallbackWidth: number, fallbackHeight: number): Promise<Blob> {
+  const parser = new DOMParser()
+  const doc = parser.parseFromString(markup, "image/svg+xml")
+  const svg = doc.documentElement
+  if (!svg.getAttribute("xmlns")) svg.setAttribute("xmlns", "http://www.w3.org/2000/svg")
+  const viewBox = svg.getAttribute("viewBox")?.trim().split(/[\s,]+/).map(Number)
+  let width = fallbackWidth
+  let height = fallbackHeight
+  if (viewBox !== undefined && viewBox.length === 4 && Number.isFinite(viewBox[2]) && Number.isFinite(viewBox[3]) && viewBox[2]! > 0 && viewBox[3]! > 0) {
+    width = Math.ceil(viewBox[2]!)
+    height = Math.ceil(viewBox[3]!)
+  }
+  width = Math.max(160, Math.min(4096, Math.round(width)))
+  height = Math.max(120, Math.min(4096, Math.round(height)))
+  svg.setAttribute("width", String(width))
+  svg.setAttribute("height", String(height))
+  const serialized = new XMLSerializer().serializeToString(svg)
+  const svgUrl = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(serialized)}`
+  const image = await new Promise<HTMLImageElement>((resolve, reject) => {
+    const img = new Image()
+    img.onload = () => resolve(img)
+    img.onerror = () => reject(new Error("Could not rasterize SVG"))
+    img.src = svgUrl
+  })
+  const scale = 2
+  const canvas = document.createElement("canvas")
+  canvas.width = width * scale
+  canvas.height = height * scale
+  const ctx = canvas.getContext("2d")
+  if (ctx === null) throw new Error("Canvas context unavailable")
+  const bg = getComputedStyle(document.documentElement).getPropertyValue("--card").trim() || "#ffffff"
+  ctx.fillStyle = bg
+  ctx.fillRect(0, 0, canvas.width, canvas.height)
+  ctx.scale(scale, scale)
+  ctx.drawImage(image, 0, 0, width, height)
+  return new Promise<Blob>((resolve, reject) => {
+    canvas.toBlob((blob) => {
+      if (blob === null) reject(new Error("PNG encoding failed"))
+      else resolve(blob)
+    }, "image/png")
+  })
+}
+
+/** Wraps markstream's Mermaid node with preview, SVG/PNG export, zoom lightbox and copy-source actions. */
 export function createMarkdownMermaid(mermaidComponent: Component): Component {
   return defineComponent({
     name: "LacusMarkdownMermaid",
@@ -674,13 +835,22 @@ export function createMarkdownMermaid(mermaidComponent: Component): Component {
       const previews = usePreviewsStore()
       const toast = useToastStore()
       const root = ref<HTMLElement>()
+      const lightboxDialog = ref<HTMLDialogElement>()
+      const lightboxOpen = ref(false)
+      const lightboxSvg = ref("")
+      const lightboxZoom = ref(1)
+      const lightboxTitleId = useId()
       const view = ref<"diagram" | "source">("diagram")
+      const exportingPng = ref(false)
       const code = computed(() => String(props.node.code ?? ""))
-      function renderedSvg(): string {
+      function svgElement(): SVGElement | null {
         const container = root.value
-        if (container === null || container === undefined) return ""
-        const svg = container.querySelector?.(".mermaid-preview-area svg") ?? container.querySelector?.("svg")
-        if (svg === null || svg === undefined) return ""
+        if (container === null || container === undefined) return null
+        return container.querySelector?.<SVGElement>(".mermaid-preview-area svg") ?? container.querySelector?.<SVGElement>("svg") ?? null
+      }
+      function renderedSvg(): string {
+        const svg = svgElement()
+        if (svg === null) return ""
         const outer = (svg as { outerHTML?: unknown }).outerHTML
         if (typeof outer === "string" && outer !== "") return outer
         return typeof XMLSerializer === "function" ? new XMLSerializer().serializeToString(svg) : ""
@@ -691,6 +861,60 @@ export function createMarkdownMermaid(mermaidComponent: Component): Component {
         if (context === undefined || context.filePane !== true || markup === "") return
         previews.showArtifact(context.sessionId, { kind: "svg", code: markup })
       }
+      async function downloadSvg(): Promise<void> {
+        const markup = renderedSvg()
+        if (markup === "") return
+        try {
+          const saved = await saveFile("diagram.svg", markup, "image/svg+xml;charset=utf-8")
+          if (saved !== undefined) toast.push({ tone: "success", title: t("markdown.mermaidExportedSvg") })
+        } catch (cause) {
+          toast.push({ tone: "danger", title: t("markdown.mermaidExportFailed"), description: cause instanceof Error ? cause.message : String(cause) })
+        }
+      }
+      async function downloadPng(): Promise<void> {
+        const svg = svgElement()
+        const markup = renderedSvg()
+        if (svg === null || markup === "" || exportingPng.value) return
+        exportingPng.value = true
+        try {
+          const rect = svg.getBoundingClientRect()
+          const blob = await svgToPngBlob(markup, rect.width || 800, rect.height || 500)
+          const saved = await saveFile("diagram.png", blob, "image/png")
+          if (saved !== undefined) toast.push({ tone: "success", title: t("markdown.mermaidExportedPng") })
+        } catch (cause) {
+          toast.push({ tone: "danger", title: t("markdown.mermaidExportFailed"), description: cause instanceof Error ? cause.message : String(cause) })
+        } finally {
+          exportingPng.value = false
+        }
+      }
+      async function openLightbox(): Promise<void> {
+        const markup = renderedSvg()
+        if (markup === "") return
+        lightboxSvg.value = markup
+        lightboxZoom.value = 1
+        lightboxOpen.value = true
+        await nextTick()
+        const dialog = lightboxDialog.value
+        if (dialog !== undefined && !dialog.open) dialog.showModal()
+      }
+      function closeLightbox(): void {
+        if (lightboxDialog.value?.open === true) lightboxDialog.value.close()
+        lightboxOpen.value = false
+      }
+      function onLightboxBackdrop(event: MouseEvent): void {
+        if (typeof HTMLDialogElement !== "undefined" && "closedBy" in HTMLDialogElement.prototype) return
+        const dialog = lightboxDialog.value
+        if (dialog === undefined || event.target !== dialog) return
+        const box = dialog.getBoundingClientRect()
+        const inside = box.top <= event.clientY && event.clientY <= box.top + box.height
+          && box.left <= event.clientX && event.clientX <= box.left + box.width
+        if (!inside) dialog.close()
+      }
+      function stepZoom(delta: number): void {
+        lightboxZoom.value = Math.max(0.4, Math.min(3, Math.round((lightboxZoom.value + delta) * 10) / 10))
+      }
+      onDeactivated(() => closeLightbox())
+      onBeforeUnmount(() => closeLightbox())
       async function copySource(): Promise<void> {
         if (code.value.trim() === "") return
         try {
@@ -721,6 +945,44 @@ export function createMarkdownMermaid(mermaidComponent: Component): Component {
             }, t("markdown.mermaidSource")),
           ]),
         ]
+        if (view.value === "diagram") {
+          actions.push(
+            withDirectives(h("button", {
+              type: "button",
+              class: "ui-icon-button",
+              "data-variant": "ghost",
+              "data-size": "xs",
+              "aria-label": t("markdown.mermaidZoom"),
+              onClick: (event: MouseEvent) => {
+                if (typeof event?.stopPropagation === "function") event.stopPropagation()
+                void openLightbox()
+              },
+            }, [h(Maximize2, { "aria-hidden": "true" })]), [[vTooltip, t("markdown.mermaidZoom")]]),
+            withDirectives(h("button", {
+              type: "button",
+              class: "ui-icon-button",
+              "data-variant": "ghost",
+              "data-size": "xs",
+              "aria-label": t("markdown.mermaidDownloadSvg"),
+              onClick: (event: MouseEvent) => {
+                if (typeof event?.stopPropagation === "function") event.stopPropagation()
+                void downloadSvg()
+              },
+            }, [h(Download, { "aria-hidden": "true" })]), [[vTooltip, t("markdown.mermaidDownloadSvg")]]),
+            withDirectives(h("button", {
+              type: "button",
+              class: "ui-icon-button",
+              "data-variant": "ghost",
+              "data-size": "xs",
+              "aria-label": t("markdown.mermaidDownloadPng"),
+              disabled: exportingPng.value,
+              onClick: (event: MouseEvent) => {
+                if (typeof event?.stopPropagation === "function") event.stopPropagation()
+                void downloadPng()
+              },
+            }, [h(exportingPng.value ? LoaderCircle : ImageDown, { "aria-hidden": "true", ...(exportingPng.value ? { class: "is-spinning" } : {}) })]), [[vTooltip, t("markdown.mermaidDownloadPng")]]),
+          )
+        }
         if (view.value === "diagram" && link?.value?.filePane === true) {
           actions.push(withDirectives(h("button", {
             type: "button",
@@ -751,6 +1013,35 @@ export function createMarkdownMermaid(mermaidComponent: Component): Component {
           view.value === "source"
             ? h("pre", { class: "lacus-mermaid-source", "data-mono": "", tabindex: "0" }, [h("code", null, code.value)])
             : h(mermaidComponent, { ...attrs, node: props.node }, slots),
+          ...(lightboxOpen.value ? [h("dialog", {
+            ref: lightboxDialog,
+            class: "ui-dialog lacus-mermaid-lightbox",
+            "data-size": "xl",
+            closedby: "any",
+            "aria-labelledby": lightboxTitleId,
+            onClose: () => { lightboxOpen.value = false },
+            onClick: onLightboxBackdrop,
+          }, [
+            h("header", { class: "ui-dialog-header lacus-mermaid-lightbox-head" }, [
+              h("h2", { id: lightboxTitleId, class: "ui-dialog-title" }, t("markdown.mermaidDiagram")),
+              h("div", { class: "lacus-mermaid-lightbox-tools" }, [
+                h("button", { type: "button", class: "ui-icon-button", "data-variant": "ghost", "data-size": "xs", "aria-label": t("markdown.mermaidZoomOut"), onClick: () => stepZoom(-0.2) }, [h(Minus, { "aria-hidden": "true" })]),
+                h("span", { class: "ui-badge", "data-size": "sm", "data-mono": "" }, `${Math.round(lightboxZoom.value * 100)}%`),
+                h("button", { type: "button", class: "ui-icon-button", "data-variant": "ghost", "data-size": "xs", "aria-label": t("markdown.mermaidZoomIn"), onClick: () => stepZoom(0.2) }, [h(Plus, { "aria-hidden": "true" })]),
+                h("button", { type: "button", class: "ui-icon-button", "data-variant": "ghost", "data-size": "xs", "aria-label": t("markdown.mermaidZoomReset"), onClick: () => { lightboxZoom.value = 1 } }, [h(RotateCcw, { "aria-hidden": "true" })]),
+                h("button", { type: "button", class: "ui-button", "data-variant": "ghost", "data-size": "xs", onClick: () => void downloadSvg() }, [h(Download, { "aria-hidden": "true" }), "SVG"]),
+                h("button", { type: "button", class: "ui-button", "data-variant": "ghost", "data-size": "xs", disabled: exportingPng.value, onClick: () => void downloadPng() }, [h(ImageDown, { "aria-hidden": "true" }), "PNG"]),
+                h("button", { type: "button", class: "ui-icon-button ui-dialog-close", "data-variant": "ghost", "data-size": "sm", "aria-label": t("common.close"), onClick: closeLightbox }, [h(X, { "aria-hidden": "true" })]),
+              ]),
+            ]),
+            h("div", { class: "lacus-mermaid-lightbox-stage" }, [
+              h("div", {
+                class: "lacus-mermaid-lightbox-canvas",
+                style: { transform: `scale(${lightboxZoom.value})` },
+                innerHTML: lightboxSvg.value,
+              }),
+            ]),
+          ])] : []),
         ])
       }
     },

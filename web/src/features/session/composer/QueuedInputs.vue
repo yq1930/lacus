@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, watch } from "vue"
 import { useI18n } from "vue-i18n"
-import { Paperclip } from "lucide-vue-next"
+import { ArrowDown, ArrowUp, Paperclip } from "lucide-vue-next"
 import { shortcutContext } from "../../../app/shortcuts"
 import type { QueuedInput } from "../../../rpc/protocol"
 import { useChatStore } from "../../../stores/chat"
@@ -143,6 +143,36 @@ async function withdraw(item: QueuedInput, steer: boolean): Promise<void> {
   }
 }
 
+async function moveItem(index: number, delta: -1 | 1): Promise<void> {
+  const targetIndex = index + delta
+  if (busy.value || !props.editable || draft.value !== undefined || targetIndex < 0 || targetIndex >= props.items.length) return
+  const first = props.items[index]!
+  const second = props.items[targetIndex]!
+  const firstPayload = { content: first.user.content.map((block) => ({ ...block })) }
+  const secondPayload = { content: second.user.content.map((block) => ({ ...block })) }
+  const sessionId = props.sessionId
+  busy.value = true
+  try {
+    const res1 = await chat.editQueuedInput(sessionId, first.id, secondPayload)
+    if (unmounted) return
+    if (res1.status !== "edited") {
+      toast.push({ tone: "info", title: t("queue.notHeld") })
+      return
+    }
+    const res2 = await chat.editQueuedInput(sessionId, second.id, firstPayload)
+    if (unmounted) return
+    if (res2.status !== "edited") {
+      await chat.editQueuedInput(sessionId, first.id, firstPayload).catch(() => undefined)
+      if (!unmounted) toast.push({ tone: "info", title: t("queue.notHeld") })
+    }
+  } catch (cause) {
+    await chat.editQueuedInput(sessionId, first.id, firstPayload).catch(() => undefined)
+    if (!unmounted) toast.push({ tone: "danger", title: t("command.failed"), description: cause instanceof Error ? cause.message : String(cause) })
+  } finally {
+    if (!unmounted) busy.value = false
+  }
+}
+
 async function mergeAll(): Promise<void> {
   if (busy.value || !props.editable || props.items.length < 2) return
   const snapshot = [...props.items]
@@ -249,6 +279,10 @@ onBeforeUnmount(() => {
           <span v-if="expandedId === item.id" class="ui-badge queued-expand-meta" data-size="sm" data-mono>{{ t("queue.messageMeta", itemMeta(item)) }}</span>
           <span v-if="attachmentCount(item) > 0" class="ui-badge queue-attachments" data-size="sm" :title="t('queue.attachments', { count: attachmentCount(item) }, attachmentCount(item))"><Paperclip :size="11" aria-hidden="true" />{{ attachmentCount(item) }}</span>
           <span v-for="skill in item.skills" :key="skill" class="queued-skill">{{ t("message.skillLoaded", { name: skill }) }}</span>
+          <span v-if="editable && items.length >= 2" class="queued-reorder">
+            <button type="button" class="ui-icon-button" data-size="xs" data-variant="ghost" :disabled="busy || draft !== undefined || index === 0" :aria-label="t('queue.moveUp')" v-tooltip="t('queue.moveUp')" @click="moveItem(index, -1)"><ArrowUp aria-hidden="true" /></button>
+            <button type="button" class="ui-icon-button" data-size="xs" data-variant="ghost" :disabled="busy || draft !== undefined || index === items.length - 1" :aria-label="t('queue.moveDown')" v-tooltip="t('queue.moveDown')" @click="moveItem(index, 1)"><ArrowDown aria-hidden="true" /></button>
+          </span>
           <button v-if="editable" type="button" class="ui-button" data-size="sm" data-variant="ghost" :disabled="busy || draft !== undefined" @click="edit(item, $event)">{{ t("queue.edit") }}</button>
           <button v-if="running" type="button" class="ui-button" data-size="sm" data-variant="secondary" :disabled="busy" @click="withdraw(item, true)">{{ t("queue.steer") }}</button>
           <button type="button" class="ui-button" data-size="sm" data-variant="ghost" :disabled="busy" @click="withdraw(item, false)">{{ t("queue.remove") }}</button>
@@ -287,6 +321,7 @@ onBeforeUnmount(() => {
 .queued-text:focus-visible { outline: none; box-shadow: var(--focus-ring); }
 .queued-text.is-expanded { overflow: visible; text-overflow: clip; white-space: pre-wrap; overflow-wrap: anywhere; }
 .queued-expand-meta { flex: none; font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+.queued-reorder { display: inline-flex; flex: none; align-items: center; gap: 1px; }
 .queued-skill { color: var(--muted-foreground); font-size: var(--text-xs); white-space: nowrap; }
 .queue-attachments { gap: 2px; padding: 0 5px; font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
 .queue-editor { display: grid; gap: var(--space-2); margin-top: var(--space-1); }

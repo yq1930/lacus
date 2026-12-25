@@ -167,6 +167,22 @@
 .chat-markdown .lacus-table-shell[data-filtered] .lacus-table-bar { opacity: 1; }
 .chat-markdown .lacus-table-empty { margin: 0 0 var(--space-2); padding: var(--space-2) var(--space-3); border: 1px dashed var(--border); border-radius: var(--control-md-radius); color: var(--muted-foreground); font-size: var(--text-xs); }
 .chat-markdown .lacus-table-bar .ui-button { color: var(--primary-ink); }
+.chat-markdown .lacus-table-shell th:has(> .lacus-table-sort-btn) { padding: 0; }
+.chat-markdown .lacus-table-sort-btn { display: inline-flex; width: 100%; min-height: 28px; align-items: center; justify-content: space-between; gap: 6px; padding: 6px 10px; border: 0; background: transparent; color: inherit; font: inherit; font-weight: inherit; text-align: inherit; cursor: pointer; transition: background-color var(--duration-hover) ease; }
+.chat-markdown .lacus-table-sort-btn:hover { background: var(--hover); }
+.chat-markdown .lacus-table-sort-btn:focus-visible { outline: none; box-shadow: inset 0 0 0 2px var(--primary); }
+.chat-markdown .lacus-sort-indicator { flex: none; font-size: 10px; color: var(--muted-foreground); opacity: 0.45; }
+.chat-markdown .lacus-sort-indicator::before { content: "⇅"; }
+.chat-markdown th[aria-sort="ascending"] .lacus-sort-indicator { opacity: 1; color: var(--primary-ink); }
+.chat-markdown th[aria-sort="ascending"] .lacus-sort-indicator::before { content: "▲"; }
+.chat-markdown th[aria-sort="descending"] .lacus-sort-indicator { opacity: 1; color: var(--primary-ink); }
+.chat-markdown th[aria-sort="descending"] .lacus-sort-indicator::before { content: "▼"; }
+.lacus-mermaid-lightbox { width: min(92vw, 1080px); height: min(86dvh, 800px); flex-direction: column; }
+.lacus-mermaid-lightbox[open] { display: flex; }
+.lacus-mermaid-lightbox-head { align-items: center; gap: var(--space-3); }
+.lacus-mermaid-lightbox-tools { display: inline-flex; flex-wrap: wrap; align-items: center; gap: var(--space-1); margin-left: auto; }
+.lacus-mermaid-lightbox-stage { flex: 1; min-height: 0; overflow: auto; display: grid; place-items: center; margin-top: var(--space-3); padding: var(--space-4); border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--card); }
+.lacus-mermaid-lightbox-canvas { transform-origin: center center; transition: transform var(--duration-fast) var(--ease-out); }
 @media (hover: none) { .chat-markdown .lacus-table-bar { opacity: 1; } }
 @media (prefers-reduced-motion: reduce) { .chat-markdown .lacus-table-bar { transition: none; } }
 

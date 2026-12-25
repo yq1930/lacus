@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref } from "vue"
 import { useI18n } from "vue-i18n"
-import { CaseSensitive, ChevronDown, ChevronUp, LoaderCircle, Search, X } from "lucide-vue-next"
+import { CaseSensitive, ChevronDown, ChevronUp, LoaderCircle, Regex, Search, X } from "lucide-vue-next"
 import { shortcutContext } from "../../../app/shortcuts"
 import type { FindScope } from "./timeline-find"
 
@@ -17,11 +17,13 @@ const props = defineProps<{
   capped: boolean
   /** The search has caught up with the query. */
   settled: boolean
+  invalidRegex?: boolean
   older: boolean
   loadingOlder: boolean
 }>()
 const query = defineModel<string>("query", { required: true })
 const matchCase = defineModel<boolean>("matchCase", { required: true })
+const useRegex = defineModel<boolean>("useRegex", { default: false })
 const scope = defineModel<FindScope>("scope", { required: true })
 const emit = defineEmits<{ next: []; previous: []; close: []; loadOlder: [] }>()
 const { t } = useI18n()
@@ -36,9 +38,10 @@ const scopes = computed<Array<{ value: FindScope; label: string }>>(() => [
 ])
 
 const searching = computed(() => query.value.trim() !== "")
-const empty = computed(() => searching.value && props.settled && props.total === 0)
+const empty = computed(() => searching.value && (props.invalidRegex === true || (props.settled && props.total === 0)))
 const count = computed(() => {
   if (!searching.value) return ""
+  if (props.invalidRegex) return t("find.invalidRegex")
   if (props.total === 0) return props.settled ? t("find.none") : ""
   return t("find.count", { current: props.current + 1, total: props.capped ? `${props.total}+` : props.total })
 })
@@ -130,6 +133,7 @@ onBeforeUnmount(detachWindowKey)
         type="text"
         :placeholder="t('find.placeholder')"
         :aria-label="t('find.label')"
+        :aria-invalid="invalidRegex ? 'true' : undefined"
         autocomplete="off"
         autocapitalize="off"
         spellcheck="false"
@@ -141,6 +145,9 @@ onBeforeUnmount(detachWindowKey)
       <span class="timeline-find-count" aria-live="polite">{{ count }}</span>
       <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-pressed="matchCase" :aria-label="t('find.matchCase')" v-tooltip="t('find.matchCase')" @click="matchCase = !matchCase; input?.focus()">
         <CaseSensitive aria-hidden="true" />
+      </button>
+      <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-pressed="useRegex" :aria-label="t('find.regex')" v-tooltip="t('find.regex')" @click="useRegex = !useRegex; input?.focus()">
+        <Regex aria-hidden="true" />
       </button>
       <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :disabled="total === 0" :aria-label="t('find.previous')" v-tooltip="{ text: t('find.previous'), keys: mac ? '⇧⌘G' : 'Shift+Ctrl+G' }" @click="emit('previous')">
         <ChevronUp aria-hidden="true" />
